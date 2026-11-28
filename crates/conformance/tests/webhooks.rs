@@ -1185,6 +1185,39 @@ async fn an_update_may_not_give_a_hook_the_url_of_another_hook_of_its_owner() {
     }
 }
 
+#[tokio::test]
+async fn an_owner_takes_at_most_twenty_hooks_for_each_event() {
+    // Given a repository and then its organization, each with 20 push hooks
+    let server = server().await;
+    let alice = alice(&server);
+    let url = server.receiver.url().to_owned();
+    let body = |n: usize, events: &[&str]| json!({"name": "web", "events": events, "config": {"url": format!("{url}?{n}")}});
+    for path in [REPO_HOOKS, ORG_HOOKS] {
+        for n in 0..20 {
+            create(&alice, path, &body(n, &["push"])).await;
+        }
+
+        // When a 21st hook subscribes to push, to every event or only to issues
+        let push = alice.post(path, &body(20, &["push"])).await;
+        let every = alice.post(path, &body(20, &["*"])).await;
+        let issues = create(&alice, path, &body(20, &["issues"])).await;
+        let added = alice
+            .call_json(
+                Method::PATCH,
+                &format!("{path}/{issues}"),
+                &json!({"add_events": ["push"]}),
+            )
+            .await;
+
+        // Then only the issues hook is created, and it may not add push
+        assert_invalid_hook(&push);
+        assert_invalid_hook(&every);
+        assert_invalid_hook(&added);
+        let events = alice.get(&format!("{path}/{issues}")).await.json()["events"].clone();
+        assert_eq!(events, json!(["issues"]), "{path}");
+    }
+}
+
 fn assert_invalid_hook(answer: &Answer) {
     assert_eq!(
         answer.status,

@@ -5,7 +5,9 @@ use http::header::LOCATION;
 use hubdouble_admin::Registrar;
 use hubdouble_api_apps::{DeliveryLog, get_delivery, list_deliveries, redeliver_delivery};
 use hubdouble_git::{ObjectData, RefChange};
-use hubdouble_hooks::{ContentType, Hook, HookOwner, Hooks, LastResponses, LatestPushes, is_event};
+use hubdouble_hooks::{
+    ContentType, EVENTS, Hook, HookOwner, Hooks, LastResponses, LatestPushes, is_event,
+};
 use hubdouble_model::{AccountKind, ApiError, FieldError, Grant, Requirement, Scope};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
@@ -249,6 +251,30 @@ fn check_unique(tx: &Tx, hook: &Hook) -> Result<(), ApiError> {
     Ok(())
 }
 
+const HOOKS_PER_EVENT: usize = 20;
+
+fn check_limit(tx: &Tx, hook: &Hook, added: &[&str]) -> Result<(), ApiError> {
+    let full = |event: &&&str| {
+        tx.table::<Hooks>()
+            .children(hook.owner.id())
+            .filter(|h| h.owner == hook.owner && h.id != hook.id && h.subscribes(event))
+            .count()
+            >= HOOKS_PER_EVENT
+    };
+    let events = if added.contains(&"*") {
+        &EVENTS[..]
+    } else {
+        added
+    };
+    let full = events.iter().find(full);
+    match full {
+        Some(event) => Err(invalid(&format!(
+            "The \"{event}\" event cannot have more than {HOOKS_PER_EVENT} hooks"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let owner = owner(ctx)?;
     let tx = ctx.tx();
@@ -286,6 +312,8 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     check_wildcard(&hook.events)?;
     apply_config(&mut hook, config)?;
     check_unique(ctx.tx(), &hook)?;
+    let events: Vec<&str> = hook.events.iter().map(String::as_str).collect();
+    check_limit(ctx.tx(), &hook, &events)?;
     let sender = sender(ctx);
     let urls = ctx.urls().clone();
     let tx = ctx.tx_mut()?;
@@ -323,7 +351,8 @@ fn save(ctx: &mut Ctx<'_>, mut hook: Hook) -> Result<Arc<Hook>, ApiError> {
 }
 
 fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let mut hook = Hook::clone(&*hook(ctx)?);
+    let before = hook(ctx)?;
+    let mut hook = Hook::clone(&before);
     let body: HookBody = ctx.body()?;
     if matches!(hook.owner, HookOwner::Org(_)) {
         check_name(body.name.as_deref(), false)?;
@@ -345,6 +374,13 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let removed = body.remove_events.unwrap_or_default();
     hook.events.retain(|e| !removed.contains(e));
     check_wildcard(&hook.events)?;
+    let added: Vec<&str> = hook
+        .events
+        .iter()
+        .map(String::as_str)
+        .filter(|e| !before.subscribes(e))
+        .collect();
+    check_limit(ctx.tx(), &hook, &added)?;
     if let Some(active) = body.active {
         hook.active = active;
     }
