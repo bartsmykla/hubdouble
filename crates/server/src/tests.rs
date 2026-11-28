@@ -263,6 +263,46 @@ async fn an_invalid_percent_escape_answers_400_before_routing() {
 }
 
 #[tokio::test]
+async fn an_invalid_percent_escape_answers_400_before_the_version_and_the_body() {
+    // Given a server that takes at most 64 body bytes
+    let s = start().await;
+    let oversized: &'static [u8] = &[b'x'; 65];
+    let unsupported = [("X-GitHub-Api-Version", "2019-01-01")];
+    let newer = [("X-GitHub-Api-Version", "2026-03-10")];
+    // When REST requests with an invalid escape also carry an unsupported version or too large
+    // a body, or use HEAD or POST under /api/v3/
+    let request = async |method, path, headers: &[(&str, &str)], body| {
+        send(&mut connect(s.addr).await, method, path, headers, body).await
+    };
+    let head = request(Method::HEAD, "/zen%ZZ", &[], b"").await;
+    let cases = [
+        (request(Method::GET, "/zen%ZZ", &unsupported, b"").await, ""),
+        (
+            request(Method::POST, "/repos/o/r/issues%G", &[], oversized).await,
+            "2022-11-28",
+        ),
+        (
+            request(Method::POST, "/api/v3/repos/o/r/issues%G", &newer, b"{}").await,
+            "2026-03-10",
+        ),
+    ];
+    // Then each answers GitHub's invalid request 400, with the version selected when it is valid
+    assert_eq!(head.status, StatusCode::BAD_REQUEST);
+    assert_eq!(head.header("x-github-api-version-selected"), "2022-11-28");
+    for (answer, selected) in &cases {
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert_eq!(answer.header("x-github-api-version-selected"), *selected);
+        let body = answer.json();
+        assert_eq!(body["status"], "400");
+        assert!(body["message"].is_string());
+        assert_eq!(
+            body["documentation_url"],
+            "https://developer.github.com/v3/"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_api_version_header_selects_a_published_version() {
     let s = start().await;
     let default = get(s.addr, "/zen", &[]).await;

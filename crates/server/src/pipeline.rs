@@ -162,6 +162,11 @@ impl Inner {
             return self.graphql_schema(&parts, who);
         }
         let resource = if graphql { "graphql" } else { "core" };
+        if !graphql && (bad_escape(api_path) || parts.uri.query().is_some_and(bad_escape)) {
+            let version = api_version(&parts.headers).unwrap_or("");
+            let e = ApiError::bad_request(INVALID_REQUEST).with_docs(INVALID_REQUEST_DOCS);
+            return self.finish(error_call(&parts, "", resource, version, e));
+        }
         let version = if graphql {
             ""
         } else {
@@ -200,10 +205,6 @@ impl Inner {
         urls: &Urls,
         version: &'static str,
     ) -> HttpResponse {
-        if bad_escape(api_path) || parts.uri.query().is_some_and(bad_escape) {
-            let e = ApiError::bad_request(INVALID_REQUEST).with_docs(INVALID_REQUEST_DOCS);
-            return self.finish(error_call(parts, "", "core", version, e));
-        }
         let as_written = self.rest.route(&parts.method, api_path);
         let canonical = match as_written {
             Some(_) => None,
