@@ -302,24 +302,22 @@ pub fn check(x: &Exchange<'_>, registered: &dyn Fn(&str) -> bool) -> Result<Chec
     if let Some(result) = outside_the_bundle(x, path) {
         return result;
     }
-    if let Some((method, route, alias)) = ALIASED_ROUTES
+    let lookup = |path: &str| match ALIASED_ROUTES
         .iter()
         .find(|(method, route, _)| x.method == *method && segments_eq(path, route))
     {
-        let op = resolve_operation(method, alias)
-            .ok_or_else(|| vec![format!("the description has no {method} {alias}")])?;
-        return check_operation(x, op, registered).map(|status| Checked {
-            route: format!("{method} {route}"),
-            status,
-        });
-    }
-    let op = resolve_operation(x.method, path)
-        .or_else(|| resolve_operation(x.method, &by_id_alias(path)?))
-        .ok_or_else(|| vec![format!("{} {path} resolves to no operation", x.method)])?;
-    check_operation(x, op, registered).map(|status| Checked {
-        route: format!("{} {}", x.method, op.template),
-        status,
-    })
+        Some((method, route, alias)) => Some(
+            resolve_operation(method, alias)
+                .map(|op| (format!("{method} {route}"), op))
+                .ok_or_else(|| vec![format!("the description has no {method} {alias}")]),
+        ),
+        None => resolve_operation(x.method, path)
+            .map(|op| Ok((format!("{} {}", x.method, op.template), op))),
+    };
+    let (route, op) = lookup(path)
+        .or_else(|| lookup(&by_id_alias(path)?))
+        .ok_or_else(|| vec![format!("{} {path} resolves to no operation", x.method)])??;
+    check_operation(x, op, registered).map(|status| Checked { route, status })
 }
 
 const ALIASED_ROUTES: [(&str, &str, &str); 3] = [

@@ -869,6 +869,31 @@ async fn the_test_url_of_a_hook_sends_the_push_test() {
 }
 
 #[tokio::test]
+async fn the_test_url_of_a_hook_by_repository_id_sends_the_push_test() {
+    // Given a push hook, and its test URL in the by-ID form an old-name redirect points at
+    let server = server().await;
+    let alice = alice(&server);
+    let created = alice
+        .post(REPO_HOOKS, &hook(&server, "s", &["push"], true))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let id = created.json()["id"].as_i64().unwrap();
+    drained(&server).await;
+
+    // When
+    let tested = alice
+        .call(
+            Method::POST,
+            &format!("repositories/{PUBLIC_REPO_ID}/hooks/{id}/test"),
+        )
+        .await;
+
+    // Then
+    assert_eq!(tested.status, StatusCode::NO_CONTENT);
+    assert_eq!(to_hook(&drained(&server).await, id, "push").len(), 1);
+}
+
+#[tokio::test]
 async fn hook_links_keep_the_api_prefix_of_the_request() {
     // Given
     let server = server().await;
