@@ -85,6 +85,30 @@ async fn an_old_name_redirects_reads_and_writes_to_the_repository_id() {
 }
 
 #[tokio::test]
+async fn an_old_name_redirects_network_events_to_the_current_network() {
+    let server = server().await;
+    let client = GoGithub::new(&server).with_token(ALICE_TOKEN);
+
+    // Given
+    admin(
+        &server,
+        Method::PATCH,
+        "repos/acme/public",
+        Some(&json!({"name": "shiny"})),
+    )
+    .await;
+
+    // When
+    let read = client.get("networks/acme/public/events?per_page=1").await;
+
+    // Then
+    let current = format!("{}networks/acme/shiny/events?per_page=1", client.base());
+    assert_redirect(&read, StatusCode::MOVED_PERMANENTLY, &current);
+    let followed = client.get("networks/acme/shiny/events?per_page=1").await;
+    assert_eq!(followed.status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn an_old_name_of_a_deleted_repository_answers_not_found() {
     let server = server().await;
     let client = GoGithub::new(&server).with_token(ALICE_TOKEN);

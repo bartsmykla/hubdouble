@@ -342,7 +342,7 @@ impl Inner {
         let resolved = resolve_target(tx, r.params)?;
         let (target, repo) = match &resolved {
             Resolved::Moved(repo) if hubdouble_auth::can_see(tx, &actor, repo) => {
-                return moved(r, &resolved);
+                return moved(tx, r, &resolved);
             }
             Resolved::Moved(_) => return Err(ApiError::not_found()),
             Resolved::Repo(repo) => (Target::Repo(repo), Some(repo)),
@@ -1245,8 +1245,18 @@ struct Redirect<'a> {
     documentation_url: &'a str,
 }
 
-fn moved(r: &RestRequest<'_>, resolved: &Resolved) -> Result<Reply, ApiError> {
-    let path = link_path(r.api_path, resolved).ok_or_else(ApiError::not_found)?;
+fn moved(tx: &Tx, r: &RestRequest<'_>, resolved: &Resolved) -> Result<Reply, ApiError> {
+    let path = match (resolved, r.api_path.strip_prefix("/networks/")) {
+        (Resolved::Moved(repo), Some(rest)) => {
+            let owner = tx
+                .table::<Accounts>()
+                .get(repo.owner_id)
+                .ok_or_else(ApiError::not_found)?;
+            let tail = rest.splitn(3, '/').nth(2).ok_or_else(ApiError::not_found)?;
+            format!("/networks/{}/{}/{tail}", owner.login, repo.name)
+        }
+        _ => link_path(r.api_path, resolved).ok_or_else(ApiError::not_found)?,
+    };
     let mut url = format!("{}{path}", r.urls.api);
     if let Some(query) = r.raw_query {
         url = format!("{url}?{query}");
