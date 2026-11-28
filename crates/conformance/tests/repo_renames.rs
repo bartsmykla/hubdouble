@@ -1,7 +1,13 @@
+use std::collections::BTreeMap;
+
 use http::{Method, StatusCode};
+use hubdouble_model::{Timestamp, Token, TokenKind};
+use hubdouble_store::{Accounts, Tokens};
 use hubdouble_testkit::fixture::{self, ALICE_TOKEN, PUBLIC_REPO_ID};
 use hubdouble_testkit::{Answer, GoGithub, Graphql, TestServer};
 use serde_json::{Value, json};
+
+const ALICE_OAUTH_TOKEN: &str = "gho_alice_without_sso";
 
 const FOLLOW_REDIRECTS: &str =
     "https://docs.github.com/rest/guides/best-practices-for-using-the-rest-api#follow-redirects";
@@ -167,6 +173,75 @@ async fn an_old_name_of_a_hidden_repository_answers_not_found() {
     // Then
     assert_eq!(anonymous.status, StatusCode::NOT_FOUND);
     assert_eq!(member.status, StatusCode::MOVED_PERMANENTLY);
+}
+
+#[tokio::test]
+async fn an_old_name_of_a_private_repository_asks_for_org_sso_before_it_redirects() {
+    // Given a renamed private repository of acme, which enforces SSO, and an OAuth user token of
+    // alice without an SSO authorization
+    let server = server().await;
+    admin(
+        &server,
+        Method::PATCH,
+        "repos/acme/private",
+        Some(&json!({"name": "secret"})),
+    )
+    .await;
+    let store = &server.server.services().store;
+    store
+        .update(|tx| {
+            let mut org = (**tx.table::<Accounts>().get(fixture::ORG_ID).expect("acme")).clone();
+            org.sso_enforced = true;
+            tx.table_mut::<Accounts>().replace(org)?;
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: ALICE_OAUTH_TOKEN.into(),
+                kind: TokenKind::User,
+                user_id: Some(fixture::ALICE_ID),
+                app_id: None,
+                installation_id: None,
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: vec!["repo".to_owned()],
+                expires_at: None,
+                revoked: false,
+                owner_seeded: true,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    let alice = GoGithub::new(&server).with_token(ALICE_OAUTH_TOKEN);
+    let old_names = ["repos/acme/private", "networks/acme/private/events"];
+
+    // When she reads the current name and the old names
+    let current = alice.get("repos/acme/secret").await;
+    let mut answers = vec![current];
+    for path in old_names {
+        answers.push(alice.get(path).await);
+    }
+
+    // Then each answers 403 with the SSO header and no location
+    for answer in &answers {
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{:?}", answer.body);
+        assert!(answer.header("x-github-sso").starts_with("required; url="));
+        assert!(!answer.headers.contains_key("location"));
+    }
+
+    // When the token is authorized for acme's SSO
+    store
+        .update(|tx| hubdouble_auth::record_sso(tx, fixture::ALICE_ID, fixture::ORG_ID))
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    // Then the old names redirect
+    for path in old_names {
+        assert_eq!(
+            alice.get(path).await.status,
+            StatusCode::MOVED_PERMANENTLY,
+            "{path}"
+        );
+    }
 }
 
 #[tokio::test]
