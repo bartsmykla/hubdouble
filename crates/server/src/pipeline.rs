@@ -197,19 +197,23 @@ impl Inner {
         urls: &Urls,
         version: &'static str,
     ) -> HttpResponse {
-        let canonical = match self.canonical_path(api_path) {
-            Ok(canonical) => canonical,
-            Err(e) => return self.finish(error_call(parts, "", "core", version, e)),
+        let as_written = self.rest.route(&parts.method, api_path);
+        let canonical = match as_written {
+            Some(_) => None,
+            None => match self.canonical_path(api_path) {
+                Ok(canonical) => canonical,
+                Err(e) => return self.finish(error_call(parts, "", "core", version, e)),
+            },
         };
-        let aliased = canonical.as_ref().and_then(|(path, unknown_id)| {
-            Some((
-                self.rest.route(&parts.method, path)?,
-                path.as_str(),
-                *unknown_id,
-            ))
-        });
-        let as_written = || Some((self.rest.route(&parts.method, api_path)?, api_path, false));
-        let Some((route, api_path, unknown_id)) = aliased.or_else(as_written) else {
+        let found = match (as_written, &canonical) {
+            (Some(route), _) => Some((route, api_path, false)),
+            (None, Some((path, unknown_id))) => self
+                .rest
+                .route(&parts.method, path)
+                .map(|route| (route, path.as_str(), *unknown_id)),
+            (None, None) => None,
+        };
+        let Some((route, api_path, unknown_id)) = found else {
             return self.finish(error_call(
                 parts,
                 "",

@@ -231,6 +231,52 @@ async fn organization_membership_redirect_ends_at_public_membership() {
 }
 
 #[tokio::test]
+async fn the_public_membership_check_by_org_id_runs_as_its_own_operation() {
+    // Given alice, a public member of acme, and the check of her membership by acme's ID
+    let server = start(setup().entry(json!({
+        "kind": "org_membership", "org": "acme", "login": "alice", "public": true,
+    })))
+    .await;
+    let anonymous = GoGithub::new(&server);
+    let by_id = format!("organizations/{}/public_members/alice", fixture::ORG_ID);
+
+    // When the check runs, then again under a fault on the by-ID operation
+    assert_status(&anonymous, &by_id, 204).await;
+    let fault = server
+        .admin(
+            Method::POST,
+            "faults",
+            Some(&json!({
+                "operation": "orgs/check-public-membership-for-user-by-id",
+                "status": 404,
+                "body": {
+                    "message": "Not Found",
+                    "documentation_url": "https://docs.github.com/rest",
+                    "status": "404",
+                },
+            })),
+        )
+        .await;
+    assert_eq!(fault.status, StatusCode::CREATED);
+    let faulted = anonymous.get(&by_id).await;
+    let log = server.admin(Method::GET, "log", None).await.json();
+
+    // Then the request log names the by-ID operation and its fault answers
+    let operations: Vec<&Value> = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["path"] == json!(format!("/{by_id}")))
+        .map(|e| &e["operation_id"])
+        .collect();
+    assert_eq!(
+        operations,
+        [&json!("orgs/check-public-membership-for-user-by-id"); 2]
+    );
+    assert_eq!(faulted.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn team_reads_need_a_signed_in_member_of_the_org() {
     // Given an anonymous caller and carol, who is not a member of acme
     let server = start(setup()).await;
