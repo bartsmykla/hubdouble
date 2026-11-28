@@ -102,8 +102,13 @@ fn seed(ctx: &mut SeedCtx<'_>, mut body: Value) -> Result<(), ApiError> {
         })
         .ok_or_else(|| ApiError::unprocessable("An Actions runner needs an organization"))?;
     let org_id = find_org(&ctx.tx, &org)?;
-    let runner =
+    let runner: Runner =
         serde_json::from_value(body).map_err(|err| ApiError::unprocessable(err.to_string()))?;
+    if runner.labels.iter().any(|l| l.id.is_some_and(|id| id < 1)) {
+        return Err(ApiError::unprocessable(
+            "A runner label ID is a positive number",
+        ));
+    }
     ctx.tx
         .table_mut::<OrgRunners>()
         .insert(OrgRunner { org_id, runner })?;

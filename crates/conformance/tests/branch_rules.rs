@@ -167,6 +167,19 @@ fn commit(server: &TestServer, sender: i64, branch: &str, path: Option<&str>) ->
 }
 
 #[tokio::test]
+async fn a_ruleset_created_after_the_seed_may_hold_an_id_in_its_rule_parameters() {
+    // Given
+    let server = server(&[]).await;
+    let mut body = on_main(&json!([{"type": "workflows", "parameters": {"workflows": [
+        {"id": 1, "path": ".github/workflows/ci.yml", "repository_id": PUBLIC_REPO_ID}]}}]));
+    body.as_object_mut().map(|fields| fields.remove("kind"));
+    // When
+    let created = server.admin(Method::POST, "ruleset", Some(&body)).await;
+    // Then
+    assert_eq!(created.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
 async fn post_merges_refuses_each_broken_rule_with_409_and_keeps_the_branch() {
     for rules in [
         json!([{"type": "update"}]),

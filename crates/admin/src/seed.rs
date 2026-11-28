@@ -122,22 +122,12 @@ fn forks_first(entries: Vec<Entry>) -> Vec<Entry> {
 }
 
 pub(crate) fn given_ids(value: &Value, out: &mut Vec<(&'static str, i64)>) {
-    match value {
-        Value::Object(map) => {
-            for (k, v) in map {
-                let field = match k.as_str() {
-                    "id" => Some("id"),
-                    "bot_id" => Some("bot_id"),
-                    _ => None,
-                };
-                match (field, v) {
-                    (Some(field), Value::Number(n)) => out.extend(n.as_i64().map(|id| (field, id))),
-                    (_, other) => given_ids(other, out),
-                }
-            }
-        }
-        Value::Array(items) => items.iter().for_each(|v| given_ids(v, out)),
-        _ => {}
+    let id = |v: &Value, field: &'static str| v.get(field)?.as_i64().map(|id| (field, id));
+    out.extend(id(value, "id"));
+    out.extend(id(value, "bot_id"));
+    out.extend(value.get("comment").and_then(|c| id(c, "id")));
+    if let Some(assets) = value.get("assets").and_then(Value::as_array) {
+        out.extend(assets.iter().filter_map(|a| id(a, "id")));
     }
 }
 
@@ -287,14 +277,16 @@ mod tests {
     }
 
     #[test]
-    fn given_ids_are_found_at_every_depth() {
+    fn given_ids_are_the_fields_that_take_a_store_id() {
         let mut ids = Vec::new();
         given_ids(
-            &json!({"id": 5, "assets": [{"id": 9}], "app": 3, "bot_id": 11, "x": {"id": "7"}}),
+            &json!({"id": 5, "assets": [{"id": 9}], "comment": {"id": 13}, "app": 3, "bot_id": 11,
+                    "labels": [{"id": 1}], "conditions": {"id": 2}, "rules": [{"parameters": {"id": 4}}],
+                    "x": {"id": "7"}}),
             &mut ids,
         );
         ids.sort_unstable();
-        assert_eq!(ids, [("bot_id", 11), ("id", 5), ("id", 9)]);
+        assert_eq!(ids, [("bot_id", 11), ("id", 5), ("id", 9), ("id", 13)]);
     }
 
     #[test]

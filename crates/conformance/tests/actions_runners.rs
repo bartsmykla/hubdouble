@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use http::StatusCode;
+use http::{Method, StatusCode};
 use hubdouble_model::{Timestamp, Token, TokenKind};
 use hubdouble_store::{Accounts, Tokens};
 use hubdouble_testkit::fixture::APP_PUBLIC_KEY;
@@ -100,6 +100,45 @@ async fn self_hosted_runner_reads_require_access_to_its_organization() {
             .status,
         StatusCode::NOT_FOUND
     );
+}
+
+fn self_hosted_runner(id: i64, label_id: i64) -> serde_json::Value {
+    json!({
+        "organization": "acme", "id": id, "name": format!("runner-{id}"), "os": "Linux",
+        "status": "online", "busy": false,
+        "labels": [{"id": label_id, "name": "self-hosted", "type": "read-only"}]
+    })
+}
+
+#[tokio::test]
+async fn a_runner_created_after_the_seed_may_share_a_label_id() {
+    // Given a seeded runner whose label has the ID that GitHub gives every self-hosted runner
+    let mut seeded = self_hosted_runner(23, 1);
+    seeded["kind"] = json!("actions_runner");
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .entry(json!({"kind": "org", "login": "acme"}))
+        .entry(seeded)
+        .start()
+        .await;
+    // When
+    let shared = server
+        .admin(
+            Method::POST,
+            "actions_runner",
+            Some(&self_hosted_runner(9001, 1)),
+        )
+        .await;
+    let below_one = server
+        .admin(
+            Method::POST,
+            "actions_runner",
+            Some(&self_hosted_runner(9002, 0)),
+        )
+        .await;
+    // Then
+    assert_eq!(shared.status, StatusCode::CREATED);
+    assert_eq!(below_one.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 fn add_app_tokens(server: &TestServer) {
