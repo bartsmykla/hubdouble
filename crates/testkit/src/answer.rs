@@ -267,7 +267,8 @@ pub fn api_path(path: &str) -> &str {
 ///   GitHub also answers `415` to an `Accept` header without a range it serves (GET reads of
 ///   2026-11-24, `github/rest-api-description` issue 4427), and `412` with an empty body to an
 ///   authenticated `GET` whose `If-Match` or `If-Unmodified-Since` fails (2026-11-25, RFC 9110
-///   section 13.1).
+///   section 13.1). To such an `Accept` only `415` passes, or the `401` of the credentials and
+///   sign-in checks that come before it (plan section 4.7).
 /// - Every error body has `message`, `documentation_url` and `status` as text, and on a `422`
 ///   each of `errors` has `resource`, `code`, and `field` unless the code is `custom` (plan
 ///   section 4.7, the troubleshooting page's "Validation failed").
@@ -552,7 +553,7 @@ fn check_operation(
         errors.push(format!("{}: x-ratelimit-remaining is 0", op.id));
     }
     errors.extend(link_errors(x, op.id));
-    if (200..300).contains(&x.status)
+    if !matches!(x.status, 401 | 415)
         && unsupported_accept(op.id, header(x.request_headers, "accept"))
     {
         errors.push(format!(
@@ -1904,6 +1905,49 @@ mod tests {
         assert_eq!(answer(commit, v3_sha, v3_sha), Ok(()));
         assert_eq!(answer(pull, diff, diff), Ok(()));
         assert_eq!(answer(content, raw, raw), Ok(()));
+    }
+
+    #[test]
+    fn an_accept_that_github_answers_with_415_takes_only_the_answers_checked_before_it() {
+        // Given a JSON Accept and an Accept that GitHub answers with 415
+        let json = "application/json";
+        let html = "text/html";
+        let exchange_with = |path, status, accept: &str, auth: Option<&str>, body: &[u8]| {
+            let mut h = github_headers();
+            h.insert("content-type", json.parse().unwrap());
+            h.insert(
+                "location",
+                "https://api.github.com/repositories/1".parse().unwrap(),
+            );
+            let mut request = HeaderMap::new();
+            request.insert("accept", accept.parse().unwrap());
+            if let Some(auth) = auth {
+                request.insert("authorization", auth.parse().unwrap());
+            }
+            check(
+                &Exchange {
+                    request_headers: &request,
+                    ..exchange("GET", path, status, &h, body)
+                },
+                &|_| true,
+            )
+            .map(|_| ())
+        };
+        let absent =
+            br#"{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}"#;
+        let moved = br#"{"message":"Moved Permanently","url":"https://api.github.com/repositories/1","documentation_url":"https://docs.github.com"}"#;
+        let credentials = br#"{"message":"Bad credentials","documentation_url":"https://docs.github.com/rest","status":"401"}"#;
+        for accept in [json, html] {
+            // When an absent repository answers 404, a moved one 301, and bad credentials 401
+            let not_found = exchange_with("/repos/o/absent", 404, accept, None, absent);
+            let redirect = exchange_with("/repos/o/r/pulls/1", 301, accept, None, moved);
+            let bad = exchange_with("/repos/o/r", 401, accept, Some("token bad"), credentials);
+            // Then the JSON Accept takes all three, and the other takes only the 401, as the
+            // credentials check comes before the 415 and the repository lookup after it
+            assert_eq!(not_found.is_ok(), accept == json, "{accept} 404");
+            assert_eq!(redirect.is_ok(), accept == json, "{accept} 301");
+            assert_eq!(bad, Ok(()), "{accept} 401");
+        }
     }
 
     #[test]
