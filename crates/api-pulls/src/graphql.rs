@@ -61,6 +61,7 @@ pub(crate) fn register(r: &mut Registry) {
         "headRefName" => |_cx, _issue, p| &p.head.ref_name,
         "headRefOid" => |_cx, _issue, p| &p.head.sha,
         "updatedAt" => |_cx, issue, _p| issue.updated_at,
+        "changedFiles" => |cx, issue, _p| render::changed_files(&state::compare(cx.git, cx.tx, issue)?.files),
         "mergedAt" => |_cx, _issue, p| p.merged_at,
         "mergeable" => |cx, issue, p| {
             mergeability::read(cx.read_jobs, cx.tx, issue);

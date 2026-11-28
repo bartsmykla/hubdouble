@@ -101,7 +101,7 @@ pub(crate) fn detail(
     let mut answer = pull(tx, urls, issue, &full_name(tx, issue.repo_id)?)?;
     let comparison = state::compare(git, tx, issue)?;
     answer.commits = count(comparison.commits.len());
-    answer.changed_files = count(comparison.files.len());
+    answer.changed_files = changed_files(&comparison.files);
     answer.additions = i64::try_from(comparison.files.iter().map(|f| f.additions).sum::<u64>())
         .unwrap_or(i64::MAX);
     answer.deletions = i64::try_from(comparison.files.iter().map(|f| f.deletions).sum::<u64>())
@@ -111,6 +111,10 @@ pub(crate) fn detail(
 
 pub(crate) fn count(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn changed_files(files: &[FileDiff]) -> i64 {
+    count(files.chunk_by(|a, b| a.path == b.path).count())
 }
 
 #[derive(Serialize)]

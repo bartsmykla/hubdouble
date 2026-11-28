@@ -367,6 +367,48 @@ async fn pull_between(client: &GoGithub, before: &Value, after: &Value) -> Strin
 }
 
 #[tokio::test]
+async fn a_change_of_entry_type_counts_its_path_once_as_a_changed_file() {
+    // Given a pull request that makes the file link a symlink
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    pull_between(
+        &client,
+        &json!([{"path": "link", "mode": "100644", "type": "blob", "content": "hello\n"}]),
+        &json!([{"path": "link", "mode": "120000", "type": "blob", "content": "target"}]),
+    )
+    .await;
+    // When it is read through REST, its files and GraphQL
+    let pull = get(&client, NUM, "pulls/get").await;
+    let files = get(&client, &format!("{NUM}/files"), "pulls/list-files").await;
+    let query = "query($id: ID!) { node(id: $id) { ... on PullRequest { changedFiles } } }";
+    let graph = Graphql::new(client.clone())
+        .query(query, &json!({"id": pull["node_id"]}))
+        .await
+        .json();
+    // Then the path counts once while its removal and addition are two entries whose lines
+    // add up, as live synshop/ShopIdentifyer pull request 195 gives a type change
+    let statuses: Vec<&Value> = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| &f["status"])
+        .collect();
+    assert_eq!(statuses, [&json!("removed"), &json!("added")]);
+    assert_eq!(
+        [
+            &pull["changed_files"],
+            &pull["additions"],
+            &pull["deletions"]
+        ],
+        [&json!(1), &json!(1), &json!(1)]
+    );
+    assert_eq!(graph["data"]["node"]["changedFiles"], 1, "{graph}");
+}
+
+#[tokio::test]
 async fn a_modified_submodule_in_pull_request_files_has_no_blob_or_raw_link() {
     // Given a pull request that moves the submodule vendor/lib to another commit
     let server = fixture()
