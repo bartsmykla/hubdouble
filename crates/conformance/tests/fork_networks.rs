@@ -478,7 +478,7 @@ async fn a_root_made_private_moves_the_public_forks_under_its_non_public_forks()
             fork(3201, owner, name, root, kept_visibility),
             fork(3202, "bob", "open", &kept_name, "public"),
             fork(3203, "carol", "open", "bob/open", "public"),
-            fork(3204, "alice", "older", root, "public"),
+            fork(3204, "alice", "newer", root, "public"),
         ]);
         let server = start(entries).await;
         let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
@@ -496,7 +496,7 @@ async fn a_root_made_private_moves_the_public_forks_under_its_non_public_forks()
         for (name, want) in [
             ("bob/open", (json!(false), Value::Null)),
             ("carol/open", (json!(true), json!("bob/open"))),
-            ("alice/older", (json!(true), json!("bob/open"))),
+            ("alice/newer", (json!(true), json!("bob/open"))),
         ] {
             assert_eq!(lineage(&alice, name).await, want, "{root}: {name}");
             assert_eq!(
