@@ -21,7 +21,7 @@ pub enum Sequence {
 pub struct Counters {
     values: HashMap<Sequence, i64>,
     numbers: HashMap<i64, i64>,
-    seeded_below: i64,
+    seeded_through: Option<i64>,
 }
 
 impl Table for Counters {
@@ -44,7 +44,7 @@ impl Counters {
     /// Whether an object ID was handed out before [`TableMut::mark_seeded`], that is, by the seed load.
     #[must_use]
     pub fn is_seeded(&self, id: i64) -> bool {
-        id < self.seeded_below
+        self.seeded_through.is_some_and(|last| id <= last)
     }
 }
 
@@ -97,8 +97,8 @@ impl TableMut<'_, Counters> {
 
     /// Records that every object ID handed out so far belongs to the seed.
     pub fn mark_seeded(&mut self) {
-        let old = self.table.seeded_below;
-        self.table.seeded_below = self.table.current(Sequence::Id) + 1;
-        self.record(move |c| c.seeded_below = old);
+        let old = self.table.seeded_through;
+        self.table.seeded_through = Some(self.table.current(Sequence::Id));
+        self.record(move |c| c.seeded_through = old);
     }
 }

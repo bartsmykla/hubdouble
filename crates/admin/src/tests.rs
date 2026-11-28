@@ -618,6 +618,36 @@ async fn reset_restores_the_seed_but_sequences_and_seeded_tokens_carry_on() {
 }
 
 #[tokio::test]
+async fn a_seed_that_uses_the_last_id_keeps_its_tokens_over_a_reset() {
+    // Given a seed whose given ID is one below the top and whose token takes the top ID
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("seed.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            "- kind: user\n  id: {}\n  login: alice\n  tokens: [{{token: ghp_seeded}}]\n",
+            i64::MAX - 1
+        ),
+    )
+    .unwrap();
+    let (admin, s) = services(world(), Some(path));
+    admin.load_seed(&s, &|_| None).unwrap();
+    // When
+    admin.reset_state(&s).await.unwrap();
+    // Then
+    s.store
+        .view(|tx| {
+            let counters = tx.table::<Counters>();
+            assert_eq!(counters.current(Sequence::Id), i64::MAX);
+            assert!(counters.is_seeded(i64::MAX - 1));
+            assert!(counters.is_seeded(i64::MAX));
+            assert!(tx.table::<Tokens>().by_value("ghp_seeded").is_some());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_missing_seed_file_fails_to_load() {
     let dir = tempfile::TempDir::new().unwrap();
     let (admin, s) = services(world(), Some(dir.path().join("absent.yaml")));
