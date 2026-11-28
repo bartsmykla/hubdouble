@@ -81,7 +81,7 @@ pub(crate) fn compare(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         let shown = &cmp.files[..cmp.files.len().min(COMMIT_FILES)];
         shown
             .iter()
-            .map(|f| DiffEntry::new(&view.links, head_id, f))
+            .map(|f| DiffEntry::new(&view.links, merge_base, head_id, f))
             .collect()
     });
     let links = &view.links;

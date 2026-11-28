@@ -1432,6 +1432,64 @@ async fn a_removed_file_and_an_added_symlink_with_one_blob_are_not_a_rename() {
     assert_eq!(std::str::from_utf8(&diff.body).unwrap(), KIND_RENAME_DIFF);
 }
 
+fn entry_links(entry: &Value) -> [String; 3] {
+    ["blob_url", "raw_url", "contents_url"].map(|k| entry[k].as_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn a_removed_entry_links_to_the_old_side_of_a_commit_and_a_compare() {
+    // Given a commit that adds gone.txt, a commit on it that removes gone.txt, and another
+    // commit on the first that adds other.txt
+    let s = server().await;
+    let client = alice(&s);
+    let main = head(&s, "refs/heads/main").to_string();
+    let before = tree_commit(
+        &client,
+        &main,
+        &json!([{"path": "gone.txt", "mode": "100644", "type": "blob", "content": "gone\n"}]),
+    )
+    .await;
+    let removed = tree_commit(
+        &client,
+        &before,
+        &json!([{"path": "gone.txt", "mode": "100644", "type": "blob", "sha": null}]),
+    )
+    .await;
+    let other = tree_commit(
+        &client,
+        &before,
+        &json!([{"path": "other.txt", "mode": "100644", "type": "blob", "content": "o\n"}]),
+    )
+    .await;
+    // When the removing commit is read and compared against the other commit
+    let commit = valid(
+        "repos/get-commit",
+        &client
+            .get(&format!("repos/acme/public/commits/{removed}"))
+            .await,
+    );
+    let compare = valid(
+        "repos/compare-commits-with-basehead",
+        &client
+            .get(&format!("repos/acme/public/compare/{other}...{removed}"))
+            .await,
+    );
+    // Then the removed entry links to the first parent of the commit and to the merge base
+    // of the compare, as GitHub's removed entries do
+    let expected = [
+        format!("/acme/public/blob/{before}/gone.txt"),
+        format!("/acme/public/raw/{before}/gone.txt"),
+        format!("/repos/acme/public/contents/gone.txt?ref={before}"),
+    ];
+    for entry in [&commit["files"][0], &compare["files"][0]] {
+        assert_eq!(entry["status"], "removed");
+        let links = entry_links(entry);
+        for (link, tail) in links.iter().zip(&expected) {
+            assert!(link.ends_with(tail.as_str()), "{link} {tail}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_root_commit_lists_its_submodule_as_an_added_file() {
     // Given a commit with no parent whose tree holds a file and a submodule

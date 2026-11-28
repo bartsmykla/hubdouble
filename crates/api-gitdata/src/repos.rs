@@ -2,7 +2,9 @@ mod compare;
 
 use http::StatusCode;
 use http::header::{ETAG, LINK};
-use hubdouble_git::{Commit, FileDiff, Git, GitError, ObjectData, ObjectId, ObjectKind, Signature};
+use hubdouble_git::{
+    Commit, FileDiff, FileStatus, Git, GitError, ObjectData, ObjectId, ObjectKind, Signature,
+};
 use hubdouble_model::{ApiError, Repo, Timestamp};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::{Ctx, JSON, Page, Reply};
@@ -60,7 +62,12 @@ struct DiffEntry {
 }
 
 impl DiffEntry {
-    fn new(links: &Links, head: ObjectId, f: &FileDiff) -> DiffEntry {
+    fn new(links: &Links, base: ObjectId, head: ObjectId, f: &FileDiff) -> DiffEntry {
+        let at = if f.status == FileStatus::Removed {
+            base
+        } else {
+            head
+        };
         DiffEntry {
             sha: Some(f.blob),
             filename: f.path.clone(),
@@ -68,9 +75,9 @@ impl DiffEntry {
             additions: f.additions,
             deletions: f.deletions,
             changes: f.additions + f.deletions,
-            blob_url: format!("{}/blob/{head}/{}", links.web, f.path),
-            raw_url: format!("{}/raw/{head}/{}", links.web, f.path),
-            contents_url: format!("{}/contents/{}?ref={head}", links.api, f.path),
+            blob_url: format!("{}/blob/{at}/{}", links.web, f.path),
+            raw_url: format!("{}/raw/{at}/{}", links.web, f.path),
+            contents_url: format!("{}/contents/{}?ref={at}", links.api, f.path),
             patch: f.patch.clone(),
             previous_filename: f.previous_path.clone(),
         }
@@ -157,6 +164,7 @@ impl<'a> View<'a> {
         shown: &[FileDiff],
     ) -> RepoCommit {
         let mut out = self.commit(id, c);
+        let parent = c.parents.first().copied().unwrap_or(id);
         let (additions, deletions) = all_files
             .iter()
             .fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions));
@@ -168,7 +176,7 @@ impl<'a> View<'a> {
         out.files = Some(
             shown
                 .iter()
-                .map(|f| DiffEntry::new(&self.links, id, f))
+                .map(|f| DiffEntry::new(&self.links, parent, id, f))
                 .collect(),
         );
         out
