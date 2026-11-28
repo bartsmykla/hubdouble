@@ -353,6 +353,15 @@ impl Inner {
                 if repo.is_private() {
                     hubdouble_auth::authorize(tx, &actor, &REPO_METADATA, Target::Repo(repo))?;
                 }
+                if matches!(actor, Actor::Anonymous) {
+                    hubdouble_auth::authorize_operation(
+                        tx,
+                        &actor,
+                        &r.entry.requirement,
+                        Target::Repo(repo),
+                        r.entry.public_read,
+                    )?;
+                }
                 return moved(tx, r, &resolved);
             }
             Resolved::Moved(_) => return Err(ApiError::not_found()),

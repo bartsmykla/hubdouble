@@ -115,6 +115,46 @@ async fn an_old_name_redirects_network_events_to_the_current_network() {
 }
 
 #[tokio::test]
+async fn an_old_name_answers_an_anonymous_caller_as_the_current_name_before_it_redirects() {
+    let server = server().await;
+    let anonymous = GoGithub::new(&server);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let by_id = format!("{}repositories/{PUBLIC_REPO_ID}", anonymous.base());
+
+    // Given a renamed public repository
+    admin(
+        &server,
+        Method::PATCH,
+        "repos/acme/public",
+        Some(&json!({"name": "shiny"})),
+    )
+    .await;
+
+    // When an anonymous caller and a signed-in non-admin read its hooks and its issues
+    let current_hooks = anonymous.get("repos/acme/shiny/hooks").await;
+    let old_hooks = anonymous.get("repos/acme/public/hooks").await;
+    let old_issues = anonymous.get("repos/acme/public/issues").await;
+    let bob_old_hooks = bob.get("repos/acme/public/hooks").await;
+
+    // Then the anonymous caller gets the current name's refusal at the old name, as GitHub
+    // authorizes an anonymous caller before it redirects, and the readable route still redirects
+    assert!(current_hooks.status.is_client_error());
+    assert_eq!(old_hooks.status, current_hooks.status);
+    assert_redirect(
+        &old_issues,
+        StatusCode::MOVED_PERMANENTLY,
+        &format!("{by_id}/issues"),
+    );
+
+    // And a signed-in caller is redirected first and refused at the current URL, as on GitHub
+    assert_redirect(
+        &bob_old_hooks,
+        StatusCode::MOVED_PERMANENTLY,
+        &format!("{by_id}/hooks"),
+    );
+}
+
+#[tokio::test]
 async fn an_old_name_of_a_deleted_repository_answers_not_found() {
     let server = server().await;
     let client = GoGithub::new(&server).with_token(ALICE_TOKEN);
