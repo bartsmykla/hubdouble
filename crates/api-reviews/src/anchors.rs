@@ -116,6 +116,16 @@ impl Anchor {
         let file = match (same_path.next(), same_path.next()) {
             (None, _) => return Err(bad("path")),
             (Some(only), None) => only,
+            (Some(first), Some(second)) if self.side.is_none() && self.position.is_some() => {
+                let has_position = |file: &&FileDiff| {
+                    lines(file.patch.as_deref().unwrap_or_default())
+                        .any(|line| Some(line.position) == self.position)
+                };
+                [first, second]
+                    .into_iter()
+                    .find(has_position)
+                    .unwrap_or(first)
+            }
             (Some(first), Some(second)) => {
                 let wanted = match self.side.unwrap_or(Side::Right) {
                     Side::Right => FileStatus::Added,

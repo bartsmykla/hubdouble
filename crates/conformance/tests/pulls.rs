@@ -406,6 +406,37 @@ async fn a_review_comment_on_a_path_with_a_change_of_entry_type_takes_the_entry_
 }
 
 #[tokio::test]
+async fn a_position_comment_without_a_side_takes_the_entry_of_the_path_that_has_the_position() {
+    // Given a pull request that makes the symlink link a binary file
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .register(hubdouble_api_reviews::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    let head = pull_between(
+        &client,
+        &json!([{"path": "link", "mode": "120000", "type": "blob", "content": "target"}]),
+        &json!([{"path": "link", "mode": "100644", "type": "blob", "content": "\u{0}bin"}]),
+    )
+    .await;
+    // When position 1 of link is commented on with no side
+    let comment = json!({"body": "here", "commit_id": head, "path": "link", "position": 1});
+    let created = client.post(&format!("{NUM}/comments"), &comment).await;
+    // Then the comment anchors on line 1 of the removed symlink, as the position counts from
+    // the first hunk of the path and the binary file has none
+    let created = checked("pulls/create-review-comment", StatusCode::CREATED, &created);
+    assert_eq!(
+        [&created["side"], &created["line"], &created["position"]],
+        [&json!("LEFT"), &json!(1), &json!(1)]
+    );
+    assert!(
+        created["diff_hunk"].as_str().unwrap().contains("-target"),
+        "{created}"
+    );
+}
+
+#[tokio::test]
 async fn a_change_of_entry_type_counts_its_path_once_as_a_changed_file() {
     // Given a pull request that makes the file link a symlink
     let server = fixture()
