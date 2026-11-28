@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::Method;
 use hubdouble_admin::Registrar;
@@ -113,6 +114,7 @@ impl Builder {
             base_url: base.clone(),
             admin_token: ADMIN_TOKEN.to_owned(),
             seed: Some(seed),
+            webhook_timeout: Duration::MAX,
             ..Config::default()
         };
         let clock = Arc::new(ManualClock::new(Timestamp::SEED));

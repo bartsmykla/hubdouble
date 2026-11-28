@@ -105,6 +105,7 @@ impl Server {
             clock.clone(),
             hubdouble_hooks::Options {
                 observer: Some(admin.observer()),
+                timeout: config.webhook_timeout,
                 ..hubdouble_hooks::Options::default()
             },
         )?;

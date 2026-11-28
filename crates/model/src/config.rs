@@ -18,6 +18,8 @@ pub struct Config {
     pub max_body_bytes: usize,
     /// How long shutdown waits for open connections before it closes them.
     pub shutdown_grace: Duration,
+    /// The timeout of one webhook delivery attempt, GitHub's 10 s by default.
+    pub webhook_timeout: Duration,
 }
 
 impl Default for Config {
@@ -33,6 +35,7 @@ impl Default for Config {
             workers: None,
             max_body_bytes: 100 * 1024 * 1024,
             shutdown_grace: Duration::from_secs(10),
+            webhook_timeout: Duration::from_secs(10),
         }
     }
 }
