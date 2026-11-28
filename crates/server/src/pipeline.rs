@@ -281,7 +281,12 @@ impl Inner {
         let Some((id, tail)) = rest.split_once('/') else {
             return Ok(None);
         };
-        let Ok(id) = id.parse::<i64>() else {
+        let Some(id) = id
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| id.parse::<i64>().ok())
+            .flatten()
+        else {
             return Ok(None);
         };
         self.services.store.view(|tx| {
