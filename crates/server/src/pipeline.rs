@@ -201,11 +201,15 @@ impl Inner {
             Ok(canonical) => canonical,
             Err(e) => return self.finish(error_call(parts, "", "core", version, e)),
         };
-        let (api_path, unknown_id) = match &canonical {
-            Some((path, unknown_id)) => (path.as_str(), *unknown_id),
-            None => (api_path, false),
-        };
-        let Some(route) = self.rest.route(&parts.method, api_path) else {
+        let aliased = canonical.as_ref().and_then(|(path, unknown_id)| {
+            Some((
+                self.rest.route(&parts.method, path)?,
+                path.as_str(),
+                *unknown_id,
+            ))
+        });
+        let as_written = || Some((self.rest.route(&parts.method, api_path)?, api_path, false));
+        let Some((route, api_path, unknown_id)) = aliased.or_else(as_written) else {
             return self.finish(error_call(
                 parts,
                 "",
@@ -273,7 +277,9 @@ impl Inner {
         let Some((id, tail)) = rest.split_once('/') else {
             return Ok(None);
         };
-        let id: i64 = id.parse().map_err(|_| ApiError::not_found())?;
+        let Ok(id) = id.parse::<i64>() else {
+            return Ok(None);
+        };
         self.services.store.view(|tx| {
             let accounts = tx.table::<Accounts>();
             let path = match alias {
