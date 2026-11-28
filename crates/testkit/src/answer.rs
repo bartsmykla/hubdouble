@@ -391,7 +391,7 @@ fn invalid_request(x: &Exchange<'_>, path: &str) -> Result<Checked, Vec<String>>
             errors.push(format!("{ID}: the 400 is not JSON"));
         }
         if x.method != "HEAD" {
-            errors.extend(error_body(x, ID));
+            errors.extend(error_body_with(x, ID, false));
             let docs = serde_json::from_slice::<Value>(x.body)
                 .ok()
                 .and_then(|b| b.get("documentation_url")?.as_str().map(str::to_owned));
@@ -686,7 +686,7 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
                 "{id} {}: an error answered as {answered:?}",
                 x.status
             ));
-            errors.extend(error_body(x, id));
+            errors.extend(error_body_with(x, id, false));
         }
         Some(content) if is_json => match content.get(schema_type) {
             Some(_) if json_refused(id, x.status, asked, schema_type, content) => {
@@ -770,8 +770,16 @@ fn json_refused(
     ranges().next().is_some() && !ranges().any(allows_json) && ranges().any(serves)
 }
 
+fn json_media_error(x: &Exchange<'_>, id: &str) -> Option<String> {
+    let answered = header(x.headers, "content-type");
+    (media_type(answered) != "application/json")
+        .then(|| format!("{id} {}: answered as {answered:?}, not JSON", x.status))
+}
+
 fn error_body(x: &Exchange<'_>, id: &str) -> Vec<String> {
-    error_body_with(x, id, false)
+    let mut errors: Vec<String> = json_media_error(x, id).into_iter().collect();
+    errors.extend(error_body_with(x, id, false));
+    errors
 }
 
 fn error_body_with(x: &Exchange<'_>, id: &str, schema_checked: bool) -> Vec<String> {
@@ -822,10 +830,11 @@ fn redirect(x: &Exchange<'_>, id: &str) -> Vec<String> {
     if location.is_empty() {
         errors.push(format!("{id} {s}: a redirect without Location"));
     }
+    errors.extend(json_media_error(x, id));
     if x.method == "HEAD" {
         return errors;
     }
-    match obj(x) {
+    match serde_json::from_slice::<Value>(x.body) {
         Ok(body) => {
             for missing in has(&body, &["message", "documentation_url"]) {
                 errors.push(format!("{id} {s}: {missing}"));
@@ -834,7 +843,7 @@ fn redirect(x: &Exchange<'_>, id: &str) -> Vec<String> {
                 errors.push(format!("{id} {s}: the body's url is not the Location"));
             }
         }
-        Err(e) => errors.extend(e),
+        Err(e) => errors.push(format!("{id} {s}: the redirect body is not JSON: {e}")),
     }
     errors
 }
@@ -1700,6 +1709,38 @@ mod tests {
             answer_with(content, 403, raw, "application/json", forbidden),
             Ok(())
         );
+        // When a prose error or redirect, on GET or HEAD, has a JSON body but another media type
+        let unsupported =
+            br#"{"message":"m","documentation_url":"https://docs.github.com","status":"415"}"#;
+        let moved = br#"{"message":"Moved Permanently","url":"https://api.github.com/repositories/1","documentation_url":"https://docs.github.com"}"#;
+        let head_with = |status, content_type: &str| {
+            let mut h = github_headers();
+            h.insert("content-type", content_type.parse().unwrap());
+            h.insert(
+                "location",
+                "https://api.github.com/repositories/1".parse().unwrap(),
+            );
+            check(&exchange("HEAD", pull, status, &h, b""), &yes).map(|_| ())
+        };
+        let redirect_with = |content_type: &str| {
+            let mut h = github_headers();
+            h.insert("content-type", content_type.parse().unwrap());
+            h.insert(
+                "location",
+                "https://api.github.com/repositories/1".parse().unwrap(),
+            );
+            check(&exchange("GET", pull, 301, &h, moved), &yes).map(|_| ())
+        };
+        // Then the checker refuses it, and takes it as JSON
+        assert!(answer_with(pull, 415, json, "text/plain", unsupported).is_err());
+        assert!(answer_with(pull, 403, diff, diff, forbidden).is_err());
+        assert_eq!(answer_with(pull, 415, json, json, unsupported), Ok(()));
+        assert!(head_with(403, diff).is_err());
+        assert_eq!(head_with(403, json), Ok(()));
+        assert!(redirect_with("text/plain").is_err());
+        assert!(head_with(301, "text/plain").is_err());
+        assert_eq!(redirect_with(json), Ok(()));
+        assert_eq!(head_with(301, json), Ok(()));
         // When the documented diff, a v3 alias of the documented SHA, or an undocumented variant
         // that GitHub serves answers an Accept that asks for it
         // Then the checker takes it
