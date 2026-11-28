@@ -53,6 +53,9 @@ const GRAPHQL_DOCS: &str = "https://docs.github.com/graphql";
 const GRAPHQL_NO_QUERY: &str = "A query attribute must be specified and must be a string.";
 const GRAPHQL_BAD_VARIABLES: &str = "Failed to parse variables";
 const GRAPHQL_VARIABLES_DEPTH: usize = 255;
+const INVALID_REQUEST: &str =
+    "You have sent an invalid request. Please do not send this request again.";
+const INVALID_REQUEST_DOCS: &str = "https://developer.github.com/v3/";
 
 pub(crate) type HttpResponse = Response<Full<Bytes>>;
 
@@ -197,6 +200,10 @@ impl Inner {
         urls: &Urls,
         version: &'static str,
     ) -> HttpResponse {
+        if bad_escape(api_path) || parts.uri.query().is_some_and(bad_escape) {
+            let e = ApiError::bad_request(INVALID_REQUEST).with_docs(INVALID_REQUEST_DOCS);
+            return self.finish(error_call(parts, "", "core", version, e));
+        }
         let as_written = self.rest.route(&parts.method, api_path);
         let canonical = match as_written {
             Some(_) => None,
@@ -1323,6 +1330,16 @@ fn link_path(api_path: &str, resolved: &Resolved) -> Option<String> {
     Some(match rest.splitn(skip + 1, '/').nth(skip) {
         Some(tail) => format!("{alias}{id}/{tail}"),
         None => format!("{alias}{id}"),
+    })
+}
+
+fn bad_escape(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.iter().enumerate().any(|(i, &b)| {
+        b == b'%'
+            && !bytes
+                .get(i + 1..i + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
     })
 }
 

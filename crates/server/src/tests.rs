@@ -229,6 +229,40 @@ async fn a_by_id_path_takes_only_digits_as_the_id() {
 }
 
 #[tokio::test]
+async fn an_invalid_percent_escape_answers_400_before_routing() {
+    // Given a server where meta/get-zen is served and repository and user reads are not
+    let s = start().await;
+    // When paths and a query carry a `%` without two hex digits after it
+    let invalid = [
+        get(s.addr, "/repositories/1296269%GG/issues", &[]).await,
+        get(s.addr, "/organizations/9919%/public_members/aashah", &[]).await,
+        get(s.addr, "/repos/octocat/Hello-World%GG", &[]).await,
+        get(s.addr, "/users/octocat%G", &[]).await,
+        get(s.addr, "/zen%ZZ", &[]).await,
+        get(s.addr, "/repos/octocat/Hello-World/issues?q=%GG", &[]).await,
+    ];
+    let not_utf8 = get(s.addr, "/repositories/1296269%FF/issues", &[]).await;
+    // Then each answers GitHub's invalid request error, and a valid escape still routes
+    for answer in &invalid {
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            answer.header("content-type"),
+            "application/json; charset=utf-8"
+        );
+        let body = answer.json();
+        assert_eq!(
+            body["message"],
+            "You have sent an invalid request. Please do not send this request again."
+        );
+        assert_eq!(
+            body["documentation_url"],
+            "https://developer.github.com/v3/"
+        );
+    }
+    assert_eq!(not_utf8.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn the_api_version_header_selects_a_published_version() {
     let s = start().await;
     let default = get(s.addr, "/zen", &[]).await;
