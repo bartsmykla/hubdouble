@@ -507,18 +507,11 @@ fn commit_of(tx: &Tx, git: &Git, repo: &Repo, id: ObjectId) -> Result<Option<Obj
     }
 }
 
-/// The last available ancestor in a repository's fork network.
+/// The root of a repository's fork network.
 #[must_use]
 pub fn fork_root<'t>(tx: &'t Tx, repo: &'t Repo) -> &'t Repo {
     let repos = tx.table::<Repos>();
-    let mut root = repo;
-    for _ in 0..repos.len() {
-        match root.fork_of.and_then(|id| repos.get(id)) {
-            Some(parent) => root = parent,
-            None => break,
-        }
-    }
-    root
+    repos.get(repos.root(repo.id)).map_or(repo, Arc::as_ref)
 }
 
 fn strings<'r>(rule: &'r Rule, key: &str) -> Vec<&'r str> {
