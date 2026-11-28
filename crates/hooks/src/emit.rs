@@ -308,9 +308,22 @@ fn webhook_label(l: &mut Value) {
     }
 }
 
+fn webhook_team(t: &mut Value) {
+    if let Some(t) = t.as_object_mut() {
+        t.remove("type");
+        t.remove("organization_id");
+        if let Some(parent) = t.get_mut("parent") {
+            webhook_team(parent);
+        }
+    }
+}
+
 fn webhook_form(p: &mut Map<String, Value>) {
     if let Some(l) = p.get_mut("label") {
         webhook_label(l);
+    }
+    if let Some(t) = p.get_mut("requested_team") {
+        webhook_team(t);
     }
     for holder in ["issue", "pull_request"] {
         let Some(h) = p.get_mut(holder).and_then(Value::as_object_mut) else {
@@ -321,6 +334,9 @@ fn webhook_form(p: &mut Map<String, Value>) {
         }
         if let Some(labels) = h.get_mut("labels").and_then(Value::as_array_mut) {
             labels.iter_mut().for_each(webhook_label);
+        }
+        if let Some(teams) = h.get_mut("requested_teams").and_then(Value::as_array_mut) {
+            teams.iter_mut().for_each(webhook_team);
         }
     }
 }

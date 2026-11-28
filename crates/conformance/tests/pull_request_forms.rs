@@ -206,6 +206,29 @@ async fn a_label_webhook_from_an_issue_route_counts_the_changes_as_the_pull_requ
 }
 
 #[tokio::test]
+async fn a_label_webhook_from_an_issue_route_gives_requested_teams_in_the_webhook_form() {
+    // Given an open pull request with reviews requested from a team and its child team
+    let server = server().await;
+    let alice = alice(&server);
+    let number = open(&alice).await;
+    request_teams(&alice, number).await;
+    // When alice labels it through the issue route
+    call(
+        &alice,
+        Method::POST,
+        &format!("{REPO}/issues/{number}/labels"),
+        &json!(["bug"]),
+    )
+    .await;
+    // Then the webhook matches octokit's schema and names both teams
+    let labeled = webhook(&server, "pull_request", "labeled").await;
+    let teams = &labeled["pull_request"]["requested_teams"];
+    for slug in ["reviewers", "core"] {
+        assert_eq!(team(teams, slug)["slug"], slug);
+    }
+}
+
+#[tokio::test]
 async fn a_pending_review_comment_does_not_count_in_review_comments() {
     // Given an open pull request with a published review comment of alice
     let server = server().await;

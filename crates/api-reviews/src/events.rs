@@ -11,28 +11,6 @@ pub fn object(value: &impl Serialize) -> Result<Value, ApiError> {
     serde_json::to_value(value).map_err(|e| ApiError::internal(e.to_string()))
 }
 
-fn remove_fields(value: &mut Value, fields: &[&str]) {
-    if let Some(map) = value.as_object_mut() {
-        for &field in fields {
-            map.remove(field);
-        }
-    }
-}
-
-pub fn webhook_team(value: &mut Value) {
-    remove_fields(value, &["type", "organization_id"]);
-    if let Some(parent) = value.get_mut("parent") {
-        remove_fields(parent, &["type", "organization_id"]);
-    }
-}
-
-fn pull_request(mut value: Value) -> Value {
-    if let Some(teams) = value["requested_teams"].as_array_mut() {
-        teams.iter_mut().for_each(webhook_team);
-    }
-    value
-}
-
 pub fn send(
     tx: &mut TxMut<'_>,
     issue: &Issue,
@@ -49,7 +27,7 @@ pub fn send(
     let view = View::new(tx, &urls, repo)?;
     let mut payload = payload(&view)?;
     let pull = hubdouble_api_pulls::pull_request_simple(tx, &urls, issue)?;
-    payload.insert("pull_request".to_owned(), pull_request(object(&pull)?));
+    payload.insert("pull_request".to_owned(), object(&pull)?);
     emit(
         tx,
         Event {

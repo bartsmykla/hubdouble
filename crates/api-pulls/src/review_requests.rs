@@ -137,9 +137,7 @@ fn team(tx: &Tx, urls: &Urls, id: i64) -> Result<Value, ApiError> {
         .get(team.org_id)
         .ok_or_else(ApiError::not_found)?;
     let parent = team.parent_id.and_then(|id| teams.get(id)).map(Arc::as_ref);
-    let mut value = object(&Team::new(urls, team, org, parent))?;
-    events::webhook_team(&mut value);
-    Ok(value)
+    object(&Team::new(urls, team, org, parent))
 }
 
 fn object(value: &impl serde::Serialize) -> Result<Value, ApiError> {
