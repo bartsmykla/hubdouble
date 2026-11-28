@@ -987,6 +987,27 @@ impl Git {
         format::diff_text(&files, format::abbrev(odb.len()), false)
     }
 
+    /// The files with patches from the commit `base` (the empty tree when `None`) to the
+    /// commit `head`, as [`Git::compare`] gives them but with no merge base: the files of a
+    /// commit against its first parent, or of a root commit.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] when either commit is missing.
+    pub fn commit_files(
+        &self,
+        tx: &Tx,
+        repo: i64,
+        base: Option<ObjectId>,
+        head: ObjectId,
+    ) -> Result<Vec<FileDiff>, GitError> {
+        let odb = self.odb(tx, repo);
+        let from = base.map(|b| odb.peel_commit(b)).transpose()?;
+        let (_, to) = odb.peel_commit(head)?;
+        let changes = diff::tree_changes(&odb, from.map(|(_, c)| c.tree), Some(to.tree))?;
+        diff::file_diffs(&odb, &changes)
+    }
+
     /// Each commit, in the order given, as a `git format-patch` mail against its first
     /// parent, as GitHub answers `application/vnd.github.patch`; two or more commits are
     /// numbered `[PATCH n/m]`.

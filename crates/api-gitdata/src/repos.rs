@@ -2,10 +2,7 @@ mod compare;
 
 use http::StatusCode;
 use http::header::{ETAG, LINK};
-use hubdouble_git::{
-    Commit, EntryMode, FileDiff, FileStatus, Git, GitError, ObjectData, ObjectId, ObjectKind,
-    Signature,
-};
+use hubdouble_git::{Commit, FileDiff, Git, GitError, ObjectData, ObjectId, ObjectKind, Signature};
 use hubdouble_model::{ApiError, Repo, Timestamp};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::{Ctx, JSON, Page, Reply};
@@ -178,78 +175,9 @@ impl<'a> View<'a> {
     }
 
     fn files(&self, id: ObjectId, c: &Commit) -> Result<Vec<FileDiff>, ApiError> {
-        match c.parents.first() {
-            Some(parent) => Ok(self.git.compare(self.tx, self.repo.id, *parent, id)?.files),
-            None => root_files(self.git, self.tx, self.repo.id, c.tree, ""),
-        }
+        let parent = c.parents.first().copied();
+        Ok(self.git.commit_files(self.tx, self.repo.id, parent, id)?)
     }
-}
-
-fn root_files(
-    git: &Git,
-    tx: &Tx,
-    repo: i64,
-    tree: ObjectId,
-    prefix: &str,
-) -> Result<Vec<FileDiff>, ApiError> {
-    let ObjectData::Tree(entries) = git.object(tx, repo, tree)?.data else {
-        return Err(ApiError::internal("a commit's tree is not a tree"));
-    };
-    let mut out = Vec::new();
-    for e in entries.iter() {
-        let path = if prefix.is_empty() {
-            e.name.clone()
-        } else {
-            format!("{prefix}/{}", e.name)
-        };
-        match e.mode {
-            EntryMode::Tree => out.extend(root_files(git, tx, repo, e.id, &path)?),
-            EntryMode::Submodule => {}
-            _ => {
-                let ObjectData::Blob(data) = git.object(tx, repo, e.id)?.data else {
-                    continue;
-                };
-                let (additions, hunk) = added_patch(&data);
-                out.push(FileDiff {
-                    path,
-                    previous_path: None,
-                    status: FileStatus::Added,
-                    blob: e.id,
-                    additions,
-                    deletions: 0,
-                    patch: hunk,
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn added_patch(data: &[u8]) -> (u64, Option<String>) {
-    if data.contains(&0) {
-        return (0, None);
-    }
-    let Ok(text) = std::str::from_utf8(data) else {
-        return (0, None);
-    };
-    if text.is_empty() {
-        return (0, None);
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let count = u64::try_from(lines.len()).unwrap_or(u64::MAX);
-    let mut patch = if count == 1 {
-        "@@ -0,0 +1 @@".to_owned()
-    } else {
-        format!("@@ -0,0 +1,{count} @@")
-    };
-    for l in &lines {
-        patch.push_str("\n+");
-        patch.push_str(l);
-    }
-    if !text.ends_with('\n') {
-        patch.push_str("\n\\ No newline at end of file");
-    }
-    (count, Some(patch))
 }
 
 fn explicit_page(ctx: &Ctx<'_>) -> Result<Option<Page>, ApiError> {
@@ -533,25 +461,4 @@ pub(crate) fn get_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         protection_url: format!("{own}/protection"),
         name,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_added_file_patch_counts_every_line() {
-        assert_eq!(
-            added_patch(b"a\nb\n"),
-            (2, Some("@@ -0,0 +1,2 @@\n+a\n+b".to_owned()))
-        );
-        assert_eq!(
-            added_patch(b"a"),
-            (
-                1,
-                Some("@@ -0,0 +1 @@\n+a\n\\ No newline at end of file".to_owned())
-            )
-        );
-        assert_eq!(added_patch(b"\0bin"), (0, None));
-    }
 }

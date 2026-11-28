@@ -1212,6 +1212,63 @@ async fn a_commit_lists_a_submodule_change_with_its_subproject_commit_lines() {
 }
 
 #[tokio::test]
+async fn a_root_commit_lists_its_submodule_as_an_added_file() {
+    // Given a commit with no parent whose tree holds a file and a submodule
+    let s = server().await;
+    let client = alice(&s);
+    let at = "ce2ed84d6f16fc1919fd6bc32be4fd65b25ae6eb";
+    let tree = client
+        .post(
+            "repos/acme/public/git/trees",
+            &json!({"tree": [
+                {"path": "a.txt", "mode": "100644", "type": "blob", "content": "a\n"},
+                {"path": "vendor/lib", "mode": "160000", "type": "commit", "sha": at}]}),
+        )
+        .await
+        .json();
+    let root = client
+        .post(
+            "repos/acme/public/git/commits",
+            &json!({"message": "start", "tree": tree["sha"], "parents": []}),
+        )
+        .await
+        .json();
+    // When the commit is read
+    let read = valid(
+        "repos/get-commit",
+        &client
+            .get(&format!(
+                "repos/acme/public/commits/{}",
+                root["sha"].as_str().unwrap()
+            ))
+            .await,
+    );
+    // Then both entries are added files, the submodule with its subproject commit line, as
+    // the raw diff of the same commit shows them
+    let files = read["files"].as_array().unwrap();
+    let names: Vec<&Value> = files.iter().map(|f| &f["filename"]).collect();
+    assert_eq!(names, [&json!("a.txt"), &json!("vendor/lib")]);
+    let module = &files[1];
+    assert_eq!(module["status"], "added");
+    assert_eq!(
+        [
+            &module["additions"],
+            &module["deletions"],
+            &module["changes"]
+        ],
+        [&json!(1), &json!(0), &json!(1)]
+    );
+    assert_eq!(
+        module["patch"],
+        format!("@@ -0,0 +1 @@\n+Subproject commit {at}")
+    );
+    assert_eq!(
+        read["stats"],
+        json!({"additions": 2, "deletions": 0, "total": 2})
+    );
+}
+
+#[tokio::test]
 async fn a_branch_reads_with_its_protection_and_a_missing_one_is_branch_not_found() {
     // Given
     let s = server().await;
