@@ -40,24 +40,25 @@ pub(crate) fn pull(
     let Some(mut answer) = PullRequest::new(urls, issue, full, Some(author), head, base) else {
         return Err(ApiError::not_found());
     };
-    answer.labels = issue
+    let simple = &mut answer.simple;
+    simple.labels = issue
         .label_ids
         .iter()
         .filter_map(|id| tx.table::<Labels>().get(*id))
         .map(|label| Label::new(urls, label, full))
         .collect();
-    answer.assignees = issue
+    simple.assignees = issue
         .assignee_ids
         .iter()
         .filter_map(|id| user(tx, urls, *id))
         .collect();
-    answer.assignee = answer.assignees.first().cloned();
-    answer.requested_reviewers = p
+    simple.assignee = simple.assignees.first().cloned();
+    simple.requested_reviewers = p
         .requested_reviewers
         .iter()
         .filter_map(|id| user(tx, urls, *id))
         .collect();
-    answer.requested_teams = p
+    simple.requested_teams = p
         .requested_teams
         .iter()
         .filter_map(|id| tx.table::<Teams>().get(*id))
@@ -67,14 +68,14 @@ pub(crate) fn pull(
                 .map(|org| TeamSimple::new(urls, team, org))
         })
         .collect();
+    if let Some(repo) = tx.table::<Repos>().get(issue.repo_id) {
+        simple.author_association = crate::association(tx, repo, issue.user_id);
+    }
     answer.merged_by = p
         .merged_by
         .map(|id| SimpleUser::new(urls, tx.table::<Accounts>().author(id)));
     answer.comments = count(tx.table::<IssueComments>().children(issue.id).count());
     answer.review_comments = count(tx.table::<ReviewComments>().children(issue.id).count());
-    if let Some(repo) = tx.table::<Repos>().get(issue.repo_id) {
-        answer.author_association = crate::association(tx, repo, issue.user_id);
-    }
     answer.mergeable_state = crate::mergeable_state(tx, issue);
     Ok(answer)
 }

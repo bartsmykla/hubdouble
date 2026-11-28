@@ -212,19 +212,20 @@ pub(crate) fn pull_view(
         branch(tx, urls, &p.head, opener),
         branch(tx, urls, &p.base, opener),
     )?;
-    v.labels = labels_of(tx, urls, full, &i.label_ids);
-    v.assignees = i
+    let simple = &mut v.simple;
+    simple.labels = labels_of(tx, urls, full, &i.label_ids);
+    simple.assignees = i
         .assignee_ids
         .iter()
         .filter_map(|id| user(tx, urls, *id))
         .collect();
-    v.assignee = v.assignees.first().cloned();
-    v.requested_reviewers = p
+    simple.assignee = simple.assignees.first().cloned();
+    simple.requested_reviewers = p
         .requested_reviewers
         .iter()
         .filter_map(|id| user(tx, urls, *id))
         .collect();
-    v.requested_teams = p
+    simple.requested_teams = p
         .requested_teams
         .iter()
         .filter_map(|id| {
@@ -232,9 +233,9 @@ pub(crate) fn pull_view(
             Some(r::TeamSimple::new(urls, t, accounts.get(t.org_id)?))
         })
         .collect();
+    simple.author_association = association(tx, repo, i.user_id);
     v.merged_by = p.merged_by.map(|id| author(tx, urls, id));
     v.comments = count(tx.table::<IssueComments>().children(i.id).count());
-    v.author_association = association(tx, repo, i.user_id);
     v.mergeable_state = hubdouble_api_pulls::mergeable_state(tx, i);
     Some(v)
 }

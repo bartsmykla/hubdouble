@@ -365,6 +365,15 @@ async fn requested_reviewers_page_and_support_team_only_removal() {
     let added = rest!(client, POST, path, "pulls/request-reviewers", 201, request);
     assert_eq!(added["requested_reviewers"][0]["login"], "alice");
     assert_eq!(added["requested_teams"][0]["slug"], "review-team");
+    for field in [
+        "merged",
+        "mergeable",
+        "comments",
+        "commits",
+        "changed_files",
+    ] {
+        assert!(added.get(field).is_none(), "{field} in pull-request-simple");
+    }
     let first = client.get(&format!("{path}?per_page=1&page=1")).await;
     assert!(first.header("link").contains("rel=\"next\""));
     assert_eq!(

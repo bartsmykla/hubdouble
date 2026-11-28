@@ -103,7 +103,7 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let rendered = render::detail(ctx.git(), ctx.tx(), ctx.urls(), &created)?;
     Reply::json(&rendered)?
         .status(StatusCode::CREATED)
-        .header(http::header::LOCATION, &rendered.url)
+        .header(http::header::LOCATION, &rendered.simple.url)
 }
 
 fn repository_named<'a>(tx: &'a Tx, owner: &str, name: &str) -> Option<&'a Arc<Repo>> {

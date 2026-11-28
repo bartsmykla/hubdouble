@@ -314,11 +314,26 @@ pub struct PullLinks {
 
 /// GitHub's `pull-request`; also the webhook form.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the fields mirror GitHub's response schema"
-)]
 pub struct PullRequest {
+    #[serde(flatten)]
+    pub simple: PullRequestSimple,
+    pub merged: bool,
+    pub mergeable: Option<bool>,
+    pub rebaseable: Option<bool>,
+    pub mergeable_state: &'static str,
+    pub merged_by: Option<SimpleUser>,
+    pub comments: i64,
+    pub review_comments: i64,
+    pub maintainer_can_modify: bool,
+    pub commits: i64,
+    pub additions: i64,
+    pub deletions: i64,
+    pub changed_files: i64,
+}
+
+/// GitHub's `pull-request-simple`, the form of a pull request in a list.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PullRequestSimple {
     pub url: String,
     pub id: i64,
     pub node_id: String,
@@ -356,18 +371,6 @@ pub struct PullRequest {
     pub author_association: &'static str,
     pub auto_merge: Option<serde_json::Value>,
     pub draft: bool,
-    pub merged: bool,
-    pub mergeable: Option<bool>,
-    pub rebaseable: Option<bool>,
-    pub mergeable_state: &'static str,
-    pub merged_by: Option<SimpleUser>,
-    pub comments: i64,
-    pub review_comments: i64,
-    pub maintainer_can_modify: bool,
-    pub commits: i64,
-    pub additions: i64,
-    pub deletions: i64,
-    pub changed_files: i64,
 }
 
 impl PullRequest {
@@ -404,8 +407,7 @@ impl PullRequest {
             },
             statuses: href(&statuses),
         };
-        let merged = p.merged_at.is_some();
-        Some(PullRequest {
+        let simple = PullRequestSimple {
             id: p.id,
             node_id: p.node_id.clone(),
             diff_url: url!("{html}.diff"),
@@ -442,7 +444,10 @@ impl PullRequest {
             author_association: "NONE",
             auto_merge: None,
             draft: p.draft,
-            merged,
+        };
+        Some(PullRequest {
+            simple,
+            merged: p.merged_at.is_some(),
             mergeable: p.mergeable,
             rebaseable: match issue.state {
                 m::IssueState::Closed => p.mergeable.map(|_| false),

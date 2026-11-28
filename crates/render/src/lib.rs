@@ -25,8 +25,8 @@ pub use checks::{
 };
 pub use issue::{
     Href, Issue, IssueComment, IssuePullLinks, Label, PullBranch, PullLinks, PullRequest,
-    PullRequestMinimal, PullRequestMinimalRef, PullRequestMinimalRepo, Reaction, ReactionRollup,
-    Review, ReviewComment, ReviewCommentLinks, ReviewLinks,
+    PullRequestMinimal, PullRequestMinimalRef, PullRequestMinimalRepo, PullRequestSimple, Reaction,
+    ReactionRollup, Review, ReviewComment, ReviewCommentLinks, ReviewLinks,
 };
 pub use release::{Release, ReleaseAsset};
 pub use repo::{RepoPermissions, RepoUrls, Repository};

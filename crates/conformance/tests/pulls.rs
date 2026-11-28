@@ -140,6 +140,59 @@ async fn list_filters_pages_and_sorts_before_render() {
     );
 }
 
+const FULL_ONLY: [&str; 12] = [
+    "additions",
+    "changed_files",
+    "comments",
+    "commits",
+    "deletions",
+    "maintainer_can_modify",
+    "mergeable",
+    "mergeable_state",
+    "merged",
+    "merged_by",
+    "rebaseable",
+    "review_comments",
+];
+
+fn keys(value: &Value) -> Vec<&str> {
+    value
+        .as_object()
+        .into_iter()
+        .flat_map(|map| map.keys().map(String::as_str))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_pull_request_list_entry_has_the_simple_form_and_a_read_the_full_form() {
+    // Given an open pull request from feature into main
+    let server = fixture().entry(seeded("main", false)).start().await;
+    let client = writer(&server);
+    // When it is read, listed and listed for its head commit
+    let full = get(&client, NUM, "pulls/get").await;
+    let sha = full["head"]["sha"].as_str().unwrap();
+    let listed = get(&client, PULLS, "pulls/list").await;
+    let for_commit = get(
+        &client,
+        &format!("repos/acme/public/commits/{sha}/pulls"),
+        "repos/list-pull-requests-associated-with-commit",
+    )
+    .await;
+    // Then the read has every field of GitHub's pull-request, and each list entry has the
+    // fields of pull-request-simple, which leaves out the merge state and the diff counts
+    let full_keys = keys(&full);
+    assert!(
+        FULL_ONLY.iter().all(|field| full_keys.contains(field)),
+        "{full_keys:?}"
+    );
+    let simple: Vec<&str> = full_keys
+        .into_iter()
+        .filter(|field| !FULL_ONLY.contains(field))
+        .collect();
+    assert_eq!(keys(&listed[0]), simple);
+    assert_eq!(keys(&for_commit[0]), simple);
+}
+
 #[tokio::test]
 async fn pull_list_ignores_a_head_without_an_owner_separator() {
     let server = fixture().entry(seeded("main", false)).start().await;

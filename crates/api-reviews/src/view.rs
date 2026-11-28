@@ -123,7 +123,8 @@ impl<'a> View<'a> {
         Ok(PullBranch::new(self.urls, reference, owner, repo))
     }
 
-    pub fn pull(&self, issue: &Issue) -> Result<serde_json::Value, ApiError> {
+    /// GitHub's `pull-request` when `detailed`, else its `pull-request-simple`.
+    pub fn pull(&self, issue: &Issue, detailed: bool) -> Result<serde_json::Value, ApiError> {
         let pull = pull_fields(issue)?;
         let mut response = PullRequest::new(
             self.urls,
@@ -134,14 +135,17 @@ impl<'a> View<'a> {
             self.branch(&pull.base)?,
         )
         .ok_or_else(ApiError::not_found)?;
-        response.requested_reviewers = pull
+        response.simple.requested_reviewers = pull
             .requested_reviewers
             .iter()
             .filter_map(|&id| self.user(id))
             .collect();
-        response.merged_by = pull.merged_by.map(|id| self.author(id));
-        response.author_association =
+        response.simple.author_association =
             hubdouble_api_pulls::association(self.tx, self.repo, issue.user_id);
+        if !detailed {
+            return self.with_teams(pull, crate::events::object(&response.simple)?);
+        }
+        response.merged_by = pull.merged_by.map(|id| self.author(id));
         response.mergeable_state = hubdouble_api_pulls::mergeable_state(self.tx, issue);
         response.comments =
             i64::try_from(self.tx.table::<IssueComments>().children(issue.id).count())
@@ -154,7 +158,14 @@ impl<'a> View<'a> {
                 .count(),
         )
         .unwrap_or(i64::MAX);
-        let mut response = crate::events::object(&response)?;
+        self.with_teams(pull, crate::events::object(&response)?)
+    }
+
+    fn with_teams(
+        &self,
+        pull: &Pull,
+        mut response: serde_json::Value,
+    ) -> Result<serde_json::Value, ApiError> {
         if !pull.requested_teams.is_empty() {
             let teams: Vec<_> = pull
                 .requested_teams

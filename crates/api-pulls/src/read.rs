@@ -131,7 +131,7 @@ impl<'a> ListFilter<'a> {
 fn pull_page(ctx: &Ctx<'_>, pulls: &[&Arc<Issue>]) -> Result<Reply, ApiError> {
     let name = render::full_name(ctx.tx(), ctx.repo()?.id)?;
     page(ctx, pulls, |issue| {
-        render::pull(ctx.tx(), ctx.urls(), issue, &name)
+        Ok(render::pull(ctx.tx(), ctx.urls(), issue, &name)?.simple)
     })
 }
 

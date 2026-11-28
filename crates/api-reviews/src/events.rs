@@ -26,28 +26,9 @@ pub fn webhook_team(value: &mut Value) {
     }
 }
 
-fn pull_request(mut value: Value, detailed: bool) -> Value {
+fn pull_request(mut value: Value) -> Value {
     if let Some(teams) = value["requested_teams"].as_array_mut() {
         teams.iter_mut().for_each(webhook_team);
-    }
-    if !detailed {
-        remove_fields(
-            &mut value,
-            &[
-                "additions",
-                "changed_files",
-                "comments",
-                "commits",
-                "deletions",
-                "maintainer_can_modify",
-                "mergeable",
-                "mergeable_state",
-                "merged",
-                "merged_by",
-                "rebaseable",
-                "review_comments",
-            ],
-        );
     }
     value
 }
@@ -69,7 +50,7 @@ pub fn send(
     let mut payload = payload(&view)?;
     payload.insert(
         "pull_request".to_owned(),
-        pull_request(view.pull(issue)?, name == "pull_request"),
+        pull_request(view.pull(issue, name == "pull_request")?),
     );
     if name == "pull_request" {
         payload.insert("number".to_owned(), Value::from(issue.number));
