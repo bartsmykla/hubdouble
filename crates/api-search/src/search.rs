@@ -98,10 +98,21 @@ pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Ve
     };
     let repos = repos(tx, q);
     if uses_links(q) {
+        let issues = tx.table::<Issues>();
+        let readable = |id: i64, req: &Requirement| {
+            issues
+                .get(id)
+                .and_then(|i| tx.table::<Repos>().get(i.repo_id))
+                .is_some_and(|repo| authorize(tx, actor, req, Target::Repo(repo)).is_ok())
+        };
         let mut linked = Linked::default();
         for (pull, issue) in hubdouble_api_issues::closing_links(tx) {
-            linked.pulls.insert(pull);
-            linked.issues.insert(issue);
+            if readable(issue, &ISSUES) {
+                linked.pulls.insert(pull);
+            }
+            if readable(pull, &PULLS) {
+                linked.issues.insert(issue);
+            }
         }
         env.linked = Some(linked);
     }

@@ -476,3 +476,77 @@ async fn reviews_with_a_body_count_as_comments_and_comment_reactions_do_not() {
     // Then
     assert_eq!(seen, vec![vec![1], vec![1], vec![1], vec![]]);
 }
+
+#[tokio::test]
+async fn a_linked_qualifier_counts_only_links_to_a_repository_the_searcher_can_read() {
+    // Given acme enforces SSO, an issue and a pull in acme/public, and a pull and an issue in
+    // acme/private that close them across the two repositories
+    let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for mut entry in fixture::seed() {
+        match entry["id"].as_i64() {
+            Some(fixture::ORG_ID) => entry["sso_enforced"] = json!(true),
+            Some(fixture::PRIVATE_REPO_ID) => {
+                entry["commits"] = json!([{
+                    "branch": "fix", "message": "Fix the bug", "files": {"fix.txt": "fixed\n"},
+                }]);
+            }
+            _ => {}
+        }
+        builder = builder.entry(entry);
+    }
+    let server = builder.start().await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| hubdouble_auth::record_sso(tx, ALICE_ID, fixture::ORG_ID))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let public_issue = created(
+        &alice
+            .post("repos/acme/public/issues", &json!({"title": "Public bug"}))
+            .await,
+    )["number"]
+        .clone();
+    let private_issue = created(
+        &alice
+            .post(
+                "repos/acme/private/issues",
+                &json!({"title": "Private bug"}),
+            )
+            .await,
+    )["number"]
+        .clone();
+    created(
+        &alice
+            .post(
+                "repos/acme/private/pulls",
+                &json!({"title": "Private fix", "head": "fix", "base": "main",
+                        "body": format!("Fixes acme/public#{public_issue}")}),
+            )
+            .await,
+    );
+    let public_pull = created(
+        &alice
+            .post(
+                "repos/acme/public/pulls",
+                &json!({"title": "Public fix", "head": "feature", "base": "main",
+                        "body": format!("Fixes acme/private#{private_issue}")}),
+            )
+            .await,
+    )["number"]
+        .clone();
+    let bob = GoGithub::new(&server).with_token(BOB_TOKEN);
+
+    // When alice, with SSO, and bob, without SSO, search acme/public by its links
+    let alice_pr = numbers(&alice, "linked:pr").await;
+    let alice_issue = numbers(&alice, "linked:issue").await;
+    let bob_pr = numbers(&bob, "linked:pr").await;
+    let bob_issue = numbers(&bob, "linked:issue").await;
+
+    // Then only alice counts the links to acme/private
+    assert_eq!(alice_pr, vec![public_issue.as_i64().unwrap_or_default()]);
+    assert_eq!(alice_issue, vec![public_pull.as_i64().unwrap_or_default()]);
+    assert_eq!(bob_pr, Vec::<i64>::new());
+    assert_eq!(bob_issue, Vec::<i64>::new());
+}
