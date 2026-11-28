@@ -566,7 +566,17 @@ fn check_operation(
         .and_then(|r| r.get(x.status.to_string()))
         .map(|r| resolve(doc, r));
     match documented {
-        Some(response) => errors.extend(documented_answer(x, op.id, response)),
+        Some(response) => {
+            errors.extend(documented_answer(x, op.id, response));
+            if PROSE_REDIRECTS.contains(&x.status) {
+                if response.pointer("/headers/Location").is_none() {
+                    errors.extend(redirect_location(x, op.id));
+                }
+                if response.get("content").is_some() {
+                    errors.extend(redirect_body(x, op.id));
+                }
+            }
+        }
         None if x.status == 501 => {
             if registered(op.id) {
                 errors.push(format!("{}: 501 for a registered operation", op.id));
@@ -855,13 +865,21 @@ fn error_body_with(x: &Exchange<'_>, id: &str, schema_checked: bool) -> Vec<Stri
 }
 
 fn redirect(x: &Exchange<'_>, id: &str) -> Vec<String> {
+    let mut errors: Vec<String> = redirect_location(x, id).into_iter().collect();
+    errors.extend(redirect_body(x, id));
+    errors
+}
+
+fn redirect_location(x: &Exchange<'_>, id: &str) -> Option<String> {
+    header(x.headers, "location")
+        .is_empty()
+        .then(|| format!("{id} {}: a redirect without Location", x.status))
+}
+
+fn redirect_body(x: &Exchange<'_>, id: &str) -> Vec<String> {
     let s = x.status;
     let location = header(x.headers, "location");
-    let mut errors = Vec::new();
-    if location.is_empty() {
-        errors.push(format!("{id} {s}: a redirect without Location"));
-    }
-    errors.extend(json_media_error(x, id));
+    let mut errors: Vec<String> = json_media_error(x, id).into_iter().collect();
     if x.method == "HEAD" {
         return errors;
     }
@@ -1698,6 +1716,35 @@ mod tests {
             &|_| true,
         )
         .map(|_| ())
+    }
+
+    #[test]
+    fn a_documented_redirect_needs_a_location_and_a_json_body_where_the_docs_give_one() {
+        // Given the repository read's documented 301, which has a JSON body, and the content
+        // read's documented 302, which has none
+        let location = "https://api.github.com/repositories/1";
+        let moved = br#"{"message":"Moved Permanently","url":"https://api.github.com/repositories/1","documentation_url":"https://docs.github.com"}"#;
+        let answer = |method, path, status, with_location: bool, body: &[u8]| {
+            let mut h = github_headers();
+            if with_location {
+                h.insert("location", location.parse().unwrap());
+            }
+            check(&exchange(method, path, status, &h, body), &|_| true).map(|_| ())
+        };
+        let repo = "/repos/o/r";
+        let content = "/repos/o/r/contents/README.md";
+        // When either answers without Location, on GET or HEAD
+        // Then the checker refuses it
+        assert!(answer("GET", repo, 301, false, moved).is_err());
+        assert!(answer("HEAD", repo, 301, false, b"").is_err());
+        assert!(answer("GET", content, 302, false, b"").is_err());
+        // When the 301's body names another URL than its Location
+        let elsewhere = br#"{"message":"Moved Permanently","url":"https://api.github.com/repositories/2","documentation_url":"https://docs.github.com"}"#;
+        // Then the checker refuses it, and takes the answers with Location
+        assert!(answer("GET", repo, 301, true, elsewhere).is_err());
+        assert_eq!(answer("GET", repo, 301, true, moved), Ok(()));
+        assert_eq!(answer("HEAD", repo, 301, true, b""), Ok(()));
+        assert_eq!(answer("GET", content, 302, true, b""), Ok(()));
     }
 
     #[test]
