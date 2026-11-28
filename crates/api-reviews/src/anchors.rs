@@ -112,10 +112,22 @@ fn lines(patch: &str) -> impl Iterator<Item = DiffLine> {
 
 impl Anchor {
     pub fn locate(self, files: &[FileDiff]) -> Result<Placement, ApiError> {
-        let file = files
-            .iter()
-            .find(|file| file.path == self.path)
-            .ok_or_else(|| bad("path"))?;
+        let mut same_path = files.iter().filter(|file| file.path == self.path);
+        let file = match (same_path.next(), same_path.next()) {
+            (None, _) => return Err(bad("path")),
+            (Some(only), None) => only,
+            (Some(first), Some(second)) => {
+                let wanted = match self.side.unwrap_or(Side::Right) {
+                    Side::Right => FileStatus::Added,
+                    Side::Left => FileStatus::Removed,
+                };
+                if second.status == wanted {
+                    second
+                } else {
+                    first
+                }
+            }
+        };
         let patch = file.patch.as_deref().unwrap_or_default();
         let subject_type = self.subject_type.unwrap_or(SubjectType::Line);
         let mut placement = Placement {

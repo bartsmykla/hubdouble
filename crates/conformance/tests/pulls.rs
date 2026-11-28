@@ -367,6 +367,45 @@ async fn pull_between(client: &GoGithub, before: &Value, after: &Value) -> Strin
 }
 
 #[tokio::test]
+async fn a_review_comment_on_a_path_with_a_change_of_entry_type_takes_the_entry_of_its_side() {
+    // Given a pull request that makes the file link a symlink
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .register(hubdouble_api_reviews::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    let head = pull_between(
+        &client,
+        &json!([{"path": "link", "mode": "100644", "type": "blob", "content": "hello\n"}]),
+        &json!([{"path": "link", "mode": "120000", "type": "blob", "content": "target"}]),
+    )
+    .await;
+    // When line 1 of link is commented on the right side and on the left side
+    let comment = |side: &str| json!({"body": "here", "commit_id": head, "path": "link", "line": 1, "side": side});
+    let comments = format!("{NUM}/comments");
+    let right = client.post(&comments, &comment("RIGHT")).await;
+    let left = client.post(&comments, &comment("LEFT")).await;
+    // Then the right comment anchors on the added symlink and the left one on the removed
+    // file, the entries of the path that have that side
+    let right = checked("pulls/create-review-comment", StatusCode::CREATED, &right);
+    let left = checked("pulls/create-review-comment", StatusCode::CREATED, &left);
+    assert_eq!(
+        [&right["side"], &right["line"]],
+        [&json!("RIGHT"), &json!(1)]
+    );
+    assert_eq!([&left["side"], &left["line"]], [&json!("LEFT"), &json!(1)]);
+    assert!(
+        right["diff_hunk"].as_str().unwrap().contains("+target"),
+        "{right}"
+    );
+    assert!(
+        left["diff_hunk"].as_str().unwrap().contains("-hello"),
+        "{left}"
+    );
+}
+
+#[tokio::test]
 async fn a_change_of_entry_type_counts_its_path_once_as_a_changed_file() {
     // Given a pull request that makes the file link a symlink
     let server = fixture()
