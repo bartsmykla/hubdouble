@@ -245,20 +245,20 @@ fn latest_push(c: &mut Criterion) {
         installation_id: None,
         payload,
     };
-    c.bench_function("emit_push_records_the_latest_push", |b| {
-        b.iter(|| {
-            store
-                .update(|tx| {
-                    emit(tx, push.clone());
-                    Ok(())
-                })
-                .unwrap_or_else(|e| panic!("{e:?}"));
-        });
-    });
+    let emit_push = || {
+        store
+            .update(|tx| {
+                emit(tx, push.clone());
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    };
+    emit_push();
     let recorded = store
         .view(|tx| Ok(tx.table::<LatestPushes>().get(REPO).is_some()))
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert!(recorded, "the bench push was not recorded");
+    c.bench_function("emit_push_records_the_latest_push", |b| b.iter(emit_push));
 }
 
 fn throughput(c: &mut Criterion) {
