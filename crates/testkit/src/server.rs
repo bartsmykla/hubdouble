@@ -8,7 +8,7 @@ use hubdouble_admin::Registrar;
 use hubdouble_git::GitBuilder;
 use hubdouble_model::{Config, ManualClock, Timestamp};
 use hubdouble_server::{Registries, Server};
-use hubdouble_store::{Deliveries, StoreBuilder};
+use hubdouble_store::StoreBuilder;
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -234,21 +234,7 @@ impl TestServer {
     pub async fn deliveries_in_queue_order(&self) -> Vec<Delivery> {
         let drained = self.admin(Method::POST, "hooks/drain", None).await;
         assert_eq!(drained.status, http::StatusCode::NO_CONTENT);
-        let mut received = self.receiver.received().await;
-        let queued: HashMap<String, i64> = self
-            .server
-            .services()
-            .store
-            .view(|tx| {
-                Ok(tx
-                    .table::<Deliveries>()
-                    .iter()
-                    .map(|d| (d.guid.clone(), d.id))
-                    .collect())
-            })
-            .unwrap_or_else(|e| panic!("read the delivery log: {e:?}"));
-        received.sort_by_key(|d| queued[d.header("x-github-delivery")]);
-        received
+        self.receiver.received().await
     }
 }
 

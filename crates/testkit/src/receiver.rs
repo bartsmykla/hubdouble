@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 
@@ -5,7 +6,7 @@ use bytes::Bytes;
 use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, Response, StatusCode};
 use http_body_util::{BodyExt, Collected, Full};
-use hubdouble_store::Store;
+use hubdouble_store::{Deliveries, Store};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use serde_json::Value;
@@ -165,16 +166,36 @@ impl Receiver {
         self.checked(d)
     }
 
-    /// Every delivery already received, without waiting.
+    /// Every delivery already received, without waiting, in the order the deliveries were
+    /// queued, as parallel workers deliver in any order. A delivery not yet in the delivery log
+    /// comes last, in arrival order.
     ///
     /// # Panics
     ///
-    /// When a delivery differs from GitHub's docs ([`crate::validate::webhook_delivery`]).
+    /// When a delivery differs from GitHub's docs ([`crate::validate::webhook_delivery`]), or
+    /// the delivery log cannot be read.
     pub async fn received(&self) -> Vec<Delivery> {
         let mut rx = self.deliveries.lock().await;
         let mut out = Vec::new();
         while let Ok(d) = rx.try_recv() {
             out.push(self.checked(d));
+        }
+        if let Some((_, store)) = &self.coverage {
+            let queued: HashMap<String, i64> = store
+                .view(|tx| {
+                    Ok(tx
+                        .table::<Deliveries>()
+                        .iter()
+                        .map(|d| (d.guid.clone(), d.id))
+                        .collect())
+                })
+                .unwrap_or_else(|e| panic!("read the delivery log: {e:?}"));
+            out.sort_by_key(|d| {
+                queued
+                    .get(d.header("x-github-delivery"))
+                    .copied()
+                    .unwrap_or(i64::MAX)
+            });
         }
         out
     }
