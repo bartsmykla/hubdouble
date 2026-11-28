@@ -446,7 +446,7 @@ pub fn deliver_to_hook(tx: &mut TxMut<'_>, hook_id: i64, event: &'static str, se
 pub fn redeliver(tx: &mut TxMut<'_>, hook_id: i64, delivery_id: i64) -> Result<(), HooksError>; // same GUID, new delivery ID; an App's own webhook uses its App ID as hook_id
 pub struct Hook { pub id: i64, pub owner: HookOwner /* Repo(i64) | Org(i64) */, pub url: String, /* content_type, secret, insecure_ssl, events, active, ... */ } // table Hooks
 pub struct LatestPush { pub repo_id: i64, pub sender_id: i64, pub payload: Map<String, Value> } // table LatestPushes, one row per repository; emit fills it when the table is registered
-pub const EVENTS: [&str; 51]; pub fn is_event(name: &str) -> bool; // the octokit webhook-events and *, the names a hook may subscribe to
+pub const EVENTS: [&str; 64]; pub fn is_event(name: &str) -> bool; // the names a hook may subscribe to: the x-webhooks events of the pinned OpenAPI description that GitHub's docs make available to repositories or organizations, and *; 64, up from the 51 octokit webhook-events, which refused newer events such as dependabot_alert, repository_ruleset and sub_issues with 422
 pub fn inject(tx: &mut TxMut<'_>, i: Injection) -> Result<(), HooksError>; // POST /_hubdouble/events: an owned event name and action for one App, whatever it subscribes to
 impl Handle { pub async fn drain(&self); pub async fn reset(&self, s: &Snapshot); } // admin reset calls Handle::reset, never Store::restore directly
 ```
