@@ -268,7 +268,9 @@ pub fn api_path(path: &str) -> &str {
 ///   2026-11-24, `github/rest-api-description` issue 4427), and `412` with an empty body to an
 ///   authenticated `GET` whose `If-Match` or `If-Unmodified-Since` fails (2026-11-25, RFC 9110
 ///   section 13.1). To such an `Accept` only `415` passes, or the `401` of the credentials and
-///   sign-in checks that come before it (plan section 4.7).
+///   sign-in checks that come before it: a request with credentials, or an anonymous write or
+///   read of a `/user`, `/app` or `/installation` route or of one whose docs require a JWT
+///   (plan section 4.7). A `415` to any other `Accept` fails.
 /// - Every error body has `message`, `documentation_url` and `status` as text, and on a `422`
 ///   each of `errors` has `resource`, `code`, and `field` unless the code is `custom` (plan
 ///   section 4.7, the troubleshooting page's "Validation failed").
@@ -553,9 +555,12 @@ fn check_operation(
         errors.push(format!("{}: x-ratelimit-remaining is 0", op.id));
     }
     errors.extend(link_errors(x, op.id));
-    if !matches!(x.status, 401 | 415)
-        && unsupported_accept(op.id, header(x.request_headers, "accept"))
-    {
+    let unsupported = unsupported_accept(op.id, header(x.request_headers, "accept"));
+    let refused_before = x.status == 401
+        && (x.request_headers.contains_key("authorization") || needs_sign_in(x.method, &op));
+    if x.status == 415 && !unsupported {
+        errors.push(format!("{}: 415 to an Accept that GitHub serves", op.id));
+    } else if unsupported && x.status != 415 && !refused_before {
         errors.push(format!(
             "{}: {} where GitHub answers 415 to that Accept",
             op.id, x.status
@@ -603,6 +608,24 @@ fn check_operation(
     } else {
         Err(errors)
     }
+}
+
+fn needs_sign_in(method: &str, op: &Operation) -> bool {
+    let under = |root: &str| {
+        op.template
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let jwt = op
+        .op
+        .get("description")
+        .and_then(Value::as_str)
+        .is_some_and(|d| d.contains("must use a [JWT]"));
+    !matches!(method, "GET" | "HEAD")
+        || under("/user")
+        || under("/app")
+        || under("/installation")
+        || jwt
 }
 
 fn unsupported_accept(id: &str, asked: &str) -> bool {
@@ -1881,9 +1904,10 @@ mod tests {
             check(&exchange("GET", pull, 301, &h, moved), &yes).map(|_| ())
         };
         // Then the checker refuses it, and takes it as JSON
-        assert!(answer_with(pull, 415, json, "text/plain", unsupported).is_err());
+        let html = "text/html";
+        assert!(answer_with(pull, 415, html, "text/plain", unsupported).is_err());
         assert!(answer_with(pull, 403, diff, diff, forbidden).is_err());
-        assert_eq!(answer_with(pull, 415, json, json, unsupported), Ok(()));
+        assert_eq!(answer_with(pull, 415, html, json, unsupported), Ok(()));
         assert!(head_with(403, diff).is_err());
         assert_eq!(head_with(403, json), Ok(()));
         assert!(redirect_with("text/plain").is_err());
@@ -1948,6 +1972,28 @@ mod tests {
             assert_eq!(redirect.is_ok(), accept == json, "{accept} 301");
             assert_eq!(bad, Ok(()), "{accept} 401");
         }
+        // When an anonymous read answers 401 to the Accept GitHub refuses, on a public
+        // repository, on the authenticated user, on an App route and on an installation route
+        let required = br#"{"message":"Requires authentication","documentation_url":"https://docs.github.com/rest","status":"401"}"#;
+        let anonymous = |path| exchange_with(path, 401, html, None, required);
+        // Then only the routes that need a sign-in before the 415 take it
+        assert!(anonymous("/repos/o/r").is_err());
+        assert_eq!(anonymous("/user"), Ok(()));
+        assert_eq!(anonymous("/orgs/o/installation"), Ok(()));
+        assert_eq!(anonymous("/installation/repositories"), Ok(()));
+        // When a repository read answers 415 to Accept headers that GitHub serves
+        let unsupported = br#"{"message":"m","documentation_url":"https://docs.github.com/v3/media","status":"415"}"#;
+        // Then the checker refuses each, and takes the 415 to the Accept GitHub refuses
+        for accept in [json, "text/*", "application/*", "text/html, */*"] {
+            assert!(
+                exchange_with("/repos/o/r", 415, accept, None, unsupported).is_err(),
+                "{accept}"
+            );
+        }
+        assert_eq!(
+            exchange_with("/repos/o/r", 415, html, None, unsupported),
+            Ok(())
+        );
     }
 
     #[test]
@@ -2033,8 +2079,13 @@ mod tests {
         let head = |path, status, body| check(&exchange("HEAD", path, status, &h, body), &no);
         // When an error, an Actions read or a release asset CDN refusal answers HEAD
         // Then each passes without a body to parse
+        let html = HeaderMap::from_iter([(http::header::ACCEPT, "text/html".parse().unwrap())]);
+        let unsupported = Exchange {
+            request_headers: &html,
+            ..exchange("HEAD", "/repos/o/r/labels", 415, &h, b"")
+        };
         assert!(head("/repos/o/r/labels", 401, b"").is_ok());
-        assert!(head("/repos/o/r/labels", 415, b"").is_ok());
+        assert!(check(&unsupported, &no).is_ok());
         assert!(head("/zen", 501, b"").is_ok());
         assert!(head("/_actions/token", 200, b"").is_ok());
         assert!(head("/_blobs/1", 618, b"").is_ok());
