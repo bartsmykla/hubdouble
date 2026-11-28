@@ -275,6 +275,31 @@ async fn an_old_name_answers_the_repository_installation_as_the_current_name() {
 }
 
 #[tokio::test]
+async fn an_app_not_installed_on_a_renamed_private_repository_finds_no_installation() {
+    // Given the fixture App installed only on acme/public, and acme/private renamed
+    let server = server().await;
+    admin(
+        &server,
+        Method::PATCH,
+        "repos/acme/private",
+        Some(&json!({"name": "secret"})),
+    )
+    .await;
+    let app = GoGithub::new(&server).with_token(APP_JWT);
+
+    for path in [
+        "repos/acme/secret/installation",
+        "repos/acme/private/installation",
+    ] {
+        // When the App reads the installation at the current and the old name
+        let answer = app.get(path).await;
+
+        // Then neither answers nor redirects
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn a_repository_id_answers_an_anonymous_app_route_401_whether_or_not_it_exists() {
     let server = server().await;
     let anonymous = GoGithub::new(&server);
