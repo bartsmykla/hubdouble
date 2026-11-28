@@ -21,8 +21,6 @@ const ORG_METADATA: Requirement = Requirement {
     scopes: &[],
 };
 
-const MAX_FORK_DEPTH: usize = 32;
-
 pub(crate) fn register(r: &mut Registrar<'_>) {
     r.rest.handle("repos/get", METADATA, get);
     r.rest.extra(
@@ -95,17 +93,11 @@ fn render_by_id(tx: &Tx, urls: &Urls, actor: &Actor, id: i64) -> Result<Reposito
 fn full(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo) -> Result<FullRepository, ApiError> {
     let owner = crate::owner(tx, r)?;
     let repos = tx.table::<Repos>();
-    let mut root = r;
-    for _ in 0..MAX_FORK_DEPTH {
-        match root.fork_of.and_then(|p| repos.get(p)) {
-            Some(p) => root = p,
-            None => break,
-        }
-    }
+    let root = repos.root(r.id);
     let network = count(
         repos
             .iter()
-            .filter(|f| in_network(repos, f, root.id))
+            .filter(|f| f.fork_of.is_some() && repos.root(f.id) == root)
             .count(),
     );
     Ok(FullRepository {
@@ -118,22 +110,10 @@ fn full(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo) -> Result<FullRepository,
             .fork_of
             .map(|p| render_by_id(tx, urls, actor, p))
             .transpose()?,
-        source: (root.id != r.id)
-            .then(|| render_by_id(tx, urls, actor, root.id))
+        source: (root != r.id)
+            .then(|| render_by_id(tx, urls, actor, root))
             .transpose()?,
     })
-}
-
-fn in_network(repos: &Repos, r: &Repo, root: i64) -> bool {
-    let mut current = r.fork_of;
-    for _ in 0..MAX_FORK_DEPTH {
-        match current {
-            Some(id) if id == root => return true,
-            Some(id) => current = repos.get(id).and_then(|p| p.fork_of),
-            None => return false,
-        }
-    }
-    false
 }
 
 fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

@@ -25,7 +25,6 @@ const POLL_INTERVAL: HeaderName = HeaderName::from_static("x-poll-interval");
 const PUBLIC_PER_PAGE: usize = 15;
 const PER_PAGE: usize = 30;
 const MOST_PER_PAGE: usize = 100;
-const MAX_FORK_DEPTH: usize = 100;
 
 #[derive(Serialize)]
 struct EventActor {
@@ -212,29 +211,17 @@ pub(crate) fn public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     reply(ctx, PUBLIC_PER_PAGE, events)
 }
 
-fn network_root(tx: &Tx, repo: &Repo) -> i64 {
-    let repos = tx.table::<Repos>();
-    let mut id = repo.id;
-    let mut parent = repo.fork_of;
-    for _ in 0..MAX_FORK_DEPTH {
-        let Some(next) = parent else { break };
-        id = next;
-        parent = repos.get(next).and_then(|r| r.fork_of);
-    }
-    id
-}
-
 pub(crate) fn network(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let repo = ctx.repo()?;
     if repo.is_private() {
         authorize(tx, ctx.actor(), &REPO_METADATA, Target::Repo(repo))?;
     }
-    let root = network_root(tx, repo);
-    let members: Vec<i64> = tx
-        .table::<Repos>()
+    let repos = tx.table::<Repos>();
+    let root = repos.root(repo.id);
+    let members: Vec<i64> = repos
         .iter()
-        .filter(|r| network_root(tx, r) == root)
+        .filter(|r| repos.root(r.id) == root)
         .map(|r| r.id)
         .collect();
     let rows = tx.table::<ActivityEvents>();

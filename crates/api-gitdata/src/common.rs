@@ -12,7 +12,6 @@ use hubdouble_store::{Accounts, Repos, Tx};
 use serde::Serialize;
 
 const BASE64_LINE: usize = 60;
-const MAX_FORK_DEPTH: usize = 64;
 
 pub(crate) struct Links {
     pub api: String,
@@ -193,24 +192,13 @@ pub fn account_by_email<'t>(tx: &'t Tx, email: &str) -> Option<&'t Arc<Account>>
     })
 }
 
-fn network_root(tx: &Tx, repo: i64) -> i64 {
-    let repos = tx.table::<Repos>();
-    let mut id = repo;
-    for _ in 0..MAX_FORK_DEPTH {
-        match repos.get(id).and_then(|r| r.fork_of) {
-            Some(parent) if parent != id => id = parent,
-            _ => break,
-        }
-    }
-    id
-}
-
 pub(crate) fn network_repo<'t>(tx: &'t Tx, repo: &Repo, owner: &str) -> Option<&'t Arc<Repo>> {
     let account = tx.table::<Accounts>().by_login(owner)?;
-    let root = network_root(tx, repo.id);
-    tx.table::<Repos>()
+    let repos = tx.table::<Repos>();
+    let root = repos.root(repo.id);
+    repos
         .iter()
-        .find(|r| r.owner_id == account.id && network_root(tx, r.id) == root)
+        .find(|r| r.owner_id == account.id && repos.root(r.id) == root)
 }
 
 pub(crate) fn commit_at(

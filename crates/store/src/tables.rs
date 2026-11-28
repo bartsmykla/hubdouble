@@ -207,6 +207,20 @@ impl Rows<Repo> {
             .filter(|r| r.fork_of == Some(repo_id))
             .min_by_key(|r| (r.is_private(), r.created_at, r.id))
     }
+
+    /// The root of the fork network of `repo_id`: the last ancestor its `fork_of` chain names,
+    /// at any depth, or `repo_id` itself for a root.
+    #[must_use]
+    pub fn root(&self, repo_id: i64) -> i64 {
+        let mut id = repo_id;
+        for _ in 0..self.len() {
+            match self.get(id).and_then(|r| r.fork_of) {
+                Some(parent) => id = parent,
+                None => break,
+            }
+        }
+        id
+    }
 }
 
 impl Entity for App {

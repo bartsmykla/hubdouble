@@ -155,6 +155,46 @@ async fn a_private_root_made_public_makes_each_private_fork_standalone() {
     }
 }
 
+async fn source(client: &GoGithub, full_name: &str) -> Value {
+    client.get(&format!("repos/{full_name}")).await.json()["source"]["full_name"].clone()
+}
+
+#[tokio::test]
+async fn a_fork_deeper_than_64_keeps_its_objects_and_names_its_real_source() {
+    // Given a chain of 65 public forks under acme/public, so the deepest is 64 forks below the
+    // direct fork, and a blob written in the deepest
+    let chain: Vec<Value> = (1..=65)
+        .map(|depth| {
+            let parent = if depth == 1 {
+                "acme/public".to_owned()
+            } else {
+                format!("alice/depth-{}", depth - 1)
+            };
+            fork(
+                3300 + depth,
+                "alice",
+                &format!("depth-{depth}"),
+                &parent,
+                "public",
+            )
+        })
+        .collect();
+    let server = start(chain).await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let deep = write_blob(&alice, "alice/depth-65", "deep in the chain\n").await;
+    assert_eq!(source(&alice, "alice/depth-65").await, json!("acme/public"));
+
+    // When acme/public is made private
+    set_private(&server, "acme/public", true).await;
+
+    // Then the deepest fork keeps its blob and names the direct fork, now the root, as source
+    assert_eq!(blob_status(&alice, "alice/depth-65", &deep).await, 200);
+    assert_eq!(
+        source(&alice, "alice/depth-65").await,
+        json!("alice/depth-1")
+    );
+}
+
 #[tokio::test]
 async fn a_fork_refuses_a_change_of_whether_it_is_private() {
     // Given a public fork of acme/public

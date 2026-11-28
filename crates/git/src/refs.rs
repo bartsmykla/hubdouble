@@ -6,8 +6,6 @@ use hubdouble_store::{Deleted, Repos, Table, Tx, TxMut};
 
 use crate::contract::{ObjectId, Ref};
 
-const MAX_FORK_DEPTH: usize = 64;
-
 #[derive(Clone, Default)]
 pub(crate) struct Refs {
     by_repo: HashMap<i64, Arc<BTreeMap<String, ObjectId>>>,
@@ -17,24 +15,12 @@ pub(crate) struct Refs {
 impl Table for Refs {}
 
 pub(crate) fn odb_key(tx: &Tx, repo: i64) -> i64 {
-    let root = network_root(tx, repo);
+    let root = tx.table::<Repos>().root(repo);
     tx.table::<Refs>()
         .inherited_odbs
         .get(&root)
         .copied()
         .unwrap_or(root)
-}
-
-fn network_root(tx: &Tx, repo: i64) -> i64 {
-    let repos = tx.table::<Repos>();
-    let mut id = repo;
-    for _ in 0..MAX_FORK_DEPTH {
-        match repos.get(id).and_then(|r| r.fork_of) {
-            Some(parent) if parent != id => id = parent,
-            _ => break,
-        }
-    }
-    id
 }
 
 #[expect(
