@@ -133,7 +133,7 @@ fn names_hidden_repository(services: &Services, route: &str, x: &Exchange<'_>) -
     if parts.first() == Some(&"repositories") {
         return parts
             .get(1)
-            .and_then(|id| id.parse::<i64>().ok())
+            .and_then(|id| answer::by_id(id, parts.len() == 2))
             .is_some_and(|id| hidden(&|tx| tx.table::<Repos>().get(id).cloned()));
     }
     let template: Vec<&str> = route
@@ -479,5 +479,50 @@ mod tests {
         assert_eq!(case(&answered(200), &checked(200), None), Case::Success);
         assert_eq!(case(&answered(302), &checked(302), None), Case::Success);
         assert_eq!(case(&answered(304), &checked(304), None), Case::Other);
+    }
+
+    #[tokio::test]
+    async fn a_404_at_a_by_id_path_of_a_hidden_repository_is_an_unseen_repository() {
+        // Given the fixture's private repository, which an anonymous caller cannot see
+        let server = TestServer::builder().fixture().start().await;
+        let services = Some(&**server.server.services());
+        let empty = HeaderMap::new();
+        let answered = |path| Exchange {
+            method: "GET",
+            path,
+            query: "",
+            request_headers: &empty,
+            request_body: &[],
+            status: 404,
+            headers: &empty,
+            body: &[],
+        };
+        let checked = |route: &str| Checked {
+            route: route.to_owned(),
+            status: 404,
+        };
+        let id = crate::fixture::PRIVATE_REPO_ID;
+        let digits = id.to_string();
+        let (first, rest) = digits.split_at(1);
+        // When it is read by its ID with a percent-encoded digit, and bare with a sign
+        let encoded = format!("/repositories/%3{first}{rest}/issues");
+        let signed = format!("/repositories/+{id}");
+        // Then both 404s are filed as an unseen repository
+        assert_eq!(
+            case(
+                &answered(&encoded),
+                &checked("GET /repos/{owner}/{repo}/issues"),
+                services
+            ),
+            Case::UnseenRepository
+        );
+        assert_eq!(
+            case(
+                &answered(&signed),
+                &checked("GET /repositories/{repository_id}"),
+                services
+            ),
+            Case::UnseenRepository
+        );
     }
 }

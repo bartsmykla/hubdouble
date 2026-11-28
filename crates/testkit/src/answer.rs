@@ -309,7 +309,11 @@ pub fn check(x: &Exchange<'_>, registered: &dyn Fn(&str) -> bool) -> Result<Chec
         Some((method, route, _))
             if route.starts_with("/organizations/")
                 && x.status != 404
-                && path.split('/').nth(2).and_then(by_id).is_none() =>
+                && path
+                    .split('/')
+                    .nth(2)
+                    .and_then(|id| by_id(id, false))
+                    .is_none() =>
         {
             Some(Err(vec![format!(
                 "{method} {route} answered {} at an org ID the server refuses",
@@ -344,20 +348,25 @@ const ALIASED_ROUTES: [(&str, &str, &str); 3] = [
     ),
 ];
 
-fn by_id(raw: &str) -> Option<i64> {
+pub(crate) fn by_id(raw: &str, signed: bool) -> Option<i64> {
     let id = percent_encoding::percent_decode_str(raw)
         .decode_utf8()
         .ok()?;
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+    let digits = if signed {
+        id.strip_prefix('+').unwrap_or(&id)
+    } else {
+        &id
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    id.parse().ok()
+    digits.parse().ok()
 }
 
 fn by_id_alias(path: &str) -> Option<String> {
     let numbered = |prefix: &str| {
         let (id, tail) = path.strip_prefix(prefix)?.split_once('/')?;
-        by_id(id).map(|_| tail)
+        by_id(id, false).map(|_| tail)
     };
     numbered("/repositories/")
         .map(|tail| format!("/repos/o/r/{tail}"))
