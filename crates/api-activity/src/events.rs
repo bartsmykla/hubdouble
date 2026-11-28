@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use http::HeaderName;
 use hubdouble_auth::{Actor, Target, authorize, can_see, repo_role};
 use hubdouble_model::{Account, AccountKind, ApiError, Repo, RepoRole, Timestamp};
 use hubdouble_render::{SimpleUser, Urls};
@@ -20,6 +21,7 @@ const EVENTS: PageLimit = PageLimit {
     before_overflow: true,
 };
 
+const POLL_INTERVAL: HeaderName = HeaderName::from_static("x-poll-interval");
 const PUBLIC_PER_PAGE: usize = 15;
 const PER_PAGE: usize = 30;
 const MOST_PER_PAGE: usize = 100;
@@ -160,7 +162,8 @@ fn reply<'e>(
     let urls = ctx.urls();
     ctx.page_within_sized(&EVENTS, per_page, MOST_PER_PAGE, &kept, |e| {
         view(tx, urls, e)
-    })
+    })?
+    .header(POLL_INTERVAL, "60")
 }
 
 fn person<'t>(tx: &'t Tx, login: &str) -> Result<&'t Arc<Account>, ApiError> {

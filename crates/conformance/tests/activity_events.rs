@@ -298,6 +298,40 @@ async fn event_feeds_page_newest_first_and_stop_at_300_events() {
 }
 
 #[tokio::test]
+async fn every_event_feed_sends_the_poll_interval_on_200_and_304() {
+    // Given events in the public repository
+    let server = start().await;
+    act(&server).await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    for path in [
+        "events",
+        "repos/acme/public/events",
+        "networks/acme/public/events",
+        "orgs/acme/events",
+        "users/alice/events",
+        "users/alice/events/public",
+        "users/alice/events/orgs/acme",
+        "users/alice/received_events",
+        "users/alice/received_events/public",
+    ] {
+        // When the feed is read, then read again with its ETag
+        let first = alice.get(path).await;
+        let mut unchanged = http::HeaderMap::new();
+        unchanged.insert(
+            http::header::IF_NONE_MATCH,
+            http::HeaderValue::from_str(first.header("etag")).unwrap(),
+        );
+        let again = alice.call_headers(Method::GET, path, unchanged).await;
+
+        // Then both answers carry the 60 second poll interval GitHub documents
+        assert_eq!(first.status.as_u16(), 200, "{path}");
+        assert_eq!(first.header("x-poll-interval"), "60", "{path}");
+        assert_eq!(again.status.as_u16(), 304, "{path}");
+        assert_eq!(again.header("x-poll-interval"), "60", "{path}");
+    }
+}
+
+#[tokio::test]
 async fn the_org_dashboard_needs_the_organization_events_permission() {
     // Given an App user token whose App lacks organization events
     let server = start().await;
