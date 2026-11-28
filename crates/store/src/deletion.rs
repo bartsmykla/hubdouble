@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use hubdouble_model::{Account, ApiError, Environment, Repo, RulesetSource, Team};
 
+use crate::blobs::Blobs;
 use crate::rows::{Entity, Rows};
 use crate::store::TxMut;
 use crate::tables::{
@@ -166,6 +167,20 @@ fn drop_repo(tx: &mut TxMut<'_>, repo_id: i64) {
     tx.table_mut::<CheckRuns>().remove_in_repo(repo_id);
     tx.table_mut::<CheckSuites>().remove_in_repo(repo_id);
     tx.table_mut::<Statuses>().remove_in_repo(repo_id);
+    let blobs: Vec<String> = tx
+        .table::<ReleaseAssets>()
+        .in_repo(repo_id)
+        .map(|a| a.blob_id.clone())
+        .chain(
+            tx.table::<WorkflowJobs>()
+                .in_repo(repo_id)
+                .filter_map(|j| j.log_blob_id.clone()),
+        )
+        .collect();
+    let mut table = tx.table_mut::<Blobs>();
+    for id in &blobs {
+        table.remove(id);
+    }
     tx.table_mut::<ReleaseAssets>().remove_in_repo(repo_id);
     tx.table_mut::<Releases>().remove_in_repo(repo_id);
     tx.table_mut::<WorkflowJobs>().remove_in_repo(repo_id);

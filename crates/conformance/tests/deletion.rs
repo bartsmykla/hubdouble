@@ -1167,3 +1167,72 @@ async fn deleting_an_org_drops_its_repositories_teams_and_installations_and_keep
         assert_eq!(answer.status.as_u16(), 404, "{path}");
     }
 }
+
+fn local(server: &TestServer, answer: &Answer) -> String {
+    assert_eq!(answer.status.as_u16(), 302, "{:?}", answer.body);
+    answer
+        .header("location")
+        .strip_prefix(&server.base)
+        .unwrap_or_else(|| panic!("{}", answer.header("location")))
+        .to_owned()
+}
+
+#[tokio::test]
+async fn an_asset_or_log_link_taken_before_its_repository_is_deleted_answers_404_after_it() {
+    // Given a signed link to a release asset and one to a job log of acme/ci
+    let server = start(vec![
+        json!({"kind": "actions", "auto_complete": "none"}),
+        json!({"kind": "repository", "owner": "acme", "name": "ci", "visibility": "public",
+               "files": {".github/workflows/ci.yml": "on: workflow_dispatch\njobs: {test: {}}\n"}}),
+        json!({"kind": "release", "repository": "acme/ci", "tag_name": "v9.0.0",
+               "assets": [{"id": 7101, "name": "app.zip", "content": "zip"}]}),
+    ])
+    .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let asset = alice
+        .call_headers(
+            Method::GET,
+            "repos/acme/ci/releases/assets/7101",
+            HeaderMap::from_iter([(
+                header::ACCEPT,
+                HeaderValue::from_static("application/octet-stream"),
+            )]),
+        )
+        .await;
+    let asset = local(&server, &asset);
+    let dispatched = alice
+        .post(
+            "repos/acme/ci/actions/workflows/ci.yml/dispatches",
+            &json!({"ref": "main", "return_run_details": true}),
+        )
+        .await;
+    let run = &dispatched.json()["workflow_run_id"];
+    let jobs = alice
+        .get(&format!("repos/acme/ci/actions/runs/{run}/jobs"))
+        .await
+        .json();
+    let job = &jobs["jobs"][0]["id"];
+    admin(
+        &server,
+        Method::POST,
+        &format!("actions/runs/{run}"),
+        Some(&json!({"conclusion": "success", "jobs": [{"id": job, "logs": "line\n"}]})),
+    )
+    .await;
+    let log = alice
+        .get(&format!("repos/acme/ci/actions/jobs/{job}/logs"))
+        .await;
+    let log = local(&server, &log);
+    let anonymous = GoGithub::new(&server);
+    for link in [&asset, &log] {
+        assert_eq!(status(&anonymous, link).await, 200, "{link}");
+    }
+
+    // When acme/ci is deleted
+    admin(&server, Method::DELETE, "repos/acme/ci", None).await;
+
+    // Then both links answer 404, as a link to bytes that do not exist does
+    for link in [&asset, &log] {
+        assert_eq!(status(&anonymous, link).await, 404, "{link}");
+    }
+}
