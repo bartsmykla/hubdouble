@@ -803,6 +803,10 @@ fn has(body: &Value, fields: &[&str]) -> Vec<String> {
 
 fn outside_the_bundle(x: &Exchange<'_>, path: &str) -> Option<Result<Checked, Vec<String>>> {
     let route = |template: &str| format!("{} {template}", x.method);
+    let sso_org_id = path
+        .strip_prefix("/organizations/")
+        .and_then(|rest| rest.strip_suffix("/sso"))
+        .filter(|id| !id.contains('/'));
     let (route, errors) = if path == "/graphql" || x.path == "/api/graphql" {
         (route("/graphql"), Vec::new())
     } else if path.starts_with("/_hubdouble/") || path == "/healthz" || path == "/readyz" {
@@ -813,12 +817,18 @@ fn outside_the_bundle(x: &Exchange<'_>, path: &str) -> Option<Result<Checked, Ve
         (route(path), actions(x, path))
     } else if path.starts_with("/login/") {
         (route(path), login(x, path))
-    } else if path.starts_with("/orgs/") && path.ends_with("/sso") && segments(path) == 3 {
-        let errors = if (300..400).contains(&x.status) && header(x.headers, "location").is_empty() {
-            vec!["an SSO redirect without Location".to_owned()]
-        } else {
-            Vec::new()
-        };
+    } else if path.starts_with("/orgs/") && path.ends_with("/sso") && segments(path) == 3
+        || sso_org_id.is_some()
+    {
+        let mut errors =
+            if (300..400).contains(&x.status) && header(x.headers, "location").is_empty() {
+                vec!["an SSO redirect without Location".to_owned()]
+            } else {
+                Vec::new()
+            };
+        if sso_org_id.is_some_and(|id| by_id(id, false).is_none()) && x.status < 400 {
+            errors.push(format!("{} at a by-ID path the server refuses", x.status));
+        }
         (route("/orgs/{org}/sso"), errors)
     } else {
         return None;
@@ -1560,6 +1570,32 @@ mod tests {
         let with_body = exchange("HEAD", "/repositories/1/labels", 200, &h, b"[]");
         // Then the checker refuses it
         assert!(check(&with_body, &yes).is_err());
+    }
+
+    #[test]
+    fn an_org_by_id_sso_path_checks_as_the_sso_route() {
+        // Given the server, which answers /organizations/{org_id}/sso from the org's SSO route
+        let bare = github_headers();
+        let mut redirect = github_headers();
+        redirect.insert("location", "http://hubdouble/".parse().unwrap());
+        let yes = |_: &str| true;
+        let route = |method, path, headers| {
+            check(&exchange(method, path, 302, headers, b""), &yes).map(|c| c.route)
+        };
+        // When GET and HEAD redirect from an org ID
+        // Then each is the SSO route
+        assert_eq!(
+            route("GET", "/organizations/1/sso", &redirect),
+            Ok("GET /orgs/{org}/sso".to_owned())
+        );
+        assert_eq!(
+            route("HEAD", "/organizations/1/sso", &redirect),
+            Ok("HEAD /orgs/{org}/sso".to_owned())
+        );
+        // When the redirect has no Location, or the ID is one the server refuses
+        // Then it fails
+        assert!(route("GET", "/organizations/1/sso", &bare).is_err());
+        assert!(route("GET", "/organizations/x/sso", &redirect).is_err());
     }
 
     #[test]
