@@ -315,6 +315,46 @@ async fn the_public_membership_check_by_org_id_takes_only_digits_as_the_id() {
 }
 
 #[tokio::test]
+async fn an_admin_membership_create_ignores_its_id_and_leaves_the_id_sequence() {
+    // Given the fixture
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .start()
+        .await;
+    let sequence = || {
+        server
+            .server
+            .services()
+            .store
+            .view(|tx| Ok(tx.table::<Counters>().current(Sequence::Id)))
+            .unwrap()
+    };
+    let before = sequence();
+
+    // When memberships are created with an ID below the sequence and one far above it
+    let low = server
+        .admin(
+            Method::POST,
+            "org_membership",
+            Some(&json!({"org": "acme", "login": "carol", "id": 1})),
+        )
+        .await;
+    let high = server
+        .admin(
+            Method::POST,
+            "org_membership",
+            Some(&json!({"org": "acme", "login": "bob", "id": before + 1_000_000})),
+        )
+        .await;
+
+    // Then both are created and the sequence moves only by the membership rows it allocates
+    assert_eq!(low.status, StatusCode::CREATED);
+    assert_eq!(high.status, StatusCode::CREATED);
+    assert!(sequence() <= before + 2, "{before} -> {}", sequence());
+}
+
+#[tokio::test]
 async fn team_reads_need_a_signed_in_member_of_the_org() {
     // Given an anonymous caller and carol, who is not a member of acme
     let server = start(setup()).await;

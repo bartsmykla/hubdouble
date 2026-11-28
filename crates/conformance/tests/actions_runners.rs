@@ -141,6 +141,34 @@ async fn a_runner_created_after_the_seed_may_share_a_label_id() {
     assert_eq!(below_one.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
+#[tokio::test]
+async fn an_admin_runner_create_keeps_its_given_id_whatever_the_id_sequence() {
+    // Given the fixture, whose ID sequence is past 23
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .start()
+        .await;
+    // When runner 23 of the GitHub docs example is created, and one with ID 0
+    let docs_example = server
+        .admin(
+            Method::POST,
+            "actions_runner",
+            Some(&self_hosted_runner(23, 1)),
+        )
+        .await;
+    let below_one = server
+        .admin(
+            Method::POST,
+            "actions_runner",
+            Some(&self_hosted_runner(0, 1)),
+        )
+        .await;
+    // Then the first is created and the second is refused
+    assert_eq!(docs_example.status, StatusCode::CREATED);
+    assert_eq!(below_one.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 fn add_app_tokens(server: &TestServer) {
     server
         .server

@@ -1,5 +1,5 @@
 use hubdouble_admin::{Registrar, SeedCtx};
-use hubdouble_model::{ApiError, Grant, Requirement, Scope};
+use hubdouble_model::{ApiError, FieldError, Grant, Requirement, Scope};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Deleted, Entity, Rows, TxMut};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -104,6 +104,17 @@ fn seed(ctx: &mut SeedCtx<'_>, mut body: Value) -> Result<(), ApiError> {
     let org_id = find_org(&ctx.tx, &org)?;
     let runner: Runner =
         serde_json::from_value(body).map_err(|err| ApiError::unprocessable(err.to_string()))?;
+    if runner.id < 1 {
+        return Err(
+            ApiError::unprocessable("Validation Failed").with_error(FieldError {
+                resource: "actions_runner".to_owned(),
+                field: "id".to_owned(),
+                code: "invalid".to_owned(),
+                message: Some(format!("{} is not a positive ID", runner.id)),
+                value: None,
+            }),
+        );
+    }
     if runner.labels.iter().any(|l| l.id.is_some_and(|id| id < 1)) {
         return Err(ApiError::unprocessable(
             "A runner label ID is a positive number",

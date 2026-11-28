@@ -121,9 +121,28 @@ fn forks_first(entries: Vec<Entry>) -> Vec<Entry> {
     order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
-pub(crate) fn given_ids(value: &Value, out: &mut Vec<(&'static str, i64)>) {
+const SEQUENCE_ID_KINDS: [&str; 14] = [
+    "user",
+    "org",
+    "repository",
+    "app",
+    "installation",
+    "team",
+    "pull_request",
+    "review",
+    "review_thread",
+    "check_run",
+    "status",
+    "release",
+    "ruleset",
+    "environment",
+];
+
+pub(crate) fn given_ids(kind: &str, value: &Value, out: &mut Vec<(&'static str, i64)>) {
     let id = |v: &Value, field: &'static str| v.get(field)?.as_i64().map(|id| (field, id));
-    out.extend(id(value, "id"));
+    if SEQUENCE_ID_KINDS.contains(&kind) {
+        out.extend(id(value, "id"));
+    }
     out.extend(id(value, "bot_id"));
     out.extend(value.get("comment").and_then(|c| id(c, "id")));
     if let Some(assets) = value.get("assets").and_then(Value::as_array) {
@@ -176,7 +195,7 @@ pub(crate) fn apply(
     let mut largest = None;
     for e in &entries {
         let mut ids = Vec::new();
-        given_ids(&e.body, &mut ids);
+        given_ids(e.kind, &e.body, &mut ids);
         largest =
             largest.max(largest_given_id(e.kind, &ids).map_err(|err| at(e.position, e.kind, err))?);
     }
@@ -280,6 +299,7 @@ mod tests {
     fn given_ids_are_the_fields_that_take_a_store_id() {
         let mut ids = Vec::new();
         given_ids(
+            "release",
             &json!({"id": 5, "assets": [{"id": 9}], "comment": {"id": 13}, "app": 3, "bot_id": 11,
                     "labels": [{"id": 1}], "conditions": {"id": 2}, "rules": [{"parameters": {"id": 4}}],
                     "x": {"id": "7"}}),
@@ -288,7 +308,6 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, [("bot_id", 11), ("id", 5), ("id", 9), ("id", 13)]);
     }
-
     #[test]
     fn yaml_and_json_seeds_parse_to_the_same_entries() {
         let yaml = parse(Path::new("s.yaml"), "- kind: user\n  login: a\n  id: 7\n").unwrap();
