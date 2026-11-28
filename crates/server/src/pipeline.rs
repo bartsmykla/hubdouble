@@ -19,9 +19,7 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hubdouble_admin::{Admin, Fault, FaultQuery, LogEntry, Services};
 use hubdouble_auth::{Actor, Target};
 use hubdouble_git::ReadJobs;
-use hubdouble_model::{
-    Account, AccountKind, ApiError, FieldError, Grant, Repo, Requirement, Scope, Timestamp,
-};
+use hubdouble_model::{Account, AccountKind, ApiError, FieldError, Repo, Scope, Timestamp};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Entry, Params, Parts, Query, Reply};
 use hubdouble_store::{Accounts, RepoRedirects, Repos, Tx};
@@ -40,12 +38,6 @@ const ARCHIVED_WRITES: [&str; 7] = [
     "activity/unstar-repo-for-authenticated-user",
 ];
 const RATE_LIMIT: u32 = 5000;
-const REPO_METADATA: Requirement = Requirement {
-    scope: Scope::Repo,
-    any_of: &[Grant::read("metadata")],
-    all_of: &[],
-    scopes: &[],
-};
 const WITHOUT_A_BODY_TO_A_TOKEN: [&str; 4] = [
     "link",
     "x-oauth-scopes",
@@ -349,10 +341,8 @@ impl Inner {
         }
         let resolved = resolve_target(tx, r.params)?;
         let (target, repo) = match &resolved {
-            Resolved::Moved(repo) if hubdouble_auth::can_see(tx, &actor, repo) => {
-                if repo.is_private() {
-                    hubdouble_auth::authorize(tx, &actor, &REPO_METADATA, Target::Repo(repo))?;
-                }
+            Resolved::Moved(repo) => {
+                hubdouble_auth::authorize_redirect(tx, &actor, &r.entry.requirement, repo)?;
                 if matches!(actor, Actor::Anonymous) {
                     hubdouble_auth::authorize_operation(
                         tx,
@@ -364,7 +354,6 @@ impl Inner {
                 }
                 return moved(tx, r, &resolved);
             }
-            Resolved::Moved(_) => return Err(ApiError::not_found()),
             Resolved::Repo(repo) => (Target::Repo(repo), Some(repo)),
             Resolved::Org(org) => (Target::Org(org), None),
             Resolved::None => (Target::None, None),

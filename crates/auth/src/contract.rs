@@ -138,6 +138,22 @@ pub fn authorize_operation(
     crate::check::authorize(tx, actor, req, target, &tx.config().base_url, public_read)
 }
 
+/// Whether an old name of `repo` redirects `actor` for an operation that needs `req`: the actor
+/// reaches the repository by the operation's own rule, and for a private repository passes the
+/// owner org's SSO. The operation's grant is checked at the redirect's target, not here.
+///
+/// # Errors
+///
+/// `404` for an actor that does not reach the repository, and the SSO `403` of [`authorize`].
+pub fn authorize_redirect(
+    tx: &Tx,
+    actor: &Actor,
+    req: &Requirement,
+    repo: &Repo,
+) -> Result<(), ApiError> {
+    crate::check::redirect(tx, actor, req, repo, &tx.config().base_url)
+}
+
 /// Whether the actor is an installation that covers the repository, through its account, its
 /// repository selection and the token's own repository list, and is not suspended.
 #[must_use]

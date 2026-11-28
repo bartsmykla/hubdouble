@@ -153,13 +153,7 @@ fn repo_access(
     base_url: &str,
     operation_public: bool,
 ) -> Result<(), ApiError> {
-    let reaches = match actor {
-        Actor::User { token, user } if webhook_scope(token, req) => {
-            !repo.is_private() || repo_role(tx, user.id, repo).is_some()
-        }
-        _ => can_see(tx, actor, repo),
-    };
-    if !reaches {
+    if !reaches(tx, actor, req, repo) {
         return Err(ApiError::not_found());
     }
     let public_data = public_read(req);
@@ -218,6 +212,31 @@ fn repo_access(
                 Err(user_denied(token, req))
             }
         }
+    }
+}
+
+fn reaches(tx: &Tx, actor: &Actor, req: &Requirement, repo: &Repo) -> bool {
+    match actor {
+        Actor::User { token, user } if webhook_scope(token, req) => {
+            !repo.is_private() || repo_role(tx, user.id, repo).is_some()
+        }
+        _ => can_see(tx, actor, repo),
+    }
+}
+
+pub(crate) fn redirect(
+    tx: &Tx,
+    actor: &Actor,
+    req: &Requirement,
+    repo: &Repo,
+    base_url: &str,
+) -> Result<(), ApiError> {
+    if !reaches(tx, actor, req, repo) {
+        return Err(ApiError::not_found());
+    }
+    match actor {
+        Actor::User { user, .. } if repo.is_private() => sso(tx, user, repo.owner_id, base_url),
+        _ => Ok(()),
     }
 }
 

@@ -8,6 +8,7 @@ use hubdouble_testkit::{Answer, GoGithub, Graphql, TestServer};
 use serde_json::{Value, json};
 
 const ALICE_OAUTH_TOKEN: &str = "gho_alice_without_sso";
+const HOOK_READ_TOKEN: &str = "ghp_alice_hook_read_only";
 
 const FOLLOW_REDIRECTS: &str =
     "https://docs.github.com/rest/guides/best-practices-for-using-the-rest-api#follow-redirects";
@@ -151,6 +152,61 @@ async fn an_old_name_answers_an_anonymous_caller_as_the_current_name_before_it_r
         &bob_old_hooks,
         StatusCode::MOVED_PERMANENTLY,
         &format!("{by_id}/hooks"),
+    );
+}
+
+#[tokio::test]
+async fn an_old_name_redirects_a_hook_scope_token_that_the_current_name_serves() {
+    // Given a renamed private repository of acme and a classic token of alice, an acme admin,
+    // with only `read:repo_hook`
+    let server = server().await;
+    admin(
+        &server,
+        Method::PATCH,
+        "repos/acme/private",
+        Some(&json!({"name": "secret"})),
+    )
+    .await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: HOOK_READ_TOKEN.into(),
+                kind: TokenKind::Personal,
+                user_id: Some(fixture::ALICE_ID),
+                app_id: None,
+                installation_id: None,
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: vec!["read:repo_hook".to_owned()],
+                expires_at: None,
+                revoked: false,
+                owner_seeded: true,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    let alice = GoGithub::new(&server).with_token(HOOK_READ_TOKEN);
+
+    // When she lists the hooks at the current name and at the old name
+    let current = alice.get("repos/acme/secret/hooks").await;
+    let old = alice.get("repos/acme/private/hooks").await;
+
+    // Then the current name serves her and the old name redirects her to it
+    assert_eq!(current.status, StatusCode::OK);
+    assert_redirect(
+        &old,
+        StatusCode::MOVED_PERMANENTLY,
+        &format!(
+            "{}repositories/{}/hooks",
+            alice.base(),
+            fixture::PRIVATE_REPO_ID
+        ),
     );
 }
 
