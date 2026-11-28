@@ -189,7 +189,7 @@ fn repo_access(
         }
         Actor::User { token, user } => {
             if repo.is_private() {
-                sso(tx, token, user, repo.owner_id, base_url)?;
+                sso(tx, user, repo.owner_id, base_url)?;
             }
             user_to_server(token, req, public_read, |app| {
                 app_installation(tx, app, repo)
@@ -255,7 +255,7 @@ fn org_access(
             }
         }
         Actor::User { token, user } => {
-            sso(tx, token, user, org.id, base_url)?;
+            sso(tx, user, org.id, base_url)?;
             user_to_server(token, req, public_read, |app| {
                 tx.table::<Installations>()
                     .of(app, org.id)
@@ -316,16 +316,7 @@ fn user_to_server<'t>(
     }
 }
 
-fn sso(
-    tx: &Tx,
-    token: &Token,
-    user: &Account,
-    org_id: i64,
-    base_url: &str,
-) -> Result<(), ApiError> {
-    if token.kind != TokenKind::User {
-        return Ok(());
-    }
+fn sso(tx: &Tx, user: &Account, org_id: i64, base_url: &str) -> Result<(), ApiError> {
     let Some(org) = tx.table::<Accounts>().get(org_id) else {
         return Ok(());
     };

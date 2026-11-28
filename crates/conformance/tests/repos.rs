@@ -10,7 +10,7 @@ use hubdouble_model::{
 use hubdouble_store::{Issues, Releases, Tokens};
 use hubdouble_testkit::fixture::{
     ALICE_ID, ALICE_TOKEN, APP_ID, APP_PUBLIC_KEY, BOB_TOKEN, CAROL_TOKEN, INSTALLATION_ID, ORG_ID,
-    PRIVATE_REPO_ID, PUBLIC_REPO_ID, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
+    PRIVATE_REPO_ID, PUBLIC_REPO_ID, SSO_ORG_ID, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
 };
 use hubdouble_testkit::{Answer, Delivery, GoGithub, Graphql, TestServer, validate};
 use serde_json::{Value, json};
@@ -155,6 +155,41 @@ async fn a_repository_answers_by_name_and_id_and_a_hidden_one_is_not_found() {
     assert_eq!(anonymous.status, StatusCode::NOT_FOUND);
     assert_eq!(uncovered.status, StatusCode::NOT_FOUND);
     assert_eq!(covered.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_personal_token_reads_a_private_repository_of_an_sso_org_only_after_sso() {
+    // Given a private repository of acme-sso, which enforces SSO, and alice's seeded personal
+    // token, which holds `repo`
+    let server = start(vec![json!({
+        "kind": "repository", "owner": "acme-sso", "name": "vault", "visibility": "private",
+        "files": {"README.md": "# vault\n"}
+    })])
+    .await;
+
+    // When she reads it without an SSO authorization
+    let blocked = alice(&server).get("repos/acme-sso/vault").await;
+
+    // Then
+    assert_eq!(blocked.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        blocked.header("x-github-sso"),
+        format!("required; url={}/orgs/acme-sso/sso", server.base)
+    );
+
+    // When SSO is recorded for her and acme-sso
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| hubdouble_auth::record_sso(tx, ALICE_ID, SSO_ORG_ID))
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    // Then
+    assert_eq!(
+        alice(&server).get("repos/acme-sso/vault").await.status,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

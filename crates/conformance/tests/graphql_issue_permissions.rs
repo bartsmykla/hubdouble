@@ -19,6 +19,10 @@ async fn server() -> TestServer {
                 entry["commits"] = json!([{
                     "branch": "feature", "message": "Add private file", "files": {"private.txt": "data"},
                 }]);
+                entry["collaborators"] = json!([
+                    {"login": fixture::CAROL, "permission": "read"},
+                    {"login": fixture::BOB, "permission": "admin"},
+                ]);
             }
             Some(fixture::INSTALLATION_ID) => {
                 entry["repositories"] = json!([fixture::PUBLIC_REPO, fixture::PRIVATE_REPO]);
@@ -40,6 +44,7 @@ async fn server() -> TestServer {
         .services()
         .store
         .update_quiet(|tx| {
+            hubdouble_auth::record_sso(tx, fixture::ALICE_ID, fixture::ORG_ID)?;
             for (token, kind, user_id, app_id, installation_id, permission) in [
                 (
                     METADATA_ONLY,
@@ -60,7 +65,7 @@ async fn server() -> TestServer {
                 (
                     WITHOUT_SSO,
                     TokenKind::User,
-                    Some(fixture::ALICE_ID),
+                    Some(fixture::BOB_ID),
                     None,
                     None,
                     "metadata",

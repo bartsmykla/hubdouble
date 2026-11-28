@@ -626,31 +626,25 @@ fn a_user_token_reaches_a_private_repository_only_where_its_app_is_installed() {
 }
 
 #[test]
-fn a_user_token_without_sso_gets_403_with_the_sso_link_until_sso_is_recorded() {
-    // Given alice's user token and the SSO-enforced org
+fn a_user_or_personal_token_without_sso_gets_403_with_the_sso_link_until_sso_is_recorded() {
+    // Given alice's user token, her personal token and the SSO-enforced org
     let store = store();
-    let ghu = actor(&store, "ghu_alice");
+    let tokens = [actor(&store, "ghu_alice"), actor(&store, "ghp_alice")];
 
-    // When
-    let org = on_org(&store, &ghu, &ORG_REPOS, SSO_ORG).expect_err("sso");
-    let repo = store
-        .view(|tx| {
-            let repo = tx.table::<Repos>().get(SSO_PRIVATE).cloned().expect("repo");
-            Ok(authorize(tx, &ghu, &READ_CONTENTS, Target::Repo(&repo)))
-        })
-        .expect("view")
-        .expect_err("sso");
+    for token in &tokens {
+        // When
+        let org = on_org(&store, token, &ORG_REPOS, SSO_ORG).expect_err("sso");
+        let repo = on_repo(&store, token, &READ_CONTENTS, SSO_PRIVATE).expect_err("sso");
 
-    // Then
-    for e in [&org, &repo] {
-        assert_eq!(e.status, 403);
-        assert_eq!(
-            header(e, "X-GitHub-SSO"),
-            Some("required; url=http://hubdouble:8000/orgs/sso-org/sso")
-        );
+        // Then
+        for e in [&org, &repo] {
+            assert_eq!(e.status, 403);
+            assert_eq!(
+                header(e, "X-GitHub-SSO"),
+                Some("required; url=http://hubdouble:8000/orgs/sso-org/sso")
+            );
+        }
     }
-    let personal = actor(&store, "ghp_alice");
-    assert_eq!(status(on_org(&store, &personal, &ORG_REPOS, SSO_ORG)), 200);
 
     // When SSO is recorded
     store
@@ -658,11 +652,13 @@ fn a_user_token_without_sso_gets_403_with_the_sso_link_until_sso_is_recorded() {
         .expect("record");
 
     // Then
-    assert_eq!(status(on_org(&store, &ghu, &ORG_REPOS, SSO_ORG)), 200);
-    assert_eq!(
-        status(on_repo(&store, &ghu, &READ_CONTENTS, SSO_PRIVATE)),
-        200
-    );
+    for token in &tokens {
+        assert_eq!(status(on_org(&store, token, &ORG_REPOS, SSO_ORG)), 200);
+        assert_eq!(
+            status(on_repo(&store, token, &READ_CONTENTS, SSO_PRIVATE)),
+            200
+        );
+    }
 }
 
 #[test]
