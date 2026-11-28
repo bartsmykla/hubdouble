@@ -9,7 +9,7 @@ use git2::{DiffBinary, DiffBinaryFile, DiffBinaryKind, DiffDelta, DiffOptions, R
 use hubdouble_model::civil_from_days;
 
 use crate::contract::{Commit, EntryMode, GitError, ObjectId, Signature};
-use crate::diff::{Change, Leaf, renames, text, text_patch};
+use crate::diff::{Change, Leaf, data, renames, text, text_patch};
 use crate::odb::Odb;
 
 const STAT_WIDTH: usize = 72;
@@ -44,13 +44,6 @@ pub(crate) fn abbrev(objects: usize) -> usize {
     usize::try_from(objects.bit_width().max(1).div_ceil(2))
         .unwrap_or(MIN_ABBREV)
         .max(MIN_ABBREV)
-}
-
-fn data(odb: &Odb, (mode, id): Leaf) -> Result<Arc<[u8]>, GitError> {
-    if mode == EntryMode::Submodule {
-        return Ok(Arc::from(format!("Subproject commit {id}\n").into_bytes()));
-    }
-    odb.blob(id)
 }
 
 pub(crate) fn files(odb: &Odb, changes: &[Change]) -> Result<Vec<File>, GitError> {

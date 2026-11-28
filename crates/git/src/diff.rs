@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use imara_diff::{Algorithm, Diff, Hunk, InternedInput};
 
@@ -132,12 +133,15 @@ pub(crate) fn file_diffs(odb: &Odb, changes: &[Change]) -> Result<Vec<FileDiff>,
     Ok(out)
 }
 
-fn content(odb: &Odb, side: Option<Leaf>) -> Result<Option<std::sync::Arc<[u8]>>, GitError> {
-    match side {
-        Some((EntryMode::Submodule, _)) => Ok(None),
-        Some((_, id)) => odb.blob(id).map(Some),
-        None => Ok(Some(std::sync::Arc::from([]))),
+pub(crate) fn data(odb: &Odb, (mode, id): Leaf) -> Result<Arc<[u8]>, GitError> {
+    if mode == EntryMode::Submodule {
+        return Ok(Arc::from(format!("Subproject commit {id}\n").into_bytes()));
     }
+    odb.blob(id)
+}
+
+fn content(odb: &Odb, side: Option<Leaf>) -> Result<Arc<[u8]>, GitError> {
+    side.map_or_else(|| Ok(Arc::from([])), |leaf| data(odb, leaf))
 }
 
 pub(crate) fn text(bytes: &[u8]) -> Option<&str> {
@@ -152,9 +156,7 @@ fn patch(
     old: Option<Leaf>,
     new: Option<Leaf>,
 ) -> Result<(Option<String>, u64, u64), GitError> {
-    let (Some(a), Some(b)) = (content(odb, old)?, content(odb, new)?) else {
-        return Ok((None, 0, 0));
-    };
+    let (a, b) = (content(odb, old)?, content(odb, new)?);
     let (Some(a), Some(b)) = (text(&a), text(&b)) else {
         return Ok((None, 0, 0));
     };

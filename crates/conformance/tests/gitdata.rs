@@ -1138,6 +1138,79 @@ async fn a_merge_into_a_branch_named_like_a_full_ref_moves_only_that_branch() {
     assert_eq!(head(&s, "refs/heads/release"), release);
 }
 
+async fn submodule_commit(client: &GoGithub, parent: &str, at: &str) -> String {
+    let base = client
+        .get(&format!("repos/acme/public/git/commits/{parent}"))
+        .await
+        .json();
+    let tree = client
+        .post(
+            "repos/acme/public/git/trees",
+            &json!({"base_tree": base["tree"]["sha"],
+                    "tree": [{"path": "vendor/lib", "mode": "160000", "type": "commit",
+                              "sha": at}]}),
+        )
+        .await
+        .json();
+    let commit = client
+        .post(
+            "repos/acme/public/git/commits",
+            &json!({"message": "move the submodule", "tree": tree["sha"], "parents": [parent]}),
+        )
+        .await;
+    assert_eq!(commit.status, StatusCode::CREATED, "{}", commit.json());
+    commit.json()["sha"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_commit_lists_a_submodule_change_with_its_subproject_commit_lines() {
+    // Given a commit that adds a submodule and one that moves it to another commit
+    let s = server().await;
+    let client = alice(&s);
+    let main = head(&s, "refs/heads/main").to_string();
+    let (old, new) = (
+        "ce2ed84d6f16fc1919fd6bc32be4fd65b25ae6eb",
+        "b56c4c54483e64aea6146c0bdda085bae6545a1e",
+    );
+    let added = submodule_commit(&client, &main, old).await;
+    let modified = submodule_commit(&client, &added, new).await;
+    // When each commit is read
+    let added = valid(
+        "repos/get-commit",
+        &client
+            .get(&format!("repos/acme/public/commits/{added}"))
+            .await,
+    );
+    let modified = valid(
+        "repos/get-commit",
+        &client
+            .get(&format!("repos/acme/public/commits/{modified}"))
+            .await,
+    );
+    // Then each file entry counts and shows the subproject commit lines, as GitHub does
+    let file = &added["files"][0];
+    assert_eq!(file["filename"], "vendor/lib");
+    assert_eq!(file["status"], "added");
+    assert_eq!(
+        [&file["additions"], &file["deletions"], &file["changes"]],
+        [&json!(1), &json!(0), &json!(1)]
+    );
+    assert_eq!(
+        file["patch"],
+        format!("@@ -0,0 +1 @@\n+Subproject commit {old}")
+    );
+    let file = &modified["files"][0];
+    assert_eq!(file["status"], "modified");
+    assert_eq!(
+        [&file["additions"], &file["deletions"], &file["changes"]],
+        [&json!(1), &json!(1), &json!(2)]
+    );
+    assert_eq!(
+        file["patch"],
+        format!("@@ -1 +1 @@\n-Subproject commit {old}\n+Subproject commit {new}")
+    );
+}
+
 #[tokio::test]
 async fn a_branch_reads_with_its_protection_and_a_missing_one_is_branch_not_found() {
     // Given
