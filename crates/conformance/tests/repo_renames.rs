@@ -146,8 +146,8 @@ async fn an_old_name_answers_an_anonymous_caller_as_the_current_name_before_it_r
 
     // Then the anonymous caller gets the current name's refusal at the old name, as GitHub
     // authorizes an anonymous caller before it redirects, and the readable route still redirects
-    assert!(current_hooks.status.is_client_error());
-    assert_eq!(old_hooks.status, current_hooks.status);
+    assert_eq!(current_hooks.status, StatusCode::NOT_FOUND);
+    assert_eq!(old_hooks.status, StatusCode::NOT_FOUND);
     assert_redirect(
         &old_issues,
         StatusCode::MOVED_PERMANENTLY,
