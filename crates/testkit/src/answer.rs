@@ -349,12 +349,15 @@ pub fn check(x: &Exchange<'_>, registered: &dyn Fn(&str) -> bool) -> Result<Chec
 fn escape_checked(x: &Exchange<'_>, path: &str) -> bool {
     let graphql = matches!(x.method, "GET" | "HEAD" | "POST")
         && (path == "/graphql" || x.path == "/api/graphql");
-    !(graphql
-        || x.path == "/healthz"
-        || x.path == "/readyz"
-        || x.path == "/_hubdouble"
-        || x.path.starts_with("/_hubdouble/")
-        || x.path.starts_with("/_blobs/"))
+    !(graphql || before_the_api(x.path))
+}
+
+fn before_the_api(raw: &str) -> bool {
+    raw == "/healthz"
+        || raw == "/readyz"
+        || raw == "/_hubdouble"
+        || raw.starts_with("/_hubdouble/")
+        || raw.starts_with("/_blobs/")
 }
 
 fn invalid_escape(raw: &str) -> bool {
@@ -815,10 +818,10 @@ fn outside_the_bundle(x: &Exchange<'_>, path: &str) -> Option<Result<Checked, Ve
         .filter(|id| !id.contains('/'));
     let (route, errors) = if path == "/graphql" || x.path == "/api/graphql" {
         (route("/graphql"), Vec::new())
-    } else if path.starts_with("/_hubdouble/") || path == "/healthz" || path == "/readyz" {
-        (route(path), Vec::new())
-    } else if path.starts_with("/_blobs/") {
+    } else if x.path.starts_with("/_blobs/") {
         (route("/_blobs/{id}"), blob(x))
+    } else if before_the_api(x.path) {
+        (route(x.path), Vec::new())
     } else if path.starts_with("/_actions/") {
         (route(path), actions(x, path))
     } else if path.starts_with("/login/") {
@@ -1576,6 +1579,38 @@ mod tests {
         let with_body = exchange("HEAD", "/repositories/1/labels", 200, &h, b"[]");
         // Then the checker refuses it
         assert!(check(&with_body, &yes).is_err());
+    }
+
+    #[test]
+    fn the_server_routes_outside_the_api_match_the_path_as_sent() {
+        // Given the server, which takes health, admin and blob routes before the /api/v3 prefix
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let answer = |path, query| {
+            check(
+                &Exchange {
+                    query,
+                    ..exchange("GET", path, 200, &h, b"{}")
+                },
+                &yes,
+            )
+            .map(|c| c.route)
+        };
+        // When the admin root takes an invalid escape, and those routes come under /api/v3
+        // Then the admin root is outside the bundle, and the prefixed paths are REST paths
+        assert_eq!(
+            answer("/_hubdouble", "x=%GG"),
+            Ok("GET /_hubdouble".to_owned())
+        );
+        assert!(answer("/healthz", "").is_ok());
+        for path in [
+            "/api/v3/healthz",
+            "/api/v3/readyz",
+            "/api/v3/_hubdouble/log",
+            "/api/v3/_blobs/1",
+        ] {
+            assert!(answer(path, "").is_err(), "{path}");
+        }
     }
 
     #[test]
