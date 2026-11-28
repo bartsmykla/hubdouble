@@ -320,6 +320,47 @@ async fn a_repository_id_answers_an_anonymous_app_route_401_whether_or_not_it_ex
         .get(&format!("repositories/{missing}/issues"))
         .await;
     assert_eq!(issues.status, StatusCode::NOT_FOUND);
+
+    // When the App reads the installation at the missing ID, Then it is not found
+    let app = GoGithub::new(&server).with_token(APP_JWT);
+    let answer = app
+        .get(&format!("repositories/{missing}/installation"))
+        .await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_repository_id_answers_a_bad_token_401_whether_or_not_it_exists() {
+    let server = server().await;
+    let bad = GoGithub::new(&server).with_token("ghp_not_a_real_token");
+    let missing = 987_654_321;
+
+    // When a caller with a bad token lists issues at an existing private and a missing ID
+    for id in [fixture::PRIVATE_REPO_ID, missing] {
+        let answer = bad.get(&format!("repositories/{id}/issues")).await;
+
+        // Then both answer 401, so neither tells whether the repository exists
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{id}");
+    }
+
+    // When alice lists issues at the missing ID
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let answer = alice.get(&format!("repositories/{missing}/issues")).await;
+    let log = server.admin(Method::GET, "log", None).await.json();
+
+    // Then it is not found and the log names the operation and alice
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    let path = format!("/repositories/{missing}/issues");
+    let entry = log["entries"]
+        .as_array()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .rfind(|e| e["path"] == json!(path) && e["status"] == json!(404))
+        })
+        .unwrap_or_else(|| panic!("no log entry in {log}"));
+    assert_eq!(entry["operation_id"], json!("issues/list-for-repo"));
+    assert_eq!(entry["actor"], json!(fixture::ALICE));
 }
 
 #[tokio::test]

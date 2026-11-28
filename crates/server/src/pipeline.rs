@@ -205,13 +205,7 @@ impl Inner {
             Some((path, unknown_id)) => (path.as_str(), *unknown_id),
             None => (api_path, false),
         };
-        let route = self.rest.route(&parts.method, api_path).filter(|route| {
-            !unknown_id
-                || route
-                    .entry
-                    .is_some_and(|e| e.requirement.scope == Scope::App)
-        });
-        let Some(route) = route else {
+        let Some(route) = self.rest.route(&parts.method, api_path) else {
             return self.finish(error_call(
                 parts,
                 "",
@@ -229,7 +223,8 @@ impl Inner {
             return self.finish(error_call(parts, operation_id, "core", version, e));
         };
         let query = Query::parse(parts.uri.query().unwrap_or(""));
-        let read = (parts.method == Method::GET || parts.method == Method::HEAD) && !entry.writes;
+        let read = unknown_id
+            || (parts.method == Method::GET || parts.method == Method::HEAD) && !entry.writes;
         let request = RestRequest {
             entry,
             method: &parts.method,
