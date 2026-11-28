@@ -453,6 +453,61 @@ async fn an_internal_root_made_private_keeps_the_forks_under_a_removed_fork() {
 }
 
 #[tokio::test]
+async fn a_public_fork_in_an_internal_network_takes_the_push_rules_of_the_root() {
+    // Given the internal acme/inner with a push ruleset on secrets/**, and a public fork of it
+    let server = start(vec![
+        internal_root(),
+        json!({"kind": "ruleset", "id": 8255, "repository": "acme/inner", "name": "push",
+               "target": "push", "enforcement": "active", "bypass_actors": [],
+               "rules": [{"type": "file_path_restriction",
+                          "parameters": {"restricted_file_paths": ["secrets/**"]}}]}),
+        fork(3201, "alice", "open", "acme/inner", "public"),
+    ])
+    .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+
+    // When the fork's branch rules are read, and a branch of the fork is created at a commit
+    // that adds a secret
+    let rules = alice.get("repos/alice/open/rules/branches/main").await;
+    let file = json!({"path": "secrets/key.txt", "mode": "100644", "type": "blob",
+                      "content": "key\n"});
+    let tree = alice
+        .post("repos/alice/open/git/trees", &json!({"tree": [file]}))
+        .await
+        .json();
+    let commit = alice
+        .post(
+            "repos/alice/open/git/commits",
+            &json!({"message": "add a secret", "tree": tree["sha"], "parents": []}),
+        )
+        .await
+        .json();
+    let created = alice
+        .post(
+            "repos/alice/open/git/refs",
+            &json!({"ref": "refs/heads/secret", "sha": commit["sha"]}),
+        )
+        .await;
+
+    // Then the root's push rule is among the fork's rules, and the write is refused
+    assert_eq!(rules.status, StatusCode::OK, "{:?}", rules.body);
+    let ids: Vec<Value> = rules
+        .json()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| r["ruleset_id"].clone())
+        .collect();
+    assert_eq!(ids, vec![json!(8255)]);
+    assert_eq!(
+        created.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        created.body
+    );
+}
+
+#[tokio::test]
 async fn an_internal_root_made_public_detaches_its_non_public_forks() {
     // Given the internal acme/inner with a public, a private and an internal fork
     let server = start(vec![

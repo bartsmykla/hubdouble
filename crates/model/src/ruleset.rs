@@ -166,17 +166,19 @@ impl Ruleset {
 
     /// Whether the ruleset is an active push ruleset of the repository or of `root`, the
     /// repository at the root of its fork network: GitHub applies a push ruleset to the whole
-    /// network of a private or internal repository, and to no public repository.
+    /// network of a private or internal repository, a public fork in it too, and no public
+    /// repository's own push ruleset.
     #[must_use]
     pub fn applies_to_push(
         &self,
         repo: RulesetRepository<'_>,
         root: RulesetRepository<'_>,
     ) -> bool {
+        let reaches =
+            |target: RulesetRepository<'_>| target.repo.is_private() && self.governs(target);
         self.enforcement == Enforcement::Active
             && self.target == RulesetTarget::Push
-            && repo.repo.is_private()
-            && (self.governs(repo) || self.governs(root))
+            && (reaches(repo) || reaches(root))
     }
 }
 
