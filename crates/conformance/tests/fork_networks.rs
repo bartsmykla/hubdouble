@@ -155,6 +155,62 @@ async fn a_private_root_made_public_makes_each_private_fork_standalone() {
     }
 }
 
+#[tokio::test]
+async fn a_pull_request_from_a_fork_that_leaves_the_network_keeps_its_refs_without_a_head_repo() {
+    // Given a public fork bob/public of acme/public with a pull request from its branch
+    let server = start(vec![json!({
+        "kind": "repository", "id": 3201, "owner": "bob", "name": "public",
+        "fork_of": "acme/public",
+        "commits": [{"branch": "fork-work", "message": "fork change", "files": {"a.txt": "a\n"}}]
+    })])
+    .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let created = alice
+        .post(
+            "repos/acme/public/pulls",
+            &json!({"title": "Fork work", "head": "bob:fork-work", "base": "main"}),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let head = created.json()["head"]["sha"].clone();
+
+    // When acme/public is made private, so bob/public leaves its network, and bob pushes to the
+    // pull request's head branch
+    set_private(&server, "acme/public", true).await;
+    let head_sha = head.as_str().unwrap_or_default();
+    let tree = bob
+        .get(&format!("repos/bob/public/git/commits/{head_sha}"))
+        .await
+        .json()["tree"]["sha"]
+        .clone();
+    let commit = bob
+        .post(
+            "repos/bob/public/git/commits",
+            &json!({"message": "after the split", "tree": tree, "parents": [head_sha]}),
+        )
+        .await;
+    assert_eq!(commit.status, StatusCode::CREATED, "{:?}", commit.body);
+    let pushed = bob
+        .call_json(
+            Method::PATCH,
+            "repos/bob/public/git/refs/heads/fork-work",
+            &json!({"sha": commit.json()["sha"]}),
+        )
+        .await;
+
+    // Then the push succeeds, and the pull request keeps its head SHA and answers no head
+    // repository and no merge, as for a deleted fork
+    assert_eq!(pushed.status, StatusCode::OK, "{:?}", pushed.body);
+    let pull = alice.get("repos/acme/public/pulls/1").await.json();
+    assert_eq!(pull["head"]["sha"], head);
+    assert_eq!(pull["head"]["repo"], Value::Null);
+    let merge = alice
+        .call_json(Method::PUT, "repos/acme/public/pulls/1/merge", &json!({}))
+        .await;
+    assert_eq!(merge.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
 async fn source(client: &GoGithub, full_name: &str) -> Value {
     client.get(&format!("repos/{full_name}")).await.json()["source"]["full_name"].clone()
 }

@@ -3,8 +3,8 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use hubdouble_model::{ApiError, Clock, Event, Repo, SystemClock, Timestamp};
-use hubdouble_store::{Accounts, Repos, Store, StoreBuilder, Tx, TxMut};
+use hubdouble_model::{ApiError, Clock, Event, Issue, Repo, SystemClock, Timestamp};
+use hubdouble_store::{Accounts, Issues, Repos, Store, StoreBuilder, Tx, TxMut};
 use parking_lot::{Mutex, RwLock};
 use serde::{Serialize, Serializer};
 
@@ -554,6 +554,11 @@ impl Git {
             .cloned()
             .collect();
         leaving.sort_by_key(|r| (r.created_at, r.id));
+        let members: Vec<i64> = repos
+            .iter()
+            .filter(|r| repos.root(r.id) == repo)
+            .map(|r| r.id)
+            .collect();
         let upstream = private.then(|| leaving.first().map(|r| r.id)).flatten();
         let odb = self.odb(tx, repo);
         for fork in leaving {
@@ -565,7 +570,7 @@ impl Git {
             }
             tx.table_mut::<Repos>().replace(moved)?;
         }
-        Ok(())
+        detach_pull_heads(tx, &members)
     }
 
     /// The ref's own target, not peeled. Takes a full name (`refs/heads/main`), a short one
@@ -1168,4 +1173,24 @@ impl Git {
 
 fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+fn detach_pull_heads(tx: &mut TxMut<'_>, members: &[i64]) -> Result<(), ApiError> {
+    let repos = tx.table::<Repos>();
+    let detached: Vec<Issue> = members
+        .iter()
+        .flat_map(|head| tx.table::<Issues>().pulls_with_head_repo(*head))
+        .filter(|issue| {
+            let head = issue.pull.as_ref().and_then(|p| p.head.repo_id);
+            head.is_some_and(|head| repos.root(head) != repos.root(issue.repo_id))
+        })
+        .map(|issue| Issue::clone(issue))
+        .collect();
+    for mut issue in detached {
+        if let Some(pull) = issue.pull.as_mut() {
+            pull.head.repo_id = None;
+        }
+        tx.table_mut::<Issues>().replace(issue)?;
+    }
+    Ok(())
 }

@@ -26,8 +26,8 @@ pub(crate) static OPENAPI: LazyLock<OpenApi> = LazyLock::new(|| {
         .unwrap_or_else(|e| panic!("read {OPENAPI_PATH}: {e}"));
     let doc: Value =
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse the OpenAPI bundle: {e}"));
-    let components =
-        json!({ "components": convert(doc.get("components").cloned().unwrap_or_default()) });
+    let components = allow_deleted_head_repo(doc.get("components").cloned().unwrap_or_default());
+    let components = json!({ "components": convert(components) });
     let registry = Registry::new()
         .draft(Draft::Draft4)
         .retrieve_known_draft_meta_schemas(false)
@@ -36,6 +36,17 @@ pub(crate) static OPENAPI: LazyLock<OpenApi> = LazyLock::new(|| {
         .unwrap_or_else(|e| panic!("index the OpenAPI schemas: {e}"));
     OpenApi { doc, registry }
 });
+
+fn allow_deleted_head_repo(mut components: Value) -> Value {
+    for pull in ["pull-request", "pull-request-simple"] {
+        let pointer = format!("/schemas/{pull}/properties/head/properties/repo");
+        let repo = components
+            .pointer_mut(&pointer)
+            .unwrap_or_else(|| panic!("the OpenAPI bundle has no {pointer}"));
+        *repo = json!({ "allOf": [repo.take()], "nullable": true });
+    }
+    components
+}
 
 fn allow_newer_fields(mut schema: Value) -> Value {
     let newer = [
