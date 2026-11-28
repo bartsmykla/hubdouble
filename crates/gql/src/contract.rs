@@ -212,7 +212,9 @@ impl Ctx<'_> {
     ///
     /// # Errors
     ///
-    /// `NOT_FOUND` for an object the actor cannot see or that does not exist.
+    /// `NOT_FOUND` for an object the actor cannot see or that does not exist, `FORBIDDEN` for a
+    /// private repository of an org that enforces SSO when a user or personal token lacks the
+    /// user's SSO for that org.
     pub fn load(&self, t: Target<'_>) -> Result<Resolved, GqlError> {
         crate::load::load(self, t)
     }
@@ -248,7 +250,8 @@ impl MutCtx<'_> {
     ///
     /// # Errors
     ///
-    /// `NOT_FOUND` for an object the actor cannot see or that does not exist.
+    /// As [`Ctx::load`]: `NOT_FOUND` for an object the actor cannot see or that does not exist,
+    /// `FORBIDDEN` for a private repository of an SSO org without the user's SSO.
     pub fn load(&self, t: Target<'_>) -> Result<Resolved, GqlError> {
         self.ctx().load(t)
     }

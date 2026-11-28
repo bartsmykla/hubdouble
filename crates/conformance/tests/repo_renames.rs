@@ -421,7 +421,10 @@ async fn an_old_name_of_a_private_repository_asks_for_org_sso_before_it_redirect
         })
         .unwrap_or_else(|error| panic!("{error}"));
     let alice = GoGithub::new(&server).with_token(ALICE_OAUTH_TOKEN);
+    let graphql = Graphql::new(GoGithub::new(&server).with_token(ALICE_OAUTH_TOKEN));
     let old_names = ["repos/acme/private", "networks/acme/private/events"];
+    let by_name =
+        "query($name: String!) { repository(owner: \"acme\", name: $name) { nameWithOwner } }";
 
     // When she reads the current name and the old names
     let current = alice.get("repos/acme/secret").await;
@@ -437,6 +440,13 @@ async fn an_old_name_of_a_private_repository_asks_for_org_sso_before_it_redirect
         assert!(!answer.headers.contains_key("location"));
     }
 
+    // Then GraphQL answers FORBIDDEN at the current and the old name
+    for name in ["secret", "private"] {
+        let answer = graphql.query(by_name, &json!({"name": name})).await.json();
+        assert_eq!(answer["data"]["repository"], Value::Null, "{answer}");
+        assert_eq!(answer["errors"][0]["type"], "FORBIDDEN", "{answer}");
+    }
+
     // When the token is authorized for acme's SSO
     store
         .update(|tx| hubdouble_auth::record_sso(tx, fixture::ALICE_ID, fixture::ORG_ID))
@@ -448,6 +458,13 @@ async fn an_old_name_of_a_private_repository_asks_for_org_sso_before_it_redirect
             alice.get(path).await.status,
             StatusCode::MOVED_PERMANENTLY,
             "{path}"
+        );
+    }
+    for name in ["secret", "private"] {
+        let answer = graphql.query(by_name, &json!({"name": name})).await.json();
+        assert_eq!(
+            answer["data"]["repository"]["nameWithOwner"], "acme/secret",
+            "{answer}"
         );
     }
 }
