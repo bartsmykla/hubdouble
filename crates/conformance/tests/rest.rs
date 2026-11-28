@@ -313,9 +313,13 @@ async fn an_organizations_route_by_name_answers_as_written_next_to_the_id_alias(
 
     // When
     let usage = alice.get("organizations/acme/settings/billing/usage").await;
+    let usage_by_id = alice
+        .get(&format!("organizations/{ORG_ID}/settings/billing/usage"))
+        .await;
 
     // Then
     assert_eq!(usage.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(usage_by_id.status, StatusCode::NOT_IMPLEMENTED);
 }
 
 fn rel_queries(client: &GoGithub, answer: &Answer) -> Vec<(String, String)> {

@@ -313,9 +313,8 @@ pub fn check(x: &Exchange<'_>, registered: &dyn Fn(&str) -> bool) -> Result<Chec
             status,
         });
     }
-    let canonical = by_id_alias(path);
-    let resolved = canonical.as_deref().unwrap_or(path);
-    let op = resolve_operation(x.method, resolved)
+    let op = resolve_operation(x.method, path)
+        .or_else(|| resolve_operation(x.method, &by_id_alias(path)?))
         .ok_or_else(|| vec![format!("{} {path} resolves to no operation", x.method)])?;
     check_operation(x, op, registered).map(|status| Checked {
         route: format!("{} {}", x.method, op.template),
