@@ -295,20 +295,23 @@ pub fn api_path(path: &str) -> &str {
 ///   it; any other `Link` URL keeps the request path. A by-ID segment the server refuses (not
 ///   digits, past `i64`, or a sign except the `+` of `GET /repositories/{repository_id}`)
 ///   takes no answer below `400`, and any error is checked as at a known ID.
-/// - A REST path or query with a `%` that two hex digits do not follow (RFC 3986 section 2.1)
+/// - A path or query with a `%` that two hex digits do not follow (RFC 3986 section 2.1)
 ///   takes only GitHub's invalid-request `400`, before the API version, the body and the
-///   route (live `GET /zen%ZZ` with `X-GitHub-Api-Version: 2019-01-01`, 2026-11-28).
+///   route (live `GET /zen%ZZ` with `X-GitHub-Api-Version: 2019-01-01`, 2026-11-28), at
+///   every path but GraphQL `GET`, `HEAD` and `POST`, `/_hubdouble`, `/healthz`, `/readyz`
+///   and `/_blobs/`. `/login/` takes the same API answer, where github.com answers an empty
+///   `400`.
 ///
 /// # Errors
 ///
 /// Every way the answer differs from GitHub's docs.
 pub fn check(x: &Exchange<'_>, registered: &dyn Fn(&str) -> bool) -> Result<Checked, Vec<String>> {
     let path = api_path(x.path);
+    if escape_checked(x, path) && (invalid_escape(path) || invalid_escape(x.query)) {
+        return invalid_request(x, path);
+    }
     if let Some(result) = outside_the_bundle(x, path) {
         return result;
-    }
-    if invalid_escape(path) || invalid_escape(x.query) {
-        return invalid_request(x, path);
     }
     let lookup = |path: &str| match ALIASED_ROUTES
         .iter()
@@ -335,6 +338,17 @@ pub fn check(x: &Exchange<'_>, registered: &dyn Fn(&str) -> bool) -> Result<Chec
         )]);
     }
     check_operation(x, op, registered).map(|status| Checked { route, status })
+}
+
+fn escape_checked(x: &Exchange<'_>, path: &str) -> bool {
+    let graphql = matches!(x.method, "GET" | "HEAD" | "POST")
+        && (path == "/graphql" || x.path == "/api/graphql");
+    !(graphql
+        || x.path == "/healthz"
+        || x.path == "/readyz"
+        || x.path == "/_hubdouble"
+        || x.path.starts_with("/_hubdouble/")
+        || x.path.starts_with("/_blobs/"))
 }
 
 fn invalid_escape(raw: &str) -> bool {
@@ -1471,5 +1485,34 @@ mod tests {
         assert!(labels("/repos/o/r/labels", "q=%GG", 200, b"[]").is_err());
         assert!(labels("/repos/o/r/labels", "q=%", 200, b"[]").is_err());
         assert!(labels("/repos/o/r/labels", "q=%41", 200, b"[]").is_ok());
+    }
+
+    #[test]
+    fn an_invalid_escape_outside_the_bundle_takes_only_the_invalid_request() {
+        // Given the server's invalid-request 400 and the paths it does not check for escapes
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let invalid = br#"{"message":"You have sent an invalid request. Please do not send this request again.","documentation_url":"https://developer.github.com/v3/","status":"400"}"#;
+        let answer = |method, path, query, status, body| {
+            check(
+                &Exchange {
+                    query,
+                    ..exchange(method, path, status, &h, body)
+                },
+                &yes,
+            )
+        };
+        // When a path outside the bundle has an invalid escape in its query
+        // Then only the invalid-request 400 passes, where the server checks escapes
+        let token = "/_actions/token";
+        assert!(answer("GET", token, "audience=%GG", 200, br#"{"value":"v"}"#).is_err());
+        assert!(answer("GET", token, "audience=%GG", 400, invalid).is_ok());
+        let authorize = "/login/oauth/authorize";
+        assert!(answer("GET", authorize, "state=%GG", 302, b"").is_err());
+        assert!(answer("GET", authorize, "state=%GG", 400, invalid).is_ok());
+        assert!(answer("GET", "/orgs/o/sso", "x=%GG", 302, b"").is_err());
+        assert!(answer("PUT", "/graphql", "x=%GG", 404, b"{}").is_err());
+        assert!(answer("POST", "/graphql", "x=%GG", 200, b"{}").is_ok());
+        assert!(answer("GET", "/_hubdouble/log", "after=%GG", 200, b"{}").is_ok());
     }
 }
