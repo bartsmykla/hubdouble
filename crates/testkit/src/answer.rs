@@ -552,6 +552,14 @@ fn check_operation(
         errors.push(format!("{}: x-ratelimit-remaining is 0", op.id));
     }
     errors.extend(link_errors(x, op.id));
+    if (200..300).contains(&x.status)
+        && unsupported_accept(op.id, header(x.request_headers, "accept"))
+    {
+        errors.push(format!(
+            "{}: {} where GitHub answers 415 to that Accept",
+            op.id, x.status
+        ));
+    }
     let doc = &OPENAPI.doc;
     let responses = op.op.get("responses");
     let documented = responses
@@ -584,6 +592,21 @@ fn check_operation(
     } else {
         Err(errors)
     }
+}
+
+fn unsupported_accept(id: &str, asked: &str) -> bool {
+    let served = |range: &str| {
+        let is = |media: &str| range.eq_ignore_ascii_case(media);
+        range
+            .get(..22)
+            .is_some_and(|p| p.eq_ignore_ascii_case("application/vnd.github"))
+            || ["application/json", "text/*", "application/*", "*/*"]
+                .into_iter()
+                .any(is)
+            || id == "repos/get-release-asset" && is("application/octet-stream")
+    };
+    let ranges = || asked.split(',').map(media_type).filter(|r| !r.is_empty());
+    ranges().next().is_some() && !ranges().any(served)
 }
 
 fn version_error(x: &Exchange<'_>, id: &str) -> Option<String> {
@@ -1694,12 +1717,23 @@ mod tests {
         let pull_body = serde_json::to_vec(&pull_request).unwrap();
         let repo_body = documented_repository();
         assert_eq!(answer_with(pull, 200, json, json, &pull_body), Ok(()));
-        // Then the checker refuses the first, and takes GitHub's JSON fallback for the second
+        // Then the checker refuses both, as GitHub answers 415 to the second
         assert!(answer_with(pull, 200, diff, json, &pull_body).is_err());
-        assert_eq!(
-            answer_with(repo, 200, "text/html", json, &repo_body),
-            Ok(())
-        );
+        assert!(answer_with(repo, 200, "text/html", json, &repo_body).is_err());
+        // When the same JSON answers an Accept of a range that plan section 4.7 serves
+        // Then the checker takes it
+        for accept in [
+            "TEXT/*",
+            "application/*",
+            "text/html, */*",
+            "application/vnd.github+json",
+        ] {
+            assert_eq!(
+                answer_with(repo, 200, accept, json, &repo_body),
+                Ok(()),
+                "{accept}"
+            );
+        }
         // When an error answers in a media type that Accept names, with a valid error body
         let forbidden =
             br#"{"message":"m","documentation_url":"https://docs.github.com","status":"403"}"#;
