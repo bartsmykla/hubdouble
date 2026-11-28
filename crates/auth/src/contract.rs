@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use http::HeaderMap;
 use hubdouble_model::{
-    Account, ApiError, App, Clock, Installation, Repo, Requirement, Token, TokenKind,
+    Account, ApiError, App, Clock, Installation, Repo, RepositorySelection, Requirement, Token,
+    TokenKind,
 };
 use hubdouble_store::Tx;
 
@@ -177,6 +178,15 @@ pub fn installation_covers(actor: &Actor, repo: &Repo) -> bool {
         } => crate::check::covers(installation, Some(token), repo),
         _ => false,
     }
+}
+
+/// Whether the installation's account owns the repository and its repository selection holds
+/// it, whatever its suspension and any token's own repository list.
+#[must_use]
+pub fn installation_selects(installation: &Installation, repo: &Repo) -> bool {
+    installation.account_id == repo.owner_id
+        && (installation.repository_selection == RepositorySelection::All
+            || installation.repo_ids.contains(&repo.id))
 }
 
 /// Refuses a token of a family that GitHub's docs do not list for the operation: an installation

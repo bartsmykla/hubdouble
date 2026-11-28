@@ -2,11 +2,11 @@ use std::fmt::Write as _;
 
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, Grant, Installation, MembershipState, OrgRole, Repo,
-    RepoRole, RepositorySelection, Requirement, Scope, Token, TokenKind, Visibility,
+    RepoRole, Requirement, Scope, Token, TokenKind, Visibility,
 };
 use hubdouble_store::{Accounts, Installations, Memberships, Repos, Teams, Tx};
 
-use crate::contract::{Actor, Target};
+use crate::contract::{Actor, Target, installation_selects};
 use crate::requirement::PUBLIC_READ_PERMISSIONS;
 use crate::sso::has_sso;
 
@@ -223,10 +223,7 @@ fn reaches(tx: &Tx, actor: &Actor, req: &Requirement, repo: &Repo) -> bool {
                 || tx
                     .table::<Installations>()
                     .of(app.id, repo.owner_id)
-                    .is_some_and(|i| {
-                        i.repository_selection == RepositorySelection::All
-                            || i.repo_ids.contains(&repo.id)
-                    })
+                    .is_some_and(|i| installation_selects(i, repo))
         }
         _ => can_see(tx, actor, repo),
     }
@@ -377,9 +374,7 @@ fn app_installation<'t>(tx: &'t Tx, app_id: i64, repo: &Repo) -> Option<&'t Inst
 
 pub(crate) fn covers(installation: &Installation, token: Option<&Token>, repo: &Repo) -> bool {
     installation.suspended_at.is_none()
-        && installation.account_id == repo.owner_id
-        && (installation.repository_selection == RepositorySelection::All
-            || installation.repo_ids.contains(&repo.id))
+        && installation_selects(installation, repo)
         && token
             .and_then(|t| t.repo_ids.as_ref())
             .is_none_or(|ids| ids.contains(&repo.id))
