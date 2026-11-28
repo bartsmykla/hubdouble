@@ -81,14 +81,22 @@ pub(crate) fn renames(changes: &[Change]) -> HashMap<usize, usize> {
     let mut renamed_from: HashMap<usize, usize> = HashMap::new();
     for (i, c) in changes.iter().enumerate() {
         if let (None, Some((mode, id))) = (c.old, c.new)
-            && let Some(from) = removed
-                .get_mut(&(kind(mode), id))
-                .and_then(|v| (!v.is_empty()).then(|| v.remove(0)))
+            && let Some(candidates) = removed.get_mut(&(kind(mode), id))
+            && !candidates.is_empty()
         {
+            let pick = candidates
+                .iter()
+                .position(|&r| basename(&changes[r].path) == basename(&c.path))
+                .unwrap_or(0);
+            let from = candidates.remove(pick);
             renamed_from.insert(i, from);
         }
     }
     renamed_from
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 pub(crate) fn file_diffs(odb: &Odb, changes: &[Change]) -> Result<Vec<FileDiff>, GitError> {

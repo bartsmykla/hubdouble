@@ -1444,6 +1444,71 @@ async fn a_removed_file_and_an_added_symlink_with_one_blob_are_not_a_rename() {
     assert_eq!(std::str::from_utf8(&diff.body).unwrap(), KIND_RENAME_DIFF);
 }
 
+const BASENAME_RENAME_DIFF: &str = "diff --git a/a/notes.txt b/a/notes.txt
+deleted file mode 100644
+index 01e6138..0000000
+--- a/a/notes.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-same content
+diff --git a/b/x.txt b/c/x.txt
+similarity index 100%
+rename from b/x.txt
+rename to c/x.txt
+";
+
+#[tokio::test]
+async fn an_exact_rename_takes_the_removed_file_of_the_same_basename() {
+    // Given files a/notes.txt and b/x.txt of one content, and a commit that removes both and
+    // adds c/x.txt with that content
+    let s = server().await;
+    let client = alice(&s);
+    let main = head(&s, "refs/heads/main").to_string();
+    let before = tree_commit(
+        &client,
+        &main,
+        &json!([{"path": "a/notes.txt", "mode": "100644", "type": "blob", "content": "same content\n"},
+                {"path": "b/x.txt", "mode": "100644", "type": "blob", "content": "same content\n"}]),
+    )
+    .await;
+    let changed = tree_commit(
+        &client,
+        &before,
+        &json!([{"path": "a/notes.txt", "mode": "100644", "type": "blob", "sha": null},
+                {"path": "b/x.txt", "mode": "100644", "type": "blob", "sha": null},
+                {"path": "c/x.txt", "mode": "100644", "type": "blob", "content": "same content\n"}]),
+    )
+    .await;
+    // When the commit is read as JSON and as a diff
+    let commit = format!("repos/acme/public/commits/{changed}");
+    let read = valid("repos/get-commit", &client.get(&commit).await);
+    let diff = get_with(
+        &client,
+        &commit,
+        &[("accept", "application/vnd.github.diff")],
+    )
+    .await;
+    // Then c/x.txt is renamed from b/x.txt and a/notes.txt is removed, as git diff -M prefers
+    // a source of the same basename among identical candidates
+    let entries: Vec<Value> = read["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| json!([f["filename"], f["status"], f["previous_filename"]]))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            json!(["a/notes.txt", "removed", null]),
+            json!(["c/x.txt", "renamed", "b/x.txt"]),
+        ]
+    );
+    assert_eq!(
+        std::str::from_utf8(&diff.body).unwrap(),
+        BASENAME_RENAME_DIFF
+    );
+}
+
 fn entry_links(entry: &Value) -> [String; 3] {
     ["blob_url", "raw_url", "contents_url"].map(|k| entry[k].as_str().unwrap().to_owned())
 }
