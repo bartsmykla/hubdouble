@@ -533,11 +533,12 @@ impl Git {
     }
 
     /// Splits the network of the root `repo` after its visibility changed, as GitHub does.
-    /// Made private, its public direct forks leave: the oldest becomes the upstream of a new
-    /// network that the others fork. Made public, each private direct fork becomes a standalone
-    /// repository with a network of its own. Each new network starts with a copy of every
-    /// object the old one holds, and later writes on either side stay on that side. Deeper
-    /// forks follow their parent. A fork or a repository with no leaving forks changes nothing.
+    /// Made private, its public forks at any depth leave: the oldest becomes the upstream of a
+    /// new network that the others fork. Made public, each private fork at any depth becomes a
+    /// standalone repository with a network of its own. Each new network starts with a copy of
+    /// every object the old one holds, and later writes on either side stay on that side. A
+    /// leaving fork keeps its own forks. A fork or a repository with no leaving forks changes
+    /// nothing.
     ///
     /// # Errors
     ///
@@ -548,11 +549,17 @@ impl Git {
             return Ok(());
         };
         let private = root.is_private();
-        let mut leaving: Vec<Arc<Repo>> = repos
-            .iter()
-            .filter(|r| r.fork_of == Some(repo) && r.is_private() != private)
-            .cloned()
-            .collect();
+        let mut leaving: Vec<Arc<Repo>> = Vec::new();
+        let mut staying = vec![repo];
+        while let Some(parent) = staying.pop() {
+            for fork in repos.iter().filter(|r| r.fork_of == Some(parent)) {
+                if fork.is_private() == private {
+                    staying.push(fork.id);
+                } else {
+                    leaving.push(fork.clone());
+                }
+            }
+        }
         leaving.sort_by_key(|r| (r.created_at, r.id));
         let members: Vec<i64> = repos
             .iter()

@@ -453,6 +453,72 @@ async fn an_internal_root_made_private_keeps_the_forks_under_a_removed_fork() {
 }
 
 #[tokio::test]
+async fn a_root_made_private_moves_the_public_forks_under_its_non_public_forks() {
+    for (root, root_entry, (owner, name), kept_visibility, edit_body) in [
+        (
+            "acme/public",
+            None,
+            ("alice", "hidden"),
+            "private",
+            json!({"private": true}),
+        ),
+        (
+            "acme/inner",
+            Some(internal_root()),
+            ("acme", "inner-copy"),
+            "internal",
+            json!({"visibility": "private"}),
+        ),
+    ] {
+        // Given a non-public fork of the root, a public fork of bob under it with a public fork
+        // of carol under that, and a public direct fork of alice
+        let kept_name = format!("{owner}/{name}");
+        let mut entries: Vec<Value> = root_entry.into_iter().collect();
+        entries.extend([
+            fork(3201, owner, name, root, kept_visibility),
+            fork(3202, "bob", "open", &kept_name, "public"),
+            fork(3203, "carol", "open", "bob/open", "public"),
+            fork(3204, "alice", "older", root, "public"),
+        ]);
+        let server = start(entries).await;
+        let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+        assert_eq!(
+            visibility(&alice, &kept_name).await,
+            json!(kept_visibility),
+            "{root}"
+        );
+
+        // When the root is made private
+        edit(&server, root, edit_body).await;
+
+        // Then every public fork joins one public network whose upstream is the oldest, each
+        // keeps its own forks, and the non-public fork stays a private fork of the root
+        for (name, want) in [
+            ("bob/open", (json!(false), Value::Null)),
+            ("carol/open", (json!(true), json!("bob/open"))),
+            ("alice/older", (json!(true), json!("bob/open"))),
+        ] {
+            assert_eq!(lineage(&alice, name).await, want, "{root}: {name}");
+            assert_eq!(
+                visibility(&alice, name).await,
+                json!("public"),
+                "{root}: {name}"
+            );
+        }
+        assert_eq!(
+            lineage(&alice, &kept_name).await,
+            (json!(true), json!(root)),
+            "{root}"
+        );
+        assert_eq!(
+            visibility(&alice, &kept_name).await,
+            json!("private"),
+            "{root}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_public_fork_in_an_internal_network_takes_the_push_rules_of_the_root() {
     // Given the internal acme/inner with a push ruleset on secrets/**, and a public fork of it
     let server = start(vec![
