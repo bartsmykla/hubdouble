@@ -306,6 +306,16 @@ pub fn check(x: &Exchange<'_>, registered: &dyn Fn(&str) -> bool) -> Result<Chec
         .iter()
         .find(|(method, route, _)| x.method == *method && segments_eq(path, route))
     {
+        Some((method, route, _))
+            if route.starts_with("/organizations/")
+                && x.status != 404
+                && path.split('/').nth(2).and_then(by_id).is_none() =>
+        {
+            Some(Err(vec![format!(
+                "{method} {route} answered {} at an org ID the server refuses",
+                x.status
+            )]))
+        }
         Some((method, route, alias)) => Some(
             resolve_operation(method, alias)
                 .map(|op| (format!("{method} {route}"), op))
@@ -334,13 +344,20 @@ const ALIASED_ROUTES: [(&str, &str, &str); 3] = [
     ),
 ];
 
+fn by_id(raw: &str) -> Option<i64> {
+    let id = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .ok()?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok()
+}
+
 fn by_id_alias(path: &str) -> Option<String> {
     let numbered = |prefix: &str| {
         let (id, tail) = path.strip_prefix(prefix)?.split_once('/')?;
-        let id = percent_encoding::percent_decode_str(id)
-            .decode_utf8()
-            .ok()?;
-        (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(tail)
+        by_id(id).map(|_| tail)
     };
     numbered("/repositories/")
         .map(|tail| format!("/repos/o/r/{tail}"))
@@ -1223,5 +1240,48 @@ mod tests {
             .is_err()
         );
         assert!(check(&exchange("GET", "/orgs/o/repos", 200, &by_id, b"[]"), &yes).is_err());
+    }
+
+    #[test]
+    fn a_by_id_path_the_server_refuses_takes_no_success_answer() {
+        // Given IDs the server refuses: a sign before an org ID and a run of digits past i64
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let not_found = br#"{"message":"Not Found","documentation_url":"https://docs.github.com/rest/orgs/members#check-public-organization-membership-for-a-user","status":"404"}"#;
+        let member = |path| check(&exchange("GET", path, 204, &h, b""), &yes);
+        // When each answers a success, and the signed org ID answers 404
+        let encoded_sign = member("/organizations/%2B9919/public_members/aashah");
+        let sign = member("/organizations/+9919/public_members/aashah");
+        let too_big = check(
+            &exchange(
+                "GET",
+                "/repositories/9223372036854775808/labels",
+                200,
+                &h,
+                b"[]",
+            ),
+            &yes,
+        );
+        let refused = check(
+            &exchange(
+                "GET",
+                "/organizations/%2B9919/public_members/aashah",
+                404,
+                &h,
+                not_found,
+            ),
+            &yes,
+        );
+        let repository = check(
+            &exchange("GET", "/repositories/+1296269", 404, &h, not_found),
+            &yes,
+        );
+        // Then only the 404 passes, the digits pass, and the bare repository route keeps its sign
+        assert!(encoded_sign.is_err(), "{encoded_sign:?}");
+        assert!(sign.is_err(), "{sign:?}");
+        assert!(too_big.is_err(), "{too_big:?}");
+        assert!(refused.is_ok(), "{refused:?}");
+        assert!(repository.is_ok(), "{repository:?}");
+        assert!(member("/organizations/%399919/public_members/aashah").is_ok());
     }
 }
