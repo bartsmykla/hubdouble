@@ -275,6 +275,29 @@ async fn an_old_name_answers_the_repository_installation_as_the_current_name() {
 }
 
 #[tokio::test]
+async fn a_repository_id_answers_an_anonymous_app_route_401_whether_or_not_it_exists() {
+    let server = server().await;
+    let anonymous = GoGithub::new(&server);
+    let missing = 987_654_321;
+
+    // When an anonymous caller reads the installation at an existing and a missing ID
+    for id in [fixture::PRIVATE_REPO_ID, missing] {
+        let answer = anonymous
+            .get(&format!("repositories/{id}/installation"))
+            .await;
+
+        // Then both answer 401, so neither tells whether the repository exists
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{id}");
+    }
+
+    // When it reads a route that is not an App route at the missing ID, Then it is not found
+    let issues = anonymous
+        .get(&format!("repositories/{missing}/issues"))
+        .await;
+    assert_eq!(issues.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn an_old_name_of_a_deleted_repository_answers_not_found() {
     let server = server().await;
     let client = GoGithub::new(&server).with_token(ALICE_TOKEN);

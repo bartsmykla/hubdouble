@@ -201,8 +201,17 @@ impl Inner {
             Ok(canonical) => canonical,
             Err(e) => return self.finish(error_call(parts, "", "core", version, e)),
         };
-        let api_path = canonical.as_deref().unwrap_or(api_path);
-        let Some(route) = self.rest.route(&parts.method, api_path) else {
+        let (api_path, unknown_id) = match &canonical {
+            Some((path, unknown_id)) => (path.as_str(), *unknown_id),
+            None => (api_path, false),
+        };
+        let route = self.rest.route(&parts.method, api_path).filter(|route| {
+            !unknown_id
+                || route
+                    .entry
+                    .is_some_and(|e| e.requirement.scope == Scope::App)
+        });
+        let Some(route) = route else {
             return self.finish(error_call(
                 parts,
                 "",
@@ -231,6 +240,7 @@ impl Inner {
             headers: &parts.headers,
             body,
             urls,
+            unknown_id,
         };
         let mut who = Who::default();
         let store = &self.services.store;
@@ -257,7 +267,7 @@ impl Inner {
         })
     }
 
-    fn canonical_path(&self, api_path: &str) -> Result<Option<String>, ApiError> {
+    fn canonical_path(&self, api_path: &str) -> Result<Option<(String, bool)>, ApiError> {
         let (alias, rest) = if let Some(rest) = api_path.strip_prefix("/repositories/") {
             (Alias::Repo, rest)
         } else if let Some(rest) = api_path.strip_prefix("/organizations/") {
@@ -272,25 +282,21 @@ impl Inner {
         self.services.store.view(|tx| {
             let accounts = tx.table::<Accounts>();
             let path = match alias {
-                Alias::Repo => {
-                    let repo = tx
-                        .table::<Repos>()
-                        .get(id)
-                        .ok_or_else(ApiError::not_found)?;
-                    let owner = accounts
-                        .get(repo.owner_id)
-                        .ok_or_else(ApiError::not_found)?;
-                    format!("/repos/{}/{}/{tail}", owner.login, repo.name)
-                }
-                Alias::Org => {
-                    let org = accounts
-                        .get(id)
-                        .filter(|a| a.kind == AccountKind::Organization)
-                        .ok_or_else(ApiError::not_found)?;
-                    format!("/orgs/{}/{tail}", org.login)
-                }
+                Alias::Repo => tx
+                    .table::<Repos>()
+                    .get(id)
+                    .and_then(|repo| Some((accounts.get(repo.owner_id)?, repo)))
+                    .map(|(owner, repo)| format!("/repos/{}/{}/{tail}", owner.login, repo.name)),
+                Alias::Org => accounts
+                    .get(id)
+                    .filter(|a| a.kind == AccountKind::Organization)
+                    .map(|org| format!("/orgs/{}/{tail}", org.login)),
             };
-            Ok(Some(path))
+            Ok(Some(match (path, alias) {
+                (Some(path), _) => (path, false),
+                (None, Alias::Repo) => (format!("/repos/-/-/{tail}"), true),
+                (None, Alias::Org) => (format!("/orgs/-/{tail}"), true),
+            }))
         })
     }
 
@@ -341,6 +347,9 @@ impl Inner {
         }
         if r.entry.requirement.scope == Scope::App {
             hubdouble_auth::authorize(tx, &actor, &r.entry.requirement, Target::None)?;
+        }
+        if r.unknown_id {
+            return Err(ApiError::not_found());
         }
         let resolved = resolve_target(tx, r.params)?;
         let (target, repo) = match &resolved {
@@ -706,6 +715,7 @@ struct RestRequest<'r> {
     headers: &'r HeaderMap,
     body: &'r Bytes,
     urls: &'r Urls,
+    unknown_id: bool,
 }
 
 struct GraphqlBody {
