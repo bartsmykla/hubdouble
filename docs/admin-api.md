@@ -21,7 +21,7 @@ Use `POST /_hubdouble/{kind}` with one JSON object. Use the fields for that kind
 | `release`, `ruleset` | [Release](seed.md#release) or [ruleset](seed.md#ruleset) fields |
 | `environment` | [Environment](seed.md#environment) fields |
 
-An explicit ID must exceed the current ID sequence. Replace startup environment templates with their values in admin requests. Some creates emit webhook events. Startup seed application emits none.
+An explicit ID must exceed the current ID sequence. An explicit `id` or `bot_id` below 1 fails with `422`, in an admin request and in the startup seed. Replace startup environment templates with their values in admin requests. Some creates emit webhook events. Startup seed application emits none.
 
 ## State, request log, and faults
 

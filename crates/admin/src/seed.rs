@@ -155,6 +155,13 @@ pub(crate) fn largest_given_id(
     kind: &str,
     ids: &[(&'static str, i64)],
 ) -> Result<Option<i64>, ApiError> {
+    if let Some(&(field, id)) = ids.iter().find(|(_, id)| *id < 1) {
+        return Err(invalid_id(
+            kind,
+            field,
+            format!("{id} is not a positive ID"),
+        ));
+    }
     if let Some(&(field, id)) = ids.iter().find(|(_, id)| *id == i64::MAX) {
         return Err(invalid_id(
             kind,

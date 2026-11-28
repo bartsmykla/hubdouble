@@ -373,6 +373,40 @@ fn a_seed_id_that_leaves_no_next_id_is_refused_and_changes_nothing() {
 }
 
 #[test]
+fn a_seed_id_below_one_is_refused_and_changes_nothing() {
+    let org = json!({"kind": "org", "id": 962_416, "login": "acme"});
+    let entries = [
+        ("id", json!({"kind": "user", "id": 0, "login": "dave"})),
+        ("id", json!({"kind": "user", "id": -1, "login": "dave"})),
+        (
+            "id",
+            json!({"kind": "repository", "id": -1, "owner": "acme", "name": "r"}),
+        ),
+        (
+            "bot_id",
+            json!({"kind": "app", "slug": "ci", "owner": "acme", "bot_id": 0,
+                   "public_key": KEY}),
+        ),
+    ];
+    for (field, entry) in entries {
+        // Given
+        let w = world();
+        // When
+        let e = w.seed(vec![org.clone(), entry.clone()]).unwrap_err();
+        // Then
+        assert_eq!(e.status, 422, "{entry}");
+        assert_eq!(e.errors[0].field, field, "{entry}");
+        assert_eq!(e.errors[0].code, "invalid", "{entry}");
+        w.store
+            .view(|tx| {
+                assert!(tx.table::<Accounts>().is_empty());
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn a_failing_entry_changes_nothing_and_names_its_position() {
     // Given
     let w = world();
