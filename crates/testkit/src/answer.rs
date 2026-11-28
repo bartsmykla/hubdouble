@@ -698,11 +698,7 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
     let content_success = id == "repos/get-content" && x.status == 200;
     let raw_json = content_success && github_media_variant(media) == Some("raw+json");
     let is_json = !raw_json && is_json(media);
-    let schema_type = if content_success && (accepts("object") || accepts("object+json")) {
-        "application/vnd.github.object"
-    } else {
-        "application/json"
-    };
+    let schema_type = schema_type(x.status, content_success && accepts_object(asked), media);
     let content = response.get("content").and_then(Value::as_object);
     match content {
         None if x.status >= 400 => errors.extend(error_body(x, id)),
@@ -776,6 +772,25 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
         }
     }
     errors
+}
+
+fn accepts_object(asked: &str) -> bool {
+    asked.split(',').any(|range| {
+        matches!(
+            github_media_variant(media_type(range)),
+            Some("object" | "object+json")
+        )
+    })
+}
+
+fn schema_type(status: u16, object: bool, media: &str) -> &str {
+    if object {
+        "application/vnd.github.object"
+    } else if status >= 400 {
+        media
+    } else {
+        "application/json"
+    }
 }
 
 fn same_media(a: &str, b: &str) -> bool {
@@ -1716,6 +1731,21 @@ mod tests {
             &|_| true,
         )
         .map(|_| ())
+    }
+
+    #[test]
+    fn a_documented_error_matches_the_schema_of_the_media_type_it_answers_in() {
+        // Given an error body that GitHub's basic error takes and its SCIM error refuses, as
+        // its schemas are no array
+        let body = br#"{"message":"m","documentation_url":"https://docs.github.com","status":"400","schemas":"none"}"#;
+        // When the delivery list's documented 400 answers it as JSON and as SCIM JSON
+        let path = "/app/hook/deliveries";
+        // Then the checker takes the JSON answer and refuses the SCIM one
+        assert_eq!(
+            answer_with(path, 400, "application/json", "application/json", body),
+            Ok(())
+        );
+        assert!(answer_with(path, 400, "application/json", "application/scim+json", body).is_err());
     }
 
     #[test]
