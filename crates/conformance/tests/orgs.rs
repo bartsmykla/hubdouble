@@ -5,7 +5,7 @@ use http::{Method, StatusCode};
 use hubdouble_admin::Registrar;
 use hubdouble_gql::{Args, Ctx, GqlError, Obj, Resolved};
 use hubdouble_model::{Access, Account, Repo, Timestamp, Token, TokenKind};
-use hubdouble_store::Tokens;
+use hubdouble_store::{Counters, Sequence, Tokens};
 use hubdouble_testkit::{
     Answer, Builder, GoGithub, Graphql, TestServer, fixture, standins, validate,
 };
@@ -842,4 +842,40 @@ async fn failed_admin_changes_keep_team_state_and_the_outbox_unchanged() {
     assert!(root["parent"].is_null());
     admin_status(&server, Method::POST, "hooks/drain", None, 204).await;
     assert!(server.receiver.received().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_admin_membership_when_the_id_sequence_runs_out_answers_500_and_changes_nothing() {
+    // Given the ID sequence at its top
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .start()
+        .await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            tx.table_mut::<Counters>().bump(Sequence::Id, i64::MAX);
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    // When carol is made a member of acme, which needs a new ID
+    let added = server
+        .admin(
+            Method::PUT,
+            "org/acme/members/carol",
+            Some(&json!({"state": "active"})),
+        )
+        .await;
+
+    // Then the answer is 500 and carol is not a member
+    assert_eq!(added.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let member = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .get("orgs/acme/members/carol")
+        .await;
+    assert_eq!(member.status, StatusCode::NOT_FOUND);
 }

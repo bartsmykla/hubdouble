@@ -562,6 +562,33 @@ fn services(w: World, seed: Option<std::path::PathBuf>) -> (Admin, Services) {
 }
 
 #[tokio::test]
+async fn a_seed_that_runs_out_of_ids_is_an_error_and_changes_nothing() {
+    // Given a seed user that takes the ID below the top and whose two tokens need two more IDs
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("seed.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            "- kind: user\n  id: {}\n  login: dave\n  tokens: [{{}}, {{}}]\n",
+            i64::MAX - 1
+        ),
+    )
+    .unwrap();
+    let (admin, s) = services(world(), Some(path));
+    // When
+    let e = admin.load_seed(&s, &|_| None).unwrap_err();
+    // Then
+    assert_eq!(e.status, 500);
+    s.store
+        .view(|tx| {
+            assert!(tx.table::<Accounts>().is_empty());
+            assert_eq!(tx.table::<Counters>().current(Sequence::Id), 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
 async fn reset_restores_the_seed_but_sequences_and_seeded_tokens_carry_on() {
     // Given
     let dir = tempfile::TempDir::new().unwrap();

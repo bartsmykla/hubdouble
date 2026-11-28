@@ -54,9 +54,13 @@ async fn a_kind_posted_when_the_id_sequence_runs_out_answers_500_and_creates_not
         )
         .await;
     let dave = server.admin(Method::GET, "user/dave", None).await;
-    // Then
+    let erin = server
+        .admin(Method::POST, "user", Some(&json!({"login": "erin"})))
+        .await;
+    // Then dave is not created, and the sequence rolled back, so a user with an automatic ID is
     assert_eq!(created.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(dave.status, StatusCode::NOT_FOUND);
+    assert_eq!(erin.status, StatusCode::CREATED);
 }
 
 #[tokio::test]
