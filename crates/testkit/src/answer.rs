@@ -376,6 +376,12 @@ fn invalid_request(x: &Exchange<'_>, path: &str) -> Result<Checked, Vec<String>>
             }
         }
         errors.extend(version_error(x, ID));
+        if header(x.headers, "x-ratelimit-remaining") == "0" {
+            errors.push(format!("{ID}: x-ratelimit-remaining is 0"));
+        }
+        if !is_json(media_type(header(x.headers, "content-type"))) {
+            errors.push(format!("{ID}: the 400 is not JSON"));
+        }
         if x.method != "HEAD" {
             errors.extend(error_body(x, ID));
             let docs = serde_json::from_slice::<Value>(x.body)
@@ -1570,6 +1576,23 @@ mod tests {
         let with_body = exchange("HEAD", "/repositories/1/labels", 200, &h, b"[]");
         // Then the checker refuses it
         assert!(check(&with_body, &yes).is_err());
+    }
+
+    #[test]
+    fn an_invalid_escape_400_is_json_with_rate_limit_left() {
+        // Given GitHub's invalid-request body
+        let yes = |_: &str| true;
+        let invalid = br#"{"message":"m","documentation_url":"https://developer.github.com/v3/","status":"400"}"#;
+        let mut text = github_headers();
+        text.insert("content-type", "text/plain".parse().unwrap());
+        let mut spent = github_headers();
+        spent.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        let answer = |headers| check(&exchange("GET", "/zen%ZZ", 400, headers, invalid), &yes);
+        // When it answers as text or with no rate limit left
+        // Then it fails, and the JSON answer with rate limit left passes
+        assert!(answer(&text).is_err());
+        assert!(answer(&spent).is_err());
+        assert!(answer(&github_headers()).is_ok());
     }
 
     #[test]
