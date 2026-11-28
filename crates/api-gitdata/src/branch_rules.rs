@@ -561,15 +561,15 @@ pub fn push_violations(
     if rules.is_empty() {
         return Ok(Vec::new());
     }
-    let mut others: Vec<ObjectId> = old.into_iter().collect();
-    for prefix in ["refs/heads/", "refs/tags/"] {
-        others.extend(
-            git.refs(tx, repo.id, prefix)
-                .into_iter()
-                .filter(|r| r.name != name)
-                .map(|r| r.target),
-        );
-    }
+    let others: Vec<ObjectId> = match old {
+        Some(old) => vec![old],
+        None => ["refs/heads/", "refs/tags/"]
+            .into_iter()
+            .flat_map(|prefix| git.refs(tx, repo.id, prefix))
+            .filter(|r| r.name != name)
+            .map(|r| r.target)
+            .collect(),
+    };
     let mut files: Vec<(String, ObjectId)> = Vec::new();
     for (_, commit) in git.exclusive_commits(tx, repo.id, new, &others)? {
         files.extend(git.written_files(tx, repo.id, &commit)?);

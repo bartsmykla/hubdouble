@@ -1745,6 +1745,46 @@ async fn push_rulesets_refuse_restricted_files_on_every_write() {
 }
 
 #[tokio::test]
+async fn a_push_ruleset_checks_an_update_against_its_old_tip_only() {
+    // Given a push ruleset on secrets/**, and a branch held that already points at a commit
+    // adding a secret
+    let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
+                      "target": "push", "enforcement": "active", "bypass_actors": [],
+                      "rules": [{"type": "file_path_restriction",
+                                 "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
+    let server = private_server(&[push]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let main = tip(&alice, "main").await;
+    let secret = file_commit(&alice, &main, "secrets/key.txt", "key\n").await;
+    ref_at(
+        &server,
+        "refs/heads/held",
+        secret.parse().unwrap_or_else(|e| panic!("{e:?}")),
+    );
+    // When develop moves from main to that commit
+    let moved = alice
+        .call_json(
+            Method::PATCH,
+            &format!("{REPO}/git/refs/heads/develop"),
+            &json!({"sha": secret}),
+        )
+        .await;
+    // Then the update adds the commit past its old tip and is refused, as only a new ref
+    // leaves out what other branches and tags reach
+    assert_refused(&moved, 422, None, "update");
+    assert_eq!(tip(&alice, "develop").await, main);
+    // When a new branch is created at that commit
+    let created = alice
+        .post(
+            &format!("{REPO}/git/refs"),
+            &json!({"ref": "refs/heads/copy", "sha": secret}),
+        )
+        .await;
+    // Then it adds no commit that held does not reach, and goes through
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.json());
+}
+
+#[tokio::test]
 async fn a_push_ruleset_refuses_a_pull_request_merge_that_brings_in_a_restricted_file() {
     // Given a push ruleset on secrets/**, and a feature branch that adds a secret
     let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
