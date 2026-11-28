@@ -112,25 +112,50 @@ pub(crate) fn file_diffs(odb: &Odb, changes: &[Change]) -> Result<Vec<FileDiff>,
             });
             continue;
         }
-        let status = match (c.old, c.new) {
-            (None, _) => FileStatus::Added,
-            (_, None) => FileStatus::Removed,
-            _ => FileStatus::Modified,
-        };
-        let blob = c.new.or(c.old).map_or(ObjectId::NULL, |(_, id)| id);
-        let (patch, additions, deletions) = patch(odb, c.old, c.new)?;
-        out.push(FileDiff {
-            path: c.path.clone(),
-            previous_path: None,
-            status,
-            blob,
-            additions,
-            deletions,
-            patch,
-        });
+        for (old, new) in sections(c.old, c.new) {
+            let status = match (old, new) {
+                (None, _) => FileStatus::Added,
+                (_, None) => FileStatus::Removed,
+                _ => FileStatus::Modified,
+            };
+            let blob = new.or(old).map_or(ObjectId::NULL, |(_, id)| id);
+            let (patch, additions, deletions) = patch(odb, old, new)?;
+            out.push(FileDiff {
+                path: c.path.clone(),
+                previous_path: None,
+                status,
+                blob,
+                additions,
+                deletions,
+                patch,
+            });
+        }
     }
     out.sort_by(|x, y| x.path.cmp(&y.path));
     Ok(out)
+}
+
+fn kind(mode: EntryMode) -> EntryMode {
+    match mode {
+        EntryMode::Executable => EntryMode::File,
+        other => other,
+    }
+}
+
+/// The sides of each section that git's patch output gives the change from `old` to `new` at
+/// one path: the change itself, or, when the entry changes type (a regular file, a symlink or
+/// a submodule), the removal of the old entry and then the addition of the new one.
+pub(crate) fn sections(
+    old: Option<Leaf>,
+    new: Option<Leaf>,
+) -> impl Iterator<Item = (Option<Leaf>, Option<Leaf>)> {
+    let split = matches!((old, new), (Some(a), Some(b)) if kind(a.0) != kind(b.0));
+    let parts = if split {
+        [Some((old, None)), Some((None, new))]
+    } else {
+        [Some((old, new)), None]
+    };
+    parts.into_iter().flatten()
 }
 
 pub(crate) fn data(odb: &Odb, (mode, id): Leaf) -> Result<Arc<[u8]>, GitError> {

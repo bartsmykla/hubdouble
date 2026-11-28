@@ -1211,6 +1211,152 @@ async fn a_commit_lists_a_submodule_change_with_its_subproject_commit_lines() {
     );
 }
 
+async fn tree_commit(client: &GoGithub, parent: &str, entries: &Value) -> String {
+    let base = client
+        .get(&format!("repos/acme/public/git/commits/{parent}"))
+        .await
+        .json();
+    let tree = client
+        .post(
+            "repos/acme/public/git/trees",
+            &json!({"base_tree": base["tree"]["sha"], "tree": entries}),
+        )
+        .await
+        .json();
+    let commit = client
+        .post(
+            "repos/acme/public/git/commits",
+            &json!({"message": "change", "tree": tree["sha"], "parents": [parent]}),
+        )
+        .await;
+    assert_eq!(commit.status, StatusCode::CREATED, "{}", commit.json());
+    commit.json()["sha"].as_str().unwrap().to_owned()
+}
+
+const TYPE_CHANGE_DIFF: &str = "diff --git a/link b/link
+deleted file mode 100644
+index ce01362..0000000
+--- a/link
++++ /dev/null
+@@ -1 +0,0 @@
+-hello
+diff --git a/link b/link
+new file mode 120000
+index 0000000..1de5659
+--- /dev/null
++++ b/link
+@@ -0,0 +1 @@
++target
+\\ No newline at end of file
+diff --git a/vendor/lib b/vendor/lib
+deleted file mode 160000
+index ce2ed84..0000000
+--- a/vendor/lib
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit ce2ed84d6f16fc1919fd6bc32be4fd65b25ae6eb
+diff --git a/vendor/lib b/vendor/lib
+new file mode 100644
+index 0000000..a65b417
+--- /dev/null
++++ b/vendor/lib
+@@ -0,0 +1 @@
++lib
+";
+
+const TYPE_CHANGE_STAT: &str = " link       | 2 +-
+ vendor/lib | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+ mode change 100644 => 120000 link
+ mode change 160000 => 100644 vendor/lib
+";
+
+#[tokio::test]
+async fn a_change_of_entry_type_is_a_removal_and_an_addition_of_the_path() {
+    // Given a file link and a submodule vendor/lib, and a commit that makes link a symlink
+    // and vendor/lib a file
+    let s = server().await;
+    let client = alice(&s);
+    let main = head(&s, "refs/heads/main").to_string();
+    let module = "ce2ed84d6f16fc1919fd6bc32be4fd65b25ae6eb";
+    let before = tree_commit(
+        &client,
+        &main,
+        &json!([{"path": "link", "mode": "100644", "type": "blob", "content": "hello\n"},
+                {"path": "vendor/lib", "mode": "160000", "type": "commit", "sha": module}]),
+    )
+    .await;
+    let changed = tree_commit(
+        &client,
+        &before,
+        &json!([{"path": "link", "mode": "120000", "type": "blob", "content": "target"},
+                {"path": "vendor/lib", "mode": "100644", "type": "blob", "content": "lib\n"}]),
+    )
+    .await;
+    // When the commit is read as JSON, as a diff and as a patch
+    let commit = format!("repos/acme/public/commits/{changed}");
+    let read = valid("repos/get-commit", &client.get(&commit).await);
+    let diff = get_with(
+        &client,
+        &commit,
+        &[("accept", "application/vnd.github.diff")],
+    )
+    .await;
+    let patch = get_with(
+        &client,
+        &commit,
+        &[("accept", "application/vnd.github.patch")],
+    )
+    .await;
+    // Then each path is removed and then added, as GitHub's JSON and git's patch output give
+    // a change of entry type, and the diffstat keeps one line per path, as git's does
+    let entries: Vec<Value> = read["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            json!([
+                f["filename"],
+                f["status"],
+                f["additions"],
+                f["deletions"],
+                f["patch"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            json!(["link", "removed", 0, 1, "@@ -1 +0,0 @@\n-hello"]),
+            json!([
+                "link",
+                "added",
+                1,
+                0,
+                "@@ -0,0 +1 @@\n+target\n\\ No newline at end of file"
+            ]),
+            json!([
+                "vendor/lib",
+                "removed",
+                0,
+                1,
+                format!("@@ -1 +0,0 @@\n-Subproject commit {module}")
+            ]),
+            json!(["vendor/lib", "added", 1, 0, "@@ -0,0 +1 @@\n+lib"]),
+        ]
+    );
+    assert_eq!(
+        read["stats"],
+        json!({"additions": 2, "deletions": 2, "total": 4})
+    );
+    assert_eq!(std::str::from_utf8(&diff.body).unwrap(), TYPE_CHANGE_DIFF);
+    let patch = std::str::from_utf8(&patch.body).unwrap();
+    assert!(
+        patch.contains(&format!("---\n{TYPE_CHANGE_STAT}\n{TYPE_CHANGE_DIFF}")),
+        "{patch}"
+    );
+}
+
 #[tokio::test]
 async fn a_root_commit_lists_its_submodule_as_an_added_file() {
     // Given a commit with no parent whose tree holds a file and a submodule

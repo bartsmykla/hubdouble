@@ -9,7 +9,7 @@ use git2::{DiffBinary, DiffBinaryFile, DiffBinaryKind, DiffDelta, DiffOptions, R
 use hubdouble_model::civil_from_days;
 
 use crate::contract::{Commit, EntryMode, GitError, ObjectId, Signature};
-use crate::diff::{Change, Leaf, data, renames, text, text_patch};
+use crate::diff::{Change, Leaf, data, renames, sections, text, text_patch};
 use crate::odb::Odb;
 
 const STAT_WIDTH: usize = 72;
@@ -38,6 +38,7 @@ pub(crate) struct File {
     hunks: Option<String>,
     added: u64,
     deleted: u64,
+    sections: Vec<File>,
 }
 
 pub(crate) fn abbrev(objects: usize) -> usize {
@@ -69,7 +70,14 @@ pub(crate) fn files(odb: &Odb, changes: &[Change]) -> Result<Vec<File>, GitError
             Some(&from) => side(&changes[from], changes[from].old)?,
             None => side(c, c.old)?,
         };
-        out.push(File::new(old, side(c, c.new)?));
+        let mut file = File::new(old, side(c, c.new)?);
+        let mut parts = sections(c.old, c.new);
+        if let (Some(removal), Some(addition)) = (parts.next(), parts.next()) {
+            for (old, new) in [removal, addition] {
+                file.sections.push(File::new(side(c, old)?, side(c, new)?));
+            }
+        }
+        out.push(file);
     }
     out.sort_by(|a, b| a.path().cmp(b.path()));
     Ok(out)
@@ -87,6 +95,7 @@ impl File {
             deleted: 0,
             old: None,
             new: None,
+            sections: Vec::new(),
         };
         if let (Some(x), Some(y)) = (text(a), text(b)) {
             (file.hunks, file.added, file.deleted) = text_patch(x, y);
@@ -126,6 +135,12 @@ impl File {
     }
 
     fn write(&self, out: &mut String, abbrev: usize, binary_patch: bool) -> Result<(), GitError> {
+        if !self.sections.is_empty() {
+            for section in &self.sections {
+                section.write(out, abbrev, binary_patch)?;
+            }
+            return Ok(());
+        }
         let _ = writeln!(
             out,
             "diff --git {} {}",
