@@ -578,6 +578,56 @@ async fn a_redelivery_read_with_its_original_keeps_queue_order() {
 }
 
 #[tokio::test]
+async fn a_redelivery_of_an_attempt_that_never_arrived_keeps_queue_order() {
+    // Given a repository hook ping that failed to connect, then an organization hook ping that
+    // was delivered and is unread
+    let server = server().await;
+    let alice = alice(&server);
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .and_then(|l| l.local_addr())
+        .unwrap_or_else(|e| panic!("reserve a port: {e}"));
+    let mut unreachable = hook(&server, "repo-secret", &["issues"], true);
+    unreachable["config"]["url"] = json!(format!("http://{closed}/webhook"));
+    let repo_hook = create(&alice, REPO_HOOKS, &unreachable).await;
+    let drain = || server.admin(Method::POST, "hooks/drain", None);
+    assert_eq!(drain().await.status, StatusCode::NO_CONTENT);
+    let log = format!("{REPO_HOOKS}/{repo_hook}/deliveries");
+    let failed = alice.get(&log).await.json()[0].clone();
+    assert_eq!(failed["status_code"], 0);
+    let org_hook = create(
+        &alice,
+        ORG_HOOKS,
+        &hook(&server, "org-secret", &["issues"], true),
+    )
+    .await;
+    assert_eq!(drain().await.status, StatusCode::NO_CONTENT);
+
+    // When the repository hook points at the receiver, its ping is redelivered and every
+    // delivery is read at once
+    let pointed = alice
+        .call_json(
+            Method::PATCH,
+            &format!("{REPO_HOOKS}/{repo_hook}/config"),
+            &json!({"url": server.receiver.url()}),
+        )
+        .await;
+    assert_eq!(pointed.status, StatusCode::OK);
+    let redelivered = alice
+        .call(Method::POST, &format!("{log}/{}/attempts", failed["id"]))
+        .await;
+    assert_eq!(redelivered.status, StatusCode::ACCEPTED);
+    let deliveries = drained(&server).await;
+
+    // Then the organization ping comes first, as the redelivery was queued after it
+    let hooks: Vec<String> = deliveries
+        .iter()
+        .map(|d| d.header("x-github-hook-id").to_owned())
+        .collect();
+    assert_eq!(hooks, [org_hook, repo_hook].map(|id| id.to_string()));
+}
+
+#[tokio::test]
 async fn a_hook_delivery_page_links_the_next_page_by_the_owner_id() {
     // Given
     let server = server().await;

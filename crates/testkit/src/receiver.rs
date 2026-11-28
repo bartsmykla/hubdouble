@@ -170,8 +170,10 @@ impl Receiver {
 
     /// Every delivery already received, without waiting, in the order the deliveries were
     /// queued, as parallel workers deliver in any order. A redelivery keeps its original's guid,
-    /// so the n-th arrival of a guid takes the n-th logged ID of that guid. A delivery not yet in
-    /// the delivery log comes last, in arrival order.
+    /// so the n-th arrival of a guid takes the n-th logged ID of that guid among the attempts
+    /// that got an answer; an attempt logged with `status_code` 0, such as `Queue full` or
+    /// `Failed to connect`, never arrived. A delivery not yet in the delivery log comes last, in
+    /// arrival order.
     ///
     /// # Panics
     ///
@@ -190,7 +192,11 @@ impl Receiver {
         let logged: HashMap<String, Vec<i64>> = store
             .view(|tx| {
                 let mut logged: HashMap<String, Vec<i64>> = HashMap::new();
-                for d in tx.table::<Deliveries>().iter() {
+                for d in tx
+                    .table::<Deliveries>()
+                    .iter()
+                    .filter(|d| d.status_code != 0)
+                {
                     logged.entry(d.guid.clone()).or_default().push(d.id);
                 }
                 Ok(logged)
