@@ -277,6 +277,44 @@ async fn the_public_membership_check_by_org_id_runs_as_its_own_operation() {
 }
 
 #[tokio::test]
+async fn the_public_membership_check_by_org_id_takes_only_digits_as_the_id() {
+    // Given alice, a public member of acme, on a server that also serves repositories by ID
+    let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for entry in fixture::seed() {
+        builder = builder.entry(entry);
+    }
+    let server = builder
+        .entry(json!({
+            "kind": "org_membership", "org": "acme", "login": "alice", "public": true,
+        }))
+        .start()
+        .await;
+    let anonymous = GoGithub::new(&server);
+    let org_id = fixture::ORG_ID;
+    let repo_id = fixture::PUBLIC_REPO_ID;
+
+    // When the checks name acme's ID with digits, with percent-encoded digits and with a sign,
+    // and the bare repository by-ID route is read with a sign
+    let digits = [
+        format!("organizations/{org_id}/public_members/alice"),
+        format!("organizations/%3{org_id}/public_members/alice"),
+    ];
+    let signed = [
+        format!("organizations/+{org_id}/public_members/alice"),
+        format!("organizations/%2B{org_id}/public_members/alice"),
+    ];
+
+    // Then only the digits find acme, as on api.github.com, and the repository route takes the sign
+    for path in &digits {
+        assert_status(&anonymous, path, 204).await;
+    }
+    for path in &signed {
+        assert_status(&anonymous, path, 404).await;
+    }
+    assert_status(&anonymous, &format!("repositories/+{repo_id}"), 200).await;
+}
+
+#[tokio::test]
 async fn team_reads_need_a_signed_in_member_of_the_org() {
     // Given an anonymous caller and carol, who is not a member of acme
     let server = start(setup()).await;

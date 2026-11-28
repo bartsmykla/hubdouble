@@ -107,10 +107,14 @@ fn check_public_member(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 fn check_public_member_by_id(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let id = Some(ctx.param("org_id")?)
+        .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|id| id.parse::<i64>().ok())
+        .ok_or_else(ApiError::not_found)?;
     let org = ctx
         .tx()
         .table::<Accounts>()
-        .get(ctx.param_i64("org_id")?)
+        .get(id)
         .filter(|org| org.kind == AccountKind::Organization)
         .ok_or_else(ApiError::not_found)?;
     public_member(ctx, org)
