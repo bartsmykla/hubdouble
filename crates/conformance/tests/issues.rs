@@ -175,17 +175,27 @@ fn pull_request_on(
     state: IssueState,
     (repo_id, branch): (i64, &str),
 ) -> i64 {
-    let store = &server.server.services().store;
+    let services = server.server.services();
     must(
-        store.update(|tx| {
+        services.store.update(|tx| {
             let id = tx.next_id();
             let pull_id = tx.next_id();
             let number = tx.table_mut::<Counters>().next_number(repo_id);
+            let tip = |name: &str| {
+                services
+                    .git
+                    .resolve_ref(tx, repo_id, &format!("refs/heads/{name}"))
+                    .map_or_else(
+                        |_| "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                        |id| id.to_string(),
+                    )
+            };
             let side = |name: &str| PullRef {
                 repo_id: Some(repo_id),
                 ref_name: name.to_owned(),
-                sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                sha: tip(name),
             };
+            let (head, base) = (side("feature"), side(branch));
             tx.table_mut::<Issues>().insert(Issue {
                 id,
                 node_id: node_id::entity(node_id::ISSUE, id),
@@ -208,8 +218,8 @@ fn pull_request_on(
                 pull: Some(Pull {
                     id: pull_id,
                     node_id: node_id::entity(node_id::PULL_REQUEST, pull_id),
-                    head: side("feature"),
-                    base: side(branch),
+                    head,
+                    base,
                     draft: false,
                     merged_at: None,
                     merge_commit_sha: None,

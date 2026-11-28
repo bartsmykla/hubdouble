@@ -1,6 +1,6 @@
 use http::{Method, StatusCode};
-use hubdouble_testkit::fixture::{self, ALICE_TOKEN};
-use hubdouble_testkit::{GoGithub, TestServer};
+use hubdouble_testkit::fixture::{self, ALICE_TOKEN, BOB_TOKEN};
+use hubdouble_testkit::{GoGithub, TestServer, validate};
 use serde_json::{Value, json};
 
 const REPO: &str = "repos/acme/public";
@@ -10,6 +10,13 @@ async fn server() -> TestServer {
     for mut entry in fixture::seed() {
         if entry["kind"] == "repository" && entry["name"] == fixture::PUBLIC_REPO {
             entry["collaborators"] = json!([{"login": "bob", "permission": "write"}]);
+            if let Some(commits) = entry["commits"].as_array_mut() {
+                commits.push(json!({"branch": "feature", "message": "extend the feature",
+                    "files": {"src/feature.txt": "feature\nmore\n", "docs/feature.md": "# feature\n"}}));
+            }
+        }
+        if entry["kind"] == "app" {
+            entry["events"] = json!(["issues", "pull_request", "pull_request_review"]);
         }
         builder = builder.entry(entry);
     }
@@ -26,6 +33,62 @@ async fn server() -> TestServer {
 
 fn alice(server: &TestServer) -> GoGithub {
     GoGithub::new(server).with_token(ALICE_TOKEN)
+}
+
+fn bob(server: &TestServer) -> GoGithub {
+    GoGithub::new(server).with_token(BOB_TOKEN)
+}
+
+async fn webhook(server: &TestServer, event: &str, action: &str) -> Value {
+    let deliveries = server.deliveries_in_queue_order().await;
+    let found = deliveries
+        .iter()
+        .find(|d| d.header("x-github-event") == event && d.json()["action"] == action)
+        .unwrap_or_else(|| panic!("no {event}.{action} delivery"));
+    let payload = found.json();
+    if let Err(errors) = validate::webhook_payload(event, Some(action), &payload) {
+        panic!("{event}.{action} breaks octokit's schema: {errors:?}");
+    }
+    payload
+}
+
+async fn label_and_assign(client: &GoGithub, number: i64) {
+    call(
+        client,
+        Method::POST,
+        &format!("{REPO}/labels"),
+        &json!({"name": "bug", "color": "d73a4a", "description": "Something is broken"}),
+    )
+    .await;
+    call(
+        client,
+        Method::PATCH,
+        &format!("{REPO}/issues/{number}"),
+        &json!({"labels": ["bug"], "assignees": ["alice"]}),
+    )
+    .await;
+}
+
+fn assert_labeled_and_assigned(pull: &Value, what: &str) {
+    assert_eq!(pull["labels"][0]["name"], "bug", "{what}");
+    assert_eq!(pull["assignees"][0]["login"], "alice", "{what}");
+    assert_eq!(pull["assignee"]["login"], "alice", "{what}");
+}
+
+async fn comment_review(client: &GoGithub, number: i64, event: Option<&str>) {
+    let mut review = json!({"body": "a review", "comments": [
+        {"path": "src/feature.txt", "line": 1, "side": "RIGHT", "body": "a line"}
+    ]});
+    if let Some(event) = event {
+        review["event"] = json!(event);
+    }
+    call(
+        client,
+        Method::POST,
+        &format!("{REPO}/pulls/{number}/reviews"),
+        &review,
+    )
+    .await;
 }
 
 async fn call(client: &GoGithub, method: Method, path: &str, body: &Value) -> Value {
@@ -88,5 +151,72 @@ async fn a_list_entry_gives_each_requested_team_its_parent_and_the_pull_request_
     for slug in ["reviewers", "core"] {
         let requested = team(&read["requested_teams"], slug);
         assert!(requested.get("parent").is_none(), "{requested}");
+    }
+}
+
+#[tokio::test]
+async fn a_review_request_answer_and_a_review_webhook_keep_the_labels_and_assignees() {
+    // Given an open pull request with a label and an assignee
+    let server = server().await;
+    let alice = alice(&server);
+    let number = open(&alice).await;
+    label_and_assign(&alice, number).await;
+    let reviewers = format!("{REPO}/pulls/{number}/requested_reviewers");
+    let request = json!({"reviewers": ["bob"]});
+    // When alice requests a review from bob and removes the request
+    let requested = call(&alice, Method::POST, &reviewers, &request).await;
+    let removed = call(&alice, Method::DELETE, &reviewers, &request).await;
+    // And bob reviews it
+    call(
+        &bob(&server),
+        Method::POST,
+        &format!("{REPO}/pulls/{number}/reviews"),
+        &json!({"event": "COMMENT", "body": "a review"}),
+    )
+    .await;
+    // Then both answers and the review webhook have the label and the assignee
+    assert_labeled_and_assigned(&requested, "request");
+    assert_labeled_and_assigned(&removed, "removal");
+    let submitted = webhook(&server, "pull_request_review", "submitted").await;
+    assert_labeled_and_assigned(&submitted["pull_request"], "webhook");
+}
+
+#[tokio::test]
+async fn a_label_webhook_from_an_issue_route_counts_the_changes_as_the_pull_request_does() {
+    // Given an open pull request whose head is two commits ahead
+    let server = server().await;
+    let alice = alice(&server);
+    let number = open(&alice).await;
+    // When alice labels it through the issue route and reads it
+    call(
+        &alice,
+        Method::POST,
+        &format!("{REPO}/issues/{number}/labels"),
+        &json!(["bug"]),
+    )
+    .await;
+    let read = get(&alice, &format!("{REPO}/pulls/{number}")).await;
+    // Then the webhook counts the commits, lines and files as the pull request does
+    let labeled = webhook(&server, "pull_request", "labeled").await;
+    assert_eq!(read["commits"], 2);
+    assert_eq!(read["changed_files"], 2);
+    for field in ["commits", "additions", "deletions", "changed_files"] {
+        assert_eq!(labeled["pull_request"][field], read[field], "{field}");
+    }
+}
+
+#[tokio::test]
+async fn a_pending_review_comment_does_not_count_in_review_comments() {
+    // Given an open pull request with a published review comment of alice
+    let server = server().await;
+    let alice = alice(&server);
+    let number = open(&alice).await;
+    comment_review(&alice, number, Some("COMMENT")).await;
+    // When bob starts a review with a comment and does not submit it
+    comment_review(&bob(&server), number, None).await;
+    // Then the pull request counts only the published comment, for alice and for bob
+    for client in [&alice, &bob(&server)] {
+        let read = get(client, &format!("{REPO}/pulls/{number}")).await;
+        assert_eq!(read["review_comments"], 1);
     }
 }

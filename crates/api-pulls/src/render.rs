@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use hubdouble_git::{Commit, EntryMode, FileDiff, Git, ObjectId};
-use hubdouble_model::{Account, ApiError, Issue, Pull, PullRef, Timestamp, node_id};
+use hubdouble_model::{Account, ApiError, Issue, Pull, PullRef, ReviewState, Timestamp, node_id};
 use hubdouble_render::{
     Label, PullBranch, PullRequest, PullRequestSimple, Repository, SimpleUser, Team, TeamSimple,
     Urls, escape,
 };
-use hubdouble_store::{Accounts, IssueComments, Labels, Repos, ReviewComments, Teams, Tx};
+use hubdouble_store::{Accounts, IssueComments, Labels, Repos, ReviewComments, Reviews, Teams, Tx};
 use serde::Serialize;
 
 use crate::state;
@@ -30,26 +30,66 @@ pub(crate) fn user(tx: &Tx, urls: &Urls, id: i64) -> Option<SimpleUser> {
         .map(|a| SimpleUser::new(urls, a))
 }
 
-pub(crate) fn pull(
+/// GitHub's `pull-request` for `issue`, the REST and webhook form of one pull request, with
+/// the counts of its comparison in `git`. Comments of a pending review are not counted.
+///
+/// # Errors
+///
+/// Not found when `issue` is no pull request or its repository is gone, and the error of the
+/// comparison of its base and head.
+pub fn pull_request(
+    git: &Git,
     tx: &Tx,
     urls: &Urls,
     issue: &Issue,
-    full: &str,
 ) -> Result<PullRequest, ApiError> {
     let p = state::pull(issue)?;
+    let full = full_name(tx, issue.repo_id)?;
     let (author, head, base) = parts(tx, urls, issue, p);
-    let mut answer = PullRequest::new(urls, issue, full, Some(author), head, base)
+    let mut answer = PullRequest::new(urls, issue, &full, Some(author), head, base)
         .ok_or_else(ApiError::not_found)?;
-    fill(tx, urls, issue, full, &mut answer.simple, |team, org| {
+    fill(tx, urls, issue, &full, &mut answer.simple, |team, org| {
         TeamSimple::new(urls, team, org)
     })?;
     answer.merged_by = p
         .merged_by
         .map(|id| SimpleUser::new(urls, tx.table::<Accounts>().author(id)));
     answer.comments = count(tx.table::<IssueComments>().children(issue.id).count());
-    answer.review_comments = count(tx.table::<ReviewComments>().children(issue.id).count());
+    let reviews = tx.table::<Reviews>();
+    answer.review_comments = count(
+        tx.table::<ReviewComments>()
+            .children(issue.id)
+            .filter(|comment| {
+                comment
+                    .review_id
+                    .and_then(|id| reviews.get(id))
+                    .is_none_or(|review| review.state != ReviewState::Pending)
+            })
+            .count(),
+    );
     answer.mergeable_state = crate::mergeable_state(tx, issue);
+    let comparison = state::compare(git, tx, issue)?;
+    answer.commits = count(comparison.commits.len());
+    answer.changed_files = changed_files(&comparison.files);
+    answer.additions = i64::try_from(comparison.files.iter().map(|f| f.additions).sum::<u64>())
+        .unwrap_or(i64::MAX);
+    answer.deletions = i64::try_from(comparison.files.iter().map(|f| f.deletions).sum::<u64>())
+        .unwrap_or(i64::MAX);
     Ok(answer)
+}
+
+/// GitHub's `pull-request-simple` for `issue`, the form of a pull request in a list, in a
+/// review request answer and in a review webhook.
+///
+/// # Errors
+///
+/// Not found when `issue` is no pull request or its repository is gone.
+pub fn pull_request_simple(
+    tx: &Tx,
+    urls: &Urls,
+    issue: &Issue,
+) -> Result<PullRequestSimple, ApiError> {
+    simple(tx, urls, issue, &full_name(tx, issue.repo_id)?)
 }
 
 pub(crate) fn simple(
@@ -126,23 +166,6 @@ fn branch(tx: &Tx, urls: &Urls, reference: &PullRef, author: i64) -> PullBranch 
         owner,
         repo.map(|r| Repository::new(urls, r, owner)),
     )
-}
-
-pub(crate) fn detail(
-    git: &Git,
-    tx: &Tx,
-    urls: &Urls,
-    issue: &Issue,
-) -> Result<PullRequest, ApiError> {
-    let mut answer = pull(tx, urls, issue, &full_name(tx, issue.repo_id)?)?;
-    let comparison = state::compare(git, tx, issue)?;
-    answer.commits = count(comparison.commits.len());
-    answer.changed_files = changed_files(&comparison.files);
-    answer.additions = i64::try_from(comparison.files.iter().map(|f| f.additions).sum::<u64>())
-        .unwrap_or(i64::MAX);
-    answer.deletions = i64::try_from(comparison.files.iter().map(|f| f.deletions).sum::<u64>())
-        .unwrap_or(i64::MAX);
-    Ok(answer)
 }
 
 pub(crate) fn count(n: usize) -> i64 {

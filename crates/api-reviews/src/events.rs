@@ -48,13 +48,8 @@ pub fn send(
         .ok_or_else(ApiError::not_found)?;
     let view = View::new(tx, &urls, repo)?;
     let mut payload = payload(&view)?;
-    payload.insert(
-        "pull_request".to_owned(),
-        pull_request(view.pull(issue, name == "pull_request")?),
-    );
-    if name == "pull_request" {
-        payload.insert("number".to_owned(), Value::from(issue.number));
-    }
+    let pull = hubdouble_api_pulls::pull_request_simple(tx, &urls, issue)?;
+    payload.insert("pull_request".to_owned(), pull_request(object(&pull)?));
     emit(
         tx,
         Event {

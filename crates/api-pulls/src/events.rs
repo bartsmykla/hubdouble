@@ -13,7 +13,7 @@ pub(crate) fn emit(
     extra: Value,
 ) -> Result<(), ApiError> {
     let urls = Urls::new(tx.config(), "");
-    let pull_request = crate::render::detail(git, tx, &urls, issue)?;
+    let pull_request = crate::render::pull_request(git, tx, &urls, issue)?;
     let Value::Object(mut payload) = extra else {
         return Err(ApiError::internal(
             "pull request event fields must be an object",

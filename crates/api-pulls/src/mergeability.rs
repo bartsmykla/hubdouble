@@ -210,5 +210,5 @@ fn settle_named(
         .table::<Issues>()
         .get(id)
         .ok_or_else(ApiError::not_found)?;
-    crate::render::detail(git, tx, &Urls::new(tx.config(), ""), issue)
+    crate::render::pull_request(git, tx, &Urls::new(tx.config(), ""), issue)
 }
