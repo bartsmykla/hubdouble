@@ -335,21 +335,44 @@ async fn a_fork_refuses_a_change_between_private_and_internal_and_allows_its_own
 }
 
 #[tokio::test]
-async fn a_public_root_made_internal_keeps_its_forks_in_its_network() {
-    // Given a public fork of acme/public
-    let server = start(vec![fork(3201, "alice", "older", "acme/public", "public")]).await;
+async fn a_root_made_internal_keeps_its_forks_and_gives_each_the_visibility_of_its_owner() {
+    // Given public forks of acme/public by alice and by acme, with a fork of alice under the
+    // acme one, and private forks of acme/private by alice and by acme
+    let server = start(vec![
+        fork(3201, "alice", "older", "acme/public", "public"),
+        fork(3202, "acme", "public-copy", "acme/public", "public"),
+        fork(3203, "alice", "deep", "acme/public-copy", "public"),
+        fork(3204, "alice", "copy", "acme/private", "private"),
+        fork(3205, "acme", "private-copy", "acme/private", "private"),
+    ])
+    .await;
     let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
 
-    // When acme/public is made internal, and it writes a blob afterwards
-    edit(&server, "acme/public", json!({"visibility": "internal"})).await;
+    // When both roots are made internal, and acme/public writes a blob afterwards
+    for root in ["acme/public", "acme/private"] {
+        edit(&server, root, json!({"visibility": "internal"})).await;
+    }
     let after = write_blob(&alice, "acme/public", "after the change\n").await;
 
-    // Then the fork stays a fork of acme/public and shares its objects
-    assert_eq!(
-        lineage(&alice, "alice/older").await,
-        (json!(true), json!("acme/public"))
-    );
-    assert_eq!(blob_status(&alice, "alice/older", &after).await, 200);
+    // Then every fork stays where it was and shares its root's objects, a fork of a user is
+    // private and a fork of an organization is internal
+    for (name, parent, want) in [
+        ("alice/older", "acme/public", "private"),
+        ("acme/public-copy", "acme/public", "internal"),
+        ("alice/deep", "acme/public-copy", "private"),
+        ("alice/copy", "acme/private", "private"),
+        ("acme/private-copy", "acme/private", "internal"),
+    ] {
+        assert_eq!(
+            lineage(&alice, name).await,
+            (json!(true), json!(parent)),
+            "{name}"
+        );
+        assert_eq!(visibility(&alice, name).await, json!(want), "{name}");
+    }
+    for name in ["alice/older", "alice/deep"] {
+        assert_eq!(blob_status(&alice, name, &after).await, 200, "{name}");
+    }
 }
 
 #[tokio::test]

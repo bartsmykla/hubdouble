@@ -379,10 +379,44 @@ fn change_visibility(
     }
     match (from, root.visibility) {
         (from, to) if from == to => Ok(()),
-        (_, Visibility::Internal) => Ok(()),
+        (_, Visibility::Internal) => internalize_forks(tx, root),
         (Visibility::Internal, Visibility::Private) => privatize_forks(tx, root),
         _ => git.split_network(tx, root.id),
     }
+}
+
+fn network_forks(tx: &TxMut<'_>, root: &Repo) -> Vec<i64> {
+    let repos = tx.table::<Repos>();
+    repos
+        .iter()
+        .filter(|r| r.id != root.id && repos.root(r.id) == root.id)
+        .map(|r| r.id)
+        .collect()
+}
+
+fn user_owned(tx: &TxMut<'_>, repo: &Repo) -> bool {
+    tx.table::<Accounts>()
+        .get(repo.owner_id)
+        .is_some_and(|a| a.kind == AccountKind::User)
+}
+
+fn internalize_forks(tx: &mut TxMut<'_>, root: &Repo) -> Result<(), ApiError> {
+    for id in network_forks(tx, root) {
+        let Some(fork) = tx.table::<Repos>().get(id).cloned() else {
+            continue;
+        };
+        let visibility = if user_owned(tx, &fork) {
+            Visibility::Private
+        } else {
+            Visibility::Internal
+        };
+        if fork.visibility != visibility {
+            let mut changed = Repo::clone(&fork);
+            changed.visibility = visibility;
+            tx.table_mut::<Repos>().replace(changed)?;
+        }
+    }
+    Ok(())
 }
 
 fn disable_push_rulesets(tx: &mut TxMut<'_>, repo: i64) -> Result<(), ApiError> {
@@ -404,21 +438,11 @@ fn disable_push_rulesets(tx: &mut TxMut<'_>, repo: i64) -> Result<(), ApiError> 
 }
 
 fn privatize_forks(tx: &mut TxMut<'_>, root: &Repo) -> Result<(), ApiError> {
-    let repos = tx.table::<Repos>();
-    let forks: Vec<i64> = repos
-        .iter()
-        .filter(|r| r.id != root.id && repos.root(r.id) == root.id)
-        .map(|r| r.id)
-        .collect();
-    for id in forks {
+    for id in network_forks(tx, root) {
         let Some(fork) = tx.table::<Repos>().get(id).cloned() else {
             continue;
         };
-        let user_owned = tx
-            .table::<Accounts>()
-            .get(fork.owner_id)
-            .is_some_and(|a| a.kind == AccountKind::User);
-        if user_owned && repo_role(tx, fork.owner_id, root).is_none() {
+        if user_owned(tx, &fork) && repo_role(tx, fork.owner_id, root).is_none() {
             tx.delete(&Deleted::Repo(fork))?;
         } else if fork.visibility != Visibility::Private {
             let mut private = Repo::clone(&fork);
