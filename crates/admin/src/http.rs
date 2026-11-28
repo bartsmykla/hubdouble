@@ -239,17 +239,13 @@ impl Admin {
         let result = services.store.update(|tx| {
             let current = tx.table::<Counters>().current(Sequence::Id);
             if let Some(&(field, id)) = ids.iter().find(|(_, id)| *id <= current) {
-                return Err(
-                    ApiError::unprocessable("Validation Failed").with_error(FieldError {
-                        resource: kind.to_owned(),
-                        field: field.to_owned(),
-                        code: "invalid".to_owned(),
-                        message: Some(format!("{id} is taken or at or below the ID sequence")),
-                        value: None,
-                    }),
-                );
+                return Err(seed::invalid_id(
+                    kind,
+                    field,
+                    format!("{id} is taken or at or below the ID sequence"),
+                ));
             }
-            if let Some(max) = ids.iter().map(|&(_, id)| id).max() {
+            if let Some(max) = seed::largest_given_id(kind, &ids)? {
                 tx.table_mut::<Counters>().bump(Sequence::Id, max);
             }
             apply(

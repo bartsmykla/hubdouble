@@ -340,6 +340,39 @@ fn an_app_takes_only_a_positive_id() {
 }
 
 #[test]
+fn a_seed_id_that_leaves_no_next_id_is_refused_and_changes_nothing() {
+    let org = json!({"kind": "org", "id": 962_416, "login": "acme"});
+    let entries = [
+        (
+            "id",
+            json!({"kind": "user", "id": i64::MAX, "login": "dave"}),
+        ),
+        (
+            "bot_id",
+            json!({"kind": "app", "slug": "ci", "owner": "acme", "bot_id": i64::MAX,
+                   "public_key": KEY}),
+        ),
+    ];
+    for (field, entry) in entries {
+        // Given
+        let w = world();
+        // When
+        let e = w.seed(vec![org.clone(), entry]).unwrap_err();
+        // Then
+        assert_eq!(e.status, 422, "{field}");
+        assert_eq!(e.errors[0].field, field);
+        assert_eq!(e.errors[0].code, "invalid");
+        w.store
+            .view(|tx| {
+                assert!(tx.table::<Accounts>().is_empty());
+                assert_eq!(tx.table::<Counters>().current(Sequence::Id), 0);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn a_failing_entry_changes_nothing_and_names_its_position() {
     // Given
     let w = world();

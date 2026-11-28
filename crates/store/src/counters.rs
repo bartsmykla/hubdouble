@@ -49,13 +49,20 @@ impl Counters {
 }
 
 impl TableMut<'_, Counters> {
+    /// # Panics
+    ///
+    /// When `s` is at `i64::MAX`, so the transaction rolls back instead of handing out a
+    /// wrapped value.
     pub fn next(&mut self, s: Sequence) -> i64 {
         let old = self.table.current(s);
-        self.table.values.insert(s, old + 1);
+        let new = old
+            .checked_add(1)
+            .unwrap_or_else(|| panic!("the {s:?} sequence has no value left"));
+        self.table.values.insert(s, new);
         self.record(move |c| {
             c.values.insert(s, old);
         });
-        old + 1
+        new
     }
 
     /// Moves `s` up so the next value is above `at_least`; a lower value changes nothing.
