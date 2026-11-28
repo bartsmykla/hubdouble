@@ -31,7 +31,9 @@ pub(crate) fn register(r: &mut Registrar<'_>) {
             edit_repo(tx, services, params, body, refresh_workflows)
         }),
     );
-    r.store.register_table::<DeletedRepos>();
+    r.store
+        .register_table::<DeletedRepos>()
+        .on_delete(remember_public_name);
     r.admin
         .route(Method::DELETE, "/repos/{owner}/{repo}", route(delete_repo));
     r.admin
@@ -378,7 +380,18 @@ fn delete_repo(
     let s: SenderOnly = decode(body)?;
     let sender = sender(tx, s.sender.as_deref(), repo.owner_id)?;
     crate::emit(tx, "repository", "deleted", repo.id, sender, Map::new());
-    if !repo.is_private() {
+    tx.delete(&Deleted::Repo(repo))?;
+    Ok(None)
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a deletion subscriber returns a Result"
+)]
+fn remember_public_name(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    if let Deleted::Repo(repo) = deleted
+        && !repo.is_private()
+    {
         let owner = tx
             .table::<Accounts>()
             .get(repo.owner_id)
@@ -388,8 +401,7 @@ fn delete_repo(
             .0
             .insert(repo.id, format!("{owner}/{}", repo.name));
     }
-    tx.delete(&Deleted::Repo(repo))?;
-    Ok(None)
+    Ok(())
 }
 
 /// The last `owner/name` of deleted public repositories for issue event commit URLs.
