@@ -532,6 +532,42 @@ impl Git {
         self.inner.networks.write().entry(root).or_default().clone()
     }
 
+    /// Splits the network of the root `repo` after its visibility changed, as GitHub does.
+    /// Made private, its public direct forks leave: the oldest becomes the upstream of a new
+    /// network that the others fork. Made public, each private direct fork becomes a standalone
+    /// repository with a network of its own. Each new network starts with a copy of every
+    /// object the old one holds, and later writes on either side stay on that side. Deeper
+    /// forks follow their parent. A fork or a repository with no leaving forks changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The store's error when a fork row cannot be replaced; the update then rolls back.
+    pub fn split_network(&self, tx: &mut TxMut<'_>, repo: i64) -> Result<(), ApiError> {
+        let repos = tx.table::<Repos>();
+        let Some(root) = repos.get(repo).filter(|r| r.fork_of.is_none()) else {
+            return Ok(());
+        };
+        let private = root.is_private();
+        let mut leaving: Vec<Arc<Repo>> = repos
+            .iter()
+            .filter(|r| r.fork_of == Some(repo) && r.is_private() != private)
+            .cloned()
+            .collect();
+        leaving.sort_by_key(|r| (r.created_at, r.id));
+        let upstream = private.then(|| leaving.first().map(|r| r.id)).flatten();
+        let odb = self.odb(tx, repo);
+        for fork in leaving {
+            let mut moved = Repo::clone(&fork);
+            moved.fork_of = upstream.filter(|u| *u != fork.id);
+            if moved.fork_of.is_none() {
+                let copy = Arc::new(odb.copy());
+                self.inner.networks.write().insert(fork.id, copy);
+            }
+            tx.table_mut::<Repos>().replace(moved)?;
+        }
+        Ok(())
+    }
+
     /// The ref's own target, not peeled. Takes a full name (`refs/heads/main`), a short one
     /// (`heads/main`, `main`, `v1.0`, tags before branches as git does) or `HEAD` for the
     /// default branch.

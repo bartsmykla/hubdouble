@@ -11,6 +11,7 @@ use crate::tree::check_tree_depth;
 const SHARDS: usize = 16;
 const MAX_PEEL: usize = 16;
 
+#[derive(Clone)]
 struct StoredObject {
     data: ObjectData,
     tree_depth: usize,
@@ -33,6 +34,12 @@ impl Odb {
         match self.shard(id).read().get(&id) {
             Some(object) => Ok(object.data.clone()),
             None => Err(GitError::NotFound),
+        }
+    }
+
+    pub(crate) fn copy(&self) -> Odb {
+        Odb {
+            shards: std::array::from_fn(|i| RwLock::new(self.shards[i].read().clone())),
         }
     }
 

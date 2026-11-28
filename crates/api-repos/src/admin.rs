@@ -9,7 +9,9 @@ use hubdouble_admin::{
     error_response, json_response, read_json,
 };
 use hubdouble_git::{Git, ObjectId};
-use hubdouble_model::{AccountKind, ApiError, Environment, Release, Repo, Visibility, node_id};
+use hubdouble_model::{
+    AccountKind, ApiError, Environment, FieldError, Release, Repo, Visibility, node_id,
+};
 use hubdouble_render::{OrganizationSimple, Repository, SimpleUser, Urls};
 use hubdouble_rest::Params;
 use hubdouble_store::{
@@ -219,14 +221,27 @@ fn visibility(
     private: Option<bool>,
     old: &Repo,
 ) -> Result<Option<Visibility>, ApiError> {
-    Ok(match (named, private) {
+    let visibility = match (named, private) {
         (Some(v), _) => Some(Visibility::from_rest(v).ok_or_else(|| {
             ApiError::unprocessable(format!("visibility {v} is not public, private or internal"))
         })?),
         (None, Some(true)) if !old.is_private() => Some(Visibility::Private),
         (None, Some(false)) => Some(Visibility::Public),
         (None, _) => None,
-    })
+    };
+    let changes_privacy = visibility.is_some_and(|v| (v != Visibility::Public) != old.is_private());
+    if old.fork_of.is_some() && changes_privacy {
+        return Err(
+            ApiError::unprocessable("Validation Failed").with_error(FieldError {
+                resource: "Repository".to_owned(),
+                field: "visibility".to_owned(),
+                code: "invalid".to_owned(),
+                message: None,
+                value: None,
+            }),
+        );
+    }
+    Ok(visibility)
 }
 
 fn edit_default_branch(
@@ -346,6 +361,7 @@ fn edit_repo(
         crate::emit(tx, "repository", action, id, sender, Map::new());
     }
     if new.is_private() != old.is_private() {
+        services.git.split_network(tx, id)?;
         emit_visibility(tx, new.is_private(), id, sender);
     }
     Ok(Some(rendered(tx, &new)?))
