@@ -618,6 +618,15 @@ pub(crate) fn update_refs(m: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, G
         .flat_map(|prefix| m.git.refs(&m.tx, repo.id, prefix))
         .collect();
     let before = Before::Snapshot(&snapshot);
+    let updates = &input.ref_updates;
+    if let Some(twice) =
+        (1..updates.len()).find(|&i| updates[..i].iter().any(|u| u.name == updates[i].name))
+    {
+        return Err(unprocessable(format!(
+            "multiple updates for ref '{}' not allowed",
+            updates[twice].name
+        )));
+    }
     let mut moves = Vec::with_capacity(input.ref_updates.len());
     for u in input.ref_updates {
         if !u.name.starts_with("refs/") {

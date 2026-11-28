@@ -1828,6 +1828,50 @@ async fn update_refs_checks_push_rules_the_same_in_any_order_of_its_changes() {
 }
 
 #[tokio::test]
+async fn update_refs_refuses_two_changes_of_one_ref() {
+    for forward in [true, false] {
+        // Given develop at main's tip and two commits that follow it, one after the other
+        let server = server(&[]).await;
+        let alice = client(&server, ALICE_TOKEN);
+        let main = tip(&alice, "main").await;
+        let first = file_commit(&alice, &main, "a.txt", "a\n").await;
+        let second = file_commit(&alice, &first, "b.txt", "b\n").await;
+        deliveries(&server).await;
+        let to_first = json!({"name": "refs/heads/develop", "beforeOid": main, "afterOid": first});
+        let to_second =
+            json!({"name": "refs/heads/develop", "beforeOid": first, "afterOid": second});
+        let changes = if forward {
+            [to_first, to_second]
+        } else {
+            [to_second, to_first]
+        };
+        // When one updateRefs call moves develop twice, each change after the one before
+        let repo = alice.get(REPO).await.json();
+        let answer = Graphql::new(alice.clone())
+            .query(
+                "mutation($input: UpdateRefsInput!) {updateRefs(input: $input) {clientMutationId}}",
+                &json!({"input": {"repositoryId": repo["node_id"], "refUpdates": changes}}),
+            )
+            .await
+            .json();
+        // Then git allows one update per ref, so the call is refused, develop stays and no
+        // push goes out
+        let step = format!("forward: {forward}");
+        assert_eq!(
+            answer["data"]["updateRefs"],
+            Value::Null,
+            "{step}: {answer}"
+        );
+        assert_eq!(
+            answer["errors"][0]["type"], "UNPROCESSABLE",
+            "{step}: {answer}"
+        );
+        assert_eq!(tip(&alice, "develop").await, main, "{step}");
+        assert_no_ref_events(&server, &step).await;
+    }
+}
+
+#[tokio::test]
 async fn update_refs_counts_a_commit_that_only_its_own_new_refs_reach_as_added() {
     for second in ["refs/heads/other", "refs/tags/other"] {
         // Given a push ruleset on secrets/**, and a commit that adds a secret and that no ref
