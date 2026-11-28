@@ -395,6 +395,41 @@ async fn a_private_event_shows_only_to_a_token_that_still_reaches_its_repository
 }
 
 #[tokio::test]
+async fn a_seeded_published_release_shows_in_no_feed_at_start_or_after_a_reset() {
+    // Given a seed with a published release in the public repository of acme
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(
+            json!({"kind": "release", "id": 7001, "repository": "acme/public",
+                      "tag_name": "v2.0.0", "author": "alice"}),
+        )
+        .start()
+        .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let feeds = [
+        "events",
+        "repos/acme/public/events",
+        "networks/acme/public/events",
+        "orgs/acme/events",
+        "users/alice/events",
+        "users/alice/events/public",
+    ];
+
+    for moment in ["start", "reset"] {
+        // When she reads every feed
+        // Then each is empty
+        for path in feeds {
+            assert!(feed(&alice, path).await.is_empty(), "{moment}: {path}");
+        }
+
+        // When the state is reset to the seed
+        let reset = server.admin(Method::POST, "reset", None).await;
+        assert!(reset.status.is_success(), "{:?}", reset.body);
+    }
+}
+
+#[tokio::test]
 async fn a_private_event_of_an_sso_org_shows_only_after_the_token_is_sso_authorized() {
     // Given alice opened an issue in the private repository of acme, which then enforces SSO,
     // and alice holds an OAuth user token without an SSO authorization

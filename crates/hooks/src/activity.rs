@@ -148,7 +148,7 @@ fn payload(kind: &str, e: &Event, repo_id: i64, push_id: i64) -> Map<String, Val
 }
 
 pub(crate) fn record(tx: &mut TxMut<'_>, e: &Event) {
-    if e.app_id.is_some() || e.installation_id.is_some() {
+    if tx.is_quiet() || e.app_id.is_some() || e.installation_id.is_some() {
         return;
     }
     let (Some(repo_id), Some(kind)) = (e.repo_id, kind(e)) else {

@@ -95,6 +95,7 @@ struct Work {
     undo: Vec<Undo>,
     saved: Vec<TypeId>,
     outbox: Vec<OutboxEntry>,
+    quiet: bool,
 }
 
 /// A write transaction. Reads go through `Deref<Target = Tx>`; writes only through
@@ -129,6 +130,13 @@ impl TxMut<'_> {
     /// Buffers a webhook delivery; it reaches the outbox only when the transaction commits.
     pub fn push_outbox(&mut self, entry: OutboxEntry) {
         self.work.outbox.push(entry);
+    }
+
+    /// `true` inside [`Store::update_quiet`], where an event must leave no trace: no delivery
+    /// and no activity record.
+    #[must_use]
+    pub fn is_quiet(&self) -> bool {
+        self.work.quiet
     }
 
     /// Deletes a repository, a team or an account with every row that names it, in this
@@ -332,7 +340,8 @@ impl Store {
         self.write(f, true)
     }
 
-    /// As [`Store::update`], but the outbox buffer is dropped on commit: the seed load and reset only.
+    /// As [`Store::update`], but the outbox buffer is dropped on commit and [`TxMut::is_quiet`] is
+    /// `true`: the seed load and reset only.
     ///
     /// # Errors
     ///
@@ -353,7 +362,10 @@ impl Store {
         let State { tx, next_seq } = &mut *state;
         let mut guard = Rollback {
             tx,
-            work: Work::default(),
+            work: Work {
+                quiet: !deliver,
+                ..Work::default()
+            },
             armed: true,
         };
         let result = f(&mut TxMut {
