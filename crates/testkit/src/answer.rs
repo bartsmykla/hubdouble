@@ -689,6 +689,12 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
             errors.extend(error_body(x, id));
         }
         Some(content) if is_json => match content.get(schema_type) {
+            Some(_) if json_refused(id, x.status, asked, schema_type, content) => {
+                errors.push(format!(
+                    "{id} {}: JSON answered to Accept {asked:?}",
+                    x.status
+                ));
+            }
             Some(_) if x.method == "HEAD" => {}
             Some(media) => match serde_json::from_slice::<Value>(x.body) {
                 Ok(body) => {
@@ -737,6 +743,31 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
         }
     }
     errors
+}
+
+fn same_media(a: &str, b: &str) -> bool {
+    a == b || github_media_variant(a).is_some_and(|v| Some(v) == github_media_variant(b))
+}
+
+fn json_refused(
+    id: &str,
+    status: u16,
+    asked: &str,
+    schema_type: &str,
+    content: &serde_json::Map<String, Value>,
+) -> bool {
+    let ranges = || asked.split(',').map(media_type).filter(|r| !r.is_empty());
+    let allows_json =
+        |r: &str| is_json(r) || r == "application/*" || r == "*/*" || same_media(r, schema_type);
+    let serves = |r: &str| {
+        let variant = github_media_variant(r);
+        content.keys().any(|k| !is_json(k) && same_media(k, r))
+            || status == 200
+                && (UNDOCUMENTED_VARIANTS.iter().any(|(op, variants)| {
+                    *op == id && variant.is_some_and(|v| variants.contains(&v))
+                }) || variant == Some("raw") && RAW_BY_CONTENT.iter().any(|(op, _)| *op == id))
+    };
+    ranges().next().is_some() && !ranges().any(allows_json) && ranges().any(serves)
 }
 
 fn error_body(x: &Exchange<'_>, id: &str) -> Vec<String> {
@@ -1422,17 +1453,18 @@ mod tests {
         assert!(member("/organizations/%399919/public_members/aashah").is_ok());
     }
 
-    fn documented_repository() -> Vec<u8> {
+    fn documented_example(template: &str, name: &str) -> Value {
         let doc = &OPENAPI.doc;
-        let response = resolve(
-            doc,
-            &doc["paths"]["/repos/{owner}/{repo}"]["get"]["responses"]["200"],
-        );
+        let response = resolve(doc, &doc["paths"][template]["get"]["responses"]["200"]);
         let example = resolve(
             doc,
-            &response["content"]["application/json"]["examples"]["default-response"],
+            &response["content"]["application/json"]["examples"][name],
         );
-        let mut repository = example["value"].clone();
+        example["value"].clone()
+    }
+
+    fn documented_repository() -> Vec<u8> {
+        let mut repository = documented_example("/repos/{owner}/{repo}", "default-response");
         repository["language"] = Value::Null;
         repository["source"]["language"] = Value::Null;
         serde_json::to_vec(&repository).unwrap()
@@ -1641,6 +1673,24 @@ mod tests {
         assert!(answer(commit, "application/json, text/html", "text/html").is_err());
         assert!(answer(commit, "application/json", "application/vnd.github.diff").is_err());
         assert!(answer(repo, &format!("text/html, {raw}"), raw).is_err());
+        // When a JSON answer that the docs' example gives, with the label and team fields its
+        // example leaves out, comes to an Accept that names only a type the operation serves
+        // instead, or only a type the operation does not serve
+        let json = "application/json";
+        let diff = "application/vnd.github.diff";
+        let mut pull_request =
+            documented_example("/repos/{owner}/{repo}/pulls/{pull_number}", "default");
+        pull_request["labels"] = Value::Array(Vec::new());
+        pull_request["requested_teams"] = Value::Array(Vec::new());
+        let pull_body = serde_json::to_vec(&pull_request).unwrap();
+        let repo_body = documented_repository();
+        assert_eq!(answer_with(pull, 200, json, json, &pull_body), Ok(()));
+        // Then the checker refuses the first, and takes GitHub's JSON fallback for the second
+        assert!(answer_with(pull, 200, diff, json, &pull_body).is_err());
+        assert_eq!(
+            answer_with(repo, 200, "text/html", json, &repo_body),
+            Ok(())
+        );
         // When an error answers in a media type that Accept names, with a valid error body
         let forbidden =
             br#"{"message":"m","documentation_url":"https://docs.github.com","status":"403"}"#;
@@ -1663,7 +1713,6 @@ mod tests {
         );
         let v3_sha = "application/vnd.github.v3.sha";
         assert_eq!(answer(commit, v3_sha, v3_sha), Ok(()));
-        let diff = "application/vnd.github.diff";
         assert_eq!(answer(pull, diff, diff), Ok(()));
         assert_eq!(answer(content, raw, raw), Ok(()));
     }
