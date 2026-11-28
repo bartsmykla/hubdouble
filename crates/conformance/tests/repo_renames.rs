@@ -361,6 +361,13 @@ async fn a_repository_id_answers_a_bad_token_401_whether_or_not_it_exists() {
         .unwrap_or_else(|| panic!("no log entry in {log}"));
     assert_eq!(entry["operation_id"], json!("issues/list-for-repo"));
     assert_eq!(entry["actor"], json!(fixture::ALICE));
+
+    // When alice reads a route without a handler at the missing ID, Then it is not implemented
+    // before the ID is looked up
+    let views = alice
+        .get(&format!("repositories/{missing}/traffic/views"))
+        .await;
+    assert_eq!(views.status, StatusCode::NOT_IMPLEMENTED);
 }
 
 #[tokio::test]
