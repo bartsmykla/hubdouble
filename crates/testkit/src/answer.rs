@@ -298,8 +298,8 @@ pub fn api_path(path: &str) -> &str {
 /// - A `HEAD` request is checked against the `GET` route the server answers it from, and its
 ///   answer has an empty body.
 /// - A path or query with a `%` that two hex digits do not follow (RFC 3986 section 2.1)
-///   takes only GitHub's invalid-request `400`, before the API version, the body and the
-///   route (live `GET /zen%ZZ` with `X-GitHub-Api-Version: 2019-01-01`, 2026-11-28), at
+///   takes only GitHub's invalid-request `400`, whose `documentation_url` is
+///   `https://developer.github.com/v3/`, before the API version, the body and the route (live `GET /zen%ZZ` with `X-GitHub-Api-Version: 2019-01-01`, 2026-11-28), at
 ///   every path but GraphQL `GET`, `HEAD` and `POST`, `/_hubdouble`, `/healthz`, `/readyz`
 ///   and `/_blobs/`. `/login/` takes the same API answer, where github.com answers an empty
 ///   `400`.
@@ -367,6 +367,7 @@ fn invalid_escape(raw: &str) -> bool {
 
 fn invalid_request(x: &Exchange<'_>, path: &str) -> Result<Checked, Vec<String>> {
     const ID: &str = "an invalid percent escape";
+    const INVALID_REQUEST_DOCS: &str = "https://developer.github.com/v3/";
     let mut errors = Vec::new();
     if x.status == 400 {
         for name in EVERY_ANSWER {
@@ -381,6 +382,14 @@ fn invalid_request(x: &Exchange<'_>, path: &str) -> Result<Checked, Vec<String>>
             }
         } else {
             errors.extend(error_body(x, ID));
+            let docs = serde_json::from_slice::<Value>(x.body)
+                .ok()
+                .and_then(|b| b.get("documentation_url")?.as_str().map(str::to_owned));
+            if docs.as_deref() != Some(INVALID_REQUEST_DOCS) {
+                errors.push(format!(
+                    "{ID}: documentation_url {docs:?} is not {INVALID_REQUEST_DOCS}"
+                ));
+            }
         }
     } else {
         errors.push(format!("{ID}: {} where GitHub answers 400", x.status));
@@ -1550,5 +1559,33 @@ mod tests {
         let with_body = exchange("HEAD", "/repositories/1/labels", 200, &h, b"[]");
         // Then the checker refuses it
         assert!(check(&with_body, &yes).is_err());
+    }
+
+    #[test]
+    fn an_invalid_escape_refuses_the_unsupported_version_400() {
+        // Given an unsupported version, which GitHub checks after the escape
+        let yes = |_: &str| true;
+        let old_version = HeaderMap::from_iter([(
+            http::HeaderName::from_static("x-github-api-version"),
+            "2019-01-01".parse().unwrap(),
+        )]);
+        let mut unversioned = github_headers();
+        unversioned.remove("x-github-api-version-selected");
+        let version =
+            br#"{"message":"m","documentation_url":"https://docs.github.com/rest","status":"400"}"#;
+        let invalid = br#"{"message":"m","documentation_url":"https://developer.github.com/v3/","status":"400"}"#;
+        let answer = |body| {
+            check(
+                &Exchange {
+                    request_headers: &old_version,
+                    ..exchange("GET", "/zen%ZZ", 400, &unversioned, body)
+                },
+                &yes,
+            )
+        };
+        // When the path with an invalid escape answers the version error or the invalid request
+        // Then only the invalid request passes
+        assert!(answer(version).is_err());
+        assert!(answer(invalid).is_ok());
     }
 }
