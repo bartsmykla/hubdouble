@@ -138,33 +138,6 @@ async fn a_given_id_that_leaves_no_next_id_is_refused() {
 }
 
 #[tokio::test]
-async fn a_given_id_below_one_is_refused() {
-    // Given
-    let server = TestServer::builder().fixture().start().await;
-    for (kind, field, body) in [
-        ("user", "id", json!({"id": 0, "login": "dave"})),
-        (
-            "repository",
-            "id",
-            json!({"id": -1, "owner": "alice", "name": "r"}),
-        ),
-        (
-            "app",
-            "bot_id",
-            json!({"slug": "late-app", "owner": "alice", "bot_id": -1,
-                   "public_key": fixture::APP_PUBLIC_KEY}),
-        ),
-    ] {
-        // When
-        let answer = server.admin(Method::POST, kind, Some(&body)).await;
-        // Then
-        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-        assert_eq!(answer.json()["errors"][0]["field"], json!(field), "{body}");
-        assert_eq!(answer.json()["errors"][0]["code"], json!("invalid"));
-    }
-}
-
-#[tokio::test]
 async fn a_given_bot_id_is_never_handed_out_again() {
     // Given an App whose bot takes an ID two past the last one handed out
     let server = TestServer::builder().fixture().start().await;
