@@ -646,9 +646,6 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
         errors.extend(not_modified(x, id));
         return errors;
     }
-    if x.method == "HEAD" {
-        return errors;
-    }
     let answered = header(x.headers, "content-type");
     let media = media_type(answered);
     if x.body.is_empty() && is_json(media) && live_empty_body(id, x.status).is_some() {
@@ -680,6 +677,7 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
             }
         }
         Some(content) if is_json => match content.get(schema_type) {
+            Some(_) if x.method == "HEAD" => {}
             Some(media) => match serde_json::from_slice::<Value>(x.body) {
                 Ok(body) => {
                     if let Some(schema) = media.get("schema")
@@ -1579,6 +1577,12 @@ mod tests {
         let with_body = exchange("HEAD", "/repositories/1/labels", 200, &h, b"[]");
         // Then the checker refuses it
         assert!(check(&with_body, &yes).is_err());
+        // When a HEAD answer has a media type that its GET route does not document
+        let mut html = github_headers();
+        html.insert("content-type", "text/html".parse().unwrap());
+        let wrong_type = exchange("HEAD", "/repos/o/r/labels", 200, &html, b"");
+        // Then the checker refuses it
+        assert!(check(&wrong_type, &yes).is_err());
     }
 
     #[test]
