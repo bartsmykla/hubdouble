@@ -1,7 +1,7 @@
 use hubdouble_model as m;
 use serde::Serialize;
 
-use crate::{Integration, Repository, SimpleUser, TeamSimple, Urls, escaped, url};
+use crate::{Integration, Repository, SimpleUser, Team, TeamSimple, Urls, escaped, url};
 
 /// GitHub's `label`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -316,7 +316,7 @@ pub struct PullLinks {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PullRequest {
     #[serde(flatten)]
-    pub simple: PullRequestSimple,
+    pub simple: PullRequestSimple<TeamSimple>,
     pub merged: bool,
     pub mergeable: Option<bool>,
     pub rebaseable: Option<bool>,
@@ -331,9 +331,10 @@ pub struct PullRequest {
     pub changed_files: i64,
 }
 
-/// GitHub's `pull-request-simple`, the form of a pull request in a list.
+/// GitHub's `pull-request-simple`, the form of a pull request in a list. Its requested teams
+/// are `team`, with `parent`; in a [`PullRequest`] they are `team-simple`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PullRequestSimple {
+pub struct PullRequestSimple<T = Team> {
     pub url: String,
     pub id: i64,
     pub node_id: String,
@@ -363,7 +364,7 @@ pub struct PullRequestSimple {
     pub assignee: Option<SimpleUser>,
     pub assignees: Vec<SimpleUser>,
     pub requested_reviewers: Vec<SimpleUser>,
-    pub requested_teams: Vec<TeamSimple>,
+    pub requested_teams: Vec<T>,
     pub head: PullBranch,
     pub base: PullBranch,
     #[serde(rename = "_links")]
@@ -384,6 +385,44 @@ impl PullRequest {
         head: PullBranch,
         base: PullBranch,
     ) -> Option<PullRequest> {
+        let p = issue.pull.as_ref()?;
+        let simple = PullRequestSimple::new(urls, issue, full_name, user, head, base)?;
+        Some(PullRequest {
+            simple,
+            merged: p.merged_at.is_some(),
+            mergeable: p.mergeable,
+            rebaseable: match issue.state {
+                m::IssueState::Closed => p.mergeable.map(|_| false),
+                m::IssueState::Open => p.mergeable.map(|m| m && p.rebaseable.unwrap_or(true)),
+            },
+            mergeable_state: match p.mergeable {
+                Some(true) => "clean",
+                Some(false) => "dirty",
+                None => "unknown",
+            },
+            merged_by: None,
+            comments: 0,
+            review_comments: 0,
+            maintainer_can_modify: p.maintainer_can_modify,
+            commits: 0,
+            additions: 0,
+            deletions: 0,
+            changed_files: 0,
+        })
+    }
+}
+
+impl<T> PullRequestSimple<T> {
+    /// `issue` must have `pull` set; `None` otherwise.
+    #[must_use]
+    pub fn new(
+        urls: &Urls,
+        issue: &m::Issue,
+        full_name: &str,
+        user: Option<SimpleUser>,
+        head: PullBranch,
+        base: PullBranch,
+    ) -> Option<PullRequestSimple<T>> {
         let p = issue.pull.as_ref()?;
         let api = url!("{}/repos/{full_name}/pulls/{}", urls.api, issue.number);
         let issue_api = url!("{}/repos/{full_name}/issues/{}", urls.api, issue.number);
@@ -407,7 +446,7 @@ impl PullRequest {
             },
             statuses: href(&statuses),
         };
-        let simple = PullRequestSimple {
+        Some(PullRequestSimple {
             id: p.id,
             node_id: p.node_id.clone(),
             diff_url: url!("{html}.diff"),
@@ -444,28 +483,6 @@ impl PullRequest {
             author_association: "NONE",
             auto_merge: None,
             draft: p.draft,
-        };
-        Some(PullRequest {
-            simple,
-            merged: p.merged_at.is_some(),
-            mergeable: p.mergeable,
-            rebaseable: match issue.state {
-                m::IssueState::Closed => p.mergeable.map(|_| false),
-                m::IssueState::Open => p.mergeable.map(|m| m && p.rebaseable.unwrap_or(true)),
-            },
-            mergeable_state: match p.mergeable {
-                Some(true) => "clean",
-                Some(false) => "dirty",
-                None => "unknown",
-            },
-            merged_by: None,
-            comments: 0,
-            review_comments: 0,
-            maintainer_can_modify: p.maintainer_can_modify,
-            commits: 0,
-            additions: 0,
-            deletions: 0,
-            changed_files: 0,
         })
     }
 }

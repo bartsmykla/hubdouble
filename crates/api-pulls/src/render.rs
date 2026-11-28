@@ -1,7 +1,10 @@
+use std::sync::Arc;
+
 use hubdouble_git::{Commit, EntryMode, FileDiff, Git, ObjectId};
-use hubdouble_model::{ApiError, Issue, PullRef, Timestamp, node_id};
+use hubdouble_model::{Account, ApiError, Issue, Pull, PullRef, Timestamp, node_id};
 use hubdouble_render::{
-    Label, PullBranch, PullRequest, Repository, SimpleUser, TeamSimple, Urls, escape,
+    Label, PullBranch, PullRequest, PullRequestSimple, Repository, SimpleUser, Team, TeamSimple,
+    Urls, escape,
 };
 use hubdouble_store::{Accounts, IssueComments, Labels, Repos, ReviewComments, Teams, Tx};
 use serde::Serialize;
@@ -34,13 +37,55 @@ pub(crate) fn pull(
     full: &str,
 ) -> Result<PullRequest, ApiError> {
     let p = state::pull(issue)?;
-    let base = branch(tx, urls, &p.base, issue.user_id);
-    let head = branch(tx, urls, &p.head, issue.user_id);
+    let (author, head, base) = parts(tx, urls, issue, p);
+    let mut answer = PullRequest::new(urls, issue, full, Some(author), head, base)
+        .ok_or_else(ApiError::not_found)?;
+    fill(tx, urls, issue, full, &mut answer.simple, |team, org| {
+        TeamSimple::new(urls, team, org)
+    })?;
+    answer.merged_by = p
+        .merged_by
+        .map(|id| SimpleUser::new(urls, tx.table::<Accounts>().author(id)));
+    answer.comments = count(tx.table::<IssueComments>().children(issue.id).count());
+    answer.review_comments = count(tx.table::<ReviewComments>().children(issue.id).count());
+    answer.mergeable_state = crate::mergeable_state(tx, issue);
+    Ok(answer)
+}
+
+pub(crate) fn simple(
+    tx: &Tx,
+    urls: &Urls,
+    issue: &Issue,
+    full: &str,
+) -> Result<PullRequestSimple, ApiError> {
+    let p = state::pull(issue)?;
+    let (author, head, base) = parts(tx, urls, issue, p);
+    let mut simple = PullRequestSimple::new(urls, issue, full, Some(author), head, base)
+        .ok_or_else(ApiError::not_found)?;
+    let teams = tx.table::<Teams>();
+    fill(tx, urls, issue, full, &mut simple, |team, org| {
+        let parent = team.parent_id.and_then(|id| teams.get(id)).map(Arc::as_ref);
+        Team::new(urls, team, org, parent)
+    })?;
+    Ok(simple)
+}
+
+fn parts(tx: &Tx, urls: &Urls, issue: &Issue, p: &Pull) -> (SimpleUser, PullBranch, PullBranch) {
     let author = SimpleUser::new(urls, tx.table::<Accounts>().author(issue.user_id));
-    let Some(mut answer) = PullRequest::new(urls, issue, full, Some(author), head, base) else {
-        return Err(ApiError::not_found());
-    };
-    let simple = &mut answer.simple;
+    let head = branch(tx, urls, &p.head, issue.user_id);
+    let base = branch(tx, urls, &p.base, issue.user_id);
+    (author, head, base)
+}
+
+fn fill<T>(
+    tx: &Tx,
+    urls: &Urls,
+    issue: &Issue,
+    full: &str,
+    simple: &mut PullRequestSimple<T>,
+    team: impl Fn(&hubdouble_model::Team, &Account) -> T,
+) -> Result<(), ApiError> {
+    let p = state::pull(issue)?;
     simple.labels = issue
         .label_ids
         .iter()
@@ -62,22 +107,12 @@ pub(crate) fn pull(
         .requested_teams
         .iter()
         .filter_map(|id| tx.table::<Teams>().get(*id))
-        .filter_map(|team| {
-            tx.table::<Accounts>()
-                .get(team.org_id)
-                .map(|org| TeamSimple::new(urls, team, org))
-        })
+        .filter_map(|t| tx.table::<Accounts>().get(t.org_id).map(|org| team(t, org)))
         .collect();
     if let Some(repo) = tx.table::<Repos>().get(issue.repo_id) {
         simple.author_association = crate::association(tx, repo, issue.user_id);
     }
-    answer.merged_by = p
-        .merged_by
-        .map(|id| SimpleUser::new(urls, tx.table::<Accounts>().author(id)));
-    answer.comments = count(tx.table::<IssueComments>().children(issue.id).count());
-    answer.review_comments = count(tx.table::<ReviewComments>().children(issue.id).count());
-    answer.mergeable_state = crate::mergeable_state(tx, issue);
-    Ok(answer)
+    Ok(())
 }
 
 fn branch(tx: &Tx, urls: &Urls, reference: &PullRef, author: i64) -> PullBranch {
