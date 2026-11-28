@@ -715,7 +715,7 @@ impl Guard<'_> {
         } else if let Some(tag) = name.strip_prefix("refs/tags/") {
             tag_violations(tx, git, actor, repo, tag, moves)?
         } else {
-            return Ok(Vec::new());
+            Vec::new()
         };
         for v in push_violations(tx, git, actor, repo, name, moves)? {
             push_unique(&mut out, Some(v));

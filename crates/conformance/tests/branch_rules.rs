@@ -1722,6 +1722,15 @@ async fn push_rulesets_refuse_restricted_files_on_every_write() {
             .await;
         // Then the tag is refused too
         assert_refused(&answer, 422, None, &step);
+        // When it creates a ref outside branches and tags at that commit
+        let answer = alice
+            .post(
+                &format!("{REPO}/git/refs"),
+                &json!({"ref": "refs/notes/blocked", "sha": sha}),
+            )
+            .await;
+        // Then the push rules refuse it as well
+        assert_refused(&answer, 422, None, &step);
         // When it moves develop to a commit that writes an allowed file
         let answer = alice
             .call_json(
