@@ -1200,6 +1200,37 @@ async fn making_a_private_repository_public_delivers_the_public_event() {
 }
 
 #[tokio::test]
+async fn a_visibility_change_delivers_the_action_of_the_new_visibility() {
+    // Given an App that receives repository events of acme
+    let server = start(watcher().to_vec()).await;
+    for (visibility, want) in [
+        ("internal", vec![]),
+        ("private", vec!["privatized"]),
+        ("internal", vec![]),
+        ("public", vec!["publicized"]),
+    ] {
+        // When acme/public is given the visibility
+        let answer = server
+            .admin(
+                Method::PATCH,
+                "repos/acme/public",
+                Some(&json!({"visibility": visibility, "sender": "alice"})),
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+
+        // Then only a change to private or public delivers its repository action
+        let got: Vec<Value> = deliveries(&server, want.len())
+            .await
+            .iter()
+            .map(|d| d.json()["action"].clone())
+            .collect();
+        let want: Vec<Value> = want.into_iter().map(Value::from).collect();
+        assert_eq!(got, want, "{visibility}");
+    }
+}
+
+#[tokio::test]
 async fn repository_admin_writes_deliver_their_repository_actions() {
     // Given
     let server = start(watcher().to_vec()).await;

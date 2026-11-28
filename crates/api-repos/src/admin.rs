@@ -362,8 +362,8 @@ fn edit_repo(
         crate::emit(tx, "repository", action, id, sender, Map::new());
     }
     change_visibility(tx, &services.git, old.visibility, &new)?;
-    if new.is_private() != old.is_private() {
-        emit_visibility(tx, new.is_private(), id, sender);
+    if new.visibility != old.visibility {
+        emit_visibility(tx, new.visibility, id, sender);
     }
     Ok(Some(rendered(tx, &new)?))
 }
@@ -467,11 +467,16 @@ fn privatize_forks(tx: &mut TxMut<'_>, root: &Repo) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn emit_visibility(tx: &mut TxMut<'_>, private: bool, id: i64, sender: i64) {
-    let action = if private { "privatized" } else { "publicized" };
-    crate::emit(tx, "repository", action, id, sender, Map::new());
-    if !private {
-        crate::emit(tx, "public", None, id, sender, Map::new());
+fn emit_visibility(tx: &mut TxMut<'_>, to: Visibility, id: i64, sender: i64) {
+    match to {
+        Visibility::Private => {
+            crate::emit(tx, "repository", "privatized", id, sender, Map::new());
+        }
+        Visibility::Public => {
+            crate::emit(tx, "repository", "publicized", id, sender, Map::new());
+            crate::emit(tx, "public", None, id, sender, Map::new());
+        }
+        Visibility::Internal => {}
     }
 }
 
