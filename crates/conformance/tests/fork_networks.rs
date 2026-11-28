@@ -21,14 +21,23 @@ async fn start(entries: Vec<Value>) -> TestServer {
 }
 
 async fn set_private(server: &TestServer, full_name: &str, private: bool) {
+    edit(server, full_name, json!({"private": private})).await;
+}
+
+async fn edit(server: &TestServer, full_name: &str, body: Value) {
     let answer = server
-        .admin(
-            Method::PATCH,
-            &format!("repos/{full_name}"),
-            Some(&json!({"private": private})),
-        )
+        .admin(Method::PATCH, &format!("repos/{full_name}"), Some(&body))
         .await;
     assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+}
+
+fn internal_root() -> Value {
+    json!({"kind": "repository", "id": 3200, "owner": "acme", "name": "inner",
+           "visibility": "internal", "files": {"README.md": "# inner\n"}})
+}
+
+async fn visibility(client: &GoGithub, full_name: &str) -> Value {
+    client.get(&format!("repos/{full_name}")).await.json()["visibility"].clone()
 }
 
 async fn write_blob(client: &GoGithub, full_name: &str, content: &str) -> String {
@@ -276,4 +285,121 @@ async fn a_fork_refuses_a_change_of_whether_it_is_private() {
     let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
     let fork = alice.get("repos/alice/older").await;
     assert_eq!(fork.json()["private"], json!(false));
+}
+
+#[tokio::test]
+async fn a_fork_refuses_a_change_between_private_and_internal_and_allows_its_own_visibility() {
+    // Given a private fork of acme/private and an internal fork of the internal acme/inner
+    let server = start(vec![
+        fork(3201, "carol", "copy", "acme/private", "private"),
+        internal_root(),
+        fork(3202, "acme", "inner-copy", "acme/inner", "internal"),
+    ])
+    .await;
+
+    for (name, to, from) in [
+        ("carol/copy", "internal", "private"),
+        ("acme/inner-copy", "private", "internal"),
+    ] {
+        // When the fork is given the other visibility, then the visibility it has
+        let changed = server
+            .admin(
+                Method::PATCH,
+                &format!("repos/{name}"),
+                Some(&json!({"visibility": to})),
+            )
+            .await;
+        let kept = server
+            .admin(
+                Method::PATCH,
+                &format!("repos/{name}"),
+                Some(&json!({"visibility": from})),
+            )
+            .await;
+
+        // Then the change answers a validation error, the no-op succeeds, and the fork keeps
+        // its visibility
+        assert_eq!(changed.status, StatusCode::UNPROCESSABLE_ENTITY, "{name}");
+        assert_eq!(kept.status, StatusCode::OK, "{name}");
+        assert_eq!(kept.json()["visibility"], json!(from), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_public_root_made_internal_keeps_its_forks_in_its_network() {
+    // Given a public fork of acme/public
+    let server = start(vec![fork(3201, "alice", "older", "acme/public", "public")]).await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+
+    // When acme/public is made internal, and it writes a blob afterwards
+    edit(&server, "acme/public", json!({"visibility": "internal"})).await;
+    let after = write_blob(&alice, "acme/public", "after the change\n").await;
+
+    // Then the fork stays a fork of acme/public and shares its objects
+    assert_eq!(
+        lineage(&alice, "alice/older").await,
+        (json!(true), json!("acme/public"))
+    );
+    assert_eq!(blob_status(&alice, "alice/older", &after).await, 200);
+}
+
+#[tokio::test]
+async fn an_internal_root_made_private_removes_the_forks_of_users_without_access() {
+    // Given the internal acme/inner with forks of alice, an org admin, of bob, a member without
+    // a role on a private repository, and of acme itself
+    let server = start(vec![
+        internal_root(),
+        fork(3201, "alice", "inner", "acme/inner", "internal"),
+        fork(3202, "bob", "inner", "acme/inner", "internal"),
+        fork(3203, "acme", "inner-copy", "acme/inner", "internal"),
+    ])
+    .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+
+    // When acme/inner is made private
+    edit(&server, "acme/inner", json!({"visibility": "private"})).await;
+
+    // Then bob's fork is gone, and the other forks stay forks of acme/inner and are private
+    assert_eq!(
+        bob.get("repos/bob/inner").await.status,
+        StatusCode::NOT_FOUND
+    );
+    for name in ["alice/inner", "acme/inner-copy"] {
+        assert_eq!(
+            lineage(&alice, name).await,
+            (json!(true), json!("acme/inner")),
+            "{name}"
+        );
+        assert_eq!(visibility(&alice, name).await, json!("private"), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn an_internal_root_made_public_detaches_its_non_public_forks() {
+    // Given the internal acme/inner with a public, a private and an internal fork
+    let server = start(vec![
+        internal_root(),
+        fork(3201, "alice", "open", "acme/inner", "public"),
+        fork(3202, "alice", "hidden", "acme/inner", "private"),
+        fork(3203, "acme", "inner-copy", "acme/inner", "internal"),
+    ])
+    .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+
+    // When acme/inner is made public
+    edit(&server, "acme/inner", json!({"visibility": "public"})).await;
+
+    // Then the public fork stays, and the others stand alone
+    assert_eq!(
+        lineage(&alice, "alice/open").await,
+        (json!(true), json!("acme/inner"))
+    );
+    for name in ["alice/hidden", "acme/inner-copy"] {
+        assert_eq!(
+            lineage(&alice, name).await,
+            (json!(false), Value::Null),
+            "{name}"
+        );
+    }
 }

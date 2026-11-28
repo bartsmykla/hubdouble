@@ -8,6 +8,7 @@ use hubdouble_admin::{
     AdminHandler, AdminRequest, Registrar, SeedCtx, Services, clear_repository_properties,
     error_response, json_response, read_json,
 };
+use hubdouble_auth::repo_role;
 use hubdouble_git::{Git, ObjectId};
 use hubdouble_model::{
     AccountKind, ApiError, Environment, FieldError, Release, Repo, Visibility, node_id,
@@ -229,8 +230,7 @@ fn visibility(
         (None, Some(false)) => Some(Visibility::Public),
         (None, _) => None,
     };
-    let changes_privacy = visibility.is_some_and(|v| (v != Visibility::Public) != old.is_private());
-    if old.fork_of.is_some() && changes_privacy {
+    if old.fork_of.is_some() && visibility.is_some_and(|v| v != old.visibility) {
         return Err(
             ApiError::unprocessable("Validation Failed").with_error(FieldError {
                 resource: "Repository".to_owned(),
@@ -360,11 +360,51 @@ fn edit_repo(
         };
         crate::emit(tx, "repository", action, id, sender, Map::new());
     }
+    change_network(tx, &services.git, old.visibility, &new)?;
     if new.is_private() != old.is_private() {
-        services.git.split_network(tx, id)?;
         emit_visibility(tx, new.is_private(), id, sender);
     }
     Ok(Some(rendered(tx, &new)?))
+}
+
+fn change_network(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    from: Visibility,
+    root: &Repo,
+) -> Result<(), ApiError> {
+    match (from, root.visibility) {
+        (from, to) if from == to => Ok(()),
+        (_, Visibility::Internal) => Ok(()),
+        (Visibility::Internal, Visibility::Private) => privatize_forks(tx, root),
+        _ => git.split_network(tx, root.id),
+    }
+}
+
+fn privatize_forks(tx: &mut TxMut<'_>, root: &Repo) -> Result<(), ApiError> {
+    let repos = tx.table::<Repos>();
+    let forks: Vec<i64> = repos
+        .iter()
+        .filter(|r| r.id != root.id && repos.root(r.id) == root.id)
+        .map(|r| r.id)
+        .collect();
+    for id in forks {
+        let Some(fork) = tx.table::<Repos>().get(id).cloned() else {
+            continue;
+        };
+        let user_owned = tx
+            .table::<Accounts>()
+            .get(fork.owner_id)
+            .is_some_and(|a| a.kind == AccountKind::User);
+        if user_owned && repo_role(tx, fork.owner_id, root).is_none() {
+            tx.delete(&Deleted::Repo(fork))?;
+        } else if fork.visibility != Visibility::Private {
+            let mut private = Repo::clone(&fork);
+            private.visibility = Visibility::Private;
+            tx.table_mut::<Repos>().replace(private)?;
+        }
+    }
+    Ok(())
 }
 
 fn emit_visibility(tx: &mut TxMut<'_>, private: bool, id: i64, sender: i64) {
