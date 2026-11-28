@@ -220,6 +220,16 @@ fn reaches(tx: &Tx, actor: &Actor, req: &Requirement, repo: &Repo) -> bool {
         Actor::User { token, user } if webhook_scope(token, req) => {
             !repo.is_private() || repo_role(tx, user.id, repo).is_some()
         }
+        Actor::App { app } if req.scope == Scope::App => {
+            !repo.is_private()
+                || tx
+                    .table::<Installations>()
+                    .of(app.id, repo.owner_id)
+                    .is_some_and(|i| {
+                        i.repository_selection == RepositorySelection::All
+                            || i.repo_ids.contains(&repo.id)
+                    })
+        }
         _ => can_see(tx, actor, repo),
     }
 }

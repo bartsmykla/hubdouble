@@ -339,6 +339,9 @@ impl Inner {
             }
             return Err(unsupported);
         }
+        if r.entry.requirement.scope == Scope::App {
+            hubdouble_auth::authorize(tx, &actor, &r.entry.requirement, Target::None)?;
+        }
         let resolved = resolve_target(tx, r.params)?;
         let (target, repo) = match &resolved {
             Resolved::Moved(repo) => {

@@ -9,6 +9,13 @@ use serde_json::{Value, json};
 
 const ALICE_OAUTH_TOKEN: &str = "gho_alice_without_sso";
 const HOOK_READ_TOKEN: &str = "ghp_alice_hook_read_only";
+const APP_JWT: &str = concat!(
+    "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOjQwMDEsImlhdCI6MTc2NzIyNTU0MCwiZXhwIjoxNzY3MjI2MjAwfQ.",
+    "Fb_Cv3LZFiOrzUD6Lno5Qf6-AANwusj3b1QaF1VaRQfOYIsKZGViN0GQFeGjdguShxI5K_LMgk1PIrCPCOSXqcP6-606bfAyxfZ4",
+    "Fy4ud8oR6GLiB3fpnGL4Nek6rVcnFA-WgRgjJzEIocsWRjfeZysfk2Wk3xo4kd2-cy5p7KJIiTYxl9EGWz91jd-_rsRJ1ChtmRZx",
+    "7D7uE6bxtphwoO8NfojSuCue9yrK1tyUwQFCeTH0FafdsF-TsWjQeC15nOdrhGU-QU9eYHge0Cd5v7Pke48VZcefC27B812TTExpB",
+    "RAAlwwQvlUrAxc_ss-RjTXEqvhU2UZCKyYLpreDhA"
+);
 
 const FOLLOW_REDIRECTS: &str =
     "https://docs.github.com/rest/guides/best-practices-for-using-the-rest-api#follow-redirects";
@@ -208,6 +215,63 @@ async fn an_old_name_redirects_a_hook_scope_token_that_the_current_name_serves()
             fixture::PRIVATE_REPO_ID
         ),
     );
+}
+
+#[tokio::test]
+async fn an_old_name_answers_the_repository_installation_as_the_current_name() {
+    // Given the fixture App installed on acme/private, which is then renamed
+    let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for mut entry in fixture::seed() {
+        if entry["id"] == fixture::INSTALLATION_ID {
+            entry["repositories"] = json!([fixture::PUBLIC_REPO, fixture::PRIVATE_REPO]);
+        }
+        builder = builder.entry(entry);
+    }
+    let server = builder.start().await;
+    admin(
+        &server,
+        Method::PATCH,
+        "repos/acme/private",
+        Some(&json!({"name": "secret"})),
+    )
+    .await;
+    let app = GoGithub::new(&server).with_token(APP_JWT);
+
+    // When the App reads its installation at the current name and at the old name
+    let current = app.get("repos/acme/secret/installation").await;
+    let old = app.get("repos/acme/private/installation").await;
+
+    // Then the current name answers it and the old name redirects to it
+    assert_eq!(current.status, StatusCode::OK);
+    assert_eq!(current.json()["id"], fixture::INSTALLATION_ID);
+    assert_redirect(
+        &old,
+        StatusCode::MOVED_PERMANENTLY,
+        &format!(
+            "{}repositories/{}/installation",
+            app.base(),
+            fixture::PRIVATE_REPO_ID
+        ),
+    );
+
+    // When an anonymous caller and a personal token read the current, old and a missing name
+    for caller in [
+        GoGithub::new(&server),
+        GoGithub::new(&server).with_token(ALICE_TOKEN),
+    ] {
+        for path in [
+            "repos/acme/secret/installation",
+            "repos/acme/private/installation",
+            "repos/acme/missing/installation",
+        ] {
+            // Then each answers 401, so none tells whether the private repository exists
+            assert_eq!(
+                caller.get(path).await.status,
+                StatusCode::UNAUTHORIZED,
+                "{path}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
