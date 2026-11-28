@@ -11,12 +11,13 @@ use hubdouble_admin::{
 use hubdouble_auth::repo_role;
 use hubdouble_git::{Git, ObjectId};
 use hubdouble_model::{
-    AccountKind, ApiError, Environment, FieldError, Release, Repo, Visibility, node_id,
+    AccountKind, ApiError, Enforcement, Environment, FieldError, Release, Repo, Ruleset,
+    RulesetSource, RulesetTarget, Visibility, node_id,
 };
 use hubdouble_render::{OrganizationSimple, Repository, SimpleUser, Urls};
 use hubdouble_rest::Params;
 use hubdouble_store::{
-    Accounts, Deleted, Environments, Releases, RepoRedirects, Repos, Table, Tx, TxMut,
+    Accounts, Deleted, Environments, Releases, RepoRedirects, Repos, Rulesets, Table, Tx, TxMut,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -360,25 +361,46 @@ fn edit_repo(
         };
         crate::emit(tx, "repository", action, id, sender, Map::new());
     }
-    change_network(tx, &services.git, old.visibility, &new)?;
+    change_visibility(tx, &services.git, old.visibility, &new)?;
     if new.is_private() != old.is_private() {
         emit_visibility(tx, new.is_private(), id, sender);
     }
     Ok(Some(rendered(tx, &new)?))
 }
 
-fn change_network(
+fn change_visibility(
     tx: &mut TxMut<'_>,
     git: &Git,
     from: Visibility,
     root: &Repo,
 ) -> Result<(), ApiError> {
+    if from != Visibility::Public && root.visibility == Visibility::Public {
+        disable_push_rulesets(tx, root.id)?;
+    }
     match (from, root.visibility) {
         (from, to) if from == to => Ok(()),
         (_, Visibility::Internal) => Ok(()),
         (Visibility::Internal, Visibility::Private) => privatize_forks(tx, root),
         _ => git.split_network(tx, root.id),
     }
+}
+
+fn disable_push_rulesets(tx: &mut TxMut<'_>, repo: i64) -> Result<(), ApiError> {
+    let push: Vec<Ruleset> = tx
+        .table::<Rulesets>()
+        .in_repo(repo)
+        .filter(|r| {
+            r.source_type == RulesetSource::Repository
+                && r.target == RulesetTarget::Push
+                && r.enforcement != Enforcement::Disabled
+        })
+        .map(|r| Ruleset::clone(r))
+        .collect();
+    for mut ruleset in push {
+        ruleset.enforcement = Enforcement::Disabled;
+        tx.table_mut::<Rulesets>().replace(ruleset)?;
+    }
+    Ok(())
 }
 
 fn privatize_forks(tx: &mut TxMut<'_>, root: &Repo) -> Result<(), ApiError> {

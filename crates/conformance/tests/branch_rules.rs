@@ -17,6 +17,10 @@ async fn server(extra: &[Value]) -> TestServer {
     server_where(extra, |_| {}).await
 }
 
+async fn private_server(extra: &[Value]) -> TestServer {
+    server_where(extra, |repo| repo["visibility"] = json!("private")).await
+}
+
 async fn server_where(extra: &[Value], edit: impl Fn(&mut Value)) -> TestServer {
     let mut entries = fixture::seed();
     for entry in &mut entries {
@@ -1599,7 +1603,7 @@ async fn refs_to_a_tree_pass_the_tag_and_push_rules_that_need_commits() {
                                  "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
     let tags = tag_ruleset(&json!([{"type": "non_fast_forward"},
                                    {"type": "required_linear_history"}]));
-    let server = server(&[tags, push]).await;
+    let server = private_server(&[tags, push]).await;
     let alice = client(&server, ALICE_TOKEN);
     let main = tip(&alice, "main").await;
     let tree = alice
@@ -1690,7 +1694,7 @@ async fn push_rulesets_refuse_restricted_files_on_every_write() {
         let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
                           "target": "push", "enforcement": "active", "bypass_actors": [],
                           "rules": [rule]});
-        let server = server(&[push]).await;
+        let server = private_server(&[push]).await;
         let alice = client(&server, ALICE_TOKEN);
         let main = tip(&alice, "main").await;
         let sha = file_commit(&alice, &main, path, content).await;
@@ -1738,7 +1742,7 @@ async fn a_push_ruleset_refuses_a_pull_request_merge_that_brings_in_a_restricted
                       "target": "push", "enforcement": "active", "bypass_actors": [],
                       "rules": [{"type": "file_path_restriction",
                                  "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
-    let server = server_with_pull(&[push, computed_at_once()]).await;
+    let server = private_server(&[push, computed_at_once(), pull_request()]).await;
     let alice = client(&server, ALICE_TOKEN);
     commit(&server, ALICE_ID, "feature", Some("secrets/key.txt"));
     let main = tip(&alice, "main").await;
@@ -1747,6 +1751,68 @@ async fn a_push_ruleset_refuses_a_pull_request_merge_that_brings_in_a_restricted
     // Then GitHub refuses with 405 and main stays
     assert_refused(&answer, 405, Some(PULL_MERGE_DOCS), "merge");
     assert_eq!(tip(&alice, "main").await, main);
+}
+
+#[tokio::test]
+async fn an_organization_push_ruleset_blocks_pushes_to_private_repositories_only() {
+    for (private, want) in [
+        (true, StatusCode::UNPROCESSABLE_ENTITY),
+        (false, StatusCode::OK),
+    ] {
+        // Given an acme push ruleset on secrets/** for every repository, and a commit that adds
+        // a secret
+        let push = json!({"kind": "ruleset", "org": "acme", "name": "push", "target": "push",
+                          "enforcement": "active", "bypass_actors": [],
+                          "conditions": {"repository_name": {"include": ["~ALL"], "exclude": []}},
+                          "rules": [{"type": "file_path_restriction",
+                                     "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
+        let server = if private {
+            private_server(&[push]).await
+        } else {
+            server(&[push]).await
+        };
+        let alice = client(&server, ALICE_TOKEN);
+        let main = tip(&alice, "main").await;
+        let secret = file_commit(&alice, &main, "secrets/key.txt", "key\n").await;
+
+        // When develop moves to it
+        let answer = alice
+            .call_json(
+                Method::PATCH,
+                &format!("{REPO}/git/refs/heads/develop"),
+                &json!({"sha": secret}),
+            )
+            .await;
+
+        // Then a private repository refuses it and a public one takes it
+        assert_eq!(answer.status, want, "private {private}: {}", answer.json());
+    }
+}
+
+#[tokio::test]
+async fn a_private_repository_made_public_disables_its_push_rulesets() {
+    // Given a private repository with a push ruleset and a branch ruleset
+    let push = json!({"kind": "ruleset", "id": 8301, "repository": "acme/public", "name": "push",
+                      "target": "push", "enforcement": "active", "bypass_actors": [],
+                      "rules": [{"type": "file_path_restriction",
+                                 "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
+    let mut branch = on_main(&json!([{"type": "deletion"}]));
+    branch["id"] = json!(8302);
+    let server = private_server(&[push, branch]).await;
+
+    // When it is made public
+    let answer = server
+        .admin(Method::PATCH, REPO, Some(&json!({"private": false})))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+
+    // Then its push ruleset reads disabled, and its branch ruleset stays active
+    let alice = client(&server, ALICE_TOKEN);
+    for (id, enforcement) in [(8301, "disabled"), (8302, "active")] {
+        let ruleset = alice.get(&format!("{REPO}/rulesets/{id}")).await;
+        assert_eq!(ruleset.status, StatusCode::OK, "{id}");
+        assert_eq!(ruleset.json()["enforcement"], enforcement, "{id}");
+    }
 }
 
 #[tokio::test]
