@@ -143,10 +143,15 @@ pub(crate) fn given_ids(kind: &str, value: &Value, out: &mut Vec<(&'static str, 
     if SEQUENCE_ID_KINDS.contains(&kind) {
         out.extend(id(value, "id"));
     }
-    out.extend(id(value, "bot_id"));
-    out.extend(value.get("comment").and_then(|c| id(c, "id")));
-    if let Some(assets) = value.get("assets").and_then(Value::as_array) {
-        out.extend(assets.iter().filter_map(|a| id(a, "id")));
+    match kind {
+        "app" => out.extend(id(value, "bot_id")),
+        "review_thread" => out.extend(value.get("comment").and_then(|c| id(c, "id"))),
+        "release" => {
+            if let Some(assets) = value.get("assets").and_then(Value::as_array) {
+                out.extend(assets.iter().filter_map(|a| id(a, "id")));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -297,16 +302,21 @@ mod tests {
 
     #[test]
     fn given_ids_are_the_fields_that_take_a_store_id() {
-        let mut ids = Vec::new();
-        given_ids(
-            "release",
-            &json!({"id": 5, "assets": [{"id": 9}], "comment": {"id": 13}, "app": 3, "bot_id": 11,
-                    "labels": [{"id": 1}], "conditions": {"id": 2}, "rules": [{"parameters": {"id": 4}}],
-                    "x": {"id": "7"}}),
-            &mut ids,
-        );
-        ids.sort_unstable();
-        assert_eq!(ids, [("bot_id", 11), ("id", 5), ("id", 9), ("id", 13)]);
+        let body = json!({"id": 5, "assets": [{"id": 9}], "comment": {"id": 13}, "app": 3,
+                          "bot_id": 11, "labels": [{"id": 1}], "conditions": {"id": 2},
+                          "rules": [{"parameters": {"id": 4}}], "x": {"id": "7"}});
+        let cases: [(&str, &[(&str, i64)]); 4] = [
+            ("release", &[("id", 5), ("id", 9)]),
+            ("app", &[("bot_id", 11), ("id", 5)]),
+            ("review_thread", &[("id", 5), ("id", 13)]),
+            ("org_membership", &[]),
+        ];
+        for (kind, want) in cases {
+            let mut ids = Vec::new();
+            given_ids(kind, &body, &mut ids);
+            ids.sort_unstable();
+            assert_eq!(ids, want, "{kind}");
+        }
     }
     #[test]
     fn yaml_and_json_seeds_parse_to_the_same_entries() {

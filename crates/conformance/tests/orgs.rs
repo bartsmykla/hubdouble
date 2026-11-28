@@ -315,7 +315,7 @@ async fn the_public_membership_check_by_org_id_takes_only_digits_as_the_id() {
 }
 
 #[tokio::test]
-async fn an_admin_membership_create_ignores_its_id_and_leaves_the_id_sequence() {
+async fn an_admin_membership_create_ignores_its_ids_and_leaves_the_id_sequence() {
     // Given the fixture
     let server = TestServer::builder()
         .frame(hubdouble_api::register_all)
@@ -332,19 +332,20 @@ async fn an_admin_membership_create_ignores_its_id_and_leaves_the_id_sequence() 
     };
     let before = sequence();
 
-    // When memberships are created with an ID below the sequence and one far above it
+    // When memberships are created with IDs below the sequence and IDs far above it
     let low = server
         .admin(
             Method::POST,
             "org_membership",
-            Some(&json!({"org": "acme", "login": "carol", "id": 1})),
+            Some(&json!({"org": "acme", "login": "carol", "id": 1, "bot_id": 1})),
         )
         .await;
+    let far = before + 1_000_000;
     let high = server
         .admin(
             Method::POST,
             "org_membership",
-            Some(&json!({"org": "acme", "login": "bob", "id": before + 1_000_000})),
+            Some(&json!({"org": "acme", "login": "bob", "id": far, "bot_id": far})),
         )
         .await;
 
