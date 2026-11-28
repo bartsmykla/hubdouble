@@ -228,11 +228,14 @@ impl TestServer {
     }
 
     /// Drains the webhook queue and returns every delivery received, in the order the deliveries
-    /// were queued. Parallel workers deliver in any order, and GitHub promises no arrival order.
+    /// were queued, as [`crate::Receiver::received`] orders them: a delivery not in the delivery
+    /// log comes last. Parallel workers deliver in any order, and GitHub promises no arrival
+    /// order.
     ///
     /// # Panics
     ///
-    /// When the drain fails, or a delivery is not in the delivery log.
+    /// When the drain fails, a delivery differs from GitHub's docs, or the delivery log cannot be
+    /// read.
     pub async fn deliveries_in_queue_order(&self) -> Vec<Delivery> {
         let drained = self.admin(Method::POST, "hooks/drain", None).await;
         assert_eq!(drained.status, http::StatusCode::NO_CONTENT);
