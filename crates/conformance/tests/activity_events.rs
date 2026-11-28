@@ -231,6 +231,63 @@ async fn private_repository_events_show_only_to_the_user_who_can_see_them() {
 }
 
 #[tokio::test]
+async fn events_from_before_a_repository_became_public_stay_hidden_from_callers_without_private_access()
+ {
+    // Given alice opened an issue while the repository was private, and it is then made public
+    let server = start().await;
+    act(&server).await;
+    let publicized = server
+        .admin(
+            Method::PATCH,
+            "repos/acme/private",
+            Some(&json!({"private": false, "sender": "alice"})),
+        )
+        .await;
+    assert!(publicized.status.is_success(), "{:?}", publicized.body);
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let public_repo_only = GoGithub::new(&server).with_token(ALICE_PUBLIC_REPO_TOKEN);
+    let anonymous = GoGithub::new(&server);
+    let issues = |events: &[Value]| {
+        events
+            .iter()
+            .filter(|e| e["type"] == "IssuesEvent")
+            .map(|e| e["public"].clone())
+            .collect::<Vec<_>>()
+    };
+
+    // When the repository's feeds are read by callers with and without private access
+    let by_alice = feed(&alice, "repos/acme/private/events").await;
+    let own = feed(&alice, "users/alice/events").await;
+
+    // Then a caller who could read the private repository still sees the earlier event
+    assert_eq!(issues(&by_alice), [json!(false)]);
+    assert!(
+        own.iter()
+            .any(|e| e["repo"]["name"] == "acme/private" && e["public"] == false)
+    );
+
+    // And every other caller sees only the events created while the repository was public
+    for (who, client, path) in [
+        ("anonymous", &anonymous, "repos/acme/private/events"),
+        ("anonymous", &anonymous, "networks/acme/private/events"),
+        ("anonymous", &anonymous, "users/alice/events/public"),
+        ("anonymous", &anonymous, "events"),
+        (
+            "public_repo token",
+            &public_repo_only,
+            "repos/acme/private/events",
+        ),
+        ("public_repo token", &public_repo_only, "users/alice/events"),
+    ] {
+        let events = feed(client, path).await;
+        assert!(
+            events.iter().all(|e| e["public"] == true),
+            "{who} {path}: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_collaborator_receives_the_events_of_a_repository_it_can_push_to() {
     // Given carol can push to the public repository, and alice acts in it
     let server = start().await;

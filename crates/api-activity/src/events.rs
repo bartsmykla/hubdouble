@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use http::HeaderName;
 use hubdouble_auth::{Actor, Target, authorize, repo_role};
-use hubdouble_model::{Account, AccountKind, ApiError, Repo, RepoRole, Timestamp};
+use hubdouble_model::{Account, AccountKind, ApiError, Repo, RepoRole, Timestamp, Visibility};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::{Ctx, PageLimit, Reply};
 use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, Repos, Tx};
@@ -184,13 +184,21 @@ fn is_user(actor: &Actor, user: &Account) -> bool {
     matches!(actor, Actor::User { user: u, .. } if u.id == user.id)
 }
 
-fn shown(ctx: &Ctx<'_>, e: &ActivityEvent, own: bool) -> bool {
+fn reaches_private(ctx: &Ctx<'_>, repo: &Arc<Repo>) -> bool {
     let tx = ctx.tx();
-    match tx.table::<Repos>().get(e.repo_id) {
-        Some(repo) if repo.is_private() => {
-            own && authorize(tx, ctx.actor(), &REPO_METADATA, Target::Repo(repo)).is_ok()
-        }
-        Some(_) => e.public || own,
+    if repo.is_private() {
+        return authorize(tx, ctx.actor(), &REPO_METADATA, Target::Repo(repo)).is_ok();
+    }
+    let private = Arc::new(Repo {
+        visibility: Visibility::Private,
+        ..Repo::clone(repo)
+    });
+    authorize(tx, ctx.actor(), &REPO_METADATA, Target::Repo(&private)).is_ok()
+}
+
+fn shown(ctx: &Ctx<'_>, e: &ActivityEvent, own: bool) -> bool {
+    match ctx.tx().table::<Repos>().get(e.repo_id) {
+        Some(repo) => (e.public && !repo.is_private()) || (own && reaches_private(ctx, repo)),
         None => e.public,
     }
 }
@@ -248,8 +256,13 @@ pub(crate) fn org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let repo = ctx.repo()?.id;
-    let events = ctx.tx().table::<ActivityEvents>().in_repo(repo);
+    let repo = ctx.repo()?;
+    let all = reaches_private(ctx, repo);
+    let events = ctx
+        .tx()
+        .table::<ActivityEvents>()
+        .in_repo(repo.id)
+        .filter(|e| all || e.public);
     reply(ctx, PER_PAGE, events)
 }
 
