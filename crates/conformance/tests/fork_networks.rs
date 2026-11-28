@@ -133,35 +133,44 @@ async fn a_public_root_made_private_leaves_its_public_forks_in_a_network_of_thei
 
 #[tokio::test]
 async fn a_private_root_made_public_makes_each_private_fork_standalone() {
-    // Given acme/private with a private fork that has a fork of its own, and a blob written
+    // Given acme/private with two private forks, one with a fork of its own, and a blob written
     // before the change
     let server = start(vec![
         fork(3201, "carol", "copy", "acme/private", "private"),
         fork(3202, "carol", "copy-of-copy", "carol/copy", "private"),
+        fork(3203, "carol", "other", "acme/private", "private"),
     ])
     .await;
     let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
     let carol = GoGithub::new(&server).with_token(fixture::CAROL_TOKEN);
     let before = write_blob(&alice, "acme/private", "before the split\n").await;
 
-    // When acme/private is made public, and it writes a blob afterwards
+    // When acme/private is made public, and it and each direct fork write a blob afterwards
     set_private(&server, "acme/private", false).await;
     let after = write_blob(&alice, "acme/private", "after the split\n").await;
+    let copy = write_blob(&carol, "carol/copy", "copy after the split\n").await;
+    let other = write_blob(&carol, "carol/other", "other after the split\n").await;
 
-    // Then the private fork stands alone with the objects from before the split, and its own
-    // fork stays its fork
-    assert_eq!(
-        lineage(&carol, "carol/copy").await,
-        (json!(false), Value::Null)
-    );
+    // Then each private fork stands alone in a network of its own with the objects from
+    // before the split, and the fork of one stays its fork
+    for name in ["carol/copy", "carol/other"] {
+        assert_eq!(
+            lineage(&carol, name).await,
+            (json!(false), Value::Null),
+            "{name}"
+        );
+    }
     assert_eq!(
         lineage(&carol, "carol/copy-of-copy").await,
         (json!(true), json!("carol/copy"))
     );
-    for name in ["carol/copy", "carol/copy-of-copy"] {
+    for name in ["carol/copy", "carol/copy-of-copy", "carol/other"] {
         assert_eq!(blob_status(&carol, name, &before).await, 200, "{name}");
         assert_eq!(blob_status(&carol, name, &after).await, 404, "{name}");
     }
+    assert_eq!(blob_status(&carol, "carol/copy-of-copy", &copy).await, 200);
+    assert_eq!(blob_status(&carol, "carol/other", &copy).await, 404);
+    assert_eq!(blob_status(&carol, "carol/copy", &other).await, 404);
 }
 
 #[tokio::test]
