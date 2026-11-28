@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -236,28 +237,31 @@ impl Admin {
         };
         let mut ids = Vec::new();
         seed::given_ids(&body, &mut ids);
-        let result = services.store.update(|tx| {
-            let current = tx.table::<Counters>().current(Sequence::Id);
-            if let Some(&(field, id)) = ids.iter().find(|(_, id)| *id <= current) {
-                return Err(seed::invalid_id(
-                    kind,
-                    field,
-                    format!("{id} is taken or at or below the ID sequence"),
-                ));
-            }
-            if let Some(max) = seed::largest_given_id(kind, &ids)? {
-                tx.table_mut::<Counters>().bump(Sequence::Id, max);
-            }
-            apply(
-                &mut SeedCtx {
-                    tx: tx.reborrow(),
-                    git: &services.git,
-                    clock: services.clock.as_ref(),
-                    env: &|_| None,
-                },
-                body,
-            )
-        });
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            services.store.update(|tx| {
+                let current = tx.table::<Counters>().current(Sequence::Id);
+                if let Some(&(field, id)) = ids.iter().find(|(_, id)| *id <= current) {
+                    return Err(seed::invalid_id(
+                        kind,
+                        field,
+                        format!("{id} is taken or at or below the ID sequence"),
+                    ));
+                }
+                if let Some(max) = seed::largest_given_id(kind, &ids)? {
+                    tx.table_mut::<Counters>().bump(Sequence::Id, max);
+                }
+                apply(
+                    &mut SeedCtx {
+                        tx: tx.reborrow(),
+                        git: &services.git,
+                        clock: services.clock.as_ref(),
+                        env: &|_| None,
+                    },
+                    body,
+                )
+            })
+        }))
+        .unwrap_or_else(|_| Err(ApiError::internal("Internal Server Error")));
         match result {
             Ok(()) => json_response(StatusCode::CREATED, &json!({})),
             Err(e) => error_response(&e),

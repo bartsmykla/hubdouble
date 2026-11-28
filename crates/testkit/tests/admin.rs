@@ -42,6 +42,24 @@ async fn the_fixture_app_gets_its_bot_and_the_receiver_as_its_webhook() {
 }
 
 #[tokio::test]
+async fn a_kind_posted_when_the_id_sequence_runs_out_answers_500_and_creates_nothing() {
+    // Given
+    let server = TestServer::builder().fixture().start().await;
+    // When the user takes the ID below the top and its two tokens need two more IDs
+    let created = server
+        .admin(
+            Method::POST,
+            "user",
+            Some(&json!({"id": i64::MAX - 1, "login": "dave", "tokens": [{}, {}]})),
+        )
+        .await;
+    let dave = server.admin(Method::GET, "user/dave", None).await;
+    // Then
+    assert_eq!(created.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(dave.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_kind_posted_after_the_seed_takes_a_free_id_and_a_used_id_fails() {
     // Given
     let server = TestServer::builder().fixture().start().await;
