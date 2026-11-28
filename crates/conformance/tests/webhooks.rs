@@ -537,6 +537,47 @@ async fn a_hook_keeps_its_own_delivery_log_and_redelivers_from_it() {
 }
 
 #[tokio::test]
+async fn a_redelivery_read_with_its_original_keeps_queue_order() {
+    // Given a repository hook ping, then an organization hook ping, both delivered and unread
+    let server = server().await;
+    let alice = alice(&server);
+    let repo_hook = create(
+        &alice,
+        REPO_HOOKS,
+        &hook(&server, "repo-secret", &["issues"], true),
+    )
+    .await;
+    let drain = || server.admin(Method::POST, "hooks/drain", None);
+    assert_eq!(drain().await.status, StatusCode::NO_CONTENT);
+    let org_hook = create(
+        &alice,
+        ORG_HOOKS,
+        &hook(&server, "org-secret", &["issues"], true),
+    )
+    .await;
+    assert_eq!(drain().await.status, StatusCode::NO_CONTENT);
+    let log = format!("{REPO_HOOKS}/{repo_hook}/deliveries");
+    let first = alice.get(&log).await.json()[0]["id"].clone();
+
+    // When the repository hook ping is redelivered and every delivery is read at once
+    let redelivered = alice
+        .call(Method::POST, &format!("{log}/{first}/attempts"))
+        .await;
+    assert_eq!(redelivered.status, StatusCode::ACCEPTED);
+    let deliveries = drained(&server).await;
+
+    // Then the original comes before the organization ping, and the redelivery after it
+    let hooks: Vec<String> = deliveries
+        .iter()
+        .map(|d| d.header("x-github-hook-id").to_owned())
+        .collect();
+    assert_eq!(
+        hooks,
+        [repo_hook, org_hook, repo_hook].map(|id| id.to_string())
+    );
+}
+
+#[tokio::test]
 async fn a_hook_delivery_page_links_the_next_page_by_the_owner_id() {
     // Given
     let server = server().await;
