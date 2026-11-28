@@ -20,6 +20,11 @@ const PROSE_REDIRECTS: [u16; 3] = [301, 302, 307];
 const RAW_BY_CONTENT: [(&str, [&str; 2]); 1] =
     [("git/get-blob", ["text/plain", "application/octet-stream"])];
 
+const UNDOCUMENTED_VARIANTS: [(&str, &[&str]); 2] = [
+    ("pulls/get", &["diff", "patch"]),
+    ("repos/get-content", &["raw", "raw+json"]),
+];
+
 /// An answer where live GitHub differs from its docs, and live GitHub wins.
 struct LiveEvidence {
     operation_id: &'static str,
@@ -676,6 +681,13 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
                 ));
             }
         }
+        Some(content) if x.status >= 400 && !content.contains_key(media) => {
+            errors.push(format!(
+                "{id} {}: an error answered as {answered:?}",
+                x.status
+            ));
+            errors.extend(error_body(x, id));
+        }
         Some(content) if is_json => match content.get(schema_type) {
             Some(_) if x.method == "HEAD" => {}
             Some(media) => match serde_json::from_slice::<Value>(x.body) {
@@ -701,15 +713,21 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
                 .split(',')
                 .map(media_type)
                 .any(|a| a == media || variant(a));
-            let documented = (content.contains_key(media) && (content.len() == 1 || named))
-                || (accepts("raw")
+            let ok = x.status == 200;
+            let documented = (content.keys().any(|k| k == media || variant(k))
+                && (content.len() == 1 || named))
+                || (ok
+                    && accepts("raw")
                     && RAW_BY_CONTENT
                         .iter()
                         .any(|(op, m)| *op == id && m.contains(&media)));
-            let custom = asked
-                .split(',')
-                .map(media_type)
-                .any(|a| variant(a) && (raw_json || !a.ends_with("json")));
+            let custom = ok
+                && named
+                && github_media_variant(media).is_some_and(|v| {
+                    UNDOCUMENTED_VARIANTS
+                        .iter()
+                        .any(|(op, variants)| *op == id && variants.contains(&v))
+                });
             if !documented && !custom {
                 errors.push(format!(
                     "{id} {}: {answered:?} answered to Accept {asked:?}",
@@ -1591,9 +1609,10 @@ mod tests {
 
     #[test]
     fn an_answer_takes_only_a_documented_media_type_that_accept_allows() {
-        // Given a JSON repository read and a commit read that also documents a diff
+        // Given a JSON repository read, a commit read that also documents a diff and a SHA, a
+        // pull request read and a content read that GitHub also serves as text
         let yes = |_: &str| true;
-        let answer = |path, accept: &str, content_type: &str| {
+        let answer_with = |path, status, accept: &str, content_type: &str, body: &[u8]| {
             let mut h = github_headers();
             h.insert("content-type", content_type.parse().unwrap());
             let mut request = HeaderMap::new();
@@ -1601,21 +1620,38 @@ mod tests {
             check(
                 &Exchange {
                     request_headers: &request,
-                    ..exchange("GET", path, 200, &h, b"diff --git")
+                    ..exchange("GET", path, status, &h, body)
                 },
                 &yes,
             )
             .map(|_| ())
         };
+        let answer = |path, accept: &str, content_type: &str| {
+            answer_with(path, 200, accept, content_type, b"diff --git")
+        };
         let repo = "/repos/o/r";
         let commit = "/repos/o/r/commits/main";
+        let pull = "/repos/o/r/pulls/1";
+        let content = "/repos/o/r/contents/README.md";
+        let raw = "application/vnd.github.raw";
         // When an answer has a media type that Accept names but the operation does not document,
         // or a documented one that Accept does not name
         // Then the checker refuses it
         assert!(answer(repo, "application/json, text/html", "text/html").is_err());
         assert!(answer(commit, "application/json, text/html", "text/html").is_err());
         assert!(answer(commit, "application/json", "application/vnd.github.diff").is_err());
-        // When the documented diff answers an Accept that asks for it
+        assert!(answer(repo, &format!("text/html, {raw}"), raw).is_err());
+        // When an error answers in a media type that Accept names, with a valid error body
+        let forbidden =
+            br#"{"message":"m","documentation_url":"https://docs.github.com","status":"403"}"#;
+        // Then the checker refuses it, as the docs give errors as JSON
+        assert!(answer_with(content, 403, raw, raw, forbidden).is_err());
+        assert_eq!(
+            answer_with(content, 403, raw, "application/json", forbidden),
+            Ok(())
+        );
+        // When the documented diff, a v3 alias of the documented SHA, or an undocumented variant
+        // that GitHub serves answers an Accept that asks for it
         // Then the checker takes it
         assert_eq!(
             answer(
@@ -1625,6 +1661,11 @@ mod tests {
             ),
             Ok(())
         );
+        let v3_sha = "application/vnd.github.v3.sha";
+        assert_eq!(answer(commit, v3_sha, v3_sha), Ok(()));
+        let diff = "application/vnd.github.diff";
+        assert_eq!(answer(pull, diff, diff), Ok(()));
+        assert_eq!(answer(content, raw, raw), Ok(()));
     }
 
     #[test]
