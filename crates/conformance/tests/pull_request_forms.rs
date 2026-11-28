@@ -57,7 +57,7 @@ async fn label_and_assign(client: &GoGithub, number: i64) {
         client,
         Method::POST,
         &format!("{REPO}/labels"),
-        &json!({"name": "bug", "color": "d73a4a", "description": "Something is broken"}),
+        &json!({"name": "bug", "color": "d73a4a"}),
     )
     .await;
     call(
