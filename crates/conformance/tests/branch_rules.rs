@@ -1785,6 +1785,57 @@ async fn a_push_ruleset_checks_an_update_against_its_old_tip_only() {
 }
 
 #[tokio::test]
+async fn update_refs_checks_push_rules_the_same_in_any_order_of_its_changes() {
+    for copy_first in [true, false] {
+        // Given a push ruleset on secrets/**, and only held reaching a commit that adds a secret
+        let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
+                          "target": "push", "enforcement": "active", "bypass_actors": [],
+                          "rules": [{"type": "file_path_restriction",
+                                     "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
+        let server = private_server(&[push]).await;
+        let alice = client(&server, ALICE_TOKEN);
+        let main = tip(&alice, "main").await;
+        let secret = file_commit(&alice, &main, "secrets/key.txt", "key\n").await;
+        ref_at(
+            &server,
+            "refs/heads/held",
+            secret.parse().unwrap_or_else(|e| panic!("{e:?}")),
+        );
+        let create = json!({"name": "refs/heads/copy", "beforeOid": ZERO, "afterOid": secret});
+        let delete = json!({"name": "refs/heads/held", "beforeOid": secret, "afterOid": ZERO});
+        let changes = if copy_first {
+            [create, delete]
+        } else {
+            [delete, create]
+        };
+        // When one updateRefs call creates copy at that commit and deletes held
+        let repo = alice.get(REPO).await.json();
+        let answer = Graphql::new(alice.clone())
+            .query(
+                "mutation($input: UpdateRefsInput!) {updateRefs(input: $input) {clientMutationId}}",
+                &json!({"input": {"repositoryId": repo["node_id"], "refUpdates": changes}}),
+            )
+            .await
+            .json();
+        // Then copy would be the only ref to reach the secret, so the call is refused and
+        // both refs stay as they were
+        let step = format!("copy first: {copy_first}");
+        assert_eq!(
+            answer["data"]["updateRefs"],
+            Value::Null,
+            "{step}: {answer}"
+        );
+        assert_eq!(
+            answer["errors"][0]["type"], "UNPROCESSABLE",
+            "{step}: {answer}"
+        );
+        assert_eq!(tip(&alice, "held").await, secret, "{step}");
+        let copy = alice.get(&format!("{REPO}/git/ref/heads/copy")).await;
+        assert_eq!(copy.status, StatusCode::NOT_FOUND, "{step}");
+    }
+}
+
+#[tokio::test]
 async fn a_file_size_push_rule_skips_a_submodule_entry() {
     // Given a max file size push ruleset, and a commit that adds a submodule at a commit this
     // repository does not hold

@@ -611,6 +611,8 @@ pub(crate) fn update_refs(m: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, G
         .account()
         .map(|a| a.id)
         .ok_or_else(|| GqlError::new(ErrorType::Forbidden, "Resource not accessible"))?;
+    let head = m.git.resolve_ref(&m.tx, repo.id, "HEAD").ok();
+    let mut moves = Vec::with_capacity(input.ref_updates.len());
     for u in input.ref_updates {
         if !u.name.starts_with("refs/") {
             return Err(unprocessable(format!(
@@ -620,36 +622,28 @@ pub(crate) fn update_refs(m: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, G
         }
         crate::refs::writable_ref(&u.name, "update-a-reference")?;
         let after = optional_oid(&u.after_oid)?;
+        let previous = m.git.resolve_ref(&m.tx, repo.id, &u.name).ok();
         let before = match &u.before_oid {
             Some(b) => optional_oid(b)?,
-            None => m.git.resolve_ref(&m.tx, repo.id, &u.name).ok(),
+            None => previous,
         };
-        if let Some(target) = after {
-            let base = m
-                .git
-                .resolve_ref(&m.tx, repo.id, &u.name)
-                .or_else(|_| m.git.resolve_ref(&m.tx, repo.id, "HEAD"))
-                .ok();
-            if let Some(path) =
-                denied_workflow(&m.tx, m.git, m.actor, (&repo, &u.name), base, target)?
+        moves.push((u.name, previous, after, before, u.force.unwrap_or(false)));
+    }
+    for (name, _, after, before, force) in &moves {
+        m.git
+            .update_ref(&mut m.tx, repo.id, sender, name, *before, *after, *force)
+            .map_err(git_error)?;
+    }
+    for (name, previous, after, ..) in &moves {
+        if let Some(target) = *after {
+            let base = previous.or(head);
+            if let Some(path) = denied_workflow(&m.tx, m.git, m.actor, (&repo, name), base, target)?
             {
                 return Err(unprocessable(workflow_refusal(m.actor, &path)));
             }
         }
-        let previous = m.git.resolve_ref(&m.tx, repo.id, &u.name).ok();
-        m.git
-            .update_ref(
-                &mut m.tx,
-                repo.id,
-                sender,
-                &u.name,
-                before,
-                after,
-                u.force.unwrap_or(false),
-            )
-            .map_err(git_error)?;
         if previous != after {
-            refuse_violations(m, &repo, &u.name, (previous, after))?;
+            refuse_violations(m, &repo, name, (*previous, *after))?;
         }
     }
     Ok(Resolved::Object {
