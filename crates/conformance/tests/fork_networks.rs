@@ -378,12 +378,15 @@ async fn a_root_made_internal_keeps_its_forks_and_gives_each_the_visibility_of_i
 #[tokio::test]
 async fn an_internal_root_made_private_removes_the_forks_of_users_without_access() {
     // Given the internal acme/inner with forks of alice, an org admin, of bob, a member without
-    // a role on a private repository, and of acme itself
+    // a role on a private repository, and of acme itself, and a public fork of bob with a
+    // public fork of carol under it
     let server = start(vec![
         internal_root(),
         fork(3201, "alice", "inner", "acme/inner", "internal"),
         fork(3202, "bob", "inner", "acme/inner", "internal"),
         fork(3203, "acme", "inner-copy", "acme/inner", "internal"),
+        fork(3204, "bob", "open", "acme/inner", "public"),
+        fork(3205, "carol", "open", "bob/open", "public"),
     ])
     .await;
     let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
@@ -404,6 +407,16 @@ async fn an_internal_root_made_private_removes_the_forks_of_users_without_access
             "{name}"
         );
         assert_eq!(visibility(&alice, name).await, json!("private"), "{name}");
+    }
+
+    // And the public fork leaves with its own fork as the upstream of a network of its own,
+    // and both stay public
+    for (name, lineage_want) in [
+        ("bob/open", (json!(false), Value::Null)),
+        ("carol/open", (json!(true), json!("bob/open"))),
+    ] {
+        assert_eq!(lineage(&bob, name).await, lineage_want, "{name}");
+        assert_eq!(visibility(&bob, name).await, json!("public"), "{name}");
     }
 }
 

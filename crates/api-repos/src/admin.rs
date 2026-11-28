@@ -380,7 +380,10 @@ fn change_visibility(
     match (from, root.visibility) {
         (from, to) if from == to => Ok(()),
         (_, Visibility::Internal) => internalize_forks(tx, root),
-        (Visibility::Internal, Visibility::Private) => privatize_forks(tx, root),
+        (Visibility::Internal, Visibility::Private) => {
+            git.split_network(tx, root.id)?;
+            privatize_forks(tx, root)
+        }
         _ => git.split_network(tx, root.id),
     }
 }
