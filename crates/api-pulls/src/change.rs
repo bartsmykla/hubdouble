@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_admin::SeedCtx;
-use hubdouble_api_gitdata::branch_rules::{self, MergeMethod, refusal};
+use hubdouble_api_gitdata::branch_rules::{self, Before::Now, MergeMethod, refusal};
 use hubdouble_api_gitdata::{denied_workflow, workflow_refusal};
 use hubdouble_auth::{Actor, Target as AuthTarget, authorize, repo_role};
 use hubdouble_git::{Git, GitError, ObjectId};
@@ -699,7 +699,8 @@ pub(crate) fn merge_pull(
             commit
         }
     };
-    if let Some(path) = denied_workflow(tx, git, merger, (repo, &written), Some(base), commit)? {
+    if let Some(path) = denied_workflow(tx, git, merger, (repo, &written, Now), Some(base), commit)?
+    {
         return Err(ApiError::new(403, workflow_refusal(merger, &path)).with_docs(MERGE_DOCS));
     }
     let violations = reviewing::merge_violations(

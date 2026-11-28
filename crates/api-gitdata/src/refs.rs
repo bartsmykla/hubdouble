@@ -10,7 +10,7 @@ use hubdouble_store::Tx;
 use serde::{Deserialize, Serialize};
 
 use crate::WRITE_WORKFLOWS;
-use crate::branch_rules::{Guard, Via, refusal};
+use crate::branch_rules::{Before, Guard, Via, refusal};
 use crate::common::{Links, kind_name, parse_oid, ref_node_id, sender, unprocessable};
 
 const DOCS: &str = "https://docs.github.com/rest/git/refs";
@@ -71,6 +71,7 @@ fn check_rules(
         git: ctx.git(),
         actor: ctx.actor(),
         repo: ctx.repo()?,
+        before: Before::Now,
     };
     let docs = format!("{DOCS}#{operation}");
     let violations = guard
@@ -198,7 +199,7 @@ fn check_workflows(
         ctx.tx(),
         ctx.git(),
         ctx.actor(),
-        (repo, written),
+        (repo, written, Before::Now),
         base,
         target,
     )? {
@@ -227,9 +228,10 @@ pub fn workflow_refusal(actor: &Actor, path: &str) -> String {
 /// The first workflow file that moving the ref `written` from `base` to `target` changes when
 /// `actor` may not write workflows: an App without the `workflows` permission, or a classic or
 /// OAuth token without the `workflow` scope. For such a token, as the OAuth scopes docs say, a
-/// file that another branch already holds at the same path with the same contents does not
-/// count; `written` itself never counts, so a caller may check before or after the ref moves.
-/// An App gets no such exception, as live merges by an App without the permission are refused.
+/// file that another branch of `before` already holds at the same path with the same contents
+/// does not count; `written` itself never counts, so a caller may check before or after the
+/// ref moves. An App gets no such exception, as live merges by an App without the permission
+/// are refused.
 ///
 /// # Errors
 ///
@@ -238,7 +240,7 @@ pub fn denied_workflow(
     tx: &Tx,
     git: &Git,
     actor: &Actor,
-    (repo, written): (&Arc<Repo>, &str),
+    (repo, written, before): (&Arc<Repo>, &str, Before<'_>),
     base: Option<ObjectId>,
     target: ObjectId,
 ) -> Result<Option<String>, ApiError> {
@@ -250,9 +252,9 @@ pub fn denied_workflow(
         git,
         repo: repo.id,
     };
-    let before = trees.workflows(base)?;
-    let after = trees.workflows(Some(target))?;
-    if before == after {
+    let old = trees.workflows(base)?;
+    let new = trees.workflows(Some(target))?;
+    if old == new {
         return Ok(None);
     }
     match authorize(tx, actor, &WRITE_WORKFLOWS, Target::Repo(repo)) {
@@ -262,7 +264,12 @@ pub fn denied_workflow(
     }
     let scoped = matches!(actor, Actor::User { token, .. }
         if token.kind == TokenKind::Personal || token.app_id.is_none());
-    trees.changed_path(before, after, WORKFLOWS, scoped.then_some(written))
+    let tips = if scoped {
+        before.tips(tx, git, repo.id, &["refs/heads/"], written)
+    } else {
+        Vec::new()
+    };
+    trees.changed_path(old, new, WORKFLOWS, &tips)
 }
 
 struct Trees<'a> {
@@ -296,30 +303,20 @@ impl Trees<'_> {
         }
     }
 
-    /// The first changed path under `prefix`, leaving out, when `elsewhere` names the written
-    /// ref, a file whose new contents another branch already holds at that path.
+    /// The first changed path under `prefix`, leaving out a file whose new contents one of
+    /// `tips` already holds at that path.
     fn changed_path(
         &self,
         before: Option<ObjectId>,
         after: Option<ObjectId>,
         prefix: &str,
-        elsewhere: Option<&str>,
+        tips: &[ObjectId],
     ) -> Result<Option<String>, ApiError> {
         let mut changed = Vec::new();
         self.changes(before, after, prefix, &mut changed)?;
-        let tips: Vec<ObjectId> = match elsewhere {
-            Some(written) => self
-                .git
-                .refs(self.tx, self.repo, "refs/heads/")
-                .into_iter()
-                .filter(|r| r.name != written)
-                .map(|r| r.target)
-                .collect(),
-            None => Vec::new(),
-        };
         for (path, new) in changed {
             if let Some(new) = new
-                && self.held_elsewhere(&tips, &path, new)?
+                && self.held_elsewhere(tips, &path, new)?
             {
                 continue;
             }

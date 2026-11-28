@@ -2,8 +2,8 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use hubdouble_git::{
-    BlobNode, CommitNode, EntryMode, FileChange, GitError, Object, ObjectData, ObjectId, RefNode,
-    SignatureNode, TagNode, TreeEntryNode, TreeNode,
+    BlobNode, CommitNode, EntryMode, FileChange, GitError, Object, ObjectData, ObjectId, Ref,
+    RefNode, SignatureNode, TagNode, TreeEntryNode, TreeNode,
 };
 use hubdouble_gql::{Args, Ctx, ErrorType, GqlError, MutCtx, Obj, Resolved, Target, connection};
 use hubdouble_model::{ApiError, Repo};
@@ -13,7 +13,7 @@ use serde_json::json;
 
 use hubdouble_auth::{Target as AuthTarget, authorize};
 
-use crate::branch_rules::{Guard, Via, message};
+use crate::branch_rules::{Before, Guard, Via, message};
 use crate::common::{decode_base64, signature_of};
 use crate::refs::{denied_workflow, workflow_refusal};
 use crate::{READ_CONTENTS, WRITE_CONTENTS};
@@ -447,7 +447,7 @@ fn unprocessable(message: impl Into<String>) -> GqlError {
 
 fn refuse_violations(
     m: &MutCtx<'_>,
-    repo: &Repo,
+    (repo, before): (&Repo, Before<'_>),
     name: &str,
     moves: (Option<ObjectId>, Option<ObjectId>),
 ) -> Result<(), GqlError> {
@@ -456,6 +456,7 @@ fn refuse_violations(
         git: m.git,
         actor: m.actor,
         repo,
+        before,
     };
     let violations = guard.check(name, moves, Via::Push)?;
     if violations.is_empty() {
@@ -551,14 +552,14 @@ pub(crate) fn create_commit_on_branch(
             true,
         )
         .map_err(git_error)?;
-    if let Some(path) = denied_workflow(&m.tx, m.git, m.actor, (&repo, &full), Some(expected), id)?
-    {
+    let written = (&repo, full.as_str(), Before::Now);
+    if let Some(path) = denied_workflow(&m.tx, m.git, m.actor, written, Some(expected), id)? {
         return Err(GqlError::new(
             ErrorType::Forbidden,
             workflow_refusal(m.actor, &path),
         ));
     }
-    refuse_violations(m, &repo, &full, (Some(expected), Some(id)))?;
+    refuse_violations(m, (&repo, Before::Now), &full, (Some(expected), Some(id)))?;
     let ObjectData::Commit(commit) = m.git.object(&m.tx, repo.id, id).map_err(git_error)?.data
     else {
         return Err(GqlError::new(ErrorType::Internal, "the commit is missing"));
@@ -612,6 +613,11 @@ pub(crate) fn update_refs(m: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, G
         .map(|a| a.id)
         .ok_or_else(|| GqlError::new(ErrorType::Forbidden, "Resource not accessible"))?;
     let head = m.git.resolve_ref(&m.tx, repo.id, "HEAD").ok();
+    let snapshot: Vec<Ref> = ["refs/heads/", "refs/tags/"]
+        .into_iter()
+        .flat_map(|prefix| m.git.refs(&m.tx, repo.id, prefix))
+        .collect();
+    let before = Before::Snapshot(&snapshot);
     let mut moves = Vec::with_capacity(input.ref_updates.len());
     for u in input.ref_updates {
         if !u.name.starts_with("refs/") {
@@ -637,13 +643,13 @@ pub(crate) fn update_refs(m: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, G
     for (name, previous, after, ..) in &moves {
         if let Some(target) = *after {
             let base = previous.or(head);
-            if let Some(path) = denied_workflow(&m.tx, m.git, m.actor, (&repo, name), base, target)?
-            {
+            let written = (&repo, name.as_str(), before);
+            if let Some(path) = denied_workflow(&m.tx, m.git, m.actor, written, base, target)? {
                 return Err(unprocessable(workflow_refusal(m.actor, &path)));
             }
         }
         if previous != after {
-            refuse_violations(m, &repo, name, (*previous, *after))?;
+            refuse_violations(m, (&repo, before), name, (*previous, *after))?;
         }
     }
     Ok(Resolved::Object {

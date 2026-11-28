@@ -12,7 +12,7 @@ use hubdouble_rest::{Ctx, JSON, Page, Reply};
 use hubdouble_store::{Accounts, Tx};
 use serde::{Deserialize, Serialize};
 
-use crate::branch_rules::{Guard, Via, protected, refusal};
+use crate::branch_rules::{Before, Guard, Via, protected, refusal};
 use crate::common::{
     GitPerson, Links, ObjectLink, ParentLink, Verification, accepted_media, account_by_email,
     commit_at, object_node_id, sender, unprocessable, user_of,
@@ -441,7 +441,14 @@ pub(crate) fn merge(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         Err(e) => return Err(e.into()),
     };
     let (tx, git, actor, repo_row) = (ctx.tx(), ctx.git(), ctx.actor(), ctx.repo()?);
-    if let Some(path) = denied_workflow(tx, git, actor, (repo_row, &branch), Some(tip), made)? {
+    if let Some(path) = denied_workflow(
+        tx,
+        git,
+        actor,
+        (repo_row, &branch, Before::Now),
+        Some(tip),
+        made,
+    )? {
         return Err(ApiError::new(403, workflow_refusal(actor, &path)).with_docs(MERGE_DOCS));
     }
     let guard = Guard {
@@ -449,6 +456,7 @@ pub(crate) fn merge(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         git,
         actor,
         repo: repo_row,
+        before: Before::Now,
     };
     let violations = guard
         .check(&branch, (Some(tip), Some(made)), Via::Merge { head })

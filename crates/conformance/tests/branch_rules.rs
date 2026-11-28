@@ -1817,21 +1817,60 @@ async fn update_refs_checks_push_rules_the_same_in_any_order_of_its_changes() {
             )
             .await
             .json();
-        // Then copy would be the only ref to reach the secret, so the call is refused and
-        // both refs stay as they were
+        // Then held reached the commit before the call, so the call adds no commit and goes
+        // through: copy is at the commit and held is gone
         let step = format!("copy first: {copy_first}");
+        assert!(answer.get("errors").is_none(), "{step}: {answer}");
+        assert_eq!(tip(&alice, "copy").await, secret, "{step}");
+        let held = alice.get(&format!("{REPO}/git/ref/heads/held")).await;
+        assert_eq!(held.status, StatusCode::NOT_FOUND, "{step}");
+    }
+}
+
+#[tokio::test]
+async fn update_refs_counts_a_commit_that_only_its_own_new_refs_reach_as_added() {
+    for second in ["refs/heads/other", "refs/tags/other"] {
+        // Given a push ruleset on secrets/**, and a commit that adds a secret and that no ref
+        // reaches
+        let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
+                          "target": "push", "enforcement": "active", "bypass_actors": [],
+                          "rules": [{"type": "file_path_restriction",
+                                     "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
+        let server = private_server(&[push]).await;
+        let alice = client(&server, ALICE_TOKEN);
+        let main = tip(&alice, "main").await;
+        let secret = file_commit(&alice, &main, "secrets/key.txt", "key\n").await;
+        deliveries(&server).await;
+        // When one updateRefs call creates copy and a second new ref at that commit
+        let repo = alice.get(REPO).await.json();
+        let changes = [
+            json!({"name": "refs/heads/copy", "beforeOid": ZERO, "afterOid": secret}),
+            json!({"name": second, "beforeOid": ZERO, "afterOid": secret}),
+        ];
+        let answer = Graphql::new(alice.clone())
+            .query(
+                "mutation($input: UpdateRefsInput!) {updateRefs(input: $input) {clientMutationId}}",
+                &json!({"input": {"repositoryId": repo["node_id"], "refUpdates": changes}}),
+            )
+            .await
+            .json();
+        // Then each new ref adds the commit, as neither held it before the call, so the call
+        // is refused and writes neither ref
         assert_eq!(
             answer["data"]["updateRefs"],
             Value::Null,
-            "{step}: {answer}"
+            "{second}: {answer}"
         );
         assert_eq!(
             answer["errors"][0]["type"], "UNPROCESSABLE",
-            "{step}: {answer}"
+            "{second}: {answer}"
         );
-        assert_eq!(tip(&alice, "held").await, secret, "{step}");
-        let copy = alice.get(&format!("{REPO}/git/ref/heads/copy")).await;
-        assert_eq!(copy.status, StatusCode::NOT_FOUND, "{step}");
+        for name in ["refs/heads/copy", second] {
+            let path = format!("{REPO}/git/ref/{}", &name["refs/".len()..]);
+            let read = alice.get(&path).await;
+            assert_eq!(read.status, StatusCode::NOT_FOUND, "{second}: {name}");
+        }
+        assert_no_ref_events(&server, second).await;
     }
 }
 

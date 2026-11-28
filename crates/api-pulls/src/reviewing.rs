@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
-use hubdouble_api_gitdata::branch_rules::{self, MergeMethod, Via, diff_state, flag, parameter};
+use hubdouble_api_gitdata::branch_rules::{
+    self, Before, MergeMethod, Via, diff_state, flag, parameter,
+};
 use hubdouble_api_gitdata::codeowners;
 use hubdouble_auth::Actor;
 use hubdouble_git::{Git, ObjectId, RefChange};
@@ -452,14 +454,14 @@ pub(crate) fn merge_violations(
         tx,
         git,
         actor,
-        repo,
+        (repo, Before::Now),
         branch,
         moves,
         tested_now(tx, git, (p, old), method)?,
     )?);
     out.extend(review_blocks(tx, issue, p, &rules));
     let name = format!("refs/heads/{branch}");
-    for v in branch_rules::push_violations(tx, git, actor, repo, &name, moves)? {
+    for v in branch_rules::push_violations(tx, git, actor, (repo, Before::Now), &name, moves)? {
         if !out.contains(&v) {
             out.push(v);
         }
