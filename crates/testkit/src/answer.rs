@@ -292,7 +292,12 @@ pub fn api_path(path: &str) -> &str {
 /// - `/repositories/{id}/...` and `/organizations/{id}/...` are checked against the
 ///   `/repos/{owner}/{repo}/...` and `/orgs/{org}/...` operation they alias, and every `Link`
 ///   URL of a repository or organization answer has that by-ID form, as api.github.com writes
-///   it; any other `Link` URL keeps the request path.
+///   it; any other `Link` URL keeps the request path. A by-ID segment the server refuses (not
+///   digits, past `i64`, or a sign except the `+` of `GET /repositories/{repository_id}`)
+///   takes no answer below `400`, and any error is checked as at a known ID.
+/// - A REST path or query with a `%` that two hex digits do not follow (RFC 3986 section 2.1)
+///   takes only GitHub's invalid-request `400`, before the API version, the body and the
+///   route (live `GET /zen%ZZ` with `X-GitHub-Api-Version: 2019-01-01`, 2026-11-28).
 ///
 /// # Errors
 ///
@@ -302,36 +307,78 @@ pub fn check(x: &Exchange<'_>, registered: &dyn Fn(&str) -> bool) -> Result<Chec
     if let Some(result) = outside_the_bundle(x, path) {
         return result;
     }
+    if invalid_escape(path) || invalid_escape(x.query) {
+        return invalid_request(x, path);
+    }
     let lookup = |path: &str| match ALIASED_ROUTES
         .iter()
         .find(|(method, route, _)| x.method == *method && segments_eq(path, route))
     {
-        Some((method, route, _))
-            if route.starts_with("/organizations/")
-                && x.status != 404
-                && path
-                    .split('/')
-                    .nth(2)
-                    .and_then(|id| by_id(id, false))
-                    .is_none() =>
-        {
-            Some(Err(vec![format!(
-                "{method} {route} answered {} at an org ID the server refuses",
-                x.status
-            )]))
-        }
         Some((method, route, alias)) => Some(
             resolve_operation(method, alias)
-                .map(|op| (format!("{method} {route}"), op))
+                .map(|op| (format!("{method} {route}"), op, refused_id(route, path)))
                 .ok_or_else(|| vec![format!("the description has no {method} {alias}")]),
         ),
         None => resolve_operation(x.method, path)
-            .map(|op| Ok((format!("{} {}", x.method, op.template), op))),
+            .map(|op| Ok((format!("{} {}", x.method, op.template), op, false))),
     };
-    let (route, op) = lookup(path)
-        .or_else(|| lookup(&by_id_alias(path)?))
+    let (route, op, refused) = lookup(path)
+        .or_else(|| {
+            let (alias, refused) = by_id_alias(path)?;
+            Some(lookup(&alias)?.map(|(route, op, _)| (route, op, refused)))
+        })
         .ok_or_else(|| vec![format!("{} {path} resolves to no operation", x.method)])??;
+    if refused && x.status < 400 {
+        return Err(vec![format!(
+            "{route} answered {} at a by-ID path the server refuses",
+            x.status
+        )]);
+    }
     check_operation(x, op, registered).map(|status| Checked { route, status })
+}
+
+fn invalid_escape(raw: &str) -> bool {
+    raw.split('%').skip(1).any(|after| {
+        !after
+            .get(..2)
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
+fn invalid_request(x: &Exchange<'_>, path: &str) -> Result<Checked, Vec<String>> {
+    const ID: &str = "an invalid percent escape";
+    let mut errors = Vec::new();
+    if x.status == 400 {
+        for name in EVERY_ANSWER {
+            if header(x.headers, name).is_empty() {
+                errors.push(format!("{ID}: no {name} header"));
+            }
+        }
+        errors.extend(version_error(x, ID));
+        if x.method != "HEAD" {
+            errors.extend(error_body(x, ID));
+        }
+    } else {
+        errors.push(format!("{ID}: {} where GitHub answers 400", x.status));
+    }
+    if errors.is_empty() {
+        Ok(Checked {
+            route: format!("{} {path}", x.method),
+            status: x.status,
+        })
+    } else {
+        Err(errors)
+    }
+}
+
+fn refused_id(route: &str, path: &str) -> bool {
+    let signed = route == "/repositories/{repository_id}";
+    (signed || route.starts_with("/organizations/"))
+        && path
+            .split('/')
+            .nth(2)
+            .and_then(|id| by_id(id, signed))
+            .is_none()
 }
 
 const ALIASED_ROUTES: [(&str, &str, &str); 3] = [
@@ -363,14 +410,16 @@ pub(crate) fn by_id(raw: &str, signed: bool) -> Option<i64> {
     digits.parse().ok()
 }
 
-fn by_id_alias(path: &str) -> Option<String> {
+fn by_id_alias(path: &str) -> Option<(String, bool)> {
     let numbered = |prefix: &str| {
         let (id, tail) = path.strip_prefix(prefix)?.split_once('/')?;
-        by_id(id, false).map(|_| tail)
+        Some((tail, by_id(id, false).is_none()))
     };
     numbered("/repositories/")
-        .map(|tail| format!("/repos/o/r/{tail}"))
-        .or_else(|| numbered("/organizations/").map(|tail| format!("/orgs/o/{tail}")))
+        .map(|(tail, refused)| (format!("/repos/o/r/{tail}"), refused))
+        .or_else(|| {
+            numbered("/organizations/").map(|(tail, refused)| (format!("/orgs/o/{tail}"), refused))
+        })
 }
 
 fn by_id_form(path: &str) -> Option<(&'static str, &str)> {
@@ -1281,8 +1330,14 @@ mod tests {
             ),
             &yes,
         );
-        let repository = check(
-            &exchange("GET", "/repositories/+1296269", 404, &h, not_found),
+        let too_big_not_found = check(
+            &exchange(
+                "GET",
+                "/repositories/9223372036854775808/labels",
+                404,
+                &h,
+                not_found,
+            ),
             &yes,
         );
         // Then only the 404 passes, the digits pass, and the bare repository route keeps its sign
@@ -1290,7 +1345,131 @@ mod tests {
         assert!(sign.is_err(), "{sign:?}");
         assert!(too_big.is_err(), "{too_big:?}");
         assert!(refused.is_ok(), "{refused:?}");
-        assert!(repository.is_ok(), "{repository:?}");
+        assert!(too_big_not_found.is_ok(), "{too_big_not_found:?}");
         assert!(member("/organizations/%399919/public_members/aashah").is_ok());
+    }
+
+    fn documented_repository() -> Vec<u8> {
+        let doc = &OPENAPI.doc;
+        let response = resolve(
+            doc,
+            &doc["paths"]["/repos/{owner}/{repo}"]["get"]["responses"]["200"],
+        );
+        let example = resolve(
+            doc,
+            &response["content"]["application/json"]["examples"]["default-response"],
+        );
+        let mut repository = example["value"].clone();
+        repository["language"] = Value::Null;
+        repository["source"]["language"] = Value::Null;
+        serde_json::to_vec(&repository).unwrap()
+    }
+
+    #[test]
+    fn the_bare_repository_by_id_route_takes_a_success_only_at_an_id_with_an_optional_plus() {
+        // Given GitHub's documented repository, with the `language` its example leaves out and
+        // its schema requires, and IDs that are not, are, or carry a sign
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let repository = documented_repository();
+        let get = |path| check(&exchange("GET", path, 200, &h, &repository), &yes);
+        // When each answers 200
+        // Then only digits with an optional plus pass, as live GitHub answers 404 to the others
+        for path in [
+            "/repositories/notanumber",
+            "/repositories/-1",
+            "/repositories/9223372036854775808",
+        ] {
+            assert!(get(path).is_err(), "{path}");
+        }
+        for path in ["/repositories/+1296269", "/repositories/%2B1296269"] {
+            let checked = get(path);
+            assert_eq!(
+                checked,
+                Ok(Checked {
+                    route: "GET /repositories/{repository_id}".to_owned(),
+                    status: 200
+                }),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_org_id_takes_an_error_github_answers_before_the_lookup() {
+        // Given a signed org ID and the errors GitHub answers before it looks up the org
+        let yes = |_: &str| true;
+        let path = "/organizations/+9919/public_members/aashah";
+        let mut unversioned = github_headers();
+        unversioned.remove("x-github-api-version-selected");
+        let old_version = HeaderMap::from_iter([(
+            http::HeaderName::from_static("x-github-api-version"),
+            "2019-01-01".parse().unwrap(),
+        )]);
+        let token =
+            HeaderMap::from_iter([(http::header::AUTHORIZATION, "token bad".parse().unwrap())]);
+        let xml = HeaderMap::from_iter([(http::header::ACCEPT, "text/xml".parse().unwrap())]);
+        let h = github_headers();
+        let version =
+            br#"{"message":"m","documentation_url":"https://docs.github.com/rest","status":"400"}"#;
+        let credentials =
+            br#"{"message":"m","documentation_url":"https://docs.github.com/rest","status":"401"}"#;
+        let media =
+            br#"{"message":"m","documentation_url":"https://docs.github.com/rest","status":"415"}"#;
+        let cases: [(&HeaderMap, u16, &HeaderMap, &[u8]); 3] = [
+            (&old_version, 400, &unversioned, version),
+            (&token, 401, &h, credentials),
+            (&xml, 415, &h, media),
+        ];
+        for (request_headers, status, headers, body) in cases {
+            // When the org ID's route answers the error
+            let answer = Exchange {
+                request_headers,
+                ..exchange("GET", path, status, headers, body)
+            };
+            // Then the checker takes it as the operation's answer
+            assert_eq!(
+                check(&answer, &yes),
+                Ok(Checked {
+                    route: "GET /organizations/{org_id}/public_members/{username}".to_owned(),
+                    status
+                }),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_percent_escape_takes_only_githubs_invalid_request() {
+        // Given GitHub's invalid-request 400, as live GitHub answers GET /zen%ZZ
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let invalid = br#"{"message":"You have sent an invalid request. Please do not send this request again.","documentation_url":"https://developer.github.com/v3/","status":"400"}"#;
+        let labels = |path, query, status, body| {
+            check(
+                &Exchange {
+                    query,
+                    ..exchange("GET", path, status, &h, body)
+                },
+                &yes,
+            )
+        };
+        // When a path or query with an invalid escape answers 400, 404 or 200
+        // Then only the 400 passes, and a valid escape still takes a success
+        assert!(labels("/zen%ZZ", "", 400, invalid).is_ok());
+        assert!(
+            labels(
+                "/organizations/9919%/public_members/aashah",
+                "",
+                400,
+                invalid
+            )
+            .is_ok()
+        );
+        assert!(labels("/zen%ZZ", "", 404, invalid).is_err());
+        assert!(labels("/repos/o/r/labels%G", "", 200, b"[]").is_err());
+        assert!(labels("/repos/o/r/labels", "q=%GG", 200, b"[]").is_err());
+        assert!(labels("/repos/o/r/labels", "q=%", 200, b"[]").is_err());
+        assert!(labels("/repos/o/r/labels", "q=%41", 200, b"[]").is_ok());
     }
 }
