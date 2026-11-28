@@ -2932,6 +2932,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonschema",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

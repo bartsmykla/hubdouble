@@ -207,15 +207,22 @@ async fn a_path_no_operation_matches_answers_404_in_github_shape() {
 async fn a_by_id_path_takes_only_digits_as_the_id() {
     // Given a server where no track registers issues/list-for-repo or repos/list-for-org
     let s = start().await;
-    // When the by-ID paths are called with digits and with a signed ID
-    let digits = get(s.addr, "/repositories/1/issues", &[]).await;
+    // When the by-ID paths are called with digits, percent-encoded digits and a signed ID
+    let digits = [
+        get(s.addr, "/repositories/1/issues", &[]).await,
+        get(s.addr, "/repositories/%31/issues", &[]).await,
+        get(s.addr, "/organizations/%31/repos", &[]).await,
+    ];
     let signed = [
         get(s.addr, "/repositories/+1/issues", &[]).await,
         get(s.addr, "/repositories/-1/issues", &[]).await,
         get(s.addr, "/organizations/+1/repos", &[]).await,
+        get(s.addr, "/organizations/%2B1/repos", &[]).await,
     ];
     // Then only the digits reach the aliased operation, and a signed ID matches no route
-    assert_eq!(digits.status, StatusCode::NOT_IMPLEMENTED);
+    for answer in &digits {
+        assert_eq!(answer.status, StatusCode::NOT_IMPLEMENTED);
+    }
     for answer in &signed {
         assert_eq!(answer.status, StatusCode::NOT_FOUND);
     }

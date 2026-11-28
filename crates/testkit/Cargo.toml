@@ -25,6 +25,7 @@ hubdouble-store.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 jsonschema.workspace = true
+percent-encoding.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -281,11 +281,11 @@ impl Inner {
         let Some((id, tail)) = rest.split_once('/') else {
             return Ok(None);
         };
-        let Some(id) = id
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| id.parse::<i64>().ok())
-            .flatten()
+        let Some(id) = percent_encoding::percent_decode_str(id)
+            .decode_utf8()
+            .ok()
+            .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|id| id.parse::<i64>().ok())
         else {
             return Ok(None);
         };

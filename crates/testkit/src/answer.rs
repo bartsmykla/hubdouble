@@ -339,6 +339,9 @@ const ALIASED_ROUTES: [(&str, &str, &str); 3] = [
 fn by_id_alias(path: &str) -> Option<String> {
     let numbered = |prefix: &str| {
         let (id, tail) = path.strip_prefix(prefix)?.split_once('/')?;
+        let id = percent_encoding::percent_decode_str(id)
+            .decode_utf8()
+            .ok()?;
         (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(tail)
     };
     numbered("/repositories/")
@@ -1162,8 +1165,38 @@ mod tests {
             &exchange("GET", "/repositories/212613049/labels", 200, &by_id, b"[]"),
             &yes,
         );
+        let encoded = check(
+            &exchange(
+                "GET",
+                "/repositories/%3212613049/labels",
+                200,
+                &by_id,
+                b"[]",
+            ),
+            &yes,
+        );
         let org = check(
             &exchange("GET", "/orgs/o/repos", 200, &org_by_id, b"[]"),
+            &yes,
+        );
+        let encoded_org = check(
+            &exchange(
+                "GET",
+                "/organizations/%359704711/repos",
+                200,
+                &org_by_id,
+                b"[]",
+            ),
+            &yes,
+        );
+        let signed = check(
+            &exchange(
+                "GET",
+                "/repositories/%2B212613049/labels",
+                200,
+                &by_id,
+                b"[]",
+            ),
             &yes,
         );
         // Then
@@ -1172,8 +1205,11 @@ mod tests {
             status: 200,
         };
         assert_eq!(listed, Ok(labels.clone()));
-        assert_eq!(aliased, Ok(labels));
+        assert_eq!(aliased, Ok(labels.clone()));
+        assert_eq!(encoded, Ok(labels));
         assert!(org.is_ok(), "{org:?}");
+        assert!(encoded_org.is_ok(), "{encoded_org:?}");
+        assert!(signed.is_err());
         assert!(
             check(
                 &exchange("GET", "/repos/o/r/labels", 200, &by_name, b"[]"),
