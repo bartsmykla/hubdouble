@@ -6,7 +6,7 @@ use hubdouble_git::{
     Commit, FileDiff, FileStatus, Git, GitError, ObjectData, ObjectId, ObjectKind, Signature,
 };
 use hubdouble_model::{ApiError, Repo, Timestamp};
-use hubdouble_render::{SimpleUser, Urls};
+use hubdouble_render::{SimpleUser, Urls, escape};
 use hubdouble_rest::{Ctx, JSON, Page, Reply};
 use hubdouble_store::{Accounts, Tx};
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,7 @@ impl DiffEntry {
         } else {
             head
         };
+        let path = escape(&f.path);
         DiffEntry {
             sha: Some(f.blob),
             filename: f.path.clone(),
@@ -75,9 +76,9 @@ impl DiffEntry {
             additions: f.additions,
             deletions: f.deletions,
             changes: f.additions + f.deletions,
-            blob_url: format!("{}/blob/{at}/{}", links.web, f.path),
-            raw_url: format!("{}/raw/{at}/{}", links.web, f.path),
-            contents_url: format!("{}/contents/{}?ref={at}", links.api, f.path),
+            blob_url: format!("{}/blob/{at}/{path}", links.web),
+            raw_url: format!("{}/raw/{at}/{path}", links.web),
+            contents_url: format!("{}/contents/{path}?ref={at}", links.api),
             patch: f.patch.clone(),
             previous_filename: f.previous_path.clone(),
         }

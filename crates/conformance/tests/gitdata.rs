@@ -1491,6 +1491,39 @@ async fn a_removed_entry_links_to_the_old_side_of_a_commit_and_a_compare() {
 }
 
 #[tokio::test]
+async fn a_nested_path_is_one_escaped_segment_in_the_links_of_a_commit_file() {
+    // Given a commit that adds docs/guide.md
+    let s = server().await;
+    let client = alice(&s);
+    let main = head(&s, "refs/heads/main").to_string();
+    let added = tree_commit(
+        &client,
+        &main,
+        &json!([{"path": "docs/guide.md", "mode": "100644", "type": "blob", "content": "g\n"}]),
+    )
+    .await;
+    // When the commit is read
+    let commit = valid(
+        "repos/get-commit",
+        &client
+            .get(&format!("repos/acme/public/commits/{added}"))
+            .await,
+    );
+    // Then each link writes the path with %2F for its slash, as live hillerlab/TOGA2 commit
+    // 52590902 does
+    let expected = [
+        format!("/acme/public/blob/{added}/docs%2Fguide.md"),
+        format!("/acme/public/raw/{added}/docs%2Fguide.md"),
+        format!("/repos/acme/public/contents/docs%2Fguide.md?ref={added}"),
+    ];
+    let entry = &commit["files"][0];
+    assert_eq!(entry["filename"], "docs/guide.md");
+    for (link, tail) in entry_links(entry).iter().zip(&expected) {
+        assert!(link.ends_with(tail.as_str()), "{link} {tail}");
+    }
+}
+
+#[tokio::test]
 async fn a_root_commit_lists_its_submodule_as_an_added_file() {
     // Given a commit with no parent whose tree holds a file and a submodule
     let s = server().await;

@@ -302,6 +302,110 @@ async fn fork_commits_and_files_preserve_head_and_base_identity() {
     }
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "a test helper fails loudly on a broken fixture"
+)]
+async fn tree_commit(client: &GoGithub, parent: &str, entries: &Value) -> String {
+    let base = get(
+        client,
+        &format!("repos/acme/public/git/commits/{parent}"),
+        "git/get-commit",
+    )
+    .await;
+    let tree = client
+        .post(
+            "repos/acme/public/git/trees",
+            &json!({"base_tree": base["tree"]["sha"], "tree": entries}),
+        )
+        .await;
+    let tree = checked("git/create-tree", StatusCode::CREATED, &tree);
+    let commit = client
+        .post(
+            "repos/acme/public/git/commits",
+            &json!({"message": "change", "tree": tree["sha"], "parents": [parent]}),
+        )
+        .await;
+    checked("git/create-commit", StatusCode::CREATED, &commit)["sha"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn branch(client: &GoGithub, name: &str, sha: &str) {
+    let made = client
+        .post(
+            "repos/acme/public/git/refs",
+            &json!({"ref": format!("refs/heads/{name}"), "sha": sha}),
+        )
+        .await;
+    checked("git/create-ref", StatusCode::CREATED, &made);
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "a test helper fails loudly on a broken fixture"
+)]
+async fn pull_between(client: &GoGithub, before: &Value, after: &Value) -> String {
+    let main = get(
+        client,
+        "repos/acme/public/git/ref/heads/main",
+        "git/get-ref",
+    )
+    .await;
+    let base = tree_commit(client, main["object"]["sha"].as_str().unwrap(), before).await;
+    let head = tree_commit(client, &base, after).await;
+    branch(client, "base", &base).await;
+    branch(client, "topic", &head).await;
+    let input = json!({"title": "Topic", "head": "topic", "base": "base"});
+    checked(
+        "pulls/create",
+        StatusCode::CREATED,
+        &client.post(PULLS, &input).await,
+    );
+    head
+}
+
+#[tokio::test]
+async fn a_nested_path_is_one_escaped_segment_in_the_links_of_a_pull_request_file() {
+    // Given a pull request that adds docs/guide.md
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    let head = pull_between(
+        &client,
+        &json!([{"path": "keep.txt", "mode": "100644", "type": "blob", "content": "k\n"}]),
+        &json!([{"path": "docs/guide.md", "mode": "100644", "type": "blob", "content": "g\n"}]),
+    )
+    .await;
+    // When its files are read
+    let files = get(&client, &format!("{NUM}/files"), "pulls/list-files").await;
+    // Then each link writes the path with %2F for its slash, as live hillerlab/TOGA2 and
+    // synshop/ShopIdentifyer entries do
+    let file = &files[0];
+    assert_eq!(file["filename"], "docs/guide.md");
+    let tails = [
+        (
+            "blob_url",
+            format!("/acme/public/blob/{head}/docs%2Fguide.md"),
+        ),
+        (
+            "raw_url",
+            format!("/acme/public/raw/{head}/docs%2Fguide.md"),
+        ),
+        (
+            "contents_url",
+            format!("/repos/acme/public/contents/docs%2Fguide.md?ref={head}"),
+        ),
+    ];
+    for (key, tail) in tails {
+        let link = file[key].as_str().unwrap();
+        assert!(link.ends_with(&tail), "{link} {tail}");
+    }
+}
+
 #[tokio::test]
 async fn access_checks_precede_all_pull_handlers() {
     // Given an installation token without pull-request access and a private repository outside its selection.

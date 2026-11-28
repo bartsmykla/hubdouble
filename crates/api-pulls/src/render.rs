@@ -137,11 +137,11 @@ pub(crate) fn file<'a>(
     head: &str,
     file: &'a FileDiff,
 ) -> FileResponse<'a> {
-    let (sha, path) = match file.status {
-        hubdouble_git::FileStatus::Removed => (base, file.path.as_str()),
-        _ => (head, file.path.as_str()),
+    let sha = match file.status {
+        hubdouble_git::FileStatus::Removed => base,
+        _ => head,
     };
-    let escaped = path.split('/').map(escape).collect::<Vec<_>>().join("/");
+    let escaped = escape(&file.path);
     FileResponse {
         sha: file.blob,
         filename: &file.path,
