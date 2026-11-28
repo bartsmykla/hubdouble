@@ -669,7 +669,7 @@ pub(crate) fn merge_pull(
                 move_base(tx, commit)?;
                 commit
             } else {
-                git.merge(tx, repo.id, sender, &p.base.ref_name, &sha, &message)
+                git.merge(tx, repo.id, sender, &written, &sha, &message)
                     .map_err(|e| match e {
                         GitError::Conflict { .. } | GitError::NothingToMerge => {
                             merging::cannot_merge()

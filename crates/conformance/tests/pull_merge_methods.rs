@@ -472,6 +472,66 @@ async fn the_repository_settings_and_the_ruleset_choose_the_merge_methods() {
     assert_eq!(json_of(&alice, PULL).await["merged"], true);
 }
 
+#[tokio::test]
+async fn a_merge_into_a_base_named_like_a_full_ref_moves_only_that_branch() {
+    // Given branches release and refs/heads/release at different tips, and a pull request of
+    // feature into refs/heads/release
+    let server = server(|_| {}, Vec::new()).await;
+    let services = server.server.services();
+    let main = services
+        .store
+        .update(|tx| {
+            let git = &services.git;
+            let main = git.resolve_ref(tx, PUBLIC_REPO_ID, "refs/heads/main")?;
+            for name in ["refs/heads/release", "refs/heads/refs/heads/release"] {
+                git.update_ref(tx, PUBLIC_REPO_ID, ALICE_ID, name, None, Some(main), false)?;
+            }
+            Ok(main)
+        })
+        .unwrap_or_else(|e| panic!("create the release branches: {e:?}"));
+    push(
+        &server,
+        "release",
+        "release.txt",
+        "release\n",
+        "Move release on",
+    );
+    let alice = GoGithub::enterprise(&server).with_token(ALICE_TOKEN);
+    let release =
+        json_of(&alice, &format!("{REPO}/branches/release")).await["commit"]["sha"].clone();
+    let opened = alice
+        .call_json(
+            Method::POST,
+            &format!("{REPO}/pulls"),
+            &json!({"title": "Release", "head": "feature", "base": "refs/heads/release"}),
+        )
+        .await;
+    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.json());
+
+    // When alice merges it with a merge commit
+    let merged = alice
+        .call_json(
+            Method::PUT,
+            &format!("{REPO}/pulls/2/merge"),
+            &json!({"merge_method": "merge"}),
+        )
+        .await;
+
+    // Then only refs/heads/refs/heads/release moves to the merge, on top of its own tip
+    assert_eq!(merged.status, StatusCode::OK, "{}", merged.json());
+    let sha = merged.json()["sha"].clone();
+    let commit = json_of(
+        &alice,
+        &format!("{REPO}/commits/{}", sha.as_str().unwrap_or_default()),
+    )
+    .await;
+    assert_eq!(commit["parents"][0]["sha"], json!(main.to_string()));
+    let full = json_of(&alice, &format!("{REPO}/git/ref/heads/refs/heads/release")).await;
+    assert_eq!(full["object"]["sha"], sha);
+    let short = json_of(&alice, &format!("{REPO}/branches/release")).await;
+    assert_eq!(short["commit"]["sha"], release);
+}
+
 async fn merge_as(alice: &GoGithub, method: &str, email: &str) -> Value {
     let id = json_of(alice, PULL).await["node_id"].clone();
     Graphql::new(alice.clone())

@@ -1098,6 +1098,47 @@ async fn merges_answer_created_nothing_to_merge_and_conflict() {
 }
 
 #[tokio::test]
+async fn a_merge_into_a_branch_named_like_a_full_ref_moves_only_that_branch() {
+    // Given branches release and refs/heads/release at different tips
+    let s = server().await;
+    let release = commit_on(&s, PUBLIC_REPO_ID, ALICE_ID, "release", "release.txt");
+    commit_on(&s, PUBLIC_REPO_ID, ALICE_ID, "topic", "topic.txt");
+    let main = head(&s, "refs/heads/main");
+    let services = s.server.services();
+    services
+        .store
+        .update(|tx| {
+            let full = "refs/heads/refs/heads/release";
+            Ok(services.git.update_ref(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                full,
+                None,
+                Some(main),
+                false,
+            )?)
+        })
+        .unwrap();
+    // When
+    let made = alice(&s)
+        .post(
+            "repos/acme/public/merges",
+            &json!({"base": "refs/heads/release", "head": "topic"}),
+        )
+        .await;
+    // Then
+    assert_eq!(made.status, StatusCode::CREATED);
+    let body = valid("repos/merge", &made);
+    assert_eq!(body["parents"][0]["sha"], main.to_string());
+    assert_eq!(
+        head(&s, "refs/heads/refs/heads/release").to_string(),
+        body["sha"]
+    );
+    assert_eq!(head(&s, "refs/heads/release"), release);
+}
+
+#[tokio::test]
 async fn a_branch_reads_with_its_protection_and_a_missing_one_is_branch_not_found() {
     // Given
     let s = server().await;

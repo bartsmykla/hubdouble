@@ -434,7 +434,7 @@ pub(crate) fn merge(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| format!("Merge {} into {}", body.head, body.base));
     let (tx, git) = ctx.tx_mut_and_git()?;
-    let made = match git.merge(tx, repo, account, &body.base, &body.head, &message) {
+    let made = match git.merge(tx, repo, account, &branch, &body.head, &message) {
         Ok(m) => m.commit,
         Err(GitError::NothingToMerge) => return Ok(Reply::empty()),
         Err(GitError::Conflict { .. }) => return Err(ApiError::conflict("Merge Conflict")),
