@@ -556,10 +556,16 @@ fn check_operation(
     }
     errors.extend(link_errors(x, op.id));
     let unsupported = unsupported_accept(op.id, header(x.request_headers, "accept"));
-    let refused_before = x.status == 401
-        && (x.request_headers.contains_key("authorization") || needs_sign_in(x.method, &op));
+    let signed = x.request_headers.contains_key("authorization");
+    let sign_in_first = !signed && needs_sign_in(x.method, &op);
+    let refused_before = x.status == 401 && (signed || sign_in_first);
     if x.status == 415 && !unsupported {
         errors.push(format!("{}: 415 to an Accept that GitHub serves", op.id));
+    } else if x.status == 415 && sign_in_first {
+        errors.push(format!(
+            "{}: 415 where GitHub first asks an anonymous caller to sign in",
+            op.id
+        ));
     } else if unsupported && x.status != 415 && !refused_before {
         errors.push(format!(
             "{}: {} where GitHub answers 415 to that Accept",
@@ -622,7 +628,7 @@ fn needs_sign_in(method: &str, op: &Operation) -> bool {
         .and_then(Value::as_str)
         .is_some_and(|d| d.contains("must use a [JWT]"));
     !matches!(method, "GET" | "HEAD")
-        || under("/user")
+        || (under("/user") && op.id != "users/get-by-id")
         || under("/app")
         || under("/installation")
         || jwt
@@ -1973,14 +1979,24 @@ mod tests {
             assert_eq!(bad, Ok(()), "{accept} 401");
         }
         // When an anonymous read answers 401 to the Accept GitHub refuses, on a public
-        // repository, on the authenticated user, on an App route and on an installation route
+        // repository, on a user by ID, on the authenticated user, on an App route and on an
+        // installation route
         let required = br#"{"message":"Requires authentication","documentation_url":"https://docs.github.com/rest","status":"401"}"#;
         let anonymous = |path| exchange_with(path, 401, html, None, required);
         // Then only the routes that need a sign-in before the 415 take it
         assert!(anonymous("/repos/o/r").is_err());
+        assert!(anonymous("/user/1").is_err());
         assert_eq!(anonymous("/user"), Ok(()));
         assert_eq!(anonymous("/orgs/o/installation"), Ok(()));
         assert_eq!(anonymous("/installation/repositories"), Ok(()));
+        // When one of those routes answers an anonymous caller 415 instead
+        let unsupported = br#"{"message":"m","documentation_url":"https://docs.github.com/v3/media","status":"415"}"#;
+        // Then the checker refuses it, and a signed-in caller takes the 415
+        assert!(exchange_with("/user", 415, html, None, unsupported).is_err());
+        assert_eq!(
+            exchange_with("/user", 415, html, Some("token t"), unsupported),
+            Ok(())
+        );
         // When a repository read answers 415 to Accept headers that GitHub serves
         let unsupported = br#"{"message":"m","documentation_url":"https://docs.github.com/v3/media","status":"415"}"#;
         // Then the checker refuses each, and takes the 415 to the Accept GitHub refuses
