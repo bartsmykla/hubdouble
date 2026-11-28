@@ -295,6 +295,8 @@ pub fn api_path(path: &str) -> &str {
 ///   it; any other `Link` URL keeps the request path. A by-ID segment the server refuses (not
 ///   digits, past `i64`, or a sign except the `+` of `GET /repositories/{repository_id}`)
 ///   takes no answer below `400`, and any error is checked as at a known ID.
+/// - A `HEAD` request is checked against the `GET` route the server answers it from, and its
+///   answer has an empty body.
 /// - A path or query with a `%` that two hex digits do not follow (RFC 3986 section 2.1)
 ///   takes only GitHub's invalid-request `400`, before the API version, the body and the
 ///   route (live `GET /zen%ZZ` with `X-GitHub-Api-Version: 2019-01-01`, 2026-11-28), at
@@ -313,17 +315,21 @@ pub fn check(x: &Exchange<'_>, registered: &dyn Fn(&str) -> bool) -> Result<Chec
     if let Some(result) = outside_the_bundle(x, path) {
         return result;
     }
+    if x.method == "HEAD" && !x.body.is_empty() {
+        return Err(vec![format!("HEAD {path} answered a body")]);
+    }
+    let read_as = if x.method == "HEAD" { "GET" } else { x.method };
     let lookup = |path: &str| match ALIASED_ROUTES
         .iter()
-        .find(|(method, route, _)| x.method == *method && segments_eq(path, route))
+        .find(|(method, route, _)| read_as == *method && segments_eq(path, route))
     {
         Some((method, route, alias)) => Some(
             resolve_operation(method, alias)
                 .map(|op| (format!("{method} {route}"), op, refused_id(route, path)))
                 .ok_or_else(|| vec![format!("the description has no {method} {alias}")]),
         ),
-        None => resolve_operation(x.method, path)
-            .map(|op| Ok((format!("{} {}", x.method, op.template), op, false))),
+        None => resolve_operation(read_as, path)
+            .map(|op| Ok((format!("{read_as} {}", op.template), op, false))),
     };
     let (route, op, refused) = lookup(path)
         .or_else(|| {
@@ -369,7 +375,11 @@ fn invalid_request(x: &Exchange<'_>, path: &str) -> Result<Checked, Vec<String>>
             }
         }
         errors.extend(version_error(x, ID));
-        if x.method != "HEAD" {
+        if x.method == "HEAD" {
+            if !x.body.is_empty() {
+                errors.push(format!("{ID}: HEAD answered a body"));
+            }
+        } else {
             errors.extend(error_body(x, ID));
         }
     } else {
@@ -1514,5 +1524,31 @@ mod tests {
         assert!(answer("PUT", "/graphql", "x=%GG", 404, b"{}").is_err());
         assert!(answer("POST", "/graphql", "x=%GG", 200, b"{}").is_ok());
         assert!(answer("GET", "/_hubdouble/log", "after=%GG", 200, b"{}").is_ok());
+    }
+
+    #[test]
+    fn a_head_request_takes_the_get_route_with_an_empty_body() {
+        // Given the answers the server sends to HEAD, from the GET route without its body
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let route = |path| check(&exchange("HEAD", path, 200, &h, b""), &yes).map(|c| c.route);
+        // When HEAD asks a route as written, an aliased route and a by-ID path
+        // Then each resolves to its GET route
+        assert_eq!(
+            route("/repos/o/r/labels"),
+            Ok("GET /repos/{owner}/{repo}/labels".to_owned())
+        );
+        assert_eq!(
+            route("/repositories/1"),
+            Ok("GET /repositories/{repository_id}".to_owned())
+        );
+        assert_eq!(
+            route("/repositories/1/labels"),
+            Ok("GET /repos/{owner}/{repo}/labels".to_owned())
+        );
+        // When a HEAD answer has a body
+        let with_body = exchange("HEAD", "/repositories/1/labels", 200, &h, b"[]");
+        // Then the checker refuses it
+        assert!(check(&with_body, &yes).is_err());
     }
 }
