@@ -405,7 +405,11 @@ async fn a_private_asset_reaches_its_bytes_only_through_the_checked_redirect() {
         "Accept-Encoding, Accept, X-Requested-With"
     );
     assert_eq!(&checked.body[..], b"the asset bytes");
-    assert!(!landed.contains("7101"), "landed on {landed}");
+    let blob = landed
+        .strip_prefix("/_blobs/")
+        .and_then(|rest| rest.split('?').next())
+        .unwrap_or_default();
+    assert!(uuid::Uuid::parse_str(blob).is_ok(), "landed on {landed}");
     assert_eq!(guessed.status, StatusCode::NOT_FOUND);
     assert_eq!(unchecked.status, StatusCode::NOT_FOUND);
 }
