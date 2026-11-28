@@ -26,7 +26,7 @@ pub(crate) static OPENAPI: LazyLock<OpenApi> = LazyLock::new(|| {
         .unwrap_or_else(|e| panic!("read {OPENAPI_PATH}: {e}"));
     let doc: Value =
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse the OpenAPI bundle: {e}"));
-    let components = allow_deleted_head_repo(doc.get("components").cloned().unwrap_or_default());
+    let components = allow_github_nulls(doc.get("components").cloned().unwrap_or_default());
     let components = json!({ "components": convert(components) });
     let registry = Registry::new()
         .draft(Draft::Draft4)
@@ -37,13 +37,19 @@ pub(crate) static OPENAPI: LazyLock<OpenApi> = LazyLock::new(|| {
     OpenApi { doc, registry }
 });
 
-fn allow_deleted_head_repo(mut components: Value) -> Value {
-    for pull in ["pull-request", "pull-request-simple"] {
-        let pointer = format!("/schemas/{pull}/properties/head/properties/repo");
-        let repo = components
-            .pointer_mut(&pointer)
+const GITHUB_NULLS: [&str; 4] = [
+    "/schemas/pull-request/properties/head/properties/repo",
+    "/schemas/pull-request-simple/properties/head/properties/repo",
+    "/schemas/diff-entry/properties/blob_url",
+    "/schemas/diff-entry/properties/raw_url",
+];
+
+fn allow_github_nulls(mut components: Value) -> Value {
+    for pointer in GITHUB_NULLS {
+        let property = components
+            .pointer_mut(pointer)
             .unwrap_or_else(|| panic!("the OpenAPI bundle has no {pointer}"));
-        *repo = json!({ "allOf": [repo.take()], "nullable": true });
+        *property = json!({ "allOf": [property.take()], "nullable": true });
     }
     components
 }

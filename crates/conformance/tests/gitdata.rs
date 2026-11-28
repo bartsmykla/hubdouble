@@ -1209,6 +1209,18 @@ async fn a_commit_lists_a_submodule_change_with_its_subproject_commit_lines() {
         file["patch"],
         format!("@@ -1 +1 @@\n-Subproject commit {old}\n+Subproject commit {new}")
     );
+    // And, as live hillerlab/TOGA2 commit 52590902 gives a submodule entry, it has no blob
+    // or raw link and keeps its contents link
+    for commit in [&added, &modified] {
+        let file = &commit["files"][0];
+        assert_eq!([&file["blob_url"], &file["raw_url"]], [&Value::Null; 2]);
+        let contents = file["contents_url"].as_str().unwrap();
+        let expected = format!(
+            "/contents/vendor%2Flib?ref={}",
+            commit["sha"].as_str().unwrap()
+        );
+        assert!(contents.ends_with(&expected), "{contents}");
+    }
 }
 
 async fn tree_commit(client: &GoGithub, parent: &str, entries: &Value) -> String {

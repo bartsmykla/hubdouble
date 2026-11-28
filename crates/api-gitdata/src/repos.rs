@@ -3,7 +3,8 @@ mod compare;
 use http::StatusCode;
 use http::header::{ETAG, LINK};
 use hubdouble_git::{
-    Commit, FileDiff, FileStatus, Git, GitError, ObjectData, ObjectId, ObjectKind, Signature,
+    Commit, EntryMode, FileDiff, FileStatus, Git, GitError, ObjectData, ObjectId, ObjectKind,
+    Signature,
 };
 use hubdouble_model::{ApiError, Repo, Timestamp};
 use hubdouble_render::{SimpleUser, Urls, escape};
@@ -52,8 +53,8 @@ struct DiffEntry {
     additions: u64,
     deletions: u64,
     changes: u64,
-    blob_url: String,
-    raw_url: String,
+    blob_url: Option<String>,
+    raw_url: Option<String>,
     contents_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     patch: Option<String>,
@@ -69,6 +70,9 @@ impl DiffEntry {
             head
         };
         let path = escape(&f.path);
+        let web = |kind: &str| {
+            (f.mode != EntryMode::Submodule).then(|| format!("{}/{kind}/{at}/{path}", links.web))
+        };
         DiffEntry {
             sha: Some(f.blob),
             filename: f.path.clone(),
@@ -76,8 +80,8 @@ impl DiffEntry {
             additions: f.additions,
             deletions: f.deletions,
             changes: f.additions + f.deletions,
-            blob_url: format!("{}/blob/{at}/{path}", links.web),
-            raw_url: format!("{}/raw/{at}/{path}", links.web),
+            blob_url: web("blob"),
+            raw_url: web("raw"),
             contents_url: format!("{}/contents/{path}?ref={at}", links.api),
             patch: f.patch.clone(),
             previous_filename: f.previous_path.clone(),

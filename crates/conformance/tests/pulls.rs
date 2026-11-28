@@ -367,6 +367,38 @@ async fn pull_between(client: &GoGithub, before: &Value, after: &Value) -> Strin
 }
 
 #[tokio::test]
+async fn a_modified_submodule_in_pull_request_files_has_no_blob_or_raw_link() {
+    // Given a pull request that moves the submodule vendor/lib to another commit
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    let module =
+        |sha: &str| json!([{"path": "vendor/lib", "mode": "160000", "type": "commit", "sha": sha}]);
+    let head = pull_between(
+        &client,
+        &module("ce2ed84d6f16fc1919fd6bc32be4fd65b25ae6eb"),
+        &module("b56c4c54483e64aea6146c0bdda085bae6545a1e"),
+    )
+    .await;
+    // When its files are read
+    let files = get(&client, &format!("{NUM}/files"), "pulls/list-files").await;
+    // Then the submodule entry has no blob or raw link and keeps its contents link, as live
+    // hillerlab/TOGA2 commit 52590902 gives a modified submodule
+    let file = &files[0];
+    assert_eq!(file["status"], "modified");
+    assert_eq!([&file["blob_url"], &file["raw_url"]], [&Value::Null; 2]);
+    let contents = file["contents_url"].as_str().unwrap();
+    assert!(
+        contents.ends_with(&format!(
+            "/repos/acme/public/contents/vendor%2Flib?ref={head}"
+        )),
+        "{contents}"
+    );
+}
+
+#[tokio::test]
 async fn a_nested_path_is_one_escaped_segment_in_the_links_of_a_pull_request_file() {
     // Given a pull request that adds docs/guide.md
     let server = fixture()

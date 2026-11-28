@@ -1,4 +1,4 @@
-use hubdouble_git::{Commit, FileDiff, Git, ObjectId};
+use hubdouble_git::{Commit, EntryMode, FileDiff, Git, ObjectId};
 use hubdouble_model::{ApiError, Issue, PullRef, Timestamp, node_id};
 use hubdouble_render::{
     Label, PullBranch, PullRequest, Repository, SimpleUser, TeamSimple, Urls, escape,
@@ -121,8 +121,8 @@ pub(crate) struct FileResponse<'a> {
     additions: u64,
     deletions: u64,
     changes: u64,
-    blob_url: String,
-    raw_url: String,
+    blob_url: Option<String>,
+    raw_url: Option<String>,
     contents_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     patch: Option<&'a str>,
@@ -142,6 +142,10 @@ pub(crate) fn file<'a>(
         _ => head,
     };
     let escaped = escape(&file.path);
+    let web = |kind: &str| {
+        (file.mode != EntryMode::Submodule)
+            .then(|| format!("{}/{full}/{kind}/{sha}/{escaped}", urls.web))
+    };
     FileResponse {
         sha: file.blob,
         filename: &file.path,
@@ -149,8 +153,8 @@ pub(crate) fn file<'a>(
         additions: file.additions,
         deletions: file.deletions,
         changes: file.additions + file.deletions,
-        blob_url: format!("{}/{full}/blob/{sha}/{escaped}", urls.web),
-        raw_url: format!("{}/{full}/raw/{sha}/{escaped}", urls.web),
+        blob_url: web("blob"),
+        raw_url: web("raw"),
         contents_url: format!("{}/repos/{full}/contents/{escaped}?ref={sha}", urls.api),
         patch: file.patch.as_deref(),
         previous_filename: file.previous_path.as_deref(),

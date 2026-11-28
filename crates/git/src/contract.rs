@@ -259,6 +259,8 @@ pub struct FileDiff {
     pub status: FileStatus,
     /// The blob on the head side, or the base side for a removed file.
     pub blob: ObjectId,
+    /// The entry mode on the side that `blob` is from.
+    pub mode: EntryMode,
     pub additions: u64,
     pub deletions: u64,
     /// The unified diff hunks without a trailing newline, as GitHub's `patch`; `None` for a

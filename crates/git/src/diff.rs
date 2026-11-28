@@ -100,12 +100,13 @@ pub(crate) fn file_diffs(odb: &Odb, changes: &[Change]) -> Result<Vec<FileDiff>,
             continue;
         }
         if let Some(from) = renamed_from.get(&i) {
-            let (_, id) = c.new.unwrap_or((EntryMode::File, ObjectId::NULL));
+            let (mode, id) = c.new.unwrap_or((EntryMode::File, ObjectId::NULL));
             out.push(FileDiff {
                 path: c.path.clone(),
                 previous_path: Some(changes[*from].path.clone()),
                 status: FileStatus::Renamed,
                 blob: id,
+                mode,
                 additions: 0,
                 deletions: 0,
                 patch: None,
@@ -118,13 +119,14 @@ pub(crate) fn file_diffs(odb: &Odb, changes: &[Change]) -> Result<Vec<FileDiff>,
                 (_, None) => FileStatus::Removed,
                 _ => FileStatus::Modified,
             };
-            let blob = new.or(old).map_or(ObjectId::NULL, |(_, id)| id);
+            let (mode, blob) = new.or(old).unwrap_or((EntryMode::File, ObjectId::NULL));
             let (patch, additions, deletions) = patch(odb, old, new)?;
             out.push(FileDiff {
                 path: c.path.clone(),
                 previous_path: None,
                 status,
                 blob,
+                mode,
                 additions,
                 deletions,
                 patch,
