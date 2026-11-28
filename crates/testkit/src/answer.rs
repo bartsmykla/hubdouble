@@ -712,7 +712,7 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
             errors.extend(error_body_with(x, id, false));
         }
         Some(content) if is_json => match content.get(schema_type) {
-            Some(_) if json_refused(id, x.status, asked, schema_type, content) => {
+            Some(_) if json_refused(id, x.status, asked, schema_type, content, x.body) => {
                 errors.push(format!(
                     "{id} {}: JSON answered to Accept {asked:?}",
                     x.status
@@ -778,10 +778,12 @@ fn json_refused(
     asked: &str,
     schema_type: &str,
     content: &serde_json::Map<String, Value>,
+    body: &[u8],
 ) -> bool {
     let ranges = || asked.split(',').map(media_type).filter(|r| !r.is_empty());
-    let allows_json =
-        |r: &str| is_json(r) || r == "application/*" || r == "*/*" || same_media(r, schema_type);
+    let file = id == "repos/get-content"
+        && status == 200
+        && serde_json::from_slice::<Value>(body).is_ok_and(|body| body["type"] == "file");
     let serves = |r: &str| {
         let variant = github_media_variant(r);
         content.keys().any(|k| !is_json(k) && same_media(k, r))
@@ -789,6 +791,12 @@ fn json_refused(
                 && (UNDOCUMENTED_VARIANTS.iter().any(|(op, variants)| {
                     *op == id && variant.is_some_and(|v| variants.contains(&v))
                 }) || variant == Some("raw") && RAW_BY_CONTENT.iter().any(|(op, _)| *op == id))
+    };
+    let allows_json = |r: &str| {
+        (is_json(r) && !(file && serves(r)))
+            || r == "application/*"
+            || r == "*/*"
+            || same_media(r, schema_type)
     };
     ranges().next().is_some() && !ranges().any(allows_json) && ranges().any(serves)
 }
@@ -1671,25 +1679,68 @@ mod tests {
         assert!(check(&wrong_type, &yes).is_err());
     }
 
+    fn answer_with(
+        path: &str,
+        status: u16,
+        accept: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<(), Vec<String>> {
+        let mut h = github_headers();
+        h.insert("content-type", content_type.parse().unwrap());
+        let mut request = HeaderMap::new();
+        request.insert("accept", accept.parse().unwrap());
+        check(
+            &Exchange {
+                request_headers: &request,
+                ..exchange("GET", path, status, &h, body)
+            },
+            &|_| true,
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn a_json_answer_needs_an_accept_that_github_answers_with_json() {
+        // Given the docs' repository, and their JSON file and directory contents
+        let json = "application/json";
+        let repo = documented_repository();
+        let contents = "/repos/{owner}/{repo}/contents/{path}";
+        let file = documented_example(contents, "response-if-content-is-a-file");
+        let directory = documented_example(contents, "response-if-content-is-a-directory");
+        let file = serde_json::to_vec(&file).unwrap();
+        let directory = serde_json::to_vec(&directory).unwrap();
+        let content = "/repos/o/r/contents/README.md";
+        let raw_json = "application/vnd.github.raw+json";
+        // When the repository answers an Accept of a range that plan section 4.7 serves
+        // Then the checker takes it
+        for accept in [
+            "TEXT/*",
+            "application/*",
+            "text/html, */*",
+            "application/vnd.github+json",
+        ] {
+            assert_eq!(
+                answer_with("/repos/o/r", 200, accept, json, &repo),
+                Ok(()),
+                "{accept}"
+            );
+        }
+        // When the file and the directory answer an Accept of the raw+json variant as JSON
+        // Then the checker refuses the file, which GitHub sends raw, and takes the directory
+        assert!(answer_with(content, 200, raw_json, json, &file).is_err());
+        assert_eq!(
+            answer_with(content, 200, raw_json, json, &directory),
+            Ok(())
+        );
+        assert_eq!(answer_with(content, 200, json, json, &file), Ok(()));
+    }
+
     #[test]
     fn an_answer_takes_only_a_documented_media_type_that_accept_allows() {
         // Given a JSON repository read, a commit read that also documents a diff and a SHA, a
         // pull request read and a content read that GitHub also serves as text
         let yes = |_: &str| true;
-        let answer_with = |path, status, accept: &str, content_type: &str, body: &[u8]| {
-            let mut h = github_headers();
-            h.insert("content-type", content_type.parse().unwrap());
-            let mut request = HeaderMap::new();
-            request.insert("accept", accept.parse().unwrap());
-            check(
-                &Exchange {
-                    request_headers: &request,
-                    ..exchange("GET", path, status, &h, body)
-                },
-                &yes,
-            )
-            .map(|_| ())
-        };
         let answer = |path, accept: &str, content_type: &str| {
             answer_with(path, 200, accept, content_type, b"diff --git")
         };
@@ -1720,20 +1771,6 @@ mod tests {
         // Then the checker refuses both, as GitHub answers 415 to the second
         assert!(answer_with(pull, 200, diff, json, &pull_body).is_err());
         assert!(answer_with(repo, 200, "text/html", json, &repo_body).is_err());
-        // When the same JSON answers an Accept of a range that plan section 4.7 serves
-        // Then the checker takes it
-        for accept in [
-            "TEXT/*",
-            "application/*",
-            "text/html, */*",
-            "application/vnd.github+json",
-        ] {
-            assert_eq!(
-                answer_with(repo, 200, accept, json, &repo_body),
-                Ok(()),
-                "{accept}"
-            );
-        }
         // When an error answers in a media type that Accept names, with a valid error body
         let forbidden =
             br#"{"message":"m","documentation_url":"https://docs.github.com","status":"403"}"#;
