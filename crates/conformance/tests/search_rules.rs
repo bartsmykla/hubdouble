@@ -536,17 +536,32 @@ async fn a_linked_qualifier_counts_only_links_to_a_repository_the_searcher_can_r
             .await,
     )["number"]
         .clone();
-    let bob = GoGithub::new(&server).with_token(BOB_TOKEN);
+    let carol = GoGithub::new(&server).with_token(CAROL_TOKEN);
 
-    // When alice, with SSO, and bob, without SSO, search acme/public by its links
-    let alice_pr = numbers(&alice, "linked:pr").await;
-    let alice_issue = numbers(&alice, "linked:issue").await;
-    let bob_pr = numbers(&bob, "linked:pr").await;
-    let bob_issue = numbers(&bob, "linked:issue").await;
+    // When carol, who can read acme/private, searches acme/public by its links before and
+    // after her SSO
+    let before = [
+        numbers(&carol, "linked:pr").await,
+        numbers(&carol, "linked:issue").await,
+    ];
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| hubdouble_auth::record_sso(tx, fixture::CAROL_ID, fixture::ORG_ID))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let after = [
+        numbers(&carol, "linked:pr").await,
+        numbers(&carol, "linked:issue").await,
+    ];
 
-    // Then only alice counts the links to acme/private
-    assert_eq!(alice_pr, vec![public_issue.as_i64().unwrap_or_default()]);
-    assert_eq!(alice_issue, vec![public_pull.as_i64().unwrap_or_default()]);
-    assert_eq!(bob_pr, Vec::<i64>::new());
-    assert_eq!(bob_issue, Vec::<i64>::new());
+    // Then she counts the links to acme/private only with SSO
+    assert_eq!(before, [Vec::<i64>::new(), Vec::new()]);
+    assert_eq!(
+        after,
+        [
+            vec![public_issue.as_i64().unwrap_or_default()],
+            vec![public_pull.as_i64().unwrap_or_default()],
+        ]
+    );
 }
