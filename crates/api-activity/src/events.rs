@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use http::HeaderName;
-use hubdouble_auth::{Actor, Target, authorize, can_see, repo_role};
+use hubdouble_auth::{Actor, Target, authorize, repo_role};
 use hubdouble_model::{Account, AccountKind, ApiError, Repo, RepoRole, Timestamp};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::{Ctx, PageLimit, Reply};
@@ -218,15 +218,10 @@ fn network_root(tx: &Tx, repo: &Repo) -> i64 {
 
 pub(crate) fn network(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
-    let owner = tx
-        .table::<Accounts>()
-        .by_login(ctx.param("owner")?)
-        .ok_or_else(ApiError::not_found)?;
-    let repo = tx
-        .table::<Repos>()
-        .by_name(owner.id, ctx.param("repo")?)
-        .filter(|r| can_see(tx, ctx.actor(), r))
-        .ok_or_else(ApiError::not_found)?;
+    let repo = ctx.repo()?;
+    if repo.is_private() {
+        authorize(tx, ctx.actor(), &REPO_METADATA, Target::Repo(repo))?;
+    }
     let root = network_root(tx, repo);
     let members: Vec<i64> = tx
         .table::<Repos>()

@@ -430,20 +430,27 @@ async fn a_private_event_of_an_sso_org_shows_only_after_the_token_is_sso_authori
     // When she reads her feed and the repository's feed
     let before = feed(&alice, "users/alice/events").await;
     let repository = alice.get("repos/acme/private/events").await;
+    let network = alice.get("networks/acme/private/events").await;
 
-    // Then neither shows the private event: her feed leaves it out and the repository answers 403
+    // Then none shows the private event: her feed leaves it out, and the repository and its
+    // network answer 403 with the SSO header
     assert_eq!(in_repo(&before, "acme/private"), 0);
     assert!(in_repo(&before, "acme/public") > 0);
-    assert_eq!(repository.status.as_u16(), 403, "{:?}", repository.body);
+    for answer in [&repository, &network] {
+        assert_eq!(answer.status.as_u16(), 403, "{:?}", answer.body);
+        assert!(answer.header("x-github-sso").starts_with("required; url="));
+    }
 
     // When the token is authorized for acme's SSO
     store
         .update(|tx| hubdouble_auth::record_sso(tx, fixture::ALICE_ID, fixture::ORG_ID))
         .unwrap_or_else(|error| panic!("{error}"));
 
-    // Then her feed shows the private event
+    // Then her feed shows the private event and the network answers
     let after = feed(&alice, "users/alice/events").await;
     assert!(in_repo(&after, "acme/private") > 0);
+    let network = alice.get("networks/acme/private/events").await;
+    assert_eq!(network.status.as_u16(), 200, "{:?}", network.body);
 }
 
 #[tokio::test]
