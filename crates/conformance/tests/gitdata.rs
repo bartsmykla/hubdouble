@@ -1357,6 +1357,81 @@ async fn a_change_of_entry_type_is_a_removal_and_an_addition_of_the_path() {
     );
 }
 
+const KIND_RENAME_DIFF: &str = "diff --git a/a.txt b/a.txt
+deleted file mode 100644
+index 1de5659..0000000
+--- a/a.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-target
+\\ No newline at end of file
+diff --git a/link b/link
+new file mode 120000
+index 0000000..1de5659
+--- /dev/null
++++ b/link
+@@ -0,0 +1 @@
++target
+\\ No newline at end of file
+diff --git a/run.txt b/run.sh
+old mode 100644
+new mode 100755
+similarity index 100%
+rename from run.txt
+rename to run.sh
+";
+
+#[tokio::test]
+async fn a_removed_file_and_an_added_symlink_with_one_blob_are_not_a_rename() {
+    // Given files a.txt and run.txt, and a commit that removes both and adds a symlink link
+    // with the blob of a.txt and an executable run.sh with the blob of run.txt
+    let s = server().await;
+    let client = alice(&s);
+    let main = head(&s, "refs/heads/main").to_string();
+    let before = tree_commit(
+        &client,
+        &main,
+        &json!([{"path": "a.txt", "mode": "100644", "type": "blob", "content": "target"},
+                {"path": "run.txt", "mode": "100644", "type": "blob", "content": "run\n"}]),
+    )
+    .await;
+    let changed = tree_commit(
+        &client,
+        &before,
+        &json!([{"path": "a.txt", "mode": "100644", "type": "blob", "sha": null},
+                {"path": "run.txt", "mode": "100644", "type": "blob", "sha": null},
+                {"path": "link", "mode": "120000", "type": "blob", "content": "target"},
+                {"path": "run.sh", "mode": "100755", "type": "blob", "content": "run\n"}]),
+    )
+    .await;
+    // When the commit is read as JSON and as a diff
+    let commit = format!("repos/acme/public/commits/{changed}");
+    let read = valid("repos/get-commit", &client.get(&commit).await);
+    let diff = get_with(
+        &client,
+        &commit,
+        &[("accept", "application/vnd.github.diff")],
+    )
+    .await;
+    // Then the symlink is an addition beside the removal, as git diff -M gives a change of
+    // entry kind, and the executable is a rename, as a mode change keeps the kind
+    let entries: Vec<Value> = read["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| json!([f["filename"], f["status"], f["previous_filename"]]))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            json!(["a.txt", "removed", null]),
+            json!(["link", "added", null]),
+            json!(["run.sh", "renamed", "run.txt"]),
+        ]
+    );
+    assert_eq!(std::str::from_utf8(&diff.body).unwrap(), KIND_RENAME_DIFF);
+}
+
 #[tokio::test]
 async fn a_root_commit_lists_its_submodule_as_an_added_file() {
     // Given a commit with no parent whose tree holds a file and a submodule
