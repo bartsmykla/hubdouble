@@ -421,6 +421,38 @@ async fn an_internal_root_made_private_removes_the_forks_of_users_without_access
 }
 
 #[tokio::test]
+async fn an_internal_root_made_private_keeps_the_forks_under_a_removed_fork() {
+    // Given the internal acme/inner, a fork of bob, who has no role on it, and under that fork
+    // a fork of alice, an org admin, and a fork of acme
+    let server = start(vec![
+        internal_root(),
+        fork(3201, "bob", "inner", "acme/inner", "internal"),
+        fork(3202, "alice", "deeper", "bob/inner", "internal"),
+        fork(3203, "acme", "deeper", "bob/inner", "internal"),
+    ])
+    .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+
+    // When acme/inner is made private
+    edit(&server, "acme/inner", json!({"visibility": "private"})).await;
+
+    // Then bob's fork is gone, and the forks under it are private forks of acme/inner
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    assert_eq!(
+        bob.get("repos/bob/inner").await.status,
+        StatusCode::NOT_FOUND
+    );
+    for name in ["alice/deeper", "acme/deeper"] {
+        assert_eq!(
+            lineage(&alice, name).await,
+            (json!(true), json!("acme/inner")),
+            "{name}"
+        );
+        assert_eq!(visibility(&alice, name).await, json!("private"), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn an_internal_root_made_public_detaches_its_non_public_forks() {
     // Given the internal acme/inner with a public, a private and an internal fork
     let server = start(vec![

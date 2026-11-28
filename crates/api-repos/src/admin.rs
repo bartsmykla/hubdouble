@@ -446,6 +446,17 @@ fn privatize_forks(tx: &mut TxMut<'_>, root: &Repo) -> Result<(), ApiError> {
             continue;
         };
         if user_owned(tx, &fork) && repo_role(tx, fork.owner_id, root).is_none() {
+            let children: Vec<Arc<Repo>> = tx
+                .table::<Repos>()
+                .iter()
+                .filter(|r| r.fork_of == Some(fork.id))
+                .cloned()
+                .collect();
+            for child in children {
+                let mut adopted = Repo::clone(&child);
+                adopted.fork_of = fork.fork_of;
+                tx.table_mut::<Repos>().replace(adopted)?;
+            }
             tx.delete(&Deleted::Repo(fork))?;
         } else if fork.visibility != Visibility::Private {
             let mut private = Repo::clone(&fork);
