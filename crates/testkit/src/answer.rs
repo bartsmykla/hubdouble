@@ -309,14 +309,14 @@ pub fn api_path(path: &str) -> &str {
 /// Every way the answer differs from GitHub's docs.
 pub fn check(x: &Exchange<'_>, registered: &dyn Fn(&str) -> bool) -> Result<Checked, Vec<String>> {
     let path = api_path(x.path);
+    if x.method == "HEAD" && !x.body.is_empty() {
+        return Err(vec![format!("HEAD {path} answered a body")]);
+    }
     if escape_checked(x, path) && (invalid_escape(path) || invalid_escape(x.query)) {
         return invalid_request(x, path);
     }
     if let Some(result) = outside_the_bundle(x, path) {
         return result;
-    }
-    if x.method == "HEAD" && !x.body.is_empty() {
-        return Err(vec![format!("HEAD {path} answered a body")]);
     }
     let read_as = if x.method == "HEAD" { "GET" } else { x.method };
     let lookup = |path: &str| match ALIASED_ROUTES
@@ -376,11 +376,7 @@ fn invalid_request(x: &Exchange<'_>, path: &str) -> Result<Checked, Vec<String>>
             }
         }
         errors.extend(version_error(x, ID));
-        if x.method == "HEAD" {
-            if !x.body.is_empty() {
-                errors.push(format!("{ID}: HEAD answered a body"));
-            }
-        } else {
+        if x.method != "HEAD" {
             errors.extend(error_body(x, ID));
             let docs = serde_json::from_slice::<Value>(x.body)
                 .ok()
@@ -719,6 +715,9 @@ fn error_body(x: &Exchange<'_>, id: &str) -> Vec<String> {
 }
 
 fn error_body_with(x: &Exchange<'_>, id: &str, schema_checked: bool) -> Vec<String> {
+    if x.method == "HEAD" {
+        return Vec::new();
+    }
     let s = x.status;
     let body: Value = match serde_json::from_slice(x.body) {
         Ok(b) => b,
@@ -855,7 +854,9 @@ fn blob(x: &Exchange<'_>) -> Vec<String> {
         {
             errors.push("a 403 that is not the storage's AuthenticationFailed".to_owned());
         }
-        618 if !String::from_utf8_lossy(x.body).contains("<p>Varnish cache server</p>") => {
+        618 if x.method != "HEAD"
+            && !String::from_utf8_lossy(x.body).contains("<p>Varnish cache server</p>") =>
+        {
             errors.push("a 618 that is not the release asset CDN's jwt refusal".to_owned());
         }
         200 | 206 | 403 | 404 | 416 | 618 => {}
@@ -865,7 +866,7 @@ fn blob(x: &Exchange<'_>) -> Vec<String> {
 }
 
 fn actions(x: &Exchange<'_>, path: &str) -> Vec<String> {
-    if x.status != 200 {
+    if x.status != 200 || x.method == "HEAD" {
         return Vec::new();
     }
     let body = match obj(x) {
@@ -1559,6 +1560,32 @@ mod tests {
         let with_body = exchange("HEAD", "/repositories/1/labels", 200, &h, b"[]");
         // Then the checker refuses it
         assert!(check(&with_body, &yes).is_err());
+    }
+
+    #[test]
+    fn a_head_answer_is_checked_by_its_status_and_headers_alone() {
+        // Given the server's HEAD answers, which keep the GET answer's headers and drop its body
+        let h = github_headers();
+        let no = |_: &str| false;
+        let head = |path, status, body| check(&exchange("HEAD", path, status, &h, body), &no);
+        // When an error, an Actions read or a release asset CDN refusal answers HEAD
+        // Then each passes without a body to parse
+        assert!(head("/repos/o/r/labels", 401, b"").is_ok());
+        assert!(head("/repos/o/r/labels", 415, b"").is_ok());
+        assert!(head("/zen", 501, b"").is_ok());
+        assert!(head("/_actions/token", 200, b"").is_ok());
+        assert!(head("/_blobs/1", 618, b"").is_ok());
+        // When a HEAD answer outside the bundle has a body
+        // Then it fails
+        for path in [
+            "/graphql",
+            "/_blobs/1",
+            "/_actions/token",
+            "/login/oauth/authorize",
+            "/orgs/o/sso",
+        ] {
+            assert!(head(path, 404, b"x").is_err(), "{path}");
+        }
     }
 
     #[test]
