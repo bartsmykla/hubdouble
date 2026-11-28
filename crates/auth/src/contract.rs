@@ -154,6 +154,17 @@ pub fn authorize_redirect(
     crate::check::redirect(tx, actor, req, repo, &tx.config().base_url)
 }
 
+/// The owner org's SSO, as [`authorize`] applies it: a user or personal token on a private
+/// repository of an org that enforces SSO passes only after the user's SSO for that org. Every
+/// other actor and every public repository pass.
+///
+/// # Errors
+///
+/// The SSO `403` of [`authorize`].
+pub fn require_sso(tx: &Tx, actor: &Actor, repo: &Repo) -> Result<(), ApiError> {
+    crate::check::repo_sso(tx, actor, repo, &tx.config().base_url)
+}
+
 /// Whether the actor is an installation that covers the repository, through its account, its
 /// repository selection and the token's own repository list, and is not suspended.
 #[must_use]

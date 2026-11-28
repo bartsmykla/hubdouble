@@ -115,22 +115,41 @@ async fn graphql_issue_reads_check_repository_grants_and_sso() {
         comment: node(id: $comment) { ... on IssueComment { body } }
     }"#;
     let vars = json!({"number": issue["number"], "issue": issue["node_id"], "comment": comment.json()["node_id"]});
-    for token in [METADATA_ONLY, WITHOUT_SSO] {
-        let denied = Graphql::new(GoGithub::new(&server).with_token(token))
-            .query(query, &vars)
-            .await
-            .json();
-        assert_eq!(denied["data"]["repository"]["name"], "private");
-        assert_eq!(denied["data"]["repository"]["issue"], Value::Null);
-        assert_eq!(denied["data"]["issue"], Value::Null);
-        assert_eq!(denied["data"]["comment"], Value::Null);
-        let errors = denied["errors"].as_array().unwrap();
-        assert_eq!(errors.len(), 3);
+    let assert_forbidden = |answer: &Value, count: usize| {
+        let errors = answer["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), count, "{answer}");
         assert!(
             errors.iter().all(|error| error["type"] == "FORBIDDEN"),
-            "{denied}"
+            "{answer}"
         );
-    }
+    };
+    let installation = Graphql::new(GoGithub::new(&server).with_token(METADATA_ONLY))
+        .query(query, &vars)
+        .await
+        .json();
+    assert_eq!(installation["data"]["repository"]["name"], "private");
+    assert_eq!(installation["data"]["repository"]["issue"], Value::Null);
+    assert_eq!(installation["data"]["issue"], Value::Null);
+    assert_eq!(installation["data"]["comment"], Value::Null);
+    assert_forbidden(&installation, 3);
+
+    let without_sso = Graphql::new(GoGithub::new(&server).with_token(WITHOUT_SSO));
+    let denied = without_sso.query(query, &vars).await.json();
+    assert_eq!(denied["data"]["repository"], Value::Null);
+    assert_eq!(denied["data"]["issue"], Value::Null);
+    assert_eq!(denied["data"]["comment"], Value::Null);
+    assert_forbidden(&denied, 3);
+    let repo = owner.get("repos/acme/private").await.json();
+    let by_id = without_sso
+        .query(
+            "query($id: ID!) { node(id: $id) { ... on Repository { name } } }",
+            &json!({"id": repo["node_id"]}),
+        )
+        .await
+        .json();
+    assert_eq!(by_id["data"]["node"], Value::Null);
+    assert_forbidden(&by_id, 1);
+
     let allowed = Graphql::new(owner).query(query, &vars).await.json();
     assert!(allowed.get("errors").is_none(), "{allowed}");
     assert_eq!(

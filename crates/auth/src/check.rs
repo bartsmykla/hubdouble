@@ -182,9 +182,7 @@ fn repo_access(
             }
         }
         Actor::User { token, user } => {
-            if repo.is_private() {
-                sso(tx, user, repo.owner_id, base_url)?;
-            }
+            repo_sso(tx, actor, repo, base_url)?;
             user_to_server(token, req, public_read, |app| {
                 app_installation(tx, app, repo)
             })?;
@@ -244,6 +242,15 @@ pub(crate) fn redirect(
     if !reaches(tx, actor, req, repo) {
         return Err(ApiError::not_found());
     }
+    repo_sso(tx, actor, repo, base_url)
+}
+
+pub(crate) fn repo_sso(
+    tx: &Tx,
+    actor: &Actor,
+    repo: &Repo,
+    base_url: &str,
+) -> Result<(), ApiError> {
     match actor {
         Actor::User { user, .. } if repo.is_private() => sso(tx, user, repo.owner_id, base_url),
         _ => Ok(()),
