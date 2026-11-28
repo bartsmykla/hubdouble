@@ -1785,6 +1785,49 @@ async fn a_push_ruleset_checks_an_update_against_its_old_tip_only() {
 }
 
 #[tokio::test]
+async fn a_file_size_push_rule_skips_a_submodule_entry() {
+    // Given a max file size push ruleset, and a commit that adds a submodule at a commit this
+    // repository does not hold
+    let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
+                      "target": "push", "enforcement": "active", "bypass_actors": [],
+                      "rules": [{"type": "max_file_size", "parameters": {"max_file_size": 1}}]});
+    let server = private_server(&[push]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let main = tip(&alice, "main").await;
+    let base = alice
+        .get(&format!("{REPO}/git/commits/{main}"))
+        .await
+        .json();
+    let tree = alice
+        .post(
+            &format!("{REPO}/git/trees"),
+            &json!({"base_tree": base["tree"]["sha"],
+                    "tree": [{"path": "vendor/lib", "mode": "160000", "type": "commit",
+                              "sha": "1111111111111111111111111111111111111111"}]}),
+        )
+        .await;
+    assert_eq!(tree.status, StatusCode::CREATED, "{}", tree.json());
+    let commit = alice
+        .post(
+            &format!("{REPO}/git/commits"),
+            &json!({"message": "add a submodule", "tree": tree.json()["sha"],
+                    "parents": [main]}),
+        )
+        .await
+        .json();
+    // When develop moves to it
+    let moved = alice
+        .call_json(
+            Method::PATCH,
+            &format!("{REPO}/git/refs/heads/develop"),
+            &json!({"sha": commit["sha"]}),
+        )
+        .await;
+    // Then the write goes through, as a submodule is no file the rule measures
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.json());
+}
+
+#[tokio::test]
 async fn a_push_ruleset_refuses_a_pull_request_merge_that_brings_in_a_restricted_file() {
     // Given a push ruleset on secrets/**, and a feature branch that adds a secret
     let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
