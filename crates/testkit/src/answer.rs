@@ -694,18 +694,22 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
             None => errors.push(format!("{id} {}: JSON where the docs give none", x.status)),
         },
         Some(content) => {
-            let documented = content.contains_key(media)
+            let variant = |a: &str| {
+                github_media_variant(a).is_some_and(|v| Some(v) == github_media_variant(media))
+            };
+            let named = asked
+                .split(',')
+                .map(media_type)
+                .any(|a| a == media || variant(a));
+            let documented = (content.contains_key(media) && (content.len() == 1 || named))
                 || (accepts("raw")
                     && RAW_BY_CONTENT
                         .iter()
                         .any(|(op, m)| *op == id && m.contains(&media)));
-            let custom = asked.split(',').any(|a| {
-                let a = media_type(a);
-                let same = a == media
-                    || github_media_variant(a)
-                        .is_some_and(|v| Some(v) == github_media_variant(media));
-                same && (raw_json || !a.ends_with("json"))
-            });
+            let custom = asked
+                .split(',')
+                .map(media_type)
+                .any(|a| variant(a) && (raw_json || !a.ends_with("json")));
             if !documented && !custom {
                 errors.push(format!(
                     "{id} {}: {answered:?} answered to Accept {asked:?}",
@@ -1583,6 +1587,44 @@ mod tests {
         let wrong_type = exchange("HEAD", "/repos/o/r/labels", 200, &html, b"");
         // Then the checker refuses it
         assert!(check(&wrong_type, &yes).is_err());
+    }
+
+    #[test]
+    fn an_answer_takes_only_a_documented_media_type_that_accept_allows() {
+        // Given a JSON repository read and a commit read that also documents a diff
+        let yes = |_: &str| true;
+        let answer = |path, accept: &str, content_type: &str| {
+            let mut h = github_headers();
+            h.insert("content-type", content_type.parse().unwrap());
+            let mut request = HeaderMap::new();
+            request.insert("accept", accept.parse().unwrap());
+            check(
+                &Exchange {
+                    request_headers: &request,
+                    ..exchange("GET", path, 200, &h, b"diff --git")
+                },
+                &yes,
+            )
+            .map(|_| ())
+        };
+        let repo = "/repos/o/r";
+        let commit = "/repos/o/r/commits/main";
+        // When an answer has a media type that Accept names but the operation does not document,
+        // or a documented one that Accept does not name
+        // Then the checker refuses it
+        assert!(answer(repo, "application/json, text/html", "text/html").is_err());
+        assert!(answer(commit, "application/json, text/html", "text/html").is_err());
+        assert!(answer(commit, "application/json", "application/vnd.github.diff").is_err());
+        // When the documented diff answers an Accept that asks for it
+        // Then the checker takes it
+        assert_eq!(
+            answer(
+                commit,
+                "application/json, application/vnd.github.diff",
+                "application/vnd.github.diff"
+            ),
+            Ok(())
+        );
     }
 
     #[test]

@@ -163,6 +163,11 @@ async fn an_accept_header_without_json_answers_github_415() {
         let answer = get(&anonymous, REPO, accept).await;
         assert_eq!(answer.status, StatusCode::OK, "{accept}");
         assert_eq!(answer.header("x-github-media-type"), media, "{accept}");
+        assert_eq!(
+            answer.header("content-type"),
+            "application/json; charset=utf-8",
+            "{accept}"
+        );
     }
 }
 
