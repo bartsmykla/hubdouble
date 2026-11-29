@@ -37,7 +37,7 @@ pub struct ActivitySweep {
     pub next: i64,
 }
 
-/// The one [`ActivitySweep`]. Without the table, each event reads the 64 lowest IDs.
+/// The one [`ActivitySweep`]. Without the table, each event reads the whole log.
 pub type ActivitySweeps = Rows<ActivitySweep>;
 
 impl Entity for ActivitySweep {
@@ -331,15 +331,18 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
     let oldest = row
         .created_at
         .plus_seconds(-ActivityEvent::RETENTION_SECONDS);
-    let from = tx
-        .try_table::<ActivitySweeps>()
-        .and_then(|sweeps| sweeps.get(0))
-        .map_or(i64::MIN, |s| s.next);
+    let (from, limit) = match tx.try_table::<ActivitySweeps>() {
+        Some(sweeps) => (
+            sweeps.get(0).map_or(i64::MIN, |s| s.next),
+            EXPIRED_EVENTS_PER_WRITE,
+        ),
+        None => (i64::MIN, usize::MAX),
+    };
     let mut events = tx.table_mut::<ActivityEvents>();
     let (mut read, mut next) = (0, i64::MIN);
     let expired: Vec<i64> = events
         .since(from)
-        .take(EXPIRED_EVENTS_PER_WRITE)
+        .take(limit)
         .inspect(|e| (read, next) = (read + 1, e.id.saturating_add(1)))
         .filter(|e| e.created_at < oldest)
         .map(|e| e.id)
@@ -347,11 +350,7 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
     events.remove_all(expired);
     let _ = events.insert(row);
     if tx.try_table::<ActivitySweeps>().is_some() {
-        let next = if read < EXPIRED_EVENTS_PER_WRITE {
-            i64::MIN
-        } else {
-            next
-        };
+        let next = if read < limit { i64::MIN } else { next };
         let _ = tx
             .table_mut::<ActivitySweeps>()
             .replace(ActivitySweep { next });

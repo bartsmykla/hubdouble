@@ -11,7 +11,8 @@ use hubdouble_model::{
     RepositorySelection, Timestamp, Visibility, Webhook, node_id,
 };
 use hubdouble_store::{
-    Accounts, Apps, Counters, Deliveries, Installations, Repos, Sequence, Store, StoreBuilder,
+    Accounts, ActivityEvents, Apps, Counters, Deliveries, Installations, Repos, Sequence, Store,
+    StoreBuilder,
 };
 use hyper::body::{Body as _, Incoming};
 use hyper::service::service_fn;
@@ -2548,4 +2549,42 @@ fn a_hook_may_subscribe_to_the_spec_events_that_repositories_or_organizations_re
     assert!(crate::is_event("custom_property_values"));
     assert!(!crate::is_event("custom-property-values"));
     assert!(!crate::is_event("pushes"));
+}
+
+#[test]
+fn a_store_without_the_sweep_table_drops_an_expired_event_behind_many_newer_ones() {
+    // Given a store without the sweep table, 100 issues opened 40 days ahead, and then, after
+    // the clock moved back, one more issue
+    let day = 24 * 60 * 60;
+    let clock = Arc::new(ManualClock::new(Timestamp::SEED));
+    let mut builder = StoreBuilder::new();
+    builder.clock(clock.clone());
+    let store = world_of(builder);
+    let opened = || Event {
+        action: Some("opened"),
+        ..event("issues", WIDGET)
+    };
+    clock.set(Timestamp::SEED.plus_seconds(40 * day));
+    for _ in 0..100 {
+        emit_one(&store, opened());
+    }
+    clock.set(Timestamp::SEED);
+    emit_one(&store, opened());
+
+    // When another issue opens 35 days on, when only the one behind is past 30 days
+    clock.set(Timestamp::SEED.plus_seconds(35 * day));
+    emit_one(&store, opened());
+
+    // Then the store drops the event of the issue behind and keeps the 101 others
+    let times: Vec<Timestamp> = store
+        .view(|tx| {
+            Ok(tx
+                .table::<ActivityEvents>()
+                .iter()
+                .map(|e| e.created_at)
+                .collect())
+        })
+        .unwrap();
+    assert!(!times.contains(&Timestamp::SEED));
+    assert_eq!(times.len(), 101);
 }
