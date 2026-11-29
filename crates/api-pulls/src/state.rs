@@ -385,7 +385,7 @@ fn update_refs(
                 issue_id: issue.id,
                 oid: comparison_base,
             })?;
-        } else if moved {
+        } else if moved || (head_changed && change.old.is_none()) {
             p.base.sha = base.to_string();
             p.mergeable = None;
             stale = true;
@@ -395,7 +395,7 @@ fn update_refs(
         p.mergeable = None;
         false
     };
-    if !closes && !moved && p.mergeable == old_mergeable {
+    if !closes && !moved && !stale && p.mergeable == old_mergeable {
         return crate::merge_state::record_with(tx, git, &issue, memo);
     }
     if closes {

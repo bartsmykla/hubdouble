@@ -406,6 +406,28 @@ async fn reads_of_an_archived_repository_leave_a_pending_computation_until_it_is
 }
 
 #[tokio::test]
+async fn a_head_branch_restored_at_its_commit_computes_mergeability_again() {
+    // Given a settled pull request whose head branch is deleted
+    let server = server(&[pull_request()]).await;
+    let client = alice(&server);
+    let head = client.settled_pull(PULL).await["head"]["sha"].clone();
+    let deleted = client
+        .call(Method::DELETE, "repos/acme/public/git/refs/heads/feature")
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    // When the branch is created again at the same commit
+    let created = client
+        .post(
+            "repos/acme/public/git/refs",
+            &json!({"ref": "refs/heads/feature", "sha": head}),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.json());
+    // Then a new computation answers on the third read
+    assert_eq!(conflicted(&client).await, (false, 3));
+}
+
+#[tokio::test]
 async fn a_new_pull_request_answers_null_mergeability_until_it_is_computed() {
     // Given a branch ahead of main
     let server = server(&[]).await;
