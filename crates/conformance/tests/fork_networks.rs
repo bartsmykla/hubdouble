@@ -760,12 +760,7 @@ async fn a_write_role_on_the_head_repository_edits_a_pull_request_only_after_its
     let before = carol
         .call_json(Method::PATCH, &one, &json!({"title": "Renamed"}))
         .await;
-    server
-        .server
-        .services()
-        .store
-        .update(|tx| hubdouble_auth::record_sso(tx, fixture::CAROL_ID, fixture::ORG_ID))
-        .unwrap_or_else(|error| panic!("{error}"));
+    record_sso(&server, fixture::CAROL_ID);
     let after = carol
         .call_json(Method::PATCH, &one, &json!({"title": "Renamed"}))
         .await;
@@ -774,6 +769,78 @@ async fn a_write_role_on_the_head_repository_edits_a_pull_request_only_after_its
     assert_eq!(before.status, StatusCode::FORBIDDEN, "{:?}", before.body);
     assert_eq!(after.status, StatusCode::OK, "{:?}", after.body);
     assert_eq!(after.json()["title"], json!("Renamed"));
+}
+
+#[tokio::test]
+async fn an_org_admin_bypasses_a_push_rule_of_the_network_root_only_after_its_sso() {
+    // Given the internal acme/inner under SSO with a push ruleset that blocks secrets/** for
+    // everyone but org admins, and its public fork bob/open, where alice, an acme admin who has
+    // not authorized SSO, may write
+    let mut seed = secret_network();
+    seed[1]["collaborators"] = json!([{"login": "alice", "permission": "write"}]);
+    seed.push(
+        json!({"kind": "ruleset", "repository": "acme/inner", "name": "no secrets",
+                     "target": "push", "enforcement": "active",
+                     "bypass_actors": [{"actor_type": "OrganizationAdmin"}],
+                     "rules": [{"type": "file_path_restriction",
+                                "parameters": {"restricted_file_paths": ["secrets/**"]}}]}),
+    );
+    let server = start(seed).await;
+    enforce_sso(&server);
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let commit = commit_on_open(&alice, "secrets/key", "k\n").await;
+    let main = "repos/bob/open/git/refs/heads/main";
+
+    // When alice moves main of bob/open to a commit that adds secrets/key, before and after she
+    // authorizes SSO for acme
+    let before = alice
+        .call_json(Method::PATCH, main, &json!({"sha": commit}))
+        .await;
+    record_sso(&server, fixture::ALICE_ID);
+    let after = alice
+        .call_json(Method::PATCH, main, &json!({"sha": commit}))
+        .await;
+
+    // Then the rule of acme/inner holds until her SSO, and then her admin role bypasses it
+    assert_eq!(
+        before.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        before.body
+    );
+    assert_eq!(after.status, StatusCode::OK, "{:?}", after.body);
+}
+
+async fn commit_on_open(client: &GoGithub, path: &str, content: &str) -> String {
+    let repo = "repos/bob/open";
+    let main = client
+        .get(&format!("{repo}/git/ref/heads/main"))
+        .await
+        .json();
+    let parent = main["object"]["sha"].clone();
+    let base = client
+        .get(&format!(
+            "{repo}/git/commits/{}",
+            parent.as_str().unwrap_or_default()
+        ))
+        .await
+        .json();
+    let tree = client
+        .post(
+            &format!("{repo}/git/trees"),
+            &json!({"base_tree": base["tree"]["sha"],
+                    "tree": [{"path": path, "mode": "100644", "type": "blob", "content": content}]}),
+        )
+        .await
+        .json();
+    let commit = client
+        .post(
+            &format!("{repo}/git/commits"),
+            &json!({"message": "add a file", "tree": tree["sha"], "parents": [parent]}),
+        )
+        .await;
+    assert_eq!(commit.status, StatusCode::CREATED, "{:?}", commit.body);
+    commit.json()["sha"].as_str().unwrap_or_default().to_owned()
 }
 
 fn push_to_secret(server: &TestServer) -> hubdouble_git::ObjectId {
@@ -838,6 +905,11 @@ fn secret_network() -> Vec<Value> {
 }
 
 fn enforce_sso_for_alice_only(server: &TestServer) {
+    enforce_sso(server);
+    record_sso(server, fixture::ALICE_ID);
+}
+
+fn enforce_sso(server: &TestServer) {
     server
         .server
         .services()
@@ -850,8 +922,17 @@ fn enforce_sso_for_alice_only(server: &TestServer) {
             .clone();
             org.sso_enforced = true;
             tx.table_mut::<hubdouble_store::Accounts>().replace(org)?;
-            hubdouble_auth::record_sso(tx, fixture::ALICE_ID, fixture::ORG_ID)
+            Ok(())
         })
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+fn record_sso(server: &TestServer, user: i64) {
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| hubdouble_auth::record_sso(tx, user, fixture::ORG_ID))
         .unwrap_or_else(|error| panic!("{error}"));
 }
 
