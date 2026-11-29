@@ -81,7 +81,9 @@ pub fn reopen(tx: &Tx, git: &Git, actor: &Actor, issue: &mut Issue) -> Result<()
 /// Records the `reopened` issue event, at `issue.updated_at`, by `sender` (through the App
 /// `via_app` when an installation acted), sends the `pull_request` `reopened` webhook, for
 /// `issue` as [`reopen`] and the store left it, and then starts the computation of its test
-/// merge.
+/// merge. A head that moved while the pull request was closed counts as one push by the last
+/// pusher of the head branch, or by `sender` when none is known, for the review rules and for
+/// the move of `refs/pull/{n}/head`.
 ///
 /// # Errors
 ///
@@ -93,7 +95,7 @@ pub fn reopened(
     sender: i64,
     via_app: Option<i64>,
 ) -> Result<(), ApiError> {
-    state::sync_refs(tx, git, issue)?;
+    state::sync_reopened(tx, git, issue, sender)?;
     timeline::record(tx, issue, (sender, via_app), StateKind::Reopened)?;
     events::emit(tx, git, issue, sender, "reopened", json!({}))?;
     mergeability::start(tx, git, issue, sender)

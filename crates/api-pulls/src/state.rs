@@ -122,6 +122,41 @@ pub fn sync_refs(tx: &mut TxMut<'_>, git: &Git, issue: &Issue) -> Result<(), Api
     sync_refs_by(tx, git, issue, issue.user_id)
 }
 
+pub(crate) fn sync_reopened(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    issue: &Issue,
+    sender: i64,
+) -> Result<(), ApiError> {
+    let pusher = tx
+        .table_mut::<HeldPushes>()
+        .remove(issue.id)
+        .map_or(sender, |held| held.sender);
+    let p = pull(issue)?;
+    let new: ObjectId = p.head.sha.parse()?;
+    let old = git
+        .resolve_ref(
+            tx,
+            issue.repo_id,
+            &format!("refs/pull/{}/head", issue.number),
+        )
+        .ok()
+        .filter(|&old| old != new);
+    let (Some(old), Some(head_repo)) = (old, p.head.repo_id) else {
+        return sync_refs(tx, git, issue);
+    };
+    let push = RefChange {
+        repo_id: head_repo,
+        sender: pusher,
+        name: format!("refs/heads/{}", p.head.ref_name),
+        old: Some(old),
+        new: Some(new),
+        forced: false,
+    };
+    crate::reviewing::pushed(tx, git, issue, &push)?;
+    sync_refs_by(tx, git, issue, pusher)
+}
+
 pub(crate) fn sync_refs_by(
     tx: &mut TxMut<'_>,
     git: &Git,
@@ -178,7 +213,10 @@ fn hold(tx: &mut TxMut<'_>, change: &RefChange, name: &str) -> Result<(), ApiErr
     let held: Vec<i64> =
         tx.table::<Issues>()
             .pulls_on_branch(change.repo_id, name)
-            .filter(|issue| issue.state == IssueState::Open && !kept(tx, issue, None))
+            .filter(|issue| match issue.state {
+                IssueState::Open => !kept(tx, issue, None),
+                IssueState::Closed => issue.pull.as_ref().is_some_and(|p| p.merged_at.is_none()),
+            })
             .filter(|issue| {
                 issue.pull.as_ref().is_some_and(|p| {
                     p.head.repo_id == Some(change.repo_id) && p.head.ref_name == name

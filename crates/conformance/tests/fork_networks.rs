@@ -652,16 +652,17 @@ async fn a_review_comment_shows_the_checks_of_its_commit_in_the_pull_request_rep
     assert_eq!(commit["statusCheckRollup"], Value::Null, "{data}");
 }
 
-async fn reviewed_secret_pull() -> (TestServer, GoGithub, String) {
+async fn reviewed_secret_pull(last_push: bool) -> (TestServer, GoGithub, String) {
     let mut seed = secret_network();
     seed.push(
         json!({"kind": "ruleset", "repository": "bob/open", "name": "stale",
                      "target": "branch", "enforcement": "active",
                      "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
                      "rules": [{"type": "pull_request", "parameters": {
-                         "required_approving_review_count": 0,
+                         "required_approving_review_count": u8::from(last_push),
                          "dismiss_stale_reviews_on_push": true,
-                         "require_code_owner_review": false, "require_last_push_approval": false,
+                         "require_code_owner_review": false,
+                         "require_last_push_approval": last_push,
                          "required_review_thread_resolution": false}}]}),
     );
     let server = start(seed).await;
@@ -702,7 +703,7 @@ async fn a_push_to_the_head_leaves_a_pull_request_of_an_archived_repository_as_i
     // Given alice's pull request on bob/open from the secret branch of acme/inner, under a rule
     // of bob/open that dismisses stale approvals on a push, with alice's review comment on line
     // 1 of secret.txt and bob's approval, and then bob/open archived
-    let (server, alice, pull) = reviewed_secret_pull().await;
+    let (server, alice, pull) = reviewed_secret_pull(false).await;
     let before = review_state(&alice, &pull).await;
     edit(&server, "bob/open", json!({"archived": true})).await;
 
@@ -722,7 +723,7 @@ async fn a_push_to_the_head_leaves_a_pull_request_of_an_archived_repository_as_i
 async fn unarchiving_a_repository_moves_its_pull_requests_to_their_head_branch() {
     // Given alice's reviewed and approved pull request on the archived bob/open, whose head
     // branch got a commit that changes line 1 of secret.txt while bob/open was archived
-    let (server, alice, pull) = reviewed_secret_pull().await;
+    let (server, alice, pull) = reviewed_secret_pull(false).await;
     edit(&server, "bob/open", json!({"archived": true})).await;
     let tip = json!(push_to_secret(&server, "secret.txt").to_string());
 
@@ -742,7 +743,7 @@ async fn unarchiving_moves_a_pull_request_to_a_head_branch_recreated_while_archi
     // Given alice's reviewed and approved pull request on bob/open, whose head branch was
     // deleted, then bob/open archived, and the branch then recreated at a commit that changes
     // line 1 of secret.txt
-    let (server, alice, pull) = reviewed_secret_pull().await;
+    let (server, alice, pull) = reviewed_secret_pull(false).await;
     let next = side_commit(&server);
     set_secret(&server, None);
     edit(&server, "bob/open", json!({"archived": true})).await;
@@ -764,7 +765,7 @@ async fn unarchiving_moves_a_pull_request_to_a_head_branch_recreated_while_archi
 async fn a_head_branch_recreated_at_another_commit_dismisses_a_stale_approval() {
     // Given alice's reviewed and approved pull request on bob/open, whose head branch was
     // deleted
-    let (server, alice, pull) = reviewed_secret_pull().await;
+    let (server, alice, pull) = reviewed_secret_pull(false).await;
     let next = side_commit(&server);
     set_secret(&server, None);
 
@@ -778,6 +779,37 @@ async fn a_head_branch_recreated_at_another_commit_dismisses_a_stale_approval() 
     assert_eq!(head, next);
     assert_eq!((line, commit), (Value::Null, next));
     assert_eq!(approval, json!("DISMISSED"));
+}
+
+#[tokio::test]
+async fn a_push_while_a_pull_request_is_closed_counts_when_it_reopens() {
+    // Given alice's reviewed and approved pull request on bob/open, under a rule that dismisses
+    // stale approvals and asks for an approval of the last push by someone else, and bob's
+    // commit that changes line 1 of secret.txt while the pull request is closed
+    let (server, alice, pull) = reviewed_secret_pull(true).await;
+    let closed = alice
+        .call_json(Method::PATCH, &pull, &json!({"state": "closed"}))
+        .await;
+    assert_eq!(closed.status, StatusCode::OK, "{:?}", closed.body);
+    let tip = json!(commit_on_inner(&server, fixture::BOB_ID, "secret", "secret.txt").to_string());
+
+    // When alice reopens it and bob approves again
+    let reopened = alice
+        .call_json(Method::PATCH, &pull, &json!({"state": "open"}))
+        .await;
+    assert_eq!(reopened.status, StatusCode::OK, "{:?}", reopened.body);
+    let (head, _, [line, commit], approval) = review_state(&alice, &pull).await;
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let review = json!({"event": "APPROVE", "body": "Fine"});
+    let answer = bob.post(&format!("{pull}/reviews"), &review).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+
+    // Then the pull request takes bob's commit, alice's comment is outdated on it, bob's first
+    // approval is dismissed, and the pull request still needs a review, because bob pushed last
+    assert_eq!(head, tip);
+    assert_eq!((line, commit), (Value::Null, tip));
+    assert_eq!(approval, json!("DISMISSED"));
+    assert_eq!(review_decision(&alice, &pull).await, "REVIEW_REQUIRED");
 }
 
 #[tokio::test]
@@ -815,7 +847,11 @@ async fn an_approval_after_an_unarchive_does_not_count_for_the_held_push_of_its_
     assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
 
     // Then the pull request still needs a review, because bob pushed last
-    let node = alice.get(&pull).await.json()["node_id"].clone();
+    assert_eq!(review_decision(&alice, &pull).await, "REVIEW_REQUIRED");
+}
+
+async fn review_decision(alice: &GoGithub, pull: &str) -> Value {
+    let node = alice.get(pull).await.json()["node_id"].clone();
     let data = hubdouble_testkit::Graphql::new(alice.clone())
         .query(
             "query($id: ID!) {node(id: $id) {... on PullRequest {reviewDecision}}}",
@@ -823,10 +859,7 @@ async fn an_approval_after_an_unarchive_does_not_count_for_the_held_push_of_its_
         )
         .await
         .json();
-    assert_eq!(
-        data["data"]["node"]["reviewDecision"], "REVIEW_REQUIRED",
-        "{data}"
-    );
+    data["data"]["node"]["reviewDecision"].clone()
 }
 
 #[tokio::test]

@@ -315,7 +315,9 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     {
         issue.updated_at = now;
         tx.table_mut::<Issues>().replace(issue.clone())?;
-        state::sync_refs(tx, git, &issue)?;
+        if before == issue.state || issue.state == IssueState::Closed {
+            state::sync_refs(tx, git, &issue)?;
+        }
     }
     let who = (author, via_app);
     if old_body != issue.body {
