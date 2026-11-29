@@ -856,7 +856,7 @@ impl Git {
         if odb.get(tag.target)?.kind() != tag.target_kind {
             return Err(GitError::WrongKind);
         }
-        odb.put(ObjectData::Tag(Arc::new(tag.clone())))
+        put_undone(tx, &odb, ObjectData::Tag(Arc::new(tag.clone())))
     }
 
     /// Writes a commit of `changes` on `parent` and moves `branch` (a branch name or a full ref
@@ -1237,10 +1237,14 @@ fn count(n: usize) -> u64 {
 }
 
 fn put_commit(tx: &Tx, odb: &Arc<Odb>, commit: Commit) -> Result<ObjectId, GitError> {
-    let (id, new) = odb.put_new(ObjectData::Commit(Arc::new(commit)))?;
+    put_undone(tx, odb, ObjectData::Commit(Arc::new(commit)))
+}
+
+fn put_undone(tx: &Tx, odb: &Arc<Odb>, data: ObjectData) -> Result<ObjectId, GitError> {
+    let (id, new) = odb.put_new(data)?;
     if new {
         let odb = Arc::clone(odb);
-        tx.on_rollback(move || odb.remove_commit(id));
+        tx.on_rollback(move || odb.remove(id));
     }
     Ok(id)
 }

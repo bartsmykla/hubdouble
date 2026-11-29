@@ -114,7 +114,7 @@ impl Odb {
         Ok((id, new))
     }
 
-    pub(crate) fn remove_commit(&self, id: ObjectId) {
+    pub(crate) fn remove(&self, id: ObjectId) {
         let mut commits = self.commits.write();
         commits.remove(&id);
         self.shard(id).write().remove(&id);

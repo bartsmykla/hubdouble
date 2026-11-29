@@ -470,6 +470,44 @@ fn a_commit_of_a_rolled_back_write_has_no_abbreviated_sha() {
 }
 
 #[test]
+fn an_annotated_tag_of_a_rolled_back_write_is_not_kept() {
+    // Given a tag that a committed write stored, and a tag of the same commit that a write stored
+    // and then failed, also storing the first tag again
+    let fx = fixture();
+    let main = fx.commit("main", &[write("a.md", "a")], "one\n");
+    let tag = |message: &str| Tag {
+        target: main,
+        target_kind: ObjectKind::Commit,
+        name: "v1".to_owned(),
+        tagger: Some(alice()),
+        message: message.to_owned(),
+        gpg_signature: None,
+    };
+    let kept = fx
+        .store
+        .update(|tx| Ok(fx.git.write_tag(tx, REPO, &tag("kept\n"))?))
+        .unwrap();
+    let mut refused = None;
+    let result = fx.store.update(|tx| {
+        refused = Some(fx.git.write_tag(tx, REPO, &tag("refused\n"))?);
+        fx.git.write_tag(tx, REPO, &tag("kept\n"))?;
+        Err::<(), _>(ApiError::forbidden("refused"))
+    });
+    assert!(result.is_err());
+
+    // When both are read by ID
+    let read = |id: ObjectId| {
+        fx.store
+            .view(|tx| Ok(fx.git.object(tx, REPO, id).map(|o| o.data.kind())))
+            .unwrap()
+    };
+
+    // Then the committed tag stays and the refused one reads as an ID that was never written
+    assert_eq!(read(kept), Ok(ObjectKind::Tag));
+    assert_eq!(read(refused.unwrap()), read(ObjectId([7; 20])));
+}
+
+#[test]
 fn a_rolled_back_write_leaves_no_objects_for_a_repository_that_takes_its_id() {
     // Given a write that creates a repository, stores a blob in it and fails
     let fx = fixture();
