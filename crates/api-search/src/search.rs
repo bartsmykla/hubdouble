@@ -554,10 +554,8 @@ mod tests {
         assert!(!mentions("thanks @mona-cat_octo", "@mona-cat"));
         assert!(mentions("thanks @mona-cat_octo", "@mona-cat_octo"));
         assert!(!mentions("thanks @caleb531.next", "@caleb531"));
-        assert!(mentions(
-            "thanks @caleb531..next and @caleb531.",
-            "@caleb531"
-        ));
+        assert!(mentions("thanks @caleb531..next", "@caleb531"));
+        assert!(mentions("thanks @caleb531.", "@caleb531"));
         assert!(!mentions("mail a@caleb531.dev", "@caleb531"));
         assert!(!mentions("see @acme/ops", "@acme"));
         assert!(mentions("ask @acme/ops", "@acme/ops"));
