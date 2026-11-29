@@ -208,20 +208,17 @@ impl Inner {
         let as_written = self.rest.route(&parts.method, api_path);
         let canonical = match as_written {
             Some(_) => None,
-            None => match self.canonical_path(api_path) {
-                Ok(canonical) => canonical,
-                Err(e) => return self.finish(error_call(parts, "", "core", version, e)),
-            },
+            None => canonical_path(api_path),
         };
         let found = match (as_written, &canonical) {
-            (Some(route), _) => Some((route, api_path, false)),
-            (None, Some((path, unknown_id))) => self
+            (Some(route), _) => Some((route, api_path, None)),
+            (None, Some((path, alias))) => self
                 .rest
                 .route(&parts.method, path)
-                .map(|route| (route, path.as_str(), *unknown_id)),
+                .map(|route| (route, path.as_str(), Some(*alias))),
             (None, None) => None,
         };
-        let Some((route, api_path, unknown_id)) = found else {
+        let Some((route, api_path, alias)) = found else {
             return self.finish(error_call(
                 parts,
                 "",
@@ -239,8 +236,7 @@ impl Inner {
             return self.finish(error_call(parts, operation_id, "core", version, e));
         };
         let query = Query::parse(parts.uri.query().unwrap_or(""));
-        let read = unknown_id
-            || (parts.method == Method::GET || parts.method == Method::HEAD) && !entry.writes;
+        let read = (parts.method == Method::GET || parts.method == Method::HEAD) && !entry.writes;
         let request = RestRequest {
             entry,
             method: &parts.method,
@@ -251,7 +247,7 @@ impl Inner {
             headers: &parts.headers,
             body,
             urls,
-            unknown_id,
+            alias,
         };
         let mut who = Who::default();
         let store = &self.services.store;
@@ -275,46 +271,6 @@ impl Inner {
             result,
             who,
             parts,
-        })
-    }
-
-    fn canonical_path(&self, api_path: &str) -> Result<Option<(String, bool)>, ApiError> {
-        let (alias, rest) = if let Some(rest) = api_path.strip_prefix("/repositories/") {
-            (Alias::Repo, rest)
-        } else if let Some(rest) = api_path.strip_prefix("/organizations/") {
-            (Alias::Org, rest)
-        } else {
-            return Ok(None);
-        };
-        let Some((id, tail)) = rest.split_once('/') else {
-            return Ok(None);
-        };
-        let Some(id) = percent_encoding::percent_decode_str(id)
-            .decode_utf8()
-            .ok()
-            .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|id| id.parse::<i64>().ok())
-        else {
-            return Ok(None);
-        };
-        self.services.store.view(|tx| {
-            let accounts = tx.table::<Accounts>();
-            let path = match alias {
-                Alias::Repo => tx
-                    .table::<Repos>()
-                    .get(id)
-                    .and_then(|repo| Some((accounts.get(repo.owner_id)?, repo)))
-                    .map(|(owner, repo)| format!("/repos/{}/{}/{tail}", owner.login, repo.name)),
-                Alias::Org => accounts
-                    .get(id)
-                    .filter(|a| a.kind == AccountKind::Organization)
-                    .map(|org| format!("/orgs/{}/{tail}", org.login)),
-            };
-            Ok(Some(match (path, alias) {
-                (Some(path), _) => (path, false),
-                (None, Alias::Repo) => (format!("/repos/-/-/{tail}"), true),
-                (None, Alias::Org) => (format!("/orgs/-/{tail}"), true),
-            }))
         })
     }
 
@@ -366,10 +322,15 @@ impl Inner {
         if r.entry.requirement.scope == Scope::App {
             hubdouble_auth::authorize(tx, &actor, &r.entry.requirement, Target::None)?;
         }
-        if r.unknown_id {
-            return Err(ApiError::not_found());
-        }
-        let resolved = resolve_target(tx, r.params)?;
+        let aliased;
+        let params = match r.alias {
+            Some(alias) => {
+                aliased = alias_params(tx, alias, r.params).ok_or_else(ApiError::not_found)?;
+                &aliased
+            }
+            None => r.params,
+        };
+        let resolved = resolve_target(tx, params)?;
         let (target, repo) = match &resolved {
             Resolved::Moved(repo) => {
                 hubdouble_auth::authorize_redirect(tx, &actor, &r.entry.requirement, repo)?;
@@ -406,7 +367,7 @@ impl Inner {
         let mut ctx = Ctx::new(Parts {
             operation_id: r.entry.operation_id,
             path: link_path.as_deref().unwrap_or(r.api_path),
-            params: r.params,
+            params,
             query: r.query,
             headers: r.headers,
             body: r.body,
@@ -733,7 +694,7 @@ struct RestRequest<'r> {
     headers: &'r HeaderMap,
     body: &'r Bytes,
     urls: &'r Urls,
-    unknown_id: bool,
+    alias: Option<(Alias, i64)>,
 }
 
 struct GraphqlBody {
@@ -1316,9 +1277,57 @@ fn moved(tx: &Tx, r: &RestRequest<'_>, resolved: &Resolved) -> Result<Reply, Api
     Ok(reply)
 }
 
+#[derive(Clone, Copy)]
 enum Alias {
     Repo,
     Org,
+}
+
+fn canonical_path(api_path: &str) -> Option<(String, (Alias, i64))> {
+    let (alias, rest) = match api_path.strip_prefix("/repositories/") {
+        Some(rest) => (Alias::Repo, rest),
+        None => (Alias::Org, api_path.strip_prefix("/organizations/")?),
+    };
+    let (id, tail) = rest.split_once('/')?;
+    let id = percent_encoding::percent_decode_str(id)
+        .decode_utf8()
+        .ok()
+        .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|id| id.parse::<i64>().ok())?;
+    let path = match alias {
+        Alias::Repo => format!("/repos/-/-/{tail}"),
+        Alias::Org => format!("/orgs/-/{tail}"),
+    };
+    Some((path, (alias, id)))
+}
+
+fn alias_params(tx: &Tx, (alias, id): (Alias, i64), params: &Params) -> Option<Params> {
+    let accounts = tx.table::<Accounts>();
+    let (login, name) = match alias {
+        Alias::Repo => {
+            let repo = tx.table::<Repos>().get(id)?;
+            (&accounts.get(repo.owner_id)?.login, Some(&repo.name))
+        }
+        Alias::Org => {
+            let org = accounts
+                .get(id)
+                .filter(|a| a.kind == AccountKind::Organization)?;
+            (&org.login, None)
+        }
+    };
+    Some(Params::new(
+        params
+            .iter()
+            .map(|(key, value)| {
+                let value = match (key, name) {
+                    ("owner" | "org", _) => login,
+                    ("repo", Some(name)) => name,
+                    _ => value,
+                };
+                (Cow::Owned(key.to_owned()), value.to_owned())
+            })
+            .collect(),
+    ))
 }
 
 fn link_path(api_path: &str, resolved: &Resolved) -> Option<String> {

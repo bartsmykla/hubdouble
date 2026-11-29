@@ -370,6 +370,63 @@ async fn a_repository_id_answers_a_bad_token_401_whether_or_not_it_exists() {
     assert_eq!(views.status, StatusCode::NOT_IMPLEMENTED);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repository_id_reads_its_own_repository_while_its_name_changes_hands() {
+    // Given acme/public, the only repository with a tag, and acme/private, which swap names
+    // over and over while readers list the tag refs at the ID of acme/public
+    const READERS: usize = 3;
+    const READS: usize = 300;
+    let server = server().await;
+
+    // When
+    let mut readers = tokio::task::JoinSet::new();
+    for _ in 0..READERS {
+        let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+        readers.spawn(async move {
+            let mut answers = Vec::with_capacity(READS);
+            for _ in 0..READS {
+                let answer = alice
+                    .get(&format!(
+                        "repositories/{PUBLIC_REPO_ID}/git/matching-refs/tags"
+                    ))
+                    .await;
+                answers.push((answer.status, answer.json()));
+            }
+            answers
+        });
+    }
+    let mut answers = Vec::new();
+    loop {
+        while let Some(read) = readers.try_join_next() {
+            answers.extend(read.unwrap());
+        }
+        if readers.is_empty() {
+            break;
+        }
+        for (from, to) in [
+            ("public", "swap"),
+            ("private", "public"),
+            ("swap", "private"),
+        ] {
+            let path = format!("repos/acme/{from}");
+            admin(&server, Method::PATCH, &path, Some(&json!({"name": to}))).await;
+        }
+    }
+
+    // Then each read answers the tag of acme/public, never a redirect or the other repository
+    assert_eq!(answers.len(), READERS * READS);
+    for (status, refs) in answers {
+        assert_eq!(status, StatusCode::OK, "{refs}");
+        let names: Vec<&Value> = refs
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| &r["ref"])
+            .collect();
+        assert_eq!(names, [&json!("refs/tags/v1.0.0")], "{refs}");
+    }
+}
+
 #[tokio::test]
 async fn an_old_name_of_a_deleted_repository_answers_not_found() {
     let server = server().await;
