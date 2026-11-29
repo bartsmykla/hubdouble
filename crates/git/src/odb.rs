@@ -39,9 +39,10 @@ impl Odb {
     }
 
     pub(crate) fn copy(&self) -> Odb {
+        let commits = self.commits.read();
         Odb {
             shards: std::array::from_fn(|i| RwLock::new(self.shards[i].read().clone())),
-            commits: RwLock::new(self.commits.read().clone()),
+            commits: RwLock::new(commits.clone()),
         }
     }
 
@@ -90,14 +91,15 @@ impl Odb {
             _ => 0,
         };
         let id = encode::hash(&data)?;
-        if matches!(data, ObjectData::Commit(_)) {
-            self.commits.write().insert(id);
-        }
+        let commits = matches!(data, ObjectData::Commit(_)).then(|| self.commits.write());
         self.shard(id).write().entry(id).or_insert(StoredObject {
             data,
             tree_depth,
             generation,
         });
+        if let Some(mut commits) = commits {
+            commits.insert(id);
+        }
         Ok(id)
     }
 

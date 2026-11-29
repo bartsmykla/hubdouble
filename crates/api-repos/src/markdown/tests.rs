@@ -352,6 +352,7 @@ fn mentions_issues_and_commits_link_as_github_links_them() {
             "<p><a title=\"GHSA-h95j-g597-frvp\" href=\"{advisory}\">GHSA-h95j-g597-frvp</a></p>"
         )
     );
+    assert_eq!(html("GHSA-aaaa-bbbb-cccc"), "<p>GHSA-aaaa-bbbb-cccc</p>");
 }
 
 #[test]
