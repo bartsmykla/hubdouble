@@ -1402,8 +1402,14 @@ fn mixed(
                                 client.call(Method::PATCH, &path, body).await
                             }
                         };
-                        let failed = !answer.status.is_success()
-                            || (matches!(k % 10, 6 | 7) && answer.json().get("errors").is_some());
+                        let failed = if matches!(k % 10, 6 | 7) {
+                            let body = answer.json();
+                            answer.status != StatusCode::OK
+                                || body.get("errors").is_some()
+                                || !body.get("data").is_some_and(Value::is_object)
+                        } else {
+                            !answer.status.is_success()
+                        };
                         if failed && errors.fetch_add(1, Ordering::Relaxed) == 0 {
                             eprintln!(
                                 "mixed: {} {}",
