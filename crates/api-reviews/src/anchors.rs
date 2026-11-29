@@ -1,6 +1,6 @@
 use hubdouble_git::{FileDiff, FileStatus, Git, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, ReviewThread, Side, SubjectType};
-use hubdouble_store::{Issues, ReviewComments, ReviewThreads, Tx, TxMut};
+use hubdouble_store::{Issues, Repos, ReviewComments, ReviewThreads, Tx, TxMut};
 use serde::Deserialize;
 
 use crate::{invalid, view::pull_fields};
@@ -207,10 +207,13 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
                 && thread.diff_side == Side::Right
         })
         .filter(|thread| {
-            let issue = tx
-                .table::<Issues>()
-                .get(thread.issue_id)
-                .filter(|i| i.state == IssueState::Open);
+            let issue = tx.table::<Issues>().get(thread.issue_id).filter(|i| {
+                i.state == IssueState::Open
+                    && tx
+                        .table::<Repos>()
+                        .get(i.repo_id)
+                        .is_some_and(|r| !r.archived)
+            });
             issue.and_then(|i| i.pull.as_ref()).is_some_and(|p| {
                 p.head.repo_id == Some(change.repo_id)
                     && p.head.ref_name == branch

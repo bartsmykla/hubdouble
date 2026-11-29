@@ -654,22 +654,60 @@ async fn a_review_comment_shows_the_checks_of_its_commit_in_the_pull_request_rep
 
 #[tokio::test]
 async fn a_push_to_the_head_leaves_a_pull_request_of_an_archived_repository_as_it_was() {
-    // Given alice's pull request on bob/open from the secret branch of acme/inner, and then
-    // bob/open archived
-    let server = start(secret_network()).await;
+    // Given alice's pull request on bob/open from the secret branch of acme/inner, under a rule
+    // of bob/open that dismisses stale approvals on a push, with alice's review comment on line
+    // 1 of secret.txt and bob's approval, and then bob/open archived
+    let mut seed = secret_network();
+    seed.push(
+        json!({"kind": "ruleset", "repository": "bob/open", "name": "stale",
+                     "target": "branch", "enforcement": "active",
+                     "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                     "rules": [{"type": "pull_request", "parameters": {
+                         "required_approving_review_count": 0,
+                         "dismiss_stale_reviews_on_push": true,
+                         "require_code_owner_review": false, "require_last_push_approval": false,
+                         "required_review_thread_resolution": false}}]}),
+    );
+    let server = start(seed).await;
     let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
     let pull = open_secret_pull(&alice).await;
-    let before = alice.get(&pull).await.json();
+    for (client, review) in [
+        (
+            &alice,
+            json!({"event": "COMMENT", "body": "Looked", "comments": [
+            {"path": "secret.txt", "line": 1, "body": "A note"}]}),
+        ),
+        (&bob, json!({"event": "APPROVE", "body": "Fine"})),
+    ] {
+        let answer = client.post(&format!("{pull}/reviews"), &review).await;
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    }
+    let state = async || {
+        let comments = alice.get(&format!("{pull}/comments")).await.json();
+        let reviews = alice.get(&format!("{pull}/reviews")).await.json();
+        let pull = alice.get(&pull).await.json();
+        (
+            pull["head"]["sha"].clone(),
+            pull["updated_at"].clone(),
+            [
+                comments[0]["line"].clone(),
+                comments[0]["commit_id"].clone(),
+            ],
+            reviews[1]["state"].clone(),
+        )
+    };
+    let before = state().await;
     edit(&server, "bob/open", json!({"archived": true})).await;
 
-    // When a commit lands on the secret branch
-    let tip = json!(push_to_secret(&server).to_string());
+    // When a commit that changes line 1 of secret.txt lands on the secret branch
+    let tip = json!(push_to_secret(&server, "secret.txt").to_string());
 
-    // Then the pull request of the read-only bob/open keeps its head commit
-    let after = alice.get(&pull).await.json();
-    assert_ne!(before["head"]["sha"], tip);
-    assert_eq!(after["head"]["sha"], before["head"]["sha"]);
-    assert_eq!(after["updated_at"], before["updated_at"]);
+    // Then the pull request of the read-only bob/open keeps its head commit, its comment's
+    // place and bob's approval
+    assert_ne!(before.0, tip);
+    assert_eq!(before.3, json!("APPROVED"));
+    assert_eq!(state().await, before);
 }
 
 #[tokio::test]
@@ -687,7 +725,7 @@ async fn a_pull_request_from_another_fork_reopens_only_for_a_caller_who_can_read
         .call_json(Method::PATCH, &one, &json!({"state": "closed"}))
         .await;
     assert_eq!(closed.status, StatusCode::OK, "{:?}", closed.body);
-    let tip = json!(push_to_secret(&server).to_string());
+    let tip = json!(push_to_secret(&server, "later.txt").to_string());
     let reopen = json!({"state": "open"});
 
     // When bob, carol and then alice reopen it
@@ -752,7 +790,7 @@ async fn a_pull_request_from_another_fork_needs_a_contents_read_there_to_open_or
         .call_json(Method::PATCH, &one, &json!({"state": "closed"}))
         .await;
     assert_eq!(closed.status, StatusCode::OK, "{:?}", closed.body);
-    push_to_secret(&server);
+    push_to_secret(&server, "later.txt");
 
     // When alice opens another one and reopens this one through the App
     let opened = app
@@ -1002,7 +1040,7 @@ async fn commit_on(client: &GoGithub, full_name: &str, path: &str, content: &str
     commit.json()["sha"].as_str().unwrap_or_default().to_owned()
 }
 
-fn push_to_secret(server: &TestServer) -> hubdouble_git::ObjectId {
+fn push_to_secret(server: &TestServer, path: &str) -> hubdouble_git::ObjectId {
     let services = server.server.services();
     let sig = hubdouble_git::Signature::seed();
     services
@@ -1016,7 +1054,7 @@ fn push_to_secret(server: &TestServer) -> hubdouble_git::ObjectId {
                 "secret",
                 Some(parent),
                 &[hubdouble_git::FileChange::Write {
-                    path: "later.txt".into(),
+                    path: path.into(),
                     data: std::sync::Arc::from(&b"later\n"[..]),
                     mode: hubdouble_git::EntryMode::File,
                 }],
