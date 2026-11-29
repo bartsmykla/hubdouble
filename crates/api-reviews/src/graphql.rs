@@ -313,10 +313,7 @@ fn original_commit(ctx: &Ctx<'_>, parent: &Obj, _: &Args) -> Result<Resolved, Gq
         .table::<Issues>()
         .get(comment.issue_id)
         .ok_or_else(not_found)?;
-    let repo_id = view::pull_fields(issue)?
-        .head
-        .repo_id
-        .unwrap_or(issue.repo_id);
+    let repo_id = issue.repo_id;
     let Ok(id) = comment.original_commit_id.parse() else {
         return Ok(Resolved::Null);
     };

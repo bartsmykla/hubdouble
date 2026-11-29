@@ -600,6 +600,59 @@ async fn a_pull_request_answer_names_its_head_repository_only_to_a_caller_who_ca
 }
 
 #[tokio::test]
+async fn a_review_comment_shows_the_checks_of_its_commit_in_the_pull_request_repository() {
+    // Given alice's pull request on the public bob/open from the secret branch of the internal
+    // acme/inner, a review comment on it, and a failed status of its head in acme/inner
+    let server = start(secret_network()).await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let pull = open_secret_pull(&alice).await;
+    let review = alice
+        .post(
+            &format!("{pull}/reviews"),
+            &json!({"event": "COMMENT", "body": "Looked", "comments": [
+                {"path": "secret.txt", "line": 1, "body": "A note"}]}),
+        )
+        .await;
+    assert_eq!(review.status, StatusCode::OK, "{:?}", review.body);
+    let sha = review.json()["commit_id"].clone();
+    let status = alice
+        .post(
+            &format!(
+                "repos/acme/inner/statuses/{}",
+                sha.as_str().unwrap_or_default()
+            ),
+            &json!({"state": "failure", "context": "ci"}),
+        )
+        .await;
+    assert_eq!(status.status, StatusCode::CREATED, "{:?}", status.body);
+
+    // When carol, who cannot see acme/inner, reads the comment's commit through GraphQL
+    let number: i64 = pull
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .parse()
+        .unwrap_or_default();
+    let data = hubdouble_testkit::Graphql::new(
+        GoGithub::new(&server).with_token(fixture::CAROL_TOKEN),
+    )
+    .query(
+        "query($n: Int!) { repository(owner: \"bob\", name: \"open\") { pullRequest(number: $n) {
+            reviewThreads(first: 1) { nodes { comments(first: 1) { nodes {
+                originalCommit { oid statusCheckRollup { state } } } } } } } } }",
+        &json!({"n": number}),
+    )
+    .await
+    .json();
+
+    // Then the commit is the head, and it has no checks in bob/open
+    let commit = &data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["comments"]
+        ["nodes"][0]["originalCommit"];
+    assert_eq!(commit["oid"], sha, "{data}");
+    assert_eq!(commit["statusCheckRollup"], Value::Null, "{data}");
+}
+
+#[tokio::test]
 async fn a_pull_request_from_another_fork_reopens_only_for_a_caller_who_can_read_its_head() {
     // Given a closed pull request on bob/open, where carol may write, from the secret branch of
     // the internal acme/inner under SSO, which alice authorized and bob did not, and a commit
