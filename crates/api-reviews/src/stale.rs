@@ -2,7 +2,7 @@ use hubdouble_api_gitdata::branch_rules::{self, diff_state, flag};
 use hubdouble_api_pulls::{StateKind, review_dismissed};
 use hubdouble_git::{Git, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, Pull, Review, ReviewState, Rule};
-use hubdouble_store::{Deleted, Entity, Issues, Repos, Reviews, Rows, Rulesets, Tx, TxMut};
+use hubdouble_store::{Deleted, Entity, Issues, Repos, Reviews, Rows, Tx, TxMut};
 
 use crate::anchors::pull_head;
 use crate::events;
@@ -70,13 +70,6 @@ pub(crate) fn ref_changed(
     let Some(new) = change.new else {
         return Ok(());
     };
-    if !tx
-        .table::<Rulesets>()
-        .iter()
-        .any(|r| r.rules.iter().any(dismisses))
-    {
-        return Ok(());
-    }
     if let Some(branch) = change.name.strip_prefix("refs/heads/") {
         let on_base: Vec<_> = tx
             .table::<Issues>()
@@ -173,12 +166,9 @@ fn dismiss_stale(
     else {
         return Ok(());
     };
-    if !branch_rules::rules(tx, None, repo, &p.base.ref_name, true)
+    let applies = branch_rules::rules(tx, None, repo, &p.base.ref_name, true)
         .into_iter()
-        .any(dismisses)
-    {
-        return Ok(());
-    }
+        .any(dismisses);
     let approved: Vec<_> = tx
         .table::<Reviews>()
         .children(issue.id)
@@ -189,16 +179,25 @@ fn dismiss_stale(
         return Ok(());
     }
     let repo_id = issue.repo_id;
-    let current = diff_state(tx, git, repo_id, now.0, now.1)?;
+    let current = if applies {
+        Some(diff_state(tx, git, repo_id, now.0, now.1)?)
+    } else {
+        None
+    };
     let at = git.now();
     for review in approved {
         let before = match tx.table::<Baselines>().get(review.id) {
             Some(baseline) => baseline.state,
             None => (p.base.sha.parse()?, reviewed(p, &review)?),
         };
-        if diff_state(tx, git, repo_id, before.0, before.1)? == current
-            || (before.1 == now.1 && merge_base_advanced(tx, git, repo_id, before.0, now)?)
-        {
+        let kept = match &current {
+            None => true,
+            Some(current) => {
+                diff_state(tx, git, repo_id, before.0, before.1)? == *current
+                    || (before.1 == now.1 && merge_base_advanced(tx, git, repo_id, before.0, now)?)
+            }
+        };
+        if kept {
             if before != now {
                 tx.table_mut::<Baselines>().replace(Baseline {
                     review_id: review.id,

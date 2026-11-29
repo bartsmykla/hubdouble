@@ -729,6 +729,26 @@ async fn an_approval_of_a_new_head_stays_when_its_test_merge_lands() {
     assert_eq!(decision(&alice).await, (json!("clean"), json!("APPROVED")));
 }
 
+#[tokio::test]
+async fn a_rule_added_later_dismisses_only_for_changes_after_it() {
+    // Given bob's approval of the pull request, and alice's change to the head, both before
+    // main dismisses stale approvals
+    let server = server_with_pull(&[computed_at_once()]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    approve(&server, 1).await;
+    commit(&server, ALICE_ID, "feature", Some("more.txt"));
+    let mut rule = on_main(&json!([reviews_rule(0, true, false)]));
+    rule.as_object_mut().map(|fields| fields.remove("kind"));
+    let created = server.admin(Method::POST, "ruleset", Some(&rule)).await;
+    assert_eq!(created.status, StatusCode::CREATED);
+
+    // When alice pushes a commit to main that leaves the merge base where it was
+    commit(&server, ALICE_ID, "main", Some("main.txt"));
+
+    // Then no change came in after the rule, and the approval stays
+    assert_eq!(review_states(&alice, 1).await, [json!("APPROVED")]);
+}
+
 fn force_branch(server: &TestServer, name: &str, at: ObjectId) {
     let services = server.server.services();
     services
