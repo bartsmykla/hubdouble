@@ -31,6 +31,7 @@ allow = [
 ]
 exceptions = [
     { allow = ["GPL-2.0-only WITH GCC-exception-2.0", "LGPL-2.1-or-later"], crate = "libgit2-sys" },
+    { allow = ["Unicode-DFS-2016"], crate = "finl_unicode" },
 ]
 
 [[licenses.clarify]]

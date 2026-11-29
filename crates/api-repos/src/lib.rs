@@ -3,6 +3,7 @@ mod admin;
 mod codeowners;
 mod graphql;
 mod hooks;
+mod markdown;
 mod releases;
 mod repos;
 mod rules;

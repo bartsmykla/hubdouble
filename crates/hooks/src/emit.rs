@@ -327,6 +327,10 @@ fn webhook_form(p: &mut Map<String, Value>) {
             webhook_team(t);
         }
     }
+    if let Some(release) = p.get_mut("release").and_then(Value::as_object_mut) {
+        release.remove("short_description_html");
+        release.remove("is_short_description_html_truncated");
+    }
     for holder in ["issue", "pull_request"] {
         let Some(h) = p.get_mut(holder).and_then(Value::as_object_mut) else {
             continue;

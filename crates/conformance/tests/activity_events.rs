@@ -655,6 +655,92 @@ async fn a_private_event_shows_only_to_a_token_that_still_reaches_its_repository
 }
 
 #[tokio::test]
+async fn a_published_release_has_a_short_description_in_the_feed_and_none_in_its_webhook() {
+    // Given an app that watches releases in acme, and an issue alice opened in the public
+    // repository
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(
+            json!({"kind": "app", "id": 4002, "slug": "watcher", "owner": "acme",
+                      "public_key": fixture::APP_PUBLIC_KEY,
+                      "webhook": {"url": format!("{{{{env \"{}\"}}}}", fixture::WEBHOOK_URL_ENV),
+                                  "secret": fixture::WEBHOOK_SECRET},
+                      "permissions": {"contents": "read", "metadata": "read"},
+                      "events": ["release"]}),
+        )
+        .entry(
+            json!({"kind": "installation", "id": 5002, "app": "watcher", "account": "acme",
+                      "repository_selection": "all"}),
+        )
+        .start()
+        .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let issue = ok(
+        &alice
+            .post("repos/acme/public/issues", &json!({"title": "Track it"}))
+            .await,
+        "issue",
+    );
+    let number = issue["number"].as_i64().unwrap_or_default();
+    let issue_url = issue["html_url"].as_str().unwrap_or_default().to_owned();
+    let web = issue_url
+        .strip_suffix(&format!("/acme/public/issues/{number}"))
+        .unwrap_or_default()
+        .to_owned();
+
+    // When an admin publishes a release whose notes name the issue and alice around a comment
+    let body = format!("Fixes #{number} for @alice.\n\n<!-- generated -->\n\n**Bold**  note");
+    let published = server
+        .admin(
+            Method::POST,
+            "release",
+            Some(
+                &json!({"repository": "acme/public", "tag_name": "v2.0.0", "name": "Two",
+                         "body": body, "author": "alice"}),
+            ),
+        )
+        .await;
+    let drained = server.admin(Method::POST, "hooks/drain", None).await;
+    let deliveries = server.receiver.received().await;
+    let events = feed(&alice, "repos/acme/public/events").await;
+
+    // Then the feed's release has GitHub's short description and the webhook's release has none
+    assert!(published.status.is_success(), "{:?}", published.body);
+    assert!(drained.status.is_success(), "{:?}", drained.body);
+    let in_feed = events
+        .iter()
+        .find(|e| e["type"] == "ReleaseEvent")
+        .map_or_else(Value::default, |e| e["payload"]["release"].clone());
+    let issue_link = format!(
+        "<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" \
+         data-id=\"{}\" data-permission-text=\"Title is private\" data-url=\"{issue_url}\" \
+         data-hovercard-type=\"issue\" data-hovercard-url=\"/acme/public/issues/{number}/hovercard\" \
+         href=\"{issue_url}\">#{number}</a>",
+        issue["id"]
+    );
+    let mention = format!(
+        "<a class=\"user-mention notranslate\" data-hovercard-type=\"user\" \
+         data-hovercard-url=\"/users/alice/hovercard\" data-octo-click=\"hovercard-link-click\" \
+         data-octo-dimensions=\"link_type:self\" href=\"{web}/alice\">@alice</a>"
+    );
+    assert_eq!(
+        in_feed["short_description_html"],
+        json!(format!(
+            "<p>Fixes {issue_link} for {mention}.</p> <p><strong>Bold</strong> note</p>"
+        ))
+    );
+    assert_eq!(in_feed["is_short_description_html_truncated"], json!(false));
+    let webhook = deliveries
+        .iter()
+        .find(|d| d.header("x-github-event") == "release")
+        .map_or_else(Value::default, |d| d.json()["release"].clone());
+    assert_eq!(webhook["tag_name"], json!("v2.0.0"));
+    assert_eq!(webhook.get("short_description_html"), None);
+    assert_eq!(webhook.get("is_short_description_html_truncated"), None);
+}
+
+#[tokio::test]
 async fn a_seeded_published_release_shows_in_no_feed_at_start_or_after_a_reset() {
     // Given a seed with a published release in the public repository of acme
     let server = TestServer::builder()

@@ -383,6 +383,29 @@ fn the_same_seed_gives_the_same_shas() {
 }
 
 #[test]
+fn an_abbreviated_sha_names_the_commit_it_starts_and_nothing_else() {
+    // Given a commit that writes the blob "a"
+    let fx = fixture();
+    let commit = fx.commit("main", &[write("a.md", "a")], "one\n");
+    let hex = commit.to_string();
+
+    // When its prefixes, and other strings, are resolved
+    let found = |prefix: &str| {
+        fx.store
+            .view(|tx| Ok(fx.git.abbreviated_commit(tx, REPO, prefix)))
+            .unwrap()
+    };
+
+    // Then 7 to 40 lowercase hex digits find the commit, and a blob's prefix, a short or
+    // uppercase one find nothing
+    assert_eq!(found(&hex[..7]), Some(commit));
+    assert_eq!(found(&hex), Some(commit));
+    assert_eq!(found(&hex[..6]), None);
+    assert_eq!(found(&hex[..7].to_ascii_uppercase()), None);
+    assert_eq!(found("2e65efe"), None);
+}
+
+#[test]
 fn update_ref_checks_the_expected_value_and_fast_forwards() {
     let fx = fixture();
     let c1 = fx.commit("main", &[write("a", "1")], "1");

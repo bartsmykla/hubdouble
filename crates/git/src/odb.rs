@@ -51,6 +51,21 @@ impl Odb {
         self.shard(id).read().contains_key(&id)
     }
 
+    pub(crate) fn unique_commit(
+        &self,
+        matches: impl Fn(&ObjectId) -> bool,
+        prefix: &str,
+    ) -> Option<ObjectId> {
+        let first = u8::from_str_radix(prefix.get(..2)?, 16).ok()?;
+        let shard = self.shards[usize::from(first) % SHARDS].read();
+        let mut found = shard
+            .iter()
+            .filter(|(id, o)| matches(id) && matches!(o.data, ObjectData::Commit(_)))
+            .map(|(id, _)| *id);
+        let id = found.next()?;
+        found.next().is_none().then_some(id)
+    }
+
     pub(crate) fn put(&self, data: ObjectData) -> Result<ObjectId, GitError> {
         let mut tree_depth = 0;
         if let ObjectData::Tree(entries) = &data {

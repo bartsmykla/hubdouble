@@ -749,6 +749,19 @@ impl Git {
         Ok(self.odb(tx, repo).peel_commit(id)?.0)
     }
 
+    /// The commit whose ID starts with the 7 to 40 lowercase hex digits of `prefix`, as GitHub
+    /// resolves an abbreviated SHA in `repo`'s network: none when no commit or more than one
+    /// matches.
+    #[must_use]
+    pub fn abbreviated_commit(&self, tx: &Tx, repo: i64, prefix: &str) -> Option<ObjectId> {
+        let hex = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+        if !(7..=40).contains(&prefix.len()) || !prefix.bytes().all(hex) {
+            return None;
+        }
+        self.odb(tx, repo)
+            .unique_commit(|id| id.hex().starts_with(prefix.as_bytes()), prefix)
+    }
+
     /// Whether commit `ancestor` is in the history of commit `of`, itself included.
     ///
     /// # Errors

@@ -5,7 +5,6 @@ mod emit;
 mod hook;
 mod push;
 mod runtime;
-mod short_description;
 
 pub use contract::*;
 pub use delivery::{ConnectFuture, Connector, IDLE_REUSE, Io, TcpConnector};

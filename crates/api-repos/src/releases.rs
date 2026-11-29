@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use http::header::LINK;
@@ -6,16 +7,18 @@ use hubdouble_admin::{Registrar, SeedCtx};
 use hubdouble_auth::{Actor, Target};
 use hubdouble_git::{Git, GitError, ObjectId};
 use hubdouble_model::{
-    ApiError, AssetState, Grant, Release, ReleaseAsset, Repo, Requirement, Scope, node_id,
+    AccountKind, ApiError, AssetState, Grant, Release, ReleaseAsset, Repo, Requirement, Scope,
+    node_id,
 };
 use hubdouble_render::{self as render, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Page, PageLimit, Reply};
-use hubdouble_store::{Accounts, Blob, Blobs, ReleaseAssets, Releases, Tx, TxMut};
+use hubdouble_store::{Accounts, Blob, Blobs, Issues, ReleaseAssets, Releases, Repos, Tx, TxMut};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::CONTENTS;
+use crate::markdown::{self, Lookup, Mentioned, Place, Referenced};
 
 const CONTENTS_WRITE: Requirement = Requirement {
     any_of: &[Grant::write("contents")],
@@ -59,14 +62,94 @@ pub(crate) fn render(tx: &Tx, urls: &Urls, r: &Release) -> Result<render::Releas
     ))
 }
 
-pub(crate) fn payload(tx: &Tx, r: &Release) -> Result<Map<String, Value>, ApiError> {
+struct References<'a> {
+    tx: &'a Tx,
+    git: &'a Git,
+    repo: &'a Repo,
+}
+
+impl References<'_> {
+    fn repo(&self, owner: &str, name: &str) -> Option<&Arc<Repo>> {
+        let owner = self.tx.table::<Accounts>().by_login(owner)?;
+        let repo = self.tx.table::<Repos>().by_name(owner.id, name)?;
+        (!repo.is_private() || repo.id == self.repo.id).then_some(repo)
+    }
+}
+
+impl Lookup for References<'_> {
+    fn account(&self, login: &str) -> Option<Mentioned> {
+        let account = self.tx.table::<Accounts>().by_login(login)?;
+        Some(Mentioned {
+            organization: account.kind == AccountKind::Organization,
+        })
+    }
+
+    fn issue(&self, owner: &str, repo: &str, number: i64) -> Option<Referenced> {
+        let repo = self.repo(owner, repo)?;
+        let issue = self.tx.table::<Issues>().by_number(repo.id, number)?;
+        Some(Referenced {
+            id: issue.id,
+            pull: issue.pull.is_some(),
+        })
+    }
+
+    fn commit(&self, owner: &str, repo: &str, prefix: &str) -> Option<String> {
+        let repo = self.repo(owner, repo)?;
+        self.git
+            .abbreviated_commit(self.tx, repo.id, prefix)
+            .map(|id| id.to_string())
+    }
+
+    fn same_network(&self, owner: &str, repo: &str) -> bool {
+        let repos = self.tx.table::<Repos>();
+        self.repo(owner, repo)
+            .is_some_and(|r| repos.root(r.id) == repos.root(self.repo.id))
+    }
+
+    fn issue_home(&self, owner: &str, repo: &str) -> Option<(String, String)> {
+        let repo = self.repo(owner, repo)?;
+        let parent = repo.fork_of.filter(|_| !repo.has_issues)?;
+        let parent = self.tx.table::<Repos>().get(parent)?;
+        let owner = self.tx.table::<Accounts>().get(parent.owner_id)?;
+        Some((owner.login.clone(), parent.name.clone()))
+    }
+}
+
+/// The `release` payload of release events: the release as the REST API renders it, with the
+/// `short_description_html` and `is_short_description_html_truncated` of the events feed that
+/// webhooks leave out.
+pub(crate) fn payload(tx: &Tx, git: &Git, r: &Release) -> Result<Map<String, Value>, ApiError> {
     let urls = Urls::new(tx.config(), "");
-    let release = serde_json::to_value(render(tx, &urls, r)?)
+    let mut release = serde_json::to_value(render(tx, &urls, r)?)
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    let repo = tx
+        .table::<Repos>()
+        .get(r.repo_id)
+        .ok_or_else(ApiError::not_found)?;
+    let owner = tx
+        .table::<Accounts>()
+        .get(repo.owner_id)
+        .ok_or_else(ApiError::not_found)?;
+    let place = Place {
+        web: &tx.config().web_url,
+        owner: &owner.login,
+        repo: &repo.name,
+        tag: &r.tag_name,
+    };
+    let references = References { tx, git, repo };
+    let (short, truncated) =
+        markdown::short_description(r.body.as_deref().unwrap_or_default(), &place, &references);
+    if let Some(fields) = release.as_object_mut() {
+        fields.insert("short_description_html".to_owned(), Value::from(short));
+        fields.insert(
+            "is_short_description_html_truncated".to_owned(),
+            Value::from(truncated),
+        );
+    }
     Ok(Map::from_iter([("release".to_owned(), release)]))
 }
 
-fn visible(tx: &Tx, actor: &Actor, repo: &std::sync::Arc<Repo>, r: &Release) -> bool {
+fn visible(tx: &Tx, actor: &Actor, repo: &Arc<Repo>, r: &Release) -> bool {
     !r.draft || hubdouble_auth::authorize(tx, actor, &CONTENTS_WRITE, Target::Repo(repo)).is_ok()
 }
 
@@ -306,7 +389,7 @@ fn release_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         })?;
     }
     if !release.draft {
-        let p = payload(&ctx.tx, &release)?;
+        let p = payload(&ctx.tx, ctx.git, &release)?;
         crate::emit(&mut ctx.tx, "release", "published", repo.id, author, p);
     }
     Ok(())

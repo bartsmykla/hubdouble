@@ -2,8 +2,6 @@ use hubdouble_model::{AccountKind, Event, Timestamp};
 use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, Counters, Repos, Sequence, TxMut};
 use serde_json::{Map, Value, json};
 
-use crate::short_description::short_description_html;
-
 const EXPIRED_EVENTS_PER_WRITE: usize = 64;
 
 const ISSUE_ACTIONS: [&str; 7] = [
@@ -157,20 +155,6 @@ fn only(subject: Option<&Value>, fields: &[&str]) -> Map<String, Value> {
         .map_or_else(Map::new, |s| pick(s, fields))
 }
 
-fn release(webhook: Option<&Value>) -> Value {
-    let mut release = webhook.cloned().unwrap_or_default();
-    let body = release.get("body").and_then(Value::as_str);
-    let (short, truncated) = short_description_html(body.unwrap_or_default());
-    if let Some(fields) = release.as_object_mut() {
-        fields.insert("short_description_html".to_owned(), Value::from(short));
-        fields.insert(
-            "is_short_description_html_truncated".to_owned(),
-            Value::from(truncated),
-        );
-    }
-    release
-}
-
 fn payload(
     kind: &str,
     e: &Event,
@@ -266,10 +250,7 @@ fn payload(
             out.insert("pull_request".to_owned(), pull());
             out
         }
-        "ReleaseEvent" => with_action(
-            Map::from_iter([("release".to_owned(), release(p.get("release")))]),
-            action,
-        ),
+        "ReleaseEvent" => with_action(pick(p, &["release"]), action),
         "MemberEvent" => with_action(pick(p, &["member"]), action),
         _ => Map::new(),
     }
@@ -560,21 +541,5 @@ mod tests {
         );
         assert_eq!(issue_comment["comment"], json!({"id": 3}));
         assert_eq!(issue_comment["issue"], json!({"id": 4}));
-    }
-
-    #[test]
-    fn a_release_gets_the_short_description_of_its_body() {
-        let release = event(
-            "release",
-            Some("published"),
-            json!({"release": {"id": 1, "body": "Fixes **one** bug."}}),
-        );
-        let p = payload("ReleaseEvent", &release, (1, 9), Timestamp::SEED);
-        assert_eq!(
-            p["release"],
-            json!({"id": 1, "body": "Fixes **one** bug.",
-                   "short_description_html": "<p>Fixes <strong>one</strong> bug.</p>",
-                   "is_short_description_html_truncated": false})
-        );
     }
 }

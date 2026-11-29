@@ -630,7 +630,7 @@ fn edit_release(
         None
     };
     if let Some(action) = action {
-        let mut p = crate::releases::payload(tx, &new)?;
+        let mut p = crate::releases::payload(tx, &services.git, &new)?;
         if action == "edited" {
             p.insert("changes".to_owned(), Value::Object(changes));
         }
