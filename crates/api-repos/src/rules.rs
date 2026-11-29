@@ -55,6 +55,7 @@ fn get_ruleset(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let inherited = || {
         r.governs(ruleset_repository(tx, repo))
             || (bypass_repo.id != repo.id
+                && bypass_repo.is_private()
                 && reads(tx, ctx.actor(), bypass_repo)
                 && r.governs(ruleset_repository(tx, bypass_repo)))
     };

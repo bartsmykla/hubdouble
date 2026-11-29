@@ -52,6 +52,25 @@ async fn branch_rules_include_active_push_rules_from_the_fork_root() {
 }
 
 #[tokio::test]
+async fn a_fork_does_not_show_a_push_ruleset_of_a_public_root() {
+    let server = start(vec![
+        json!({"kind": "repository", "owner": "acme", "name": "upstream"}),
+        json!({"kind": "ruleset", "id": 8255, "repository": "acme/upstream", "name": "push",
+               "target": "push", "enforcement": "active",
+               "rules": [{"type": "file_path_restriction",
+                          "parameters": {"restricted_file_paths": ["test/**"]}}]}),
+        json!({"kind": "repository", "owner": "alice", "name": "fork", "fork_of": "acme/upstream"}),
+    ])
+    .await;
+    let rules = alice(&server)
+        .get("repos/alice/fork/rules/branches/main")
+        .await;
+    assert_eq!(valid("repos/get-branch-rules", &rules), json!([]));
+    let detail = alice(&server).get("repos/alice/fork/rulesets/8255").await;
+    assert_eq!(detail.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn repository_property_conditions_distinguish_forks_from_other_repositories() {
     let fork = json!({"name": "fork", "source": "system", "property_values": ["true"]});
     let nonfork = json!({"name": "fork", "source": "system", "property_values": ["false"]});
