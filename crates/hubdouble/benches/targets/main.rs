@@ -1469,6 +1469,11 @@ fn rss_kib(pid: u32) -> Option<u64> {
 
 fn peak_rss_kib() -> Option<u64> {
     use nix::sys::resource::{UsageWho, getrusage};
+    if cfg!(target_os = "linux") {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+        return line.trim().strip_suffix("kB")?.trim().parse().ok();
+    }
     let peak = u64::try_from(getrusage(UsageWho::RUSAGE_SELF).ok()?.max_rss()).ok()?;
     Some(if cfg!(target_vendor = "apple") {
         peak / 1024
