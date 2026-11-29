@@ -6,6 +6,8 @@ use hubdouble_store::{Deleted, Repos, Table, Tx, TxMut};
 
 use crate::contract::{ObjectId, Ref};
 
+const MAX_NAME_BYTES: usize = 255;
+
 #[derive(Clone, Default)]
 pub(crate) struct Refs {
     by_repo: HashMap<i64, Arc<BTreeMap<String, ObjectId>>>,
@@ -125,8 +127,10 @@ pub(crate) fn list(tx: &Tx, repo: i64, prefix: &str) -> Vec<Ref> {
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
-    name.strip_prefix("refs/")
-        .is_some_and(|rest| !rest.is_empty())
+    name.len() <= MAX_NAME_BYTES
+        && name
+            .strip_prefix("refs/")
+            .is_some_and(|rest| !rest.is_empty())
         && !name.as_bytes().ends_with(b".lock")
         && !name.ends_with('.')
         && !name.contains("..")

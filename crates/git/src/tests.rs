@@ -446,9 +446,57 @@ fn a_commit_of_a_rolled_back_write_has_no_abbreviated_sha() {
             .unwrap()
     };
 
-    // Then only the committed one resolves
+    // Then only the committed one resolves, and the refused one is read and refused as a ref
+    // target as an ID that was never written
     assert_eq!(found(refused), None);
     assert_eq!(found(kept), Some(kept));
+    let read = |id: ObjectId| {
+        fx.store
+            .view(|tx| Ok(fx.git.object(tx, REPO, id).err()))
+            .unwrap()
+    };
+    let target = |id: ObjectId| {
+        fx.store
+            .update(|tx| {
+                Ok(fx
+                    .git
+                    .update_ref(tx, REPO, ALICE, "refs/heads/x", None, Some(id), false))
+            })
+            .unwrap()
+    };
+    let never = ObjectId([7; 20]);
+    assert_eq!(read(refused), read(never));
+    assert_eq!(target(refused), target(never));
+}
+
+#[test]
+fn a_rolled_back_write_leaves_no_objects_for_a_repository_that_takes_its_id() {
+    // Given a write that creates a repository, stores a blob in it and fails
+    let fx = fixture();
+    let mut blob = None;
+    let failed = fx.store.update(|tx| {
+        tx.table_mut::<Repos>()
+            .insert(repo(13, ORG, "draft", None))?;
+        blob = Some(fx.git.write_blob(tx, 13, b"the refused bytes")?);
+        Err::<(), _>(ApiError::forbidden("refused"))
+    });
+    assert!(failed.is_err());
+
+    // When a later write creates a repository with the same ID
+    fx.store
+        .update(|tx| {
+            tx.table_mut::<Repos>()
+                .insert(repo(13, ALICE, "next", None))?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Then the new repository does not hold the blob of the failed write
+    let read = fx
+        .store
+        .view(|tx| Ok(fx.git.object(tx, 13, blob.unwrap()).err()))
+        .unwrap();
+    assert_eq!(read, Some(GitError::NotFound));
 }
 
 #[test]
@@ -608,6 +656,12 @@ fn update_ref_refuses_bad_names_and_targets() {
             "{name}"
         );
     }
+    let longest = format!("refs/heads/{}", "a".repeat(244));
+    assert!(matches!(
+        errors(&format!("{longest}a"), Some(c1)),
+        GitError::Invalid(_)
+    ));
+    fx.update_ref(&longest, None, Some(c1), false).unwrap();
     let blob = fx
         .store
         .view(|tx| Ok(fx.git.write_blob(tx, REPO, b"x")?))

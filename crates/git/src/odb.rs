@@ -74,6 +74,10 @@ impl Odb {
     }
 
     pub(crate) fn put(&self, data: ObjectData) -> Result<ObjectId, GitError> {
+        self.put_new(data).map(|(id, _)| id)
+    }
+
+    pub(crate) fn put_new(&self, data: ObjectData) -> Result<(ObjectId, bool), GitError> {
         let mut tree_depth = 0;
         if let ObjectData::Tree(entries) = &data {
             for entry in entries.iter().filter(|entry| entry.mode == EntryMode::Tree) {
@@ -91,20 +95,29 @@ impl Odb {
             _ => 0,
         };
         let id = encode::hash(&data)?;
-        self.shard(id).write().entry(id).or_insert(StoredObject {
-            data,
-            tree_depth,
-            generation,
-        });
-        Ok(id)
+        let mut commits = matches!(data, ObjectData::Commit(_)).then(|| self.commits.write());
+        let mut shard = self.shard(id).write();
+        let new = !shard.contains_key(&id);
+        if new {
+            shard.insert(
+                id,
+                StoredObject {
+                    data,
+                    tree_depth,
+                    generation,
+                },
+            );
+            if let Some(commits) = &mut commits {
+                commits.insert(id);
+            }
+        }
+        Ok((id, new))
     }
 
-    pub(crate) fn index_commit(&self, id: ObjectId) -> bool {
-        self.commits.write().insert(id)
-    }
-
-    pub(crate) fn unindex_commit(&self, id: ObjectId) {
-        self.commits.write().remove(&id);
+    pub(crate) fn remove_commit(&self, id: ObjectId) {
+        let mut commits = self.commits.write();
+        commits.remove(&id);
+        self.shard(id).write().remove(&id);
     }
 
     pub(crate) fn generation(&self, id: ObjectId) -> u64 {

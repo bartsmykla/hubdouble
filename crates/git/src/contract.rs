@@ -531,7 +531,18 @@ impl Git {
         if let Some(odb) = self.inner.networks.read().get(&root) {
             return odb.clone();
         }
-        self.inner.networks.write().entry(root).or_default().clone()
+        let mut networks = self.inner.networks.write();
+        if let Some(odb) = networks.get(&root) {
+            return odb.clone();
+        }
+        let odb = Arc::new(Odb::default());
+        networks.insert(root, Arc::clone(&odb));
+        drop(networks);
+        let inner = Arc::clone(&self.inner);
+        tx.on_rollback(move || {
+            inner.networks.write().remove(&root);
+        });
+        odb
     }
 
     /// Splits the network of the root `repo` after its visibility changed, as GitHub does.
@@ -575,7 +586,15 @@ impl Git {
             moved.fork_of = upstream.filter(|u| *u != fork.id);
             if moved.fork_of.is_none() {
                 let copy = Arc::new(odb.copy());
-                self.inner.networks.write().insert(fork.id, copy);
+                let replaced = self.inner.networks.write().insert(fork.id, copy);
+                let (inner, id) = (Arc::clone(&self.inner), fork.id);
+                tx.on_rollback(move || {
+                    let mut networks = inner.networks.write();
+                    match replaced {
+                        Some(replaced) => networks.insert(id, replaced),
+                        None => networks.remove(&id),
+                    };
+                });
             }
             tx.table_mut::<Repos>().replace(moved)?;
         }
@@ -1218,10 +1237,10 @@ fn count(n: usize) -> u64 {
 }
 
 fn put_commit(tx: &Tx, odb: &Arc<Odb>, commit: Commit) -> Result<ObjectId, GitError> {
-    let id = odb.put(ObjectData::Commit(Arc::new(commit)))?;
-    if odb.index_commit(id) {
+    let (id, new) = odb.put_new(ObjectData::Commit(Arc::new(commit)))?;
+    if new {
         let odb = Arc::clone(odb);
-        tx.on_rollback(move || odb.unindex_commit(id));
+        tx.on_rollback(move || odb.remove_commit(id));
     }
     Ok(id)
 }
