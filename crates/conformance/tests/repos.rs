@@ -236,6 +236,32 @@ fn release_seed() -> Value {
 }
 
 #[tokio::test]
+async fn a_release_body_takes_at_most_125000_characters() {
+    // Given a release whose notes are 125,000 two-byte characters
+    let at_limit = "é".repeat(125_000);
+    let mut seed = release_seed();
+    seed["body"] = json!(at_limit);
+    let server = start(vec![seed]).await;
+
+    // When an admin seeds another release and edits the first with one character more
+    let over = format!("{at_limit}x");
+    let seeded = server
+        .admin(
+            Method::POST,
+            "release",
+            Some(&json!({"repository": "acme/public", "tag_name": "v9.0.0", "body": over})),
+        )
+        .await;
+    let edited = server
+        .admin(Method::PATCH, "releases/7001", Some(&json!({"body": over})))
+        .await;
+
+    // Then both are refused, as GitHub refuses a body over 125,000 characters
+    assert_eq!(seeded.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(edited.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
 async fn release_list_renders_only_the_requested_page() {
     let server = start(vec![
         release_seed(),

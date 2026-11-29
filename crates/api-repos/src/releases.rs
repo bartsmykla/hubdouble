@@ -302,6 +302,17 @@ fn sha256(data: &[u8]) -> String {
     out
 }
 
+const MAX_BODY_CHARS: usize = 125_000;
+
+pub(crate) fn check_body(body: Option<&str>) -> Result<(), ApiError> {
+    match body {
+        Some(body) if body.chars().nth(MAX_BODY_CHARS).is_some() => Err(ApiError::unprocessable(
+            format!("body is too long (maximum is {MAX_BODY_CHARS} characters)"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn ensure_tag(
     tx: &mut TxMut<'_>,
     git: &Git,
@@ -342,6 +353,7 @@ fn release_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     if s.tag_name.is_empty() {
         return Err(ApiError::unprocessable("tag_name is empty"));
     }
+    check_body(s.body.as_deref())?;
     let target = s
         .target_commitish
         .unwrap_or_else(|| repo.default_branch.clone());

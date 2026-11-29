@@ -570,6 +570,7 @@ fn edit_release(
         .cloned()
         .ok_or_else(ApiError::not_found)?;
     let e: ReleaseEdit = decode(body)?;
+    crate::releases::check_body(e.body.as_deref())?;
     let repo = tx
         .table::<Repos>()
         .get(old.repo_id)
