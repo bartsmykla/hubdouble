@@ -413,18 +413,7 @@ async fn a_fork_leaves_out_an_ancestor_that_its_caller_must_first_authorize_for_
         fork(3205, "carol", "open", "bob/open", "public"),
     ])
     .await;
-    server
-        .server
-        .services()
-        .store
-        .update(|tx| {
-            let accounts = tx.table::<hubdouble_store::Accounts>();
-            let mut org = (**accounts.get(fixture::ORG_ID).expect("acme")).clone();
-            org.sso_enforced = true;
-            tx.table_mut::<hubdouble_store::Accounts>().replace(org)?;
-            hubdouble_auth::record_sso(tx, fixture::ALICE_ID, fixture::ORG_ID)
-        })
-        .unwrap_or_else(|error| panic!("{error}"));
+    enforce_sso_for_alice_only(&server);
     let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
     let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
 
@@ -438,6 +427,55 @@ async fn a_fork_leaves_out_an_ancestor_that_its_caller_must_first_authorize_for_
     assert_eq!(unauthorized["parent"]["full_name"], json!("bob/open"));
     assert_eq!(unauthorized.get("source"), None);
     assert_eq!(authorized["source"]["full_name"], json!("acme/inner"));
+}
+
+#[tokio::test]
+async fn a_pull_request_from_an_ancestor_under_sso_needs_the_sso_authorization() {
+    // Given the internal acme/inner under SSO with a secret branch, which alice authorized and
+    // bob did not, and a public fork of bob
+    let server = start(vec![
+        json!({"kind": "repository", "id": 3200, "owner": "acme", "name": "inner",
+               "visibility": "internal", "files": {"README.md": "# inner\n"},
+               "commits": [{"branch": "secret", "message": "secret change",
+                            "files": {"secret.txt": "s\n"}}]}),
+        fork(3204, "bob", "open", "acme/inner", "public"),
+    ])
+    .await;
+    enforce_sso_for_alice_only(&server);
+    let pull = json!({"title": "Secret work", "head": "acme:secret", "base": "main"});
+
+    // When bob, an org member, and alice open a pull request on bob/open from acme:secret
+    let refused = GoGithub::new(&server)
+        .with_token(fixture::BOB_TOKEN)
+        .post("repos/bob/open/pulls", &pull)
+        .await;
+    let created = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .post("repos/bob/open/pulls", &pull)
+        .await;
+
+    // Then bob must authorize SSO first, as a direct read of acme/inner asks
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{:?}", refused.body);
+    assert!(refused.header("x-github-sso").starts_with("required; url="));
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+}
+
+fn enforce_sso_for_alice_only(server: &TestServer) {
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let accounts = tx.table::<hubdouble_store::Accounts>();
+            let mut org = (**accounts
+                .get(fixture::ORG_ID)
+                .ok_or_else(hubdouble_model::ApiError::not_found)?)
+            .clone();
+            org.sso_enforced = true;
+            tx.table_mut::<hubdouble_store::Accounts>().replace(org)?;
+            hubdouble_auth::record_sso(tx, fixture::ALICE_ID, fixture::ORG_ID)
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 #[tokio::test]

@@ -95,6 +95,7 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if !hubdouble_auth::can_see(ctx.tx(), ctx.actor(), &head) {
         return Err(validation("head", "invalid"));
     }
+    hubdouble_auth::require_sso(ctx.tx(), ctx.actor(), &head)?;
     let actor = (sender(ctx.actor())?, ctx.now());
     let who = (actor.0, timeline::via_app(ctx.actor()));
     let (tx, git) = ctx.tx_mut_and_git()?;
