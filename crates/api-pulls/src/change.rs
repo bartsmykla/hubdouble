@@ -302,9 +302,10 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let author = sender(ctx.actor())?;
     let via_app = timeline::via_app(ctx.actor());
     let now = ctx.now();
+    let caller = ctx.actor().clone();
     let (tx, git) = ctx.tx_mut_and_git()?;
     let old_body = issue.body.clone();
-    let edited = edit(tx, git, &mut issue, input, author, now)?;
+    let edited = edit(tx, (git, &caller), &mut issue, input, author, now)?;
     if before != issue.state
         || !edited.changes.is_empty()
         || tx
@@ -411,7 +412,12 @@ pub(crate) fn may_change(
         .as_ref()
         .and_then(|p| p.head.repo_id)
         .and_then(|id| tx.table::<Repos>().get(id));
-    if can_push(tx, actor, repo) || head.is_some_and(|h| can_push(tx, actor, h)) {
+    let pushes_head = |h: &Repo| {
+        can_push(tx, actor, h)
+            && hubdouble_auth::can_see(tx, actor, h)
+            && hubdouble_auth::require_sso(tx, actor, h).is_ok()
+    };
+    if can_push(tx, actor, repo) || head.is_some_and(|h| pushes_head(h)) {
         Ok(())
     } else {
         Err(ApiError::forbidden(
@@ -422,7 +428,7 @@ pub(crate) fn may_change(
 
 fn edit(
     tx: &Tx,
-    git: &Git,
+    (git, caller): (&Git, &Actor),
     issue: &mut Issue,
     input: Edit,
     actor: i64,
@@ -460,7 +466,7 @@ fn edit(
         state::pull_mut(issue)?.maintainer_can_modify = allow;
     }
     if target == IssueState::Open && issue.state == IssueState::Closed {
-        match reopen::reopen(tx, git, issue) {
+        match reopen::reopen(tx, git, caller, issue) {
             Ok(()) => {}
             Err(refused) if refused.status == 422 => edited.refusal = Some(refused),
             Err(other) => return Err(other),

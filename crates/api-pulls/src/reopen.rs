@@ -1,6 +1,7 @@
+use hubdouble_auth::Actor;
 use hubdouble_git::{Git, GitError, ObjectId};
 use hubdouble_model::{ApiError, FieldError, Issue, IssueState, Pull, PullRef};
-use hubdouble_store::{Tx, TxMut};
+use hubdouble_store::{Repos, Tx, TxMut};
 use serde_json::json;
 
 use crate::timeline::{self, StateKind};
@@ -10,21 +11,31 @@ use crate::{change, events, mergeability, state};
 /// `PATCH .../issues/{n}` and `reopenPullRequest` alike.
 ///
 /// It refuses, in this order, a merged pull request, a deleted base or head branch (a deleted
-/// head repository counts as a deleted head branch), another open pull request from the same
-/// head into the same base, and a head branch whose tip no longer descends from the pull
-/// request's head, each with GitHub's `422` and a `custom` error on `state`. Otherwise it opens
-/// `issue`, takes `head.sha` and `base.sha` from the live branches and sets `mergeable` to
-/// `null` until [`reopened`] starts the computation of the test merge. It does not store
-/// `issue`: the caller stores it and then sends [`reopened`].
+/// head repository, or one of another fork that `actor` cannot see, counts as a deleted head
+/// branch), another open pull request from the same head into the same base, and a head branch
+/// whose tip no longer descends from the pull request's head, each with GitHub's `422` and a
+/// `custom` error on `state`. Otherwise it opens `issue`, takes `head.sha` and `base.sha` from
+/// the live branches and sets `mergeable` to `null` until [`reopened`] starts the computation
+/// of the test merge. It does not store `issue`: the caller stores it and then sends
+/// [`reopened`].
 ///
 /// # Errors
 ///
-/// The refusals above, or a git error while it reads the branches.
-pub fn reopen(tx: &Tx, git: &Git, issue: &mut Issue) -> Result<(), ApiError> {
+/// The refusals above, the SSO `403` of [`hubdouble_auth::require_sso`] for a head repository
+/// of another fork, or a git error while it reads the branches.
+pub fn reopen(tx: &Tx, git: &Git, actor: &Actor, issue: &mut Issue) -> Result<(), ApiError> {
     let (repo_id, id) = (issue.repo_id, issue.id);
     let p = issue.pull.as_mut().ok_or_else(ApiError::not_found)?;
     if p.merged_at.is_some() {
         return Err(refused("The pull request cannot be reopened."));
+    }
+    if let Some(head) = p.head.repo_id.filter(|&head| head != repo_id)
+        && let Some(head) = tx.table::<Repos>().get(head)
+    {
+        if !hubdouble_auth::can_see(tx, actor, head) {
+            return Err(deleted(&p.head.ref_name));
+        }
+        hubdouble_auth::require_sso(tx, actor, head)?;
     }
     let base = tip(git, tx, &p.base)?;
     let head = tip(git, tx, &p.head)?;

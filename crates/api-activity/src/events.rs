@@ -79,8 +79,16 @@ struct EventView<'a> {
     org: Option<EventActor>,
 }
 
-fn view<'a>(tx: &Tx, urls: &Urls, (e, actor): &(&'a ActivityEvent, &Account)) -> EventView<'a> {
+const HEAD_REPO: &str = "/pull_request/head/repo";
+
+fn view<'a>(
+    tx: &Tx,
+    (viewer, urls): (&Actor, &Urls),
+    (e, actor): &(&'a ActivityEvent, &Account),
+) -> EventView<'a> {
     let accounts = tx.table::<Accounts>();
+    let deleted = names_deleted(accounts, &e.payload);
+    let hidden = hides_head(tx, viewer, e);
     EventView {
         id: e.id.to_string(),
         kind: e.kind,
@@ -90,9 +98,14 @@ fn view<'a>(tx: &Tx, urls: &Urls, (e, actor): &(&'a ActivityEvent, &Account)) ->
             name: &e.repo_name,
             url: format!("{}/repos/{}", urls.api, e.repo_name),
         },
-        payload: if names_deleted(accounts, &e.payload) {
+        payload: if deleted || hidden {
             let mut payload = e.payload.clone();
-            ghost_deleted(accounts, &ghost_user(urls), &mut payload);
+            if deleted {
+                ghost_deleted(accounts, &ghost_user(urls), &mut payload);
+            }
+            if let Some(repo) = payload.pointer_mut(HEAD_REPO).filter(|_| hidden) {
+                *repo = Value::Null;
+            }
             Cow::Owned(payload)
         } else {
             Cow::Borrowed(&e.payload)
@@ -104,6 +117,20 @@ fn view<'a>(tx: &Tx, urls: &Urls, (e, actor): &(&'a ActivityEvent, &Account)) ->
             .and_then(|id| accounts.get(id))
             .map(|o| EventActor::new(urls, o)),
     }
+}
+
+fn hides_head(tx: &Tx, viewer: &Actor, e: &ActivityEvent) -> bool {
+    e.payload
+        .pointer(HEAD_REPO)
+        .and_then(|repo| repo.get("id"))
+        .and_then(Value::as_i64)
+        .is_some_and(|id| {
+            id != e.repo_id
+                && tx.table::<Repos>().get(id).is_none_or(|repo| {
+                    !hubdouble_auth::can_see(tx, viewer, repo)
+                        || hubdouble_auth::require_sso(tx, viewer, repo).is_err()
+                })
+        })
 }
 
 fn account_id(v: &Value) -> Option<i64> {
@@ -158,9 +185,9 @@ fn reply<'e>(
         .map(|e| (e.as_ref(), accounts.author(e.actor_id).as_ref()))
         .collect();
     kept.sort_unstable_by_key(|(e, _)| std::cmp::Reverse(e.id));
-    let urls = ctx.urls();
+    let shown_to = (ctx.actor(), ctx.urls());
     ctx.page_within_sized(&EVENTS, per_page, MOST_PER_PAGE, &kept, |e| {
-        view(tx, urls, e)
+        view(tx, shown_to, e)
     })?
     .header(POLL_INTERVAL, "60")
 }

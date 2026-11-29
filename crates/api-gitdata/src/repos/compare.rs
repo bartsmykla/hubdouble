@@ -36,10 +36,8 @@ fn side(view: &View<'_>, actor: &Actor, text: &str) -> Result<ObjectId, ApiError
             let rest = rest.split_once(':').map_or(rest, |(_, r)| r);
             let repo = network_repo(view.tx, view.repo, owner).ok_or_else(ApiError::not_found)?;
             if repo.id != view.repo.id {
-                if !hubdouble_auth::can_see(view.tx, actor, repo) {
-                    return Err(ApiError::not_found());
-                }
-                hubdouble_auth::require_sso(view.tx, actor, repo)?;
+                let target = hubdouble_auth::Target::Repo(repo);
+                hubdouble_auth::authorize(view.tx, actor, &crate::READ_CONTENTS, target)?;
             }
             (repo.id, rest)
         }

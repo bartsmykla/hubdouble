@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use hubdouble_auth::Actor;
 use hubdouble_git::Git;
 use hubdouble_model::{
     ApiError, Issue, IssueState, Label, Repo, RepoRole, StateReason, Timestamp, node_id,
@@ -552,7 +553,7 @@ type Ordered = (Map<String, Value>, Option<IssueState>, Option<ApiError>);
 )]
 fn in_order(
     tx: &Tx,
-    git: &Git,
+    (git, actor): (&Git, &Actor),
     issue: &mut Issue,
     (title, body): (Option<String>, Option<Option<String>>),
     state: Option<IssueState>,
@@ -565,7 +566,7 @@ fn in_order(
     let mut to = state.filter(|s| *s != issue.state);
     let mut refusal = None;
     if to == Some(IssueState::Open) && issue.pull.is_some() {
-        match hubdouble_api_pulls::reopen(tx, git, issue) {
+        match hubdouble_api_pulls::reopen(tx, git, actor, issue) {
             Ok(()) => {}
             Err(refused) if refused.status == 422 => {
                 to = None;
@@ -593,7 +594,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let number = ctx.param_i64("issue_number")?;
     let who = who(ctx, &repo)?;
-    let urls = ctx.urls().clone();
+    let (urls, actor) = (ctx.urls().clone(), ctx.actor().clone());
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;
     let old = issue_by_number(tx, &repo, number)?;
@@ -603,7 +604,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let pushes = who.can(RepoRole::Write);
     let mut issue = Issue::clone(&old);
     let (changes, reopened_or_closed, refusal) =
-        in_order(tx, git, &mut issue, (title, body), state)?;
+        in_order(tx, (git, &actor), &mut issue, (title, body), state)?;
     if !changes.is_empty() {
         issue.last_edited_at = Some(now);
     }

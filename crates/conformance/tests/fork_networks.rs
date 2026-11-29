@@ -1,4 +1,5 @@
 use http::{Method, StatusCode};
+use hubdouble_model::Clock as _;
 use hubdouble_testkit::{GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 
@@ -456,15 +457,29 @@ async fn a_pull_request_from_an_ancestor_under_sso_needs_the_sso_authorization()
 #[tokio::test]
 async fn a_compare_reads_a_branch_of_another_fork_only_as_a_direct_read_would() {
     // Given the internal acme/inner under SSO with a secret branch, which alice authorized and
-    // bob did not, and a public fork of bob
-    let server = start(secret_network()).await;
+    // bob did not, a public fork of bob, and an installation on every acme repository whose
+    // token may read metadata only
+    let mut seed = secret_network();
+    seed.extend([
+        json!({"kind": "app", "id": 4010, "slug": "lister", "owner": "acme",
+               "public_key": fixture::APP_PUBLIC_KEY, "permissions": {"metadata": "read"}}),
+        json!({"kind": "installation", "id": 5010, "app": "lister", "account": "acme",
+               "repository_selection": "all", "permissions": {"metadata": "read"}}),
+    ]);
+    let server = start(seed).await;
     enforce_sso_for_alice_only(&server);
+    metadata_installation_token(&server, "ghs_lister_metadata", 4010, 5010);
     let compare = "repos/bob/open/compare/main...acme:secret";
 
-    // When an anonymous caller, bob and alice compare bob/open with acme:secret
+    // When an anonymous caller, bob, the installation and alice compare bob/open with
+    // acme:secret
     let anonymous = GoGithub::new(&server).get(compare).await;
     let bob = GoGithub::new(&server)
         .with_token(fixture::BOB_TOKEN)
+        .get(compare)
+        .await;
+    let installation = GoGithub::new(&server)
+        .with_token("ghs_lister_metadata")
         .get(compare)
         .await;
     let alice = GoGithub::new(&server)
@@ -472,7 +487,8 @@ async fn a_compare_reads_a_branch_of_another_fork_only_as_a_direct_read_would() 
         .get(compare)
         .await;
 
-    // Then the anonymous caller gets 404, bob must authorize SSO first, and alice sees the commit
+    // Then the anonymous caller gets 404, bob must authorize SSO first, the installation lacks
+    // the contents permission on acme/inner, and alice sees the commit
     assert_eq!(
         anonymous.status,
         StatusCode::NOT_FOUND,
@@ -481,8 +497,48 @@ async fn a_compare_reads_a_branch_of_another_fork_only_as_a_direct_read_would() 
     );
     assert_eq!(bob.status, StatusCode::FORBIDDEN, "{:?}", bob.body);
     assert!(bob.header("x-github-sso").starts_with("required; url="));
+    assert_eq!(
+        installation.status,
+        StatusCode::FORBIDDEN,
+        "{:?}",
+        installation.body
+    );
+    assert!(
+        installation
+            .header("x-accepted-github-permissions")
+            .contains("contents=read")
+    );
     assert_eq!(alice.status, StatusCode::OK, "{:?}", alice.body);
     assert_eq!(alice.json()["ahead_by"], json!(1));
+}
+
+fn metadata_installation_token(server: &TestServer, token: &str, app: i64, installation: i64) {
+    let now = server.clock.now();
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<hubdouble_store::Tokens>()
+                .insert(hubdouble_model::Token {
+                    id,
+                    token: token.to_owned(),
+                    kind: hubdouble_model::TokenKind::Installation,
+                    app_id: Some(app),
+                    installation_id: Some(installation),
+                    user_id: None,
+                    repo_ids: None,
+                    permissions: [("metadata".to_owned(), hubdouble_model::Access::Read)].into(),
+                    scopes: Vec::new(),
+                    expires_at: None,
+                    revoked: false,
+                    owner_seeded: false,
+                    created_at: now,
+                })?;
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 #[tokio::test]
@@ -502,13 +558,18 @@ async fn a_pull_request_answer_names_its_head_repository_only_to_a_caller_who_ca
     let number = created.json()["number"].clone();
     let one = format!("repos/bob/open/pulls/{number}");
 
-    // When an anonymous caller, bob and alice read the pull request and the list
+    // When an anonymous caller, bob and alice read the pull request, the list and the events of
+    // bob/open
     let anonymous = GoGithub::new(&server);
     let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
     let hidden = anonymous.get(&one).await.json();
     let listed = feed_of(&anonymous, "repos/bob/open/pulls").await;
     let unauthorized = bob.get(&one).await.json();
     let shown = alice.get(&one).await.json();
+    let events = "repos/bob/open/events";
+    let anonymous_event = opened_event(&feed_of(&anonymous, events).await);
+    let bob_event = opened_event(&feed_of(&bob, events).await);
+    let alice_event = opened_event(&feed_of(&alice, events).await);
 
     // Then only alice sees acme/inner as the head repository, and everyone sees the base
     assert_eq!(hidden["head"]["repo"], Value::Null);
@@ -517,6 +578,135 @@ async fn a_pull_request_answer_names_its_head_repository_only_to_a_caller_who_ca
     assert_eq!(listed[0]["head"]["repo"], Value::Null);
     assert_eq!(unauthorized["head"]["repo"], Value::Null);
     assert_eq!(shown["head"]["repo"]["full_name"], json!("acme/inner"));
+    assert_eq!(anonymous_event["head"]["repo"], Value::Null);
+    assert_eq!(anonymous_event["head"]["ref"], json!("secret"));
+    assert_eq!(anonymous_event["base"]["repo"]["id"], json!(3204));
+    assert_eq!(bob_event["head"]["repo"], Value::Null);
+    assert_eq!(alice_event["head"]["repo"]["id"], json!(3200));
+}
+
+#[tokio::test]
+async fn a_pull_request_from_another_fork_reopens_only_for_a_caller_who_can_read_its_head() {
+    // Given a closed pull request on bob/open, where carol may write, from the secret branch of
+    // the internal acme/inner under SSO, which alice authorized and bob did not, and a commit
+    // on that branch after the close
+    let mut seed = secret_network();
+    seed[1]["collaborators"] = json!([{"login": "carol", "permission": "write"}]);
+    let server = start(seed).await;
+    enforce_sso_for_alice_only(&server);
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let one = open_secret_pull(&alice).await;
+    let closed = alice
+        .call_json(Method::PATCH, &one, &json!({"state": "closed"}))
+        .await;
+    assert_eq!(closed.status, StatusCode::OK, "{:?}", closed.body);
+    let tip = json!(push_to_secret(&server).to_string());
+    let reopen = json!({"state": "open"});
+
+    // When bob, carol and then alice reopen it
+    let bob = GoGithub::new(&server)
+        .with_token(fixture::BOB_TOKEN)
+        .call_json(Method::PATCH, &one, &reopen)
+        .await;
+    let carol = GoGithub::new(&server)
+        .with_token(fixture::CAROL_TOKEN)
+        .call_json(Method::PATCH, &one, &reopen)
+        .await;
+    let still = alice.get(&one).await.json();
+    let reopened = alice.call_json(Method::PATCH, &one, &reopen).await;
+
+    // Then bob must authorize SSO first, carol, who cannot see acme/inner, is told the head
+    // branch is gone, the pull request stays closed on its old head, and alice reopens it on the
+    // new commit
+    assert_eq!(bob.status, StatusCode::FORBIDDEN, "{:?}", bob.body);
+    assert!(bob.header("x-github-sso").starts_with("required; url="));
+    assert_eq!(
+        carol.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        carol.body
+    );
+    assert_eq!(still["state"], json!("closed"));
+    assert_ne!(still["head"]["sha"], tip);
+    assert_eq!(reopened.status, StatusCode::OK, "{:?}", reopened.body);
+    assert_eq!(reopened.json()["state"], json!("open"));
+    assert_eq!(reopened.json()["head"]["sha"], tip);
+}
+
+#[tokio::test]
+async fn a_write_role_on_the_head_repository_edits_a_pull_request_only_after_its_sso() {
+    // Given a pull request of alice on bob/open from the secret branch of the internal
+    // acme/inner under SSO, where carol may write and has not authorized SSO
+    let mut seed = secret_network();
+    seed[0]["collaborators"] = json!([{"login": "carol", "permission": "write"}]);
+    let server = start(seed).await;
+    enforce_sso_for_alice_only(&server);
+    let one = open_secret_pull(&GoGithub::new(&server).with_token(fixture::ALICE_TOKEN)).await;
+    let carol = GoGithub::new(&server).with_token(fixture::CAROL_TOKEN);
+
+    // When carol renames it before and after she authorizes SSO for acme
+    let before = carol
+        .call_json(Method::PATCH, &one, &json!({"title": "Renamed"}))
+        .await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| hubdouble_auth::record_sso(tx, fixture::CAROL_ID, fixture::ORG_ID))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let after = carol
+        .call_json(Method::PATCH, &one, &json!({"title": "Renamed"}))
+        .await;
+
+    // Then her write role on acme/inner counts only after the SSO
+    assert_eq!(before.status, StatusCode::FORBIDDEN, "{:?}", before.body);
+    assert_eq!(after.status, StatusCode::OK, "{:?}", after.body);
+    assert_eq!(after.json()["title"], json!("Renamed"));
+}
+
+fn push_to_secret(server: &TestServer) -> hubdouble_git::ObjectId {
+    let services = server.server.services();
+    let sig = hubdouble_git::Signature::seed();
+    services
+        .store
+        .update(|tx| {
+            let parent = services.git.resolve_ref(tx, 3200, "refs/heads/secret")?;
+            Ok(services.git.commit(
+                tx,
+                3200,
+                fixture::ALICE_ID,
+                "secret",
+                Some(parent),
+                &[hubdouble_git::FileChange::Write {
+                    path: "later.txt".into(),
+                    data: std::sync::Arc::from(&b"later\n"[..]),
+                    mode: hubdouble_git::EntryMode::File,
+                }],
+                "later change",
+                &sig,
+                &sig,
+                false,
+            )?)
+        })
+        .unwrap_or_else(|error| panic!("{error:?}"))
+}
+
+async fn open_secret_pull(author: &GoGithub) -> String {
+    let created = author
+        .post(
+            "repos/bob/open/pulls",
+            &json!({"title": "Secret work", "head": "acme:secret", "base": "main"}),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    format!("repos/bob/open/pulls/{}", created.json()["number"])
+}
+
+fn opened_event(feed: &[Value]) -> Value {
+    feed.iter()
+        .find(|e| e["type"] == "PullRequestEvent")
+        .unwrap_or_else(|| panic!("no pull request event in {feed:?}"))["payload"]["pull_request"]
+        .clone()
 }
 
 async fn feed_of(client: &GoGithub, path: &str) -> Vec<Value> {

@@ -366,7 +366,7 @@ fn reopen(cx: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, GqlError> {
     change::may_change(&cx.tx, cx.actor, &repo, &issue)?;
     if issue.state == IssueState::Closed {
         let mut updated = Issue::clone(&issue);
-        crate::reopen(&cx.tx, cx.git, &mut updated).map_err(|e| {
+        crate::reopen(&cx.tx, cx.git, cx.actor, &mut updated).map_err(|e| {
             if e.status == 422 {
                 GqlError::new(ErrorType::Unprocessable, "Could not open the pull request.")
             } else {
