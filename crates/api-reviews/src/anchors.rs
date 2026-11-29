@@ -186,49 +186,40 @@ impl Anchor {
     }
 }
 
-pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), ApiError> {
-    head_moved(tx, git, change, None)
+pub(crate) fn pull_head(name: &str) -> Option<i64> {
+    name.strip_prefix("refs/pull/")?
+        .strip_suffix("/head")?
+        .parse()
+        .ok()
 }
 
-pub(crate) fn head_moved(
-    tx: &mut TxMut<'_>,
-    git: &Git,
-    change: &RefChange,
-    only: Option<i64>,
-) -> Result<(), ApiError> {
-    let Some(old) = change.old else {
+pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), ApiError> {
+    let (Some(old), Some(new), Some(number)) = (change.old, change.new, pull_head(&change.name))
+    else {
         return Ok(());
     };
-    let Some(new) = change.new else {
+    let Some(issue) = tx
+        .table::<Issues>()
+        .by_number(change.repo_id, number)
+        .filter(|i| i.state == IssueState::Open)
+        .filter(|i| {
+            tx.table::<Repos>()
+                .get(i.repo_id)
+                .is_some_and(|r| !r.archived)
+        })
+        .map(|i| i.id)
+    else {
         return Ok(());
     };
-    let Some(branch) = change.name.strip_prefix("refs/heads/") else {
-        return Ok(());
-    };
-    let old_sha = old.to_string();
     let new_sha = new.to_string();
     let threads: Vec<_> = tx
         .table::<ReviewThreads>()
         .iter()
         .filter(|thread| {
-            only.is_none_or(|id| id == thread.issue_id)
+            thread.issue_id == issue
                 && !thread.is_outdated
                 && thread.subject_type == SubjectType::Line
                 && thread.diff_side == Side::Right
-        })
-        .filter(|thread| {
-            let issue = tx.table::<Issues>().get(thread.issue_id).filter(|i| {
-                i.state == IssueState::Open
-                    && tx
-                        .table::<Repos>()
-                        .get(i.repo_id)
-                        .is_some_and(|r| !r.archived)
-            });
-            issue.and_then(|i| i.pull.as_ref()).is_some_and(|p| {
-                p.head.repo_id == Some(change.repo_id)
-                    && p.head.ref_name == branch
-                    && (p.head.sha == old_sha || p.head.sha == new_sha)
-            })
         })
         .cloned()
         .collect();

@@ -67,6 +67,15 @@ pub(super) async fn fixture_server() -> TestServer {
                 base.to_string(),
                 head.to_string(),
             ))?;
+            git.update_ref(
+                tx,
+                repo,
+                fixture::BOB_ID,
+                "refs/pull/1/head",
+                None,
+                Some(head),
+                false,
+            )?;
             insert_team_and_token(tx)?;
             Ok(())
         })
@@ -144,7 +153,7 @@ pub(super) fn update_feature(server: &TestServer, text: &str) {
             let repo = fixture::PUBLIC_REPO_ID;
             let head = git.resolve_ref(tx, repo, "refs/heads/feature")?;
             let signature = Signature::seed();
-            git.commit(
+            let new = git.commit(
                 tx,
                 repo,
                 fixture::ALICE_ID,
@@ -159,6 +168,24 @@ pub(super) fn update_feature(server: &TestServer, text: &str) {
                 &signature,
                 &signature,
                 false,
+            )?;
+            let mut issue = tx
+                .table::<Issues>()
+                .by_number(repo, 1)
+                .map(|issue| (**issue).clone())
+                .ok_or_else(ApiError::not_found)?;
+            if let Some(pull) = issue.pull.as_mut() {
+                pull.head.sha = new.to_string();
+            }
+            tx.table_mut::<Issues>().replace(issue)?;
+            git.update_ref(
+                tx,
+                repo,
+                fixture::ALICE_ID,
+                "refs/pull/1/head",
+                Some(head),
+                Some(new),
+                true,
             )?;
             Ok(())
         })

@@ -2672,7 +2672,7 @@ dependencies = [
  "hubdouble-api-actions",
  "hubdouble-api-apps",
  "hubdouble-api-gitdata",
- "hubdouble-api-reviews",
+ "hubdouble-api-pulls",
  "hubdouble-auth",
  "hubdouble-git",
  "hubdouble-gql",

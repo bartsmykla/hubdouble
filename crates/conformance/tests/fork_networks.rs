@@ -768,12 +768,15 @@ async fn a_head_branch_recreated_at_another_commit_dismisses_a_stale_approval() 
     let next = side_commit(&server);
     set_secret(&server, None);
 
-    // When the branch is recreated at a commit that changes secret.txt
+    // When the branch is recreated at a commit that changes line 1 of secret.txt
     set_secret(&server, Some(next));
 
-    // Then the pull request takes that commit and bob's approval is dismissed at once
-    let (head, _, _, approval) = review_state(&alice, &pull).await;
-    assert_eq!(head, json!(next.to_string()));
+    // Then the pull request takes that commit, alice's comment is outdated on it, and bob's
+    // approval is dismissed at once
+    let next = json!(next.to_string());
+    let (head, _, [line, commit], approval) = review_state(&alice, &pull).await;
+    assert_eq!(head, next);
+    assert_eq!((line, commit), (Value::Null, next));
     assert_eq!(approval, json!("DISMISSED"));
 }
 

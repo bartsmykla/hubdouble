@@ -198,8 +198,8 @@ fn hold(tx: &mut TxMut<'_>, change: &RefChange, name: &str) -> Result<(), ApiErr
 /// Moves each open pull request of `repo_id`, just unarchived, to the tip of its head branch,
 /// as the pushes to that branch while the repository was archived would have: with the same
 /// refs, timeline events and `synchronize` webhooks, by the sender of the last of those pushes,
-/// or by `sender` when none is known. It returns the ID of each pull request that moved with
-/// its head change from the head that it held, also when its head branch was deleted before.
+/// or by `sender` when none is known. Its move of `refs/pull/{n}/head` from the head that the
+/// pull request held lets the ref subscribers check its review threads and approvals.
 ///
 /// # Errors
 ///
@@ -209,14 +209,13 @@ pub fn unarchived(
     git: &Git,
     repo_id: i64,
     sender: i64,
-) -> Result<Vec<(i64, RefChange)>, ApiError> {
+) -> Result<(), ApiError> {
     let open: Vec<_> = tx
         .table::<Issues>()
         .in_repo(repo_id)
         .filter(|issue| issue.state == IssueState::Open && issue.pull.is_some())
         .cloned()
         .collect();
-    let mut moved = Vec::new();
     for issue in open {
         let p = pull(&issue)?;
         let Some(head_repo) = p.head.repo_id else {
@@ -239,13 +238,8 @@ pub fn unarchived(
             continue;
         }
         branch_moved(tx, git, &replayed, &p.head.ref_name, Some(issue.id))?;
-        let change = RefChange {
-            old: Some(stored),
-            ..replayed
-        };
-        moved.push((issue.id, change));
     }
-    Ok(moved)
+    Ok(())
 }
 
 fn branch_moved(
@@ -448,7 +442,6 @@ fn update_refs(
         issue.updated_at = now;
     }
     tx.table_mut::<Issues>().replace(issue.clone())?;
-    sync_refs(tx, git, &issue)?;
     if moved {
         crate::reviewing::pushed(tx, git, &issue, change)?;
     }
@@ -474,6 +467,7 @@ fn update_refs(
             serde_json::json!({"before": before, "after": after}),
         )?;
     }
+    sync_refs_by(tx, git, &issue, change.sender)?;
     if stale {
         crate::mergeability::start(tx, git, &issue, change.sender)?;
     }

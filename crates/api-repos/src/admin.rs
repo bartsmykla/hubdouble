@@ -352,7 +352,7 @@ fn edit_repo(
         };
         crate::emit(tx, "repository", action, id, sender, Map::new());
         if !new.archived {
-            hubdouble_api_reviews::unarchived(tx, &services.git, id, sender)?;
+            hubdouble_api_pulls::unarchived(tx, &services.git, id, sender)?;
         }
     }
     change_visibility(tx, &services.git, old.visibility, &new)?;

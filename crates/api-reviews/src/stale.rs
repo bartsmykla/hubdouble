@@ -4,6 +4,7 @@ use hubdouble_git::{Git, ObjectData, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, ReviewState, Rule};
 use hubdouble_store::{Issues, Repos, Reviews, Rulesets, TxMut};
 
+use crate::anchors::pull_head;
 use crate::events;
 
 fn dismisses(rule: &Rule) -> bool {
@@ -15,9 +16,9 @@ pub(crate) fn ref_changed(
     git: &Git,
     change: &RefChange,
 ) -> Result<(), ApiError> {
-    if change.new.is_none() {
+    let (Some(old), Some(_)) = (change.old, change.new) else {
         return Ok(());
-    }
+    };
     if !tx
         .table::<Rulesets>()
         .iter()
@@ -26,50 +27,38 @@ pub(crate) fn ref_changed(
         return Ok(());
     }
     if let Some(branch) = change.name.strip_prefix("refs/heads/") {
-        let open: Vec<_> = tx
+        let on_base: Vec<_> = tx
             .table::<Issues>()
             .pulls_on_branch(change.repo_id, branch)
-            .filter(|issue| issue.state == IssueState::Open)
+            .filter(|issue| issue.state == IssueState::Open && issue.repo_id == change.repo_id)
+            .filter(|issue| {
+                issue
+                    .pull
+                    .as_ref()
+                    .is_some_and(|p| p.base.ref_name == branch)
+            })
             .cloned()
             .collect();
-        for issue in open {
-            let Some(p) = issue.pull.as_ref() else {
-                continue;
-            };
-            let pushed_head = p.head.repo_id == Some(change.repo_id) && p.head.ref_name == branch;
-            let pushed_base = issue.repo_id == change.repo_id && p.base.ref_name == branch;
-            let recreated_head = || pushed_head.then(|| approved_commit(tx, &issue)).flatten();
-            let Some(old) = change.old.or_else(recreated_head) else {
-                continue;
-            };
-            let before = (
-                if pushed_base {
-                    old
-                } else {
-                    p.base.sha.parse()?
-                },
-                if pushed_head {
-                    old
-                } else {
-                    p.head.sha.parse()?
-                },
-            );
-            dismiss_stale(tx, git, &issue, change.sender, before)?;
+        for issue in on_base {
+            let head = state(&issue)?.1;
+            dismiss_stale(tx, git, &issue, change.sender, (old, head))?;
         }
-    } else if let Some(number) = change
+        return Ok(());
+    }
+    let Some(issue) = change
         .name
         .strip_prefix("refs/pull/")
-        .and_then(|rest| rest.strip_suffix("/merge"))
-        .and_then(|n| n.parse().ok())
-    {
-        let (Some(old), Some(issue)) = (
-            change.old,
-            tx.table::<Issues>()
-                .by_number(change.repo_id, number)
-                .cloned(),
-        ) else {
-            return Ok(());
-        };
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(n, _)| n.parse().ok())
+        .and_then(|n| tx.table::<Issues>().by_number(change.repo_id, n))
+        .cloned()
+    else {
+        return Ok(());
+    };
+    if pull_head(&change.name).is_some() {
+        let base = state(&issue)?.0;
+        dismiss_stale(tx, git, &issue, change.sender, (base, old))?;
+    } else if change.name.ends_with("/merge") {
         let ObjectData::Commit(tested) = git.object(tx, change.repo_id, old)?.data else {
             return Ok(());
         };
@@ -80,29 +69,9 @@ pub(crate) fn ref_changed(
     Ok(())
 }
 
-fn approved_commit(tx: &TxMut<'_>, issue: &Issue) -> Option<ObjectId> {
-    tx.table::<Reviews>()
-        .children(issue.id)
-        .rev()
-        .filter(|r| r.state == ReviewState::Approved)
-        .find_map(|r| r.commit_id.as_deref()?.parse().ok())
-}
-
-pub(crate) fn head_moved(
-    tx: &mut TxMut<'_>,
-    git: &Git,
-    issue_id: i64,
-    sender: i64,
-    old: ObjectId,
-) -> Result<(), ApiError> {
-    let Some(issue) = tx.table::<Issues>().get(issue_id).cloned() else {
-        return Ok(());
-    };
-    let Some(p) = issue.pull.as_ref() else {
-        return Ok(());
-    };
-    let before = (p.base.sha.parse()?, old);
-    dismiss_stale(tx, git, &issue, sender, before)
+fn state(issue: &Issue) -> Result<(ObjectId, ObjectId), ApiError> {
+    let p = issue.pull.as_ref().ok_or_else(ApiError::not_found)?;
+    Ok((p.base.sha.parse()?, p.head.sha.parse()?))
 }
 
 fn merge_base_advanced(
