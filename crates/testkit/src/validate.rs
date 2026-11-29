@@ -195,46 +195,59 @@ fn convert(v: Value) -> Value {
 
 const ONE_OF_READ_AS_ANY_OF: [(&str, u16); 1] = [("git/create-blob", 422)];
 
-const EVENT_PAYLOADS: [&str; 16] = [
-    "create-event",
-    "delete-event",
-    "discussion-event",
-    "issues-event",
-    "issue-comment-event",
-    "fork-event",
-    "gollum-event",
-    "member-event",
-    "public-event",
-    "push-event",
-    "pull-request-event",
-    "pull-request-review-comment-event",
-    "pull-request-review-event",
-    "commit-comment-event",
-    "release-event",
-    "watch-event",
+const EVENT_PAYLOADS: [(&str, &str); 16] = [
+    ("CreateEvent", "create-event"),
+    ("DeleteEvent", "delete-event"),
+    ("DiscussionEvent", "discussion-event"),
+    ("IssuesEvent", "issues-event"),
+    ("IssueCommentEvent", "issue-comment-event"),
+    ("ForkEvent", "fork-event"),
+    ("GollumEvent", "gollum-event"),
+    ("MemberEvent", "member-event"),
+    ("PublicEvent", "public-event"),
+    ("PushEvent", "push-event"),
+    ("PullRequestEvent", "pull-request-event"),
+    (
+        "PullRequestReviewCommentEvent",
+        "pull-request-review-comment-event",
+    ),
+    ("PullRequestReviewEvent", "pull-request-review-event"),
+    ("CommitCommentEvent", "commit-comment-event"),
+    ("ReleaseEvent", "release-event"),
+    ("WatchEvent", "watch-event"),
 ];
 
-/// The description's `event` with its payload `oneOf` read as `anyOf`: `public-event` is any
-/// object, so every payload matches it and one more, and no payload passes a `oneOf`.
-fn event_with_any_payload() -> Value {
-    let payloads: Vec<Value> = EVENT_PAYLOADS
+/// The description's `event` with its payload `oneOf` replaced by the payload schema of the
+/// event's `type`: `public-event` is any object, so every payload matches it and one more, and
+/// no payload passes the `oneOf`. An unknown `type` matches no schema.
+fn event_with_typed_payload() -> Value {
+    let typed: Vec<Value> = EVENT_PAYLOADS
         .iter()
-        .map(|name| json!({"$ref": format!("#/components/schemas/{name}")}))
+        .map(|(kind, name)| {
+            json!({
+                "required": ["type"],
+                "properties": {
+                    "type": {"enum": [kind]},
+                    "payload": {"$ref": format!("#/components/schemas/{name}")},
+                },
+            })
+        })
         .collect();
     json!({
         "type": "object",
         "required": ["id", "type", "actor", "repo", "payload", "public", "created_at"],
         "properties": {
             "id": {"type": "string"},
-            "type": {"type": "string", "nullable": true},
+            "type": {"type": "string"},
             "actor": {"$ref": "#/components/schemas/actor"},
             "repo": {"type": "object", "required": ["id", "name", "url"], "properties": {
                 "id": {"type": "integer"}, "name": {"type": "string"}, "url": {"type": "string"}}},
             "org": {"$ref": "#/components/schemas/actor"},
-            "payload": {"anyOf": payloads},
+            "payload": {"type": "object"},
             "public": {"type": "boolean"},
             "created_at": {"type": "string", "nullable": true},
         },
+        "anyOf": typed,
     })
 }
 
@@ -255,7 +268,7 @@ pub(crate) fn read_around_description_defects(
         && schema.pointer("/items/$ref") == Some(&json!("#/components/schemas/event"))
         && let Some(items) = schema.get_mut("items")
     {
-        *items = event_with_any_payload();
+        *items = event_with_typed_payload();
     }
     if (operation_id, status) == ("repos/get-branch-rules", 200)
         && let Some(items) = schema.get_mut("items")
@@ -577,6 +590,31 @@ mod tests {
         assert_eq!(read_around, Ok(()));
         assert!(elsewhere.is_err());
         assert!(still_checked.is_err());
+    }
+
+    #[test]
+    fn an_activity_event_payload_is_checked_against_the_schema_of_its_type() {
+        // Given a push event as GitHub lists it
+        let event = |kind: &str, payload: Value| {
+            json!([{
+                "id": "1", "type": kind, "public": true, "created_at": "2026-01-01T00:00:00Z",
+                "actor": {"id": 1, "login": "octocat", "gravatar_id": "",
+                          "url": "https://u", "avatar_url": "https://a"},
+                "repo": {"id": 2, "name": "octocat/hello", "url": "https://r"},
+                "payload": payload,
+            }])
+        };
+        let push = json!({"repository_id": 2, "push_id": 3, "ref": "refs/heads/main",
+                          "head": "a".repeat(40), "before": "b".repeat(40)});
+        // When
+        let check = |kind: &str, payload: Value| {
+            openapi_response("activity/list-repo-events", 200, &event(kind, payload))
+        };
+        // Then
+        assert_eq!(check("PushEvent", push.clone()), Ok(()));
+        assert!(check("PushEvent", json!({})).is_err());
+        assert!(check("UnknownEvent", push).is_err());
+        assert_eq!(check("PublicEvent", json!({})), Ok(()));
     }
 
     #[test]
