@@ -13,7 +13,7 @@ use crate::cursor::{self, Keyed};
 use crate::events::{self, What};
 use crate::shared::{
     Subject, Who, changed_from, created, emit_issue, emit_subject, full_name, invalid,
-    invalid_value, issue_view, label_view, payload_urls, subject, to_value, user, who,
+    invalid_value, issue_view, label_view, labels_of, payload_urls, subject, to_value, user, who,
 };
 
 const LIST_DOCS: &str = "https://docs.github.com/v3/issues/#list-issues";
@@ -725,14 +725,7 @@ pub(crate) fn add_labels(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         issue
     };
     let full = full_name(tx, &repo);
-    let all = tx.table::<Labels>();
-    let views: Vec<_> = issue
-        .label_ids
-        .iter()
-        .filter_map(|id| all.get(*id))
-        .map(|l| label_view(&urls, &full, l))
-        .collect();
-    Reply::json(&views)
+    Reply::json(&labels_of(tx, &urls, &full, &issue.label_ids))
 }
 
 #[cfg(test)]

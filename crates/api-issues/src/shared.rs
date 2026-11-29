@@ -101,10 +101,12 @@ pub(crate) fn label_view(urls: &Urls, full: &str, l: &Label) -> r::Label {
     r::Label::new(urls, l, full)
 }
 
-fn labels_of(tx: &Tx, urls: &Urls, full: &str, ids: &[i64]) -> Vec<r::Label> {
+/// The labels of `ids` in GitHub's order, oldest label first.
+pub(crate) fn labels_of(tx: &Tx, urls: &Urls, full: &str, ids: &[i64]) -> Vec<r::Label> {
     let labels = tx.table::<Labels>();
-    ids.iter()
-        .filter_map(|id| labels.get(*id))
+    let mut rows: Vec<_> = ids.iter().filter_map(|id| labels.get(*id)).collect();
+    rows.sort_unstable_by_key(|l| l.id);
+    rows.into_iter()
         .map(|l| label_view(urls, full, l))
         .collect()
 }
@@ -122,11 +124,13 @@ fn rollup(tx: &Tx, url: String, kind: ReactionSubjectKind, subject: i64) -> Reac
 /// The REST and webhook form of an issue of `repo`, whose full name is `full`.
 #[must_use]
 pub fn issue_view(tx: &Tx, urls: &Urls, repo: &Repo, full: &str, i: &Issue) -> r::Issue {
-    let assignees = i
+    let mut assignees: Vec<r::SimpleUser> = i
         .assignee_ids
         .iter()
         .filter_map(|id| user(tx, urls, *id))
         .collect();
+    let first_assigned = assignees.first().cloned();
+    assignees.sort_unstable_by_key(|u| u.id);
     let mut v = r::Issue::new(
         urls,
         i,
@@ -135,6 +139,7 @@ pub fn issue_view(tx: &Tx, urls: &Urls, repo: &Repo, full: &str, i: &Issue) -> r
         labels_of(tx, urls, full, &i.label_ids),
         assignees,
     );
+    v.assignee = first_assigned;
     v.comments = count(tx.table::<IssueComments>().children(i.id).count());
     v.closed_by = i.closed_by.map(|id| author(tx, urls, id));
     v.author_association = association(tx, repo, i.user_id);

@@ -290,11 +290,100 @@ async fn removing_the_last_label_gives_a_null_label_and_an_empty_list() {
         panic!("{events:?}");
     };
     assert_eq!(unlabeled["payload"]["action"], "unlabeled");
-    assert_eq!(unlabeled["payload"]["label"], Value::Null);
+    assert_eq!(unlabeled["payload"].get("label"), Some(&Value::Null));
     assert_eq!(unlabeled["payload"]["labels"], json!([]));
     assert_eq!(labeled["payload"]["action"], "labeled");
     assert_eq!(labeled["payload"]["label"]["name"], "bug");
     assert_eq!(labeled["payload"]["labels"][0]["name"], "bug");
+}
+
+fn field_of(items: &Value, field: &str) -> Value {
+    items.as_array().map_or_else(Value::default, |a| {
+        a.iter().map(|item| item[field].clone()).collect()
+    })
+}
+
+#[tokio::test]
+async fn labels_and_assignees_list_in_the_order_they_were_created_whatever_the_request_order() {
+    // Given the label zeta created before alpha, carol who can push, an issue and a pull request
+    let server = start().await;
+    let answer = server
+        .admin(
+            Method::PUT,
+            "repository/acme/public/collaborators/carol",
+            Some(&json!({"permission": "write"})),
+        )
+        .await;
+    assert_eq!(answer.status.as_u16(), 204, "{:?}", answer.body);
+    let (issue, pull) = act(&server).await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    for name in ["zeta", "alpha"] {
+        ok(
+            &alice
+                .post("repos/acme/public/labels", &json!({"name": name}))
+                .await,
+            name,
+        );
+    }
+    let path = format!("repos/acme/public/issues/{}", issue["number"]);
+    let pull_path = format!("repos/acme/public/pulls/{}", pull["number"]);
+
+    // When alice gives each alpha and zeta, and carol and alice, in that order
+    for number in [&issue["number"], &pull["number"]] {
+        ok(
+            &alice
+                .call_json(
+                    Method::PATCH,
+                    &format!("repos/acme/public/issues/{number}"),
+                    &json!({"labels": ["alpha", "zeta"], "assignees": ["carol", "alice"]}),
+                )
+                .await,
+            "edit",
+        );
+    }
+
+    // Then the issue, the pull request and every issue feed event list the oldest label and
+    // the lowest user id first
+    let lists = json!([["zeta", "alpha"], ["alice", "carol"]]);
+    for read in [&path, &pull_path] {
+        let read = ok(&alice.get(read).await, read);
+        assert_eq!(
+            json!([
+                field_of(&read["labels"], "name"),
+                field_of(&read["assignees"], "login")
+            ]),
+            lists,
+            "{read}"
+        );
+    }
+    let events = feed(&GoGithub::new(&server), "repos/acme/public/events").await;
+    let changes: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "IssuesEvent" && e["payload"]["action"] != "opened")
+        .collect();
+    assert_eq!(changes.len(), 4, "{changes:?}");
+    for event in changes {
+        let p = &event["payload"];
+        assert_eq!(
+            json!([
+                field_of(&p["issue"]["labels"], "name"),
+                field_of(&p["issue"]["assignees"], "login")
+            ]),
+            lists,
+            "{p}"
+        );
+        let (list, item, field, newest) = match p["action"].as_str() {
+            Some("labeled") => ("labels", "label", "name", "alpha"),
+            Some("assigned") => ("assignees", "assignee", "login", "carol"),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            field_of(&p[list], field),
+            field_of(&p["issue"][list], field),
+            "{p}"
+        );
+        assert_eq!(p[item][field], newest, "{p}");
+    }
 }
 
 #[tokio::test]

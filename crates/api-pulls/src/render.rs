@@ -126,10 +126,14 @@ fn fill<T>(
     team: impl Fn(&hubdouble_model::Team, &Account) -> T,
 ) -> Result<(), ApiError> {
     let p = state::pull(issue)?;
-    simple.labels = issue
+    let mut labels: Vec<_> = issue
         .label_ids
         .iter()
         .filter_map(|id| tx.table::<Labels>().get(*id))
+        .collect();
+    labels.sort_unstable_by_key(|label| label.id);
+    simple.labels = labels
+        .into_iter()
         .map(|label| Label::new(urls, label, full))
         .collect();
     simple.assignees = issue
@@ -138,6 +142,7 @@ fn fill<T>(
         .filter_map(|id| user(tx, urls, *id))
         .collect();
     simple.assignee = simple.assignees.first().cloned();
+    simple.assignees.sort_unstable_by_key(|u| u.id);
     simple.requested_reviewers = p
         .requested_reviewers
         .iter()
