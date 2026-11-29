@@ -1,14 +1,13 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use hubdouble_model::{ApiError, Clock, Event, Issue, Repo, SystemClock, Timestamp};
 use hubdouble_store::{Accounts, Issues, Repos, Store, StoreBuilder, Tx, TxMut};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use serde::{Serialize, Serializer};
 
-use crate::odb::Odb;
+use crate::odb::{Networks, Odb};
 use crate::sign::WebFlow;
 use crate::{diff, events, format, history, merge, refs, tree};
 
@@ -469,7 +468,10 @@ impl GitBuilder {
     /// Registers git's tables (the refs) on the store builder.
     #[must_use]
     pub fn new(store: &mut StoreBuilder) -> GitBuilder {
-        store.register_table::<refs::Refs>().on_delete(refs::forget);
+        store
+            .register_table::<refs::Refs>()
+            .on_delete(refs::forget)
+            .register_table::<Networks>();
         GitBuilder {
             subscribers: Vec::new(),
             clock: Arc::new(SystemClock),
@@ -491,7 +493,6 @@ impl GitBuilder {
         Git {
             inner: Arc::new(Inner {
                 subscribers: self.subscribers,
-                networks: RwLock::new(HashMap::new()),
                 web_flow: WebFlow::new(),
                 clock: self.clock,
             }),
@@ -501,7 +502,6 @@ impl GitBuilder {
 
 pub(crate) struct Inner {
     subscribers: Vec<RefSubscriber>,
-    networks: RwLock<HashMap<i64, Arc<Odb>>>,
     web_flow: Result<WebFlow, GitError>,
     clock: Arc<dyn Clock>,
 }
@@ -526,21 +526,26 @@ impl Git {
         self.inner.subscribers.len()
     }
 
+    #[expect(
+        clippy::unused_self,
+        reason = "every git call reaches a network's objects through the Git handle"
+    )]
     pub(crate) fn odb(&self, tx: &Tx, repo: i64) -> Arc<Odb> {
         let root = refs::odb_key(tx, repo);
-        if let Some(odb) = self.inner.networks.read().get(&root) {
+        let networks = &tx.table::<Networks>().0;
+        if let Some(odb) = networks.read().get(&root) {
             return odb.clone();
         }
-        let mut networks = self.inner.networks.write();
-        if let Some(odb) = networks.get(&root) {
+        let mut map = networks.write();
+        if let Some(odb) = map.get(&root) {
             return odb.clone();
         }
         let odb = Arc::new(Odb::default());
-        networks.insert(root, Arc::clone(&odb));
-        drop(networks);
-        let inner = Arc::clone(&self.inner);
+        map.insert(root, Arc::clone(&odb));
+        drop(map);
+        let networks = Arc::clone(networks);
         tx.on_rollback(move || {
-            inner.networks.write().remove(&root);
+            networks.write().remove(&root);
         });
         odb
     }
@@ -586,10 +591,11 @@ impl Git {
             moved.fork_of = upstream.filter(|u| *u != fork.id);
             if moved.fork_of.is_none() {
                 let copy = Arc::new(odb.copy());
-                let replaced = self.inner.networks.write().insert(fork.id, copy);
-                let (inner, id) = (Arc::clone(&self.inner), fork.id);
+                let networks = Arc::clone(&tx.table::<Networks>().0);
+                let replaced = networks.write().insert(fork.id, copy);
+                let id = fork.id;
                 tx.on_rollback(move || {
-                    let mut networks = inner.networks.write();
+                    let mut networks = networks.write();
                     match replaced {
                         Some(replaced) => networks.insert(id, replaced),
                         None => networks.remove(&id),

@@ -753,6 +753,35 @@ fn reset_brings_the_seeded_refs_back() {
 }
 
 #[test]
+fn reset_forgets_the_objects_written_after_the_snapshot() {
+    // Given a seeded commit, and a commit written after the snapshot
+    let fx = fixture();
+    let seeded = fx.commit("main", &[write("a", "1")], "1");
+    let snapshot = fx.store.snapshot();
+    let later = fx.commit("main", &[write("a", "2")], "2");
+
+    // When the store is reset, and reset again after another write
+    fx.store.restore(&snapshot);
+    let again = fx.commit("main", &[write("a", "3")], "3");
+    fx.store.restore(&snapshot);
+
+    // Then only the seeded commit is read and resolved by its first 7 hex digits
+    let found = |id: ObjectId| {
+        fx.store
+            .view(|tx| {
+                Ok((
+                    fx.git.object(tx, REPO, id).is_ok(),
+                    fx.git.abbreviated_commit(tx, REPO, &id.to_string()[..7]),
+                ))
+            })
+            .unwrap()
+    };
+    assert_eq!(found(seeded), (true, Some(seeded)));
+    assert_eq!(found(later), (false, None));
+    assert_eq!(found(again), (false, None));
+}
+
+#[test]
 fn refs_resolve_short_names_and_list_by_prefix() {
     let fx = fixture();
     let c1 = fx.commit("main", &[write("a", "1")], "1");

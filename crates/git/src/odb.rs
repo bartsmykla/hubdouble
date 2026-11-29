@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use foldhash::fast::FixedState;
+use hubdouble_store::Table;
 use parking_lot::RwLock;
 
 use crate::contract::{Commit, EntryMode, GitError, ObjectData, ObjectId, TreeEntry};
@@ -19,6 +20,31 @@ struct StoredObject {
 }
 
 type Objects = HashMap<ObjectId, StoredObject, FixedState>;
+
+#[derive(Default)]
+pub(crate) struct Networks(pub(crate) Arc<RwLock<HashMap<i64, Arc<Odb>>>>);
+
+impl Networks {
+    fn copied(&self) -> HashMap<i64, Arc<Odb>> {
+        self.0
+            .read()
+            .iter()
+            .map(|(root, odb)| (*root, Arc::new(odb.copy())))
+            .collect()
+    }
+}
+
+impl Clone for Networks {
+    fn clone(&self) -> Networks {
+        Networks(Arc::new(RwLock::new(self.copied())))
+    }
+}
+
+impl Table for Networks {
+    fn restore(&mut self, seeded: &Networks) {
+        *self.0.write() = seeded.copied();
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Odb {
