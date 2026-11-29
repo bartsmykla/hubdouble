@@ -624,6 +624,34 @@ async fn a_repository_name_takes_at_most_100_characters() {
 }
 
 #[tokio::test]
+async fn a_repository_name_cannot_end_in_dot_wiki() {
+    // Given a name that ends in .wiki, and one that only holds it
+    let server = server().await;
+    let create =
+        |name: &str| json!({"owner": "acme", "name": name, "files": {"README.md": "# r\n"}});
+
+    // When an admin creates a repository with each and renames one to the first
+    let refused = server
+        .admin(Method::POST, "repository", Some(&create("docs.wiki")))
+        .await;
+    let created = server
+        .admin(Method::POST, "repository", Some(&create("docs.wikis")))
+        .await;
+    let renamed = server
+        .admin(
+            Method::PATCH,
+            "repos/acme/public",
+            Some(&json!({"name": "public.WIKI"})),
+        )
+        .await;
+
+    // Then GitHub's wiki suffix is refused wherever the name is set
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(created.status.is_success());
+    assert_eq!(renamed.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
 async fn a_login_takes_at_most_39_characters() {
     // Given logins of 39 and 40 characters
     let server = server().await;

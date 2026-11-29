@@ -297,12 +297,15 @@ impl Repo {
     }
 
     /// Whether GitHub takes `name` as a repository name: 1 to 100 ASCII letters, digits, `-`,
-    /// `_` and `.`, other than `.` and `..`.
+    /// `_` and `.`, other than `.` and `..`, and not ending in `.wiki`, which a wiki takes.
     #[must_use]
     pub fn valid_name(name: &str) -> bool {
         (1..=100).contains(&name.len())
             && name != "."
             && name != ".."
+            && !name
+                .get(name.len().saturating_sub(5)..)
+                .is_some_and(|end| end.eq_ignore_ascii_case(".wiki"))
             && name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
