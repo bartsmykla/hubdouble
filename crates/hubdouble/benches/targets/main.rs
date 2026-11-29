@@ -1560,7 +1560,8 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         payload: float(receiver.payload_bytes.load(Ordering::Relaxed)),
         growth_kib: peak_rss_kib()
             .zip(rss_before)
-            .map(|(peak, before)| peak.saturating_sub(before)),
+            .map(|(peak, before)| peak.saturating_sub(before))
+            .filter(|_| failures == 0),
     };
     run.rows(rows);
     rows.push(receiver.connections_row("Slow receiver"));
