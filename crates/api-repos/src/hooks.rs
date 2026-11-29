@@ -6,8 +6,8 @@ use hubdouble_admin::Registrar;
 use hubdouble_api_apps::{DeliveryLog, get_delivery, list_deliveries, redeliver_delivery};
 use hubdouble_git::{ObjectData, RefChange};
 use hubdouble_hooks::{
-    ActivityTrims, ContentType, EVENTS, Hook, HookOwner, Hooks, LastResponses, LatestPushes,
-    is_event,
+    ActivitySweeps, ActivityTrims, ContentType, EVENTS, Hook, HookOwner, Hooks, LastResponses,
+    LatestPushes, is_event,
 };
 use hubdouble_model::{AccountKind, ApiError, FieldError, Grant, Requirement, Scope};
 use hubdouble_render::Urls;
@@ -53,6 +53,7 @@ pub(crate) fn register(r: &mut Registrar<'_>) {
         .register_table::<LatestPushes>()
         .register_table::<LastResponses>()
         .register_table::<ActivityTrims>()
+        .register_table::<ActivitySweeps>()
         .on_delete(forget);
     let rest = &mut *r.rest;
     rest.handle("repos/list-webhooks", REPO_READ, list);

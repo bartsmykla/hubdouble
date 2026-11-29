@@ -7,7 +7,8 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use http::Uri;
 use http_body_util::{BodyExt, Full};
 use hubdouble_hooks::{
-    ActivityTrims, ConnectFuture, Connector, Handle, Io, LatestPushes, Options, emit,
+    ActivitySweeps, ActivityTrims, ConnectFuture, Connector, Handle, Io, LatestPushes, Options,
+    emit,
 };
 use hubdouble_model::{
     Access, Account, AccountKind, App, Event, Installation, Repo, RepositorySelection, SystemClock,
@@ -75,7 +76,9 @@ fn account(id: i64, login: &str, kind: AccountKind) -> Account {
 
 fn world() -> Store {
     let mut builder = StoreBuilder::new();
-    builder.register_table::<ActivityTrims>();
+    builder
+        .register_table::<ActivityTrims>()
+        .register_table::<ActivitySweeps>();
     let store = builder.build();
     store
         .update_quiet(|tx| {

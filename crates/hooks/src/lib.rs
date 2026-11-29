@@ -6,7 +6,7 @@ mod hook;
 mod push;
 mod runtime;
 
-pub use activity::{ActivityTrim, ActivityTrims};
+pub use activity::{ActivitySweep, ActivitySweeps, ActivityTrim, ActivityTrims};
 pub use contract::*;
 pub use delivery::{ConnectFuture, Connector, IDLE_REUSE, Io, TcpConnector};
 pub use hook::{

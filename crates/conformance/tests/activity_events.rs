@@ -1141,6 +1141,55 @@ async fn an_event_past_30_days_is_dropped_behind_a_newer_one_after_the_clock_mov
 }
 
 #[tokio::test]
+async fn an_event_past_30_days_is_dropped_behind_many_newer_ones_after_the_clock_moved_back() {
+    // Given 100 issues opened 40 days ahead, then the clock moved back and one more issue opened
+    let server = start().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let start = server.clock.now();
+    let open = async |title: &str| {
+        ok(
+            &alice
+                .post("repos/acme/public/issues", &json!({"title": title}))
+                .await,
+            "issue",
+        );
+    };
+    server.clock.set(start.plus_seconds(40 * DAY));
+    for _ in 0..100 {
+        open("Ahead").await;
+    }
+    server.clock.set(start);
+    open("Behind").await;
+    server.clock.set(start.plus_seconds(35 * DAY));
+
+    // When alice opens three more issues, when only the one behind is past 30 days
+    for _ in 0..3 {
+        open("Later").await;
+    }
+
+    // Then the store drops the event of the issue behind and keeps the 103 others
+    let kept: Vec<String> = server
+        .server
+        .services()
+        .store
+        .view(|tx| {
+            Ok(tx
+                .table::<ActivityEvents>()
+                .iter()
+                .map(|e| {
+                    e.payload["issue"]["title"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect())
+        })
+        .unwrap_or_else(|error: ApiError| panic!("{error}"));
+    assert!(!kept.iter().any(|t| t == "Behind"));
+    assert_eq!(kept.len(), 103);
+}
+
+#[tokio::test]
 async fn a_busy_repository_keeps_an_event_that_outlives_its_newer_ones_after_the_clock_moved_back()
 {
     // Given an issue opened 40 days ahead, then the clock moved back and 340 more issues opened

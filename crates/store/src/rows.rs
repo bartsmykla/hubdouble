@@ -153,6 +153,11 @@ impl<E: Entity> Rows<E> {
         self.by_id.values()
     }
 
+    /// The rows with an ID of at least `id`, in ID order.
+    pub fn since(&self, id: i64) -> impl DoubleEndedIterator<Item = &Arc<E>> {
+        self.by_id.range(id..).map(|(_, e)| e)
+    }
+
     /// The rows of one repository, in ID order.
     pub fn in_repo(&self, repo_id: i64) -> impl DoubleEndedIterator<Item = &Arc<E>> {
         self.ids_in(&self.by_repo, repo_id)

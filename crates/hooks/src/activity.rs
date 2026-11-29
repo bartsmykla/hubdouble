@@ -28,6 +28,24 @@ impl Entity for ActivityTrim {
     }
 }
 
+/// Where the expiry pass of the next event goes on: the lowest [`ActivityEvents`] ID that its
+/// round through the log has not read yet. Each event reads the next 64 IDs and starts a new
+/// round at the lowest ID once it reads fewer, so an expired event behind newer events with
+/// lower IDs leaves the log too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivitySweep {
+    pub next: i64,
+}
+
+/// The one [`ActivitySweep`]. Without the table, each event reads the 64 lowest IDs.
+pub type ActivitySweeps = Rows<ActivitySweep>;
+
+impl Entity for ActivitySweep {
+    fn id(&self) -> i64 {
+        0
+    }
+}
+
 const ISSUE_ACTIONS: [&str; 7] = [
     "opened",
     "closed",
@@ -313,16 +331,32 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
     let oldest = row
         .created_at
         .plus_seconds(-ActivityEvent::RETENTION_SECONDS);
+    let from = tx
+        .try_table::<ActivitySweeps>()
+        .and_then(|sweeps| sweeps.get(0))
+        .map_or(i64::MIN, |s| s.next);
     let mut events = tx.table_mut::<ActivityEvents>();
+    let (mut read, mut next) = (0, i64::MIN);
     let expired: Vec<i64> = events
-        .iter()
+        .since(from)
         .take(EXPIRED_EVENTS_PER_WRITE)
+        .inspect(|e| (read, next) = (read + 1, e.id.saturating_add(1)))
         .filter(|e| e.created_at < oldest)
         .map(|e| e.id)
         .collect();
     events.remove_all(expired);
     let _ = events.insert(row);
-    let count = events.count_in_repo(repo_id);
+    if tx.try_table::<ActivitySweeps>().is_some() {
+        let next = if read < EXPIRED_EVENTS_PER_WRITE {
+            i64::MIN
+        } else {
+            next
+        };
+        let _ = tx
+            .table_mut::<ActivitySweeps>()
+            .replace(ActivitySweep { next });
+    }
+    let count = tx.table::<ActivityEvents>().count_in_repo(repo_id);
     if count < TIMELINE_EVENTS + LEAST_SLACK
         || tx
             .try_table::<ActivityTrims>()
