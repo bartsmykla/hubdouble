@@ -3,10 +3,11 @@ use std::sync::Arc;
 use hubdouble_model::{
     Account, AccountKind, ApiError, Config, ManualClock, Repo, Timestamp, Visibility, node_id,
 };
-use hubdouble_store::{Accounts, Repos, Store, StoreBuilder, Table, TxMut};
+use hubdouble_store::{Accounts, Deleted, Repos, Store, StoreBuilder, Table, TxMut};
 use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
 use serde_json::{Value, json};
 
+use crate::odb::Networks;
 use crate::{
     Archive, ArchiveFormat, Commit, EntryMode, FileChange, FileStatus, Git, GitBuilder, GitError,
     ObjectData, ObjectId, ObjectKind, ReadJobs, RefChange, RefSubscriber, Signature,
@@ -750,6 +751,45 @@ fn reset_brings_the_seeded_refs_back() {
 
     assert_eq!(fx.head(REPO, "main"), Ok(c1));
     assert_eq!(fx.head(REPO, "extra"), Err(GitError::NotFound));
+}
+
+#[test]
+fn deleting_the_last_repository_of_a_network_drops_its_objects_unless_it_rolls_back() {
+    // Given a repository with no forks and a commit
+    let fx = fixture();
+    let pushed = fx
+        .commit_as(OTHER, "main", &[write("a", "1")], "1", &Signature::seed())
+        .unwrap();
+    let other = fx
+        .store
+        .view(|tx| Ok(tx.table::<Repos>().get(OTHER).cloned()))
+        .unwrap()
+        .unwrap();
+    let held = |fx: &Fx| {
+        fx.store
+            .view(|tx| Ok(tx.table::<Networks>().0.read().contains_key(&OTHER)))
+            .unwrap()
+    };
+
+    // When its deletion rolls back, and then a deletion commits
+    let failed: Result<(), ApiError> = fx.store.update(|tx| {
+        tx.delete(&Deleted::Repo(other.clone()))?;
+        Err(ApiError::internal("later step failed"))
+    });
+    let read = fx
+        .store
+        .view(|tx| Ok(fx.git.object(tx, OTHER, pushed).is_ok()))
+        .unwrap();
+    let kept = held(&fx);
+    fx.store
+        .update(|tx| tx.delete(&Deleted::Repo(other.clone())))
+        .unwrap();
+
+    // Then the rolled-back deletion keeps the objects, and the committed one lets them go
+    assert!(failed.is_err());
+    assert!(read);
+    assert!(kept);
+    assert!(!held(&fx));
 }
 
 #[test]

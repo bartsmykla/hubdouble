@@ -5,6 +5,7 @@ use hubdouble_model::ApiError;
 use hubdouble_store::{Deleted, Repos, Table, Tx, TxMut};
 
 use crate::contract::{ObjectId, Ref};
+use crate::odb::Networks;
 
 const MAX_NAME_BYTES: usize = 255;
 
@@ -37,6 +38,16 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
         Some(_) => None,
         None => tx.table::<Repos>().heir(repo.id).map(|r| r.id),
     };
+    let key = odb_key(tx, repo.id);
+    if repo.fork_of.is_none() && heir.is_none() {
+        let networks = Arc::clone(&tx.table::<Networks>().0);
+        let removed = networks.write().remove(&key);
+        if let Some(odb) = removed {
+            tx.on_rollback(move || {
+                networks.write().insert(key, odb);
+            });
+        }
+    }
     let refs = tx.table::<Refs>();
     if heir.is_none()
         && !refs.by_repo.contains_key(&repo.id)
@@ -44,7 +55,6 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
     {
         return Ok(());
     }
-    let key = odb_key(tx, repo.id);
     let mut refs = tx.table_mut::<Refs>();
     let refs = refs.get_mut();
     refs.by_repo.remove(&repo.id);
