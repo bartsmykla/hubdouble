@@ -148,13 +148,13 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let now = ctx.now();
     let state = request.event.as_deref().map(event_state).transpose()?;
     no_pending(ctx.tx(), &issue, sender)?;
-    let sha = anchors::commit(ctx.tx(), ctx.git(), &issue, request.commit_id.as_deref())?;
+    let at = anchors::commit(ctx.tx(), ctx.git(), &issue, request.commit_id.as_deref())?;
     let files = if request.comments.is_empty() {
         Vec::new()
     } else {
-        anchors::files(ctx.tx(), ctx.git(), &issue, sha)?
+        anchors::files(ctx.tx(), ctx.git(), &issue, at)?
     };
-    let sha = sha.to_string();
+    let sha = at.to_string();
     let (tx, git) = ctx.tx_mut_and_git()?;
     let id = tx.next_id();
     let review = tx
@@ -176,7 +176,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     for draft in request.comments {
         let placement = draft.anchor.locate(&files)?;
-        comments::open(tx, &post, id, &sha, draft.body, placement)?;
+        comments::open(tx, git, &post, id, at, draft.body, placement)?;
     }
     let review = if let Some(state) = state {
         publish(tx, git, &issue, &review, state, None, now)?

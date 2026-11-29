@@ -3,7 +3,7 @@ mod support;
 
 use http::{Method, StatusCode};
 use hubdouble_testkit::{GoGithub, Graphql, fixture};
-use serde_json::json;
+use serde_json::{Value, json};
 use support::{
     COMMENTS, PULL, PULLS_WRITE_TOKEN, TOKEN, api_call, assert_reactions, check, drain, field_id,
     fixture_server, graphql, head_sha, reset_feature, update_feature, webhook,
@@ -593,4 +593,55 @@ async fn changes_to_the_head_ref_move_or_outdate_line_threads() {
     let threads = &data["repository"]["pullRequest"]["reviewThreads"]["nodes"];
     assert_eq!(threads[0]["isOutdated"], true);
     assert!(threads[0]["line"].is_null());
+}
+
+#[tokio::test]
+async fn a_comment_on_an_older_commit_takes_the_later_changes_of_its_line() {
+    // Given a pull request whose head moved past its first commit with a change of line 2 of
+    // src/feature.txt and a new line above it
+    let server = fixture_server().await;
+    let client = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let first = head_sha(&server);
+    update_feature(&server, "insert\nfirst\nchanged\nlast\n");
+    let head = head_sha(&server);
+
+    // When a review comments on lines 1 and 2 of that first commit
+    let add = json!({"event": "COMMENT", "commit_id": first, "comments": [
+        {"path": "src/feature.txt", "line": 1, "body": "Kept line"},
+        {"path": "src/feature.txt", "line": 2, "body": "Changed line"}
+    ]});
+    rest!(
+        client,
+        POST,
+        format!("{PULL}/reviews"),
+        "pulls/create-review",
+        200,
+        add
+    );
+
+    // Then the comment on line 1 is on line 2 of the head, the comment on line 2 is outdated,
+    // and both keep their first line and commit
+    let comments = rest!(
+        client,
+        GET,
+        format!("{PULL}/comments"),
+        "pulls/list-review-comments",
+        200
+    );
+    let place = |c: &Value| {
+        [
+            c["line"].clone(),
+            c["original_line"].clone(),
+            c["commit_id"].clone(),
+            c["original_commit_id"].clone(),
+        ]
+    };
+    assert_eq!(
+        place(&comments[0]),
+        [json!(2), json!(1), json!(head), json!(first)]
+    );
+    assert_eq!(
+        place(&comments[1]),
+        [Value::Null, json!(2), json!(head), json!(first)]
+    );
 }

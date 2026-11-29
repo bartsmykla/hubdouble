@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_auth::Actor;
+use hubdouble_git::{Git, ObjectId};
 use hubdouble_model::{
     ApiError, Issue, Reaction, ReactionContent, ReactionSubjectKind, RepoRole, ReviewComment,
     ReviewState, ReviewThread, Timestamp, node_id,
@@ -57,25 +58,33 @@ pub struct Post<'a> {
 
 pub fn open(
     tx: &mut TxMut<'_>,
+    git: &Git,
     post: &Post<'_>,
     review_id: i64,
-    sha: &str,
+    sha: ObjectId,
     body: String,
     place: Placement,
 ) -> Result<(Arc<ReviewThread>, Arc<ReviewComment>), ApiError> {
     let ids = (tx.next_id(), tx.next_id());
-    open_with_ids(tx, post, review_id, sha, body, place, ids)
+    open_with_ids(tx, git, post, (review_id, sha), body, place, ids)
 }
 
+/// Opens the thread on `sha` and then moves it to the head of the pull request, as a push from
+/// `sha` to that head would: outdated when a later commit changed its line.
+///
+/// # Errors
+///
+/// An empty body, or a git error while it compares `sha` with the head.
 pub fn open_with_ids(
     tx: &mut TxMut<'_>,
+    git: &Git,
     post: &Post<'_>,
-    review_id: i64,
-    sha: &str,
+    (review_id, at): (i64, ObjectId),
     body: String,
     place: Placement,
     (thread_id, id): (i64, i64),
 ) -> Result<(Arc<ReviewThread>, Arc<ReviewComment>), ApiError> {
+    let sha = at.to_string();
     validate_body(&body)?;
     let thread = ReviewThread {
         id: thread_id,
@@ -106,8 +115,8 @@ pub fn open_with_ids(
         body,
         path: place.path,
         diff_hunk: place.hunk,
-        commit_id: sha.to_owned(),
-        original_commit_id: sha.to_owned(),
+        commit_id: sha.clone(),
+        original_commit_id: sha,
         line: place.line,
         original_line: place.line,
         start_line: place.start_line,
@@ -122,15 +131,18 @@ pub fn open_with_ids(
         updated_at: post.now,
         last_edited_at: None,
     };
-    let thread = tx
-        .table_mut::<ReviewThreads>()
-        .insert(thread)
+    tx.table_mut::<ReviewThreads>()
+        .insert(thread.clone())
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let comment = tx
-        .table_mut::<ReviewComments>()
+    tx.table_mut::<ReviewComments>()
         .insert(comment)
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok((thread, comment))
+    anchors::follow_head(tx, git, post.issue, &thread, at)?;
+    let thread = tx.table::<ReviewThreads>().get(thread_id).cloned();
+    let comment = tx.table::<ReviewComments>().get(id).cloned();
+    thread
+        .zip(comment)
+        .ok_or_else(|| ApiError::internal("the new review thread is missing"))
 }
 
 pub fn visible(tx: &Tx, viewer: Option<i64>, comment: &ReviewComment) -> bool {
@@ -310,15 +322,14 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     })?;
     let sha = anchors::commit(ctx.tx(), ctx.git(), &issue, Some(commit_id))?;
     let files = anchors::files(ctx.tx(), ctx.git(), &issue, sha)?;
-    let sha = sha.to_string();
     let anchor = request
         .anchor
         .ok_or_else(|| invalid("PullRequestReviewComment", "path", "The path is required"))?;
     let place = anchor.locate(&files)?;
     let post = new_post(ctx, &issue)?;
-    let tx = ctx.tx_mut()?;
-    let review_id = comment_review(tx, &post, sha.clone())?;
-    let (_, comment) = open(tx, &post, review_id, &sha, request.body, place)?;
+    let (tx, git) = ctx.tx_mut_and_git()?;
+    let review_id = comment_review(tx, &post, sha.to_string())?;
+    let (_, comment) = open(tx, git, &post, review_id, sha, request.body, place)?;
     events::comment(tx, &issue, post.sender, &comment, "created", None)?;
     created(ctx, &comment)
 }

@@ -214,27 +214,61 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
     else {
         return Ok(());
     };
-    let new_sha = new.to_string();
     let threads: Vec<_> = tx
         .table::<ReviewThreads>()
         .iter()
-        .filter(|thread| {
-            thread.issue_id == issue
-                && !thread.is_outdated
-                && thread.subject_type == SubjectType::Line
-                && thread.diff_side == Side::Right
-        })
-        .cloned()
+        .filter(|thread| thread.issue_id == issue && follows_head(thread))
+        .map(|thread| ReviewThread::clone(thread))
         .collect();
+    move_threads(tx, git, change.repo_id, &threads, (old, new), change.forced)
+}
+
+fn follows_head(thread: &ReviewThread) -> bool {
+    !thread.is_outdated
+        && thread.subject_type == SubjectType::Line
+        && thread.diff_side == Side::Right
+}
+
+pub(crate) fn follow_head(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    issue: &Issue,
+    thread: &ReviewThread,
+    at: ObjectId,
+) -> Result<(), ApiError> {
+    let head: ObjectId = pull_fields(issue)?.head.sha.parse()?;
+    if at == head || !follows_head(thread) {
+        return Ok(());
+    }
+    let forced = !git.is_ancestor(tx, issue.repo_id, at, head)?;
+    move_threads(
+        tx,
+        git,
+        issue.repo_id,
+        std::slice::from_ref(thread),
+        (at, head),
+        forced,
+    )
+}
+
+fn move_threads(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    repo: i64,
+    threads: &[ReviewThread],
+    (old, new): (ObjectId, ObjectId),
+    forced: bool,
+) -> Result<(), ApiError> {
     if threads.is_empty() {
         return Ok(());
     }
-    let changed = git.commit_files(tx, change.repo_id, Some(old), new)?;
+    let new_sha = new.to_string();
+    let changed = git.commit_files(tx, repo, Some(old), new)?;
     for thread in threads {
         if let Some(file) = changed.iter().find(|file| {
             file.path == thread.path || file.previous_path.as_ref() == Some(&thread.path)
         }) {
-            update_thread(tx, &thread, &new_sha, file, change.forced)?;
+            update_thread(tx, thread, &new_sha, file, forced)?;
         }
     }
     Ok(())

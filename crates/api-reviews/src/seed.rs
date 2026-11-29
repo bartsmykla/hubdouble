@@ -113,7 +113,6 @@ fn thread(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
         .ok_or_else(ApiError::not_found)?;
     let sha = anchors::commit(&ctx.tx, ctx.git, &issue, review.commit_id.as_deref())?;
     let files = anchors::files(&ctx.tx, ctx.git, &issue, sha)?;
-    let sha = sha.to_string();
     let placement = seed.comment.draft.anchor.locate(&files)?;
     let ids = (
         seed.id.unwrap_or_else(|| ctx.tx.next_id()),
@@ -127,9 +126,9 @@ fn thread(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
     };
     let (_, comment) = comments::open_with_ids(
         &mut ctx.tx,
+        ctx.git,
         &post,
-        review.id,
-        &sha,
+        (review.id, sha),
         seed.comment.draft.body,
         placement,
         ids,
