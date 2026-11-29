@@ -176,7 +176,14 @@ fn login_len(s: &str) -> usize {
             break;
         }
     }
-    len
+    let shortcode = s[len..].strip_prefix('_').map_or(0, |rest| {
+        rest.bytes().take_while(u8::is_ascii_alphanumeric).count()
+    });
+    if len > 0 && (3..=8).contains(&shortcode) {
+        len + 1 + shortcode
+    } else {
+        len
+    }
 }
 
 impl<L: Lookup> Linker<'_, L> {

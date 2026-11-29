@@ -8,7 +8,7 @@ struct Fixed;
 impl Lookup for Fixed {
     fn account(&self, login: &str) -> Option<Mentioned> {
         match login {
-            "alice" => Some(Mentioned {
+            "alice" | "mona-cat_octo" => Some(Mentioned {
                 organization: false,
             }),
             "acme" => Some(Mentioned { organization: true }),
@@ -359,6 +359,10 @@ fn mentions_issues_and_commits_link_as_github_links_them() {
             mention("alice", false),
             mention("acme", true)
         )
+    );
+    assert_eq!(
+        html("@mona-cat_octo and @alice_octo"),
+        format!("<p>{} and @alice_octo</p>", mention("mona-cat_octo", false))
     );
     assert_eq!(
         html("[@alice](https://github.com/alice)"),
