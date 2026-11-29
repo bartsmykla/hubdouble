@@ -44,6 +44,19 @@ fn insert_account(ctx: &mut SeedCtx<'_>, a: Account) -> Result<(), ApiError> {
             a.id, a.login
         )));
     }
+    let valid = match a.kind {
+        AccountKind::Bot => a
+            .login
+            .strip_suffix("[bot]")
+            .is_some_and(Account::valid_login),
+        _ => Account::valid_login(&a.login),
+    };
+    if !valid {
+        return Err(ApiError::unprocessable(format!(
+            "{} is not a valid login",
+            a.login
+        )));
+    }
     ctx.tx.table_mut::<Accounts>().insert(a)?;
     Ok(())
 }
@@ -176,9 +189,6 @@ pub(crate) fn user_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(
             )));
         }
     };
-    if s.login.is_empty() {
-        return Err(ApiError::unprocessable("login is empty"));
-    }
     let id = account_id(ctx, s.id);
     let prefix = if kind == AccountKind::Bot {
         node_id::BOT

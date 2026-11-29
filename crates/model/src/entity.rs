@@ -172,6 +172,16 @@ impl Account {
     pub fn is_ghost(id: i64, login: &str) -> bool {
         id == GHOST_ID || login.eq_ignore_ascii_case("ghost")
     }
+
+    /// Whether GitHub takes `login` as the login of a user or an organization: 1 to 39 ASCII
+    /// letters, digits and `-`.
+    #[must_use]
+    pub fn valid_login(login: &str) -> bool {
+        (1..=39).contains(&login.len())
+            && login
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }
 }
 
 /// A user's membership of an organization.

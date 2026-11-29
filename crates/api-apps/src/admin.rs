@@ -324,12 +324,7 @@ fn rename_target(
     now: Timestamp,
     input: Rename,
 ) -> Result<Value, ApiError> {
-    if input.login.is_empty()
-        || !input
-            .login
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
+    if !Account::valid_login(&input.login) {
         return Err(ApiError::unprocessable("Invalid account login"));
     }
     let login = param(params, "login")?;

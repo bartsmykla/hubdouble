@@ -624,6 +624,48 @@ async fn a_repository_name_takes_at_most_100_characters() {
 }
 
 #[tokio::test]
+async fn a_login_takes_at_most_39_characters() {
+    // Given logins of 39 and 40 characters
+    let server = server().await;
+    let (fits, over) = ("a".repeat(39), "b".repeat(40));
+
+    // When an admin creates a user with each, an organization with the longer, and renames alice
+    let account = |login: &str| json!({"login": login});
+    let created = server
+        .admin(Method::POST, "user", Some(&account(&fits)))
+        .await;
+    let refused_user = server
+        .admin(Method::POST, "user", Some(&account(&over)))
+        .await;
+    let refused_org = server
+        .admin(Method::POST, "org", Some(&account(&over)))
+        .await;
+    let renamed = server
+        .admin(
+            Method::PATCH,
+            "installation-target/alice",
+            Some(&json!({"login": over})),
+        )
+        .await;
+
+    // Then only the login within GitHub's 39 characters is taken
+    assert!(created.status.is_success());
+    assert_eq!(refused_user.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused_org.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(renamed.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let client = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    assert_eq!(
+        client.get(&format!("users/{fits}")).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        client.get(&format!("users/{over}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(client.get("users/alice").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn graphql_follows_renames_unless_asked_not_to() {
     let server = server().await;
     let graphql = Graphql::new(GoGithub::new(&server).with_token(ALICE_TOKEN));
