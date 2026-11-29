@@ -375,9 +375,17 @@ fn reviewed(tx: &Tx, review: Review, i: &Issue, p: &Pull) -> bool {
 }
 
 fn comments(tx: &Tx, i: &Issue) -> i64 {
+    let reviews = tx.table::<Reviews>();
     let n = tx.table::<IssueComments>().children(i.id).count()
-        + tx.table::<ReviewComments>().children(i.id).count()
-        + tx.table::<Reviews>()
+        + tx.table::<ReviewComments>()
+            .children(i.id)
+            .filter(|c| {
+                c.review_id
+                    .and_then(|id| reviews.get(id))
+                    .is_none_or(|r| r.state != ReviewState::Pending)
+            })
+            .count()
+        + reviews
             .children(i.id)
             .filter(|r| r.state != ReviewState::Pending && !r.body.is_empty())
             .count();

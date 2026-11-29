@@ -478,6 +478,36 @@ async fn reviews_with_a_body_count_as_comments_and_comment_reactions_do_not() {
 }
 
 #[tokio::test]
+async fn a_comment_of_a_pending_review_counts_only_after_the_review_is_submitted() {
+    let server = server().await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let bob = GoGithub::new(&server).with_token(BOB_TOKEN);
+
+    // Given
+    let review = created(
+        &bob.post(
+            "repos/acme/public/pulls/1/reviews",
+            &json!({"comments": [{"path": "src/feature.txt", "line": 1, "body": "Draft"}]}),
+        )
+        .await,
+    );
+
+    // When
+    let pending = numbers(&alice, "comments:>0").await;
+    created(
+        &bob.post(
+            &format!("repos/acme/public/pulls/1/reviews/{}/events", review["id"]),
+            &json!({"event": "COMMENT"}),
+        )
+        .await,
+    );
+    let submitted = numbers(&alice, "comments:>0").await;
+
+    // Then
+    assert_eq!((pending, submitted), (vec![], vec![1]));
+}
+
+#[tokio::test]
 async fn a_linked_qualifier_counts_only_links_to_a_repository_the_searcher_can_read() {
     // Given acme enforces SSO, an issue and a pull in acme/public, and a pull and an issue in
     // acme/private that close them across the two repositories
