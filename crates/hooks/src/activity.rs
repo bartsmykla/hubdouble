@@ -1,7 +1,8 @@
 use hubdouble_model::{AccountKind, Event, Timestamp};
 use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, Counters, Repos, Sequence, TxMut};
-use pulldown_cmark::{Event as Markdown, Options, Parser, html};
 use serde_json::{Map, Value, json};
+
+use crate::short_description::short_description_html;
 
 const EXPIRED_EVENTS_PER_WRITE: usize = 64;
 
@@ -52,9 +53,6 @@ const REVIEW_COMMENT_FIELDS: [&str; 20] = [
     "reactions",
     "subject_type",
 ];
-
-const SHORT_DESCRIPTION_CHARS: usize = 200;
-const SHORT_DESCRIPTION_KEPT_CHARS: usize = 197;
 
 fn kind(e: &Event) -> Option<&'static str> {
     let action = e.action.unwrap_or_default();
@@ -157,62 +155,6 @@ fn only(subject: Option<&Value>, fields: &[&str]) -> Map<String, Value> {
     subject
         .and_then(Value::as_object)
         .map_or_else(Map::new, |s| pick(s, fields))
-}
-
-fn markdown_chars(event: &Markdown<'_>) -> usize {
-    match event {
-        Markdown::Text(text) | Markdown::Code(text) => text.chars().count(),
-        Markdown::SoftBreak | Markdown::HardBreak => 1,
-        _ => 0,
-    }
-}
-
-fn short_description_html(body: &str) -> (String, bool) {
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let events: Vec<Markdown<'_>> = Parser::new_ext(body, options)
-        .map(|e| match e {
-            Markdown::SoftBreak => Markdown::HardBreak,
-            e => e,
-        })
-        .collect();
-    let truncated = events.iter().map(markdown_chars).sum::<usize>() > SHORT_DESCRIPTION_CHARS;
-    let mut shown = Vec::with_capacity(events.len());
-    let mut open = Vec::new();
-    let mut left = SHORT_DESCRIPTION_KEPT_CHARS;
-    for event in events {
-        let chars = markdown_chars(&event);
-        if truncated && chars > left {
-            let cut = match &event {
-                Markdown::Text(text) | Markdown::Code(text) => {
-                    text.chars().take(left).collect::<String>()
-                }
-                _ => String::new(),
-            };
-            let end = format!("{cut}…").into();
-            shown.push(match event {
-                Markdown::Code(_) => Markdown::Code(end),
-                _ => Markdown::Text(end),
-            });
-            shown.extend(open.drain(..).rev().map(Markdown::End));
-            break;
-        }
-        left = left.saturating_sub(chars);
-        match &event {
-            Markdown::Start(tag) => open.push(tag.to_end()),
-            Markdown::End(_) => {
-                open.pop();
-            }
-            _ => {}
-        }
-        shown.push(event);
-    }
-    let mut out = String::new();
-    html::push_html(&mut out, shown.into_iter());
-    (
-        out.trim_end_matches('\n').replace("<br />", "<br>"),
-        truncated,
-    )
 }
 
 fn release(webhook: Option<&Value>) -> Value {
@@ -621,40 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn a_release_gets_githubs_short_description_of_its_body() {
-        // Given release bodies of every length GitHub treats differently
-        let long_word = "a".repeat(250);
-        let long_lines = format!("{}\n{}", "b".repeat(100), "c".repeat(150));
-        let cases = [
-            ("", ("", false)),
-            (
-                "Fixes **one** bug.",
-                ("<p>Fixes <strong>one</strong> bug.</p>", false),
-            ),
-            ("one\ntwo", ("<p>one<br>\ntwo</p>", false)),
-        ];
-
-        // When each becomes a short description
-        // Then a body of up to 200 visible characters renders whole, and a longer one keeps
-        // its first 197 visible characters, a line break counting as one, then an ellipsis
-        for (body, (html, truncated)) in cases {
-            assert_eq!(
-                short_description_html(body),
-                (html.to_owned(), truncated),
-                "{body}"
-            );
-        }
-        assert_eq!(
-            short_description_html(&long_word),
-            (format!("<p>{}…</p>", "a".repeat(197)), true)
-        );
-        assert_eq!(
-            short_description_html(&long_lines),
-            (
-                format!("<p>{}<br>\n{}…</p>", "b".repeat(100), "c".repeat(96)),
-                true
-            )
-        );
+    fn a_release_gets_the_short_description_of_its_body() {
         let release = event(
             "release",
             Some("published"),
