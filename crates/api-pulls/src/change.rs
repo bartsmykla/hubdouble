@@ -352,6 +352,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     if edited.rebased {
         timeline::record(tx, &issue, who, StateKind::BaseRefChanged)?;
+        state::base_changed(tx, git, &issue, author)?;
         mergeability::start(tx, git, &issue, author)?;
     }
     if let Some(refusal) = edited.refusal {
@@ -800,6 +801,7 @@ fn delete_head(
     git.update_ref(tx, head_repo, who.0, &name, Some(tip), None, true)?;
     for (dependent, from) in retargeted {
         timeline::record(tx, &dependent, who, StateKind::BaseRefChanged)?;
+        state::base_changed(tx, git, &dependent, who.0)?;
         mergeability::start(tx, git, &dependent, who.0)?;
         events::emit(
             tx,

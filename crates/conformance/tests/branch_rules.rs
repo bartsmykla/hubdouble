@@ -632,8 +632,10 @@ async fn dismissals(client: &GoGithub, number: u64) -> Vec<Value> {
 
 #[tokio::test]
 async fn a_base_change_that_adds_changes_dismisses_stale_approvals() {
-    // Given a feature of two commits, a first branch at its first commit, and bob's approval
-    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    // Given a feature of two commits, a first branch at its first commit, bob's approval, and
+    // test merges that wait for reads, so that a base change finds no new test merge
+    let rules = ruleset("~ALL", &json!([]), &json!([reviews_rule(0, true, false)]));
+    let server = server_with_pull(&[rules]).await;
     let alice = client(&server, ALICE_TOKEN);
     let bob = client(&server, BOB_TOKEN);
     branch_at(&server, "first", branch_tip(&alice, "feature").await);

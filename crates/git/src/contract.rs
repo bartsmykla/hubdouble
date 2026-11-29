@@ -709,6 +709,38 @@ impl Git {
         Ok(())
     }
 
+    /// Runs the ref subscribers for `name` at its current value, as a change by `sender` from
+    /// that value to itself, without writing the ref or sending a `push` event: for a change of
+    /// what the ref stands for, such as a new base of the pull request of `refs/pull/{n}/head`.
+    /// A missing ref runs nothing.
+    ///
+    /// # Errors
+    ///
+    /// The error of a subscriber, as [`GitError::Rejected`].
+    pub fn announce(
+        &self,
+        tx: &mut TxMut<'_>,
+        repo: i64,
+        sender: i64,
+        name: &str,
+    ) -> Result<(), GitError> {
+        let Some(current) = refs::get(tx, repo, name) else {
+            return Ok(());
+        };
+        let change = RefChange {
+            repo_id: repo,
+            sender,
+            name: name.to_owned(),
+            old: Some(current),
+            new: Some(current),
+            forced: false,
+        };
+        for subscriber in &self.inner.subscribers {
+            subscriber(tx, self, &change).map_err(GitError::Rejected)?;
+        }
+        Ok(())
+    }
+
     /// The `push` event that `change` delivers, without moving any ref; `None` for a ref that
     /// is neither a branch nor a tag.
     ///

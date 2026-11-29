@@ -198,6 +198,9 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
     else {
         return Ok(());
     };
+    if old == new {
+        return Ok(());
+    }
     let Some(issue) = tx
         .table::<Issues>()
         .by_number(change.repo_id, number)

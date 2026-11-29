@@ -122,6 +122,16 @@ pub fn sync_refs(tx: &mut TxMut<'_>, git: &Git, issue: &Issue) -> Result<(), Api
     sync_refs_by(tx, git, issue, issue.user_id)
 }
 
+pub(crate) fn base_changed(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    issue: &Issue,
+    sender: i64,
+) -> Result<(), ApiError> {
+    let head = format!("refs/pull/{}/head", issue.number);
+    Ok(git.announce(tx, issue.repo_id, sender, &head)?)
+}
+
 pub(crate) fn sync_reopened(
     tx: &mut TxMut<'_>,
     git: &Git,

@@ -89,25 +89,14 @@ pub(crate) fn ref_changed(
         }
         return Ok(());
     }
-    let Some(issue) = change
-        .name
-        .strip_prefix("refs/pull/")
-        .and_then(|rest| rest.split_once('/'))
-        .and_then(|(n, _)| n.parse().ok())
+    let Some(issue) = pull_head(&change.name)
         .and_then(|n| tx.table::<Issues>().by_number(change.repo_id, n))
         .cloned()
     else {
         return Ok(());
     };
-    let p = pull(&issue)?;
-    if pull_head(&change.name).is_some() {
-        let now = (live_base(tx, git, p)?, new);
-        dismiss_stale(tx, git, &issue, change.sender, now)?;
-    } else if change.name.ends_with("/merge") {
-        let now = (live_base(tx, git, p)?, p.head.sha.parse()?);
-        dismiss_stale(tx, git, &issue, change.sender, now)?;
-    }
-    Ok(())
+    let now = (live_base(tx, git, pull(&issue)?)?, new);
+    dismiss_stale(tx, git, &issue, change.sender, now)
 }
 
 fn pull(issue: &Issue) -> Result<&Pull, ApiError> {
