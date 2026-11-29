@@ -225,6 +225,11 @@ impl<E: Entity> Rows<E> {
 
     fn raw_replace(&mut self, e: Arc<E>) -> Option<Arc<E>> {
         let old = self.raw_remove(e.id());
+        self.raw_insert(e);
+        old
+    }
+
+    fn raw_insert(&mut self, e: Arc<E>) {
         let id = e.id();
         for node in [e.node_id(), e.alt_node_id()].into_iter().flatten() {
             self.by_node.insert(node.into(), id);
@@ -245,7 +250,6 @@ impl<E: Entity> Rows<E> {
             self.by_key.insert(k, id);
         }
         self.by_id.insert(id, e);
-        old
     }
 
     fn raw_remove(&mut self, id: i64) -> Option<Arc<E>> {
@@ -290,7 +294,7 @@ impl<E: Entity> TableMut<'_, Rows<E>> {
     pub fn insert(&mut self, e: impl Into<Arc<E>>) -> Result<Arc<E>, Taken> {
         let e = e.into();
         self.table.check_free(&e, false)?;
-        self.table.raw_replace(e.clone());
+        self.table.raw_insert(e.clone());
         let id = e.id();
         self.record(move |t| {
             t.raw_remove(id);
@@ -352,8 +356,16 @@ impl<E: Entity> TableMut<'_, Rows<E>> {
 
     /// Removes the rows with these IDs; an unknown ID is skipped.
     pub fn remove_all(&mut self, ids: impl IntoIterator<Item = i64>) {
-        for id in ids {
-            self.remove(id);
+        let removed: Vec<Arc<E>> = ids
+            .into_iter()
+            .filter_map(|id| self.table.raw_remove(id))
+            .collect();
+        if !removed.is_empty() {
+            self.record(move |t| {
+                for e in removed {
+                    t.raw_insert(e);
+                }
+            });
         }
     }
 }
