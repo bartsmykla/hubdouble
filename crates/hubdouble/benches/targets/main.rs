@@ -52,6 +52,8 @@ const MIB: f64 = 1024.0 * 1024.0;
 const RSS_GROWTH_MIB: f64 = MEMORY_LIMIT_MIB - IDLE_RSS_MB * 1e6 / MIB;
 const FAST_EVENTS: usize = 50_000;
 const FAST_BATCH: usize = 1_000;
+const RELEASE_BODY_CHARS: usize = 125_000;
+const RELEASE_ROUNDS: usize = 5;
 const TEAMS: usize = 100;
 const CALIBRATION_ROUNDS: usize = 5;
 const CALIBRATION_ITERATIONS: usize = 200;
@@ -1060,7 +1062,7 @@ fn in_process(dir: &Path, rows: &mut Vec<Row>) {
     running.runtime.shutdown_background();
 
     client_runtime.shutdown_background();
-    for load in ["slow", "fast"] {
+    for load in ["slow", "fast", "release"] {
         memory_rows(load, rows);
     }
 }
@@ -1321,10 +1323,10 @@ fn memory_rows_child(load: &str, file: &Path) -> ExitCode {
     let dir = TempDir::new_in(TMP).unwrap_or_else(|e| fail("make a temporary directory", e));
     let client_runtime = runtime(4);
     let mut rows = Vec::new();
-    if load == "slow" {
-        slow_receiver(dir.path(), &client_runtime, &mut rows);
-    } else {
-        fast_receiver(dir.path(), &client_runtime, &mut rows);
+    match load {
+        "slow" => slow_receiver(dir.path(), &client_runtime, &mut rows),
+        "release" => release_bodies(dir.path(), &client_runtime, &mut rows),
+        _ => fast_receiver(dir.path(), &client_runtime, &mut rows),
     }
     client_runtime.shutdown_background();
     let json = json!({"rows": rows.iter().map(Row::json).collect::<Vec<_>>()});
@@ -1721,6 +1723,103 @@ fn fast_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         Goal::Above(float(FAST_EVENTS - 1)),
     ));
     rows.push(receiver.connections_row("Fast receiver"));
+    running.runtime.shutdown_background();
+    receiver.runtime.shutdown_background();
+}
+
+fn filled(head: &str, unit: &str) -> String {
+    let mut body = head.to_owned();
+    while body.len() + unit.len() <= RELEASE_BODY_CHARS {
+        body.push_str(unit);
+    }
+    body
+}
+
+fn large_release_bodies() -> Vec<String> {
+    let wide = format!("{}|\n{}|\n", "|a".repeat(400), "|-".repeat(400));
+    let (mut references, mut notes) = (String::new(), String::new());
+    for i in 0.. {
+        let reference = format!("[^{i}]");
+        let note = format!(
+            "[^{i}]: {}|\n    {}|\n{}\n",
+            "|a".repeat(100),
+            "|-".repeat(100),
+            "    a\n".repeat(5)
+        );
+        if references.len() + notes.len() + reference.len() + note.len() + 2 > RELEASE_BODY_CHARS {
+            break;
+        }
+        references.push_str(&reference);
+        notes.push_str(&note);
+    }
+    vec![
+        filled(&wide, "a\n"),
+        filled(
+            &format!("[^1]: x\n\n{wide}"),
+            &format!("{}|\n", "|[^1]".repeat(400)),
+        ),
+        format!("{references}\n\n{notes}"),
+        filled("", "a\n"),
+    ]
+}
+
+fn release_bodies(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
+    let receiver = Receiver::start(Duration::ZERO);
+    let running = start_server(&bench_seed(), &receiver.url, dir, "release-seed.json");
+    let addr = running.addr;
+    let bodies = large_release_bodies();
+    let rss_before = rss_kib(std::process::id());
+    let (peak_rss, failures) = client_runtime.block_on(async {
+        let mut client = Client::connect(addr, &Config::default().admin_token).await;
+        let done = Arc::new(AtomicUsize::new(0));
+        let monitor = {
+            let done = done.clone();
+            tokio::spawn(async move {
+                let mut rss = Some(0u64);
+                while done.load(Ordering::Relaxed) == 0 {
+                    rss = rss.zip(rss_kib(std::process::id())).map(|(a, b)| a.max(b));
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                rss
+            })
+        };
+        let mut failures = 0usize;
+        for round in 0..RELEASE_ROUNDS {
+            for (k, body) in bodies.iter().enumerate() {
+                let release = json!({"repository": "acme/public", "author": "alice",
+                                     "tag_name": format!("v9.{round}.{k}"), "body": body});
+                let answer = client
+                    .call(
+                        Method::POST,
+                        "/_hubdouble/release",
+                        Some(Bytes::from(release.to_string())),
+                    )
+                    .await;
+                if !answer.status.is_success() {
+                    if failures == 0 {
+                        eprintln!(
+                            "release: {} {}",
+                            answer.status,
+                            String::from_utf8_lossy(&answer.body)
+                        );
+                    }
+                    failures += 1;
+                }
+            }
+        }
+        done.store(1, Ordering::Relaxed);
+        (monitor.await.ok().flatten(), failures)
+    });
+    let growth_kib = peak_rss
+        .zip(rss_before)
+        .map(|(peak, before)| peak.saturating_sub(before));
+    let created = RELEASE_ROUNDS * bodies.len() - failures;
+    rows.push(
+        rss_row("Large release bodies: process RSS growth", growth_kib).note(format!(
+            "{created} published releases of {RELEASE_BODY_CHARS} characters, \
+             {failures} failed, each rendered for its webhook payload"
+        )),
+    );
     running.runtime.shutdown_background();
     receiver.runtime.shutdown_background();
 }
