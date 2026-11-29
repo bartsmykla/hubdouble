@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use http::{Method, StatusCode};
+use http::header::ACCEPT;
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use hubdouble_model::{Timestamp, Token, TokenKind};
 use hubdouble_store::{Accounts, Tokens};
 use hubdouble_testkit::fixture::{self, ALICE_TOKEN, PUBLIC_REPO_ID};
@@ -369,6 +370,42 @@ async fn an_anonymous_caller_of_an_operation_that_needs_sign_in_gets_401_whateve
     ] {
         let answer = anonymous.get(&path).await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_anonymous_caller_must_sign_in_before_an_unsupported_accept_is_refused() {
+    let server = server().await;
+    let anonymous = GoGithub::new(&server);
+    let mut html = HeaderMap::new();
+    html.insert(ACCEPT, HeaderValue::from_static("text/html"));
+
+    // When an anonymous caller asks for HTML from hooks and teams, which need a sign-in, and
+    // from issues, which GitHub serves publicly
+    let mut answers = Vec::new();
+    for path in [
+        "repos/acme/public/hooks",
+        "repos/nobody/nothing/hooks",
+        "orgs/acme/teams",
+        "repos/acme/public/issues",
+        "repos/nobody/nothing/issues",
+    ] {
+        answers.push((
+            path,
+            anonymous
+                .call_headers(Method::GET, path, html.clone())
+                .await,
+        ));
+    }
+
+    // Then the routes that need a sign-in answer 401 and the public reads 415, as GitHub does
+    for (path, answer) in &answers {
+        let want = if path.ends_with("/issues") {
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        assert_eq!(answer.status, want, "{path}");
     }
 }
 

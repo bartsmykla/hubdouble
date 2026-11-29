@@ -269,8 +269,11 @@ pub fn api_path(path: &str) -> &str {
 ///   authenticated `GET` whose `If-Match` or `If-Unmodified-Since` fails (2026-11-25, RFC 9110
 ///   section 13.1). To such an `Accept` only `415` passes, or the `401` of the credentials and
 ///   sign-in checks that come before it: a request with credentials, or an anonymous write or
-///   read of a `/user`, `/app` or `/installation` route or of one whose docs require a JWT
-///   (plan section 4.7). A `415` to any other `Accept` fails.
+///   read of a `/user`, `/app` or `/installation` route, of one whose docs require a JWT
+///   (plan section 4.7), or of one that `docs/inventory/rest-permissions.tsv` marks neither
+///   `public_read` nor `permissionless` (GET reads of 2026-11-29: the hooks of a public and of a
+///   missing repository and the teams of an organization answer `401`, their issues `415`). A
+///   `415` to any other `Accept` fails.
 /// - Every error body has `message`, `documentation_url` and `status` as text, and on a `422`
 ///   each of `errors` has `resource`, `code`, and `field` unless the code is `custom` (plan
 ///   section 4.7, the troubleshooting page's "Validation failed").
@@ -616,6 +619,23 @@ fn check_operation(
     }
 }
 
+static SIGNED_IN_READS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut lines = include_str!("../../../docs/inventory/rest-permissions.tsv").lines();
+    let header: Vec<&str> = lines.next().unwrap_or_default().split('\t').collect();
+    let column = |name| header.iter().position(|h| *h == name);
+    let (Some(public), Some(permissionless)) = (column("public_read"), column("permissionless"))
+    else {
+        return Vec::new();
+    };
+    lines
+        .filter_map(|line| {
+            let cells: Vec<&str> = line.split('\t').collect();
+            let no = |at: usize| cells.get(at) == Some(&"no");
+            (no(public) && no(permissionless)).then(|| cells[0])
+        })
+        .collect()
+});
+
 fn needs_sign_in(method: &str, op: &Operation) -> bool {
     let under = |root: &str| {
         op.template
@@ -632,6 +652,7 @@ fn needs_sign_in(method: &str, op: &Operation) -> bool {
         || under("/app")
         || under("/installation")
         || jwt
+        || SIGNED_IN_READS.contains(&op.id)
 }
 
 fn unsupported_accept(id: &str, asked: &str) -> bool {
@@ -1979,20 +2000,24 @@ mod tests {
             assert_eq!(bad, Ok(()), "{accept} 401");
         }
         // When an anonymous read answers 401 to the Accept GitHub refuses, on a public
-        // repository, on a user by ID, on the authenticated user, on an App route and on an
-        // installation route
+        // repository, its issues, a user by ID, the authenticated user, an App route, an
+        // installation route, the repository's hooks and an organization's teams
         let required = br#"{"message":"Requires authentication","documentation_url":"https://docs.github.com/rest","status":"401"}"#;
         let anonymous = |path| exchange_with(path, 401, html, None, required);
         // Then only the routes that need a sign-in before the 415 take it
         assert!(anonymous("/repos/o/r").is_err());
+        assert!(anonymous("/repos/o/r/issues").is_err());
         assert!(anonymous("/user/1").is_err());
         assert_eq!(anonymous("/user"), Ok(()));
         assert_eq!(anonymous("/orgs/o/installation"), Ok(()));
         assert_eq!(anonymous("/installation/repositories"), Ok(()));
+        assert_eq!(anonymous("/repos/o/r/hooks"), Ok(()));
+        assert_eq!(anonymous("/orgs/o/teams"), Ok(()));
         // When one of those routes answers an anonymous caller 415 instead
         let unsupported = br#"{"message":"m","documentation_url":"https://docs.github.com/v3/media","status":"415"}"#;
         // Then the checker refuses it, and a signed-in caller takes the 415
         assert!(exchange_with("/user", 415, html, None, unsupported).is_err());
+        assert!(exchange_with("/repos/o/r/hooks", 415, html, None, unsupported).is_err());
         assert_eq!(
             exchange_with("/user", 415, html, Some("token t"), unsupported),
             Ok(())

@@ -300,14 +300,10 @@ impl Inner {
         if let Some(unsupported) = unsupported_accept(r.headers, served) {
             if matches!(actor, Actor::Anonymous) && !r.entry.authenticates {
                 let requirement = &r.entry.requirement;
-                if matches!(
-                    requirement.scope,
-                    Scope::User | Scope::App | Scope::Installation
-                ) {
+                if requirement.scope == Scope::App {
                     hubdouble_auth::authorize(tx, &actor, requirement, Target::None)?;
-                } else if *r.method != Method::GET && *r.method != Method::HEAD {
-                    return Err(ApiError::new(401, "Requires authentication"));
                 }
+                hubdouble_auth::require_signed_in(&actor, requirement, r.entry.public_read)?;
             }
             return Err(unsupported);
         }
