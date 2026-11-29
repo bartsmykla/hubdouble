@@ -112,6 +112,10 @@ impl Answer {
     }
 }
 
+fn graphql_failed(body: &Value) -> bool {
+    body.get("errors").is_some() || !body.get("data").is_some_and(Value::is_object)
+}
+
 impl Client {
     async fn connect(addr: SocketAddr, token: &str) -> Client {
         let stream = TcpStream::connect(addr)
@@ -185,7 +189,7 @@ impl Client {
                 Some(json!({"query": query, "variables": variables})),
             )
             .await;
-        assert!(body.get("errors").is_none(), "{query}: {body}");
+        assert!(!graphql_failed(&body), "{query}: {body}");
         body["data"].clone()
     }
 }
@@ -793,7 +797,7 @@ async fn measure_doc(
         let check = i == 0 || !matches!(vars, Vars::Fixed(_));
         if check {
             let value = answer.json();
-            if answer.status != StatusCode::OK || value.get("errors").is_some() {
+            if answer.status != StatusCode::OK || graphql_failed(&value) {
                 return Err(format!("{}: {value}", answer.status));
             }
             if doc.name == "closingIssues" {
@@ -1172,7 +1176,7 @@ async fn first_reads(client: &mut Client, doc: &mut Doc) -> Result<Vec<Duration>
         let pushed = client
             .call(Method::POST, "/graphql", Some(Bytes::from(body)))
             .await;
-        if pushed.status != StatusCode::OK || pushed.json().get("errors").is_some() {
+        if pushed.status != StatusCode::OK || graphql_failed(&pushed.json()) {
             return Err(format!("{}: {}", pushed.status, pushed.json()));
         }
         let path = format!("/repos/acme/public/pulls/{}", i % PUSH_PULLS + 1);
@@ -1403,10 +1407,7 @@ fn mixed(
                             }
                         };
                         let failed = if matches!(k % 10, 6 | 7) {
-                            let body = answer.json();
-                            answer.status != StatusCode::OK
-                                || body.get("errors").is_some()
-                                || !body.get("data").is_some_and(Value::is_object)
+                            answer.status != StatusCode::OK || graphql_failed(&answer.json())
                         } else {
                             !answer.status.is_success()
                         };
