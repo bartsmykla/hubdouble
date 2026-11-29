@@ -1416,7 +1416,9 @@ fn mixed(
             })
             .collect();
         for task in tasks {
-            let _ = task.await;
+            if task.await.is_err() {
+                errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let spent = started.elapsed();
         (
@@ -1544,9 +1546,12 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         let mut all = Vec::new();
         let mut failures = 0;
         for task in tasks {
-            if let Ok((spent, f)) = task.await {
-                all.extend(spent);
-                failures += f;
+            match task.await {
+                Ok((spent, f)) => {
+                    all.extend(spent);
+                    failures += f;
+                }
+                Err(_) => failures += SLOW_WRITES_PER_WRITER,
             }
         }
         (all, monitor.await.unwrap_or(0), failures)
