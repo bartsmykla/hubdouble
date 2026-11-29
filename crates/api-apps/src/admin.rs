@@ -324,15 +324,15 @@ fn rename_target(
     now: Timestamp,
     input: Rename,
 ) -> Result<Value, ApiError> {
-    if !Account::valid_login(&input.login) {
-        return Err(ApiError::unprocessable("Invalid account login"));
-    }
     let login = param(params, "login")?;
     let account = tx
         .table::<Accounts>()
         .by_login(login)
         .filter(|a| a.kind != AccountKind::Bot)
         .ok_or_else(ApiError::not_found)?;
+    if !Account::valid_login(&input.login, account.kind) {
+        return Err(ApiError::unprocessable("Invalid account login"));
+    }
     if Account::is_ghost(account.id, &input.login) {
         return Err(ApiError::unprocessable(
             "The login is reserved for the ghost user",

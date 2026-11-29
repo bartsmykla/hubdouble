@@ -666,6 +666,34 @@ async fn a_login_takes_at_most_39_characters() {
 }
 
 #[tokio::test]
+async fn only_a_managed_user_login_ends_in_an_enterprise_shortcode() {
+    // Given a managed user login, and the same shape for an organization and with a long shortcode
+    let server = server().await;
+    let account = |login: &str| json!({"login": login});
+
+    // When an admin creates each
+    let user = server
+        .admin(Method::POST, "user", Some(&account("mona-cat_octo")))
+        .await;
+    let org = server
+        .admin(Method::POST, "org", Some(&account("acme-corp_octo")))
+        .await;
+    let long = server
+        .admin(Method::POST, "user", Some(&account("mona_octocorp1")))
+        .await;
+
+    // Then only the user with a shortcode of 3 to 8 characters is taken
+    assert!(user.status.is_success());
+    assert_eq!(org.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(long.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let client = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    assert_eq!(
+        client.get("users/mona-cat_octo").await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn graphql_follows_renames_unless_asked_not_to() {
     let server = server().await;
     let graphql = Graphql::new(GoGithub::new(&server).with_token(ALICE_TOKEN));

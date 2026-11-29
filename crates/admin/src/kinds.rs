@@ -44,14 +44,7 @@ fn insert_account(ctx: &mut SeedCtx<'_>, a: Account) -> Result<(), ApiError> {
             a.id, a.login
         )));
     }
-    let valid = match a.kind {
-        AccountKind::Bot => a
-            .login
-            .strip_suffix("[bot]")
-            .is_some_and(Account::valid_login),
-        _ => Account::valid_login(&a.login),
-    };
-    if !valid {
+    if !Account::valid_login(&a.login, a.kind) {
         return Err(ApiError::unprocessable(format!(
             "{} is not a valid login",
             a.login

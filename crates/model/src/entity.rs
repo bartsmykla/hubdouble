@@ -173,14 +173,27 @@ impl Account {
         id == GHOST_ID || login.eq_ignore_ascii_case("ghost")
     }
 
-    /// Whether GitHub takes `login` as the login of a user or an organization: 1 to 39 ASCII
-    /// letters, digits and `-`.
+    /// Whether GitHub takes `login` for an account of `kind`: 1 to 39 ASCII letters, digits and
+    /// `-`. A user's may end in `_` and a managed user's enterprise shortcode of 3 to 8 letters
+    /// and digits, within the 39. A bot's is such a login of its App's slug, then `[bot]`.
     #[must_use]
-    pub fn valid_login(login: &str) -> bool {
-        (1..=39).contains(&login.len())
-            && login
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    pub fn valid_login(login: &str, kind: AccountKind) -> bool {
+        let handle = |s: &str| {
+            (1..=39).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        match kind {
+            AccountKind::Bot => login.strip_suffix("[bot]").is_some_and(handle),
+            AccountKind::Organization => handle(login),
+            AccountKind::User => match login.split_once('_') {
+                Some((name, shortcode)) => {
+                    login.len() <= 39
+                        && handle(name)
+                        && (3..=8).contains(&shortcode.len())
+                        && shortcode.bytes().all(|b| b.is_ascii_alphanumeric())
+                }
+                None => handle(login),
+            },
+        }
     }
 }
 
