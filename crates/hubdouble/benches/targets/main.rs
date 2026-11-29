@@ -1560,23 +1560,19 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
             }
         }
         done.store(true, Ordering::Relaxed);
-        let waiting = monitor.await.unwrap_or_else(|_| {
-            failures += 1;
-            0
-        });
-        (all, waiting, failures)
+        (all, monitor.await.ok(), failures)
     });
     latencies.sort();
     let run = SlowRun {
         latencies,
         failures,
         max_queued: hooks.stats().max_queued,
-        waiting: float(peak_waiting),
+        waiting: peak_waiting.map(float),
         payload: float(receiver.payload_bytes.load(Ordering::Relaxed)),
         growth_kib: peak_rss_kib()
             .zip(rss_before)
             .map(|(peak, before)| peak.saturating_sub(before))
-            .filter(|_| failures == 0),
+            .filter(|_| failures == 0 && peak_waiting.is_some()),
     };
     run.rows(rows);
     rows.push(receiver.connections_row("Slow receiver"));
@@ -1588,7 +1584,7 @@ struct SlowRun {
     latencies: Vec<Duration>,
     failures: usize,
     max_queued: usize,
-    waiting: f64,
+    waiting: Option<f64>,
     payload: f64,
     growth_kib: Option<u64>,
 }
@@ -1597,7 +1593,12 @@ fn mib_of_kib(kib: u64) -> f64 {
     f64::from(u32::try_from(kib).unwrap_or(u32::MAX)) / 1024.0
 }
 
-fn rss_row(measure: &str, growth_kib: Option<u64>) -> Row {
+fn rss_row(
+    measure: &str,
+    growth_kib: Option<u64>,
+    measured: String,
+    missing: Option<String>,
+) -> Row {
     let row = Row::new(
         measure,
         growth_kib.map(mib_of_kib),
@@ -1605,11 +1606,9 @@ fn rss_row(measure: &str, growth_kib: Option<u64>) -> Row {
         Goal::Below(RSS_GROWTH_MIB),
     );
     if growth_kib.is_some() {
-        row.note(format!(
-            "idle RSS under {IDLE_RSS_MB:.0} MB plus this growth fits the {MEMORY_LIMIT_MIB:.0} Mi limit"
-        ))
+        row.note(measured)
     } else {
-        row.note("the process RSS could not be read")
+        row.note(missing.unwrap_or_else(|| "the process RSS could not be read".to_owned()))
     }
 }
 
@@ -1653,18 +1652,31 @@ impl SlowRun {
         rows.push(
             Row::new(
                 "Slow receiver: waiting payload, peak",
-                Some(waiting / mib),
+                waiting.map(|w| w / mib),
                 "MiB",
                 Goal::Below(float(hubdouble_hooks::QUEUE_BYTES) / mib),
             )
-            .note(format!("{payload:.0} B per payload")),
+            .note(if waiting.is_some() {
+                format!("{payload:.0} B per payload")
+            } else {
+                "the waiting payload monitor failed".to_owned()
+            }),
         );
-        let rss = rss_row("Slow receiver: process RSS growth", growth_kib);
-        rows.push(if failures == 0 {
-            rss
+        let missing = if failures > 0 {
+            Some(format!("{failures} failed writes"))
         } else {
-            rss.note(format!("{failures} failed writes"))
-        });
+            waiting
+                .is_none()
+                .then(|| "the waiting payload monitor failed".to_owned())
+        };
+        rows.push(rss_row(
+            "Slow receiver: process RSS growth",
+            growth_kib,
+            format!(
+                "idle RSS under {IDLE_RSS_MB:.0} MB plus this growth fits the {MEMORY_LIMIT_MIB:.0} Mi limit"
+            ),
+            missing,
+        ));
     }
 }
 
@@ -1741,15 +1753,14 @@ fn fast_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
                 .count())
         })
         .unwrap_or_default();
-    rows.push(
-        rss_row(
-            "Fast receiver: process RSS growth, full delivery log",
-            growth_kib,
-        )
-        .note(format!(
+    rows.push(rss_row(
+        "Fast receiver: process RSS growth, full delivery log",
+        growth_kib,
+        format!(
             "{FAST_EVENTS} deliveries of {size} B, {held:.1} MiB of requests and responses kept"
-        )),
-    );
+        ),
+        None,
+    ));
     rows.push(Row::new(
         "Fast receiver: deliveries in the log answered 200",
         Some(float(answered)),
@@ -1836,12 +1847,15 @@ fn release_bodies(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         .map(|(peak, before)| peak.saturating_sub(before))
         .filter(|_| failures == 0);
     let created = RELEASE_ROUNDS * bodies.len() - failures;
-    rows.push(
-        rss_row("Large release bodies: process RSS growth", growth_kib).note(format!(
+    rows.push(rss_row(
+        "Large release bodies: process RSS growth",
+        growth_kib,
+        format!(
             "{created} published releases of {RELEASE_BODY_CHARS} characters, \
-             {failures} failed, each rendered for its webhook payload"
-        )),
-    );
+             each rendered for its webhook payload"
+        ),
+        (failures > 0).then(|| format!("{failures} of {} publishes failed", created + failures)),
+    ));
     running.runtime.shutdown_background();
     receiver.runtime.shutdown_background();
 }
