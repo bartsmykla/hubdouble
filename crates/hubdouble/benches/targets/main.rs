@@ -1512,7 +1512,7 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
             let (done, hooks) = (done.clone(), hooks.clone());
             tokio::spawn(async move {
                 let mut waiting = 0usize;
-                while done.load(Ordering::Relaxed) < SLOW_WRITERS {
+                while done.load(Ordering::Relaxed) == 0 {
                     waiting = waiting.max(hooks.stats().waiting_bytes);
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -1524,7 +1524,7 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
             .into_iter()
             .enumerate()
             .map(|(c, mut client)| {
-                let (path, done) = (path.clone(), done.clone());
+                let path = path.clone();
                 tokio::spawn(async move {
                     let mut spent = Vec::with_capacity(SLOW_WRITES_PER_WRITER);
                     let mut failures = 0usize;
@@ -1538,7 +1538,6 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
                             failures += 1;
                         }
                     }
-                    done.fetch_add(1, Ordering::Relaxed);
                     (spent, failures)
                 })
             })
@@ -1554,7 +1553,12 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
                 Err(_) => failures += SLOW_WRITES_PER_WRITER,
             }
         }
-        (all, monitor.await.unwrap_or(0), failures)
+        done.store(1, Ordering::Relaxed);
+        let waiting = monitor.await.unwrap_or_else(|_| {
+            failures += 1;
+            0
+        });
+        (all, waiting, failures)
     });
     latencies.sort();
     let run = SlowRun {
