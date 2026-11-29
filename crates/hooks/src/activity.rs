@@ -1,12 +1,15 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use hubdouble_model::{AccountKind, Event, Timestamp};
-use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, Counters, Repos, Sequence, TxMut};
+use hubdouble_store::{
+    Accounts, ActivityEvent, ActivityEvents, ActivityTrim, ActivityTrims, Counters, Repos,
+    Sequence, TxMut,
+};
 use serde_json::{Map, Value, json};
 
 const EXPIRED_EVENTS_PER_WRITE: usize = 64;
 const TIMELINE_EVENTS: usize = 300;
-const TRIM_EVERY: usize = 256;
+const LEAST_SLACK: usize = 32;
 
 const ISSUE_ACTIONS: [&str; 7] = [
     "opened",
@@ -83,10 +86,9 @@ fn review_action(webhook: &str) -> Option<&'static str> {
     }
 }
 
-fn take(p: &mut Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
-    keys.iter()
-        .filter_map(|k| p.remove(*k).map(|v| ((*k).to_owned(), v)))
-        .collect()
+fn keep(mut p: Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
+    p.retain(|k, _| keys.contains(&k.as_str()));
+    p
 }
 
 fn full_ref(p: &Map<String, Value>) -> Value {
@@ -182,8 +184,8 @@ fn payload(
         ]),
         "CreateEvent" | "DeleteEvent" => {
             let full = full_ref(&p);
-            let mut out = take(
-                &mut p,
+            let mut out = keep(
+                p,
                 &[
                     "ref",
                     "ref_type",
@@ -201,19 +203,21 @@ fn payload(
             out.insert("issue".to_owned(), issue);
             out
         }
-        "IssueCommentEvent" => with_action(
-            Map::from_iter([
-                (
-                    "issue".to_owned(),
-                    without_author_association(p.remove("issue")),
-                ),
-                (
-                    "comment".to_owned(),
-                    without_author_association(p.remove("comment")),
-                ),
-            ]),
-            action,
-        ),
+        "IssueCommentEvent" => {
+            let mut out = keep(p, &["issue", "comment"]);
+            for key in ["issue", "comment"] {
+                match out.get_mut(key) {
+                    Some(Value::Object(subject)) => {
+                        subject.remove("author_association");
+                    }
+                    Some(_) => {}
+                    None => {
+                        out.insert(key.to_owned(), Value::Null);
+                    }
+                }
+            }
+            with_action(out, action)
+        }
         "PullRequestEvent" => {
             let subject = p.get("pull_request");
             let merged = subject.and_then(|s| s.get("merged")) == Some(&Value::Bool(true));
@@ -253,8 +257,8 @@ fn payload(
             out.insert("pull_request".to_owned(), pull_request);
             out
         }
-        "ReleaseEvent" => with_action(take(&mut p, &["release"]), action),
-        "MemberEvent" => with_action(take(&mut p, &["member"]), action),
+        "ReleaseEvent" => with_action(keep(p, &["release"]), action),
+        "MemberEvent" => with_action(keep(p, &["member"]), action),
         _ => Map::new(),
     }
 }
@@ -266,12 +270,15 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
     let (Some(repo_id), Some(kind)) = (e.repo_id, kind(&e)) else {
         return;
     };
-    let Some(repo) = tx.table::<Repos>().get(repo_id).cloned() else {
+    let Some(repo) = tx.table::<Repos>().get(repo_id) else {
         return;
     };
-    let Some(owner) = tx.table::<Accounts>().get(repo.owner_id).cloned() else {
+    let Some(owner) = tx.table::<Accounts>().get(repo.owner_id) else {
         return;
     };
+    let repo_name = [owner.login.as_str(), "/", repo.name.as_str()].concat();
+    let org_id = (owner.kind == AccountKind::Organization).then_some(owner.id);
+    let public = !repo.is_private();
     let id = tx.table_mut::<Counters>().next(Sequence::Event);
     let now = tx.now();
     let actor_id = e.sender_id;
@@ -280,10 +287,10 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
         kind,
         actor_id,
         repo_id,
-        repo_name: format!("{}/{}", owner.login, repo.name),
-        org_id: (owner.kind == AccountKind::Organization).then_some(owner.id),
+        repo_name,
+        org_id,
         payload: Value::Object(payload(kind, e, (repo_id, id), now)),
-        public: !repo.is_private(),
+        public,
         created_at: now,
     };
     let oldest = row
@@ -298,15 +305,28 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
         .collect();
     events.remove_all(expired);
     let _ = events.insert(row);
-    if events.count_in_repo(repo_id).is_multiple_of(TRIM_EVERY) {
-        let unlisted = beyond_every_timeline(&events, repo_id);
-        events.remove_all(unlisted);
+    let count = events.count_in_repo(repo_id);
+    if count < TIMELINE_EVENTS + LEAST_SLACK
+        || tx
+            .table::<ActivityTrims>()
+            .get(repo_id)
+            .is_some_and(|t| count < t.at)
+    {
+        return;
     }
+    let mut events = tx.table_mut::<ActivityEvents>();
+    let unlisted = beyond_every_timeline(&events, repo_id);
+    events.remove_all(unlisted);
+    let kept = events.count_in_repo(repo_id);
+    let _ = tx.table_mut::<ActivityTrims>().replace(ActivityTrim {
+        repo_id,
+        at: kept + LEAST_SLACK.max(kept / 4),
+    });
 }
 
 fn beyond_every_timeline(events: &ActivityEvents, repo_id: i64) -> Vec<i64> {
-    let mut by_org: HashMap<(Option<i64>, bool), usize> = HashMap::new();
-    let mut by_actor: HashMap<(i64, bool), usize> = HashMap::new();
+    let mut by_org: BTreeMap<(Option<i64>, bool), usize> = BTreeMap::new();
+    let mut by_actor: BTreeMap<(i64, bool), usize> = BTreeMap::new();
     events
         .in_repo(repo_id)
         .rev()

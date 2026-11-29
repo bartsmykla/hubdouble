@@ -6,10 +6,10 @@ use crate::blobs::Blobs;
 use crate::rows::{Entity, Rows};
 use crate::store::TxMut;
 use crate::tables::{
-    Accounts, ActivityEvents, Apps, CheckRuns, CheckSuites, Deliveries, Environments,
-    Installations, IssueComments, Issues, Labels, Memberships, Reactions, ReleaseAssets, Releases,
-    RepoRedirects, Repos, ReviewComments, ReviewThreads, Reviews, Rulesets, Statuses, Teams,
-    Tokens, WorkflowJobs, WorkflowRuns,
+    Accounts, ActivityEvents, ActivityTrims, Apps, CheckRuns, CheckSuites, Deliveries,
+    Environments, Installations, IssueComments, Issues, Labels, Memberships, Reactions,
+    ReleaseAssets, Releases, RepoRedirects, Repos, ReviewComments, ReviewThreads, Reviews,
+    Rulesets, Statuses, Teams, Tokens, WorkflowJobs, WorkflowRuns,
 };
 
 /// An entity that [`TxMut::delete`] removes.
@@ -214,6 +214,7 @@ fn drop_repo(tx: &mut TxMut<'_>, repo_id: i64) {
     tx.table_mut::<WorkflowRuns>().remove_in_repo(repo_id);
     tx.table_mut::<Rulesets>().remove_in_repo(repo_id);
     tx.table_mut::<ActivityEvents>().remove_in_repo(repo_id);
+    tx.table_mut::<ActivityTrims>().remove(repo_id);
     tx.table_mut::<Issues>().remove_in_repo(repo_id);
     let heads: Vec<_> = tx
         .table::<Issues>()
