@@ -1,105 +1,110 @@
 use hubdouble_model as m;
-use serde::Serialize;
+use serde::ser::SerializeStruct as _;
+use serde::{Serialize, Serializer};
 
 use crate::{SimpleUser, Urls, url};
 
-/// The URL templates every repository shape carries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// The URL templates every repository shape carries. It serializes the other `*_url` fields
+/// of GitHub's repository, such as `issues_url`, from `url`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoUrls {
     pub url: String,
-    pub archive_url: String,
-    pub assignees_url: String,
-    pub blobs_url: String,
-    pub branches_url: String,
-    pub collaborators_url: String,
-    pub comments_url: String,
-    pub commits_url: String,
-    pub compare_url: String,
-    pub contents_url: String,
-    pub contributors_url: String,
-    pub deployments_url: String,
-    pub downloads_url: String,
-    pub events_url: String,
-    pub forks_url: String,
-    pub git_commits_url: String,
-    pub git_refs_url: String,
-    pub git_tags_url: String,
     pub git_url: String,
-    pub issue_comment_url: String,
-    pub issue_events_url: String,
-    pub issues_url: String,
-    pub keys_url: String,
-    pub labels_url: String,
-    pub languages_url: String,
-    pub merges_url: String,
-    pub milestones_url: String,
-    pub notifications_url: String,
-    pub pulls_url: String,
-    pub releases_url: String,
     pub ssh_url: String,
-    pub stargazers_url: String,
-    pub statuses_url: String,
-    pub subscribers_url: String,
-    pub subscription_url: String,
-    pub tags_url: String,
-    pub teams_url: String,
-    pub trees_url: String,
     pub clone_url: String,
     pub mirror_url: Option<String>,
-    pub hooks_url: String,
     pub svn_url: String,
 }
+
+enum Part {
+    Tail(&'static str),
+    Git,
+    Ssh,
+    Clone,
+    Mirror,
+    Svn,
+}
+
+const REPO_FIELDS: [(&str, Part); 41] = [
+    ("archive_url", Part::Tail("/{archive_format}{/ref}")),
+    ("assignees_url", Part::Tail("/assignees{/user}")),
+    ("blobs_url", Part::Tail("/git/blobs{/sha}")),
+    ("branches_url", Part::Tail("/branches{/branch}")),
+    (
+        "collaborators_url",
+        Part::Tail("/collaborators{/collaborator}"),
+    ),
+    ("comments_url", Part::Tail("/comments{/number}")),
+    ("commits_url", Part::Tail("/commits{/sha}")),
+    ("compare_url", Part::Tail("/compare/{base}...{head}")),
+    ("contents_url", Part::Tail("/contents/{+path}")),
+    ("contributors_url", Part::Tail("/contributors")),
+    ("deployments_url", Part::Tail("/deployments")),
+    ("downloads_url", Part::Tail("/downloads")),
+    ("events_url", Part::Tail("/events")),
+    ("forks_url", Part::Tail("/forks")),
+    ("git_commits_url", Part::Tail("/git/commits{/sha}")),
+    ("git_refs_url", Part::Tail("/git/refs{/sha}")),
+    ("git_tags_url", Part::Tail("/git/tags{/sha}")),
+    ("git_url", Part::Git),
+    ("issue_comment_url", Part::Tail("/issues/comments{/number}")),
+    ("issue_events_url", Part::Tail("/issues/events{/number}")),
+    ("issues_url", Part::Tail("/issues{/number}")),
+    ("keys_url", Part::Tail("/keys{/key_id}")),
+    ("labels_url", Part::Tail("/labels{/name}")),
+    ("languages_url", Part::Tail("/languages")),
+    ("merges_url", Part::Tail("/merges")),
+    ("milestones_url", Part::Tail("/milestones{/number}")),
+    (
+        "notifications_url",
+        Part::Tail("/notifications{?since,all,participating}"),
+    ),
+    ("pulls_url", Part::Tail("/pulls{/number}")),
+    ("releases_url", Part::Tail("/releases{/id}")),
+    ("ssh_url", Part::Ssh),
+    ("stargazers_url", Part::Tail("/stargazers")),
+    ("statuses_url", Part::Tail("/statuses/{sha}")),
+    ("subscribers_url", Part::Tail("/subscribers")),
+    ("subscription_url", Part::Tail("/subscription")),
+    ("tags_url", Part::Tail("/tags")),
+    ("teams_url", Part::Tail("/teams")),
+    ("trees_url", Part::Tail("/git/trees{/sha}")),
+    ("clone_url", Part::Clone),
+    ("mirror_url", Part::Mirror),
+    ("hooks_url", Part::Tail("/hooks")),
+    ("svn_url", Part::Svn),
+];
 
 impl RepoUrls {
     #[must_use]
     pub fn new(urls: &Urls, full_name: &str) -> RepoUrls {
-        let a = url!("{}/repos/{full_name}", urls.api);
         let host = urls.web_host();
-        let at = |tail: &str| crate::joined(&a, tail);
         RepoUrls {
-            archive_url: at("/{archive_format}{/ref}"),
-            assignees_url: at("/assignees{/user}"),
-            blobs_url: at("/git/blobs{/sha}"),
-            branches_url: at("/branches{/branch}"),
-            collaborators_url: at("/collaborators{/collaborator}"),
-            comments_url: at("/comments{/number}"),
-            commits_url: at("/commits{/sha}"),
-            compare_url: at("/compare/{base}...{head}"),
-            contents_url: at("/contents/{+path}"),
-            contributors_url: at("/contributors"),
-            deployments_url: at("/deployments"),
-            downloads_url: at("/downloads"),
-            events_url: at("/events"),
-            forks_url: at("/forks"),
-            git_commits_url: at("/git/commits{/sha}"),
-            git_refs_url: at("/git/refs{/sha}"),
-            git_tags_url: at("/git/tags{/sha}"),
+            url: url!("{}/repos/{full_name}", urls.api),
             git_url: url!("git://{host}/{full_name}.git"),
-            issue_comment_url: at("/issues/comments{/number}"),
-            issue_events_url: at("/issues/events{/number}"),
-            issues_url: at("/issues{/number}"),
-            keys_url: at("/keys{/key_id}"),
-            labels_url: at("/labels{/name}"),
-            languages_url: at("/languages"),
-            merges_url: at("/merges"),
-            milestones_url: at("/milestones{/number}"),
-            notifications_url: at("/notifications{?since,all,participating}"),
-            pulls_url: at("/pulls{/number}"),
-            releases_url: at("/releases{/id}"),
             ssh_url: url!("git@{host}:{full_name}.git"),
-            stargazers_url: at("/stargazers"),
-            statuses_url: at("/statuses/{sha}"),
-            subscribers_url: at("/subscribers"),
-            subscription_url: at("/subscription"),
-            tags_url: at("/tags"),
-            teams_url: at("/teams"),
-            trees_url: at("/git/trees{/sha}"),
             clone_url: url!("{}/{full_name}.git", urls.web),
             mirror_url: None,
-            hooks_url: at("/hooks"),
             svn_url: url!("{}/{full_name}", urls.web),
-            url: a,
         }
+    }
+}
+
+impl Serialize for RepoUrls {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut out = s.serialize_struct("RepoUrls", 1 + REPO_FIELDS.len())?;
+        out.serialize_field("url", &self.url)?;
+        for (key, part) in &REPO_FIELDS {
+            match part {
+                Part::Tail(tail) => out.serialize_field(key, &crate::Joined(&self.url, tail))?,
+                Part::Git => out.serialize_field(key, &self.git_url)?,
+                Part::Ssh => out.serialize_field(key, &self.ssh_url)?,
+                Part::Clone => out.serialize_field(key, &self.clone_url)?,
+                Part::Mirror => out.serialize_field(key, &self.mirror_url)?,
+                Part::Svn => out.serialize_field(key, &self.svn_url)?,
+            }
+        }
+        out.end()
     }
 }
 

@@ -96,6 +96,23 @@ fn joined(base: &str, tail: &str) -> String {
     out
 }
 
+struct Joined<'a>(&'a str, &'static str);
+
+impl serde::Serialize for Joined<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        let (base, tail) = (self.0.as_bytes(), self.1.as_bytes());
+        let mut buffer = [0; 256];
+        let Some(out) = buffer.get_mut(..base.len() + tail.len()) else {
+            return s.serialize_str(&joined(self.0, self.1));
+        };
+        let (head, rest) = out.split_at_mut(base.len());
+        head.copy_from_slice(base);
+        rest.copy_from_slice(tail);
+        s.serialize_str(std::str::from_utf8(out).map_err(S::Error::custom)?)
+    }
+}
+
 fn sized(args: std::fmt::Arguments<'_>) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(128);
