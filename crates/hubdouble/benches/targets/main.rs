@@ -1716,6 +1716,17 @@ fn fast_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         .flatten()
         .unwrap_or_else(|| fail("read an issue_comment delivery", "none was logged"));
     let size = serde_json::to_vec(&payload).map_or(0, |b| b.len());
+    let setup_last = store
+        .view(|tx| {
+            Ok(tx
+                .table::<hubdouble_store::Deliveries>()
+                .iter()
+                .map(|d| d.id)
+                .max())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(0);
     let rss_before = rss_kib(std::process::id());
     for _ in 0..FAST_EVENTS / FAST_BATCH {
         for _ in 0..FAST_BATCH {
@@ -1749,7 +1760,7 @@ fn fast_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
             Ok(tx
                 .table::<hubdouble_store::Deliveries>()
                 .iter()
-                .filter(|d| d.status_code == 200)
+                .filter(|d| d.id > setup_last && d.status_code == 200)
                 .count())
         })
         .unwrap_or_default();
