@@ -121,7 +121,12 @@ fn dismiss_stale(
     if issue.state != IssueState::Open {
         return Ok(());
     }
-    let Some(repo) = p.base.repo_id.and_then(|id| tx.table::<Repos>().get(id)) else {
+    let Some(repo) = p
+        .base
+        .repo_id
+        .and_then(|id| tx.table::<Repos>().get(id))
+        .filter(|repo| !repo.archived)
+    else {
         return Ok(());
     };
     if !branch_rules::rules(tx, None, repo, &p.base.ref_name, true)

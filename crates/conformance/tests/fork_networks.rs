@@ -706,8 +706,10 @@ async fn a_push_to_the_head_leaves_a_pull_request_of_an_archived_repository_as_i
     let before = review_state(&alice, &pull).await;
     edit(&server, "bob/open", json!({"archived": true})).await;
 
-    // When a commit that changes line 1 of secret.txt lands on the secret branch
-    let tip = json!(push_to_secret(&server, "secret.txt").to_string());
+    // When a commit that changes line 1 of secret.txt lands on the secret branch, and then
+    // another commit on top of it
+    push_to_secret(&server, "secret.txt");
+    let tip = json!(push_to_secret(&server, "later.txt").to_string());
 
     // Then the pull request of the read-only bob/open keeps its head commit, its comment's
     // place and bob's approval
