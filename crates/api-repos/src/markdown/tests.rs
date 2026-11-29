@@ -176,7 +176,20 @@ fn code_blocks_take_githubs_highlight_or_plain_form_by_language() {
 #[test]
 fn raw_html_keeps_only_the_elements_attributes_and_schemes_github_allows() {
     let cases = [
-        ("a <script>alert(1)</script> b", "<p>a b</p>"),
+        (
+            "a <script>alert(1)</script> <textarea>t</textarea> b",
+            "<p>a &lt;script&gt;alert(1)&lt;/script&gt; &lt;textarea&gt;t&lt;/textarea&gt; b</p>",
+        ),
+        (
+            "<div>\n<script/x>a</scriptx>b</script/x>c\n</div>\n\nend",
+            "<div>\nc\n</div>\n<p>end</p>",
+        ),
+        (
+            "<div>\n<style/x>e<b>f</b></style/x>g\n</div>\n\nend",
+            "<div>\ne&lt;b&gt;f&lt;/b&gt;g\n</div>\n<p>end</p>",
+        ),
+        ("<!-->\n\nafter", "\n<p>after</p>"),
+        ("a <!--> b <!---> c", "<p>a b c</p>"),
         (
             "<p onclick=\"alert(1)\" class=\"x\" style=\"color: red\">t</p>",
             "<p>t</p>",
@@ -254,6 +267,10 @@ fn mentions_issues_and_commits_link_as_github_links_them() {
             mention("alice", false),
             mention("acme", true)
         )
+    );
+    assert_eq!(
+        html("[@alice](https://github.com/alice)"),
+        "<p><a href=\"https://github.com/alice\">@alice</a></p>"
     );
     assert_eq!(
         html("#1 #2 #9"),

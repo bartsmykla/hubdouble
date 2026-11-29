@@ -16,6 +16,26 @@ use hubdouble_store::{Accounts, Tx, TxMut};
 
 pub use admin::DeletedRepos;
 
+/// GitHub's `short_description_html` of the release `body` of `owner/repo` at `tag`, with `web`
+/// as the web host, and whether it was cut, when no account, issue, commit or repository that
+/// the body names exists.
+#[must_use]
+pub fn release_short_description(
+    body: &str,
+    web: &str,
+    owner: &str,
+    repo: &str,
+    tag: &str,
+) -> (String, bool) {
+    let place = markdown::Place {
+        web,
+        owner,
+        repo,
+        tag,
+    };
+    markdown::short_description(body, &place, &markdown::Unknown)
+}
+
 /// Registers what this crate owns: tables, REST operations, GraphQL fields, ref subscribers, seed kinds
 /// and admin routes.
 pub fn register(r: &mut Registrar<'_>) {

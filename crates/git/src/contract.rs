@@ -758,8 +758,7 @@ impl Git {
         if !(7..=40).contains(&prefix.len()) || !prefix.bytes().all(hex) {
             return None;
         }
-        self.odb(tx, repo)
-            .unique_commit(|id| id.hex().starts_with(prefix.as_bytes()), prefix)
+        self.odb(tx, repo).unique_commit(prefix)
     }
 
     /// Whether commit `ancestor` is in the history of commit `of`, itself included.

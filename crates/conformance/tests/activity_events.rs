@@ -821,6 +821,37 @@ async fn a_release_that_names_a_renamed_repository_links_it_by_its_current_name(
 }
 
 #[tokio::test]
+async fn a_public_release_keeps_the_old_name_of_a_repository_renamed_while_private() {
+    // Given acme's private repository renamed to secret
+    let server = start().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    ok(
+        &server
+            .admin(
+                Method::PATCH,
+                "repos/acme/private",
+                Some(&json!({"name": "secret"})),
+            )
+            .await,
+        "rename",
+    );
+
+    // When an admin publishes a public release whose notes compare tags under the old name
+    let web = server.base.clone();
+    let old = format!("{web}/acme/private/compare/v1...v2");
+    publish(&server, "public", &old).await;
+    let release = release_in_feed(&alice, "public").await;
+
+    // Then the comparison keeps the old name, so the release does not reveal the new one
+    assert_eq!(
+        release["short_description_html"],
+        json!(format!(
+            "<p><a class=\"commit-link\" href=\"{old}\">acme/private@<tt>v1...v2</tt></a></p>"
+        ))
+    );
+}
+
+#[tokio::test]
 async fn a_seeded_published_release_shows_in_no_feed_at_start_or_after_a_reset() {
     // Given a seed with a published release in the public repository of acme
     let server = TestServer::builder()

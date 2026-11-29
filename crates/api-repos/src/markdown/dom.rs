@@ -161,7 +161,10 @@ pub(super) fn parse(html: &str) -> Vec<Node> {
     let mut rest = html;
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix("<!--") {
-            rest = after.find("-->").map_or("", |at| &after[at + 3..]);
+            rest = after
+                .strip_prefix('>')
+                .or_else(|| after.strip_prefix("->"))
+                .unwrap_or_else(|| after.find("-->").map_or("", |at| &after[at + 3..]));
             if let Some(parent) = stack.last_mut() {
                 parent.children.push(Node::Comment);
             }
@@ -220,6 +223,10 @@ fn raw_text_end(rest: &str, name: &str) -> usize {
         if rest
             .get(tag..tag + name.len())
             .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            && rest
+                .as_bytes()
+                .get(tag + name.len())
+                .is_some_and(|b| matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ' | b'/' | b'>'))
         {
             return tag - 2;
         }
@@ -549,7 +556,9 @@ fn named(name: &str) -> Option<char> {
 
 fn entity(s: &str) -> Option<(char, usize)> {
     let body = s.strip_prefix('&')?;
-    let end = body.find(';')?;
+    let end = body
+        .find([';', '&'])
+        .filter(|at| body[*at..].starts_with(';'))?;
     let name = &body[..end];
     let c = if let Some(num) = name.strip_prefix('#') {
         let code = match num.strip_prefix(['x', 'X']) {

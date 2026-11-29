@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use foldhash::fast::FixedState;
@@ -23,6 +23,7 @@ type Objects = HashMap<ObjectId, StoredObject, FixedState>;
 #[derive(Default)]
 pub(crate) struct Odb {
     shards: [RwLock<Objects>; SHARDS],
+    commits: RwLock<BTreeSet<ObjectId>>,
 }
 
 impl Odb {
@@ -40,6 +41,7 @@ impl Odb {
     pub(crate) fn copy(&self) -> Odb {
         Odb {
             shards: std::array::from_fn(|i| RwLock::new(self.shards[i].read().clone())),
+            commits: RwLock::new(self.commits.read().clone()),
         }
     }
 
@@ -51,18 +53,22 @@ impl Odb {
         self.shard(id).read().contains_key(&id)
     }
 
-    pub(crate) fn unique_commit(
-        &self,
-        matches: impl Fn(&ObjectId) -> bool,
-        prefix: &str,
-    ) -> Option<ObjectId> {
-        let first = u8::from_str_radix(prefix.get(..2)?, 16).ok()?;
-        let shard = self.shards[usize::from(first) % SHARDS].read();
-        let mut found = shard
-            .iter()
-            .filter(|(id, o)| matches(id) && matches!(o.data, ObjectData::Commit(_)))
-            .map(|(id, _)| *id);
-        let id = found.next()?;
+    pub(crate) fn unique_commit(&self, prefix: &str) -> Option<ObjectId> {
+        let (mut low, mut high) = ([0; 20], [0; 20]);
+        for at in 0..40 {
+            let nibble = match prefix.as_bytes().get(at) {
+                Some(c @ b'0'..=b'9') => (c - b'0', c - b'0'),
+                Some(c @ b'a'..=b'f') => (c - b'a' + 10, c - b'a' + 10),
+                Some(_) => return None,
+                None => (0, 0xf),
+            };
+            let shift = if at % 2 == 0 { 4 } else { 0 };
+            low[at / 2] |= nibble.0 << shift;
+            high[at / 2] |= nibble.1 << shift;
+        }
+        let commits = self.commits.read();
+        let mut found = commits.range(ObjectId(low)..=ObjectId(high));
+        let id = *found.next()?;
         found.next().is_none().then_some(id)
     }
 
@@ -84,6 +90,9 @@ impl Odb {
             _ => 0,
         };
         let id = encode::hash(&data)?;
+        if matches!(data, ObjectData::Commit(_)) {
+            self.commits.write().insert(id);
+        }
         self.shard(id).write().entry(id).or_insert(StoredObject {
             data,
             tree_depth,

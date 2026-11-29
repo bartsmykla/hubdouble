@@ -40,6 +40,34 @@ pub(crate) trait Lookup {
     fn renamed(&self, owner: &str, repo: &str) -> Option<(String, String)>;
 }
 
+pub(crate) struct Unknown;
+
+impl Lookup for Unknown {
+    fn account(&self, _: &str) -> Option<Mentioned> {
+        None
+    }
+
+    fn issue(&self, _: &str, _: &str, _: i64) -> Option<Referenced> {
+        None
+    }
+
+    fn commit(&self, _: &str, _: &str, _: &str) -> Option<String> {
+        None
+    }
+
+    fn same_network(&self, _: &str, _: &str) -> bool {
+        false
+    }
+
+    fn issue_home(&self, _: &str, _: &str) -> Option<(String, String)> {
+        None
+    }
+
+    fn renamed(&self, _: &str, _: &str) -> Option<(String, String)> {
+        None
+    }
+}
+
 fn options() -> Options<'static> {
     let mut options = Options::default();
     options.extension.strikethrough = true;
@@ -52,6 +80,42 @@ fn options() -> Options<'static> {
     options.render.r#unsafe = true;
     options.render.github_pre_lang = true;
     options
+}
+
+const FILTERED_TAGS: [&str; 9] = [
+    "title",
+    "textarea",
+    "style",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+    "script",
+    "plaintext",
+];
+
+fn filtered_tag(tag: &str) -> bool {
+    let name = tag.strip_prefix('/').unwrap_or(tag);
+    FILTERED_TAGS.iter().any(|filtered| {
+        name.get(..filtered.len())
+            .is_some_and(|n| n.eq_ignore_ascii_case(filtered))
+            && name.as_bytes().get(filtered.len()).is_some_and(|b| {
+                matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r' | b'>')
+                    || name[filtered.len()..].starts_with("/>")
+            })
+    })
+}
+
+fn tag_filter(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        out.push_str(if filtered_tag(rest) { "&lt;" } else { "<" });
+    }
+    out.push_str(rest);
+    out
 }
 
 fn units(nodes: &[Node]) -> usize {
@@ -205,7 +269,7 @@ pub(crate) fn short_description(
     place: &Place<'_>,
     lookup: &impl Lookup,
 ) -> (String, bool) {
-    let html = comrak::markdown_to_html(body, &options());
+    let html = tag_filter(&comrak::markdown_to_html(body, &options()));
     let mut nodes = dom::parse(&html);
     sanitize::clean(&mut nodes);
     trim_end(&mut nodes);

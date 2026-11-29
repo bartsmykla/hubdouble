@@ -130,7 +130,6 @@ enum Reference {
         range: String,
     },
     Advisory(String),
-    Account(String),
 }
 
 fn advisory_id(s: &str) -> bool {
@@ -216,15 +215,12 @@ impl<L: Lookup> Linker<'_, L> {
                 let (owner, repo) = self.current(&owner, &repo);
                 Reference::Compare { owner, repo, range }
             }
-            other => other,
+            advisory @ Reference::Advisory(_) => advisory,
         })
     }
 
     fn written_reference(&self, parts: &[&str]) -> Option<Reference> {
         match parts {
-            [login] if !login.is_empty() && login_len(login) == login.len() => {
-                Some(Reference::Account((*login).to_owned()))
-            }
             [owner, repo, "issues" | "pull", number] => Some(Reference::Issue {
                 owner: (*owner).to_owned(),
                 repo: (*repo).to_owned(),
@@ -419,12 +415,6 @@ impl<L: Lookup> Linker<'_, L> {
                 &[("title", &id), ("href", &href)],
                 vec![Node::Text(id.clone())],
             ),
-            Some(Reference::Account(login))
-                if !autolink && self.lookup.account(&login).is_some() =>
-            {
-                let children = std::mem::take(&mut a.children);
-                self.mention(&login, children).unwrap_or(Node::Element(a))
-            }
             _ => {
                 match scheme(&href).as_deref() {
                     Some("http" | "https")
