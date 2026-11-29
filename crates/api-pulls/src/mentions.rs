@@ -291,7 +291,16 @@ fn mention(rest: &str) -> Option<&str> {
             .count();
         starts.then_some(len)
     };
-    let login = run(0, b"-")?;
+    let handle = run(0, b"-")?;
+    let shortcode = match bytes.get(handle) {
+        Some(b'_') => run(handle + 1, b"").unwrap_or(0),
+        _ => 0,
+    };
+    let login = if (3..=8).contains(&shortcode) {
+        handle + 1 + shortcode
+    } else {
+        handle
+    };
     match bytes.get(login) {
         Some(b'/') => {
             let slug = rest.get(login + 1..login + 1 + run(login + 1, b"-_")?)?;
@@ -322,8 +331,10 @@ mod tests {
     fn a_mention_ends_where_githubs_mention_filters_end_it() {
         for (text, want) in [
             ("@alice.bob", &[][..]),
-            ("@alice_bob", &[]),
+            ("@alice_bob", &["alice_bob"]),
+            ("@mona-cat_octo.", &["mona-cat_octo"]),
             ("@alice_x", &[]),
+            ("@alice_octocorp1", &[]),
             ("@frank/", &[]),
             ("@alice.", &["alice"]),
             ("@alice. next", &["alice"]),
@@ -338,7 +349,8 @@ mod tests {
             // Given a mention whose name meets a dot, an underscore, a slash or a dash
             // When its mentions are read
             let found = mentions(text);
-            // Then the name is what the user and team patterns of html-pipeline match
+            // Then the name is what the user and team patterns of html-pipeline match, or a
+            // managed user's login with its shortcode, which counts only if that account exists
             assert_eq!(found, want, "{text:?}");
         }
     }
