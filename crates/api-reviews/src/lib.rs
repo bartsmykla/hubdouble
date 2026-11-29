@@ -28,7 +28,7 @@ const WRITE: Requirement = Requirement {
 
 /// Moves each open pull request of `repo_id`, just unarchived, to its head branch with
 /// [`hubdouble_api_pulls::unarchived`], and then moves its review threads and dismisses its
-/// stale approvals as a push to that branch would have, by `sender`.
+/// stale approvals as a push to that branch would have, by the sender that it names.
 ///
 /// # Errors
 ///
@@ -42,7 +42,7 @@ pub fn unarchived(
     for (issue_id, change) in hubdouble_api_pulls::unarchived(tx, git, repo_id, sender)? {
         anchors::head_moved(tx, git, &change, Some(issue_id))?;
         if let Some(old) = change.old {
-            stale::head_moved(tx, git, issue_id, sender, old)?;
+            stale::head_moved(tx, git, issue_id, change.sender, old)?;
         }
     }
     Ok(())

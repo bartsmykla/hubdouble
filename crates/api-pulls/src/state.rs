@@ -21,6 +21,20 @@ impl Entity for PullBase {
     }
 }
 
+pub(crate) type HeldPushes = Rows<HeldPush>;
+
+#[derive(Clone)]
+pub(crate) struct HeldPush {
+    issue_id: i64,
+    sender: i64,
+}
+
+impl Entity for HeldPush {
+    fn id(&self) -> i64 {
+        self.issue_id
+    }
+}
+
 pub(crate) fn pull(issue: &Issue) -> Result<&Pull, ApiError> {
     issue.pull.as_ref().ok_or_else(ApiError::not_found)
 }
@@ -156,13 +170,36 @@ pub(crate) fn ref_updated(
         return Ok(());
     };
     crate::association::pushed(tx, git, change)?;
+    hold(tx, change, name)?;
     branch_moved(tx, git, change, name, None)
+}
+
+fn hold(tx: &mut TxMut<'_>, change: &RefChange, name: &str) -> Result<(), ApiError> {
+    let held: Vec<i64> =
+        tx.table::<Issues>()
+            .pulls_on_branch(change.repo_id, name)
+            .filter(|issue| issue.state == IssueState::Open && !kept(tx, issue, None))
+            .filter(|issue| {
+                issue.pull.as_ref().is_some_and(|p| {
+                    p.head.repo_id == Some(change.repo_id) && p.head.ref_name == name
+                })
+            })
+            .map(|issue| issue.id)
+            .collect();
+    for issue_id in held {
+        tx.table_mut::<HeldPushes>().replace(HeldPush {
+            issue_id,
+            sender: change.sender,
+        })?;
+    }
+    Ok(())
 }
 
 /// Moves each open pull request of `repo_id`, just unarchived, to the tip of its head branch,
 /// as the pushes to that branch while the repository was archived would have: with the same
-/// refs, timeline events and `synchronize` webhooks, by `sender`. It returns the ID of each
-/// pull request that moved with the head branch change that it applied.
+/// refs, timeline events and `synchronize` webhooks, by the sender of the last of those pushes,
+/// or by `sender` when none is known. It returns the ID of each pull request that moved with
+/// its head change from the head that it held, also when its head branch was deleted before.
 ///
 /// # Errors
 ///
@@ -185,24 +222,27 @@ pub fn unarchived(
         let Some(head_repo) = p.head.repo_id else {
             continue;
         };
-        let old = (!head_deleted(tx, issue.id)).then_some(p.head.sha.parse::<ObjectId>()?);
+        let held = tx.table_mut::<HeldPushes>().remove(issue.id);
+        let stored: ObjectId = p.head.sha.parse()?;
         let new = live_tip(git, tx, &p.head)?;
-        if old == new {
+        let replayed = RefChange {
+            repo_id: head_repo,
+            sender: held.map_or(sender, |h| h.sender),
+            name: format!("refs/heads/{}", p.head.ref_name),
+            old: (!head_deleted(tx, issue.id)).then_some(stored),
+            new,
+            forced: new.is_some_and(|new| {
+                !matches!(git.is_ancestor(tx, head_repo, stored, new), Ok(true))
+            }),
+        };
+        if replayed.old == new {
             continue;
         }
-        let forced = match (old, new) {
-            (Some(old), Some(new)) => !matches!(git.is_ancestor(tx, head_repo, old, new), Ok(true)),
-            _ => false,
-        };
+        branch_moved(tx, git, &replayed, &p.head.ref_name, Some(issue.id))?;
         let change = RefChange {
-            repo_id: head_repo,
-            sender,
-            name: format!("refs/heads/{}", p.head.ref_name),
-            old,
-            new,
-            forced,
+            old: Some(stored),
+            ..replayed
         };
-        branch_moved(tx, git, &change, &p.head.ref_name, Some(issue.id))?;
         moved.push((issue.id, change));
     }
     Ok(moved)

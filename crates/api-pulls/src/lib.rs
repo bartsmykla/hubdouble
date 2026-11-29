@@ -60,6 +60,7 @@ fn read_head(tx: &Tx, actor: &Actor, head: &Arc<Repo>) -> Result<Option<()>, Api
 pub fn register_tables(b: &mut StoreBuilder) {
     b.register_table::<StateEvents>()
         .register_table::<state::PullBases>()
+        .register_table::<state::HeldPushes>()
         .register_table::<merge_state::MergeStates>()
         .register_table::<reviewing::LastPushes>()
         .register_table::<reviewing::ReviewOrder>()
@@ -87,6 +88,8 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
         .collect();
     tx.table_mut::<StateEvents>().remove_in_repo(repo.id);
     tx.table_mut::<state::PullBases>()
+        .remove_all(issues.iter().copied());
+    tx.table_mut::<state::HeldPushes>()
         .remove_all(issues.iter().copied());
     tx.table_mut::<merge_state::MergeStates>()
         .remove_all(issues.iter().copied());
