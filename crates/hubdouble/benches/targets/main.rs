@@ -1812,7 +1812,8 @@ fn release_bodies(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
     });
     let growth_kib = peak_rss
         .zip(rss_before)
-        .map(|(peak, before)| peak.saturating_sub(before));
+        .map(|(peak, before)| peak.saturating_sub(before))
+        .filter(|_| failures == 0);
     let created = RELEASE_ROUNDS * bodies.len() - failures;
     rows.push(
         rss_row("Large release bodies: process RSS growth", growth_kib).note(format!(
