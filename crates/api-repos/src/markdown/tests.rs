@@ -241,12 +241,16 @@ fn raw_html_keeps_only_the_elements_attributes_and_schemes_github_allows() {
             "<table>\n<tbody><tr>\n<td>x</td>\n</tr></tbody>\n</table>",
         ),
         ("- a\n-\n", "<ul>\n<li>a</li>\n<li>\n</ul>"),
-        ("<a href=\"javascript:alert(1)\">t</a>", "<p><a>t</a></p>"),
+        ("<a href=\"javascript:alert(1)\">t</a>", "<p>t</p>"),
+        ("<a href=\"java&#x09;script:alert(1)\">t</a>", "<p>t</p>"),
+        ("<a href=\"data:text/html,x\">t</a>", "<p>t</p>"),
         (
-            "<a href=\"java&#x09;script:alert(1)\">t</a>",
-            "<p><a>t</a></p>",
+            "<a href=\"JaVaScRiPt&colon;alert(1)\">w</a> [x](javascript:alert(1)) and \
+             [y](ftp://e.test/) and <a href=\"ftp://e.test/\">z</a> <a>p</a> <a title=\"t\">q</a> \
+             <a name=\"n\">t</a> <a id=\"i\">u</a> <a href=\"#top\">h</a>",
+            "<p>w x and y and z p q <a name=\"user-content-n\">t</a> \
+             <a id=\"user-content-i\">u</a> <a href=\"#top\">h</a></p>",
         ),
-        ("<a href=\"data:text/html,x\">t</a>", "<p><a>t</a></p>"),
         (
             "<a href=\"https://example.test\" onmouseover=\"alert(1)\">t</a>",
             "<p><a href=\"https://example.test\" rel=\"nofollow\">t</a></p>",
@@ -254,6 +258,35 @@ fn raw_html_keeps_only_the_elements_attributes_and_schemes_github_allows() {
     ];
     for (body, expected) in cases {
         assert_eq!(html(body), expected, "{body}");
+    }
+}
+
+#[test]
+fn character_references_in_raw_html_decode_as_html5_decodes_them() {
+    let cases = [
+        (
+            "<div>\na &copy b &amp c &lt;d &colon; &QUOT; &notit; &noti &copyx &AMP &amp; \
+             x&Tab;y&NewLine;z a&#13;b\n</div>",
+            "<div>\na © b &amp; c &lt;d : \" ¬it; ¬i ©x &amp; &amp; x\ty\nz a\nb\n</div>",
+        ),
+        (
+            "<div>\n1 &#65 2 &#x41z 3 &#0; 4 &#x80; 5 &#xD800; 6 &#x110000; 7 &#65;x 8 &COPY \
+             9 &lt 10 &#; 11 &#x; 12 &#99999999999; 13 &#x9F; 15 &#x81;\n</div>",
+            "<div>\n1 A 2 Az 3 \u{fffd} 4 € 5 \u{fffd} 6 \u{fffd} 7 Ax 8 © 9 &lt; 10 &amp;#; \
+             11 &amp;#x; 12 \u{fffd} 13 Ÿ 15 \u{fffd}\n</div>",
+        ),
+        (
+            "<div title=\"&#65 &lt=x &ltx &lt; &amp= a &copy b &notit; c &copyx d\">t</div>",
+            "<div title=\"A &amp;lt=x &amp;ltx &lt; &amp;amp= a © b &amp;notit; c &amp;copyx d\">\
+             t</div>",
+        ),
+    ];
+    for (body, expected) in cases {
+        assert_eq!(
+            html(&format!("{body}\n\nend")),
+            format!("{expected}\n<p>end</p>"),
+            "{body}"
+        );
     }
 }
 

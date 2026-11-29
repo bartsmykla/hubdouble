@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 const MAX_OPEN: usize = 255;
 
@@ -213,7 +214,7 @@ pub(super) fn parse(html: &str) -> Vec<Node> {
         } else {
             let skip = usize::from(rest.starts_with('<'));
             let end = rest[skip..].find('<').map_or(rest.len(), |at| at + skip);
-            push_text(&mut stack, &decode(&rest[..end]));
+            push_text(&mut stack, &decode(&rest[..end], false));
             rest = &rest[end..];
         }
     }
@@ -303,7 +304,7 @@ fn open(stack: &mut Vec<Element>, element: Element, rest: &mut &str) {
         let mut element = element;
         if end > 0 {
             let text = if ESCAPABLE_RAW_TEXT.contains(&name.as_str()) {
-                decode(&rest[..end])
+                decode(&rest[..end], false)
             } else {
                 rest[..end].to_owned()
             };
@@ -416,7 +417,7 @@ fn start_tag(s: &str) -> Option<(Element, &str)> {
                     .unwrap_or(rest.len());
                 (&rest[..end], &rest[end..])
             };
-            value = decode(raw);
+            value = decode(raw, true);
             rest = after;
         }
         if seen.insert(key.clone()) {
@@ -433,188 +434,97 @@ fn start_tag(s: &str) -> Option<(Element, &str)> {
     ))
 }
 
-const LATIN1: [&str; 96] = [
-    "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf",
-    "laquo", "not", "shy", "reg", "macr", "deg", "plusmn", "sup2", "sup3", "acute", "micro",
-    "para", "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest",
-    "Agrave", "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute",
-    "Ecirc", "Euml", "Igrave", "Iacute", "Icirc", "Iuml", "ETH", "Ntilde", "Ograve", "Oacute",
-    "Ocirc", "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute",
-    "THORN", "szlig", "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil",
-    "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml", "eth", "ntilde",
-    "ograve", "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave", "uacute", "ucirc",
-    "uuml", "yacute", "thorn", "yuml",
-];
-const GREEK_UPPER: [&str; 24] = [
-    "Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa",
-    "Lambda", "Mu", "Nu", "Xi", "Omicron", "Pi", "Rho", "", "Sigma", "Tau", "Upsilon", "Phi",
-    "Chi", "Psi",
-];
-const GREEK_LOWER: [&str; 25] = [
-    "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
-    "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigmaf", "sigma", "tau", "upsilon", "phi",
-    "chi", "psi", "omega",
-];
-const OTHER_ENTITIES: [(&str, u32); 106] = [
-    ("quot", 34),
-    ("amp", 38),
-    ("apos", 39),
-    ("lt", 60),
-    ("gt", 62),
-    ("OElig", 338),
-    ("oelig", 339),
-    ("Scaron", 352),
-    ("scaron", 353),
-    ("Yuml", 376),
-    ("fnof", 402),
-    ("circ", 710),
-    ("tilde", 732),
-    ("Omega", 937),
-    ("thetasym", 977),
-    ("upsih", 978),
-    ("piv", 982),
-    ("ensp", 8194),
-    ("emsp", 8195),
-    ("thinsp", 8201),
-    ("zwnj", 8204),
-    ("zwj", 8205),
-    ("lrm", 8206),
-    ("rlm", 8207),
-    ("ndash", 8211),
-    ("mdash", 8212),
-    ("lsquo", 8216),
-    ("rsquo", 8217),
-    ("sbquo", 8218),
-    ("ldquo", 8220),
-    ("rdquo", 8221),
-    ("bdquo", 8222),
-    ("dagger", 8224),
-    ("Dagger", 8225),
-    ("bull", 8226),
-    ("hellip", 8230),
-    ("permil", 8240),
-    ("prime", 8242),
-    ("Prime", 8243),
-    ("lsaquo", 8249),
-    ("rsaquo", 8250),
-    ("oline", 8254),
-    ("frasl", 8260),
-    ("euro", 8364),
-    ("image", 8465),
-    ("weierp", 8472),
-    ("real", 8476),
-    ("trade", 8482),
-    ("alefsym", 8501),
-    ("larr", 8592),
-    ("uarr", 8593),
-    ("rarr", 8594),
-    ("darr", 8595),
-    ("harr", 8596),
-    ("crarr", 8629),
-    ("lArr", 8656),
-    ("uArr", 8657),
-    ("rArr", 8658),
-    ("dArr", 8659),
-    ("hArr", 8660),
-    ("forall", 8704),
-    ("part", 8706),
-    ("exist", 8707),
-    ("empty", 8709),
-    ("nabla", 8711),
-    ("isin", 8712),
-    ("notin", 8713),
-    ("ni", 8715),
-    ("prod", 8719),
-    ("sum", 8721),
-    ("minus", 8722),
-    ("lowast", 8727),
-    ("radic", 8730),
-    ("prop", 8733),
-    ("infin", 8734),
-    ("ang", 8736),
-    ("and", 8743),
-    ("or", 8744),
-    ("cap", 8745),
-    ("cup", 8746),
-    ("int", 8747),
-    ("there4", 8756),
-    ("sim", 8764),
-    ("cong", 8773),
-    ("asymp", 8776),
-    ("ne", 8800),
-    ("equiv", 8801),
-    ("le", 8804),
-    ("ge", 8805),
-    ("sub", 8834),
-    ("sup", 8835),
-    ("nsub", 8836),
-    ("sube", 8838),
-    ("supe", 8839),
-    ("oplus", 8853),
-    ("otimes", 8855),
-    ("perp", 8869),
-    ("sdot", 8901),
-    ("lceil", 8968),
-    ("rceil", 8969),
-    ("lfloor", 8970),
-    ("rfloor", 8971),
-    ("lang", 9001),
-    ("rang", 9002),
-    ("loz", 9674),
-    ("spades", 9824),
-];
-const SUITS: [(&str, u32); 3] = [("clubs", 9827), ("hearts", 9829), ("diams", 9830)];
-
-fn named(name: &str) -> Option<char> {
-    let offset = |table: &[&str], base: u32| {
-        table
-            .iter()
-            .position(|n| !n.is_empty() && *n == name)
-            .and_then(|at| u32::try_from(at).ok())
-            .and_then(|at| char::from_u32(base + at))
-    };
-    offset(&LATIN1, 160)
-        .or_else(|| offset(&GREEK_UPPER, 913))
-        .or_else(|| offset(&GREEK_LOWER, 945))
-        .or_else(|| {
-            OTHER_ENTITIES
-                .iter()
-                .chain(SUITS.iter())
-                .find(|(n, _)| *n == name)
-                .and_then(|(_, c)| char::from_u32(*c))
+static ENTITIES: LazyLock<HashMap<&str, String>> = LazyLock::new(|| {
+    include_str!("entities.tsv")
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(name, points)| {
+            let text = points
+                .split(' ')
+                .filter_map(|p| u32::from_str_radix(p, 16).ok())
+                .filter_map(char::from_u32)
+                .collect();
+            (name, text)
         })
+        .collect()
+});
+const LONGEST_NAME: usize = 32;
+const LONGEST_LEGACY_NAME: usize = 6;
+const WINDOWS_1252: [char; 32] = [
+    '\u{20ac}', '\u{fffd}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{fffd}', '\u{17d}', '\u{fffd}',
+    '\u{fffd}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{fffd}', '\u{17e}', '\u{178}',
+];
+fn named(body: &str, in_attribute: bool) -> Option<(&'static str, usize)> {
+    let run = body
+        .bytes()
+        .take(LONGEST_NAME)
+        .take_while(u8::is_ascii_alphanumeric)
+        .count();
+    if body[run..].starts_with(';')
+        && let Some(text) = ENTITIES.get(&body[..=run])
+    {
+        return Some((text, run + 1));
+    }
+    let (len, text) = (1..=run.min(LONGEST_LEGACY_NAME))
+        .rev()
+        .find_map(|len| ENTITIES.get(&body[..len]).map(|text| (len, text)))?;
+    let next = body.as_bytes().get(len);
+    if in_attribute && next.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'=') {
+        return None;
+    }
+    Some((text, len))
 }
 
-fn entity(s: &str) -> Option<(char, usize)> {
-    let body = s.strip_prefix('&')?;
-    let end = body
-        .find([';', '&'])
-        .filter(|at| body[*at..].starts_with(';'))?;
-    let name = &body[..end];
-    let c = if let Some(num) = name.strip_prefix('#') {
-        let code = match num.strip_prefix(['x', 'X']) {
-            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-            None => num.parse().ok()?,
-        };
-        char::from_u32(code).filter(|c| *c != '\0')?
-    } else {
-        named(name)?
+fn numeric(body: &str) -> Option<(char, usize)> {
+    let (radix, start) = match body.as_bytes().first() {
+        Some(b'x' | b'X') => (16, 1),
+        _ => (10, 0),
     };
-    Some((c, end + 2))
+    let digits = body[start..]
+        .bytes()
+        .take_while(|b| char::from(*b).is_digit(radix))
+        .count();
+    if digits == 0 {
+        return None;
+    }
+    let end = start + digits;
+    let code = u32::from_str_radix(&body[start..end], radix).unwrap_or(u32::MAX);
+    let c = match code {
+        0x0d => '\n',
+        0x80..=0x9f => usize::try_from(code - 0x80)
+            .ok()
+            .and_then(|at| WINDOWS_1252.get(at))
+            .copied()
+            .unwrap_or(char::REPLACEMENT_CHARACTER),
+        0 => char::REPLACEMENT_CHARACTER,
+        code => char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER),
+    };
+    Some((c, end + usize::from(body[end..].starts_with(';'))))
 }
 
-fn decode(s: &str) -> String {
+fn decode(s: &str, in_attribute: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        if let Some((c, len)) = entity(rest) {
-            out.push(c);
-            rest = &rest[len..];
+        let body = &rest[at + 1..];
+        let used = match body.strip_prefix('#') {
+            Some(number) => numeric(number).map(|(c, len)| {
+                out.push(c);
+                len + 1
+            }),
+            None => named(body, in_attribute).map(|(text, len)| {
+                out.push_str(text);
+                len
+            }),
+        };
+        if let Some(len) = used {
+            rest = &body[len..];
         } else {
             out.push('&');
-            rest = &rest[1..];
+            rest = body;
         }
     }
     out.push_str(rest);

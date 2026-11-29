@@ -185,7 +185,8 @@ fn allowed_url(attr: &str, url: &str) -> bool {
 
 /// Removes what GitHub's sanitizer removes: elements outside its list keep their content, a
 /// `script` loses it too, and attributes outside its list or with a link scheme it refuses go. An
-/// `id` or `name` that stays starts with `user-content-`.
+/// `id` or `name` that stays starts with `user-content-`, and an `a` left without `href`, `name`
+/// or `id` gives way to its content.
 pub(super) fn clean(nodes: &mut Vec<Node>) {
     let mut out = Vec::with_capacity(nodes.len());
     for node in std::mem::take(nodes) {
@@ -205,7 +206,16 @@ pub(super) fn clean(nodes: &mut Vec<Node>) {
                             v.insert_str(0, USER_CONTENT);
                         }
                     }
-                    out.push(Node::Element(e));
+                    let bare_link = e.name == "a"
+                        && !e
+                            .attrs
+                            .iter()
+                            .any(|(k, _)| matches!(k.as_str(), "href" | "name" | "id"));
+                    if bare_link {
+                        out.extend(e.children);
+                    } else {
+                        out.push(Node::Element(e));
+                    }
                 } else {
                     out.extend(e.children);
                 }
