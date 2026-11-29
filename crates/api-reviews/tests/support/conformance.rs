@@ -169,27 +169,60 @@ pub(super) fn update_feature(server: &TestServer, text: &str) {
                 &signature,
                 false,
             )?;
-            let mut issue = tx
-                .table::<Issues>()
-                .by_number(repo, 1)
-                .map(|issue| (**issue).clone())
-                .ok_or_else(ApiError::not_found)?;
-            if let Some(pull) = issue.pull.as_mut() {
-                pull.head.sha = new.to_string();
-            }
-            tx.table_mut::<Issues>().replace(issue)?;
+            move_pull_head(tx, git, head, new)
+        })
+        .unwrap_or_else(|error| panic!("update the fixture branch: {error}"));
+}
+
+pub(super) fn reset_feature(server: &TestServer, to: &str) {
+    let services = server.server.services();
+    services
+        .store
+        .update(|tx| {
+            let git = &services.git;
+            let repo = fixture::PUBLIC_REPO_ID;
+            let head = git.resolve_ref(tx, repo, "refs/heads/feature")?;
+            let to = to.parse()?;
             git.update_ref(
                 tx,
                 repo,
                 fixture::ALICE_ID,
-                "refs/pull/1/head",
+                "refs/heads/feature",
                 Some(head),
-                Some(new),
+                Some(to),
                 true,
             )?;
-            Ok(())
+            move_pull_head(tx, git, head, to)
         })
-        .unwrap_or_else(|error| panic!("update the fixture branch: {error}"));
+        .unwrap_or_else(|error| panic!("reset the fixture branch: {error}"));
+}
+
+fn move_pull_head(
+    tx: &mut hubdouble_store::TxMut<'_>,
+    git: &hubdouble_git::Git,
+    old: hubdouble_git::ObjectId,
+    new: hubdouble_git::ObjectId,
+) -> Result<(), ApiError> {
+    let repo = fixture::PUBLIC_REPO_ID;
+    let mut issue = tx
+        .table::<Issues>()
+        .by_number(repo, 1)
+        .map(|issue| (**issue).clone())
+        .ok_or_else(ApiError::not_found)?;
+    if let Some(pull) = issue.pull.as_mut() {
+        pull.head.sha = new.to_string();
+    }
+    tx.table_mut::<Issues>().replace(issue)?;
+    git.update_ref(
+        tx,
+        repo,
+        fixture::ALICE_ID,
+        "refs/pull/1/head",
+        Some(old),
+        Some(new),
+        true,
+    )?;
+    Ok(())
 }
 
 fn insert_team_and_token(tx: &mut hubdouble_store::TxMut<'_>) -> Result<(), ApiError> {

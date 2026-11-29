@@ -226,7 +226,7 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
     if threads.is_empty() {
         return Ok(());
     }
-    let changed = git.compare(tx, change.repo_id, old, new)?.files;
+    let changed = git.commit_files(tx, change.repo_id, Some(old), new)?;
     for thread in threads {
         if let Some(file) = changed.iter().find(|file| {
             file.path == thread.path || file.previous_path.as_ref() == Some(&thread.path)

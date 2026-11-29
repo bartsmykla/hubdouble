@@ -6,7 +6,7 @@ use hubdouble_testkit::{GoGithub, Graphql, fixture};
 use serde_json::json;
 use support::{
     COMMENTS, PULL, PULLS_WRITE_TOKEN, TOKEN, api_call, assert_reactions, check, drain, field_id,
-    fixture_server, graphql, head_sha, update_feature, webhook,
+    fixture_server, graphql, head_sha, reset_feature, update_feature, webhook,
 };
 
 macro_rules! rest {
@@ -575,6 +575,7 @@ async fn changes_to_the_head_ref_move_or_outdate_line_threads() {
         200,
         add
     );
+    let first = head_sha(&server);
     update_feature(&server, "insert\nfirst\nchanged\nlast\n");
     let api = Graphql::new(client);
     let vars = json!({"owner": "acme", "name": "public", "number": 1});
@@ -586,4 +587,10 @@ async fn changes_to_the_head_ref_move_or_outdate_line_threads() {
     assert_eq!(threads[1]["originalLine"], 2);
     assert_eq!(threads[1]["isOutdated"], true);
     assert!(threads[1]["line"].is_null());
+
+    reset_feature(&server, &first);
+    let data = graphql(&api, doc!("threadOpenings"), &vars).await;
+    let threads = &data["repository"]["pullRequest"]["reviewThreads"]["nodes"];
+    assert_eq!(threads[0]["isOutdated"], true);
+    assert!(threads[0]["line"].is_null());
 }
