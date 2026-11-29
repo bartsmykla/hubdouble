@@ -639,9 +639,10 @@ fn format<'a>(root: &'a AstNode<'a>, options: &Options) -> String {
 /// The rows are found in parses of growing prefixes of the body, each stopped at 50 000 nodes
 /// more than the part it last found settled, with the header and delimiter row of each table
 /// found cut to one column while it stays a table, as a line is a row whatever the number of
-/// columns, and each cell that names a footnote kept as a row of its own. Until the whole body fits, a row of a footnote counts only the main text and
-/// its own footnote. The dropped bytes become spaces at the end of the line before them, so the
-/// body keeps the length that bounds comrak's reference expansion.
+/// columns, and each cell that names a footnote kept as a row of its own. Until the whole body
+/// fits, a row of a footnote counts only the main text and its own footnote. The dropped bytes
+/// become spaces at the end of the line before them, so the body keeps the length that bounds
+/// comrak's reference expansion.
 pub(super) fn html(body: &str, options: &Options) -> String {
     {
         let arena = Arena::new();
