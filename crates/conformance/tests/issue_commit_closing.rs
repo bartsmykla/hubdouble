@@ -365,6 +365,33 @@ async fn a_merged_pull_request_body_closes_another_repositorys_issue_only_with_p
 }
 
 #[tokio::test]
+async fn a_commit_message_leaves_an_issue_of_an_archived_repository_open() {
+    // Given an open issue in acme/private, which alice then archives
+    let server = TestServer::builder()
+        .fixture()
+        .frame(hubdouble_api::register_all)
+        .start()
+        .await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let (cross, cross_path) = open_issue(&alice, PRIVATE).await;
+    let archived = server
+        .admin(Method::PATCH, PRIVATE, Some(&json!({"archived": true})))
+        .await;
+    assert_eq!(archived.status, StatusCode::OK, "{:?}", archived.body);
+
+    // When alice pushes a commit to acme/public whose message fixes that issue
+    let base = head(&server, MAIN);
+    let fixes = commit(&server, base, &format!("Fixes acme/private#{cross}"));
+    push(&server, MAIN, base, fixes);
+
+    // Then the issue stays open, as an archived repository is read-only
+    assert_eq!(
+        checked(&alice.get(&cross_path).await, StatusCode::OK)["state"],
+        "open"
+    );
+}
+
+#[tokio::test]
 async fn a_merged_event_has_no_close_reason_or_intent_as_github_gives_it() {
     // Given an open pull request, as microsoft/vscode and cli/cli merged events show
     let server = TestServer::builder()

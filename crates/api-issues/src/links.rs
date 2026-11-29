@@ -303,12 +303,15 @@ fn close_from(
 }
 
 fn can_push(tx: &Tx, sender: i64, repo_id: i64) -> bool {
-    reaches(
-        tx,
-        sender,
-        repo_id,
-        ("contents", Access::Write, RepoRole::Write),
-    )
+    tx.table::<Repos>()
+        .get(repo_id)
+        .is_some_and(|r| !r.archived)
+        && reaches(
+            tx,
+            sender,
+            repo_id,
+            ("contents", Access::Write, RepoRole::Write),
+        )
 }
 
 fn can_read(tx: &Tx, sender: i64, repo_id: i64) -> bool {
