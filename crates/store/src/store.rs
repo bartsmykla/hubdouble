@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
+use foldhash::fast::FixedState;
 use hubdouble_model::{ApiError, Clock, Config, SystemClock, Timestamp};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Notify;
@@ -21,6 +22,8 @@ pub trait Table: Any + Send + Sync + Clone {
         *self = seeded.clone();
     }
 }
+
+type Tables = HashMap<TypeId, Box<dyn AnyTable>, FixedState>;
 
 pub(crate) trait AnyTable: Any + Send + Sync {
     fn clone_box(&self) -> Box<dyn AnyTable>;
@@ -44,7 +47,7 @@ type Undo = Box<dyn FnOnce(&mut Tx) + Send>;
 /// The state inside the lock: every registered table, and the configuration the store was
 /// built with, so code inside a transaction renders absolute URLs without a request.
 pub struct Tx {
-    tables: HashMap<TypeId, Box<dyn AnyTable>>,
+    tables: Tables,
     config: Arc<Config>,
     deletions: Arc<[DeletionSubscriber]>,
     clock: Arc<dyn Clock>,
@@ -332,7 +335,7 @@ pub struct Store {
 
 /// A copy of every table, taken with [`Store::snapshot`].
 pub struct Snapshot {
-    tables: HashMap<TypeId, Box<dyn AnyTable>>,
+    tables: Tables,
 }
 
 impl Store {
@@ -394,6 +397,7 @@ impl Store {
         })?;
         guard.armed = false;
         let entries = std::mem::take(&mut guard.work.outbox);
+        let committed = std::mem::take(&mut guard.work.undo);
         drop(guard);
         let delivered = deliver && !entries.is_empty();
         if delivered {
@@ -416,6 +420,7 @@ impl Store {
             }
         }
         drop(state);
+        drop(committed);
         if delivered {
             self.inner.outbox_ready.notify_one();
         }
@@ -525,7 +530,7 @@ impl Store {
 
 /// Registers every table before start; no table is added after [`StoreBuilder::build`].
 pub struct StoreBuilder {
-    tables: HashMap<TypeId, Box<dyn AnyTable>>,
+    tables: Tables,
     deletions: Vec<DeletionSubscriber>,
     clock: Arc<dyn Clock>,
 }
@@ -541,7 +546,7 @@ impl StoreBuilder {
     #[must_use]
     pub fn new() -> StoreBuilder {
         let mut b = StoreBuilder {
-            tables: HashMap::new(),
+            tables: Tables::default(),
             deletions: Vec::new(),
             clock: Arc::new(SystemClock),
         };

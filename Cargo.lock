@@ -2972,6 +2972,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "criterion",
+ "foldhash 0.2.0",
  "hmac 0.13.0",
  "hubdouble-model",
  "parking_lot 0.13.0",

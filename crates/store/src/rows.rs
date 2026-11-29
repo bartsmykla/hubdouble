@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use foldhash::fast::FixedState;
 use hubdouble_model::{ApiError, FieldError};
 
 use crate::store::{Table, TableMut};
@@ -68,22 +69,24 @@ impl From<Taken> for ApiError {
 pub struct Rows<E> {
     by_id: BTreeMap<i64, Arc<E>>,
     by_node: HashMap<Box<str>, i64>,
-    by_alt: HashMap<i64, i64>,
-    by_repo: HashMap<i64, BTreeSet<i64>>,
-    by_parent: HashMap<i64, BTreeSet<i64>>,
-    by_number: HashMap<(i64, i64), i64>,
+    by_alt: HashMap<i64, i64, FixedState>,
+    by_repo: Groups,
+    by_parent: Groups,
+    by_number: HashMap<(i64, i64), i64, FixedState>,
     by_key: HashMap<String, i64>,
 }
+
+type Groups = HashMap<i64, BTreeSet<i64>, FixedState>;
 
 impl<E> Default for Rows<E> {
     fn default() -> Rows<E> {
         Rows {
             by_id: BTreeMap::new(),
             by_node: HashMap::new(),
-            by_alt: HashMap::new(),
-            by_repo: HashMap::new(),
-            by_parent: HashMap::new(),
-            by_number: HashMap::new(),
+            by_alt: HashMap::default(),
+            by_repo: Groups::default(),
+            by_parent: Groups::default(),
+            by_number: HashMap::default(),
             by_key: HashMap::new(),
         }
     }
@@ -168,7 +171,7 @@ impl<E: Entity> Rows<E> {
 
     fn ids_in<'a>(
         &'a self,
-        index: &'a HashMap<i64, BTreeSet<i64>>,
+        index: &'a Groups,
         key: i64,
     ) -> impl DoubleEndedIterator<Item = &'a Arc<E>> {
         index
@@ -264,7 +267,7 @@ impl<E: Entity> Rows<E> {
     }
 }
 
-fn remove_from(index: &mut HashMap<i64, BTreeSet<i64>>, key: i64, id: i64) {
+fn remove_from(index: &mut Groups, key: i64, id: i64) {
     if let Some(set) = index.get_mut(&key) {
         set.remove(&id);
         if set.is_empty() {

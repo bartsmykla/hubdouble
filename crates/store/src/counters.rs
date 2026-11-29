@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use foldhash::fast::FixedState;
+
 use crate::store::{Table, TableMut};
 
 /// A generated sequence. Every one keeps counting up across a reset.
@@ -19,8 +21,8 @@ pub enum Sequence {
 /// seed ceiling. Its [`Table::restore`] keeps the current values.
 #[derive(Debug, Clone, Default)]
 pub struct Counters {
-    values: HashMap<Sequence, i64>,
-    numbers: HashMap<i64, i64>,
+    values: HashMap<Sequence, i64, FixedState>,
+    numbers: HashMap<i64, i64, FixedState>,
     seeded_through: Option<i64>,
 }
 
