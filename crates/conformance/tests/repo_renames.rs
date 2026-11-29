@@ -667,7 +667,8 @@ async fn a_login_takes_at_most_39_characters() {
 
 #[tokio::test]
 async fn only_a_managed_user_login_ends_in_an_enterprise_shortcode() {
-    // Given a managed user login, and the same shape for an organization and with a long shortcode
+    // Given a managed user login, the same shape for an organization, with a long shortcode, and
+    // with handles that GitHub's normalization never makes
     let server = server().await;
     let account = |login: &str| json!({"login": login});
 
@@ -678,14 +679,25 @@ async fn only_a_managed_user_login_ends_in_an_enterprise_shortcode() {
     let org = server
         .admin(Method::POST, "org", Some(&account("acme-corp_octo")))
         .await;
-    let long = server
-        .admin(Method::POST, "user", Some(&account("mona_octocorp1")))
-        .await;
+    let mut refused = Vec::new();
+    for login in [
+        "mona_octocorp1",
+        "The--Octocat_octo",
+        "-The-Octocat_octo",
+        "The-Octocat-_octo",
+    ] {
+        let answer = server
+            .admin(Method::POST, "user", Some(&account(login)))
+            .await;
+        refused.push((login, answer.status));
+    }
 
-    // Then only the user with a shortcode of 3 to 8 characters is taken
+    // Then only the user with a normalized handle and a shortcode of 3 to 8 characters is taken
     assert!(user.status.is_success());
     assert_eq!(org.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(long.status, StatusCode::UNPROCESSABLE_ENTITY);
+    for (login, status) in refused {
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{login}");
+    }
     let client = GoGithub::new(&server).with_token(ALICE_TOKEN);
     assert_eq!(
         client.get("users/mona-cat_octo").await.status,

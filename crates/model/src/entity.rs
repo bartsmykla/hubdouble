@@ -175,7 +175,8 @@ impl Account {
 
     /// Whether GitHub takes `login` for an account of `kind`: 1 to 39 ASCII letters, digits and
     /// `-`. A user's may end in `_` and a managed user's enterprise shortcode of 3 to 8 letters
-    /// and digits, within the 39. A bot's is such a login of its App's slug, then `[bot]`.
+    /// and digits, within the 39, after a handle that neither starts nor ends with `-` nor holds
+    /// `--`. A bot's is such a login of its App's slug, then `[bot]`.
     #[must_use]
     pub fn valid_login(login: &str, kind: AccountKind) -> bool {
         let handle = |s: &str| {
@@ -188,6 +189,9 @@ impl Account {
                 Some((name, shortcode)) => {
                     login.len() <= 39
                         && handle(name)
+                        && !name.starts_with('-')
+                        && !name.ends_with('-')
+                        && !name.contains("--")
                         && (3..=8).contains(&shortcode.len())
                         && shortcode.bytes().all(|b| b.is_ascii_alphanumeric())
                 }
