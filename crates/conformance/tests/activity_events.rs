@@ -1139,3 +1139,39 @@ async fn an_event_past_30_days_is_dropped_behind_a_newer_one_after_the_clock_mov
         .unwrap_or_else(|error: ApiError| panic!("{error}"));
     assert_eq!(kept, ["Ahead", "Later"]);
 }
+
+#[tokio::test]
+async fn a_busy_repository_keeps_an_event_that_outlives_its_newer_ones_after_the_clock_moved_back()
+{
+    // Given an issue opened 40 days ahead, then the clock moved back and 340 more issues opened
+    let server = start().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let start = server.clock.now();
+    let open = async |title: String| {
+        ok(
+            &alice
+                .post("repos/acme/public/issues", &json!({"title": title}))
+                .await,
+            "issue",
+        );
+    };
+    server.clock.set(start.plus_seconds(40 * DAY));
+    open("Ahead".to_owned()).await;
+    server.clock.set(start);
+    for n in 0..340 {
+        open(format!("Behind {n}")).await;
+    }
+
+    // When the clock is 35 days on, when only the first issue is inside 30 days
+    server.clock.set(start.plus_seconds(35 * DAY));
+    let events = feed(&GoGithub::new(&server), "repos/acme/public/events").await;
+
+    // Then the repository feed still lists the first issue's event
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e["payload"]["issue"]["title"].clone())
+            .collect::<Vec<_>>(),
+        [json!("Ahead")]
+    );
+}

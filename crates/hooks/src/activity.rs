@@ -325,20 +325,39 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
 }
 
 fn beyond_every_timeline(events: &ActivityEvents, repo_id: i64) -> Vec<i64> {
-    let mut by_org: BTreeMap<(Option<i64>, bool), usize> = BTreeMap::new();
-    let mut by_actor: BTreeMap<(i64, bool), usize> = BTreeMap::new();
+    let mut by_org: BTreeMap<(Option<i64>, bool), Newest> = BTreeMap::new();
+    let mut by_actor: BTreeMap<(i64, bool), Newest> = BTreeMap::new();
     events
         .in_repo(repo_id)
         .rev()
         .filter_map(|e| {
-            let newer_in_org = by_org.entry((e.org_id, e.public)).or_default();
-            let newer_by_actor = by_actor.entry((e.actor_id, e.public)).or_default();
-            let listed = *newer_in_org < TIMELINE_EVENTS || *newer_by_actor < TIMELINE_EVENTS;
-            *newer_in_org += 1;
-            *newer_by_actor += 1;
+            let in_org = by_org.entry((e.org_id, e.public)).or_default();
+            let of_actor = by_actor.entry((e.actor_id, e.public)).or_default();
+            let listed = in_org.lists(e.created_at) || of_actor.lists(e.created_at);
+            in_org.push(e.created_at);
+            of_actor.push(e.created_at);
             (!listed).then_some(e.id)
         })
         .collect()
+}
+
+#[derive(Default)]
+struct Newest {
+    count: usize,
+    oldest: Option<Timestamp>,
+}
+
+impl Newest {
+    fn lists(&self, created_at: Timestamp) -> bool {
+        self.count < TIMELINE_EVENTS || self.oldest.is_some_and(|t| t < created_at)
+    }
+
+    fn push(&mut self, created_at: Timestamp) {
+        if self.count < TIMELINE_EVENTS {
+            self.oldest = Some(self.oldest.map_or(created_at, |t| t.min(created_at)));
+        }
+        self.count += 1;
+    }
 }
 
 #[cfg(test)]
