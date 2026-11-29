@@ -161,15 +161,6 @@ fn sender(tx: &Tx, login: Option<&str>, default: i64) -> Result<i64, ApiError> {
     })
 }
 
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RepoEdit {
@@ -295,7 +286,7 @@ fn edit_repo(
         edit_default_branch(tx, &services.git, &mut new, e.default_branch, &mut edited)?;
     let renamed = e.name.filter(|n| *n != old.name);
     if let Some(n) = &renamed {
-        if !valid_name(n) {
+        if !Repo::valid_name(n) {
             return Err(ApiError::unprocessable(format!("{n} is not a valid name")));
         }
         new.name.clone_from(n);

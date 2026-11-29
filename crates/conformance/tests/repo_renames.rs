@@ -589,6 +589,41 @@ async fn a_new_repository_takes_an_old_name_back() {
 }
 
 #[tokio::test]
+async fn a_repository_name_takes_at_most_100_characters() {
+    // Given names of 100 and 101 characters
+    let server = server().await;
+    let (fits, over) = ("a".repeat(100), "b".repeat(101));
+
+    // When an admin creates a repository and renames one with each
+    let create =
+        |name: &str| json!({"owner": "acme", "name": name, "files": {"README.md": "# r\n"}});
+    let created = server
+        .admin(Method::POST, "repository", Some(&create(&fits)))
+        .await;
+    let refused = server
+        .admin(Method::POST, "repository", Some(&create(&over)))
+        .await;
+    let renamed = server
+        .admin(
+            Method::PATCH,
+            "repos/acme/public",
+            Some(&json!({"name": over})),
+        )
+        .await;
+
+    // Then only the name within GitHub's 100 characters is taken
+    assert!(created.status.is_success());
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(renamed.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let client = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    assert_eq!(
+        client.get(&format!("repos/acme/{fits}")).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(client.get("repos/acme/public").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn graphql_follows_renames_unless_asked_not_to() {
     let server = server().await;
     let graphql = Graphql::new(GoGithub::new(&server).with_token(ALICE_TOKEN));

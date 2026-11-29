@@ -449,19 +449,29 @@ fn announce_created(tx: &mut TxMut<'_>, repo_id: i64, sender_id: i64) {
     );
 }
 
+fn seeded_visibility(s: &RepoSeed) -> Result<Visibility, ApiError> {
+    Ok(match (s.visibility.as_deref(), s.private) {
+        (Some(v), _) => Visibility::from_rest(v).ok_or_else(|| {
+            ApiError::unprocessable(format!("visibility {v} is not public, private or internal"))
+        })?,
+        (None, Some(true)) => Visibility::Private,
+        (None, _) => Visibility::Public,
+    })
+}
+
 fn write_repository(
     ctx: &mut SeedCtx<'_>,
     vcs: &impl Vcs,
     owner: i64,
     s: RepoSeed,
 ) -> Result<i64, ApiError> {
-    let visibility = match (s.visibility.as_deref(), s.private) {
-        (Some(v), _) => Visibility::from_rest(v).ok_or_else(|| {
-            ApiError::unprocessable(format!("visibility {v} is not public, private or internal"))
-        })?,
-        (None, Some(true)) => Visibility::Private,
-        (None, _) => Visibility::Public,
-    };
+    if !Repo::valid_name(&s.name) {
+        return Err(ApiError::unprocessable(format!(
+            "{} is not a valid name",
+            s.name
+        )));
+    }
+    let visibility = seeded_visibility(&s)?;
     let fork_of = s
         .fork_of
         .as_deref()

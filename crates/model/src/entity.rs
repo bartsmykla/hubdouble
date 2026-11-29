@@ -268,6 +268,18 @@ impl Repo {
     pub fn is_private(&self) -> bool {
         self.visibility != Visibility::Public
     }
+
+    /// Whether GitHub takes `name` as a repository name: 1 to 100 ASCII letters, digits, `-`,
+    /// `_` and `.`, other than `.` and `..`.
+    #[must_use]
+    pub fn valid_name(name: &str) -> bool {
+        (1..=100).contains(&name.len())
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
