@@ -841,7 +841,7 @@ async fn an_org_admin_bypasses_a_push_rule_of_the_network_root_only_after_its_ss
     let server = start(seed).await;
     enforce_sso(&server);
     let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
-    let commit = commit_on_open(&alice, "secrets/key", "k\n").await;
+    let commit = commit_on(&alice, "bob/open", "secrets/key", "k\n").await;
     let main = "repos/bob/open/git/refs/heads/main";
 
     // When alice moves main of bob/open to a commit that adds secrets/key, before and after she
@@ -862,6 +862,39 @@ async fn an_org_admin_bypasses_a_push_rule_of_the_network_root_only_after_its_ss
         before.body
     );
     assert_eq!(after.status, StatusCode::OK, "{:?}", after.body);
+}
+
+#[tokio::test]
+async fn the_admin_of_a_private_fork_bypasses_its_own_push_rule_by_the_role_there() {
+    // Given bob's private fork bob/hidden of the internal acme/inner, where bob may only read,
+    // with its own push ruleset that blocks secrets/** for everyone but repository admins
+    let mut seed = secret_network();
+    seed.push(fork(3205, "bob", "hidden", "acme/inner", "private"));
+    seed.push(
+        json!({"kind": "ruleset", "id": 8301, "repository": "bob/hidden", "name": "no secrets",
+                     "target": "push", "enforcement": "active",
+                     "bypass_actors": [{"actor_type": "RepositoryRole", "actor_id": 5}],
+                     "rules": [{"type": "file_path_restriction",
+                                "parameters": {"restricted_file_paths": ["secrets/**"]}}]}),
+    );
+    let server = start(seed).await;
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let commit = commit_on(&bob, "bob/hidden", "secrets/key", "k\n").await;
+
+    // When bob reads the ruleset and moves main of bob/hidden to a commit that adds secrets/key
+    let ruleset = bob.get("repos/bob/hidden/rulesets/8301").await;
+    let moved = bob
+        .call_json(
+            Method::PATCH,
+            "repos/bob/hidden/git/refs/heads/main",
+            &json!({"sha": commit}),
+        )
+        .await;
+
+    // Then his admin role on the fork, not his read role on acme/inner, bypasses the rule
+    assert_eq!(ruleset.status, StatusCode::OK, "{:?}", ruleset.body);
+    assert_eq!(ruleset.json()["current_user_can_bypass"], json!("always"));
+    assert_eq!(moved.status, StatusCode::OK, "{:?}", moved.body);
 }
 
 #[tokio::test]
@@ -903,8 +936,8 @@ async fn a_fork_names_the_push_rules_of_its_root_only_to_a_caller_who_can_read_t
     assert_eq!(read.json()["source"], json!("acme/inner"));
 }
 
-async fn commit_on_open(client: &GoGithub, path: &str, content: &str) -> String {
-    let repo = "repos/bob/open";
+async fn commit_on(client: &GoGithub, full_name: &str, path: &str, content: &str) -> String {
+    let repo = format!("repos/{full_name}");
     let main = client
         .get(&format!("{repo}/git/ref/heads/main"))
         .await

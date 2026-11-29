@@ -152,17 +152,19 @@ impl Via {
     }
 }
 
-fn active<'t>(
+fn active<'t, 'b>(
     tx: &'t Tx,
     actor: Option<&Actor>,
-    bypass_on: &Repo,
+    bypass_on: impl Fn(&Ruleset) -> &'b Repo,
     applies: impl Fn(&Ruleset) -> bool,
     pull_request: bool,
 ) -> Vec<&'t Rule> {
     tx.table::<Rulesets>()
         .iter()
         .filter(|r| applies(r))
-        .filter(|r| actor.is_none_or(|a| !ruleset_bypass(tx, a, bypass_on, r).skips(pull_request)))
+        .filter(|r| {
+            actor.is_none_or(|a| !ruleset_bypass(tx, a, bypass_on(r), r).skips(pull_request))
+        })
         .flat_map(|r| r.rules.iter())
         .collect()
 }
@@ -182,7 +184,7 @@ pub fn rules<'t>(
     active(
         tx,
         actor,
-        repo,
+        |_| repo,
         |r| r.applies_to_branch(target, branch),
         pull_request,
     )
@@ -498,7 +500,7 @@ pub fn tag_violations(
     let rules = active(
         tx,
         Some(actor),
-        repo,
+        |_| repo,
         |r| r.applies_to_tag(target, tag),
         false,
     );
@@ -556,6 +558,19 @@ pub fn fork_root<'t>(tx: &'t Tx, repo: &'t Repo) -> &'t Repo {
     repos.get(repos.root(repo.id)).map_or(repo, Arc::as_ref)
 }
 
+/// The repository whose roles and readers decide a bypass of the push ruleset `r` on a write
+/// to `repo`: `repo` itself when the ruleset reaches it directly (a private or internal `repo`
+/// that it governs), and otherwise `root`, the root of the fork network that it applies
+/// through.
+#[must_use]
+pub fn push_bypass_repo<'a>(tx: &Tx, r: &Ruleset, repo: &'a Repo, root: &'a Repo) -> &'a Repo {
+    if repo.is_private() && r.governs(ruleset_repository(tx, repo)) {
+        repo
+    } else {
+        root
+    }
+}
+
 fn strings<'r>(rule: &'r Rule, key: &str) -> Vec<&'r str> {
     parameter(rule, key)
         .and_then(Value::as_array)
@@ -597,7 +612,7 @@ pub fn push_violations(
     let rules = active(
         tx,
         Some(actor),
-        root,
+        |r| push_bypass_repo(tx, r, repo, root),
         |r| r.applies_to_push(target, root_target),
         false,
     );
