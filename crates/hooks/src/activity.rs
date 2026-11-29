@@ -74,7 +74,7 @@ fn full_ref(p: &Map<String, Value>) -> Value {
 fn side(side: &Value) -> Value {
     let repo = match &side["repo"] {
         Value::Null => Value::Null,
-        repo => json!({"id": repo["id"], "url": repo["url"], "name": repo["full_name"]}),
+        repo => json!({"id": repo["id"], "url": repo["url"], "name": repo["name"]}),
     };
     json!({"ref": side["ref"], "sha": side["sha"], "repo": repo})
 }
@@ -91,6 +91,22 @@ fn minimal_pull(pull: &Value) -> Value {
 
 fn with_action(mut payload: Map<String, Value>, action: &str) -> Map<String, Value> {
     payload.insert("action".to_owned(), Value::from(action));
+    payload
+}
+
+fn with_list_after(
+    mut payload: Map<String, Value>,
+    action: &str,
+    subject: Option<&Value>,
+) -> Map<String, Value> {
+    let list = match action {
+        "labeled" | "unlabeled" => "labels",
+        "assigned" | "unassigned" => "assignees",
+        _ => return payload,
+    };
+    if let Some(items) = subject.and_then(|s| s.get(list)) {
+        payload.insert(list.to_owned(), items.clone());
+    }
     payload
 }
 
@@ -126,10 +142,25 @@ fn payload(kind: &str, e: &Event, repo_id: i64, push_id: i64) -> Map<String, Val
             out.insert("full_ref".to_owned(), full_ref(p));
             out
         }
-        "IssuesEvent" => with_action(pick(p, &["issue", "assignee", "label"]), action),
+        "IssuesEvent" => with_list_after(
+            with_action(pick(p, &["issue", "assignee", "label"]), action),
+            action,
+            p.get("issue"),
+        ),
         "IssueCommentEvent" => with_action(pick(p, &["issue", "comment"]), action),
         "PullRequestEvent" => {
-            let mut out = with_action(pick(p, &["number", "assignee", "label"]), action);
+            let subject = p.get("pull_request");
+            let merged = subject.and_then(|s| s.get("merged")) == Some(&Value::Bool(true));
+            let shown = if action == "closed" && merged {
+                "merged"
+            } else {
+                action
+            };
+            let mut out = with_list_after(
+                with_action(pick(p, &["number", "assignee", "label"]), shown),
+                action,
+                subject,
+            );
             out.insert("pull_request".to_owned(), pull());
             out
         }
@@ -307,14 +338,56 @@ mod tests {
         // When it becomes an event payload
         let p = payload("PullRequestEvent", &e, 1, 9);
 
-        // Then the pull request has the minimal form, with the repository's full name
+        // Then the pull request has the minimal form, with the repository's short name
         assert_eq!(
             Value::Object(p),
             json!({"action": "opened", "number": 3, "pull_request": {
                 "id": 5, "number": 3, "url": "p",
-                "head": {"ref": "feature", "sha": "s", "repo": {"id": 1, "url": "u", "name": "o/r"}},
-                "base": {"ref": "main", "sha": "s", "repo": {"id": 1, "url": "u", "name": "o/r"}},
+                "head": {"ref": "feature", "sha": "s", "repo": {"id": 1, "url": "u", "name": "r"}},
+                "base": {"ref": "main", "sha": "s", "repo": {"id": 1, "url": "u", "name": "r"}},
             }})
         );
+    }
+
+    #[test]
+    fn a_merge_shows_as_merged_and_a_label_or_assignee_change_carries_the_list_after_it() {
+        // Given pull request and issue webhooks whose subject has labels and assignees
+        let pull = |merged: bool| {
+            json!({"id": 5, "number": 3, "url": "p", "merged": merged,
+                   "labels": [{"name": "bug"}], "assignees": [{"login": "alice"}],
+                   "head": {"ref": "f", "sha": "s", "repo": null},
+                   "base": {"ref": "m", "sha": "s", "repo": null}})
+        };
+        let shown = |action: &'static str, merged: bool| {
+            let e = event(
+                "pull_request",
+                Some(action),
+                json!({"number": 3, "pull_request": pull(merged)}),
+            );
+            payload("PullRequestEvent", &e, 1, 9)
+        };
+        let issue = event(
+            "issues",
+            Some("assigned"),
+            json!({"issue": {"labels": [], "assignees": [{"login": "alice"}]}}),
+        );
+
+        // When they become event payloads
+        let merged = shown("closed", true);
+        let closed = shown("closed", false);
+        let labeled = shown("labeled", false);
+        let unassigned = shown("unassigned", false);
+        let opened = shown("opened", false);
+        let assigned = payload("IssuesEvent", &issue, 1, 9);
+
+        // Then a merge is `merged`, and a label or assignee change carries the list after it
+        assert_eq!(merged["action"], "merged");
+        assert_eq!(closed["action"], "closed");
+        assert_eq!(labeled["labels"], json!([{"name": "bug"}]));
+        assert_eq!(labeled.get("assignees"), None);
+        assert_eq!(unassigned["assignees"], json!([{"login": "alice"}]));
+        assert_eq!(opened.get("labels"), None);
+        assert_eq!(assigned["assignees"], json!([{"login": "alice"}]));
+        assert_eq!(assigned.get("labels"), None);
     }
 }
