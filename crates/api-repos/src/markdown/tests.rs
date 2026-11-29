@@ -258,6 +258,29 @@ fn raw_html_keeps_only_the_elements_attributes_and_schemes_github_allows() {
 }
 
 #[test]
+fn a_filtered_tag_behind_a_form_feed_keeps_the_rest_of_the_body_as_text() {
+    let cases = [
+        ("xmp", "&amp;lt;/xmp&gt;"),
+        ("iframe", "&amp;lt;/iframe&gt;"),
+        ("noembed", "&amp;lt;/noembed&gt;"),
+        ("noframes", "&amp;lt;/noframes&gt;"),
+        ("plaintext", "&amp;lt;/plaintext&gt;"),
+        ("textarea", "&lt;/textarea&gt;"),
+        ("title", "&lt;/title&gt;"),
+    ];
+    for (tag, end) in cases {
+        let body = format!("<div>\n<{tag}\u{c}>a<b>b</b></{tag}>c\n</div>\n\nend");
+        assert_eq!(
+            html(&body),
+            format!(
+                "<div>\na&lt;b&gt;b&lt;/b&gt;{end}c\n&lt;/div&gt;\n&lt;p&gt;end&lt;/p&gt;</div>"
+            ),
+            "{tag}"
+        );
+    }
+}
+
+#[test]
 fn an_alert_quote_becomes_githubs_alert_box() {
     assert_eq!(
         html("> [!WARNING]\n> Do not run it."),
