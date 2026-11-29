@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use hubdouble_git::{Comparison, Git, GitError, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, Pull, PullRef};
-use hubdouble_store::{Entity, Issues, Rows, Tx, TxMut};
+use hubdouble_store::{Entity, Issues, Repos, Rows, Tx, TxMut};
 
 use crate::events;
 use crate::timeline::{self, StateKind};
@@ -165,7 +165,7 @@ pub(crate) fn ref_updated(
     let affected: Vec<_> = tx
         .table::<Issues>()
         .pulls_on_branch(change.repo_id, name)
-        .filter(|issue| issue.state == IssueState::Open)
+        .filter(|issue| issue.state == IssueState::Open && writable(tx, issue))
         .cloned()
         .collect();
     let mut memo = crate::merge_state::PushMemo::default();
@@ -181,6 +181,7 @@ fn deleted(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Res
     let on_branch: Vec<_> = tx
         .table::<Issues>()
         .pulls_on_branch(change.repo_id, name)
+        .filter(|issue| writable(tx, issue))
         .cloned()
         .collect();
     for issue in on_branch {
@@ -231,7 +232,7 @@ fn restored(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Re
                     p.head.repo_id == Some(change.repo_id) && p.head.ref_name == name
                 })
             })
-            .filter(|issue| head_deleted(tx, issue.id))
+            .filter(|issue| writable(tx, issue) && head_deleted(tx, issue.id))
             .cloned()
             .collect();
     for issue in heads {
@@ -246,6 +247,12 @@ fn restored(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Re
         )?;
     }
     Ok(())
+}
+
+fn writable(tx: &Tx, pull: &Issue) -> bool {
+    tx.table::<Repos>()
+        .get(pull.repo_id)
+        .is_some_and(|repo| !repo.archived)
 }
 
 fn head_deleted(tx: &Tx, issue_id: i64) -> bool {

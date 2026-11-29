@@ -653,6 +653,26 @@ async fn a_review_comment_shows_the_checks_of_its_commit_in_the_pull_request_rep
 }
 
 #[tokio::test]
+async fn a_push_to_the_head_leaves_a_pull_request_of_an_archived_repository_as_it_was() {
+    // Given alice's pull request on bob/open from the secret branch of acme/inner, and then
+    // bob/open archived
+    let server = start(secret_network()).await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let pull = open_secret_pull(&alice).await;
+    let before = alice.get(&pull).await.json();
+    edit(&server, "bob/open", json!({"archived": true})).await;
+
+    // When a commit lands on the secret branch
+    let tip = json!(push_to_secret(&server).to_string());
+
+    // Then the pull request of the read-only bob/open keeps its head commit
+    let after = alice.get(&pull).await.json();
+    assert_ne!(before["head"]["sha"], tip);
+    assert_eq!(after["head"]["sha"], before["head"]["sha"]);
+    assert_eq!(after["updated_at"], before["updated_at"]);
+}
+
+#[tokio::test]
 async fn a_pull_request_from_another_fork_reopens_only_for_a_caller_who_can_read_its_head() {
     // Given a closed pull request on bob/open, where carol may write, from the secret branch of
     // the internal acme/inner under SSO, which alice authorized and bob did not, and a commit
