@@ -29,6 +29,9 @@ pub fn register(r: &mut Registrar<'_>) {
     comments::register(r.rest);
     reviewers::register(r.rest);
     graphql::register(r.gql);
+    r.store
+        .register_table::<stale::Baselines>()
+        .on_delete(stale::forget);
     r.git.on_ref_update(anchors::ref_changed);
     r.git.on_ref_update(stale::ref_changed);
     seed::register(r.admin);

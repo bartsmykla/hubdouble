@@ -670,6 +670,76 @@ async fn a_base_change_that_adds_changes_dismisses_stale_approvals() {
 }
 
 #[tokio::test]
+async fn a_base_force_push_that_adds_changes_dismisses_stale_approvals() {
+    // Given a pull request from topic, one commit past main's tip, which bob approved
+    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let older = branch_tip(&alice, "main").await;
+    commit(&server, ALICE_ID, "main", Some("main.txt"));
+    branch_at(&server, "topic", branch_tip(&alice, "main").await);
+    commit(&server, ALICE_ID, "topic", Some("topic.txt"));
+    let opened = alice
+        .post(
+            &format!("{REPO}/pulls"),
+            &json!({"title": "topic", "head": "topic", "base": "main"}),
+        )
+        .await;
+    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.json());
+    approve(&server, 2).await;
+
+    // When main is force-pushed back before the commit that topic grew from
+    force_branch(&server, "main", older);
+
+    // Then main.txt comes into the diff and the approval is dismissed
+    assert_eq!(review_states(&alice, 2).await, [json!("DISMISSED")]);
+}
+
+#[tokio::test]
+async fn an_approval_of_a_new_head_stays_when_its_test_merge_lands() {
+    // Given a main that dismisses stale approvals and computes a test merge on the second
+    // read, and bob's approval of the pull request
+    let server = server_with_pull(&[on_main(&json!([reviews_rule(1, true, false)]))]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    approve(&server, 1).await;
+
+    // When alice pushes a change, bob approves the new head, and two reads compute its test
+    // merge
+    commit(&server, ALICE_ID, "feature", Some("more.txt"));
+    approve(&server, 1).await;
+    for _ in 0..2 {
+        alice.get(PULL).await;
+    }
+
+    // Then the test merge is computed and only the approval of the old head is dismissed
+    assert_eq!(alice.get(PULL).await.json()["mergeable"], true);
+    assert_eq!(
+        review_states(&alice, 1).await,
+        [json!("DISMISSED"), json!("APPROVED")]
+    );
+    assert_eq!(decision(&alice).await, (json!("clean"), json!("APPROVED")));
+}
+
+fn force_branch(server: &TestServer, name: &str, at: ObjectId) {
+    let services = server.server.services();
+    services
+        .store
+        .update(|tx| {
+            let name = format!("refs/heads/{name}");
+            let old = services.git.resolve_ref(tx, PUBLIC_REPO_ID, &name)?;
+            Ok(services.git.update_ref(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                &name,
+                Some(old),
+                Some(at),
+                true,
+            )?)
+        })
+        .unwrap_or_else(|e| panic!("force {name}: {e:?}"));
+}
+
+#[tokio::test]
 async fn a_dismissal_through_the_api_records_its_message_and_no_commit() {
     // Given bob's approval of the pull request
     let server = server_with_pull(&[]).await;

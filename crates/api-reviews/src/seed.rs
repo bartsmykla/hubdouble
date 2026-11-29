@@ -71,6 +71,7 @@ fn review(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
     if let Some(event) = seed.event {
         reviews::publish(
             &mut ctx.tx,
+            ctx.git,
             &issue,
             &review,
             reviews::event_state(&event)?,
