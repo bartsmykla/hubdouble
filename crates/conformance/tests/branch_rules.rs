@@ -697,15 +697,25 @@ async fn a_base_force_push_that_adds_changes_dismisses_stale_approvals() {
 #[tokio::test]
 async fn an_approval_of_a_new_head_stays_when_its_test_merge_lands() {
     // Given a main that dismisses stale approvals and computes a test merge on the second
-    // read, and bob's approval of the pull request
+    // read, bob's approval of the pull request, and bob's pending review on the same head
     let server = server_with_pull(&[on_main(&json!([reviews_rule(1, true, false)]))]).await;
     let alice = client(&server, ALICE_TOKEN);
+    let bob = client(&server, BOB_TOKEN);
     approve(&server, 1).await;
+    let pending = bob.post(&format!("{PULL}/reviews"), &json!({})).await;
+    assert_eq!(pending.status, StatusCode::OK, "{}", pending.json());
+    let pending = pending.json()["id"].clone();
 
-    // When alice pushes a change, bob approves the new head, and two reads compute its test
-    // merge
+    // When alice pushes a change, bob submits the pending review as an approval, and two reads
+    // compute the test merge of the new head
     commit(&server, ALICE_ID, "feature", Some("more.txt"));
-    approve(&server, 1).await;
+    let submitted = bob
+        .post(
+            &format!("{PULL}/reviews/{pending}/events"),
+            &json!({"event": "APPROVE"}),
+        )
+        .await;
+    assert_eq!(submitted.status, StatusCode::OK, "{}", submitted.json());
     for _ in 0..2 {
         alice.get(PULL).await;
     }
