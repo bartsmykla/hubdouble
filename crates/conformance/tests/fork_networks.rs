@@ -738,6 +738,23 @@ async fn unarchiving_a_repository_moves_its_pull_requests_to_their_head_branch()
 }
 
 #[tokio::test]
+async fn a_head_branch_recreated_at_another_commit_dismisses_a_stale_approval() {
+    // Given alice's reviewed and approved pull request on bob/open, whose head branch was
+    // deleted
+    let (server, alice, pull) = reviewed_secret_pull().await;
+    let next = side_commit(&server);
+    set_secret(&server, None);
+
+    // When the branch is recreated at a commit that changes secret.txt
+    set_secret(&server, Some(next));
+
+    // Then the pull request takes that commit and bob's approval is dismissed at once
+    let (head, _, _, approval) = review_state(&alice, &pull).await;
+    assert_eq!(head, json!(next.to_string()));
+    assert_eq!(approval, json!("DISMISSED"));
+}
+
+#[tokio::test]
 async fn a_pull_request_from_another_fork_reopens_only_for_a_caller_who_can_read_its_head() {
     // Given a closed pull request on bob/open, where carol may write, from the secret branch of
     // the internal acme/inner under SSO, which alice authorized and bob did not, and a commit
@@ -1068,17 +1085,67 @@ async fn commit_on(client: &GoGithub, full_name: &str, path: &str, content: &str
 }
 
 fn push_to_secret(server: &TestServer, path: &str) -> hubdouble_git::ObjectId {
+    commit_on_inner(server, fixture::ALICE_ID, "secret", path)
+}
+
+fn side_commit(server: &TestServer) -> hubdouble_git::ObjectId {
+    let services = server.server.services();
+    services
+        .store
+        .update(|tx| {
+            let tip = services.git.resolve_ref(tx, 3200, "refs/heads/secret")?;
+            Ok(services.git.update_ref(
+                tx,
+                3200,
+                fixture::ALICE_ID,
+                "refs/heads/side",
+                None,
+                Some(tip),
+                false,
+            )?)
+        })
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    commit_on_inner(server, fixture::ALICE_ID, "side", "secret.txt")
+}
+
+fn set_secret(server: &TestServer, to: Option<hubdouble_git::ObjectId>) {
+    let services = server.server.services();
+    services
+        .store
+        .update(|tx| {
+            let old = services.git.resolve_ref(tx, 3200, "refs/heads/secret").ok();
+            Ok(services.git.update_ref(
+                tx,
+                3200,
+                fixture::ALICE_ID,
+                "refs/heads/secret",
+                old,
+                to,
+                true,
+            )?)
+        })
+        .unwrap_or_else(|error| panic!("{error:?}"));
+}
+
+fn commit_on_inner(
+    server: &TestServer,
+    pusher: i64,
+    branch: &str,
+    path: &str,
+) -> hubdouble_git::ObjectId {
     let services = server.server.services();
     let sig = hubdouble_git::Signature::seed();
     services
         .store
         .update(|tx| {
-            let parent = services.git.resolve_ref(tx, 3200, "refs/heads/secret")?;
+            let parent = services
+                .git
+                .resolve_ref(tx, 3200, &format!("refs/heads/{branch}"))?;
             Ok(services.git.commit(
                 tx,
                 3200,
-                fixture::ALICE_ID,
-                "secret",
+                pusher,
+                branch,
                 Some(parent),
                 &[hubdouble_git::FileChange::Write {
                     path: path.into(),

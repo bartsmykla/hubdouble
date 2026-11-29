@@ -15,9 +15,9 @@ pub(crate) fn ref_changed(
     git: &Git,
     change: &RefChange,
 ) -> Result<(), ApiError> {
-    let (Some(old), Some(_)) = (change.old, change.new) else {
+    if change.new.is_none() {
         return Ok(());
-    };
+    }
     if !tx
         .table::<Rulesets>()
         .iter()
@@ -38,6 +38,10 @@ pub(crate) fn ref_changed(
             };
             let pushed_head = p.head.repo_id == Some(change.repo_id) && p.head.ref_name == branch;
             let pushed_base = issue.repo_id == change.repo_id && p.base.ref_name == branch;
+            let recreated_head = || pushed_head.then(|| approved_commit(tx, &issue)).flatten();
+            let Some(old) = change.old.or_else(recreated_head) else {
+                continue;
+            };
             let before = (
                 if pushed_base {
                     old
@@ -58,11 +62,12 @@ pub(crate) fn ref_changed(
         .and_then(|rest| rest.strip_suffix("/merge"))
         .and_then(|n| n.parse().ok())
     {
-        let Some(issue) = tx
-            .table::<Issues>()
-            .by_number(change.repo_id, number)
-            .cloned()
-        else {
+        let (Some(old), Some(issue)) = (
+            change.old,
+            tx.table::<Issues>()
+                .by_number(change.repo_id, number)
+                .cloned(),
+        ) else {
             return Ok(());
         };
         let ObjectData::Commit(tested) = git.object(tx, change.repo_id, old)?.data else {
@@ -73,6 +78,14 @@ pub(crate) fn ref_changed(
         }
     }
     Ok(())
+}
+
+fn approved_commit(tx: &TxMut<'_>, issue: &Issue) -> Option<ObjectId> {
+    tx.table::<Reviews>()
+        .children(issue.id)
+        .rev()
+        .filter(|r| r.state == ReviewState::Approved)
+        .find_map(|r| r.commit_id.as_deref()?.parse().ok())
 }
 
 pub(crate) fn head_moved(
