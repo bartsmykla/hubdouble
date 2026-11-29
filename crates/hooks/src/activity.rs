@@ -332,7 +332,7 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
         return;
     }
     let mut events = tx.table_mut::<ActivityEvents>();
-    let unlisted = beyond_every_timeline(&events, repo_id);
+    let unlisted = beyond_every_timeline(&events, repo_id, oldest);
     events.remove_all(unlisted);
     let kept = events.count_in_repo(repo_id);
     if tx.try_table::<ActivityTrims>().is_some() {
@@ -343,7 +343,7 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
     }
 }
 
-fn beyond_every_timeline(events: &ActivityEvents, repo_id: i64) -> Vec<i64> {
+fn beyond_every_timeline(events: &ActivityEvents, repo_id: i64, oldest: Timestamp) -> Vec<i64> {
     let mut by_org: BTreeMap<(Option<i64>, bool), Newest> = BTreeMap::new();
     let mut by_actor: BTreeMap<(i64, bool), Newest> = BTreeMap::new();
     events
@@ -352,7 +352,8 @@ fn beyond_every_timeline(events: &ActivityEvents, repo_id: i64) -> Vec<i64> {
         .filter_map(|e| {
             let in_org = by_org.entry((e.org_id, e.public)).or_default();
             let of_actor = by_actor.entry((e.actor_id, e.public)).or_default();
-            let listed = in_org.lists(e.created_at) || of_actor.lists(e.created_at);
+            let listed = e.created_at >= oldest
+                && (in_org.lists(e.created_at) || of_actor.lists(e.created_at));
             in_org.push(e.created_at);
             of_actor.push(e.created_at);
             (!listed).then_some(e.id)
@@ -362,20 +363,30 @@ fn beyond_every_timeline(events: &ActivityEvents, repo_id: i64) -> Vec<i64> {
 
 #[derive(Default)]
 struct Newest {
-    count: usize,
-    oldest: Option<Timestamp>,
+    top: Vec<Timestamp>,
 }
 
 impl Newest {
     fn lists(&self, created_at: Timestamp) -> bool {
-        self.count < TIMELINE_EVENTS || self.oldest.is_some_and(|t| t < created_at)
+        self.top.len() < TIMELINE_EVENTS || self.top.last().is_some_and(|&t| t < created_at)
     }
 
     fn push(&mut self, created_at: Timestamp) {
-        if self.count < TIMELINE_EVENTS {
-            self.oldest = Some(self.oldest.map_or(created_at, |t| t.min(created_at)));
+        let full = self.top.len() == TIMELINE_EVENTS;
+        match self.top.last() {
+            Some(&last) if last >= created_at => {
+                if !full {
+                    self.top.push(created_at);
+                }
+            }
+            _ => {
+                if full {
+                    self.top.pop();
+                }
+                let at = self.top.partition_point(|&t| t >= created_at);
+                self.top.insert(at, created_at);
+            }
         }
-        self.count += 1;
     }
 }
 
@@ -397,6 +408,62 @@ mod tests {
                 _ => Map::new(),
             },
         }
+    }
+
+    const DAY: i64 = 24 * 60 * 60;
+
+    fn trimmed(days: &[i64], oldest: Timestamp) -> Result<Vec<i64>, hubdouble_model::ApiError> {
+        let store = hubdouble_store::StoreBuilder::new().build();
+        store.update_quiet(|tx| {
+            for (id, &day) in (1..).zip(days) {
+                tx.table_mut::<ActivityEvents>().insert(ActivityEvent {
+                    id,
+                    kind: "IssuesEvent",
+                    actor_id: 2,
+                    repo_id: 1,
+                    repo_name: "acme/public".into(),
+                    org_id: Some(3),
+                    payload: Value::Null,
+                    public: true,
+                    created_at: Timestamp(day * DAY),
+                })?;
+            }
+            Ok(())
+        })?;
+        store.view(|tx| {
+            Ok(beyond_every_timeline(
+                tx.table::<ActivityEvents>(),
+                1,
+                oldest,
+            ))
+        })
+    }
+
+    #[test]
+    fn a_trim_after_the_clock_moved_back_keeps_the_300_newest_events_from_before() {
+        // Given 400 events on days 400 to 799, and then, after the clock moved back, 300 events
+        // on days 0 to 299
+        let days: Vec<i64> = (400..800).chain(0..300).collect();
+
+        // When the trim runs with no event expired
+        let unlisted = trimmed(&days, Timestamp(i64::MIN)).unwrap_or_else(|e| panic!("{e}"));
+
+        // Then only the 100 oldest events from before the move are past every timeline, as 300
+        // newer ones outlive each of them
+        assert_eq!(unlisted, (1..=100).rev().collect::<Vec<i64>>());
+    }
+
+    #[test]
+    fn a_trim_drops_an_expired_event_that_newer_events_do_not_hide() {
+        // Given an event on day 100, and then, after the clock moved back, events on days 10 and
+        // 50
+        let days = [100, 10, 50];
+
+        // When the trim runs while day 15 is the oldest day that a feed lists
+        let unlisted = trimmed(&days, Timestamp(15 * DAY)).unwrap_or_else(|e| panic!("{e}"));
+
+        // Then it drops only the event of day 10
+        assert_eq!(unlisted, vec![2]);
     }
 
     #[test]
