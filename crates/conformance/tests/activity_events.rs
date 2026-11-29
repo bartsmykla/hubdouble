@@ -184,6 +184,63 @@ async fn a_push_an_issue_and_a_pull_request_reach_the_repository_user_and_org_fe
 }
 
 #[tokio::test]
+async fn a_submitted_edited_and_dismissed_review_reach_the_feed_as_three_review_events() {
+    // Given alice opened a pull request
+    let server = start().await;
+    let (_, pull) = act(&server).await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let reviews = format!("repos/acme/public/pulls/{}/reviews", pull["number"]);
+
+    // When bob approves it and edits the review, and alice dismisses the review
+    let review = ok(
+        &bob.post(&reviews, &json!({"event": "APPROVE", "body": "Fine"}))
+            .await,
+        "submit",
+    );
+    let path = format!("{reviews}/{}", review["id"]);
+    ok(
+        &bob.call_json(Method::PUT, &path, &json!({"body": "Fine by me"}))
+            .await,
+        "edit",
+    );
+    ok(
+        &alice
+            .call_json(
+                Method::PUT,
+                &format!("{path}/dismissals"),
+                &json!({"message": "Stale"}),
+            )
+            .await,
+        "dismiss",
+    );
+
+    // Then the feed holds a created, an updated and a dismissed review event, newest first
+    let events = feed(&GoGithub::new(&server), "repos/acme/public/events").await;
+    let found: Vec<(&str, &str)> = events[..3]
+        .iter()
+        .map(|e| {
+            (
+                e["type"].as_str().unwrap_or_default(),
+                e["payload"]["action"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("PullRequestReviewEvent", "dismissed"),
+            ("PullRequestReviewEvent", "updated"),
+            ("PullRequestReviewEvent", "created"),
+        ]
+    );
+    for event in &events[..3] {
+        assert_eq!(event["payload"]["review"]["id"], review["id"]);
+        assert_eq!(event["payload"]["pull_request"]["number"], pull["number"]);
+    }
+}
+
+#[tokio::test]
 async fn private_repository_events_show_only_to_the_user_who_can_see_them() {
     // Given alice opened an issue in the private repository
     let server = start().await;

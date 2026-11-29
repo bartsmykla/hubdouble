@@ -38,13 +38,22 @@ fn kind(e: &Event) -> Option<&'static str> {
         "issues" if ISSUE_ACTIONS.contains(&action) => "IssuesEvent",
         "issue_comment" if action == "created" => "IssueCommentEvent",
         "pull_request" if PULL_ACTIONS.contains(&action) => "PullRequestEvent",
-        "pull_request_review" if action == "submitted" => "PullRequestReviewEvent",
+        "pull_request_review" if review_action(action).is_some() => "PullRequestReviewEvent",
         "pull_request_review_comment" if action == "created" => "PullRequestReviewCommentEvent",
         "release" if action == "published" => "ReleaseEvent",
         "member" if action == "added" => "MemberEvent",
         "repository" if action == "publicized" => "PublicEvent",
         _ => return None,
     })
+}
+
+fn review_action(webhook: &str) -> Option<&'static str> {
+    match webhook {
+        "submitted" => Some("created"),
+        "edited" => Some("updated"),
+        "dismissed" => Some("dismissed"),
+        _ => None,
+    }
 }
 
 fn pick(p: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
@@ -131,7 +140,10 @@ fn payload(kind: &str, e: &Event, repo_id: i64, push_id: i64) -> Map<String, Val
                 review["state"] = Value::from(state.to_ascii_uppercase());
             }
             Map::from_iter([
-                ("action".to_owned(), Value::from("created")),
+                (
+                    "action".to_owned(),
+                    Value::from(review_action(action).unwrap_or_default()),
+                ),
                 ("review".to_owned(), review),
                 ("pull_request".to_owned(), pull()),
             ])
