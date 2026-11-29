@@ -191,6 +191,10 @@ impl<L: Lookup> Linker<'_, L> {
         owner.eq_ignore_ascii_case(self.place.owner) && repo.eq_ignore_ascii_case(self.place.repo)
     }
 
+    fn known(&self, owner: &str, repo: &str) -> bool {
+        self.same_repo(owner, repo) || self.lookup.repository(owner, repo)
+    }
+
     fn current(&self, owner: &str, repo: &str) -> (String, String) {
         self.lookup
             .renamed(owner, repo)
@@ -410,10 +414,14 @@ impl<L: Lookup> Linker<'_, L> {
                 }
                 Node::Element(a)
             }
-            Some(Reference::Commit { owner, repo, sha }) if autolink => {
+            Some(Reference::Commit { owner, repo, sha })
+                if autolink && self.known(&owner, &repo) =>
+            {
                 self.commit_link(&owner, &repo, &sha)
             }
-            Some(Reference::Compare { owner, repo, range }) if autolink => {
+            Some(Reference::Compare { owner, repo, range })
+                if autolink && self.known(&owner, &repo) =>
+            {
                 let href = format!("{}/{owner}/{repo}/compare/{range}", self.place.web);
                 self.compare_link(&owner, &repo, &range, &href)
             }

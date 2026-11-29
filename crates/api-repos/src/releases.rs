@@ -102,6 +102,10 @@ impl Lookup for References<'_> {
             .map(|id| id.to_string())
     }
 
+    fn repository(&self, owner: &str, repo: &str) -> bool {
+        self.repo(owner, repo).is_some()
+    }
+
     fn same_network(&self, owner: &str, repo: &str) -> bool {
         let repos = self.tx.table::<Repos>();
         self.repo(owner, repo)

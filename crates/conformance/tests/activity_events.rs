@@ -842,12 +842,11 @@ async fn a_public_release_keeps_the_old_name_of_a_repository_renamed_while_priva
     publish(&server, "public", &old).await;
     let release = release_in_feed(&alice, "public").await;
 
-    // Then the comparison keeps the old name, so the release does not reveal the new one
+    // Then the comparison keeps its full URL, as for a repository the release cannot name, so
+    // the release does not reveal the new name
     assert_eq!(
         release["short_description_html"],
-        json!(format!(
-            "<p><a class=\"commit-link\" href=\"{old}\">acme/private@<tt>v1...v2</tt></a></p>"
-        ))
+        json!(format!("<p><a href=\"{old}\">{old}</a></p>"))
     );
 }
 

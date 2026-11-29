@@ -32,6 +32,9 @@ pub(crate) trait Lookup {
     fn account(&self, login: &str) -> Option<Mentioned>;
     fn issue(&self, owner: &str, repo: &str, number: i64) -> Option<Referenced>;
     fn commit(&self, owner: &str, repo: &str, prefix: &str) -> Option<String>;
+    /// Whether `owner/repo` is a repository that the description may name, whose commit and
+    /// compare URLs GitHub shortens.
+    fn repository(&self, owner: &str, repo: &str) -> bool;
     fn same_network(&self, owner: &str, repo: &str) -> bool;
     /// The repository whose issues a `#N` written in `owner/repo` names when `owner/repo` has no
     /// issue `N`: the parent of a fork with issues turned off, else none.
@@ -54,6 +57,10 @@ impl Lookup for Unknown {
 
     fn commit(&self, _: &str, _: &str, _: &str) -> Option<String> {
         None
+    }
+
+    fn repository(&self, _: &str, _: &str) -> bool {
+        false
     }
 
     fn same_network(&self, _: &str, _: &str) -> bool {

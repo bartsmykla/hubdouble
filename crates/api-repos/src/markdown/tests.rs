@@ -38,6 +38,13 @@ impl Lookup for Fixed {
         ((owner, repo) == ("acme", "public") && SHA.starts_with(prefix)).then(|| SHA.to_owned())
     }
 
+    fn repository(&self, owner: &str, repo: &str) -> bool {
+        matches!(
+            (owner, repo),
+            ("acme", "public") | ("upstream" | "fork", "tool")
+        )
+    }
+
     fn same_network(&self, owner: &str, repo: &str) -> bool {
         (owner, repo) == ("upstream", "tool")
     }
@@ -411,6 +418,15 @@ fn mentions_issues_and_commits_link_as_github_links_them() {
     assert_eq!(
         html(tagged),
         format!("<p><a href=\"{tagged}\">{tagged}</a></p>")
+    );
+    let unknown_commit = format!("{WEB}/nobody/nothing/commit/{SHA}");
+    let unknown_compare = format!("{WEB}/nobody/nothing/compare/v1...v2");
+    assert_eq!(
+        html(&format!("{unknown_commit} {unknown_compare}")),
+        format!(
+            "<p><a href=\"{unknown_commit}\">{unknown_commit}</a> \
+             <a href=\"{unknown_compare}\">{unknown_compare}</a></p>"
+        )
     );
     for (range, text) in [
         ("fb24b4cae8a1...de5cb390f8a0", "fb24b4c...de5cb39"),
