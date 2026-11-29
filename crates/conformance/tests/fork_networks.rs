@@ -433,14 +433,7 @@ async fn a_fork_leaves_out_an_ancestor_that_its_caller_must_first_authorize_for_
 async fn a_pull_request_from_an_ancestor_under_sso_needs_the_sso_authorization() {
     // Given the internal acme/inner under SSO with a secret branch, which alice authorized and
     // bob did not, and a public fork of bob
-    let server = start(vec![
-        json!({"kind": "repository", "id": 3200, "owner": "acme", "name": "inner",
-               "visibility": "internal", "files": {"README.md": "# inner\n"},
-               "commits": [{"branch": "secret", "message": "secret change",
-                            "files": {"secret.txt": "s\n"}}]}),
-        fork(3204, "bob", "open", "acme/inner", "public"),
-    ])
-    .await;
+    let server = start(secret_network()).await;
     enforce_sso_for_alice_only(&server);
     let pull = json!({"title": "Secret work", "head": "acme:secret", "base": "main"});
 
@@ -458,6 +451,48 @@ async fn a_pull_request_from_an_ancestor_under_sso_needs_the_sso_authorization()
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{:?}", refused.body);
     assert!(refused.header("x-github-sso").starts_with("required; url="));
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+}
+
+#[tokio::test]
+async fn a_compare_reads_a_branch_of_another_fork_only_as_a_direct_read_would() {
+    // Given the internal acme/inner under SSO with a secret branch, which alice authorized and
+    // bob did not, and a public fork of bob
+    let server = start(secret_network()).await;
+    enforce_sso_for_alice_only(&server);
+    let compare = "repos/bob/open/compare/main...acme:secret";
+
+    // When an anonymous caller, bob and alice compare bob/open with acme:secret
+    let anonymous = GoGithub::new(&server).get(compare).await;
+    let bob = GoGithub::new(&server)
+        .with_token(fixture::BOB_TOKEN)
+        .get(compare)
+        .await;
+    let alice = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .get(compare)
+        .await;
+
+    // Then the anonymous caller gets 404, bob must authorize SSO first, and alice sees the commit
+    assert_eq!(
+        anonymous.status,
+        StatusCode::NOT_FOUND,
+        "{:?}",
+        anonymous.body
+    );
+    assert_eq!(bob.status, StatusCode::FORBIDDEN, "{:?}", bob.body);
+    assert!(bob.header("x-github-sso").starts_with("required; url="));
+    assert_eq!(alice.status, StatusCode::OK, "{:?}", alice.body);
+    assert_eq!(alice.json()["ahead_by"], json!(1));
+}
+
+fn secret_network() -> Vec<Value> {
+    vec![
+        json!({"kind": "repository", "id": 3200, "owner": "acme", "name": "inner",
+               "visibility": "internal", "files": {"README.md": "# inner\n"},
+               "commits": [{"branch": "secret", "message": "secret change",
+                            "files": {"secret.txt": "s\n"}}]}),
+        fork(3204, "bob", "open", "acme/inner", "public"),
+    ]
 }
 
 fn enforce_sso_for_alice_only(server: &TestServer) {
