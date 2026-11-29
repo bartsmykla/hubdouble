@@ -385,6 +385,47 @@ async fn a_review_edit_after_the_head_fork_is_deleted_sends_a_null_head_repo() {
 }
 
 #[tokio::test]
+async fn a_label_added_with_a_reopen_carries_the_merge_state_after_the_reopen() {
+    // Given a closed pull request in a repository that computes mergeability at once
+    let server = server_with(vec![
+        json!({"kind": "mergeability", "repository": "acme/public", "reads": 0}),
+    ])
+    .await;
+    let alice = alice(&server);
+    let number = open(&alice).await;
+    call(
+        &alice,
+        Method::POST,
+        &format!("{REPO}/labels"),
+        &json!({"name": "bug", "color": "d73a4a"}),
+    )
+    .await;
+    let issue = format!("{REPO}/issues/{number}");
+    call(&alice, Method::PATCH, &issue, &json!({"state": "closed"})).await;
+    // When one issue edit reopens it and adds a label
+    call(
+        &alice,
+        Method::PATCH,
+        &issue,
+        &json!({"state": "open", "labels": ["bug"]}),
+    )
+    .await;
+    // Then the labeled webhook has the merge state that the reopen computed
+    let labeled = webhook(&server, "pull_request", "labeled").await;
+    let read = get(&alice, &format!("{REPO}/pulls/{number}")).await;
+    assert_eq!(read["mergeable"], json!(true));
+    assert_eq!(labeled["pull_request"]["mergeable"], read["mergeable"]);
+    assert_eq!(
+        labeled["pull_request"]["mergeable_state"],
+        read["mergeable_state"]
+    );
+    assert_eq!(
+        labeled["pull_request"]["merge_commit_sha"],
+        read["merge_commit_sha"]
+    );
+}
+
+#[tokio::test]
 async fn a_pending_review_comment_does_not_count_in_review_comments() {
     // Given an open pull request with a published review comment of alice
     let server = server().await;

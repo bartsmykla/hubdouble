@@ -667,9 +667,13 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             now,
         )?;
     }
-    if let Some(to) = reopened_or_closed {
-        change.state(tx, &issue, to)?;
-    }
+    let issue = match reopened_or_closed {
+        Some(to) => {
+            change.state(tx, &issue, to)?;
+            tx.table::<Issues>().get(issue.id).cloned().unwrap_or(issue)
+        }
+        None => issue,
+    };
     change.labels(tx, &issue, &added_labels, true)?;
     change.labels(tx, &issue, &removed_labels, false)?;
     change.assignees(tx, &issue, &added_assignees, true)?;
