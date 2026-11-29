@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use hubdouble_auth::Actor;
 use hubdouble_git::{Commit, EntryMode, FileDiff, Git, ObjectId};
 use hubdouble_model::{Account, ApiError, Issue, Pull, PullRef, ReviewState, Timestamp, node_id};
 use hubdouble_render::{
@@ -28,6 +29,23 @@ pub(crate) fn user(tx: &Tx, urls: &Urls, id: i64) -> Option<SimpleUser> {
     tx.table::<Accounts>()
         .get(id)
         .map(|a| SimpleUser::new(urls, a))
+}
+
+/// Leaves out the head and base repositories of `pull` that `actor` cannot read directly, for
+/// the visibility or the SSO rule of a direct read, as a REST answer to `actor` must. Webhook
+/// payloads keep both for the receivers of the base repository.
+pub fn hide_unreadable_repos<T>(tx: &Tx, actor: &Actor, pull: &mut PullRequestSimple<T>) {
+    for branch in [&mut pull.head, &mut pull.base] {
+        let unreadable = branch.repo.as_ref().is_some_and(|shown| {
+            tx.table::<Repos>().get(shown.id).is_none_or(|repo| {
+                !hubdouble_auth::can_see(tx, actor, repo)
+                    || hubdouble_auth::require_sso(tx, actor, repo).is_err()
+            })
+        });
+        if unreadable {
+            branch.repo = None;
+        }
+    }
 }
 
 /// GitHub's `pull-request` for `issue`, the REST and webhook form of one pull request, with

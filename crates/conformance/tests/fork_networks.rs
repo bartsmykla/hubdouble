@@ -485,6 +485,46 @@ async fn a_compare_reads_a_branch_of_another_fork_only_as_a_direct_read_would() 
     assert_eq!(alice.json()["ahead_by"], json!(1));
 }
 
+#[tokio::test]
+async fn a_pull_request_answer_names_its_head_repository_only_to_a_caller_who_can_read_it() {
+    // Given a pull request on bob/open from the secret branch of the internal acme/inner under
+    // SSO, which alice authorized and bob did not
+    let server = start(secret_network()).await;
+    enforce_sso_for_alice_only(&server);
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let created = alice
+        .post(
+            "repos/bob/open/pulls",
+            &json!({"title": "Secret work", "head": "acme:secret", "base": "main"}),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let number = created.json()["number"].clone();
+    let one = format!("repos/bob/open/pulls/{number}");
+
+    // When an anonymous caller, bob and alice read the pull request and the list
+    let anonymous = GoGithub::new(&server);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let hidden = anonymous.get(&one).await.json();
+    let listed = feed_of(&anonymous, "repos/bob/open/pulls").await;
+    let unauthorized = bob.get(&one).await.json();
+    let shown = alice.get(&one).await.json();
+
+    // Then only alice sees acme/inner as the head repository, and everyone sees the base
+    assert_eq!(hidden["head"]["repo"], Value::Null);
+    assert_eq!(hidden["head"]["ref"], json!("secret"));
+    assert_eq!(hidden["base"]["repo"]["full_name"], json!("bob/open"));
+    assert_eq!(listed[0]["head"]["repo"], Value::Null);
+    assert_eq!(unauthorized["head"]["repo"], Value::Null);
+    assert_eq!(shown["head"]["repo"]["full_name"], json!("acme/inner"));
+}
+
+async fn feed_of(client: &GoGithub, path: &str) -> Vec<Value> {
+    let answer = client.get(path).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    answer.json().as_array().cloned().unwrap_or_default()
+}
+
 fn secret_network() -> Vec<Value> {
     vec![
         json!({"kind": "repository", "id": 3200, "owner": "acme", "name": "inner",

@@ -22,7 +22,7 @@ pub use association::association;
 pub use change::kept;
 pub use mentions::record_mentions;
 pub use merge_state::mergeable_state;
-pub use render::{pull_request, pull_request_simple};
+pub use render::{hide_unreadable_repos, pull_request, pull_request_simple};
 pub use reopen::{reopen, reopened};
 pub use review_requests::{Reviewer, change_reviewers};
 pub use reviewing::{review_decision, review_submitted};

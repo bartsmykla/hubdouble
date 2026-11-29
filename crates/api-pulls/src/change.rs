@@ -101,7 +101,8 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (tx, git) = ctx.tx_mut_and_git()?;
     let created = open(tx, git, &repo, &head, input, actor, None)?;
     let created = crate::review_requests::request_code_owners(tx, git, &created, who)?;
-    let rendered = render::pull_request(ctx.git(), ctx.tx(), ctx.urls(), &created)?;
+    let mut rendered = render::pull_request(ctx.git(), ctx.tx(), ctx.urls(), &created)?;
+    render::hide_unreadable_repos(ctx.tx(), ctx.actor(), &mut rendered.simple);
     Reply::json(&rendered)?
         .status(StatusCode::CREATED)
         .header(http::header::LOCATION, &rendered.simple.url)
@@ -354,12 +355,9 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return kept(&refusal);
     }
     let issue = read::issue(ctx)?;
-    Reply::json(&render::pull_request(
-        ctx.git(),
-        ctx.tx(),
-        ctx.urls(),
-        issue,
-    )?)
+    let mut answer = render::pull_request(ctx.git(), ctx.tx(), ctx.urls(), issue)?;
+    render::hide_unreadable_repos(ctx.tx(), ctx.actor(), &mut answer.simple);
+    Reply::json(&answer)
 }
 
 /// GitHub's error answer for a refusal that keeps the writes made before it, so the handler
