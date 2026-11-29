@@ -4,12 +4,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use bytes::Bytes;
 use hubdouble_model::{
     Account, AccountKind, ApiError, Delivery, DeliveryRequest, DeliveryResponse, Environment, Repo,
-    Timestamp, Visibility, node_id,
+    Team, TeamPrivacy, Timestamp, Visibility, node_id,
 };
 
 use crate::{
     Accounts, Blob, Blobs, Committed, Counters, Deleted, DeletionSubscriber, Deliveries,
-    Environments, OutboxEntry, OutboxUse, Repos, Sequence, Store, StoreBuilder, Table, TxMut,
+    Environments, OutboxEntry, OutboxUse, Repos, Sequence, Store, StoreBuilder, Table, Teams,
+    TxMut,
 };
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -644,6 +645,75 @@ fn deleting_an_account_deletes_its_repositories_first_and_subscribers_see_the_ro
         assert!(tx.table::<Accounts>().get(1).is_none());
         let repos: Vec<i64> = tx.table::<Repos>().iter().map(|r| r.id).collect();
         assert_eq!(repos, [12]);
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn team(id: i64, org_id: i64, parent_id: Option<i64>) -> Team {
+    Team {
+        id,
+        node_id: node_id::entity(node_id::TEAM, id),
+        org_id,
+        name: format!("team-{id}"),
+        slug: format!("team-{id}"),
+        description: None,
+        privacy: TeamPrivacy::Closed,
+        notifications_enabled: true,
+        parent_id,
+        members: Vec::new(),
+        repos: Vec::new(),
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
+}
+
+#[test]
+fn deleting_an_account_deletes_deep_chains_of_private_forks_and_nested_teams_deepest_first() {
+    // Given a chain of private forks under the account's first repository, and a chain of
+    // nested teams under its root team, each deeper than a call per level fits in a stack
+    const DEPTH: i64 = 1_000;
+    let s = deleting(note_deletion);
+    s.update(|tx| {
+        for level in 1..=DEPTH {
+            let mut fork = repo(1_000 + level, 2, &format!("fork-{level}"));
+            fork.fork_of = Some(if level == 1 { 10 } else { 999 + level });
+            tx.table_mut::<Repos>().insert(fork)?;
+        }
+        tx.table_mut::<Teams>().insert(team(100_000, 1, None))?;
+        for level in 1..=DEPTH {
+            tx.table_mut::<Teams>()
+                .insert(team(100_000 + level, 1, Some(99_999 + level)))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // When the account is deleted
+    s.update(|tx| {
+        let octo = tx.table::<Accounts>().get(1).cloned().unwrap();
+        tx.delete(&Deleted::Account(octo))
+    })
+    .unwrap();
+
+    // Then each fork and each nested team went before its parent, and only the other
+    // account's own repository stays
+    let forks = (1_001..=1_000 + DEPTH)
+        .rev()
+        .map(|id| format!("repo {id} true"));
+    let teams = (100_001..=100_000 + DEPTH)
+        .rev()
+        .map(|id| format!("team {id} true"));
+    let expected: Vec<String> = forks
+        .chain(["repo 10 true".to_owned(), "repo 11 true".to_owned()])
+        .chain(teams)
+        .chain(["team 100000 true".to_owned(), "account 1 true".to_owned()])
+        .collect();
+    s.view(|tx| {
+        assert_eq!(tx.table::<Notes>().0, expected);
+        let repos: Vec<i64> = tx.table::<Repos>().iter().map(|r| r.id).collect();
+        assert_eq!(repos, [12]);
+        assert_eq!(tx.table::<Teams>().iter().count(), 0);
         Ok(())
     })
     .unwrap();

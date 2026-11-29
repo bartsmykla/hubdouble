@@ -58,30 +58,7 @@ pub(crate) fn delete(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
             delete(tx, &Deleted::Account(bot))?;
         }
     }
-    if let Deleted::Team(team) = deleted {
-        let children: Vec<_> = tx
-            .table::<Teams>()
-            .children(team.org_id)
-            .filter(|t| t.parent_id == Some(team.id))
-            .cloned()
-            .collect();
-        for child in children {
-            delete(tx, &Deleted::Team(child))?;
-        }
-    }
-    if let Deleted::Repo(repo) = deleted
-        && repo.is_private()
-    {
-        let forks: Vec<_> = tx
-            .table::<Repos>()
-            .iter()
-            .filter(|r| r.fork_of == Some(repo.id) && r.is_private())
-            .cloned()
-            .collect();
-        for fork in forks {
-            delete(tx, &Deleted::Repo(fork))?;
-        }
-    }
+    delete_nested(tx, deleted)?;
     if let Deleted::Repo(repo) = deleted {
         let environments: Vec<_> = tx
             .table::<Environments>()
@@ -125,6 +102,56 @@ pub(crate) fn delete(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
         }
     }
     Ok(())
+}
+
+fn delete_nested(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    if let Deleted::Team(team) = deleted {
+        let teams = descendants(tx, team.id, |tx, id| {
+            tx.table::<Teams>()
+                .children(team.org_id)
+                .filter(|t| t.parent_id == Some(id))
+                .map(|t| t.id)
+                .collect()
+        });
+        for id in teams {
+            if let Some(child) = tx.table::<Teams>().get(id).cloned() {
+                delete(tx, &Deleted::Team(child))?;
+            }
+        }
+    }
+    if let Deleted::Repo(repo) = deleted
+        && repo.is_private()
+    {
+        let forks = descendants(tx, repo.id, |tx, id| {
+            tx.table::<Repos>()
+                .iter()
+                .filter(|r| r.fork_of == Some(id) && r.is_private())
+                .map(|r| r.id)
+                .collect()
+        });
+        for id in forks {
+            if let Some(fork) = tx.table::<Repos>().get(id).cloned() {
+                delete(tx, &Deleted::Repo(fork))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn descendants(
+    tx: &TxMut<'_>,
+    root: i64,
+    children: impl Fn(&TxMut<'_>, i64) -> Vec<i64>,
+) -> Vec<i64> {
+    let mut stack = vec![root];
+    let mut order = Vec::new();
+    while let Some(id) = stack.pop() {
+        order.push(id);
+        stack.extend(children(tx, id));
+    }
+    order.reverse();
+    order.pop();
+    order
 }
 
 fn replace_each<E: Entity + Clone>(tx: &mut TxMut<'_>, rows: Vec<Arc<E>>, change: impl Fn(&mut E))
