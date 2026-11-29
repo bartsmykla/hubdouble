@@ -386,6 +386,12 @@ fn reopen(cx: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, GqlError> {
             change::sender(cx.actor)?,
             crate::timeline::via_app(cx.actor),
         )?;
+        issue = cx
+            .tx
+            .table::<Issues>()
+            .get(issue.id)
+            .ok_or_else(ApiError::not_found)?
+            .clone();
     }
     Ok(Resolved::Object {
         type_name: "ReopenPullRequestPayload",
