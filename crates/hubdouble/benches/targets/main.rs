@@ -1402,9 +1402,9 @@ fn mixed(
                                 client.call(Method::PATCH, &path, body).await
                             }
                         };
-                        if !answer.status.is_success()
-                            && errors.fetch_add(1, Ordering::Relaxed) == 0
-                        {
+                        let failed = !answer.status.is_success()
+                            || (matches!(k % 10, 6 | 7) && answer.json().get("errors").is_some());
+                        if failed && errors.fetch_add(1, Ordering::Relaxed) == 0 {
                             eprintln!(
                                 "mixed: {} {}",
                                 answer.status,
