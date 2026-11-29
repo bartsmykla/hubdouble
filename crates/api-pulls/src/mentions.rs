@@ -307,7 +307,7 @@ fn mention(rest: &str) -> Option<&str> {
             rest.get(..login + 1 + slug.trim_end_matches('-').len())
         }
         Some(b'.') if bytes.get(login + 1).is_some_and(|b| word(*b)) => None,
-        Some(b) if word(*b) => None,
+        Some(b) if word(*b) || *b == b'-' => None,
         _ => rest.get(..login),
     }
 }
@@ -333,6 +333,8 @@ mod tests {
             ("@alice.bob", &[][..]),
             ("@alice_bob", &["alice_bob"]),
             ("@mona-cat_octo.", &["mona-cat_octo"]),
+            ("@mona-cat_octo-bar", &[]),
+            ("@mona-cat_octo-", &[]),
             ("@alice_x", &[]),
             ("@alice_octocorp1", &[]),
             ("@frank/", &[]),

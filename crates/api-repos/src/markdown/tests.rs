@@ -361,8 +361,11 @@ fn mentions_issues_and_commits_link_as_github_links_them() {
         )
     );
     assert_eq!(
-        html("@mona-cat_octo and @alice_octo"),
-        format!("<p>{} and @alice_octo</p>", mention("mona-cat_octo", false))
+        html("@mona-cat_octo and @alice_octo, @mona-cat_octo-bar @mona-cat_octo-"),
+        format!(
+            "<p>{} and @alice_octo, @mona-cat_octo-bar @mona-cat_octo-</p>",
+            mention("mona-cat_octo", false)
+        )
     );
     assert_eq!(
         html("[@alice](https://github.com/alice)"),

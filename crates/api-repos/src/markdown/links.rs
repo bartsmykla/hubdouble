@@ -610,7 +610,7 @@ impl<L: Lookup> Linker<'_, L> {
                     None => true,
                     Some('/') => false,
                     Some('.') => ends_word(after.trim_start_matches('.')),
-                    Some(c) => !word(c),
+                    Some(c) => !word(c) && c != '-',
                 };
             if fits {
                 let login = &rest[..len];
