@@ -436,8 +436,10 @@ fn a_commit_of_a_rolled_back_write_has_no_abbreviated_sha() {
     };
     let refused = store("refused\n", true);
     let kept = store("kept\n", false);
+    assert_eq!(store("kept\n", true), kept);
 
-    // When each is resolved by its first 7 hex digits
+    // When each is resolved by its first 7 hex digits, after a failed write stored the kept
+    // commit again
     let found = |id: ObjectId| {
         fx.store
             .view(|tx| Ok(fx.git.abbreviated_commit(tx, REPO, &id.to_string()[..7])))
@@ -479,16 +481,28 @@ fn a_prefix_that_two_commits_start_names_neither() {
 
 #[test]
 fn a_fork_that_leaves_its_network_resolves_the_shas_it_left_with_and_not_later_ones() {
-    // Given a commit in a private network whose root is then made public, so its private fork
-    // leaves with a copy of the objects
+    // Given a commit in a private network whose root is then made public by a write that first
+    // stores another commit, so its private fork leaves with a copy of the objects
     let fx = fixture();
     let before = fx.commit("main", &[write("a.md", "a")], "one\n");
-    fx.store
+    let object = fx.store.view(|tx| Ok(fx.git.object(tx, REPO, before)));
+    let ObjectData::Commit(base) = object.unwrap().unwrap().data else {
+        panic!("main is not a commit");
+    };
+    let during = fx
+        .store
         .update(|tx| {
+            let during = Commit {
+                parents: vec![before],
+                message: "during\n".to_owned(),
+                ..Commit::clone(&base)
+            };
+            let during = fx.git.write_commit(tx, REPO, &during)?;
             let mut root = Repo::clone(tx.table::<Repos>().get(REPO).unwrap());
             root.visibility = Visibility::Public;
             tx.table_mut::<Repos>().replace(root)?;
-            fx.git.split_network(tx, REPO)
+            fx.git.split_network(tx, REPO)?;
+            Ok(during)
         })
         .unwrap();
 
@@ -500,8 +514,9 @@ fn a_fork_that_leaves_its_network_resolves_the_shas_it_left_with_and_not_later_o
             .unwrap()
     };
 
-    // Then the fork resolves the commit from before the split and not the later one
+    // Then the fork resolves the commits from before and during the split and not the later one
     assert_eq!(found(FORK, before), Some(before));
+    assert_eq!(found(FORK, during), Some(during));
     assert_eq!(found(FORK, after), None);
     assert_eq!(found(REPO, after), Some(after));
 }

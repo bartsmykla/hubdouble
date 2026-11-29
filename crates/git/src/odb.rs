@@ -99,8 +99,12 @@ impl Odb {
         Ok(id)
     }
 
-    pub(crate) fn index_commit(&self, id: ObjectId) {
-        self.commits.write().insert(id);
+    pub(crate) fn index_commit(&self, id: ObjectId) -> bool {
+        self.commits.write().insert(id)
+    }
+
+    pub(crate) fn unindex_commit(&self, id: ObjectId) {
+        self.commits.write().remove(&id);
     }
 
     pub(crate) fn generation(&self, id: ObjectId) -> u64 {

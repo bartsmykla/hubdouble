@@ -230,8 +230,9 @@ fn a_panicking_update_rolls_back_every_table_and_keeps_no_outbox_entry() {
 }
 
 #[test]
-fn after_commit_work_runs_for_a_commit_and_a_view_and_never_for_a_rollback() {
-    // Given work registered in a failed update, a panicking one, a committed one and a view
+fn rollback_work_runs_latest_first_for_a_rolled_back_write_and_never_otherwise() {
+    // Given work registered in a failed update, a panicking one, a committed one and a view,
+    // and then a failed update that registers none
     let s = store();
     let ran = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     let note = |name: &'static str| {
@@ -239,30 +240,32 @@ fn after_commit_work_runs_for_a_commit_and_a_view_and_never_for_a_rollback() {
         move || ran.lock().push(name)
     };
     let failed = s.update(|tx| {
-        tx.after_commit(note("failed"));
+        tx.on_rollback(note("failed first"));
+        tx.on_rollback(note("failed second"));
+        assert_eq!(ran.lock().len(), 0);
         Err::<(), _>(ApiError::unprocessable("no"))
     });
     let panicked = catch_unwind(AssertUnwindSafe(|| {
         s.update(|tx| -> Result<(), ApiError> {
-            tx.after_commit(note("panicked"));
+            tx.on_rollback(note("panicked"));
             panic!("handler bug")
         })
     }));
     s.update(|tx| {
-        tx.after_commit(note("committed"));
-        assert_eq!(ran.lock().len(), 0);
+        tx.on_rollback(note("committed"));
         Ok(())
     })
     .unwrap();
     s.view(|tx| {
-        tx.after_commit(note("viewed"));
+        tx.on_rollback(note("viewed"));
         Ok(())
     })
     .unwrap();
+    let later = s.update(|_| Err::<(), _>(ApiError::unprocessable("no")));
 
-    // Then only the committed update's and the view's work ran, each once
-    assert!(failed.is_err() && panicked.is_err());
-    assert_eq!(*ran.lock(), ["committed", "viewed"]);
+    // Then only the rolled-back updates' work ran, each once and latest first
+    assert!(failed.is_err() && panicked.is_err() && later.is_err());
+    assert_eq!(*ran.lock(), ["failed second", "failed first", "panicked"]);
 }
 
 #[test]

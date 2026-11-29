@@ -48,23 +48,20 @@ pub struct Tx {
     config: Arc<Config>,
     deletions: Arc<[DeletionSubscriber]>,
     clock: Arc<dyn Clock>,
-    after_commit: Mutex<Vec<AfterCommit>>,
+    writing: bool,
+    on_rollback: Mutex<Vec<OnRollback>>,
 }
 
-type AfterCommit = Box<dyn FnOnce() + Send>;
+type OnRollback = Box<dyn FnOnce() + Send>;
 
 impl Tx {
-    /// Runs `f` under the lock once the write that holds this transaction commits, or when the
-    /// view that reads it ends, and drops `f` when the write rolls back: for state outside the
-    /// store that must change only with a committed write.
-    pub fn after_commit(&self, f: impl FnOnce() + Send + 'static) {
-        self.after_commit.lock().push(Box::new(f));
-    }
-
-    fn run_after_commit(&self) {
-        let pending = std::mem::take(&mut *self.after_commit.lock());
-        for f in pending {
-            f();
+    /// Runs `f` under the lock if the write that holds this transaction rolls back, after its
+    /// table changes are undone and latest first, and drops `f` when the write commits. A view
+    /// never rolls back, so there `f` is dropped at once: for state outside the store that a
+    /// write changes in place.
+    pub fn on_rollback(&self, f: impl FnOnce() + Send + 'static) {
+        if self.writing {
+            self.on_rollback.lock().push(Box::new(f));
         }
     }
 
@@ -225,11 +222,15 @@ struct Rollback<'a> {
 
 impl Drop for Rollback<'_> {
     fn drop(&mut self) {
+        let on_rollback = std::mem::take(self.tx.on_rollback.get_mut());
+        self.tx.writing = false;
         if self.armed {
             while let Some(undo) = self.work.undo.pop() {
                 undo(self.tx);
             }
-            self.tx.after_commit.get_mut().clear();
+            for f in on_rollback.into_iter().rev() {
+                f();
+            }
         }
     }
 }
@@ -341,10 +342,7 @@ impl Store {
     ///
     /// Returns what `f` returns.
     pub fn view<R>(&self, f: impl FnOnce(&Tx) -> Result<R, ApiError>) -> Result<R, ApiError> {
-        let state = self.inner.state.read();
-        let result = f(&state.tx);
-        state.tx.run_after_commit();
-        result
+        f(&self.inner.state.read().tx)
     }
 
     /// Runs `f` under the exclusive lock and commits when it returns `Ok`. An `Err` or a panic
@@ -381,6 +379,7 @@ impl Store {
     ) -> Result<R, ApiError> {
         let mut state = self.inner.state.write();
         let State { tx, next_seq } = &mut *state;
+        tx.writing = true;
         let mut guard = Rollback {
             tx,
             work: Work {
@@ -395,11 +394,7 @@ impl Store {
         })?;
         guard.armed = false;
         let entries = std::mem::take(&mut guard.work.outbox);
-        let after_commit = std::mem::take(guard.tx.after_commit.get_mut());
         drop(guard);
-        for f in after_commit {
-            f();
-        }
         let delivered = deliver && !entries.is_empty();
         if delivered {
             let epoch = self.inner.epoch.load(Ordering::SeqCst);
@@ -598,7 +593,8 @@ impl StoreBuilder {
                         config,
                         deletions: self.deletions.into(),
                         clock: self.clock,
-                        after_commit: Mutex::new(Vec::new()),
+                        writing: false,
+                        on_rollback: Mutex::new(Vec::new()),
                     },
                     next_seq: 0,
                 }),

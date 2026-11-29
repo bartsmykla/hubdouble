@@ -1219,8 +1219,10 @@ fn count(n: usize) -> u64 {
 
 fn put_commit(tx: &Tx, odb: &Arc<Odb>, commit: Commit) -> Result<ObjectId, GitError> {
     let id = odb.put(ObjectData::Commit(Arc::new(commit)))?;
-    let odb = Arc::clone(odb);
-    tx.after_commit(move || odb.index_commit(id));
+    if odb.index_commit(id) {
+        let odb = Arc::clone(odb);
+        tx.on_rollback(move || odb.unindex_commit(id));
+    }
     Ok(id)
 }
 
