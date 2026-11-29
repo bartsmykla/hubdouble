@@ -21,8 +21,9 @@ use crate::{change, events, mergeability, state};
 ///
 /// # Errors
 ///
-/// The refusals above, the SSO `403` of [`hubdouble_auth::require_sso`] for a head repository
-/// of another fork, or a git error while it reads the branches.
+/// The refusals above, the `403` of [`hubdouble_auth::authorize`] for a contents read of a
+/// head repository of another fork (its SSO or a missing permission), or a git error while it
+/// reads the branches.
 pub fn reopen(tx: &Tx, git: &Git, actor: &Actor, issue: &mut Issue) -> Result<(), ApiError> {
     let (repo_id, id) = (issue.repo_id, issue.id);
     let p = issue.pull.as_mut().ok_or_else(ApiError::not_found)?;
@@ -32,10 +33,7 @@ pub fn reopen(tx: &Tx, git: &Git, actor: &Actor, issue: &mut Issue) -> Result<()
     if let Some(head) = p.head.repo_id.filter(|&head| head != repo_id)
         && let Some(head) = tx.table::<Repos>().get(head)
     {
-        if !hubdouble_auth::can_see(tx, actor, head) {
-            return Err(deleted(&p.head.ref_name));
-        }
-        hubdouble_auth::require_sso(tx, actor, head)?;
+        crate::read_head(tx, actor, head)?.ok_or_else(|| deleted(&p.head.ref_name))?;
     }
     let base = tip(git, tx, &p.base)?;
     let head = tip(git, tx, &p.head)?;

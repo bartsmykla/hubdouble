@@ -513,7 +513,21 @@ async fn a_compare_reads_a_branch_of_another_fork_only_as_a_direct_read_would() 
 }
 
 fn metadata_installation_token(server: &TestServer, token: &str, app: i64, installation: i64) {
+    app_token(server, token, app, (Some(installation), None));
+}
+
+fn app_token(
+    server: &TestServer,
+    token: &str,
+    app: i64,
+    (installation, user): (Option<i64>, Option<i64>),
+) {
     let now = server.clock.now();
+    let kind = if user.is_some() {
+        hubdouble_model::TokenKind::User
+    } else {
+        hubdouble_model::TokenKind::Installation
+    };
     server
         .server
         .services()
@@ -524,10 +538,10 @@ fn metadata_installation_token(server: &TestServer, token: &str, app: i64, insta
                 .insert(hubdouble_model::Token {
                     id,
                     token: token.to_owned(),
-                    kind: hubdouble_model::TokenKind::Installation,
+                    kind,
                     app_id: Some(app),
-                    installation_id: Some(installation),
-                    user_id: None,
+                    installation_id: installation,
+                    user_id: user,
                     repo_ids: None,
                     permissions: [("metadata".to_owned(), hubdouble_model::Access::Read)].into(),
                     scopes: Vec::new(),
@@ -631,6 +645,63 @@ async fn a_pull_request_from_another_fork_reopens_only_for_a_caller_who_can_read
     assert_eq!(reopened.status, StatusCode::OK, "{:?}", reopened.body);
     assert_eq!(reopened.json()["state"], json!("open"));
     assert_eq!(reopened.json()["head"]["sha"], tip);
+}
+
+#[tokio::test]
+async fn a_pull_request_from_another_fork_needs_a_contents_read_there_to_open_or_reopen() {
+    // Given an App that may write pull requests and read contents on bob's repositories but
+    // only read metadata on acme's, alice's user token of that App, and a closed pull request
+    // on bob/open from the secret branch of the internal acme/inner with a commit after the
+    // close
+    let mut seed = secret_network();
+    seed.extend([
+        json!({"kind": "app", "id": 4011, "slug": "dual", "owner": "acme",
+               "public_key": fixture::APP_PUBLIC_KEY,
+               "permissions": {"pull_requests": "write", "contents": "read", "metadata": "read"}}),
+        json!({"kind": "installation", "id": 5011, "app": "dual", "account": "bob",
+               "repository_selection": "all",
+               "permissions": {"pull_requests": "write", "contents": "read", "metadata": "read"}}),
+        json!({"kind": "installation", "id": 5012, "app": "dual", "account": "acme",
+               "repository_selection": "all", "permissions": {"metadata": "read"}}),
+    ]);
+    let server = start(seed).await;
+    enforce_sso_for_alice_only(&server);
+    app_token(
+        &server,
+        "ghu_dual_alice",
+        4011,
+        (None, Some(fixture::ALICE_ID)),
+    );
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let app = GoGithub::new(&server).with_token("ghu_dual_alice");
+    let one = open_secret_pull(&alice).await;
+    let closed = alice
+        .call_json(Method::PATCH, &one, &json!({"state": "closed"}))
+        .await;
+    assert_eq!(closed.status, StatusCode::OK, "{:?}", closed.body);
+    push_to_secret(&server);
+
+    // When alice opens another one and reopens this one through the App
+    let opened = app
+        .post(
+            "repos/bob/open/pulls",
+            &json!({"title": "Again", "head": "acme:secret", "base": "main"}),
+        )
+        .await;
+    let reopened = app
+        .call_json(Method::PATCH, &one, &json!({"state": "open"}))
+        .await;
+
+    // Then both need the contents permission on acme/inner, and the pull request stays closed
+    for refused in [&opened, &reopened] {
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{:?}", refused.body);
+        assert!(
+            refused
+                .header("x-accepted-github-permissions")
+                .contains("contents=read")
+        );
+    }
+    assert_eq!(alice.get(&one).await.json()["state"], json!("closed"));
 }
 
 #[tokio::test]

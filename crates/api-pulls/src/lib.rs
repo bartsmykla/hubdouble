@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use hubdouble_admin::Registrar;
-use hubdouble_model::{ApiError, Grant, Requirement, Scope};
-use hubdouble_store::{Deleted, Issues, Reviews, StoreBuilder, TxMut};
+use hubdouble_auth::{Actor, Target};
+use hubdouble_model::{ApiError, Grant, Repo, Requirement, Scope};
+use hubdouble_store::{Deleted, Issues, Reviews, StoreBuilder, Tx, TxMut};
 
 mod association;
 mod change;
@@ -42,6 +45,14 @@ const READ: Requirement = repo_requirement(&[Grant::read("pull_requests")]);
 const GET: Requirement = repo_requirement(&[Grant::read("pull_requests"), Grant::read("contents")]);
 const WRITE: Requirement = repo_requirement(&[Grant::write("pull_requests")]);
 const CONTENTS_WRITE: Requirement = repo_requirement(&[Grant::write("contents")]);
+const CONTENTS_READ: Requirement = repo_requirement(&[Grant::read("contents")]);
+
+fn read_head(tx: &Tx, actor: &Actor, head: &Arc<Repo>) -> Result<Option<()>, ApiError> {
+    match hubdouble_auth::authorize(tx, actor, &CONTENTS_READ, Target::Repo(head)) {
+        Err(hidden) if hidden.status == 404 => Ok(None),
+        read => read.map(Some),
+    }
+}
 
 /// Registers the tables that [`association`], [`mergeable_state`] and [`change_reviewers`]
 /// read or write, [`StateEvents`] included, for a server that serves another track's routes

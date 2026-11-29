@@ -92,10 +92,10 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let input: Create = ctx.body()?;
     let repo = ctx.repo()?.clone();
     let head = resolve_head(ctx.tx(), &repo, &input)?;
-    if !hubdouble_auth::can_see(ctx.tx(), ctx.actor(), &head) {
-        return Err(validation("head", "invalid"));
+    if head.id != repo.id {
+        crate::read_head(ctx.tx(), ctx.actor(), &head)?
+            .ok_or_else(|| validation("head", "invalid"))?;
     }
-    hubdouble_auth::require_sso(ctx.tx(), ctx.actor(), &head)?;
     let actor = (sender(ctx.actor())?, ctx.now());
     let who = (actor.0, timeline::via_app(ctx.actor()));
     let (tx, git) = ctx.tx_mut_and_git()?;
