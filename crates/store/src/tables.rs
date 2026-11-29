@@ -37,7 +37,6 @@ pub type WorkflowJobs = Rows<WorkflowJob>;
 pub type Rulesets = Rows<Ruleset>;
 pub type Deliveries = Rows<Delivery>;
 pub type ActivityEvents = Rows<ActivityEvent>;
-pub type ActivityTrims = Rows<ActivityTrim>;
 
 pub(crate) fn register_frozen(b: &mut StoreBuilder) {
     b.register_table::<Counters>()
@@ -67,7 +66,6 @@ pub(crate) fn register_frozen(b: &mut StoreBuilder) {
         .register_table::<Rulesets>()
         .register_table::<Deliveries>()
         .register_table::<ActivityEvents>()
-        .register_table::<ActivityTrims>()
         .register_table::<RepoRedirects>();
 }
 
@@ -521,19 +519,5 @@ impl Entity for ActivityEvent {
     }
     fn parent_id(&self) -> Option<i64> {
         Some(self.actor_id)
-    }
-}
-
-/// The number of [`ActivityEvents`] rows of one repository at which the next pass removes
-/// the events that no feed lists any more.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ActivityTrim {
-    pub repo_id: i64,
-    pub at: usize,
-}
-
-impl Entity for ActivityTrim {
-    fn id(&self) -> i64 {
-        self.repo_id
     }
 }

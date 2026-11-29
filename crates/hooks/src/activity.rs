@@ -2,14 +2,31 @@ use std::collections::BTreeMap;
 
 use hubdouble_model::{AccountKind, Event, Timestamp};
 use hubdouble_store::{
-    Accounts, ActivityEvent, ActivityEvents, ActivityTrim, ActivityTrims, Counters, Repos,
-    Sequence, TxMut,
+    Accounts, ActivityEvent, ActivityEvents, Counters, Entity, Repos, Rows, Sequence, TxMut,
 };
 use serde_json::{Map, Value, json};
 
 const EXPIRED_EVENTS_PER_WRITE: usize = 64;
 const TIMELINE_EVENTS: usize = 300;
 const LEAST_SLACK: usize = 32;
+
+/// The number of [`ActivityEvents`] rows of one repository at which the next pass removes the
+/// events that no feed lists any more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityTrim {
+    pub repo_id: i64,
+    pub at: usize,
+}
+
+/// One [`ActivityTrim`] per repository, keyed by the repository ID. Without the table, a
+/// repository past 332 events is trimmed at every event.
+pub type ActivityTrims = Rows<ActivityTrim>;
+
+impl Entity for ActivityTrim {
+    fn id(&self) -> i64 {
+        self.repo_id
+    }
+}
 
 const ISSUE_ACTIONS: [&str; 7] = [
     "opened",
@@ -308,8 +325,8 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
     let count = events.count_in_repo(repo_id);
     if count < TIMELINE_EVENTS + LEAST_SLACK
         || tx
-            .table::<ActivityTrims>()
-            .get(repo_id)
+            .try_table::<ActivityTrims>()
+            .and_then(|trims| trims.get(repo_id))
             .is_some_and(|t| count < t.at)
     {
         return;
@@ -318,10 +335,12 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
     let unlisted = beyond_every_timeline(&events, repo_id);
     events.remove_all(unlisted);
     let kept = events.count_in_repo(repo_id);
-    let _ = tx.table_mut::<ActivityTrims>().replace(ActivityTrim {
-        repo_id,
-        at: kept + LEAST_SLACK.max(kept / 4),
-    });
+    if tx.try_table::<ActivityTrims>().is_some() {
+        let _ = tx.table_mut::<ActivityTrims>().replace(ActivityTrim {
+            repo_id,
+            at: kept + LEAST_SLACK.max(kept / 4),
+        });
+    }
 }
 
 fn beyond_every_timeline(events: &ActivityEvents, repo_id: i64) -> Vec<i64> {

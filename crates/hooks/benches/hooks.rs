@@ -6,7 +6,9 @@ use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use http::Uri;
 use http_body_util::{BodyExt, Full};
-use hubdouble_hooks::{ConnectFuture, Connector, Handle, Io, LatestPushes, Options, emit};
+use hubdouble_hooks::{
+    ActivityTrims, ConnectFuture, Connector, Handle, Io, LatestPushes, Options, emit,
+};
 use hubdouble_model::{
     Access, Account, AccountKind, App, Event, Installation, Repo, RepositorySelection, SystemClock,
     Timestamp, Visibility, Webhook, node_id,
@@ -72,7 +74,9 @@ fn account(id: i64, login: &str, kind: AccountKind) -> Account {
 }
 
 fn world() -> Store {
-    let store = StoreBuilder::new().build();
+    let mut builder = StoreBuilder::new();
+    builder.register_table::<ActivityTrims>();
+    let store = builder.build();
     store
         .update_quiet(|tx| {
             tx.table_mut::<Accounts>()

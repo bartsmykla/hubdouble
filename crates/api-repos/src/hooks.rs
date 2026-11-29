@@ -6,7 +6,8 @@ use hubdouble_admin::Registrar;
 use hubdouble_api_apps::{DeliveryLog, get_delivery, list_deliveries, redeliver_delivery};
 use hubdouble_git::{ObjectData, RefChange};
 use hubdouble_hooks::{
-    ContentType, EVENTS, Hook, HookOwner, Hooks, LastResponses, LatestPushes, is_event,
+    ActivityTrims, ContentType, EVENTS, Hook, HookOwner, Hooks, LastResponses, LatestPushes,
+    is_event,
 };
 use hubdouble_model::{AccountKind, ApiError, FieldError, Grant, Requirement, Scope};
 use hubdouble_render::Urls;
@@ -51,6 +52,7 @@ pub(crate) fn register(r: &mut Registrar<'_>) {
         .register_table::<Hooks>()
         .register_table::<LatestPushes>()
         .register_table::<LastResponses>()
+        .register_table::<ActivityTrims>()
         .on_delete(forget);
     let rest = &mut *r.rest;
     rest.handle("repos/list-webhooks", REPO_READ, list);
@@ -101,6 +103,7 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
     let owner = match deleted {
         Deleted::Repo(repo) => {
             tx.table_mut::<LatestPushes>().remove(repo.id);
+            tx.table_mut::<ActivityTrims>().remove(repo.id);
             HookOwner::Repo(repo.id)
         }
         Deleted::Account(account) => HookOwner::Org(account.id),
