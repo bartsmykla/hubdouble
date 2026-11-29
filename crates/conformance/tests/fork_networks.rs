@@ -705,6 +705,47 @@ async fn a_pull_request_from_another_fork_needs_a_contents_read_there_to_open_or
 }
 
 #[tokio::test]
+async fn a_merge_keeps_the_head_branch_of_an_archived_fork() {
+    // Given the public acme/tools, which deletes merged head branches, with a feature branch, a
+    // public fork bob/tools where alice may write, and alice's pull request there from
+    // acme:feature, opened before acme/tools was archived
+    let server = start(vec![
+        json!({"kind": "repository", "id": 3300, "owner": "acme", "name": "tools",
+               "visibility": "public", "delete_branch_on_merge": true,
+               "files": {"README.md": "# tools\n"},
+               "commits": [{"branch": "feature", "message": "add a tool",
+                            "files": {"tool.txt": "t\n"}}]}),
+        json!({"kind": "repository", "id": 3301, "owner": "bob", "name": "tools",
+               "visibility": "public", "fork_of": "acme/tools",
+               "collaborators": [{"login": "alice", "permission": "write"}]}),
+    ])
+    .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let created = alice
+        .post(
+            "repos/bob/tools/pulls",
+            &json!({"title": "Tool", "head": "acme:feature", "base": "main"}),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    edit(&server, "acme/tools", json!({"archived": true})).await;
+
+    // When alice merges it
+    let merged = alice
+        .call_json(
+            Method::PUT,
+            &format!("repos/bob/tools/pulls/{}/merge", created.json()["number"]),
+            &json!({}),
+        )
+        .await;
+
+    // Then the merge succeeds and the archived fork keeps its feature branch
+    assert_eq!(merged.status, StatusCode::OK, "{:?}", merged.body);
+    let branch = alice.get("repos/acme/tools/branches/feature").await;
+    assert_eq!(branch.status, StatusCode::OK, "{:?}", branch.body);
+}
+
+#[tokio::test]
 async fn a_write_role_on_the_head_repository_edits_a_pull_request_only_after_its_sso() {
     // Given a pull request of alice on bob/open from the secret branch of the internal
     // acme/inner under SSO, where carol may write and has not authorized SSO

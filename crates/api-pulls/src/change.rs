@@ -750,6 +750,7 @@ fn deletes_head(tx: &Tx, actor: &Actor, merged: &Issue, head: &Arc<Repo>) -> boo
                     .is_some_and(|o| o.head.ref_name == branch)
         });
     head.delete_branch_on_merge
+        && !head.archived
         && branch != head.default_branch
         && !protected
         && !heads_another
