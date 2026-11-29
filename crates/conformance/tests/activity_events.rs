@@ -234,10 +234,67 @@ async fn a_submitted_edited_and_dismissed_review_reach_the_feed_as_three_review_
             ("PullRequestReviewEvent", "created"),
         ]
     );
+    let states: Vec<&Value> = events[..3]
+        .iter()
+        .map(|e| &e["payload"]["review"]["state"])
+        .collect();
+    assert_eq!(
+        states,
+        [&json!("dismissed"), &json!("approved"), &json!("approved")]
+    );
     for event in &events[..3] {
         assert_eq!(event["payload"]["review"]["id"], review["id"]);
         assert_eq!(event["payload"]["pull_request"]["number"], pull["number"]);
+        assert_eq!(
+            event["payload"]["review"]["updated_at"],
+            event["created_at"]
+        );
+        assert_eq!(event["payload"]["review"].get("author_association"), None);
     }
+}
+
+#[tokio::test]
+async fn removing_the_last_label_gives_a_null_label_and_an_empty_list() {
+    // Given an issue with the one label bug
+    let server = start().await;
+    let (issue, _) = act(&server).await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    ok(
+        &alice
+            .post(
+                "repos/acme/public/labels",
+                &json!({"name": "bug", "color": "d73a4a"}),
+            )
+            .await,
+        "label",
+    );
+    let path = format!("repos/acme/public/issues/{}", issue["number"]);
+    ok(
+        &alice
+            .post(&format!("{path}/labels"), &json!({"labels": ["bug"]}))
+            .await,
+        "add",
+    );
+
+    // When alice removes it
+    ok(
+        &alice
+            .call_json(Method::PATCH, &path, &json!({"labels": []}))
+            .await,
+        "remove",
+    );
+
+    // Then the unlabeled event has a null label and no labels, and the labeled one names bug
+    let events = feed(&GoGithub::new(&server), "repos/acme/public/events").await;
+    let [unlabeled, labeled] = &events[..2] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(unlabeled["payload"]["action"], "unlabeled");
+    assert_eq!(unlabeled["payload"]["label"], Value::Null);
+    assert_eq!(unlabeled["payload"]["labels"], json!([]));
+    assert_eq!(labeled["payload"]["action"], "labeled");
+    assert_eq!(labeled["payload"]["label"]["name"], "bug");
+    assert_eq!(labeled["payload"]["labels"][0]["name"], "bug");
 }
 
 #[tokio::test]

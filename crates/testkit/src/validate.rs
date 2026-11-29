@@ -37,10 +37,14 @@ pub(crate) static OPENAPI: LazyLock<OpenApi> = LazyLock::new(|| {
     OpenApi { doc, registry }
 });
 
-const GITHUB_NULLS: [&str; 6] = [
+const GITHUB_NULLS: [&str; 10] = [
     "/schemas/pull-request/properties/head/properties/repo",
     "/schemas/pull-request-simple/properties/head/properties/repo",
     "/schemas/activity-pull-request-minimal/properties/head/properties/repo",
+    "/schemas/issues-event/properties/label",
+    "/schemas/issues-event/properties/assignee",
+    "/schemas/pull-request-event/properties/label",
+    "/schemas/pull-request-event/properties/assignee",
     "/schemas/pull-request-simple/properties/labels/items/properties/description",
     "/schemas/diff-entry/properties/blob_url",
     "/schemas/diff-entry/properties/raw_url",

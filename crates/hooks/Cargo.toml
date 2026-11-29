@@ -19,6 +19,7 @@ hubdouble-store.workspace = true
 hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
 parking_lot.workspace = true
+pulldown-cmark = { workspace = true, features = ["html"] }
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
