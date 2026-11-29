@@ -811,6 +811,45 @@ async fn an_org_admin_bypasses_a_push_rule_of_the_network_root_only_after_its_ss
     assert_eq!(after.status, StatusCode::OK, "{:?}", after.body);
 }
 
+#[tokio::test]
+async fn a_fork_names_the_push_rules_of_its_root_only_to_a_caller_who_can_read_the_root() {
+    // Given the internal acme/inner under SSO with a push ruleset, which alice authorized and
+    // bob did not, and its public fork bob/open
+    let mut seed = secret_network();
+    seed.push(
+        json!({"kind": "ruleset", "id": 8300, "repository": "acme/inner",
+                     "name": "no secrets", "target": "push", "enforcement": "active",
+                     "rules": [{"type": "file_path_restriction",
+                                "parameters": {"restricted_file_paths": ["secrets/**"]}}]}),
+    );
+    let server = start(seed).await;
+    enforce_sso_for_alice_only(&server);
+    let rules = "repos/bob/open/rules/branches/main";
+    let ruleset = "repos/bob/open/rulesets/8300";
+    let callers = [
+        GoGithub::new(&server),
+        GoGithub::new(&server).with_token(fixture::BOB_TOKEN),
+        GoGithub::new(&server).with_token(fixture::ALICE_TOKEN),
+    ];
+
+    // When an anonymous caller, bob and alice read the rules of bob/open's main and the ruleset
+    let mut answers = Vec::new();
+    for caller in &callers {
+        answers.push((feed_of(caller, rules).await, caller.get(ruleset).await));
+    }
+
+    // Then only alice sees the rule of acme/inner, which governs pushes to bob/open
+    for (listed, read) in &answers[..2] {
+        assert_eq!(listed, &Vec::<Value>::new());
+        assert_eq!(read.status, StatusCode::NOT_FOUND, "{:?}", read.body);
+    }
+    let (listed, read) = &answers[2];
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["ruleset_source"], json!("acme/inner"));
+    assert_eq!(read.status, StatusCode::OK, "{:?}", read.body);
+    assert_eq!(read.json()["source"], json!("acme/inner"));
+}
+
 async fn commit_on_open(client: &GoGithub, path: &str, content: &str) -> String {
     let repo = "repos/bob/open";
     let main = client

@@ -35,7 +35,10 @@ pub struct Ruleset {
     /// The `owner/name` of a repository ruleset, the login of an organization ruleset.
     pub source: String,
     pub enforcement: &'static str,
-    pub bypass_actors: Vec<RulesetBypassActor>,
+    /// `None` leaves the field out, as GitHub does for a caller without write access to the
+    /// ruleset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bypass_actors: Option<Vec<RulesetBypassActor>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_user_can_bypass: Option<&'static str>,
     pub node_id: String,
@@ -70,15 +73,16 @@ impl Ruleset {
             source_type: r.source_type.as_str(),
             source: source.to_owned(),
             enforcement: r.enforcement.as_str(),
-            bypass_actors: r
-                .bypass_actors
-                .iter()
-                .map(|b| RulesetBypassActor {
-                    actor_id: b.actor_id,
-                    actor_type: b.actor_type.clone(),
-                    bypass_mode: b.bypass_mode.clone(),
-                })
-                .collect(),
+            bypass_actors: Some(
+                r.bypass_actors
+                    .iter()
+                    .map(|b| RulesetBypassActor {
+                        actor_id: b.actor_id,
+                        actor_type: b.actor_type.clone(),
+                        bypass_mode: b.bypass_mode.clone(),
+                    })
+                    .collect(),
+            ),
             current_user_can_bypass: None,
             node_id: r.node_id.clone(),
             links: RulesetLinks {

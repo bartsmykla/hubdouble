@@ -733,20 +733,40 @@ async fn a_ruleset_tells_the_caller_whether_it_can_bypass() {
     let admin_repo = alice(&server)
         .get("repos/acme/public/rulesets/8102?includes_parents=true")
         .await;
-    // Then
+    let member_repo = bob
+        .get("repos/acme/public/rulesets/8102?includes_parents=true")
+        .await;
+    let anonymous_repo = GoGithub::new(&server)
+        .get("repos/acme/public/rulesets/8102")
+        .await;
+    // Then the org admin, who may edit both rulesets, sees their bypass actors, and the member
+    // and an anonymous caller do not, as GitHub returns them only with write access to the
+    // ruleset
     let admin_org = valid("repos/get-repo-ruleset", &admin_org);
     assert_eq!(admin_org["current_user_can_bypass"], json!("always"));
     assert_eq!(admin_org["source_type"], json!("Organization"));
     assert_eq!(admin_org["source"], json!("acme"));
     assert_eq!(
-        valid("repos/get-repo-ruleset", &member_org)["current_user_can_bypass"],
-        json!("never")
+        admin_org["bypass_actors"],
+        json!([{"actor_id": 1, "actor_type": "OrganizationAdmin", "bypass_mode": "always"}])
     );
+    let member_org = valid("repos/get-repo-ruleset", &member_org);
+    assert_eq!(member_org["current_user_can_bypass"], json!("never"));
+    assert_eq!(member_org.get("bypass_actors"), None);
     assert_eq!(without_parents.status, StatusCode::NOT_FOUND);
+    let admin_repo = valid("repos/get-repo-ruleset", &admin_repo);
     assert_eq!(
-        valid("repos/get-repo-ruleset", &admin_repo)["current_user_can_bypass"],
+        admin_repo["current_user_can_bypass"],
         json!("pull_requests_only")
     );
+    assert_eq!(
+        admin_repo["bypass_actors"][0]["actor_type"],
+        json!("RepositoryRole")
+    );
+    let member_repo = valid("repos/get-repo-ruleset", &member_repo);
+    assert_eq!(member_repo.get("bypass_actors"), None);
+    let anonymous_repo = valid("repos/get-repo-ruleset", &anonymous_repo);
+    assert_eq!(anonymous_repo.get("bypass_actors"), None);
 }
 
 fn commit_on(server: &TestServer, branch: &str, parent: ObjectId, path: &str) -> ObjectId {
