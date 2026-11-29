@@ -404,6 +404,43 @@ async fn a_public_fork_names_only_the_ancestors_its_caller_can_see() {
 }
 
 #[tokio::test]
+async fn a_fork_leaves_out_an_ancestor_that_its_caller_must_first_authorize_for_sso() {
+    // Given the internal acme/inner under SSO, which alice authorized and bob did not, and a
+    // public fork of bob and a public fork of carol under it
+    let server = start(vec![
+        internal_root(),
+        fork(3204, "bob", "open", "acme/inner", "public"),
+        fork(3205, "carol", "open", "bob/open", "public"),
+    ])
+    .await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let accounts = tx.table::<hubdouble_store::Accounts>();
+            let mut org = (**accounts.get(fixture::ORG_ID).expect("acme")).clone();
+            org.sso_enforced = true;
+            tx.table_mut::<hubdouble_store::Accounts>().replace(org)?;
+            hubdouble_auth::record_sso(tx, fixture::ALICE_ID, fixture::ORG_ID)
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+
+    // When bob, an org member, and alice read acme/inner and carol's fork
+    let direct = bob.get("repos/acme/inner").await;
+    let unauthorized = bob.get("repos/carol/open").await.json();
+    let authorized = alice.get("repos/carol/open").await.json();
+
+    // Then bob must authorize SSO to read acme/inner, so carol's fork names it only to alice
+    assert_eq!(direct.status, StatusCode::FORBIDDEN);
+    assert_eq!(unauthorized["parent"]["full_name"], json!("bob/open"));
+    assert_eq!(unauthorized.get("source"), None);
+    assert_eq!(authorized["source"]["full_name"], json!("acme/inner"));
+}
+
+#[tokio::test]
 async fn an_internal_root_made_private_removes_the_forks_of_users_without_access() {
     // Given the internal acme/inner with forks of alice, an org admin, of bob, a member without
     // a role on a private repository, and of acme itself, and a public fork of bob with a

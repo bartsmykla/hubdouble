@@ -87,7 +87,8 @@ fn ancestor(tx: &Tx, urls: &Urls, actor: &Actor, id: i64) -> Result<Option<Repos
         .table::<Repos>()
         .get(id)
         .ok_or_else(|| ApiError::internal("a fork's parent is missing"))?;
-    if !hubdouble_auth::can_see(tx, actor, r) {
+    if !hubdouble_auth::can_see(tx, actor, r) || hubdouble_auth::require_sso(tx, actor, r).is_err()
+    {
         return Ok(None);
     }
     Ok(Some(render(tx, urls, actor, r, crate::owner(tx, r)?)))
