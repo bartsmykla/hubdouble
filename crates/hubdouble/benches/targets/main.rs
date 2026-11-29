@@ -1467,6 +1467,16 @@ fn rss_kib(pid: u32) -> Option<u64> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
+fn peak_rss_kib() -> Option<u64> {
+    use nix::sys::resource::{UsageWho, getrusage};
+    let peak = u64::try_from(getrusage(UsageWho::RUSAGE_SELF).ok()?.max_rss()).ok()?;
+    Some(if cfg!(target_vendor = "apple") {
+        peak / 1024
+    } else {
+        peak
+    })
+}
+
 fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
     let receiver = Receiver::start(SLOW_DELAY);
     let running = start_server(&bench_seed(), &receiver.url, dir, "slow-seed.json");
@@ -1485,7 +1495,7 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
     });
     let hooks = running.server.services().hooks.clone();
     let rss_before = rss_kib(std::process::id());
-    let (mut latencies, peak_waiting, peak_rss, failures) = client_runtime.block_on(async {
+    let (mut latencies, peak_waiting, failures) = client_runtime.block_on(async {
         let mut clients = Vec::new();
         for _ in 0..SLOW_WRITERS {
             clients.push(Client::connect(addr, fixture::ALICE_TOKEN).await);
@@ -1494,13 +1504,12 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         let monitor = {
             let (done, hooks) = (done.clone(), hooks.clone());
             tokio::spawn(async move {
-                let (mut waiting, mut rss) = (0usize, Some(0u64));
+                let mut waiting = 0usize;
                 while done.load(Ordering::Relaxed) < SLOW_WRITERS {
                     waiting = waiting.max(hooks.stats().waiting_bytes);
-                    rss = rss.zip(rss_kib(std::process::id())).map(|(a, b)| a.max(b));
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                (waiting, rss)
+                waiting
             })
         };
         let path = format!("/repos/acme/public/issues/{issue}/comments");
@@ -1535,8 +1544,7 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
                 failures += f;
             }
         }
-        let (waiting, rss) = monitor.await.unwrap_or((0, None));
-        (all, waiting, rss, failures)
+        (all, monitor.await.unwrap_or(0), failures)
     });
     latencies.sort();
     let run = SlowRun {
@@ -1545,7 +1553,7 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         max_queued: hooks.stats().max_queued,
         waiting: float(peak_waiting),
         payload: float(receiver.payload_bytes.load(Ordering::Relaxed)),
-        growth_kib: peak_rss
+        growth_kib: peak_rss_kib()
             .zip(rss_before)
             .map(|(peak, before)| peak.saturating_sub(before)),
     };
@@ -1694,9 +1702,9 @@ fn fast_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         }
         drain(&hooks);
     }
-    let growth_kib = rss_kib(std::process::id())
+    let growth_kib = peak_rss_kib()
         .zip(rss_before)
-        .map(|(after, before)| after.saturating_sub(before));
+        .map(|(peak, before)| peak.saturating_sub(before));
     let held = float(hooks.stats().log_bytes) / MIB;
     let answered = store
         .view(|tx| {
@@ -1769,20 +1777,8 @@ fn release_bodies(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
     let addr = running.addr;
     let bodies = large_release_bodies();
     let rss_before = rss_kib(std::process::id());
-    let (peak_rss, failures) = client_runtime.block_on(async {
+    let failures = client_runtime.block_on(async {
         let mut client = Client::connect(addr, &Config::default().admin_token).await;
-        let done = Arc::new(AtomicUsize::new(0));
-        let monitor = {
-            let done = done.clone();
-            tokio::spawn(async move {
-                let mut rss = Some(0u64);
-                while done.load(Ordering::Relaxed) == 0 {
-                    rss = rss.zip(rss_kib(std::process::id())).map(|(a, b)| a.max(b));
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                rss
-            })
-        };
         let mut failures = 0usize;
         for round in 0..RELEASE_ROUNDS {
             for (k, body) in bodies.iter().enumerate() {
@@ -1807,10 +1803,9 @@ fn release_bodies(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
                 }
             }
         }
-        done.store(1, Ordering::Relaxed);
-        (monitor.await.ok().flatten(), failures)
+        failures
     });
-    let growth_kib = peak_rss
+    let growth_kib = peak_rss_kib()
         .zip(rss_before)
         .map(|(peak, before)| peak.saturating_sub(before))
         .filter(|_| failures == 0);
