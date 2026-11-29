@@ -422,9 +422,15 @@ fn mentions(text: &str, handle: &str) -> bool {
     let handle = handle.to_ascii_lowercase();
     lower.match_indices(&handle).any(|(at, _)| {
         let before = lower[..at].chars().next_back();
-        let after = lower[at + handle.len()..].chars().next();
-        !before.is_some_and(|c| login_char(c) || c == '/')
-            && !after.is_some_and(|c| login_char(c) || c == '/')
+        let mut after = lower[at + handle.len()..].chars();
+        let ends = match after.next() {
+            None => true,
+            Some('.') => !after
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'),
+            Some(c) => !login_char(c) && c != '/',
+        };
+        !before.is_some_and(|c| login_char(c) || c == '/') && ends
     })
 }
 
@@ -547,6 +553,11 @@ mod tests {
         assert!(!mentions("thanks @caleb5310", "@caleb531"));
         assert!(!mentions("thanks @mona-cat_octo", "@mona-cat"));
         assert!(mentions("thanks @mona-cat_octo", "@mona-cat_octo"));
+        assert!(!mentions("thanks @caleb531.next", "@caleb531"));
+        assert!(mentions(
+            "thanks @caleb531..next and @caleb531.",
+            "@caleb531"
+        ));
         assert!(!mentions("mail a@caleb531.dev", "@caleb531"));
         assert!(!mentions("see @acme/ops", "@acme"));
         assert!(mentions("ask @acme/ops", "@acme/ops"));

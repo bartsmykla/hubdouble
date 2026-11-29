@@ -609,7 +609,7 @@ impl<L: Lookup> Linker<'_, L> {
                 && match after.chars().next() {
                     None => true,
                     Some('/') => false,
-                    Some('.') => ends_word(after.trim_start_matches('.')),
+                    Some('.') => after.strip_prefix('.').is_some_and(ends_word),
                     Some(c) => !word(c) && c != '-',
                 };
             if fits {
