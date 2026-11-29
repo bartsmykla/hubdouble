@@ -1,5 +1,6 @@
 mod dom;
 mod links;
+mod render;
 mod sanitize;
 #[cfg(test)]
 mod tests;
@@ -269,7 +270,7 @@ pub(crate) fn short_description(
     place: &Place<'_>,
     lookup: &impl Lookup,
 ) -> (String, bool) {
-    let html = tag_filter(&comrak::markdown_to_html(body, &options()));
+    let html = tag_filter(&render::html(body, &options()));
     let mut nodes = dom::parse(&html);
     sanitize::clean(&mut nodes);
     trim_end(&mut nodes);

@@ -227,14 +227,13 @@ pub(super) fn clean(nodes: &mut Vec<Node>) {
 }
 
 pub(super) fn merge_text(nodes: &mut Vec<Node>) {
-    let mut out: Vec<Node> = Vec::with_capacity(nodes.len());
-    for node in std::mem::take(nodes) {
-        match (out.last_mut(), node) {
-            (Some(Node::Text(last)), Node::Text(t)) => last.push_str(&t),
-            (_, node) => out.push(node),
+    nodes.dedup_by(|next, kept| match (kept, next) {
+        (Node::Text(kept), Node::Text(next)) => {
+            kept.push_str(next);
+            true
         }
-    }
-    *nodes = out;
+        _ => false,
+    });
 }
 
 pub(super) fn element(name: &str, attrs: &[(&str, &str)], children: Vec<Node>) -> Node {

@@ -465,6 +465,43 @@ fn a_raw_pre_rewrites_its_links_and_images_and_leaves_its_text_unlinked() {
 }
 
 #[test]
+fn table_rows_past_the_cut_of_a_large_body_leave_its_description_as_it_was() {
+    let wide = format!("{}|\n{}|\n", "|h".repeat(100), "|-".repeat(100));
+    let shapes = [
+        ("|h|\n|-|\n".to_owned(), "|a|\n", 17_000),
+        ("> |h|\n> |-|\n".to_owned(), "> a\n", 17_000),
+        ("- |h|\n  |-|\n".to_owned(), "  a\n", 17_000),
+        (wide, "a\n", 500),
+    ];
+    for (head, row, rows) in shapes {
+        let small = format!("intro\n\n{head}{}", row.repeat(300));
+        let large = format!("intro\n\n{head}{}", row.repeat(rows));
+        assert_eq!(short(&large), short(&small), "{head}");
+    }
+}
+
+#[test]
+fn a_footnote_of_a_large_body_links_back_to_references_in_rows_past_the_cut() {
+    let body = format!(
+        "w[^a] w[^b]\n\n[^a]: note\n\n[^b]: |h|h|h|\n    |-|-|-|\n    x|y|[^a]\n{}{}",
+        "    x\n".repeat(10_500),
+        "    x|y|[^a]\n".repeat(3)
+    );
+    assert_eq!(html(&body).matches("href=\"#fnref-a").count(), 5);
+}
+
+#[test]
+fn a_large_body_that_loses_table_rows_keeps_its_reference_link_budget() {
+    let url = format!("https://example.test/{}", "p".repeat(979));
+    let body = format!(
+        "{}\n\n|h|\n|-|\n{}\n[x]: {url}\n",
+        "[a][x]".repeat(110),
+        "|aaaa|\n".repeat(17_000)
+    );
+    assert_eq!(html(&body).matches(&format!("href=\"{url}\"")).count(), 110);
+}
+
+#[test]
 fn relative_links_resolve_against_the_tag_and_other_hosts_get_nofollow() {
     assert_eq!(
         html(
