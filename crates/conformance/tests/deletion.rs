@@ -718,12 +718,22 @@ async fn a_pull_request_of_a_deleted_user_still_tests_its_merge_and_squashes_as_
         .json();
     assert_eq!(pushed.get("errors"), None, "{pushed}");
 
-    // Then the pull request computes its new test merge for the ghost user
+    // Then the pull request computes its new test merge, which the ghost user authors with
+    // GitHub's noreply address
     let settled = alice.settled_pull(pull).await;
     assert_eq!(settled["mergeable"], true, "{settled}");
     assert_ghost(pull, &settled["user"]);
+    let ghost_email = "10137+ghost@users.noreply.github.com";
+    let test_merge = alice
+        .get(&format!(
+            "repos/acme/public/git/commits/{}",
+            settled["merge_commit_sha"].as_str().unwrap_or_default()
+        ))
+        .await
+        .json();
+    assert_eq!(test_merge["author"]["email"], ghost_email, "{test_merge}");
 
-    // And a squash merge names the ghost user as the author, with GitHub's noreply address
+    // And a squash merge names the ghost user as the author too
     let merged = alice
         .call_json(
             Method::PUT,
@@ -737,10 +747,7 @@ async fn a_pull_request_of_a_deleted_user_still_tests_its_merge_and_squashes_as_
         .get(&format!("repos/acme/public/git/commits/{sha}"))
         .await
         .json();
-    assert_eq!(
-        commit["author"]["email"], "10137+ghost@users.noreply.github.com",
-        "{commit}"
-    );
+    assert_eq!(commit["author"]["email"], ghost_email, "{commit}");
 }
 
 #[tokio::test]
