@@ -182,14 +182,16 @@ impl Client {
     }
 
     async fn graphql(&mut self, query: &str, variables: &Value) -> Value {
-        let body = self
-            .ok(
-                Method::POST,
-                "/graphql",
-                Some(json!({"query": query, "variables": variables})),
-            )
+        let request = json!({"query": query, "variables": variables}).to_string();
+        let answer = self
+            .call(Method::POST, "/graphql", Some(Bytes::from(request)))
             .await;
-        assert!(!graphql_failed(&body), "{query}: {body}");
+        let body = answer.json();
+        assert!(
+            answer.status == StatusCode::OK && !graphql_failed(&body),
+            "{query}: {} {body}",
+            answer.status
+        );
         body["data"].clone()
     }
 }
@@ -794,27 +796,24 @@ async fn measure_doc(
         let started = Instant::now();
         let answer = client.call(Method::POST, "/graphql", Some(body)).await;
         let spent = started.elapsed();
-        let check = i == 0 || !matches!(vars, Vars::Fixed(_));
-        if check {
-            let value = answer.json();
-            if answer.status != StatusCode::OK || graphql_failed(&value) {
-                return Err(format!("{}: {value}", answer.status));
+        let value = answer.json();
+        if answer.status != StatusCode::OK || graphql_failed(&value) {
+            return Err(format!("{}: {value}", answer.status));
+        }
+        if doc.name == "closingIssues" {
+            let refs = &value["data"]["repository"]["pullRequest"]["closingIssuesReferences"];
+            if refs["nodes"]
+                .as_array()
+                .is_none_or(|nodes| nodes.len() != 1)
+            {
+                return Err(format!("missing the closing issue: {value}"));
             }
-            if doc.name == "closingIssues" {
-                let refs = &value["data"]["repository"]["pullRequest"]["closingIssuesReferences"];
-                if refs["nodes"]
-                    .as_array()
-                    .is_none_or(|nodes| nodes.len() != 1)
-                {
-                    return Err(format!("missing the closing issue: {value}"));
-                }
-            }
-            if let Vars::CreateCommit { head } = vars {
-                value["data"]["createCommitOnBranch"]["commit"]["oid"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .clone_into(head);
-            }
+        }
+        if let Vars::CreateCommit { head } = vars {
+            value["data"]["createCommitOnBranch"]["commit"]["oid"]
+                .as_str()
+                .unwrap_or_default()
+                .clone_into(head);
         }
         if i >= warmup {
             samples.push(spent);
