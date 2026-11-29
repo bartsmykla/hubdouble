@@ -2504,6 +2504,7 @@ name = "hubdouble-api-issues"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "criterion",
  "http",
  "hubdouble-admin",

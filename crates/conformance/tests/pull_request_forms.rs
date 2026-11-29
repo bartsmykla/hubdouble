@@ -1,6 +1,6 @@
 use http::{Method, StatusCode};
 use hubdouble_testkit::fixture::{self, ALICE_TOKEN, BOB_TOKEN};
-use hubdouble_testkit::{GoGithub, TestServer, validate};
+use hubdouble_testkit::{Delivery, GoGithub, TestServer, validate};
 use serde_json::{Value, json};
 
 const REPO: &str = "repos/acme/public";
@@ -225,6 +225,78 @@ async fn a_label_webhook_from_an_issue_route_gives_requested_teams_in_the_webhoo
     let teams = &labeled["pull_request"]["requested_teams"];
     for slug in ["reviewers", "core"] {
         assert_eq!(team(teams, slug)["slug"], slug);
+    }
+}
+
+#[tokio::test]
+async fn each_webhook_of_one_issue_route_write_carries_the_pull_request_after_the_write() {
+    // Given an open pull request
+    let server = server().await;
+    let alice = alice(&server);
+    let number = open(&alice).await;
+    // When alice renames and closes it, adds two labels and assigns herself in one write
+    call(
+        &alice,
+        Method::PATCH,
+        &format!("{REPO}/issues/{number}"),
+        &json!({"title": "renamed", "state": "closed", "labels": ["bug", "docs"],
+                "assignees": ["alice"]}),
+    )
+    .await;
+    // Then each webhook of the write carries the pull request as it is after the write
+    let deliveries = server.deliveries_in_queue_order().await;
+    let actions: Vec<Value> = deliveries
+        .iter()
+        .map(Delivery::json)
+        .filter(|p| p["action"] != "opened")
+        .collect();
+    let names: Vec<&str> = actions
+        .iter()
+        .filter_map(|p| p["action"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["edited", "closed", "labeled", "labeled", "assigned"]
+    );
+    for payload in &actions {
+        let pull = &payload["pull_request"];
+        assert_eq!(payload["number"], number);
+        assert_eq!(pull["number"], number);
+        assert_eq!(pull["title"], "renamed");
+        assert_eq!(pull["state"], "closed");
+        assert_eq!(pull["labels"].as_array().map(Vec::len), Some(2));
+        assert_eq!(pull["assignee"]["login"], "alice");
+        assert_eq!(pull["commits"], 2);
+    }
+}
+
+#[tokio::test]
+async fn each_webhook_of_one_review_request_write_carries_every_requested_reviewer() {
+    // Given an open pull request
+    let server = server().await;
+    let alice = alice(&server);
+    let number = open(&alice).await;
+    // When alice requests reviews from bob and two teams in one write
+    call(
+        &alice,
+        Method::POST,
+        &format!("{REPO}/pulls/{number}/requested_reviewers"),
+        &json!({"reviewers": ["bob"], "team_reviewers": ["reviewers", "core"]}),
+    )
+    .await;
+    // Then each review_requested webhook carries the pull request after the write
+    let deliveries = server.deliveries_in_queue_order().await;
+    let requested: Vec<Value> = deliveries
+        .iter()
+        .map(Delivery::json)
+        .filter(|p| p["action"] == "review_requested")
+        .collect();
+    assert_eq!(requested.len(), 3);
+    for payload in &requested {
+        let pull = &payload["pull_request"];
+        assert_eq!(pull["number"], number);
+        assert_eq!(pull["requested_reviewers"][0]["login"], "bob");
+        assert_eq!(pull["requested_teams"].as_array().map(Vec::len), Some(2));
     }
 }
 

@@ -1,15 +1,23 @@
 #![expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 
+use std::collections::BTreeMap;
 use std::hint::black_box;
+use std::sync::Arc;
 
+use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};
+use http::{HeaderMap, Method};
+use hubdouble_admin::{Admin, Registrar};
 use hubdouble_api_issues::{comment_view, issue_view};
+use hubdouble_auth::Actor;
+use hubdouble_git::{EntryMode, FileChange, Git, GitBuilder, ReadJobs, Signature};
 use hubdouble_model::{
-    Account, AccountKind, Config, Issue, IssueComment, IssueState, Repo, Timestamp, Visibility,
-    node_id,
+    Account, AccountKind, Config, Issue, IssueComment, IssueState, ManualClock, Repo, Timestamp,
+    Token, TokenKind, Visibility, node_id,
 };
 use hubdouble_render::Urls;
-use hubdouble_store::{Accounts, IssueComments, Issues, Repos, StoreBuilder};
+use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
+use hubdouble_store::{Accounts, IssueComments, Issues, Repos, Store, StoreBuilder};
 
 const OWNER: i64 = 1;
 const REPO: i64 = 2;
@@ -154,5 +162,136 @@ fn bench(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench);
+fn personal(user: Arc<Account>) -> Actor {
+    Actor::User {
+        user,
+        token: Arc::new(Token {
+            id: 4,
+            token: String::new(),
+            kind: TokenKind::Personal,
+            app_id: None,
+            installation_id: None,
+            user_id: Some(OWNER),
+            repo_ids: None,
+            permissions: BTreeMap::new(),
+            scopes: vec!["repo".into()],
+            expires_at: None,
+            revoked: false,
+            owner_seeded: false,
+            created_at: Timestamp::SEED,
+        }),
+    }
+}
+
+fn seed_pull(store: &Store, git: &Git) -> (Arc<Repo>, Arc<Account>) {
+    store
+        .update_quiet(|tx| {
+            let account = tx.table_mut::<Accounts>().insert(account(OWNER, "alice"))?;
+            let repo = tx.table_mut::<Repos>().insert(repo())?;
+            let sig = Signature::seed();
+            let base = git.commit(
+                tx,
+                REPO,
+                OWNER,
+                "main",
+                None,
+                &[],
+                "root",
+                &sig,
+                &sig,
+                false,
+            )?;
+            git.update_ref(
+                tx,
+                REPO,
+                OWNER,
+                "refs/heads/feature",
+                None,
+                Some(base),
+                false,
+            )?;
+            let change = FileChange::Write {
+                path: "feature.txt".into(),
+                mode: EntryMode::File,
+                data: b"content\n".to_vec().into(),
+            };
+            git.commit(
+                tx,
+                REPO,
+                OWNER,
+                "feature",
+                Some(base),
+                &[change],
+                "feature",
+                &sig,
+                &sig,
+                false,
+            )?;
+            Ok((repo, account))
+        })
+        .unwrap()
+}
+
+fn pull_label_edit(c: &mut Criterion) {
+    let mut builder = StoreBuilder::new();
+    let mut git = GitBuilder::new(&mut builder);
+    let mut rest = Registry::new();
+    let mut gql = hubdouble_gql::Registry::new();
+    let mut admin = Admin::new();
+    let mut registrar = Registrar {
+        store: &mut builder,
+        git: &mut git,
+        rest: &mut rest,
+        gql: &mut gql,
+        admin: &mut admin,
+    };
+    hubdouble_api_pulls::register(&mut registrar);
+    hubdouble_api_issues::register(&mut registrar);
+    let git = git.build();
+    let store = builder.build();
+    let clock = ManualClock::new(Timestamp::SEED);
+    let (repo, account) = seed_pull(&store, &git);
+    let actor = personal(account);
+    let headers = HeaderMap::new();
+    let query = Query::default();
+    let urls = Urls::new(&Config::default(), "");
+    let call = |method: Method, path: &str, body: &Bytes| {
+        let route = rest.route(&method, path).unwrap();
+        let handler = route.entry.unwrap().handler;
+        store
+            .update_quiet(|tx| {
+                handler(&mut Ctx::new(Parts {
+                    operation_id: route.operation_id,
+                    path,
+                    params: &route.params,
+                    query: &query,
+                    headers: &headers,
+                    body,
+                    actor: &actor,
+                    repo: Some(&repo),
+                    git: &git,
+                    read_jobs: &ReadJobs::default(),
+                    access: Access::Write(tx.reborrow()),
+                    clock: &clock,
+                    urls: &urls,
+                }))
+            })
+            .unwrap()
+    };
+    let open = Bytes::from(r#"{"title":"feature","head":"feature","base":"main"}"#);
+    call(Method::POST, "/repos/alice/public/pulls", &open);
+    let edits = [
+        Bytes::from(r#"{"labels":["a","b","c","d"]}"#),
+        Bytes::from(r#"{"labels":[]}"#),
+    ];
+    let mut next = edits.iter().cycle();
+    c.bench_function("issues_edit_4_labels_of_a_pull_request", |b| {
+        b.iter(|| {
+            let body = next.next().unwrap();
+            black_box(call(Method::PATCH, "/repos/alice/public/issues/1", body))
+        });
+    });
+}
+
+criterion_group!(benches, bench, pull_label_edit);
 criterion_main!(benches);

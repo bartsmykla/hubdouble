@@ -13,14 +13,25 @@ pub(crate) fn emit(
     extra: Value,
 ) -> Result<(), ApiError> {
     let urls = Urls::new(tx.config(), "");
-    let pull_request = crate::render::pull_request(git, tx, &urls, issue)?;
+    let pull_request = json!(crate::render::pull_request(git, tx, &urls, issue)?);
+    emit_rendered(tx, issue, &pull_request, sender, action, extra)
+}
+
+pub(crate) fn emit_rendered(
+    tx: &mut TxMut<'_>,
+    issue: &Issue,
+    pull_request: &Value,
+    sender: i64,
+    action: &'static str,
+    extra: Value,
+) -> Result<(), ApiError> {
     let Value::Object(mut payload) = extra else {
         return Err(ApiError::internal(
             "pull request event fields must be an object",
         ));
     };
     payload.insert("number".into(), json!(issue.number));
-    payload.insert("pull_request".into(), json!(pull_request));
+    payload.insert("pull_request".into(), pull_request.clone());
     let org_id = tx
         .table::<Repos>()
         .get(issue.repo_id)

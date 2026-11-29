@@ -60,6 +60,7 @@ pub fn change_reviewers(
         "review_request_removed"
     };
     let urls = Urls::new(tx.config(), "");
+    let pull_request = json!(crate::render::pull_request(git, tx, &urls, &updated)?);
     for reviewer in changed {
         let kind = if add {
             StateKind::ReviewRequested(reviewer)
@@ -71,7 +72,7 @@ pub fn change_reviewers(
             Reviewer::User(id) => json!({"requested_reviewer": user(tx, &urls, id)?}),
             Reviewer::Team(id) => json!({"requested_team": team(tx, &urls, id)?}),
         };
-        events::emit(tx, git, &updated, who.0, action, extra)?;
+        events::emit_rendered(tx, &updated, &pull_request, who.0, action, extra)?;
     }
     Ok(updated)
 }

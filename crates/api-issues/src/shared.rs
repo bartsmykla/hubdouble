@@ -242,6 +242,47 @@ pub(crate) fn emit(
     );
 }
 
+pub(crate) struct Subject {
+    pull_number: Option<i64>,
+    value: Value,
+}
+
+pub(crate) fn subject(tx: &Tx, git: &Git, repo: &Repo, issue: &Issue) -> Result<Subject, ApiError> {
+    let urls = payload_urls(tx);
+    let value = if issue.pull.is_some() {
+        to_value(&hubdouble_api_pulls::pull_request(git, tx, &urls, issue)?)?
+    } else {
+        to_value(&issue_view(tx, &urls, repo, &full_name(tx, repo), issue))?
+    };
+    Ok(Subject {
+        pull_number: issue.pull.is_some().then_some(issue.number),
+        value,
+    })
+}
+
+pub(crate) fn emit_subject(
+    tx: &mut TxMut<'_>,
+    repo: &Repo,
+    subject: &Subject,
+    action: &'static str,
+    sender: i64,
+    extra: Vec<(&'static str, Value)>,
+) {
+    let mut p = Map::new();
+    let name = if let Some(number) = subject.pull_number {
+        p.insert("number".to_owned(), Value::from(number));
+        p.insert("pull_request".to_owned(), subject.value.clone());
+        "pull_request"
+    } else {
+        p.insert("issue".to_owned(), subject.value.clone());
+        "issues"
+    };
+    for (k, v) in extra {
+        p.insert(k.to_owned(), v);
+    }
+    emit(tx, name, action, repo, sender, p);
+}
+
 pub(crate) fn emit_issue(
     tx: &mut TxMut<'_>,
     git: &Git,
@@ -251,25 +292,8 @@ pub(crate) fn emit_issue(
     sender: i64,
     extra: Vec<(&'static str, Value)>,
 ) -> Result<(), ApiError> {
-    let urls = payload_urls(tx);
-    let mut p = Map::new();
-    let name = if issue.pull.is_some() {
-        p.insert("number".to_owned(), Value::from(issue.number));
-        let pull = hubdouble_api_pulls::pull_request(git, tx, &urls, issue)?;
-        p.insert("pull_request".to_owned(), to_value(&pull)?);
-        "pull_request"
-    } else {
-        let full = full_name(tx, repo);
-        p.insert(
-            "issue".to_owned(),
-            to_value(&issue_view(tx, &urls, repo, &full, issue))?,
-        );
-        "issues"
-    };
-    for (k, v) in extra {
-        p.insert(k.to_owned(), v);
-    }
-    emit(tx, name, action, repo, sender, p);
+    let subject = subject(tx, git, repo, issue)?;
+    emit_subject(tx, repo, &subject, action, sender, extra);
     Ok(())
 }
 
