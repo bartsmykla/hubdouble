@@ -98,18 +98,16 @@ fn joined(base: &str, tail: &str) -> String {
 
 struct Joined<'a>(&'a str, &'static str);
 
+impl std::fmt::Display for Joined<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)?;
+        f.write_str(self.1)
+    }
+}
+
 impl serde::Serialize for Joined<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::Error as _;
-        let (base, tail) = (self.0.as_bytes(), self.1.as_bytes());
-        let mut buffer = [0; 256];
-        let Some(out) = buffer.get_mut(..base.len() + tail.len()) else {
-            return s.serialize_str(&joined(self.0, self.1));
-        };
-        let (head, rest) = out.split_at_mut(base.len());
-        head.copy_from_slice(base);
-        rest.copy_from_slice(tail);
-        s.serialize_str(std::str::from_utf8(out).map_err(S::Error::custom)?)
+        s.collect_str(self)
     }
 }
 
