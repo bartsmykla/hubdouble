@@ -259,8 +259,36 @@ fn digits(out: &mut String, n: i64, width: u32) {
     }
 }
 
+fn put_digits(slot: &mut [u8], mut n: i64) {
+    for b in slot.iter_mut().rev() {
+        *b = b'0' + u8::try_from(n % 10).unwrap_or(0);
+        n /= 10;
+    }
+}
+
+impl Timestamp {
+    fn rfc3339(self) -> Option<[u8; 20]> {
+        let (year, month, day) = civil_from_days(self.0.div_euclid(86_400));
+        if !(0..=9999).contains(&year) {
+            return None;
+        }
+        let secs = self.0.rem_euclid(86_400);
+        let mut out = *b"0000-00-00T00:00:00Z";
+        put_digits(&mut out[..4], year);
+        put_digits(&mut out[5..7], month);
+        put_digits(&mut out[8..10], day);
+        put_digits(&mut out[11..13], secs / 3600);
+        put_digits(&mut out[14..16], secs / 60 % 60);
+        put_digits(&mut out[17..19], secs % 60);
+        Some(out)
+    }
+}
+
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(text) = self.rfc3339() {
+            return f.write_str(std::str::from_utf8(&text).map_err(|_| fmt::Error)?);
+        }
         let (year, month, day) = civil_from_days(self.0.div_euclid(86_400));
         let secs = self.0.rem_euclid(86_400);
         write!(
@@ -275,7 +303,11 @@ impl fmt::Display for Timestamp {
 
 impl Serialize for Timestamp {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(self)
+        use serde::ser::Error as _;
+        match self.rfc3339() {
+            Some(text) => s.serialize_str(std::str::from_utf8(&text).map_err(S::Error::custom)?),
+            None => s.collect_str(self),
+        }
     }
 }
 
@@ -344,6 +376,16 @@ mod tests {
         assert_eq!(Timestamp::SEED.to_string(), "2026-01-01T00:00:00Z");
         assert_eq!(Timestamp(0).to_string(), "1970-01-01T00:00:00Z");
         assert_eq!(Timestamp(951_782_400).to_string(), "2000-02-29T00:00:00Z");
+        assert_eq!(Timestamp(4_102_444_799).to_string(), "2099-12-31T23:59:59Z");
+        assert_eq!(Timestamp(-1).to_string(), "1969-12-31T23:59:59Z");
+        assert_eq!(
+            Timestamp(253_402_300_800).to_string(),
+            "10000-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            serde_json::to_value(Timestamp(1_767_225_599)).ok(),
+            Some(serde_json::json!("2025-12-31T23:59:59Z"))
+        );
         for t in [0, 951_782_400, 1_767_225_600, 4_102_444_799] {
             assert_eq!(
                 Timestamp::parse(&Timestamp(t).to_string()),
