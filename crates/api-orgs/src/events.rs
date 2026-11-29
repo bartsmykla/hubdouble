@@ -163,18 +163,9 @@ pub fn team(
 }
 
 fn team_payload(tx: &Tx, urls: &Urls, team: &Team, org: &Account) -> Value {
-    let mut body = simple_team(urls, team, org);
-    if let Some(parent) = team.parent_id.and_then(|id| tx.table::<Teams>().get(id)) {
-        body["parent"] = simple_team(urls, parent, org);
-    }
-    body
-}
-
-fn simple_team(urls: &Urls, team: &Team, org: &Account) -> Value {
     let mut body = json!(TeamSimple::new(urls, team, org));
-    if let Some(fields) = body.as_object_mut() {
-        fields.remove("type");
-        fields.remove("organization_id");
+    if let Some(parent) = team.parent_id.and_then(|id| tx.table::<Teams>().get(id)) {
+        body["parent"] = json!(TeamSimple::new(urls, parent, org));
     }
     body
 }

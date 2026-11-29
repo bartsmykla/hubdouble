@@ -322,8 +322,10 @@ fn webhook_form(p: &mut Map<String, Value>) {
     if let Some(l) = p.get_mut("label") {
         webhook_label(l);
     }
-    if let Some(t) = p.get_mut("requested_team") {
-        webhook_team(t);
+    for holder in ["team", "requested_team"] {
+        if let Some(t) = p.get_mut(holder) {
+            webhook_team(t);
+        }
     }
     for holder in ["issue", "pull_request"] {
         let Some(h) = p.get_mut(holder).and_then(Value::as_object_mut) else {

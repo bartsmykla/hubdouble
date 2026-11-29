@@ -236,6 +236,27 @@ async fn a_label_webhook_from_an_issue_route_gives_requested_teams_in_the_webhoo
 }
 
 #[tokio::test]
+async fn a_review_webhook_gives_a_requested_child_team_its_parent_in_the_webhook_form() {
+    // Given an open pull request with reviews requested from a team and its child team
+    let server = server().await;
+    let alice = alice(&server);
+    let number = open(&alice).await;
+    request_teams(&alice, number).await;
+    // When bob reviews it
+    call(
+        &bob(&server),
+        Method::POST,
+        &format!("{REPO}/pulls/{number}/reviews"),
+        &json!({"event": "COMMENT", "body": "a review"}),
+    )
+    .await;
+    // Then the webhook matches octokit's schema and names the child team's parent
+    let submitted = webhook(&server, "pull_request_review", "submitted").await;
+    let teams = &submitted["pull_request"]["requested_teams"];
+    assert_eq!(team(teams, "core")["parent"]["slug"], "reviewers");
+}
+
+#[tokio::test]
 async fn each_webhook_of_one_issue_route_write_carries_the_pull_request_after_the_write() {
     // Given an open pull request
     let server = server().await;
