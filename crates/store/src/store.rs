@@ -48,9 +48,26 @@ pub struct Tx {
     config: Arc<Config>,
     deletions: Arc<[DeletionSubscriber]>,
     clock: Arc<dyn Clock>,
+    after_commit: Mutex<Vec<AfterCommit>>,
 }
 
+type AfterCommit = Box<dyn FnOnce() + Send>;
+
 impl Tx {
+    /// Runs `f` under the lock once the write that holds this transaction commits, or when the
+    /// view that reads it ends, and drops `f` when the write rolls back: for state outside the
+    /// store that must change only with a committed write.
+    pub fn after_commit(&self, f: impl FnOnce() + Send + 'static) {
+        self.after_commit.lock().push(Box::new(f));
+    }
+
+    fn run_after_commit(&self) {
+        let pending = std::mem::take(&mut *self.after_commit.lock());
+        for f in pending {
+            f();
+        }
+    }
+
     pub(crate) fn deletion_subscribers(&self) -> Arc<[DeletionSubscriber]> {
         Arc::clone(&self.deletions)
     }
@@ -212,6 +229,7 @@ impl Drop for Rollback<'_> {
             while let Some(undo) = self.work.undo.pop() {
                 undo(self.tx);
             }
+            self.tx.after_commit.get_mut().clear();
         }
     }
 }
@@ -323,7 +341,10 @@ impl Store {
     ///
     /// Returns what `f` returns.
     pub fn view<R>(&self, f: impl FnOnce(&Tx) -> Result<R, ApiError>) -> Result<R, ApiError> {
-        f(&self.inner.state.read().tx)
+        let state = self.inner.state.read();
+        let result = f(&state.tx);
+        state.tx.run_after_commit();
+        result
     }
 
     /// Runs `f` under the exclusive lock and commits when it returns `Ok`. An `Err` or a panic
@@ -374,7 +395,11 @@ impl Store {
         })?;
         guard.armed = false;
         let entries = std::mem::take(&mut guard.work.outbox);
+        let after_commit = std::mem::take(guard.tx.after_commit.get_mut());
         drop(guard);
+        for f in after_commit {
+            f();
+        }
         let delivered = deliver && !entries.is_empty();
         if delivered {
             let epoch = self.inner.epoch.load(Ordering::SeqCst);
@@ -573,6 +598,7 @@ impl StoreBuilder {
                         config,
                         deletions: self.deletions.into(),
                         clock: self.clock,
+                        after_commit: Mutex::new(Vec::new()),
                     },
                     next_seq: 0,
                 }),

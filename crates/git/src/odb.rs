@@ -91,16 +91,16 @@ impl Odb {
             _ => 0,
         };
         let id = encode::hash(&data)?;
-        let commits = matches!(data, ObjectData::Commit(_)).then(|| self.commits.write());
         self.shard(id).write().entry(id).or_insert(StoredObject {
             data,
             tree_depth,
             generation,
         });
-        if let Some(mut commits) = commits {
-            commits.insert(id);
-        }
         Ok(id)
+    }
+
+    pub(crate) fn index_commit(&self, id: ObjectId) {
+        self.commits.write().insert(id);
     }
 
     pub(crate) fn generation(&self, id: ObjectId) -> u64 {

@@ -230,6 +230,42 @@ fn a_panicking_update_rolls_back_every_table_and_keeps_no_outbox_entry() {
 }
 
 #[test]
+fn after_commit_work_runs_for_a_commit_and_a_view_and_never_for_a_rollback() {
+    // Given work registered in a failed update, a panicking one, a committed one and a view
+    let s = store();
+    let ran = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let note = |name: &'static str| {
+        let ran = ran.clone();
+        move || ran.lock().push(name)
+    };
+    let failed = s.update(|tx| {
+        tx.after_commit(note("failed"));
+        Err::<(), _>(ApiError::unprocessable("no"))
+    });
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        s.update(|tx| -> Result<(), ApiError> {
+            tx.after_commit(note("panicked"));
+            panic!("handler bug")
+        })
+    }));
+    s.update(|tx| {
+        tx.after_commit(note("committed"));
+        assert_eq!(ran.lock().len(), 0);
+        Ok(())
+    })
+    .unwrap();
+    s.view(|tx| {
+        tx.after_commit(note("viewed"));
+        Ok(())
+    })
+    .unwrap();
+
+    // Then only the committed update's and the view's work ran, each once
+    assert!(failed.is_err() && panicked.is_err());
+    assert_eq!(*ran.lock(), ["committed", "viewed"]);
+}
+
+#[test]
 fn committed_outbox_entries_keep_commit_order_and_quiet_updates_deliver_nothing() {
     let s = store();
     s.update(|tx| {

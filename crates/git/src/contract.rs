@@ -826,7 +826,7 @@ impl Git {
         for parent in &commit.parents {
             odb.commit(*parent)?;
         }
-        odb.put(ObjectData::Commit(Arc::new(commit.clone())))
+        put_commit(tx, &odb, commit.clone())
     }
 
     /// # Errors
@@ -880,7 +880,7 @@ impl Git {
         if sign {
             self.sign(&mut commit)?;
         }
-        let id = odb.put(ObjectData::Commit(Arc::new(commit)))?;
+        let id = put_commit(tx, &odb, commit)?;
         self.update_ref(tx, repo, sender, &name, parent, Some(id), false)?;
         Ok(id)
     }
@@ -1128,7 +1128,7 @@ impl Git {
     fn merge_commit(
         &self,
         tx: &Tx,
-        odb: &Odb,
+        odb: &Arc<Odb>,
         author: i64,
         (base_id, base_commit): (ObjectId, &Commit),
         (head_id, head_commit): (ObjectId, &Commit),
@@ -1174,7 +1174,7 @@ impl Git {
             gpg_signature: None,
         };
         self.sign(&mut commit)?;
-        odb.put(ObjectData::Commit(Arc::new(commit)))
+        put_commit(tx, odb, commit)
     }
 
     /// Whether merging `head` into `base` has no conflict; `true` when base already holds head.
@@ -1215,6 +1215,13 @@ impl Git {
 
 fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+fn put_commit(tx: &Tx, odb: &Arc<Odb>, commit: Commit) -> Result<ObjectId, GitError> {
+    let id = odb.put(ObjectData::Commit(Arc::new(commit)))?;
+    let odb = Arc::clone(odb);
+    tx.after_commit(move || odb.index_commit(id));
+    Ok(id)
 }
 
 fn detach_pull_heads(tx: &mut TxMut<'_>, members: &[i64]) -> Result<(), ApiError> {

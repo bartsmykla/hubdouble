@@ -406,6 +406,107 @@ fn an_abbreviated_sha_names_the_commit_it_starts_and_nothing_else() {
 }
 
 #[test]
+fn a_commit_of_a_rolled_back_write_has_no_abbreviated_sha() {
+    // Given a write that stores a commit and then fails, and one that stores a commit and commits
+    let fx = fixture();
+    let main = fx.commit("main", &[write("a.md", "a")], "one\n");
+    let object = fx.store.view(|tx| Ok(fx.git.object(tx, REPO, main)));
+    let ObjectData::Commit(base) = object.unwrap().unwrap().data else {
+        panic!("main is not a commit");
+    };
+    let store = |message: &str, fail: bool| {
+        let mut written = None;
+        let result = fx.store.update(|tx| {
+            let commit = Commit {
+                tree: base.tree,
+                parents: vec![main],
+                author: alice(),
+                committer: alice(),
+                message: message.to_owned(),
+                gpg_signature: None,
+            };
+            written = Some(fx.git.write_commit(tx, REPO, &commit)?);
+            if fail {
+                return Err(ApiError::forbidden("refused"));
+            }
+            Ok(())
+        });
+        assert_eq!(result.is_ok(), !fail);
+        written.unwrap()
+    };
+    let refused = store("refused\n", true);
+    let kept = store("kept\n", false);
+
+    // When each is resolved by its first 7 hex digits
+    let found = |id: ObjectId| {
+        fx.store
+            .view(|tx| Ok(fx.git.abbreviated_commit(tx, REPO, &id.to_string()[..7])))
+            .unwrap()
+    };
+
+    // Then only the committed one resolves
+    assert_eq!(found(refused), None);
+    assert_eq!(found(kept), Some(kept));
+}
+
+#[test]
+fn a_prefix_that_two_commits_start_names_neither() {
+    // Given 17 commits, so that two of them start with the same hex digit
+    let fx = fixture();
+    let commits: Vec<String> = (0..17)
+        .map(|n| {
+            fx.commit("main", &[write("n", &n.to_string())], "n\n")
+                .to_string()
+        })
+        .collect();
+    let shared = commits
+        .iter()
+        .find(|c| commits.iter().filter(|o| o[..1] == c[..1]).count() > 1)
+        .unwrap();
+
+    // When the object store resolves that digit and each full ID
+    let odb = fx.store.view(|tx| Ok(fx.git.odb(tx, REPO))).unwrap();
+
+    // Then the digit names no commit and each full ID names its own
+    assert_eq!(odb.unique_commit(&shared[..1]), None);
+    for commit in &commits {
+        assert_eq!(
+            odb.unique_commit(commit).map(|id| id.to_string()),
+            Some(commit.clone())
+        );
+    }
+}
+
+#[test]
+fn a_fork_that_leaves_its_network_resolves_the_shas_it_left_with_and_not_later_ones() {
+    // Given a commit in a private network whose root is then made public, so its private fork
+    // leaves with a copy of the objects
+    let fx = fixture();
+    let before = fx.commit("main", &[write("a.md", "a")], "one\n");
+    fx.store
+        .update(|tx| {
+            let mut root = Repo::clone(tx.table::<Repos>().get(REPO).unwrap());
+            root.visibility = Visibility::Public;
+            tx.table_mut::<Repos>().replace(root)?;
+            fx.git.split_network(tx, REPO)
+        })
+        .unwrap();
+
+    // When the root writes a commit after the split
+    let after = fx.commit("main", &[write("b.md", "b")], "two\n");
+    let found = |repo: i64, id: ObjectId| {
+        fx.store
+            .view(|tx| Ok(fx.git.abbreviated_commit(tx, repo, &id.to_string()[..7])))
+            .unwrap()
+    };
+
+    // Then the fork resolves the commit from before the split and not the later one
+    assert_eq!(found(FORK, before), Some(before));
+    assert_eq!(found(FORK, after), None);
+    assert_eq!(found(REPO, after), Some(after));
+}
+
+#[test]
 fn update_ref_checks_the_expected_value_and_fast_forwards() {
     let fx = fixture();
     let c1 = fx.commit("main", &[write("a", "1")], "1");
