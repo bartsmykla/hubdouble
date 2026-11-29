@@ -414,7 +414,7 @@ fn texts<'t>(tx: &'t Tx, i: &'t Issue) -> impl Iterator<Item = &'t str> {
 }
 
 fn login_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '-'
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
 }
 
 fn mentions(text: &str, handle: &str) -> bool {
@@ -545,6 +545,8 @@ mod tests {
         // Given texts that name a user with and without a word boundary
         assert!(mentions("thanks @Caleb531, merged", "@caleb531"));
         assert!(!mentions("thanks @caleb5310", "@caleb531"));
+        assert!(!mentions("thanks @mona-cat_octo", "@mona-cat"));
+        assert!(mentions("thanks @mona-cat_octo", "@mona-cat_octo"));
         assert!(!mentions("mail a@caleb531.dev", "@caleb531"));
         assert!(!mentions("see @acme/ops", "@acme"));
         assert!(mentions("ask @acme/ops", "@acme/ops"));
