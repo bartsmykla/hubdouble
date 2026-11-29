@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use hubdouble_admin::{Registrar, SeedCtx, ruleset_repository};
-use hubdouble_api_gitdata::branch_rules::{fork_root, push_bypass_repo};
+use hubdouble_api_gitdata::branch_rules::fork_root;
 use hubdouble_auth::{Actor, Target, authorize, ruleset_bypass};
 use hubdouble_model::{
     AccountKind, ApiError, BypassActor, Enforcement, Grant, Repo, Requirement, Rule, Ruleset,
@@ -47,7 +47,7 @@ fn get_ruleset(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .get(id)
         .ok_or_else(ApiError::not_found)?;
     let bypass_repo = if r.target == RulesetTarget::Push {
-        push_bypass_repo(tx, r, repo, fork_root(tx, repo))
+        fork_root(tx, repo)
     } else {
         repo
     };
