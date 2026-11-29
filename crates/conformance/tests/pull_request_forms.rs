@@ -402,12 +402,12 @@ async fn a_label_added_with_a_reopen_carries_the_merge_state_after_the_reopen() 
     .await;
     let issue = format!("{REPO}/issues/{number}");
     call(&alice, Method::PATCH, &issue, &json!({"state": "closed"})).await;
-    // When one issue edit reopens it and adds a label
+    // When one issue edit renames it, reopens it and adds a label
     call(
         &alice,
         Method::PATCH,
         &issue,
-        &json!({"state": "open", "labels": ["bug"]}),
+        &json!({"title": "Reopened feature", "state": "open", "labels": ["bug"]}),
     )
     .await;
     // Then the labeled webhook has the merge state that the reopen computed
