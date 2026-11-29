@@ -35,11 +35,37 @@ pub(crate) struct ReviewOrder {
 
 impl Table for ReviewOrder {}
 
-fn next_order(tx: &mut TxMut<'_>) -> u64 {
+pub(crate) fn next_order(tx: &mut TxMut<'_>) -> u64 {
     let mut order = tx.table_mut::<ReviewOrder>();
     let order = order.get_mut();
     order.last += 1;
     order.last
+}
+
+pub(crate) fn recorded_push(tx: &Tx, issue_id: i64) -> Option<(i64, u64)> {
+    tx.table::<LastPushes>()
+        .get(issue_id)
+        .map(|p| (p.pusher, p.order))
+}
+
+pub(crate) fn record_push(
+    tx: &mut TxMut<'_>,
+    issue_id: i64,
+    push: Option<(i64, u64)>,
+) -> Result<(), ApiError> {
+    match push {
+        Some((pusher, order)) => {
+            tx.table_mut::<LastPushes>().replace(LastPush {
+                issue_id,
+                pusher,
+                order,
+            })?;
+        }
+        None => {
+            tx.table_mut::<LastPushes>().remove(issue_id);
+        }
+    }
+    Ok(())
 }
 
 /// Records that the review `review_id` was submitted now, after every push and submission

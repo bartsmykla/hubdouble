@@ -744,10 +744,10 @@ async fn unarchiving_moves_a_pull_request_to_a_head_branch_recreated_while_archi
     // deleted, then bob/open archived, and the branch then recreated at a commit that changes
     // line 1 of secret.txt
     let (server, alice, pull) = reviewed_secret_pull(false).await;
-    let next = side_commit(&server);
-    set_secret(&server, None);
+    let next = side_commit(&server, "secret.txt");
+    set_secret(&server, fixture::ALICE_ID, None);
     edit(&server, "bob/open", json!({"archived": true})).await;
-    set_secret(&server, Some(next));
+    set_secret(&server, fixture::ALICE_ID, Some(next));
 
     // When bob/open is unarchived
     edit(&server, "bob/open", json!({"archived": false})).await;
@@ -766,11 +766,11 @@ async fn a_head_branch_recreated_at_another_commit_dismisses_a_stale_approval() 
     // Given alice's reviewed and approved pull request on bob/open, whose head branch was
     // deleted
     let (server, alice, pull) = reviewed_secret_pull(false).await;
-    let next = side_commit(&server);
-    set_secret(&server, None);
+    let next = side_commit(&server, "secret.txt");
+    set_secret(&server, fixture::ALICE_ID, None);
 
     // When the branch is recreated at a commit that changes line 1 of secret.txt
-    set_secret(&server, Some(next));
+    set_secret(&server, fixture::ALICE_ID, Some(next));
 
     // Then the pull request takes that commit, alice's comment is outdated on it, and bob's
     // approval is dismissed at once
@@ -818,21 +818,7 @@ async fn an_approval_after_an_unarchive_does_not_count_for_the_held_push_of_its_
     // of bob/open that asks for an approval of the last push by someone else, and, while
     // bob/open is archived, bob's commit on the secret branch and then alice's commit that
     // leaves the diff as it is
-    let mut seed = secret_network();
-    seed.push(
-        json!({"kind": "ruleset", "repository": "bob/open", "name": "last push",
-                     "target": "branch", "enforcement": "active",
-                     "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
-                     "rules": [{"type": "pull_request", "parameters": {
-                         "required_approving_review_count": 1,
-                         "dismiss_stale_reviews_on_push": false,
-                         "require_code_owner_review": false, "require_last_push_approval": true,
-                         "required_review_thread_resolution": false}}]}),
-    );
-    let server = start(seed).await;
-    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
-    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
-    let pull = open_secret_pull(&alice).await;
+    let (server, alice, bob, pull) = last_push_pull().await;
     edit(&server, "bob/open", json!({"archived": true})).await;
     commit_on_inner(&server, fixture::BOB_ID, "secret", "later.txt");
     commit_on_inner(&server, fixture::ALICE_ID, "secret", "later.txt");
@@ -850,6 +836,74 @@ async fn an_approval_after_an_unarchive_does_not_count_for_the_held_push_of_its_
 
     // Then the pull request still needs a review, because bob pushed last
     assert_eq!(review_decision(&alice, &pull).await, "REVIEW_REQUIRED");
+}
+
+#[tokio::test]
+async fn a_reset_to_the_head_while_a_pull_request_is_closed_counts_as_the_last_push() {
+    // Given alice's pull request on bob/open, under a rule that asks for an approval of the last
+    // push by someone else, and, while it is closed, alice's commit on its head branch and then
+    // bob's reset of the branch back to the head of the pull request
+    let (server, alice, bob, pull) = last_push_pull().await;
+    let head = alice.get(&pull).await.json()["head"]["sha"].clone();
+    let head = head.as_str().and_then(|sha| sha.parse().ok());
+    let closed = alice
+        .call_json(Method::PATCH, &pull, &json!({"state": "closed"}))
+        .await;
+    assert_eq!(closed.status, StatusCode::OK, "{:?}", closed.body);
+    commit_on_inner(&server, fixture::ALICE_ID, "secret", "later.txt");
+    set_secret(&server, fixture::BOB_ID, head);
+
+    // When alice reopens it and bob approves
+    let reopened = alice
+        .call_json(Method::PATCH, &pull, &json!({"state": "open"}))
+        .await;
+    assert_eq!(reopened.status, StatusCode::OK, "{:?}", reopened.body);
+    let review = json!({"event": "APPROVE", "body": "Fine"});
+    let answer = bob.post(&format!("{pull}/reviews"), &review).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+
+    // Then the pull request still needs a review, because bob's reset changed the diff last
+    assert_eq!(review_decision(&alice, &pull).await, "REVIEW_REQUIRED");
+}
+
+#[tokio::test]
+async fn a_head_branch_restored_at_a_commit_with_the_same_diff_keeps_the_last_pusher() {
+    // Given alice's pull request on bob/open, under a rule that asks for an approval of the last
+    // push by someone else, with bob's commit on its head branch, and then the branch deleted
+    let (server, alice, bob, pull) = last_push_pull().await;
+    commit_on_inner(&server, fixture::BOB_ID, "secret", "later.txt");
+    let same = side_commit(&server, "later.txt");
+    set_secret(&server, fixture::ALICE_ID, None);
+
+    // When alice restores the branch at another commit with the same files, and bob approves
+    set_secret(&server, fixture::ALICE_ID, Some(same));
+    let review = json!({"event": "APPROVE", "body": "Fine"});
+    let answer = bob.post(&format!("{pull}/reviews"), &review).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+
+    // Then the pull request takes that commit and still needs a review, because bob pushed last
+    let pulled = alice.get(&pull).await.json();
+    assert_eq!(pulled["head"]["sha"], json!(same.to_string()));
+    assert_eq!(review_decision(&alice, &pull).await, "REVIEW_REQUIRED");
+}
+
+async fn last_push_pull() -> (TestServer, GoGithub, GoGithub, String) {
+    let mut seed = secret_network();
+    seed.push(
+        json!({"kind": "ruleset", "repository": "bob/open", "name": "last push",
+                     "target": "branch", "enforcement": "active",
+                     "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+                     "rules": [{"type": "pull_request", "parameters": {
+                         "required_approving_review_count": 1,
+                         "dismiss_stale_reviews_on_push": false,
+                         "require_code_owner_review": false, "require_last_push_approval": true,
+                         "required_review_thread_resolution": false}}]}),
+    );
+    let server = start(seed).await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let pull = open_secret_pull(&alice).await;
+    (server, alice, bob, pull)
 }
 
 async fn review_decision(alice: &GoGithub, pull: &str) -> Value {
@@ -1198,7 +1252,7 @@ fn push_to_secret(server: &TestServer, path: &str) -> hubdouble_git::ObjectId {
     commit_on_inner(server, fixture::ALICE_ID, "secret", path)
 }
 
-fn side_commit(server: &TestServer) -> hubdouble_git::ObjectId {
+fn side_commit(server: &TestServer, path: &str) -> hubdouble_git::ObjectId {
     let services = server.server.services();
     services
         .store
@@ -1215,24 +1269,18 @@ fn side_commit(server: &TestServer) -> hubdouble_git::ObjectId {
             )?)
         })
         .unwrap_or_else(|error| panic!("{error:?}"));
-    commit_on_inner(server, fixture::ALICE_ID, "side", "secret.txt")
+    commit_on_inner(server, fixture::ALICE_ID, "side", path)
 }
 
-fn set_secret(server: &TestServer, to: Option<hubdouble_git::ObjectId>) {
+fn set_secret(server: &TestServer, pusher: i64, to: Option<hubdouble_git::ObjectId>) {
     let services = server.server.services();
     services
         .store
         .update(|tx| {
             let old = services.git.resolve_ref(tx, 3200, "refs/heads/secret").ok();
-            Ok(services.git.update_ref(
-                tx,
-                3200,
-                fixture::ALICE_ID,
-                "refs/heads/secret",
-                old,
-                to,
-                true,
-            )?)
+            Ok(services
+                .git
+                .update_ref(tx, 3200, pusher, "refs/heads/secret", old, to, true)?)
         })
         .unwrap_or_else(|error| panic!("{error:?}"));
 }
