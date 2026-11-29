@@ -481,6 +481,20 @@ fn table_rows_past_the_cut_of_a_large_body_leave_its_description_as_it_was() {
 }
 
 #[test]
+fn a_bare_carriage_return_before_rows_past_the_cut_still_ends_its_line() {
+    let wide = format!("{}|\r{}|\r", "|h".repeat(400), "|-".repeat(400));
+    let narrow = format!("|h|\r|-|\r{}", "|a|\r".repeat(300));
+    let shapes = [(wide, "a\n", 200), (narrow, "|a|\n", 17_000)];
+    for (head, row, rows) in shapes {
+        for tail in ["\n  x\n", "\n[x]: https://example.test\n"] {
+            let small = format!("[link][x]\n\n{head}{}{tail}", row.repeat(2));
+            let large = format!("[link][x]\n\n{head}{}{tail}", row.repeat(rows));
+            assert_eq!(short(&large), short(&small), "{row:?} {tail:?}");
+        }
+    }
+}
+
+#[test]
 fn a_footnote_of_a_large_body_links_back_to_references_in_rows_past_the_cut() {
     let body = format!(
         "w[^a] w[^b]\n\n[^a]: note\n\n[^b]: |h|h|h|\n    |-|-|-|\n    x|y|[^a]\n{}{}",

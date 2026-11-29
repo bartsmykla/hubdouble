@@ -500,6 +500,18 @@ fn dropped_row<'b>(
     copies(line, Kind::Row, &content[..start], &found, eol, width)
 }
 
+fn joined(entries: &[Entry<'_>]) -> String {
+    let mut text = String::new();
+    for entry in entries {
+        if text.ends_with('\r') && entry.text.starts_with('\n') {
+            text.pop();
+            text.push('\n');
+        }
+        text.push_str(&entry.text);
+    }
+    text
+}
+
 struct Dropped {
     lines: BTreeSet<usize>,
     totals: HashMap<String, u32>,
@@ -517,7 +529,7 @@ fn dropped_lines(body: &str, options: &Options) -> Dropped {
     let (mut fit, mut step, mut kept, mut bounded) = (0, FIRST_STEP, 0, true);
     loop {
         let take = (fit + step).min(probe.len());
-        let text: String = probe[..take].iter().map(|e| e.text.as_ref()).collect();
+        let text = joined(&probe[..take]);
         let arena = Arena::new();
         let limit = if bounded {
             kept + PROBE_MARGIN
@@ -613,7 +625,7 @@ fn without_lines(body: &str, dropped: &BTreeSet<usize>) -> String {
             continue;
         }
         out.extend(std::iter::repeat_n(' ', pad));
-        out.push_str(eol);
+        out.push_str(if pad > 0 && eol == "\r" { "\n" } else { eol });
         out.push_str(&body[line.start..line.content]);
         (pad, eol) = (0, &body[line.content..line.end]);
     }
