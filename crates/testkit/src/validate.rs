@@ -153,10 +153,46 @@ fn allow_github_conclusions(mut schema: Value) -> Value {
     schema
 }
 
+fn allow_deleted_head_forks(mut schema: Value) -> Value {
+    let names: Vec<String> = schema["definitions"]
+        .as_object()
+        .map_or_else(Vec::new, |d| {
+            d.keys().filter(|n| n.contains('$')).cloned().collect()
+        });
+    for name in names {
+        let github = format!(
+            "/components/schemas/webhook-{}/properties/pull_request/properties/head/properties/repo/nullable",
+            name.replace(['_', '$'], "-")
+        );
+        if OPENAPI.doc.pointer(&github) != Some(&Value::Bool(true)) {
+            continue;
+        }
+        let pull = format!("/definitions/{name}/properties/pull_request");
+        let mut inlined = schema
+            .pointer(&pull)
+            .and_then(|p| match p.get("$ref").and_then(Value::as_str) {
+                Some(target) => schema.pointer(target.trim_start_matches('#')).cloned(),
+                None => Some(p.clone()),
+            })
+            .unwrap_or_else(|| panic!("octokit has no {pull}"));
+        let repo = inlined
+            .pointer_mut("/properties/head/properties/repo")
+            .unwrap_or_else(|| panic!("octokit has no {pull}/properties/head/properties/repo"));
+        if repo.to_string().contains(r#"{"type":"null"}"#) {
+            continue;
+        }
+        *repo = json!({ "oneOf": [repo.take(), { "type": "null" }] });
+        if let Some(target) = schema.pointer_mut(&pull) {
+            *target = inlined;
+        }
+    }
+    schema
+}
+
 static OCTOKIT_REGISTRY: LazyLock<(Value, Registry<'static>)> = LazyLock::new(|| {
-    let schema: Value = allow_github_conclusions(allow_newer_fields(
+    let schema: Value = allow_deleted_head_forks(allow_github_conclusions(allow_newer_fields(
         serde_json::from_str(OCTOKIT).unwrap_or_else(|e| panic!("parse the octokit schema: {e}")),
-    ));
+    )));
     let registry = Registry::new()
         .draft(Draft::Draft7)
         .retrieve_known_draft_meta_schemas(false)

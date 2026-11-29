@@ -6,7 +6,14 @@ use serde_json::{Value, json};
 const REPO: &str = "repos/acme/public";
 
 async fn server() -> TestServer {
+    server_with(Vec::new()).await
+}
+
+async fn server_with(extra: Vec<Value>) -> TestServer {
     let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for entry in extra {
+        builder = builder.entry(entry);
+    }
     for mut entry in fixture::seed() {
         if entry["kind"] == "repository" && entry["name"] == fixture::PUBLIC_REPO {
             entry["collaborators"] = json!([{"login": "bob", "permission": "write"}]);
@@ -298,6 +305,47 @@ async fn each_webhook_of_one_review_request_write_carries_every_requested_review
         assert_eq!(pull["requested_reviewers"][0]["login"], "bob");
         assert_eq!(pull["requested_teams"].as_array().map(Vec::len), Some(2));
     }
+}
+
+#[tokio::test]
+async fn a_review_edit_after_the_head_fork_is_deleted_sends_a_null_head_repo() {
+    // Given a pull request from bob's fork with a review of bob
+    let server = server_with(vec![json!({
+        "kind": "repository", "id": 3201, "owner": "bob", "name": "public",
+        "fork_of": "acme/public",
+        "commits": [{"branch": "fork-work", "message": "fork change", "files": {"a.txt": "a\n"}}]
+    })])
+    .await;
+    let alice = alice(&server);
+    let bob = bob(&server);
+    let opened = call(
+        &alice,
+        Method::POST,
+        &format!("{REPO}/pulls"),
+        &json!({"title": "Fork work", "head": "bob:fork-work", "base": "main"}),
+    )
+    .await;
+    let reviews = format!("{REPO}/pulls/{}/reviews", opened["number"]);
+    let review = call(
+        &bob,
+        Method::POST,
+        &reviews,
+        &json!({"event": "COMMENT", "body": "a review"}),
+    )
+    .await;
+    // When bob deletes his fork and edits the review
+    let deleted = server.admin(Method::DELETE, "repos/bob/public", None).await;
+    assert!(deleted.status.is_success(), "{:?}", deleted.body);
+    call(
+        &bob,
+        Method::PUT,
+        &format!("{reviews}/{}", review["id"]),
+        &json!({"body": "an edited review"}),
+    )
+    .await;
+    // Then the edited webhook matches octokit's schema with no head repository
+    let edited = webhook(&server, "pull_request_review", "edited").await;
+    assert_eq!(edited["pull_request"]["head"]["repo"], Value::Null);
 }
 
 #[tokio::test]
