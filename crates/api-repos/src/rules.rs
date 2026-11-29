@@ -52,12 +52,15 @@ fn get_ruleset(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         repo
     };
     let local = r.source_type == RulesetSource::Repository && r.repo_id == Some(repo.id);
+    let reaches = |target: &Repo| {
+        (r.target != RulesetTarget::Push || target.is_private())
+            && r.governs(ruleset_repository(tx, target))
+    };
     let inherited = || {
-        r.governs(ruleset_repository(tx, repo))
+        reaches(repo)
             || (bypass_repo.id != repo.id
-                && bypass_repo.is_private()
                 && reads(tx, ctx.actor(), bypass_repo)
-                && r.governs(ruleset_repository(tx, bypass_repo)))
+                && reaches(bypass_repo))
     };
     if !(local || (parents && inherited())) {
         return Err(ApiError::not_found());
