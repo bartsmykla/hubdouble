@@ -1,3 +1,5 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::header::{self, HeaderValue};
 use http::{HeaderMap, Method};
 use hubdouble_hooks::Hooks;
@@ -687,6 +689,31 @@ fn assert_ghost(path: &str, user: &Value) {
     assert_eq!(user["id"], 10137, "{path}: {user}");
 }
 
+async fn oidc_claims(server: &TestServer, client: &GoGithub, run: &Value) -> Value {
+    let jobs = client
+        .get(&format!("repos/acme/ci/actions/runs/{run}/jobs"))
+        .await
+        .json();
+    let minted = server
+        .admin(
+            Method::POST,
+            "actions/oidc/token",
+            Some(&json!({"run_id": run, "job_id": jobs["jobs"][0]["id"]})),
+        )
+        .await;
+    assert_eq!(minted.status.as_u16(), 200, "{:?}", minted.body);
+    let token = minted.json()["token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    token
+        .split('.')
+        .nth(1)
+        .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+        .and_then(|payload| serde_json::from_slice(&payload).ok())
+        .unwrap_or_else(|| panic!("no claims in {token}"))
+}
+
 #[tokio::test]
 async fn a_pull_request_of_a_deleted_user_still_tests_its_merge_and_squashes_as_the_ghost_user() {
     // Given carol's pull request from feature into main
@@ -810,7 +837,7 @@ async fn releases_runs_statuses_activity_and_pushes_of_a_deleted_user_name_the_g
     // When carol is deleted
     admin(&server, Method::DELETE, "user/carol", None).await;
 
-    // Then every read names the ghost user in carol's place
+    // Then every read and the OIDC token of carol's run name the ghost user instead
     let releases = alice.get("repos/acme/ci/releases").await;
     assert_eq!(releases.status.as_u16(), 200, "{:?}", releases.body);
     let release = alice.get("repos/acme/ci/releases/tags/v9.0.0").await;
@@ -832,6 +859,12 @@ async fn releases_runs_statuses_activity_and_pushes_of_a_deleted_user_name_the_g
     assert_eq!(run["event"], "workflow_dispatch", "{runs}");
     assert_ghost("run actor", &run["actor"]);
     assert_ghost("run triggering actor", &run["triggering_actor"]);
+    let claims = oidc_claims(&server, &alice, &run["id"]).await;
+    assert_eq!(
+        (&claims["actor"], &claims["actor_id"]),
+        (&json!("ghost"), &json!("10137")),
+        "{claims}"
+    );
     let activity = alice.get("repos/acme/ci/activity").await.json();
     assert_ghost("activity actor", &activity[0]["actor"]);
 

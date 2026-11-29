@@ -286,10 +286,7 @@ fn claims(
         .get(run.repo_id)
         .ok_or_else(ApiError::not_found)?;
     let (full_name, owner) = crate::workflows::repo_name(tx, repo)?;
-    let actor = tx
-        .table::<Accounts>()
-        .get(run.actor_id)
-        .ok_or_else(ApiError::not_found)?;
+    let actor = tx.table::<Accounts>().author(run.actor_id);
     let workflow_ref = format!("{full_name}/{}@{}", run.path, context.git_ref);
     let (job_workflow_ref, job_workflow_sha) = context
         .reusable
