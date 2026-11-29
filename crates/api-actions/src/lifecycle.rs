@@ -163,8 +163,11 @@ fn reusable(tx: &Tx, git: &Git, repo: &Repo, caller_sha: &str, value: &str) -> O
         });
     }
     let account = tx.table::<Accounts>().by_login(owner)?;
-    let repo = tx.table::<Repos>().by_name(account.id, name)?;
-    let (git_ref, sha) = workflows::resolve(git, tx, repo.id, git_ref)?;
+    let target = tx
+        .table::<Repos>()
+        .by_name(account.id, name)
+        .filter(|target| target.id == repo.id || !target.is_private())?;
+    let (git_ref, sha) = workflows::resolve(git, tx, target.id, git_ref)?;
     Some(Reusable {
         workflow_ref: format!("{workflow}@{git_ref}"),
         sha: sha.to_string(),

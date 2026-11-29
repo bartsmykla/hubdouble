@@ -635,6 +635,64 @@ fn fixture_public_with_branch_workflows() -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn a_run_names_a_reusable_workflow_of_another_repository_only_when_that_repository_is_public()
+{
+    // Given a public repository of alice whose workflows call a reusable workflow on the main
+    // branch of carol's private repository and of carol's public one
+    let calls = |target: &str| {
+        format!(
+            "name: CALL\non: workflow_dispatch\njobs:\n  agent:\n    uses: carol/{target}/.github/workflows/call.yml@main\n"
+        )
+    };
+    let reusable = json!({".github/workflows/call.yml": "on: workflow_call\njobs: {check: {}}\n"});
+    let server = TestServer::builder()
+        .fixture()
+        .frame(hubdouble_api::register_all)
+        .entry(
+            json!({"kind": "repository", "owner": "carol", "name": "secret",
+                      "visibility": "private", "files": reusable}),
+        )
+        .entry(
+            json!({"kind": "repository", "owner": "carol", "name": "shared",
+                      "visibility": "public", "files": reusable}),
+        )
+        .entry(
+            json!({"kind": "repository", "owner": "alice", "name": "caller",
+            "visibility": "public", "files": {
+                ".github/workflows/secret.yml": calls("secret"),
+                ".github/workflows/shared.yml": calls("shared"),
+            }}),
+        )
+        .start()
+        .await;
+    let alice = GoGithub::enterprise(&server).with_token(ALICE_TOKEN);
+    let anonymous = GoGithub::enterprise(&server);
+
+    // When alice dispatches both workflows and an anonymous caller reads the two runs
+    let mut referenced = Vec::new();
+    for workflow in ["secret", "shared"] {
+        let answer = alice
+            .post(
+                &format!("repos/alice/caller/actions/workflows/{workflow}.yml/dispatches"),
+                &json!({"ref": "main", "return_run_details": true}),
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+        let id = answer.json()["workflow_run_id"].as_i64().unwrap();
+        let run = anonymous
+            .get(&format!("repos/alice/caller/actions/runs/{id}"))
+            .await
+            .json();
+        referenced.push(run["referenced_workflows"].clone());
+    }
+
+    // Then only the run that calls the public repository names the commit of its main branch
+    let shared_main = anonymous.get("repos/carol/shared/git/ref/heads/main").await;
+    assert_eq!(referenced[0], json!([]));
+    assert_eq!(referenced[1][0]["sha"], shared_main.json()["object"]["sha"]);
+}
+
+#[tokio::test]
 async fn workflow_run_list_returns_no_matches_for_an_invalid_created_filter() {
     let server = server("none").await;
     let client = client(&server);
