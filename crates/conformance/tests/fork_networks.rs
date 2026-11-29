@@ -376,6 +376,34 @@ async fn a_root_made_internal_keeps_its_forks_and_gives_each_the_visibility_of_i
 }
 
 #[tokio::test]
+async fn a_public_fork_names_only_the_ancestors_its_caller_can_see() {
+    // Given the internal acme/inner with a public fork of bob and a public fork of carol under it
+    let server = start(vec![
+        internal_root(),
+        fork(3204, "bob", "open", "acme/inner", "public"),
+        fork(3205, "carol", "open", "bob/open", "public"),
+    ])
+    .await;
+    let anonymous = GoGithub::new(&server);
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+
+    // When an anonymous caller and alice, an org admin, read carol's and bob's forks
+    let hidden = anonymous.get("repos/carol/open").await.json();
+    let hidden_parent = anonymous.get("repos/bob/open").await.json();
+    let shown = alice.get("repos/carol/open").await.json();
+
+    // Then the anonymous caller sees the public parent but not the internal source or parent,
+    // and alice sees both
+    assert_eq!(hidden["parent"]["full_name"], json!("bob/open"));
+    assert_eq!(hidden.get("source"), None);
+    assert_eq!(hidden_parent.get("parent"), None);
+    assert_eq!(hidden_parent.get("source"), None);
+    assert_eq!(hidden_parent["fork"], json!(true));
+    assert_eq!(shown["parent"]["full_name"], json!("bob/open"));
+    assert_eq!(shown["source"]["full_name"], json!("acme/inner"));
+}
+
+#[tokio::test]
 async fn an_internal_root_made_private_removes_the_forks_of_users_without_access() {
     // Given the internal acme/inner with forks of alice, an org admin, of bob, a member without
     // a role on a private repository, and of acme itself, and a public fork of bob with a
