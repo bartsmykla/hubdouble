@@ -370,6 +370,39 @@ async fn a_repository_id_answers_a_bad_token_401_whether_or_not_it_exists() {
     assert_eq!(views.status, StatusCode::NOT_IMPLEMENTED);
 }
 
+#[tokio::test]
+async fn an_organization_id_keeps_the_owner_of_the_repository_a_team_route_names() {
+    // Given a team of acme with access to acme/public, and bob's own repository named public
+    let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for entry in fixture::seed().into_iter().chain([
+        json!({"kind": "team", "id": 6201, "org": "acme", "name": "Docs",
+               "members": [{"login": "alice"}],
+               "repositories": [{"repository": "acme/public", "permission": "write"}]}),
+        json!({"kind": "repository", "owner": "bob", "name": "public", "visibility": "public"}),
+    ]) {
+        builder = builder.entry(entry);
+    }
+    let server = builder.start().await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+
+    for (owner, status) in [
+        ("acme", StatusCode::NO_CONTENT),
+        ("bob", StatusCode::NOT_FOUND),
+    ] {
+        // When alice checks the team's access to {owner}/public by the org's login and by its ID
+        let tail = format!("teams/docs/repos/{owner}/public");
+        let by_login = alice.get(&format!("orgs/acme/{tail}")).await;
+        let by_id = alice
+            .get(&format!("organizations/{}/{tail}", fixture::ORG_ID))
+            .await;
+
+        // Then both answer as GitHub does for that repository
+        assert_eq!(by_login.status, status, "{owner}");
+        assert_eq!(by_id.status, status, "{owner}");
+        assert_eq!(by_id.body, by_login.body, "{owner}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_repository_id_reads_its_own_repository_while_its_name_changes_hands() {
     // Given acme/public, the only repository with a tag, and acme/private, which swap names

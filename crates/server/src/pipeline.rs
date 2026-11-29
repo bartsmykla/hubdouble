@@ -322,15 +322,13 @@ impl Inner {
         if r.entry.requirement.scope == Scope::App {
             hubdouble_auth::authorize(tx, &actor, &r.entry.requirement, Target::None)?;
         }
-        let aliased;
-        let params = match r.alias {
-            Some(alias) => {
-                aliased = alias_params(tx, alias, r.params).ok_or_else(ApiError::not_found)?;
-                &aliased
-            }
-            None => r.params,
+        let named = match r.alias {
+            Some(alias) => Some(aliased(tx, alias, r).ok_or_else(ApiError::not_found)?),
+            None => None,
         };
-        let resolved = resolve_target(tx, params)?;
+        let request = named.as_ref().map(|(path, params)| r.named(path, params));
+        let r = request.as_ref().unwrap_or(r);
+        let resolved = resolve_target(tx, r.params)?;
         let (target, repo) = match &resolved {
             Resolved::Moved(repo) => {
                 hubdouble_auth::authorize_redirect(tx, &actor, &r.entry.requirement, repo)?;
@@ -367,7 +365,7 @@ impl Inner {
         let mut ctx = Ctx::new(Parts {
             operation_id: r.entry.operation_id,
             path: link_path.as_deref().unwrap_or(r.api_path),
-            params,
+            params: r.params,
             query: r.query,
             headers: r.headers,
             body: r.body,
@@ -695,6 +693,20 @@ struct RestRequest<'r> {
     body: &'r Bytes,
     urls: &'r Urls,
     alias: Option<(Alias, i64)>,
+}
+
+impl<'r> RestRequest<'r> {
+    fn named<'a>(&self, api_path: &'a str, params: &'a Params) -> RestRequest<'a>
+    where
+        'r: 'a,
+    {
+        RestRequest {
+            api_path,
+            params,
+            alias: None,
+            ..*self
+        }
+    }
 }
 
 struct GraphqlBody {
@@ -1301,33 +1313,37 @@ fn canonical_path(api_path: &str) -> Option<(String, (Alias, i64))> {
     Some((path, (alias, id)))
 }
 
-fn alias_params(tx: &Tx, (alias, id): (Alias, i64), params: &Params) -> Option<Params> {
+fn aliased(tx: &Tx, (alias, id): (Alias, i64), r: &RestRequest<'_>) -> Option<(String, Params)> {
     let accounts = tx.table::<Accounts>();
-    let (login, name) = match alias {
+    let (path, names) = match alias {
         Alias::Repo => {
             let repo = tx.table::<Repos>().get(id)?;
-            (&accounts.get(repo.owner_id)?.login, Some(&repo.name))
+            let owner = &accounts.get(repo.owner_id)?.login;
+            let tail = r.api_path.strip_prefix("/repos/-/-/")?;
+            let path = format!("/repos/{owner}/{}/{tail}", repo.name);
+            (path, [("owner", owner), ("repo", &repo.name)])
         }
         Alias::Org => {
             let org = accounts
                 .get(id)
                 .filter(|a| a.kind == AccountKind::Organization)?;
-            (&org.login, None)
+            let tail = r.api_path.strip_prefix("/orgs/-/")?;
+            let path = format!("/orgs/{}/{tail}", org.login);
+            (path, [("org", &org.login), ("org", &org.login)])
         }
     };
-    Some(Params::new(
-        params
-            .iter()
-            .map(|(key, value)| {
-                let value = match (key, name) {
-                    ("owner" | "org", _) => login,
-                    ("repo", Some(name)) => name,
-                    _ => value,
-                };
-                (Cow::Owned(key.to_owned()), value.to_owned())
-            })
-            .collect(),
-    ))
+    let params = r
+        .params
+        .iter()
+        .map(|(key, value)| {
+            let value = names
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map_or(value, |(_, aliased)| aliased.as_str());
+            (Cow::Owned(key.to_owned()), value.to_owned())
+        })
+        .collect();
+    Some((path, Params::new(params)))
 }
 
 fn link_path(api_path: &str, resolved: &Resolved) -> Option<String> {
