@@ -297,12 +297,18 @@ impl Repo {
     }
 
     /// Whether GitHub takes `name` as a repository name: 1 to 100 ASCII letters, digits, `-`,
-    /// `_` and `.`, other than `.` and `..`, and not ending in `.wiki`, which a wiki takes.
+    /// `_` and `.`, other than `.` and `..`, not ending in `.wiki`, which a wiki takes, and not
+    /// ending in `.git`, which GitHub drops from a new name as the clone URL adds it.
     #[must_use]
+    #[expect(
+        clippy::case_sensitive_file_extension_comparisons,
+        reason = "GitHub drops only a lowercase .git, so docs.GIT is a name of its own"
+    )]
     pub fn valid_name(name: &str) -> bool {
         (1..=100).contains(&name.len())
             && name != "."
             && name != ".."
+            && !name.ends_with(".git")
             && !name
                 .get(name.len().saturating_sub(5)..)
                 .is_some_and(|end| end.eq_ignore_ascii_case(".wiki"))

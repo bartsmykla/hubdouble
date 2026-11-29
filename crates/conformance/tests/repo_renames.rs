@@ -624,31 +624,54 @@ async fn a_repository_name_takes_at_most_100_characters() {
 }
 
 #[tokio::test]
-async fn a_repository_name_cannot_end_in_dot_wiki() {
-    // Given a name that ends in .wiki, and one that only holds it
+async fn a_repository_name_cannot_end_in_dot_wiki_or_dot_git() {
+    // Given names that end in .wiki or .git, and names that only hold them
     let server = server().await;
     let create =
         |name: &str| json!({"owner": "acme", "name": name, "files": {"README.md": "# r\n"}});
+    let names = [
+        ("docs.wiki", false),
+        ("docs.git", false),
+        ("docs.wikis", true),
+        ("docs.gits", true),
+        ("docs.GIT", true),
+    ];
+    let mut created = Vec::new();
 
-    // When an admin creates a repository with each and renames one to the first
-    let refused = server
-        .admin(Method::POST, "repository", Some(&create("docs.wiki")))
-        .await;
-    let created = server
-        .admin(Method::POST, "repository", Some(&create("docs.wikis")))
-        .await;
-    let renamed = server
-        .admin(
-            Method::PATCH,
-            "repos/acme/public",
-            Some(&json!({"name": "public.WIKI"})),
-        )
-        .await;
+    // When an admin creates a repository with each and renames one to each suffix
+    for (name, _) in names {
+        let answer = server
+            .admin(Method::POST, "repository", Some(&create(name)))
+            .await;
+        created.push((name, answer.status));
+    }
+    let mut renamed = Vec::new();
+    for name in ["public.WIKI", "public.git"] {
+        let answer = server
+            .admin(
+                Method::PATCH,
+                "repos/acme/public",
+                Some(&json!({"name": name})),
+            )
+            .await;
+        renamed.push((name, answer.status));
+    }
 
-    // Then GitHub's wiki suffix is refused wherever the name is set
-    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(created.status.is_success());
-    assert_eq!(renamed.status, StatusCode::UNPROCESSABLE_ENTITY);
+    // Then GitHub's wiki suffix and the clone URL suffix are refused wherever the name is set
+    for ((name, status), (_, taken)) in created.into_iter().zip(names) {
+        if taken {
+            assert!(status.is_success(), "{name}: {status}");
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}");
+        }
+    }
+    assert_eq!(
+        renamed,
+        [
+            ("public.WIKI", StatusCode::UNPROCESSABLE_ENTITY),
+            ("public.git", StatusCode::UNPROCESSABLE_ENTITY),
+        ]
+    );
 }
 
 #[tokio::test]
