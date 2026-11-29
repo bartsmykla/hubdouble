@@ -7,7 +7,7 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -1507,12 +1507,12 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         for _ in 0..SLOW_WRITERS {
             clients.push(Client::connect(addr, fixture::ALICE_TOKEN).await);
         }
-        let done = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
         let monitor = {
             let (done, hooks) = (done.clone(), hooks.clone());
             tokio::spawn(async move {
                 let mut waiting = 0usize;
-                while done.load(Ordering::Relaxed) == 0 {
+                while !done.load(Ordering::Relaxed) {
                     waiting = waiting.max(hooks.stats().waiting_bytes);
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -1553,7 +1553,7 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
                 Err(_) => failures += SLOW_WRITES_PER_WRITER,
             }
         }
-        done.store(1, Ordering::Relaxed);
+        done.store(true, Ordering::Relaxed);
         let waiting = monitor.await.unwrap_or_else(|_| {
             failures += 1;
             0
@@ -1653,7 +1653,12 @@ impl SlowRun {
             )
             .note(format!("{payload:.0} B per payload")),
         );
-        rows.push(rss_row("Slow receiver: process RSS growth", growth_kib));
+        let rss = rss_row("Slow receiver: process RSS growth", growth_kib);
+        rows.push(if failures == 0 {
+            rss
+        } else {
+            rss.note(format!("{failures} failed writes"))
+        });
     }
 }
 
