@@ -368,9 +368,9 @@ fn mentions_issues_and_commits_link_as_github_links_them() {
         )
     );
     assert_eq!(
-        html("@alice..bob @alice.bob @alice...x @alice."),
+        html("@alice..bob @alice.bob @alice...x @alice.-x @alice."),
         format!(
-            "<p>{0}..bob @alice.bob {0}...x {0}.</p>",
+            "<p>{0}..bob @alice.bob {0}...x {0}.-x {0}.</p>",
             mention("alice", false)
         )
     );
