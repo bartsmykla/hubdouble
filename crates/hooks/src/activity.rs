@@ -1,8 +1,12 @@
+use std::collections::HashMap;
+
 use hubdouble_model::{AccountKind, Event, Timestamp};
 use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, Counters, Repos, Sequence, TxMut};
 use serde_json::{Map, Value, json};
 
 const EXPIRED_EVENTS_PER_WRITE: usize = 64;
+const TIMELINE_EVENTS: usize = 300;
+const TRIM_EVERY: usize = 256;
 
 const ISSUE_ACTIONS: [&str; 7] = [
     "opened",
@@ -79,9 +83,9 @@ fn review_action(webhook: &str) -> Option<&'static str> {
     }
 }
 
-fn pick(p: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
+fn take(p: &mut Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
     keys.iter()
-        .filter_map(|k| p.get(*k).map(|v| ((*k).to_owned(), v.clone())))
+        .filter_map(|k| p.remove(*k).map(|v| ((*k).to_owned(), v)))
         .collect()
 }
 
@@ -141,46 +145,45 @@ fn with_lists_after(
     payload
 }
 
-fn without_author_association(subject: Option<&Value>) -> Value {
-    let mut subject = subject.cloned().unwrap_or_default();
+fn without_author_association(subject: Option<Value>) -> Value {
+    let mut subject = subject.unwrap_or_default();
     if let Some(fields) = subject.as_object_mut() {
         fields.remove("author_association");
     }
     subject
 }
 
-fn only(subject: Option<&Value>, fields: &[&str]) -> Map<String, Value> {
-    subject
-        .and_then(Value::as_object)
-        .map_or_else(Map::new, |s| pick(s, fields))
+fn only(subject: Option<Value>, fields: &[&str]) -> Map<String, Value> {
+    match subject {
+        Some(Value::Object(mut s)) => {
+            s.retain(|k, _| fields.contains(&k.as_str()));
+            s
+        }
+        _ => Map::new(),
+    }
 }
 
 fn payload(
     kind: &str,
-    e: &Event,
+    e: Event,
     (repo_id, push_id): (i64, i64),
     now: Timestamp,
 ) -> Map<String, Value> {
-    let p = &e.payload;
+    let mut p = e.payload;
     let action = e.action.unwrap_or_default();
-    let pull = || minimal_pull(p.get("pull_request").unwrap_or(&Value::Null));
+    let pull = |p: &Map<String, Value>| minimal_pull(p.get("pull_request").unwrap_or(&Value::Null));
     match kind {
         "PushEvent" => Map::from_iter([
             ("repository_id".to_owned(), Value::from(repo_id)),
             ("push_id".to_owned(), Value::from(push_id)),
-            ("ref".to_owned(), p.get("ref").cloned().unwrap_or_default()),
-            (
-                "head".to_owned(),
-                p.get("after").cloned().unwrap_or_default(),
-            ),
-            (
-                "before".to_owned(),
-                p.get("before").cloned().unwrap_or_default(),
-            ),
+            ("ref".to_owned(), p.remove("ref").unwrap_or_default()),
+            ("head".to_owned(), p.remove("after").unwrap_or_default()),
+            ("before".to_owned(), p.remove("before").unwrap_or_default()),
         ]),
         "CreateEvent" | "DeleteEvent" => {
-            let mut out = pick(
-                p,
+            let full = full_ref(&p);
+            let mut out = take(
+                &mut p,
                 &[
                     "ref",
                     "ref_type",
@@ -189,29 +192,24 @@ fn payload(
                     "pusher_type",
                 ],
             );
-            out.insert("full_ref".to_owned(), full_ref(p));
+            out.insert("full_ref".to_owned(), full);
             out
         }
-        "IssuesEvent" => with_lists_after(
-            with_action(
-                Map::from_iter([(
-                    "issue".to_owned(),
-                    without_author_association(p.get("issue")),
-                )]),
-                action,
-            ),
-            action,
-            p.get("issue"),
-        ),
+        "IssuesEvent" => {
+            let issue = without_author_association(p.remove("issue"));
+            let mut out = with_lists_after(with_action(Map::new(), action), action, Some(&issue));
+            out.insert("issue".to_owned(), issue);
+            out
+        }
         "IssueCommentEvent" => with_action(
             Map::from_iter([
                 (
                     "issue".to_owned(),
-                    without_author_association(p.get("issue")),
+                    without_author_association(p.remove("issue")),
                 ),
                 (
                     "comment".to_owned(),
-                    without_author_association(p.get("comment")),
+                    without_author_association(p.remove("comment")),
                 ),
             ]),
             action,
@@ -224,13 +222,17 @@ fn payload(
             } else {
                 action
             };
-            let mut out =
-                with_lists_after(with_action(pick(p, &["number"]), shown), action, subject);
-            out.insert("pull_request".to_owned(), pull());
+            let number = p.get("number").cloned();
+            let mut out = with_lists_after(with_action(Map::new(), shown), action, subject);
+            if let Some(number) = number {
+                out.insert("number".to_owned(), number);
+            }
+            out.insert("pull_request".to_owned(), pull(&p));
             out
         }
         "PullRequestReviewEvent" => {
-            let mut review = only(p.get("review"), &REVIEW_FIELDS);
+            let pull_request = pull(&p);
+            let mut review = only(p.remove("review"), &REVIEW_FIELDS);
             review.insert("updated_at".to_owned(), json!(now));
             Map::from_iter([
                 (
@@ -238,29 +240,30 @@ fn payload(
                     Value::from(review_action(action).unwrap_or_default()),
                 ),
                 ("review".to_owned(), Value::Object(review)),
-                ("pull_request".to_owned(), pull()),
+                ("pull_request".to_owned(), pull_request),
             ])
         }
         "PullRequestReviewCommentEvent" => {
-            let comment = only(p.get("comment"), &REVIEW_COMMENT_FIELDS);
+            let pull_request = pull(&p);
+            let comment = only(p.remove("comment"), &REVIEW_COMMENT_FIELDS);
             let mut out = with_action(
                 Map::from_iter([("comment".to_owned(), Value::Object(comment))]),
                 action,
             );
-            out.insert("pull_request".to_owned(), pull());
+            out.insert("pull_request".to_owned(), pull_request);
             out
         }
-        "ReleaseEvent" => with_action(pick(p, &["release"]), action),
-        "MemberEvent" => with_action(pick(p, &["member"]), action),
+        "ReleaseEvent" => with_action(take(&mut p, &["release"]), action),
+        "MemberEvent" => with_action(take(&mut p, &["member"]), action),
         _ => Map::new(),
     }
 }
 
-pub(crate) fn record(tx: &mut TxMut<'_>, e: &Event) {
+pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
     if tx.is_quiet() || e.app_id.is_some() || e.installation_id.is_some() {
         return;
     }
-    let (Some(repo_id), Some(kind)) = (e.repo_id, kind(e)) else {
+    let (Some(repo_id), Some(kind)) = (e.repo_id, kind(&e)) else {
         return;
     };
     let Some(repo) = tx.table::<Repos>().get(repo_id).cloned() else {
@@ -271,10 +274,11 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: &Event) {
     };
     let id = tx.table_mut::<Counters>().next(Sequence::Event);
     let now = tx.now();
+    let actor_id = e.sender_id;
     let row = ActivityEvent {
         id,
         kind,
-        actor_id: e.sender_id,
+        actor_id,
         repo_id,
         repo_name: format!("{}/{}", owner.login, repo.name),
         org_id: (owner.kind == AccountKind::Organization).then_some(owner.id),
@@ -294,6 +298,27 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: &Event) {
         .collect();
     events.remove_all(expired);
     let _ = events.insert(row);
+    if events.count_in_repo(repo_id).is_multiple_of(TRIM_EVERY) {
+        let unlisted = beyond_every_timeline(&events, repo_id);
+        events.remove_all(unlisted);
+    }
+}
+
+fn beyond_every_timeline(events: &ActivityEvents, repo_id: i64) -> Vec<i64> {
+    let mut by_org: HashMap<(Option<i64>, bool), usize> = HashMap::new();
+    let mut by_actor: HashMap<(i64, bool), usize> = HashMap::new();
+    events
+        .in_repo(repo_id)
+        .rev()
+        .filter_map(|e| {
+            let newer_in_org = by_org.entry((e.org_id, e.public)).or_default();
+            let newer_by_actor = by_actor.entry((e.actor_id, e.public)).or_default();
+            let listed = *newer_in_org < TIMELINE_EVENTS || *newer_by_actor < TIMELINE_EVENTS;
+            *newer_in_org += 1;
+            *newer_by_actor += 1;
+            (!listed).then_some(e.id)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -373,7 +398,7 @@ mod tests {
         );
 
         // When it becomes an event payload
-        let p = payload("PushEvent", &e, (7, 9), Timestamp::SEED);
+        let p = payload("PushEvent", e, (7, 9), Timestamp::SEED);
 
         // Then it carries the five fields of GitHub's PushEvent and nothing else
         assert_eq!(
@@ -391,7 +416,7 @@ mod tests {
             json!({"ref": "v1", "ref_type": "tag", "master_branch": "main",
                    "description": null, "pusher_type": "user"}),
         );
-        let p = payload("CreateEvent", &e, (7, 9), Timestamp::SEED);
+        let p = payload("CreateEvent", e, (7, 9), Timestamp::SEED);
         assert_eq!(p["full_ref"], "refs/tags/v1");
         assert_eq!(p["ref"], "v1");
     }
@@ -411,7 +436,7 @@ mod tests {
         );
 
         // When it becomes an event payload
-        let p = payload("PullRequestEvent", &e, (1, 9), Timestamp::SEED);
+        let p = payload("PullRequestEvent", e, (1, 9), Timestamp::SEED);
 
         // Then the pull request has the minimal form, with the repository's short name
         assert_eq!(
@@ -441,7 +466,7 @@ mod tests {
                 json!({"number": 3, "label": {"name": "removed"}, "assignee": {"login": "bob"},
                        "pull_request": pull(merged, labels)}),
             );
-            payload("PullRequestEvent", &e, (1, 9), Timestamp::SEED)
+            payload("PullRequestEvent", e, (1, 9), Timestamp::SEED)
         };
         let issue = event(
             "issues",
@@ -462,7 +487,7 @@ mod tests {
         let last_unlabeled = shown("unlabeled", false, json!([]));
         let unassigned = shown("unassigned", false, json!([]));
         let opened = shown("opened", false, json!([{"name": "bug"}]));
-        let assigned = payload("IssuesEvent", &issue, (1, 9), Timestamp::SEED);
+        let assigned = payload("IssuesEvent", issue, (1, 9), Timestamp::SEED);
 
         // Then a merge is `merged`, a label or assignee change carries the list after it, and
         // the single label or assignee is the last one of that list, as GitHub's feed shows
@@ -520,14 +545,9 @@ mod tests {
         let now = Timestamp::SEED.plus_seconds(60);
 
         // When they become event payloads
-        let review = payload("PullRequestReviewEvent", &review, (1, 9), now);
-        let review_comment = payload(
-            "PullRequestReviewCommentEvent",
-            &review_comment,
-            (1, 9),
-            now,
-        );
-        let issue_comment = payload("IssueCommentEvent", &issue_comment, (1, 9), now);
+        let review = payload("PullRequestReviewEvent", review, (1, 9), now);
+        let review_comment = payload("PullRequestReviewCommentEvent", review_comment, (1, 9), now);
+        let issue_comment = payload("IssueCommentEvent", issue_comment, (1, 9), now);
 
         // Then the review keeps its lowercase state and gains the time of this change, and no
         // payload has an author association or a review comment's line fields

@@ -1039,6 +1039,64 @@ async fn a_new_event_drops_the_events_past_30_days_from_the_store() {
 }
 
 #[tokio::test]
+async fn a_busy_repository_keeps_only_the_events_that_a_feed_can_still_list() {
+    // Given one issue of carol in acme/public, then 700 issues of alice there
+    let server = start().await;
+    let store = &server.server.services().store;
+    let open = async |token: &str, title: String| {
+        let client = GoGithub::new(&server).with_token(token);
+        ok(
+            &client
+                .post("repos/acme/public/issues", &json!({"title": title}))
+                .await,
+            "issue",
+        );
+    };
+    open(fixture::CAROL_TOKEN, "carol".to_owned()).await;
+    for n in 0..700 {
+        open(fixture::ALICE_TOKEN, format!("alice {n}")).await;
+    }
+
+    // When the store and the feeds are read
+    let titles: Vec<String> = store
+        .view(|tx| {
+            Ok(tx
+                .table::<ActivityEvents>()
+                .in_repo(fixture::PUBLIC_REPO_ID)
+                .map(|e| {
+                    e.payload["issue"]["title"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect())
+        })
+        .unwrap_or_else(|error: ApiError| panic!("{error}"));
+    let anonymous = GoGithub::new(&server);
+    let carol = feed(&anonymous, "users/carol/events").await;
+    let last_page = feed(&anonymous, "repos/acme/public/events?per_page=100&page=3").await;
+
+    // Then alice's oldest issue, past the 300 newest of every feed it is in, is gone, and
+    // carol's issue stays in her feed, while the repository feed still pages to 300 events
+    assert!(!titles.iter().any(|t| t == "alice 0"));
+    assert!(titles.iter().any(|t| t == "carol"));
+    assert_eq!(
+        carol
+            .iter()
+            .map(|e| e["payload"]["issue"]["title"].clone())
+            .collect::<Vec<_>>(),
+        [json!("carol")]
+    );
+    assert_eq!(last_page.len(), 100);
+    assert_eq!(
+        last_page
+            .last()
+            .map(|e| e["payload"]["issue"]["title"].clone()),
+        Some(json!("alice 400"))
+    );
+}
+
+#[tokio::test]
 async fn an_event_past_30_days_is_dropped_behind_a_newer_one_after_the_clock_moved_back() {
     // Given an issue opened 40 days ahead, then the clock moved back and a second issue opened
     let server = start().await;

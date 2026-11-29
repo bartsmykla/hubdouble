@@ -715,6 +715,50 @@ fn installation_event_reaches_only_its_app_with_the_data_before_the_change() {
 }
 
 #[test]
+fn a_webhook_body_leaves_out_the_fields_that_github_omits_from_webhook_objects() {
+    // Given an event whose objects carry fields that only their REST forms have
+    let store = world();
+    let label = json!({"name": "bug", "archived_at": null, "archived_by": null});
+    let team = json!({"slug": "core", "type": "organization", "organization_id": ORG,
+        "parent": {"slug": "all", "type": "organization", "organization_id": ORG}});
+    let payload = json!({
+        "label": label,
+        "team": team,
+        "requested_team": team,
+        "release": {"tag_name": "v1", "short_description_html": "<p>v1</p>",
+            "is_short_description_html_truncated": false},
+        "issue": {"number": 1, "closed_by": null, "labels": [label], "requested_teams": [team]},
+        "pull_request": {"number": 2, "labels": [label], "requested_teams": [team]},
+    });
+    // When the event is emitted
+    emit_one(
+        &store,
+        Event {
+            payload: payload.as_object().unwrap().clone(),
+            ..event("issue_comment", WIDGET)
+        },
+    );
+    // Then the webhook body drops those fields at every depth and keeps the others
+    let outbox = store.take_outbox();
+    assert_eq!(outbox.len(), 1);
+    let body = json_of(&outbox[0].entry.payload);
+    let webhook_label = json!({"name": "bug"});
+    let webhook_team = json!({"slug": "core", "parent": {"slug": "all"}});
+    assert_eq!(body["label"], webhook_label);
+    assert_eq!(body["team"], webhook_team);
+    assert_eq!(body["requested_team"], webhook_team);
+    assert_eq!(body["release"], json!({"tag_name": "v1"}));
+    assert_eq!(
+        body["issue"],
+        json!({"number": 1, "labels": [webhook_label], "requested_teams": [webhook_team]})
+    );
+    assert_eq!(
+        body["pull_request"],
+        json!({"number": 2, "labels": [webhook_label], "requested_teams": [webhook_team]})
+    );
+}
+
+#[test]
 fn signatures_match_known_vectors() {
     assert_eq!(
         signature_256(b"It's a Secret to Everybody", [&b"Hello, "[..], b"World!"]),

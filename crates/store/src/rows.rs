@@ -155,6 +155,12 @@ impl<E: Entity> Rows<E> {
         self.ids_in(&self.by_repo, repo_id)
     }
 
+    /// The number of rows of one repository, without walking them.
+    #[must_use]
+    pub fn count_in_repo(&self, repo_id: i64) -> usize {
+        self.by_repo.get(&repo_id).map_or(0, BTreeSet::len)
+    }
+
     /// The rows whose [`Entity::parent_id`] is `parent_id`, in ID order.
     pub fn children(&self, parent_id: i64) -> impl DoubleEndedIterator<Item = &Arc<E>> {
         self.ids_in(&self.by_parent, parent_id)
