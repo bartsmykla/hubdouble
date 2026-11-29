@@ -104,6 +104,14 @@ fn counted(tx: &mut TxMut<'_>, git: &Git, issue_id: i64, generation: u64) -> Res
     let Some(job) = job(tx, issue_id).filter(|job| job.generation == generation) else {
         return Ok(());
     };
+    let archived = tx
+        .table::<Issues>()
+        .get(issue_id)
+        .and_then(|issue| tx.table::<Repos>().get(issue.repo_id))
+        .is_some_and(|repo| repo.archived);
+    if archived {
+        return Ok(());
+    }
     let job = job.clone();
     if job.reads > 1 {
         tx.table_mut::<MergeJobs>().replace(MergeJob {

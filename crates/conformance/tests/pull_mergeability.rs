@@ -374,6 +374,38 @@ async fn a_read_of_an_older_head_does_not_count_for_the_computation_of_a_newer_p
 }
 
 #[tokio::test]
+async fn reads_of_an_archived_repository_leave_a_pending_computation_until_it_is_unarchived() {
+    // Given a pull request whose computation takes one read, settled, and then a head push
+    // whose computation is pending when acme/public is archived
+    let reads = json!({"kind": "mergeability", "repository": "acme/public", "reads": 1});
+    let server = server(&[reads, pull_request()]).await;
+    let client = alice(&server);
+    let settled = client.settled_pull(PULL).await;
+    push(&server, "feature", "src/next.txt", "next\n");
+    let archive = async |archived: bool| {
+        let body = json!({"archived": archived});
+        let answer = server
+            .admin(Method::PATCH, "repos/acme/public", Some(&body))
+            .await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.json());
+    };
+    archive(true).await;
+    // When the pull request is read three times
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        answers.push(client.get(PULL).await.json());
+    }
+    // Then each read answers null mergeability and the test merge of the old head
+    for pull in &answers {
+        assert_eq!(pull["mergeable"], Value::Null, "{pull}");
+        assert_eq!(pull["merge_commit_sha"], settled["merge_commit_sha"]);
+    }
+    // When acme/public is unarchived, the pending computation answers again
+    archive(false).await;
+    assert_eq!(conflicted(&client).await, (false, 2));
+}
+
+#[tokio::test]
 async fn a_new_pull_request_answers_null_mergeability_until_it_is_computed() {
     // Given a branch ahead of main
     let server = server(&[]).await;
