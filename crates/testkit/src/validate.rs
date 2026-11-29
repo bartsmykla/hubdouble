@@ -40,13 +40,33 @@ pub(crate) static OPENAPI: LazyLock<OpenApi> = LazyLock::new(|| {
 const GITHUB_NULLS: [&str; 6] = [
     "/schemas/pull-request/properties/head/properties/repo",
     "/schemas/pull-request-simple/properties/head/properties/repo",
-    "/schemas/pull-request-minimal/properties/head/properties/repo",
+    "/schemas/activity-pull-request-minimal/properties/head/properties/repo",
     "/schemas/pull-request-simple/properties/labels/items/properties/description",
     "/schemas/diff-entry/properties/blob_url",
     "/schemas/diff-entry/properties/raw_url",
 ];
 
+const ACTIVITY_PULL_REQUEST_PAYLOADS: [&str; 3] = [
+    "pull-request-event",
+    "pull-request-review-comment-event",
+    "pull-request-review-event",
+];
+
 fn allow_github_nulls(mut components: Value) -> Value {
+    let minimal = components
+        .pointer("/schemas/pull-request-minimal")
+        .cloned()
+        .unwrap_or_else(|| panic!("the OpenAPI bundle has no pull-request-minimal"));
+    if let Some(schemas) = components.get_mut("schemas").and_then(Value::as_object_mut) {
+        schemas.insert("activity-pull-request-minimal".to_owned(), minimal);
+    }
+    for payload in ACTIVITY_PULL_REQUEST_PAYLOADS {
+        let pointer = format!("/schemas/{payload}/properties/pull_request");
+        let property = components
+            .pointer_mut(&pointer)
+            .unwrap_or_else(|| panic!("the OpenAPI bundle has no {pointer}"));
+        *property = json!({ "$ref": "#/components/schemas/activity-pull-request-minimal" });
+    }
     for pointer in GITHUB_NULLS {
         let property = components
             .pointer_mut(pointer)
@@ -652,6 +672,34 @@ mod tests {
         assert!(check("PushEvent", json!({})).is_err());
         assert!(check("UnknownEvent", push).is_err());
         assert_eq!(check("PublicEvent", json!({})), Ok(()));
+    }
+
+    #[test]
+    fn only_an_activity_event_may_carry_a_null_head_repository() {
+        // Given a minimal pull request whose head fork is deleted
+        let side = |repo: Value| json!({"ref": "feature", "sha": "a".repeat(40), "repo": repo});
+        let pull = json!({"id": 1, "number": 1, "url": "https://p",
+                          "head": side(Value::Null),
+                          "base": side(json!({"id": 2, "url": "https://r", "name": "hello"}))});
+        let event = json!([{
+            "id": "1", "type": "PullRequestEvent", "public": true,
+            "created_at": "2026-01-01T00:00:00Z",
+            "actor": {"id": 1, "login": "octocat", "gravatar_id": "",
+                      "url": "https://u", "avatar_url": "https://a"},
+            "repo": {"id": 2, "name": "octocat/hello", "url": "https://r"},
+            "payload": {"action": "closed", "number": 1, "pull_request": pull.clone()},
+        }]);
+        // When
+        let in_feed = openapi_response("activity/list-repo-events", 200, &event);
+        let elsewhere = check(
+            &convert(json!({"$ref": "#/components/schemas/pull-request-minimal"})),
+            &OPENAPI.registry,
+            Draft::Draft4,
+            &pull,
+        );
+        // Then
+        assert_eq!(in_feed, Ok(()));
+        assert!(elsewhere.is_err());
     }
 
     #[test]
