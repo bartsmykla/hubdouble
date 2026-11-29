@@ -465,7 +465,7 @@ pub struct GitBuilder {
 }
 
 impl GitBuilder {
-    /// Registers git's tables (the refs) on the store builder.
+    /// Registers git's tables (the refs and the fork networks' objects) on the store builder.
     #[must_use]
     pub fn new(store: &mut StoreBuilder) -> GitBuilder {
         store
@@ -506,8 +506,8 @@ pub(crate) struct Inner {
     clock: Arc<dyn Clock>,
 }
 
-/// One per server: objects shared per fork network outside the store lock, refs per repository
-/// in a store table. Cloning is cheap and shares the state.
+/// One per server: objects shared per fork network and refs per repository, each in a store
+/// table, so a reset brings back the seeded ones. Cloning is cheap and shares the state.
 #[derive(Clone)]
 pub struct Git {
     pub(crate) inner: Arc<Inner>,
