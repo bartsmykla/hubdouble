@@ -418,6 +418,20 @@ fn a_fork_without_issues_links_its_numbers_to_the_parent() {
 }
 
 #[test]
+fn a_raw_pre_rewrites_its_links_and_images_and_leaves_its_text_unlinked() {
+    assert_eq!(
+        html(
+            "<pre><a href=\"https://example.test\">click</a> @alice #1 \
+             <img src=\"https://img.shields.io/badge/ok-green\"></pre>"
+        ),
+        "<pre><a href=\"https://example.test\" rel=\"nofollow\">click</a> @alice #1 \
+         <a target=\"_blank\" rel=\"noopener noreferrer nofollow\" \
+         href=\"https://img.shields.io/badge/ok-green\"><img src=\"https://img.shields.io/badge/ok-green\" \
+         style=\"max-width: 100%;\"></a></pre>"
+    );
+}
+
+#[test]
 fn relative_links_resolve_against_the_tag_and_other_hosts_get_nofollow() {
     assert_eq!(
         html(

@@ -542,11 +542,13 @@ impl<L: Lookup> Linker<'_, L> {
             match node {
                 Node::Text(t) if !skip_text => self.text(&t, &mut out),
                 node @ (Node::Text(_) | Node::Comment) => out.push(node),
-                Node::Element(e) if e.name == "pre" => match Self::code_block(&e) {
-                    Some(block) => out.push(block),
-                    None => out.push(Node::Element(e)),
-                },
                 Node::Element(mut e) => {
+                    if e.name == "pre"
+                        && let Some(block) = Self::code_block(&e)
+                    {
+                        out.push(block);
+                        continue;
+                    }
                     let skip = skip_text || SKIPPED_PARENTS.contains(&e.name.as_str());
                     let link = in_link || e.name == "a";
                     self.nodes(&mut e.children, skip, link);
