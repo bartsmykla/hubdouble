@@ -156,16 +156,75 @@ pub(crate) fn ref_updated(
         return Ok(());
     };
     crate::association::pushed(tx, git, change)?;
+    branch_moved(tx, git, change, name, None)
+}
+
+/// Moves each open pull request of `repo_id`, just unarchived, to the tip of its head branch,
+/// as the pushes to that branch while the repository was archived would have: with the same
+/// refs, timeline events and `synchronize` webhooks, by `sender`. It returns the ID of each
+/// pull request that moved with the head branch change that it applied.
+///
+/// # Errors
+///
+/// A git error while it reads the branches or moves the refs.
+pub fn unarchived(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    repo_id: i64,
+    sender: i64,
+) -> Result<Vec<(i64, RefChange)>, ApiError> {
+    let open: Vec<_> = tx
+        .table::<Issues>()
+        .in_repo(repo_id)
+        .filter(|issue| issue.state == IssueState::Open && issue.pull.is_some())
+        .cloned()
+        .collect();
+    let mut moved = Vec::new();
+    for issue in open {
+        let p = pull(&issue)?;
+        let Some(head_repo) = p.head.repo_id else {
+            continue;
+        };
+        let old = (!head_deleted(tx, issue.id)).then_some(p.head.sha.parse::<ObjectId>()?);
+        let new = live_tip(git, tx, &p.head)?;
+        if old == new {
+            continue;
+        }
+        let forced = match (old, new) {
+            (Some(old), Some(new)) => !matches!(git.is_ancestor(tx, head_repo, old, new), Ok(true)),
+            _ => false,
+        };
+        let change = RefChange {
+            repo_id: head_repo,
+            sender,
+            name: format!("refs/heads/{}", p.head.ref_name),
+            old,
+            new,
+            forced,
+        };
+        branch_moved(tx, git, &change, &p.head.ref_name, Some(issue.id))?;
+        moved.push((issue.id, change));
+    }
+    Ok(moved)
+}
+
+fn branch_moved(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    change: &RefChange,
+    name: &str,
+    only: Option<i64>,
+) -> Result<(), ApiError> {
     if change.new.is_none() {
-        return deleted(tx, git, change, name);
+        return deleted(tx, git, change, name, only);
     }
     if change.old.is_none() {
-        restored(tx, git, change, name)?;
+        restored(tx, git, change, name, only)?;
     }
     let affected: Vec<_> = tx
         .table::<Issues>()
         .pulls_on_branch(change.repo_id, name)
-        .filter(|issue| issue.state == IssueState::Open && writable(tx, issue))
+        .filter(|issue| issue.state == IssueState::Open && kept(tx, issue, only))
         .cloned()
         .collect();
     let mut memo = crate::merge_state::PushMemo::default();
@@ -175,13 +234,19 @@ pub(crate) fn ref_updated(
     Ok(())
 }
 
-fn deleted(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Result<(), ApiError> {
+fn deleted(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    change: &RefChange,
+    name: &str,
+    only: Option<i64>,
+) -> Result<(), ApiError> {
     let now = git.now();
     let who = (change.sender, None);
     let on_branch: Vec<_> = tx
         .table::<Issues>()
         .pulls_on_branch(change.repo_id, name)
-        .filter(|issue| writable(tx, issue))
+        .filter(|issue| kept(tx, issue, only))
         .cloned()
         .collect();
     for issue in on_branch {
@@ -223,7 +288,13 @@ fn deleted(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Res
     Ok(())
 }
 
-fn restored(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Result<(), ApiError> {
+fn restored(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    change: &RefChange,
+    name: &str,
+    only: Option<i64>,
+) -> Result<(), ApiError> {
     let heads: Vec<_> =
         tx.table::<Issues>()
             .pulls_on_branch(change.repo_id, name)
@@ -232,7 +303,7 @@ fn restored(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Re
                     p.head.repo_id == Some(change.repo_id) && p.head.ref_name == name
                 })
             })
-            .filter(|issue| writable(tx, issue) && head_deleted(tx, issue.id))
+            .filter(|issue| kept(tx, issue, only) && head_deleted(tx, issue.id))
             .cloned()
             .collect();
     for issue in heads {
@@ -249,10 +320,12 @@ fn restored(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Re
     Ok(())
 }
 
-fn writable(tx: &Tx, pull: &Issue) -> bool {
-    tx.table::<Repos>()
-        .get(pull.repo_id)
-        .is_some_and(|repo| !repo.archived)
+fn kept(tx: &Tx, pull: &Issue, only: Option<i64>) -> bool {
+    only.is_none_or(|id| id == pull.id)
+        && tx
+            .table::<Repos>()
+            .get(pull.repo_id)
+            .is_some_and(|repo| !repo.archived)
 }
 
 fn head_deleted(tx: &Tx, issue_id: i64) -> bool {

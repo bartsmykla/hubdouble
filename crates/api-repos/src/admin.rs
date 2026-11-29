@@ -351,6 +351,9 @@ fn edit_repo(
             "unarchived"
         };
         crate::emit(tx, "repository", action, id, sender, Map::new());
+        if !new.archived {
+            hubdouble_api_reviews::unarchived(tx, &services.git, id, sender)?;
+        }
     }
     change_visibility(tx, &services.git, old.visibility, &new)?;
     if new.visibility != old.visibility {

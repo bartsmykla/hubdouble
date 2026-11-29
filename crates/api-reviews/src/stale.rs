@@ -75,6 +75,23 @@ pub(crate) fn ref_changed(
     Ok(())
 }
 
+pub(crate) fn head_moved(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    issue_id: i64,
+    sender: i64,
+    old: ObjectId,
+) -> Result<(), ApiError> {
+    let Some(issue) = tx.table::<Issues>().get(issue_id).cloned() else {
+        return Ok(());
+    };
+    let Some(p) = issue.pull.as_ref() else {
+        return Ok(());
+    };
+    let before = (p.base.sha.parse()?, old);
+    dismiss_stale(tx, git, &issue, sender, before)
+}
+
 fn merge_base_advanced(
     tx: &TxMut<'_>,
     git: &Git,

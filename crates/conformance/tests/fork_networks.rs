@@ -652,11 +652,7 @@ async fn a_review_comment_shows_the_checks_of_its_commit_in_the_pull_request_rep
     assert_eq!(commit["statusCheckRollup"], Value::Null, "{data}");
 }
 
-#[tokio::test]
-async fn a_push_to_the_head_leaves_a_pull_request_of_an_archived_repository_as_it_was() {
-    // Given alice's pull request on bob/open from the secret branch of acme/inner, under a rule
-    // of bob/open that dismisses stale approvals on a push, with alice's review comment on line
-    // 1 of secret.txt and bob's approval, and then bob/open archived
+async fn reviewed_secret_pull() -> (TestServer, GoGithub, String) {
     let mut seed = secret_network();
     seed.push(
         json!({"kind": "ruleset", "repository": "bob/open", "name": "stale",
@@ -683,21 +679,31 @@ async fn a_push_to_the_head_leaves_a_pull_request_of_an_archived_repository_as_i
         let answer = client.post(&format!("{pull}/reviews"), &review).await;
         assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
     }
-    let state = async || {
-        let comments = alice.get(&format!("{pull}/comments")).await.json();
-        let reviews = alice.get(&format!("{pull}/reviews")).await.json();
-        let pull = alice.get(&pull).await.json();
-        (
-            pull["head"]["sha"].clone(),
-            pull["updated_at"].clone(),
-            [
-                comments[0]["line"].clone(),
-                comments[0]["commit_id"].clone(),
-            ],
-            reviews[1]["state"].clone(),
-        )
-    };
-    let before = state().await;
+    (server, alice, pull)
+}
+
+async fn review_state(alice: &GoGithub, pull: &str) -> (Value, Value, [Value; 2], Value) {
+    let comments = alice.get(&format!("{pull}/comments")).await.json();
+    let reviews = alice.get(&format!("{pull}/reviews")).await.json();
+    let pull = alice.get(pull).await.json();
+    (
+        pull["head"]["sha"].clone(),
+        pull["updated_at"].clone(),
+        [
+            comments[0]["line"].clone(),
+            comments[0]["commit_id"].clone(),
+        ],
+        reviews[1]["state"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn a_push_to_the_head_leaves_a_pull_request_of_an_archived_repository_as_it_was() {
+    // Given alice's pull request on bob/open from the secret branch of acme/inner, under a rule
+    // of bob/open that dismisses stale approvals on a push, with alice's review comment on line
+    // 1 of secret.txt and bob's approval, and then bob/open archived
+    let (server, alice, pull) = reviewed_secret_pull().await;
+    let before = review_state(&alice, &pull).await;
     edit(&server, "bob/open", json!({"archived": true})).await;
 
     // When a commit that changes line 1 of secret.txt lands on the secret branch
@@ -707,7 +713,26 @@ async fn a_push_to_the_head_leaves_a_pull_request_of_an_archived_repository_as_i
     // place and bob's approval
     assert_ne!(before.0, tip);
     assert_eq!(before.3, json!("APPROVED"));
-    assert_eq!(state().await, before);
+    assert_eq!(review_state(&alice, &pull).await, before);
+}
+
+#[tokio::test]
+async fn unarchiving_a_repository_moves_its_pull_requests_to_their_head_branch() {
+    // Given alice's reviewed and approved pull request on the archived bob/open, whose head
+    // branch got a commit that changes line 1 of secret.txt while bob/open was archived
+    let (server, alice, pull) = reviewed_secret_pull().await;
+    edit(&server, "bob/open", json!({"archived": true})).await;
+    let tip = json!(push_to_secret(&server, "secret.txt").to_string());
+
+    // When bob/open is unarchived
+    edit(&server, "bob/open", json!({"archived": false})).await;
+
+    // Then the pull request takes that commit as its head, alice's comment on the changed line
+    // is outdated on it, and the rule dismisses bob's approval
+    let (head, _, [line, commit], approval) = review_state(&alice, &pull).await;
+    assert_eq!(head, tip);
+    assert_eq!((line, commit), (Value::Null, tip));
+    assert_eq!(approval, json!("DISMISSED"));
 }
 
 #[tokio::test]

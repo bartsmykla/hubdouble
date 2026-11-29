@@ -1,5 +1,7 @@
 use hubdouble_admin::Registrar;
+use hubdouble_git::Git;
 use hubdouble_model::{ApiError, FieldError, Grant, Requirement, Scope};
+use hubdouble_store::TxMut;
 
 mod anchors;
 mod comments;
@@ -23,6 +25,28 @@ const WRITE: Requirement = Requirement {
     scopes: &["repo", "public_repo"],
     ..READ
 };
+
+/// Moves each open pull request of `repo_id`, just unarchived, to its head branch with
+/// [`hubdouble_api_pulls::unarchived`], and then moves its review threads and dismisses its
+/// stale approvals as a push to that branch would have, by `sender`.
+///
+/// # Errors
+///
+/// A git error while it reads the branches, compares the heads or moves the refs.
+pub fn unarchived(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    repo_id: i64,
+    sender: i64,
+) -> Result<(), ApiError> {
+    for (issue_id, change) in hubdouble_api_pulls::unarchived(tx, git, repo_id, sender)? {
+        anchors::head_moved(tx, git, &change, Some(issue_id))?;
+        if let Some(old) = change.old {
+            stale::head_moved(tx, git, issue_id, sender, old)?;
+        }
+    }
+    Ok(())
+}
 
 pub fn register(r: &mut Registrar<'_>) {
     reviews::register(r.rest);

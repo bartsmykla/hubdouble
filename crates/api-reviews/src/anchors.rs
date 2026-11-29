@@ -187,6 +187,15 @@ impl Anchor {
 }
 
 pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), ApiError> {
+    head_moved(tx, git, change, None)
+}
+
+pub(crate) fn head_moved(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    change: &RefChange,
+    only: Option<i64>,
+) -> Result<(), ApiError> {
     let Some(old) = change.old else {
         return Ok(());
     };
@@ -202,7 +211,8 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
         .table::<ReviewThreads>()
         .iter()
         .filter(|thread| {
-            !thread.is_outdated
+            only.is_none_or(|id| id == thread.issue_id)
+                && !thread.is_outdated
                 && thread.subject_type == SubjectType::Line
                 && thread.diff_side == Side::Right
         })
