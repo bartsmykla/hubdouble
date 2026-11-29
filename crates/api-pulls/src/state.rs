@@ -205,12 +205,12 @@ pub(crate) fn ref_updated(
         return Ok(());
     };
     crate::association::pushed(tx, git, change)?;
-    hold(tx, change, name)?;
+    hold(tx, git, change, name)?;
     branch_moved(tx, git, change, name, None)
 }
 
-fn hold(tx: &mut TxMut<'_>, change: &RefChange, name: &str) -> Result<(), ApiError> {
-    let held: Vec<i64> =
+fn hold(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Result<(), ApiError> {
+    let held: Vec<_> =
         tx.table::<Issues>()
             .pulls_on_branch(change.repo_id, name)
             .filter(|issue| match issue.state {
@@ -222,13 +222,17 @@ fn hold(tx: &mut TxMut<'_>, change: &RefChange, name: &str) -> Result<(), ApiErr
                     p.head.repo_id == Some(change.repo_id) && p.head.ref_name == name
                 })
             })
-            .map(|issue| issue.id)
+            .cloned()
             .collect();
-    for issue_id in held {
-        tx.table_mut::<HeldPushes>().replace(HeldPush {
-            issue_id,
-            sender: change.sender,
-        })?;
+    for issue in held {
+        if tx.table::<HeldPushes>().get(issue.id).is_none()
+            || crate::reviewing::counts_as_push(tx, git, &issue, change)?
+        {
+            tx.table_mut::<HeldPushes>().replace(HeldPush {
+                issue_id: issue.id,
+                sender: change.sender,
+            })?;
+        }
     }
     Ok(())
 }

@@ -815,8 +815,9 @@ async fn a_push_while_a_pull_request_is_closed_counts_when_it_reopens() {
 #[tokio::test]
 async fn an_approval_after_an_unarchive_does_not_count_for_the_held_push_of_its_reviewer() {
     // Given alice's pull request on bob/open from the secret branch of acme/inner, under a rule
-    // of bob/open that asks for an approval of the last push by someone else, and bob's commit
-    // on the secret branch while bob/open is archived
+    // of bob/open that asks for an approval of the last push by someone else, and, while
+    // bob/open is archived, bob's commit on the secret branch and then alice's commit that
+    // leaves the diff as it is
     let mut seed = secret_network();
     seed.push(
         json!({"kind": "ruleset", "repository": "bob/open", "name": "last push",
@@ -834,6 +835,7 @@ async fn an_approval_after_an_unarchive_does_not_count_for_the_held_push_of_its_
     let pull = open_secret_pull(&alice).await;
     edit(&server, "bob/open", json!({"archived": true})).await;
     commit_on_inner(&server, fixture::BOB_ID, "secret", "later.txt");
+    commit_on_inner(&server, fixture::ALICE_ID, "secret", "later.txt");
 
     // When carol unarchives bob/open and bob approves
     edit(

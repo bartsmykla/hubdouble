@@ -88,25 +88,35 @@ fn requires_last_push(rules: &[&Rule]) -> bool {
         .any(|r| r.rule_type == "pull_request" && flag(r, "require_last_push_approval"))
 }
 
+pub(crate) fn counts_as_push(
+    tx: &Tx,
+    git: &Git,
+    issue: &Issue,
+    change: &RefChange,
+) -> Result<bool, ApiError> {
+    let (Some(p), Some(new)) = (issue.pull.as_ref(), change.new) else {
+        return Ok(false);
+    };
+    let Some(repo) = base_repo(tx, p) else {
+        return Ok(false);
+    };
+    let tracked = requires_last_push(&branch_rules::rules(tx, None, repo, &p.base.ref_name, true));
+    if tracked && let Some(old) = change.old {
+        let base: ObjectId = p.base.sha.parse()?;
+        let repo = issue.repo_id;
+        return Ok(diff_state(tx, git, repo, base, old)? != diff_state(tx, git, repo, base, new)?);
+    }
+    Ok(true)
+}
+
 pub(crate) fn pushed(
     tx: &mut TxMut<'_>,
     git: &Git,
     issue: &Issue,
     change: &RefChange,
 ) -> Result<(), ApiError> {
-    let (Some(p), Some(new)) = (issue.pull.as_ref(), change.new) else {
+    if !counts_as_push(tx, git, issue, change)? {
         return Ok(());
-    };
-    let Some(repo) = base_repo(tx, p) else {
-        return Ok(());
-    };
-    let tracked = requires_last_push(&branch_rules::rules(tx, None, repo, &p.base.ref_name, true));
-    if tracked && let Some(old) = change.old {
-        let base: ObjectId = p.base.sha.parse()?;
-        let repo = issue.repo_id;
-        if diff_state(tx, git, repo, base, old)? == diff_state(tx, git, repo, base, new)? {
-            return Ok(());
-        }
     }
     let order = next_order(tx);
     tx.table_mut::<LastPushes>().replace(LastPush {
