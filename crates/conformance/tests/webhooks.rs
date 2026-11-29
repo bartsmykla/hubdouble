@@ -1021,8 +1021,6 @@ async fn hooks_are_hidden_from_callers_who_cannot_administer_them() {
         &other_owner,
         &member,
         &org_member,
-        &nobody,
-        &nobody_org,
         &repo_denied,
         &org_denied,
         &scope_missing,
@@ -1033,6 +1031,8 @@ async fn hooks_are_hidden_from_callers_who_cannot_administer_them() {
     ] {
         assert_eq!(answer.status, StatusCode::NOT_FOUND);
     }
+    assert_eq!(nobody.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(nobody_org.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

@@ -146,8 +146,8 @@ async fn an_old_name_answers_an_anonymous_caller_as_the_current_name_before_it_r
 
     // Then the anonymous caller gets the current name's refusal at the old name, as GitHub
     // authorizes an anonymous caller before it redirects, and the readable route still redirects
-    assert_eq!(current_hooks.status, StatusCode::NOT_FOUND);
-    assert_eq!(old_hooks.status, StatusCode::NOT_FOUND);
+    assert_eq!(current_hooks.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(old_hooks.status, StatusCode::UNAUTHORIZED);
     assert_redirect(
         &old_issues,
         StatusCode::MOVED_PERMANENTLY,
@@ -327,6 +327,49 @@ async fn a_repository_id_answers_an_anonymous_app_route_401_whether_or_not_it_ex
         .get(&format!("repositories/{missing}/installation"))
         .await;
     assert_eq!(answer.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_anonymous_caller_of_an_operation_that_needs_sign_in_gets_401_whatever_its_target() {
+    let server = server().await;
+    let anonymous = GoGithub::new(&server);
+    let missing = 987_654_321;
+
+    // When an anonymous caller lists hooks and teams at public, private and missing targets, by
+    // name and by ID, and opens an issue in a missing repository
+    let paths = [
+        "repos/acme/public/hooks".to_owned(),
+        "repos/acme/private/hooks".to_owned(),
+        "repos/nobody/nothing/hooks".to_owned(),
+        format!("repositories/{}/hooks", fixture::PRIVATE_REPO_ID),
+        format!("repositories/{missing}/hooks"),
+        "orgs/acme/hooks".to_owned(),
+        "orgs/nobody/teams".to_owned(),
+        format!("organizations/{}/teams", fixture::ORG_ID),
+        format!("organizations/{missing}/teams"),
+    ];
+    let mut answers = Vec::new();
+    for path in &paths {
+        answers.push((path.as_str(), anonymous.get(path).await));
+    }
+    let issue = anonymous
+        .post("repos/nobody/nothing/issues", &json!({"title": "t"}))
+        .await;
+
+    // Then each answers 401, so none tells whether its target exists
+    for (path, answer) in &answers {
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    assert_eq!(issue.status, StatusCode::UNAUTHORIZED);
+
+    // When it lists the issues of a private and a missing repository, Then neither is found
+    for path in [
+        "repos/acme/private/issues".to_owned(),
+        format!("repositories/{missing}/issues"),
+    ] {
+        let answer = anonymous.get(&path).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+    }
 }
 
 #[tokio::test]

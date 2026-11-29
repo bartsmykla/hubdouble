@@ -139,6 +139,21 @@ pub fn authorize_operation(
     crate::check::authorize(tx, actor, req, target, &tx.config().base_url, public_read)
 }
 
+/// Refuses an anonymous caller of a REST operation that needs sign-in, before its target is
+/// looked up, as GitHub does. Only a public operation and a read of public data that GitHub
+/// serves publicly (`public_read`) pass anonymously. Every other actor passes.
+///
+/// # Errors
+///
+/// `401` for [`Actor::Anonymous`] on any other operation, whether its target exists or not.
+pub fn require_signed_in(
+    actor: &Actor,
+    req: &Requirement,
+    public_read: bool,
+) -> Result<(), ApiError> {
+    crate::check::signed_in(actor, req, public_read)
+}
+
 /// Whether an old name of `repo` redirects `actor` for an operation that needs `req`: the actor
 /// reaches the repository by the operation's own rule, and for a private repository passes the
 /// owner org's SSO. The operation's grant is checked at the redirect's target, not here.

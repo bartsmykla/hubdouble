@@ -322,6 +322,9 @@ impl Inner {
         if r.entry.requirement.scope == Scope::App {
             hubdouble_auth::authorize(tx, &actor, &r.entry.requirement, Target::None)?;
         }
+        if !r.entry.authenticates {
+            hubdouble_auth::require_signed_in(&actor, &r.entry.requirement, r.entry.public_read)?;
+        }
         let named = match r.alias {
             Some(alias) => Some(aliased(tx, alias, r).ok_or_else(ApiError::not_found)?),
             None => None,
@@ -332,15 +335,6 @@ impl Inner {
         let (target, repo) = match &resolved {
             Resolved::Moved(repo) => {
                 hubdouble_auth::authorize_redirect(tx, &actor, &r.entry.requirement, repo)?;
-                if matches!(actor, Actor::Anonymous) {
-                    hubdouble_auth::authorize_operation(
-                        tx,
-                        &actor,
-                        &r.entry.requirement,
-                        Target::Repo(repo),
-                        r.entry.public_read,
-                    )?;
-                }
                 return moved(tx, r, &resolved);
             }
             Resolved::Repo(repo) => (Target::Repo(repo), Some(repo)),

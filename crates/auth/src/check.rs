@@ -59,6 +59,23 @@ pub(crate) fn authorize(
     }
 }
 
+pub(crate) fn signed_in(
+    actor: &Actor,
+    req: &Requirement,
+    operation_public: bool,
+) -> Result<(), ApiError> {
+    let open = match req.scope {
+        Scope::Public => true,
+        Scope::Repo | Scope::Org => public_read(req) && operation_public,
+        Scope::App | Scope::Installation | Scope::User => false,
+    };
+    if open || !matches!(actor, Actor::Anonymous) {
+        Ok(())
+    } else {
+        Err(requires_authentication())
+    }
+}
+
 pub(crate) fn can_see(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
     if !repo.is_private() {
         return true;
@@ -159,7 +176,6 @@ fn repo_access(
     let public_data = public_read(req);
     let public_read = public_data && operation_public;
     match actor {
-        Actor::Anonymous if hidden(req) => Err(ApiError::not_found()),
         Actor::Anonymous if public_read => Ok(()),
         Actor::Anonymous => Err(requires_authentication()),
         Actor::App { .. } => Err(integration_denied(req)),
@@ -266,7 +282,6 @@ fn org_access(
     let public_read = public_data && operation_public;
     match actor {
         Actor::Anonymous if public_read => Ok(()),
-        Actor::Anonymous if hidden(req) => Err(ApiError::not_found()),
         Actor::Anonymous => Err(requires_authentication()),
         Actor::App { .. } => Err(integration_denied(req)),
         Actor::Installation {
