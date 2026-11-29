@@ -688,6 +688,62 @@ fn assert_ghost(path: &str, user: &Value) {
 }
 
 #[tokio::test]
+async fn a_pull_request_of_a_deleted_user_still_tests_its_merge_and_squashes_as_the_ghost_user() {
+    // Given carol's pull request from feature into main
+    let server = start(vec![
+        carol_in_acme(),
+        json!({"kind": "pull_request", "repository": "acme/public", "user": "carol",
+               "title": "by carol", "head": "feature", "base": "main"}),
+    ])
+    .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let pull = "repos/acme/public/pulls/1";
+    let before = alice.get(pull).await.json();
+    assert_eq!(before["title"], "by carol");
+
+    // When carol is deleted and alice pushes to the head branch
+    admin(&server, Method::DELETE, "user/carol", None).await;
+    let pushed = Graphql::new(alice.clone())
+        .query(
+            "mutation($commit: CreateCommitOnBranchInput!) {\
+             createCommitOnBranch(input: $commit) {commit {oid}}}",
+            &json!({"commit": {
+                "branch": {"repositoryNameWithOwner": "acme/public", "branchName": "feature"},
+                "expectedHeadOid": before["head"]["sha"],
+                "message": {"headline": "after carol"},
+                "fileChanges": {"additions": [{"path": "src/after.txt", "contents": "YWZ0ZXIK"}]}
+            }}),
+        )
+        .await
+        .json();
+    assert_eq!(pushed.get("errors"), None, "{pushed}");
+
+    // Then the pull request computes its new test merge for the ghost user
+    let settled = alice.settled_pull(pull).await;
+    assert_eq!(settled["mergeable"], true, "{settled}");
+    assert_ghost(pull, &settled["user"]);
+
+    // And a squash merge names the ghost user as the author, with GitHub's noreply address
+    let merged = alice
+        .call_json(
+            Method::PUT,
+            &format!("{pull}/merge"),
+            &json!({"merge_method": "squash"}),
+        )
+        .await;
+    assert_eq!(merged.status.as_u16(), 200, "{:?}", merged.body);
+    let sha = merged.json()["sha"].as_str().unwrap_or_default().to_owned();
+    let commit = alice
+        .get(&format!("repos/acme/public/git/commits/{sha}"))
+        .await
+        .json();
+    assert_eq!(
+        commit["author"]["email"], "10137+ghost@users.noreply.github.com",
+        "{commit}"
+    );
+}
+
+#[tokio::test]
 async fn releases_runs_statuses_activity_and_pushes_of_a_deleted_user_name_the_ghost_user() {
     // Given carol's push of a workflow, a release with an asset and a status in acme/public,
     // and a repository hook that takes pushes

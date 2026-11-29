@@ -1118,12 +1118,13 @@ impl Git {
 
     /// Writes the test merge commit that GitHub keeps for an open pull request at
     /// `refs/pull/{n}/merge`: `head` merged into `base` with the message
-    /// `Merge {head} into {base}`, the `author` account as author and a web-flow signature, at
-    /// the clock's time. It moves no ref. `None` when the merge has a conflict.
+    /// `Merge {head} into {base}`, the `author` account as author (GitHub's ghost user once that
+    /// account is deleted) and a web-flow signature, at the clock's time. It moves no ref. `None`
+    /// when the merge has a conflict.
     ///
     /// # Errors
     ///
-    /// [`GitError::NotFound`] when either commit or the author account is missing.
+    /// [`GitError::NotFound`] when either commit is missing.
     pub fn test_merge(
         &self,
         tx: &Tx,
@@ -1175,10 +1176,7 @@ impl Git {
             None => tree::empty(odb)?,
         };
         let now = self.inner.clock.now();
-        let account = tx
-            .table::<Accounts>()
-            .get(author)
-            .ok_or(GitError::NotFound)?;
+        let account = tx.table::<Accounts>().author(author);
         let author = Signature {
             name: account
                 .name
