@@ -191,6 +191,24 @@ fn raw_html_keeps_only_the_elements_attributes_and_schemes_github_allows() {
         ("<!-->\n\nafter", "\n<p>after</p>"),
         ("a <!--> b <!---> c", "<p>a b c</p>"),
         (
+            "<div>\nk<!-- a --!> b\n</div>\n\nend",
+            "<div>\nk b\n</div>\n<p>end</p>",
+        ),
+        ("a <!-- x --!> b --> c", "<p>a b --&gt; c</p>"),
+        (
+            "<div>\n<script.x>a</script.x>b <b>c</b>\n</div>\n\nend",
+            "<div>\nab <b>c</b>\n</div>\n<p>end</p>",
+        ),
+        (
+            "<div>\n<style_x>a<b>b</b></style_x>c\n</div>\n\nend",
+            "<div>\na<b>b</b>c\n</div>\n<p>end</p>",
+        ),
+        (
+            "<div>\n<script\u{b}>a<b>b</b>\n</div>\n\nend",
+            "<div>\na<b>b</b>\n</div>\n<p>end</p>",
+        ),
+        ("x <script\u{c}>z w", "<p>x</p>"),
+        (
             "<p onclick=\"alert(1)\" class=\"x\" style=\"color: red\">t</p>",
             "<p>t</p>",
         ),

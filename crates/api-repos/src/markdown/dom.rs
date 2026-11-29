@@ -164,7 +164,7 @@ pub(super) fn parse(html: &str) -> Vec<Node> {
             rest = after
                 .strip_prefix('>')
                 .or_else(|| after.strip_prefix("->"))
-                .unwrap_or_else(|| after.find("-->").map_or("", |at| &after[at + 3..]));
+                .unwrap_or_else(|| comment_end(after));
             if let Some(parent) = stack.last_mut() {
                 parent.children.push(Node::Comment);
             }
@@ -210,6 +210,22 @@ pub(super) fn parse(html: &str) -> Vec<Node> {
         pop(&mut stack);
     }
     stack.pop().map_or_else(Vec::new, |root| root.children)
+}
+
+fn comment_end(after: &str) -> &str {
+    let mut from = 0;
+    while let Some(at) = after[from..].find("--") {
+        let dashes = from + at;
+        let tail = &after[dashes + 2..];
+        if let Some(rest) = tail.strip_prefix('>') {
+            return rest;
+        }
+        if let Some(rest) = tail.strip_prefix("!>") {
+            return rest;
+        }
+        from = dashes + 1;
+    }
+    ""
 }
 
 fn in_select(stack: &[Element]) -> bool {
@@ -331,7 +347,7 @@ fn tag_name(s: &str) -> Option<(String, &str)> {
         return None;
     }
     let end = s
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == ':'))
+        .find(['\t', '\n', '\x0c', '\r', ' ', '/', '>'])
         .unwrap_or(s.len());
     Some((s[..end].to_ascii_lowercase(), &s[end..]))
 }

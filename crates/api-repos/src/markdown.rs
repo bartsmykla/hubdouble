@@ -100,7 +100,7 @@ fn filtered_tag(tag: &str) -> bool {
         name.get(..filtered.len())
             .is_some_and(|n| n.eq_ignore_ascii_case(filtered))
             && name.as_bytes().get(filtered.len()).is_some_and(|b| {
-                matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r' | b'>')
+                matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'>')
                     || name[filtered.len()..].starts_with("/>")
             })
     })
