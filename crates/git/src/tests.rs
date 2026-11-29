@@ -1538,6 +1538,29 @@ fn a_push_lists_only_the_new_commits_with_their_file_changes() {
 }
 
 #[test]
+fn a_push_by_a_deleted_account_names_the_ghost_user_as_its_pusher() {
+    // Given a push whose sender has no account any more
+    let fx = fixture();
+    let c1 = fx.commit("main", &[write("a.txt", "1")], "1");
+    let change = RefChange {
+        repo_id: REPO,
+        sender: 999_999,
+        name: "refs/heads/main".to_owned(),
+        old: None,
+        new: Some(c1),
+        forced: false,
+    };
+
+    // When its events render
+    let sent = events(&fx, &change);
+
+    // Then the push names the ghost user as its pusher
+    let (name, _, _, push) = &sent[0];
+    assert_eq!(*name, "push");
+    assert_eq!(push["pusher"], json!({"name": "ghost", "email": null}));
+}
+
+#[test]
 fn a_forced_push_a_delete_and_a_tag_carry_their_flags() {
     let fx = fixture();
     let c1 = fx.commit("main", &[write("a", "1")], "1");

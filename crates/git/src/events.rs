@@ -16,7 +16,7 @@ struct Scope {
     repo: Arc<Repo>,
     full_name: String,
     org_id: Option<i64>,
-    sender: Option<Arc<Account>>,
+    sender: Arc<Account>,
 }
 
 fn object(v: Value) -> Map<String, Value> {
@@ -63,7 +63,7 @@ fn scope(tx: &Tx, change: &RefChange) -> Option<Scope> {
     Some(Scope {
         full_name: format!("{}/{}", owner.login, repo.name),
         org_id: (owner.kind == AccountKind::Organization).then_some(owner.id),
-        sender: accounts.get(change.sender).cloned(),
+        sender: accounts.author(change.sender).clone(),
         repo,
     })
 }
@@ -177,10 +177,7 @@ pub(crate) fn push(tx: &Tx, odb: &Odb, change: &RefChange) -> Result<Option<Even
             short(after)
         ),
     };
-    let pusher = scope.sender.as_ref().map_or_else(
-        || json!({"name": scope.full_name, "email": null}),
-        |a| json!({"name": a.login, "email": a.email}),
-    );
+    let pusher = json!({"name": scope.sender.login, "email": scope.sender.email});
     Ok(Some(Event {
         name: "push",
         action: None,

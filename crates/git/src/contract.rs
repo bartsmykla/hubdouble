@@ -1081,12 +1081,13 @@ impl Git {
 
     /// Merges `head` (a branch, ref or commit ID) into the branch `base` with a web-flow signed
     /// merge commit whose first parent is base, then moves base through [`Git::update_ref`].
-    /// The author is the `sender` account and the committer is GitHub, at the clock's time.
+    /// The author is the `sender` account, or GitHub's ghost user when it was deleted, and the
+    /// committer is GitHub, at the clock's time.
     ///
     /// # Errors
     ///
     /// [`GitError::NothingToMerge`] when base already holds head, [`GitError::Conflict`] on a
-    /// conflict, [`GitError::NotFound`] when the sender account is missing.
+    /// conflict, [`GitError::NotFound`] when base, head or a commit is missing.
     pub fn merge(
         &self,
         tx: &mut TxMut<'_>,
