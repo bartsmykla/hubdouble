@@ -209,6 +209,24 @@ fn raw_html_keeps_only_the_elements_attributes_and_schemes_github_allows() {
         ),
         ("x <script\u{c}>z w", "<p>x</p>"),
         (
+            "<a href=https://example.com/>text</a>",
+            "<p><a href=\"https://example.com/\" rel=\"nofollow\">text</a></p>",
+        ),
+        ("<b/>hello</b>", "<p><b>hello</b></p>"),
+        ("foo<wbr>bar <b>x</b>", "<p>foo<wbr>bar <b>x</b></p>"),
+        (
+            "<div>\n<textarea/x><b>hi</b>&amp;</textarea/x>t\n</div>\n\nend",
+            "<div>\n&lt;b&gt;hi&lt;/b&gt;&amp;t\n</div>\n<p>end</p>",
+        ),
+        (
+            "<div>\n<xmp/x><b>hi</b>&amp;</xmp/x>t\n</div>\n\nend",
+            "<div>\n&lt;b&gt;hi&lt;/b&gt;&amp;amp;t\n</div>\n<p>end</p>",
+        ),
+        (
+            "<div>\nk<plaintext/x><b>hi</b>\n</div>\n\nend",
+            "<div>\nk&lt;b&gt;hi&lt;/b&gt;\n&lt;/div&gt;\n&lt;p&gt;end&lt;/p&gt;</div>",
+        ),
+        (
             "<p onclick=\"alert(1)\" class=\"x\" style=\"color: red\">t</p>",
             "<p>t</p>",
         ),

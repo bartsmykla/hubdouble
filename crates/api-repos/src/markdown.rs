@@ -198,7 +198,7 @@ fn drop_comments(nodes: &mut Vec<Node>) {
     while let Some(node) = rest.next() {
         match node {
             Node::Comment => {
-                if blank(out.last()) && blank(rest.peek()) {
+                if blank(rest.peek()) && blank(out.last()) {
                     rest.next();
                     if let Some(Node::Text(t)) = out.last_mut() {
                         " ".clone_into(t);

@@ -52,11 +52,22 @@ fn collect_text(nodes: &[Node], out: &mut String) {
     }
 }
 
-const VOID: [&str; 14] = [
-    "area", "base", "basefont", "br", "col", "embed", "frame", "hr", "img", "input", "isindex",
-    "link", "meta", "param",
+const VOID: [&str; 19] = [
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
+    "isindex", "keygen", "link", "meta", "param", "source", "track", "wbr",
 ];
-const RAW_TEXT: [&str; 2] = ["script", "style"];
+const RAW_TEXT: [&str; 9] = [
+    "script",
+    "style",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+    "plaintext",
+    "title",
+    "textarea",
+];
+const ESCAPABLE_RAW_TEXT: [&str; 2] = ["title", "textarea"];
 const CLOSES_P: [&str; 25] = [
     "address",
     "blockquote",
@@ -175,7 +186,7 @@ pub(super) fn parse(html: &str) -> Vec<Node> {
                 close(&mut stack, &name);
             }
             rest = after;
-        } else if let Some((element, self_closed, after)) = start_tag(rest) {
+        } else if let Some((element, after)) = start_tag(rest) {
             rest = after;
             if in_select(&stack) {
                 match element.name.as_str() {
@@ -198,7 +209,7 @@ pub(super) fn parse(html: &str) -> Vec<Node> {
                     }
                 }
             }
-            open(&mut stack, element, self_closed, &mut rest);
+            open(&mut stack, element, &mut rest);
         } else {
             let skip = usize::from(rest.starts_with('<'));
             let end = rest[skip..].find('<').map_or(rest.len(), |at| at + skip);
@@ -251,7 +262,7 @@ fn raw_text_end(rest: &str, name: &str) -> usize {
     rest.len()
 }
 
-fn open(stack: &mut Vec<Element>, element: Element, self_closed: bool, rest: &mut &str) {
+fn open(stack: &mut Vec<Element>, element: Element, rest: &mut &str) {
     if stack.len() > MAX_OPEN {
         *rest = "";
         return;
@@ -284,10 +295,19 @@ fn open(stack: &mut Vec<Element>, element: Element, self_closed: bool, rest: &mu
         }
     }
     if RAW_TEXT.contains(&name.as_str()) {
-        let end = raw_text_end(rest, &name);
+        let end = if name == "plaintext" {
+            rest.len()
+        } else {
+            raw_text_end(rest, &name)
+        };
         let mut element = element;
         if end > 0 {
-            element.children.push(Node::Text(rest[..end].to_owned()));
+            let text = if ESCAPABLE_RAW_TEXT.contains(&name.as_str()) {
+                decode(&rest[..end])
+            } else {
+                rest[..end].to_owned()
+            };
+            element.children.push(Node::Text(text));
         }
         *rest = rest[end..].find('>').map_or("", |at| &rest[end + at + 1..]);
         if let Some(parent) = stack.last_mut() {
@@ -295,7 +315,7 @@ fn open(stack: &mut Vec<Element>, element: Element, self_closed: bool, rest: &mu
         }
         return;
     }
-    if self_closed || VOID.contains(&name.as_str()) {
+    if VOID.contains(&name.as_str()) {
         if let Some(parent) = stack.last_mut() {
             parent.children.push(Node::Element(element));
         }
@@ -358,7 +378,7 @@ fn end_tag(s: &str) -> Option<(String, &str)> {
     Some((name, &after[end..]))
 }
 
-fn start_tag(s: &str) -> Option<(Element, bool, &str)> {
+fn start_tag(s: &str) -> Option<(Element, &str)> {
     let (name, mut rest) = tag_name(s.strip_prefix('<')?)?;
     let mut attrs: Vec<(String, String)> = Vec::new();
     let mut seen = HashSet::new();
@@ -368,16 +388,12 @@ fn start_tag(s: &str) -> Option<(Element, bool, &str)> {
             break;
         }
         if let Some(after) = rest.strip_prefix('>') {
-            let self_closed = s[..s.len() - after.len() - 1]
-                .trim_end_matches(|c: char| c.is_ascii_whitespace())
-                .ends_with('/');
             return Some((
                 Element {
                     name,
                     attrs,
                     children: Vec::new(),
                 },
-                self_closed,
                 after,
             ));
         }
@@ -413,7 +429,6 @@ fn start_tag(s: &str) -> Option<(Element, bool, &str)> {
             attrs,
             children: Vec::new(),
         },
-        false,
         rest,
     ))
 }
