@@ -1,6 +1,7 @@
 use super::dom::{Element, Node};
 
-const ELEMENTS: [&str; 62] = [
+const USER_CONTENT: &str = "user-content-";
+const ELEMENTS: [&str; 61] = [
     "h1",
     "h2",
     "h3",
@@ -59,7 +60,6 @@ const ELEMENTS: [&str; 62] = [
     "cite",
     "dfn",
     "mark",
-    "small",
     "span",
     "time",
     "wbr",
@@ -157,6 +157,7 @@ fn element_attr(element: &str, attr: &str) -> bool {
         "src" | "longdesc" => element == "img",
         "cite" => matches!(element, "blockquote" | "del" | "ins" | "q"),
         "itemscope" | "itemtype" => element == "div",
+        "id" => true,
         _ => ANY_ELEMENT_ATTRS.contains(&attr),
     }
 }
@@ -183,7 +184,8 @@ fn allowed_url(attr: &str, url: &str) -> bool {
 }
 
 /// Removes what GitHub's sanitizer removes: elements outside its list keep their content, a
-/// `script` loses it too, and attributes outside its list or with a link scheme it refuses go.
+/// `script` loses it too, and attributes outside its list or with a link scheme it refuses go. An
+/// `id` or `name` that stays starts with `user-content-`.
 pub(super) fn clean(nodes: &mut Vec<Node>) {
     let mut out = Vec::with_capacity(nodes.len());
     for node in std::mem::take(nodes) {
@@ -198,6 +200,11 @@ pub(super) fn clean(nodes: &mut Vec<Node>) {
                     let name = e.name.clone();
                     e.attrs
                         .retain(|(k, v)| element_attr(&name, k) && allowed_url(k, v));
+                    for (k, v) in &mut e.attrs {
+                        if matches!(k.as_str(), "id" | "name") && !v.starts_with(USER_CONTENT) {
+                            v.insert_str(0, USER_CONTENT);
+                        }
+                    }
                     out.push(Node::Element(e));
                 } else {
                     out.extend(e.children);

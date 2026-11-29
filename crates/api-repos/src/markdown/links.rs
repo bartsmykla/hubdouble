@@ -1,16 +1,21 @@
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use super::dom::{Element, Node};
 use super::sanitize::{element, merge_text, scheme};
 use super::{Lookup, Place};
 
 const SKIPPED_PARENTS: [&str; 5] = ["pre", "code", "a", "style", "script"];
+const LOGIN_MAX: usize = 39;
+const REPO_MAX: usize = 100;
 const SNIPPET: &str = "snippet-clipboard-content notranslate position-relative overflow-auto";
 const HIGHLIGHT_TAIL: &str = " notranslate position-relative overflow-auto";
-const SCOPES: [(&str, &str); 4] = [
-    ("source.shell", "bash sh shell zsh console shellsession"),
-    ("source.powershell", "powershell ps1 pwsh posh"),
-    ("source.nix", "nix nixos"),
-    ("source.json", "json geojson jsonl"),
-];
+static LANGUAGES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
+    include_str!("languages.tsv")
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .collect()
+});
 
 const ALERTS: [(&str, &str, &str); 5] = [
     ("note", "Note", "info"),
@@ -92,11 +97,15 @@ fn alert(mut quote: Element) -> Node {
 }
 
 fn scope(lang: &str) -> Option<&'static str> {
-    let lang = lang.to_ascii_lowercase();
-    SCOPES
-        .iter()
-        .find(|(_, names)| names.split(' ').any(|n| n == lang))
-        .map(|(scope, _)| *scope)
+    let lang = lang.to_lowercase();
+    LANGUAGES
+        .get(lang.as_str())
+        .or_else(|| {
+            lang.split(',')
+                .next()
+                .and_then(|first| LANGUAGES.get(first))
+        })
+        .copied()
 }
 
 struct Linker<'a, L> {
@@ -120,11 +129,28 @@ enum Reference {
         repo: String,
         range: String,
     },
+    Advisory(String),
     Account(String),
+}
+
+fn advisory_id(s: &str) -> bool {
+    s.strip_prefix("GHSA-").is_some_and(|rest| {
+        let parts: Vec<&str> = rest.split('-').collect();
+        parts.len() == 3
+            && parts.iter().all(|p| {
+                p.len() == 4
+                    && p.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
+    })
 }
 
 fn word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn ends_word(rest: &str) -> bool {
+    rest.chars().next().is_none_or(|c| !word(c))
 }
 
 fn name_char(c: char) -> bool {
@@ -133,6 +159,13 @@ fn name_char(c: char) -> bool {
 
 fn hex(s: &str) -> bool {
     s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn run(s: &str, max: usize, keep: impl Fn(char) -> bool) -> Option<usize> {
+    match s.char_indices().take(max + 1).find(|(_, c)| !keep(*c)) {
+        Some((at, _)) => Some(at),
+        None => s.chars().nth(max).is_none().then_some(s.len()),
+    }
 }
 
 fn login_len(s: &str) -> usize {
@@ -152,10 +185,43 @@ impl<L: Lookup> Linker<'_, L> {
         owner.eq_ignore_ascii_case(self.place.owner) && repo.eq_ignore_ascii_case(self.place.repo)
     }
 
+    fn current(&self, owner: &str, repo: &str) -> (String, String) {
+        self.lookup
+            .renamed(owner, repo)
+            .unwrap_or_else(|| (owner.to_owned(), repo.to_owned()))
+    }
+
     fn reference(&self, href: &str) -> Option<Reference> {
         let path = href.strip_prefix(self.place.web)?.strip_prefix('/')?;
         let parts: Vec<&str> = path.split('/').collect();
-        match parts.as_slice() {
+        let reference = self.written_reference(&parts)?;
+        Some(match reference {
+            Reference::Issue {
+                owner,
+                repo,
+                number,
+            } => {
+                let (owner, repo) = self.current(&owner, &repo);
+                Reference::Issue {
+                    owner,
+                    repo,
+                    number,
+                }
+            }
+            Reference::Commit { owner, repo, sha } => {
+                let (owner, repo) = self.current(&owner, &repo);
+                Reference::Commit { owner, repo, sha }
+            }
+            Reference::Compare { owner, repo, range } => {
+                let (owner, repo) = self.current(&owner, &repo);
+                Reference::Compare { owner, repo, range }
+            }
+            other => other,
+        })
+    }
+
+    fn written_reference(&self, parts: &[&str]) -> Option<Reference> {
+        match parts {
             [login] if !login.is_empty() && login_len(login) == login.len() => {
                 Some(Reference::Account((*login).to_owned()))
             }
@@ -171,11 +237,19 @@ impl<L: Lookup> Linker<'_, L> {
                     sha: (*sha).to_owned(),
                 })
             }
-            [owner, repo, "compare", range] if range.contains("...") => Some(Reference::Compare {
-                owner: (*owner).to_owned(),
-                repo: (*repo).to_owned(),
-                range: (*range).to_owned(),
-            }),
+            [owner, repo, "security", "advisories", id]
+                if advisory_id(id) && self.same_repo(owner, repo) =>
+            {
+                Some(Reference::Advisory((*id).to_owned()))
+            }
+            [owner, repo, "compare", range @ ..] => {
+                let range = range.join("/");
+                (range.contains("...") && !range.contains('@')).then(|| Reference::Compare {
+                    owner: (*owner).to_owned(),
+                    repo: (*repo).to_owned(),
+                    range,
+                })
+            }
             _ => None,
         }
     }
@@ -267,7 +341,18 @@ impl<L: Lookup> Linker<'_, L> {
         if !qualifier.is_empty() {
             children.push(Node::Text(qualifier));
         }
-        children.push(element("tt", &[], vec![Node::Text(range.to_owned())]));
+        let short = |side: &str| -> String {
+            if (7..=40).contains(&side.len()) && hex(side) {
+                side[..7].to_owned()
+            } else {
+                side.to_owned()
+            }
+        };
+        let text = match range.split_once("...") {
+            Some((base, head)) => format!("{}...{}", short(base), short(head)),
+            None => range.to_owned(),
+        };
+        children.push(element("tt", &[], vec![Node::Text(text)]));
         element("a", &[("class", "commit-link"), ("href", href)], children)
     }
 
@@ -326,8 +411,14 @@ impl<L: Lookup> Linker<'_, L> {
                 self.commit_link(&owner, &repo, &sha)
             }
             Some(Reference::Compare { owner, repo, range }) if autolink => {
+                let href = format!("{}/{owner}/{repo}/compare/{range}", self.place.web);
                 self.compare_link(&owner, &repo, &range, &href)
             }
+            Some(Reference::Advisory(id)) if autolink => element(
+                "a",
+                &[("title", &id), ("href", &href)],
+                vec![Node::Text(id.clone())],
+            ),
             Some(Reference::Account(login))
                 if !autolink && self.lookup.account(&login).is_some() =>
             {
@@ -378,14 +469,18 @@ impl<L: Lookup> Linker<'_, L> {
     }
 
     fn own_image(&self, src: &str) -> bool {
-        let path = match scheme(src) {
-            Some(_) => src.split_once("//").map_or("", |(_, rest)| rest),
-            None => return true,
-        };
-        let path = path.split(['?', '#']).next().unwrap_or_default();
-        path.split('/')
-            .skip(1)
-            .any(|s| s.eq_ignore_ascii_case(self.place.repo))
+        if scheme(src).is_none() {
+            return true;
+        }
+        let src = src.to_ascii_lowercase();
+        let rest = src.split_once("//").map_or("", |(_, rest)| rest);
+        let rest = rest.split(['?', '#']).next().unwrap_or_default();
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        let host = host.split(':').next().unwrap_or_default();
+        host == "github.com"
+            || host.ends_with(".githubusercontent.com")
+            || path.contains(&self.place.repo.to_ascii_lowercase())
     }
 
     fn image(&self, mut img: Element, in_link: bool) -> Option<Node> {
@@ -508,7 +603,6 @@ impl<L: Lookup> Linker<'_, L> {
     }
 
     fn reference_at(&self, s: &str, before: Option<char>) -> Option<(usize, Node)> {
-        let ends_word = |rest: &str| rest.chars().next().is_none_or(|c| !word(c));
         if let Some(rest) = s.strip_prefix('@') {
             let len = login_len(rest);
             let after = &rest[len..];
@@ -537,13 +631,17 @@ impl<L: Lookup> Linker<'_, L> {
             let node = self.issue_text(self.place.owner, self.place.repo, number)?;
             return Some((len + 1, node));
         }
-        let name = s.find(|c: char| !name_char(c)).unwrap_or(s.len());
+        let Some(name) = run(s, LOGIN_MAX, name_char) else {
+            return self.bare_commit(s, before);
+        };
         if name == 0 {
             return None;
         }
         let (owner, repo, rest) = match s[name..].strip_prefix('/') {
             Some(after) => {
-                let len = after.find(|c: char| !name_char(c)).unwrap_or(after.len());
+                let Some(len) = run(after, REPO_MAX, name_char) else {
+                    return self.bare_commit(s, before);
+                };
                 (&s[..name], &after[..len], &after[len..])
             }
             None => (&s[..name], "", &s[name..]),
@@ -556,7 +654,8 @@ impl<L: Lookup> Linker<'_, L> {
                 return None;
             }
             let number = digits[..len].parse().ok()?;
-            let node = self.issue_text(owner, repo, number)?;
+            let (owner, repo) = self.current(owner, repo);
+            let node = self.issue_text(&owner, &repo, number)?;
             return Some((s.len() - digits.len() + len, node));
         }
         if let Some(sha) = rest.strip_prefix('@') {
@@ -571,12 +670,17 @@ impl<L: Lookup> Linker<'_, L> {
             if !(7..=40).contains(&len) || !ends_word(&sha[len..]) || !hex(&sha[..len]) {
                 return None;
             }
-            let full = self.lookup.commit(owner, repo, &sha[..len])?;
+            let (owner, repo) = self.current(owner, repo);
+            let full = self.lookup.commit(&owner, &repo, &sha[..len])?;
             return Some((
                 s.len() - sha.len() + len,
-                self.commit_link(owner, repo, &full),
+                self.commit_link(&owner, &repo, &full),
             ));
         }
+        self.bare_commit(s, before)
+    }
+
+    fn bare_commit(&self, s: &str, before: Option<char>) -> Option<(usize, Node)> {
         let len = s.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(s.len());
         let opens = before.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{'));
         if !opens || !(7..=40).contains(&len) || !hex(&s[..len]) || !ends_word(&s[len..]) {

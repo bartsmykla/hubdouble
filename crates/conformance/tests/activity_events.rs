@@ -654,6 +654,52 @@ async fn a_private_event_shows_only_to_a_token_that_still_reaches_its_repository
     }
 }
 
+async fn publish(server: &TestServer, repo: &str, body: &str) {
+    let published = server
+        .admin(
+            Method::POST,
+            "release",
+            Some(
+                &json!({"repository": format!("acme/{repo}"), "tag_name": "v2.0.0",
+                         "name": "Two", "body": body, "author": "alice"}),
+            ),
+        )
+        .await;
+    assert!(published.status.is_success(), "{:?}", published.body);
+}
+
+async fn release_in_feed(client: &GoGithub, repo: &str) -> Value {
+    feed(client, &format!("repos/acme/{repo}/events"))
+        .await
+        .iter()
+        .find(|e| e["type"] == "ReleaseEvent")
+        .map_or_else(Value::default, |e| e["payload"]["release"].clone())
+}
+
+async fn open_issue(client: &GoGithub, repo: &str) -> Value {
+    ok(
+        &client
+            .post(
+                &format!("repos/acme/{repo}/issues"),
+                &json!({"title": "Track it"}),
+            )
+            .await,
+        repo,
+    )
+}
+
+fn issue_link(repo: &str, issue: &Value) -> String {
+    let url = &issue["html_url"];
+    let number = &issue["number"];
+    format!(
+        "<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" \
+         data-id=\"{}\" data-permission-text=\"Title is private\" data-url={url} \
+         data-hovercard-type=\"issue\" data-hovercard-url=\"/acme/{repo}/issues/{number}/hovercard\" \
+         href={url}>#{number}</a>",
+        issue["id"]
+    )
+}
+
 #[tokio::test]
 async fn a_published_release_has_a_short_description_in_the_feed_and_none_in_its_webhook() {
     // Given an app that watches releases in acme, and an issue alice opened in the public
@@ -676,49 +722,21 @@ async fn a_published_release_has_a_short_description_in_the_feed_and_none_in_its
         .start()
         .await;
     let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
-    let issue = ok(
-        &alice
-            .post("repos/acme/public/issues", &json!({"title": "Track it"}))
-            .await,
-        "issue",
-    );
-    let number = issue["number"].as_i64().unwrap_or_default();
-    let issue_url = issue["html_url"].as_str().unwrap_or_default().to_owned();
-    let web = issue_url
-        .strip_suffix(&format!("/acme/public/issues/{number}"))
-        .unwrap_or_default()
-        .to_owned();
+    let issue = open_issue(&alice, "public").await;
+    let web = server.base.clone();
 
     // When an admin publishes a release whose notes name the issue and alice around a comment
-    let body = format!("Fixes #{number} for @alice.\n\n<!-- generated -->\n\n**Bold**  note");
-    let published = server
-        .admin(
-            Method::POST,
-            "release",
-            Some(
-                &json!({"repository": "acme/public", "tag_name": "v2.0.0", "name": "Two",
-                         "body": body, "author": "alice"}),
-            ),
-        )
-        .await;
+    let body = format!(
+        "Fixes #{} for @alice.\n\n<!-- generated -->\n\n**Bold**  note",
+        issue["number"]
+    );
+    publish(&server, "public", &body).await;
     let drained = server.admin(Method::POST, "hooks/drain", None).await;
     let deliveries = server.receiver.received().await;
-    let events = feed(&alice, "repos/acme/public/events").await;
+    let in_feed = release_in_feed(&alice, "public").await;
 
     // Then the feed's release has GitHub's short description and the webhook's release has none
-    assert!(published.status.is_success(), "{:?}", published.body);
     assert!(drained.status.is_success(), "{:?}", drained.body);
-    let in_feed = events
-        .iter()
-        .find(|e| e["type"] == "ReleaseEvent")
-        .map_or_else(Value::default, |e| e["payload"]["release"].clone());
-    let issue_link = format!(
-        "<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" \
-         data-id=\"{}\" data-permission-text=\"Title is private\" data-url=\"{issue_url}\" \
-         data-hovercard-type=\"issue\" data-hovercard-url=\"/acme/public/issues/{number}/hovercard\" \
-         href=\"{issue_url}\">#{number}</a>",
-        issue["id"]
-    );
     let mention = format!(
         "<a class=\"user-mention notranslate\" data-hovercard-type=\"user\" \
          data-hovercard-url=\"/users/alice/hovercard\" data-octo-click=\"hovercard-link-click\" \
@@ -727,7 +745,8 @@ async fn a_published_release_has_a_short_description_in_the_feed_and_none_in_its
     assert_eq!(
         in_feed["short_description_html"],
         json!(format!(
-            "<p>Fixes {issue_link} for {mention}.</p> <p><strong>Bold</strong> note</p>"
+            "<p>Fixes {} for {mention}.</p> <p><strong>Bold</strong> note</p>",
+            issue_link("public", &issue)
         ))
     );
     assert_eq!(in_feed["is_short_description_html_truncated"], json!(false));
@@ -738,6 +757,67 @@ async fn a_published_release_has_a_short_description_in_the_feed_and_none_in_its
     assert_eq!(webhook["tag_name"], json!("v2.0.0"));
     assert_eq!(webhook.get("short_description_html"), None);
     assert_eq!(webhook.get("is_short_description_html_truncated"), None);
+}
+
+#[tokio::test]
+async fn a_release_links_an_issue_of_a_private_repository_only_in_that_repository() {
+    // Given an issue alice opened in acme's private repository
+    let server = start().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let issue = open_issue(&alice, "private").await;
+    let number = &issue["number"];
+
+    // When an admin publishes a public release and a private release that both name the issue
+    publish(&server, "public", &format!("Fixes acme/private#{number}")).await;
+    publish(&server, "private", &format!("Fixes #{number}")).await;
+    let public = release_in_feed(&alice, "public").await;
+    let private = release_in_feed(&alice, "private").await;
+
+    // Then only the private release links it
+    assert_eq!(
+        public["short_description_html"],
+        json!(format!("<p>Fixes acme/private#{number}</p>"))
+    );
+    assert_eq!(
+        private["short_description_html"],
+        json!(format!("<p>Fixes {}</p>", issue_link("private", &issue)))
+    );
+}
+
+#[tokio::test]
+async fn a_release_that_names_a_renamed_repository_links_it_by_its_current_name() {
+    // Given acme's public repository renamed to tools
+    let server = start().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    ok(
+        &server
+            .admin(
+                Method::PATCH,
+                "repos/acme/public",
+                Some(&json!({"name": "tools"})),
+            )
+            .await,
+        "rename",
+    );
+
+    // When an admin publishes a release whose notes compare tags under the old name
+    let web = server.base.clone();
+    publish(
+        &server,
+        "tools",
+        &format!("{web}/acme/public/compare/v1...v2"),
+    )
+    .await;
+    let release = release_in_feed(&alice, "tools").await;
+
+    // Then the feed's release links the comparison under the current name
+    assert_eq!(
+        release["short_description_html"],
+        json!(format!(
+            "<p><a class=\"commit-link\" href=\"{web}/acme/tools/compare/v1...v2\">\
+             <tt>v1...v2</tt></a></p>"
+        ))
+    );
 }
 
 #[tokio::test]

@@ -1,3 +1,7 @@
+use std::collections::HashSet;
+
+const MAX_OPEN: usize = 255;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Node {
     Element(Element),
@@ -149,8 +153,9 @@ fn known_inline(name: &str) -> bool {
 }
 
 /// The HTML `html` parsed into nodes the way an HTML parser recovers: unknown entities stay
-/// literal, an end tag closes up to its open element or is ignored, and open elements close at
-/// the end.
+/// literal, an end tag closes up to its open element or is ignored, open elements close at the
+/// end, and a start tag inside 255 open elements ends the parse there, as libxml2 halts when
+/// more than 256 nodes, its `html` and `body` included, would be open.
 pub(super) fn parse(html: &str) -> Vec<Node> {
     let mut stack = vec![Element::new("", &[], Vec::new())];
     let mut rest = html;
@@ -208,7 +213,26 @@ fn in_select(stack: &[Element]) -> bool {
     stack.iter().any(|e| e.name == "select")
 }
 
+fn raw_text_end(rest: &str, name: &str) -> usize {
+    let mut from = 0;
+    while let Some(at) = rest[from..].find("</") {
+        let tag = from + at + 2;
+        if rest
+            .get(tag..tag + name.len())
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        {
+            return tag - 2;
+        }
+        from = tag;
+    }
+    rest.len()
+}
+
 fn open(stack: &mut Vec<Element>, element: Element, self_closed: bool, rest: &mut &str) {
+    if stack.len() > MAX_OPEN {
+        *rest = "";
+        return;
+    }
     let name = element.name.clone();
     if CLOSES_P.contains(&name.as_str()) && stack.last().is_some_and(|e| e.name == "p") {
         pop(stack);
@@ -237,9 +261,7 @@ fn open(stack: &mut Vec<Element>, element: Element, self_closed: bool, rest: &mu
         }
     }
     if RAW_TEXT.contains(&name.as_str()) {
-        let closing = format!("</{name}");
-        let lower = rest.to_ascii_lowercase();
-        let end = lower.find(&closing).unwrap_or(rest.len());
+        let end = raw_text_end(rest, &name);
         let mut element = element;
         if end > 0 {
             element.children.push(Node::Text(rest[..end].to_owned()));
@@ -255,6 +277,9 @@ fn open(stack: &mut Vec<Element>, element: Element, self_closed: bool, rest: &mu
             parent.children.push(Node::Element(element));
         }
         return;
+    }
+    if name == "tr" && stack.last().is_some_and(|e| e.name == "table") {
+        stack.push(Element::new("tbody", &[], Vec::new()));
     }
     stack.push(element);
     if name == "pre"
@@ -313,6 +338,7 @@ fn end_tag(s: &str) -> Option<(String, &str)> {
 fn start_tag(s: &str) -> Option<(Element, bool, &str)> {
     let (name, mut rest) = tag_name(s.strip_prefix('<')?)?;
     let mut attrs: Vec<(String, String)> = Vec::new();
+    let mut seen = HashSet::new();
     loop {
         rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
         if rest.is_empty() {
@@ -354,7 +380,7 @@ fn start_tag(s: &str) -> Option<(Element, bool, &str)> {
             value = decode(raw);
             rest = after;
         }
-        if !attrs.iter().any(|(k, _)| *k == key) {
+        if seen.insert(key.clone()) {
             attrs.push((key, value));
         }
     }
@@ -568,7 +594,7 @@ fn escape_text(out: &mut String, text: &str) {
 
 fn escape_uri(out: &mut String, value: &str) {
     for b in value.trim_start_matches([' ', '\t', '\n', '\r']).bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.!~*'()@/:=?;#%&,+<>".contains(&b) {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()\"#$%&+,/:;<=>?@[\\]^`{|}".contains(&b) {
             out.push(char::from(b));
         } else {
             out.push('%');
@@ -647,7 +673,7 @@ fn write_element(out: &mut String, e: &Element) {
         write_attr(out, &e.name, k, v);
     }
     out.push('>');
-    if VOID.contains(&e.name.as_str()) {
+    if VOID.contains(&e.name.as_str()) || (e.name == "li" && e.children.is_empty()) {
         return;
     }
     let formats = known_block(&e.name) && !e.name.starts_with('p') && e.children.len() > 1;

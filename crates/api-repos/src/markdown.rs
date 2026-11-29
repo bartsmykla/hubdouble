@@ -35,6 +35,9 @@ pub(crate) trait Lookup {
     /// The repository whose issues a `#N` written in `owner/repo` names when `owner/repo` has no
     /// issue `N`: the parent of a fork with issues turned off, else none.
     fn issue_home(&self, owner: &str, repo: &str) -> Option<(String, String)>;
+    /// The current owner and name of the repository that was `owner/repo` before a rename or a
+    /// transfer, else none.
+    fn renamed(&self, owner: &str, repo: &str) -> Option<(String, String)>;
 }
 
 fn options() -> Options<'static> {
@@ -153,7 +156,14 @@ fn squeeze_text(text: &str, collapse: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text
         .chars()
-        .filter(|c| *c >= ' ' || matches!(c, '\t' | '\n' | '\r'))
+        .filter(|c| *c >= ' ' || matches!(c, '\t' | '\n' | '\r' | '\u{b}'))
+        .map(|c| {
+            if c == '\u{b}' {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
         .peekable();
     while let Some(c) = chars.next() {
         if collapse
@@ -185,7 +195,8 @@ fn squeeze(nodes: &mut [Node], in_pre: bool) {
 /// GitHub's `short_description_html` of a release body at `place` and whether it was cut: the
 /// body rendered as GitHub Flavored Markdown, sanitized, with comments gone and runs of
 /// whitespace outside code blocks made one space, linked as GitHub links mentions, issues,
-/// commits and comparisons, without the repository's own images, kept whole while its text, the
+/// commits, comparisons and advisories, without images that GitHub hosts or whose path holds the
+/// repository's name, kept whole while its text, the
 /// line breaks between elements included, is at most 200 characters, else cut at the text that
 /// passes 197 with `…` and nothing after the 200th character, and written as libxml2 formats
 /// HTML.

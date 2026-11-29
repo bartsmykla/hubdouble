@@ -12,7 +12,9 @@ use hubdouble_model::{
 };
 use hubdouble_render::{self as render, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Page, PageLimit, Reply};
-use hubdouble_store::{Accounts, Blob, Blobs, Issues, ReleaseAssets, Releases, Repos, Tx, TxMut};
+use hubdouble_store::{
+    Accounts, Blob, Blobs, Issues, ReleaseAssets, Releases, RepoRedirects, Repos, Tx, TxMut,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -104,6 +106,14 @@ impl Lookup for References<'_> {
         let repos = self.tx.table::<Repos>();
         self.repo(owner, repo)
             .is_some_and(|r| repos.root(r.id) == repos.root(self.repo.id))
+    }
+
+    fn renamed(&self, owner: &str, repo: &str) -> Option<(String, String)> {
+        let id = self.tx.table::<RepoRedirects>().get(owner, repo)?;
+        let repo = self.tx.table::<Repos>().get(id)?;
+        let owner = self.tx.table::<Accounts>().get(repo.owner_id)?;
+        let repo = self.repo(&owner.login, &repo.name)?;
+        Some((owner.login.clone(), repo.name.clone()))
     }
 
     fn issue_home(&self, owner: &str, repo: &str) -> Option<(String, String)> {

@@ -45,6 +45,10 @@ impl Lookup for Fixed {
     fn issue_home(&self, owner: &str, repo: &str) -> Option<(String, String)> {
         ((owner, repo) == ("fork", "tool")).then(|| ("upstream".to_owned(), "tool".to_owned()))
     }
+
+    fn renamed(&self, owner: &str, repo: &str) -> Option<(String, String)> {
+        ((owner, repo) == ("acme", "old")).then(|| ("upstream".to_owned(), "tool".to_owned()))
+    }
 }
 
 fn place<'a>(owner: &'a str, repo: &'a str) -> Place<'a> {
@@ -140,6 +144,7 @@ fn comments_leave_a_space_between_blocks_and_their_line_break_at_either_end() {
 
 #[test]
 fn whitespace_runs_collapse_outside_code_blocks_and_control_characters_go() {
+    assert_eq!(html("v\u{b}2.0.0"), "<p>v\u{fffd}2.0.0</p>");
     assert_eq!(
         html("a  b\u{c}c\n\n```\nx  y\n```"),
         "<p>a bc</p>\n<div class=\"snippet-clipboard-content notranslate position-relative \
@@ -156,11 +161,51 @@ fn code_blocks_take_githubs_highlight_or_plain_form_by_language() {
          overflow-auto\" data-snippet-clipboard-copy-content=\"ls\"><pre>ls</pre></div>"
     );
     assert_eq!(
+        html("```jsonc\n{}\n```"),
+        "<div class=\"highlight highlight-source-json-comments notranslate position-relative \
+         overflow-auto\" data-snippet-clipboard-copy-content=\"{}\"><pre>{}</pre></div>"
+    );
+    assert_eq!(
         html("```text\nhi\n```"),
         "<div class=\"snippet-clipboard-content notranslate position-relative overflow-auto\" \
          data-snippet-clipboard-copy-content=\"hi\"><pre lang=\"text\" class=\"notranslate\">\
          <code>hi\n</code></pre></div>"
     );
+}
+
+#[test]
+fn raw_html_keeps_only_the_elements_attributes_and_schemes_github_allows() {
+    let cases = [
+        ("a <script>alert(1)</script> b", "<p>a b</p>"),
+        (
+            "<p onclick=\"alert(1)\" class=\"x\" style=\"color: red\">t</p>",
+            "<p>t</p>",
+        ),
+        ("<marquee>t</marquee>", "<p>t</p>"),
+        ("## <small>1.0.0</small>", "<h2>1.0.0</h2>"),
+        (
+            "<h2 id=\"install\">t</h2>\n\n<h2 id=\"user-content-run\">r</h2>",
+            "<h2 id=\"user-content-install\">t</h2>\n<h2 id=\"user-content-run\">r</h2>",
+        ),
+        (
+            "<table>\n<tr>\n<td>x</td>\n</tr>\n</table>",
+            "<table>\n<tbody><tr>\n<td>x</td>\n</tr></tbody>\n</table>",
+        ),
+        ("- a\n-\n", "<ul>\n<li>a</li>\n<li>\n</ul>"),
+        ("<a href=\"javascript:alert(1)\">t</a>", "<p><a>t</a></p>"),
+        (
+            "<a href=\"java&#x09;script:alert(1)\">t</a>",
+            "<p><a>t</a></p>",
+        ),
+        ("<a href=\"data:text/html,x\">t</a>", "<p><a>t</a></p>"),
+        (
+            "<a href=\"https://example.test\" onmouseover=\"alert(1)\">t</a>",
+            "<p><a href=\"https://example.test\" rel=\"nofollow\">t</a></p>",
+        ),
+    ];
+    for (body, expected) in cases {
+        assert_eq!(html(body), expected, "{body}");
+    }
 }
 
 #[test]
@@ -184,6 +229,13 @@ fn images_of_the_repository_go_with_their_link_and_others_open_in_a_new_tab() {
         html("[![ci](https://img.shields.io/badge/acme/public)](https://ci.test)"),
         "<p></p>"
     );
+    for src in [
+        "https://raw.githubusercontent.com/acme/website/main/card.png",
+        "https://github.com/user-attachments/assets/0e39eac6",
+        "https://cdn.test/svg/public-setup.svg",
+    ] {
+        assert_eq!(html(&format!("![card]({src})")), "<p></p>", "{src}");
+    }
     assert_eq!(html("[](#top) x"), "<p> x</p>");
     assert_eq!(
         html("![badge](https://img.shields.io/badge/ok-green)"),
@@ -232,6 +284,48 @@ fn mentions_issues_and_commits_link_as_github_links_them() {
         html(compare),
         format!("<p><a class=\"commit-link\" href=\"{compare}\"><tt>v1...v2</tt></a></p>")
     );
+    let tagged = "https://github.com/acme/public/compare/ui@1.0.0...cli@1.1.0";
+    assert_eq!(
+        html(tagged),
+        format!("<p><a href=\"{tagged}\">{tagged}</a></p>")
+    );
+    for (range, text) in [
+        ("fb24b4cae8a1...de5cb390f8a0", "fb24b4c...de5cb39"),
+        ("20261126...20261127", "2026112...2026112"),
+        (
+            "sdk/router/v1.0...sdk/router/v1.1",
+            "sdk/router/v1.0...sdk/router/v1.1",
+        ),
+    ] {
+        let url = format!("{WEB}/acme/public/compare/{range}");
+        assert_eq!(
+            html(&url),
+            format!("<p><a class=\"commit-link\" href=\"{url}\"><tt>{text}</tt></a></p>")
+        );
+    }
+    assert_eq!(
+        html("https://github.com/acme/old/compare/v1...v2"),
+        format!(
+            "<p><a class=\"commit-link\" href=\"{WEB}/upstream/tool/compare/v1...v2\">\
+             upstream/tool@<tt>v1...v2</tt></a></p>"
+        )
+    );
+    let advisory = format!("{WEB}/acme/public/security/advisories/GHSA-h95j-g597-frvp");
+    assert_eq!(
+        html(&advisory),
+        format!(
+            "<p><a title=\"GHSA-h95j-g597-frvp\" href=\"{advisory}\">GHSA-h95j-g597-frvp</a></p>"
+        )
+    );
+}
+
+#[test]
+fn html_deeper_than_libxml2_allows_ends_where_the_limit_is_reached() {
+    let body = format!("{}x", "<div>".repeat(10_000));
+    assert_eq!(
+        html(&body),
+        format!("{}{}", "<div>".repeat(255), "</div>".repeat(255))
+    );
 }
 
 #[test]
@@ -249,9 +343,13 @@ fn a_fork_without_issues_links_its_numbers_to_the_parent() {
 #[test]
 fn relative_links_resolve_against_the_tag_and_other_hosts_get_nofollow() {
     assert_eq!(
-        html("[docs](../docs/x.md) [up](./a/../b.md) [site](https://example.test)"),
+        html(
+            "[docs](../docs/x.md) [up](./a/../b.md) [site](https://example.test) \
+             [env](${URL}/x)"
+        ),
         "<p><a href=\"/acme/public/blob/docs/x.md\">docs</a> \
          <a href=\"/acme/public/blob/v1.0.0/b.md\">up</a> \
-         <a href=\"https://example.test\" rel=\"nofollow\">site</a></p>"
+         <a href=\"https://example.test\" rel=\"nofollow\">site</a> \
+         <a href=\"/acme/public/blob/v1.0.0/$%7BURL%7D/x\">env</a></p>"
     );
 }
