@@ -72,12 +72,11 @@ fn full_ref(p: &Map<String, Value>) -> Value {
 }
 
 fn side(side: &Value) -> Value {
-    let repo = &side["repo"];
-    json!({
-        "ref": side["ref"],
-        "sha": side["sha"],
-        "repo": {"id": repo["id"], "url": repo["url"], "name": repo["full_name"]},
-    })
+    let repo = match &side["repo"] {
+        Value::Null => Value::Null,
+        repo => json!({"id": repo["id"], "url": repo["url"], "name": repo["full_name"]}),
+    };
+    json!({"ref": side["ref"], "sha": side["sha"], "repo": repo})
 }
 
 fn minimal_pull(pull: &Value) -> Value {

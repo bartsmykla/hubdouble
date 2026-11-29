@@ -367,6 +367,21 @@ async fn a_review_edit_after_the_head_fork_is_deleted_sends_a_null_head_repo() {
     // Then the edited webhook matches octokit's schema with no head repository
     let edited = webhook(&server, "pull_request_review", "edited").await;
     assert_eq!(edited["pull_request"]["head"]["repo"], Value::Null);
+    // And the review's events in the feed match the pinned schema with no head repository
+    let feed = get(&alice, &format!("{REPO}/events")).await;
+    if let Err(errors) = validate::openapi_response("activity/list-repo-events", 200, &feed) {
+        panic!("the repository events break the pinned schema: {errors:?}");
+    }
+    let updated = feed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["type"] == "PullRequestReviewEvent" && e["payload"]["action"] == "updated")
+        .unwrap_or_else(|| panic!("no updated review event in {feed}"));
+    assert_eq!(
+        updated["payload"]["pull_request"]["head"]["repo"],
+        Value::Null
+    );
 }
 
 #[tokio::test]
