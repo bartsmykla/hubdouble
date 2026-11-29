@@ -7,6 +7,7 @@ use hubdouble_store::{
 use serde_json::{Map, Value, json};
 
 const EXPIRED_EVENTS_PER_WRITE: usize = 64;
+const SECONDS_BETWEEN_SWEEPS: i64 = 60;
 const TIMELINE_EVENTS: usize = 300;
 const LEAST_SLACK: usize = 32;
 
@@ -28,13 +29,15 @@ impl Entity for ActivityTrim {
     }
 }
 
-/// Where the expiry pass of the next event goes on: the lowest [`ActivityEvents`] ID that its
-/// round through the log has not read yet. Each event reads the next 64 IDs and starts a new
-/// round at the lowest ID once it reads fewer, so an expired event behind newer events with
-/// lower IDs leaves the log too.
+/// The expiry round through the [`ActivityEvents`] log. While a round runs, each event reads
+/// the next 64 IDs, and the round ends once an event reads fewer. The next round starts at the
+/// lowest ID with the first event a minute after the last round started, or after the clock
+/// moved back, so an expired event behind newer events with lower IDs leaves the log too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivitySweep {
-    pub next: i64,
+    /// The lowest ID that the running round has not read yet, `None` between rounds.
+    pub next: Option<i64>,
+    pub started: Timestamp,
 }
 
 /// The one [`ActivitySweep`]. Without the table, each event reads the whole log.
@@ -331,29 +334,32 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
     let oldest = row
         .created_at
         .plus_seconds(-ActivityEvent::RETENTION_SECONDS);
-    let (from, limit) = match tx.try_table::<ActivitySweeps>() {
-        Some(sweeps) => (
-            sweeps.get(0).map_or(i64::MIN, |s| s.next),
-            EXPIRED_EVENTS_PER_WRITE,
-        ),
-        None => (i64::MIN, usize::MAX),
+    let round = tx
+        .try_table::<ActivitySweeps>()
+        .map(|sweeps| sweep_round(sweeps.get(0).map(|s| &**s), now));
+    let (from, limit) = match round {
+        Some(round) => (round.map(|(from, _)| from), EXPIRED_EVENTS_PER_WRITE),
+        None => (Some(i64::MIN), usize::MAX),
     };
     let mut events = tx.table_mut::<ActivityEvents>();
-    let (mut read, mut next) = (0, i64::MIN);
-    let expired: Vec<i64> = events
-        .since(from)
-        .take(limit)
-        .inspect(|e| (read, next) = (read + 1, e.id.saturating_add(1)))
-        .filter(|e| e.created_at < oldest)
-        .map(|e| e.id)
-        .collect();
-    events.remove_all(expired);
+    let mut next = None;
+    if let Some(from) = from {
+        let (mut read, mut after) = (0, i64::MIN);
+        let expired: Vec<i64> = events
+            .since(from)
+            .take(limit)
+            .inspect(|e| (read, after) = (read + 1, e.id.saturating_add(1)))
+            .filter(|e| e.created_at < oldest)
+            .map(|e| e.id)
+            .collect();
+        events.remove_all(expired);
+        next = (read == limit).then_some(after);
+    }
     let _ = events.insert(row);
-    if tx.try_table::<ActivitySweeps>().is_some() {
-        let next = if read < limit { i64::MIN } else { next };
+    if let Some(Some((_, started))) = round {
         let _ = tx
             .table_mut::<ActivitySweeps>()
-            .replace(ActivitySweep { next });
+            .replace(ActivitySweep { next, started });
     }
     let count = tx.table::<ActivityEvents>().count_in_repo(repo_id);
     if count < TIMELINE_EVENTS + LEAST_SLACK
@@ -373,6 +379,21 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
             repo_id,
             at: kept + LEAST_SLACK.max(kept / 4),
         });
+    }
+}
+
+fn sweep_round(last: Option<&ActivitySweep>, now: Timestamp) -> Option<(i64, Timestamp)> {
+    match last {
+        Some(ActivitySweep {
+            next: Some(next),
+            started,
+        }) => Some((*next, *started)),
+        Some(last)
+            if now >= last.started && now < last.started.plus_seconds(SECONDS_BETWEEN_SWEEPS) =>
+        {
+            None
+        }
+        _ => Some((i64::MIN, now)),
     }
 }
 
