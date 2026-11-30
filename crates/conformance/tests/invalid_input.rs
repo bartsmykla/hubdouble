@@ -487,6 +487,27 @@ async fn every_since_reads_free_text_as_ruby_time_parse_in_pacific_time() {
 }
 
 #[tokio::test]
+async fn a_review_comment_on_the_test_merge_commit_is_refused() {
+    // Given a pull request from feature with its test merge computed
+    let (_server, client) = start().await;
+    let number = pull(&client).await;
+    let settled = client.settled_pull(&format!("{REPO}/pulls/{number}")).await;
+
+    // When a review comment names the test merge commit, where its line is in the diff
+    let answer = client
+        .post(
+            &format!("{REPO}/pulls/{number}/comments"),
+            &json!({"body": "Line", "path": "src/feature.txt", "line": 1,
+                    "commit_id": settled["merge_commit_sha"]}),
+        )
+        .await;
+
+    // Then GitHub answers 422, as the commit is not part of the pull request (Stack Overflow
+    // question 71431369, a comment on the github.sha of a pull_request run)
+    assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
 async fn a_comment_list_keeps_the_since_fraction_and_the_issue_list_drops_it() {
     // Given an issue, its comment, a pull request and its review comment at 2026-11-18T17:16:26Z
     let (server, client) = start().await;
