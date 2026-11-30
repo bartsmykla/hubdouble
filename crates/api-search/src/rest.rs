@@ -73,13 +73,6 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
                 .with_docs(OPERATION_DOCS),
         );
     }
-    let Page { page, per_page } = ctx.page_params()?;
-    if (page - 1).saturating_mul(per_page) >= RESULTS {
-        return Err(
-            ApiError::unprocessable("Only the first 1000 search results are available")
-                .with_docs(LIMIT_DOCS),
-        );
-    }
     let order = match ctx.query().get("order") {
         Some("asc") => "asc",
         _ => "desc",
@@ -102,6 +95,13 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         let message = "The listed users cannot be searched either because the users do not \
                        exist or you do not have permission to view the users.";
         return Err(invalid("invalid", Some(message), LIMIT_DOCS));
+    }
+    let Page { page, per_page } = ctx.page_params()?;
+    if (page - 1).saturating_mul(per_page) >= RESULTS {
+        return Err(
+            ApiError::unprocessable("Only the first 1000 search results are available")
+                .with_docs(LIMIT_DOCS),
+        );
     }
     let found = run(tx, ctx.git(), ctx.actor(), &q);
     let start = ((page - 1) * per_page).min(found.len());

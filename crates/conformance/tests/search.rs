@@ -958,9 +958,17 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
     let elsewhere = titles("-repo:acme/public").await;
     let cases: &[(&str, &[String])] = &[
         ("repo:acme/public+is:issue+is:pr", &pulls),
-        ("repo:acme/public+is:pr+type:issue", &issues),
+        ("repo:acme/public+type:pr+type:issue", &issues),
+        ("repo:acme/public+is:pr+type:issue", &pulls),
+        ("repo:acme/public+type:issue+is:pr", &pulls),
         ("repo:acme/public+is:open+is:closed", &closed),
         ("repo:acme/public+is:closed+is:open", &open),
+        ("repo:acme/public+state:open+is:closed", &closed),
+        ("repo:acme/public+is:open+-state:open", &open),
+        ("repo:acme/public+-state:open", &closed),
+        ("repo:acme/public+state:open+-state:open", &closed),
+        ("repo:acme/public+-state:open+state:open", &closed),
+        ("repo:acme/public+state:closed+state:open", &all),
         ("repo:acme/public+archived:maybe", &all),
         ("repo:acme/public+no:zzz", &all),
         ("repo:acme/public+-review:zzz", &all),
@@ -974,15 +982,22 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
             &all,
         ),
         ("repo:acme/public+-repo:acme/public", &elsewhere),
+        (
+            "repo:acme/public+-repo:acme/public+repo:acme/nothing",
+            &elsewhere,
+        ),
     ];
     assert_ne!(pulls, issues);
+    assert_ne!(open, closed);
     for (query, expected) in cases {
         // When the query runs through REST
         let found = titles(query).await;
 
-        // Then the last is:, type: or state: value wins, a bad value of archived:, no: or
-        // in: is ignored, a bad value of review:, state:, reason: or is: finds nothing and its
-        // negation is ignored, and an excluded repository leaves the scope, as live searches of
+        // Then is: beats type: and state:, the last is: or type: value wins, state: values
+        // add up and a negated state: beats them, a bad value of archived:, no: or in: is
+        // ignored, a bad value of review:, state:, reason: or is: finds nothing and its
+        // negation is ignored, and an excluded repository leaves the scope, which widens to
+        // every repository when no named one is left, as live searches of
         // octocat/Hello-World and octocat/Spoon-Knife gave
         assert_eq!(found, *expected, "{query}");
     }
@@ -1021,8 +1036,12 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
         "repo:acme/public+status:zzz",
         "repo:acme/public+linked:zzz",
         "repo:acme/public+author:*",
+        "repo:acme/nothing+-repo:acme/nothing",
+        "repo:acme/nothing&page=1000",
     ] {
-        // When a date is not a date, status: or linked: has a bad value, or author: is *
+        // When a date is not a date, status: or linked: has a bad value, author: is *, or
+        // the only named repository does not exist, also when a -repo: drops it or the page
+        // is past the first thousand results
         let answer = rest(
             &server,
             Some(fixture::ALICE_TOKEN),

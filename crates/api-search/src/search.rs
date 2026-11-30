@@ -213,12 +213,23 @@ fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
         .iter()
         .filter_map(|login| lookup(tx, actor, login).map(|a| a.id))
         .collect();
-    let mut repos: Vec<&Arc<Repo>> = if q.repos.is_empty() && q.owners.is_empty() {
+    let dropped: Vec<i64> = q
+        .dropped_repos
+        .iter()
+        .filter_map(|full| named_repo(tx, full).map(|r| r.id))
+        .collect();
+    let named: Vec<&Arc<Repo>> = q
+        .repos
+        .iter()
+        .filter_map(|full| named_repo(tx, full))
+        .filter(|r| !dropped.contains(&r.id))
+        .collect();
+    let widened = !q.repos.is_empty() && named.is_empty() && !q.dropped_repos.is_empty();
+    let mut repos: Vec<&Arc<Repo>> = if q.owners.is_empty() && (q.repos.is_empty() || widened) {
         table.iter().collect()
     } else {
-        q.repos
-            .iter()
-            .filter_map(|full| named_repo(tx, full))
+        named
+            .into_iter()
             .chain(owners.iter().flat_map(|id| table.children(*id)))
             .collect()
     };

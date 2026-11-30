@@ -185,6 +185,8 @@ impl<'q> Node<'q> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Query<'q> {
     pub(crate) repos: Vec<&'q str>,
+    /// Repositories that a REST `-repo:` takes out of the scope that `repos` names.
+    pub(crate) dropped_repos: Vec<&'q str>,
     pub(crate) owners: Vec<&'q str>,
     pub(crate) clauses: Vec<Clause<'q>>,
     pub(crate) scope: Scope,
@@ -491,6 +493,43 @@ struct Parser<'q> {
     toks: Vec<Tok<'q>>,
     at: usize,
     scoped: bool,
+    slots: Slots,
+}
+
+#[derive(Default)]
+struct Slots {
+    is_state: Option<Is>,
+    states: Vec<Is>,
+    not_states: Vec<Is>,
+    is_kind: Option<Is>,
+    type_kind: Option<Is>,
+}
+
+impl Slots {
+    fn apply(self, q: &mut Query<'_>) {
+        if let Some(kind) = self.is_kind.or(self.type_kind) {
+            q.add(false, Filter::Is(kind));
+        }
+        if let Some(state) = self.is_state {
+            q.add(false, Filter::Is(state));
+            return;
+        }
+        let allowed: Vec<Is> = [Is::Open, Is::Closed]
+            .into_iter()
+            .filter(|s| {
+                if self.not_states.is_empty() {
+                    self.states.contains(s)
+                } else {
+                    !self.not_states.contains(s)
+                }
+            })
+            .collect();
+        match allowed[..] {
+            [] if !self.not_states.is_empty() => q.groups.push(Node::Any(Vec::new())),
+            [state] => q.add(false, Filter::Is(state)),
+            _ => {}
+        }
+    }
 }
 
 impl<'q> Parser<'q> {
@@ -498,6 +537,7 @@ impl<'q> Parser<'q> {
         Parser {
             q: Query {
                 repos: Vec::new(),
+                dropped_repos: Vec::new(),
                 owners: Vec::new(),
                 clauses: Vec::new(),
                 scope: Scope::default(),
@@ -512,6 +552,7 @@ impl<'q> Parser<'q> {
             toks: Vec::new(),
             at: 0,
             scoped: false,
+            slots: Slots::default(),
         }
     }
 
@@ -657,17 +698,19 @@ impl<'q> Parser<'q> {
                 _ => return false,
             },
         };
-        if !negated && let Parsed::Filter(Filter::Is(new)) = parsed {
-            let slot = |is: Is| match is {
-                Is::Pull | Is::Issue => Some(0),
-                Is::Open | Is::Closed => Some(1),
-                _ => None,
-            };
-            if slot(new).is_some() {
-                self.q.clauses.retain(|c| {
-                    c.negated || !matches!(c.any[..], [Filter::Is(old)] if slot(old) == slot(new))
-                });
+        if let Parsed::Filter(Filter::Is(v @ (Is::Open | Is::Closed | Is::Pull | Is::Issue))) =
+            parsed
+        {
+            let by_is = key.eq_ignore_ascii_case("is");
+            let state = matches!(v, Is::Open | Is::Closed);
+            match (state, by_is, negated) {
+                (true, true, _) => self.slots.is_state = Some(v),
+                (true, false, false) => self.slots.states.push(v),
+                (true, false, true) => self.slots.not_states.push(v),
+                (false, true, _) => self.slots.is_kind = Some(v),
+                (false, false, _) => self.slots.type_kind = Some(v),
             }
+            return true;
         }
         let node = self.qualifier_node(parsed, negated);
         self.flatten(node);
@@ -756,8 +799,9 @@ impl<'q> Query<'q> {
                 push_toks(token, Tok::Text, &mut parser.toks);
             }
         }
+        std::mem::take(&mut parser.slots).apply(&mut parser.q);
         let mut q = parser.finish();
-        let excluded: Vec<&str> = q
+        q.dropped_repos = q
             .clauses
             .iter()
             .filter(|c| c.negated)
@@ -766,8 +810,6 @@ impl<'q> Query<'q> {
                 _ => None,
             })
             .collect();
-        q.repos
-            .retain(|repo| !excluded.iter().any(|x| x.eq_ignore_ascii_case(repo)));
         q
     }
 
