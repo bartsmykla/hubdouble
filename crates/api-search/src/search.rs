@@ -228,7 +228,7 @@ fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
         .repos
         .iter()
         .filter_map(|full| named_repo(tx, full))
-        .filter(|r| !dropped.contains(&r.id))
+        .filter(|r| !dropped.contains(&r.id) && !dropped_owners.contains(&r.owner_id))
         .collect();
     let listed = !q.repos.is_empty() || !q.owners.is_empty();
     let dropped_any = !q.dropped_repos.is_empty() || !q.dropped_owners.is_empty();

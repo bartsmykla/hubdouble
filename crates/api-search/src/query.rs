@@ -190,6 +190,8 @@ pub(crate) struct Query<'q> {
     pub(crate) owners: Vec<&'q str>,
     /// Owners that a REST `-user:` or `-org:` takes out of the scope that `owners` names.
     pub(crate) dropped_owners: Vec<&'q str>,
+    /// Whether a REST `is:` qualifier, not `type:`, names issues or pull requests.
+    pub(crate) is_kind: bool,
     pub(crate) clauses: Vec<Clause<'q>>,
     pub(crate) scope: Scope,
     pub(crate) terms: Vec<String>,
@@ -521,6 +523,7 @@ struct Slots {
 
 impl Slots {
     fn apply(self, q: &mut Query<'_>) {
+        q.is_kind = self.is_kind.is_some();
         if let Some(kind) = self.is_kind.or(self.type_kind) {
             q.add(false, Filter::Is(kind));
         }
@@ -554,6 +557,7 @@ impl<'q> Parser<'q> {
                 dropped_repos: Vec::new(),
                 owners: Vec::new(),
                 dropped_owners: Vec::new(),
+                is_kind: false,
                 clauses: Vec::new(),
                 scope: Scope::default(),
                 terms: Vec::new(),

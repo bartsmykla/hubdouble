@@ -1014,6 +1014,7 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
     let erins = titles("user:erin").await;
     let cases: &[(&str, &[String])] = &[
         ("user:acme+-user:acme", &outside),
+        ("repo:acme/public+-user:acme", &outside),
         ("user:acme+user:erin+-user:acme", &erins),
         ("repo:acme/public+is:issue+is:pr", &pulls),
         ("repo:acme/public+type:pr+type:issue", &issues),
@@ -1182,30 +1183,50 @@ async fn a_search_in_comments_finds_a_review_comment() {
 }
 
 #[tokio::test]
+async fn a_search_without_results_has_no_links_on_any_page() {
+    // Given the search records
+    let server = server().await;
+
+    // When a search that finds nothing reads its fourth page
+    let answer = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=repo:acme/public+zznothing&per_page=2&page=4",
+        "application/vnd.github+json",
+    )
+    .await;
+
+    // Then it answers with no Link header, as live GitHub did for such a search
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.json()["total_count"], 0);
+    assert_eq!(answer.header("link"), "");
+}
+
+#[tokio::test]
 async fn an_app_user_token_must_name_issues_or_pulls() {
     // Given a GitHub App user token
     let server = server().await;
     let json = "application/vnd.github+json";
 
-    // When it searches without and with a kind qualifier
-    let both = rest(
-        &server,
-        Some(APP_USER_TOKEN),
-        "q=parser+repo:acme/public",
-        json,
-    )
-    .await;
-    let issues = rest(
-        &server,
-        Some(APP_USER_TOKEN),
-        "q=parser+repo:acme/public+is:issue",
-        json,
-    )
-    .await;
+    for (kind, status) in [
+        ("", StatusCode::UNPROCESSABLE_ENTITY),
+        ("+type:issue", StatusCode::UNPROCESSABLE_ENTITY),
+        ("+is:issue", StatusCode::OK),
+        ("+is:pr", StatusCode::OK),
+    ] {
+        // When it searches without a kind, with type:, or with is:
+        let answer = rest(
+            &server,
+            Some(APP_USER_TOKEN),
+            &format!("q=parser+repo:acme/public{kind}"),
+            json,
+        )
+        .await;
 
-    // Then only the search for one kind answers, as the docs say for user access tokens
-    assert_eq!(both.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(issues.status, StatusCode::OK, "{}", issues.json());
+        // Then only a search that names one kind with is: answers, as the docs ask for
+        // is:issue or is:pull-request from user access tokens
+        assert_eq!(answer.status, status, "{kind}");
+    }
 }
 
 #[tokio::test]

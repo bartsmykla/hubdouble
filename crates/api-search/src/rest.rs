@@ -67,7 +67,7 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if let Some(refusal) = q.refusal {
         return Err(refused(refusal));
     }
-    if user_to_server(ctx.actor()) && !names_kind(&q) {
+    if user_to_server(ctx.actor()) && !q.is_kind {
         return Err(
             ApiError::unprocessable("Query must include 'is:issue' or 'is:pull-request'")
                 .with_docs(OPERATION_DOCS),
@@ -126,8 +126,11 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         search_type,
         lexical_fallback_reason: fallback,
     })?;
+    if found.is_empty() {
+        return Ok(reply);
+    }
     let served = found.len().min(RESULTS);
-    match ctx.link_header(page, served.div_ceil(per_page).max(1)) {
+    match ctx.link_header(page, served.div_ceil(per_page)) {
         Some(link) => reply.header(LINK, &link),
         None => Ok(reply),
     }
@@ -177,16 +180,6 @@ fn refused(refusal: Refusal<'_>) -> ApiError {
         Refusal::Linked => "Unsupported type for the closing reference filter.".to_owned(),
     };
     invalid("invalid", Some(&message), LIMIT_DOCS)
-}
-
-fn names_kind(q: &Query<'_>) -> bool {
-    q.clauses.iter().any(|clause| {
-        !clause.negated
-            && clause
-                .any
-                .iter()
-                .all(|f| matches!(f, Filter::Is(Is::Pull | Is::Issue)))
-    })
 }
 
 fn fallback(text: &str, q: &Query<'_>, reaches_a_repo: bool) -> Vec<&'static str> {
