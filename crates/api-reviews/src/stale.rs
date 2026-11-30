@@ -1,8 +1,8 @@
 use hubdouble_api_gitdata::branch_rules::{self, diff_state, flag};
-use hubdouble_api_pulls::{StateKind, merge_base_changed, review_dismissed};
+use hubdouble_api_pulls::{StateKind, diff_base, merge_base_changed, review_dismissed};
 use hubdouble_git::{Git, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, Pull, Review, ReviewState, Rule};
-use hubdouble_store::{Deleted, Entity, Issues, Repos, Reviews, Rows, Tx, TxMut};
+use hubdouble_store::{Deleted, Entity, Issues, Repos, Reviews, Rows, TxMut};
 
 use crate::anchors::pull_head;
 use crate::events;
@@ -41,12 +41,7 @@ pub(crate) fn approved(
     if review.state != ReviewState::Approved {
         return Ok(());
     }
-    let base = if issue.state == IssueState::Open {
-        live_base(tx, git, p)?
-    } else {
-        p.base.sha.parse()?
-    };
-    let state = (base, p.head.sha.parse()?);
+    let state = (diff_base(git, tx, issue)?, p.head.sha.parse()?);
     tx.table_mut::<Baselines>().replace(Baseline {
         review_id: review.id,
         state,
@@ -110,24 +105,13 @@ pub(crate) fn ref_changed(
     else {
         return Ok(());
     };
-    let now = (live_base(tx, git, pull(&issue)?)?, new);
+    let now = (diff_base(git, tx, &issue)?, new);
     let base_moved = change.old == Some(new);
     dismiss_stale(tx, git, &issue, change.sender, now, base_moved)
 }
 
 fn pull(issue: &Issue) -> Result<&Pull, ApiError> {
     issue.pull.as_ref().ok_or_else(ApiError::not_found)
-}
-
-fn live_base(tx: &Tx, git: &Git, p: &Pull) -> Result<ObjectId, ApiError> {
-    let tip = p.base.repo_id.and_then(|repo| {
-        git.resolve_ref(tx, repo, &format!("refs/heads/{}", p.base.ref_name))
-            .ok()
-    });
-    match tip {
-        Some(tip) => Ok(tip),
-        None => Ok(p.base.sha.parse()?),
-    }
 }
 
 fn reviewed(p: &Pull, review: &Review) -> Result<ObjectId, ApiError> {

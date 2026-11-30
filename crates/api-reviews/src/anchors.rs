@@ -1,5 +1,6 @@
+use hubdouble_api_pulls::diff_base;
 use hubdouble_git::{FileDiff, FileStatus, Git, ObjectId, RefChange};
-use hubdouble_model::{ApiError, Issue, IssueState, Pull, ReviewThread, Side, SubjectType};
+use hubdouble_model::{ApiError, Issue, IssueState, ReviewThread, Side, SubjectType};
 use hubdouble_store::{Issues, Repos, ReviewComments, ReviewThreads, Tx, TxMut};
 use serde::Deserialize;
 
@@ -45,24 +46,24 @@ pub fn commit(
     let sha = requested.unwrap_or(&pull.head.sha);
     let id = sha.parse().map_err(|_| bad("commit_id"))?;
     let head_repo = pull.head.repo_id.unwrap_or(issue.repo_id);
-    if git.peel_to_commit(tx, head_repo, id).ok() != Some(id)
-        || !in_pull(tx, git, head_repo, id, pull)?
-    {
+    if git.peel_to_commit(tx, head_repo, id).ok() != Some(id) || !in_pull(tx, git, issue, id)? {
         return Err(bad("commit_id"));
     }
     Ok(id)
 }
 
-fn in_pull(tx: &Tx, git: &Git, repo: i64, id: ObjectId, pull: &Pull) -> Result<bool, ApiError> {
+fn in_pull(tx: &Tx, git: &Git, issue: &Issue, id: ObjectId) -> Result<bool, ApiError> {
+    let pull = pull_fields(issue)?;
+    let repo = pull.head.repo_id.unwrap_or(issue.repo_id);
     let head: ObjectId = pull.head.sha.parse()?;
-    let base: ObjectId = pull.base.sha.parse()?;
+    let base = diff_base(git, tx, issue)?;
     Ok(id == head
         || (git.is_ancestor(tx, repo, id, head)? && !git.is_ancestor(tx, repo, id, base)?))
 }
 
 pub fn files(tx: &Tx, git: &Git, issue: &Issue, head: ObjectId) -> Result<Vec<FileDiff>, ApiError> {
     let pull = pull_fields(issue)?;
-    let base = pull.base.sha.parse().map_err(|_| bad("commit_id"))?;
+    let base = diff_base(git, tx, issue)?;
     Ok(git
         .compare(tx, pull.head.repo_id.unwrap_or(issue.repo_id), base, head)?
         .files)

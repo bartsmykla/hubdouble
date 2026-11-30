@@ -56,11 +56,24 @@ pub(crate) fn branch(git: &Git, tx: &Tx, repo: i64, name: &str) -> Result<Object
     git.resolve_ref(tx, repo, &format!("refs/heads/{name}"))
 }
 
-pub(crate) fn comparison_base(tx: &Tx, issue: &Issue, p: &Pull) -> Result<ObjectId, GitError> {
-    match tx.table::<PullBases>().get(issue.id) {
-        Some(base) => Ok(base.oid),
-        None => p.base.sha.parse(),
+/// The base that the diff of the pull request in `issue` starts from: the base tip at the merge
+/// for a merged pull request, the live tip of the base branch for an open one, and the stored
+/// base otherwise or when the base branch is gone.
+///
+/// # Errors
+///
+/// `NotFound` when `issue` is no pull request, or a git error while it reads the base branch.
+pub fn diff_base(git: &Git, tx: &Tx, issue: &Issue) -> Result<ObjectId, ApiError> {
+    let p = pull(issue)?;
+    if let Some(base) = tx.table::<PullBases>().get(issue.id) {
+        return Ok(base.oid);
     }
+    if issue.state == IssueState::Open
+        && let Some(tip) = live_tip(git, tx, &p.base)?
+    {
+        return Ok(tip);
+    }
+    Ok(p.base.sha.parse()?)
 }
 
 pub(crate) fn compare(git: &Git, tx: &Tx, issue: &Issue) -> Result<Comparison, ApiError> {
@@ -68,7 +81,7 @@ pub(crate) fn compare(git: &Git, tx: &Tx, issue: &Issue) -> Result<Comparison, A
     Ok(git.compare(
         tx,
         issue.repo_id,
-        comparison_base(tx, issue, p)?,
+        diff_base(git, tx, issue)?,
         p.head.sha.parse()?,
     )?)
 }
@@ -481,7 +494,7 @@ fn update_refs(
             p.merged_by = Some(change.sender);
             p.mergeable = None;
             let comparison_base = if base_changed {
-                old_base
+                change.old.unwrap_or(old_base)
             } else {
                 change
                     .old
@@ -585,7 +598,7 @@ pub(crate) fn merged_as(
             .ok_or_else(ApiError::not_found)?,
     );
     let now = git.now();
-    let oid = comparison_base(tx, &issue, pull(&issue)?)?;
+    let oid = diff_base(git, tx, &issue)?;
     let p = pull_mut(&mut issue)?;
     p.merged_at = Some(now);
     p.merge_commit_sha = Some(commit.to_string());

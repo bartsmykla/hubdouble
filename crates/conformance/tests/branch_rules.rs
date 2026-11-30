@@ -724,6 +724,29 @@ async fn a_base_force_push_that_adds_changes_dismisses_stale_approvals() {
 }
 
 #[tokio::test]
+async fn the_files_of_an_open_pull_request_follow_a_base_force_push() {
+    // Given an open pull request from topic, one commit past main's tip after main.txt
+    let server = server_with_pull(&[]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let older = topic_pull(&server).await;
+
+    // When main is force-pushed back before the commit that topic grew from
+    force_branch(&server, "main", older);
+
+    // Then the files are what a merge would now change, main.txt and topic.txt, as GitHub's
+    // three-dot diff starts from the merge base of both branches (the branches reference of the
+    // pull request docs)
+    let files = alice.get(&format!("{REPO}/pulls/2/files")).await.json();
+    let names: Vec<_> = files
+        .as_array()
+        .unwrap_or_else(|| panic!("invalid files: {files}"))
+        .iter()
+        .map(|file| file["filename"].clone())
+        .collect();
+    assert_eq!(names, [json!("main.txt"), json!("topic.txt")]);
+}
+
+#[tokio::test]
 async fn a_reopen_after_a_base_force_push_that_adds_changes_dismisses_stale_approvals() {
     // Given a pull request from topic, which bob approved and alice then closed
     let server = server_with_pull(&dismissing_rules_everywhere()).await;
