@@ -2,6 +2,8 @@ use hubdouble_admin::Registrar;
 use hubdouble_gql::Conn;
 use hubdouble_model::Requirement;
 
+mod kstem;
+mod plain;
 mod query;
 mod rest;
 mod search;

@@ -2,7 +2,8 @@ use std::hint::black_box;
 
 use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};
-use http::{HeaderMap, Method};
+use http::header::ACCEPT;
+use http::{HeaderMap, HeaderValue, Method};
 use hubdouble_admin::{Admin, Registrar};
 use hubdouble_auth::Actor;
 use hubdouble_git::{GitBuilder, ReadJobs};
@@ -129,41 +130,16 @@ fn issue(number: i64) -> Issue {
     }
 }
 
-type World<'a> = (
-    &'a Registry,
-    &'a hubdouble_store::Store,
-    &'a hubdouble_git::Git,
-    &'a ManualClock,
-    &'a Urls,
-);
-
-fn graphql_search(c: &mut Criterion, name: &str, query: &str, world: World<'_>) {
-    let (gql, store, git, clock, urls) = world;
-    let variables = json!({"query": query, "first": 50});
-    let variables =
-        hubdouble_gql::Variables::from(variables.as_object().cloned().unwrap_or_default());
-    c.bench_function(name, |b| {
-        b.iter(|| {
-            let answer = execute(
-                gql,
-                store,
-                git,
-                &Actor::Anonymous,
-                Request {
-                    query: QUERY,
-                    operation_name: None,
-                    variables: &variables,
-                    clock,
-                    urls,
-                    request_id: "",
-                },
-            );
-            black_box(answer)
-        });
-    });
+struct World {
+    gql: Registry,
+    rest: hubdouble_rest::Registry,
+    store: hubdouble_store::Store,
+    git: hubdouble_git::Git,
+    clock: ManualClock,
+    urls: Urls,
 }
 
-fn bench(c: &mut Criterion) {
+fn world(body: Option<&str>) -> World {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
     let mut gql = Registry::new();
@@ -186,18 +162,102 @@ fn bench(c: &mut Criterion) {
             tx.table_mut::<Accounts>().insert(account())?;
             tx.table_mut::<Repos>().insert(repo())?;
             for number in 1..=1000 {
-                tx.table_mut::<Issues>().insert(issue(number))?;
+                tx.table_mut::<Issues>().insert(Issue {
+                    body: body.map(str::to_owned),
+                    ..issue(number)
+                })?;
             }
             Ok(Urls::new(tx.config(), ""))
         })
         .unwrap_or_else(|e| panic!("seed the benchmark issues: {e:?}"));
-    let clock = ManualClock::new(Timestamp::SEED);
-    let world = (&gql, &store, &git, &clock, &urls);
+    World {
+        gql,
+        rest,
+        store,
+        git,
+        clock: ManualClock::new(Timestamp::SEED),
+        urls,
+    }
+}
+
+fn markdown_body() -> String {
+    let part = "## Summary\n\nThe parser \"fails\" on a table cell that holds a pipe, as \
+                <code>a | b</code> shows.\n\n- [x] Read the spec\n- [ ] Write the test\n\n\
+                | case | result |\n| --- | --- |\n| `a \\| b` | fails |\n\n```rust\nfn main() \
+                {}\n```\n\n1. Open the file\n2. Save it\n\n";
+    format!("{}The grammar is wrong.", part.repeat(8))
+}
+
+fn graphql_search(c: &mut Criterion, name: &str, query: &str, world: &World) {
+    let variables = json!({"query": query, "first": 50});
+    let variables =
+        hubdouble_gql::Variables::from(variables.as_object().cloned().unwrap_or_default());
+    c.bench_function(name, |b| {
+        b.iter(|| {
+            let answer = execute(
+                &world.gql,
+                &world.store,
+                &world.git,
+                &Actor::Anonymous,
+                Request {
+                    query: QUERY,
+                    operation_name: None,
+                    variables: &variables,
+                    clock: &world.clock,
+                    urls: &world.urls,
+                    request_id: "",
+                },
+            );
+            black_box(answer)
+        });
+    });
+}
+
+fn rest_search(c: &mut Criterion, name: &str, query: &str, headers: &HeaderMap, world: &World) {
+    let path = "/search/issues";
+    let route = world
+        .rest
+        .route(&Method::GET, path)
+        .unwrap_or_else(|| panic!("{path}"));
+    let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
+    let query = Query::parse(query);
+    let body = Bytes::new();
+    c.bench_function(name, |b| {
+        b.iter(|| {
+            let reply = world
+                .store
+                .view(|tx| {
+                    let read_jobs = ReadJobs::default();
+                    let mut ctx = Ctx::new(Parts {
+                        operation_id: entry.operation_id,
+                        path,
+                        params: &route.params,
+                        query: &query,
+                        headers,
+                        body: &body,
+                        actor: &Actor::Anonymous,
+                        repo: None,
+                        git: &world.git,
+                        read_jobs: &read_jobs,
+                        access: Access::Read(tx),
+                        clock: &world.clock,
+                        urls: &world.urls,
+                    });
+                    (entry.handler)(&mut ctx)
+                })
+                .unwrap_or_else(|e| panic!("{e}"));
+            black_box(reply)
+        });
+    });
+}
+
+fn bench(c: &mut Criterion) {
+    let items = world(None);
     graphql_search(
         c,
         "search proposals of 1000 items",
         "repo:acme/repo is:pr head:prompts/proposal- sort:updated-desc",
-        world,
+        &items,
     );
     let qualifiers: Vec<String> = (0..10_000)
         .map(|i| format!("comments:>={i} head:h{i}"))
@@ -206,43 +266,35 @@ fn bench(c: &mut Criterion) {
         c,
         "search with 20000 qualifiers",
         &format!("repo:acme/repo {}", qualifiers.join(" ")),
-        world,
+        &items,
+    );
+    rest_search(
+        c,
+        "GET /search/issues proposals of 1000 items",
+        "q=repo:acme/repo+is:pr+head:prompts/proposal-&sort=updated&per_page=50",
+        &HeaderMap::new(),
+        &items,
     );
 
-    let path = "/search/issues";
-    let route = rest
-        .route(&Method::GET, path)
-        .unwrap_or_else(|| panic!("{path}"));
-    let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
-    let query =
-        Query::parse("q=repo:acme/repo+is:pr+head:prompts/proposal-&sort=updated&per_page=50");
-    let (headers, body) = (HeaderMap::new(), Bytes::new());
-    c.bench_function("GET /search/issues proposals of 1000 items", |b| {
-        b.iter(|| {
-            let reply = store
-                .view(|tx| {
-                    let read_jobs = ReadJobs::default();
-                    let mut ctx = Ctx::new(Parts {
-                        operation_id: entry.operation_id,
-                        path,
-                        params: &route.params,
-                        query: &query,
-                        headers: &headers,
-                        body: &body,
-                        actor: &Actor::Anonymous,
-                        repo: None,
-                        git: &git,
-                        read_jobs: &read_jobs,
-                        access: Access::Read(tx),
-                        clock: &clock,
-                        urls: &urls,
-                    });
-                    (entry.handler)(&mut ctx)
-                })
-                .unwrap_or_else(|e| panic!("{e}"));
-            black_box(reply)
-        });
-    });
+    let bodies = world(Some(&markdown_body()));
+    graphql_search(
+        c,
+        "search a word in 1000 Markdown bodies",
+        "repo:acme/repo grammar",
+        &bodies,
+    );
+    let mut text_match = HeaderMap::new();
+    text_match.insert(
+        ACCEPT,
+        HeaderValue::from_static("application/vnd.github.text-match+json"),
+    );
+    rest_search(
+        c,
+        "GET /search/issues a word in 1000 Markdown bodies with text matches",
+        "q=repo:acme/repo+grammar&per_page=50",
+        &text_match,
+        &bodies,
+    );
 }
 
 criterion_group!(benches, bench);

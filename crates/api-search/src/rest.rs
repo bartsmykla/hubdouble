@@ -7,9 +7,12 @@ use hubdouble_rest::{Ctx, Page, Reply};
 use hubdouble_store::{Accounts, IssueComments, Repos, Tx};
 use serde::Serialize;
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
 
+use crate::kstem::kstem;
+use crate::plain::plain_text;
 use crate::query::{Filter, Is, Query, Refusal, YEARS, is_operator, sort_key, tokens};
-use crate::search::{is_sha, people_known, review_comments, run, stem, targets, words};
+use crate::search::{PHRASE_SLOP, is_sha, people_known, review_comments, run, targets, words};
 
 const OPERATION_DOCS: &str =
     "https://docs.github.com/rest/search/search#search-issues-and-pull-requests";
@@ -18,8 +21,8 @@ const LIMIT_DOCS: &str = "https://docs.github.com/v3/search/";
 const RESULTS: usize = 1000;
 const TEXT_CHARS: usize = 256;
 const OPERATORS: usize = 5;
-const FRAGMENT_CHARS: usize = 200;
-const FRAGMENT_LEAD: usize = 60;
+const FRAGMENT_UNITS: usize = 200;
+const TOKEN_UNITS: usize = 255;
 
 #[derive(Serialize)]
 struct Found {
@@ -278,59 +281,105 @@ fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch
     if q.scope.body
         && let Some(body) = &i.body
     {
-        add(&issue_url, "Issue", "body", body);
+        add(&issue_url, "Issue", "body", &plain_text(body));
     }
     if q.scope.comments {
         for c in tx.table::<IssueComments>().children(i.id) {
             let url = format!("{base}/issues/comments/{}", c.id);
-            add(&url, "IssueComment", "body", &c.body);
+            add(&url, "IssueComment", "body", &plain_text(&c.body));
         }
         for (id, body) in review_comments(tx, i) {
             let url = format!("{base}/pulls/comments/{id}");
-            add(&url, "ReviewComment", "body", body);
+            add(&url, "ReviewComment", "body", &plain_text(body));
         }
     }
     out
 }
 
 fn matched(text: &str, phrases: &[Vec<String>]) -> Option<(String, Vec<Hit>)> {
-    let text = text.replace("\r\n", "\n");
-    let spans: Vec<(usize, usize, String, String)> = word_spans(&text)
+    let words: Vec<(usize, usize, String, String)> = word_spans(text)
         .map(|(start, end)| {
             let lower = text[start..end].to_lowercase();
-            let stemmed = stem(&lower);
+            let stemmed = kstem(&lower);
             (start, end, lower, stemmed)
         })
         .collect();
-    let mut hits: Vec<(usize, usize)> = phrases
+    let mut lit = vec![false; words.len()];
+    let mut runs = Vec::new();
+    let mut terms: Vec<(usize, &str)> = Vec::new();
+    for (index, phrase) in phrases.iter().enumerate() {
+        let places: Vec<Vec<usize>> = phrase
+            .iter()
+            .map(|want| {
+                words
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, _, word, stemmed))| word == want || stemmed == want)
+                    .map(|(at, _)| at)
+                    .collect()
+            })
+            .collect();
+        for (from, to) in phrase_spans(&places) {
+            if phrase.len() > 1 {
+                runs.push((words[from].0, words[to].1, index));
+            }
+            for (want, at) in phrase.iter().zip(&places) {
+                let inside =
+                    &at[at.partition_point(|&p| p < from)..at.partition_point(|&p| p <= to)];
+                for &p in inside {
+                    lit[p] = true;
+                    terms.push((words[p].0, want.as_str()));
+                }
+            }
+        }
+    }
+    terms.sort_unstable();
+    terms.dedup();
+    let (from, to) = best_fragment(&fragments(text, &runs, phrases), &terms)?;
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    for &(start, end, ..) in words
         .iter()
-        .flat_map(|phrase| {
-            spans
-                .windows(phrase.len())
-                .filter(|window| {
-                    window
-                        .iter()
-                        .zip(phrase)
-                        .all(|((_, _, word, stemmed), want)| word == want || stemmed == want)
-                })
-                .map(|window| (window[0].0, window[window.len() - 1].1))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    hits.sort_unstable();
-    hits.dedup();
-    let &(first, _) = hits.first()?;
-    let (from, to) = fragment_bounds(&text, first);
+        .zip(&lit)
+        .filter(|&(_, &lit)| lit)
+        .map(|(w, _)| w)
+    {
+        if start < from || end > to {
+            continue;
+        }
+        match hits.last_mut() {
+            Some(last) if text[last.1..start].chars().all(char::is_whitespace) => last.1 = end,
+            _ => hits.push((start, end)),
+        }
+    }
     let chars = |end: usize| text[from..end].chars().count();
     let matches = hits
         .iter()
-        .filter(|&&(start, end)| start >= from && end <= to)
         .map(|&(start, end)| Hit {
             text: text[start..end].to_owned(),
             indices: [chars(start), chars(end)],
         })
         .collect();
     Some((text[from..to].to_owned(), matches))
+}
+
+fn phrase_spans(places: &[Vec<usize>]) -> Vec<(usize, usize)> {
+    let mut starts = places.concat();
+    starts.sort_unstable();
+    starts.dedup();
+    let mut spans = Vec::new();
+    for from in starts {
+        let mut to = from;
+        for at in places {
+            match at.get(at.partition_point(|&p| p < from)) {
+                Some(&p) => to = to.max(p),
+                None => return spans,
+            }
+        }
+        if to - from < places.len() + PHRASE_SLOP {
+            spans.push((from, to));
+        }
+    }
+    spans
 }
 
 fn word_spans(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -353,61 +402,214 @@ fn word_spans(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
         })
 }
 
-fn fragment_bounds(text: &str, first: usize) -> (usize, usize) {
-    if text.chars().count() <= FRAGMENT_CHARS {
-        return (0, text.len());
+fn best_fragment(fragments: &[(usize, usize)], terms: &[(usize, &str)]) -> Option<(usize, usize)> {
+    let mut best = None;
+    let mut most = 0;
+    let mut rest = terms;
+    for &(from, to) in fragments {
+        let inside = rest.partition_point(|&(at, _)| at < to);
+        let mut found: Vec<&str> = rest[..inside].iter().map(|&(_, key)| key).collect();
+        rest = &rest[inside..];
+        found.sort_unstable();
+        found.dedup();
+        if found.len() > most {
+            most = found.len();
+            best = Some((from, to));
+        }
     }
-    let lead = text[..first]
-        .char_indices()
-        .rev()
-        .nth(FRAGMENT_LEAD - 1)
-        .map_or(0, |(i, _)| i);
-    let start = if lead == 0 {
-        0
-    } else {
-        text[lead..first]
-            .find(char::is_whitespace)
-            .map_or(lead, |n| lead + n)
+    best
+}
+
+fn fragments(
+    text: &str,
+    runs: &[(usize, usize, usize)],
+    phrases: &[Vec<String>],
+) -> Vec<(usize, usize)> {
+    let tokens = lucene_tokens(text);
+    let token_at = |byte: usize| {
+        tokens
+            .partition_point(|&(start, _, _)| start <= byte)
+            .saturating_sub(1)
     };
-    let end = text[start..]
-        .char_indices()
-        .nth(FRAGMENT_CHARS)
-        .map_or(text.len(), |(i, _)| start + i);
-    if end == text.len() {
-        return (start, end);
+    let mut spans: Vec<(usize, usize, usize)> = runs
+        .iter()
+        .map(|&(start, end, phrase)| (token_at(start), phrase, token_at(end - 1)))
+        .collect();
+    spans.sort_unstable();
+    let size: usize = text.chars().map(char::len_utf16).sum();
+    let mut cuts = vec![0];
+    let mut wait = None;
+    for (i, &(start, end, units)) in tokens.iter().enumerate().skip(1) {
+        let position = i - 1;
+        match wait {
+            Some(until) if until <= position => wait = None,
+            Some(_) => continue,
+            None => {}
+        }
+        let first = spans.partition_point(|&(at, _, _)| at < position);
+        let starting = &spans[first..spans.partition_point(|&(at, _, _)| at <= position)];
+        if !starting.is_empty() {
+            let term = text[start..end].to_lowercase();
+            wait = starting
+                .iter()
+                .find(|&&(_, phrase, _)| phrases[phrase].contains(&term))
+                .map(|&(_, _, last)| last + 1);
+        }
+        if units >= FRAGMENT_UNITS * cuts.len() && size - units >= FRAGMENT_UNITS / 2 {
+            cuts.push(tokens[i - 1].1);
+        }
     }
-    let cut = text[first..end]
-        .rfind(char::is_whitespace)
-        .map_or(end, |n| first + n);
-    (start, cut)
+    cuts.push(text.len());
+    cuts.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+fn lucene_tokens(text: &str) -> Vec<(usize, usize, usize)> {
+    let mut tokens = Vec::new();
+    let (mut at, mut units) = (0, 0);
+    for (start, word) in text.unicode_word_indices() {
+        units += text[at..start].chars().map(char::len_utf16).sum::<usize>();
+        let (mut piece, mut piece_units) = (start, units);
+        for (i, c) in word.char_indices() {
+            if units + c.len_utf16() - piece_units > TOKEN_UNITS {
+                tokens.push((piece, start + i, units));
+                (piece, piece_units) = (start + i, units);
+            }
+            units += c.len_utf16();
+        }
+        at = start + word.len();
+        tokens.push((piece, at, units));
+    }
+    tokens
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn phrases(query: &[&str]) -> Vec<Vec<String>> {
+        query.iter().map(|&q| words(q)).collect()
+    }
+
+    fn hits(text: &str, query: &[&str]) -> (String, Vec<(String, [usize; 2])>) {
+        let (fragment, hits) = matched(text, &phrases(query)).unwrap();
+        (
+            fragment,
+            hits.into_iter().map(|h| (h.text, h.indices)).collect(),
+        )
+    }
+
+    fn hit(text: &str, indices: [usize; 2]) -> (String, [usize; 2]) {
+        (text.to_owned(), indices)
+    }
+
     #[test]
-    fn a_long_field_gives_a_fragment_around_the_first_match_cut_at_whitespace() {
-        // Given a body much longer than a fragment, with the match far from its start
-        let body = format!(
-            "{} the grammar fails {}",
-            "word ".repeat(80),
-            "tail ".repeat(80)
-        );
-        let phrases = vec![vec!["grammar".to_owned()]];
+    fn a_long_field_is_cut_after_the_token_that_crosses_each_200_utf16_units() {
+        // Given Lucene's SimpleSpanFragmenter of 200 units, which fit every live fragment: a
+        // fragment ends at the end of the token before the first token that ends at or past
+        // the next multiple of 200 UTF-16 units, while at least 100 units follow that token,
+        // and a character outside the Basic Multilingual Plane counts as two units but as one
+        // character in the indices
+        for (lead, at) in [("word", 51), ("𝐀𝐀", 31)] {
+            let lead = format!("{lead} ");
+            let text = format!("{}grammar {}", lead.repeat(50), "tail ".repeat(50));
+            let joined = format!("{}grammar {}", lead.repeat(50), "tail ".repeat(40));
 
-        // When the match is found
-        let (fragment, hits) = matched(&body, &phrases).unwrap();
+            // When the field is cut
+            let (fragment, found) = hits(&text, &["grammar"]);
+            let (tail, _) = hits(&joined, &["grammar"]);
 
-        // Then the fragment holds the match, starts and ends at whitespace, and the indices
-        // point into it
-        assert!(fragment.chars().count() <= FRAGMENT_CHARS, "{fragment}");
-        assert!(
-            fragment.starts_with(' ') && body.contains(&fragment),
-            "{fragment:?}"
+            // Then the second fragment holds the match, and a last piece under 100 units
+            // stays with the fragment before it
+            let start = format!(" {}grammar ", lead.repeat(10));
+            assert_eq!(fragment, format!("{start}{}tail", "tail ".repeat(27)));
+            assert_eq!(found, [hit("grammar", [at, at + 7])]);
+            assert_eq!(tail, format!("{start}{}", "tail ".repeat(40)));
+        }
+        assert_eq!(
+            hits("the grammar fails", &["grammar"]),
+            (
+                "the grammar fails".to_owned(),
+                vec![hit("grammar", [4, 11])]
+            )
         );
-        let [start, end] = hits[0].indices;
-        let found: String = fragment.chars().skip(start).take(end - start).collect();
-        assert_eq!(found, "grammar");
+        assert!(matched("the grammar fails", &phrases(&["syntax"])).is_none());
+    }
+
+    #[test]
+    fn a_fragment_ends_between_unicode_words_and_not_inside_one() {
+        // Given a live body where `read:user` crossed 200 units: the fragment started before
+        // it, as a Unicode word boundary keeps `read:user` one token
+        let text = format!("{}read:user {}", "word ".repeat(39), "tail ".repeat(30));
+
+        // When the field is cut
+        let (fragment, found) = hits(&text, &["user"]);
+
+        // Then the fragment starts before the whole token
+        assert_eq!(fragment, format!(" read:user {}", "tail ".repeat(30)));
+        assert_eq!(found, [hit("user", [6, 10])]);
+    }
+
+    #[test]
+    fn the_fragment_with_the_most_distinct_search_words_wins_and_the_first_on_a_tie() {
+        // Given live fragments, which held the most distinct search words, or the first such
+        // fragment when two held as many
+        let mut words = vec!["word"; 100];
+        words[0] = "alfa";
+        words[1] = "alfa";
+        words[60] = "alfa";
+        let tie = format!("{} ", words.join(" "));
+        words[63] = "beta";
+        let text = format!("{} ", words.join(" "));
+
+        // When each field is matched for `alfa beta`
+        let (second, found) = hits(&text, &["alfa", "beta"]);
+        let (first, _) = hits(&tie, &["alfa", "beta"]);
+
+        // Then the fragment with both words wins over the one with `alfa` twice
+        assert_eq!(second, text[199..]);
+        assert_eq!(found, [hit("alfa", [101, 105]), hit("beta", [116, 120])]);
+        assert_eq!(first, tie[..199]);
+    }
+
+    #[test]
+    fn a_phrase_highlights_its_words_and_one_run_of_them_is_one_match() {
+        // Given live matches of issue 4161 and of other octocat/Hello-World bodies: `practice`
+        // matched `practices` and `Practice`, "best practices" matched `best practices` as one
+        // match, and "best practices" matched `practices` and `Best` apart, and not `Practice`
+        let body = "control practices. Source: Best Practice Impact: Safe";
+
+        // Then the words of a phrase match, one by one unless only spaces divide them
+        assert_eq!(
+            hits(body, &["practice"]).1,
+            [hit("practices", [8, 17]), hit("Practice", [32, 40])]
+        );
+        assert_eq!(
+            hits(body, &["best practices"]).1,
+            [hit("practices", [8, 17]), hit("Best", [27, 31])]
+        );
+        assert_eq!(
+            hits("follow best practices here", &["best practices"]).1,
+            [hit("best practices", [7, 21])]
+        );
+    }
+
+    #[test]
+    fn a_cut_waits_for_the_end_of_a_phrase_that_starts_before_it() {
+        // Given Lucene's SimpleSpanFragmenter, which holds back a cut until the end of a
+        // phrase match whose first word is the token before the one it reads
+        let text = format!(
+            "{}best practices {}",
+            "word ".repeat(37),
+            "tail ".repeat(40)
+        );
+
+        // When the field is cut for the word and for the phrase
+        let (word, _) = hits(&text, &["best"]);
+        let (phrase, found) = hits(&text, &["best practices"]);
+
+        // Then the phrase moves the cut past the next token
+        assert_eq!(word, text[..199]);
+        assert_eq!(phrase, text[..204]);
+        assert_eq!(found, [hit("best practices", [185, 199])]);
     }
 }

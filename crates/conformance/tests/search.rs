@@ -1360,7 +1360,8 @@ async fn a_search_in_comments_finds_a_review_comment() {
     .json();
 
     // Then both find the pull request, and the match names the review comment, as live GitHub
-    // answers a match in a review comment
+    // answers a match in a review comment, with the fragment as the plain text of the Markdown
+    // body that ends in a line break, as every live body fragment does
     assert_eq!(titles, ["Fix the parser"]);
     assert_eq!(item_titles(&found), ["Fix the parser"]);
     let base = repositories_url(&found);
@@ -1368,7 +1369,7 @@ async fn a_search_in_comments_finds_a_review_comment() {
         found["items"][0]["text_matches"],
         json!([{"object_url": format!("{base}/pulls/comments/{REVIEW_COMMENT_ID}"),
                 "object_type": "ReviewComment", "property": "body",
-                "fragment": "Thanks for the grammar fix",
+                "fragment": "Thanks for the grammar fix\n",
                 "matches": [{"text": "grammar", "indices": [15, 22]}]}])
     );
 }

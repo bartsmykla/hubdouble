@@ -1,7 +1,5 @@
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
-
-use rust_stemmers::{Algorithm, Stemmer};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use hubdouble_api_orgs::TeamViewer;
 use hubdouble_auth::{Actor, Target, authorize};
@@ -15,6 +13,8 @@ use hubdouble_store::{
     Accounts, IssueComments, Issues, Labels, Reactions, Repos, ReviewComments, Reviews, Teams, Tx,
 };
 
+use crate::kstem::kstem;
+use crate::plain::plain_text;
 use crate::query::{
     Clause, Count, Filter, Is, Missing, Node, Person, Query, Review, Scope as QueryScope, SortKey,
     Status, When,
@@ -32,6 +32,7 @@ const fn read(grants: &'static [Grant]) -> Requirement {
 const PULLS: Requirement = read(&[Grant::read("pull_requests")]);
 const ISSUES: Requirement = read(&[Grant::read("issues")]);
 const PULL_COMMITS: usize = 250;
+pub(crate) const PHRASE_SLOP: usize = 10;
 
 pub(crate) fn search(cx: &Ctx<'_>, _: &Obj, args: &Args) -> Result<Resolved, GqlError> {
     let kind = args.get::<String>("type")?.unwrap_or_default();
@@ -551,12 +552,6 @@ fn mentions(text: &str, handle: &str) -> bool {
     })
 }
 
-static ENGLISH: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::English));
-
-pub(crate) fn stem(word: &str) -> String {
-    ENGLISH.stem(word).into_owned()
-}
-
 pub(crate) fn words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -568,21 +563,65 @@ fn title_matches(i: &Issue, terms: &[Vec<String>]) -> bool {
     let title: Vec<(String, String)> = words(&i.title)
         .into_iter()
         .map(|w| {
-            let stemmed = stem(&w);
+            let stemmed = kstem(&w);
             (w, stemmed)
         })
         .collect();
     terms.iter().any(|phrase| contains_phrase(&title, phrase))
 }
 
+/// Whether a Lucene phrase query with GitHub's slop of 10 finds the phrase in the words: each
+/// phrase word at a position whose word or `KStem` form is that word, with the positions less
+/// their place in the phrase at most 10 apart, in any order.
 fn contains_phrase(haystack: &[(String, String)], phrase: &[String]) -> bool {
-    !phrase.is_empty()
-        && haystack.windows(phrase.len()).any(|window| {
-            window
+    let n = phrase.len();
+    let group: Vec<usize> = phrase
+        .iter()
+        .map(|want| phrase.iter().position(|w| w == want).unwrap_or_default())
+        .collect();
+    let need: Vec<usize> = (0..n)
+        .map(|g| group.iter().filter(|&&h| h == g).count())
+        .collect();
+    let groups = need.iter().filter(|&&k| k > 0).count();
+    let mut hits: Vec<(usize, usize, usize)> = haystack
+        .iter()
+        .enumerate()
+        .flat_map(|(at, (word, stemmed))| {
+            let group = &group;
+            phrase
                 .iter()
-                .zip(phrase)
-                .all(|((word, stemmed), want)| word == want || stemmed == want)
+                .enumerate()
+                .filter(move |(_, want)| *want == word || *want == stemmed)
+                .map(move |(i, _)| (at + n - 1 - i, group[i], at))
         })
+        .collect();
+    hits.sort_unstable();
+    let mut held: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut places = vec![0; n];
+    let mut full = 0;
+    let mut left = 0;
+    for &(value, g, at) in &hits {
+        let count = held.entry((g, at)).or_default();
+        *count += 1;
+        if *count == 1 {
+            places[g] += 1;
+            full += usize::from(places[g] == need[g]);
+        }
+        while value - hits[left].0 > PHRASE_SLOP {
+            let (_, g, at) = hits[left];
+            let count = held.entry((g, at)).or_default();
+            *count -= 1;
+            if *count == 0 {
+                full -= usize::from(places[g] == need[g]);
+                places[g] -= 1;
+            }
+            left += 1;
+        }
+        if full == groups {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn is_sha(term: &str) -> bool {
@@ -631,7 +670,7 @@ impl Text<'_> {
                     words(text)
                         .into_iter()
                         .map(|w| {
-                            let stemmed = stem(&w);
+                            let stemmed = kstem(&w);
                             (w, stemmed)
                         })
                         .collect(),
@@ -641,14 +680,14 @@ impl Text<'_> {
                 add(&i.title);
             }
             if scope.body {
-                add(i.body.as_deref().unwrap_or_default());
+                add(&plain_text(i.body.as_deref().unwrap_or_default()));
             }
             if scope.comments {
                 for c in tx.table::<IssueComments>().children(i.id) {
-                    add(&c.body);
+                    add(&plain_text(&c.body));
                 }
                 for (_, body) in review_comments(tx, i) {
-                    add(body);
+                    add(&plain_text(body));
                 }
             }
             fields
@@ -675,29 +714,63 @@ impl Text<'_> {
 mod tests {
     use super::*;
 
+    fn found(haystack: &str, query: &str) -> bool {
+        let text: Vec<(String, String)> = words(haystack)
+            .into_iter()
+            .map(|w| {
+                let stemmed = kstem(&w);
+                (w, stemmed)
+            })
+            .collect();
+        contains_phrase(&text, &words(query))
+    }
+
     #[test]
-    fn a_query_word_finds_its_inflections_but_not_its_stem() {
-        // Given the words of live atom/language-toml searches: `spec` found `specs` and not
-        // `specific`, `specs` did not find `spec`, and `fix` found `fixed` and `fixes`
-        let text = |t: &str| -> Vec<(String, String)> {
-            words(t)
-                .into_iter()
-                .map(|w| {
-                    let s = stem(&w);
-                    (w, s)
-                })
-                .collect()
-        };
-        let found = |haystack: &str, query: &str| contains_phrase(&text(haystack), &words(query));
+    fn a_query_word_finds_the_words_whose_kstem_it_is() {
+        // Given the words of live atom/language-toml and octocat/Hello-World searches and their
+        // text matches: `spec` found `specs` and not `specific`, `specs` did not find `spec`,
+        // `fix` found `fixes` and not the title `fixed dates`, `practice` found `practices` and
+        // `practicing` and not `practising`, `practices` found only `practices`, `code` found
+        // `coders` and `coding` and not `codebase`, and `link` found `linked` and `linker` and
+        // not `links`
 
         // Then each finds what GitHub found
         assert!(found("add specs", "spec"));
         assert!(!found("a specific case", "spec"));
         assert!(!found("the spec file", "specs"));
-        assert!(found("Fixed dates", "fix"));
+        assert!(!found("fixed dates", "fix"));
         assert!(found("more fixes", "fix"));
+        assert!(found("best practices", "practice"));
+        assert!(found("practicing the flow", "practice"));
+        assert!(!found("practising the flow", "practice"));
+        assert!(!found("a practice run", "practices"));
+        assert!(!found("practicing the flow", "practices"));
+        assert!(found("for coders", "code"));
+        assert!(found("coding style", "code"));
+        assert!(!found("the codebase", "code"));
+        assert!(found("linked issue", "link"));
+        assert!(found("as linker script", "link"));
+        assert!(!found("links to the page", "link"));
         assert!(found("changed line endings by accident", "line endings"));
-        assert!(!found("line and endings", "line endings"));
+    }
+
+    #[test]
+    fn a_quoted_phrase_finds_its_words_within_a_slop_of_ten() {
+        // Given live octocat/Hello-World searches: "license follow" found the words 9 and 10
+        // positions from a phrase match and not 11, and "practices best" found "best
+        // practices" and "practices. Source: Best"
+        let apart = |gap: usize| format!("license {} follow", "x ".repeat(gap));
+
+        // Then the phrase holds up to a slop of 10, in either order
+        assert!(found(&apart(0), "license follow"));
+        assert!(found(&apart(10), "license follow"));
+        assert!(!found(&apart(11), "license follow"));
+        assert!(found("follow x x x x x x x x license", "license follow"));
+        assert!(!found("follow x x x x x x x x x license", "license follow"));
+        assert!(found("best practices", "practices best"));
+        assert!(found("control practices. Source: Best", "practices best"));
+        assert!(!found("the end", "the the"));
+        assert!(found("the end of the line", "the the"));
     }
 
     #[test]
