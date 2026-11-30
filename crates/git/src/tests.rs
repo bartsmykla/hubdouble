@@ -2044,6 +2044,18 @@ fn changes_within_holds_only_for_changes_that_the_diff_from_the_origin_shows() {
             vec![delete("p.txt"), write("q.txt", "a\nb\n")],
             true,
         ),
+        (
+            vec![write("p.txt", "a\nb\n")],
+            vec![delete("p.txt"), write("q.txt", "a\n")],
+            vec![write("q.txt", "a\nb\n")],
+            false,
+        ),
+        (
+            vec![write("p.txt", "a\nb\n")],
+            vec![write("p.txt", "a\n"), write("q.txt", "a\nb\n")],
+            vec![delete("p.txt")],
+            false,
+        ),
     ] {
         // Given a history of origin, then base, then head
         let fx = fixture();

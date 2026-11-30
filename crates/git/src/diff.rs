@@ -290,22 +290,28 @@ pub(crate) fn within(
     let taken = tree_changes(odb, Some(origin), Some(base))?;
     let renamed = renames(&taken);
     let now = tree_changes(odb, Some(base), Some(head))?;
-    let added_or_deleted_alone = |c: &&Change| {
-        c.old.is_some() != c.new.is_some()
-            && taken.binary_search_by(|t| t.path.cmp(&c.path)).is_err()
-    };
-    if now.iter().any(|c| added_or_deleted_alone(&c)) {
-        let shown = tree_changes(odb, Some(origin), Some(head))?;
-        let (was, is) = (partners(&shown), partners(&now));
-        if now
-            .iter()
-            .filter(added_or_deleted_alone)
-            .any(|c| was.get(c.path.as_str()) != is.get(c.path.as_str()))
-        {
-            return Ok(false);
-        }
-    }
     let taken_at = |path: &str| taken.binary_search_by(|t| t.path.as_str().cmp(path)).ok();
+    let at_origin = |c: &Change| taken_at(&c.path).map_or(c.old, |i| taken[i].old);
+    let shown = if now
+        .iter()
+        .any(|c| at_origin(c).is_some() != c.new.is_some())
+    {
+        tree_changes(odb, Some(origin), Some(head))?
+    } else {
+        Vec::new()
+    };
+    let (was, is) = (partners(&shown), partners(&now));
+    if now.iter().any(|c| {
+        c.old.is_some() != c.new.is_some()
+            && taken_at(&c.path).is_none()
+            && was.get(c.path.as_str()) != is.get(c.path.as_str())
+    }) {
+        return Ok(false);
+    }
+    let approved_from: HashMap<&str, Option<Leaf>> = renames(&shown)
+        .into_iter()
+        .map(|(to, from)| (shown[to].path.as_str(), shown[from].old))
+        .collect();
     let origin_of = |i: usize| renamed.get(&i).map_or(taken[i].old, |&r| taken[r].old);
     let mode = |side: Option<Leaf>| side.map(|(mode, _)| mode);
     let moves = renames(&now);
@@ -323,7 +329,17 @@ pub(crate) fn within(
         let Some(i) = taken_at(&change.path) else {
             continue;
         };
-        let from = origin_of(i);
+        let path = change.path.as_str();
+        if let Some(to) = was.get(path).filter(|_| !approved_from.contains_key(path)) {
+            if is.get(path) == Some(to) {
+                continue;
+            }
+            return Ok(false);
+        }
+        let from = approved_from
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| origin_of(i));
         let deleted = change.new.is_none() && !sources.contains(&k);
         if deleted && mode(from) != mode(change.old) {
             return Ok(false);
