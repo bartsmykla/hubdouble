@@ -55,7 +55,13 @@ fn follow_renames(
     });
     let mut edits: [BTreeMap<String, Option<Entry>>; 3] = Default::default();
     let mut carried = Vec::new();
+    let kind = |entry: Option<Entry>| entry.map(|(mode, _)| diff::kind(mode));
     for (side, other) in [(0, 1), (1, 0)] {
+        let moves_away = |change: &diff::Change| {
+            moved[side]
+                .get(change.path.as_str())
+                .is_some_and(|&(_, was)| kind(change.new) == kind(was))
+        };
         for (&from, &(to, was)) in &moved[side] {
             if let Some(&(also, _)) = moved[other].get(from) {
                 if also != to {
@@ -69,10 +75,9 @@ fn follow_renames(
             let Some(change) = find(&changes[other], from) else {
                 continue;
             };
-            let kind = |entry: Option<Entry>| entry.map(|(mode, _)| diff::kind(mode));
             match change.new {
                 Some(kept) if kind(Some(kept)) == kind(was) => {
-                    if !in_the_way(&changes[other], from, to) {
+                    if !in_the_way(&changes[other], to, moves_away) {
                         carried.push((side, from, to, was, kept));
                     }
                 }
@@ -84,21 +89,24 @@ fn follow_renames(
             }
         }
     }
+    let onto: BTreeMap<(usize, &str), (Option<Entry>, Entry)> = carried
+        .iter()
+        .map(|&(side, _, to, was, kept)| ((side, to), (was, kept)))
+        .collect();
     for &(side, from, to, was, kept) in &carried {
         let other = 1 - side;
         let at = |which: usize| find(&changes[which], to).and_then(|c| c.new);
         let merged = file(odb, how, was, at(side), Some(kept))?;
-        let settled =
-            if let Some(&(.., was, kept)) = carried.iter().find(|c| c.0 == other && c.2 == to) {
-                let also = file(odb, how, was, at(other), Some(kept))?;
-                merged.filter(|_| merged == also)
-            } else {
-                match at(other) {
-                    Some(added) if at(side) == Some(added) && side == 1 => Some(added),
-                    Some(added) if at(side) != Some(added) => merged.filter(|&m| m == added),
-                    _ => merged,
-                }
-            };
+        let settled = if let Some(&(was, kept)) = onto.get(&(other, to)) {
+            let also = file(odb, how, was, at(other), Some(kept))?;
+            merged.filter(|_| merged == also)
+        } else {
+            match at(other) {
+                Some(added) if at(side) == Some(added) && side == 1 => Some(added),
+                Some(added) if at(side) != Some(added) => merged.filter(|&m| m == added),
+                _ => merged,
+            }
+        };
         let Some(entry) = settled else {
             conflicts.push(to.to_owned());
             continue;
@@ -111,9 +119,30 @@ fn follow_renames(
             edits.insert(to.to_owned(), Some(entry));
         }
     }
+    adds_in_renamed_dirs(odb, trees, &changes, &moved, conflicts)?;
+    let mut out = trees;
+    for (tree, edits) in out.iter_mut().zip(&edits) {
+        if !edits.is_empty() {
+            let (removed, written): (Vec<_>, Vec<_>) = edits
+                .iter()
+                .map(|(path, entry)| (path.as_str(), *entry))
+                .partition(|(_, entry)| entry.is_none());
+            *tree = Some(tree::edit(odb, *tree, &[removed, written].concat())?);
+        }
+    }
+    Ok(out)
+}
+
+fn adds_in_renamed_dirs(
+    odb: &Odb,
+    trees: [Option<ObjectId>; 3],
+    changes: &[Vec<diff::Change>; 2],
+    moved: &[BTreeMap<&str, (&str, Option<Entry>)>; 2],
+    conflicts: &mut Vec<String>,
+) -> Result<(), GitError> {
     let renamed = [
-        dir_renames(odb, trees, &changes, &moved[0], 0, conflicts)?,
-        dir_renames(odb, trees, &changes, &moved[1], 1, conflicts)?,
+        dir_renames(odb, trees, changes, &moved[0], 0, conflicts)?,
+        dir_renames(odb, trees, changes, &moved[1], 1, conflicts)?,
     ];
     for (side, other) in [(0, 1), (1, 0)] {
         for added in changes[other].iter().filter(|c| c.old.is_none()) {
@@ -128,17 +157,7 @@ fn follow_renames(
             }
         }
     }
-    let mut out = trees;
-    for (tree, edits) in out.iter_mut().zip(&edits) {
-        if !edits.is_empty() {
-            let (removed, written): (Vec<_>, Vec<_>) = edits
-                .iter()
-                .map(|(path, entry)| (path.as_str(), *entry))
-                .partition(|(_, entry)| entry.is_none());
-            *tree = Some(tree::edit(odb, *tree, &[removed, written].concat())?);
-        }
-    }
-    Ok(out)
+    Ok(())
 }
 
 fn dir_renames<'a>(
@@ -251,8 +270,12 @@ fn find<'c>(changes: &'c [diff::Change], path: &str) -> Option<&'c diff::Change>
         .map(|i| &changes[i])
 }
 
-fn in_the_way(changes: &[diff::Change], from: &str, to: &str) -> bool {
-    let written = |c: &diff::Change| c.new.is_some() && c.path != from;
+fn in_the_way(
+    changes: &[diff::Change],
+    to: &str,
+    moves_away: impl Fn(&diff::Change) -> bool,
+) -> bool {
+    let written = |c: &diff::Change| c.new.is_some() && !moves_away(c);
     let inside = || to.bytes().chain(*b"/");
     let start = changes.partition_point(|c| c.path.bytes().lt(inside()));
     changes[start..]
@@ -346,22 +369,38 @@ fn merge(
         } else if a == o {
             b
         } else {
-            let is_dir = |e: Option<Entry>| e.is_none_or(|(m, _)| m == EntryMode::Tree);
             let path = if prefix.is_empty() {
                 name.clone()
             } else {
                 format!("{prefix}/{name}")
             };
-            if is_dir(a) && is_dir(b) {
-                let dir =
-                    |e: Option<Entry>| e.filter(|(m, _)| *m == EntryMode::Tree).map(|(_, id)| id);
-                merge(odb, dir(o), dir(a), dir(b), &path, how, conflicts)?
-                    .map(|id| (EntryMode::Tree, id))
-            } else if let Some(file) = lines(odb, how, o, a, b)? {
-                Some(file)
+            let subtree =
+                |e: Option<Entry>| e.filter(|(m, _)| *m == EntryMode::Tree).map(|(_, id)| id);
+            let dir = merge(
+                odb,
+                subtree(o),
+                subtree(a),
+                subtree(b),
+                &path,
+                how,
+                conflicts,
+            )?;
+            let blob = |e: Option<Entry>| e.filter(|(m, _)| *m != EntryMode::Tree);
+            let (o, a, b) = (blob(o), blob(a), blob(b));
+            let file = if a == b || b == o {
+                Some(a)
+            } else if a == o {
+                Some(b)
             } else {
-                conflicts.push(path);
-                None
+                lines(odb, how, o, a, b)?.map(Some)
+            };
+            match (dir, file) {
+                (None, Some(file)) => file,
+                (Some(id), Some(None)) => Some((EntryMode::Tree, id)),
+                _ => {
+                    conflicts.push(path);
+                    None
+                }
             }
         };
         if let Some((mode, id)) = picked {

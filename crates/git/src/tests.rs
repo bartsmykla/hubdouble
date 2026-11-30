@@ -1721,6 +1721,61 @@ fn merges_move_a_file_into_the_place_of_files_that_its_side_removed_as_git_merge
 }
 
 #[test]
+fn merges_move_a_file_into_a_path_that_another_rename_of_its_side_frees_as_git_merge_ort_does() {
+    let (abc, edited, def, changed) = ("1\n2\n3\n", "1\n2\nX\n", "4\n5\n6\n", "4\n5\nY\n");
+    let edit_both = |first: &str| vec![write(first, edited), write("b", changed)];
+    for (base, ours, theirs, merged) in [
+        (
+            vec![write("a/f", abc), write("b", def)],
+            vec![delete("a/f"), write("c", abc), delete("b"), write("a", def)],
+            edit_both("a/f"),
+            Some(vec![write("a", changed), write("c", edited)]),
+        ),
+        (
+            vec![write("a", abc), write("b", def)],
+            vec![delete("a"), write("c", abc), delete("b"), write("a/x", def)],
+            edit_both("a"),
+            Some(vec![write("a/x", changed), write("c", edited)]),
+        ),
+        (
+            vec![write("a/f", abc), write("b", def)],
+            vec![delete("a/f"), write("c", abc), delete("b"), write("a", def)],
+            [edit_both("a/f"), vec![write("a/g", "new\n")]].concat(),
+            None,
+        ),
+    ] {
+        merges_as_git_does(&base, &ours, &theirs, merged.as_deref());
+        merges_as_git_does(&base, &theirs, &ours, merged.as_deref());
+    }
+}
+
+#[test]
+fn merges_put_a_file_or_a_directory_where_both_sides_emptied_the_other_as_git_merge_ort_does() {
+    let (abc, def, changed) = ("1\n2\n3\n", "4\n5\n6\n", "4\n5\nY\n");
+    let in_dir = || vec![write("d/f", abc), write("e", def)];
+    let into_file = || vec![delete("d/f"), write("d", "new\n")];
+    for (base, ours, theirs, merged) in [
+        (
+            in_dir(),
+            into_file(),
+            vec![delete("d/f"), write("e", changed)],
+            Some(vec![write("d", "new\n"), write("e", changed)]),
+        ),
+        (in_dir(), into_file(), vec![write("d/g", "x\n")], None),
+        (in_dir(), into_file(), vec![write("d/f", "1\n2\nX\n")], None),
+        (
+            vec![write("d", abc), write("e", def)],
+            vec![delete("d"), write("d/g", "x\n")],
+            vec![delete("d"), write("e", changed)],
+            Some(vec![write("d/g", "x\n"), write("e", changed)]),
+        ),
+    ] {
+        merges_as_git_does(&base, &ours, &theirs, merged.as_deref());
+        merges_as_git_does(&base, &theirs, &ours, merged.as_deref());
+    }
+}
+
+#[test]
 fn merges_keep_a_directory_rename_from_a_side_that_the_other_side_renamed_as_git_merge_ort_does() {
     let files = |list: &[(&str, &str)]| -> Vec<FileChange> {
         list.iter().map(|(path, text)| write(path, text)).collect()

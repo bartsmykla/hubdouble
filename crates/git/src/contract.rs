@@ -1302,8 +1302,11 @@ impl Git {
     /// file at the new path before the merge, the new path keeps the `ours` side's file: the
     /// added file, or the renamed file with the other side's change. A change of the file's
     /// type that also adds a file at the new path keeps the changed file at the old path and
-    /// merges the new path from the renamed file.
-    /// A rename may take the place of files that its side removed. As in git's default `merge.directoryRenames=conflict`, a
+    /// merges the new path from the renamed file. A rename may take the place of files that
+    /// its side removed or renamed, unless the other side added a file there or changed one
+    /// that the rename's side did not rename. A file and a directory at one path merge apart,
+    /// so one side may put a file where both sides emptied a directory, or a directory where
+    /// both sides removed a file. As in git's default `merge.directoryRenames=conflict`, a
     /// directory that one side empties and renames files out of counts as renamed to the
     /// directory that gets most of them when the other side adds a file directly in it, or
     /// in an emptied directory above it. A file that the other side adds in or below such a
