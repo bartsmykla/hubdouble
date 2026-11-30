@@ -1295,8 +1295,9 @@ impl Git {
     /// every merge here, an exact rename on one side carries the other side's change of the
     /// file to the new path, the same rename on both sides merges from the renamed file, and
     /// a rename meets a deletion, another rename or a change of the file's type (a regular
-    /// file, a symlink or a submodule) as a conflict. A rename may take the place of files
-    /// that its side removed. As in git's default `merge.directoryRenames=conflict`, a
+    /// file, a symlink or a submodule) as a conflict. When the other side adds a file at the
+    /// new path, the merged rename must give that same file, or the merge has a conflict.
+    /// A rename may take the place of files that its side removed. As in git's default `merge.directoryRenames=conflict`, a
     /// directory that one side empties and renames files out of counts as renamed to the
     /// directory that gets most of them when the other side adds a file directly in it, or
     /// in an emptied directory above it. A file that the other side adds in or below such a
@@ -1336,8 +1337,8 @@ impl Git {
     /// `origin` line that the second removes, every line that it adds is one that the second
     /// adds, a file that it adds or deletes is one that the second adds or deletes, and a
     /// changed mode, binary file, symlink or submodule is the same change in both, also when
-    /// the first diff shows the file as an exact rename.
-    /// A file that `base` adds as an exact rename compares with the file that it renames, and
+    /// the first diff shows the file as an exact rename. A file that the first diff deletes
+    /// has the same mode in both. A file that `base` adds as an exact rename compares with the file that it renames, and
     /// a file that the first diff adds or deletes where `base` changed nothing is the same
     /// exact rename, or no rename, in both diffs.
     ///

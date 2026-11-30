@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::contract::{EntryMode, GitError, ObjectData, ObjectId, TreeEntry};
 use crate::diff;
@@ -22,7 +22,7 @@ pub(crate) fn trees(
     how: How,
 ) -> Result<Option<ObjectId>, GitError> {
     let mut conflicts = Vec::new();
-    let [origin, ours, theirs] = follow_renames(odb, [origin, ours, theirs], &mut conflicts)?;
+    let [origin, ours, theirs] = follow_renames(odb, [origin, ours, theirs], how, &mut conflicts)?;
     let tree = merge(odb, origin, ours, theirs, "", how, &mut conflicts)?;
     if conflicts.is_empty() {
         Ok(tree)
@@ -36,6 +36,7 @@ pub(crate) fn trees(
 fn follow_renames(
     odb: &Odb,
     trees: [Option<ObjectId>; 3],
+    how: How,
     conflicts: &mut Vec<String>,
 ) -> Result<[Option<ObjectId>; 3], GitError> {
     let [origin, ours, theirs] = trees;
@@ -75,12 +76,34 @@ fn follow_renames(
                 conflicts.push(to.to_owned());
                 continue;
             };
-            let in_the_way = |path: &str| path == to || under(path, to) || under(to, path);
+            let in_the_way = |path: &str| under(path, to) || under(to, path);
             if changes[other]
                 .iter()
                 .any(|c| c.new.is_some() && c.path != from && in_the_way(&c.path))
             {
                 continue;
+            }
+            let at = |which: usize| {
+                changes[which]
+                    .binary_search_by(|c| c.path.as_str().cmp(to))
+                    .ok()
+                    .and_then(|j| changes[which][j].new)
+            };
+            if let Some(added) = at(other) {
+                let renamed = at(side);
+                let merged = if renamed == Some(kept) || Some(kept) == was {
+                    renamed
+                } else if renamed == was {
+                    Some(kept)
+                } else if how == How::WriteLines {
+                    lines(odb, was, renamed, Some(kept))?
+                } else {
+                    None
+                };
+                if merged != Some(added) {
+                    conflicts.push(to.to_owned());
+                    continue;
+                }
             }
             clear(odb, origin, to, from, &mut edits[0])?;
             clear(odb, trees[other + 1], to, from, &mut edits[other + 1])?;
@@ -139,11 +162,12 @@ fn dir_renames<'a>(
             (old, new, first) = (parent(old), parent(new), 0);
         }
     }
-    let adds_in = |dir: &str| {
-        changes[1 - side]
-            .iter()
-            .any(|c| c.old.is_none() && parent(&c.path) == dir)
-    };
+    let added_in: BTreeSet<&str> = changes[1 - side]
+        .iter()
+        .filter(|c| c.old.is_none())
+        .map(|c| parent(&c.path))
+        .collect();
+    let adds_in = |dir: &str| added_in.contains(dir);
     let mut renamed = BTreeMap::new();
     for (dir, dests) in counts {
         if is_dir(odb, trees[side + 1], dir)? {

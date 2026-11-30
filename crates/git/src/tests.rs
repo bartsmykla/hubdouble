@@ -1386,6 +1386,21 @@ fn merges_carry_a_change_through_an_exact_rename_as_git_merge_ort_does() {
             vec![write("a.txt", "a\nB\nc\nd\n"), write("b.txt", "x\n")],
             None,
         ),
+        (
+            rename("b.txt"),
+            [edit(), vec![write("b.txt", "a\nB\nc\nd\n")]].concat(),
+            Some(("b.txt", "a\nB\nc\nd\n", regular)),
+        ),
+        (
+            [edit(), vec![write("b.txt", "a\nB\nc\nd\n")]].concat(),
+            rename("b.txt"),
+            Some(("b.txt", "a\nB\nc\nd\n", regular)),
+        ),
+        (
+            rename("b.txt"),
+            [edit(), vec![file("b.txt", "a\nB\nc\nd\n", executable)]].concat(),
+            None,
+        ),
         (rename("b.txt"), link(), None),
         (link(), rename("b.txt"), None),
         (
@@ -1808,6 +1823,12 @@ fn changes_within_holds_only_for_changes_that_the_diff_from_the_origin_shows() {
             vec![executable("p.txt")],
             vec![delete("p.txt"), executable("q.txt")],
             true,
+        ),
+        (
+            vec![write("p.txt", "a\nb\n")],
+            vec![executable("p.txt")],
+            vec![delete("p.txt")],
+            false,
         ),
         (x("a\nb\nc\n"), x("A\nb\nc\n"), x("A\nB\nc\n"), true),
         (x("a\nb\nc\n"), x("A\nb\nc\n"), x("A\nb\nC\n"), true),

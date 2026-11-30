@@ -299,7 +299,8 @@ pub(crate) fn within(
     let taken_at = |path: &str| taken.binary_search_by(|t| t.path.as_str().cmp(path)).ok();
     let origin_of = |i: usize| renamed.get(&i).map_or(taken[i].old, |&r| taken[r].old);
     let mode = |side: Option<Leaf>| side.map(|(mode, _)| mode);
-    for (&to, &from) in &renames(&now) {
+    let moves = renames(&now);
+    for (&to, &from) in &moves {
         let (to, from) = (&now[to], &now[from]);
         if let Some(i) = taken_at(&from.path)
             && mode(from.old) != mode(to.new)
@@ -308,11 +309,16 @@ pub(crate) fn within(
             return Ok(false);
         }
     }
-    for change in now {
+    let sources: std::collections::HashSet<usize> = moves.into_values().collect();
+    for (k, change) in now.iter().enumerate() {
         let Some(i) = taken_at(&change.path) else {
             continue;
         };
         let from = origin_of(i);
+        let deleted = change.new.is_none() && !sources.contains(&k);
+        if deleted && mode(from) != mode(change.old) {
+            return Ok(false);
+        }
         if !leaf_within(odb, from, change.old, change.new)? {
             return Ok(false);
         }
