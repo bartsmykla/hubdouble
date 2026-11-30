@@ -184,6 +184,19 @@ impl<'q> Node<'q> {
             _ => {}
         }
     }
+
+    fn every_term<'n>(&'n self, out: &mut Vec<&'n str>) {
+        match self {
+            Node::Term { term, .. } => out.push(term),
+            Node::All(nodes) | Node::Any(nodes) => {
+                for node in nodes {
+                    node.every_term(out);
+                }
+            }
+            Node::Not(node) => node.every_term(out),
+            Node::Always | Node::Filter { .. } => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1626,6 +1639,19 @@ impl<'q> Query<'q> {
         let mut out: Vec<&str> = self.terms.iter().map(String::as_str).collect();
         for group in &self.groups {
             group.wanted_terms(&mut out);
+        }
+        out
+    }
+
+    pub(crate) fn every_term(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .terms
+            .iter()
+            .chain(&self.excluded)
+            .map(String::as_str)
+            .collect();
+        for group in &self.groups {
+            group.every_term(&mut out);
         }
         out
     }

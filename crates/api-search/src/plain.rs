@@ -7,11 +7,29 @@ const WIDTH: usize = 120;
 /// Renders Markdown as the plain text that GitHub's search shows in text
 /// matches: cmark-gfm's plain text output, wrapped at 120 columns.
 pub(crate) fn plain_text(markdown: &str) -> String {
+    render(markdown, Indent::Kept)
+}
+
+/// [`plain_text`] without the spaces that indent nested blocks, which a match of words does
+/// not read and which a deep list repeats on every wrapped line.
+pub(crate) fn unindented_plain_text(markdown: &str) -> String {
+    render(markdown, Indent::Dropped)
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Indent {
+    #[default]
+    Kept,
+    Dropped,
+}
+
+fn render(markdown: &str, indent: Indent) -> String {
     let arena = Arena::new();
     let markdown = markdown.replace(['"', '\'', '&', '<', '>'], " ");
     let root = parse_document(&arena, &markdown, &options());
     let mut plain = Plain {
         begin_line: true,
+        indent,
         ..Plain::default()
     };
     for edge in root.traverse() {
@@ -99,9 +117,18 @@ struct Plain {
     no_linebreaks: bool,
     in_tight_list_item: bool,
     footnotes: usize,
+    items: Vec<usize>,
+    markers: Vec<usize>,
+    indent: Indent,
 }
 
 impl Plain {
+    fn push_prefix(&mut self) {
+        if self.indent == Indent::Kept {
+            self.buf.push_str(&self.prefix);
+        }
+    }
+
     fn cr(&mut self) {
         self.need_cr = self.need_cr.max(1);
     }
@@ -125,7 +152,7 @@ impl Plain {
                 Some(at) if self.buf.as_bytes()[at] != b'\n' => {
                     self.buf.push('\n');
                     if self.need_cr > 1 {
-                        self.buf.push_str(&self.prefix);
+                        self.push_prefix();
                     }
                 }
                 _ => k = k.and_then(|at| at.checked_sub(1)),
@@ -138,7 +165,7 @@ impl Plain {
         let mut chars = source.chars().peekable();
         while let Some(c) = chars.next() {
             if self.begin_line {
-                self.buf.push_str(&self.prefix);
+                self.push_prefix();
                 self.column = self.prefix.len();
             }
             if escape_pipe && c == '|' {
@@ -168,7 +195,7 @@ impl Plain {
                 let remainder = self.buf.split_off(self.last_breakable + 1);
                 self.buf.truncate(self.last_breakable);
                 self.buf.push('\n');
-                self.buf.push_str(&self.prefix);
+                self.push_prefix();
                 self.buf.push_str(&remainder);
                 self.column = self.prefix.len() + remainder.len();
                 self.last_breakable = 0;
@@ -181,6 +208,11 @@ impl Plain {
         if entering {
             if let Some(parent) = node.parent().filter(|p| item(p)) {
                 self.in_tight_list_item = tight_item(parent);
+            }
+            if item(node)
+                && let Some(count) = self.items.last_mut()
+            {
+                *count += 1;
             }
         } else if matches!(data.value, NodeValue::List(_)) {
             self.in_tight_list_item = node.parent().is_some_and(tight_item);
@@ -209,30 +241,8 @@ impl Plain {
                     self.cr();
                 }
             }
-            NodeValue::List(_) => {
-                let before_block = node.next_sibling().is_some_and(|n| {
-                    matches!(n.data().value, NodeValue::CodeBlock(_) | NodeValue::List(_))
-                });
-                if !entering && before_block {
-                    self.cr();
-                }
-            }
-            NodeValue::Item(_) => {
-                let marker = node
-                    .parent()
-                    .and_then(list)
-                    .map_or_else(String::new, |list| {
-                        marker(&list, node.preceding_siblings().count() - 1)
-                    });
-                if entering {
-                    self.lit(&marker);
-                    self.prefix.push_str(&" ".repeat(marker.len()));
-                } else {
-                    self.prefix
-                        .truncate(self.prefix.len().saturating_sub(marker.len()));
-                    self.cr();
-                }
-            }
+            NodeValue::List(_) => self.list(node, entering),
+            NodeValue::Item(_) => self.item(node, entering),
             NodeValue::Heading(_) => {
                 self.no_linebreaks = entering;
                 if !entering {
@@ -276,6 +286,38 @@ impl Plain {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn list<'a>(&mut self, node: &'a AstNode<'a>, entering: bool) {
+        if entering {
+            self.items.push(0);
+            return;
+        }
+        self.items.pop();
+        let before_block = node.next_sibling().is_some_and(|n| {
+            matches!(n.data().value, NodeValue::CodeBlock(_) | NodeValue::List(_))
+        });
+        if before_block {
+            self.cr();
+        }
+    }
+
+    fn item<'a>(&mut self, node: &'a AstNode<'a>, entering: bool) {
+        if entering {
+            let index = self.items.last().map_or(0, |count| count - 1);
+            let marker = node
+                .parent()
+                .and_then(list)
+                .map_or_else(String::new, |list| marker(&list, index));
+            self.lit(&marker);
+            self.prefix.push_str(&" ".repeat(marker.len()));
+            self.markers.push(marker.len());
+        } else {
+            let width = self.markers.pop().unwrap_or_default();
+            self.prefix
+                .truncate(self.prefix.len().saturating_sub(width));
+            self.cr();
         }
     }
 
@@ -328,7 +370,29 @@ fn marker(list: &NodeList, index: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::plain_text;
+    use super::{plain_text, unindented_plain_text};
+    use crate::search::words;
+
+    #[test]
+    fn the_unindented_text_has_the_words_of_the_plain_text() {
+        // Given bodies whose lists, code blocks and footnotes indent the plain text
+        let bodies = [
+            format!("{}{}", "999999999. ".repeat(20), "word ".repeat(200)),
+            "- a\n  - b\n    1. c\n\n       ```\n       code\n       ```\n\nsee[^1]\n\n\
+             [^1]: note\n    more"
+                .to_owned(),
+        ];
+
+        for body in bodies {
+            // When the body renders with and without the indentation
+            let indented = plain_text(&body);
+            let unindented = unindented_plain_text(&body);
+
+            // Then only whitespace differs
+            assert!(unindented.len() < indented.len(), "{body:?}");
+            assert_eq!(words(&unindented), words(&indented), "{body:?}");
+        }
+    }
 
     #[test]
     fn a_body_renders_as_the_plain_text_that_github_matches() {

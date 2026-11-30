@@ -14,7 +14,7 @@ use hubdouble_store::{
 };
 
 use crate::kstem::kstem;
-use crate::plain::plain_text;
+use crate::plain::unindented_plain_text;
 use crate::query::{
     Clause, Count, Filter, Is, Missing, Node, Person, Query, Review, Scope as QueryScope, SortKey,
     Status, When,
@@ -76,6 +76,7 @@ struct Env<'a> {
     git: &'a Git,
     actor: &'a Actor,
     linked: Option<Linked>,
+    phrases: HashMap<String, Phrase>,
 }
 
 #[derive(Default)]
@@ -161,6 +162,11 @@ pub(crate) fn run<'t>(
         git,
         actor,
         linked: None,
+        phrases: q
+            .every_term()
+            .into_iter()
+            .map(|term| (term.to_owned(), Phrase::new(term)))
+            .collect(),
     };
     let repos = repos(tx, actor, q);
     if uses_links(q) {
@@ -196,7 +202,7 @@ pub(crate) fn run<'t>(
     let terms = q.wanted_terms();
     match q.sort {
         SortKey::BestMatch if !terms.is_empty() => {
-            let terms: Vec<Vec<String>> = terms.into_iter().map(words).collect();
+            let terms: Vec<Phrase> = terms.into_iter().map(Phrase::new).collect();
             found.sort_by_cached_key(|i| (title_matches(i, &terms), i.created_at, i.id));
         }
         SortKey::BestMatch | SortKey::Created => {
@@ -283,6 +289,7 @@ fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> bool {
         git: env.git,
         scope: q.scope,
         issue: i,
+        phrases: &env.phrases,
         fields: None,
         commits: None,
     };
@@ -575,7 +582,7 @@ pub(crate) fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn title_matches(i: &Issue, terms: &[Vec<String>]) -> bool {
+fn title_matches(i: &Issue, terms: &[Phrase]) -> bool {
     let title: Vec<(String, String)> = words(&i.title)
         .into_iter()
         .map(|w| {
@@ -586,31 +593,56 @@ fn title_matches(i: &Issue, terms: &[Vec<String>]) -> bool {
     terms.iter().any(|phrase| contains_phrase(&title, phrase))
 }
 
+struct Phrase {
+    len: usize,
+    places: HashMap<String, Vec<usize>>,
+    group: Vec<usize>,
+    need: Vec<usize>,
+}
+
+impl Phrase {
+    fn new(text: &str) -> Phrase {
+        let words = words(text);
+        let len = words.len();
+        let mut places: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, word) in words.into_iter().enumerate() {
+            places.entry(word).or_default().push(i);
+        }
+        let mut group = vec![0; len];
+        let mut need = vec![0; len];
+        for at in places.values() {
+            for &i in at {
+                group[i] = at[0];
+            }
+            need[at[0]] = at.len();
+        }
+        Phrase {
+            len,
+            places,
+            group,
+            need,
+        }
+    }
+}
+
 /// Whether a Lucene phrase query with GitHub's slop of 10 finds the phrase in the words: each
 /// phrase word at a position whose word or `KStem` form is that word, with the positions less
 /// their place in the phrase at most 10 apart, in any order.
-fn contains_phrase(haystack: &[(String, String)], phrase: &[String]) -> bool {
-    let n = phrase.len();
-    let group: Vec<usize> = phrase
-        .iter()
-        .map(|want| phrase.iter().position(|w| w == want).unwrap_or_default())
-        .collect();
-    let need: Vec<usize> = (0..n)
-        .map(|g| group.iter().filter(|&&h| h == g).count())
-        .collect();
-    let groups = need.iter().filter(|&&k| k > 0).count();
-    let mut hits: Vec<(usize, usize, usize)> = haystack
-        .iter()
-        .enumerate()
-        .flat_map(|(at, (word, stemmed))| {
-            let group = &group;
-            phrase
-                .iter()
-                .enumerate()
-                .filter(move |(_, want)| *want == word || *want == stemmed)
-                .map(move |(i, _)| (at + n - 1 - i, group[i], at))
-        })
-        .collect();
+fn contains_phrase(haystack: &[(String, String)], phrase: &Phrase) -> bool {
+    let (n, group, need) = (phrase.len, &phrase.group, &phrase.need);
+    let groups = phrase.places.len();
+    let mut hits: Vec<(usize, usize, usize)> = Vec::new();
+    for (at, (word, stemmed)) in haystack.iter().enumerate() {
+        let mut add = |key: &str| {
+            for &i in phrase.places.get(key).into_iter().flatten() {
+                hits.push((at + n - 1 - i, group[i], at));
+            }
+        };
+        add(word);
+        if stemmed != word {
+            add(stemmed);
+        }
+    }
     hits.sort_unstable();
     let mut held: HashMap<(usize, usize), usize> = HashMap::new();
     let mut places = vec![0; n];
@@ -672,6 +704,7 @@ struct Text<'a> {
     git: &'a Git,
     scope: QueryScope,
     issue: &'a Issue,
+    phrases: &'a HashMap<String, Phrase>,
     fields: Option<Vec<Vec<(String, String)>>>,
     commits: Option<Vec<String>>,
 }
@@ -696,20 +729,28 @@ impl Text<'_> {
                 add(&i.title);
             }
             if scope.body {
-                add(&plain_text(i.body.as_deref().unwrap_or_default()));
+                add(&unindented_plain_text(
+                    i.body.as_deref().unwrap_or_default(),
+                ));
             }
             if scope.comments {
                 for c in tx.table::<IssueComments>().children(i.id) {
-                    add(&plain_text(&c.body));
+                    add(&unindented_plain_text(&c.body));
                 }
                 for (_, body) in review_comments(tx, i) {
-                    add(&plain_text(body));
+                    add(&unindented_plain_text(body));
                 }
             }
             fields
         });
-        let phrase = words(term);
-        if fields.iter().any(|field| contains_phrase(field, &phrase)) {
+        let built;
+        let phrase = if let Some(phrase) = self.phrases.get(term) {
+            phrase
+        } else {
+            built = Phrase::new(term);
+            &built
+        };
+        if fields.iter().any(|field| contains_phrase(field, phrase)) {
             return true;
         }
         let git = self.git;
@@ -738,7 +779,7 @@ mod tests {
                 (w, stemmed)
             })
             .collect();
-        contains_phrase(&text, &words(query))
+        contains_phrase(&text, &Phrase::new(query))
     }
 
     #[test]

@@ -139,7 +139,7 @@ struct World {
     urls: Urls,
 }
 
-fn world(body: Option<&str>) -> World {
+fn world(body: Option<&str>, issues: i64) -> World {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
     let mut gql = Registry::new();
@@ -161,7 +161,7 @@ fn world(body: Option<&str>) -> World {
         .update_quiet(|tx| {
             tx.table_mut::<Accounts>().insert(account())?;
             tx.table_mut::<Repos>().insert(repo())?;
-            for number in 1..=1000 {
+            for number in 1..=issues {
                 tx.table_mut::<Issues>().insert(Issue {
                     body: body.map(str::to_owned),
                     ..issue(number)
@@ -252,7 +252,7 @@ fn rest_search(c: &mut Criterion, name: &str, query: &str, headers: &HeaderMap, 
 }
 
 fn bench(c: &mut Criterion) {
-    let items = world(None);
+    let items = world(None, 1000);
     graphql_search(
         c,
         "search proposals of 1000 items",
@@ -276,7 +276,7 @@ fn bench(c: &mut Criterion) {
         &items,
     );
 
-    let bodies = world(Some(&markdown_body()));
+    let bodies = world(Some(&markdown_body()), 1000);
     graphql_search(
         c,
         "search a word in 1000 Markdown bodies",
@@ -294,6 +294,26 @@ fn bench(c: &mut Criterion) {
         "q=repo:acme/repo+grammar&per_page=50",
         &text_match,
         &bodies,
+    );
+
+    graphql_search(
+        c,
+        "search a word in a body of 32768 list items",
+        "repo:acme/repo grammar",
+        &world(Some(&"-\n".repeat(32_768)), 1),
+    );
+    graphql_search(
+        c,
+        "search a word in a body of 100 nested list items",
+        "repo:acme/repo grammar",
+        &world(
+            Some(&format!(
+                "{}{}",
+                "999999999. ".repeat(100),
+                "a ".repeat(32_000)
+            )),
+            1,
+        ),
     );
 }
 
