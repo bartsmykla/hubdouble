@@ -114,10 +114,12 @@ pub(crate) fn targets(tx: &Tx, actor: &Actor, q: &Query<'_>) -> Targets {
         .iter()
         .filter_map(|full| named_repo(tx, full))
         .any(&searchable);
-    let accounts: Vec<&Arc<Account>> = owners
+    let mut accounts: Vec<&Arc<Account>> = owners
         .iter()
         .filter_map(|login| lookup(tx, actor, login))
         .collect();
+    accounts.sort_unstable_by_key(|a| a.id);
+    accounts.dedup_by_key(|a| a.id);
     let owned = accounts
         .iter()
         .any(|a| tx.table::<Repos>().children(a.id).any(&searchable));
@@ -209,27 +211,33 @@ pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Ve
 
 fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
     let table = tx.table::<Repos>();
-    let ids = |logins: &[&str]| -> Vec<i64> {
-        logins
-            .iter()
-            .filter_map(|login| lookup(tx, actor, login).map(|a| a.id))
-            .collect()
+    let sorted = |mut ids: Vec<i64>| {
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let ids = |logins: &[&str]| {
+        sorted(
+            logins
+                .iter()
+                .filter_map(|login| lookup(tx, actor, login).map(|a| a.id))
+                .collect(),
+        )
     };
     let dropped_owners = ids(&q.dropped_owners);
-    let owners: Vec<i64> = ids(&q.owners)
-        .into_iter()
-        .filter(|id| !dropped_owners.contains(id))
-        .collect();
-    let dropped: Vec<i64> = q
-        .dropped_repos
-        .iter()
-        .filter_map(|full| named_repo(tx, full).map(|r| r.id))
-        .collect();
+    let kept_owner = |id: &i64| dropped_owners.binary_search(id).is_err();
+    let owners: Vec<i64> = ids(&q.owners).into_iter().filter(kept_owner).collect();
+    let dropped = sorted(
+        q.dropped_repos
+            .iter()
+            .filter_map(|full| named_repo(tx, full).map(|r| r.id))
+            .collect(),
+    );
     let named: Vec<&Arc<Repo>> = q
         .repos
         .iter()
         .filter_map(|full| named_repo(tx, full))
-        .filter(|r| !dropped.contains(&r.id) && !dropped_owners.contains(&r.owner_id))
+        .filter(|r| dropped.binary_search(&r.id).is_err() && kept_owner(&r.owner_id))
         .collect();
     let listed = !q.repos.is_empty() || !q.owners.is_empty();
     let dropped_any = !q.dropped_repos.is_empty() || !q.dropped_owners.is_empty();
