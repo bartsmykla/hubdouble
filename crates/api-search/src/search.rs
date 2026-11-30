@@ -738,10 +738,11 @@ fn pull_commits(git: &Git, tx: &Tx, i: &Issue, p: &Pull) -> Vec<String> {
     ) else {
         return shas;
     };
-    if let Ok(log) = git.log(tx, i.repo_id, head, false, PULL_COMMITS) {
+    if let Ok(commits) = git.exclusive_commits(tx, i.repo_id, head, &[base]) {
         shas.extend(
-            log.into_iter()
-                .filter(|(id, _)| !git.is_ancestor(tx, i.repo_id, *id, base).unwrap_or(false))
+            commits
+                .into_iter()
+                .take(PULL_COMMITS)
                 .map(|(id, _)| id.to_string()),
         );
     }

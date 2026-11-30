@@ -6,7 +6,7 @@ use http::header::ACCEPT;
 use http::{HeaderMap, HeaderValue, Method};
 use hubdouble_admin::{Admin, Registrar};
 use hubdouble_auth::Actor;
-use hubdouble_git::{GitBuilder, ReadJobs};
+use hubdouble_git::{EntryMode, FileChange, GitBuilder, ReadJobs, Signature};
 use hubdouble_gql::{Registry, Request, execute};
 use hubdouble_model::{
     Account, AccountKind, Issue, IssueState, ManualClock, Pull, PullRef, Repo, Timestamp,
@@ -330,6 +330,7 @@ fn bench(c: &mut Criterion) {
         ),
     );
     phrases(c, &text_match);
+    sha_search(c);
 }
 
 fn phrases(c: &mut Criterion, text_match: &HeaderMap) {
@@ -372,6 +373,58 @@ fn phrases(c: &mut Criterion, text_match: &HeaderMap) {
         &format!("q=repo:acme/repo+%22{}%22", ["a"; 127].join("+")),
         text_match,
         &world(Some(&"a ".repeat(32_768)), 1),
+    );
+}
+
+fn sha_search(c: &mut Criterion) {
+    let world = world(None, 2);
+    let sig = Signature::seed();
+    world
+        .store
+        .update_quiet(|tx| {
+            let note = |n: usize| FileChange::Write {
+                path: "note.txt".to_owned(),
+                data: n.to_string().into_bytes().into(),
+                mode: EntryMode::File,
+            };
+            let mut tip = None;
+            for n in 0..2_000 {
+                let base = [note(n)];
+                tip = Some(
+                    world
+                        .git
+                        .commit(tx, 2, 1, "main", tip, &base, "base", &sig, &sig, false)?,
+                );
+            }
+            world
+                .git
+                .update_ref(tx, 2, 1, "refs/heads/topic", None, tip, false)?;
+            let mut head = tip;
+            for n in 0..250 {
+                let topic = [note(n + 2_000)];
+                head = Some(
+                    world
+                        .git
+                        .commit(tx, 2, 1, "topic", head, &topic, "topic", &sig, &sig, false)?,
+                );
+            }
+            let mut issue = Issue::clone(
+                tx.table::<Issues>()
+                    .by_number(2, 2)
+                    .unwrap_or_else(|| panic!("the pull request")),
+            );
+            if let (Some(pull), Some(head)) = (issue.pull.as_mut(), head) {
+                pull.head.sha = head.to_string();
+            }
+            tx.table_mut::<Issues>().replace(issue)?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the pull request history: {e:?}"));
+    graphql_search(
+        c,
+        "search a commit sha that no commit of a pull request of 250 commits on 2000 base commits has",
+        "repo:acme/repo deadbeef is:pr",
+        &world,
     );
 }
 
