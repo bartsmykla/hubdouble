@@ -1320,6 +1320,29 @@ impl Git {
             Err(e) => Err(e),
         }
     }
+
+    /// Whether each change from the commit `base` to the commit `head` is one that the diff
+    /// from the commit `origin` to `head` shows: every line that the first diff removes is an
+    /// `origin` line that the second removes, every line that it adds is one that the second
+    /// adds, and a changed mode, binary file, symlink or submodule is the same change in both.
+    /// A file that `base` adds as an exact rename compares with the file that it renames.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] when a commit is missing.
+    pub fn changes_within(
+        &self,
+        tx: &Tx,
+        repo: i64,
+        origin: ObjectId,
+        base: ObjectId,
+        head: ObjectId,
+    ) -> Result<bool, GitError> {
+        let odb = self.odb(tx, repo);
+        let [origin, base, head] =
+            [origin, base, head].map(|id| odb.peel_commit(id).map(|(_, c)| c.tree));
+        diff::within(&odb, origin?, base?, head?)
+    }
 }
 
 fn count(n: usize) -> u64 {

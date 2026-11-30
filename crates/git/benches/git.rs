@@ -123,45 +123,7 @@ fn bench(c: &mut Criterion) {
         );
     });
 
-    for branch in ["refs/heads/left", "refs/heads/right"] {
-        store
-            .update(|tx| Ok(git.update_ref(tx, REPO, OWNER, branch, None, Some(base), false)?))
-            .unwrap();
-    }
-    let (mut left, mut right) = (base, base);
-    for i in 0..50 {
-        left = commit(&store, &git, "left", &files(1000 + i, 3));
-        right = commit(&store, &git, "right", &files(2000 + i, 3));
-    }
-    let advance = RefChange {
-        repo_id: REPO,
-        sender: OWNER,
-        name: "refs/heads/left".to_owned(),
-        old: Some(base),
-        new: Some(left),
-        forced: false,
-    };
-    c.bench_function("git_newly_reachable_50_commit_fast_forward", |b| {
-        b.iter(|| {
-            store
-                .view(|tx| Ok(git.newly_reachable_commits(tx, black_box(&advance))?))
-                .unwrap()
-        });
-    });
-    c.bench_function("git_compare_two_50_commit_branches", |b| {
-        b.iter(|| {
-            store
-                .view(|tx| Ok(git.compare(tx, REPO, black_box(left), black_box(right))?))
-                .unwrap()
-        });
-    });
-    c.bench_function("git_merge_base_of_two_50_commit_branches", |b| {
-        b.iter(|| {
-            store
-                .view(|tx| Ok(git.merge_base(tx, REPO, black_box(left), black_box(right))?))
-                .unwrap()
-        });
-    });
+    let (left, right) = branches(c, &store, &git, base);
 
     c.bench_function("git_resolve_ref", |b| {
         b.iter(|| {
@@ -207,6 +169,70 @@ fn bench(c: &mut Criterion) {
             });
         },
     );
+}
+
+fn branches(c: &mut Criterion, store: &Store, git: &Git, base: ObjectId) -> (ObjectId, ObjectId) {
+    for branch in ["refs/heads/left", "refs/heads/right"] {
+        store
+            .update(|tx| Ok(git.update_ref(tx, REPO, OWNER, branch, None, Some(base), false)?))
+            .unwrap();
+    }
+    let (mut left, mut right, mut middle) = (base, base, base);
+    for i in 0..50 {
+        left = commit(store, git, "left", &files(1000 + i, 3));
+        right = commit(store, git, "right", &files(2000 + i, 3));
+        if i == 24 {
+            middle = left;
+        }
+    }
+    let advance = RefChange {
+        repo_id: REPO,
+        sender: OWNER,
+        name: "refs/heads/left".to_owned(),
+        old: Some(base),
+        new: Some(left),
+        forced: false,
+    };
+    c.bench_function("git_newly_reachable_50_commit_fast_forward", |b| {
+        b.iter(|| {
+            store
+                .view(|tx| Ok(git.newly_reachable_commits(tx, black_box(&advance))?))
+                .unwrap()
+        });
+    });
+    c.bench_function("git_compare_two_50_commit_branches", |b| {
+        b.iter(|| {
+            store
+                .view(|tx| Ok(git.compare(tx, REPO, black_box(left), black_box(right))?))
+                .unwrap()
+        });
+    });
+    c.bench_function("git_merge_base_of_two_50_commit_branches", |b| {
+        b.iter(|| {
+            store
+                .view(|tx| Ok(git.merge_base(tx, REPO, black_box(left), black_box(right))?))
+                .unwrap()
+        });
+    });
+    c.bench_function(
+        "git_changes_within_a_base_that_takes_25_of_50_commits",
+        |b| {
+            b.iter(|| {
+                store
+                    .view(|tx| {
+                        Ok(git.changes_within(
+                            tx,
+                            REPO,
+                            black_box(base),
+                            black_box(middle),
+                            black_box(left),
+                        )?)
+                    })
+                    .unwrap()
+            });
+        },
+    );
+    (left, right)
 }
 
 criterion_group!(benches, bench);

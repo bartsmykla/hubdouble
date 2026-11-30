@@ -1380,6 +1380,25 @@ async fn a_base_that_takes_the_first_of_two_edits_of_one_file_keeps_approvals() 
 }
 
 #[tokio::test]
+async fn a_base_that_takes_the_first_of_two_edits_of_touching_lines_keeps_approvals() {
+    // Given a rule that dismisses stale approvals, x.txt with three lines on main, and bob's
+    // approval of a pull request from topic, whose later commits edit line 1 and then line 2
+    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    let alice = client(&server, ALICE_TOKEN);
+    commit_changes(&server, ALICE_ID, "main", &[write("x.txt", "a\nb\nc\n")]);
+    topic_pull(&server).await;
+    let first = commit_changes(&server, ALICE_ID, "topic", &[write("x.txt", "A\nb\nc\n")]);
+    commit_changes(&server, ALICE_ID, "topic", &[write("x.txt", "A\nB\nc\n")]);
+    approve(&server, 2).await;
+
+    // When main moves to the commit that edits line 1, so the diff keeps only the edit of line 2
+    force_branch(&server, "main", first);
+
+    // Then the new diff is a part of the diff that bob saw, and the approval stays
+    assert_eq!(review_states(&alice, 2).await, [json!("APPROVED")]);
+}
+
+#[tokio::test]
 async fn a_reopen_after_a_merge_that_takes_out_new_base_changes_makes_its_pusher_the_last_pusher() {
     // Given a rule on every branch that needs one approval of the last push and keeps stale
     // approvals, and a pull request from topic, which bob approved and alice then closed

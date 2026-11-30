@@ -262,6 +262,86 @@ fn edits(input: &InternedInput<&str>) -> Vec<(u32, u32, String)> {
         .collect()
 }
 
+pub(crate) fn within(
+    odb: &Odb,
+    origin: ObjectId,
+    base: ObjectId,
+    head: ObjectId,
+) -> Result<bool, GitError> {
+    let taken = tree_changes(odb, Some(origin), Some(base))?;
+    let renamed = renames(&taken);
+    for change in tree_changes(odb, Some(base), Some(head))? {
+        let Ok(i) = taken.binary_search_by(|t| t.path.as_str().cmp(&change.path)) else {
+            continue;
+        };
+        let from = renamed.get(&i).map_or(taken[i].old, |&r| taken[r].old);
+        if !leaf_within(odb, from, change.old, change.new)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn leaf_within(
+    odb: &Odb,
+    origin: Option<Leaf>,
+    base: Option<Leaf>,
+    head: Option<Leaf>,
+) -> Result<bool, GitError> {
+    let mode = |side: Option<Leaf>| side.map(|(mode, _)| mode);
+    if base.is_some() && head.is_some() && mode(base) != mode(head) && mode(origin) != mode(base) {
+        return Ok(false);
+    }
+    let blob = |side: Option<Leaf>| side.map(|(_, id)| id);
+    if blob(base) == blob(head) || blob(base) == blob(origin) {
+        return Ok(true);
+    }
+    let regular = |side: Option<Leaf>| {
+        side.is_none_or(|(mode, _)| matches!(mode, EntryMode::File | EntryMode::Executable))
+    };
+    if ![origin, base, head].into_iter().all(regular) {
+        return Ok(false);
+    }
+    let (o, b, h) = (
+        content(odb, origin)?,
+        content(odb, base)?,
+        content(odb, head)?,
+    );
+    Ok(match (text(&o), text(&b), text(&h)) {
+        (Some(o), Some(b), Some(h)) => lines_within(o, b, h),
+        _ => false,
+    })
+}
+
+fn lines_within(origin: &str, base: &str, head: &str) -> bool {
+    let shown = InternedInput::new(origin, head);
+    let shown_diff = Diff::compute(Algorithm::Histogram, &shown);
+    let taken = InternedInput::new(origin, base);
+    let taken_diff = Diff::compute(Algorithm::Histogram, &taken);
+    let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
+    let mut origin_line = 0;
+    let kept: Vec<Option<u32>> = (0..count(taken.after.len()))
+        .map(|line| {
+            if taken_diff.is_added(line) {
+                return None;
+            }
+            while taken_diff.is_removed(origin_line) {
+                origin_line += 1;
+            }
+            origin_line += 1;
+            Some(origin_line - 1)
+        })
+        .collect();
+    let new = InternedInput::new(base, head);
+    let new_diff = Diff::compute(Algorithm::Histogram, &new);
+    let removed_as_shown = (0..count(new.before.len())).all(|line| {
+        !new_diff.is_removed(line) || kept[line as usize].is_some_and(|o| shown_diff.is_removed(o))
+    });
+    removed_as_shown
+        && (0..count(new.after.len()))
+            .all(|line| !new_diff.is_added(line) || shown_diff.is_added(line))
+}
+
 pub(crate) fn text_patch(a: &str, b: &str) -> (Option<String>, u64, u64) {
     let input = InternedInput::new(a, b);
     let mut diff = Diff::compute(Algorithm::Histogram, &input);

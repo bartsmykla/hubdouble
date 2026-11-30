@@ -1326,6 +1326,47 @@ fn merged_tree_joins_changes_apart_and_refuses_changes_that_meet_as_git_merge_fi
 }
 
 #[test]
+fn changes_within_holds_only_for_changes_that_the_diff_from_the_origin_shows() {
+    let x = |text: &str| vec![write("x.txt", text)];
+    let other = || vec![write("o.txt", "o\n")];
+    let renamed = vec![delete("p.txt"), write("q.txt", "a\nb\n")];
+    for (origin, base, head, within) in [
+        (x("a\nb\nc\n"), x("A\nb\nc\n"), x("A\nB\nc\n"), true),
+        (x("a\nb\nc\n"), x("A\nb\nc\n"), x("A\nb\nC\n"), true),
+        (x("a\nb\n"), x("Z\nb\n"), x("A\nb\n"), false),
+        (x("a\n"), x("a\nX\n"), x("a\n"), false),
+        (x("a\n"), x("a\nY\n"), x("a\nZ\n"), false),
+        (other(), x("a\n"), x("a\nb\n"), true),
+        (other(), x("a\n"), x("A\n"), false),
+        (
+            vec![write("p.txt", "a\nb\n")],
+            renamed,
+            vec![write("q.txt", "a\nB\n")],
+            true,
+        ),
+    ] {
+        // Given a history of origin, then base, then head
+        let fx = fixture();
+        let origin_id = fx.commit("main", &origin, "origin");
+        let base_id = fx.commit("main", &base, "base");
+        let head_id = fx.commit("main", &head, "head");
+
+        // When
+        let found = fx
+            .store
+            .view(|tx| {
+                Ok(fx
+                    .git
+                    .changes_within(tx, REPO, origin_id, base_id, head_id)?)
+            })
+            .unwrap();
+
+        // Then
+        assert_eq!(found, within, "{base:?} {head:?}");
+    }
+}
+
+#[test]
 fn merged_tree_joins_a_mode_change_with_a_binary_change_of_one_file() {
     // Given a binary file whose mode main changes and whose bytes feature changes
     let file = |data: &[u8], mode| FileChange::Write {

@@ -124,7 +124,6 @@ fn merge_base_advanced_without_change(
     repo: i64,
     (old_base, old_head): (ObjectId, ObjectId),
     (base, head): (ObjectId, ObjectId),
-    head_tree: ObjectId,
 ) -> Result<bool, ApiError> {
     let (Some(old), Some(new)) = (
         git.merge_base(tx, repo, old_base, old_head)?,
@@ -135,7 +134,7 @@ fn merge_base_advanced_without_change(
     if !git.is_ancestor(tx, repo, old, new)? || !git.is_ancestor(tx, repo, new, old_head)? {
         return Ok(false);
     }
-    Ok(git.merged_tree(tx, repo, old, new, old_head)? == Some(head_tree))
+    Ok(git.changes_within(tx, repo, old, new, old_head)?)
 }
 
 fn dismiss_stale(
@@ -200,9 +199,7 @@ fn dismiss_stale(
             let old = diff_state(tx, git, repo_id, before.0, before.1)?;
             let kept = old == current
                 || (old.1 == current.1
-                    && merge_base_advanced_without_change(
-                        tx, git, repo_id, before, now, current.1,
-                    )?);
+                    && merge_base_advanced_without_change(tx, git, repo_id, before, now)?);
             decided.push((before, kept));
             kept
         } else {
