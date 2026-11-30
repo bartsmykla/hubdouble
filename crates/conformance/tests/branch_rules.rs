@@ -692,6 +692,11 @@ async fn topic_pull(server: &TestServer) -> ObjectId {
     commit(server, ALICE_ID, "main", Some("main.txt"));
     branch_at(server, "topic", branch_tip(&alice, "main").await);
     commit(server, ALICE_ID, "topic", Some("topic.txt"));
+    open_topic_pull(&alice).await;
+    older
+}
+
+async fn open_topic_pull(alice: &GoGithub) {
     let opened = alice
         .post(
             &format!("{REPO}/pulls"),
@@ -699,7 +704,6 @@ async fn topic_pull(server: &TestServer) -> ObjectId {
         )
         .await;
     assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.json());
-    older
 }
 
 async fn set_topic_pull(client: &GoGithub, change: &Value) {
@@ -934,6 +938,84 @@ async fn a_base_change_that_takes_in_the_line_of_a_thread_outdates_it() {
 
     // Then the thread is outdated, as for a base push
     topic_thread_is_outdated(&client(&server, ALICE_TOKEN)).await;
+}
+
+async fn thread_on_removed_line(server: &TestServer, path: &str, line: u64) {
+    let alice = client(server, ALICE_TOKEN);
+    open_topic_pull(&alice).await;
+    let comment = json!({"body": "here", "commit_id": tip(&alice, "topic").await,
+                         "path": path, "line": line, "side": "LEFT"});
+    let made = client(server, BOB_TOKEN)
+        .post(&format!("{REPO}/pulls/2/comments"), &comment)
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.json());
+}
+
+#[tokio::test]
+async fn a_base_push_that_takes_in_a_removed_line_outdates_its_thread() {
+    // Given a pull request from topic, whose first commit removes main.txt, and bob's thread on
+    // the removed line of main.txt
+    let server = server_with_pull(&[]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    commit(&server, ALICE_ID, "main", Some("main.txt"));
+    branch_at(&server, "topic", branch_tip(&alice, "main").await);
+    let removal = FileChange::Delete {
+        path: "main.txt".into(),
+    };
+    let removed = commit_changes(&server, ALICE_ID, "topic", &[removal]);
+    commit_changes(&server, ALICE_ID, "topic", &[write("topic.txt", "topic\n")]);
+    thread_on_removed_line(&server, "main.txt", 1).await;
+
+    // When main moves to the commit that removes main.txt, so the removal leaves the changes
+    force_branch(&server, "main", removed);
+
+    // Then the thread is outdated, as a thread on an added line is
+    topic_thread_is_outdated(&alice).await;
+}
+
+#[tokio::test]
+async fn a_base_change_keeps_a_thread_on_its_removed_line() {
+    // Given main with x.txt of four lines, other one commit past main that adds a first line,
+    // topic one commit past other that removes the last line, a pull request from topic into
+    // main, and bob's thread on that removed line 4
+    let server = server_with_pull(&[]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    commit_changes(&server, ALICE_ID, "main", &[write("x.txt", "a\nb\nc\nd\n")]);
+    branch_at(&server, "other", branch_tip(&alice, "main").await);
+    commit_changes(
+        &server,
+        ALICE_ID,
+        "other",
+        &[write("x.txt", "z\na\nb\nc\nd\n")],
+    );
+    branch_at(&server, "topic", branch_tip(&alice, "other").await);
+    commit_changes(
+        &server,
+        ALICE_ID,
+        "topic",
+        &[write("x.txt", "z\na\nb\nc\n")],
+    );
+    thread_on_removed_line(&server, "x.txt", 4).await;
+
+    // When alice moves the base to other, where the removed line is line 5
+    set_topic_pull(&alice, &json!({"base": "other"})).await;
+
+    // Then the thread follows the removed line to line 5 and stays current
+    let comments = alice.get(&format!("{REPO}/pulls/2/comments")).await.json();
+    assert_eq!(comments[0]["line"], 5, "{comments}");
+    assert_eq!(comments[0]["side"], "LEFT", "{comments}");
+    let threads = Graphql::new(alice.clone())
+        .query(
+            "query { repository(owner: \"acme\", name: \"public\") { pullRequest(number: 2) {
+               reviewThreads(first: 10) { nodes { isOutdated line } } } } }",
+            &json!({}),
+        )
+        .await
+        .json();
+    assert_eq!(
+        threads["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"],
+        json!([{"isOutdated": false, "line": 5}])
+    );
 }
 
 async fn topic_thread_is_outdated(alice: &GoGithub) {

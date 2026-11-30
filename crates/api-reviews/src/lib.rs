@@ -32,6 +32,9 @@ pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<stale::Baselines>()
         .on_delete(stale::forget);
+    r.store
+        .register_table::<anchors::Starts>()
+        .on_delete(anchors::forget);
     r.git.on_ref_update(anchors::ref_changed);
     r.git.on_ref_update(stale::ref_changed);
     seed::register(r.admin);

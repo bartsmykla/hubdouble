@@ -3,7 +3,9 @@ use std::sync::Arc;
 use hubdouble_api_pulls::diff_base;
 use hubdouble_git::{FileDiff, FileStatus, Git, ObjectId, RefChange};
 use hubdouble_model::{ApiError, FieldError, Issue, IssueState, ReviewThread, Side, SubjectType};
-use hubdouble_store::{Issues, Repos, ReviewComments, ReviewThreads, Tx, TxMut};
+use hubdouble_store::{
+    Deleted, Entity, Issues, Repos, ReviewComments, ReviewThreads, Rows, Tx, TxMut,
+};
 use serde::Deserialize;
 
 use crate::{invalid, view::pull_fields};
@@ -92,11 +94,50 @@ fn in_pull(tx: &Tx, git: &Git, issue: &Issue, id: ObjectId) -> Result<bool, ApiE
 }
 
 pub fn files(tx: &Tx, git: &Git, issue: &Issue, head: ObjectId) -> Result<Vec<FileDiff>, ApiError> {
+    Ok(diff(tx, git, issue, head)?.1)
+}
+
+fn diff(
+    tx: &Tx,
+    git: &Git,
+    issue: &Issue,
+    head: ObjectId,
+) -> Result<(ObjectId, Vec<FileDiff>), ApiError> {
     let pull = pull_fields(issue)?;
     let base = diff_base(git, tx, issue)?;
-    Ok(git
-        .compare(tx, pull.head.repo_id.unwrap_or(issue.repo_id), base, head)?
-        .files)
+    let cmp = git.compare(tx, pull.head.repo_id.unwrap_or(issue.repo_id), base, head)?;
+    Ok((cmp.merge_base.unwrap_or(base), cmp.files))
+}
+
+pub(crate) type Starts = Rows<Start>;
+
+#[derive(Clone)]
+pub(crate) struct Start {
+    thread_id: i64,
+    commit: ObjectId,
+}
+
+impl Entity for Start {
+    fn id(&self) -> i64 {
+        self.thread_id
+    }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a deletion subscriber returns a Result"
+)]
+pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    let Deleted::Repo(repo) = deleted else {
+        return Ok(());
+    };
+    let threads: Vec<i64> = tx
+        .table::<ReviewThreads>()
+        .in_repo(repo.id)
+        .map(|t| t.id)
+        .collect();
+    tx.table_mut::<Starts>().remove_all(threads);
+    Ok(())
 }
 
 fn range_start(text: &str) -> Option<i64> {
@@ -290,9 +331,11 @@ fn followed(tx: &Tx, issue: &Issue) -> Vec<ReviewThread> {
 }
 
 fn follows_head(thread: &ReviewThread) -> bool {
-    !thread.is_outdated
-        && thread.subject_type == SubjectType::Line
-        && thread.diff_side == Side::Right
+    !thread.is_outdated && thread.subject_type == SubjectType::Line
+}
+
+fn on_left(thread: &ReviewThread) -> bool {
+    thread.diff_side == Side::Left || thread.start_diff_side == Some(Side::Left)
 }
 
 pub(crate) fn follow_head(
@@ -302,8 +345,18 @@ pub(crate) fn follow_head(
     thread: &ReviewThread,
     at: ObjectId,
 ) -> Result<(), ApiError> {
+    if !follows_head(thread) {
+        return Ok(());
+    }
+    if on_left(thread) {
+        let commit = diff(tx, git, issue, at)?.0;
+        tx.table_mut::<Starts>().replace(Start {
+            thread_id: thread.id,
+            commit,
+        })?;
+    }
     let head: ObjectId = pull_fields(issue)?.head.sha.parse()?;
-    if at == head || !follows_head(thread) {
+    if at == head {
         return Ok(());
     }
     let forced = !git.is_ancestor(tx, issue.repo_id, at, head)?;
@@ -328,20 +381,47 @@ fn move_threads(
     if threads.is_empty() {
         return Ok(());
     }
-    let shown = files(tx, git, issue, new)?;
+    let (start, shown) = diff(tx, git, issue, new)?;
     let changed = if old == new {
         Vec::new()
     } else {
         git.commit_files(tx, issue.repo_id, Some(old), new)?
     };
+    let mut base_changes: Vec<(ObjectId, Vec<FileDiff>)> = Vec::new();
     let new_sha = new.to_string();
     for thread in threads {
-        let file = changed.iter().find(|file| {
+        let touches = |file: &&FileDiff| {
             file.path == thread.path || file.previous_path.as_ref() == Some(&thread.path)
-        });
-        let mut updated = file.map_or_else(|| thread.clone(), |file| moved(thread, file, forced));
+        };
+        let file = changed.iter().find(touches);
+        let from = on_left(thread)
+            .then(|| tx.table::<Starts>().get(thread.id).map(|s| s.commit))
+            .flatten()
+            .filter(|from| *from != start);
+        let base_file = match from {
+            Some(from) => {
+                if !base_changes.iter().any(|(seen, _)| *seen == from) {
+                    let files = git.commit_files(tx, issue.repo_id, Some(from), start)?;
+                    base_changes.push((from, files));
+                }
+                base_changes
+                    .iter()
+                    .find(|(seen, _)| *seen == from)
+                    .and_then(|(_, files)| files.iter().find(touches))
+            }
+            None => None,
+        };
+        let mut updated = moved(thread, (file, base_file), forced);
         if !updated.is_outdated && !shows(&shown, &updated) {
             outdate(&mut updated);
+        }
+        if updated.is_outdated {
+            tx.table_mut::<Starts>().remove(thread.id);
+        } else if from.is_some() {
+            tx.table_mut::<Starts>().replace(Start {
+                thread_id: thread.id,
+                commit: start,
+            })?;
         }
         if file.is_some() || updated != *thread {
             save(tx, thread, &updated, file.map(|_| new_sha.as_str()))?;
@@ -401,19 +481,33 @@ fn mapped_line(patch: &str, line: i64) -> Option<i64> {
     Some(line + new - old)
 }
 
-fn moved(thread: &ReviewThread, file: &FileDiff, forced: bool) -> ReviewThread {
-    let patch = file.patch.as_deref();
-    let map = |line: i64| patch.map_or(Some(line), |patch| mapped_line(patch, line));
-    let mut updated = thread.clone();
-    updated.path.clone_from(&file.path);
-    if forced || file.status == FileStatus::Removed {
-        updated.line = None;
-    } else {
-        updated.line = thread.line.and_then(map);
-        if thread.start_diff_side == Some(Side::Right) {
-            updated.start_line = thread.start_line.and_then(map);
+fn moved(
+    thread: &ReviewThread,
+    (head_file, base_file): (Option<&FileDiff>, Option<&FileDiff>),
+    forced: bool,
+) -> ReviewThread {
+    let map = |side: Side, line: i64| {
+        let (file, gone) = match side {
+            Side::Right => (head_file, forced),
+            Side::Left => (base_file, false),
+        };
+        match file {
+            None => Some(line),
+            Some(file) if gone || file.status == FileStatus::Removed => None,
+            Some(file) => file
+                .patch
+                .as_deref()
+                .map_or(Some(line), |patch| mapped_line(patch, line)),
         }
+    };
+    let mut updated = thread.clone();
+    if let Some(file) = head_file {
+        updated.path.clone_from(&file.path);
     }
+    updated.line = thread.line.and_then(|line| map(thread.diff_side, line));
+    updated.start_line = thread
+        .start_line
+        .and_then(|line| map(thread.start_diff_side.unwrap_or(thread.diff_side), line));
     if updated.line.is_none() || (updated.start_line.is_none() && thread.start_line.is_some()) {
         outdate(&mut updated);
     }
