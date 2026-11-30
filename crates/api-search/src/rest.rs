@@ -167,15 +167,15 @@ fn names_kind(q: &Query<'_>) -> bool {
 
 fn fallback(text: &str, q: &Query<'_>) -> Vec<&'static str> {
     let mut reasons = Vec::new();
-    if q.terms.is_empty() {
+    if q.wanted_terms().is_empty() {
         reasons.push("no_text_terms");
     }
     if text.contains('"') {
         reasons.push("quoted_text");
     }
-    if q.clauses
+    if q.filters()
         .iter()
-        .any(|c| !c.negated && c.any.contains(&Filter::Is(Is::Pull)))
+        .any(|&(negated, f)| !negated && *f == Filter::Is(Is::Pull))
     {
         reasons.push("non_issue_target");
     }
@@ -216,10 +216,10 @@ fn item(
 
 fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch> {
     let phrases: Vec<Vec<String>> = q
-        .terms
-        .iter()
+        .wanted_terms()
+        .into_iter()
         .filter(|t| !is_sha(t))
-        .map(|t| words(t))
+        .map(words)
         .filter(|w| !w.is_empty())
         .collect();
     let mut out = Vec::new();

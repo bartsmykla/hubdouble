@@ -16,7 +16,8 @@ use hubdouble_store::{
 };
 
 use crate::query::{
-    Clause, Count, Filter, Is, Missing, Person, Query, Review, SortKey, Status, When,
+    Clause, Count, Filter, Is, Missing, Node, Person, Query, Review, Scope as QueryScope, SortKey,
+    Status, When,
 };
 
 const fn read(grants: &'static [Grant]) -> Requirement {
@@ -83,10 +84,9 @@ struct Linked {
 }
 
 fn uses_links(q: &Query<'_>) -> bool {
-    q.clauses
+    q.filters()
         .iter()
-        .flat_map(|c| &c.any)
-        .any(|f| matches!(f, Filter::LinkedPull | Filter::LinkedIssue))
+        .any(|(_, f)| matches!(f, Filter::LinkedPull | Filter::LinkedIssue))
 }
 
 pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Issue>> {
@@ -178,11 +178,37 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
 }
 
 fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> bool {
-    q.clauses.iter().all(|c| holds(env, c, repo, i)) && text(env.tx, env.git, q, i)
+    if !q.clauses.iter().all(|c| holds(env, c, repo, i)) {
+        return false;
+    }
+    let mut text = Text {
+        tx: env.tx,
+        git: env.git,
+        scope: q.scope,
+        issue: i,
+        fields: None,
+        commits: None,
+    };
+    q.terms.iter().all(|t| text.has(t))
+        && !q.excluded.iter().any(|t| text.has(t))
+        && q.groups
+            .iter()
+            .all(|g| evaluate(env, g, repo, i, &mut text))
 }
 
 fn holds(env: &Env<'_>, clause: &Clause<'_>, repo: &Repo, i: &Issue) -> bool {
     clause.any.iter().any(|f| filter(env, f, repo, i)) != clause.negated
+}
+
+fn evaluate(env: &Env<'_>, node: &Node<'_>, repo: &Repo, i: &Issue, text: &mut Text<'_>) -> bool {
+    match node {
+        Node::Always => true,
+        Node::Term { negated, term } => text.has(term) != *negated,
+        Node::Filter { negated, filter: f } => filter(env, f, repo, i) != *negated,
+        Node::All(nodes) => nodes.iter().all(|n| evaluate(env, n, repo, i, text)),
+        Node::Any(nodes) => nodes.iter().any(|n| evaluate(env, n, repo, i, text)),
+        Node::Not(node) => !evaluate(env, node, repo, i, text),
+    }
 }
 
 fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, i: &Issue) -> bool {
@@ -491,40 +517,57 @@ fn pull_commits(git: &Git, tx: &Tx, i: &Issue, p: &Pull) -> Vec<String> {
     shas
 }
 
-fn text(tx: &Tx, git: &Git, q: &Query<'_>, i: &Issue) -> bool {
-    if q.terms.is_empty() && q.excluded.is_empty() {
-        return true;
-    }
-    let mut fields: Vec<(String, String)> = Vec::new();
-    let mut add = |text: &str| {
-        fields.extend(words(text).into_iter().map(|w| {
-            let stemmed = stem(&w);
-            (w, stemmed)
-        }));
-    };
-    if q.scope.title {
-        add(&i.title);
-    }
-    if q.scope.body {
-        add(i.body.as_deref().unwrap_or_default());
-    }
-    if q.scope.comments {
-        for c in tx.table::<IssueComments>().children(i.id) {
-            add(&c.body);
+struct Text<'a> {
+    tx: &'a Tx,
+    git: &'a Git,
+    scope: QueryScope,
+    issue: &'a Issue,
+    fields: Option<Vec<(String, String)>>,
+    commits: Option<Vec<String>>,
+}
+
+impl Text<'_> {
+    fn has(&mut self, term: &str) -> bool {
+        let (tx, i, scope) = (self.tx, self.issue, self.scope);
+        let fields = self.fields.get_or_insert_with(|| {
+            let mut fields = Vec::new();
+            let mut add = |text: &str| {
+                fields.extend(words(text).into_iter().map(|w| {
+                    let stemmed = stem(&w);
+                    (w, stemmed)
+                }));
+            };
+            if scope.title {
+                add(&i.title);
+            }
+            if scope.body {
+                add(i.body.as_deref().unwrap_or_default());
+            }
+            if scope.comments {
+                for c in tx.table::<IssueComments>().children(i.id) {
+                    add(&c.body);
+                }
+                for (_, body) in review_comments(tx, i) {
+                    add(body);
+                }
+            }
+            fields
+        });
+        if contains_phrase(fields, &words(term)) {
+            return true;
         }
-        for (_, body) in review_comments(tx, i) {
-            add(body);
-        }
+        let git = self.git;
+        is_sha(term)
+            && self
+                .commits
+                .get_or_insert_with(|| {
+                    i.pull
+                        .as_ref()
+                        .map_or_else(Vec::new, |p| pull_commits(git, tx, i, p))
+                })
+                .iter()
+                .any(|sha| sha.starts_with(term))
     }
-    let commits = match &i.pull {
-        Some(p) if q.terms.iter().any(|t| is_sha(t)) => pull_commits(git, tx, i, p),
-        _ => Vec::new(),
-    };
-    let found = |term: &String| {
-        contains_phrase(&fields, &words(term))
-            || (is_sha(term) && commits.iter().any(|sha| sha.starts_with(term.as_str())))
-    };
-    q.terms.iter().all(found) && !q.excluded.iter().any(found)
 }
 
 #[cfg(test)]

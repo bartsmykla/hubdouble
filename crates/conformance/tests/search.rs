@@ -634,6 +634,49 @@ async fn rest_search_refuses_a_missing_long_or_overloaded_query_and_a_page_past_
     assert_eq!(last["items"], json!([]));
 }
 
+#[tokio::test]
+async fn words_join_with_and_or_and_not_as_github_joins_them() {
+    // Given the search records
+    let server = server().await;
+    let cases: &[(&str, &[&str])] = &[
+        ("repo:acme/public proposal AND alpha", &["Proposal alpha"]),
+        (
+            "repo:acme/public proposal alpha OR parser",
+            &["Proposal alpha"],
+        ),
+        (
+            "repo:acme/public proposal (alpha OR beta)",
+            &["Proposal beta", "Proposal alpha"],
+        ),
+        (
+            "repo:acme/public proposal NOT beta",
+            &["Old proposal", "Proposal alpha"],
+        ),
+        (
+            "repo:acme/public (label:docs OR is:merged)",
+            &["Write docs", "Fix the parser"],
+        ),
+        (
+            "repo:acme/public is:open NOT (label:bug OR is:draft)",
+            &["Proposal alpha"],
+        ),
+    ];
+    for (query, expected) in cases {
+        // When the query runs through GraphQL
+        let found = titles(&server, fixture::ALICE_TOKEN, query).await;
+
+        // Then AND joins as a space does, OR binds closer than a space, and NOT leaves out
+        // what it names, as live searches of octocat/Hello-World gave
+        assert_eq!(found, *expected, "{query}");
+    }
+
+    // When an OR query runs through REST
+    let found = rest_json(&server, "q=repo:acme/public+proposal+alpha+OR+beta").await;
+
+    // Then it finds the same records
+    assert_eq!(item_titles(&found), ["Proposal beta", "Proposal alpha"]);
+}
+
 const TEXT_MATCH: &str = "application/vnd.github.text-match+json";
 
 fn repositories_url(found: &Value) -> String {

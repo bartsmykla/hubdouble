@@ -142,6 +142,46 @@ pub(crate) struct Scope {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Node<'q> {
+    Always,
+    Term { negated: bool, term: String },
+    Filter { negated: bool, filter: Filter<'q> },
+    All(Vec<Node<'q>>),
+    Any(Vec<Node<'q>>),
+    Not(Box<Node<'q>>),
+}
+
+impl<'q> Node<'q> {
+    fn filters<'n>(&'n self, flip: bool, out: &mut Vec<(bool, &'n Filter<'q>)>) {
+        match self {
+            Node::Always | Node::Term { .. } => {}
+            Node::Filter { negated, filter } => out.push((*negated != flip, filter)),
+            Node::All(nodes) | Node::Any(nodes) => {
+                for node in nodes {
+                    node.filters(flip, out);
+                }
+            }
+            Node::Not(node) => node.filters(!flip, out),
+        }
+    }
+
+    fn wanted_terms<'n>(&'n self, out: &mut Vec<&'n str>) {
+        match self {
+            Node::Term {
+                negated: false,
+                term,
+            } => out.push(term),
+            Node::All(nodes) | Node::Any(nodes) => {
+                for node in nodes {
+                    node.wanted_terms(out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Query<'q> {
     pub(crate) repos: Vec<&'q str>,
     pub(crate) owners: Vec<&'q str>,
@@ -149,8 +189,37 @@ pub(crate) struct Query<'q> {
     pub(crate) scope: Scope,
     pub(crate) terms: Vec<String>,
     pub(crate) excluded: Vec<String>,
+    pub(crate) groups: Vec<Node<'q>>,
     pub(crate) sort: SortKey,
     pub(crate) ascending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tok<'q> {
+    Open,
+    Close,
+    Word(&'q str),
+}
+
+fn toks(text: &str) -> Vec<Tok<'_>> {
+    let mut out = Vec::new();
+    for token in tokens(text) {
+        let mut word = token;
+        while let Some(rest) = word.strip_prefix('(') {
+            out.push(Tok::Open);
+            word = rest;
+        }
+        let mut closes = 0;
+        while word.ends_with(')') && word.matches(')').count() > word.matches('(').count() {
+            word = &word[..word.len() - 1];
+            closes += 1;
+        }
+        if !word.is_empty() {
+            out.push(Tok::Word(word));
+        }
+        out.extend(std::iter::repeat_n(Tok::Close, closes));
+    }
+    out
 }
 
 fn tokens(text: &str) -> impl Iterator<Item = &str> {
@@ -324,51 +393,147 @@ enum Parsed<'q> {
     Ignored,
 }
 
-impl<'q> Query<'q> {
-    pub(crate) fn parse(text: &'q str) -> Query<'q> {
-        let mut q = Query {
-            repos: Vec::new(),
-            owners: Vec::new(),
-            clauses: Vec::new(),
-            scope: Scope::default(),
-            terms: Vec::new(),
-            excluded: Vec::new(),
-            sort: SortKey::Created,
-            ascending: false,
-        };
-        let mut scoped = false;
-        let mut not = false;
-        for token in tokens(text) {
-            if token == "NOT" {
-                not = true;
-                continue;
-            }
-            let (negated, bare) = match token.strip_prefix('-') {
-                Some(rest) if rest.contains(':') => (true, rest),
-                _ => (false, token),
-            };
-            let parsed = bare
-                .split_once(':')
-                .and_then(|(key, value)| q.qualifier(key, unquote(value), negated));
-            match parsed {
-                Some(Parsed::Filter(filter)) => q.add(negated, filter),
-                Some(Parsed::Positive(filter)) => q.add(false, filter),
-                Some(Parsed::Scope) => scoped = true,
-                Some(Parsed::Sort(key, ascending)) => (q.sort, q.ascending) = (key, ascending),
-                Some(Parsed::Ignored) => {}
-                None => {
-                    let term = unquote(token).to_lowercase();
-                    if !term.is_empty() {
-                        if std::mem::take(&mut not) {
-                            q.excluded.push(term);
-                        } else {
-                            q.terms.push(term);
-                        }
+struct Parser<'q> {
+    q: Query<'q>,
+    toks: Vec<Tok<'q>>,
+    at: usize,
+    scoped: bool,
+}
+
+impl<'q> Parser<'q> {
+    fn units(&mut self, depth: usize) -> Vec<Node<'q>> {
+        let mut units = Vec::new();
+        while let Some(&tok) = self.toks.get(self.at) {
+            match tok {
+                Tok::Close => {
+                    self.at += 1;
+                    if depth > 0 {
+                        break;
                     }
+                }
+                Tok::Word("AND" | "OR") => self.at += 1,
+                _ => units.push(self.unit(depth)),
+            }
+        }
+        units
+    }
+
+    fn unit(&mut self, depth: usize) -> Node<'q> {
+        let mut any = vec![self.atom(depth, false)];
+        while self.toks.get(self.at) == Some(&Tok::Word("OR"))
+            && matches!(self.toks.get(self.at + 1), Some(Tok::Open | Tok::Word(_)))
+        {
+            self.at += 1;
+            any.push(self.atom(depth, false));
+        }
+        if any.len() == 1 {
+            any.swap_remove(0)
+        } else {
+            Node::Any(any)
+        }
+    }
+
+    fn atom(&mut self, depth: usize, not: bool) -> Node<'q> {
+        let Some(&tok) = self.toks.get(self.at).filter(|&&t| t != Tok::Close) else {
+            return Node::Always;
+        };
+        self.at += 1;
+        let follows = matches!(self.toks.get(self.at), Some(Tok::Open | Tok::Word(_)));
+        match tok {
+            Tok::Word("NOT") if follows => self.atom(depth, !not),
+            Tok::Word("AND" | "OR" | "NOT") | Tok::Close => Node::Always,
+            Tok::Open => {
+                let group = Node::All(self.units(depth + 1));
+                if not {
+                    Node::Not(Box::new(group))
+                } else {
+                    group
+                }
+            }
+            Tok::Word(word) => self.leaf(word, not),
+        }
+    }
+
+    fn leaf(&mut self, token: &'q str, not: bool) -> Node<'q> {
+        let (dash, bare) = match token.strip_prefix('-') {
+            Some(rest) if rest.contains(':') => (true, rest),
+            _ => (false, token),
+        };
+        let negated = dash != not;
+        let parsed = bare
+            .split_once(':')
+            .and_then(|(key, value)| self.q.qualifier(key, unquote(value), negated));
+        match parsed {
+            Some(Parsed::Filter(filter)) => Node::Filter { negated, filter },
+            Some(Parsed::Positive(filter)) => Node::Filter {
+                negated: false,
+                filter,
+            },
+            Some(Parsed::Scope) => {
+                self.scoped = true;
+                Node::Always
+            }
+            Some(Parsed::Sort(key, ascending)) => {
+                (self.q.sort, self.q.ascending) = (key, ascending);
+                Node::Always
+            }
+            Some(Parsed::Ignored) => Node::Always,
+            None => {
+                let term = unquote(token).to_lowercase();
+                if term.is_empty() {
+                    Node::Always
+                } else {
+                    Node::Term { negated: not, term }
                 }
             }
         }
-        if !scoped {
+    }
+
+    fn flatten(&mut self, node: Node<'q>) {
+        match node {
+            Node::Always => {}
+            Node::Term {
+                negated: false,
+                term,
+            } => self.q.terms.push(term),
+            Node::Term {
+                negated: true,
+                term,
+            } => self.q.excluded.push(term),
+            Node::Filter { negated, filter } => self.q.add(negated, filter),
+            Node::All(nodes) => {
+                for node in nodes {
+                    self.flatten(node);
+                }
+            }
+            group => self.q.groups.push(group),
+        }
+    }
+}
+
+impl<'q> Query<'q> {
+    pub(crate) fn parse(text: &'q str) -> Query<'q> {
+        let mut parser = Parser {
+            q: Query {
+                repos: Vec::new(),
+                owners: Vec::new(),
+                clauses: Vec::new(),
+                scope: Scope::default(),
+                terms: Vec::new(),
+                excluded: Vec::new(),
+                groups: Vec::new(),
+                sort: SortKey::Created,
+                ascending: false,
+            },
+            toks: toks(text),
+            at: 0,
+            scoped: false,
+        };
+        for unit in parser.units(0) {
+            parser.flatten(unit);
+        }
+        let mut q = parser.q;
+        if !parser.scoped {
             q.scope = Scope {
                 title: true,
                 body: true,
@@ -376,6 +541,28 @@ impl<'q> Query<'q> {
             };
         }
         q
+    }
+
+    pub(crate) fn wanted_terms(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self.terms.iter().map(String::as_str).collect();
+        for group in &self.groups {
+            group.wanted_terms(&mut out);
+        }
+        out
+    }
+
+    /// Every qualifier filter of the query with whether it is negated, besides the repositories
+    /// and owners that scope it.
+    pub(crate) fn filters(&self) -> Vec<(bool, &Filter<'q>)> {
+        let mut out: Vec<_> = self
+            .clauses
+            .iter()
+            .flat_map(|c| c.any.iter().map(|f| (c.negated, f)))
+            .collect();
+        for group in &self.groups {
+            group.filters(false, &mut out);
+        }
+        out
     }
 
     fn add(&mut self, negated: bool, filter: Filter<'q>) {
@@ -556,6 +743,28 @@ mod tests {
         assert_eq!(q.terms, ["exact phrase", "color:v1"]);
         assert!(q.scope.title && !q.scope.body);
         assert_eq!((q.sort, q.ascending), (SortKey::Created, true));
+    }
+
+    #[test]
+    fn parentheses_group_only_outside_quotes_and_unbalanced_ends() {
+        // Given a group, a quoted label with parentheses and a word with balanced ones
+        let q = Query::parse(r#"(label:"needs (triage)" OR f(x)) AND plain"#);
+
+        // Then the group holds both parts whole, and AND is no word
+        assert_eq!(q.terms, ["plain"]);
+        assert_eq!(
+            q.groups,
+            [Node::Any(vec![
+                Node::Filter {
+                    negated: false,
+                    filter: Filter::Label(vec!["needs (triage)"])
+                },
+                Node::Term {
+                    negated: false,
+                    term: "f(x)".into()
+                },
+            ])]
+        );
     }
 
     #[test]
