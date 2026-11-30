@@ -29,8 +29,12 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn text(ctx: &Ctx<'_>, issue: &Issue) -> Option<Result<Reply, ApiError>> {
     hubdouble_api_gitdata::text_reply(ctx, issue.repo_id, || {
         let pull = state::pull(issue)?;
-        let side = |sha: &str| sha.parse::<ObjectId>().map_err(|_| ApiError::not_found());
-        let (base, head) = (side(&pull.base.sha)?, side(&pull.head.sha)?);
+        let head = pull
+            .head
+            .sha
+            .parse::<ObjectId>()
+            .map_err(|_| ApiError::not_found())?;
+        let base = state::diff_base(ctx.git(), ctx.tx(), issue)?;
         let cmp = ctx.git().compare(ctx.tx(), issue.repo_id, base, head)?;
         let ids = cmp.commits.iter().map(|(id, _)| *id).collect();
         Ok((cmp.merge_base, head, ids))

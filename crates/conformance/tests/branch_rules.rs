@@ -724,7 +724,7 @@ async fn a_base_force_push_that_adds_changes_dismisses_stale_approvals() {
 }
 
 #[tokio::test]
-async fn the_files_of_an_open_pull_request_follow_a_base_force_push() {
+async fn every_read_of_the_diff_of_an_open_pull_request_follows_a_base_force_push() {
     // Given an open pull request from topic, one commit past main's tip after main.txt
     let server = server_with_pull(&[]).await;
     let alice = client(&server, ALICE_TOKEN);
@@ -744,6 +744,24 @@ async fn the_files_of_an_open_pull_request_follow_a_base_force_push() {
         .map(|file| file["filename"].clone())
         .collect();
     assert_eq!(names, [json!("main.txt"), json!("topic.txt")]);
+
+    // Then the diff and the patch of the pull request hold main.txt too
+    for media in [
+        "application/vnd.github.diff",
+        "application/vnd.github.patch",
+    ] {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::ACCEPT, http::HeaderValue::from_static(media));
+        let answer = alice
+            .call_headers(Method::GET, &format!("{REPO}/pulls/2"), headers)
+            .await;
+        assert_eq!(answer.status, StatusCode::OK, "{media}");
+        let text = String::from_utf8_lossy(&answer.body);
+        assert!(
+            text.contains("diff --git a/main.txt b/main.txt"),
+            "{media}: {text}"
+        );
+    }
 }
 
 #[tokio::test]
