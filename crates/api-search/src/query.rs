@@ -2052,10 +2052,12 @@ mod tests {
     fn a_long_count_reads_exactly_as_live_github_does() {
         let ten = BigUint::from(10_u8).pow(1500);
         let zeros = "0".repeat(300);
+        let tiny = format!("0x1{}p-1500", "0".repeat(150));
         for (text, reversed) in [
             (format!("comments:{ten}..0x{:x}", &ten - 1_u8), true),
             (format!("comments:{ten}..0x{ten:x}"), false),
             (format!("comments:0x1.{zeros}p0..0"), true),
+            (format!("comments:{tiny}..0"), true),
             (format!("comments:{}..1.5", "9".repeat(2000)), true),
             (format!("comments:{}", "9".repeat(1_000_000)), false),
         ] {
@@ -2072,19 +2074,25 @@ mod tests {
             );
         }
 
-        // Given a hex count whose mantissa is longer than a double
-        let text = format!("comments:0x1.{zeros}p1");
-        let q = Query::parse_rest(&text);
+        for (value, found) in [
+            (format!("0x1.{zeros}p1"), vec![2]),
+            (format!("0x{}p-1199", "f".repeat(300)), vec![2]),
+            (tiny, vec![]),
+        ] {
+            // Given a hex count whose mantissa or exponent is beyond a double
+            let text = format!("comments:{value}");
+            let q = Query::parse_rest(&text);
 
-        // Then it finds the issues with two comments, as a live search did
-        let [Clause { any, .. }] = q.clauses.as_slice() else {
-            panic!("{:?}", q.clauses);
-        };
-        let [Filter::Count(Count::Comments, bounds)] = any.as_slice() else {
-            panic!("{any:?}");
-        };
-        let admitted: Vec<i64> = (0..=5).filter(|&n| bounds.admits(n)).collect();
-        assert_eq!(admitted, [2]);
+            // Then it finds the comment counts that a live search found
+            let [Clause { any, .. }] = q.clauses.as_slice() else {
+                panic!("{:?}", q.clauses);
+            };
+            let [Filter::Count(Count::Comments, bounds)] = any.as_slice() else {
+                panic!("{any:?}");
+            };
+            let admitted: Vec<i64> = (0..=5).filter(|&n| bounds.admits(n)).collect();
+            assert_eq!(admitted, found, "{}", &value[..12]);
+        }
     }
 
     #[test]
