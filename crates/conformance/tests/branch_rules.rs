@@ -1215,6 +1215,25 @@ async fn a_base_push_that_takes_in_a_removed_line_outdates_its_thread() {
 }
 
 #[tokio::test]
+async fn a_base_push_onto_a_base_that_shares_no_history_outdates_a_thread_whose_line_it_takes_in() {
+    // Given a pull request from topic, bob's thread on topic.txt, and a main force-pushed to a
+    // commit with no parent, so the changes start from the tip of main and still add topic.txt
+    let server = server_with_pull(&[]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    thread_on_the_first_commit_of_topic(&server).await;
+    let root = commit_changes(&server, ALICE_ID, "root", &[write("root.txt", "root\n")]);
+    force_branch(&server, "main", root);
+    let comments = alice.get(&format!("{REPO}/pulls/2/comments")).await.json();
+    assert_eq!(comments[0]["line"], 1, "{comments}");
+
+    // When alice pushes a commit onto main that writes topic.txt as topic holds it
+    commit_changes(&server, ALICE_ID, "main", &[write("topic.txt", "change\n")]);
+
+    // Then topic.txt left the changes, so the thread is outdated
+    topic_thread_is_outdated(&alice).await;
+}
+
+#[tokio::test]
 async fn a_base_change_keeps_a_thread_on_its_removed_line() {
     // Given main with x.txt of four lines, other one commit past main that adds a first line,
     // topic one commit past other that removes the last line, a pull request from topic into

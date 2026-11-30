@@ -321,18 +321,18 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
             }
             let head = pull_fields(&issue)?.head.sha.parse()?;
             if let Some(old) = change.old.filter(|_| !change.forced) {
-                let lowest: &Vec<ObjectId> = match &mut pushed {
-                    Some(lowest) => lowest,
-                    None => pushed.insert(lowest_pushed(tx, git, change.repo_id, (old, new))?),
+                let pushed: &HashSet<ObjectId> = match &mut pushed {
+                    Some(pushed) => pushed,
+                    None => pushed.insert(
+                        git.exclusive_commits(tx, change.repo_id, new, &[old])?
+                            .into_iter()
+                            .map(|(id, _)| id)
+                            .collect(),
+                    ),
                 };
-                let mut reached = false;
-                for &commit in lowest {
-                    reached = git.is_ancestor(tx, change.repo_id, commit, head)?;
-                    if reached {
-                        break;
-                    }
-                }
-                if !reached {
+                if !git.reaches_any(tx, change.repo_id, head, pushed)?
+                    && git.shares_history(tx, change.repo_id, head, old)?
+                {
                     continue;
                 }
             }
@@ -353,21 +353,6 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
     };
     let threads = followed(tx, &issue);
     move_threads(tx, git, &issue, &threads, (old, new), change.forced)
-}
-
-fn lowest_pushed(
-    tx: &Tx,
-    git: &Git,
-    repo: i64,
-    (old, new): (ObjectId, ObjectId),
-) -> Result<Vec<ObjectId>, ApiError> {
-    let pushed = git.exclusive_commits(tx, repo, new, &[old])?;
-    let ids: HashSet<ObjectId> = pushed.iter().map(|(id, _)| *id).collect();
-    Ok(pushed
-        .into_iter()
-        .filter(|(_, commit)| commit.parents.iter().all(|p| !ids.contains(p)))
-        .map(|(id, _)| id)
-        .collect())
 }
 
 fn open_for_threads(tx: &Tx, issue: &Issue) -> bool {
