@@ -1281,13 +1281,20 @@ fn merge_reports_a_conflict_and_changes_nothing() {
 }
 
 #[test]
-fn merged_tree_joins_changes_of_other_lines_and_refuses_two_changes_of_one_place() {
-    let origin = "a\nb\nc\nd\n";
-    for (ours, theirs, merged) in [
-        ("A\nb\nc\nd\n", "a\nb\nc\nD\n", Some("A\nb\nc\nD\n")),
-        ("A\nb\nc\nd\n", "A\nb\nc\nd\nE", Some("A\nb\nc\nd\nE")),
-        ("A\nb\nc\nd\n", "X\nb\nc\nd\n", None),
-        ("a\nx\nb\nc\nd\n", "a\ny\nb\nc\nd\n", None),
+fn merged_tree_joins_changes_apart_and_refuses_changes_that_meet_as_git_merge_file_does() {
+    let abcd = "a\nb\nc\nd\n";
+    let xyyz = "x\ny\ny\nz\n";
+    for (origin, ours, theirs, merged) in [
+        (abcd, "A\nb\nc\nd\n", "a\nb\nc\nD\n", Some("A\nb\nc\nD\n")),
+        (abcd, "A\nb\nc\nd\n", "A\nb\nc\nd\nE", Some("A\nb\nc\nd\nE")),
+        (abcd, "A\nb\nc\nd\n", "A\nb\nc\nD\n", Some("A\nb\nc\nD\n")),
+        (abcd, "A\nb\nc\nd\n", "X\nb\nc\nd\n", None),
+        (abcd, "a\nx\nb\nc\nd\n", "a\ny\nb\nc\nd\n", None),
+        (abcd, "a\nB\nc\nd\n", "a\nb\nC\nd\n", None),
+        (abcd, "a\nb\nX\nc\nd\n", "a\nb\nC\nd\n", None),
+        (abcd, "A\nB\nc\nd\n", "A\nb\nc\nd\n", None),
+        (xyyz, "x\ny\nz\n", "X\ny\ny\nz\n", Some("X\ny\nz\n")),
+        (xyyz, "x\ny\nz\n", "x\ny\ny\nZ\n", None),
     ] {
         // Given x.txt changed on main and on feature from one base
         let fx = fixture();
@@ -1310,6 +1317,32 @@ fn merged_tree_joins_changes_of_other_lines_and_refuses_two_changes_of_one_place
         // Then
         assert_eq!(tree, want, "{ours:?} {theirs:?}");
     }
+}
+
+#[test]
+fn merged_tree_joins_a_mode_change_with_a_binary_change_of_one_file() {
+    // Given a binary file whose mode main changes and whose bytes feature changes
+    let file = |data: &[u8], mode| FileChange::Write {
+        path: "x.bin".to_owned(),
+        data: data.into(),
+        mode,
+    };
+    let fx = fixture();
+    let base = fx.commit("main", &[file(b"\0old", EntryMode::File)], "base");
+    fx.branch(REPO, "refs/heads/feature", base);
+    fx.branch(REPO, "refs/heads/want", base);
+    let main = fx.commit("main", &[file(b"\0old", EntryMode::Executable)], "ours");
+    let feature = fx.commit("feature", &[file(b"\0new", EntryMode::File)], "theirs");
+    let want = fx.commit("want", &[file(b"\0new", EntryMode::Executable)], "want");
+
+    // When
+    let tree = fx
+        .store
+        .view(|tx| Ok(fx.git.merged_tree(tx, REPO, base, main, feature)?))
+        .unwrap();
+
+    // Then
+    assert_eq!(tree, Some(fx.commit_object(REPO, want).tree));
 }
 
 #[test]

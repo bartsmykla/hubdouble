@@ -113,15 +113,21 @@ fn lines(
         return Ok(None);
     }
     let mode = if a.0 == o.0 { b.0 } else { a.0 };
-    let (origin, ours, theirs) = (odb.blob(o.1)?, odb.blob(a.1)?, odb.blob(b.1)?);
-    let (Some(origin), Some(ours), Some(theirs)) =
-        (diff::text(&origin), diff::text(&ours), diff::text(&theirs))
-    else {
-        return Ok(None);
+    let id = if a.1 == o.1 || a.1 == b.1 {
+        b.1
+    } else if b.1 == o.1 {
+        a.1
+    } else {
+        let (origin, ours, theirs) = (odb.blob(o.1)?, odb.blob(a.1)?, odb.blob(b.1)?);
+        let (Some(origin), Some(ours), Some(theirs)) =
+            (diff::text(&origin), diff::text(&ours), diff::text(&theirs))
+        else {
+            return Ok(None);
+        };
+        let Some(merged) = diff::merge_lines(origin, ours, theirs) else {
+            return Ok(None);
+        };
+        odb.put(ObjectData::Blob(merged.into_bytes().into()))?
     };
-    let Some(merged) = diff::merge_lines(origin, ours, theirs) else {
-        return Ok(None);
-    };
-    let id = odb.put(ObjectData::Blob(merged.into_bytes().into()))?;
     Ok(Some((mode, id)))
 }

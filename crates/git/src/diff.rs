@@ -235,16 +235,15 @@ pub(crate) fn merge_lines(origin: &str, ours: &str, theirs: &str) -> Option<Stri
     let line = |i: u32| base.interner[base.before[i as usize]];
     let mut out = String::with_capacity(ours.len().max(theirs.len()));
     let mut pos = 0;
-    let mut inserted_at = None;
+    let mut changed = false;
     for (start, end, lines) in hunks {
-        let insert = start == end;
-        if start < pos || (insert && inserted_at == Some(start)) {
+        if changed && start <= pos {
             return None;
         }
         out.extend((pos..start).map(line));
         out.push_str(&lines);
         pos = end;
-        inserted_at = insert.then_some(start);
+        changed = true;
     }
     let len = u32::try_from(base.before.len()).unwrap_or(u32::MAX);
     out.extend((pos..len).map(line));
