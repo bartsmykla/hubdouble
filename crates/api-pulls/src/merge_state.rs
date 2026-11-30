@@ -166,9 +166,9 @@ impl Rules {
         let mut first: HashMap<u64, usize, FixedState> =
             HashMap::with_capacity_and_hasher(lines, FixedState::default());
         let mut any = Vec::new();
-        for (i, (number, raw, pattern)) in codeowners::spans(&text).enumerate() {
-            let key = match codeowners::reach(text.get(pattern.clone()).unwrap_or_default()) {
-                Reach::Root(prefix) => Some(prefix.split('/').fold(key_of(ROOT, ""), step)),
+        for (i, (number, raw, pattern, reach)) in codeowners::spans(&text).enumerate() {
+            let key = match reach {
+                Reach::Root(prefix) => Some(key_of(ROOT, prefix)),
                 Reach::Name(name) => Some(key_of(NAME, name)),
                 Reach::Any => None,
             };
@@ -199,11 +199,15 @@ impl Rules {
 
     fn covering(&self, path: &str) -> Vec<usize> {
         let mut found = self.any.clone();
-        let mut prefix = key_of(ROOT, "");
+        let mut end = 0;
         for segment in path.split('/') {
-            prefix = step(prefix, segment);
-            self.chain(prefix, &mut found);
+            end += segment.len();
+            self.chain(
+                key_of(ROOT, path.get(..end).unwrap_or_default()),
+                &mut found,
+            );
             self.chain(key_of(NAME, segment), &mut found);
+            end += 1;
         }
         found.sort_unstable();
         found.dedup();
@@ -229,10 +233,6 @@ impl Rules {
 
 fn key_of(kind: u8, name: &str) -> u64 {
     FixedState::default().hash_one((kind, name))
-}
-
-fn step(prefix: u64, segment: &str) -> u64 {
-    FixedState::default().hash_one((prefix, segment))
 }
 
 impl PushMemo {
