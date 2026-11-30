@@ -227,15 +227,15 @@ pub(crate) fn ref_updated(
 fn hold(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Result<(), ApiError> {
     let held: Vec<_> =
         tx.table::<Issues>()
-            .pulls_on_branch(change.repo_id, name)
-            .filter(|issue| match issue.state {
-                IssueState::Open => !kept(tx, issue, None),
-                IssueState::Closed => issue.pull.as_ref().is_some_and(|p| p.merged_at.is_none()),
-            })
+            .pulls_with_head_repo(change.repo_id)
             .filter(|issue| {
                 issue.pull.as_ref().is_some_and(|p| {
                     p.head.repo_id == Some(change.repo_id) && p.head.ref_name == name
                 })
+            })
+            .filter(|issue| match issue.state {
+                IssueState::Open => !kept(tx, issue, None),
+                IssueState::Closed => issue.pull.as_ref().is_some_and(|p| p.merged_at.is_none()),
             })
             .cloned()
             .collect();
@@ -403,7 +403,7 @@ fn restored(
 ) -> Result<(), ApiError> {
     let heads: Vec<_> =
         tx.table::<Issues>()
-            .pulls_on_branch(change.repo_id, name)
+            .pulls_with_head_repo(change.repo_id)
             .filter(|issue| {
                 issue.pull.as_ref().is_some_and(|p| {
                     p.head.repo_id == Some(change.repo_id) && p.head.ref_name == name
