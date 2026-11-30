@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use hubdouble_api_gitdata::branch_rules::{
-    self, Before, MergeMethod, Via, flag, parameter, same_changes,
-};
+use hubdouble_api_gitdata::branch_rules::{self, Before, MergeMethod, Via, flag, parameter};
 use hubdouble_api_gitdata::codeowners;
 use hubdouble_auth::Actor;
 use hubdouble_git::{Git, ObjectId, RefChange};
@@ -137,10 +135,15 @@ pub(crate) fn counts_as_push(
         None => p.base.sha.parse()?,
     };
     let repo = issue.repo_id;
-    Ok(!same_changes(
-        &git.compare(tx, repo, base, old)?.files,
-        &git.compare(tx, repo, base, new)?.files,
-    ))
+    let tree = |id| crate::state::commit_node(git, tx, repo, id).map(|c| c.commit.tree);
+    let from = git.compare(tx, repo, base, old)?.merge_base;
+    let to = git.compare(tx, repo, base, new)?.merge_base;
+    let kept = match (from, to) {
+        _ if from == to => Some(tree(old)?),
+        (Some(from), Some(to)) => git.merged_tree(tx, repo, from, to, old)?,
+        _ => None,
+    };
+    Ok(kept != Some(tree(new)?))
 }
 
 pub(crate) fn pushed(

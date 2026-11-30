@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use hubdouble_admin::ruleset_repository;
 use hubdouble_auth::{Actor, ruleset_bypass};
-use hubdouble_git::{Commit, FileDiff, Git, GitError, ObjectData, ObjectId, Ref, SignatureState};
+use hubdouble_git::{Commit, Git, GitError, ObjectData, ObjectId, Ref, SignatureState};
 use hubdouble_model::{ApiError, Conclusion, Repo, Rule, Ruleset, RunStatus, StatusState, glob};
 use hubdouble_store::{Apps, CheckRuns, CheckSuites, Repos, Rulesets, Statuses, Tx};
 use serde_json::Value;
@@ -724,31 +724,6 @@ pub fn diff_state(
         .merge_base
         .unwrap_or(base);
     Ok((tree_of(tx, git, repo, from)?, tree_of(tx, git, repo, head)?))
-}
-
-/// Whether two diffs show a reviewer the same change: the same files with the same paths,
-/// status and mode, and the same hunks apart from their line numbers, or the same blob for a
-/// file with no patch.
-#[must_use]
-pub fn same_changes(a: &[FileDiff], b: &[FileDiff]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            x.path == y.path
-                && x.previous_path == y.previous_path
-                && x.status == y.status
-                && x.mode == y.mode
-                && match (&x.patch, &y.patch) {
-                    (Some(p), Some(q)) => hunks(p).eq(hunks(q)),
-                    (None, None) => x.blob == y.blob,
-                    _ => false,
-                }
-        })
-}
-
-fn hunks(patch: &str) -> impl Iterator<Item = &str> {
-    patch
-        .lines()
-        .map(|line| if line.starts_with("@@") { "@@" } else { line })
 }
 
 pub(crate) struct Guard<'a> {

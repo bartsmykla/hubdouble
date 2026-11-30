@@ -1267,6 +1267,31 @@ impl Git {
             Err(e) => Err(e),
         }
     }
+
+    /// The tree of the three-way merge of the commits `ours` and `theirs` from the commit
+    /// `origin`, written to the object store; `None` when the merge has a conflict.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] when a commit is missing.
+    pub fn merged_tree(
+        &self,
+        tx: &Tx,
+        repo: i64,
+        origin: ObjectId,
+        ours: ObjectId,
+        theirs: ObjectId,
+    ) -> Result<Option<ObjectId>, GitError> {
+        let odb = self.odb(tx, repo);
+        let [origin, ours, theirs] =
+            [origin, ours, theirs].map(|id| odb.peel_commit(id).map(|(_, c)| c.tree));
+        match merge::trees(&odb, Some(origin?), Some(ours?), Some(theirs?), true) {
+            Ok(Some(tree)) => Ok(Some(tree)),
+            Ok(None) => tree::empty(&odb).map(Some),
+            Err(GitError::Conflict { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 fn count(n: usize) -> u64 {

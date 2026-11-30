@@ -873,6 +873,44 @@ async fn a_merge_of_the_base_that_keeps_the_patch_leaves_the_last_pusher() {
 }
 
 #[tokio::test]
+async fn a_push_that_moves_an_edit_to_an_identical_block_makes_a_new_last_pusher() {
+    // Given a main that needs one approval of the last push, x.txt on main with one block of
+    // lines twice, and alice's pull request from topic that edits the first block
+    let rules = on_main(&json!([reviews_rule(1, false, true)]));
+    let server = server_with_pull(&[rules, computed_at_once()]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let block = "p\nq\nr\ns\nt\nu\nv\n";
+    let edited = block.replace('s', "S");
+    commit_changes(
+        &server,
+        ALICE_ID,
+        "main",
+        &[write("x.txt", &block.repeat(2))],
+    );
+    branch_at(&server, "topic", branch_tip(&alice, "main").await);
+    commit_changes(
+        &server,
+        ALICE_ID,
+        "topic",
+        &[write("x.txt", &format!("{edited}{block}"))],
+    );
+    open_topic_pull(&alice).await;
+
+    // When bob pushes a commit that moves the edit to the second block, and approves
+    commit_changes(
+        &server,
+        BOB_ID,
+        "topic",
+        &[write("x.txt", &format!("{block}{edited}"))],
+    );
+    approve(&server, 2).await;
+
+    // Then the diff changed in the push of bob, so bob made the last push and the approval of
+    // bob does not count
+    assert_eq!(topic_decision(&alice).await, json!("REVIEW_REQUIRED"));
+}
+
+#[tokio::test]
 async fn a_push_that_keeps_the_diff_before_the_last_push_rule_leaves_the_last_pusher() {
     // Given bob's change to the head and then alice's push of a commit with the same tree, both
     // before main needs an approval of the last push
