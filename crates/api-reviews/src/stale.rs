@@ -127,14 +127,12 @@ fn merge_base_advanced_without_change(
     head_tree: ObjectId,
 ) -> Result<bool, ApiError> {
     let (Some(old), Some(new)) = (
-        git.compare(tx, repo, old_base, old_head)?.merge_base,
-        git.compare(tx, repo, base, head)?.merge_base,
+        git.merge_base(tx, repo, old_base, old_head)?,
+        git.merge_base(tx, repo, base, head)?,
     ) else {
         return Ok(false);
     };
-    if git.compare(tx, repo, old, new)?.behind_by != 0
-        || !git.is_ancestor(tx, repo, new, old_head)?
-    {
+    if !git.is_ancestor(tx, repo, old, new)? || !git.is_ancestor(tx, repo, new, old_head)? {
         return Ok(false);
     }
     Ok(git.merged_tree(tx, repo, old, new, old_head)? == Some(head_tree))
@@ -180,6 +178,7 @@ fn dismiss_stale(
     };
     let repo_id = issue.repo_id;
     let mut live = None;
+    let mut decided = Vec::new();
     let at = git.now();
     let mut fresh = false;
     for review in approved {
@@ -188,7 +187,9 @@ fn dismiss_stale(
             None => (p.base.sha.parse()?, reviewed(p, &review)?),
         };
         let moved = base_moved || before.0 != now.0;
-        let kept = if applies || (asks && moved) {
+        let kept = if let Some(&(_, kept)) = decided.iter().find(|(state, _)| *state == before) {
+            kept
+        } else if applies || (asks && moved) {
             let current = if let Some(current) = live {
                 current
             } else {
@@ -197,11 +198,13 @@ fn dismiss_stale(
                 current
             };
             let old = diff_state(tx, git, repo_id, before.0, before.1)?;
-            old == current
+            let kept = old == current
                 || (old.1 == current.1
                     && merge_base_advanced_without_change(
                         tx, git, repo_id, before, now, current.1,
-                    )?)
+                    )?);
+            decided.push((before, kept));
+            kept
         } else {
             true
         };

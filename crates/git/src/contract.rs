@@ -833,6 +833,25 @@ impl Git {
         history::is_ancestor(&self.odb(tx, repo), ancestor, of)
     }
 
+    /// The merge base that [`Git::compare`] reports for `a` and `b`, without the commits and
+    /// files of a comparison. Tags peel to their commits.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] when a commit is missing.
+    pub fn merge_base(
+        &self,
+        tx: &Tx,
+        repo: i64,
+        a: ObjectId,
+        b: ObjectId,
+    ) -> Result<Option<ObjectId>, GitError> {
+        let odb = self.odb(tx, repo);
+        let (a, _) = odb.peel_commit(a)?;
+        let (b, _) = odb.peel_commit(b)?;
+        history::merge_base(&odb, a, b)
+    }
+
     /// The history from `head`, newest first: by committer time like `git log`, or along first
     /// parents only; at most `limit` commits.
     ///
@@ -1270,9 +1289,9 @@ impl Git {
 
     /// The tree of the three-way merge of the commits `ours` and `theirs` from the commit
     /// `origin`, written to the object store; `None` when the merge has a conflict. Unlike
-    /// [`Git::merge`], it merges a text file that both sides change line by line, and only
-    /// two different changes of the same lines, or two different insertions at one place,
-    /// conflict.
+    /// [`Git::merge`], it merges a regular file that both sides change as `git merge-file`
+    /// does: the mode and the blob come from the side that changes each, and a text file
+    /// merges line by line, where two different changes that overlap or meet conflict.
     ///
     /// # Errors
     ///

@@ -719,10 +719,7 @@ pub fn diff_state(
     base: ObjectId,
     head: ObjectId,
 ) -> Result<(ObjectId, ObjectId), ApiError> {
-    let from = git
-        .compare(tx, repo, base, head)?
-        .merge_base
-        .unwrap_or(base);
+    let from = git.merge_base(tx, repo, base, head)?.unwrap_or(base);
     Ok((tree_of(tx, git, repo, from)?, tree_of(tx, git, repo, head)?))
 }
 

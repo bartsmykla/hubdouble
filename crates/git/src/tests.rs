@@ -1048,12 +1048,18 @@ fn compare_counts_divergent_branches_from_their_merge_base() {
     let fx = fixture();
     let (base, main, feature) = divergent(&fx);
 
-    let cmp = fx
+    let (cmp, merge_base) = fx
         .store
-        .view(|tx| Ok(fx.git.compare(tx, REPO, main, feature)?))
+        .view(|tx| {
+            Ok((
+                fx.git.compare(tx, REPO, main, feature)?,
+                fx.git.merge_base(tx, REPO, main, feature)?,
+            ))
+        })
         .unwrap();
 
     assert_eq!(cmp.merge_base, Some(base));
+    assert_eq!(merge_base, Some(base));
     assert_eq!((cmp.ahead_by, cmp.behind_by), (2, 1));
     let messages: Vec<&str> = cmp
         .commits

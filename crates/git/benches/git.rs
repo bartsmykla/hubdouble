@@ -155,6 +155,13 @@ fn bench(c: &mut Criterion) {
                 .unwrap()
         });
     });
+    c.bench_function("git_merge_base_of_two_50_commit_branches", |b| {
+        b.iter(|| {
+            store
+                .view(|tx| Ok(git.merge_base(tx, REPO, black_box(left), black_box(right))?))
+                .unwrap()
+        });
+    });
 
     c.bench_function("git_resolve_ref", |b| {
         b.iter(|| {

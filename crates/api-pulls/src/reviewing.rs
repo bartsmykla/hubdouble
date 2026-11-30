@@ -136,8 +136,8 @@ pub(crate) fn counts_as_push(
     };
     let repo = issue.repo_id;
     let tree = |id| crate::state::commit_node(git, tx, repo, id).map(|c| c.commit.tree);
-    let from = git.compare(tx, repo, base, old)?.merge_base;
-    let to = git.compare(tx, repo, base, new)?.merge_base;
+    let from = git.merge_base(tx, repo, base, old)?;
+    let to = git.merge_base(tx, repo, base, new)?;
     let kept = match (from, to) {
         _ if from == to => Some(tree(old)?),
         (Some(from), Some(to)) => git.merged_tree(tx, repo, from, to, old)?,

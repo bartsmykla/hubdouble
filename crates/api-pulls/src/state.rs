@@ -498,7 +498,7 @@ fn update_refs(
             } else {
                 change
                     .old
-                    .and_then(|old_head| git.compare(tx, repo_id, base, old_head).ok()?.merge_base)
+                    .and_then(|old_head| git.merge_base(tx, repo_id, base, old_head).ok()?)
                     .unwrap_or(old_base)
             };
             tx.table_mut::<PullBases>().replace(PullBase {
