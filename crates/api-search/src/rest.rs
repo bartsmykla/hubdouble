@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::query::{Filter, Is, Query, sort_key};
-use crate::search::{is_sha, review_comments, run, stem, words};
+use crate::search::{is_sha, review_comments, run, stem, targets, words};
 
 const OPERATION_DOCS: &str =
     "https://docs.github.com/rest/search/search#search-issues-and-pull-requests";
@@ -85,6 +85,12 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         (q.sort, q.ascending) = (key, ascending);
     }
     let (tx, urls) = (ctx.tx(), ctx.urls());
+    let targets = targets(tx, ctx.actor(), &q);
+    if targets.listed && !targets.visible {
+        let message = "The listed users and repositories cannot be searched either because the \
+                       resources do not exist or you do not have permission to view them.";
+        return Err(invalid("invalid", Some(message), LIMIT_DOCS));
+    }
     let found = run(tx, ctx.git(), ctx.actor(), &q);
     let served = &found[..found.len().min(RESULTS)];
     let start = ((page - 1) * per_page).min(served.len());

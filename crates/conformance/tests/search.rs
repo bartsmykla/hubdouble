@@ -635,6 +635,44 @@ async fn rest_search_refuses_a_missing_long_or_overloaded_query_and_a_page_past_
 }
 
 #[tokio::test]
+async fn a_search_of_only_unknown_or_hidden_repositories_and_users_is_refused() {
+    // Given the search records, where dave cannot read acme/private
+    let server = server().await;
+    let json = "application/vnd.github+json";
+
+    for (token, query) in [
+        (fixture::ALICE_TOKEN, "q=parser+repo:acme/nothing"),
+        (fixture::ALICE_TOKEN, "q=parser+user:no-such-user"),
+        (DAVE_TOKEN, "q=parser+repo:acme/private"),
+    ] {
+        // When every listed repository or user is unknown or hidden
+        let answer = rest(&server, Some(token), query, json).await;
+
+        // Then GitHub's validation error names the query
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+        let error = &answer.json()["errors"][0];
+        assert_eq!(
+            (&error["resource"], &error["field"], &error["code"]),
+            (&json!("Search"), &json!("q"), &json!("invalid")),
+            "{query}"
+        );
+    }
+
+    // When one listed repository is known
+    let some = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=parser+repo:acme/nothing+repo:acme/public+is:issue",
+        json,
+    )
+    .await;
+
+    // Then the unknown one is left out, as live GitHub answers
+    assert_eq!(some.status, StatusCode::OK, "{}", some.json());
+    assert_eq!(item_titles(&some.json()), ["Write docs", "Parser crashes"]);
+}
+
+#[tokio::test]
 async fn words_join_with_and_or_and_not_as_github_joins_them() {
     // Given the search records
     let server = server().await;

@@ -89,6 +89,39 @@ fn uses_links(q: &Query<'_>) -> bool {
         .any(|(_, f)| matches!(f, Filter::LinkedPull | Filter::LinkedIssue))
 }
 
+pub(crate) struct Targets {
+    pub(crate) listed: bool,
+    pub(crate) visible: bool,
+}
+
+pub(crate) fn targets(tx: &Tx, actor: &Actor, q: &Query<'_>) -> Targets {
+    let mut repos: Vec<&str> = q.repos.clone();
+    let mut owners: Vec<&str> = q.owners.clone();
+    for (negated, f) in q.filters() {
+        match *f {
+            Filter::Repo(name) if !negated => repos.push(name),
+            Filter::Owner(login) if !negated => owners.push(login),
+            _ => {}
+        }
+    }
+    let searchable = |repo: &Arc<Repo>| {
+        authorize(tx, actor, &PULLS, Target::Repo(repo)).is_ok()
+            || authorize(tx, actor, &ISSUES, Target::Repo(repo)).is_ok()
+    };
+    let named = repos
+        .iter()
+        .filter_map(|full| named_repo(tx, full))
+        .any(&searchable);
+    let accounts: Vec<&Arc<Account>> = owners
+        .iter()
+        .filter_map(|login| tx.table::<Accounts>().by_login(login))
+        .collect();
+    Targets {
+        listed: !(repos.is_empty() && owners.is_empty()),
+        visible: named || !accounts.is_empty(),
+    }
+}
+
 pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Issue>> {
     let mut env = Env {
         tx,
