@@ -145,7 +145,7 @@ pub(crate) fn file_diffs(odb: &Odb, changes: &[Change]) -> Result<Vec<FileDiff>,
     Ok(out)
 }
 
-fn kind(mode: EntryMode) -> EntryMode {
+pub(crate) fn kind(mode: EntryMode) -> EntryMode {
     match mode {
         EntryMode::Executable => EntryMode::File,
         other => other,

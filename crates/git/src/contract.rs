@@ -1293,7 +1293,9 @@ impl Git {
     /// does: the mode and the blob come from the side that changes each, and a text file
     /// merges line by line, where two different changes that overlap or meet conflict. As in
     /// every merge here, an exact rename on one side carries the other side's change of the
-    /// file to the new path, and a rename meets a deletion or another rename as a conflict.
+    /// file to the new path, the same rename on both sides merges from the renamed file, and
+    /// a rename meets a deletion, another rename or a change of the file's type (a regular
+    /// file, a symlink or a submodule) as a conflict.
     ///
     /// # Errors
     ///

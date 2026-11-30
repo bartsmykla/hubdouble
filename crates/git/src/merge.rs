@@ -49,23 +49,29 @@ fn follow_renames(
     let moved = changes.each_ref().map(|c| {
         diff::renames(c)
             .into_iter()
-            .map(|(to, from)| (c[from].path.as_str(), c[to].path.as_str(), c[from].old))
-            .collect::<Vec<_>>()
+            .map(|(to, from)| (c[from].path.as_str(), (c[to].path.as_str(), c[from].old)))
+            .collect::<BTreeMap<_, _>>()
     });
     let mut edits: [Vec<(&str, Option<Entry>)>; 3] = Default::default();
     for (side, other) in [(0, 1), (1, 0)] {
-        for &(from, to, was) in &moved[side] {
-            if let Some(&(_, also, _)) = moved[other].iter().find(|m| m.0 == from) {
+        for (&from, &(to, was)) in &moved[side] {
+            if let Some(&(also, _)) = moved[other].get(from) {
                 if also != to {
                     conflicts.push(from.to_owned());
+                } else if side == 0 {
+                    edits[0].extend([(from, None), (to, was)]);
                 }
                 continue;
             }
             let Ok(i) = changes[other].binary_search_by(|c| c.path.as_str().cmp(from)) else {
                 continue;
             };
-            let Some(kept) = changes[other][i].new else {
-                conflicts.push(from.to_owned());
+            let kind = |entry: Option<Entry>| entry.map(|(mode, _)| diff::kind(mode));
+            let Some(kept) = changes[other][i]
+                .new
+                .filter(|&e| kind(Some(e)) == kind(was))
+            else {
+                conflicts.push(to.to_owned());
                 continue;
             };
             if occupied(odb, origin, to)? || occupied(odb, trees[other + 1], to)? {
