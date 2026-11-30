@@ -82,7 +82,7 @@ struct Env<'a> {
     git: &'a Git,
     actor: &'a Actor,
     linked: Option<Linked>,
-    phrases: HashMap<String, Phrase>,
+    phrases: HashMap<String, (usize, Phrase)>,
 }
 
 #[derive(Default)]
@@ -163,16 +163,19 @@ pub(crate) fn run<'t>(
     q: &Query<'_>,
     repo_limit: usize,
 ) -> Vec<&'t Arc<Issue>> {
+    let mut phrases = HashMap::new();
+    for term in q.every_term() {
+        let id = phrases.len();
+        phrases
+            .entry(term.to_owned())
+            .or_insert_with(|| (id, Phrase::new(term)));
+    }
     let mut env = Env {
         tx,
         git,
         actor,
         linked: None,
-        phrases: q
-            .every_term()
-            .into_iter()
-            .map(|term| (term.to_owned(), Phrase::new(term)))
-            .collect(),
+        phrases,
     };
     let repos = repos(tx, actor, q);
     if uses_links(q) {
@@ -299,6 +302,7 @@ fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> bool {
         phrases: &env.phrases,
         fields: None,
         commits: None,
+        known: Vec::new(),
     };
     q.terms.iter().all(|t| text.has(t))
         && !q.excluded.iter().any(|t| text.has(t))
@@ -754,13 +758,30 @@ struct Text<'a> {
     git: &'a Git,
     scope: QueryScope,
     issue: &'a Issue,
-    phrases: &'a HashMap<String, Phrase>,
+    phrases: &'a HashMap<String, (usize, Phrase)>,
     fields: Option<Vec<Vec<(String, String)>>>,
     commits: Option<Vec<String>>,
+    known: Vec<Option<bool>>,
 }
 
 impl Text<'_> {
     fn has(&mut self, term: &str) -> bool {
+        let phrases = self.phrases;
+        let Some((id, phrase)) = phrases.get(term) else {
+            return self.find(term, &Phrase::new(term));
+        };
+        if let Some(&Some(found)) = self.known.get(*id) {
+            return found;
+        }
+        let found = self.find(term, phrase);
+        if self.known.len() <= *id {
+            self.known.resize(phrases.len(), None);
+        }
+        self.known[*id] = Some(found);
+        found
+    }
+
+    fn find(&mut self, term: &str, phrase: &Phrase) -> bool {
         let (tx, i, scope) = (self.tx, self.issue, self.scope);
         let fields = self.fields.get_or_insert_with(|| {
             let mut fields = Vec::new();
@@ -791,13 +812,6 @@ impl Text<'_> {
             }
             fields
         });
-        let built;
-        let phrase = if let Some(phrase) = self.phrases.get(term) {
-            phrase
-        } else {
-            built = Phrase::new(term);
-            &built
-        };
         if fields.iter().any(|field| contains_phrase(field, phrase)) {
             return true;
         }
