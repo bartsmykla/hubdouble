@@ -300,10 +300,21 @@ fn without_operator(value: &str) -> &str {
         .unwrap_or(value)
 }
 
-fn bad_side(value: &str, valid: impl Fn(&str) -> bool) -> Option<&str> {
-    without_operator(value)
-        .split("..")
-        .find(|side| *side != "*" && !valid(side))
+fn count_refusal(value: &str) -> Refusal<'_> {
+    let bare = without_operator(value);
+    let Some((low, high)) = bare.rsplit_once("..").filter(|_| bare == value) else {
+        return Refusal::NotNumeric(bare);
+    };
+    if low.is_empty() || high.is_empty() {
+        return Refusal::NotNumeric(value);
+    }
+    let number = |end: &str| (end != "*").then(|| end.parse::<i64>()).transpose();
+    match (number(low), number(high)) {
+        (Err(_), _) => Refusal::NotNumeric(low),
+        (_, Err(_)) => Refusal::NotNumeric(high),
+        (Ok(Some(a)), Ok(Some(b))) if a > b => Refusal::Reversed(low, high),
+        _ => Refusal::NotNumeric(value),
+    }
 }
 
 pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
@@ -590,26 +601,16 @@ fn date(value: &str) -> Option<Bounds<Timestamp>> {
         Moment::Span(low, high) => Some((low, high)),
         Moment::Unusable | Moment::Year(_) => None,
     };
-    let instant = |(low, high): (Timestamp, Timestamp)| {
-        if low > high {
-            2 * high.unix() + 1
-        } else {
-            2 * low.unix()
-        }
-    };
+    let reversed = value
+        .split_once("..")
+        .filter(|&(a, b)| a > b && a != "*" && b != "*")
+        .map(|(a, b)| format!("{b}..{a}"));
     bounds(
-        value,
+        reversed.as_deref().unwrap_or(value),
         usable,
         |t| t.plus_seconds(1),
         |t| t.plus_seconds(-1),
-        |a, b| {
-            let wide_first = |(low, high)| (instant((low, high)), std::cmp::Reverse(high));
-            Some(if wide_first(a) > wide_first(b) {
-                (b, a)
-            } else {
-                (a, b)
-            })
-        },
+        |a, b| Some((a, b)),
     )
 }
 
@@ -900,15 +901,7 @@ impl<'q> Parser<'q> {
                 }
                 "archived" | "no" => return true,
                 "comments" | "reactions" | "interactions" => {
-                    if let Some((low, high)) = value.split_once("..")
-                        && let (Ok(a), Ok(b)) = (low.parse::<i64>(), high.parse::<i64>())
-                        && a > b
-                    {
-                        return self.refuse(Refusal::Reversed(low, high));
-                    }
-                    let side = bad_side(value, |v| v.parse::<i64>().is_ok());
-                    let side = side.unwrap_or_else(|| without_operator(value));
-                    return self.refuse(Refusal::NotNumeric(side));
+                    return self.refuse(count_refusal(value));
                 }
                 "created" | "updated" | "closed" | "merged" => {
                     if let Some(refusal) = date_refusal(without_operator(value)) {
@@ -1297,14 +1290,20 @@ mod tests {
     }
 
     #[test]
-    fn a_count_range_with_its_ends_in_the_wrong_order_names_both_ends_as_live_github_does() {
+    fn a_bad_count_range_names_the_value_that_live_github_names() {
         use Refusal::{NotNumeric, Reversed};
         for (text, refusal) in [
             ("comments:1..0", Reversed("1", "0")),
             ("comments:05..2", Reversed("05", "2")),
             ("reactions:3..-1", Reversed("3", "-1")),
             ("comments:>2..1", NotNumeric("2..1")),
+            ("comments:>=1..x", NotNumeric("1..x")),
             ("interactions:2..x", NotNumeric("x")),
+            ("comments:1..0..3", NotNumeric("1..0")),
+            ("comments:x..1..2", NotNumeric("x..1")),
+            ("comments:1..2..x", NotNumeric("1..2")),
+            ("comments:..5", NotNumeric("..5")),
+            ("comments:5..", NotNumeric("5..")),
         ] {
             // When REST search parses a count range that is out of order or no number
             let q = Query::parse_rest(text);
@@ -1315,22 +1314,40 @@ mod tests {
     }
 
     #[test]
-    fn date_ends_that_start_together_cover_the_narrower_end_as_live_github_does() {
-        // Given an hour and its first minute in either order, as live searches for
-        // 2011-05-09T19..2011-05-09T19:00 and its reverse both missed the issue of 19:10
-        for value in [
-            "2011-05-09T19:00..2011-05-09T19",
-            "2011-05-09T19..2011-05-09T19:00",
+    fn date_range_ends_swap_when_the_first_sorts_after_the_second_as_live_github_does() {
+        let issue = Timestamp::parse("2011-05-09T19:10:00Z").ok();
+        for (ends, found) in [
+            ("T19:00..2011-05-09T19", false),
+            ("T19..2011-05-09T19:00", false),
+            ("T19..2011-05-09T19", true),
+            ("T19:10:00Z..2011-05-09T19:10:00.9Z", false),
+            ("T19:10:00.9Z..2011-05-09T19:10:00Z", false),
+            ("T19:10:00..2011-05-09T19:10:00.9", true),
+            ("T19:10:00.0Z..2011-05-09T19:10:00.9Z", true),
+            ("T19:10:00.9Z..2011-05-09T19:10:01Z", false),
+            ("T19:10:00.5..2011-05-09T19:09:59", true),
+            ("T20:00:00+01:00..2011-05-09T19:30:00Z", false),
+            ("T19:30:00Z..2011-05-09T20:00:00+01:00", false),
+            ("T19..2011-05-09", true),
         ] {
-            // When the range is read
-            let found = date(value);
+            // Given a range of two times of 2011-05-09
+            let value = format!("2011-05-09{ends}");
 
-            // Then it covers the minute alone
-            assert_eq!(
-                found,
-                date("2011-05-09T19:00:00..2011-05-09T19:00:59"),
-                "{value}"
-            );
+            // When it is read
+            let Some(Bounds { low, high }) = date(&value) else {
+                panic!("{value}");
+            };
+
+            // Then it covers issue 1 of octocat/Hello-World exactly when the live search found it
+            assert_eq!(low <= issue && issue <= high, found, "{value}");
+        }
+        for (value, same) in [
+            ("2011-05-10..*", ">=2011-05-10"),
+            ("*..2011-05-10", "<=2011-05-10"),
+        ] {
+            // When an open end is a star
+            // Then the ends keep their order
+            assert_eq!(date(value), date(same), "{value}");
         }
     }
 

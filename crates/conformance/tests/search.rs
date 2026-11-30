@@ -1074,9 +1074,9 @@ async fn rest_search_reads_times_zones_and_ranges_as_github_does() {
     // When a range names its ends in the wrong order
     let between = titles("created:2026-01-01T00:00:02..2026-01-01T00:00:04").await;
 
-    // Then its ends swap, as live created:2011-05-10..2011-05-09 found the issue of
-    // 2011-05-09, and of ends that start together the wider comes first, as live
-    // created:2011-05-09T19..2011-05-09T19:00 and its reverse missed the issue of 19:10
+    // Then its ends swap when the text of the first sorts after the second, as live
+    // created:2011-05-10..2011-05-09 found the issue of 2011-05-09 and both orders of
+    // created:2011-05-09T19..2011-05-09T19:00 missed the issue of 19:10
     assert!(!between.is_empty() && between != later, "{between:?}");
     assert_ne!(titles("updated:2026-01-01T00").await, Vec::<String>::new());
     for (reversed, same) in [
