@@ -1,12 +1,19 @@
 #![expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 
-use std::{collections::BTreeMap, hint::black_box, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    hint::black_box,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
 use hubdouble_auth::Actor;
-use hubdouble_git::{EntryMode, FileChange, Git, GitBuilder, ObjectId, ReadJobs, Signature};
+use hubdouble_git::{
+    Commit, EntryMode, FileChange, Git, GitBuilder, ObjectData, ObjectId, ReadJobs, Signature,
+};
 use hubdouble_model::{
     Account, AccountKind, ApiError, Issue, IssueState, ManualClock, Pull, PullRef, Repo, Review,
     ReviewState, Timestamp, Token, TokenKind, Visibility, node_id,
@@ -18,6 +25,8 @@ use hubdouble_store::{Accounts, Issues, Repos, Reviews, Store, StoreBuilder, TxM
 const NOW: Timestamp = Timestamp::SEED;
 const FILE_LINES: usize = 3000;
 const THREADS: usize = 1000;
+const INSERTED_LINES: usize = 20_000;
+const PULL_HEAD: &str = "refs/pull/1/head";
 
 fn owner_and_repo(tx: &mut TxMut<'_>) -> Result<(Arc<Account>, Arc<Repo>), ApiError> {
     let account = tx.table_mut::<Accounts>().insert(Account {
@@ -255,7 +264,7 @@ fn owner(user: Arc<Account>) -> Actor {
     }
 }
 
-fn threaded_pull(store: &Store, git: &Git, rest: &Registry) -> [ObjectId; 2] {
+fn threaded_pull(store: &Store, git: &Git, rest: &Registry) -> (ObjectId, [ObjectId; 2]) {
     let path = "/repos/owner/repo/pulls/1/comments";
     let route = rest.route(&Method::POST, path).unwrap();
     let create = route.entry.unwrap().handler;
@@ -301,9 +310,17 @@ fn threaded_pull(store: &Store, git: &Git, rest: &Registry) -> [ObjectId; 2] {
                     urls: &urls,
                 }))?;
             }
-            Ok(tips)
+            Ok((head, tips))
         })
         .unwrap()
+}
+
+fn tree_of(store: &Store, git: &Git, commit: ObjectId) -> ObjectId {
+    let object = store.view(|tx| Ok(git.object(tx, 2, commit)?)).unwrap();
+    match object.data {
+        ObjectData::Commit(commit) => commit.tree,
+        _ => panic!("{commit} is not a commit"),
+    }
 }
 
 fn bench(c: &mut Criterion) {
@@ -342,7 +359,7 @@ fn bench(c: &mut Criterion) {
     });
 
     let (store, git, rest) = world();
-    let mut tips = threaded_pull(&store, &git, &rest);
+    let mut tips = threaded_pull(&store, &git, &rest).1;
     c.bench_function("push_to_the_base_of_a_pull_with_1000_review_threads", |b| {
         b.iter(|| {
             store
@@ -354,6 +371,70 @@ fn bench(c: &mut Criterion) {
             tips.swap(0, 1);
         });
     });
+    head_push(c);
+}
+
+fn head_push(c: &mut Criterion) {
+    let (store, git, rest) = world();
+    let mut tip = threaded_pull(&store, &git, &rest).0;
+    let sig = Signature::seed();
+    let grown = store
+        .update_quiet(|tx| {
+            let text = format!("{}{}", "inserted\n".repeat(INSERTED_LINES), source(true));
+            let lib = [write("src/lib.rs", text)];
+            git.update_ref(tx, 2, 1, "refs/heads/grown", None, Some(tip), false)?;
+            git.update_ref(tx, 2, 1, PULL_HEAD, None, Some(tip), false)?;
+            Ok(git.commit(
+                tx,
+                2,
+                1,
+                "grown",
+                Some(tip),
+                &lib,
+                "grow",
+                &sig,
+                &sig,
+                false,
+            )?)
+        })
+        .unwrap();
+    let mut trees = [tree_of(&store, &git, grown), tree_of(&store, &git, tip)];
+    c.bench_function(
+        "push_an_insertion_above_1000_review_threads_to_the_head_of_a_pull",
+        |b| {
+            b.iter_custom(|iters| {
+                let mut spent = Duration::ZERO;
+                for _ in 0..iters {
+                    let next = store
+                        .update_quiet(|tx| {
+                            Ok(git.write_commit(
+                                tx,
+                                2,
+                                &Commit {
+                                    tree: trees[0],
+                                    parents: vec![tip],
+                                    author: sig.clone(),
+                                    committer: sig.clone(),
+                                    message: "step\n".to_owned(),
+                                    gpg_signature: None,
+                                },
+                            )?)
+                        })
+                        .unwrap();
+                    let started = Instant::now();
+                    store
+                        .update_quiet(|tx| {
+                            Ok(git.update_ref(tx, 2, 1, PULL_HEAD, Some(tip), Some(next), false)?)
+                        })
+                        .unwrap();
+                    spent += started.elapsed();
+                    tip = next;
+                    trees.swap(0, 1);
+                }
+                spent
+            });
+        },
+    );
 }
 
 criterion_group!(benches, bench);

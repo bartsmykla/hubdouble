@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -400,6 +401,10 @@ fn move_threads(
                 .push(Arc::clone(comment));
         }
     }
+    let mut shown_files: HashMap<&str, Vec<&FileDiff>> = HashMap::new();
+    for file in &shown {
+        shown_files.entry(&file.path).or_default().push(file);
+    }
     let mut shown_lines: HashMap<String, HashSet<(Side, i64)>> = HashMap::new();
     let mut base_changes: Vec<(ObjectId, Changes)> = Vec::new();
     let new_sha = new.to_string();
@@ -425,7 +430,8 @@ fn move_threads(
         let mut updated = moved(thread, (file, base_file), forced);
         if !updated.is_outdated {
             if !shown_lines.contains_key(&updated.path) {
-                let lines = lines_of(&shown, &updated.path);
+                let files = shown_files.get(updated.path.as_str());
+                let lines = lines_of(files.map_or(&[][..], Vec::as_slice));
                 shown_lines.insert(updated.path.clone(), lines);
             }
             if !shown_lines
@@ -456,8 +462,10 @@ fn move_threads(
     Ok(())
 }
 
+type Touched<'c> = (&'c FileDiff, &'c LineMap);
+
 struct Changes {
-    files: Vec<FileDiff>,
+    files: Vec<(FileDiff, OnceCell<LineMap>)>,
     at: HashMap<String, usize>,
 }
 
@@ -469,18 +477,20 @@ impl Changes {
                 at.entry(path.clone()).or_insert(i);
             }
         }
+        let files = files.into_iter().map(|f| (f, OnceCell::new())).collect();
         Changes { files, at }
     }
 
-    fn touching(&self, path: &str) -> Option<&FileDiff> {
-        self.at.get(path).and_then(|&i| self.files.get(i))
+    fn touching(&self, path: &str) -> Option<Touched<'_>> {
+        let (file, map) = self.files.get(*self.at.get(path)?)?;
+        let map = map.get_or_init(|| LineMap::new(file.patch.as_deref().unwrap_or_default()));
+        Some((file, map))
     }
 }
 
-fn lines_of(files: &[FileDiff], path: &str) -> HashSet<(Side, i64)> {
+fn lines_of(files: &[&FileDiff]) -> HashSet<(Side, i64)> {
     files
         .iter()
-        .filter(|file| file.path == path)
         .filter_map(|file| file.patch.as_deref())
         .flat_map(lines)
         .map(|entry| (entry.side, entry.line))
@@ -501,37 +511,66 @@ fn outdate(thread: &mut ReviewThread) {
     thread.start_line = None;
 }
 
-fn mapped_line(patch: &str, line: i64) -> Option<i64> {
-    let (mut old, mut new) = (1, 1);
-    for row in patch.lines() {
-        if let Some(header) = row.strip_prefix("@@ ") {
-            let mut ranges = header.split_ascii_whitespace();
-            let old_start = ranges.next().and_then(range_start)?;
-            if line < old_start {
-                return Some(line + new - old);
+struct LineMap {
+    rows: Vec<(i64, Option<i64>)>,
+    hunks: Vec<(i64, i64)>,
+    end: Option<i64>,
+}
+
+impl LineMap {
+    fn new(patch: &str) -> LineMap {
+        let mut map = LineMap {
+            rows: Vec::new(),
+            hunks: Vec::new(),
+            end: None,
+        };
+        let (mut old, mut new) = (1, 1);
+        for row in patch.lines() {
+            if let Some(header) = row.strip_prefix("@@ ") {
+                let mut ranges = header.split_ascii_whitespace();
+                let Some(old_start) = ranges.next().and_then(range_start) else {
+                    return map;
+                };
+                map.hunks.push((old_start, new - old));
+                let Some(new_start) = ranges.next().and_then(range_start) else {
+                    return map;
+                };
+                (old, new) = (old_start, new_start);
+                continue;
             }
-            old = old_start;
-            new = ranges.next().and_then(range_start)?;
-            continue;
+            match row.as_bytes().first() {
+                Some(b'-') => {
+                    map.rows.push((old, None));
+                    old += 1;
+                }
+                Some(b'+') => new += 1,
+                Some(b' ') => {
+                    map.rows.push((old, Some(new)));
+                    old += 1;
+                    new += 1;
+                }
+                _ => {}
+            }
         }
-        match row.as_bytes().first() {
-            Some(b'-') if old == line => return None,
-            Some(b'-') => old += 1,
-            Some(b'+') => new += 1,
-            Some(b' ') if old == line => return Some(new),
-            Some(b' ') => {
-                old += 1;
-                new += 1;
-            }
-            _ => {}
+        map.end = Some(new - old);
+        map
+    }
+
+    fn line(&self, line: i64) -> Option<i64> {
+        if let Ok(row) = self.rows.binary_search_by_key(&line, |&(old, _)| old) {
+            return self.rows[row].1;
+        }
+        let next = self.hunks.partition_point(|&(start, _)| start <= line);
+        match self.hunks.get(next) {
+            Some(&(_, shift)) => Some(line + shift),
+            None => self.end.map(|shift| line + shift),
         }
     }
-    Some(line + new - old)
 }
 
 fn moved(
     thread: &ReviewThread,
-    (head_file, base_file): (Option<&FileDiff>, Option<&FileDiff>),
+    (head_file, base_file): (Option<Touched<'_>>, Option<Touched<'_>>),
     forced: bool,
 ) -> ReviewThread {
     let map = |side: Side, line: i64| {
@@ -541,17 +580,16 @@ fn moved(
         };
         match file {
             None => Some(line),
-            Some(file) if gone || file.status == FileStatus::Removed => None,
-            Some(file) => file
-                .patch
-                .as_deref()
-                .map_or(Some(line), |patch| mapped_line(patch, line)),
+            Some((file, _)) if gone || file.status == FileStatus::Removed => None,
+            Some((_, lines)) => lines.line(line),
         }
     };
     let mut updated = thread.clone();
     let renamed = match thread.diff_side {
-        Side::Right => head_file,
-        Side::Left => base_file.filter(|f| f.previous_path.as_ref() == Some(&thread.path)),
+        Side::Right => head_file.map(|(file, _)| file),
+        Side::Left => base_file
+            .map(|(file, _)| file)
+            .filter(|f| f.previous_path.as_ref() == Some(&thread.path)),
     };
     if let Some(file) = renamed {
         updated.path.clone_from(&file.path);
@@ -595,14 +633,25 @@ fn save(
 
 #[cfg(test)]
 mod tests {
-    use super::mapped_line;
+    use super::LineMap;
 
     #[test]
     fn maps_unchanged_lines_and_removes_changed_lines() {
-        let patch = "@@ -2,3 +2,4 @@\n before\n-old\n+new\n+added\n after";
-        assert_eq!(mapped_line(patch, 1), Some(1));
-        assert_eq!(mapped_line(patch, 3), None);
-        assert_eq!(mapped_line(patch, 4), Some(5));
-        assert_eq!(mapped_line(patch, 20), Some(21));
+        let map = LineMap::new("@@ -2,3 +2,4 @@\n before\n-old\n+new\n+added\n after");
+        assert_eq!(map.line(1), Some(1));
+        assert_eq!(map.line(3), None);
+        assert_eq!(map.line(4), Some(5));
+        assert_eq!(map.line(20), Some(21));
+    }
+
+    #[test]
+    fn maps_lines_between_and_after_hunks_by_the_lines_added_before_them() {
+        let map = LineMap::new(
+            "@@ -2,3 +2,4 @@\n before\n-old\n+new\n+added\n after\n@@ -10,2 +11,1 @@\n-gone\n kept",
+        );
+        assert_eq!(map.line(7), Some(8));
+        assert_eq!(map.line(10), None);
+        assert_eq!(map.line(11), Some(11));
+        assert_eq!(map.line(20), Some(20));
     }
 }
