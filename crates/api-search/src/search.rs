@@ -128,12 +128,13 @@ pub(crate) fn targets(tx: &Tx, actor: &Actor, q: &Query<'_>) -> Targets {
 }
 
 /// Whether each person qualifier key, such as `author:` or `assignee:`, names at least one
-/// account that exists, with `@me` the signed-in account.
+/// account that exists, with `@me` the signed-in account and `assignee:*` any assignee.
 pub(crate) fn people_known(tx: &Tx, actor: &Actor, q: &Query<'_>) -> bool {
     let mut keys: Vec<(Person, bool)> = Vec::new();
     for (_, f) in q.filters() {
         if let Filter::Person(role, login) = *f {
-            let known = lookup(tx, actor, login).is_some();
+            let known =
+                (role, login) == (Person::Assignee, "*") || lookup(tx, actor, login).is_some();
             match keys.iter_mut().find(|(seen, _)| *seen == role) {
                 Some((_, any)) => *any |= known,
                 None => keys.push((role, known)),

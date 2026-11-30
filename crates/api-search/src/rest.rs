@@ -64,19 +64,8 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             ApiError::new(401, "Semantic search requires authentication").with_docs(OPERATION_DOCS),
         );
     }
-    match q.refusal {
-        Some(Refusal::OnlyOperators) => {
-            let message = "The search contains only logical operators (AND / OR / NOT) without \
-                           any search terms. Logical operators only apply to text, not to \
-                           qualifiers.";
-            return Err(invalid("invalid", Some(message), LIMIT_DOCS));
-        }
-        Some(Refusal::NotNumeric(value)) => {
-            let message =
-                format!("\"{value}\" is not a numeric value - please provide an integer value");
-            return Err(invalid("invalid", Some(&message), LIMIT_DOCS));
-        }
-        None => {}
+    if let Some(refusal) = q.refusal {
+        return Err(refused(refusal));
     }
     if user_to_server(ctx.actor()) && !names_kind(&q) {
         return Err(
@@ -169,6 +158,25 @@ fn check(text: &str) -> Result<(), ApiError> {
 
 fn user_to_server(actor: &Actor) -> bool {
     matches!(actor, Actor::User { token, .. } if token.kind == TokenKind::User && token.app_id.is_some())
+}
+
+fn refused(refusal: Refusal<'_>) -> ApiError {
+    let message = match refusal {
+        Refusal::OnlyOperators => "The search contains only logical operators (AND / OR / NOT) \
+                                   without any search terms. Logical operators only apply to \
+                                   text, not to qualifiers."
+            .to_owned(),
+        Refusal::NotNumeric(value) => {
+            format!("\"{value}\" is not a numeric value - please provide an integer value")
+        }
+        Refusal::NotDate(value) => format!(
+            "\"{value}\" is not a recognized date/time format. Please provide an ISO 8601 \
+             date/time value, such as YYYY-MM-DD."
+        ),
+        Refusal::Status => "Issue status search is not available for this query.".to_owned(),
+        Refusal::Linked => "Unsupported type for the closing reference filter.".to_owned(),
+    };
+    invalid("invalid", Some(&message), LIMIT_DOCS)
 }
 
 fn names_kind(q: &Query<'_>) -> bool {

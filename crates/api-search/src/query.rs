@@ -202,6 +202,9 @@ pub(crate) struct Query<'q> {
 pub(crate) enum Refusal<'q> {
     OnlyOperators,
     NotNumeric(&'q str),
+    NotDate(&'q str),
+    Status,
+    Linked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,13 +285,13 @@ fn operators_join_words(words: &[&str]) -> bool {
     })
 }
 
-fn not_numeric(value: &str) -> &str {
+fn bad_side(value: &str, valid: impl Fn(&str) -> bool) -> &str {
     let bare = [">=", "<=", ">", "<"]
         .iter()
         .find_map(|op| value.strip_prefix(op))
         .unwrap_or(value);
     bare.split("..")
-        .find(|side| *side != "*" && side.parse::<i64>().is_err())
+        .find(|side| *side != "*" && !valid(side))
         .unwrap_or(bare)
 }
 
@@ -613,21 +616,46 @@ impl<'q> Parser<'q> {
         let parsed = match self.q.qualifier(key, value, negated) {
             Some(parsed) => parsed,
             None => match key.to_ascii_lowercase().as_str() {
-                "is" => {
-                    self.q.groups.push(Node::Any(Vec::new()));
-                    return true;
-                }
-                "comments" | "reactions" | "interactions" => {
-                    let refusal = Refusal::NotNumeric(not_numeric(value));
-                    self.q.refusal.get_or_insert(refusal);
-                    return true;
-                }
                 "draft" => Parsed::Filter(Filter::Draft(false)),
+                "is" | "type" | "state" | "review" | "reason" => {
+                    if !negated {
+                        self.q.groups.push(Node::Any(Vec::new()));
+                    }
+                    return true;
+                }
+                "archived" | "no" => return true,
+                "comments" | "reactions" | "interactions" => {
+                    return self.refuse(Refusal::NotNumeric(bad_side(value, |v| {
+                        v.parse::<i64>().is_ok()
+                    })));
+                }
+                "created" | "updated" | "closed" | "merged" => {
+                    return self.refuse(Refusal::NotDate(bad_side(value, |v| moment(v).is_some())));
+                }
+                "status" => return self.refuse(Refusal::Status),
+                "linked" => return self.refuse(Refusal::Linked),
                 _ => return false,
             },
         };
+        if !negated && let Parsed::Filter(Filter::Is(new)) = parsed {
+            let slot = |is: Is| match is {
+                Is::Pull | Is::Issue => Some(0),
+                Is::Open | Is::Closed => Some(1),
+                _ => None,
+            };
+            if slot(new).is_some() {
+                self.q.clauses.retain(|c| {
+                    c.negated || !matches!(c.any[..], [Filter::Is(old)] if slot(old) == slot(new))
+                });
+            }
+        }
         let node = self.qualifier_node(parsed, negated);
         self.flatten(node);
+        true
+    }
+
+    fn refuse(&mut self, refusal: Refusal<'q>) -> bool {
+        self.q.refusal.get_or_insert(refusal);
         true
     }
 
@@ -708,7 +736,19 @@ impl<'q> Query<'q> {
                 push_toks(token, Tok::Text, &mut parser.toks);
             }
         }
-        parser.finish()
+        let mut q = parser.finish();
+        let excluded: Vec<&str> = q
+            .clauses
+            .iter()
+            .filter(|c| c.negated)
+            .filter_map(|c| match c.any[..] {
+                [Filter::Repo(name)] => Some(name),
+                _ => None,
+            })
+            .collect();
+        q.repos
+            .retain(|repo| !excluded.iter().any(|x| x.eq_ignore_ascii_case(repo)));
+        q
     }
 
     pub(crate) fn wanted_terms(&self) -> Vec<&str> {
@@ -752,6 +792,25 @@ impl<'q> Query<'q> {
                     });
                 }
             }
+        }
+    }
+
+    fn scope_in(&mut self, value: &str) -> Parsed<'q> {
+        let mut named = false;
+        for field in list(value) {
+            let flag = match field.to_ascii_lowercase().as_str() {
+                "title" => &mut self.scope.title,
+                "body" => &mut self.scope.body,
+                "comments" | "comment" => &mut self.scope.comments,
+                _ => continue,
+            };
+            *flag = true;
+            named = true;
+        }
+        if named {
+            Parsed::Scope
+        } else {
+            Parsed::Ignored
         }
     }
 
@@ -830,17 +889,7 @@ impl<'q> Query<'q> {
                 v @ (Is::Open | Is::Closed) => Filter::Is(v),
                 _ => return None,
             },
-            "in" => {
-                for field in list(value) {
-                    match field.to_ascii_lowercase().as_str() {
-                        "title" => self.scope.title = true,
-                        "body" => self.scope.body = true,
-                        "comments" | "comment" => self.scope.comments = true,
-                        _ => {}
-                    }
-                }
-                return Some(Parsed::Scope);
-            }
+            "in" => return Some(self.scope_in(value)),
             "sort" => {
                 return Some(match sort_key(value) {
                     Some((key, ascending)) => Parsed::Sort(key, ascending),

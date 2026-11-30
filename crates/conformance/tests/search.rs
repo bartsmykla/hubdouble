@@ -938,6 +938,89 @@ async fn rest_search_applies_qualifiers_to_the_whole_search_and_joins_only_words
     }
 }
 
+#[tokio::test]
+async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
+    // Given the search records and the searches that each case must equal
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q={query}")).await;
+        item_titles(&found)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let all = titles("repo:acme/public").await;
+    let pulls = titles("repo:acme/public+is:pr").await;
+    let issues = titles("repo:acme/public+is:issue").await;
+    let open = titles("repo:acme/public+is:open").await;
+    let closed = titles("repo:acme/public+is:closed").await;
+    let parser = titles("repo:acme/public+parser").await;
+    let elsewhere = titles("-repo:acme/public").await;
+    let cases: &[(&str, &[String])] = &[
+        ("repo:acme/public+is:issue+is:pr", &pulls),
+        ("repo:acme/public+is:pr+type:issue", &issues),
+        ("repo:acme/public+is:open+is:closed", &closed),
+        ("repo:acme/public+is:closed+is:open", &open),
+        ("repo:acme/public+archived:maybe", &all),
+        ("repo:acme/public+no:zzz", &all),
+        ("repo:acme/public+-review:zzz", &all),
+        ("repo:acme/public+-is:zzz", &all),
+        ("repo:acme/public+review:zzz", &[]),
+        ("repo:acme/public+state:zzz", &[]),
+        ("repo:acme/public+reason:zzz", &[]),
+        ("repo:acme/public+in:foo+parser", &parser),
+        (
+            "repo:acme/public+repo:acme/private+-repo:acme/private",
+            &all,
+        ),
+        ("repo:acme/public+-repo:acme/public", &elsewhere),
+    ];
+    assert_ne!(pulls, issues);
+    for (query, expected) in cases {
+        // When the query runs through REST
+        let found = titles(query).await;
+
+        // Then the last is:, type: or state: value wins, a bad value of archived:, no: or
+        // in: is ignored, a bad value of review:, state:, reason: or is: finds nothing and its
+        // negation is ignored, and an excluded repository leaves the scope, as live searches of
+        // octocat/Hello-World and octocat/Spoon-Knife gave
+        assert_eq!(found, *expected, "{query}");
+    }
+
+    // When assignee:* asks for any assignee
+    let assigned = rest_json(&server, "q=repo:acme/public+assignee:*").await;
+
+    // Then it is no unknown user, as live GitHub answered 200
+    assert!(assigned["total_count"].is_u64(), "{assigned}");
+
+    for query in [
+        "repo:acme/public+created:garbage",
+        "repo:acme/public+-merged:garbage",
+        "repo:acme/public+updated:>garbage",
+        "repo:acme/public+status:zzz",
+        "repo:acme/public+linked:zzz",
+        "repo:acme/public+author:*",
+    ] {
+        // When a date is not a date, status: or linked: has a bad value, or author: is *
+        let answer = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+
+        // Then GitHub's validation error names the query
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+        let error = &answer.json()["errors"][0];
+        assert_eq!(
+            (&error["resource"], &error["field"], &error["code"]),
+            (&json!("Search"), &json!("q"), &json!("invalid")),
+            "{query}"
+        );
+    }
+}
+
 const TEXT_MATCH: &str = "application/vnd.github.text-match+json";
 
 fn repositories_url(found: &Value) -> String {
