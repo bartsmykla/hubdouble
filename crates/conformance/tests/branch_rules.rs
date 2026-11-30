@@ -747,6 +747,28 @@ async fn the_files_of_an_open_pull_request_follow_a_base_force_push() {
 }
 
 #[tokio::test]
+async fn a_reopen_after_main_takes_a_commit_of_topic_and_a_push_of_the_same_tree_keeps_approvals() {
+    // Given a rule that dismisses stale approvals, and a pull request from topic two commits
+    // past main, which bob approved and alice then closed
+    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    let alice = client(&server, ALICE_TOKEN);
+    topic_pull(&server).await;
+    let first = branch_tip(&alice, "topic").await;
+    commit(&server, ALICE_ID, "topic", Some("more.txt"));
+    approve(&server, 2).await;
+    set_topic_pull(&alice, &json!({"state": "closed"})).await;
+
+    // When main moves to the first commit of topic, so the merge base moves forward, alice
+    // pushes a commit with the same tree to topic, and alice reopens the pull request
+    force_branch(&server, "main", first);
+    commit(&server, ALICE_ID, "topic", None);
+    set_topic_pull(&alice, &json!({"state": "open"})).await;
+
+    // Then no new change came in and the approval stays
+    assert_eq!(review_states(&alice, 2).await, [json!("APPROVED")]);
+}
+
+#[tokio::test]
 async fn a_reopen_after_a_base_force_push_that_adds_changes_dismisses_stale_approvals() {
     // Given a pull request from topic, which bob approved and alice then closed
     let server = server_with_pull(&dismissing_rules_everywhere()).await;

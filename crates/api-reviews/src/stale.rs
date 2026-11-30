@@ -122,11 +122,11 @@ fn merge_base_advanced(
     tx: &TxMut<'_>,
     git: &Git,
     repo: i64,
-    old_base: ObjectId,
+    (old_base, old_head): (ObjectId, ObjectId),
     (base, head): (ObjectId, ObjectId),
 ) -> Result<bool, ApiError> {
     let (Some(old), Some(new)) = (
-        git.compare(tx, repo, old_base, head)?.merge_base,
+        git.compare(tx, repo, old_base, old_head)?.merge_base,
         git.compare(tx, repo, base, head)?.merge_base,
     ) else {
         return Ok(false);
@@ -190,8 +190,9 @@ fn dismiss_stale(
                 live = Some(current);
                 current
             };
-            diff_state(tx, git, repo_id, before.0, before.1)? == current
-                || (before.1 == now.1 && merge_base_advanced(tx, git, repo_id, before.0, now)?)
+            let old = diff_state(tx, git, repo_id, before.0, before.1)?;
+            old == current
+                || (old.1 == current.1 && merge_base_advanced(tx, git, repo_id, before, now)?)
         } else {
             true
         };
