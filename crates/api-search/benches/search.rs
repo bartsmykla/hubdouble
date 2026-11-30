@@ -374,6 +374,13 @@ fn phrases(c: &mut Criterion, text_match: &HeaderMap) {
         text_match,
         &world(Some(&"a ".repeat(32_768)), 1),
     );
+    rest_search(
+        c,
+        "GET /search/issues a phrase of 54 words that each body word holds in a body of 13107 words with text matches",
+        &format!("q=repo:acme/repo+%22{}%22", ["lot+lots"; 27].join("+")),
+        text_match,
+        &world(Some(&"lots ".repeat(13_107)), 1),
+    );
 }
 
 fn sha_search(c: &mut Criterion) {

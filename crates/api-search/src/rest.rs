@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 use http::header::LINK;
 use hubdouble_api_issues::issue_view;
@@ -254,13 +255,17 @@ fn item(
 }
 
 fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch> {
-    let phrases: Vec<Vec<String>> = q
+    let mut phrases: Vec<Vec<String>> = Vec::new();
+    for phrase in q
         .wanted_terms()
         .into_iter()
         .filter(|t| !is_sha(t))
         .map(words)
-        .filter(|w| !w.is_empty())
-        .collect();
+    {
+        if !phrase.is_empty() && !phrases.contains(&phrase) {
+            phrases.push(phrase);
+        }
+    }
     let mut out = Vec::new();
     if phrases.is_empty() {
         return out;
@@ -317,53 +322,21 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
             (start, end, lower, stemmed)
         })
         .collect();
-    let mut lit = vec![false; words.len()];
+    let mut lit = vec![(false, false); words.len()];
     let mut runs = Vec::new();
-    let mut terms: Vec<(usize, &str)> = Vec::new();
     for (index, phrase) in phrases.iter().enumerate() {
-        let mut distinct: Vec<&str> = Vec::new();
-        let mut group: HashMap<&str, usize> = HashMap::new();
-        for want in phrase {
-            group.entry(want).or_insert_with(|| {
-                distinct.push(want);
-                distinct.len() - 1
-            });
-        }
-        let mut places = vec![Vec::new(); distinct.len()];
-        for (at, (_, _, word, stemmed)) in words.iter().enumerate() {
-            let found = group.get(word.as_str());
-            if let Some(&g) = found {
-                places[g].push(at);
-            }
-            if let Some(&g) = group.get(stemmed.as_str()).filter(|&g| Some(g) != found) {
-                places[g].push(at);
-            }
-        }
-        let mut covered: Vec<(usize, usize)> = Vec::new();
-        for (from, to) in phrase_spans(&places, phrase.len()) {
-            if phrase.len() > 1 {
-                runs.push((words[from].0, words[to].1, index));
-            }
-            match covered.last_mut() {
-                Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => covered.push((from, to)),
-            }
-        }
-        for (want, at) in distinct.iter().zip(&places) {
-            let mut span = 0;
-            for &p in at {
-                while covered.get(span).is_some_and(|&(_, to)| to < p) {
-                    span += 1;
-                }
-                if covered.get(span).is_some_and(|&(from, _)| from <= p) {
-                    lit[p] = true;
-                    terms.push((words[p].0, want));
-                }
-            }
-        }
+        light(&words, (index, phrase), &mut lit, &mut runs);
     }
-    terms.sort_unstable();
-    terms.dedup();
+    let terms: Vec<(usize, &str)> = words
+        .iter()
+        .zip(&lit)
+        .flat_map(|((start, _, word, stemmed), &(as_word, as_stem))| {
+            [(as_word, word), (as_stem, stemmed)]
+                .into_iter()
+                .filter(|&(on, _)| on)
+                .map(|(_, key)| (*start, key.as_str()))
+        })
+        .collect();
     let tokens = lucene_tokens(text, indents);
     let (from, to) = best_fragment(&fragments(text, indents, &tokens, &runs, phrases), &terms)?;
     let token_of = |byte: usize| {
@@ -374,7 +347,7 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
     for &(start, end, ..) in words
         .iter()
         .zip(&lit)
-        .filter(|&(_, &lit)| lit)
+        .filter(|&(_, &(as_word, as_stem))| as_word || as_stem)
         .map(|(w, _)| w)
     {
         if start < from || end > to {
@@ -404,28 +377,151 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
     Some((indents.expand(text, from, to), matches))
 }
 
-fn phrase_spans(places: &[Vec<usize>], len: usize) -> Vec<(usize, usize)> {
-    let mut starts = places.concat();
-    starts.sort_unstable();
-    starts.dedup();
-    let mut next = vec![0; places.len()];
-    let mut spans = Vec::new();
-    for from in starts {
-        let mut to = from;
-        for (at, next) in places.iter().zip(&mut next) {
-            while at.get(*next).is_some_and(|&p| p < from) {
-                *next += 1;
-            }
-            let Some(&p) = at.get(*next) else {
-                return spans;
-            };
-            to = to.max(p);
+fn light(
+    words: &[(usize, usize, String, String)],
+    (index, phrase): (usize, &[String]),
+    lit: &mut [(bool, bool)],
+    runs: &mut Vec<(usize, usize, usize)>,
+) {
+    let mut distinct: Vec<&str> = Vec::new();
+    let mut group: HashMap<&str, usize> = HashMap::new();
+    let clauses: Vec<usize> = phrase
+        .iter()
+        .map(|want| {
+            *group.entry(want).or_insert_with(|| {
+                distinct.push(want);
+                distinct.len() - 1
+            })
+        })
+        .collect();
+    let mut places = vec![Vec::new(); distinct.len()];
+    let mut shared = false;
+    for (at, (_, _, word, stemmed)) in words.iter().enumerate() {
+        let found = group.get(word.as_str());
+        if let Some(&g) = found {
+            places[g].push(at);
         }
-        if to - from < len + PHRASE_SLOP {
-            spans.push((from, to));
+        if let Some(&g) = group.get(stemmed.as_str()).filter(|&g| Some(g) != found) {
+            places[g].push(at);
+            shared |= found.is_some();
         }
     }
+    let spans = if shared {
+        clause_spans(&places, &clauses)
+    } else {
+        group_spans(&places, &clauses)
+    };
+    let mut covered: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in spans {
+        if phrase.len() > 1 {
+            runs.push((words[from].0, words[to].1, index));
+        }
+        match covered.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => covered.push((from, to)),
+        }
+    }
+    for (&want, at) in distinct.iter().zip(&places) {
+        let mut span = 0;
+        for &p in at {
+            while covered.get(span).is_some_and(|&(_, to)| to < p) {
+                span += 1;
+            }
+            if covered.get(span).is_some_and(|&(from, _)| from <= p) {
+                if words[p].2 == want {
+                    lit[p].0 = true;
+                } else {
+                    lit[p].1 = true;
+                }
+            }
+        }
+    }
+}
+
+fn push_span(spans: &mut Vec<(usize, usize)>, len: usize, span: (usize, usize)) {
+    if span.1 < span.0 + len + PHRASE_SLOP && spans.last() != Some(&span) {
+        spans.push(span);
+    }
+}
+
+fn group_spans(places: &[Vec<usize>], clauses: &[usize]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut count = vec![0; places.len()];
+    for &g in clauses {
+        count[g] += 1;
+    }
+    let mut next = vec![0; places.len()];
+    let mut queue = BinaryHeap::new();
+    let mut last = 0;
+    for (g, at) in places.iter().enumerate() {
+        let Some(&first) = at.first() else {
+            return spans;
+        };
+        last = last.max(first);
+        queue.push(Reverse((first, g)));
+    }
+    while let Some(Reverse((first, g))) = queue.pop() {
+        push_span(&mut spans, clauses.len(), (first, last));
+        next[g] += 1;
+        let Some(&p) = places[g].get(next[g]) else {
+            break;
+        };
+        last = last.max(p);
+        if count[g] > 1 {
+            push_span(&mut spans, clauses.len(), (first, last));
+        }
+        queue.push(Reverse((p, g)));
+    }
     spans
+}
+
+fn clause_spans(places: &[Vec<usize>], clauses: &[usize]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let lists: Vec<&[usize]> = clauses.iter().map(|&g| places[g].as_slice()).collect();
+    let mut cursors = vec![0; lists.len()];
+    let mut heap: Vec<(usize, usize)> = Vec::with_capacity(lists.len());
+    let mut last = 0;
+    for (clause, list) in lists.iter().enumerate() {
+        let Some(&first) = list.first() else {
+            return spans;
+        };
+        last = last.max(first);
+        let mut at = heap.len();
+        heap.push((first, clause));
+        while at > 0 && first < heap[(at - 1) / 2].0 {
+            heap[at] = heap[(at - 1) / 2];
+            at = (at - 1) / 2;
+        }
+        heap[at] = (first, clause);
+    }
+    while let Some(&(first, clause)) = heap.first() {
+        push_span(&mut spans, lists.len(), (first, last));
+        cursors[clause] += 1;
+        let Some(&next) = lists[clause].get(cursors[clause]) else {
+            break;
+        };
+        last = last.max(next);
+        sift_down(&mut heap, (next, clause));
+    }
+    spans
+}
+
+fn sift_down(heap: &mut [(usize, usize)], node: (usize, usize)) {
+    let smaller = |heap: &[(usize, usize)], left: usize| {
+        if left + 1 < heap.len() && heap[left + 1].0 < heap[left].0 {
+            left + 1
+        } else {
+            left
+        }
+    };
+    let mut at = 0;
+    let mut child = smaller(heap, 1);
+    while child < heap.len() && heap[child].0 < node.0 {
+        heap[at] = heap[child];
+        at = child;
+        child = smaller(heap, 2 * at + 1);
+    }
+    heap[at] = node;
 }
 
 fn word_spans(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -680,6 +776,60 @@ mod tests {
             hits(&text, &[&phrase]).1,
             [hit("a", [0, 1]), hit("b", [32, 33])]
         );
+    }
+
+    #[test]
+    fn a_word_that_holds_two_phrase_words_lets_only_the_first_reach_further() {
+        // Given the body of octocat/Hello-World issue 4161, where `practices` holds the words
+        // `practices` and `practice` and Lucene's span queue keeps the first phrase word on top
+        let text = "practices. Source: Best Practice Impact";
+
+        // Then `practice` moves on to the next `Practice` while `practices` is still held
+        assert_eq!(
+            hits(text, &["practice practices"]).1,
+            [hit("practices", [0, 9]), hit("Practice", [24, 32])]
+        );
+
+        // And with the words swapped, `practices` has no further place and the span ends
+        assert_eq!(
+            hits(text, &["practices practice"]).1,
+            [hit("practices", [0, 9])]
+        );
+    }
+
+    #[test]
+    fn phrase_words_that_share_no_word_get_the_spans_of_the_span_queue() {
+        // Given bodies and phrases where each word fills at most one phrase word, so the places
+        // of one phrase word that tie in Lucene's span queue can move in any order
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % bound).unwrap()
+        };
+        for _ in 0..5000 {
+            let body: Vec<usize> = (0..=next(40)).map(|_| next(4)).collect();
+            let wanted: Vec<usize> = (0..=next(8)).map(|_| next(3)).collect();
+            let mut words = wanted.clone();
+            words.sort_unstable();
+            words.dedup();
+            let clauses: Vec<usize> = wanted
+                .iter()
+                .map(|w| words.binary_search(w).unwrap())
+                .collect();
+            let places: Vec<Vec<usize>> = words
+                .iter()
+                .map(|w| (0..body.len()).filter(|&at| body[at] == *w).collect())
+                .collect();
+
+            // Then taking the places of one word together gives the spans of the queue
+            assert_eq!(
+                group_spans(&places, &clauses),
+                clause_spans(&places, &clauses),
+                "{body:?} {wanted:?}"
+            );
+        }
     }
 
     #[test]
