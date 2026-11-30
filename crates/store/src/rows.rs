@@ -356,6 +356,7 @@ impl<E: Entity> TableMut<'_, Rows<E>> {
 
     /// Removes the rows with these IDs; an unknown ID is skipped.
     pub fn remove_all(&mut self, ids: impl IntoIterator<Item = i64>) {
+        let ids: Vec<i64> = ids.into_iter().collect();
         let removed: Vec<Arc<E>> = ids
             .into_iter()
             .filter_map(|id| self.table.raw_remove(id))
