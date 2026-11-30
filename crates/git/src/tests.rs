@@ -3,13 +3,15 @@ use std::sync::Arc;
 use hubdouble_model::{
     Account, AccountKind, ApiError, Config, ManualClock, Repo, Timestamp, Visibility, node_id,
 };
-use hubdouble_store::{Accounts, Repos, Store, StoreBuilder, Table, TxMut};
+use hubdouble_store::{Accounts, Deleted, Repos, Store, StoreBuilder, Table, TxMut};
 use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey};
 use serde_json::{Value, json};
 
+use crate::odb::Networks;
 use crate::{
-    Commit, EntryMode, FileChange, FileStatus, Git, GitBuilder, GitError, ObjectData, ObjectId,
-    ObjectKind, ReadJobs, RefChange, RefSubscriber, Signature, SignatureState, Tag, TreeEntry,
+    Archive, ArchiveFormat, Commit, EntryMode, FileChange, FileStatus, Git, GitBuilder, GitError,
+    ObjectData, ObjectId, ObjectKind, ReadJobs, RefChange, RefSubscriber, Signature,
+    SignatureState, Tag, TreeEntry, archive_commit,
 };
 
 const ORG: i64 = 1;
@@ -382,6 +384,231 @@ fn the_same_seed_gives_the_same_shas() {
 }
 
 #[test]
+fn an_abbreviated_sha_names_the_commit_it_starts_and_nothing_else() {
+    // Given a commit that writes the blob "a"
+    let fx = fixture();
+    let commit = fx.commit("main", &[write("a.md", "a")], "one\n");
+    let hex = commit.to_string();
+
+    // When its prefixes, and other strings, are resolved
+    let found = |prefix: &str| {
+        fx.store
+            .view(|tx| Ok(fx.git.abbreviated_commit(tx, REPO, prefix)))
+            .unwrap()
+    };
+
+    // Then 7 to 40 lowercase hex digits find the commit, and a blob's prefix, a short or
+    // uppercase one find nothing
+    assert_eq!(found(&hex[..7]), Some(commit));
+    assert_eq!(found(&hex), Some(commit));
+    assert_eq!(found(&hex[..6]), None);
+    assert_eq!(found(&hex[..7].to_ascii_uppercase()), None);
+    assert_eq!(found("2e65efe"), None);
+}
+
+#[test]
+fn a_commit_of_a_rolled_back_write_has_no_abbreviated_sha() {
+    // Given a write that stores a commit and then fails, and one that stores a commit and commits
+    let fx = fixture();
+    let main = fx.commit("main", &[write("a.md", "a")], "one\n");
+    let object = fx.store.view(|tx| Ok(fx.git.object(tx, REPO, main)));
+    let ObjectData::Commit(base) = object.unwrap().unwrap().data else {
+        panic!("main is not a commit");
+    };
+    let store = |message: &str, fail: bool| {
+        let mut written = None;
+        let result = fx.store.update(|tx| {
+            let commit = Commit {
+                tree: base.tree,
+                parents: vec![main],
+                author: alice(),
+                committer: alice(),
+                message: message.to_owned(),
+                gpg_signature: None,
+            };
+            written = Some(fx.git.write_commit(tx, REPO, &commit)?);
+            if fail {
+                return Err(ApiError::forbidden("refused"));
+            }
+            Ok(())
+        });
+        assert_eq!(result.is_ok(), !fail);
+        written.unwrap()
+    };
+    let refused = store("refused\n", true);
+    let kept = store("kept\n", false);
+    assert_eq!(store("kept\n", true), kept);
+
+    // When each is resolved by its first 7 hex digits, after a failed write stored the kept
+    // commit again
+    let found = |id: ObjectId| {
+        fx.store
+            .view(|tx| Ok(fx.git.abbreviated_commit(tx, REPO, &id.to_string()[..7])))
+            .unwrap()
+    };
+
+    // Then only the committed one resolves, and the refused one is read and refused as a ref
+    // target as an ID that was never written
+    assert_eq!(found(refused), None);
+    assert_eq!(found(kept), Some(kept));
+    let read = |id: ObjectId| {
+        fx.store
+            .view(|tx| Ok(fx.git.object(tx, REPO, id).err()))
+            .unwrap()
+    };
+    let target = |id: ObjectId| {
+        fx.store
+            .update(|tx| {
+                Ok(fx
+                    .git
+                    .update_ref(tx, REPO, ALICE, "refs/heads/x", None, Some(id), false))
+            })
+            .unwrap()
+    };
+    let never = ObjectId([7; 20]);
+    assert_eq!(read(refused), read(never));
+    assert_eq!(target(refused), target(never));
+}
+
+#[test]
+fn an_annotated_tag_of_a_rolled_back_write_is_not_kept() {
+    // Given a tag that a committed write stored, and a tag of the same commit that a write stored
+    // and then failed, also storing the first tag again
+    let fx = fixture();
+    let main = fx.commit("main", &[write("a.md", "a")], "one\n");
+    let tag = |message: &str| Tag {
+        target: main,
+        target_kind: ObjectKind::Commit,
+        name: "v1".to_owned(),
+        tagger: Some(alice()),
+        message: message.to_owned(),
+        gpg_signature: None,
+    };
+    let kept = fx
+        .store
+        .update(|tx| Ok(fx.git.write_tag(tx, REPO, &tag("kept\n"))?))
+        .unwrap();
+    let mut refused = None;
+    let result = fx.store.update(|tx| {
+        refused = Some(fx.git.write_tag(tx, REPO, &tag("refused\n"))?);
+        fx.git.write_tag(tx, REPO, &tag("kept\n"))?;
+        Err::<(), _>(ApiError::forbidden("refused"))
+    });
+    assert!(result.is_err());
+
+    // When both are read by ID
+    let read = |id: ObjectId| {
+        fx.store
+            .view(|tx| Ok(fx.git.object(tx, REPO, id).map(|o| o.data.kind())))
+            .unwrap()
+    };
+
+    // Then the committed tag stays and the refused one reads as an ID that was never written
+    assert_eq!(read(kept), Ok(ObjectKind::Tag));
+    assert_eq!(read(refused.unwrap()), read(ObjectId([7; 20])));
+}
+
+#[test]
+fn a_rolled_back_write_leaves_no_objects_for_a_repository_that_takes_its_id() {
+    // Given a write that creates a repository, stores a blob in it and fails
+    let fx = fixture();
+    let mut blob = None;
+    let failed = fx.store.update(|tx| {
+        tx.table_mut::<Repos>()
+            .insert(repo(13, ORG, "draft", None))?;
+        blob = Some(fx.git.write_blob(tx, 13, b"the refused bytes")?);
+        Err::<(), _>(ApiError::forbidden("refused"))
+    });
+    assert!(failed.is_err());
+
+    // When a later write creates a repository with the same ID
+    fx.store
+        .update(|tx| {
+            tx.table_mut::<Repos>()
+                .insert(repo(13, ALICE, "next", None))?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Then the new repository does not hold the blob of the failed write
+    let read = fx
+        .store
+        .view(|tx| Ok(fx.git.object(tx, 13, blob.unwrap()).err()))
+        .unwrap();
+    assert_eq!(read, Some(GitError::NotFound));
+}
+
+#[test]
+fn a_prefix_that_two_commits_start_names_neither() {
+    // Given 17 commits, so that two of them start with the same hex digit
+    let fx = fixture();
+    let commits: Vec<String> = (0..17)
+        .map(|n| {
+            fx.commit("main", &[write("n", &n.to_string())], "n\n")
+                .to_string()
+        })
+        .collect();
+    let shared = commits
+        .iter()
+        .find(|c| commits.iter().filter(|o| o[..1] == c[..1]).count() > 1)
+        .unwrap();
+
+    // When the object store resolves that digit and each full ID
+    let odb = fx.store.view(|tx| Ok(fx.git.odb(tx, REPO))).unwrap();
+
+    // Then the digit names no commit and each full ID names its own
+    assert_eq!(odb.unique_commit(&shared[..1]), None);
+    for commit in &commits {
+        assert_eq!(
+            odb.unique_commit(commit).map(|id| id.to_string()),
+            Some(commit.clone())
+        );
+    }
+}
+
+#[test]
+fn a_fork_that_leaves_its_network_resolves_the_shas_it_left_with_and_not_later_ones() {
+    // Given a commit in a private network whose root is then made public by a write that first
+    // stores another commit, so its private fork leaves with a copy of the objects
+    let fx = fixture();
+    let before = fx.commit("main", &[write("a.md", "a")], "one\n");
+    let object = fx.store.view(|tx| Ok(fx.git.object(tx, REPO, before)));
+    let ObjectData::Commit(base) = object.unwrap().unwrap().data else {
+        panic!("main is not a commit");
+    };
+    let during = fx
+        .store
+        .update(|tx| {
+            let during = Commit {
+                parents: vec![before],
+                message: "during\n".to_owned(),
+                ..Commit::clone(&base)
+            };
+            let during = fx.git.write_commit(tx, REPO, &during)?;
+            let mut root = Repo::clone(tx.table::<Repos>().get(REPO).unwrap());
+            root.visibility = Visibility::Public;
+            tx.table_mut::<Repos>().replace(root)?;
+            fx.git.split_network(tx, REPO)?;
+            Ok(during)
+        })
+        .unwrap();
+
+    // When the root writes a commit after the split
+    let after = fx.commit("main", &[write("b.md", "b")], "two\n");
+    let found = |repo: i64, id: ObjectId| {
+        fx.store
+            .view(|tx| Ok(fx.git.abbreviated_commit(tx, repo, &id.to_string()[..7])))
+            .unwrap()
+    };
+
+    // Then the fork resolves the commits from before and during the split and not the later one
+    assert_eq!(found(FORK, before), Some(before));
+    assert_eq!(found(FORK, during), Some(during));
+    assert_eq!(found(FORK, after), None);
+    assert_eq!(found(REPO, after), Some(after));
+}
+
+#[test]
 fn update_ref_checks_the_expected_value_and_fast_forwards() {
     let fx = fixture();
     let c1 = fx.commit("main", &[write("a", "1")], "1");
@@ -468,6 +695,12 @@ fn update_ref_refuses_bad_names_and_targets() {
             "{name}"
         );
     }
+    let longest = format!("refs/heads/{}", "a".repeat(244));
+    assert!(matches!(
+        errors(&format!("{longest}a"), Some(c1)),
+        GitError::Invalid(_)
+    ));
+    fx.update_ref(&longest, None, Some(c1), false).unwrap();
     let blob = fx
         .store
         .view(|tx| Ok(fx.git.write_blob(tx, REPO, b"x")?))
@@ -518,6 +751,74 @@ fn reset_brings_the_seeded_refs_back() {
 
     assert_eq!(fx.head(REPO, "main"), Ok(c1));
     assert_eq!(fx.head(REPO, "extra"), Err(GitError::NotFound));
+}
+
+#[test]
+fn deleting_the_last_repository_of_a_network_drops_its_objects_unless_it_rolls_back() {
+    // Given a repository with no forks and a commit
+    let fx = fixture();
+    let pushed = fx
+        .commit_as(OTHER, "main", &[write("a", "1")], "1", &Signature::seed())
+        .unwrap();
+    let other = fx
+        .store
+        .view(|tx| Ok(tx.table::<Repos>().get(OTHER).cloned()))
+        .unwrap()
+        .unwrap();
+    let held = |fx: &Fx| {
+        fx.store
+            .view(|tx| Ok(tx.table::<Networks>().0.read().contains_key(&OTHER)))
+            .unwrap()
+    };
+
+    // When its deletion rolls back, and then a deletion commits
+    let failed: Result<(), ApiError> = fx.store.update(|tx| {
+        tx.delete(&Deleted::Repo(other.clone()))?;
+        Err(ApiError::internal("later step failed"))
+    });
+    let read = fx
+        .store
+        .view(|tx| Ok(fx.git.object(tx, OTHER, pushed).is_ok()))
+        .unwrap();
+    let kept = held(&fx);
+    fx.store
+        .update(|tx| tx.delete(&Deleted::Repo(other.clone())))
+        .unwrap();
+
+    // Then the rolled-back deletion keeps the objects, and the committed one lets them go
+    assert!(failed.is_err());
+    assert!(read);
+    assert!(kept);
+    assert!(!held(&fx));
+}
+
+#[test]
+fn reset_forgets_the_objects_written_after_the_snapshot() {
+    // Given a seeded commit, and a commit written after the snapshot
+    let fx = fixture();
+    let seeded = fx.commit("main", &[write("a", "1")], "1");
+    let snapshot = fx.store.snapshot();
+    let later = fx.commit("main", &[write("a", "2")], "2");
+
+    // When the store is reset, and reset again after another write
+    fx.store.restore(&snapshot);
+    let again = fx.commit("main", &[write("a", "3")], "3");
+    fx.store.restore(&snapshot);
+
+    // Then only the seeded commit is read and resolved by its first 7 hex digits
+    let found = |id: ObjectId| {
+        fx.store
+            .view(|tx| {
+                Ok((
+                    fx.git.object(tx, REPO, id).is_ok(),
+                    fx.git.abbreviated_commit(tx, REPO, &id.to_string()[..7]),
+                ))
+            })
+            .unwrap()
+    };
+    assert_eq!(found(seeded), (true, Some(seeded)));
+    assert_eq!(found(later), (false, None));
+    assert_eq!(found(again), (false, None));
 }
 
 #[test]
@@ -1237,6 +1538,29 @@ fn a_push_lists_only_the_new_commits_with_their_file_changes() {
 }
 
 #[test]
+fn a_push_by_a_deleted_account_names_the_ghost_user_as_its_pusher() {
+    // Given a push whose sender has no account any more
+    let fx = fixture();
+    let c1 = fx.commit("main", &[write("a.txt", "1")], "1");
+    let change = RefChange {
+        repo_id: REPO,
+        sender: 999_999,
+        name: "refs/heads/main".to_owned(),
+        old: None,
+        new: Some(c1),
+        forced: false,
+    };
+
+    // When its events render
+    let sent = events(&fx, &change);
+
+    // Then the push names the ghost user as its pusher
+    let (name, _, _, push) = &sent[0];
+    assert_eq!(*name, "push");
+    assert_eq!(push["pusher"], json!({"name": "ghost", "email": null}));
+}
+
+#[test]
 fn a_forced_push_a_delete_and_a_tag_carry_their_flags() {
     let fx = fixture();
     let c1 = fx.commit("main", &[write("a", "1")], "1");
@@ -1373,4 +1697,229 @@ fn read_jobs_run_once_per_subject_and_only_for_the_request_that_asked() {
     // Then each request ran its own jobs once per subject and generation, with the generation its read saw, and the failed request's job never ran
     let ran = fx.store.view(|tx| Ok(tx.table::<Ran>().0.clone()));
     assert_eq!(ran, Ok(vec![(7, 1), (3, 1), (7, 1), (7, 2)]));
+}
+
+fn archived(fx: &Fx, id: ObjectId, format: ArchiveFormat) -> Vec<u8> {
+    fx.store
+        .view(|tx| {
+            Ok(archive_commit(
+                &fx.git,
+                tx,
+                REPO,
+                id,
+                "octo-org-r-abc1234",
+                format,
+            )?)
+        })
+        .unwrap()
+}
+
+fn archive_fixture() -> (Fx, ObjectId) {
+    let fx = fixture();
+    let mode = |path: &str, text: &str, mode| FileChange::Write {
+        path: path.to_owned(),
+        data: text.as_bytes().into(),
+        mode,
+    };
+    let head = fx.commit(
+        "main",
+        &[
+            write("README.md", "hello\n"),
+            write("docs/deep/guide.md", &"words ".repeat(200)),
+            mode("bin/run", "#!/bin/sh\n", EntryMode::Executable),
+            mode("link", "README.md", EntryMode::Symlink),
+        ],
+        "first",
+    );
+    (fx, head)
+}
+
+/// Each entry of a zip file as (name, mode, content), read by the layout of PKWARE's APPNOTE,
+/// and the archive comment.
+fn read_zip(bytes: &[u8]) -> (Vec<(String, u32, Vec<u8>)>, String) {
+    let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let end = (0..bytes.len() - 21)
+        .rev()
+        .find(|at| u32_at(*at) == 0x0605_4b50)
+        .unwrap();
+    let comment_len = usize::from(u16_at(end + 20));
+    let comment = String::from_utf8(bytes[end + 22..end + 22 + comment_len].to_vec()).unwrap();
+    let mut at = u32_at(end + 16) as usize;
+    let mut entries = Vec::new();
+    for _ in 0..u16_at(end + 10) {
+        assert_eq!(u32_at(at), 0x0201_4b50);
+        let (method, crc) = (u16_at(at + 10), u32_at(at + 16));
+        let (stored, size) = (u32_at(at + 20) as usize, u32_at(at + 24) as usize);
+        let name_len = usize::from(u16_at(at + 28));
+        let skip = name_len + usize::from(u16_at(at + 30)) + usize::from(u16_at(at + 32));
+        let mode = u32_at(at + 38) >> 16;
+        let local = u32_at(at + 42) as usize;
+        let name = String::from_utf8(bytes[at + 46..at + 46 + name_len].to_vec()).unwrap();
+        assert_eq!(u32_at(local), 0x0403_4b50);
+        let data_at =
+            local + 30 + usize::from(u16_at(local + 26)) + usize::from(u16_at(local + 28));
+        let raw = &bytes[data_at..data_at + stored];
+        let content = match method {
+            0 => raw.to_vec(),
+            8 => {
+                let mut out = Vec::new();
+                std::io::Read::read_to_end(&mut flate2::read::DeflateDecoder::new(raw), &mut out)
+                    .unwrap();
+                out
+            }
+            other => panic!("method {other}"),
+        };
+        assert_eq!(content.len(), size, "{name}");
+        let mut sum = flate2::Crc::new();
+        sum.update(&content);
+        assert_eq!(sum.sum(), crc, "{name}");
+        entries.push((name, mode, content));
+        at += 46 + skip;
+    }
+    (entries, comment)
+}
+
+#[test]
+fn a_tarball_holds_the_tree_under_the_prefix_as_git_archive_writes_it() {
+    // Given a commit with a file, a nested file, an executable and a symlink
+    let (fx, head) = archive_fixture();
+
+    // When its tarball is written and read back
+    let bytes = archived(&fx, head, ArchiveFormat::TarGz);
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+    let mut entries = Vec::new();
+    for entry in tar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let h = entry.header().clone();
+        let path = entry.path().unwrap().to_string_lossy().into_owned();
+        let mut content = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut content).unwrap();
+        let link = entry
+            .link_name()
+            .unwrap()
+            .map(|l| l.to_string_lossy().into_owned());
+        entries.push((
+            path,
+            h.entry_type(),
+            h.mode().unwrap(),
+            h.mtime().unwrap(),
+            content,
+            link,
+        ));
+    }
+
+    // Then the pax global header carries the commit ID, and each entry its mode, time and content
+    let (global, rest) = entries.split_first().unwrap();
+    assert_eq!(global.1, tar::EntryType::XGlobalHeader);
+    assert_eq!(global.4, format!("52 comment={head}\n").into_bytes());
+    let seed = u64::try_from(Timestamp::SEED.unix()).unwrap();
+    assert!(rest.iter().all(|e| e.3 == seed));
+    let p = |s: &str| format!("octo-org-r-abc1234/{s}");
+    let summary: Vec<_> = rest
+        .iter()
+        .map(|(path, kind, mode, _, content, link)| {
+            (path.clone(), *kind, *mode, content.len(), link.clone())
+        })
+        .collect();
+    let dir = tar::EntryType::Directory;
+    let file = tar::EntryType::Regular;
+    assert_eq!(
+        summary,
+        [
+            (p(""), dir, 0o775, 0, None),
+            (p("README.md"), file, 0o664, 6, None),
+            (p("bin/"), dir, 0o775, 0, None),
+            (p("bin/run"), file, 0o775, 10, None),
+            (p("docs/"), dir, 0o775, 0, None),
+            (p("docs/deep/"), dir, 0o775, 0, None),
+            (p("docs/deep/guide.md"), file, 0o664, 1200, None),
+            (
+                p("link"),
+                tar::EntryType::Symlink,
+                0o777,
+                0,
+                Some("README.md".to_owned())
+            ),
+        ]
+    );
+    assert_eq!(rest[1].4, b"hello\n");
+}
+
+#[test]
+fn a_zipball_holds_the_same_tree_with_unix_modes_and_the_commit_as_comment() {
+    // Given the same commit
+    let (fx, head) = archive_fixture();
+
+    // When its zipball is written and read back
+    let (entries, comment) = read_zip(&archived(&fx, head, ArchiveFormat::Zip));
+
+    // Then the comment is the commit ID, and each entry keeps its mode and content
+    assert_eq!(comment, head.to_string());
+    let p = |s: &str| format!("octo-org-r-abc1234/{s}");
+    let summary: Vec<_> = entries
+        .iter()
+        .map(|(name, mode, content)| (name.clone(), *mode, content.len()))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (p(""), 0o040_775, 0),
+            (p("README.md"), 0o100_664, 6),
+            (p("bin/"), 0o040_775, 0),
+            (p("bin/run"), 0o100_775, 10),
+            (p("docs/"), 0o040_775, 0),
+            (p("docs/deep/"), 0o040_775, 0),
+            (p("docs/deep/guide.md"), 0o100_664, 1200),
+            (p("link"), 0o120_777, 9),
+        ]
+    );
+    assert_eq!(entries[7].2, b"README.md");
+    assert_eq!(entries[6].2, "words ".repeat(200).into_bytes());
+}
+
+#[test]
+fn an_archive_of_an_object_that_is_not_a_commit_fails() {
+    // Given the ID of a blob and an ID the repository lacks
+    let (fx, _) = archive_fixture();
+    let blob = fx
+        .store
+        .view(|tx| Ok(fx.git.write_blob(tx, REPO, b"hello\n")?))
+        .unwrap();
+
+    // Then neither archives
+    for (id, want) in [
+        (blob, GitError::WrongKind),
+        (oid(&"1".repeat(40)), GitError::NotFound),
+    ] {
+        let got = fx.store.view(|tx| {
+            Ok(archive_commit(
+                &fx.git,
+                tx,
+                REPO,
+                id,
+                "p",
+                ArchiveFormat::TarGz,
+            ))
+        });
+        assert_eq!(got.unwrap().err(), Some(want));
+    }
+}
+
+#[test]
+fn a_zip_entry_time_is_the_dos_time_of_the_archive_time() {
+    // Given an archive at 2026-01-01T13:45:30Z
+    let mut zip = Archive::new(ArchiveFormat::Zip, Timestamp(1_767_275_130), None).unwrap();
+    zip.file("a", b"x", false).unwrap();
+    let bytes = zip.finish().unwrap();
+
+    // Then the local header has DOS time 13:45:30 and date 2026-01-01
+    let time = u16::from_le_bytes([bytes[10], bytes[11]]);
+    let date = u16::from_le_bytes([bytes[12], bytes[13]]);
+    assert_eq!(
+        (time >> 11, time >> 5 & 0x3f, (time & 0x1f) * 2),
+        (13, 45, 30)
+    );
+    assert_eq!((date >> 9) + 1980, 2026);
+    assert_eq!((date >> 5 & 0xf, date & 0x1f), (1, 1));
 }

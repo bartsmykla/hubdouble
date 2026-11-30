@@ -85,6 +85,9 @@ checksum = "1b26546dec1a625abf259494207a5be7b40f80ba8fea2c0e65cb91188f7d0b3b"
 start = "The bundled llhttp dependency"
 end = "USE OR OTHER DEALINGS IN THE SOFTWARE."
 
+[finl_unicode]
+accepted = ["Unicode-DFS-2016"]
+
 [jsonpath-rust.clarify]
 license = "MIT"
 

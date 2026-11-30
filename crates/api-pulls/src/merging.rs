@@ -30,7 +30,7 @@ pub(crate) fn squash(
         .ok_or_else(cannot_merge)?;
     let now = git.now();
     let email = email.filter(|_| sender == issue.user_id);
-    let author = merger_signature(tx, (issue.user_id, email), now)?;
+    let author = merger_signature(tx, (issue.user_id, email), now);
     let message = squash_message(repo, issue, &commits, &author.email, (title, message));
     let mut commit = Commit {
         tree: state::commit_node(git, tx, repo.id, merged)?.commit.tree,
@@ -54,7 +54,7 @@ pub(crate) fn rebase(
     let test_merge = git
         .test_merge(tx, repo, merger, base, head)?
         .ok_or_else(cannot_merge)?;
-    let committer = merger_signature(tx, (merger, email), git.now())?;
+    let committer = merger_signature(tx, (merger, email), git.now());
     let mut tip = base;
     let tree = replay(tx, git, (repo, merger), base, &commits, |tree, c| {
         tip = git.write_commit(
@@ -137,12 +137,9 @@ fn pull_commits(
     Ok(git.compare(tx, repo, base, head)?.commits)
 }
 
-fn signature(tx: &Tx, account: i64, time: Timestamp) -> Result<Signature, ApiError> {
-    let account = tx
-        .table::<Accounts>()
-        .get(account)
-        .ok_or_else(ApiError::not_found)?;
-    Ok(Signature {
+fn signature(tx: &Tx, account: i64, time: Timestamp) -> Signature {
+    let account = tx.table::<Accounts>().author(account);
+    Signature {
         name: account
             .name
             .clone()
@@ -150,7 +147,7 @@ fn signature(tx: &Tx, account: i64, time: Timestamp) -> Result<Signature, ApiErr
         email: account.email.clone().unwrap_or_else(|| noreply(account)),
         time,
         offset_minutes: 0,
-    })
+    }
 }
 
 fn noreply(account: &Account) -> String {
@@ -167,16 +164,12 @@ pub(crate) fn owns_email(tx: &Tx, account: i64, email: &str) -> bool {
     })
 }
 
-fn merger_signature(
-    tx: &Tx,
-    (merger, email): (i64, Option<&str>),
-    time: Timestamp,
-) -> Result<Signature, ApiError> {
-    let mut signature = signature(tx, merger, time)?;
+fn merger_signature(tx: &Tx, (merger, email): (i64, Option<&str>), time: Timestamp) -> Signature {
+    let mut signature = signature(tx, merger, time);
     if let Some(email) = email {
         email.clone_into(&mut signature.email);
     }
-    Ok(signature)
+    signature
 }
 
 pub(crate) fn merge_commit(
@@ -194,7 +187,7 @@ pub(crate) fn merge_commit(
     let mut commit = Commit {
         tree: state::commit_node(git, tx, repo, tested)?.commit.tree,
         parents: vec![base, head],
-        author: merger_signature(tx, merger, now)?,
+        author: merger_signature(tx, merger, now),
         committer: Signature::web_flow(now),
         message,
         gpg_signature: None,

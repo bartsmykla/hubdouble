@@ -1,29 +1,68 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use hubdouble_store::{Repos, Table, Tx, TxMut};
+use hubdouble_model::ApiError;
+use hubdouble_store::{Deleted, Repos, Table, Tx, TxMut};
 
 use crate::contract::{ObjectId, Ref};
+use crate::odb::Networks;
 
-const MAX_FORK_DEPTH: usize = 64;
+const MAX_NAME_BYTES: usize = 255;
 
 #[derive(Clone, Default)]
 pub(crate) struct Refs {
     by_repo: HashMap<i64, Arc<BTreeMap<String, ObjectId>>>,
+    inherited_odbs: HashMap<i64, i64>,
 }
 
 impl Table for Refs {}
 
-pub(crate) fn network_root(tx: &Tx, repo: i64) -> i64 {
-    let repos = tx.table::<Repos>();
-    let mut id = repo;
-    for _ in 0..MAX_FORK_DEPTH {
-        match repos.get(id).and_then(|r| r.fork_of) {
-            Some(parent) if parent != id => id = parent,
-            _ => break,
+pub(crate) fn odb_key(tx: &Tx, repo: i64) -> i64 {
+    let root = tx.table::<Repos>().root(repo);
+    let inherited = &tx.table::<Refs>().inherited_odbs;
+    if inherited.is_empty() {
+        return root;
+    }
+    inherited.get(&root).copied().unwrap_or(root)
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a deletion subscriber returns a Result"
+)]
+pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    let Deleted::Repo(repo) = deleted else {
+        return Ok(());
+    };
+    let heir = match repo.fork_of {
+        Some(_) => None,
+        None => tx.table::<Repos>().heir(repo.id).map(|r| r.id),
+    };
+    let key = odb_key(tx, repo.id);
+    if repo.fork_of.is_none() && heir.is_none() {
+        let networks = Arc::clone(&tx.table::<Networks>().0);
+        let removed = networks.write().remove(&key);
+        if let Some(odb) = removed {
+            tx.on_rollback(move || {
+                networks.write().insert(key, odb);
+            });
         }
     }
-    id
+    let refs = tx.table::<Refs>();
+    if heir.is_none()
+        && !refs.by_repo.contains_key(&repo.id)
+        && !refs.inherited_odbs.contains_key(&repo.id)
+    {
+        return Ok(());
+    }
+    let mut refs = tx.table_mut::<Refs>();
+    let refs = refs.get_mut();
+    refs.by_repo.remove(&repo.id);
+    refs.inherited_odbs.remove(&repo.id);
+    if let Some(heir) = heir {
+        refs.inherited_odbs.insert(heir, key);
+    }
+    Ok(())
 }
 
 pub(crate) fn get(tx: &Tx, repo: i64, name: &str) -> Option<ObjectId> {
@@ -98,8 +137,10 @@ pub(crate) fn list(tx: &Tx, repo: i64, prefix: &str) -> Vec<Ref> {
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
-    name.strip_prefix("refs/")
-        .is_some_and(|rest| !rest.is_empty())
+    name.len() <= MAX_NAME_BYTES
+        && name
+            .strip_prefix("refs/")
+            .is_some_and(|rest| !rest.is_empty())
         && !name.as_bytes().ends_with(b".lock")
         && !name.ends_with('.')
         && !name.contains("..")

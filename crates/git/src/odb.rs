@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use foldhash::fast::FixedState;
+use hubdouble_store::Table;
 use parking_lot::RwLock;
 
 use crate::contract::{Commit, EntryMode, GitError, ObjectData, ObjectId, TreeEntry};
@@ -11,6 +12,7 @@ use crate::tree::check_tree_depth;
 const SHARDS: usize = 16;
 const MAX_PEEL: usize = 16;
 
+#[derive(Clone)]
 struct StoredObject {
     data: ObjectData,
     tree_depth: usize,
@@ -20,8 +22,34 @@ struct StoredObject {
 type Objects = HashMap<ObjectId, StoredObject, FixedState>;
 
 #[derive(Default)]
+pub(crate) struct Networks(pub(crate) Arc<RwLock<HashMap<i64, Arc<Odb>>>>);
+
+impl Networks {
+    fn copied(&self) -> HashMap<i64, Arc<Odb>> {
+        self.0
+            .read()
+            .iter()
+            .map(|(root, odb)| (*root, Arc::new(odb.copy())))
+            .collect()
+    }
+}
+
+impl Clone for Networks {
+    fn clone(&self) -> Networks {
+        Networks(Arc::new(RwLock::new(self.copied())))
+    }
+}
+
+impl Table for Networks {
+    fn restore(&mut self, seeded: &Networks) {
+        *self.0.write() = seeded.copied();
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Odb {
     shards: [RwLock<Objects>; SHARDS],
+    commits: RwLock<BTreeSet<ObjectId>>,
 }
 
 impl Odb {
@@ -36,6 +64,14 @@ impl Odb {
         }
     }
 
+    pub(crate) fn copy(&self) -> Odb {
+        let commits = self.commits.read();
+        Odb {
+            shards: std::array::from_fn(|i| RwLock::new(self.shards[i].read().clone())),
+            commits: RwLock::new(commits.clone()),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.shards.iter().map(|s| s.read().len()).sum()
     }
@@ -44,7 +80,30 @@ impl Odb {
         self.shard(id).read().contains_key(&id)
     }
 
+    pub(crate) fn unique_commit(&self, prefix: &str) -> Option<ObjectId> {
+        let (mut low, mut high) = ([0; 20], [0; 20]);
+        for at in 0..40 {
+            let nibble = match prefix.as_bytes().get(at) {
+                Some(c @ b'0'..=b'9') => (c - b'0', c - b'0'),
+                Some(c @ b'a'..=b'f') => (c - b'a' + 10, c - b'a' + 10),
+                Some(_) => return None,
+                None => (0, 0xf),
+            };
+            let shift = if at % 2 == 0 { 4 } else { 0 };
+            low[at / 2] |= nibble.0 << shift;
+            high[at / 2] |= nibble.1 << shift;
+        }
+        let commits = self.commits.read();
+        let mut found = commits.range(ObjectId(low)..=ObjectId(high));
+        let id = *found.next()?;
+        found.next().is_none().then_some(id)
+    }
+
     pub(crate) fn put(&self, data: ObjectData) -> Result<ObjectId, GitError> {
+        self.put_new(data).map(|(id, _)| id)
+    }
+
+    pub(crate) fn put_new(&self, data: ObjectData) -> Result<(ObjectId, bool), GitError> {
         let mut tree_depth = 0;
         if let ObjectData::Tree(entries) = &data {
             for entry in entries.iter().filter(|entry| entry.mode == EntryMode::Tree) {
@@ -62,12 +121,29 @@ impl Odb {
             _ => 0,
         };
         let id = encode::hash(&data)?;
-        self.shard(id).write().entry(id).or_insert(StoredObject {
-            data,
-            tree_depth,
-            generation,
-        });
-        Ok(id)
+        let mut commits = matches!(data, ObjectData::Commit(_)).then(|| self.commits.write());
+        let mut shard = self.shard(id).write();
+        let new = !shard.contains_key(&id);
+        if new {
+            shard.insert(
+                id,
+                StoredObject {
+                    data,
+                    tree_depth,
+                    generation,
+                },
+            );
+            if let Some(commits) = &mut commits {
+                commits.insert(id);
+            }
+        }
+        Ok((id, new))
+    }
+
+    pub(crate) fn remove(&self, id: ObjectId) {
+        let mut commits = self.commits.write();
+        commits.remove(&id);
+        self.shard(id).write().remove(&id);
     }
 
     pub(crate) fn generation(&self, id: ObjectId) -> u64 {

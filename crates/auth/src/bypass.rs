@@ -69,9 +69,17 @@ fn matches(tx: &Tx, actor: &Actor, repo: &Repo, b: &BypassActor) -> bool {
     }
 }
 
-/// The widest bypass that the ruleset's bypass list gives the actor on the repository.
+/// The widest bypass that the ruleset's bypass list gives the actor on the repository, and
+/// `Never` for an actor that cannot read the repository directly: one that cannot see it or
+/// has not passed the SSO of its owner org, as for a push ruleset of the root of a fork network
+/// that governs a push to another fork.
 #[must_use]
 pub fn ruleset_bypass(tx: &Tx, actor: &Actor, repo: &Repo, ruleset: &Ruleset) -> Bypass {
+    if !crate::check::can_see(tx, actor, repo)
+        || crate::check::repo_sso(tx, actor, repo, &tx.config().base_url).is_err()
+    {
+        return Bypass::Never;
+    }
     ruleset
         .bypass_actors
         .iter()

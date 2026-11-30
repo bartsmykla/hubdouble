@@ -2,36 +2,41 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_auth::{Actor, repo_role};
+use hubdouble_git::Git;
 use hubdouble_model::{
     Account, ApiError, Event, FieldError, Grant, Issue, IssueComment, Label, ReactionSubjectKind,
     Repo, RepoRole, Requirement, Scope,
 };
 use hubdouble_render::{self as r, ReactionRollup, Urls};
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Accounts, Apps, IssueComments, Labels, Reactions, Repos, Teams, Tx, TxMut};
+use hubdouble_store::{Accounts, Apps, IssueComments, Labels, Reactions, Tx, TxMut};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 pub(crate) const READ: Requirement = Requirement {
     any_of: &[Grant::read("issues"), Grant::read("pull_requests")],
+    all_of: &[],
     scope: Scope::Repo,
     scopes: &[],
 };
 
 pub(crate) const WRITE: Requirement = Requirement {
     any_of: &[Grant::write("issues"), Grant::write("pull_requests")],
+    all_of: &[],
     scope: Scope::Repo,
     scopes: &[],
 };
 
 pub(crate) const ISSUES_READ: Requirement = Requirement {
     any_of: &[Grant::read("issues")],
+    all_of: &[],
     scope: Scope::Repo,
     scopes: &[],
 };
 
 pub(crate) const ISSUES_WRITE: Requirement = Requirement {
     any_of: &[Grant::write("issues")],
+    all_of: &[],
     scope: Scope::Repo,
     scopes: &[],
 };
@@ -80,6 +85,10 @@ pub(crate) fn user(tx: &Tx, urls: &Urls, id: i64) -> Option<r::SimpleUser> {
         .map(|a| r::SimpleUser::new(urls, a))
 }
 
+pub(crate) fn author(tx: &Tx, urls: &Urls, id: i64) -> r::SimpleUser {
+    r::SimpleUser::new(urls, tx.table::<Accounts>().author(id))
+}
+
 pub(crate) use hubdouble_api_pulls::association;
 
 pub(crate) fn integration(tx: &Tx, urls: &Urls, app_id: Option<i64>) -> Option<r::Integration> {
@@ -92,10 +101,12 @@ pub(crate) fn label_view(urls: &Urls, full: &str, l: &Label) -> r::Label {
     r::Label::new(urls, l, full)
 }
 
-fn labels_of(tx: &Tx, urls: &Urls, full: &str, ids: &[i64]) -> Vec<r::Label> {
+/// The labels of `ids` in GitHub's order, oldest label first.
+pub(crate) fn labels_of(tx: &Tx, urls: &Urls, full: &str, ids: &[i64]) -> Vec<r::Label> {
     let labels = tx.table::<Labels>();
-    ids.iter()
-        .filter_map(|id| labels.get(*id))
+    let mut rows: Vec<_> = ids.iter().filter_map(|id| labels.get(*id)).collect();
+    rows.sort_unstable_by_key(|l| l.id);
+    rows.into_iter()
         .map(|l| label_view(urls, full, l))
         .collect()
 }
@@ -113,21 +124,24 @@ fn rollup(tx: &Tx, url: String, kind: ReactionSubjectKind, subject: i64) -> Reac
 /// The REST and webhook form of an issue of `repo`, whose full name is `full`.
 #[must_use]
 pub fn issue_view(tx: &Tx, urls: &Urls, repo: &Repo, full: &str, i: &Issue) -> r::Issue {
-    let assignees = i
+    let mut assignees: Vec<r::SimpleUser> = i
         .assignee_ids
         .iter()
         .filter_map(|id| user(tx, urls, *id))
         .collect();
+    let first_assigned = assignees.first().cloned();
+    assignees.sort_unstable_by_key(|u| u.id);
     let mut v = r::Issue::new(
         urls,
         i,
         full,
-        user(tx, urls, i.user_id),
+        Some(author(tx, urls, i.user_id)),
         labels_of(tx, urls, full, &i.label_ids),
         assignees,
     );
+    v.assignee = first_assigned;
     v.comments = count(tx.table::<IssueComments>().children(i.id).count());
-    v.closed_by = i.closed_by.and_then(|id| user(tx, urls, id));
+    v.closed_by = i.closed_by.map(|id| author(tx, urls, id));
     v.author_association = association(tx, repo, i.user_id);
     v.performed_via_github_app = integration(
         tx,
@@ -159,7 +173,7 @@ pub fn comment_view(
         full,
         issue.number,
         issue.pull.is_some(),
-        user(tx, urls, c.user_id),
+        Some(author(tx, urls, c.user_id)),
     );
     v.author_association = association(tx, repo, c.user_id);
     v.performed_via_github_app = integration(tx, urls, c.via_app_id);
@@ -170,65 +184,6 @@ pub fn comment_view(
         c.id,
     );
     v
-}
-
-fn branch(
-    tx: &Tx,
-    urls: &Urls,
-    side: &hubdouble_model::PullRef,
-    fallback_owner: &Account,
-) -> r::PullBranch {
-    let repo = side.repo_id.and_then(|id| tx.table::<Repos>().get(id));
-    let owner = repo
-        .and_then(|rp| tx.table::<Accounts>().get(rp.owner_id))
-        .map_or(fallback_owner, AsRef::as_ref);
-    let rendered = repo.map(|rp| r::Repository::new(urls, rp, owner));
-    r::PullBranch::new(urls, side, owner, rendered)
-}
-
-pub(crate) fn pull_view(
-    tx: &Tx,
-    urls: &Urls,
-    repo: &Repo,
-    full: &str,
-    i: &Issue,
-) -> Option<r::PullRequest> {
-    let p = i.pull.as_ref()?;
-    let accounts = tx.table::<Accounts>();
-    let author = accounts.get(i.user_id)?;
-    let mut v = r::PullRequest::new(
-        urls,
-        i,
-        full,
-        Some(r::SimpleUser::new(urls, author)),
-        branch(tx, urls, &p.head, author),
-        branch(tx, urls, &p.base, author),
-    )?;
-    v.labels = labels_of(tx, urls, full, &i.label_ids);
-    v.assignees = i
-        .assignee_ids
-        .iter()
-        .filter_map(|id| user(tx, urls, *id))
-        .collect();
-    v.assignee = v.assignees.first().cloned();
-    v.requested_reviewers = p
-        .requested_reviewers
-        .iter()
-        .filter_map(|id| user(tx, urls, *id))
-        .collect();
-    v.requested_teams = p
-        .requested_teams
-        .iter()
-        .filter_map(|id| {
-            let t = tx.table::<Teams>().get(*id)?;
-            Some(r::TeamSimple::new(urls, t, accounts.get(t.org_id)?))
-        })
-        .collect();
-    v.merged_by = p.merged_by.and_then(|id| user(tx, urls, id));
-    v.comments = count(tx.table::<IssueComments>().children(i.id).count());
-    v.author_association = association(tx, repo, i.user_id);
-    v.mergeable_state = hubdouble_api_pulls::mergeable_state(tx, i);
-    Some(v)
 }
 
 fn count(n: usize) -> i64 {
@@ -292,34 +247,58 @@ pub(crate) fn emit(
     );
 }
 
-pub(crate) fn emit_issue(
+pub(crate) struct Subject {
+    pull_number: Option<i64>,
+    value: Value,
+}
+
+pub(crate) fn subject(tx: &Tx, git: &Git, repo: &Repo, issue: &Issue) -> Result<Subject, ApiError> {
+    let urls = payload_urls(tx);
+    let value = if issue.pull.is_some() {
+        to_value(&hubdouble_api_pulls::pull_request(git, tx, &urls, issue)?)?
+    } else {
+        to_value(&issue_view(tx, &urls, repo, &full_name(tx, repo), issue))?
+    };
+    Ok(Subject {
+        pull_number: issue.pull.is_some().then_some(issue.number),
+        value,
+    })
+}
+
+pub(crate) fn emit_subject(
     tx: &mut TxMut<'_>,
     repo: &Repo,
-    issue: &Issue,
+    subject: &Subject,
     action: &'static str,
     sender: i64,
     extra: Vec<(&'static str, Value)>,
-) -> Result<(), ApiError> {
-    let urls = payload_urls(tx);
-    let full = full_name(tx, repo);
+) {
     let mut p = Map::new();
-    let name = if issue.pull.is_some() {
-        p.insert("number".to_owned(), Value::from(issue.number));
-        let pull = pull_view(tx, &urls, repo, &full, issue)
-            .ok_or_else(|| ApiError::internal("the pull request has no author"))?;
-        p.insert("pull_request".to_owned(), to_value(&pull)?);
+    let name = if let Some(number) = subject.pull_number {
+        p.insert("number".to_owned(), Value::from(number));
+        p.insert("pull_request".to_owned(), subject.value.clone());
         "pull_request"
     } else {
-        p.insert(
-            "issue".to_owned(),
-            to_value(&issue_view(tx, &urls, repo, &full, issue))?,
-        );
+        p.insert("issue".to_owned(), subject.value.clone());
         "issues"
     };
     for (k, v) in extra {
         p.insert(k.to_owned(), v);
     }
     emit(tx, name, action, repo, sender, p);
+}
+
+pub(crate) fn emit_issue(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    repo: &Repo,
+    issue: &Issue,
+    action: &'static str,
+    sender: i64,
+    extra: Vec<(&'static str, Value)>,
+) -> Result<(), ApiError> {
+    let subject = subject(tx, git, repo, issue)?;
+    emit_subject(tx, repo, &subject, action, sender, extra);
     Ok(())
 }
 

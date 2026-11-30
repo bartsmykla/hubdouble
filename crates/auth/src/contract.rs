@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use http::HeaderMap;
-use hubdouble_model::{Account, ApiError, App, Clock, Installation, Repo, Requirement, Token};
+use hubdouble_model::{
+    Account, ApiError, App, Clock, Installation, Repo, RepositorySelection, Requirement, Token,
+    TokenKind,
+};
 use hubdouble_store::Tx;
 
 /// Who a request acts as, resolved once per request from its `Authorization` header.
@@ -115,7 +118,119 @@ pub fn authorize(
     req: &Requirement,
     target: Target<'_>,
 ) -> Result<(), ApiError> {
-    crate::check::authorize(tx, actor, req, target, &tx.config().base_url)
+    crate::check::authorize(tx, actor, req, target, &tx.config().base_url, true)
+}
+
+/// [`authorize`] for a REST operation whose `public_read` flag GitHub's permission table gives.
+/// With `public_read` false, a read of public data passes only with the grant: an anonymous
+/// caller, an installation that does not cover the target and a user token of an App not
+/// installed on it are refused, as they are for any other read.
+///
+/// # Errors
+///
+/// As [`authorize`].
+pub fn authorize_operation(
+    tx: &Tx,
+    actor: &Actor,
+    req: &Requirement,
+    target: Target<'_>,
+    public_read: bool,
+) -> Result<(), ApiError> {
+    crate::check::authorize(tx, actor, req, target, &tx.config().base_url, public_read)
+}
+
+/// Refuses an anonymous caller of a REST operation that needs sign-in, before its target is
+/// looked up, as GitHub does. Only a public operation and a read of public data that GitHub
+/// serves publicly (`public_read`) pass anonymously. Every other actor passes.
+///
+/// # Errors
+///
+/// `401` for [`Actor::Anonymous`] on any other operation, whether its target exists or not.
+pub fn require_signed_in(
+    actor: &Actor,
+    req: &Requirement,
+    public_read: bool,
+) -> Result<(), ApiError> {
+    crate::check::signed_in(actor, req, public_read)
+}
+
+/// Whether an old name of `repo` redirects `actor` for an operation that needs `req`: the actor
+/// reaches the repository by the operation's own rule, and for a private repository passes the
+/// owner org's SSO. The operation's grant is checked at the redirect's target, not here.
+///
+/// # Errors
+///
+/// `404` for an actor that does not reach the repository, and the SSO `403` of [`authorize`].
+pub fn authorize_redirect(
+    tx: &Tx,
+    actor: &Actor,
+    req: &Requirement,
+    repo: &Repo,
+) -> Result<(), ApiError> {
+    crate::check::redirect(tx, actor, req, repo, &tx.config().base_url)
+}
+
+/// The owner org's SSO, as [`authorize`] applies it: a user or personal token on a private
+/// repository of an org that enforces SSO passes only after the user's SSO for that org. Every
+/// other actor and every public repository pass.
+///
+/// # Errors
+///
+/// The SSO `403` of [`authorize`].
+pub fn require_sso(tx: &Tx, actor: &Actor, repo: &Repo) -> Result<(), ApiError> {
+    crate::check::repo_sso(tx, actor, repo, &tx.config().base_url)
+}
+
+/// Whether the actor is an installation that covers the repository, through its account, its
+/// repository selection and the token's own repository list, and is not suspended.
+#[must_use]
+pub fn installation_covers(actor: &Actor, repo: &Repo) -> bool {
+    match actor {
+        Actor::Installation {
+            token,
+            installation,
+            ..
+        } => crate::check::covers(installation, Some(token), repo),
+        _ => false,
+    }
+}
+
+/// Whether the installation's account owns the repository and its repository selection holds
+/// it, whatever its suspension and any token's own repository list.
+#[must_use]
+pub fn installation_selects(installation: &Installation, repo: &Repo) -> bool {
+    installation.account_id == repo.owner_id
+        && (installation.repository_selection == RepositorySelection::All
+            || installation.repo_ids.contains(&repo.id))
+}
+
+/// Refuses a token of a family that GitHub's docs do not list for the operation: an installation
+/// token where `installation` is false, and a GitHub App user token where `user_to_server` is
+/// false. Classic and `OAuth` App tokens and every other actor pass.
+///
+/// # Errors
+///
+/// `403` `Resource not accessible by integration`, which GitHub answers to a token family that
+/// the operation does not accept.
+pub fn accepts_token(
+    actor: &Actor,
+    installation: bool,
+    user_to_server: bool,
+) -> Result<(), ApiError> {
+    let accepted = match actor {
+        Actor::Installation { .. } => installation,
+        Actor::User { token, .. } if token.kind == TokenKind::User && token.app_id.is_some() => {
+            user_to_server
+        }
+        _ => true,
+    };
+    if accepted {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "Resource not accessible by integration",
+        ))
+    }
 }
 
 /// Whether the actor can see the repository, for GraphQL's per-object check. A public

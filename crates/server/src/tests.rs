@@ -204,6 +204,105 @@ async fn a_path_no_operation_matches_answers_404_in_github_shape() {
 }
 
 #[tokio::test]
+async fn a_by_id_path_takes_only_digits_as_the_id() {
+    // Given a server where no track registers issues/list-for-repo or repos/list-for-org
+    let s = start().await;
+    // When the by-ID paths are called with digits, percent-encoded digits and a signed ID
+    let digits = [
+        get(s.addr, "/repositories/1/issues", &[]).await,
+        get(s.addr, "/repositories/%31/issues", &[]).await,
+        get(s.addr, "/organizations/%31/repos", &[]).await,
+    ];
+    let signed = [
+        get(s.addr, "/repositories/+1/issues", &[]).await,
+        get(s.addr, "/repositories/-1/issues", &[]).await,
+        get(s.addr, "/organizations/+1/repos", &[]).await,
+        get(s.addr, "/organizations/%2B1/repos", &[]).await,
+    ];
+    // Then only the digits reach the aliased operation, and a signed ID matches no route
+    for answer in &digits {
+        assert_eq!(answer.status, StatusCode::NOT_IMPLEMENTED);
+    }
+    for answer in &signed {
+        assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_percent_escape_answers_400_before_routing() {
+    // Given a server where meta/get-zen is served and repository and user reads are not
+    let s = start().await;
+    // When paths and a query carry a `%` without two hex digits after it
+    let invalid = [
+        get(s.addr, "/repositories/1296269%GG/issues", &[]).await,
+        get(s.addr, "/organizations/9919%/public_members/aashah", &[]).await,
+        get(s.addr, "/repos/octocat/Hello-World%GG", &[]).await,
+        get(s.addr, "/users/octocat%G", &[]).await,
+        get(s.addr, "/zen%ZZ", &[]).await,
+        get(s.addr, "/repos/octocat/Hello-World/issues?q=%GG", &[]).await,
+    ];
+    let not_utf8 = get(s.addr, "/repositories/1296269%FF/issues", &[]).await;
+    // Then each answers GitHub's invalid request error, and a valid escape still routes
+    for answer in &invalid {
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            answer.header("content-type"),
+            "application/json; charset=utf-8"
+        );
+        let body = answer.json();
+        assert_eq!(
+            body["message"],
+            "You have sent an invalid request. Please do not send this request again."
+        );
+        assert_eq!(
+            body["documentation_url"],
+            "https://developer.github.com/v3/"
+        );
+    }
+    assert_eq!(not_utf8.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_invalid_percent_escape_answers_400_before_the_version_and_the_body() {
+    // Given a server that takes at most 64 body bytes
+    let s = start().await;
+    let oversized: &'static [u8] = &[b'x'; 65];
+    let unsupported = [("X-GitHub-Api-Version", "2019-01-01")];
+    let newer = [("X-GitHub-Api-Version", "2026-03-10")];
+    // When REST requests with an invalid escape also carry an unsupported version or too large
+    // a body, or use HEAD or POST under /api/v3/
+    let request = async |method, path, headers: &[(&str, &str)], body| {
+        send(&mut connect(s.addr).await, method, path, headers, body).await
+    };
+    let head = request(Method::HEAD, "/zen%ZZ", &[], b"").await;
+    let cases = [
+        (request(Method::GET, "/zen%ZZ", &unsupported, b"").await, ""),
+        (
+            request(Method::POST, "/repos/o/r/issues%G", &[], oversized).await,
+            "2022-11-28",
+        ),
+        (
+            request(Method::POST, "/api/v3/repos/o/r/issues%G", &newer, b"{}").await,
+            "2026-03-10",
+        ),
+    ];
+    // Then each answers GitHub's invalid request 400, with the version selected when it is valid
+    assert_eq!(head.status, StatusCode::BAD_REQUEST);
+    assert_eq!(head.header("x-github-api-version-selected"), "2022-11-28");
+    for (answer, selected) in &cases {
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert_eq!(answer.header("x-github-api-version-selected"), *selected);
+        let body = answer.json();
+        assert_eq!(body["status"], "400");
+        assert!(body["message"].is_string());
+        assert_eq!(
+            body["documentation_url"],
+            "https://developer.github.com/v3/"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_api_version_header_selects_a_published_version() {
     let s = start().await;
     let default = get(s.addr, "/zen", &[]).await;

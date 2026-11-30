@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use hubdouble_store::Tx;
 
-use crate::contract::{Commit, Git, GitError, ObjectData, ObjectId, RefChange};
+use crate::contract::{Commit, EntryMode, Git, GitError, ObjectData, ObjectId, RefChange};
 use crate::diff::tree_changes;
 use crate::odb::Odb;
 
@@ -124,7 +124,10 @@ impl Git {
             .transpose()?;
         Ok(tree_changes(&odb, parent, Some(commit.tree))?
             .into_iter()
-            .filter_map(|c| c.new.map(|(_, id)| (c.path, id)))
+            .filter_map(|c| match c.new {
+                Some((mode, id)) if mode != EntryMode::Submodule => Some((c.path, id)),
+                _ => None,
+            })
             .collect())
     }
 

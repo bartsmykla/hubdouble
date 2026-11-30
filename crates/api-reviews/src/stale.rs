@@ -1,13 +1,65 @@
 use hubdouble_api_gitdata::branch_rules::{self, diff_state, flag};
 use hubdouble_api_pulls::{StateKind, review_dismissed};
-use hubdouble_git::{Git, ObjectData, ObjectId, RefChange};
-use hubdouble_model::{ApiError, Issue, IssueState, ReviewState, Rule};
-use hubdouble_store::{Issues, Repos, Reviews, Rulesets, TxMut};
+use hubdouble_git::{Git, ObjectId, RefChange};
+use hubdouble_model::{ApiError, Issue, IssueState, Pull, Review, ReviewState, Rule};
+use hubdouble_store::{Deleted, Entity, Issues, Repos, Reviews, Rows, Tx, TxMut};
 
+use crate::anchors::pull_head;
 use crate::events;
+
+pub(crate) type Baselines = Rows<Baseline>;
+
+#[derive(Clone)]
+pub(crate) struct Baseline {
+    review_id: i64,
+    state: (ObjectId, ObjectId),
+}
+
+impl Entity for Baseline {
+    fn id(&self) -> i64 {
+        self.review_id
+    }
+}
 
 fn dismisses(rule: &Rule) -> bool {
     rule.rule_type == "pull_request" && flag(rule, "dismiss_stale_reviews_on_push")
+}
+
+pub(crate) fn approved(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    issue: &Issue,
+    review: &Review,
+) -> Result<(), ApiError> {
+    let Some(p) = issue.pull.as_ref() else {
+        return Ok(());
+    };
+    if review.state != ReviewState::Approved {
+        return Ok(());
+    }
+    let state = (live_base(tx, git, p)?, p.head.sha.parse()?);
+    tx.table_mut::<Baselines>().replace(Baseline {
+        review_id: review.id,
+        state,
+    })?;
+    Ok(())
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a deletion subscriber returns a Result"
+)]
+pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    let Deleted::Repo(repo) = deleted else {
+        return Ok(());
+    };
+    let reviews: Vec<i64> = tx
+        .table::<Reviews>()
+        .in_repo(repo.id)
+        .map(|r| r.id)
+        .collect();
+    tx.table_mut::<Baselines>().remove_all(reviews);
+    Ok(())
 }
 
 pub(crate) fn ref_changed(
@@ -15,64 +67,61 @@ pub(crate) fn ref_changed(
     git: &Git,
     change: &RefChange,
 ) -> Result<(), ApiError> {
-    let (Some(old), Some(_)) = (change.old, change.new) else {
+    let Some(new) = change.new else {
         return Ok(());
     };
-    if !tx
-        .table::<Rulesets>()
-        .iter()
-        .any(|r| r.rules.iter().any(dismisses))
-    {
-        return Ok(());
-    }
     if let Some(branch) = change.name.strip_prefix("refs/heads/") {
-        let open: Vec<_> = tx
+        let reviews = tx.table::<Reviews>();
+        let on_base: Vec<_> = tx
             .table::<Issues>()
-            .pulls_on_branch(change.repo_id, branch)
+            .in_repo(change.repo_id)
             .filter(|issue| issue.state == IssueState::Open)
+            .filter(|issue| {
+                issue
+                    .pull
+                    .as_ref()
+                    .is_some_and(|p| p.base.ref_name == branch)
+            })
+            .filter(|issue| {
+                reviews
+                    .children(issue.id)
+                    .any(|r| r.state == ReviewState::Approved)
+            })
             .cloned()
             .collect();
-        for issue in open {
-            let Some(p) = issue.pull.as_ref() else {
-                continue;
-            };
-            let pushed_head = p.head.repo_id == Some(change.repo_id) && p.head.ref_name == branch;
-            let pushed_base = issue.repo_id == change.repo_id && p.base.ref_name == branch;
-            let before = (
-                if pushed_base {
-                    old
-                } else {
-                    p.base.sha.parse()?
-                },
-                if pushed_head {
-                    old
-                } else {
-                    p.head.sha.parse()?
-                },
-            );
-            dismiss_stale(tx, git, &issue, change.sender, before)?;
+        for issue in on_base {
+            let head = pull(&issue)?.head.sha.parse()?;
+            dismiss_stale(tx, git, &issue, change.sender, (new, head))?;
         }
-    } else if let Some(number) = change
-        .name
-        .strip_prefix("refs/pull/")
-        .and_then(|rest| rest.strip_suffix("/merge"))
-        .and_then(|n| n.parse().ok())
-    {
-        let Some(issue) = tx
-            .table::<Issues>()
-            .by_number(change.repo_id, number)
-            .cloned()
-        else {
-            return Ok(());
-        };
-        let ObjectData::Commit(tested) = git.object(tx, change.repo_id, old)?.data else {
-            return Ok(());
-        };
-        if let [base, head] = tested.parents[..] {
-            dismiss_stale(tx, git, &issue, change.sender, (base, head))?;
-        }
+        return Ok(());
     }
-    Ok(())
+    let Some(issue) = pull_head(&change.name)
+        .and_then(|n| tx.table::<Issues>().by_number(change.repo_id, n))
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let now = (live_base(tx, git, pull(&issue)?)?, new);
+    dismiss_stale(tx, git, &issue, change.sender, now)
+}
+
+fn pull(issue: &Issue) -> Result<&Pull, ApiError> {
+    issue.pull.as_ref().ok_or_else(ApiError::not_found)
+}
+
+fn live_base(tx: &Tx, git: &Git, p: &Pull) -> Result<ObjectId, ApiError> {
+    let tip = p.base.repo_id.and_then(|repo| {
+        git.resolve_ref(tx, repo, &format!("refs/heads/{}", p.base.ref_name))
+            .ok()
+    });
+    match tip {
+        Some(tip) => Ok(tip),
+        None => Ok(p.base.sha.parse()?),
+    }
+}
+
+fn reviewed(p: &Pull, review: &Review) -> Result<ObjectId, ApiError> {
+    Ok(review.commit_id.as_deref().unwrap_or(&p.head.sha).parse()?)
 }
 
 fn merge_base_advanced(
@@ -96,7 +145,7 @@ fn dismiss_stale(
     git: &Git,
     issue: &Issue,
     sender: i64,
-    before: (ObjectId, ObjectId),
+    now: (ObjectId, ObjectId),
 ) -> Result<(), ApiError> {
     let Some(p) = issue.pull.as_ref() else {
         return Ok(());
@@ -104,15 +153,14 @@ fn dismiss_stale(
     if issue.state != IssueState::Open {
         return Ok(());
     }
-    let Some(repo) = p.base.repo_id.and_then(|id| tx.table::<Repos>().get(id)) else {
+    let Some(repo) = p
+        .base
+        .repo_id
+        .and_then(|id| tx.table::<Repos>().get(id))
+        .filter(|repo| !repo.archived)
+    else {
         return Ok(());
     };
-    if !branch_rules::rules(tx, None, repo, &p.base.ref_name, true)
-        .into_iter()
-        .any(dismisses)
-    {
-        return Ok(());
-    }
     let approved: Vec<_> = tx
         .table::<Reviews>()
         .children(issue.id)
@@ -122,16 +170,38 @@ fn dismiss_stale(
     if approved.is_empty() {
         return Ok(());
     }
-    let (base, head): (ObjectId, ObjectId) = (p.base.sha.parse()?, p.head.sha.parse()?);
+    let applies = branch_rules::rules(tx, None, repo, &p.base.ref_name, true)
+        .into_iter()
+        .any(dismisses);
     let repo_id = issue.repo_id;
-    if diff_state(tx, git, repo_id, before.0, before.1)?
-        == diff_state(tx, git, repo_id, base, head)?
-        || (before.1 == head && merge_base_advanced(tx, git, repo_id, before.0, (base, head))?)
-    {
-        return Ok(());
-    }
-    let now = git.now();
+    let current = if applies {
+        Some(diff_state(tx, git, repo_id, now.0, now.1)?)
+    } else {
+        None
+    };
+    let at = git.now();
     for review in approved {
+        let before = match tx.table::<Baselines>().get(review.id) {
+            Some(baseline) => baseline.state,
+            None => (p.base.sha.parse()?, reviewed(p, &review)?),
+        };
+        let kept = match &current {
+            None => true,
+            Some(current) => {
+                diff_state(tx, git, repo_id, before.0, before.1)? == *current
+                    || (before.1 == now.1 && merge_base_advanced(tx, git, repo_id, before.0, now)?)
+            }
+        };
+        if kept {
+            if before != now {
+                tx.table_mut::<Baselines>().replace(Baseline {
+                    review_id: review.id,
+                    state: now,
+                })?;
+            }
+            continue;
+        }
+        tx.table_mut::<Baselines>().remove(review.id);
         let mut dismissed = (*review).clone();
         dismissed.state = ReviewState::Dismissed;
         tx.table_mut::<Reviews>()
@@ -143,7 +213,7 @@ fn dismiss_stale(
             message: None,
             commit: Some(p.head.sha.clone()),
         };
-        review_dismissed(tx, issue, (sender, None), kind, now)?;
+        review_dismissed(tx, issue, (sender, None), kind, at)?;
         events::review(tx, issue, sender, &dismissed, "dismissed", None)?;
     }
     Ok(())

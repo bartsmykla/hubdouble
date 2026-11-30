@@ -365,6 +365,33 @@ async fn a_merged_pull_request_body_closes_another_repositorys_issue_only_with_p
 }
 
 #[tokio::test]
+async fn a_commit_message_leaves_an_issue_of_an_archived_repository_open() {
+    // Given an open issue in acme/private, which alice then archives
+    let server = TestServer::builder()
+        .fixture()
+        .frame(hubdouble_api::register_all)
+        .start()
+        .await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let (cross, cross_path) = open_issue(&alice, PRIVATE).await;
+    let archived = server
+        .admin(Method::PATCH, PRIVATE, Some(&json!({"archived": true})))
+        .await;
+    assert_eq!(archived.status, StatusCode::OK, "{:?}", archived.body);
+
+    // When alice pushes a commit to acme/public whose message fixes that issue
+    let base = head(&server, MAIN);
+    let fixes = commit(&server, base, &format!("Fixes acme/private#{cross}"));
+    push(&server, MAIN, base, fixes);
+
+    // Then the issue stays open, as an archived repository is read-only
+    assert_eq!(
+        checked(&alice.get(&cross_path).await, StatusCode::OK)["state"],
+        "open"
+    );
+}
+
+#[tokio::test]
 async fn a_merged_event_has_no_close_reason_or_intent_as_github_gives_it() {
     // Given an open pull request, as microsoft/vscode and cli/cli merged events show
     let server = TestServer::builder()
@@ -643,40 +670,52 @@ async fn a_commit_shows_only_to_a_viewer_who_may_read_the_commit_and_only_while_
 #[tokio::test]
 async fn a_reference_keeps_its_commit_fields_after_a_public_fork_is_deleted() {
     const FORK_ID: i64 = 4900;
-    const FORK: &str = "repos/alice/fork";
-    let server = TestServer::builder()
-        .fixture()
-        .entry(
-            json!({"kind": "repository", "id": FORK_ID, "owner": "alice", "name": "fork",
+    const FORK: &str = "repos/carol/fork";
+    for deletion in [FORK, "user/carol"] {
+        // Given a public issue that a commit in carol's public fork names
+        let server = TestServer::builder()
+            .fixture()
+            .entry(
+                json!({"kind": "repository", "id": FORK_ID, "owner": "carol", "name": "fork",
                        "fork_of": "acme/public"}),
-        )
-        .frame(hubdouble_api::register_all)
-        .start()
-        .await;
-    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
-    let (number, path) = open_issue(&alice, PUBLIC).await;
-    let base = head_in(&server, FORK_ID, MAIN);
-    let sha = commit_in(
-        &server,
-        FORK_ID,
-        base,
-        &format!("Touch acme/public#{number}"),
-    );
-    push_in(&server, (FORK_ID, ALICE_ID), MAIN, (base, sha));
-    let deleted = server.admin(Method::DELETE, FORK, Some(&json!({}))).await;
-    assert!(deleted.status.is_success(), "{}", deleted.status);
-    let events = checked(&alice.get(&format!("{path}/events")).await, StatusCode::OK);
-    let event = events
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|event| event["event"] == "referenced")
-        .unwrap();
-    assert_eq!(event["commit_id"], json!(sha));
-    assert_eq!(
-        event["commit_url"],
-        json!(format!("{}/{FORK}/commits/{sha}", server.base))
-    );
+            )
+            .frame(hubdouble_api::register_all)
+            .start()
+            .await;
+        let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+        let (number, path) = open_issue(&alice, PUBLIC).await;
+        let base = head_in(&server, FORK_ID, MAIN);
+        let sha = commit_in(
+            &server,
+            FORK_ID,
+            base,
+            &format!("Touch acme/public#{number}"),
+        );
+        push_in(&server, (FORK_ID, ALICE_ID), MAIN, (base, sha));
+        // When the fork, or the account that owns it, is deleted
+        let deleted = server
+            .admin(Method::DELETE, deletion, Some(&json!({})))
+            .await;
+        assert!(
+            deleted.status.is_success(),
+            "{deletion}: {}",
+            deleted.status
+        );
+        // Then the reference keeps the commit and its URL
+        let events = checked(&alice.get(&format!("{path}/events")).await, StatusCode::OK);
+        let event = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["event"] == "referenced")
+            .unwrap();
+        assert_eq!(event["commit_id"], json!(sha), "{deletion}");
+        assert_eq!(
+            event["commit_url"],
+            json!(format!("{}/{FORK}/commits/{sha}", server.base)),
+            "{deletion}"
+        );
+    }
 }
 
 #[tokio::test]

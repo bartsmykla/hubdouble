@@ -26,8 +26,8 @@ pub(crate) static OPENAPI: LazyLock<OpenApi> = LazyLock::new(|| {
         .unwrap_or_else(|e| panic!("read {OPENAPI_PATH}: {e}"));
     let doc: Value =
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse the OpenAPI bundle: {e}"));
-    let components =
-        json!({ "components": convert(doc.get("components").cloned().unwrap_or_default()) });
+    let components = allow_github_nulls(doc.get("components").cloned().unwrap_or_default());
+    let components = json!({ "components": convert(components) });
     let registry = Registry::new()
         .draft(Draft::Draft4)
         .retrieve_known_draft_meta_schemas(false)
@@ -36,6 +36,49 @@ pub(crate) static OPENAPI: LazyLock<OpenApi> = LazyLock::new(|| {
         .unwrap_or_else(|e| panic!("index the OpenAPI schemas: {e}"));
     OpenApi { doc, registry }
 });
+
+const GITHUB_NULLS: [&str; 10] = [
+    "/schemas/pull-request/properties/head/properties/repo",
+    "/schemas/pull-request-simple/properties/head/properties/repo",
+    "/schemas/activity-pull-request-minimal/properties/head/properties/repo",
+    "/schemas/issues-event/properties/label",
+    "/schemas/issues-event/properties/assignee",
+    "/schemas/pull-request-event/properties/label",
+    "/schemas/pull-request-event/properties/assignee",
+    "/schemas/pull-request-simple/properties/labels/items/properties/description",
+    "/schemas/diff-entry/properties/blob_url",
+    "/schemas/diff-entry/properties/raw_url",
+];
+
+const ACTIVITY_PULL_REQUEST_PAYLOADS: [&str; 3] = [
+    "pull-request-event",
+    "pull-request-review-comment-event",
+    "pull-request-review-event",
+];
+
+fn allow_github_nulls(mut components: Value) -> Value {
+    let minimal = components
+        .pointer("/schemas/pull-request-minimal")
+        .cloned()
+        .unwrap_or_else(|| panic!("the OpenAPI bundle has no pull-request-minimal"));
+    if let Some(schemas) = components.get_mut("schemas").and_then(Value::as_object_mut) {
+        schemas.insert("activity-pull-request-minimal".to_owned(), minimal);
+    }
+    for payload in ACTIVITY_PULL_REQUEST_PAYLOADS {
+        let pointer = format!("/schemas/{payload}/properties/pull_request");
+        let property = components
+            .pointer_mut(&pointer)
+            .unwrap_or_else(|| panic!("the OpenAPI bundle has no {pointer}"));
+        *property = json!({ "$ref": "#/components/schemas/activity-pull-request-minimal" });
+    }
+    for pointer in GITHUB_NULLS {
+        let property = components
+            .pointer_mut(pointer)
+            .unwrap_or_else(|| panic!("the OpenAPI bundle has no {pointer}"));
+        *property = json!({ "allOf": [property.take()], "nullable": true });
+    }
+    components
+}
 
 fn allow_newer_fields(mut schema: Value) -> Value {
     let newer = [
@@ -135,10 +178,46 @@ fn allow_github_conclusions(mut schema: Value) -> Value {
     schema
 }
 
+fn allow_deleted_head_forks(mut schema: Value) -> Value {
+    let names: Vec<String> = schema["definitions"]
+        .as_object()
+        .map_or_else(Vec::new, |d| {
+            d.keys().filter(|n| n.contains('$')).cloned().collect()
+        });
+    for name in names {
+        let github = format!(
+            "/components/schemas/webhook-{}/properties/pull_request/properties/head/properties/repo/nullable",
+            name.replace(['_', '$'], "-")
+        );
+        if OPENAPI.doc.pointer(&github) != Some(&Value::Bool(true)) {
+            continue;
+        }
+        let pull = format!("/definitions/{name}/properties/pull_request");
+        let mut inlined = schema
+            .pointer(&pull)
+            .and_then(|p| match p.get("$ref").and_then(Value::as_str) {
+                Some(target) => schema.pointer(target.trim_start_matches('#')).cloned(),
+                None => Some(p.clone()),
+            })
+            .unwrap_or_else(|| panic!("octokit has no {pull}"));
+        let repo = inlined
+            .pointer_mut("/properties/head/properties/repo")
+            .unwrap_or_else(|| panic!("octokit has no {pull}/properties/head/properties/repo"));
+        if repo.to_string().contains(r#"{"type":"null"}"#) {
+            continue;
+        }
+        *repo = json!({ "oneOf": [repo.take(), { "type": "null" }] });
+        if let Some(target) = schema.pointer_mut(&pull) {
+            *target = inlined;
+        }
+    }
+    schema
+}
+
 static OCTOKIT_REGISTRY: LazyLock<(Value, Registry<'static>)> = LazyLock::new(|| {
-    let schema: Value = allow_github_conclusions(allow_newer_fields(
+    let schema: Value = allow_deleted_head_forks(allow_github_conclusions(allow_newer_fields(
         serde_json::from_str(OCTOKIT).unwrap_or_else(|e| panic!("parse the octokit schema: {e}")),
-    ));
+    )));
     let registry = Registry::new()
         .draft(Draft::Draft7)
         .retrieve_known_draft_meta_schemas(false)
@@ -177,6 +256,62 @@ fn convert(v: Value) -> Value {
 
 const ONE_OF_READ_AS_ANY_OF: [(&str, u16); 1] = [("git/create-blob", 422)];
 
+const EVENT_PAYLOADS: [(&str, &str); 16] = [
+    ("CreateEvent", "create-event"),
+    ("DeleteEvent", "delete-event"),
+    ("DiscussionEvent", "discussion-event"),
+    ("IssuesEvent", "issues-event"),
+    ("IssueCommentEvent", "issue-comment-event"),
+    ("ForkEvent", "fork-event"),
+    ("GollumEvent", "gollum-event"),
+    ("MemberEvent", "member-event"),
+    ("PublicEvent", "public-event"),
+    ("PushEvent", "push-event"),
+    ("PullRequestEvent", "pull-request-event"),
+    (
+        "PullRequestReviewCommentEvent",
+        "pull-request-review-comment-event",
+    ),
+    ("PullRequestReviewEvent", "pull-request-review-event"),
+    ("CommitCommentEvent", "commit-comment-event"),
+    ("ReleaseEvent", "release-event"),
+    ("WatchEvent", "watch-event"),
+];
+
+/// The description's `event` with its payload `oneOf` replaced by the payload schema of the
+/// event's `type`: `public-event` is any object, so every payload matches it and one more, and
+/// no payload passes the `oneOf`. An unknown `type` matches no schema.
+fn event_with_typed_payload() -> Value {
+    let typed: Vec<Value> = EVENT_PAYLOADS
+        .iter()
+        .map(|(kind, name)| {
+            json!({
+                "required": ["type"],
+                "properties": {
+                    "type": {"enum": [kind]},
+                    "payload": {"$ref": format!("#/components/schemas/{name}")},
+                },
+            })
+        })
+        .collect();
+    json!({
+        "type": "object",
+        "required": ["id", "type", "actor", "repo", "payload", "public", "created_at"],
+        "properties": {
+            "id": {"type": "string"},
+            "type": {"type": "string"},
+            "actor": {"$ref": "#/components/schemas/actor"},
+            "repo": {"type": "object", "required": ["id", "name", "url"], "properties": {
+                "id": {"type": "integer"}, "name": {"type": "string"}, "url": {"type": "string"}}},
+            "org": {"$ref": "#/components/schemas/actor"},
+            "payload": {"type": "object"},
+            "public": {"type": "boolean"},
+            "created_at": {"type": "string", "nullable": true},
+        },
+        "anyOf": typed,
+    })
+}
+
 pub(crate) fn read_around_description_defects(
     operation_id: &str,
     status: u16,
@@ -188,6 +323,13 @@ pub(crate) fn read_around_description_defects(
         && let Some(one_of) = object.remove("oneOf")
     {
         object.insert("anyOf".to_owned(), one_of);
+    }
+    if status == 200
+        && operation_id.starts_with("activity/")
+        && schema.pointer("/items/$ref") == Some(&json!("#/components/schemas/event"))
+        && let Some(items) = schema.get_mut("items")
+    {
+        *items = event_with_typed_payload();
     }
     if (operation_id, status) == ("repos/get-branch-rules", 200)
         && let Some(items) = schema.get_mut("items")
@@ -328,17 +470,30 @@ pub fn webhook_payload(
 /// Checks one webhook delivery: its payload against octokit's schema for the `X-GitHub-Event`
 /// header and the payload's `action`, and its headers against
 /// <https://docs.github.com/en/webhooks/webhook-events-and-payloads#delivery-headers>:
-/// `X-GitHub-Event`, `X-GitHub-Delivery` (a lowercase UUID, plan section 4.3),
+/// `X-GitHub-Event`, `X-GitHub-Delivery` (a lowercase UUID),
 /// `X-GitHub-Hook-ID` and `X-GitHub-Hook-Installation-Target-ID` (numbers),
 /// `X-GitHub-Hook-Installation-Target-Type`, `X-Hub-Signature-256` (`sha256=` and 64 hex) and
 /// `X-Hub-Signature` (`sha1=` and 40 hex), both or neither, a `User-Agent` that starts with
-/// `GitHub-Hookshot/`, and `Content-Type: application/json`.
+/// `GitHub-Hookshot/`, and `Content-Type: application/json`, or
+/// `application/x-www-form-urlencoded` with the JSON in a `payload` parameter.
 ///
 /// # Errors
 ///
 /// Each way the delivery differs from GitHub's docs.
 pub fn webhook_delivery(headers: &http::HeaderMap, body: &[u8]) -> Result<(), Vec<String>> {
     checked_webhook_delivery(headers, body).map(|_| ())
+}
+
+/// The JSON of a delivery body: the body itself for `application/json`, and the `payload`
+/// parameter for `application/x-www-form-urlencoded`, as a `form` webhook sends it.
+pub(crate) fn delivery_json(content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
+    match content_type.split(';').next().map(str::trim) {
+        Some("application/json") => Some(body.to_vec()),
+        Some("application/x-www-form-urlencoded") => url::form_urlencoded::parse(body)
+            .find(|(name, _)| name == "payload")
+            .map(|(_, value)| value.into_owned().into_bytes()),
+        _ => None,
+    }
 }
 
 pub(crate) fn checked_webhook_delivery(
@@ -394,10 +549,14 @@ pub(crate) fn checked_webhook_delivery(
     if !header("user-agent").starts_with("GitHub-Hookshot/") {
         errors.push(format!("User-Agent {:?}", header("user-agent")));
     }
-    if header("content-type").split(';').next().map(str::trim) != Some("application/json") {
-        errors.push(format!("Content-Type {:?}", header("content-type")));
-    }
-    let payload = match serde_json::from_slice::<Value>(body) {
+    let Some(json) = delivery_json(header("content-type"), body) else {
+        errors.push(format!(
+            "Content-Type {:?} with a body that is neither JSON nor a payload form",
+            header("content-type")
+        ));
+        return Err(errors);
+    };
+    let payload = match serde_json::from_slice::<Value>(&json) {
         Ok(payload) => {
             let action = payload.get("action").and_then(Value::as_str);
             if let Err(e) = webhook_payload(event, action, &payload) {
@@ -495,6 +654,59 @@ mod tests {
     }
 
     #[test]
+    fn an_activity_event_payload_is_checked_against_the_schema_of_its_type() {
+        // Given a push event as GitHub lists it
+        let event = |kind: &str, payload: Value| {
+            json!([{
+                "id": "1", "type": kind, "public": true, "created_at": "2026-01-01T00:00:00Z",
+                "actor": {"id": 1, "login": "octocat", "gravatar_id": "",
+                          "url": "https://u", "avatar_url": "https://a"},
+                "repo": {"id": 2, "name": "octocat/hello", "url": "https://r"},
+                "payload": payload,
+            }])
+        };
+        let push = json!({"repository_id": 2, "push_id": 3, "ref": "refs/heads/main",
+                          "head": "a".repeat(40), "before": "b".repeat(40)});
+        // When
+        let check = |kind: &str, payload: Value| {
+            openapi_response("activity/list-repo-events", 200, &event(kind, payload))
+        };
+        // Then
+        assert_eq!(check("PushEvent", push.clone()), Ok(()));
+        assert!(check("PushEvent", json!({})).is_err());
+        assert!(check("UnknownEvent", push).is_err());
+        assert_eq!(check("PublicEvent", json!({})), Ok(()));
+    }
+
+    #[test]
+    fn only_an_activity_event_may_carry_a_null_head_repository() {
+        // Given a minimal pull request whose head fork is deleted
+        let side = |repo: Value| json!({"ref": "feature", "sha": "a".repeat(40), "repo": repo});
+        let pull = json!({"id": 1, "number": 1, "url": "https://p",
+                          "head": side(Value::Null),
+                          "base": side(json!({"id": 2, "url": "https://r", "name": "hello"}))});
+        let event = json!([{
+            "id": "1", "type": "PullRequestEvent", "public": true,
+            "created_at": "2026-01-01T00:00:00Z",
+            "actor": {"id": 1, "login": "octocat", "gravatar_id": "",
+                      "url": "https://u", "avatar_url": "https://a"},
+            "repo": {"id": 2, "name": "octocat/hello", "url": "https://r"},
+            "payload": {"action": "closed", "number": 1, "pull_request": pull.clone()},
+        }]);
+        // When
+        let in_feed = openapi_response("activity/list-repo-events", 200, &event);
+        let elsewhere = check(
+            &convert(json!({"$ref": "#/components/schemas/pull-request-minimal"})),
+            &OPENAPI.registry,
+            Draft::Draft4,
+            &pull,
+        );
+        // Then
+        assert_eq!(in_feed, Ok(()));
+        assert!(elsewhere.is_err());
+    }
+
+    #[test]
     fn an_unknown_operation_or_event_has_no_schema() {
         assert!(openapi_response("nope/nope", 200, &json!({})).is_err());
         assert!(webhook_payload("nope", None, &json!({})).is_err());
@@ -541,6 +753,15 @@ mod tests {
             broken.insert(name, bad.parse().unwrap());
             assert!(webhook_delivery(&broken, ping).is_err(), "{name}");
         }
+        let mut form = headers.clone();
+        form.insert(
+            "content-type",
+            "application/x-www-form-urlencoded".parse().unwrap(),
+        );
+        let encoded: String = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("payload", std::str::from_utf8(ping).unwrap())
+            .finish();
+        assert_eq!(webhook_delivery(&form, encoded.as_bytes()), Ok(()));
         let mut unsigned = headers.clone();
         unsigned.remove("x-hub-signature");
         assert!(webhook_delivery(&unsigned, ping).is_err());

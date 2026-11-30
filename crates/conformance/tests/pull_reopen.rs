@@ -247,6 +247,39 @@ async fn every_reopen_takes_the_live_branches_and_sends_the_same_webhook() {
     }
 }
 
+#[tokio::test]
+async fn a_graphql_reopen_answers_the_merge_state_after_the_reopen() {
+    // Given a closed pull request in a repository whose merge state settles at once
+    let server = server(&[
+        json!({"kind": "mergeability", "repository": "acme/public", "reads": 0}),
+        pull_request("one", "main"),
+    ])
+    .await;
+    let client = alice(&server);
+    close(&client, PULL).await;
+    let id = client.get(PULL).await.json()["node_id"].clone();
+    let fields = "state mergeable mergeStateStatus canBeRebased";
+    // When it is reopened through GraphQL
+    let answer = Graphql::new(client.clone())
+        .query(
+            &format!("mutation($id: ID!) {{reopenPullRequest(input: {{pullRequestId: $id}}) {{pullRequest {{{fields}}}}}}}"),
+            &json!({"id": id}),
+        )
+        .await
+        .json();
+    // Then the mutation answers the merge state that a later read of the pull request gives
+    let read = Graphql::new(client.clone())
+        .query(
+            &format!("query($id: ID!) {{node(id: $id) {{... on PullRequest {{{fields}}}}}}}"),
+            &json!({"id": id}),
+        )
+        .await
+        .json();
+    let reopened = &answer["data"]["reopenPullRequest"]["pullRequest"];
+    assert_eq!(reopened["mergeable"], "MERGEABLE", "{answer}");
+    assert_eq!(*reopened, read["data"]["node"]);
+}
+
 async fn assert_refused(server: &TestServer, via: Via, number: i64) {
     let client = alice(server);
     let path = format!("repos/acme/public/pulls/{number}");

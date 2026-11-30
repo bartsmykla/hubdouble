@@ -42,6 +42,28 @@ async fn the_fixture_app_gets_its_bot_and_the_receiver_as_its_webhook() {
 }
 
 #[tokio::test]
+async fn a_kind_posted_when_the_id_sequence_runs_out_answers_500_and_creates_nothing() {
+    // Given
+    let server = TestServer::builder().fixture().start().await;
+    // When the user takes the ID below the top and its two tokens need two more IDs
+    let created = server
+        .admin(
+            Method::POST,
+            "user",
+            Some(&json!({"id": i64::MAX - 1, "login": "dave", "tokens": [{}, {}]})),
+        )
+        .await;
+    let dave = server.admin(Method::GET, "user/dave", None).await;
+    let erin = server
+        .admin(Method::POST, "user", Some(&json!({"login": "erin"})))
+        .await;
+    // Then dave is not created, and the sequence rolled back, so a user with an automatic ID is
+    assert_eq!(created.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(dave.status, StatusCode::NOT_FOUND);
+    assert_eq!(erin.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
 async fn a_kind_posted_after_the_seed_takes_a_free_id_and_a_used_id_fails() {
     // Given
     let server = TestServer::builder().fixture().start().await;
@@ -76,6 +98,74 @@ async fn a_kind_posted_after_the_seed_takes_a_free_id_and_a_used_id_fails() {
             .unwrap()
             .starts_with("ghp_")
     );
+}
+
+#[tokio::test]
+async fn a_given_id_that_leaves_no_next_id_is_refused() {
+    // Given
+    let server = TestServer::builder().fixture().start().await;
+    // When
+    let user = server
+        .admin(
+            Method::POST,
+            "user",
+            Some(&json!({"id": i64::MAX, "login": "dave"})),
+        )
+        .await;
+    let app = server
+        .admin(
+            Method::POST,
+            "app",
+            Some(
+                &json!({"slug": "late-app", "owner": "alice", "bot_id": i64::MAX,
+                         "public_key": fixture::APP_PUBLIC_KEY}),
+            ),
+        )
+        .await;
+    let erin = server
+        .admin(Method::POST, "user", Some(&json!({"login": "erin"})))
+        .await;
+    // Then
+    assert_eq!(user.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(user.json()["errors"][0]["field"], json!("id"));
+    assert_eq!(user.json()["errors"][0]["code"], json!("invalid"));
+    assert_eq!(app.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(app.json()["errors"][0]["field"], json!("bot_id"));
+    assert_eq!(app.json()["errors"][0]["code"], json!("invalid"));
+    assert_eq!(erin.status, StatusCode::CREATED);
+    let erin = server.admin(Method::GET, "user/erin", None).await.json();
+    assert!(erin["id"].as_i64().unwrap() < i64::MAX, "{erin}");
+}
+
+#[tokio::test]
+async fn a_given_bot_id_is_never_handed_out_again() {
+    // Given an App whose bot takes an ID two past the last one handed out
+    let server = TestServer::builder().fixture().start().await;
+    let created = server
+        .admin(Method::POST, "user", Some(&json!({"login": "dave"})))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let dave = server.admin(Method::GET, "user/dave", None).await.json();
+    let bot_id = dave["id"].as_i64().unwrap() + 2;
+    let app = server
+        .admin(
+            Method::POST,
+            "app",
+            Some(
+                &json!({"slug": "late-app", "owner": "alice", "bot_id": bot_id,
+                         "public_key": fixture::APP_PUBLIC_KEY}),
+            ),
+        )
+        .await;
+    assert_eq!(app.status, StatusCode::CREATED);
+    // When a user is created without an ID
+    let erin = server
+        .admin(Method::POST, "user", Some(&json!({"login": "erin"})))
+        .await;
+    // Then it gets an ID past the bot's
+    assert_eq!(erin.status, StatusCode::CREATED);
+    let erin = server.admin(Method::GET, "user/erin", None).await.json();
+    assert!(erin["id"].as_i64().unwrap() > bot_id, "{erin}");
 }
 
 #[tokio::test]

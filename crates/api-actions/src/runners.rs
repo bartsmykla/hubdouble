@@ -1,7 +1,7 @@
 use hubdouble_admin::{Registrar, SeedCtx};
-use hubdouble_model::{ApiError, Grant, Requirement, Scope};
+use hubdouble_model::{ApiError, FieldError, Grant, Requirement, Scope};
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Entity, Rows};
+use hubdouble_store::{Deleted, Entity, Rows, TxMut};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -10,6 +10,7 @@ use crate::configuration::find_org;
 const ORG_RUNNERS: Requirement = Requirement {
     scope: Scope::Org,
     any_of: &[Grant::read("organization_self_hosted_runners")],
+    all_of: &[],
     scopes: &["admin:org"],
 };
 
@@ -24,6 +25,18 @@ impl Entity for OrgRunner {
     fn id(&self) -> i64 {
         self.runner.id
     }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a deletion subscriber returns a Result"
+)]
+fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    if let Deleted::Account(account) = deleted {
+        tx.table_mut::<OrgRunners>()
+            .remove_where(|r| r.org_id == account.id);
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Serialize)]
@@ -73,7 +86,7 @@ enum LabelKind {
 }
 
 pub(crate) fn register(r: &mut Registrar<'_>) {
-    r.store.register_table::<OrgRunners>();
+    r.store.register_table::<OrgRunners>().on_delete(forget);
     r.admin.kind("actions_runner", seed);
     r.rest
         .handle("actions/get-self-hosted-runner-for-org", ORG_RUNNERS, get);
@@ -89,8 +102,24 @@ fn seed(ctx: &mut SeedCtx<'_>, mut body: Value) -> Result<(), ApiError> {
         })
         .ok_or_else(|| ApiError::unprocessable("An Actions runner needs an organization"))?;
     let org_id = find_org(&ctx.tx, &org)?;
-    let runner =
+    let runner: Runner =
         serde_json::from_value(body).map_err(|err| ApiError::unprocessable(err.to_string()))?;
+    if runner.id < 1 {
+        return Err(
+            ApiError::unprocessable("Validation Failed").with_error(FieldError {
+                resource: "actions_runner".to_owned(),
+                field: "id".to_owned(),
+                code: "invalid".to_owned(),
+                message: Some(format!("{} is not a positive ID", runner.id)),
+                value: None,
+            }),
+        );
+    }
+    if runner.labels.iter().any(|l| l.id.is_some_and(|id| id < 1)) {
+        return Err(ApiError::unprocessable(
+            "A runner label ID is a positive number",
+        ));
+    }
     ctx.tx
         .table_mut::<OrgRunners>()
         .insert(OrgRunner { org_id, runner })?;

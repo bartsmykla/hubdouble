@@ -7,6 +7,7 @@ yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2023-0071", reason = "Marvin Attack timing side channel in rsa 0.9, reached only through pgp. hubdouble is a local test double: it signs with a fixed, public Ed25519 test key, never with RSA, and holds no secret an attacker can time" },
     { id = "RUSTSEC-2026-0387", reason = "Non-constant-time operations in crypto-bigint 0.5, reached only through pgp's cx448. hubdouble is a local test double: it signs with a fixed, public Ed25519 test key, never with X448, and holds no secret an attacker can time" },
+    { id = "RUSTSEC-2026-0620", reason = "Wrong scalar multiplication in the AVX-512 backend of curve25519-dalek, fixed only in 5.1, which pgp 0.21.1 and crypto_box 0.9.1 do not allow. curve25519-dalek 4.1.3 selects that backend only when built on nightly, and rust-toolchain.toml pins a stable toolchain with no backend override" },
 ]
 
 [licenses]
@@ -31,6 +32,7 @@ allow = [
 ]
 exceptions = [
     { allow = ["GPL-2.0-only WITH GCC-exception-2.0", "LGPL-2.1-or-later"], crate = "libgit2-sys" },
+    { allow = ["Unicode-DFS-2016"], crate = "finl_unicode" },
 ]
 
 [[licenses.clarify]]

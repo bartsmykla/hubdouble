@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
-use hubdouble_api_gitdata::branch_rules::{self, MergeMethod, Via, diff_state, flag, parameter};
+use hubdouble_api_gitdata::branch_rules::{
+    self, Before, MergeMethod, Via, diff_state, flag, parameter,
+};
 use hubdouble_api_gitdata::codeowners;
 use hubdouble_auth::Actor;
 use hubdouble_git::{Git, ObjectId, RefChange};
@@ -33,11 +35,37 @@ pub(crate) struct ReviewOrder {
 
 impl Table for ReviewOrder {}
 
-fn next_order(tx: &mut TxMut<'_>) -> u64 {
+pub(crate) fn next_order(tx: &mut TxMut<'_>) -> u64 {
     let mut order = tx.table_mut::<ReviewOrder>();
     let order = order.get_mut();
     order.last += 1;
     order.last
+}
+
+pub(crate) fn recorded_push(tx: &Tx, issue_id: i64) -> Option<(i64, u64)> {
+    tx.table::<LastPushes>()
+        .get(issue_id)
+        .map(|p| (p.pusher, p.order))
+}
+
+pub(crate) fn record_push(
+    tx: &mut TxMut<'_>,
+    issue_id: i64,
+    push: Option<(i64, u64)>,
+) -> Result<(), ApiError> {
+    match push {
+        Some((pusher, order)) => {
+            tx.table_mut::<LastPushes>().replace(LastPush {
+                issue_id,
+                pusher,
+                order,
+            })?;
+        }
+        None => {
+            tx.table_mut::<LastPushes>().remove(issue_id);
+        }
+    }
+    Ok(())
 }
 
 /// Records that the review `review_id` was submitted now, after every push and submission
@@ -48,6 +76,18 @@ pub fn review_submitted(tx: &mut TxMut<'_>, review_id: i64) {
         .get_mut()
         .submitted
         .insert(review_id, order);
+}
+
+pub(crate) fn forget_reviews(tx: &mut TxMut<'_>, reviews: &[i64]) {
+    if reviews
+        .iter()
+        .any(|id| tx.table::<ReviewOrder>().submitted.contains_key(id))
+    {
+        let mut order = tx.table_mut::<ReviewOrder>();
+        for id in reviews {
+            order.get_mut().submitted.remove(id);
+        }
+    }
 }
 
 fn last_push(tx: &Tx, issue: &Issue) -> (i64, u64) {
@@ -74,25 +114,35 @@ fn requires_last_push(rules: &[&Rule]) -> bool {
         .any(|r| r.rule_type == "pull_request" && flag(r, "require_last_push_approval"))
 }
 
+pub(crate) fn counts_as_push(
+    tx: &Tx,
+    git: &Git,
+    issue: &Issue,
+    change: &RefChange,
+) -> Result<bool, ApiError> {
+    let (Some(p), Some(new)) = (issue.pull.as_ref(), change.new) else {
+        return Ok(false);
+    };
+    let Some(repo) = base_repo(tx, p) else {
+        return Ok(false);
+    };
+    let tracked = requires_last_push(&branch_rules::rules(tx, None, repo, &p.base.ref_name, true));
+    if tracked && let Some(old) = change.old {
+        let base: ObjectId = p.base.sha.parse()?;
+        let repo = issue.repo_id;
+        return Ok(diff_state(tx, git, repo, base, old)? != diff_state(tx, git, repo, base, new)?);
+    }
+    Ok(true)
+}
+
 pub(crate) fn pushed(
     tx: &mut TxMut<'_>,
     git: &Git,
     issue: &Issue,
     change: &RefChange,
 ) -> Result<(), ApiError> {
-    let (Some(p), Some(new)) = (issue.pull.as_ref(), change.new) else {
+    if !counts_as_push(tx, git, issue, change)? {
         return Ok(());
-    };
-    let Some(repo) = base_repo(tx, p) else {
-        return Ok(());
-    };
-    let tracked = requires_last_push(&branch_rules::rules(tx, None, repo, &p.base.ref_name, true));
-    if tracked && let Some(old) = change.old {
-        let base: ObjectId = p.base.sha.parse()?;
-        let repo = issue.repo_id;
-        if diff_state(tx, git, repo, base, old)? == diff_state(tx, git, repo, base, new)? {
-            return Ok(());
-        }
     }
     let order = next_order(tx);
     tx.table_mut::<LastPushes>().replace(LastPush {
@@ -440,14 +490,14 @@ pub(crate) fn merge_violations(
         tx,
         git,
         actor,
-        repo,
+        (repo, Before::Now),
         branch,
         moves,
         tested_now(tx, git, (p, old), method)?,
     )?);
     out.extend(review_blocks(tx, issue, p, &rules));
     let name = format!("refs/heads/{branch}");
-    for v in branch_rules::push_violations(tx, git, actor, repo, &name, moves)? {
+    for v in branch_rules::push_violations(tx, git, actor, (repo, Before::Now), &name, moves)? {
         if !out.contains(&v) {
             out.push(v);
         }

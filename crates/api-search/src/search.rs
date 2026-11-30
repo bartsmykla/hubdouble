@@ -22,6 +22,7 @@ use crate::query::{
 const fn read(grants: &'static [Grant]) -> Requirement {
     Requirement {
         any_of: grants,
+        all_of: &[],
         scope: Scope::Repo,
         scopes: &[],
     }
@@ -97,10 +98,21 @@ pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Ve
     };
     let repos = repos(tx, q);
     if uses_links(q) {
+        let issues = tx.table::<Issues>();
+        let readable = |id: i64, req: &Requirement| {
+            issues
+                .get(id)
+                .and_then(|i| tx.table::<Repos>().get(i.repo_id))
+                .is_some_and(|repo| authorize(tx, actor, req, Target::Repo(repo)).is_ok())
+        };
         let mut linked = Linked::default();
         for (pull, issue) in hubdouble_api_issues::closing_links(tx) {
-            linked.pulls.insert(pull);
-            linked.issues.insert(issue);
+            if readable(issue, &ISSUES) {
+                linked.pulls.insert(pull);
+            }
+            if readable(pull, &PULLS) {
+                linked.issues.insert(issue);
+            }
         }
         env.linked = Some(linked);
     }
@@ -295,7 +307,7 @@ fn team_id(env: &Env<'_>, name: &str) -> Option<i64> {
     env.tx
         .table::<Teams>()
         .by_slug(org.id, slug)
-        .filter(|t| TeamViewer::new(env.tx, env.actor, org.id).can_see(t))
+        .filter(|t| TeamViewer::authorized(env.tx, env.actor, org).can_see(t))
         .map(|t| t.id)
 }
 
@@ -363,9 +375,17 @@ fn reviewed(tx: &Tx, review: Review, i: &Issue, p: &Pull) -> bool {
 }
 
 fn comments(tx: &Tx, i: &Issue) -> i64 {
+    let reviews = tx.table::<Reviews>();
     let n = tx.table::<IssueComments>().children(i.id).count()
-        + tx.table::<ReviewComments>().children(i.id).count()
-        + tx.table::<Reviews>()
+        + tx.table::<ReviewComments>()
+            .children(i.id)
+            .filter(|c| {
+                c.review_id
+                    .and_then(|id| reviews.get(id))
+                    .is_none_or(|r| r.state != ReviewState::Pending)
+            })
+            .count()
+        + reviews
             .children(i.id)
             .filter(|r| r.state != ReviewState::Pending && !r.body.is_empty())
             .count();
@@ -394,7 +414,7 @@ fn texts<'t>(tx: &'t Tx, i: &'t Issue) -> impl Iterator<Item = &'t str> {
 }
 
 fn login_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '-'
+    c.is_ascii_alphanumeric() || c == '-' || c == '_'
 }
 
 fn mentions(text: &str, handle: &str) -> bool {
@@ -402,9 +422,15 @@ fn mentions(text: &str, handle: &str) -> bool {
     let handle = handle.to_ascii_lowercase();
     lower.match_indices(&handle).any(|(at, _)| {
         let before = lower[..at].chars().next_back();
-        let after = lower[at + handle.len()..].chars().next();
-        !before.is_some_and(|c| login_char(c) || c == '/')
-            && !after.is_some_and(|c| login_char(c) || c == '/')
+        let mut after = lower[at + handle.len()..].chars();
+        let ends = match after.next() {
+            None => true,
+            Some('.') => !after
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'),
+            Some(c) => !login_char(c) && c != '/',
+        };
+        !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') && ends
     })
 }
 
@@ -525,7 +551,15 @@ mod tests {
         // Given texts that name a user with and without a word boundary
         assert!(mentions("thanks @Caleb531, merged", "@caleb531"));
         assert!(!mentions("thanks @caleb5310", "@caleb531"));
+        assert!(!mentions("thanks @mona-cat_octo", "@mona-cat"));
+        assert!(mentions("thanks @mona-cat_octo", "@mona-cat_octo"));
+        assert!(!mentions("thanks @caleb531.next", "@caleb531"));
+        assert!(mentions("thanks @caleb531..next", "@caleb531"));
+        assert!(mentions("thanks @caleb531.", "@caleb531"));
         assert!(!mentions("mail a@caleb531.dev", "@caleb531"));
+        assert!(!mentions("thanks _@caleb531", "@caleb531"));
+        assert!(mentions("thanks -@caleb531", "@caleb531"));
+        assert!(mentions("see acme/@caleb531", "@caleb531"));
         assert!(!mentions("see @acme/ops", "@acme"));
         assert!(mentions("ask @acme/ops", "@acme/ops"));
     }

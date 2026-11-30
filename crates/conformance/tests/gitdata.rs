@@ -1098,6 +1098,566 @@ async fn merges_answer_created_nothing_to_merge_and_conflict() {
 }
 
 #[tokio::test]
+async fn a_merge_into_a_branch_named_like_a_full_ref_moves_only_that_branch() {
+    // Given branches release and refs/heads/release at different tips
+    let s = server().await;
+    let release = commit_on(&s, PUBLIC_REPO_ID, ALICE_ID, "release", "release.txt");
+    commit_on(&s, PUBLIC_REPO_ID, ALICE_ID, "topic", "topic.txt");
+    let main = head(&s, "refs/heads/main");
+    let services = s.server.services();
+    services
+        .store
+        .update(|tx| {
+            let full = "refs/heads/refs/heads/release";
+            Ok(services.git.update_ref(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                full,
+                None,
+                Some(main),
+                false,
+            )?)
+        })
+        .unwrap();
+    // When
+    let made = alice(&s)
+        .post(
+            "repos/acme/public/merges",
+            &json!({"base": "refs/heads/release", "head": "topic"}),
+        )
+        .await;
+    // Then
+    assert_eq!(made.status, StatusCode::CREATED);
+    let body = valid("repos/merge", &made);
+    assert_eq!(body["parents"][0]["sha"], main.to_string());
+    assert_eq!(
+        head(&s, "refs/heads/refs/heads/release").to_string(),
+        body["sha"]
+    );
+    assert_eq!(head(&s, "refs/heads/release"), release);
+}
+
+async fn submodule_commit(client: &GoGithub, parent: &str, at: &str) -> String {
+    let base = client
+        .get(&format!("repos/acme/public/git/commits/{parent}"))
+        .await
+        .json();
+    let tree = client
+        .post(
+            "repos/acme/public/git/trees",
+            &json!({"base_tree": base["tree"]["sha"],
+                    "tree": [{"path": "vendor/lib", "mode": "160000", "type": "commit",
+                              "sha": at}]}),
+        )
+        .await
+        .json();
+    let commit = client
+        .post(
+            "repos/acme/public/git/commits",
+            &json!({"message": "move the submodule", "tree": tree["sha"], "parents": [parent]}),
+        )
+        .await;
+    assert_eq!(commit.status, StatusCode::CREATED, "{}", commit.json());
+    commit.json()["sha"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_commit_lists_a_submodule_change_with_its_subproject_commit_lines() {
+    // Given a commit that adds a submodule and one that moves it to another commit
+    let s = server().await;
+    let client = alice(&s);
+    let main = head(&s, "refs/heads/main").to_string();
+    let (old, new) = (
+        "ce2ed84d6f16fc1919fd6bc32be4fd65b25ae6eb",
+        "b56c4c54483e64aea6146c0bdda085bae6545a1e",
+    );
+    let added = submodule_commit(&client, &main, old).await;
+    let modified = submodule_commit(&client, &added, new).await;
+    // When each commit is read
+    let added = valid(
+        "repos/get-commit",
+        &client
+            .get(&format!("repos/acme/public/commits/{added}"))
+            .await,
+    );
+    let modified = valid(
+        "repos/get-commit",
+        &client
+            .get(&format!("repos/acme/public/commits/{modified}"))
+            .await,
+    );
+    // Then each file entry counts and shows the subproject commit lines, as GitHub does
+    let file = &added["files"][0];
+    assert_eq!(file["filename"], "vendor/lib");
+    assert_eq!(file["status"], "added");
+    assert_eq!(
+        [&file["additions"], &file["deletions"], &file["changes"]],
+        [&json!(1), &json!(0), &json!(1)]
+    );
+    assert_eq!(
+        file["patch"],
+        format!("@@ -0,0 +1 @@\n+Subproject commit {old}")
+    );
+    let file = &modified["files"][0];
+    assert_eq!(file["status"], "modified");
+    assert_eq!(
+        [&file["additions"], &file["deletions"], &file["changes"]],
+        [&json!(1), &json!(1), &json!(2)]
+    );
+    assert_eq!(
+        file["patch"],
+        format!("@@ -1 +1 @@\n-Subproject commit {old}\n+Subproject commit {new}")
+    );
+    // And, as live hillerlab/TOGA2 commit 52590902 gives a submodule entry, it has no blob
+    // or raw link and keeps its contents link
+    for commit in [&added, &modified] {
+        let file = &commit["files"][0];
+        assert_eq!([&file["blob_url"], &file["raw_url"]], [&Value::Null; 2]);
+        let contents = file["contents_url"].as_str().unwrap();
+        let expected = format!(
+            "/contents/vendor%2Flib?ref={}",
+            commit["sha"].as_str().unwrap()
+        );
+        assert!(contents.ends_with(&expected), "{contents}");
+    }
+}
+
+async fn tree_commit(client: &GoGithub, parent: &str, entries: &Value) -> String {
+    let base = client
+        .get(&format!("repos/acme/public/git/commits/{parent}"))
+        .await
+        .json();
+    let tree = client
+        .post(
+            "repos/acme/public/git/trees",
+            &json!({"base_tree": base["tree"]["sha"], "tree": entries}),
+        )
+        .await
+        .json();
+    let commit = client
+        .post(
+            "repos/acme/public/git/commits",
+            &json!({"message": "change", "tree": tree["sha"], "parents": [parent]}),
+        )
+        .await;
+    assert_eq!(commit.status, StatusCode::CREATED, "{}", commit.json());
+    commit.json()["sha"].as_str().unwrap().to_owned()
+}
+
+const TYPE_CHANGE_DIFF: &str = "diff --git a/link b/link
+deleted file mode 100644
+index ce01362..0000000
+--- a/link
++++ /dev/null
+@@ -1 +0,0 @@
+-hello
+diff --git a/link b/link
+new file mode 120000
+index 0000000..1de5659
+--- /dev/null
++++ b/link
+@@ -0,0 +1 @@
++target
+\\ No newline at end of file
+diff --git a/vendor/lib b/vendor/lib
+deleted file mode 160000
+index ce2ed84..0000000
+--- a/vendor/lib
++++ /dev/null
+@@ -1 +0,0 @@
+-Subproject commit ce2ed84d6f16fc1919fd6bc32be4fd65b25ae6eb
+diff --git a/vendor/lib b/vendor/lib
+new file mode 100644
+index 0000000..a65b417
+--- /dev/null
++++ b/vendor/lib
+@@ -0,0 +1 @@
++lib
+";
+
+const TYPE_CHANGE_STAT: &str = " link       | 2 +-
+ vendor/lib | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+ mode change 100644 => 120000 link
+ mode change 160000 => 100644 vendor/lib
+";
+
+#[tokio::test]
+async fn a_change_of_entry_type_is_a_removal_and_an_addition_of_the_path() {
+    // Given a file link and a submodule vendor/lib, and a commit that makes link a symlink
+    // and vendor/lib a file
+    let s = server().await;
+    let client = alice(&s);
+    let main = head(&s, "refs/heads/main").to_string();
+    let module = "ce2ed84d6f16fc1919fd6bc32be4fd65b25ae6eb";
+    let before = tree_commit(
+        &client,
+        &main,
+        &json!([{"path": "link", "mode": "100644", "type": "blob", "content": "hello\n"},
+                {"path": "vendor/lib", "mode": "160000", "type": "commit", "sha": module}]),
+    )
+    .await;
+    let changed = tree_commit(
+        &client,
+        &before,
+        &json!([{"path": "link", "mode": "120000", "type": "blob", "content": "target"},
+                {"path": "vendor/lib", "mode": "100644", "type": "blob", "content": "lib\n"}]),
+    )
+    .await;
+    // When the commit is read as JSON, as a diff and as a patch
+    let commit = format!("repos/acme/public/commits/{changed}");
+    let read = valid("repos/get-commit", &client.get(&commit).await);
+    let diff = get_with(
+        &client,
+        &commit,
+        &[("accept", "application/vnd.github.diff")],
+    )
+    .await;
+    let patch = get_with(
+        &client,
+        &commit,
+        &[("accept", "application/vnd.github.patch")],
+    )
+    .await;
+    // Then each path is removed and then added, as GitHub's JSON and git's patch output give
+    // a change of entry type, and the diffstat keeps one line per path, as git's does
+    let entries: Vec<Value> = read["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            json!([
+                f["filename"],
+                f["status"],
+                f["additions"],
+                f["deletions"],
+                f["patch"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            json!(["link", "removed", 0, 1, "@@ -1 +0,0 @@\n-hello"]),
+            json!([
+                "link",
+                "added",
+                1,
+                0,
+                "@@ -0,0 +1 @@\n+target\n\\ No newline at end of file"
+            ]),
+            json!([
+                "vendor/lib",
+                "removed",
+                0,
+                1,
+                format!("@@ -1 +0,0 @@\n-Subproject commit {module}")
+            ]),
+            json!(["vendor/lib", "added", 1, 0, "@@ -0,0 +1 @@\n+lib"]),
+        ]
+    );
+    assert_eq!(
+        read["stats"],
+        json!({"additions": 2, "deletions": 2, "total": 4})
+    );
+    assert_eq!(std::str::from_utf8(&diff.body).unwrap(), TYPE_CHANGE_DIFF);
+    let patch = std::str::from_utf8(&patch.body).unwrap();
+    assert!(
+        patch.contains(&format!("---\n{TYPE_CHANGE_STAT}\n{TYPE_CHANGE_DIFF}")),
+        "{patch}"
+    );
+}
+
+const KIND_RENAME_DIFF: &str = "diff --git a/a.txt b/a.txt
+deleted file mode 100644
+index 1de5659..0000000
+--- a/a.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-target
+\\ No newline at end of file
+diff --git a/link b/link
+new file mode 120000
+index 0000000..1de5659
+--- /dev/null
++++ b/link
+@@ -0,0 +1 @@
++target
+\\ No newline at end of file
+diff --git a/run.txt b/run.sh
+old mode 100644
+new mode 100755
+similarity index 100%
+rename from run.txt
+rename to run.sh
+";
+
+#[tokio::test]
+async fn a_removed_file_and_an_added_symlink_with_one_blob_are_not_a_rename() {
+    // Given files a.txt and run.txt, and a commit that removes both and adds a symlink link
+    // with the blob of a.txt and an executable run.sh with the blob of run.txt
+    let s = server().await;
+    let client = alice(&s);
+    let main = head(&s, "refs/heads/main").to_string();
+    let before = tree_commit(
+        &client,
+        &main,
+        &json!([{"path": "a.txt", "mode": "100644", "type": "blob", "content": "target"},
+                {"path": "run.txt", "mode": "100644", "type": "blob", "content": "run\n"}]),
+    )
+    .await;
+    let changed = tree_commit(
+        &client,
+        &before,
+        &json!([{"path": "a.txt", "mode": "100644", "type": "blob", "sha": null},
+                {"path": "run.txt", "mode": "100644", "type": "blob", "sha": null},
+                {"path": "link", "mode": "120000", "type": "blob", "content": "target"},
+                {"path": "run.sh", "mode": "100755", "type": "blob", "content": "run\n"}]),
+    )
+    .await;
+    // When the commit is read as JSON and as a diff
+    let commit = format!("repos/acme/public/commits/{changed}");
+    let read = valid("repos/get-commit", &client.get(&commit).await);
+    let diff = get_with(
+        &client,
+        &commit,
+        &[("accept", "application/vnd.github.diff")],
+    )
+    .await;
+    // Then the symlink is an addition beside the removal, as git diff -M gives a change of
+    // entry kind, and the executable is a rename, as a mode change keeps the kind
+    let entries: Vec<Value> = read["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| json!([f["filename"], f["status"], f["previous_filename"]]))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            json!(["a.txt", "removed", null]),
+            json!(["link", "added", null]),
+            json!(["run.sh", "renamed", "run.txt"]),
+        ]
+    );
+    assert_eq!(std::str::from_utf8(&diff.body).unwrap(), KIND_RENAME_DIFF);
+}
+
+const BASENAME_RENAME_DIFF: &str = "diff --git a/a/notes.txt b/a/notes.txt
+deleted file mode 100644
+index 01e6138..0000000
+--- a/a/notes.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-same content
+diff --git a/b/x.txt b/c/x.txt
+similarity index 100%
+rename from b/x.txt
+rename to c/x.txt
+";
+
+#[tokio::test]
+async fn an_exact_rename_takes_the_removed_file_of_the_same_basename() {
+    // Given files a/notes.txt and b/x.txt of one content, and a commit that removes both and
+    // adds c/x.txt with that content
+    let s = server().await;
+    let client = alice(&s);
+    let main = head(&s, "refs/heads/main").to_string();
+    let before = tree_commit(
+        &client,
+        &main,
+        &json!([{"path": "a/notes.txt", "mode": "100644", "type": "blob", "content": "same content\n"},
+                {"path": "b/x.txt", "mode": "100644", "type": "blob", "content": "same content\n"}]),
+    )
+    .await;
+    let changed = tree_commit(
+        &client,
+        &before,
+        &json!([{"path": "a/notes.txt", "mode": "100644", "type": "blob", "sha": null},
+                {"path": "b/x.txt", "mode": "100644", "type": "blob", "sha": null},
+                {"path": "c/x.txt", "mode": "100644", "type": "blob", "content": "same content\n"}]),
+    )
+    .await;
+    // When the commit is read as JSON and as a diff
+    let commit = format!("repos/acme/public/commits/{changed}");
+    let read = valid("repos/get-commit", &client.get(&commit).await);
+    let diff = get_with(
+        &client,
+        &commit,
+        &[("accept", "application/vnd.github.diff")],
+    )
+    .await;
+    // Then c/x.txt is renamed from b/x.txt and a/notes.txt is removed, as git diff -M prefers
+    // a source of the same basename among identical candidates
+    let entries: Vec<Value> = read["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| json!([f["filename"], f["status"], f["previous_filename"]]))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            json!(["a/notes.txt", "removed", null]),
+            json!(["c/x.txt", "renamed", "b/x.txt"]),
+        ]
+    );
+    assert_eq!(
+        std::str::from_utf8(&diff.body).unwrap(),
+        BASENAME_RENAME_DIFF
+    );
+}
+
+fn entry_links(entry: &Value) -> [String; 3] {
+    ["blob_url", "raw_url", "contents_url"].map(|k| entry[k].as_str().unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn a_removed_entry_links_to_the_old_side_of_a_commit_and_a_compare() {
+    // Given a commit that adds gone.txt, a commit on it that removes gone.txt, and another
+    // commit on the first that adds other.txt
+    let s = server().await;
+    let client = alice(&s);
+    let main = head(&s, "refs/heads/main").to_string();
+    let before = tree_commit(
+        &client,
+        &main,
+        &json!([{"path": "gone.txt", "mode": "100644", "type": "blob", "content": "gone\n"}]),
+    )
+    .await;
+    let removed = tree_commit(
+        &client,
+        &before,
+        &json!([{"path": "gone.txt", "mode": "100644", "type": "blob", "sha": null}]),
+    )
+    .await;
+    let other = tree_commit(
+        &client,
+        &before,
+        &json!([{"path": "other.txt", "mode": "100644", "type": "blob", "content": "o\n"}]),
+    )
+    .await;
+    // When the removing commit is read and compared against the other commit
+    let commit = valid(
+        "repos/get-commit",
+        &client
+            .get(&format!("repos/acme/public/commits/{removed}"))
+            .await,
+    );
+    let compare = valid(
+        "repos/compare-commits-with-basehead",
+        &client
+            .get(&format!("repos/acme/public/compare/{other}...{removed}"))
+            .await,
+    );
+    // Then the removed entry links to the first parent of the commit and to the merge base
+    // of the compare, as GitHub's removed entries do
+    let expected = [
+        format!("/acme/public/blob/{before}/gone.txt"),
+        format!("/acme/public/raw/{before}/gone.txt"),
+        format!("/repos/acme/public/contents/gone.txt?ref={before}"),
+    ];
+    for entry in [&commit["files"][0], &compare["files"][0]] {
+        assert_eq!(entry["status"], "removed");
+        let links = entry_links(entry);
+        for (link, tail) in links.iter().zip(&expected) {
+            assert!(link.ends_with(tail.as_str()), "{link} {tail}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_nested_path_is_one_escaped_segment_in_the_links_of_a_commit_file() {
+    // Given a commit that adds docs/guide.md
+    let s = server().await;
+    let client = alice(&s);
+    let main = head(&s, "refs/heads/main").to_string();
+    let added = tree_commit(
+        &client,
+        &main,
+        &json!([{"path": "docs/guide.md", "mode": "100644", "type": "blob", "content": "g\n"}]),
+    )
+    .await;
+    // When the commit is read
+    let commit = valid(
+        "repos/get-commit",
+        &client
+            .get(&format!("repos/acme/public/commits/{added}"))
+            .await,
+    );
+    // Then each link writes the path with %2F for its slash, as live hillerlab/TOGA2 commit
+    // 52590902 does
+    let expected = [
+        format!("/acme/public/blob/{added}/docs%2Fguide.md"),
+        format!("/acme/public/raw/{added}/docs%2Fguide.md"),
+        format!("/repos/acme/public/contents/docs%2Fguide.md?ref={added}"),
+    ];
+    let entry = &commit["files"][0];
+    assert_eq!(entry["filename"], "docs/guide.md");
+    for (link, tail) in entry_links(entry).iter().zip(&expected) {
+        assert!(link.ends_with(tail.as_str()), "{link} {tail}");
+    }
+}
+
+#[tokio::test]
+async fn a_root_commit_lists_its_submodule_as_an_added_file() {
+    // Given a commit with no parent whose tree holds a file and a submodule
+    let s = server().await;
+    let client = alice(&s);
+    let at = "ce2ed84d6f16fc1919fd6bc32be4fd65b25ae6eb";
+    let tree = client
+        .post(
+            "repos/acme/public/git/trees",
+            &json!({"tree": [
+                {"path": "a.txt", "mode": "100644", "type": "blob", "content": "a\n"},
+                {"path": "vendor/lib", "mode": "160000", "type": "commit", "sha": at}]}),
+        )
+        .await
+        .json();
+    let root = client
+        .post(
+            "repos/acme/public/git/commits",
+            &json!({"message": "start", "tree": tree["sha"], "parents": []}),
+        )
+        .await
+        .json();
+    // When the commit is read
+    let read = valid(
+        "repos/get-commit",
+        &client
+            .get(&format!(
+                "repos/acme/public/commits/{}",
+                root["sha"].as_str().unwrap()
+            ))
+            .await,
+    );
+    // Then both entries are added files, the submodule with its subproject commit line, as
+    // the raw diff of the same commit shows them
+    let files = read["files"].as_array().unwrap();
+    let names: Vec<&Value> = files.iter().map(|f| &f["filename"]).collect();
+    assert_eq!(names, [&json!("a.txt"), &json!("vendor/lib")]);
+    let module = &files[1];
+    assert_eq!(module["status"], "added");
+    assert_eq!(
+        [
+            &module["additions"],
+            &module["deletions"],
+            &module["changes"]
+        ],
+        [&json!(1), &json!(0), &json!(1)]
+    );
+    assert_eq!(
+        module["patch"],
+        format!("@@ -0,0 +1 @@\n+Subproject commit {at}")
+    );
+    assert_eq!(
+        read["stats"],
+        json!({"additions": 2, "deletions": 0, "total": 2})
+    );
+}
+
+#[tokio::test]
 async fn a_branch_reads_with_its_protection_and_a_missing_one_is_branch_not_found() {
     // Given
     let s = server().await;

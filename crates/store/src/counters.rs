@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use foldhash::fast::FixedState;
+
 use crate::store::{Table, TableMut};
 
 /// A generated sequence. Every one keeps counting up across a reset.
@@ -10,15 +12,18 @@ pub enum Sequence {
     Delivery,
     Run,
     LogCursor,
+    /// The ID of each activity event, apart from [`Sequence::Id`] so that recording an event
+    /// does not move the IDs of other objects.
+    Event,
 }
 
 /// The counter table: the generated sequences, each repository's issue and PR number, and the
 /// seed ceiling. Its [`Table::restore`] keeps the current values.
 #[derive(Debug, Clone, Default)]
 pub struct Counters {
-    values: HashMap<Sequence, i64>,
-    numbers: HashMap<i64, i64>,
-    seeded_below: i64,
+    values: HashMap<Sequence, i64, FixedState>,
+    numbers: HashMap<i64, i64, FixedState>,
+    seeded_through: Option<i64>,
 }
 
 impl Table for Counters {
@@ -41,18 +46,25 @@ impl Counters {
     /// Whether an object ID was handed out before [`TableMut::mark_seeded`], that is, by the seed load.
     #[must_use]
     pub fn is_seeded(&self, id: i64) -> bool {
-        id < self.seeded_below
+        self.seeded_through.is_some_and(|last| id <= last)
     }
 }
 
 impl TableMut<'_, Counters> {
+    /// # Panics
+    ///
+    /// When `s` is at `i64::MAX`, so the transaction rolls back instead of handing out a
+    /// wrapped value.
     pub fn next(&mut self, s: Sequence) -> i64 {
         let old = self.table.current(s);
-        self.table.values.insert(s, old + 1);
+        let new = old
+            .checked_add(1)
+            .unwrap_or_else(|| panic!("the {s:?} sequence has no value left"));
+        self.table.values.insert(s, new);
         self.record(move |c| {
             c.values.insert(s, old);
         });
-        old + 1
+        new
     }
 
     /// Moves `s` up so the next value is above `at_least`; a lower value changes nothing.
@@ -87,8 +99,8 @@ impl TableMut<'_, Counters> {
 
     /// Records that every object ID handed out so far belongs to the seed.
     pub fn mark_seeded(&mut self) {
-        let old = self.table.seeded_below;
-        self.table.seeded_below = self.table.current(Sequence::Id) + 1;
-        self.record(move |c| c.seeded_below = old);
+        let old = self.table.seeded_through;
+        self.table.seeded_through = Some(self.table.current(Sequence::Id));
+        self.record(move |c| c.seeded_through = old);
     }
 }

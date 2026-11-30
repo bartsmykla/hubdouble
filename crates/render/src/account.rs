@@ -1,14 +1,15 @@
 use hubdouble_model as m;
-use serde::Serialize;
+use serde::ser::SerializeStruct as _;
+use serde::{Serialize, Serializer};
 
 use crate::{Urls, url};
 
-/// GitHub's `simple-user`, for users, bots and organizations as actors.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// GitHub's `simple-user`, for users, bots and organizations as actors. It serializes
+/// `followers_url`, `following_url`, `gists_url`, `starred_url`, `subscriptions_url`,
+/// `organizations_url`, `repos_url`, `events_url` and `received_events_url` from `url`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SimpleUser {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     pub login: String,
     pub id: i64,
@@ -17,25 +18,26 @@ pub struct SimpleUser {
     pub gravatar_id: String,
     pub url: String,
     pub html_url: String,
-    pub followers_url: String,
-    pub following_url: String,
-    pub gists_url: String,
-    pub starred_url: String,
-    pub subscriptions_url: String,
-    pub organizations_url: String,
-    pub repos_url: String,
-    pub events_url: String,
-    pub received_events_url: String,
-    #[serde(rename = "type")]
     pub kind: &'static str,
     pub site_admin: bool,
     pub user_view_type: &'static str,
 }
 
+const USER_TAILS: [(&str, &str); 9] = [
+    ("followers_url", "/followers"),
+    ("following_url", "/following{/other_user}"),
+    ("gists_url", "/gists{/gist_id}"),
+    ("starred_url", "/starred{/owner}{/repo}"),
+    ("subscriptions_url", "/subscriptions"),
+    ("organizations_url", "/orgs"),
+    ("repos_url", "/repos"),
+    ("events_url", "/events{/privacy}"),
+    ("received_events_url", "/received_events"),
+];
+
 impl SimpleUser {
     #[must_use]
     pub fn new(urls: &Urls, a: &m::Account) -> SimpleUser {
-        let api = url!("{}/users/{}", urls.api, crate::escaped(&a.login));
         let html_url = match (a.kind, a.login.strip_suffix("[bot]")) {
             (m::AccountKind::Bot, Some(slug)) => url!("{}/apps/{slug}", urls.web),
             _ => url!("{}/{}", urls.web, a.login),
@@ -49,16 +51,7 @@ impl SimpleUser {
             avatar_url: url!("{}/avatars/u/{}?v=4", urls.base, a.id),
             gravatar_id: String::new(),
             html_url,
-            followers_url: crate::joined(&api, "/followers"),
-            following_url: crate::joined(&api, "/following{/other_user}"),
-            gists_url: crate::joined(&api, "/gists{/gist_id}"),
-            starred_url: crate::joined(&api, "/starred{/owner}{/repo}"),
-            subscriptions_url: crate::joined(&api, "/subscriptions"),
-            organizations_url: crate::joined(&api, "/orgs"),
-            repos_url: crate::joined(&api, "/repos"),
-            events_url: crate::joined(&api, "/events{/privacy}"),
-            received_events_url: crate::joined(&api, "/received_events"),
-            url: api,
+            url: url!("{}/users/{}", urls.api, crate::escaped(&a.login)),
             kind: a.kind.as_str(),
             site_admin: a.site_admin,
             user_view_type: "public",
@@ -66,41 +59,82 @@ impl SimpleUser {
     }
 }
 
-/// GitHub's `organization-simple`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+impl Serialize for SimpleUser {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let named = [&self.name, &self.email];
+        let len = 12 + USER_TAILS.len() - named.iter().filter(|v| v.is_none()).count();
+        let mut out = s.serialize_struct("SimpleUser", len)?;
+        for (key, value) in ["name", "email"].into_iter().zip(named) {
+            match value {
+                Some(value) => out.serialize_field(key, value)?,
+                None => out.skip_field(key)?,
+            }
+        }
+        out.serialize_field("login", &self.login)?;
+        out.serialize_field("id", &self.id)?;
+        out.serialize_field("node_id", &self.node_id)?;
+        out.serialize_field("avatar_url", &self.avatar_url)?;
+        out.serialize_field("gravatar_id", &self.gravatar_id)?;
+        out.serialize_field("url", &self.url)?;
+        out.serialize_field("html_url", &self.html_url)?;
+        for (key, tail) in USER_TAILS {
+            out.serialize_field(key, &crate::Joined(&self.url, tail))?;
+        }
+        out.serialize_field("type", self.kind)?;
+        out.serialize_field("site_admin", &self.site_admin)?;
+        out.serialize_field("user_view_type", self.user_view_type)?;
+        out.end()
+    }
+}
+
+/// GitHub's `organization-simple`. It serializes `repos_url`, `events_url`, `hooks_url`,
+/// `issues_url`, `members_url` and `public_members_url` from `url`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct OrganizationSimple {
     pub login: String,
     pub id: i64,
     pub node_id: String,
     pub url: String,
-    pub repos_url: String,
-    pub events_url: String,
-    pub hooks_url: String,
-    pub issues_url: String,
-    pub members_url: String,
-    pub public_members_url: String,
     pub avatar_url: String,
     pub description: Option<String>,
 }
 
+const ORG_TAILS: [(&str, &str); 6] = [
+    ("repos_url", "/repos"),
+    ("events_url", "/events"),
+    ("hooks_url", "/hooks"),
+    ("issues_url", "/issues"),
+    ("members_url", "/members{/member}"),
+    ("public_members_url", "/public_members{/member}"),
+];
+
 impl OrganizationSimple {
     #[must_use]
     pub fn new(urls: &Urls, org: &m::Account) -> OrganizationSimple {
-        let api = url!("{}/orgs/{}", urls.api, org.login);
         OrganizationSimple {
             login: org.login.clone(),
             id: org.id,
             node_id: org.node_id.clone(),
-            repos_url: crate::joined(&api, "/repos"),
-            events_url: crate::joined(&api, "/events"),
-            hooks_url: crate::joined(&api, "/hooks"),
-            issues_url: crate::joined(&api, "/issues"),
-            members_url: crate::joined(&api, "/members{/member}"),
-            public_members_url: crate::joined(&api, "/public_members{/member}"),
+            url: url!("{}/orgs/{}", urls.api, org.login),
             avatar_url: url!("{}/avatars/u/{}?v=4", urls.base, org.id),
             description: org.description.clone(),
-            url: api,
         }
+    }
+}
+
+impl Serialize for OrganizationSimple {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut out = s.serialize_struct("OrganizationSimple", 6 + ORG_TAILS.len())?;
+        out.serialize_field("login", &self.login)?;
+        out.serialize_field("id", &self.id)?;
+        out.serialize_field("node_id", &self.node_id)?;
+        out.serialize_field("url", &self.url)?;
+        for (key, tail) in ORG_TAILS {
+            out.serialize_field(key, &crate::Joined(&self.url, tail))?;
+        }
+        out.serialize_field("avatar_url", &self.avatar_url)?;
+        out.serialize_field("description", &self.description)?;
+        out.end()
     }
 }
 

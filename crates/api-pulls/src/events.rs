@@ -13,18 +13,25 @@ pub(crate) fn emit(
     extra: Value,
 ) -> Result<(), ApiError> {
     let urls = Urls::new(tx.config(), "");
-    let pull_request = crate::render::detail(git, tx, &urls, issue)?;
+    let pull_request = json!(crate::render::pull_request(git, tx, &urls, issue)?);
+    emit_rendered(tx, issue, &pull_request, sender, action, extra)
+}
+
+pub(crate) fn emit_rendered(
+    tx: &mut TxMut<'_>,
+    issue: &Issue,
+    pull_request: &Value,
+    sender: i64,
+    action: &'static str,
+    extra: Value,
+) -> Result<(), ApiError> {
     let Value::Object(mut payload) = extra else {
         return Err(ApiError::internal(
             "pull request event fields must be an object",
         ));
     };
-    let mut pull_request = json!(pull_request);
-    if let Some(teams) = pull_request["requested_teams"].as_array_mut() {
-        teams.iter_mut().for_each(webhook_team);
-    }
     payload.insert("number".into(), json!(issue.number));
-    payload.insert("pull_request".into(), pull_request);
+    payload.insert("pull_request".into(), pull_request.clone());
     let org_id = tx
         .table::<Repos>()
         .get(issue.repo_id)
@@ -45,18 +52,4 @@ pub(crate) fn emit(
         },
     );
     Ok(())
-}
-
-pub(crate) fn webhook_team(team: &mut Value) {
-    without_ids(team);
-    if let Some(parent) = team.get_mut("parent") {
-        without_ids(parent);
-    }
-}
-
-fn without_ids(team: &mut Value) {
-    if let Some(fields) = team.as_object_mut() {
-        fields.remove("type");
-        fields.remove("organization_id");
-    }
 }

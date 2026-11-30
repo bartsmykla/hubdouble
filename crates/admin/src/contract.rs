@@ -1,6 +1,9 @@
+use std::future::poll_fn;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -107,13 +110,22 @@ impl Admin {
     }
 
     /// Answers a request under `/_hubdouble/`. Every route needs `Authorization: Bearer <admin
-    /// token>`; without it the answer is `401`.
+    /// token>`; without it the answer is `401`. A route that panics answers `500`, and its store
+    /// update rolls back.
     pub async fn serve(
         &self,
         request: Request<Incoming>,
         services: Arc<Services>,
     ) -> AdminResponse {
-        self.dispatch(request, services).await
+        let mut answer = pin!(self.dispatch(request, services));
+        poll_fn(|cx| {
+            catch_unwind(AssertUnwindSafe(|| answer.as_mut().poll(cx))).unwrap_or_else(|_| {
+                Poll::Ready(crate::error_response(&ApiError::internal(
+                    "Internal Server Error",
+                )))
+            })
+        })
+        .await
     }
 
     /// Applies `HUBDOUBLE_SEED` with [`Store::update_quiet`] and takes the reset snapshot. A seed
@@ -121,7 +133,8 @@ impl Admin {
     ///
     /// # Errors
     ///
-    /// An error naming the entry's position when an entry fails.
+    /// An error naming the entry's position when an entry fails, and `500` when applying the
+    /// seed panics, for example when it runs out of IDs.
     pub fn load_seed(
         &self,
         services: &Services,
@@ -143,9 +156,12 @@ impl Admin {
             clock: &services.clock,
             lookup: env,
         };
-        services
-            .store
-            .update_quiet(|tx| seed::apply(tx, entries, &ctx))?;
+        catch_unwind(AssertUnwindSafe(|| {
+            services
+                .store
+                .update_quiet(|tx| seed::apply(tx, entries, &ctx))
+        }))
+        .unwrap_or_else(|_| Err(ApiError::internal("Applying the seed panicked")))?;
         *self.snapshot.lock() = Some(Arc::new(services.store.snapshot()));
         Ok(())
     }
@@ -171,11 +187,12 @@ impl Admin {
     }
 }
 
-/// Registers P0-F's own kinds (users, orgs, repositories, Apps, installations, tokens) and admin
-/// routes; `hubdouble-api::register_all` calls it before every track.
+/// Registers the core kinds (users, orgs, repositories, Apps, installations, tokens) and admin
+/// routes; `hubdouble-api::register_all` calls it before every API crate.
 pub fn register(r: &mut Registrar<'_>) {
     r.store
-        .register_table::<crate::properties::RepositoryProperties>();
+        .register_table::<crate::properties::RepositoryProperties>()
+        .on_delete(crate::properties::forget);
     r.admin.kind("user", kinds::user_kind);
     r.admin.kind("org", kinds::org_kind);
     r.admin.kind("repository", kinds::repository_kind);

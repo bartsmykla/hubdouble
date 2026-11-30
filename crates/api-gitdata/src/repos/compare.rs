@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use http::header::LINK;
+use hubdouble_auth::Actor;
 use hubdouble_git::{Commit, ObjectData, ObjectId};
 use hubdouble_model::ApiError;
 use hubdouble_rest::{Ctx, Page, Reply};
@@ -29,23 +30,30 @@ struct Comparison {
     files: Option<Vec<DiffEntry>>,
 }
 
-fn side(view: &View<'_>, text: &str) -> Option<ObjectId> {
+fn side(view: &View<'_>, actor: &Actor, text: &str) -> Result<ObjectId, ApiError> {
     let (repo, rev) = match text.split_once(':') {
         Some((owner, rest)) => {
             let rest = rest.split_once(':').map_or(rest, |(_, r)| r);
-            (network_repo(view.tx, view.repo, owner)?.id, rest)
+            let repo = network_repo(view.tx, view.repo, owner).ok_or_else(ApiError::not_found)?;
+            if repo.id != view.repo.id {
+                let target = hubdouble_auth::Target::Repo(repo);
+                hubdouble_auth::authorize(view.tx, actor, &crate::READ_CONTENTS, target)?;
+            }
+            (repo.id, rest)
         }
         None => (view.repo.id, text),
     };
-    commit_at(view.git, view.tx, repo, rev).map(|(id, _)| id)
+    commit_at(view.git, view.tx, repo, rev)
+        .map(|(id, _)| id)
+        .ok_or_else(ApiError::not_found)
 }
 
 pub(crate) fn compare(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let basehead = ctx.param("basehead")?.to_owned();
     let (base, head) = basehead.split_once("...").ok_or_else(ApiError::not_found)?;
     let view = View::of(ctx)?;
-    let base_id = side(&view, base).ok_or_else(ApiError::not_found)?;
-    let head_id = side(&view, head).ok_or_else(ApiError::not_found)?;
+    let base_id = side(&view, ctx.actor(), base)?;
+    let head_id = side(&view, ctx.actor(), head)?;
     let cmp = view.git.compare(view.tx, view.repo.id, base_id, head_id)?;
     let merge_base = cmp.merge_base.ok_or_else(|| {
         ApiError::new(
@@ -81,7 +89,7 @@ pub(crate) fn compare(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         let shown = &cmp.files[..cmp.files.len().min(COMMIT_FILES)];
         shown
             .iter()
-            .map(|f| DiffEntry::new(&view.links, head_id, f))
+            .map(|f| DiffEntry::new(&view.links, merge_base, head_id, f))
             .collect()
     });
     let links = &view.links;

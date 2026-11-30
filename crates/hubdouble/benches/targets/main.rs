@@ -7,7 +7,7 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,8 @@ const MIB: f64 = 1024.0 * 1024.0;
 const RSS_GROWTH_MIB: f64 = MEMORY_LIMIT_MIB - IDLE_RSS_MB * 1e6 / MIB;
 const FAST_EVENTS: usize = 50_000;
 const FAST_BATCH: usize = 1_000;
+const RELEASE_BODY_CHARS: usize = 125_000;
+const RELEASE_ROUNDS: usize = 5;
 const TEAMS: usize = 100;
 const CALIBRATION_ROUNDS: usize = 5;
 const CALIBRATION_ITERATIONS: usize = 200;
@@ -108,6 +110,10 @@ impl Answer {
     fn json(&self) -> Value {
         serde_json::from_slice(&self.body).unwrap_or(Value::Null)
     }
+}
+
+fn graphql_failed(body: &Value) -> bool {
+    body.get("errors").is_some() || !body.get("data").is_some_and(Value::is_object)
 }
 
 impl Client {
@@ -176,14 +182,16 @@ impl Client {
     }
 
     async fn graphql(&mut self, query: &str, variables: &Value) -> Value {
-        let body = self
-            .ok(
-                Method::POST,
-                "/graphql",
-                Some(json!({"query": query, "variables": variables})),
-            )
+        let request = json!({"query": query, "variables": variables}).to_string();
+        let answer = self
+            .call(Method::POST, "/graphql", Some(Bytes::from(request)))
             .await;
-        assert!(body.get("errors").is_none(), "{query}: {body}");
+        let body = answer.json();
+        assert!(
+            answer.status == StatusCode::OK && !graphql_failed(&body),
+            "{query}: {} {body}",
+            answer.status
+        );
         body["data"].clone()
     }
 }
@@ -788,27 +796,24 @@ async fn measure_doc(
         let started = Instant::now();
         let answer = client.call(Method::POST, "/graphql", Some(body)).await;
         let spent = started.elapsed();
-        let check = i == 0 || !matches!(vars, Vars::Fixed(_));
-        if check {
-            let value = answer.json();
-            if answer.status != StatusCode::OK || value.get("errors").is_some() {
-                return Err(format!("{}: {value}", answer.status));
+        let value = answer.json();
+        if answer.status != StatusCode::OK || graphql_failed(&value) {
+            return Err(format!("{}: {value}", answer.status));
+        }
+        if doc.name == "closingIssues" {
+            let refs = &value["data"]["repository"]["pullRequest"]["closingIssuesReferences"];
+            if refs["nodes"]
+                .as_array()
+                .is_none_or(|nodes| nodes.len() != 1)
+            {
+                return Err(format!("missing the closing issue: {value}"));
             }
-            if doc.name == "closingIssues" {
-                let refs = &value["data"]["repository"]["pullRequest"]["closingIssuesReferences"];
-                if refs["nodes"]
-                    .as_array()
-                    .is_none_or(|nodes| nodes.len() != 1)
-                {
-                    return Err(format!("missing the closing issue: {value}"));
-                }
-            }
-            if let Vars::CreateCommit { head } = vars {
-                value["data"]["createCommitOnBranch"]["commit"]["oid"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .clone_into(head);
-            }
+        }
+        if let Vars::CreateCommit { head } = vars {
+            value["data"]["createCommitOnBranch"]["commit"]["oid"]
+                .as_str()
+                .unwrap_or_default()
+                .clone_into(head);
         }
         if i >= warmup {
             samples.push(spent);
@@ -1060,7 +1065,7 @@ fn in_process(dir: &Path, rows: &mut Vec<Row>) {
     running.runtime.shutdown_background();
 
     client_runtime.shutdown_background();
-    for load in ["slow", "fast"] {
+    for load in ["slow", "fast", "release"] {
         memory_rows(load, rows);
     }
 }
@@ -1170,7 +1175,7 @@ async fn first_reads(client: &mut Client, doc: &mut Doc) -> Result<Vec<Duration>
         let pushed = client
             .call(Method::POST, "/graphql", Some(Bytes::from(body)))
             .await;
-        if pushed.status != StatusCode::OK || pushed.json().get("errors").is_some() {
+        if pushed.status != StatusCode::OK || graphql_failed(&pushed.json()) {
             return Err(format!("{}: {}", pushed.status, pushed.json()));
         }
         let path = format!("/repos/acme/public/pulls/{}", i % PUSH_PULLS + 1);
@@ -1321,10 +1326,10 @@ fn memory_rows_child(load: &str, file: &Path) -> ExitCode {
     let dir = TempDir::new_in(TMP).unwrap_or_else(|e| fail("make a temporary directory", e));
     let client_runtime = runtime(4);
     let mut rows = Vec::new();
-    if load == "slow" {
-        slow_receiver(dir.path(), &client_runtime, &mut rows);
-    } else {
-        fast_receiver(dir.path(), &client_runtime, &mut rows);
+    match load {
+        "slow" => slow_receiver(dir.path(), &client_runtime, &mut rows),
+        "release" => release_bodies(dir.path(), &client_runtime, &mut rows),
+        _ => fast_receiver(dir.path(), &client_runtime, &mut rows),
     }
     client_runtime.shutdown_background();
     let json = json!({"rows": rows.iter().map(Row::json).collect::<Vec<_>>()});
@@ -1400,9 +1405,12 @@ fn mixed(
                                 client.call(Method::PATCH, &path, body).await
                             }
                         };
-                        if !answer.status.is_success()
-                            && errors.fetch_add(1, Ordering::Relaxed) == 0
-                        {
+                        let failed = if matches!(k % 10, 6 | 7) {
+                            answer.status != StatusCode::OK || graphql_failed(&answer.json())
+                        } else {
+                            !answer.status.is_success()
+                        };
+                        if failed && errors.fetch_add(1, Ordering::Relaxed) == 0 {
                             eprintln!(
                                 "mixed: {} {}",
                                 answer.status,
@@ -1414,7 +1422,9 @@ fn mixed(
             })
             .collect();
         for task in tasks {
-            let _ = task.await;
+            if task.await.is_err() {
+                errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let spent = started.elapsed();
         (
@@ -1465,6 +1475,21 @@ fn rss_kib(pid: u32) -> Option<u64> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
+fn peak_rss_kib() -> Option<u64> {
+    use nix::sys::resource::{UsageWho, getrusage};
+    if cfg!(target_os = "linux") {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+        return line.trim().strip_suffix("kB")?.trim().parse().ok();
+    }
+    let peak = u64::try_from(getrusage(UsageWho::RUSAGE_SELF).ok()?.max_rss()).ok()?;
+    Some(if cfg!(target_vendor = "apple") {
+        peak / 1024
+    } else {
+        peak
+    })
+}
+
 fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
     let receiver = Receiver::start(SLOW_DELAY);
     let running = start_server(&bench_seed(), &receiver.url, dir, "slow-seed.json");
@@ -1483,22 +1508,21 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
     });
     let hooks = running.server.services().hooks.clone();
     let rss_before = rss_kib(std::process::id());
-    let (mut latencies, peak_waiting, peak_rss, failures) = client_runtime.block_on(async {
+    let (mut latencies, peak_waiting, failures) = client_runtime.block_on(async {
         let mut clients = Vec::new();
         for _ in 0..SLOW_WRITERS {
             clients.push(Client::connect(addr, fixture::ALICE_TOKEN).await);
         }
-        let done = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
         let monitor = {
             let (done, hooks) = (done.clone(), hooks.clone());
             tokio::spawn(async move {
-                let (mut waiting, mut rss) = (0usize, Some(0u64));
-                while done.load(Ordering::Relaxed) < SLOW_WRITERS {
+                let mut waiting = 0usize;
+                while !done.load(Ordering::Relaxed) {
                     waiting = waiting.max(hooks.stats().waiting_bytes);
-                    rss = rss.zip(rss_kib(std::process::id())).map(|(a, b)| a.max(b));
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                (waiting, rss)
+                waiting
             })
         };
         let path = format!("/repos/acme/public/issues/{issue}/comments");
@@ -1506,7 +1530,7 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
             .into_iter()
             .enumerate()
             .map(|(c, mut client)| {
-                let (path, done) = (path.clone(), done.clone());
+                let path = path.clone();
                 tokio::spawn(async move {
                     let mut spent = Vec::with_capacity(SLOW_WRITES_PER_WRITER);
                     let mut failures = 0usize;
@@ -1520,7 +1544,6 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
                             failures += 1;
                         }
                     }
-                    done.fetch_add(1, Ordering::Relaxed);
                     (spent, failures)
                 })
             })
@@ -1528,24 +1551,28 @@ fn slow_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         let mut all = Vec::new();
         let mut failures = 0;
         for task in tasks {
-            if let Ok((spent, f)) = task.await {
-                all.extend(spent);
-                failures += f;
+            match task.await {
+                Ok((spent, f)) => {
+                    all.extend(spent);
+                    failures += f;
+                }
+                Err(_) => failures += SLOW_WRITES_PER_WRITER,
             }
         }
-        let (waiting, rss) = monitor.await.unwrap_or((0, None));
-        (all, waiting, rss, failures)
+        done.store(true, Ordering::Relaxed);
+        (all, monitor.await.ok(), failures)
     });
     latencies.sort();
     let run = SlowRun {
         latencies,
         failures,
         max_queued: hooks.stats().max_queued,
-        waiting: float(peak_waiting),
+        waiting: peak_waiting.map(float),
         payload: float(receiver.payload_bytes.load(Ordering::Relaxed)),
-        growth_kib: peak_rss
+        growth_kib: peak_rss_kib()
             .zip(rss_before)
-            .map(|(peak, before)| peak.saturating_sub(before)),
+            .map(|(peak, before)| peak.saturating_sub(before))
+            .filter(|_| failures == 0 && peak_waiting.is_some()),
     };
     run.rows(rows);
     rows.push(receiver.connections_row("Slow receiver"));
@@ -1557,7 +1584,7 @@ struct SlowRun {
     latencies: Vec<Duration>,
     failures: usize,
     max_queued: usize,
-    waiting: f64,
+    waiting: Option<f64>,
     payload: f64,
     growth_kib: Option<u64>,
 }
@@ -1566,7 +1593,12 @@ fn mib_of_kib(kib: u64) -> f64 {
     f64::from(u32::try_from(kib).unwrap_or(u32::MAX)) / 1024.0
 }
 
-fn rss_row(measure: &str, growth_kib: Option<u64>) -> Row {
+fn rss_row(
+    measure: &str,
+    growth_kib: Option<u64>,
+    measured: String,
+    missing: Option<String>,
+) -> Row {
     let row = Row::new(
         measure,
         growth_kib.map(mib_of_kib),
@@ -1574,11 +1606,9 @@ fn rss_row(measure: &str, growth_kib: Option<u64>) -> Row {
         Goal::Below(RSS_GROWTH_MIB),
     );
     if growth_kib.is_some() {
-        row.note(format!(
-            "idle RSS under {IDLE_RSS_MB:.0} MB plus this growth fits the {MEMORY_LIMIT_MIB:.0} Mi limit"
-        ))
+        row.note(measured)
     } else {
-        row.note("the process RSS could not be read")
+        row.note(missing.unwrap_or_else(|| "the process RSS could not be read".to_owned()))
     }
 }
 
@@ -1622,13 +1652,31 @@ impl SlowRun {
         rows.push(
             Row::new(
                 "Slow receiver: waiting payload, peak",
-                Some(waiting / mib),
+                waiting.map(|w| w / mib),
                 "MiB",
                 Goal::Below(float(hubdouble_hooks::QUEUE_BYTES) / mib),
             )
-            .note(format!("{payload:.0} B per payload")),
+            .note(if waiting.is_some() {
+                format!("{payload:.0} B per payload")
+            } else {
+                "the waiting payload monitor failed".to_owned()
+            }),
         );
-        rows.push(rss_row("Slow receiver: process RSS growth", growth_kib));
+        let missing = if failures > 0 {
+            Some(format!("{failures} failed writes"))
+        } else {
+            waiting
+                .is_none()
+                .then(|| "the waiting payload monitor failed".to_owned())
+        };
+        rows.push(rss_row(
+            "Slow receiver: process RSS growth",
+            growth_kib,
+            format!(
+                "idle RSS under {IDLE_RSS_MB:.0} MB plus this growth fits the {MEMORY_LIMIT_MIB:.0} Mi limit"
+            ),
+            missing,
+        ));
     }
 }
 
@@ -1668,6 +1716,17 @@ fn fast_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         .flatten()
         .unwrap_or_else(|| fail("read an issue_comment delivery", "none was logged"));
     let size = serde_json::to_vec(&payload).map_or(0, |b| b.len());
+    let setup_last = store
+        .view(|tx| {
+            Ok(tx
+                .table::<hubdouble_store::Deliveries>()
+                .iter()
+                .map(|d| d.id)
+                .max())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(0);
     let rss_before = rss_kib(std::process::id());
     for _ in 0..FAST_EVENTS / FAST_BATCH {
         for _ in 0..FAST_BATCH {
@@ -1692,28 +1751,27 @@ fn fast_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         }
         drain(&hooks);
     }
-    let growth_kib = rss_kib(std::process::id())
+    let growth_kib = peak_rss_kib()
         .zip(rss_before)
-        .map(|(after, before)| after.saturating_sub(before));
+        .map(|(peak, before)| peak.saturating_sub(before));
     let held = float(hooks.stats().log_bytes) / MIB;
     let answered = store
         .view(|tx| {
             Ok(tx
                 .table::<hubdouble_store::Deliveries>()
                 .iter()
-                .filter(|d| d.status_code == 200)
+                .filter(|d| d.id > setup_last && d.status_code == 200)
                 .count())
         })
         .unwrap_or_default();
-    rows.push(
-        rss_row(
-            "Fast receiver: process RSS growth, full delivery log",
-            growth_kib,
-        )
-        .note(format!(
+    rows.push(rss_row(
+        "Fast receiver: process RSS growth, full delivery log",
+        growth_kib,
+        format!(
             "{FAST_EVENTS} deliveries of {size} B, {held:.1} MiB of requests and responses kept"
-        )),
-    );
+        ),
+        None,
+    ));
     rows.push(Row::new(
         "Fast receiver: deliveries in the log answered 200",
         Some(float(answered)),
@@ -1721,6 +1779,94 @@ fn fast_receiver(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
         Goal::Above(float(FAST_EVENTS - 1)),
     ));
     rows.push(receiver.connections_row("Fast receiver"));
+    running.runtime.shutdown_background();
+    receiver.runtime.shutdown_background();
+}
+
+fn filled(head: &str, unit: &str) -> String {
+    let mut body = head.to_owned();
+    while body.len() + unit.len() <= RELEASE_BODY_CHARS {
+        body.push_str(unit);
+    }
+    body
+}
+
+fn large_release_bodies() -> Vec<String> {
+    let wide = format!("{}|\n{}|\n", "|a".repeat(400), "|-".repeat(400));
+    let (mut references, mut notes) = (String::new(), String::new());
+    for i in 0.. {
+        let reference = format!("[^{i}]");
+        let note = format!(
+            "[^{i}]: {}|\n    {}|\n{}\n",
+            "|a".repeat(100),
+            "|-".repeat(100),
+            "    a\n".repeat(5)
+        );
+        if references.len() + notes.len() + reference.len() + note.len() + 2 > RELEASE_BODY_CHARS {
+            break;
+        }
+        references.push_str(&reference);
+        notes.push_str(&note);
+    }
+    vec![
+        filled(&wide, "a\n"),
+        filled(
+            &format!("[^1]: x\n\n{wide}"),
+            &format!("{}|\n", "|[^1]".repeat(400)),
+        ),
+        format!("{references}\n\n{notes}"),
+        filled("", "a\n"),
+    ]
+}
+
+fn release_bodies(dir: &Path, client_runtime: &Runtime, rows: &mut Vec<Row>) {
+    let receiver = Receiver::start(Duration::ZERO);
+    let running = start_server(&bench_seed(), &receiver.url, dir, "release-seed.json");
+    let addr = running.addr;
+    let bodies = large_release_bodies();
+    let rss_before = rss_kib(std::process::id());
+    let failures = client_runtime.block_on(async {
+        let mut client = Client::connect(addr, &Config::default().admin_token).await;
+        let mut failures = 0usize;
+        for round in 0..RELEASE_ROUNDS {
+            for (k, body) in bodies.iter().enumerate() {
+                let release = json!({"repository": "acme/public", "author": "alice",
+                                     "tag_name": format!("v9.{round}.{k}"), "body": body});
+                let answer = client
+                    .call(
+                        Method::POST,
+                        "/_hubdouble/release",
+                        Some(Bytes::from(release.to_string())),
+                    )
+                    .await;
+                if !answer.status.is_success() {
+                    if failures == 0 {
+                        eprintln!(
+                            "release: {} {}",
+                            answer.status,
+                            String::from_utf8_lossy(&answer.body)
+                        );
+                    }
+                    failures += 1;
+                }
+            }
+        }
+        failures
+    });
+    let growth_kib = peak_rss_kib()
+        .zip(rss_before)
+        .map(|(peak, before)| peak.saturating_sub(before))
+        .filter(|_| failures == 0);
+    let created = RELEASE_ROUNDS * bodies.len() - failures;
+    rows.push(rss_row(
+        "Large release bodies: process RSS growth",
+        growth_kib,
+        format!(
+            "{created} published releases of {RELEASE_BODY_CHARS} characters, \
+             each rendered for its webhook payload"
+        ),
+        (failures > 0).then(|| format!("{failures} of {} publishes failed", created + failures)),
+    ));
     running.runtime.shutdown_background();
     receiver.runtime.shutdown_background();
 }

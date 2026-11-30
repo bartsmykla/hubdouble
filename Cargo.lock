@@ -446,6 +446,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "caseless"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b6fd507454086c8edfd769ca6ada439193cdb209c7681712ef6275cccbfe5d8"
+dependencies = [
+ "unicode-normalization",
+]
+
+[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -553,6 +562,7 @@ checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common 0.1.7",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -632,6 +642,24 @@ name = "compression-core"
 version = "0.4.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75984efb6ed102a0d42db99afb6c1948f0380d1d91808d5529916e6c08b49d8d"
+
+[[package]]
+name = "comrak"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a253d04a12dff46b9ff641890e76bad5f6475afa891faac93d736a04fed5804e"
+dependencies = [
+ "caseless",
+ "emojis",
+ "entities",
+ "finl_unicode",
+ "memchr-n",
+ "phf 0.14.0",
+ "phf_codegen",
+ "rustc-hash 2.1.3",
+ "smallvec",
+ "typed-arena",
+]
 
 [[package]]
 name = "concolor"
@@ -839,6 +867,36 @@ checksum = "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f"
 dependencies = [
  "crypto-bigint 0.7.11",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "crypto_box"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16182b4f39a82ec8a6851155cc4c0cda3065bb1db33651726a29e1951de0f009"
+dependencies = [
+ "aead",
+ "blake2",
+ "crypto_secretbox",
+ "curve25519-dalek 4.1.3",
+ "salsa20",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "crypto_secretbox"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9d6cf87adf719ddf43a805e92c6870a531aedda35ff640442cbaf8674e141e1"
+dependencies = [
+ "aead",
+ "cipher",
+ "generic-array",
+ "poly1305",
+ "salsa20",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1356,6 +1414,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "emojis"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "589871e639330783bc20ad89d32ac1b049e02c273d96c907ca27478c8bc674a2"
+dependencies = [
+ "phf 0.13.1",
+]
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1377,6 +1444,12 @@ checksum = "fba3fe847045ecff794b9c138293a80db914678c453ad63fbf0c6a9eb6e00b22"
 dependencies = [
  "encoding_rs",
 ]
+
+[[package]]
+name = "entities"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5320ae4c3782150d900b79807611a59a99fc9a1d61d686faafc24b93fc8d7ca"
 
 [[package]]
 name = "equivalent"
@@ -1434,6 +1507,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fearless_simd"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
+
+[[package]]
+name = "fearless_simd_macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "ff"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1467,10 +1557,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+
+[[package]]
+name = "finl_unicode"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09ded33109e99472f809cb7495544506eea45e366725dacf2a383e184f660456"
 
 [[package]]
 name = "flate2"
@@ -2249,6 +2355,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "mimalloc",
+ "nix",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2288,15 +2395,26 @@ version = "0.1.0"
 dependencies = [
  "hubdouble-admin",
  "hubdouble-api-actions",
+ "hubdouble-api-activity",
  "hubdouble-api-apps",
+ "hubdouble-api-billing",
  "hubdouble-api-checks",
+ "hubdouble-api-codespaces",
+ "hubdouble-api-copilot",
+ "hubdouble-api-deployments",
+ "hubdouble-api-gists",
  "hubdouble-api-gitdata",
  "hubdouble-api-issues",
+ "hubdouble-api-meta",
+ "hubdouble-api-migrations",
  "hubdouble-api-orgs",
+ "hubdouble-api-packages",
+ "hubdouble-api-projects",
  "hubdouble-api-pulls",
  "hubdouble-api-repos",
  "hubdouble-api-reviews",
  "hubdouble-api-search",
+ "hubdouble-api-security",
  "hubdouble-api-users",
 ]
 
@@ -2328,6 +2446,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hubdouble-api-activity"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "criterion",
+ "http",
+ "hubdouble-admin",
+ "hubdouble-auth",
+ "hubdouble-git",
+ "hubdouble-gql",
+ "hubdouble-model",
+ "hubdouble-render",
+ "hubdouble-rest",
+ "hubdouble-store",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hubdouble-api-apps"
 version = "0.1.0"
 dependencies = [
@@ -2352,6 +2489,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hubdouble-api-billing"
+version = "0.1.0"
+dependencies = [
+ "hubdouble-admin",
+]
+
+[[package]]
 name = "hubdouble-api-checks"
 version = "0.1.0"
 dependencies = [
@@ -2369,6 +2513,34 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "hubdouble-api-codespaces"
+version = "0.1.0"
+dependencies = [
+ "hubdouble-admin",
+]
+
+[[package]]
+name = "hubdouble-api-copilot"
+version = "0.1.0"
+dependencies = [
+ "hubdouble-admin",
+]
+
+[[package]]
+name = "hubdouble-api-deployments"
+version = "0.1.0"
+dependencies = [
+ "hubdouble-admin",
+]
+
+[[package]]
+name = "hubdouble-api-gists"
+version = "0.1.0"
+dependencies = [
+ "hubdouble-admin",
 ]
 
 [[package]]
@@ -2398,6 +2570,7 @@ name = "hubdouble-api-issues"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "criterion",
  "http",
  "hubdouble-admin",
@@ -2413,6 +2586,20 @@ dependencies = [
  "hubdouble-store",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "hubdouble-api-meta"
+version = "0.1.0"
+dependencies = [
+ "hubdouble-admin",
+]
+
+[[package]]
+name = "hubdouble-api-migrations"
+version = "0.1.0"
+dependencies = [
+ "hubdouble-admin",
 ]
 
 [[package]]
@@ -2433,6 +2620,20 @@ dependencies = [
  "hubdouble-store",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "hubdouble-api-packages"
+version = "0.1.0"
+dependencies = [
+ "hubdouble-admin",
+]
+
+[[package]]
+name = "hubdouble-api-projects"
+version = "0.1.0"
+dependencies = [
+ "hubdouble-admin",
 ]
 
 [[package]]
@@ -2463,12 +2664,15 @@ name = "hubdouble-api-repos"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "comrak",
  "criterion",
  "http",
  "http-body-util",
  "hubdouble-admin",
  "hubdouble-api-actions",
+ "hubdouble-api-apps",
  "hubdouble-api-gitdata",
+ "hubdouble-api-pulls",
  "hubdouble-auth",
  "hubdouble-git",
  "hubdouble-gql",
@@ -2526,6 +2730,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hubdouble-api-security"
+version = "0.1.0"
+dependencies = [
+ "hubdouble-admin",
+]
+
+[[package]]
 name = "hubdouble-api-users"
 version = "0.1.0"
 dependencies = [
@@ -2572,6 +2783,7 @@ dependencies = [
 name = "hubdouble-conformance"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "http",
  "hubdouble-admin",
@@ -2603,6 +2815,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2627,6 +2840,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "tar",
  "thiserror 2.0.21",
 ]
 
@@ -2670,6 +2884,7 @@ dependencies = [
  "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
+ "url",
  "uuid",
 ]
 
@@ -2679,10 +2894,13 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "crypto_box",
  "fancy-regex",
  "memchr",
+ "rand 0.8.8",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
 ]
 
@@ -2755,6 +2973,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "criterion",
+ "foldhash 0.2.0",
  "hmac 0.13.0",
  "hubdouble-model",
  "parking_lot 0.13.0",
@@ -2776,6 +2995,7 @@ dependencies = [
  "hubdouble-auth",
  "hubdouble-git",
  "hubdouble-gql",
+ "hubdouble-hooks",
  "hubdouble-model",
  "hubdouble-render",
  "hubdouble-rest",
@@ -2784,12 +3004,14 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonschema",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -3490,6 +3712,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memchr-n"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f48c6352cc1185740af256ccc396af598d2366bfd90a34f5afe48744bf06a5b5"
+dependencies = [
+ "fearless_simd",
+ "fearless_simd_macros",
+]
+
+[[package]]
 name = "memmap2"
 version = "0.9.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3539,6 +3771,18 @@ name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
 
 [[package]]
 name = "nohash-hasher"
@@ -4077,6 +4321,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "phf"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1562dc717473dbaa4c1f85a36410e03c047b2e7df7f45ee938fbef64ae7fadf"
+dependencies = [
+ "phf_shared 0.13.1",
+]
+
+[[package]]
+name = "phf"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "010378780309880b08997fae13be7834dba947d36393bd372f2b1556deb2a2f6"
+dependencies = [
+ "phf_shared 0.14.0",
+ "serde",
+]
+
+[[package]]
+name = "phf_codegen"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b585a510fb76fdebead6897982ef2a03a21d8e6cbcca904999742a4afc6ffe"
+dependencies = [
+ "phf_generator",
+ "phf_shared 0.14.0",
+]
+
+[[package]]
+name = "phf_generator"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aeb62e0959d5a1bebc965f4d15d9e2b7cea002b6b0f5ba8cde6cc26738467100"
+dependencies = [
+ "fastrand",
+ "phf_shared 0.14.0",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e57fef6bc5981e38c2ce2d63bfa546861309f875b8a75f092d1d54ae2d64f266"
+dependencies = [
+ "siphasher",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89"
+dependencies = [
+ "siphasher",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4128,6 +4429,17 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "poly1305"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf"
+dependencies = [
+ "cpufeatures 0.2.17",
+ "opaque-debug",
+ "universal-hash",
+]
 
 [[package]]
 name = "polyval"
@@ -4745,6 +5057,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "salsa20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97a22f5af31f73a954c10289c93e8a50cc23d971e80ee446f1f6f7137a088213"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5163,6 +5484,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "siphasher"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5336,6 +5663,16 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+]
 
 [[package]]
 name = "tempfile"

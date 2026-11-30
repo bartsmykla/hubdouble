@@ -61,6 +61,7 @@ pub(crate) fn register(r: &mut Registry) {
         "headRefName" => |_cx, _issue, p| &p.head.ref_name,
         "headRefOid" => |_cx, _issue, p| &p.head.sha,
         "updatedAt" => |_cx, issue, _p| issue.updated_at,
+        "changedFiles" => |cx, issue, _p| render::changed_files(&state::compare(cx.git, cx.tx, issue)?.files),
         "mergedAt" => |_cx, _issue, p| p.merged_at,
         "mergeable" => |cx, issue, p| {
             mergeability::read(cx.read_jobs, cx.tx, issue);
@@ -365,7 +366,7 @@ fn reopen(cx: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, GqlError> {
     change::may_change(&cx.tx, cx.actor, &repo, &issue)?;
     if issue.state == IssueState::Closed {
         let mut updated = Issue::clone(&issue);
-        crate::reopen(&cx.tx, cx.git, &mut updated).map_err(|e| {
+        crate::reopen(&cx.tx, cx.git, cx.actor, &mut updated).map_err(|e| {
             if e.status == 422 {
                 GqlError::new(ErrorType::Unprocessable, "Could not open the pull request.")
             } else {
@@ -385,6 +386,12 @@ fn reopen(cx: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, GqlError> {
             change::sender(cx.actor)?,
             crate::timeline::via_app(cx.actor),
         )?;
+        issue = cx
+            .tx
+            .table::<Issues>()
+            .get(issue.id)
+            .ok_or_else(ApiError::not_found)?
+            .clone();
     }
     Ok(Resolved::Object {
         type_name: "ReopenPullRequestPayload",

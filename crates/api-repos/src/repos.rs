@@ -16,11 +16,10 @@ use crate::METADATA;
 
 const ORG_METADATA: Requirement = Requirement {
     any_of: &[Grant::read("metadata")],
+    all_of: &[],
     scope: Scope::Org,
     scopes: &[],
 };
-
-const MAX_FORK_DEPTH: usize = 32;
 
 pub(crate) fn register(r: &mut Registrar<'_>) {
     r.rest.handle("repos/get", METADATA, get);
@@ -83,28 +82,26 @@ fn permissions(tx: &Tx, actor: &Actor, r: &Repo) -> Option<RepoPermissions> {
     Some(RepoPermissions::of(role))
 }
 
-fn render_by_id(tx: &Tx, urls: &Urls, actor: &Actor, id: i64) -> Result<Repository, ApiError> {
+fn ancestor(tx: &Tx, urls: &Urls, actor: &Actor, id: i64) -> Result<Option<Repository>, ApiError> {
     let r = tx
         .table::<Repos>()
         .get(id)
         .ok_or_else(|| ApiError::internal("a fork's parent is missing"))?;
-    Ok(render(tx, urls, actor, r, crate::owner(tx, r)?))
+    if !hubdouble_auth::can_see(tx, actor, r) || hubdouble_auth::require_sso(tx, actor, r).is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(render(tx, urls, actor, r, crate::owner(tx, r)?)))
 }
 
 fn full(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo) -> Result<FullRepository, ApiError> {
     let owner = crate::owner(tx, r)?;
     let repos = tx.table::<Repos>();
-    let mut root = r;
-    for _ in 0..MAX_FORK_DEPTH {
-        match root.fork_of.and_then(|p| repos.get(p)) {
-            Some(p) => root = p,
-            None => break,
-        }
-    }
+    let root = repos.root(r.id);
     let network = count(
         repos
             .iter()
-            .filter(|f| in_network(repos, f, root.id))
+            .filter(|f| f.fork_of.is_some() && repos.root(f.id) == root)
             .count(),
     );
     Ok(FullRepository {
@@ -115,24 +112,14 @@ fn full(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo) -> Result<FullRepository,
             .then(|| SimpleUser::new(urls, owner)),
         parent: r
             .fork_of
-            .map(|p| render_by_id(tx, urls, actor, p))
-            .transpose()?,
-        source: (root.id != r.id)
-            .then(|| render_by_id(tx, urls, actor, root.id))
-            .transpose()?,
+            .map(|p| ancestor(tx, urls, actor, p))
+            .transpose()?
+            .flatten(),
+        source: (root != r.id)
+            .then(|| ancestor(tx, urls, actor, root))
+            .transpose()?
+            .flatten(),
     })
-}
-
-fn in_network(repos: &Repos, r: &Repo, root: i64) -> bool {
-    let mut current = r.fork_of;
-    for _ in 0..MAX_FORK_DEPTH {
-        match current {
-            Some(id) if id == root => return true,
-            Some(id) => current = repos.get(id).and_then(|p| p.fork_of),
-            None => return false,
-        }
-    }
-    false
 }
 
 fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

@@ -432,6 +432,35 @@ async fn server_with_classic_tokens(plain: &str, scoped: &str) -> TestServer {
 }
 
 #[tokio::test]
+async fn update_refs_without_the_workflow_scope_cannot_add_one_workflow_file_on_two_branches() {
+    // Given a commit off main that adds .github/workflows/x.yml, which no branch holds
+    let (plain, scoped) = classic_tokens();
+    let server = server_with_classic_tokens(&plain, &scoped).await;
+    let client = GoGithub::new(&server).with_token(&plain);
+    let main = branch_sha(&client, "main").await;
+    let workflow = detached_commit(&client, &main, ".github/workflows/x.yml").await;
+    let zero = "0".repeat(40);
+    let repo = client.get("repos/acme/public").await.json();
+    let input = json!({"input": {"repositoryId": repo["node_id"], "refUpdates": [
+        {"name": "refs/heads/one", "beforeOid": zero, "afterOid": workflow},
+        {"name": "refs/heads/two", "beforeOid": zero, "afterOid": workflow}
+    ]}});
+    // When a token without the scope creates two branches at it in one updateRefs call
+    let denied = Graphql::new(client.clone())
+        .query(UPDATE_REFS, &input)
+        .await
+        .json();
+    // Then neither branch held the file before the call, so GitHub refuses it and writes
+    // neither branch
+    assert_eq!(denied["data"]["updateRefs"], Value::Null, "{denied}");
+    assert_eq!(denied["errors"][0]["type"], "UNPROCESSABLE", "{denied}");
+    for branch in ["one", "two"] {
+        let read = client.get(&format!("{GIT}/ref/heads/{branch}")).await;
+        assert_eq!(read.status, StatusCode::NOT_FOUND, "{branch}");
+    }
+}
+
+#[tokio::test]
 async fn a_merge_without_the_workflow_scope_cannot_make_a_new_workflow_file() {
     // Given a commit off main that adds .github/workflows/x.yml, which no branch holds, and a
     // main one plain commit ahead

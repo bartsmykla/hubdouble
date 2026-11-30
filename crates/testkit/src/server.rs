@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::Method;
 use hubdouble_admin::Registrar;
@@ -16,7 +17,7 @@ use tokio::sync::oneshot;
 use crate::client::{Answer, send};
 use crate::coverage::Recorder;
 use crate::fixture;
-use crate::receiver::Receiver;
+use crate::receiver::{Delivery, Receiver};
 
 /// The admin token every test server uses.
 pub const ADMIN_TOKEN: &str = "hubdouble-test-admin";
@@ -31,7 +32,7 @@ pub struct Builder {
 }
 
 impl Builder {
-    /// Replaces the phase 0 frame (`hubdouble_admin::register`) with `f`, which then registers
+    /// Replaces the admin frame (`hubdouble_admin::register`) with `f`, which then registers
     /// the admin frame itself, as `hubdouble_api::register_all` does for the whole server.
     #[must_use]
     pub fn frame(mut self, f: fn(&mut Registrar<'_>)) -> Builder {
@@ -47,7 +48,7 @@ impl Builder {
         self
     }
 
-    /// Adds a registration after the phase 0 frame: the track under test or a stand-in from
+    /// Adds a registration after the admin frame: the API crate under test or a stand-in from
     /// [`crate::standins`]. They run in the order added.
     #[must_use]
     pub fn register(mut self, f: fn(&mut Registrar<'_>)) -> Builder {
@@ -113,6 +114,7 @@ impl Builder {
             base_url: base.clone(),
             admin_token: ADMIN_TOKEN.to_owned(),
             seed: Some(seed),
+            webhook_timeout: Duration::MAX,
             ..Config::default()
         };
         let clock = Arc::new(ManualClock::new(Timestamp::SEED));
@@ -223,6 +225,21 @@ impl TestServer {
             request = request.json(body);
         }
         send(request).await
+    }
+
+    /// Drains the webhook queue and returns every delivery received, in the order the deliveries
+    /// were queued, as [`crate::Receiver::received`] orders them: a delivery not in the delivery
+    /// log comes last. Parallel workers deliver in any order, and GitHub promises no arrival
+    /// order.
+    ///
+    /// # Panics
+    ///
+    /// When the drain fails, a delivery differs from GitHub's docs, or the delivery log cannot be
+    /// read.
+    pub async fn deliveries_in_queue_order(&self) -> Vec<Delivery> {
+        let drained = self.admin(Method::POST, "hooks/drain", None).await;
+        assert_eq!(drained.status, http::StatusCode::NO_CONTENT);
+        self.receiver.received().await
     }
 }
 

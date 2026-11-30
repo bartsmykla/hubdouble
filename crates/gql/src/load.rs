@@ -22,9 +22,9 @@ pub(crate) fn load(cx: &Ctx<'_>, t: Target<'_>) -> Result<Resolved, GqlError> {
                 .ok_or_else(not_found)?
                 .id;
             let repo = cx.tx.table::<Repos>().by_name(owner_id, name);
-            visible(cx, repo).ok_or_else(not_found)
+            visible(cx, repo)?.ok_or_else(not_found)
         }
-        Target::RepoId(id) => visible(cx, cx.tx.table::<Repos>().get(id)).ok_or_else(|| {
+        Target::RepoId(id) => visible(cx, cx.tx.table::<Repos>().get(id))?.ok_or_else(|| {
             GqlError::new(
                 ErrorType::NotFound,
                 format!("Could not resolve to a Repository with the id of '{id}'."),
@@ -46,12 +46,15 @@ pub(crate) fn load(cx: &Ctx<'_>, t: Target<'_>) -> Result<Resolved, GqlError> {
     }
 }
 
-fn visible(cx: &Ctx<'_>, repo: Option<&Arc<Repo>>) -> Option<Resolved> {
-    let repo = repo.filter(|r| hubdouble_auth::can_see(cx.tx, cx.actor, r))?;
-    Some(Resolved::Object {
+fn visible(cx: &Ctx<'_>, repo: Option<&Arc<Repo>>) -> Result<Option<Resolved>, GqlError> {
+    let Some(repo) = repo.filter(|r| hubdouble_auth::can_see(cx.tx, cx.actor, r)) else {
+        return Ok(None);
+    };
+    hubdouble_auth::require_sso(cx.tx, cx.actor, repo)?;
+    Ok(Some(Resolved::Object {
         type_name: "Repository",
         value: repo.clone(),
-    })
+    }))
 }
 
 fn object(type_name: &'static str, a: &Arc<Account>) -> Resolved {

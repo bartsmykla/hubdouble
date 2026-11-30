@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use http::{StatusCode, header::LINK};
-use hubdouble_auth::{Actor, INSTALLATION_TOKEN_TTL, NarrowRequest, narrow};
+use hubdouble_auth::{Actor, INSTALLATION_TOKEN_TTL, NarrowRequest, installation_selects, narrow};
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, Installation, Repo, RepositorySelection, Requirement,
     Scope, Token, TokenKind,
@@ -18,6 +18,7 @@ use crate::{APP, app};
 const INSTALLATION: Requirement = Requirement {
     scope: Scope::Installation,
     any_of: &[],
+    all_of: &[],
     scopes: &[],
 };
 
@@ -99,7 +100,7 @@ fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .tx()
         .table::<Installations>()
         .of(app.id, repo.owner_id)
-        .filter(|i| covers(i, repo))
+        .filter(|i| installation_selects(i, repo))
         .ok_or_else(ApiError::not_found)?;
     Reply::json(&render(ctx.tx(), ctx.urls(), installation)?)
 }
@@ -253,13 +254,7 @@ pub(crate) fn repos<'a>(
     narrowed
         .chain(all.into_iter().flatten())
         .map(AsRef::as_ref)
-        .filter(move |repo| covers(installation, repo))
-}
-
-fn covers(installation: &Installation, repo: &Repo) -> bool {
-    installation.account_id == repo.owner_id
-        && (installation.repository_selection == RepositorySelection::All
-            || installation.repo_ids.contains(&repo.id))
+        .filter(move |repo| installation_selects(installation, repo))
 }
 
 fn selection(installation: &Installation, ids: Option<&[i64]>) -> RepositorySelection {

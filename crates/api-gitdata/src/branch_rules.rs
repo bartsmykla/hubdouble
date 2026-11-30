@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use hubdouble_admin::ruleset_repository;
 use hubdouble_auth::{Actor, ruleset_bypass};
-use hubdouble_git::{Commit, Git, GitError, ObjectData, ObjectId, SignatureState};
+use hubdouble_git::{Commit, Git, GitError, ObjectData, ObjectId, Ref, SignatureState};
 use hubdouble_model::{ApiError, Conclusion, Repo, Rule, Ruleset, RunStatus, StatusState, glob};
 use hubdouble_store::{Apps, CheckRuns, CheckSuites, Repos, Rulesets, Statuses, Tx};
 use serde_json::Value;
@@ -82,6 +82,44 @@ pub enum Via {
         test_merge: Option<ObjectId>,
         method: MergeMethod,
     },
+}
+
+/// The refs that held commits before a write, as git's receive-pack sees them: a commit that
+/// one of them reaches is already in the repository, so the write adds none of it.
+#[derive(Debug, Clone, Copy)]
+pub enum Before<'a> {
+    /// The refs as they are now, for a call that writes one ref, checked before or after
+    /// that ref moves.
+    Now,
+    /// The refs as a call that writes several refs found them before its first write.
+    Snapshot(&'a [Ref]),
+}
+
+impl Before<'_> {
+    /// The tips of the refs under `prefixes`, leaving out `written`.
+    pub(crate) fn tips(
+        self,
+        tx: &Tx,
+        git: &Git,
+        repo: i64,
+        prefixes: &[&str],
+        written: &str,
+    ) -> Vec<ObjectId> {
+        let kept = |r: &Ref| r.name != written;
+        match self {
+            Before::Now => prefixes
+                .iter()
+                .flat_map(|prefix| git.refs(tx, repo, prefix))
+                .filter(kept)
+                .map(|r| r.target)
+                .collect(),
+            Before::Snapshot(refs) => refs
+                .iter()
+                .filter(|r| kept(r) && prefixes.iter().any(|p| r.name.starts_with(p)))
+                .map(|r| r.target)
+                .collect(),
+        }
+    }
 }
 
 impl Via {
@@ -345,7 +383,8 @@ fn run_passes(status: RunStatus, conclusion: Option<Conclusion>) -> bool {
 
 /// The rules that a write of `branch` from `old` to `new` breaks, as GitHub words each
 /// violation, in rule order. `None` for `old` creates the branch and `None` for `new` deletes
-/// it. Rulesets that the actor may bypass for this write do not count.
+/// it. Rulesets that the actor may bypass for this write do not count. A new branch adds the
+/// commits that no other branch of `before` reaches.
 ///
 /// # Errors
 ///
@@ -354,7 +393,7 @@ pub fn violations(
     tx: &Tx,
     git: &Git,
     actor: &Actor,
-    repo: &Repo,
+    (repo, before): (&Repo, Before<'_>),
     branch: &str,
     (old, new): (Option<ObjectId>, Option<ObjectId>),
     via: Via,
@@ -387,7 +426,9 @@ pub fn violations(
             },
             "required_linear_history" | "required_signatures" => {
                 let own = format!("refs/heads/{branch}");
-                let commits = cached(&mut added, || introduced(tx, git, repo, &own, old, new))?;
+                let commits = cached(&mut added, || {
+                    introduced(tx, git, (repo, before), &own, old, new)
+                })?;
                 history_violation(git, rule, commits)
             }
             "required_status_checks" if !checked => {
@@ -439,7 +480,8 @@ fn history_violation(
 }
 
 /// The rules that a write of the tag `tag` from `old` to `new` breaks, as GitHub words each
-/// violation, in rule order, from the active tag rulesets that the actor does not bypass.
+/// violation, in rule order, from the active tag rulesets that the actor does not bypass. A
+/// new tag adds the commits that no branch of `before` reaches.
 ///
 /// # Errors
 ///
@@ -448,7 +490,7 @@ pub fn tag_violations(
     tx: &Tx,
     git: &Git,
     actor: &Actor,
-    repo: &Repo,
+    (repo, before): (&Repo, Before<'_>),
     tag: &str,
     (old, new): (Option<ObjectId>, Option<ObjectId>),
 ) -> Result<Vec<String>, ApiError> {
@@ -486,7 +528,7 @@ pub fn tag_violations(
             "required_linear_history" | "required_signatures" => match new_commit {
                 Some(n) => {
                     let commits = cached(&mut added, || {
-                        introduced(tx, git, repo, &own, old_commit.flatten(), n)
+                        introduced(tx, git, (repo, before), &own, old_commit.flatten(), n)
                     })?;
                     history_violation(git, rule, commits)
                 }
@@ -507,18 +549,11 @@ fn commit_of(tx: &Tx, git: &Git, repo: &Repo, id: ObjectId) -> Result<Option<Obj
     }
 }
 
-/// The last available ancestor in a repository's fork network.
+/// The root of a repository's fork network.
 #[must_use]
 pub fn fork_root<'t>(tx: &'t Tx, repo: &'t Repo) -> &'t Repo {
     let repos = tx.table::<Repos>();
-    let mut root = repo;
-    for _ in 0..repos.len() {
-        match root.fork_of.and_then(|id| repos.get(id)) {
-            Some(parent) => root = parent,
-            None => break,
-        }
-    }
-    root
+    repos.get(repos.root(repo.id)).map_or(repo, Arc::as_ref)
 }
 
 fn strings<'r>(rule: &'r Rule, key: &str) -> Vec<&'r str> {
@@ -539,7 +574,8 @@ fn has_extension(path: &str, extension: &str) -> bool {
 /// The push rules that a write of the ref `name` to `new` breaks, from the active push
 /// rulesets of the repository and of the root of its fork network, which the actor does not
 /// bypass on that root: restricted file paths, file path lengths, file extensions and file
-/// sizes, over the files that each commit the write adds to the repository writes.
+/// sizes, over the files that each commit the write adds to the repository writes. A new ref
+/// adds the commits that no other branch or tag of `before` reaches.
 ///
 /// # Errors
 ///
@@ -548,7 +584,7 @@ pub fn push_violations(
     tx: &Tx,
     git: &Git,
     actor: &Actor,
-    repo: &Repo,
+    (repo, before): (&Repo, Before<'_>),
     name: &str,
     (old, new): (Option<ObjectId>, Option<ObjectId>),
 ) -> Result<Vec<String>, ApiError> {
@@ -568,15 +604,10 @@ pub fn push_violations(
     if rules.is_empty() {
         return Ok(Vec::new());
     }
-    let mut others: Vec<ObjectId> = old.into_iter().collect();
-    for prefix in ["refs/heads/", "refs/tags/"] {
-        others.extend(
-            git.refs(tx, repo.id, prefix)
-                .into_iter()
-                .filter(|r| r.name != name)
-                .map(|r| r.target),
-        );
-    }
+    let others: Vec<ObjectId> = match old {
+        Some(old) => vec![old],
+        None => before.tips(tx, git, repo.id, &["refs/heads/", "refs/tags/"], name),
+    };
     let mut files: Vec<(String, ObjectId)> = Vec::new();
     for (_, commit) in git.exclusive_commits(tx, repo.id, new, &others)? {
         files.extend(git.written_files(tx, repo.id, &commit)?);
@@ -655,19 +686,14 @@ fn cached(
 fn introduced(
     tx: &Tx,
     git: &Git,
-    repo: &Repo,
+    (repo, before): (&Repo, Before<'_>),
     own: &str,
     old: Option<ObjectId>,
     new: ObjectId,
 ) -> Result<Added, ApiError> {
     let others: Vec<ObjectId> = match old {
         Some(old) => vec![old],
-        None => git
-            .refs(tx, repo.id, "refs/heads/")
-            .into_iter()
-            .filter(|r| r.name != own)
-            .map(|r| r.target)
-            .collect(),
+        None => before.tips(tx, git, repo.id, &["refs/heads/"], own),
     };
     Ok(git.exclusive_commits(tx, repo.id, new, &others)?)
 }
@@ -704,6 +730,7 @@ pub(crate) struct Guard<'a> {
     pub(crate) git: &'a Git,
     pub(crate) actor: &'a Actor,
     pub(crate) repo: &'a Repo,
+    pub(crate) before: Before<'a>,
 }
 
 impl Guard<'_> {
@@ -714,17 +741,18 @@ impl Guard<'_> {
         via: Via,
     ) -> Result<Vec<String>, ApiError> {
         let (tx, git, actor, repo) = (self.tx, self.git, self.actor, self.repo);
+        let state = (repo, self.before);
         let mut out = if let Some(branch) = name.strip_prefix("refs/heads/") {
             if moves.1.is_none() && branch == repo.default_branch {
                 return Err(ApiError::unprocessable(DEFAULT_BRANCH));
             }
-            violations(tx, git, actor, repo, branch, moves, via)?
+            violations(tx, git, actor, state, branch, moves, via)?
         } else if let Some(tag) = name.strip_prefix("refs/tags/") {
-            tag_violations(tx, git, actor, repo, tag, moves)?
+            tag_violations(tx, git, actor, state, tag, moves)?
         } else {
-            return Ok(Vec::new());
+            Vec::new()
         };
-        for v in push_violations(tx, git, actor, repo, name, moves)? {
+        for v in push_violations(tx, git, actor, state, name, moves)? {
             push_unique(&mut out, Some(v));
         }
         Ok(out)

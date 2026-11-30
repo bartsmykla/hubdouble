@@ -273,6 +273,140 @@ fn the_seed_kinds_build_accounts_orgs_repos_apps_installations_and_tokens() {
 }
 
 #[test]
+fn no_account_takes_the_id_or_login_of_the_ghost_user() {
+    for taken in [
+        json!({"kind": "user", "login": "ghost"}),
+        json!({"kind": "user", "login": "Ghost"}),
+        json!({"kind": "user", "id": 10137, "login": "casper"}),
+        json!({"kind": "org", "id": 10137, "login": "spooks"}),
+    ] {
+        // Given
+        let w = world();
+        // When
+        let e = w.seed(vec![taken.clone()]).unwrap_err();
+        // Then
+        assert_eq!(e.status, 422, "{taken}");
+    }
+
+    // Given
+    let w = world();
+    // When
+    w.seed(vec![
+        json!({"kind": "user", "id": 10136, "login": "alice"}),
+        json!({"kind": "user", "login": "bob"}),
+    ])
+    .unwrap();
+    // Then
+    w.store
+        .view(|tx| {
+            assert_eq!(tx.table::<Accounts>().by_login("bob").unwrap().id, 10138);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn an_app_takes_only_a_positive_id() {
+    let org = json!({"kind": "org", "id": 962_416, "login": "acme"});
+    for id in [0, -1] {
+        // Given
+        let w = world();
+        // When
+        let e = w
+            .seed(vec![
+                org.clone(),
+                json!({"kind": "app", "id": id, "slug": "ci", "owner": "acme", "public_key": KEY}),
+            ])
+            .unwrap_err();
+        // Then
+        assert_eq!(e.status, 422, "{id}");
+    }
+
+    // Given
+    let w = world();
+    // When
+    w.seed(vec![
+        org,
+        json!({"kind": "app", "id": 1, "slug": "ci", "owner": "acme", "public_key": KEY}),
+    ])
+    .unwrap();
+    // Then
+    w.store
+        .view(|tx| {
+            assert!(tx.table::<Apps>().get(1).is_some());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_seed_id_that_leaves_no_next_id_is_refused_and_changes_nothing() {
+    let org = json!({"kind": "org", "id": 962_416, "login": "acme"});
+    let entries = [
+        (
+            "id",
+            json!({"kind": "user", "id": i64::MAX, "login": "dave"}),
+        ),
+        (
+            "bot_id",
+            json!({"kind": "app", "slug": "ci", "owner": "acme", "bot_id": i64::MAX,
+                   "public_key": KEY}),
+        ),
+    ];
+    for (field, entry) in entries {
+        // Given
+        let w = world();
+        // When
+        let e = w.seed(vec![org.clone(), entry]).unwrap_err();
+        // Then
+        assert_eq!(e.status, 422, "{field}");
+        assert_eq!(e.errors[0].field, field);
+        assert_eq!(e.errors[0].code, "invalid");
+        w.store
+            .view(|tx| {
+                assert!(tx.table::<Accounts>().is_empty());
+                assert_eq!(tx.table::<Counters>().current(Sequence::Id), 0);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_seed_id_below_one_is_refused_and_changes_nothing() {
+    let org = json!({"kind": "org", "id": 962_416, "login": "acme"});
+    let entries = [
+        ("id", json!({"kind": "user", "id": 0, "login": "dave"})),
+        ("id", json!({"kind": "user", "id": -1, "login": "dave"})),
+        (
+            "id",
+            json!({"kind": "repository", "id": -1, "owner": "acme", "name": "r"}),
+        ),
+        (
+            "bot_id",
+            json!({"kind": "app", "slug": "ci", "owner": "acme", "bot_id": 0,
+                   "public_key": KEY}),
+        ),
+    ];
+    for (field, entry) in entries {
+        // Given
+        let w = world();
+        // When
+        let e = w.seed(vec![org.clone(), entry.clone()]).unwrap_err();
+        // Then
+        assert_eq!(e.status, 422, "{entry}");
+        assert_eq!(e.errors[0].field, field, "{entry}");
+        assert_eq!(e.errors[0].code, "invalid", "{entry}");
+        w.store
+            .view(|tx| {
+                assert!(tx.table::<Accounts>().is_empty());
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn a_failing_entry_changes_nothing_and_names_its_position() {
     // Given
     let w = world();
@@ -462,6 +596,33 @@ fn services(w: World, seed: Option<std::path::PathBuf>) -> (Admin, Services) {
 }
 
 #[tokio::test]
+async fn a_seed_that_runs_out_of_ids_is_an_error_and_changes_nothing() {
+    // Given a seed user that takes the ID below the top and whose two tokens need two more IDs
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("seed.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            "- kind: user\n  id: {}\n  login: dave\n  tokens: [{{}}, {{}}]\n",
+            i64::MAX - 1
+        ),
+    )
+    .unwrap();
+    let (admin, s) = services(world(), Some(path));
+    // When
+    let e = admin.load_seed(&s, &|_| None).unwrap_err();
+    // Then
+    assert_eq!(e.status, 500);
+    s.store
+        .view(|tx| {
+            assert!(tx.table::<Accounts>().is_empty());
+            assert_eq!(tx.table::<Counters>().current(Sequence::Id), 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
 async fn reset_restores_the_seed_but_sequences_and_seeded_tokens_carry_on() {
     // Given
     let dir = tempfile::TempDir::new().unwrap();
@@ -512,6 +673,36 @@ async fn reset_restores_the_seed_but_sequences_and_seeded_tokens_carry_on() {
             );
             assert!(tokens.by_value("ghp_gone").is_none());
             assert!(tx.table::<Counters>().current(Sequence::Id) > before + 2);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_seed_that_uses_the_last_id_keeps_its_tokens_over_a_reset() {
+    // Given a seed whose given ID is one below the top and whose token takes the top ID
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("seed.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            "- kind: user\n  id: {}\n  login: alice\n  tokens: [{{token: ghp_seeded}}]\n",
+            i64::MAX - 1
+        ),
+    )
+    .unwrap();
+    let (admin, s) = services(world(), Some(path));
+    admin.load_seed(&s, &|_| None).unwrap();
+    // When
+    admin.reset_state(&s).await.unwrap();
+    // Then
+    s.store
+        .view(|tx| {
+            let counters = tx.table::<Counters>();
+            assert_eq!(counters.current(Sequence::Id), i64::MAX);
+            assert!(counters.is_seeded(i64::MAX - 1));
+            assert!(counters.is_seeded(i64::MAX));
+            assert!(tx.table::<Tokens>().by_value("ghp_seeded").is_some());
             Ok(())
         })
         .unwrap();

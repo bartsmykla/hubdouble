@@ -1,6 +1,6 @@
 [package]
 name = "hubdouble-api-issues"
-description = "T7: Issues and comments"
+description = "Issues and comments"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -26,6 +26,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 criterion.workspace = true
 
 [[bench]]

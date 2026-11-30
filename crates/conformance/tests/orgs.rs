@@ -5,7 +5,7 @@ use http::{Method, StatusCode};
 use hubdouble_admin::Registrar;
 use hubdouble_gql::{Args, Ctx, GqlError, Obj, Resolved};
 use hubdouble_model::{Access, Account, Repo, Timestamp, Token, TokenKind};
-use hubdouble_store::Tokens;
+use hubdouble_store::{Counters, Sequence, Tokens};
 use hubdouble_testkit::{
     Answer, Builder, GoGithub, Graphql, TestServer, fixture, standins, validate,
 };
@@ -18,6 +18,11 @@ const TEAM_REPO_MEDIA: &str = "application/vnd.github.v3.repository+json";
 const MEMBERS_TOKEN: &str = "ghs_members_conformance";
 const METADATA_TOKEN: &str = "ghs_metadata_conformance";
 const ORG_ONLY: &str = "ghp_org_only_conformance";
+const OTHER_APP_USER: &str = "ghu_bob_of_an_app_outside_acme";
+const ACME_APP_USER: &str = "ghu_bob_of_the_app_on_acme";
+const OTHER_ORG_INSTALLATION: &str = "ghs_installation_of_acme_sso";
+const OTHER_APP_ID: i64 = 4101;
+const OTHER_INSTALLATION_ID: i64 = 5101;
 const ROOT: i64 = 6001;
 const CHILD: i64 = 6002;
 const SECRET: i64 = 6003;
@@ -226,6 +231,131 @@ async fn organization_membership_redirect_ends_at_public_membership() {
 }
 
 #[tokio::test]
+async fn the_public_membership_check_by_org_id_runs_as_its_own_operation() {
+    // Given alice, a public member of acme, and the check of her membership by acme's ID
+    let server = start(setup().entry(json!({
+        "kind": "org_membership", "org": "acme", "login": "alice", "public": true,
+    })))
+    .await;
+    let anonymous = GoGithub::new(&server);
+    let by_id = format!("organizations/{}/public_members/alice", fixture::ORG_ID);
+
+    // When the check runs, then again under a fault on the by-ID operation
+    assert_status(&anonymous, &by_id, 204).await;
+    let fault = server
+        .admin(
+            Method::POST,
+            "faults",
+            Some(&json!({
+                "operation": "orgs/check-public-membership-for-user-by-id",
+                "status": 404,
+                "body": {
+                    "message": "Not Found",
+                    "documentation_url": "https://docs.github.com/rest",
+                    "status": "404",
+                },
+            })),
+        )
+        .await;
+    assert_eq!(fault.status, StatusCode::CREATED);
+    let faulted = anonymous.get(&by_id).await;
+    let log = server.admin(Method::GET, "log", None).await.json();
+
+    // Then the request log names the by-ID operation and its fault answers
+    let operations: Vec<&Value> = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["path"] == json!(format!("/{by_id}")))
+        .map(|e| &e["operation_id"])
+        .collect();
+    assert_eq!(
+        operations,
+        [&json!("orgs/check-public-membership-for-user-by-id"); 2]
+    );
+    assert_eq!(faulted.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_public_membership_check_by_org_id_takes_only_digits_as_the_id() {
+    // Given alice, a public member of acme, on a server that also serves repositories by ID
+    let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for entry in fixture::seed() {
+        builder = builder.entry(entry);
+    }
+    let server = builder
+        .entry(json!({
+            "kind": "org_membership", "org": "acme", "login": "alice", "public": true,
+        }))
+        .start()
+        .await;
+    let anonymous = GoGithub::new(&server);
+    let org_id = fixture::ORG_ID;
+    let repo_id = fixture::PUBLIC_REPO_ID;
+
+    // When the checks name acme's ID with digits, with percent-encoded digits and with a sign,
+    // and the bare repository by-ID route is read with a sign
+    let digits = [
+        format!("organizations/{org_id}/public_members/alice"),
+        format!("organizations/%3{org_id}/public_members/alice"),
+    ];
+    let signed = [
+        format!("organizations/+{org_id}/public_members/alice"),
+        format!("organizations/%2B{org_id}/public_members/alice"),
+    ];
+
+    // Then only the digits find acme, as on api.github.com, and the repository route takes the sign
+    for path in &digits {
+        assert_status(&anonymous, path, 204).await;
+    }
+    for path in &signed {
+        assert_status(&anonymous, path, 404).await;
+    }
+    assert_status(&anonymous, &format!("repositories/+{repo_id}"), 200).await;
+}
+
+#[tokio::test]
+async fn an_admin_membership_create_ignores_its_ids_and_leaves_the_id_sequence() {
+    // Given the fixture
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .start()
+        .await;
+    let sequence = || {
+        server
+            .server
+            .services()
+            .store
+            .view(|tx| Ok(tx.table::<Counters>().current(Sequence::Id)))
+            .unwrap()
+    };
+    let before = sequence();
+
+    // When memberships are created with IDs below the sequence and IDs far above it
+    let low = server
+        .admin(
+            Method::POST,
+            "org_membership",
+            Some(&json!({"org": "acme", "login": "carol", "id": 1, "bot_id": 1})),
+        )
+        .await;
+    let far = before + 1_000_000;
+    let high = server
+        .admin(
+            Method::POST,
+            "org_membership",
+            Some(&json!({"org": "acme", "login": "bob", "id": far, "bot_id": far})),
+        )
+        .await;
+
+    // Then both are created and the sequence moves only by the membership rows it allocates
+    assert_eq!(low.status, StatusCode::CREATED);
+    assert_eq!(high.status, StatusCode::CREATED);
+    assert!(sequence() <= before + 2, "{before} -> {}", sequence());
+}
+
+#[tokio::test]
 async fn team_reads_need_a_signed_in_member_of_the_org() {
     // Given an anonymous caller and carol, who is not a member of acme
     let server = start(setup()).await;
@@ -263,6 +393,176 @@ async fn team_reads_need_a_signed_in_member_of_the_org() {
     for path in &team_reads {
         assert_status(&carol, path, 404).await;
     }
+}
+
+async fn with_other_org_app() -> TestServer {
+    let server = start(
+        setup()
+            .entry(json!({
+                "kind": "app", "id": OTHER_APP_ID, "slug": "other-org-app", "name": "Other Org App",
+                "owner": fixture::SSO_ORG, "public_key": fixture::APP_PUBLIC_KEY,
+                "permissions": {"members": "read", "metadata": "read"}, "events": [],
+            }))
+            .entry(json!({
+                "kind": "installation", "id": OTHER_INSTALLATION_ID, "app": "other-org-app",
+                "account": fixture::SSO_ORG,
+                "permissions": {"members": "read", "metadata": "read"},
+            })),
+    )
+    .await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            for (token, kind, user_id, app_id, installation_id) in [
+                (
+                    OTHER_APP_USER,
+                    TokenKind::User,
+                    Some(fixture::BOB_ID),
+                    OTHER_APP_ID,
+                    None,
+                ),
+                (
+                    ACME_APP_USER,
+                    TokenKind::User,
+                    Some(fixture::BOB_ID),
+                    fixture::APP_ID,
+                    None,
+                ),
+                (
+                    OTHER_ORG_INSTALLATION,
+                    TokenKind::Installation,
+                    None,
+                    OTHER_APP_ID,
+                    Some(OTHER_INSTALLATION_ID),
+                ),
+            ] {
+                let id = tx.next_id();
+                tx.table_mut::<Tokens>().insert(Token {
+                    id,
+                    token: token.into(),
+                    kind,
+                    user_id,
+                    app_id: Some(app_id),
+                    installation_id,
+                    repo_ids: None,
+                    permissions: BTreeMap::new(),
+                    scopes: Vec::new(),
+                    expires_at: None,
+                    revoked: false,
+                    owner_seeded: true,
+                    created_at: Timestamp::SEED,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    server
+}
+
+#[tokio::test]
+async fn team_reads_refuse_a_user_token_of_an_app_not_installed_on_the_org() {
+    // Given bob, a member of acme, with a user token of an App installed only on acme-sso and
+    // one of the App installed on acme with members=read
+    let server = with_other_org_app().await;
+    let outside = GoGithub::enterprise(&server).with_token(OTHER_APP_USER);
+    let inside = GoGithub::enterprise(&server).with_token(ACME_APP_USER);
+    let team_reads = [
+        TEAM_PATH.to_owned(),
+        format!("{TEAM_PATH}/child"),
+        format!("{TEAM_PATH}/child/memberships/bob"),
+        TEAM_REPO.to_owned(),
+    ];
+
+    for path in &team_reads {
+        // When each token reads acme's teams, a team, a membership and a team repository
+        let refused = assert_status(&outside, path, 403).await;
+
+        // Then GitHub refuses the App without access to acme and names members=read, which
+        // rest-permissions.tsv marks public_read=no, and serves the App installed on acme
+        assert!(
+            refused
+                .header("x-accepted-github-permissions")
+                .contains("members=read"),
+            "{path}"
+        );
+        assert!(inside.get(path).await.status.is_success(), "{path}");
+    }
+
+    // And the membership check treats the App without access to acme as an outsider, which
+    // GitHub sends to the public membership check, and answers the App on acme directly
+    let redirect = assert_status(&outside, "orgs/acme/members/bob", 302).await;
+    assert!(redirect.header("location").ends_with(&format!(
+        "organizations/{}/public_members/bob",
+        fixture::ORG_ID
+    )));
+    assert_status(&inside, "orgs/acme/members/bob", 204).await;
+}
+
+#[tokio::test]
+async fn graphql_team_and_collaborator_reads_refuse_an_app_without_access_to_the_org() {
+    // Given bob, a member of acme and a maintainer of acme/public, with a user token of an App
+    // installed only on acme-sso and one of the App installed on acme, and an installation
+    // of acme-sso
+    let server = with_other_org_app().await;
+    let inside = Graphql::new(GoGithub::enterprise(&server).with_token(ACME_APP_USER));
+    let outside = Graphql::new(GoGithub::enterprise(&server).with_token(OTHER_APP_USER));
+    let installation =
+        Graphql::new(GoGithub::enterprise(&server).with_token(OTHER_ORG_INSTALLATION));
+    let teams = r#"query { organization(login: "acme") { teams(first: 10) { nodes { id } } } }"#;
+    let collaborators = r#"query { repository(owner: "acme", name: "public") { collaborators(first: 1) { edges { node { login } } } } }"#;
+    let listed = inside.query(teams, &json!({})).await.json();
+    let team_id = listed["data"]["organization"]["teams"]["nodes"][0]["id"].clone();
+    assert!(team_id.is_string(), "{listed}");
+    let node = "query($id: ID!) { node(id: $id) { ... on Team { id } } }";
+
+    // When the App without access to acme reads acme's teams, a team node and the
+    // collaborators, and the installation of acme-sso reads acme's teams
+    let answers = [
+        outside.query(teams, &json!({})).await.json(),
+        outside.query(node, &json!({"id": team_id})).await.json(),
+        outside.query(collaborators, &json!({})).await.json(),
+        installation.query(teams, &json!({})).await.json(),
+    ];
+
+    // Then GitHub refuses each, as rest-permissions.tsv marks teams/list,
+    // teams/get-by-name and repos/list-collaborators public_read=no
+    for answer in &answers {
+        assert_eq!(answer["errors"][0]["type"], "FORBIDDEN", "{answer}");
+    }
+    let inside_collaborators = inside.query(collaborators, &json!({})).await.json();
+    assert!(
+        inside_collaborators.get("errors").is_none(),
+        "{inside_collaborators}"
+    );
+}
+
+#[tokio::test]
+async fn collaborator_permissions_refuse_an_installation_on_another_org() {
+    // Given an installation of acme-sso, which does not cover the public acme/public
+    let server = with_other_org_app().await;
+    let installation = GoGithub::enterprise(&server).with_token(OTHER_ORG_INSTALLATION);
+    let query = r#"query { repository(owner: "acme", name: "public") { collaborators(first: 1) { edges { permission node { login } } } } }"#;
+
+    // When it reads a collaborator permission through REST and GraphQL
+    let rest = assert_status(&installation, BOB_PERMISSION, 403).await;
+    let graphql = Graphql::new(installation)
+        .query(query, &json!({}))
+        .await
+        .json();
+
+    // Then REST refuses it, as rest-permissions.tsv marks the read public_read=no, and GraphQL
+    // refuses it the collaborators, which need push access
+    assert_eq!(
+        rest.header("x-accepted-github-permissions"),
+        "metadata=read"
+    );
+    assert!(
+        graphql["data"]["repository"]["collaborators"].is_null(),
+        "{graphql}"
+    );
+    assert_eq!(graphql["errors"][0]["type"], "FORBIDDEN", "{graphql}");
 }
 
 #[tokio::test]
@@ -485,6 +785,47 @@ async fn admin_status(
 }
 
 #[tokio::test]
+async fn deleting_a_parent_team_sends_team_deleted_for_it_and_each_child_team() {
+    // Given root with a child team, and the child with a grandchild
+    let server = start(setup().entry(json!({
+        "kind": "team", "org": "acme", "name": "Grandchild", "parent": "child",
+    })))
+    .await;
+    admin_status(&server, Method::POST, "hooks/drain", None, 204).await;
+    server.receiver.received().await;
+
+    // When root is deleted
+    admin_status(&server, Method::DELETE, "team/acme/root", None, 204).await;
+
+    // Then each of the three teams gets one team deleted delivery
+    admin_status(&server, Method::POST, "hooks/drain", None, 204).await;
+    let mut deleted: Vec<(String, Value)> = server
+        .receiver
+        .received()
+        .await
+        .iter()
+        .filter(|d| d.header("x-github-event") == "team" && d.json()["action"] == "deleted")
+        .map(|d| {
+            let team = &d.json()["team"];
+            (
+                team["slug"].as_str().unwrap_or_default().to_owned(),
+                team["parent"]["slug"].clone(),
+            )
+        })
+        .collect();
+    deleted.sort_by(|a, b| a.0.cmp(&b.0));
+    // And each child names the parent it had
+    assert_eq!(
+        deleted,
+        [
+            ("child".to_owned(), json!("root")),
+            ("grandchild".to_owned(), json!("child")),
+            ("root".to_owned(), Value::Null),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn admin_transitions_publish_the_four_event_families_once() {
     let server = start(setup()).await;
     let client = GoGithub::new(&server).with_token(MEMBERS_TOKEN);
@@ -626,4 +967,40 @@ async fn failed_admin_changes_keep_team_state_and_the_outbox_unchanged() {
     assert!(root["parent"].is_null());
     admin_status(&server, Method::POST, "hooks/drain", None, 204).await;
     assert!(server.receiver.received().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_admin_membership_when_the_id_sequence_runs_out_answers_500_and_changes_nothing() {
+    // Given the ID sequence at its top
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .start()
+        .await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            tx.table_mut::<Counters>().bump(Sequence::Id, i64::MAX);
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    // When carol is made a member of acme, which needs a new ID
+    let added = server
+        .admin(
+            Method::PUT,
+            "org/acme/members/carol",
+            Some(&json!({"state": "active"})),
+        )
+        .await;
+
+    // Then the answer is 500 and carol is not a member
+    assert_eq!(added.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let member = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .get("orgs/acme/members/carol")
+        .await;
+    assert_eq!(member.status, StatusCode::NOT_FOUND);
 }

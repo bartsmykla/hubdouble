@@ -25,8 +25,8 @@ pub use checks::{
 };
 pub use issue::{
     Href, Issue, IssueComment, IssuePullLinks, Label, PullBranch, PullLinks, PullRequest,
-    PullRequestMinimal, PullRequestMinimalRef, PullRequestMinimalRepo, Reaction, ReactionRollup,
-    Review, ReviewComment, ReviewCommentLinks, ReviewLinks,
+    PullRequestMinimal, PullRequestMinimalRef, PullRequestMinimalRepo, PullRequestSimple, Reaction,
+    ReactionRollup, Review, ReviewComment, ReviewCommentLinks, ReviewLinks,
 };
 pub use release::{Release, ReleaseAsset};
 pub use repo::{RepoPermissions, RepoUrls, Repository};
@@ -94,6 +94,21 @@ fn joined(base: &str, tail: &str) -> String {
     out.push_str(base);
     out.push_str(tail);
     out
+}
+
+struct Joined<'a>(&'a str, &'static str);
+
+impl std::fmt::Display for Joined<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)?;
+        f.write_str(self.1)
+    }
+}
+
+impl serde::Serialize for Joined<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
 }
 
 fn sized(args: std::fmt::Arguments<'_>) -> String {

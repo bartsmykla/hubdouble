@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use hubdouble_git::{Comparison, Git, GitError, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, Pull, PullRef};
-use hubdouble_store::{Entity, Issues, Rows, Tx, TxMut};
+use hubdouble_store::{Entity, Issues, Repos, Rows, Tx, TxMut};
 
 use crate::events;
 use crate::timeline::{self, StateKind};
@@ -16,6 +16,22 @@ pub(crate) struct PullBase {
 }
 
 impl Entity for PullBase {
+    fn id(&self) -> i64 {
+        self.issue_id
+    }
+}
+
+pub(crate) type HeldPushes = Rows<HeldPush>;
+
+#[derive(Clone)]
+pub(crate) struct HeldPush {
+    issue_id: i64,
+    sender: i64,
+    tip: Option<ObjectId>,
+    counted: Option<i64>,
+}
+
+impl Entity for HeldPush {
     fn id(&self) -> i64 {
         self.issue_id
     }
@@ -108,6 +124,54 @@ pub fn sync_refs(tx: &mut TxMut<'_>, git: &Git, issue: &Issue) -> Result<(), Api
     sync_refs_by(tx, git, issue, issue.user_id)
 }
 
+pub(crate) fn base_changed(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    issue: &Issue,
+    sender: i64,
+) -> Result<(), ApiError> {
+    let head = format!("refs/pull/{}/head", issue.number);
+    Ok(git.announce(tx, issue.repo_id, sender, &head)?)
+}
+
+pub(crate) fn sync_reopened(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    issue: &Issue,
+    sender: i64,
+) -> Result<(), ApiError> {
+    let held = tx.table_mut::<HeldPushes>().remove(issue.id);
+    let pusher = held.as_ref().map_or(sender, |held| held.sender);
+    let p = pull(issue)?;
+    let new: ObjectId = p.head.sha.parse()?;
+    let old = git
+        .resolve_ref(
+            tx,
+            issue.repo_id,
+            &format!("refs/pull/{}/head", issue.number),
+        )
+        .ok()
+        .filter(|&old| old != new);
+    if let Some(pusher) = held.as_ref().and_then(|held| held.counted) {
+        let order = crate::reviewing::next_order(tx);
+        crate::reviewing::record_push(tx, issue.id, Some((pusher, order)))?;
+    } else if let (None, Some(old), Some(head_repo)) = (&held, old, p.head.repo_id) {
+        let push = RefChange {
+            repo_id: head_repo,
+            sender,
+            name: format!("refs/heads/{}", p.head.ref_name),
+            old: Some(old),
+            new: Some(new),
+            forced: false,
+        };
+        crate::reviewing::pushed(tx, git, issue, &push)?;
+    }
+    if old.is_none() {
+        return sync_refs(tx, git, issue);
+    }
+    sync_refs_by(tx, git, issue, pusher)
+}
+
 pub(crate) fn sync_refs_by(
     tx: &mut TxMut<'_>,
     git: &Git,
@@ -156,16 +220,117 @@ pub(crate) fn ref_updated(
         return Ok(());
     };
     crate::association::pushed(tx, git, change)?;
+    hold(tx, git, change, name)?;
+    branch_moved(tx, git, change, name, None)
+}
+
+fn hold(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Result<(), ApiError> {
+    let held: Vec<_> =
+        tx.table::<Issues>()
+            .pulls_with_head_repo(change.repo_id)
+            .filter(|issue| {
+                issue.pull.as_ref().is_some_and(|p| {
+                    p.head.repo_id == Some(change.repo_id) && p.head.ref_name == name
+                })
+            })
+            .filter(|issue| match issue.state {
+                IssueState::Open => !kept(tx, issue, None),
+                IssueState::Closed => issue.pull.as_ref().is_some_and(|p| p.merged_at.is_none()),
+            })
+            .cloned()
+            .collect();
+    for issue in held {
+        let previous = tx.table::<HeldPushes>().get(issue.id).cloned();
+        let tip = previous.as_ref().and_then(|held| held.tip);
+        let push = RefChange {
+            old: change.old.or(tip).or(pull(&issue)?.head.sha.parse().ok()),
+            ..change.clone()
+        };
+        let counted = if crate::reviewing::counts_as_push(tx, git, &issue, &push)? {
+            Some(change.sender)
+        } else {
+            previous.as_ref().and_then(|held| held.counted)
+        };
+        tx.table_mut::<HeldPushes>().replace(HeldPush {
+            issue_id: issue.id,
+            sender: change.sender,
+            tip: change.new.or(tip),
+            counted,
+        })?;
+    }
+    Ok(())
+}
+
+/// Moves each open pull request of `repo_id`, just unarchived, to the tip of its head branch,
+/// as the pushes to that branch while the repository was archived would have: with the same
+/// refs, timeline events and `synchronize` webhooks, by the sender of the last of those pushes,
+/// or by `sender` when none is known. Its move of `refs/pull/{n}/head` from the head that the
+/// pull request held lets the ref subscribers check its review threads and approvals.
+///
+/// # Errors
+///
+/// A git error while it reads the branches or moves the refs.
+pub fn unarchived(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    repo_id: i64,
+    sender: i64,
+) -> Result<(), ApiError> {
+    let open: Vec<_> = tx
+        .table::<Issues>()
+        .in_repo(repo_id)
+        .filter(|issue| issue.state == IssueState::Open && issue.pull.is_some())
+        .cloned()
+        .collect();
+    for issue in open {
+        let p = pull(&issue)?;
+        let Some(head_repo) = p.head.repo_id else {
+            continue;
+        };
+        let held = tx.table_mut::<HeldPushes>().remove(issue.id);
+        let stored: ObjectId = p.head.sha.parse()?;
+        let new = live_tip(git, tx, &p.head)?;
+        let replayed = RefChange {
+            repo_id: head_repo,
+            sender: held.as_ref().map_or(sender, |h| h.sender),
+            name: format!("refs/heads/{}", p.head.ref_name),
+            old: (!head_deleted(tx, issue.id)).then_some(stored),
+            new,
+            forced: new.is_some_and(|new| {
+                !matches!(git.is_ancestor(tx, head_repo, stored, new), Ok(true))
+            }),
+        };
+        let before = crate::reviewing::recorded_push(tx, issue.id);
+        if replayed.old != new {
+            branch_moved(tx, git, &replayed, &p.head.ref_name, Some(issue.id))?;
+        }
+        if let Some(held) = held {
+            let counted = held
+                .counted
+                .map(|pusher| (pusher, crate::reviewing::next_order(tx)));
+            crate::reviewing::record_push(tx, issue.id, counted.or(before))?;
+        }
+    }
+    Ok(())
+}
+
+fn branch_moved(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    change: &RefChange,
+    name: &str,
+    only: Option<i64>,
+) -> Result<(), ApiError> {
     if change.new.is_none() {
-        return deleted(tx, git, change, name);
+        return deleted(tx, git, change, name, only);
     }
     if change.old.is_none() {
-        restored(tx, git, change, name)?;
+        restored(tx, git, change, name, only)?;
     }
     let affected: Vec<_> = tx
         .table::<Issues>()
         .pulls_on_branch(change.repo_id, name)
-        .filter(|issue| issue.state == IssueState::Open)
+        .filter(|issue| issue.state == IssueState::Open && kept(tx, issue, only))
         .cloned()
         .collect();
     let mut memo = crate::merge_state::PushMemo::default();
@@ -175,12 +340,19 @@ pub(crate) fn ref_updated(
     Ok(())
 }
 
-fn deleted(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Result<(), ApiError> {
+fn deleted(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    change: &RefChange,
+    name: &str,
+    only: Option<i64>,
+) -> Result<(), ApiError> {
     let now = git.now();
     let who = (change.sender, None);
     let on_branch: Vec<_> = tx
         .table::<Issues>()
         .pulls_on_branch(change.repo_id, name)
+        .filter(|issue| kept(tx, issue, only))
         .cloned()
         .collect();
     for issue in on_branch {
@@ -222,16 +394,22 @@ fn deleted(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Res
     Ok(())
 }
 
-fn restored(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Result<(), ApiError> {
+fn restored(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    change: &RefChange,
+    name: &str,
+    only: Option<i64>,
+) -> Result<(), ApiError> {
     let heads: Vec<_> =
         tx.table::<Issues>()
-            .pulls_on_branch(change.repo_id, name)
+            .pulls_with_head_repo(change.repo_id)
             .filter(|issue| {
                 issue.pull.as_ref().is_some_and(|p| {
                     p.head.repo_id == Some(change.repo_id) && p.head.ref_name == name
                 })
             })
-            .filter(|issue| head_deleted(tx, issue.id))
+            .filter(|issue| kept(tx, issue, only) && head_deleted(tx, issue.id))
             .cloned()
             .collect();
     for issue in heads {
@@ -246,6 +424,14 @@ fn restored(tx: &mut TxMut<'_>, git: &Git, change: &RefChange, name: &str) -> Re
         )?;
     }
     Ok(())
+}
+
+fn kept(tx: &Tx, pull: &Issue, only: Option<i64>) -> bool {
+    only.is_none_or(|id| id == pull.id)
+        && tx
+            .table::<Repos>()
+            .get(pull.repo_id)
+            .is_some_and(|repo| !repo.archived)
 }
 
 fn head_deleted(tx: &Tx, issue_id: i64) -> bool {
@@ -305,7 +491,7 @@ fn update_refs(
                 issue_id: issue.id,
                 oid: comparison_base,
             })?;
-        } else if moved {
+        } else if moved || (head_changed && change.old.is_none()) {
             p.base.sha = base.to_string();
             p.mergeable = None;
             stale = true;
@@ -315,7 +501,7 @@ fn update_refs(
         p.mergeable = None;
         false
     };
-    if !closes && !moved && p.mergeable == old_mergeable {
+    if !closes && !moved && !stale && p.mergeable == old_mergeable {
         return crate::merge_state::record_with(tx, git, &issue, memo);
     }
     if closes {
@@ -328,32 +514,10 @@ fn update_refs(
         issue.updated_at = now;
     }
     tx.table_mut::<Issues>().replace(issue.clone())?;
-    sync_refs(tx, git, &issue)?;
     if moved {
-        crate::reviewing::pushed(tx, git, &issue, change)?;
+        synchronized(tx, git, &issue, change, old_head)?;
     }
-    if moved && let Some(after) = change.new {
-        if let Some(old_head) = old_head
-            && git
-                .is_ancestor(tx, repo_id, old_head, after)
-                .is_ok_and(|reaches| !reaches)
-        {
-            let kind = StateKind::HeadRefForcePushed {
-                commit: after.to_string(),
-                repo_id: issue.pull.as_ref().and_then(|p| p.head.repo_id),
-            };
-            timeline::record_at(tx, &issue, (change.sender, None), kind, now)?;
-        }
-        let before = change.old.unwrap_or(ObjectId::NULL);
-        events::emit(
-            tx,
-            git,
-            &issue,
-            change.sender,
-            "synchronize",
-            serde_json::json!({"before": before, "after": after}),
-        )?;
-    }
+    sync_refs_by(tx, git, &issue, change.sender)?;
     if stale {
         crate::mergeability::start(tx, git, &issue, change.sender)?;
     }
@@ -368,6 +532,43 @@ fn update_refs(
         )?;
     }
     Ok(())
+}
+
+fn synchronized(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    issue: &Issue,
+    change: &RefChange,
+    old_head: Option<ObjectId>,
+) -> Result<(), ApiError> {
+    let Some(after) = change.new else {
+        return Ok(());
+    };
+    let push = RefChange {
+        old: change.old.or(old_head),
+        ..change.clone()
+    };
+    crate::reviewing::pushed(tx, git, issue, &push)?;
+    if let Some(old_head) = old_head
+        && git
+            .is_ancestor(tx, issue.repo_id, old_head, after)
+            .is_ok_and(|reaches| !reaches)
+    {
+        let kind = StateKind::HeadRefForcePushed {
+            commit: after.to_string(),
+            repo_id: issue.pull.as_ref().and_then(|p| p.head.repo_id),
+        };
+        timeline::record_at(tx, issue, (change.sender, None), kind, issue.updated_at)?;
+    }
+    let before = change.old.unwrap_or(ObjectId::NULL);
+    events::emit(
+        tx,
+        git,
+        issue,
+        change.sender,
+        "synchronize",
+        serde_json::json!({"before": before, "after": after}),
+    )
 }
 
 pub(crate) fn merged_as(

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hubdouble_git::Git;
-use hubdouble_model::{ApiError, Clock, Token};
+use hubdouble_model::{ApiError, Clock, FieldError, Token};
 use hubdouble_store::{Counters, Sequence, Tokens, TxMut};
 use serde_json::Value;
 
@@ -121,19 +121,69 @@ fn forks_first(entries: Vec<Entry>) -> Vec<Entry> {
     order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
-pub(crate) fn given_ids(value: &Value, out: &mut Vec<i64>) {
-    match value {
-        Value::Object(map) => {
-            for (k, v) in map {
-                match v {
-                    Value::Number(n) if k == "id" => out.extend(n.as_i64()),
-                    other => given_ids(other, out),
-                }
+const SEQUENCE_ID_KINDS: [&str; 14] = [
+    "user",
+    "org",
+    "repository",
+    "app",
+    "installation",
+    "team",
+    "pull_request",
+    "review",
+    "review_thread",
+    "check_run",
+    "status",
+    "release",
+    "ruleset",
+    "environment",
+];
+
+pub(crate) fn given_ids(kind: &str, value: &Value, out: &mut Vec<(&'static str, i64)>) {
+    let id = |v: &Value, field: &'static str| v.get(field)?.as_i64().map(|id| (field, id));
+    if SEQUENCE_ID_KINDS.contains(&kind) {
+        out.extend(id(value, "id"));
+    }
+    match kind {
+        "app" => out.extend(id(value, "bot_id")),
+        "review_thread" => out.extend(value.get("comment").and_then(|c| id(c, "id"))),
+        "release" => {
+            if let Some(assets) = value.get("assets").and_then(Value::as_array) {
+                out.extend(assets.iter().filter_map(|a| id(a, "id")));
             }
         }
-        Value::Array(items) => items.iter().for_each(|v| given_ids(v, out)),
         _ => {}
     }
+}
+
+pub(crate) fn invalid_id(kind: &str, field: &str, message: String) -> ApiError {
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: kind.to_owned(),
+        field: field.to_owned(),
+        code: "invalid".to_owned(),
+        message: Some(message),
+        value: None,
+    })
+}
+
+pub(crate) fn largest_given_id(
+    kind: &str,
+    ids: &[(&'static str, i64)],
+) -> Result<Option<i64>, ApiError> {
+    if let Some(&(field, id)) = ids.iter().find(|(_, id)| *id < 1) {
+        return Err(invalid_id(
+            kind,
+            field,
+            format!("{id} is not a positive ID"),
+        ));
+    }
+    if let Some(&(field, id)) = ids.iter().find(|(_, id)| *id == i64::MAX) {
+        return Err(invalid_id(
+            kind,
+            field,
+            format!("{id} leaves no ID for the next object"),
+        ));
+    }
+    Ok(ids.iter().map(|&(_, id)| id).max())
 }
 
 pub(crate) struct Env<'a> {
@@ -147,11 +197,14 @@ pub(crate) fn apply(
     entries: Vec<Entry>,
     env: &Env<'_>,
 ) -> Result<(), ApiError> {
-    let mut ids = Vec::new();
+    let mut largest = None;
     for e in &entries {
-        given_ids(&e.body, &mut ids);
+        let mut ids = Vec::new();
+        given_ids(e.kind, &e.body, &mut ids);
+        largest =
+            largest.max(largest_given_id(e.kind, &ids).map_err(|err| at(e.position, e.kind, err))?);
     }
-    if let Some(max) = ids.into_iter().max() {
+    if let Some(max) = largest {
         tx.table_mut::<Counters>().bump(Sequence::Id, max);
     }
     for e in entries {
@@ -248,16 +301,23 @@ mod tests {
     }
 
     #[test]
-    fn given_ids_are_found_at_every_depth() {
-        let mut ids = Vec::new();
-        given_ids(
-            &json!({"id": 5, "assets": [{"id": 9}], "app": 3, "x": {"id": "7"}}),
-            &mut ids,
-        );
-        ids.sort_unstable();
-        assert_eq!(ids, [5, 9]);
+    fn given_ids_are_the_fields_that_take_a_store_id() {
+        let body = json!({"id": 5, "assets": [{"id": 9}], "comment": {"id": 13}, "app": 3,
+                          "bot_id": 11, "labels": [{"id": 1}], "conditions": {"id": 2},
+                          "rules": [{"parameters": {"id": 4}}], "x": {"id": "7"}});
+        let cases: [(&str, &[(&str, i64)]); 4] = [
+            ("release", &[("id", 5), ("id", 9)]),
+            ("app", &[("bot_id", 11), ("id", 5)]),
+            ("review_thread", &[("id", 5), ("id", 13)]),
+            ("org_membership", &[]),
+        ];
+        for (kind, want) in cases {
+            let mut ids = Vec::new();
+            given_ids(kind, &body, &mut ids);
+            ids.sort_unstable();
+            assert_eq!(ids, want, "{kind}");
+        }
     }
-
     #[test]
     fn yaml_and_json_seeds_parse_to_the_same_entries() {
         let yaml = parse(Path::new("s.yaml"), "- kind: user\n  login: a\n  id: 7\n").unwrap();

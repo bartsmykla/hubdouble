@@ -17,6 +17,10 @@ async fn server(extra: &[Value]) -> TestServer {
     server_where(extra, |_| {}).await
 }
 
+async fn private_server(extra: &[Value]) -> TestServer {
+    server_where(extra, |repo| repo["visibility"] = json!("private")).await
+}
+
 async fn server_where(extra: &[Value], edit: impl Fn(&mut Value)) -> TestServer {
     let mut entries = fixture::seed();
     for entry in &mut entries {
@@ -164,6 +168,19 @@ fn commit(server: &TestServer, sender: i64, branch: &str, path: Option<&str>) ->
             )?)
         })
         .unwrap_or_else(|e| panic!("commit to {branch}: {e:?}"))
+}
+
+#[tokio::test]
+async fn a_ruleset_created_after_the_seed_may_hold_an_id_in_its_rule_parameters() {
+    // Given
+    let server = server(&[]).await;
+    let mut body = on_main(&json!([{"type": "workflows", "parameters": {"workflows": [
+        {"id": 1, "path": ".github/workflows/ci.yml", "repository_id": PUBLIC_REPO_ID}]}}]));
+    body.as_object_mut().map(|fields| fields.remove("kind"));
+    // When
+    let created = server.admin(Method::POST, "ruleset", Some(&body)).await;
+    // Then
+    assert_eq!(created.status, StatusCode::CREATED);
 }
 
 #[tokio::test]
@@ -615,8 +632,10 @@ async fn dismissals(client: &GoGithub, number: u64) -> Vec<Value> {
 
 #[tokio::test]
 async fn a_base_change_that_adds_changes_dismisses_stale_approvals() {
-    // Given a feature of two commits, a first branch at its first commit, and bob's approval
-    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    // Given a feature of two commits, a first branch at its first commit, bob's approval, and
+    // test merges that wait for reads, so that a base change finds no new test merge
+    let rules = ruleset("~ALL", &json!([]), &json!([reviews_rule(0, true, false)]));
+    let server = server_with_pull(&[rules]).await;
     let alice = client(&server, ALICE_TOKEN);
     let bob = client(&server, BOB_TOKEN);
     branch_at(&server, "first", branch_tip(&alice, "feature").await);
@@ -650,6 +669,106 @@ async fn a_base_change_that_adds_changes_dismisses_stale_approvals() {
     assert_eq!(hooks[0]["action"], "dismissed");
     assert_eq!(hooks[0]["review"]["id"], approved["id"]);
     assert_eq!(hooks[0]["sender"]["login"], "bob");
+}
+
+#[tokio::test]
+async fn a_base_force_push_that_adds_changes_dismisses_stale_approvals() {
+    // Given a pull request from topic, one commit past main's tip, which bob approved
+    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let older = branch_tip(&alice, "main").await;
+    commit(&server, ALICE_ID, "main", Some("main.txt"));
+    branch_at(&server, "topic", branch_tip(&alice, "main").await);
+    commit(&server, ALICE_ID, "topic", Some("topic.txt"));
+    let opened = alice
+        .post(
+            &format!("{REPO}/pulls"),
+            &json!({"title": "topic", "head": "topic", "base": "main"}),
+        )
+        .await;
+    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.json());
+    approve(&server, 2).await;
+
+    // When main is force-pushed back before the commit that topic grew from
+    force_branch(&server, "main", older);
+
+    // Then main.txt comes into the diff and the approval is dismissed
+    assert_eq!(review_states(&alice, 2).await, [json!("DISMISSED")]);
+}
+
+#[tokio::test]
+async fn an_approval_of_a_new_head_stays_when_its_test_merge_lands() {
+    // Given a main that dismisses stale approvals and computes a test merge on the second
+    // read, bob's approval of the pull request, and bob's pending review on the same head
+    let server = server_with_pull(&[on_main(&json!([reviews_rule(1, true, false)]))]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let bob = client(&server, BOB_TOKEN);
+    approve(&server, 1).await;
+    let pending = bob.post(&format!("{PULL}/reviews"), &json!({})).await;
+    assert_eq!(pending.status, StatusCode::OK, "{}", pending.json());
+    let pending = pending.json()["id"].clone();
+
+    // When alice pushes a change, bob submits the pending review as an approval, and two reads
+    // compute the test merge of the new head
+    commit(&server, ALICE_ID, "feature", Some("more.txt"));
+    let submitted = bob
+        .post(
+            &format!("{PULL}/reviews/{pending}/events"),
+            &json!({"event": "APPROVE"}),
+        )
+        .await;
+    assert_eq!(submitted.status, StatusCode::OK, "{}", submitted.json());
+    for _ in 0..2 {
+        alice.get(PULL).await;
+    }
+
+    // Then the test merge is computed and only the approval of the old head is dismissed
+    assert_eq!(alice.get(PULL).await.json()["mergeable"], true);
+    assert_eq!(
+        review_states(&alice, 1).await,
+        [json!("DISMISSED"), json!("APPROVED")]
+    );
+    assert_eq!(decision(&alice).await, (json!("clean"), json!("APPROVED")));
+}
+
+#[tokio::test]
+async fn a_rule_added_later_dismisses_only_for_changes_after_it() {
+    // Given bob's approval of the pull request, and alice's change to the head, both before
+    // main dismisses stale approvals
+    let server = server_with_pull(&[computed_at_once()]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    approve(&server, 1).await;
+    commit(&server, ALICE_ID, "feature", Some("more.txt"));
+    let mut rule = on_main(&json!([reviews_rule(0, true, false)]));
+    rule.as_object_mut().map(|fields| fields.remove("kind"));
+    let created = server.admin(Method::POST, "ruleset", Some(&rule)).await;
+    assert_eq!(created.status, StatusCode::CREATED);
+
+    // When alice pushes a commit to main that leaves the merge base where it was
+    commit(&server, ALICE_ID, "main", Some("main.txt"));
+
+    // Then no change came in after the rule, and the approval stays
+    assert_eq!(review_states(&alice, 1).await, [json!("APPROVED")]);
+}
+
+fn force_branch(server: &TestServer, name: &str, at: ObjectId) {
+    let services = server.server.services();
+    services
+        .store
+        .update(|tx| {
+            let name = format!("refs/heads/{name}");
+            let old = services.git.resolve_ref(tx, PUBLIC_REPO_ID, &name)?;
+            Ok(services.git.update_ref(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                &name,
+                Some(old),
+                Some(at),
+                true,
+            )?)
+        })
+        .unwrap_or_else(|e| panic!("force {name}: {e:?}"));
 }
 
 #[tokio::test]
@@ -1164,8 +1283,8 @@ async fn a_pull_request_merge_of_each_method_sends_push_before_closed() {
             )
             .await;
         assert_eq!(merged.status, StatusCode::OK, "{method}: {}", merged.json());
-        // Then push comes before pull_request closed, and closed carries the new pushed_at
-        let sent = deliveries(&server).await;
+        // Then push is queued before pull_request closed, and closed carries the new pushed_at
+        let sent = server.deliveries_in_queue_order().await;
         let order: Vec<(String, Value)> = sent
             .iter()
             .map(|d| {
@@ -1376,7 +1495,8 @@ async fn a_ready_pull_request_requests_its_code_owners_and_a_draft_waits_until_i
             .map_or_default(|t| t.iter().map(|t| &t["slug"]).collect());
         assert_eq!(logins, [&json!("carol")], "{draft}");
         assert_eq!(slugs, [&json!("owners")], "{draft}");
-        let requested: Vec<(Value, Value)> = deliveries(&server)
+        let requested: Vec<(Value, Value)> = server
+            .deliveries_in_queue_order()
             .await
             .iter()
             .map(Delivery::json)
@@ -1585,7 +1705,7 @@ async fn refs_to_a_tree_pass_the_tag_and_push_rules_that_need_commits() {
                                  "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
     let tags = tag_ruleset(&json!([{"type": "non_fast_forward"},
                                    {"type": "required_linear_history"}]));
-    let server = server(&[tags, push]).await;
+    let server = private_server(&[tags, push]).await;
     let alice = client(&server, ALICE_TOKEN);
     let main = tip(&alice, "main").await;
     let tree = alice
@@ -1676,7 +1796,7 @@ async fn push_rulesets_refuse_restricted_files_on_every_write() {
         let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
                           "target": "push", "enforcement": "active", "bypass_actors": [],
                           "rules": [rule]});
-        let server = server(&[push]).await;
+        let server = private_server(&[push]).await;
         let alice = client(&server, ALICE_TOKEN);
         let main = tip(&alice, "main").await;
         let sha = file_commit(&alice, &main, path, content).await;
@@ -1704,6 +1824,15 @@ async fn push_rulesets_refuse_restricted_files_on_every_write() {
             .await;
         // Then the tag is refused too
         assert_refused(&answer, 422, None, &step);
+        // When it creates a ref outside branches and tags at that commit
+        let answer = alice
+            .post(
+                &format!("{REPO}/git/refs"),
+                &json!({"ref": "refs/notes/blocked", "sha": sha}),
+            )
+            .await;
+        // Then the push rules refuse it as well
+        assert_refused(&answer, 422, None, &step);
         // When it moves develop to a commit that writes an allowed file
         let answer = alice
             .call_json(
@@ -1718,13 +1847,230 @@ async fn push_rulesets_refuse_restricted_files_on_every_write() {
 }
 
 #[tokio::test]
+async fn a_push_ruleset_checks_an_update_against_its_old_tip_only() {
+    // Given a push ruleset on secrets/**, and a branch held that already points at a commit
+    // adding a secret
+    let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
+                      "target": "push", "enforcement": "active", "bypass_actors": [],
+                      "rules": [{"type": "file_path_restriction",
+                                 "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
+    let server = private_server(&[push]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let main = tip(&alice, "main").await;
+    let secret = file_commit(&alice, &main, "secrets/key.txt", "key\n").await;
+    ref_at(
+        &server,
+        "refs/heads/held",
+        secret.parse().unwrap_or_else(|e| panic!("{e:?}")),
+    );
+    // When develop moves from main to that commit
+    let moved = alice
+        .call_json(
+            Method::PATCH,
+            &format!("{REPO}/git/refs/heads/develop"),
+            &json!({"sha": secret}),
+        )
+        .await;
+    // Then the update adds the commit past its old tip and is refused, as only a new ref
+    // leaves out what other branches and tags reach
+    assert_refused(&moved, 422, None, "update");
+    assert_eq!(tip(&alice, "develop").await, main);
+    // When a new branch is created at that commit
+    let created = alice
+        .post(
+            &format!("{REPO}/git/refs"),
+            &json!({"ref": "refs/heads/copy", "sha": secret}),
+        )
+        .await;
+    // Then it adds no commit that held does not reach, and goes through
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.json());
+}
+
+#[tokio::test]
+async fn update_refs_checks_push_rules_the_same_in_any_order_of_its_changes() {
+    for copy_first in [true, false] {
+        // Given a push ruleset on secrets/**, and only held reaching a commit that adds a secret
+        let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
+                          "target": "push", "enforcement": "active", "bypass_actors": [],
+                          "rules": [{"type": "file_path_restriction",
+                                     "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
+        let server = private_server(&[push]).await;
+        let alice = client(&server, ALICE_TOKEN);
+        let main = tip(&alice, "main").await;
+        let secret = file_commit(&alice, &main, "secrets/key.txt", "key\n").await;
+        ref_at(
+            &server,
+            "refs/heads/held",
+            secret.parse().unwrap_or_else(|e| panic!("{e:?}")),
+        );
+        let create = json!({"name": "refs/heads/copy", "beforeOid": ZERO, "afterOid": secret});
+        let delete = json!({"name": "refs/heads/held", "beforeOid": secret, "afterOid": ZERO});
+        let changes = if copy_first {
+            [create, delete]
+        } else {
+            [delete, create]
+        };
+        // When one updateRefs call creates copy at that commit and deletes held
+        let repo = alice.get(REPO).await.json();
+        let answer = Graphql::new(alice.clone())
+            .query(
+                "mutation($input: UpdateRefsInput!) {updateRefs(input: $input) {clientMutationId}}",
+                &json!({"input": {"repositoryId": repo["node_id"], "refUpdates": changes}}),
+            )
+            .await
+            .json();
+        // Then held reached the commit before the call, so the call adds no commit and goes
+        // through: copy is at the commit and held is gone
+        let step = format!("copy first: {copy_first}");
+        assert!(answer.get("errors").is_none(), "{step}: {answer}");
+        assert_eq!(tip(&alice, "copy").await, secret, "{step}");
+        let held = alice.get(&format!("{REPO}/git/ref/heads/held")).await;
+        assert_eq!(held.status, StatusCode::NOT_FOUND, "{step}");
+    }
+}
+
+#[tokio::test]
+async fn update_refs_refuses_two_changes_of_one_ref() {
+    for forward in [true, false] {
+        // Given develop at main's tip and two commits that follow it, one after the other
+        let server = server(&[]).await;
+        let alice = client(&server, ALICE_TOKEN);
+        let main = tip(&alice, "main").await;
+        let first = file_commit(&alice, &main, "a.txt", "a\n").await;
+        let second = file_commit(&alice, &first, "b.txt", "b\n").await;
+        deliveries(&server).await;
+        let to_first = json!({"name": "refs/heads/develop", "beforeOid": main, "afterOid": first});
+        let to_second =
+            json!({"name": "refs/heads/develop", "beforeOid": first, "afterOid": second});
+        let changes = if forward {
+            [to_first, to_second]
+        } else {
+            [to_second, to_first]
+        };
+        // When one updateRefs call moves develop twice, each change after the one before
+        let repo = alice.get(REPO).await.json();
+        let answer = Graphql::new(alice.clone())
+            .query(
+                "mutation($input: UpdateRefsInput!) {updateRefs(input: $input) {clientMutationId}}",
+                &json!({"input": {"repositoryId": repo["node_id"], "refUpdates": changes}}),
+            )
+            .await
+            .json();
+        // Then git allows one update per ref, so the call is refused, develop stays and no
+        // push goes out
+        let step = format!("forward: {forward}");
+        assert_eq!(
+            answer["data"]["updateRefs"],
+            Value::Null,
+            "{step}: {answer}"
+        );
+        assert_eq!(
+            answer["errors"][0]["type"], "UNPROCESSABLE",
+            "{step}: {answer}"
+        );
+        assert_eq!(tip(&alice, "develop").await, main, "{step}");
+        assert_no_ref_events(&server, &step).await;
+    }
+}
+
+#[tokio::test]
+async fn update_refs_counts_a_commit_that_only_its_own_new_refs_reach_as_added() {
+    for second in ["refs/heads/other", "refs/tags/other"] {
+        // Given a push ruleset on secrets/**, and a commit that adds a secret and that no ref
+        // reaches
+        let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
+                          "target": "push", "enforcement": "active", "bypass_actors": [],
+                          "rules": [{"type": "file_path_restriction",
+                                     "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
+        let server = private_server(&[push]).await;
+        let alice = client(&server, ALICE_TOKEN);
+        let main = tip(&alice, "main").await;
+        let secret = file_commit(&alice, &main, "secrets/key.txt", "key\n").await;
+        deliveries(&server).await;
+        // When one updateRefs call creates copy and a second new ref at that commit
+        let repo = alice.get(REPO).await.json();
+        let changes = [
+            json!({"name": "refs/heads/copy", "beforeOid": ZERO, "afterOid": secret}),
+            json!({"name": second, "beforeOid": ZERO, "afterOid": secret}),
+        ];
+        let answer = Graphql::new(alice.clone())
+            .query(
+                "mutation($input: UpdateRefsInput!) {updateRefs(input: $input) {clientMutationId}}",
+                &json!({"input": {"repositoryId": repo["node_id"], "refUpdates": changes}}),
+            )
+            .await
+            .json();
+        // Then each new ref adds the commit, as neither held it before the call, so the call
+        // is refused and writes neither ref
+        assert_eq!(
+            answer["data"]["updateRefs"],
+            Value::Null,
+            "{second}: {answer}"
+        );
+        assert_eq!(
+            answer["errors"][0]["type"], "UNPROCESSABLE",
+            "{second}: {answer}"
+        );
+        for name in ["refs/heads/copy", second] {
+            let path = format!("{REPO}/git/ref/{}", &name["refs/".len()..]);
+            let read = alice.get(&path).await;
+            assert_eq!(read.status, StatusCode::NOT_FOUND, "{second}: {name}");
+        }
+        assert_no_ref_events(&server, second).await;
+    }
+}
+
+#[tokio::test]
+async fn a_file_size_push_rule_skips_a_submodule_entry() {
+    // Given a max file size push ruleset, and a commit that adds a submodule at a commit this
+    // repository does not hold
+    let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
+                      "target": "push", "enforcement": "active", "bypass_actors": [],
+                      "rules": [{"type": "max_file_size", "parameters": {"max_file_size": 1}}]});
+    let server = private_server(&[push]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let main = tip(&alice, "main").await;
+    let base = alice
+        .get(&format!("{REPO}/git/commits/{main}"))
+        .await
+        .json();
+    let tree = alice
+        .post(
+            &format!("{REPO}/git/trees"),
+            &json!({"base_tree": base["tree"]["sha"],
+                    "tree": [{"path": "vendor/lib", "mode": "160000", "type": "commit",
+                              "sha": "1111111111111111111111111111111111111111"}]}),
+        )
+        .await;
+    assert_eq!(tree.status, StatusCode::CREATED, "{}", tree.json());
+    let commit = alice
+        .post(
+            &format!("{REPO}/git/commits"),
+            &json!({"message": "add a submodule", "tree": tree.json()["sha"],
+                    "parents": [main]}),
+        )
+        .await
+        .json();
+    // When develop moves to it
+    let moved = alice
+        .call_json(
+            Method::PATCH,
+            &format!("{REPO}/git/refs/heads/develop"),
+            &json!({"sha": commit["sha"]}),
+        )
+        .await;
+    // Then the write goes through, as a submodule is no file the rule measures
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.json());
+}
+
+#[tokio::test]
 async fn a_push_ruleset_refuses_a_pull_request_merge_that_brings_in_a_restricted_file() {
     // Given a push ruleset on secrets/**, and a feature branch that adds a secret
     let push = json!({"kind": "ruleset", "repository": "acme/public", "name": "push",
                       "target": "push", "enforcement": "active", "bypass_actors": [],
                       "rules": [{"type": "file_path_restriction",
                                  "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
-    let server = server_with_pull(&[push, computed_at_once()]).await;
+    let server = private_server(&[push, computed_at_once(), pull_request()]).await;
     let alice = client(&server, ALICE_TOKEN);
     commit(&server, ALICE_ID, "feature", Some("secrets/key.txt"));
     let main = tip(&alice, "main").await;
@@ -1733,6 +2079,68 @@ async fn a_push_ruleset_refuses_a_pull_request_merge_that_brings_in_a_restricted
     // Then GitHub refuses with 405 and main stays
     assert_refused(&answer, 405, Some(PULL_MERGE_DOCS), "merge");
     assert_eq!(tip(&alice, "main").await, main);
+}
+
+#[tokio::test]
+async fn an_organization_push_ruleset_blocks_pushes_to_private_repositories_only() {
+    for (private, want) in [
+        (true, StatusCode::UNPROCESSABLE_ENTITY),
+        (false, StatusCode::OK),
+    ] {
+        // Given an acme push ruleset on secrets/** for every repository, and a commit that adds
+        // a secret
+        let push = json!({"kind": "ruleset", "org": "acme", "name": "push", "target": "push",
+                          "enforcement": "active", "bypass_actors": [],
+                          "conditions": {"repository_name": {"include": ["~ALL"], "exclude": []}},
+                          "rules": [{"type": "file_path_restriction",
+                                     "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
+        let server = if private {
+            private_server(&[push]).await
+        } else {
+            server(&[push]).await
+        };
+        let alice = client(&server, ALICE_TOKEN);
+        let main = tip(&alice, "main").await;
+        let secret = file_commit(&alice, &main, "secrets/key.txt", "key\n").await;
+
+        // When develop moves to it
+        let answer = alice
+            .call_json(
+                Method::PATCH,
+                &format!("{REPO}/git/refs/heads/develop"),
+                &json!({"sha": secret}),
+            )
+            .await;
+
+        // Then a private repository refuses it and a public one takes it
+        assert_eq!(answer.status, want, "private {private}: {}", answer.json());
+    }
+}
+
+#[tokio::test]
+async fn a_private_repository_made_public_disables_its_push_rulesets() {
+    // Given a private repository with a push ruleset and a branch ruleset
+    let push = json!({"kind": "ruleset", "id": 8301, "repository": "acme/public", "name": "push",
+                      "target": "push", "enforcement": "active", "bypass_actors": [],
+                      "rules": [{"type": "file_path_restriction",
+                                 "parameters": {"restricted_file_paths": ["secrets/**"]}}]});
+    let mut branch = on_main(&json!([{"type": "deletion"}]));
+    branch["id"] = json!(8302);
+    let server = private_server(&[push, branch]).await;
+
+    // When it is made public
+    let answer = server
+        .admin(Method::PATCH, REPO, Some(&json!({"private": false})))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+
+    // Then its push ruleset reads disabled, and its branch ruleset stays active
+    let alice = client(&server, ALICE_TOKEN);
+    for (id, enforcement) in [(8301, "disabled"), (8302, "active")] {
+        let ruleset = alice.get(&format!("{REPO}/rulesets/{id}")).await;
+        assert_eq!(ruleset.status, StatusCode::OK, "{id}");
+        assert_eq!(ruleset.json()["enforcement"], enforcement, "{id}");
+    }
 }
 
 #[tokio::test]

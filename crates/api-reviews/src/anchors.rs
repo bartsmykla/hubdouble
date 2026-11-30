@@ -1,6 +1,6 @@
 use hubdouble_git::{FileDiff, FileStatus, Git, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, ReviewThread, Side, SubjectType};
-use hubdouble_store::{Issues, ReviewComments, ReviewThreads, Tx, TxMut};
+use hubdouble_store::{Issues, Repos, ReviewComments, ReviewThreads, Tx, TxMut};
 use serde::Deserialize;
 
 use crate::{invalid, view::pull_fields};
@@ -112,10 +112,32 @@ fn lines(patch: &str) -> impl Iterator<Item = DiffLine> {
 
 impl Anchor {
     pub fn locate(self, files: &[FileDiff]) -> Result<Placement, ApiError> {
-        let file = files
-            .iter()
-            .find(|file| file.path == self.path)
-            .ok_or_else(|| bad("path"))?;
+        let mut same_path = files.iter().filter(|file| file.path == self.path);
+        let file = match (same_path.next(), same_path.next()) {
+            (None, _) => return Err(bad("path")),
+            (Some(only), None) => only,
+            (Some(first), Some(second)) if self.side.is_none() && self.position.is_some() => {
+                let has_position = |file: &&FileDiff| {
+                    lines(file.patch.as_deref().unwrap_or_default())
+                        .any(|line| Some(line.position) == self.position)
+                };
+                [first, second]
+                    .into_iter()
+                    .find(has_position)
+                    .unwrap_or(first)
+            }
+            (Some(first), Some(second)) => {
+                let wanted = match self.side.unwrap_or(Side::Right) {
+                    Side::Right => FileStatus::Added,
+                    Side::Left => FileStatus::Removed,
+                };
+                if second.status == wanted {
+                    second
+                } else {
+                    first
+                }
+            }
+        };
         let patch = file.patch.as_deref().unwrap_or_default();
         let subject_type = self.subject_type.unwrap_or(SubjectType::Line);
         let mut placement = Placement {
@@ -164,48 +186,89 @@ impl Anchor {
     }
 }
 
+pub(crate) fn pull_head(name: &str) -> Option<i64> {
+    name.strip_prefix("refs/pull/")?
+        .strip_suffix("/head")?
+        .parse()
+        .ok()
+}
+
 pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), ApiError> {
-    let Some(old) = change.old else {
+    let (Some(old), Some(new), Some(number)) = (change.old, change.new, pull_head(&change.name))
+    else {
         return Ok(());
     };
-    let Some(new) = change.new else {
+    if old == new {
+        return Ok(());
+    }
+    let Some(issue) = tx
+        .table::<Issues>()
+        .by_number(change.repo_id, number)
+        .filter(|i| i.state == IssueState::Open)
+        .filter(|i| {
+            tx.table::<Repos>()
+                .get(i.repo_id)
+                .is_some_and(|r| !r.archived)
+        })
+        .map(|i| i.id)
+    else {
         return Ok(());
     };
-    let Some(branch) = change.name.strip_prefix("refs/heads/") else {
-        return Ok(());
-    };
-    let old_sha = old.to_string();
-    let new_sha = new.to_string();
     let threads: Vec<_> = tx
         .table::<ReviewThreads>()
         .iter()
-        .filter(|thread| {
-            !thread.is_outdated
-                && thread.subject_type == SubjectType::Line
-                && thread.diff_side == Side::Right
-        })
-        .filter(|thread| {
-            let issue = tx
-                .table::<Issues>()
-                .get(thread.issue_id)
-                .filter(|i| i.state == IssueState::Open);
-            issue.and_then(|i| i.pull.as_ref()).is_some_and(|p| {
-                p.head.repo_id == Some(change.repo_id)
-                    && p.head.ref_name == branch
-                    && (p.head.sha == old_sha || p.head.sha == new_sha)
-            })
-        })
-        .cloned()
+        .filter(|thread| thread.issue_id == issue && follows_head(thread))
+        .map(|thread| ReviewThread::clone(thread))
         .collect();
+    move_threads(tx, git, change.repo_id, &threads, (old, new), change.forced)
+}
+
+fn follows_head(thread: &ReviewThread) -> bool {
+    !thread.is_outdated
+        && thread.subject_type == SubjectType::Line
+        && thread.diff_side == Side::Right
+}
+
+pub(crate) fn follow_head(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    issue: &Issue,
+    thread: &ReviewThread,
+    at: ObjectId,
+) -> Result<(), ApiError> {
+    let head: ObjectId = pull_fields(issue)?.head.sha.parse()?;
+    if at == head || !follows_head(thread) {
+        return Ok(());
+    }
+    let forced = !git.is_ancestor(tx, issue.repo_id, at, head)?;
+    move_threads(
+        tx,
+        git,
+        issue.repo_id,
+        std::slice::from_ref(thread),
+        (at, head),
+        forced,
+    )
+}
+
+fn move_threads(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    repo: i64,
+    threads: &[ReviewThread],
+    (old, new): (ObjectId, ObjectId),
+    forced: bool,
+) -> Result<(), ApiError> {
     if threads.is_empty() {
         return Ok(());
     }
-    let changed = git.compare(tx, change.repo_id, old, new)?.files;
+    let new_sha = new.to_string();
+    let changed = git.commit_files(tx, repo, Some(old), new)?;
     for thread in threads {
         if let Some(file) = changed.iter().find(|file| {
             file.path == thread.path || file.previous_path.as_ref() == Some(&thread.path)
         }) {
-            update_thread(tx, &thread, &new_sha, file, change.forced)?;
+            update_thread(tx, thread, &new_sha, file, forced)?;
         }
     }
     Ok(())

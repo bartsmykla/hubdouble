@@ -20,7 +20,12 @@ const PROSE_REDIRECTS: [u16; 3] = [301, 302, 307];
 const RAW_BY_CONTENT: [(&str, [&str; 2]); 1] =
     [("git/get-blob", ["text/plain", "application/octet-stream"])];
 
-/// An answer where live GitHub differs from its docs, and live GitHub wins (plan section 4.7).
+const UNDOCUMENTED_VARIANTS: [(&str, &[&str]); 2] = [
+    ("pulls/get", &["diff", "patch"]),
+    ("repos/get-content", &["raw", "raw+json"]),
+];
+
+/// An answer where live GitHub differs from its docs, and live GitHub wins.
 struct LiveEvidence {
     operation_id: &'static str,
     status: u16,
@@ -248,8 +253,7 @@ pub fn api_path(path: &str) -> &str {
 ///
 /// The rules and where they come from:
 ///
-/// - Path parameters `ref`, `path`, `branch`, `basehead` and `tag` hold slashes, as on GitHub
-///   (plan section 6.2).
+/// - Path parameters `ref`, `path`, `branch`, `basehead` and `tag` hold slashes, as on GitHub.
 /// - Every operation may also answer what the docs prose gives every endpoint: `304` for a
 ///   conditional `GET` with an empty body
 ///   (<https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests>);
@@ -263,15 +267,21 @@ pub fn api_path(path: &str) -> &str {
 ///   GitHub also answers `415` to an `Accept` header without a range it serves (GET reads of
 ///   2026-11-24, `github/rest-api-description` issue 4427), and `412` with an empty body to an
 ///   authenticated `GET` whose `If-Match` or `If-Unmodified-Since` fails (2026-11-25, RFC 9110
-///   section 13.1).
+///   section 13.1). To such an `Accept` only `415` passes, or the `401` of the credentials and
+///   sign-in checks that come before it: a request with credentials, or an anonymous write or
+///   read of a `/user`, `/app` or `/installation` route, of one whose docs require a JWT
+///   (plan section 4.7), or of one that `docs/inventory/rest-permissions.tsv` marks neither
+///   `public_read` nor `permissionless` (GET reads of 2026-11-29: the hooks of a public and of a
+///   missing repository and the teams of an organization answer `401`, their issues `415`). A
+///   `415` to any other `Accept` fails.
 /// - Every error body has `message`, `documentation_url` and `status` as text, and on a `422`
 ///   each of `errors` has `resource`, `code`, and `field` unless the code is `custom` (plan
 ///   section 4.7, the troubleshooting page's "Validation failed").
 /// - Every answer has `X-GitHub-Request-Id`, `X-GitHub-Media-Type` and the five
 ///   `X-RateLimit-*` headers, `X-RateLimit-Remaining` never `0`
 ///   (<https://docs.github.com/en/rest/using-the-rest-api/getting-started-with-the-rest-api#about-the-response-code-and-headers>,
-///   <https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#checking-the-status-of-your-rate-limit>,
-///   plan section 4.7), and `Location` where the operation documents it. An authenticated
+///   <https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#checking-the-status-of-your-rate-limit>),
+///   and `Location` where the operation documents it. An authenticated
 ///   `304` or `412` has no `X-GitHub-Media-Type`, `X-OAuth-Scopes`, `X-Accepted-OAuth-Scopes`
 ///   or `Link`, as live GitHub answered on 2026-11-25.
 ///   `X-GitHub-Api-Version-Selected` names the selected version unless GitHub rejects the version.
@@ -282,47 +292,183 @@ pub fn api_path(path: &str) -> &str {
 ///   (<https://docs.github.com/en/actions/reference/security/oidc#methods-for-requesting-the-oidc-token>),
 ///   OAuth and the device flow
 ///   (<https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps>),
-///   and `GET /repositories/{repository_id}` against `repos/get`, which go-github v93 calls
-///   it (`Repositories.GetByID`, `github/repos.go`). GraphQL is checked by its own client.
+///   `GET /repositories/{repository_id}` against `repos/get`, which go-github v93 calls
+///   it (`Repositories.GetByID`, `github/repos.go`), and
+///   `GET /organizations/{org_id}/public_members/{username}` against
+///   `orgs/check-public-membership-for-user`, where GitHub redirects
+///   `GET /orgs/{org}/members/{username}` for a caller outside the org, and
+///   `POST /repos/{owner}/{repo}/hooks/{hook_id}/test` against `repos/test-push-webhook`,
+///   the `test_url` GitHub renders in a hook. Each is recorded
+///   under its own route. GraphQL is checked by its own client.
 /// - `/repositories/{id}/...` and `/organizations/{id}/...` are checked against the
 ///   `/repos/{owner}/{repo}/...` and `/orgs/{org}/...` operation they alias, and every `Link`
 ///   URL of a repository or organization answer has that by-ID form, as api.github.com writes
-///   it; any other `Link` URL keeps the request path.
+///   it; any other `Link` URL keeps the request path. A by-ID segment the server refuses (not
+///   digits, past `i64`, or a sign except the `+` of `GET /repositories/{repository_id}`)
+///   takes no answer below `400`, and any error is checked as at a known ID.
+/// - A `HEAD` request is checked against the `GET` route the server answers it from, and its
+///   answer has an empty body.
+/// - A path or query with a `%` that two hex digits do not follow (RFC 3986 section 2.1)
+///   takes only GitHub's invalid-request `400`, whose `documentation_url` is
+///   `https://developer.github.com/v3/`, before the API version, the body and the route (live `GET /zen%ZZ` with `X-GitHub-Api-Version: 2019-01-01`, 2026-11-28), at
+///   every path but GraphQL `GET`, `HEAD` and `POST`, `/_hubdouble`, `/healthz`, `/readyz`
+///   and `/_blobs/`. `/login/` takes the same API answer, where github.com answers an empty
+///   `400`.
 ///
 /// # Errors
 ///
 /// Every way the answer differs from GitHub's docs.
 pub fn check(x: &Exchange<'_>, registered: &dyn Fn(&str) -> bool) -> Result<Checked, Vec<String>> {
     let path = api_path(x.path);
+    if x.method == "HEAD" && !x.body.is_empty() {
+        return Err(vec![format!("HEAD {path} answered a body")]);
+    }
+    if escape_checked(x, path) && (invalid_escape(path) || invalid_escape(x.query)) {
+        return invalid_request(x, path);
+    }
     if let Some(result) = outside_the_bundle(x, path) {
         return result;
     }
-    if x.method == "GET" && segments_eq(path, "/repositories/{repository_id}") {
-        let op = resolve_operation("GET", "/repos/o/r")
-            .ok_or_else(|| vec!["the description has no repos/get".to_owned()])?;
-        return check_operation(x, op, registered).map(|status| Checked {
-            route: "GET /repositories/{repository_id}".to_owned(),
-            status,
-        });
+    let read_as = if x.method == "HEAD" { "GET" } else { x.method };
+    let lookup = |path: &str| match ALIASED_ROUTES
+        .iter()
+        .find(|(method, route, _)| read_as == *method && segments_eq(path, route))
+    {
+        Some((method, route, alias)) => Some(
+            resolve_operation(method, alias)
+                .map(|op| (format!("{method} {route}"), op, refused_id(route, path)))
+                .ok_or_else(|| vec![format!("the description has no {method} {alias}")]),
+        ),
+        None => resolve_operation(read_as, path)
+            .map(|op| Ok((format!("{read_as} {}", op.template), op, false))),
+    };
+    let (route, op, refused) = lookup(path)
+        .or_else(|| {
+            let (alias, refused) = by_id_alias(path)?;
+            Some(lookup(&alias)?.map(|(route, op, _)| (route, op, refused)))
+        })
+        .ok_or_else(|| vec![format!("{} {path} resolves to no operation", x.method)])??;
+    if refused && x.status < 400 {
+        return Err(vec![format!(
+            "{route} answered {} at a by-ID path the server refuses",
+            x.status
+        )]);
     }
-    let canonical = by_id_alias(path);
-    let resolved = canonical.as_deref().unwrap_or(path);
-    let op = resolve_operation(x.method, resolved)
-        .ok_or_else(|| vec![format!("{} {path} resolves to no operation", x.method)])?;
-    check_operation(x, op, registered).map(|status| Checked {
-        route: format!("{} {}", x.method, op.template),
-        status,
+    check_operation(x, op, registered).map(|status| Checked { route, status })
+}
+
+fn escape_checked(x: &Exchange<'_>, path: &str) -> bool {
+    let graphql = matches!(x.method, "GET" | "HEAD" | "POST")
+        && (path == "/graphql" || x.path == "/api/graphql");
+    !(graphql || before_the_api(x.path))
+}
+
+fn before_the_api(raw: &str) -> bool {
+    raw == "/healthz"
+        || raw == "/readyz"
+        || raw == "/_hubdouble"
+        || raw.starts_with("/_hubdouble/")
+        || raw.starts_with("/_blobs/")
+}
+
+fn invalid_escape(raw: &str) -> bool {
+    raw.split('%').skip(1).any(|after| {
+        !after
+            .get(..2)
+            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
     })
 }
 
-fn by_id_alias(path: &str) -> Option<String> {
+fn invalid_request(x: &Exchange<'_>, path: &str) -> Result<Checked, Vec<String>> {
+    const ID: &str = "an invalid percent escape";
+    const INVALID_REQUEST_DOCS: &str = "https://developer.github.com/v3/";
+    let mut errors = Vec::new();
+    if x.status == 400 {
+        for name in EVERY_ANSWER {
+            if header(x.headers, name).is_empty() {
+                errors.push(format!("{ID}: no {name} header"));
+            }
+        }
+        errors.extend(version_error(x, ID));
+        if header(x.headers, "x-ratelimit-remaining") == "0" {
+            errors.push(format!("{ID}: x-ratelimit-remaining is 0"));
+        }
+        if !is_json(media_type(header(x.headers, "content-type"))) {
+            errors.push(format!("{ID}: the 400 is not JSON"));
+        }
+        if x.method != "HEAD" {
+            errors.extend(error_body_with(x, ID, false));
+            let docs = serde_json::from_slice::<Value>(x.body)
+                .ok()
+                .and_then(|b| b.get("documentation_url")?.as_str().map(str::to_owned));
+            if docs.as_deref() != Some(INVALID_REQUEST_DOCS) {
+                errors.push(format!(
+                    "{ID}: documentation_url {docs:?} is not {INVALID_REQUEST_DOCS}"
+                ));
+            }
+        }
+    } else {
+        errors.push(format!("{ID}: {} where GitHub answers 400", x.status));
+    }
+    if errors.is_empty() {
+        Ok(Checked {
+            route: format!("{} {path}", x.method),
+            status: x.status,
+        })
+    } else {
+        Err(errors)
+    }
+}
+
+fn refused_id(route: &str, path: &str) -> bool {
+    let signed = route == "/repositories/{repository_id}";
+    (signed || route.starts_with("/organizations/"))
+        && path
+            .split('/')
+            .nth(2)
+            .and_then(|id| by_id(id, signed))
+            .is_none()
+}
+
+const ALIASED_ROUTES: [(&str, &str, &str); 3] = [
+    ("GET", "/repositories/{repository_id}", "/repos/o/r"),
+    (
+        "GET",
+        "/organizations/{org_id}/public_members/{username}",
+        "/orgs/o/public_members/u",
+    ),
+    (
+        "POST",
+        "/repos/{owner}/{repo}/hooks/{hook_id}/test",
+        "/repos/o/r/hooks/1/tests",
+    ),
+];
+
+pub(crate) fn by_id(raw: &str, signed: bool) -> Option<i64> {
+    let id = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .ok()?;
+    let digits = if signed {
+        id.strip_prefix('+').unwrap_or(&id)
+    } else {
+        &id
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn by_id_alias(path: &str) -> Option<(String, bool)> {
     let numbered = |prefix: &str| {
         let (id, tail) = path.strip_prefix(prefix)?.split_once('/')?;
-        (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(tail)
+        Some((tail, by_id(id, false).is_none()))
     };
     numbered("/repositories/")
-        .map(|tail| format!("/repos/o/r/{tail}"))
-        .or_else(|| numbered("/organizations/").map(|tail| format!("/orgs/o/{tail}")))
+        .map(|(tail, refused)| (format!("/repos/o/r/{tail}"), refused))
+        .or_else(|| {
+            numbered("/organizations/").map(|(tail, refused)| (format!("/orgs/o/{tail}"), refused))
+        })
 }
 
 fn by_id_form(path: &str) -> Option<(&'static str, &str)> {
@@ -412,13 +558,40 @@ fn check_operation(
         errors.push(format!("{}: x-ratelimit-remaining is 0", op.id));
     }
     errors.extend(link_errors(x, op.id));
+    let unsupported = unsupported_accept(op.id, header(x.request_headers, "accept"));
+    let signed = x.request_headers.contains_key("authorization");
+    let sign_in_first = !signed && needs_sign_in(x.method, &op);
+    let refused_before = x.status == 401 && (signed || sign_in_first);
+    if x.status == 415 && !unsupported {
+        errors.push(format!("{}: 415 to an Accept that GitHub serves", op.id));
+    } else if x.status == 415 && sign_in_first {
+        errors.push(format!(
+            "{}: 415 where GitHub first asks an anonymous caller to sign in",
+            op.id
+        ));
+    } else if unsupported && x.status != 415 && !refused_before {
+        errors.push(format!(
+            "{}: {} where GitHub answers 415 to that Accept",
+            op.id, x.status
+        ));
+    }
     let doc = &OPENAPI.doc;
     let responses = op.op.get("responses");
     let documented = responses
         .and_then(|r| r.get(x.status.to_string()))
         .map(|r| resolve(doc, r));
     match documented {
-        Some(response) => errors.extend(documented_answer(x, op.id, response)),
+        Some(response) => {
+            errors.extend(documented_answer(x, op.id, response));
+            if PROSE_REDIRECTS.contains(&x.status) {
+                if response.pointer("/headers/Location").is_none() {
+                    errors.extend(redirect_location(x, op.id));
+                }
+                if response.get("content").is_some() {
+                    errors.extend(redirect_body(x, op.id));
+                }
+            }
+        }
         None if x.status == 501 => {
             if registered(op.id) {
                 errors.push(format!("{}: 501 for a registered operation", op.id));
@@ -444,6 +617,57 @@ fn check_operation(
     } else {
         Err(errors)
     }
+}
+
+static SIGNED_IN_READS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut lines = include_str!("../../../docs/inventory/rest-permissions.tsv").lines();
+    let header: Vec<&str> = lines.next().unwrap_or_default().split('\t').collect();
+    let column = |name| header.iter().position(|h| *h == name);
+    let (Some(public), Some(permissionless)) = (column("public_read"), column("permissionless"))
+    else {
+        return Vec::new();
+    };
+    lines
+        .filter_map(|line| {
+            let cells: Vec<&str> = line.split('\t').collect();
+            let no = |at: usize| cells.get(at) == Some(&"no");
+            (no(public) && no(permissionless)).then(|| cells[0])
+        })
+        .collect()
+});
+
+fn needs_sign_in(method: &str, op: &Operation) -> bool {
+    let under = |root: &str| {
+        op.template
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let jwt = op
+        .op
+        .get("description")
+        .and_then(Value::as_str)
+        .is_some_and(|d| d.contains("must use a [JWT]"));
+    !matches!(method, "GET" | "HEAD")
+        || (under("/user") && op.id != "users/get-by-id")
+        || under("/app")
+        || under("/installation")
+        || jwt
+        || SIGNED_IN_READS.contains(&op.id)
+}
+
+fn unsupported_accept(id: &str, asked: &str) -> bool {
+    let served = |range: &str| {
+        let is = |media: &str| range.eq_ignore_ascii_case(media);
+        range
+            .get(..22)
+            .is_some_and(|p| p.eq_ignore_ascii_case("application/vnd.github"))
+            || ["application/json", "text/*", "application/*", "*/*"]
+                .into_iter()
+                .any(is)
+            || id == "repos/get-release-asset" && is("application/octet-stream")
+    };
+    let ranges = || asked.split(',').map(media_type).filter(|r| !r.is_empty());
+    ranges().next().is_some() && !ranges().any(served)
 }
 
 fn version_error(x: &Exchange<'_>, id: &str) -> Option<String> {
@@ -511,9 +735,6 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
         errors.extend(not_modified(x, id));
         return errors;
     }
-    if x.method == "HEAD" {
-        return errors;
-    }
     let answered = header(x.headers, "content-type");
     let media = media_type(answered);
     if x.body.is_empty() && is_json(media) && live_empty_body(id, x.status).is_some() {
@@ -528,11 +749,7 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
     let content_success = id == "repos/get-content" && x.status == 200;
     let raw_json = content_success && github_media_variant(media) == Some("raw+json");
     let is_json = !raw_json && is_json(media);
-    let schema_type = if content_success && (accepts("object") || accepts("object+json")) {
-        "application/vnd.github.object"
-    } else {
-        "application/json"
-    };
+    let schema_type = schema_type(x.status, content_success && accepts_object(asked), media);
     let content = response.get("content").and_then(Value::as_object);
     match content {
         None if x.status >= 400 => errors.extend(error_body(x, id)),
@@ -544,7 +761,21 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
                 ));
             }
         }
+        Some(content) if x.status >= 400 && !content.contains_key(media) => {
+            errors.push(format!(
+                "{id} {}: an error answered as {answered:?}",
+                x.status
+            ));
+            errors.extend(error_body_with(x, id, false));
+        }
         Some(content) if is_json => match content.get(schema_type) {
+            Some(_) if json_refused(id, x.status, asked, schema_type, content, x.body) => {
+                errors.push(format!(
+                    "{id} {}: JSON answered to Accept {asked:?}",
+                    x.status
+                ));
+            }
+            Some(_) if x.method == "HEAD" => {}
             Some(media) => match serde_json::from_slice::<Value>(x.body) {
                 Ok(body) => {
                     if let Some(schema) = media.get("schema")
@@ -561,18 +792,28 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
             None => errors.push(format!("{id} {}: JSON where the docs give none", x.status)),
         },
         Some(content) => {
-            let documented = content.contains_key(media)
-                || (accepts("raw")
+            let variant = |a: &str| {
+                github_media_variant(a).is_some_and(|v| Some(v) == github_media_variant(media))
+            };
+            let named = asked
+                .split(',')
+                .map(media_type)
+                .any(|a| a == media || variant(a));
+            let ok = x.status == 200;
+            let documented = (content.keys().any(|k| k == media || variant(k))
+                && (content.len() == 1 || named))
+                || (ok
+                    && accepts("raw")
                     && RAW_BY_CONTENT
                         .iter()
                         .any(|(op, m)| *op == id && m.contains(&media)));
-            let custom = asked.split(',').any(|a| {
-                let a = media_type(a);
-                let same = a == media
-                    || github_media_variant(a)
-                        .is_some_and(|v| Some(v) == github_media_variant(media));
-                same && (raw_json || !a.ends_with("json"))
-            });
+            let custom = ok
+                && named
+                && github_media_variant(media).is_some_and(|v| {
+                    UNDOCUMENTED_VARIANTS
+                        .iter()
+                        .any(|(op, variants)| *op == id && variants.contains(&v))
+                });
             if !documented && !custom {
                 errors.push(format!(
                     "{id} {}: {answered:?} answered to Accept {asked:?}",
@@ -584,11 +825,74 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
     errors
 }
 
+fn accepts_object(asked: &str) -> bool {
+    asked.split(',').any(|range| {
+        matches!(
+            github_media_variant(media_type(range)),
+            Some("object" | "object+json")
+        )
+    })
+}
+
+fn schema_type(status: u16, object: bool, media: &str) -> &str {
+    if object {
+        "application/vnd.github.object"
+    } else if status >= 400 {
+        media
+    } else {
+        "application/json"
+    }
+}
+
+fn same_media(a: &str, b: &str) -> bool {
+    a == b || github_media_variant(a).is_some_and(|v| Some(v) == github_media_variant(b))
+}
+
+fn json_refused(
+    id: &str,
+    status: u16,
+    asked: &str,
+    schema_type: &str,
+    content: &serde_json::Map<String, Value>,
+    body: &[u8],
+) -> bool {
+    let ranges = || asked.split(',').map(media_type).filter(|r| !r.is_empty());
+    let file = id == "repos/get-content"
+        && status == 200
+        && serde_json::from_slice::<Value>(body).is_ok_and(|body| body["type"] == "file");
+    let serves = |r: &str| {
+        let variant = github_media_variant(r);
+        content.keys().any(|k| !is_json(k) && same_media(k, r))
+            || status == 200
+                && (UNDOCUMENTED_VARIANTS.iter().any(|(op, variants)| {
+                    *op == id && variant.is_some_and(|v| variants.contains(&v))
+                }) || variant == Some("raw") && RAW_BY_CONTENT.iter().any(|(op, _)| *op == id))
+    };
+    let allows_json = |r: &str| {
+        (is_json(r) && !(file && serves(r)))
+            || r == "application/*"
+            || r == "*/*"
+            || same_media(r, schema_type)
+    };
+    ranges().next().is_some() && !ranges().any(allows_json) && ranges().any(serves)
+}
+
+fn json_media_error(x: &Exchange<'_>, id: &str) -> Option<String> {
+    let answered = header(x.headers, "content-type");
+    (media_type(answered) != "application/json")
+        .then(|| format!("{id} {}: answered as {answered:?}, not JSON", x.status))
+}
+
 fn error_body(x: &Exchange<'_>, id: &str) -> Vec<String> {
-    error_body_with(x, id, false)
+    let mut errors: Vec<String> = json_media_error(x, id).into_iter().collect();
+    errors.extend(error_body_with(x, id, false));
+    errors
 }
 
 fn error_body_with(x: &Exchange<'_>, id: &str, schema_checked: bool) -> Vec<String> {
+    if x.method == "HEAD" {
+        return Vec::new();
+    }
     let s = x.status;
     let body: Value = match serde_json::from_slice(x.body) {
         Ok(b) => b,
@@ -627,16 +931,25 @@ fn error_body_with(x: &Exchange<'_>, id: &str, schema_checked: bool) -> Vec<Stri
 }
 
 fn redirect(x: &Exchange<'_>, id: &str) -> Vec<String> {
+    let mut errors: Vec<String> = redirect_location(x, id).into_iter().collect();
+    errors.extend(redirect_body(x, id));
+    errors
+}
+
+fn redirect_location(x: &Exchange<'_>, id: &str) -> Option<String> {
+    header(x.headers, "location")
+        .is_empty()
+        .then(|| format!("{id} {}: a redirect without Location", x.status))
+}
+
+fn redirect_body(x: &Exchange<'_>, id: &str) -> Vec<String> {
     let s = x.status;
     let location = header(x.headers, "location");
-    let mut errors = Vec::new();
-    if location.is_empty() {
-        errors.push(format!("{id} {s}: a redirect without Location"));
-    }
+    let mut errors: Vec<String> = json_media_error(x, id).into_iter().collect();
     if x.method == "HEAD" {
         return errors;
     }
-    match obj(x) {
+    match serde_json::from_slice::<Value>(x.body) {
         Ok(body) => {
             for missing in has(&body, &["message", "documentation_url"]) {
                 errors.push(format!("{id} {s}: {missing}"));
@@ -645,7 +958,7 @@ fn redirect(x: &Exchange<'_>, id: &str) -> Vec<String> {
                 errors.push(format!("{id} {s}: the body's url is not the Location"));
             }
         }
-        Err(e) => errors.extend(e),
+        Err(e) => errors.push(format!("{id} {s}: the redirect body is not JSON: {e}")),
     }
     errors
 }
@@ -674,22 +987,32 @@ fn has(body: &Value, fields: &[&str]) -> Vec<String> {
 
 fn outside_the_bundle(x: &Exchange<'_>, path: &str) -> Option<Result<Checked, Vec<String>>> {
     let route = |template: &str| format!("{} {template}", x.method);
+    let sso_org_id = path
+        .strip_prefix("/organizations/")
+        .and_then(|rest| rest.strip_suffix("/sso"))
+        .filter(|id| !id.contains('/'));
     let (route, errors) = if path == "/graphql" || x.path == "/api/graphql" {
         (route("/graphql"), Vec::new())
-    } else if path.starts_with("/_hubdouble/") || path == "/healthz" || path == "/readyz" {
-        (route(path), Vec::new())
-    } else if path.starts_with("/_blobs/") {
+    } else if x.path.starts_with("/_blobs/") {
         (route("/_blobs/{id}"), blob(x))
+    } else if before_the_api(x.path) {
+        (route(x.path), Vec::new())
     } else if path.starts_with("/_actions/") {
         (route(path), actions(x, path))
     } else if path.starts_with("/login/") {
         (route(path), login(x, path))
-    } else if path.starts_with("/orgs/") && path.ends_with("/sso") && segments(path) == 3 {
-        let errors = if (300..400).contains(&x.status) && header(x.headers, "location").is_empty() {
-            vec!["an SSO redirect without Location".to_owned()]
-        } else {
-            Vec::new()
-        };
+    } else if path.starts_with("/orgs/") && path.ends_with("/sso") && segments(path) == 3
+        || sso_org_id.is_some()
+    {
+        let mut errors =
+            if (300..400).contains(&x.status) && header(x.headers, "location").is_empty() {
+                vec!["an SSO redirect without Location".to_owned()]
+            } else {
+                Vec::new()
+            };
+        if sso_org_id.is_some_and(|id| by_id(id, false).is_none()) && x.status < 400 {
+            errors.push(format!("{} at a by-ID path the server refuses", x.status));
+        }
         (route("/orgs/{org}/sso"), errors)
     } else {
         return None;
@@ -725,7 +1048,9 @@ fn blob(x: &Exchange<'_>) -> Vec<String> {
         {
             errors.push("a 403 that is not the storage's AuthenticationFailed".to_owned());
         }
-        618 if !String::from_utf8_lossy(x.body).contains("<p>Varnish cache server</p>") => {
+        618 if x.method != "HEAD"
+            && !String::from_utf8_lossy(x.body).contains("<p>Varnish cache server</p>") =>
+        {
             errors.push("a 618 that is not the release asset CDN's jwt refusal".to_owned());
         }
         200 | 206 | 403 | 404 | 416 | 618 => {}
@@ -735,7 +1060,7 @@ fn blob(x: &Exchange<'_>) -> Vec<String> {
 }
 
 fn actions(x: &Exchange<'_>, path: &str) -> Vec<String> {
-    if x.status != 200 {
+    if x.status != 200 || x.method == "HEAD" {
         return Vec::new();
     }
     let body = match obj(x) {
@@ -1141,8 +1466,38 @@ mod tests {
             &exchange("GET", "/repositories/212613049/labels", 200, &by_id, b"[]"),
             &yes,
         );
+        let encoded = check(
+            &exchange(
+                "GET",
+                "/repositories/%3212613049/labels",
+                200,
+                &by_id,
+                b"[]",
+            ),
+            &yes,
+        );
         let org = check(
             &exchange("GET", "/orgs/o/repos", 200, &org_by_id, b"[]"),
+            &yes,
+        );
+        let encoded_org = check(
+            &exchange(
+                "GET",
+                "/organizations/%359704711/repos",
+                200,
+                &org_by_id,
+                b"[]",
+            ),
+            &yes,
+        );
+        let signed = check(
+            &exchange(
+                "GET",
+                "/repositories/%2B212613049/labels",
+                200,
+                &by_id,
+                b"[]",
+            ),
             &yes,
         );
         // Then
@@ -1151,8 +1506,11 @@ mod tests {
             status: 200,
         };
         assert_eq!(listed, Ok(labels.clone()));
-        assert_eq!(aliased, Ok(labels));
+        assert_eq!(aliased, Ok(labels.clone()));
+        assert_eq!(encoded, Ok(labels));
         assert!(org.is_ok(), "{org:?}");
+        assert!(encoded_org.is_ok(), "{encoded_org:?}");
+        assert!(signed.is_err());
         assert!(
             check(
                 &exchange("GET", "/repos/o/r/labels", 200, &by_name, b"[]"),
@@ -1168,5 +1526,648 @@ mod tests {
             .is_err()
         );
         assert!(check(&exchange("GET", "/orgs/o/repos", 200, &by_id, b"[]"), &yes).is_err());
+    }
+
+    #[test]
+    fn a_by_id_path_the_server_refuses_takes_no_success_answer() {
+        // Given IDs the server refuses: a sign before an org ID and a run of digits past i64
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let not_found = br#"{"message":"Not Found","documentation_url":"https://docs.github.com/rest/orgs/members#check-public-organization-membership-for-a-user","status":"404"}"#;
+        let member = |path| check(&exchange("GET", path, 204, &h, b""), &yes);
+        // When each answers a success, and the signed org ID answers 404
+        let encoded_sign = member("/organizations/%2B9919/public_members/aashah");
+        let sign = member("/organizations/+9919/public_members/aashah");
+        let too_big = check(
+            &exchange(
+                "GET",
+                "/repositories/9223372036854775808/labels",
+                200,
+                &h,
+                b"[]",
+            ),
+            &yes,
+        );
+        let refused = check(
+            &exchange(
+                "GET",
+                "/organizations/%2B9919/public_members/aashah",
+                404,
+                &h,
+                not_found,
+            ),
+            &yes,
+        );
+        let too_big_not_found = check(
+            &exchange(
+                "GET",
+                "/repositories/9223372036854775808/labels",
+                404,
+                &h,
+                not_found,
+            ),
+            &yes,
+        );
+        // Then only the 404 passes, the digits pass, and the bare repository route keeps its sign
+        assert!(encoded_sign.is_err(), "{encoded_sign:?}");
+        assert!(sign.is_err(), "{sign:?}");
+        assert!(too_big.is_err(), "{too_big:?}");
+        assert!(refused.is_ok(), "{refused:?}");
+        assert!(too_big_not_found.is_ok(), "{too_big_not_found:?}");
+        assert!(member("/organizations/%399919/public_members/aashah").is_ok());
+    }
+
+    fn documented_example(template: &str, name: &str) -> Value {
+        let doc = &OPENAPI.doc;
+        let response = resolve(doc, &doc["paths"][template]["get"]["responses"]["200"]);
+        let example = resolve(
+            doc,
+            &response["content"]["application/json"]["examples"][name],
+        );
+        example["value"].clone()
+    }
+
+    fn documented_repository() -> Vec<u8> {
+        let mut repository = documented_example("/repos/{owner}/{repo}", "default-response");
+        repository["language"] = Value::Null;
+        repository["source"]["language"] = Value::Null;
+        serde_json::to_vec(&repository).unwrap()
+    }
+
+    #[test]
+    fn the_bare_repository_by_id_route_takes_a_success_only_at_an_id_with_an_optional_plus() {
+        // Given GitHub's documented repository, with the `language` its example leaves out and
+        // its schema requires, and IDs that are not, are, or carry a sign
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let repository = documented_repository();
+        let get = |path| check(&exchange("GET", path, 200, &h, &repository), &yes);
+        // When each answers 200
+        // Then only digits with an optional plus pass, as live GitHub answers 404 to the others
+        for path in [
+            "/repositories/notanumber",
+            "/repositories/-1",
+            "/repositories/9223372036854775808",
+        ] {
+            assert!(get(path).is_err(), "{path}");
+        }
+        for path in ["/repositories/+1296269", "/repositories/%2B1296269"] {
+            let checked = get(path);
+            assert_eq!(
+                checked,
+                Ok(Checked {
+                    route: "GET /repositories/{repository_id}".to_owned(),
+                    status: 200
+                }),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_org_id_takes_an_error_github_answers_before_the_lookup() {
+        // Given a signed org ID and the errors GitHub answers before it looks up the org
+        let yes = |_: &str| true;
+        let path = "/organizations/+9919/public_members/aashah";
+        let mut unversioned = github_headers();
+        unversioned.remove("x-github-api-version-selected");
+        let old_version = HeaderMap::from_iter([(
+            http::HeaderName::from_static("x-github-api-version"),
+            "2019-01-01".parse().unwrap(),
+        )]);
+        let token =
+            HeaderMap::from_iter([(http::header::AUTHORIZATION, "token bad".parse().unwrap())]);
+        let xml = HeaderMap::from_iter([(http::header::ACCEPT, "text/xml".parse().unwrap())]);
+        let h = github_headers();
+        let version =
+            br#"{"message":"m","documentation_url":"https://docs.github.com/rest","status":"400"}"#;
+        let credentials =
+            br#"{"message":"m","documentation_url":"https://docs.github.com/rest","status":"401"}"#;
+        let media =
+            br#"{"message":"m","documentation_url":"https://docs.github.com/rest","status":"415"}"#;
+        let cases: [(&HeaderMap, u16, &HeaderMap, &[u8]); 3] = [
+            (&old_version, 400, &unversioned, version),
+            (&token, 401, &h, credentials),
+            (&xml, 415, &h, media),
+        ];
+        for (request_headers, status, headers, body) in cases {
+            // When the org ID's route answers the error
+            let answer = Exchange {
+                request_headers,
+                ..exchange("GET", path, status, headers, body)
+            };
+            // Then the checker takes it as the operation's answer
+            assert_eq!(
+                check(&answer, &yes),
+                Ok(Checked {
+                    route: "GET /organizations/{org_id}/public_members/{username}".to_owned(),
+                    status
+                }),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_percent_escape_takes_only_githubs_invalid_request() {
+        // Given GitHub's invalid-request 400, as live GitHub answers GET /zen%ZZ
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let invalid = br#"{"message":"You have sent an invalid request. Please do not send this request again.","documentation_url":"https://developer.github.com/v3/","status":"400"}"#;
+        let labels = |path, query, status, body| {
+            check(
+                &Exchange {
+                    query,
+                    ..exchange("GET", path, status, &h, body)
+                },
+                &yes,
+            )
+        };
+        // When a path or query with an invalid escape answers 400, 404 or 200
+        // Then only the 400 passes, and a valid escape still takes a success
+        assert!(labels("/zen%ZZ", "", 400, invalid).is_ok());
+        assert!(
+            labels(
+                "/organizations/9919%/public_members/aashah",
+                "",
+                400,
+                invalid
+            )
+            .is_ok()
+        );
+        assert!(labels("/zen%ZZ", "", 404, invalid).is_err());
+        assert!(labels("/repos/o/r/labels%G", "", 200, b"[]").is_err());
+        assert!(labels("/repos/o/r/labels", "q=%GG", 200, b"[]").is_err());
+        assert!(labels("/repos/o/r/labels", "q=%", 200, b"[]").is_err());
+        assert!(labels("/repos/o/r/labels", "q=%41", 200, b"[]").is_ok());
+    }
+
+    #[test]
+    fn an_invalid_escape_outside_the_bundle_takes_only_the_invalid_request() {
+        // Given the server's invalid-request 400 and the paths it does not check for escapes
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let invalid = br#"{"message":"You have sent an invalid request. Please do not send this request again.","documentation_url":"https://developer.github.com/v3/","status":"400"}"#;
+        let answer = |method, path, query, status, body| {
+            check(
+                &Exchange {
+                    query,
+                    ..exchange(method, path, status, &h, body)
+                },
+                &yes,
+            )
+        };
+        // When a path outside the bundle has an invalid escape in its query
+        // Then only the invalid-request 400 passes, where the server checks escapes
+        let token = "/_actions/token";
+        assert!(answer("GET", token, "audience=%GG", 200, br#"{"value":"v"}"#).is_err());
+        assert!(answer("GET", token, "audience=%GG", 400, invalid).is_ok());
+        let authorize = "/login/oauth/authorize";
+        assert!(answer("GET", authorize, "state=%GG", 302, b"").is_err());
+        assert!(answer("GET", authorize, "state=%GG", 400, invalid).is_ok());
+        assert!(answer("GET", "/orgs/o/sso", "x=%GG", 302, b"").is_err());
+        assert!(answer("PUT", "/graphql", "x=%GG", 404, b"{}").is_err());
+        assert!(answer("POST", "/graphql", "x=%GG", 200, b"{}").is_ok());
+        assert!(answer("GET", "/_hubdouble/log", "after=%GG", 200, b"{}").is_ok());
+    }
+
+    #[test]
+    fn a_head_request_takes_the_get_route_with_an_empty_body() {
+        // Given the answers the server sends to HEAD, from the GET route without its body
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let route = |path| check(&exchange("HEAD", path, 200, &h, b""), &yes).map(|c| c.route);
+        // When HEAD asks a route as written, an aliased route and a by-ID path
+        // Then each resolves to its GET route
+        assert_eq!(
+            route("/repos/o/r/labels"),
+            Ok("GET /repos/{owner}/{repo}/labels".to_owned())
+        );
+        assert_eq!(
+            route("/repositories/1"),
+            Ok("GET /repositories/{repository_id}".to_owned())
+        );
+        assert_eq!(
+            route("/repositories/1/labels"),
+            Ok("GET /repos/{owner}/{repo}/labels".to_owned())
+        );
+        // When a HEAD answer has a body
+        let with_body = exchange("HEAD", "/repositories/1/labels", 200, &h, b"[]");
+        // Then the checker refuses it
+        assert!(check(&with_body, &yes).is_err());
+        // When a HEAD answer has a media type that its GET route does not document
+        let mut html = github_headers();
+        html.insert("content-type", "text/html".parse().unwrap());
+        let wrong_type = exchange("HEAD", "/repos/o/r/labels", 200, &html, b"");
+        // Then the checker refuses it
+        assert!(check(&wrong_type, &yes).is_err());
+    }
+
+    fn answer_with(
+        path: &str,
+        status: u16,
+        accept: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<(), Vec<String>> {
+        let mut h = github_headers();
+        h.insert("content-type", content_type.parse().unwrap());
+        let mut request = HeaderMap::new();
+        request.insert("accept", accept.parse().unwrap());
+        check(
+            &Exchange {
+                request_headers: &request,
+                ..exchange("GET", path, status, &h, body)
+            },
+            &|_| true,
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn a_documented_error_matches_the_schema_of_the_media_type_it_answers_in() {
+        // Given an error body that GitHub's basic error takes and its SCIM error refuses, as
+        // its schemas are no array
+        let body = br#"{"message":"m","documentation_url":"https://docs.github.com","status":"400","schemas":"none"}"#;
+        // When the delivery list's documented 400 answers it as JSON and as SCIM JSON
+        let path = "/app/hook/deliveries";
+        // Then the checker takes the JSON answer and refuses the SCIM one
+        assert_eq!(
+            answer_with(path, 400, "application/json", "application/json", body),
+            Ok(())
+        );
+        assert!(answer_with(path, 400, "application/json", "application/scim+json", body).is_err());
+    }
+
+    #[test]
+    fn a_documented_redirect_needs_a_location_and_a_json_body_where_the_docs_give_one() {
+        // Given the repository read's documented 301, which has a JSON body, and the content
+        // read's documented 302, which has none
+        let location = "https://api.github.com/repositories/1";
+        let moved = br#"{"message":"Moved Permanently","url":"https://api.github.com/repositories/1","documentation_url":"https://docs.github.com"}"#;
+        let answer = |method, path, status, with_location: bool, body: &[u8]| {
+            let mut h = github_headers();
+            if with_location {
+                h.insert("location", location.parse().unwrap());
+            }
+            check(&exchange(method, path, status, &h, body), &|_| true).map(|_| ())
+        };
+        let repo = "/repos/o/r";
+        let content = "/repos/o/r/contents/README.md";
+        // When either answers without Location, on GET or HEAD
+        // Then the checker refuses it
+        assert!(answer("GET", repo, 301, false, moved).is_err());
+        assert!(answer("HEAD", repo, 301, false, b"").is_err());
+        assert!(answer("GET", content, 302, false, b"").is_err());
+        // When the 301's body names another URL than its Location
+        let elsewhere = br#"{"message":"Moved Permanently","url":"https://api.github.com/repositories/2","documentation_url":"https://docs.github.com"}"#;
+        // Then the checker refuses it, and takes the answers with Location
+        assert!(answer("GET", repo, 301, true, elsewhere).is_err());
+        assert_eq!(answer("GET", repo, 301, true, moved), Ok(()));
+        assert_eq!(answer("HEAD", repo, 301, true, b""), Ok(()));
+        assert_eq!(answer("GET", content, 302, true, b""), Ok(()));
+    }
+
+    #[test]
+    fn a_json_answer_needs_an_accept_that_github_answers_with_json() {
+        // Given the docs' repository, and their JSON file and directory contents
+        let json = "application/json";
+        let repo = documented_repository();
+        let contents = "/repos/{owner}/{repo}/contents/{path}";
+        let file = documented_example(contents, "response-if-content-is-a-file");
+        let directory = documented_example(contents, "response-if-content-is-a-directory");
+        let file = serde_json::to_vec(&file).unwrap();
+        let directory = serde_json::to_vec(&directory).unwrap();
+        let content = "/repos/o/r/contents/README.md";
+        let raw_json = "application/vnd.github.raw+json";
+        // When the repository answers an Accept of a range that plan section 4.7 serves
+        // Then the checker takes it
+        for accept in [
+            "TEXT/*",
+            "application/*",
+            "text/html, */*",
+            "application/vnd.github+json",
+        ] {
+            assert_eq!(
+                answer_with("/repos/o/r", 200, accept, json, &repo),
+                Ok(()),
+                "{accept}"
+            );
+        }
+        // When the file and the directory answer an Accept of the raw+json variant as JSON
+        // Then the checker refuses the file, which GitHub sends raw, and takes the directory
+        assert!(answer_with(content, 200, raw_json, json, &file).is_err());
+        assert_eq!(
+            answer_with(content, 200, raw_json, json, &directory),
+            Ok(())
+        );
+        assert_eq!(answer_with(content, 200, json, json, &file), Ok(()));
+    }
+
+    #[test]
+    fn an_answer_takes_only_a_documented_media_type_that_accept_allows() {
+        // Given a JSON repository read, a commit read that also documents a diff and a SHA, a
+        // pull request read and a content read that GitHub also serves as text
+        let yes = |_: &str| true;
+        let answer = |path, accept: &str, content_type: &str| {
+            answer_with(path, 200, accept, content_type, b"diff --git")
+        };
+        let repo = "/repos/o/r";
+        let commit = "/repos/o/r/commits/main";
+        let pull = "/repos/o/r/pulls/1";
+        let content = "/repos/o/r/contents/README.md";
+        let raw = "application/vnd.github.raw";
+        // When an answer has a media type that Accept names but the operation does not document,
+        // or a documented one that Accept does not name
+        // Then the checker refuses it
+        assert!(answer(repo, "application/json, text/html", "text/html").is_err());
+        assert!(answer(commit, "application/json, text/html", "text/html").is_err());
+        assert!(answer(commit, "application/json", "application/vnd.github.diff").is_err());
+        assert!(answer(repo, &format!("text/html, {raw}"), raw).is_err());
+        // When a JSON answer that the docs' example gives, with the label and team fields its
+        // example leaves out, comes to an Accept that names only a type the operation serves
+        // instead, or only a type the operation does not serve
+        let json = "application/json";
+        let diff = "application/vnd.github.diff";
+        let mut pull_request =
+            documented_example("/repos/{owner}/{repo}/pulls/{pull_number}", "default");
+        pull_request["labels"] = Value::Array(Vec::new());
+        pull_request["requested_teams"] = Value::Array(Vec::new());
+        let pull_body = serde_json::to_vec(&pull_request).unwrap();
+        let repo_body = documented_repository();
+        assert_eq!(answer_with(pull, 200, json, json, &pull_body), Ok(()));
+        // Then the checker refuses both, as GitHub answers 415 to the second
+        assert!(answer_with(pull, 200, diff, json, &pull_body).is_err());
+        assert!(answer_with(repo, 200, "text/html", json, &repo_body).is_err());
+        // When an error answers in a media type that Accept names, with a valid error body
+        let forbidden =
+            br#"{"message":"m","documentation_url":"https://docs.github.com","status":"403"}"#;
+        // Then the checker refuses it, as the docs give errors as JSON
+        assert!(answer_with(content, 403, raw, raw, forbidden).is_err());
+        assert_eq!(
+            answer_with(content, 403, raw, "application/json", forbidden),
+            Ok(())
+        );
+        // When a prose error or redirect, on GET or HEAD, has a JSON body but another media type
+        let unsupported =
+            br#"{"message":"m","documentation_url":"https://docs.github.com","status":"415"}"#;
+        let moved = br#"{"message":"Moved Permanently","url":"https://api.github.com/repositories/1","documentation_url":"https://docs.github.com"}"#;
+        let head_with = |status, content_type: &str| {
+            let mut h = github_headers();
+            h.insert("content-type", content_type.parse().unwrap());
+            h.insert(
+                "location",
+                "https://api.github.com/repositories/1".parse().unwrap(),
+            );
+            check(&exchange("HEAD", pull, status, &h, b""), &yes).map(|_| ())
+        };
+        let redirect_with = |content_type: &str| {
+            let mut h = github_headers();
+            h.insert("content-type", content_type.parse().unwrap());
+            h.insert(
+                "location",
+                "https://api.github.com/repositories/1".parse().unwrap(),
+            );
+            check(&exchange("GET", pull, 301, &h, moved), &yes).map(|_| ())
+        };
+        // Then the checker refuses it, and takes it as JSON
+        let html = "text/html";
+        assert!(answer_with(pull, 415, html, "text/plain", unsupported).is_err());
+        assert!(answer_with(pull, 403, diff, diff, forbidden).is_err());
+        assert_eq!(answer_with(pull, 415, html, json, unsupported), Ok(()));
+        assert!(head_with(403, diff).is_err());
+        assert_eq!(head_with(403, json), Ok(()));
+        assert!(redirect_with("text/plain").is_err());
+        assert!(head_with(301, "text/plain").is_err());
+        assert_eq!(redirect_with(json), Ok(()));
+        assert_eq!(head_with(301, json), Ok(()));
+        // When the documented diff, a v3 alias of the documented SHA, or an undocumented variant
+        // that GitHub serves answers an Accept that asks for it
+        // Then the checker takes it
+        assert_eq!(
+            answer(
+                commit,
+                "application/json, application/vnd.github.diff",
+                "application/vnd.github.diff"
+            ),
+            Ok(())
+        );
+        let v3_sha = "application/vnd.github.v3.sha";
+        assert_eq!(answer(commit, v3_sha, v3_sha), Ok(()));
+        assert_eq!(answer(pull, diff, diff), Ok(()));
+        assert_eq!(answer(content, raw, raw), Ok(()));
+    }
+
+    #[test]
+    fn an_accept_that_github_answers_with_415_takes_only_the_answers_checked_before_it() {
+        // Given a JSON Accept and an Accept that GitHub answers with 415
+        let json = "application/json";
+        let html = "text/html";
+        let exchange_with = |path, status, accept: &str, auth: Option<&str>, body: &[u8]| {
+            let mut h = github_headers();
+            h.insert("content-type", json.parse().unwrap());
+            h.insert(
+                "location",
+                "https://api.github.com/repositories/1".parse().unwrap(),
+            );
+            let mut request = HeaderMap::new();
+            request.insert("accept", accept.parse().unwrap());
+            if let Some(auth) = auth {
+                request.insert("authorization", auth.parse().unwrap());
+            }
+            check(
+                &Exchange {
+                    request_headers: &request,
+                    ..exchange("GET", path, status, &h, body)
+                },
+                &|_| true,
+            )
+            .map(|_| ())
+        };
+        let absent =
+            br#"{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}"#;
+        let moved = br#"{"message":"Moved Permanently","url":"https://api.github.com/repositories/1","documentation_url":"https://docs.github.com"}"#;
+        let credentials = br#"{"message":"Bad credentials","documentation_url":"https://docs.github.com/rest","status":"401"}"#;
+        for accept in [json, html] {
+            // When an absent repository answers 404, a moved one 301, and bad credentials 401
+            let not_found = exchange_with("/repos/o/absent", 404, accept, None, absent);
+            let redirect = exchange_with("/repos/o/r/pulls/1", 301, accept, None, moved);
+            let bad = exchange_with("/repos/o/r", 401, accept, Some("token bad"), credentials);
+            // Then the JSON Accept takes all three, and the other takes only the 401, as the
+            // credentials check comes before the 415 and the repository lookup after it
+            assert_eq!(not_found.is_ok(), accept == json, "{accept} 404");
+            assert_eq!(redirect.is_ok(), accept == json, "{accept} 301");
+            assert_eq!(bad, Ok(()), "{accept} 401");
+        }
+        // When an anonymous read answers 401 to the Accept GitHub refuses, on a public
+        // repository, its issues, a user by ID, the authenticated user, an App route, an
+        // installation route, the repository's hooks and an organization's teams
+        let required = br#"{"message":"Requires authentication","documentation_url":"https://docs.github.com/rest","status":"401"}"#;
+        let anonymous = |path| exchange_with(path, 401, html, None, required);
+        // Then only the routes that need a sign-in before the 415 take it
+        assert!(anonymous("/repos/o/r").is_err());
+        assert!(anonymous("/repos/o/r/issues").is_err());
+        assert!(anonymous("/user/1").is_err());
+        assert_eq!(anonymous("/user"), Ok(()));
+        assert_eq!(anonymous("/orgs/o/installation"), Ok(()));
+        assert_eq!(anonymous("/installation/repositories"), Ok(()));
+        assert_eq!(anonymous("/repos/o/r/hooks"), Ok(()));
+        assert_eq!(anonymous("/orgs/o/teams"), Ok(()));
+        // When one of those routes answers an anonymous caller 415 instead
+        let unsupported = br#"{"message":"m","documentation_url":"https://docs.github.com/v3/media","status":"415"}"#;
+        // Then the checker refuses it, and a signed-in caller takes the 415
+        assert!(exchange_with("/user", 415, html, None, unsupported).is_err());
+        assert!(exchange_with("/repos/o/r/hooks", 415, html, None, unsupported).is_err());
+        assert_eq!(
+            exchange_with("/user", 415, html, Some("token t"), unsupported),
+            Ok(())
+        );
+        // When a repository read answers 415 to Accept headers that GitHub serves
+        let unsupported = br#"{"message":"m","documentation_url":"https://docs.github.com/v3/media","status":"415"}"#;
+        // Then the checker refuses each, and takes the 415 to the Accept GitHub refuses
+        for accept in [json, "text/*", "application/*", "text/html, */*"] {
+            assert!(
+                exchange_with("/repos/o/r", 415, accept, None, unsupported).is_err(),
+                "{accept}"
+            );
+        }
+        assert_eq!(
+            exchange_with("/repos/o/r", 415, html, None, unsupported),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_server_routes_outside_the_api_match_the_path_as_sent() {
+        // Given the server, which takes health, admin and blob routes before the /api/v3 prefix
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let answer = |path, query| {
+            check(
+                &Exchange {
+                    query,
+                    ..exchange("GET", path, 200, &h, b"{}")
+                },
+                &yes,
+            )
+            .map(|c| c.route)
+        };
+        // When the admin root takes an invalid escape, and those routes come under /api/v3
+        // Then the admin root is outside the bundle, and the prefixed paths are REST paths
+        assert_eq!(
+            answer("/_hubdouble", "x=%GG"),
+            Ok("GET /_hubdouble".to_owned())
+        );
+        assert!(answer("/healthz", "").is_ok());
+        for path in [
+            "/api/v3/healthz",
+            "/api/v3/readyz",
+            "/api/v3/_hubdouble/log",
+            "/api/v3/_blobs/1",
+        ] {
+            assert!(answer(path, "").is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_escape_400_is_json_with_rate_limit_left() {
+        // Given GitHub's invalid-request body
+        let yes = |_: &str| true;
+        let invalid = br#"{"message":"m","documentation_url":"https://developer.github.com/v3/","status":"400"}"#;
+        let mut text = github_headers();
+        text.insert("content-type", "text/plain".parse().unwrap());
+        let mut spent = github_headers();
+        spent.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        let answer = |headers| check(&exchange("GET", "/zen%ZZ", 400, headers, invalid), &yes);
+        // When it answers as text or with no rate limit left
+        // Then it fails, and the JSON answer with rate limit left passes
+        assert!(answer(&text).is_err());
+        assert!(answer(&spent).is_err());
+        assert!(answer(&github_headers()).is_ok());
+    }
+
+    #[test]
+    fn an_org_by_id_sso_path_checks_as_the_sso_route() {
+        // Given the server, which answers /organizations/{org_id}/sso from the org's SSO route
+        let bare = github_headers();
+        let mut redirect = github_headers();
+        redirect.insert("location", "http://hubdouble/".parse().unwrap());
+        let yes = |_: &str| true;
+        let route = |method, path, headers| {
+            check(&exchange(method, path, 302, headers, b""), &yes).map(|c| c.route)
+        };
+        // When GET and HEAD redirect from an org ID
+        // Then each is the SSO route
+        assert_eq!(
+            route("GET", "/organizations/1/sso", &redirect),
+            Ok("GET /orgs/{org}/sso".to_owned())
+        );
+        assert_eq!(
+            route("HEAD", "/organizations/1/sso", &redirect),
+            Ok("HEAD /orgs/{org}/sso".to_owned())
+        );
+        // When the redirect has no Location, or the ID is one the server refuses
+        // Then it fails
+        assert!(route("GET", "/organizations/1/sso", &bare).is_err());
+        assert!(route("GET", "/organizations/x/sso", &redirect).is_err());
+    }
+
+    #[test]
+    fn a_head_answer_is_checked_by_its_status_and_headers_alone() {
+        // Given the server's HEAD answers, which keep the GET answer's headers and drop its body
+        let h = github_headers();
+        let no = |_: &str| false;
+        let head = |path, status, body| check(&exchange("HEAD", path, status, &h, body), &no);
+        // When an error, an Actions read or a release asset CDN refusal answers HEAD
+        // Then each passes without a body to parse
+        let html = HeaderMap::from_iter([(http::header::ACCEPT, "text/html".parse().unwrap())]);
+        let unsupported = Exchange {
+            request_headers: &html,
+            ..exchange("HEAD", "/repos/o/r/labels", 415, &h, b"")
+        };
+        assert!(head("/repos/o/r/labels", 401, b"").is_ok());
+        assert!(check(&unsupported, &no).is_ok());
+        assert!(head("/zen", 501, b"").is_ok());
+        assert!(head("/_actions/token", 200, b"").is_ok());
+        assert!(head("/_blobs/1", 618, b"").is_ok());
+        // When a HEAD answer outside the bundle has a body
+        // Then it fails
+        for path in [
+            "/graphql",
+            "/_blobs/1",
+            "/_actions/token",
+            "/login/oauth/authorize",
+            "/orgs/o/sso",
+        ] {
+            assert!(head(path, 404, b"x").is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_escape_refuses_the_unsupported_version_400() {
+        // Given an unsupported version, which GitHub checks after the escape
+        let yes = |_: &str| true;
+        let old_version = HeaderMap::from_iter([(
+            http::HeaderName::from_static("x-github-api-version"),
+            "2019-01-01".parse().unwrap(),
+        )]);
+        let mut unversioned = github_headers();
+        unversioned.remove("x-github-api-version-selected");
+        let version =
+            br#"{"message":"m","documentation_url":"https://docs.github.com/rest","status":"400"}"#;
+        let invalid = br#"{"message":"m","documentation_url":"https://developer.github.com/v3/","status":"400"}"#;
+        let answer = |body| {
+            check(
+                &Exchange {
+                    request_headers: &old_version,
+                    ..exchange("GET", "/zen%ZZ", 400, &unversioned, body)
+                },
+                &yes,
+            )
+        };
+        // When the path with an invalid escape answers the version error or the invalid request
+        // Then only the invalid request passes
+        assert!(answer(version).is_err());
+        assert!(answer(invalid).is_ok());
     }
 }

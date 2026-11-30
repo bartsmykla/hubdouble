@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use hubdouble_model::{ApiError, Config};
+use foldhash::fast::FixedState;
+use hubdouble_model::{ApiError, Clock, Config, SystemClock, Timestamp};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Notify;
 
 use crate::counters::Counters;
+use crate::deletion::{Deleted, DeletionSubscriber};
 use crate::outbox::{Committed, OutboxEntry, OutboxUse};
 
 /// A table the store holds. Each registered type is one table; the store keeps them in a
@@ -20,6 +22,8 @@ pub trait Table: Any + Send + Sync + Clone {
         *self = seeded.clone();
     }
 }
+
+type Tables = HashMap<TypeId, Box<dyn AnyTable>, FixedState>;
 
 pub(crate) trait AnyTable: Any + Send + Sync {
     fn clone_box(&self) -> Box<dyn AnyTable>;
@@ -43,11 +47,37 @@ type Undo = Box<dyn FnOnce(&mut Tx) + Send>;
 /// The state inside the lock: every registered table, and the configuration the store was
 /// built with, so code inside a transaction renders absolute URLs without a request.
 pub struct Tx {
-    tables: HashMap<TypeId, Box<dyn AnyTable>>,
+    tables: Tables,
     config: Arc<Config>,
+    deletions: Arc<[DeletionSubscriber]>,
+    clock: Arc<dyn Clock>,
+    writing: bool,
+    on_rollback: Mutex<Vec<OnRollback>>,
 }
 
+type OnRollback = Box<dyn FnOnce() + Send>;
+
 impl Tx {
+    /// Runs `f` under the lock if the write that holds this transaction rolls back, after its
+    /// table changes are undone and latest first, and drops `f` when the write commits. A view
+    /// never rolls back, so there `f` is dropped at once: for state outside the store that a
+    /// write changes in place.
+    pub fn on_rollback(&self, f: impl FnOnce() + Send + 'static) {
+        if self.writing {
+            self.on_rollback.lock().push(Box::new(f));
+        }
+    }
+
+    pub(crate) fn deletion_subscribers(&self) -> Arc<[DeletionSubscriber]> {
+        Arc::clone(&self.deletions)
+    }
+
+    /// The time of the store's clock, for rows that a transaction stamps without a request.
+    #[must_use]
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
     #[must_use]
     pub fn config(&self) -> &Config {
         &self.config
@@ -82,6 +112,7 @@ struct Work {
     undo: Vec<Undo>,
     saved: Vec<TypeId>,
     outbox: Vec<OutboxEntry>,
+    quiet: bool,
 }
 
 /// A write transaction. Reads go through `Deref<Target = Tx>`; writes only through
@@ -116,6 +147,30 @@ impl TxMut<'_> {
     /// Buffers a webhook delivery; it reaches the outbox only when the transaction commits.
     pub fn push_outbox(&mut self, entry: OutboxEntry) {
         self.work.outbox.push(entry);
+    }
+
+    /// `true` inside [`Store::update_quiet`], where an event must leave no trace: no delivery
+    /// and no activity record.
+    #[must_use]
+    pub fn is_quiet(&self) -> bool {
+        self.work.quiet
+    }
+
+    /// Deletes a repository, a team or an account with every row that names it, in this
+    /// transaction. An account's repositories, an organization's teams, the bot accounts of an
+    /// account's Apps, a team's child teams and a private repository's private forks are
+    /// deleted first, each as a deletion of its own. Then every [`DeletionSubscriber`] runs, in
+    /// registration order, and last the store drops its own rows: the entity, the rows in a
+    /// deleted repository, and the references other rows hold, such as a team's repository
+    /// list, an assignee, a requested reviewer or the head repository of a pull request from a
+    /// deleted fork, which becomes `None`. The other forks of a deleted repository move to its
+    /// parent; those of a deleted root move to [`crate::Repos::heir`], which becomes the root.
+    ///
+    /// # Errors
+    ///
+    /// What a subscriber returns.
+    pub fn delete(&mut self, deleted: &Deleted) -> Result<(), ApiError> {
+        crate::deletion::delete(self, deleted)
     }
 
     /// A shorter-lived handle on the same transaction, for a context that holds a `TxMut` by value.
@@ -170,9 +225,14 @@ struct Rollback<'a> {
 
 impl Drop for Rollback<'_> {
     fn drop(&mut self) {
+        let on_rollback = std::mem::take(self.tx.on_rollback.get_mut());
+        self.tx.writing = false;
         if self.armed {
             while let Some(undo) = self.work.undo.pop() {
                 undo(self.tx);
+            }
+            for f in on_rollback.into_iter().rev() {
+                f();
             }
         }
     }
@@ -197,10 +257,10 @@ impl Outbox {
     }
 
     fn refuse(&mut self, c: Committed, limit: OutboxUse) {
-        let (seq, app) = (c.seq, c.entry.app_id);
+        let (seq, target) = (c.seq, c.entry.hook_id.unwrap_or(c.entry.app_id));
         self.refused_bytes += c.entry.payload.len();
         self.push(c);
-        let held = self.refused.entry(app).or_default();
+        let held = self.refused.entry(target).or_default();
         held.push_back(seq);
         if held.len() > limit.refused_per_app
             && let Some(old) = held.pop_front()
@@ -275,7 +335,7 @@ pub struct Store {
 
 /// A copy of every table, taken with [`Store::snapshot`].
 pub struct Snapshot {
-    tables: HashMap<TypeId, Box<dyn AnyTable>>,
+    tables: Tables,
 }
 
 impl Store {
@@ -302,7 +362,8 @@ impl Store {
         self.write(f, true)
     }
 
-    /// As [`Store::update`], but the outbox buffer is dropped on commit: the seed load and reset only.
+    /// As [`Store::update`], but the outbox buffer is dropped on commit and [`TxMut::is_quiet`] is
+    /// `true`: the seed load and reset only.
     ///
     /// # Errors
     ///
@@ -321,9 +382,13 @@ impl Store {
     ) -> Result<R, ApiError> {
         let mut state = self.inner.state.write();
         let State { tx, next_seq } = &mut *state;
+        tx.writing = true;
         let mut guard = Rollback {
             tx,
-            work: Work::default(),
+            work: Work {
+                quiet: !deliver,
+                ..Work::default()
+            },
             armed: true,
         };
         let result = f(&mut TxMut {
@@ -332,6 +397,7 @@ impl Store {
         })?;
         guard.armed = false;
         let entries = std::mem::take(&mut guard.work.outbox);
+        let committed = std::mem::take(&mut guard.work.undo);
         drop(guard);
         let delivered = deliver && !entries.is_empty();
         if delivered {
@@ -354,6 +420,7 @@ impl Store {
             }
         }
         drop(state);
+        drop(committed);
         if delivered {
             self.inner.outbox_ready.notify_one();
         }
@@ -409,8 +476,9 @@ impl Store {
     /// [`Committed::over_budget`] set. Over-budget entries keep at most `limit.refused_bytes`
     /// payload bytes until they are released with [`Store::release_refused`], taken or not;
     /// past it the oldest of them still in the outbox lose their payload. At most
-    /// `limit.refused_per_app` over-budget entries of one App wait in the outbox; past it the
-    /// oldest of them is dropped and gives back its share.
+    /// `limit.refused_per_app` over-budget entries of one App webhook or one repository or
+    /// organization webhook wait in the outbox; past it the oldest of them is dropped and gives
+    /// back its share.
     /// Without a call there is no bound.
     pub fn limit_outbox(&self, limit: OutboxUse) {
         *self.inner.limit.lock() = limit;
@@ -462,7 +530,9 @@ impl Store {
 
 /// Registers every table before start; no table is added after [`StoreBuilder::build`].
 pub struct StoreBuilder {
-    tables: HashMap<TypeId, Box<dyn AnyTable>>,
+    tables: Tables,
+    deletions: Vec<DeletionSubscriber>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Default for StoreBuilder {
@@ -476,7 +546,9 @@ impl StoreBuilder {
     #[must_use]
     pub fn new() -> StoreBuilder {
         let mut b = StoreBuilder {
-            tables: HashMap::new(),
+            tables: Tables::default(),
+            deletions: Vec::new(),
+            clock: Arc::new(SystemClock),
         };
         crate::tables::register_frozen(&mut b);
         b
@@ -497,6 +569,19 @@ impl StoreBuilder {
         self
     }
 
+    /// Adds a subscriber that [`TxMut::delete`] runs: the crate that registers a table keyed by
+    /// a repository, team or account removes its rows of the deleted entity there.
+    pub fn on_delete(&mut self, f: DeletionSubscriber) -> &mut StoreBuilder {
+        self.deletions.push(f);
+        self
+    }
+
+    /// The clock of [`Tx::now`]; the system clock by default.
+    pub fn clock(&mut self, clock: Arc<dyn Clock>) -> &mut StoreBuilder {
+        self.clock = clock;
+        self
+    }
+
     /// As [`StoreBuilder::build_with`] with [`Config::default`], for tests.
     #[must_use]
     pub fn build(self) -> Store {
@@ -511,6 +596,10 @@ impl StoreBuilder {
                     tx: Tx {
                         tables: self.tables,
                         config,
+                        deletions: self.deletions.into(),
+                        clock: self.clock,
+                        writing: false,
+                        on_rollback: Mutex::new(Vec::new()),
                     },
                     next_seq: 0,
                 }),

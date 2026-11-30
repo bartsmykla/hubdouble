@@ -3,12 +3,44 @@
     reason = "tests fail immediately when an answer and its contract differ"
 )]
 
+use std::collections::BTreeMap;
+
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use hubdouble_model::{Access, ApiError, Timestamp, Token, TokenKind};
+use hubdouble_store::Tokens;
 use hubdouble_testkit::fixture::{self, ALICE, ALICE_TOKEN};
 use hubdouble_testkit::{GoGithub, Graphql, TestServer};
 use serde_json::{Value, json};
 
 const REPO: &str = "repos/acme/public";
+const INSTALLATION_TOKEN: &str = "ghs_responses000000000000000000000000000";
+
+fn add_installation_token(server: &TestServer) {
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: INSTALLATION_TOKEN.into(),
+                kind: TokenKind::Installation,
+                app_id: Some(fixture::APP_ID),
+                installation_id: Some(fixture::INSTALLATION_ID),
+                user_id: None,
+                repo_ids: None,
+                permissions: BTreeMap::from([("metadata".to_owned(), Access::Read)]),
+                scopes: vec![],
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok::<_, ApiError>(())
+        })
+        .unwrap();
+}
 
 async fn whole_server(extra: &[Value]) -> TestServer {
     let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
@@ -108,10 +140,12 @@ fn unsupported(answer: &hubdouble_testkit::Answer, ranges: &str) {
 
 #[tokio::test]
 async fn an_accept_header_without_json_answers_github_415() {
-    // Given an anonymous caller, alice, and a token that GitHub does not know
+    // Given an anonymous caller, alice, an installation, and a token that GitHub does not know
     let server = whole_server(&[]).await;
+    add_installation_token(&server);
     let anonymous = GoGithub::new(&server);
     let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let installation = GoGithub::new(&server).with_token(INSTALLATION_TOKEN);
     let stranger = GoGithub::new(&server).with_token("ghp_000000000000000000000000000000000bad");
     let get = |client: &GoGithub, path: &'static str, accept: &'static str| {
         let client = client.clone();
@@ -129,6 +163,8 @@ async fn an_accept_header_without_json_answers_github_415() {
     let missing = get(&anonymous, "repos/acme/absent", "text/html").await;
     let bad_token = get(&stranger, REPO, "text/html").await;
     let user = get(&anonymous, "user", "text/html").await;
+    let installation_user = get(&installation, "user", "text/html").await;
+    let installation_user_json = get(&installation, "user", "application/json").await;
     let write = anonymous
         .call_headers(
             Method::POST,
@@ -156,6 +192,8 @@ async fn an_accept_header_without_json_answers_github_415() {
     unsupported(&joined, "text/html, application/xhtml+xml");
     unsupported(&missing, "text/html");
     unsupported(&graphql, "text/html");
+    unsupported(&installation_user, "text/html");
+    assert_eq!(installation_user_json.status, StatusCode::FORBIDDEN);
     assert_eq!(bad_token.status, StatusCode::UNAUTHORIZED);
     assert_eq!(user.status, StatusCode::UNAUTHORIZED);
     assert_eq!(write.status, StatusCode::UNAUTHORIZED);
@@ -163,6 +201,11 @@ async fn an_accept_header_without_json_answers_github_415() {
         let answer = get(&anonymous, REPO, accept).await;
         assert_eq!(answer.status, StatusCode::OK, "{accept}");
         assert_eq!(answer.header("x-github-media-type"), media, "{accept}");
+        assert_eq!(
+            answer.header("content-type"),
+            "application/json; charset=utf-8",
+            "{accept}"
+        );
     }
 }
 
@@ -913,8 +956,7 @@ async fn an_issue_locks_with_each_reason_and_unlocks_as_github_does() {
         .await;
     let refused = carol.call(Method::PUT, &lock).await;
     let events = alice.get(&format!("{issue}/events")).await.json();
-    server.admin(Method::POST, "hooks/drain", None).await;
-    let received = server.receiver.received().await;
+    let received = server.deliveries_in_queue_order().await;
 
     // And a wrong reason or a reader changes nothing, and each change is an event and a webhook
     assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -962,8 +1004,7 @@ async fn a_pull_request_locks_through_its_issue_and_sends_pull_request() {
         .await;
     let read = alice.get(&format!("{REPO}/pulls/1")).await.json();
     let unlocked = alice.call(Method::DELETE, &lock).await;
-    server.admin(Method::POST, "hooks/drain", None).await;
-    let received = server.receiver.received().await;
+    let received = server.deliveries_in_queue_order().await;
 
     // Then the pull request shows the lock, and pull_request carries each change
     assert_eq!(locked.status, StatusCode::NO_CONTENT);

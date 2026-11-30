@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use foldhash::fast::FixedState;
 use hubdouble_model::{ApiError, FieldError};
 
 use crate::store::{Table, TableMut};
@@ -68,22 +69,24 @@ impl From<Taken> for ApiError {
 pub struct Rows<E> {
     by_id: BTreeMap<i64, Arc<E>>,
     by_node: HashMap<Box<str>, i64>,
-    by_alt: HashMap<i64, i64>,
-    by_repo: HashMap<i64, BTreeSet<i64>>,
-    by_parent: HashMap<i64, BTreeSet<i64>>,
-    by_number: HashMap<(i64, i64), i64>,
+    by_alt: HashMap<i64, i64, FixedState>,
+    by_repo: Groups,
+    by_parent: Groups,
+    by_number: HashMap<(i64, i64), i64, FixedState>,
     by_key: HashMap<String, i64>,
 }
+
+type Groups = HashMap<i64, BTreeSet<i64>, FixedState>;
 
 impl<E> Default for Rows<E> {
     fn default() -> Rows<E> {
         Rows {
             by_id: BTreeMap::new(),
             by_node: HashMap::new(),
-            by_alt: HashMap::new(),
-            by_repo: HashMap::new(),
-            by_parent: HashMap::new(),
-            by_number: HashMap::new(),
+            by_alt: HashMap::default(),
+            by_repo: Groups::default(),
+            by_parent: Groups::default(),
+            by_number: HashMap::default(),
             by_key: HashMap::new(),
         }
     }
@@ -150,9 +153,20 @@ impl<E: Entity> Rows<E> {
         self.by_id.values()
     }
 
+    /// The rows with an ID of at least `id`, in ID order.
+    pub fn since(&self, id: i64) -> impl DoubleEndedIterator<Item = &Arc<E>> {
+        self.by_id.range(id..).map(|(_, e)| e)
+    }
+
     /// The rows of one repository, in ID order.
     pub fn in_repo(&self, repo_id: i64) -> impl DoubleEndedIterator<Item = &Arc<E>> {
         self.ids_in(&self.by_repo, repo_id)
+    }
+
+    /// The number of rows of one repository, without walking them.
+    #[must_use]
+    pub fn count_in_repo(&self, repo_id: i64) -> usize {
+        self.by_repo.get(&repo_id).map_or(0, BTreeSet::len)
     }
 
     /// The rows whose [`Entity::parent_id`] is `parent_id`, in ID order.
@@ -162,7 +176,7 @@ impl<E: Entity> Rows<E> {
 
     fn ids_in<'a>(
         &'a self,
-        index: &'a HashMap<i64, BTreeSet<i64>>,
+        index: &'a Groups,
         key: i64,
     ) -> impl DoubleEndedIterator<Item = &'a Arc<E>> {
         index
@@ -211,6 +225,11 @@ impl<E: Entity> Rows<E> {
 
     fn raw_replace(&mut self, e: Arc<E>) -> Option<Arc<E>> {
         let old = self.raw_remove(e.id());
+        self.raw_insert(e);
+        old
+    }
+
+    fn raw_insert(&mut self, e: Arc<E>) {
         let id = e.id();
         for node in [e.node_id(), e.alt_node_id()].into_iter().flatten() {
             self.by_node.insert(node.into(), id);
@@ -231,7 +250,6 @@ impl<E: Entity> Rows<E> {
             self.by_key.insert(k, id);
         }
         self.by_id.insert(id, e);
-        old
     }
 
     fn raw_remove(&mut self, id: i64) -> Option<Arc<E>> {
@@ -258,7 +276,7 @@ impl<E: Entity> Rows<E> {
     }
 }
 
-fn remove_from(index: &mut HashMap<i64, BTreeSet<i64>>, key: i64, id: i64) {
+fn remove_from(index: &mut Groups, key: i64, id: i64) {
     if let Some(set) = index.get_mut(&key) {
         set.remove(&id);
         if set.is_empty() {
@@ -276,7 +294,7 @@ impl<E: Entity> TableMut<'_, Rows<E>> {
     pub fn insert(&mut self, e: impl Into<Arc<E>>) -> Result<Arc<E>, Taken> {
         let e = e.into();
         self.table.check_free(&e, false)?;
-        self.table.raw_replace(e.clone());
+        self.table.raw_insert(e.clone());
         let id = e.id();
         self.record(move |t| {
             t.raw_remove(id);
@@ -311,5 +329,43 @@ impl<E: Entity> TableMut<'_, Rows<E>> {
             t.raw_replace(restored);
         });
         Some(old)
+    }
+
+    /// Removes every row for which `doomed` holds.
+    pub fn remove_where(&mut self, mut doomed: impl FnMut(&E) -> bool) {
+        let ids: Vec<i64> = self
+            .table
+            .iter()
+            .filter(|e| doomed(e))
+            .map(|e| e.id())
+            .collect();
+        self.remove_all(ids);
+    }
+
+    /// Removes every row of one repository.
+    pub fn remove_in_repo(&mut self, repo_id: i64) {
+        let ids: Vec<i64> = self.table.in_repo(repo_id).map(|e| e.id()).collect();
+        self.remove_all(ids);
+    }
+
+    /// Removes every row whose [`Entity::parent_id`] is `parent_id`.
+    pub fn remove_children(&mut self, parent_id: i64) {
+        let ids: Vec<i64> = self.table.children(parent_id).map(|e| e.id()).collect();
+        self.remove_all(ids);
+    }
+
+    /// Removes the rows with these IDs; an unknown ID is skipped.
+    pub fn remove_all(&mut self, ids: impl IntoIterator<Item = i64>) {
+        let removed: Vec<Arc<E>> = ids
+            .into_iter()
+            .filter_map(|id| self.table.raw_remove(id))
+            .collect();
+        if !removed.is_empty() {
+            self.record(move |t| {
+                for e in removed {
+                    t.raw_insert(e);
+                }
+            });
+        }
     }
 }

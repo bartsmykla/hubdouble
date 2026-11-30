@@ -181,19 +181,15 @@ fn viewer(ctx: &Ctx<'_>) -> Option<i64> {
 }
 
 fn account(ctx: &Ctx<'_>, id: i64) -> Resolved {
-    ctx.tx
-        .table::<Accounts>()
-        .get(id)
-        .map_or(Resolved::Null, |account| {
-            object(
-                match account.kind {
-                    AccountKind::User => "User",
-                    AccountKind::Bot => "Bot",
-                    AccountKind::Organization => "Organization",
-                },
-                account,
-            )
-        })
+    let account = ctx.tx.table::<Accounts>().author(id);
+    object(
+        match account.kind {
+            AccountKind::User => "User",
+            AccountKind::Bot => "Bot",
+            AccountKind::Organization => "Organization",
+        },
+        account,
+    )
 }
 
 fn pull(ctx: &Ctx<'_>, id: i64) -> Result<Resolved, GqlError> {
@@ -317,10 +313,7 @@ fn original_commit(ctx: &Ctx<'_>, parent: &Obj, _: &Args) -> Result<Resolved, Gq
         .table::<Issues>()
         .get(comment.issue_id)
         .ok_or_else(not_found)?;
-    let repo_id = view::pull_fields(issue)?
-        .head
-        .repo_id
-        .unwrap_or(issue.repo_id);
+    let repo_id = issue.repo_id;
     let Ok(id) = comment.original_commit_id.parse() else {
         return Ok(Resolved::Null);
     };
@@ -452,9 +445,8 @@ fn add_thread(ctx: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, GqlError> {
     hubdouble_auth::refuse_locked(&ctx.tx, ctx.actor, &repo, issue.locked)?;
     let now = ctx.clock.now();
     let commit_id = review.as_ref().and_then(|r| r.commit_id.as_deref());
-    let sha = anchors::commit(&ctx.tx, ctx.git, &issue, commit_id)?;
-    let files = anchors::files(&ctx.tx, ctx.git, &issue, sha)?;
-    let sha = sha.to_string();
+    let at = anchors::commit(&ctx.tx, ctx.git, &issue, commit_id)?;
+    let files = anchors::files(&ctx.tx, ctx.git, &issue, at)?;
     let place = anchors::Anchor {
         path: input.path,
         line: input.line,
@@ -476,7 +468,7 @@ fn add_thread(ctx: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, GqlError> {
     } else {
         reviews::no_pending(&ctx.tx, &issue, sender)?;
         let id = ctx.tx.next_id();
-        let row = reviews::new_review(id, &issue, sender, sha.clone(), String::new(), now);
+        let row = reviews::new_review(id, &issue, sender, at.to_string(), String::new(), now);
         ctx.tx
             .table_mut::<Reviews>()
             .insert(row)
@@ -489,7 +481,7 @@ fn add_thread(ctx: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, GqlError> {
         app: view::app(ctx.actor),
         now,
     };
-    let (thread, _) = comments::open(&mut ctx.tx, &post, id, &sha, input.body, place)?;
+    let (thread, _) = comments::open(&mut ctx.tx, ctx.git, &post, id, at, input.body, place)?;
     Ok(payload(ADD, thread, input.client_mutation_id))
 }
 

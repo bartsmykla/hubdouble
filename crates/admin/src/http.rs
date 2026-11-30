@@ -235,21 +235,17 @@ impl Admin {
             Err(e) => return error_response(&e),
         };
         let mut ids = Vec::new();
-        seed::given_ids(&body, &mut ids);
+        seed::given_ids(kind, &body, &mut ids);
         let result = services.store.update(|tx| {
             let current = tx.table::<Counters>().current(Sequence::Id);
-            if let Some(&id) = ids.iter().find(|id| **id <= current) {
-                return Err(
-                    ApiError::unprocessable("Validation Failed").with_error(FieldError {
-                        resource: kind.to_owned(),
-                        field: "id".to_owned(),
-                        code: "invalid".to_owned(),
-                        message: Some(format!("{id} is taken or at or below the ID sequence")),
-                        value: None,
-                    }),
-                );
+            if let Some(&(field, id)) = ids.iter().find(|(_, id)| *id <= current) {
+                return Err(seed::invalid_id(
+                    kind,
+                    field,
+                    format!("{id} is taken or at or below the ID sequence"),
+                ));
             }
-            if let Some(&max) = ids.iter().max() {
+            if let Some(max) = seed::largest_given_id(kind, &ids)? {
                 tx.table_mut::<Counters>().bump(Sequence::Id, max);
             }
             apply(

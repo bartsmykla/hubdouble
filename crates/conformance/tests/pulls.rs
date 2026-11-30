@@ -140,6 +140,59 @@ async fn list_filters_pages_and_sorts_before_render() {
     );
 }
 
+const FULL_ONLY: [&str; 12] = [
+    "additions",
+    "changed_files",
+    "comments",
+    "commits",
+    "deletions",
+    "maintainer_can_modify",
+    "mergeable",
+    "mergeable_state",
+    "merged",
+    "merged_by",
+    "rebaseable",
+    "review_comments",
+];
+
+fn keys(value: &Value) -> Vec<&str> {
+    value
+        .as_object()
+        .into_iter()
+        .flat_map(|map| map.keys().map(String::as_str))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_pull_request_list_entry_has_the_simple_form_and_a_read_the_full_form() {
+    // Given an open pull request from feature into main
+    let server = fixture().entry(seeded("main", false)).start().await;
+    let client = writer(&server);
+    // When it is read, listed and listed for its head commit
+    let full = get(&client, NUM, "pulls/get").await;
+    let sha = full["head"]["sha"].as_str().unwrap();
+    let listed = get(&client, PULLS, "pulls/list").await;
+    let for_commit = get(
+        &client,
+        &format!("repos/acme/public/commits/{sha}/pulls"),
+        "repos/list-pull-requests-associated-with-commit",
+    )
+    .await;
+    // Then the read has every field of GitHub's pull-request, and each list entry has the
+    // fields of pull-request-simple, which leaves out the merge state and the diff counts
+    let full_keys = keys(&full);
+    assert!(
+        FULL_ONLY.iter().all(|field| full_keys.contains(field)),
+        "{full_keys:?}"
+    );
+    let simple: Vec<&str> = full_keys
+        .into_iter()
+        .filter(|field| !FULL_ONLY.contains(field))
+        .collect();
+    assert_eq!(keys(&listed[0]), simple);
+    assert_eq!(keys(&for_commit[0]), simple);
+}
+
 #[tokio::test]
 async fn pull_list_ignores_a_head_without_an_owner_separator() {
     let server = fixture().entry(seeded("main", false)).start().await;
@@ -299,6 +352,285 @@ async fn fork_commits_and_files_preserve_head_and_base_identity() {
             client.post(PULLS, &invalid).await.status,
             StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "a test helper fails loudly on a broken fixture"
+)]
+async fn tree_commit(client: &GoGithub, parent: &str, entries: &Value) -> String {
+    let base = get(
+        client,
+        &format!("repos/acme/public/git/commits/{parent}"),
+        "git/get-commit",
+    )
+    .await;
+    let tree = client
+        .post(
+            "repos/acme/public/git/trees",
+            &json!({"base_tree": base["tree"]["sha"], "tree": entries}),
+        )
+        .await;
+    let tree = checked("git/create-tree", StatusCode::CREATED, &tree);
+    let commit = client
+        .post(
+            "repos/acme/public/git/commits",
+            &json!({"message": "change", "tree": tree["sha"], "parents": [parent]}),
+        )
+        .await;
+    checked("git/create-commit", StatusCode::CREATED, &commit)["sha"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn branch(client: &GoGithub, name: &str, sha: &str) {
+    let made = client
+        .post(
+            "repos/acme/public/git/refs",
+            &json!({"ref": format!("refs/heads/{name}"), "sha": sha}),
+        )
+        .await;
+    checked("git/create-ref", StatusCode::CREATED, &made);
+}
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "a test helper fails loudly on a broken fixture"
+)]
+async fn pull_between(client: &GoGithub, before: &Value, after: &Value) -> String {
+    let main = get(
+        client,
+        "repos/acme/public/git/ref/heads/main",
+        "git/get-ref",
+    )
+    .await;
+    let base = tree_commit(client, main["object"]["sha"].as_str().unwrap(), before).await;
+    let head = tree_commit(client, &base, after).await;
+    branch(client, "base", &base).await;
+    branch(client, "topic", &head).await;
+    let input = json!({"title": "Topic", "head": "topic", "base": "base"});
+    checked(
+        "pulls/create",
+        StatusCode::CREATED,
+        &client.post(PULLS, &input).await,
+    );
+    head
+}
+
+#[tokio::test]
+async fn a_review_comment_on_a_path_with_a_change_of_entry_type_takes_the_entry_of_its_side() {
+    // Given a pull request that makes the file link a symlink
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .register(hubdouble_api_reviews::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    let head = pull_between(
+        &client,
+        &json!([{"path": "link", "mode": "100644", "type": "blob", "content": "hello\n"}]),
+        &json!([{"path": "link", "mode": "120000", "type": "blob", "content": "target"}]),
+    )
+    .await;
+    // When line 1 of link is commented on the right side and on the left side
+    let comment = |side: &str| json!({"body": "here", "commit_id": head, "path": "link", "line": 1, "side": side});
+    let comments = format!("{NUM}/comments");
+    let right = client.post(&comments, &comment("RIGHT")).await;
+    let left = client.post(&comments, &comment("LEFT")).await;
+    // Then the right comment anchors on the added symlink and the left one on the removed
+    // file, the entries of the path that have that side
+    let right = checked("pulls/create-review-comment", StatusCode::CREATED, &right);
+    let left = checked("pulls/create-review-comment", StatusCode::CREATED, &left);
+    assert_eq!(
+        [&right["side"], &right["line"]],
+        [&json!("RIGHT"), &json!(1)]
+    );
+    assert_eq!([&left["side"], &left["line"]], [&json!("LEFT"), &json!(1)]);
+    assert!(
+        right["diff_hunk"].as_str().unwrap().contains("+target"),
+        "{right}"
+    );
+    assert!(
+        left["diff_hunk"].as_str().unwrap().contains("-hello"),
+        "{left}"
+    );
+}
+
+#[tokio::test]
+async fn a_position_comment_without_a_side_takes_the_entry_of_the_path_that_has_the_position() {
+    // Given a pull request that makes the symlink link a binary file
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .register(hubdouble_api_reviews::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    let head = pull_between(
+        &client,
+        &json!([{"path": "link", "mode": "120000", "type": "blob", "content": "target"}]),
+        &json!([{"path": "link", "mode": "100644", "type": "blob", "content": "\u{0}bin"}]),
+    )
+    .await;
+    // When position 1 of link is commented on with no side
+    let comment = json!({"body": "here", "commit_id": head, "path": "link", "position": 1});
+    let created = client.post(&format!("{NUM}/comments"), &comment).await;
+    // Then the comment anchors on line 1 of the removed symlink, as the position counts from
+    // the first hunk of the path and the binary file has none
+    let created = checked("pulls/create-review-comment", StatusCode::CREATED, &created);
+    assert_eq!(
+        [&created["side"], &created["line"], &created["position"]],
+        [&json!("LEFT"), &json!(1), &json!(1)]
+    );
+    assert!(
+        created["diff_hunk"].as_str().unwrap().contains("-target"),
+        "{created}"
+    );
+}
+
+#[tokio::test]
+async fn a_position_comment_without_a_side_skips_a_first_entry_without_the_position() {
+    // Given a pull request that makes the binary file link a symlink
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .register(hubdouble_api_reviews::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    let head = pull_between(
+        &client,
+        &json!([{"path": "link", "mode": "100644", "type": "blob", "content": "\u{0}bin"}]),
+        &json!([{"path": "link", "mode": "120000", "type": "blob", "content": "target"}]),
+    )
+    .await;
+    // When position 1 of link is commented on with no side
+    let comment = json!({"body": "here", "commit_id": head, "path": "link", "position": 1});
+    let created = client.post(&format!("{NUM}/comments"), &comment).await;
+    // Then the comment anchors on line 1 of the added symlink, as the removed binary file
+    // comes first and has no hunk
+    let created = checked("pulls/create-review-comment", StatusCode::CREATED, &created);
+    assert_eq!(
+        [&created["side"], &created["line"], &created["position"]],
+        [&json!("RIGHT"), &json!(1), &json!(1)]
+    );
+    assert!(
+        created["diff_hunk"].as_str().unwrap().contains("+target"),
+        "{created}"
+    );
+}
+
+#[tokio::test]
+async fn a_change_of_entry_type_counts_its_path_once_as_a_changed_file() {
+    // Given a pull request that makes the file link a symlink
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    pull_between(
+        &client,
+        &json!([{"path": "link", "mode": "100644", "type": "blob", "content": "hello\n"}]),
+        &json!([{"path": "link", "mode": "120000", "type": "blob", "content": "target"}]),
+    )
+    .await;
+    // When it is read through REST, its files and GraphQL
+    let pull = get(&client, NUM, "pulls/get").await;
+    let files = get(&client, &format!("{NUM}/files"), "pulls/list-files").await;
+    let query = "query($id: ID!) { node(id: $id) { ... on PullRequest { changedFiles } } }";
+    let graph = Graphql::new(client.clone())
+        .query(query, &json!({"id": pull["node_id"]}))
+        .await
+        .json();
+    // Then the path counts once while its removal and addition are two entries whose lines
+    // add up, as live synshop/ShopIdentifyer pull request 195 gives a type change
+    let statuses: Vec<&Value> = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| &f["status"])
+        .collect();
+    assert_eq!(statuses, [&json!("removed"), &json!("added")]);
+    assert_eq!(
+        [
+            &pull["changed_files"],
+            &pull["additions"],
+            &pull["deletions"]
+        ],
+        [&json!(1), &json!(1), &json!(1)]
+    );
+    assert_eq!(graph["data"]["node"]["changedFiles"], 1, "{graph}");
+}
+
+#[tokio::test]
+async fn a_modified_submodule_in_pull_request_files_has_no_blob_or_raw_link() {
+    // Given a pull request that moves the submodule vendor/lib to another commit
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    let module =
+        |sha: &str| json!([{"path": "vendor/lib", "mode": "160000", "type": "commit", "sha": sha}]);
+    let head = pull_between(
+        &client,
+        &module("ce2ed84d6f16fc1919fd6bc32be4fd65b25ae6eb"),
+        &module("b56c4c54483e64aea6146c0bdda085bae6545a1e"),
+    )
+    .await;
+    // When its files are read
+    let files = get(&client, &format!("{NUM}/files"), "pulls/list-files").await;
+    // Then the submodule entry has no blob or raw link and keeps its contents link, as live
+    // hillerlab/TOGA2 commit 52590902 gives a modified submodule
+    let file = &files[0];
+    assert_eq!(file["status"], "modified");
+    assert_eq!([&file["blob_url"], &file["raw_url"]], [&Value::Null; 2]);
+    let contents = file["contents_url"].as_str().unwrap();
+    assert!(
+        contents.ends_with(&format!(
+            "/repos/acme/public/contents/vendor%2Flib?ref={head}"
+        )),
+        "{contents}"
+    );
+}
+
+#[tokio::test]
+async fn a_nested_path_is_one_escaped_segment_in_the_links_of_a_pull_request_file() {
+    // Given a pull request that adds docs/guide.md
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    let head = pull_between(
+        &client,
+        &json!([{"path": "keep.txt", "mode": "100644", "type": "blob", "content": "k\n"}]),
+        &json!([{"path": "docs/guide.md", "mode": "100644", "type": "blob", "content": "g\n"}]),
+    )
+    .await;
+    // When its files are read
+    let files = get(&client, &format!("{NUM}/files"), "pulls/list-files").await;
+    // Then each link writes the path with %2F for its slash, as live hillerlab/TOGA2 and
+    // synshop/ShopIdentifyer entries do
+    let file = &files[0];
+    assert_eq!(file["filename"], "docs/guide.md");
+    let tails = [
+        (
+            "blob_url",
+            format!("/acme/public/blob/{head}/docs%2Fguide.md"),
+        ),
+        (
+            "raw_url",
+            format!("/acme/public/raw/{head}/docs%2Fguide.md"),
+        ),
+        (
+            "contents_url",
+            format!("/repos/acme/public/contents/docs%2Fguide.md?ref={head}"),
+        ),
+    ];
+    for (key, tail) in tails {
+        let link = file[key].as_str().unwrap();
+        assert!(link.ends_with(&tail), "{link} {tail}");
     }
 }
 

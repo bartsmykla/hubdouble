@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use hubdouble_auth::Actor;
 use hubdouble_git::Git;
 use hubdouble_model::{
     ApiError, Issue, IssueState, Label, Repo, RepoRole, StateReason, Timestamp, node_id,
@@ -12,8 +13,8 @@ use serde_json::{Map, Value};
 use crate::cursor::{self, Keyed};
 use crate::events::{self, What};
 use crate::shared::{
-    Who, changed_from, created, emit_issue, full_name, invalid, invalid_value, issue_view,
-    label_view, payload_urls, to_value, user, who,
+    Subject, Who, changed_from, created, emit_issue, emit_subject, full_name, invalid,
+    invalid_value, issue_view, label_view, labels_of, payload_urls, subject, to_value, user, who,
 };
 
 const LIST_DOCS: &str = "https://docs.github.com/v3/issues/#list-issues";
@@ -83,7 +84,7 @@ fn set_lock(ctx: &mut Ctx<'_>, reason: Option<String>, locked: bool) -> Result<R
         return Err(ApiError::forbidden("Must have push access to repository."));
     }
     let now = ctx.now();
-    let tx = ctx.tx_mut()?;
+    let (tx, git) = ctx.tx_mut_and_git()?;
     let old = issue_by_number(tx, &repo, number)?;
     if old.locked == locked && old.active_lock_reason == reason {
         return Ok(Reply::empty());
@@ -99,7 +100,7 @@ fn set_lock(ctx: &mut Ctx<'_>, reason: Option<String>, locked: bool) -> Result<R
         (What::Unlocked, "unlocked")
     };
     events::record(tx, &issue, who.account.id, who.via_app, what, now)?;
-    emit_issue(tx, &repo, &issue, action, who.account.id, Vec::new())?;
+    emit_issue(tx, git, &repo, &issue, action, who.account.id, Vec::new())?;
     Ok(Reply::empty())
 }
 
@@ -150,34 +151,54 @@ fn what_label(l: &Label, added: bool) -> What {
 struct Change<'a> {
     repo: &'a Repo,
     who: &'a Who,
+    git: &'a Git,
     now: Timestamp,
+    subject: Option<Subject>,
 }
 
-impl Change<'_> {
-    fn state(
-        &self,
+impl<'a> Change<'a> {
+    fn new(repo: &'a Repo, who: &'a Who, git: &'a Git, now: Timestamp) -> Self {
+        Self {
+            repo,
+            who,
+            git,
+            now,
+            subject: None,
+        }
+    }
+
+    fn emit(
+        &mut self,
         tx: &mut TxMut<'_>,
-        git: &Git,
         issue: &Issue,
-        to: IssueState,
+        action: &'static str,
+        extra: Vec<(&'static str, Value)>,
     ) -> Result<(), ApiError> {
+        let subject = match self.subject.take() {
+            Some(subject) => subject,
+            None => subject(tx, self.git, self.repo, issue)?,
+        };
+        emit_subject(tx, self.repo, &subject, action, self.who.account.id, extra);
+        self.subject = Some(subject);
+        Ok(())
+    }
+
+    fn state(&mut self, tx: &mut TxMut<'_>, issue: &Issue, to: IssueState) -> Result<(), ApiError> {
         let (what, action) = match to {
             IssueState::Closed => (What::Closed(issue.state_reason), "closed"),
             IssueState::Open => (What::Reopened, "reopened"),
         };
         let sender = self.who.account.id;
         if to == IssueState::Open && issue.pull.is_some() {
-            return hubdouble_api_pulls::reopened(tx, git, issue, sender, self.who.via_app);
-        }
-        if issue.pull.is_some() {
-            hubdouble_api_pulls::sync_refs(tx, git, issue)?;
+            self.subject = None;
+            return hubdouble_api_pulls::reopened(tx, self.git, issue, sender, self.who.via_app);
         }
         events::record(tx, issue, sender, self.who.via_app, what, self.now)?;
-        emit_issue(tx, self.repo, issue, action, sender, Vec::new())
+        self.emit(tx, issue, action, Vec::new())
     }
 
     fn labels(
-        &self,
+        &mut self,
         tx: &mut TxMut<'_>,
         issue: &Issue,
         labels: &[i64],
@@ -198,13 +219,13 @@ impl Change<'_> {
             )?;
             let extra = label_extra(tx, self.repo, &label)?;
             let action = if added { "labeled" } else { "unlabeled" };
-            emit_issue(tx, self.repo, issue, action, self.who.account.id, extra)?;
+            self.emit(tx, issue, action, extra)?;
         }
         Ok(())
     }
 
     fn assignees(
-        &self,
+        &mut self,
         tx: &mut TxMut<'_>,
         issue: &Issue,
         ids: &[i64],
@@ -226,7 +247,7 @@ impl Change<'_> {
             )?;
             let extra = assignee_extra(tx, *id)?;
             let action = if added { "assigned" } else { "unassigned" };
-            emit_issue(tx, self.repo, issue, action, self.who.account.id, extra)?;
+            self.emit(tx, issue, action, extra)?;
         }
         Ok(())
     }
@@ -387,7 +408,7 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .unwrap_or_default();
     let urls = ctx.urls().clone();
     let now = ctx.now();
-    let tx = ctx.tx_mut()?;
+    let (tx, git) = ctx.tx_mut_and_git()?;
     let (assignees, labels) = if who.can(RepoRole::Write) {
         let assignees = assignee_ids(tx, &repo, &logins)?;
         let labels = crate::labels::ensure(tx, &repo, who.account.id, &names)?;
@@ -418,14 +439,10 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         last_edited_at: None,
         pull: None,
     })?;
-    emit_issue(tx, &repo, &issue, "opened", who.account.id, Vec::new())?;
+    let mut change = Change::new(&repo, &who, git, now);
+    change.emit(tx, &issue, "opened", Vec::new())?;
     let author = who.account.id;
     hubdouble_api_pulls::record_mentions(tx, &issue, author, (None, issue.body.as_deref()), now)?;
-    let change = Change {
-        repo: &repo,
-        who: &who,
-        now,
-    };
     change.labels(tx, &issue, &issue.label_ids, true)?;
     change.assignees(tx, &issue, &issue.assignee_ids, true)?;
     let view = issue_view(tx, &urls, &repo, &full_name(tx, &repo), &issue);
@@ -536,7 +553,7 @@ type Ordered = (Map<String, Value>, Option<IssueState>, Option<ApiError>);
 )]
 fn in_order(
     tx: &Tx,
-    git: &Git,
+    (git, actor): (&Git, &Actor),
     issue: &mut Issue,
     (title, body): (Option<String>, Option<Option<String>>),
     state: Option<IssueState>,
@@ -549,7 +566,7 @@ fn in_order(
     let mut to = state.filter(|s| *s != issue.state);
     let mut refusal = None;
     if to == Some(IssueState::Open) && issue.pull.is_some() {
-        match hubdouble_api_pulls::reopen(tx, git, issue) {
+        match hubdouble_api_pulls::reopen(tx, git, actor, issue) {
             Ok(()) => {}
             Err(refused) if refused.status == 422 => {
                 to = None;
@@ -577,7 +594,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let number = ctx.param_i64("issue_number")?;
     let who = who(ctx, &repo)?;
-    let urls = ctx.urls().clone();
+    let (urls, actor) = (ctx.urls().clone(), ctx.actor().clone());
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;
     let old = issue_by_number(tx, &repo, number)?;
@@ -587,7 +604,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let pushes = who.can(RepoRole::Write);
     let mut issue = Issue::clone(&old);
     let (changes, reopened_or_closed, refusal) =
-        in_order(tx, git, &mut issue, (title, body), state)?;
+        in_order(tx, (git, &actor), &mut issue, (title, body), state)?;
     if !changes.is_empty() {
         issue.last_edited_at = Some(now);
     }
@@ -622,6 +639,9 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     issue.updated_at = now;
     let issue = Arc::new(issue);
     tx.table_mut::<Issues>().replace(issue.clone())?;
+    if reopened_or_closed == Some(IssueState::Closed) && issue.pull.is_some() {
+        hubdouble_api_pulls::sync_refs(tx, git, &issue)?;
+    }
     let sender = who.account.id;
     if let Some(from) = changes.get("title").and_then(Value::as_str) {
         let what = What::Renamed {
@@ -630,13 +650,14 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         };
         events::record(tx, &issue, sender, who.via_app, what, now)?;
     }
+    let mut change = Change::new(&repo, &who, git, now);
     if !changes.is_empty() {
         let mut wrapped = Map::new();
         for (k, v) in changes {
             wrapped.extend(changed_from(&k, v));
         }
         let extra = vec![("changes", Value::Object(wrapped))];
-        emit_issue(tx, &repo, &issue, "edited", sender, extra)?;
+        change.emit(tx, &issue, "edited", extra)?;
     }
     if issue.body != old.body {
         hubdouble_api_pulls::record_mentions(
@@ -647,14 +668,13 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             now,
         )?;
     }
-    let change = Change {
-        repo: &repo,
-        who: &who,
-        now,
+    let issue = match reopened_or_closed {
+        Some(to) => {
+            change.state(tx, &issue, to)?;
+            tx.table::<Issues>().get(issue.id).cloned().unwrap_or(issue)
+        }
+        None => issue,
     };
-    if let Some(to) = reopened_or_closed {
-        change.state(tx, git, &issue, to)?;
-    }
     change.labels(tx, &issue, &added_labels, true)?;
     change.labels(tx, &issue, &removed_labels, false)?;
     change.assignees(tx, &issue, &added_assignees, true)?;
@@ -686,7 +706,7 @@ pub(crate) fn add_labels(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     let urls = ctx.urls().clone();
     let now = ctx.now();
-    let tx = ctx.tx_mut()?;
+    let (tx, git) = ctx.tx_mut_and_git()?;
     let old = issue_by_number(tx, &repo, number)?;
     let labels = crate::labels::ensure(tx, &repo, who.account.id, &names)?;
     let added: Vec<i64> = labels
@@ -702,23 +722,11 @@ pub(crate) fn add_labels(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         issue.updated_at = now;
         let issue = Arc::new(issue);
         tx.table_mut::<Issues>().replace(issue.clone())?;
-        Change {
-            repo: &repo,
-            who: &who,
-            now,
-        }
-        .labels(tx, &issue, &added, true)?;
+        Change::new(&repo, &who, git, now).labels(tx, &issue, &added, true)?;
         issue
     };
     let full = full_name(tx, &repo);
-    let all = tx.table::<Labels>();
-    let views: Vec<_> = issue
-        .label_ids
-        .iter()
-        .filter_map(|id| all.get(*id))
-        .map(|l| label_view(&urls, &full, l))
-        .collect();
-    Reply::json(&views)
+    Reply::json(&labels_of(tx, &urls, &full, &issue.label_ids))
 }
 
 #[cfg(test)]

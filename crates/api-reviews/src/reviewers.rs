@@ -113,5 +113,7 @@ fn change(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
     let who = (view::author(ctx.actor())?, view::app(ctx.actor()));
     let (tx, git) = ctx.tx_mut_and_git()?;
     let issue = hubdouble_api_pulls::change_reviewers(tx, git, &issue, who, &ids, add)?;
-    Reply::json(&view::rest_view(ctx)?.pull(&issue)?)
+    let mut pull = hubdouble_api_pulls::pull_request_simple(ctx.tx(), ctx.urls(), &issue)?;
+    hubdouble_api_pulls::hide_unreadable_repos(ctx.tx(), ctx.actor(), &mut pull);
+    Reply::json(&pull)
 }

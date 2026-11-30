@@ -1,14 +1,13 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use hubdouble_model::{ApiError, Clock, Repo, SystemClock, Timestamp};
-use hubdouble_store::{Accounts, Repos, Store, StoreBuilder, Tx, TxMut};
-use parking_lot::{Mutex, RwLock};
+use hubdouble_model::{ApiError, Clock, Event, Issue, Repo, SystemClock, Timestamp};
+use hubdouble_store::{Accounts, Issues, Repos, Store, StoreBuilder, Tx, TxMut};
+use parking_lot::Mutex;
 use serde::{Serialize, Serializer};
 
-use crate::odb::Odb;
+use crate::odb::{Networks, Odb};
 use crate::sign::WebFlow;
 use crate::{diff, events, format, history, merge, refs, tree};
 
@@ -259,6 +258,8 @@ pub struct FileDiff {
     pub status: FileStatus,
     /// The blob on the head side, or the base side for a removed file.
     pub blob: ObjectId,
+    /// The entry mode on the side that `blob` is from.
+    pub mode: EntryMode,
     pub additions: u64,
     pub deletions: u64,
     /// The unified diff hunks without a trailing newline, as GitHub's `patch`; `None` for a
@@ -464,10 +465,13 @@ pub struct GitBuilder {
 }
 
 impl GitBuilder {
-    /// Registers git's tables (the refs) on the store builder.
+    /// Registers git's tables (the refs and the fork networks' objects) on the store builder.
     #[must_use]
     pub fn new(store: &mut StoreBuilder) -> GitBuilder {
-        store.register_table::<refs::Refs>();
+        store
+            .register_table::<refs::Refs>()
+            .on_delete(refs::forget)
+            .register_table::<Networks>();
         GitBuilder {
             subscribers: Vec::new(),
             clock: Arc::new(SystemClock),
@@ -489,7 +493,6 @@ impl GitBuilder {
         Git {
             inner: Arc::new(Inner {
                 subscribers: self.subscribers,
-                networks: RwLock::new(HashMap::new()),
                 web_flow: WebFlow::new(),
                 clock: self.clock,
             }),
@@ -499,13 +502,12 @@ impl GitBuilder {
 
 pub(crate) struct Inner {
     subscribers: Vec<RefSubscriber>,
-    networks: RwLock<HashMap<i64, Arc<Odb>>>,
     web_flow: Result<WebFlow, GitError>,
     clock: Arc<dyn Clock>,
 }
 
-/// One per server: objects shared per fork network outside the store lock, refs per repository
-/// in a store table. Cloning is cheap and shares the state.
+/// One per server: objects shared per fork network and refs per repository, each in a store
+/// table, so a reset brings back the seeded ones. Cloning is cheap and shares the state.
 #[derive(Clone)]
 pub struct Git {
     pub(crate) inner: Arc<Inner>,
@@ -524,12 +526,85 @@ impl Git {
         self.inner.subscribers.len()
     }
 
+    #[expect(
+        clippy::unused_self,
+        reason = "every git call reaches a network's objects through the Git handle"
+    )]
     pub(crate) fn odb(&self, tx: &Tx, repo: i64) -> Arc<Odb> {
-        let root = refs::network_root(tx, repo);
-        if let Some(odb) = self.inner.networks.read().get(&root) {
+        let root = refs::odb_key(tx, repo);
+        let networks = &tx.table::<Networks>().0;
+        if let Some(odb) = networks.read().get(&root) {
             return odb.clone();
         }
-        self.inner.networks.write().entry(root).or_default().clone()
+        let mut map = networks.write();
+        if let Some(odb) = map.get(&root) {
+            return odb.clone();
+        }
+        let odb = Arc::new(Odb::default());
+        map.insert(root, Arc::clone(&odb));
+        drop(map);
+        let networks = Arc::clone(networks);
+        tx.on_rollback(move || {
+            networks.write().remove(&root);
+        });
+        odb
+    }
+
+    /// Splits the network of the root `repo` after its visibility changed, as GitHub does.
+    /// Made private, its public forks at any depth leave: the oldest becomes the upstream of a
+    /// new network that the others fork. Made public, each private fork at any depth becomes a
+    /// standalone repository with a network of its own. Each new network starts with a copy of
+    /// every object the old one holds, and later writes on either side stay on that side. A
+    /// leaving fork keeps its own forks. A fork or a repository with no leaving forks changes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// The store's error when a fork row cannot be replaced; the update then rolls back.
+    pub fn split_network(&self, tx: &mut TxMut<'_>, repo: i64) -> Result<(), ApiError> {
+        let repos = tx.table::<Repos>();
+        let Some(root) = repos.get(repo).filter(|r| r.fork_of.is_none()) else {
+            return Ok(());
+        };
+        let private = root.is_private();
+        let mut leaving: Vec<Arc<Repo>> = Vec::new();
+        let mut staying = vec![repo];
+        while let Some(parent) = staying.pop() {
+            for fork in repos.iter().filter(|r| r.fork_of == Some(parent)) {
+                if fork.is_private() == private {
+                    staying.push(fork.id);
+                } else {
+                    leaving.push(fork.clone());
+                }
+            }
+        }
+        leaving.sort_by_key(|r| (r.created_at, r.id));
+        let members: Vec<i64> = repos
+            .iter()
+            .filter(|r| repos.root(r.id) == repo)
+            .map(|r| r.id)
+            .collect();
+        let upstream = private.then(|| leaving.first().map(|r| r.id)).flatten();
+        let odb = self.odb(tx, repo);
+        for fork in leaving {
+            let mut moved = Repo::clone(&fork);
+            moved.fork_of = upstream.filter(|u| *u != fork.id);
+            if moved.fork_of.is_none() {
+                let copy = Arc::new(odb.copy());
+                let networks = Arc::clone(&tx.table::<Networks>().0);
+                let replaced = networks.write().insert(fork.id, copy);
+                let id = fork.id;
+                tx.on_rollback(move || {
+                    let mut networks = networks.write();
+                    match replaced {
+                        Some(replaced) => networks.insert(id, replaced),
+                        None => networks.remove(&id),
+                    };
+                });
+            }
+            tx.table_mut::<Repos>().replace(moved)?;
+        }
+        detach_pull_heads(tx, &members)
     }
 
     /// The ref's own target, not peeled. Takes a full name (`refs/heads/main`), a short one
@@ -564,7 +639,7 @@ impl Git {
     /// [`GitError::Stale`] when `old` does not match, [`GitError::NotFastForward`] without `force`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the frozen contract of plan section 6.4 plus the sender"
+        reason = "the frozen git contract plus the sender"
     )]
     pub fn update_ref(
         &self,
@@ -634,6 +709,48 @@ impl Git {
         Ok(())
     }
 
+    /// Runs the ref subscribers for `name` at its current value, as a change by `sender` from
+    /// that value to itself, without writing the ref or sending a `push` event: for a change of
+    /// what the ref stands for, such as a new base of the pull request of `refs/pull/{n}/head`.
+    /// A missing ref runs nothing.
+    ///
+    /// # Errors
+    ///
+    /// The error of a subscriber, as [`GitError::Rejected`].
+    pub fn announce(
+        &self,
+        tx: &mut TxMut<'_>,
+        repo: i64,
+        sender: i64,
+        name: &str,
+    ) -> Result<(), GitError> {
+        let Some(current) = refs::get(tx, repo, name) else {
+            return Ok(());
+        };
+        let change = RefChange {
+            repo_id: repo,
+            sender,
+            name: name.to_owned(),
+            old: Some(current),
+            new: Some(current),
+            forced: false,
+        };
+        for subscriber in &self.inner.subscribers {
+            subscriber(tx, self, &change).map_err(GitError::Rejected)?;
+        }
+        Ok(())
+    }
+
+    /// The `push` event that `change` delivers, without moving any ref; `None` for a ref that
+    /// is neither a branch nor a tag.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] when the repository's fork network lacks a commit of the change.
+    pub fn push_event(&self, tx: &Tx, change: &RefChange) -> Result<Option<Event>, GitError> {
+        events::push(tx, &self.odb(tx, change.repo_id), change)
+    }
+
     /// # Errors
     ///
     /// [`GitError::NotFound`] when the repository's fork network lacks the object.
@@ -687,6 +804,18 @@ impl Git {
     /// [`GitError::NotFound`] for a missing object, [`GitError::WrongKind`] when it does not peel to a commit.
     pub fn peel_to_commit(&self, tx: &Tx, repo: i64, id: ObjectId) -> Result<ObjectId, GitError> {
         Ok(self.odb(tx, repo).peel_commit(id)?.0)
+    }
+
+    /// The commit whose ID starts with the 7 to 40 lowercase hex digits of `prefix`, as GitHub
+    /// resolves an abbreviated SHA in `repo`'s network: none when no commit or more than one
+    /// matches.
+    #[must_use]
+    pub fn abbreviated_commit(&self, tx: &Tx, repo: i64, prefix: &str) -> Option<ObjectId> {
+        let hex = |c: u8| matches!(c, b'0'..=b'9' | b'a'..=b'f');
+        if !(7..=40).contains(&prefix.len()) || !prefix.bytes().all(hex) {
+            return None;
+        }
+        self.odb(tx, repo).unique_commit(prefix)
     }
 
     /// Whether commit `ancestor` is in the history of commit `of`, itself included.
@@ -754,7 +883,7 @@ impl Git {
         for parent in &commit.parents {
             odb.commit(*parent)?;
         }
-        odb.put(ObjectData::Commit(Arc::new(commit.clone())))
+        put_commit(tx, &odb, commit.clone())
     }
 
     /// # Errors
@@ -765,7 +894,7 @@ impl Git {
         if odb.get(tag.target)?.kind() != tag.target_kind {
             return Err(GitError::WrongKind);
         }
-        odb.put(ObjectData::Tag(Arc::new(tag.clone())))
+        put_undone(tx, &odb, ObjectData::Tag(Arc::new(tag.clone())))
     }
 
     /// Writes a commit of `changes` on `parent` and moves `branch` (a branch name or a full ref
@@ -774,10 +903,7 @@ impl Git {
     /// # Errors
     ///
     /// [`GitError::Stale`] when `branch` is not at `parent`, [`GitError::Invalid`] for a bad path.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the frozen contract of plan section 6.4"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "the frozen git contract")]
     pub fn commit(
         &self,
         tx: &mut TxMut<'_>,
@@ -811,7 +937,7 @@ impl Git {
         if sign {
             self.sign(&mut commit)?;
         }
-        let id = odb.put(ObjectData::Commit(Arc::new(commit)))?;
+        let id = put_commit(tx, &odb, commit)?;
         self.update_ref(tx, repo, sender, &name, parent, Some(id), false)?;
         Ok(id)
     }
@@ -932,6 +1058,27 @@ impl Git {
         format::diff_text(&files, format::abbrev(odb.len()), false)
     }
 
+    /// The files with patches from the commit `base` (the empty tree when `None`) to the
+    /// commit `head`, as [`Git::compare`] gives them but with no merge base: the files of a
+    /// commit against its first parent, or of a root commit.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] when either commit is missing.
+    pub fn commit_files(
+        &self,
+        tx: &Tx,
+        repo: i64,
+        base: Option<ObjectId>,
+        head: ObjectId,
+    ) -> Result<Vec<FileDiff>, GitError> {
+        let odb = self.odb(tx, repo);
+        let from = base.map(|b| odb.peel_commit(b)).transpose()?;
+        let (_, to) = odb.peel_commit(head)?;
+        let changes = diff::tree_changes(&odb, from.map(|(_, c)| c.tree), Some(to.tree))?;
+        diff::file_diffs(&odb, &changes)
+    }
+
     /// Each commit, in the order given, as a `git format-patch` mail against its first
     /// parent, as GitHub answers `application/vnd.github.patch`; two or more commits are
     /// numbered `[PATCH n/m]`.
@@ -966,12 +1113,13 @@ impl Git {
 
     /// Merges `head` (a branch, ref or commit ID) into the branch `base` with a web-flow signed
     /// merge commit whose first parent is base, then moves base through [`Git::update_ref`].
-    /// The author is the `sender` account and the committer is GitHub, at the clock's time.
+    /// The author is the `sender` account, or GitHub's ghost user when it was deleted, and the
+    /// committer is GitHub, at the clock's time.
     ///
     /// # Errors
     ///
     /// [`GitError::NothingToMerge`] when base already holds head, [`GitError::Conflict`] on a
-    /// conflict, [`GitError::NotFound`] when the sender account is missing.
+    /// conflict, [`GitError::NotFound`] when base, head or a commit is missing.
     pub fn merge(
         &self,
         tx: &mut TxMut<'_>,
@@ -1003,12 +1151,13 @@ impl Git {
 
     /// Writes the test merge commit that GitHub keeps for an open pull request at
     /// `refs/pull/{n}/merge`: `head` merged into `base` with the message
-    /// `Merge {head} into {base}`, the `author` account as author and a web-flow signature, at
-    /// the clock's time. It moves no ref. `None` when the merge has a conflict.
+    /// `Merge {head} into {base}`, the `author` account as author (GitHub's ghost user once that
+    /// account is deleted) and a web-flow signature, at the clock's time. It moves no ref. `None`
+    /// when the merge has a conflict.
     ///
     /// # Errors
     ///
-    /// [`GitError::NotFound`] when either commit or the author account is missing.
+    /// [`GitError::NotFound`] when either commit is missing.
     pub fn test_merge(
         &self,
         tx: &Tx,
@@ -1038,7 +1187,7 @@ impl Git {
     fn merge_commit(
         &self,
         tx: &Tx,
-        odb: &Odb,
+        odb: &Arc<Odb>,
         author: i64,
         (base_id, base_commit): (ObjectId, &Commit),
         (head_id, head_commit): (ObjectId, &Commit),
@@ -1060,10 +1209,7 @@ impl Git {
             None => tree::empty(odb)?,
         };
         let now = self.inner.clock.now();
-        let account = tx
-            .table::<Accounts>()
-            .get(author)
-            .ok_or(GitError::NotFound)?;
+        let account = tx.table::<Accounts>().author(author);
         let author = Signature {
             name: account
                 .name
@@ -1084,7 +1230,7 @@ impl Git {
             gpg_signature: None,
         };
         self.sign(&mut commit)?;
-        odb.put(ObjectData::Commit(Arc::new(commit)))
+        put_commit(tx, odb, commit)
     }
 
     /// Whether merging `head` into `base` has no conflict; `true` when base already holds head.
@@ -1125,4 +1271,37 @@ impl Git {
 
 fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+fn put_commit(tx: &Tx, odb: &Arc<Odb>, commit: Commit) -> Result<ObjectId, GitError> {
+    put_undone(tx, odb, ObjectData::Commit(Arc::new(commit)))
+}
+
+fn put_undone(tx: &Tx, odb: &Arc<Odb>, data: ObjectData) -> Result<ObjectId, GitError> {
+    let (id, new) = odb.put_new(data)?;
+    if new {
+        let odb = Arc::clone(odb);
+        tx.on_rollback(move || odb.remove(id));
+    }
+    Ok(id)
+}
+
+fn detach_pull_heads(tx: &mut TxMut<'_>, members: &[i64]) -> Result<(), ApiError> {
+    let repos = tx.table::<Repos>();
+    let detached: Vec<Issue> = members
+        .iter()
+        .flat_map(|head| tx.table::<Issues>().pulls_with_head_repo(*head))
+        .filter(|issue| {
+            let head = issue.pull.as_ref().and_then(|p| p.head.repo_id);
+            head.is_some_and(|head| repos.root(head) != repos.root(issue.repo_id))
+        })
+        .map(|issue| Issue::clone(issue))
+        .collect();
+    for mut issue in detached {
+        if let Some(pull) = issue.pull.as_mut() {
+            pull.head.repo_id = None;
+        }
+        tx.table_mut::<Issues>().replace(issue)?;
+    }
+    Ok(())
 }

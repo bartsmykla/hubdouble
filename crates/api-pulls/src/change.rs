@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_admin::SeedCtx;
-use hubdouble_api_gitdata::branch_rules::{self, MergeMethod, refusal};
+use hubdouble_api_gitdata::branch_rules::{self, Before::Now, MergeMethod, refusal};
 use hubdouble_api_gitdata::{denied_workflow, workflow_refusal};
 use hubdouble_auth::{Actor, Target as AuthTarget, authorize, repo_role};
 use hubdouble_git::{Git, GitError, ObjectId};
@@ -92,18 +92,20 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let input: Create = ctx.body()?;
     let repo = ctx.repo()?.clone();
     let head = resolve_head(ctx.tx(), &repo, &input)?;
-    if !hubdouble_auth::can_see(ctx.tx(), ctx.actor(), &head) {
-        return Err(validation("head", "invalid"));
+    if head.id != repo.id {
+        crate::read_head(ctx.tx(), ctx.actor(), &head)?
+            .ok_or_else(|| validation("head", "invalid"))?;
     }
     let actor = (sender(ctx.actor())?, ctx.now());
     let who = (actor.0, timeline::via_app(ctx.actor()));
     let (tx, git) = ctx.tx_mut_and_git()?;
     let created = open(tx, git, &repo, &head, input, actor, None)?;
     let created = crate::review_requests::request_code_owners(tx, git, &created, who)?;
-    let rendered = render::detail(ctx.git(), ctx.tx(), ctx.urls(), &created)?;
+    let mut rendered = render::pull_request(ctx.git(), ctx.tx(), ctx.urls(), &created)?;
+    render::hide_unreadable_repos(ctx.tx(), ctx.actor(), &mut rendered.simple);
     Reply::json(&rendered)?
         .status(StatusCode::CREATED)
-        .header(http::header::LOCATION, &rendered.url)
+        .header(http::header::LOCATION, &rendered.simple.url)
 }
 
 fn repository_named<'a>(tx: &'a Tx, owner: &str, name: &str) -> Option<&'a Arc<Repo>> {
@@ -300,9 +302,10 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let author = sender(ctx.actor())?;
     let via_app = timeline::via_app(ctx.actor());
     let now = ctx.now();
+    let caller = ctx.actor().clone();
     let (tx, git) = ctx.tx_mut_and_git()?;
     let old_body = issue.body.clone();
-    let edited = edit(tx, git, &mut issue, input, author, now)?;
+    let edited = edit(tx, (git, &caller), &mut issue, input, author, now)?;
     if before != issue.state
         || !edited.changes.is_empty()
         || tx
@@ -312,7 +315,9 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     {
         issue.updated_at = now;
         tx.table_mut::<Issues>().replace(issue.clone())?;
-        state::sync_refs(tx, git, &issue)?;
+        if before == issue.state || issue.state == IssueState::Closed {
+            state::sync_refs(tx, git, &issue)?;
+        }
     }
     let who = (author, via_app);
     if old_body != issue.body {
@@ -347,13 +352,16 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     if edited.rebased {
         timeline::record(tx, &issue, who, StateKind::BaseRefChanged)?;
+        state::base_changed(tx, git, &issue, author)?;
         mergeability::start(tx, git, &issue, author)?;
     }
     if let Some(refusal) = edited.refusal {
         return kept(&refusal);
     }
     let issue = read::issue(ctx)?;
-    Reply::json(&render::detail(ctx.git(), ctx.tx(), ctx.urls(), issue)?)
+    let mut answer = render::pull_request(ctx.git(), ctx.tx(), ctx.urls(), issue)?;
+    render::hide_unreadable_repos(ctx.tx(), ctx.actor(), &mut answer.simple);
+    Reply::json(&answer)
 }
 
 /// GitHub's error answer for a refusal that keeps the writes made before it, so the handler
@@ -407,7 +415,12 @@ pub(crate) fn may_change(
         .as_ref()
         .and_then(|p| p.head.repo_id)
         .and_then(|id| tx.table::<Repos>().get(id));
-    if can_push(tx, actor, repo) || head.is_some_and(|h| can_push(tx, actor, h)) {
+    let pushes_head = |h: &Repo| {
+        can_push(tx, actor, h)
+            && hubdouble_auth::can_see(tx, actor, h)
+            && hubdouble_auth::require_sso(tx, actor, h).is_ok()
+    };
+    if can_push(tx, actor, repo) || head.is_some_and(|h| pushes_head(h)) {
         Ok(())
     } else {
         Err(ApiError::forbidden(
@@ -418,7 +431,7 @@ pub(crate) fn may_change(
 
 fn edit(
     tx: &Tx,
-    git: &Git,
+    (git, caller): (&Git, &Actor),
     issue: &mut Issue,
     input: Edit,
     actor: i64,
@@ -456,7 +469,7 @@ fn edit(
         state::pull_mut(issue)?.maintainer_can_modify = allow;
     }
     if target == IssueState::Open && issue.state == IssueState::Closed {
-        match reopen::reopen(tx, git, issue) {
+        match reopen::reopen(tx, git, caller, issue) {
             Ok(()) => {}
             Err(refused) if refused.status == 422 => edited.refusal = Some(refused),
             Err(other) => return Err(other),
@@ -669,7 +682,7 @@ pub(crate) fn merge_pull(
                 move_base(tx, commit)?;
                 commit
             } else {
-                git.merge(tx, repo.id, sender, &p.base.ref_name, &sha, &message)
+                git.merge(tx, repo.id, sender, &written, &sha, &message)
                     .map_err(|e| match e {
                         GitError::Conflict { .. } | GitError::NothingToMerge => {
                             merging::cannot_merge()
@@ -699,7 +712,8 @@ pub(crate) fn merge_pull(
             commit
         }
     };
-    if let Some(path) = denied_workflow(tx, git, merger, (repo, &written), Some(base), commit)? {
+    if let Some(path) = denied_workflow(tx, git, merger, (repo, &written, Now), Some(base), commit)?
+    {
         return Err(ApiError::new(403, workflow_refusal(merger, &path)).with_docs(MERGE_DOCS));
     }
     let violations = reviewing::merge_violations(
@@ -739,6 +753,7 @@ fn deletes_head(tx: &Tx, actor: &Actor, merged: &Issue, head: &Arc<Repo>) -> boo
                     .is_some_and(|o| o.head.ref_name == branch)
         });
     head.delete_branch_on_merge
+        && !head.archived
         && branch != head.default_branch
         && !protected
         && !heads_another
@@ -786,6 +801,7 @@ fn delete_head(
     git.update_ref(tx, head_repo, who.0, &name, Some(tip), None, true)?;
     for (dependent, from) in retargeted {
         timeline::record(tx, &dependent, who, StateKind::BaseRefChanged)?;
+        state::base_changed(tx, git, &dependent, who.0)?;
         mergeability::start(tx, git, &dependent, who.0)?;
         events::emit(
             tx,

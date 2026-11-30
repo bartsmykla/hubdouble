@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use hubdouble_admin::{Registrar, SeedCtx, ruleset_repository};
 use hubdouble_api_gitdata::branch_rules::fork_root;
-use hubdouble_auth::ruleset_bypass;
+use hubdouble_auth::{Actor, Target, authorize, ruleset_bypass};
 use hubdouble_model::{
-    AccountKind, ApiError, BypassActor, Enforcement, Rule, Ruleset, RulesetSource, RulesetTarget,
-    node_id,
+    AccountKind, ApiError, BypassActor, Enforcement, Grant, Repo, Requirement, Rule, Ruleset,
+    RulesetSource, RulesetTarget, Scope, node_id,
 };
 use hubdouble_render as render;
 use hubdouble_rest::{Ctx, Reply};
@@ -52,16 +52,57 @@ fn get_ruleset(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         repo
     };
     let local = r.source_type == RulesetSource::Repository && r.repo_id == Some(repo.id);
+    let reaches = |target: &Repo| {
+        (r.target != RulesetTarget::Push || target.is_private())
+            && r.governs(ruleset_repository(tx, target))
+    };
     let inherited = || {
-        r.governs(ruleset_repository(tx, repo))
-            || (bypass_repo.id != repo.id && r.governs(ruleset_repository(tx, bypass_repo)))
+        reaches(repo)
+            || (bypass_repo.id != repo.id
+                && reads(tx, ctx.actor(), bypass_repo)
+                && reaches(bypass_repo))
     };
     if !(local || (parents && inherited())) {
         return Err(ApiError::not_found());
     }
     let mut out = render::Ruleset::new(ctx.urls(), r, &source_name(tx, r)?);
     out.current_user_can_bypass = Some(ruleset_bypass(tx, ctx.actor(), bypass_repo, r).as_str());
+    if !edits(tx, ctx.actor(), r) {
+        out.bypass_actors = None;
+    }
     Reply::json(&out)
+}
+
+const EDIT_REPO_RULESET: Requirement = Requirement {
+    any_of: &[Grant::write("administration")],
+    all_of: &[],
+    scope: Scope::Repo,
+    scopes: &[],
+};
+
+const EDIT_ORG_RULESET: Requirement = Requirement {
+    any_of: &[Grant::write("organization_administration")],
+    all_of: &[],
+    scope: Scope::Org,
+    scopes: &[],
+};
+
+fn reads(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
+    tx.table::<Repos>()
+        .get(repo.id)
+        .is_some_and(|repo| authorize(tx, actor, &METADATA, Target::Repo(repo)).is_ok())
+}
+
+fn edits(tx: &Tx, actor: &Actor, r: &Ruleset) -> bool {
+    match r.source_type {
+        RulesetSource::Repository => tx.table::<Repos>().get(r.source_id).is_some_and(|repo| {
+            authorize(tx, actor, &EDIT_REPO_RULESET, Target::Repo(repo)).is_ok()
+        }),
+        RulesetSource::Organization => tx
+            .table::<Accounts>()
+            .get(r.source_id)
+            .is_some_and(|org| authorize(tx, actor, &EDIT_ORG_RULESET, Target::Org(org)).is_ok()),
+    }
 }
 
 #[derive(Serialize)]
@@ -80,7 +121,12 @@ fn branch_rules(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let branch = ctx.param("branch")?;
     let target = ruleset_repository(tx, repo);
-    let root = ruleset_repository(tx, fork_root(tx, repo));
+    let root_repo = fork_root(tx, repo);
+    let root = if root_repo.id == repo.id || reads(tx, ctx.actor(), root_repo) {
+        ruleset_repository(tx, root_repo)
+    } else {
+        target
+    };
     let mut rules: Vec<(&Rule, &Ruleset, Arc<str>)> = Vec::new();
     for r in tx.table::<Rulesets>().iter().filter(|r| {
         r.applies_to_branch(target, branch)

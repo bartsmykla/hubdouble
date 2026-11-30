@@ -7,12 +7,12 @@ use hubdouble_git::{
     Signature,
 };
 use hubdouble_model::{ApiError, Repo, Timestamp};
-use hubdouble_render::{SimpleUser, Urls};
+use hubdouble_render::{SimpleUser, Urls, escape};
 use hubdouble_rest::{Ctx, JSON, Page, Reply};
 use hubdouble_store::{Accounts, Tx};
 use serde::{Deserialize, Serialize};
 
-use crate::branch_rules::{Guard, Via, protected, refusal};
+use crate::branch_rules::{Before, Guard, Via, protected, refusal};
 use crate::common::{
     GitPerson, Links, ObjectLink, ParentLink, Verification, accepted_media, account_by_email,
     commit_at, object_node_id, sender, unprocessable, user_of,
@@ -53,8 +53,8 @@ struct DiffEntry {
     additions: u64,
     deletions: u64,
     changes: u64,
-    blob_url: String,
-    raw_url: String,
+    blob_url: Option<String>,
+    raw_url: Option<String>,
     contents_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     patch: Option<String>,
@@ -63,7 +63,16 @@ struct DiffEntry {
 }
 
 impl DiffEntry {
-    fn new(links: &Links, head: ObjectId, f: &FileDiff) -> DiffEntry {
+    fn new(links: &Links, base: ObjectId, head: ObjectId, f: &FileDiff) -> DiffEntry {
+        let at = if f.status == FileStatus::Removed {
+            base
+        } else {
+            head
+        };
+        let path = escape(&f.path);
+        let web = |kind: &str| {
+            (f.mode != EntryMode::Submodule).then(|| format!("{}/{kind}/{at}/{path}", links.web))
+        };
         DiffEntry {
             sha: Some(f.blob),
             filename: f.path.clone(),
@@ -71,9 +80,9 @@ impl DiffEntry {
             additions: f.additions,
             deletions: f.deletions,
             changes: f.additions + f.deletions,
-            blob_url: format!("{}/blob/{head}/{}", links.web, f.path),
-            raw_url: format!("{}/raw/{head}/{}", links.web, f.path),
-            contents_url: format!("{}/contents/{}?ref={head}", links.api, f.path),
+            blob_url: web("blob"),
+            raw_url: web("raw"),
+            contents_url: format!("{}/contents/{path}?ref={at}", links.api),
             patch: f.patch.clone(),
             previous_filename: f.previous_path.clone(),
         }
@@ -160,6 +169,7 @@ impl<'a> View<'a> {
         shown: &[FileDiff],
     ) -> RepoCommit {
         let mut out = self.commit(id, c);
+        let parent = c.parents.first().copied().unwrap_or(id);
         let (additions, deletions) = all_files
             .iter()
             .fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions));
@@ -171,85 +181,16 @@ impl<'a> View<'a> {
         out.files = Some(
             shown
                 .iter()
-                .map(|f| DiffEntry::new(&self.links, id, f))
+                .map(|f| DiffEntry::new(&self.links, parent, id, f))
                 .collect(),
         );
         out
     }
 
     fn files(&self, id: ObjectId, c: &Commit) -> Result<Vec<FileDiff>, ApiError> {
-        match c.parents.first() {
-            Some(parent) => Ok(self.git.compare(self.tx, self.repo.id, *parent, id)?.files),
-            None => root_files(self.git, self.tx, self.repo.id, c.tree, ""),
-        }
+        let parent = c.parents.first().copied();
+        Ok(self.git.commit_files(self.tx, self.repo.id, parent, id)?)
     }
-}
-
-fn root_files(
-    git: &Git,
-    tx: &Tx,
-    repo: i64,
-    tree: ObjectId,
-    prefix: &str,
-) -> Result<Vec<FileDiff>, ApiError> {
-    let ObjectData::Tree(entries) = git.object(tx, repo, tree)?.data else {
-        return Err(ApiError::internal("a commit's tree is not a tree"));
-    };
-    let mut out = Vec::new();
-    for e in entries.iter() {
-        let path = if prefix.is_empty() {
-            e.name.clone()
-        } else {
-            format!("{prefix}/{}", e.name)
-        };
-        match e.mode {
-            EntryMode::Tree => out.extend(root_files(git, tx, repo, e.id, &path)?),
-            EntryMode::Submodule => {}
-            _ => {
-                let ObjectData::Blob(data) = git.object(tx, repo, e.id)?.data else {
-                    continue;
-                };
-                let (additions, hunk) = added_patch(&data);
-                out.push(FileDiff {
-                    path,
-                    previous_path: None,
-                    status: FileStatus::Added,
-                    blob: e.id,
-                    additions,
-                    deletions: 0,
-                    patch: hunk,
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn added_patch(data: &[u8]) -> (u64, Option<String>) {
-    if data.contains(&0) {
-        return (0, None);
-    }
-    let Ok(text) = std::str::from_utf8(data) else {
-        return (0, None);
-    };
-    if text.is_empty() {
-        return (0, None);
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let count = u64::try_from(lines.len()).unwrap_or(u64::MAX);
-    let mut patch = if count == 1 {
-        "@@ -0,0 +1 @@".to_owned()
-    } else {
-        format!("@@ -0,0 +1,{count} @@")
-    };
-    for l in &lines {
-        patch.push_str("\n+");
-        patch.push_str(l);
-    }
-    if !text.ends_with('\n') {
-        patch.push_str("\n\\ No newline at end of file");
-    }
-    (count, Some(patch))
 }
 
 fn explicit_page(ctx: &Ctx<'_>) -> Result<Option<Page>, ApiError> {
@@ -434,14 +375,21 @@ pub(crate) fn merge(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| format!("Merge {} into {}", body.head, body.base));
     let (tx, git) = ctx.tx_mut_and_git()?;
-    let made = match git.merge(tx, repo, account, &body.base, &body.head, &message) {
+    let made = match git.merge(tx, repo, account, &branch, &body.head, &message) {
         Ok(m) => m.commit,
         Err(GitError::NothingToMerge) => return Ok(Reply::empty()),
         Err(GitError::Conflict { .. }) => return Err(ApiError::conflict("Merge Conflict")),
         Err(e) => return Err(e.into()),
     };
     let (tx, git, actor, repo_row) = (ctx.tx(), ctx.git(), ctx.actor(), ctx.repo()?);
-    if let Some(path) = denied_workflow(tx, git, actor, (repo_row, &branch), Some(tip), made)? {
+    if let Some(path) = denied_workflow(
+        tx,
+        git,
+        actor,
+        (repo_row, &branch, Before::Now),
+        Some(tip),
+        made,
+    )? {
         return Err(ApiError::new(403, workflow_refusal(actor, &path)).with_docs(MERGE_DOCS));
     }
     let guard = Guard {
@@ -449,6 +397,7 @@ pub(crate) fn merge(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         git,
         actor,
         repo: repo_row,
+        before: Before::Now,
     };
     let violations = guard
         .check(&branch, (Some(tip), Some(made)), Via::Merge { head })
@@ -525,25 +474,4 @@ pub(crate) fn get_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         protection_url: format!("{own}/protection"),
         name,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_added_file_patch_counts_every_line() {
-        assert_eq!(
-            added_patch(b"a\nb\n"),
-            (2, Some("@@ -0,0 +1,2 @@\n+a\n+b".to_owned()))
-        );
-        assert_eq!(
-            added_patch(b"a"),
-            (
-                1,
-                Some("@@ -0,0 +1 @@\n+a\n\\ No newline at end of file".to_owned())
-            )
-        );
-        assert_eq!(added_patch(b"\0bin"), (0, None));
-    }
 }

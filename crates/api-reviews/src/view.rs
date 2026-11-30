@@ -1,14 +1,10 @@
 use std::sync::Arc;
 
 use hubdouble_auth::Actor;
-use hubdouble_model::{ApiError, Issue, Pull, PullRef, Repo, Review, ReviewComment};
-use hubdouble_render::{
-    PullBranch, PullRequest, ReactionRollup, Repository, SimpleUser, Team, Urls, escape,
-};
+use hubdouble_model::{ApiError, Issue, Pull, Repo, Review, ReviewComment};
+use hubdouble_render::{ReactionRollup, SimpleUser, Team, Urls, escape};
 use hubdouble_rest::Ctx;
-use hubdouble_store::{
-    Accounts, IssueComments, Issues, Reactions, Repos, ReviewComments, Teams, Tx,
-};
+use hubdouble_store::{Accounts, Issues, Reactions, Teams, Tx};
 
 pub fn pull(ctx: &Ctx<'_>) -> Result<Arc<Issue>, ApiError> {
     ctx.tx()
@@ -65,6 +61,10 @@ impl<'a> View<'a> {
             .map(|user| SimpleUser::new(self.urls, user))
     }
 
+    pub fn author(&self, id: i64) -> SimpleUser {
+        SimpleUser::new(self.urls, self.tx.table::<Accounts>().author(id))
+    }
+
     pub fn full_team(&self, id: i64) -> Option<Team> {
         let teams = self.tx.table::<Teams>();
         let team = teams.get(id)?;
@@ -79,7 +79,7 @@ impl<'a> View<'a> {
             review,
             &self.name,
             number,
-            self.user(review.user_id),
+            Some(self.author(review.user_id)),
         );
         view.author_association =
             hubdouble_api_pulls::association(self.tx, self.repo, review.user_id);
@@ -92,7 +92,7 @@ impl<'a> View<'a> {
             comment,
             &self.name,
             number,
-            self.user(comment.user_id),
+            Some(self.author(comment.user_id)),
         );
         view.author_association =
             hubdouble_api_pulls::association(self.tx, self.repo, comment.user_id);
@@ -104,62 +104,6 @@ impl<'a> View<'a> {
             );
         }
         view
-    }
-
-    fn branch(&self, reference: &PullRef) -> Result<PullBranch, ApiError> {
-        let repo = reference
-            .repo_id
-            .and_then(|id| self.tx.table::<Repos>().get(id));
-        let owner = self
-            .tx
-            .table::<Accounts>()
-            .get(repo.map_or(self.repo.owner_id, |r| r.owner_id))
-            .ok_or_else(ApiError::not_found)?;
-        let repo = repo.map(|repo| Repository::new(self.urls, repo, owner));
-        Ok(PullBranch::new(self.urls, reference, owner, repo))
-    }
-
-    pub fn pull(&self, issue: &Issue) -> Result<serde_json::Value, ApiError> {
-        let pull = pull_fields(issue)?;
-        let mut response = PullRequest::new(
-            self.urls,
-            issue,
-            &self.name,
-            self.user(issue.user_id),
-            self.branch(&pull.head)?,
-            self.branch(&pull.base)?,
-        )
-        .ok_or_else(ApiError::not_found)?;
-        response.requested_reviewers = pull
-            .requested_reviewers
-            .iter()
-            .filter_map(|&id| self.user(id))
-            .collect();
-        response.merged_by = pull.merged_by.and_then(|id| self.user(id));
-        response.author_association =
-            hubdouble_api_pulls::association(self.tx, self.repo, issue.user_id);
-        response.mergeable_state = hubdouble_api_pulls::mergeable_state(self.tx, issue);
-        response.comments =
-            i64::try_from(self.tx.table::<IssueComments>().children(issue.id).count())
-                .unwrap_or(i64::MAX);
-        response.review_comments = i64::try_from(
-            self.tx
-                .table::<ReviewComments>()
-                .children(issue.id)
-                .filter(|comment| crate::comments::visible(self.tx, None, comment))
-                .count(),
-        )
-        .unwrap_or(i64::MAX);
-        let mut response = crate::events::object(&response)?;
-        if !pull.requested_teams.is_empty() {
-            let teams: Vec<_> = pull
-                .requested_teams
-                .iter()
-                .filter_map(|&id| self.full_team(id))
-                .collect();
-            response["requested_teams"] = crate::events::object(&teams)?;
-        }
-        Ok(response)
     }
 }
 

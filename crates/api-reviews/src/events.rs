@@ -11,47 +11,6 @@ pub fn object(value: &impl Serialize) -> Result<Value, ApiError> {
     serde_json::to_value(value).map_err(|e| ApiError::internal(e.to_string()))
 }
 
-fn remove_fields(value: &mut Value, fields: &[&str]) {
-    if let Some(map) = value.as_object_mut() {
-        for &field in fields {
-            map.remove(field);
-        }
-    }
-}
-
-pub fn webhook_team(value: &mut Value) {
-    remove_fields(value, &["type", "organization_id"]);
-    if let Some(parent) = value.get_mut("parent") {
-        remove_fields(parent, &["type", "organization_id"]);
-    }
-}
-
-fn pull_request(mut value: Value, detailed: bool) -> Value {
-    if let Some(teams) = value["requested_teams"].as_array_mut() {
-        teams.iter_mut().for_each(webhook_team);
-    }
-    if !detailed {
-        remove_fields(
-            &mut value,
-            &[
-                "additions",
-                "changed_files",
-                "comments",
-                "commits",
-                "deletions",
-                "maintainer_can_modify",
-                "mergeable",
-                "mergeable_state",
-                "merged",
-                "merged_by",
-                "rebaseable",
-                "review_comments",
-            ],
-        );
-    }
-    value
-}
-
 pub fn send(
     tx: &mut TxMut<'_>,
     issue: &Issue,
@@ -67,13 +26,8 @@ pub fn send(
         .ok_or_else(ApiError::not_found)?;
     let view = View::new(tx, &urls, repo)?;
     let mut payload = payload(&view)?;
-    payload.insert(
-        "pull_request".to_owned(),
-        pull_request(view.pull(issue)?, name == "pull_request"),
-    );
-    if name == "pull_request" {
-        payload.insert("number".to_owned(), Value::from(issue.number));
-    }
+    let pull = hubdouble_api_pulls::pull_request_simple(tx, &urls, issue)?;
+    payload.insert("pull_request".to_owned(), object(&pull)?);
     emit(
         tx,
         Event {

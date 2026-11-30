@@ -306,6 +306,22 @@ async fn a_by_id_alias_answers_as_the_named_route_with_the_same_access_checks() 
     assert_eq!(user_as_org.status, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn an_organizations_route_by_name_answers_as_written_next_to_the_id_alias() {
+    // Given
+    let (_server, alice) = repo_with_labels(1).await;
+
+    // When
+    let usage = alice.get("organizations/acme/settings/billing/usage").await;
+    let usage_by_id = alice
+        .get(&format!("organizations/{ORG_ID}/settings/billing/usage"))
+        .await;
+
+    // Then
+    assert_eq!(usage.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(usage_by_id.status, StatusCode::NOT_IMPLEMENTED);
+}
+
 fn rel_queries(client: &GoGithub, answer: &Answer) -> Vec<(String, String)> {
     let issues = format!("{}repositories/{PUBLIC_REPO_ID}/issues?", client.base());
     answer

@@ -33,13 +33,14 @@ fn repository(ctx: &Ctx<'_>, _: &Obj, args: &Args) -> Result<Resolved, GqlError>
         name: &name,
     });
     let moved = match &found {
-        Err(_) if args.get("followRenames")?.unwrap_or(true) => {
+        Err(e) if e.kind == ErrorType::NotFound && args.get("followRenames")?.unwrap_or(true) => {
             ctx.tx.table::<RepoRedirects>().get(&owner, &name)
         }
         _ => None,
     };
-    match moved {
-        Some(id) => ctx.load(Target::RepoId(id)).or(found),
+    match moved.map(|id| ctx.load(Target::RepoId(id))) {
+        Some(Err(e)) if e.kind == ErrorType::NotFound => found,
+        Some(redirected) => redirected,
         None => found,
     }
 }

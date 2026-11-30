@@ -5,14 +5,20 @@ use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hubdouble_admin::{
-    AdminHandler, AdminRequest, Registrar, Services, clear_repository_properties, error_response,
-    json_response, read_json,
+    AdminHandler, AdminRequest, Registrar, SeedCtx, Services, clear_repository_properties,
+    error_response, json_response, read_json,
 };
+use hubdouble_auth::repo_role;
 use hubdouble_git::{Git, ObjectId};
-use hubdouble_model::{AccountKind, ApiError, Release, Repo, Visibility};
+use hubdouble_model::{
+    AccountKind, ApiError, Enforcement, Environment, FieldError, Release, Repo, Ruleset,
+    RulesetSource, RulesetTarget, Visibility, node_id,
+};
 use hubdouble_render::{OrganizationSimple, Repository, SimpleUser, Urls};
 use hubdouble_rest::Params;
-use hubdouble_store::{Accounts, Releases, RepoRedirects, Repos, Table, Tx, TxMut};
+use hubdouble_store::{
+    Accounts, Deleted, Environments, Releases, RepoRedirects, Repos, Rulesets, Table, Tx, TxMut,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -29,11 +35,63 @@ pub(crate) fn register(r: &mut Registrar<'_>) {
             edit_repo(tx, services, params, body, refresh_workflows)
         }),
     );
-    r.store.register_table::<DeletedRepos>();
+    r.store
+        .register_table::<DeletedRepos>()
+        .on_delete(remember_public_name);
     r.admin
         .route(Method::DELETE, "/repos/{owner}/{repo}", route(delete_repo));
     r.admin
         .route(Method::PATCH, "/releases/{release_id}", route(edit_release));
+    r.admin.kind("environment", environment_kind);
+    r.admin.route(
+        Method::DELETE,
+        "/environments/{owner}/{repo}/{name}",
+        route(delete_environment),
+    );
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvironmentSeed {
+    #[serde(default)]
+    id: Option<i64>,
+    repository: String,
+    name: String,
+}
+
+fn environment_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
+    let s: EnvironmentSeed = decode(v)?;
+    let repo = repo_by_full_name(&ctx.tx, &s.repository)?;
+    if s.name.is_empty() {
+        return Err(ApiError::unprocessable("name is empty"));
+    }
+    let id = s.id.unwrap_or_else(|| ctx.tx.next_id());
+    let now = ctx.clock.now();
+    ctx.tx.table_mut::<Environments>().insert(Environment {
+        id,
+        node_id: node_id::entity(node_id::ENVIRONMENT, id),
+        repo_id: repo.id,
+        name: s.name,
+        created_at: now,
+        updated_at: now,
+    })?;
+    Ok(())
+}
+
+fn delete_environment(
+    tx: &mut TxMut<'_>,
+    _: &Services,
+    params: &Params,
+    _: Value,
+) -> Result<Option<Value>, ApiError> {
+    let repo = named_repo(tx, params)?;
+    let environment = tx
+        .table::<Environments>()
+        .by_name(repo.id, params.get("name").unwrap_or_default())
+        .cloned()
+        .ok_or_else(ApiError::not_found)?;
+    tx.delete(&Deleted::Environment(environment))?;
+    Ok(None)
 }
 
 pub(crate) fn decode<T: DeserializeOwned>(v: Value) -> Result<T, ApiError> {
@@ -103,15 +161,6 @@ fn sender(tx: &Tx, login: Option<&str>, default: i64) -> Result<i64, ApiError> {
     })
 }
 
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RepoEdit {
@@ -165,14 +214,26 @@ fn visibility(
     private: Option<bool>,
     old: &Repo,
 ) -> Result<Option<Visibility>, ApiError> {
-    Ok(match (named, private) {
+    let visibility = match (named, private) {
         (Some(v), _) => Some(Visibility::from_rest(v).ok_or_else(|| {
             ApiError::unprocessable(format!("visibility {v} is not public, private or internal"))
         })?),
         (None, Some(true)) if !old.is_private() => Some(Visibility::Private),
         (None, Some(false)) => Some(Visibility::Public),
         (None, _) => None,
-    })
+    };
+    if old.fork_of.is_some() && visibility.is_some_and(|v| v != old.visibility) {
+        return Err(
+            ApiError::unprocessable("Validation Failed").with_error(FieldError {
+                resource: "Repository".to_owned(),
+                field: "visibility".to_owned(),
+                code: "invalid".to_owned(),
+                message: None,
+                value: None,
+            }),
+        );
+    }
+    Ok(visibility)
 }
 
 fn edit_default_branch(
@@ -225,7 +286,7 @@ fn edit_repo(
         edit_default_branch(tx, &services.git, &mut new, e.default_branch, &mut edited)?;
     let renamed = e.name.filter(|n| *n != old.name);
     if let Some(n) = &renamed {
-        if !valid_name(n) {
+        if !Repo::valid_name(n) {
             return Err(ApiError::unprocessable(format!("{n} is not a valid name")));
         }
         new.name.clone_from(n);
@@ -290,16 +351,127 @@ fn edit_repo(
             "unarchived"
         };
         crate::emit(tx, "repository", action, id, sender, Map::new());
+        if !new.archived {
+            hubdouble_api_pulls::unarchived(tx, &services.git, id, sender)?;
+        }
     }
-    if new.is_private() != old.is_private() {
-        let action = if new.is_private() {
-            "privatized"
-        } else {
-            "publicized"
-        };
-        crate::emit(tx, "repository", action, id, sender, Map::new());
+    change_visibility(tx, &services.git, old.visibility, &new)?;
+    if new.visibility != old.visibility {
+        emit_visibility(tx, new.visibility, id, sender);
     }
     Ok(Some(rendered(tx, &new)?))
+}
+
+fn change_visibility(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    from: Visibility,
+    root: &Repo,
+) -> Result<(), ApiError> {
+    if from != Visibility::Public && root.visibility == Visibility::Public {
+        disable_push_rulesets(tx, root.id)?;
+    }
+    match (from, root.visibility) {
+        (from, to) if from == to => Ok(()),
+        (_, Visibility::Internal) => internalize_forks(tx, root),
+        (Visibility::Internal, Visibility::Private) => {
+            git.split_network(tx, root.id)?;
+            privatize_forks(tx, root)
+        }
+        _ => git.split_network(tx, root.id),
+    }
+}
+
+fn network_forks(tx: &TxMut<'_>, root: &Repo) -> Vec<i64> {
+    let repos = tx.table::<Repos>();
+    repos
+        .iter()
+        .filter(|r| r.id != root.id && repos.root(r.id) == root.id)
+        .map(|r| r.id)
+        .collect()
+}
+
+fn user_owned(tx: &TxMut<'_>, repo: &Repo) -> bool {
+    tx.table::<Accounts>()
+        .get(repo.owner_id)
+        .is_some_and(|a| a.kind == AccountKind::User)
+}
+
+fn internalize_forks(tx: &mut TxMut<'_>, root: &Repo) -> Result<(), ApiError> {
+    for id in network_forks(tx, root) {
+        let Some(fork) = tx.table::<Repos>().get(id).cloned() else {
+            continue;
+        };
+        let visibility = if user_owned(tx, &fork) {
+            Visibility::Private
+        } else {
+            Visibility::Internal
+        };
+        if fork.visibility != visibility {
+            let mut changed = Repo::clone(&fork);
+            changed.visibility = visibility;
+            tx.table_mut::<Repos>().replace(changed)?;
+        }
+    }
+    Ok(())
+}
+
+fn disable_push_rulesets(tx: &mut TxMut<'_>, repo: i64) -> Result<(), ApiError> {
+    let push: Vec<Ruleset> = tx
+        .table::<Rulesets>()
+        .in_repo(repo)
+        .filter(|r| {
+            r.source_type == RulesetSource::Repository
+                && r.target == RulesetTarget::Push
+                && r.enforcement != Enforcement::Disabled
+        })
+        .map(|r| Ruleset::clone(r))
+        .collect();
+    for mut ruleset in push {
+        ruleset.enforcement = Enforcement::Disabled;
+        tx.table_mut::<Rulesets>().replace(ruleset)?;
+    }
+    Ok(())
+}
+
+fn privatize_forks(tx: &mut TxMut<'_>, root: &Repo) -> Result<(), ApiError> {
+    for id in network_forks(tx, root) {
+        let Some(fork) = tx.table::<Repos>().get(id).cloned() else {
+            continue;
+        };
+        if user_owned(tx, &fork) && repo_role(tx, fork.owner_id, root).is_none() {
+            let children: Vec<Arc<Repo>> = tx
+                .table::<Repos>()
+                .iter()
+                .filter(|r| r.fork_of == Some(fork.id))
+                .cloned()
+                .collect();
+            for child in children {
+                let mut adopted = Repo::clone(&child);
+                adopted.fork_of = fork.fork_of;
+                tx.table_mut::<Repos>().replace(adopted)?;
+            }
+            tx.delete(&Deleted::Repo(fork))?;
+        } else if fork.visibility != Visibility::Private {
+            let mut private = Repo::clone(&fork);
+            private.visibility = Visibility::Private;
+            tx.table_mut::<Repos>().replace(private)?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_visibility(tx: &mut TxMut<'_>, to: Visibility, id: i64, sender: i64) {
+    match to {
+        Visibility::Private => {
+            crate::emit(tx, "repository", "privatized", id, sender, Map::new());
+        }
+        Visibility::Public => {
+            crate::emit(tx, "repository", "publicized", id, sender, Map::new());
+            crate::emit(tx, "public", None, id, sender, Map::new());
+        }
+        Visibility::Internal => {}
+    }
 }
 
 fn changes_of(changes: Value) -> Map<String, Value> {
@@ -323,7 +495,18 @@ fn delete_repo(
     let s: SenderOnly = decode(body)?;
     let sender = sender(tx, s.sender.as_deref(), repo.owner_id)?;
     crate::emit(tx, "repository", "deleted", repo.id, sender, Map::new());
-    if !repo.is_private() {
+    tx.delete(&Deleted::Repo(repo))?;
+    Ok(None)
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a deletion subscriber returns a Result"
+)]
+fn remember_public_name(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    if let Deleted::Repo(repo) = deleted
+        && !repo.is_private()
+    {
         let owner = tx
             .table::<Accounts>()
             .get(repo.owner_id)
@@ -333,9 +516,7 @@ fn delete_repo(
             .0
             .insert(repo.id, format!("{owner}/{}", repo.name));
     }
-    clear_repository_properties(tx, repo.id);
-    tx.table_mut::<Repos>().remove(repo.id);
-    Ok(None)
+    Ok(())
 }
 
 /// The last `owner/name` of deleted public repositories for issue event commit URLs.
@@ -383,6 +564,7 @@ fn edit_release(
         .cloned()
         .ok_or_else(ApiError::not_found)?;
     let e: ReleaseEdit = decode(body)?;
+    crate::releases::check_body(e.body.as_deref())?;
     let repo = tx
         .table::<Repos>()
         .get(old.repo_id)
@@ -443,7 +625,7 @@ fn edit_release(
         None
     };
     if let Some(action) = action {
-        let mut p = crate::releases::payload(tx, &new)?;
+        let mut p = crate::releases::payload(tx, &services.git, &new)?;
         if action == "edited" {
             p.insert("changes".to_owned(), Value::Object(changes));
         }

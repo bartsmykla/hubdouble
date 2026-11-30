@@ -3,11 +3,14 @@ use std::sync::Arc;
 use http::header::{ACCEPT, HeaderValue};
 use http::{HeaderMap, Method, StatusCode};
 use hubdouble_git::{EntryMode, FileChange, ObjectId, Signature};
-use hubdouble_model::{Access, Clock, Issue, IssueState, Pull, PullRef, Token, TokenKind, node_id};
+use hubdouble_hooks::{ContentType, Hook, HookOwner, Hooks};
+use hubdouble_model::{
+    Access, Clock, Issue, IssueState, Pull, PullRef, Timestamp, Token, TokenKind, node_id,
+};
 use hubdouble_store::{Issues, Releases, Tokens};
 use hubdouble_testkit::fixture::{
-    ALICE_ID, ALICE_TOKEN, APP_ID, APP_PUBLIC_KEY, BOB_TOKEN, CAROL_TOKEN, INSTALLATION_ID,
-    PUBLIC_REPO_ID, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
+    ALICE_ID, ALICE_TOKEN, APP_ID, APP_PUBLIC_KEY, BOB_TOKEN, CAROL_TOKEN, INSTALLATION_ID, ORG_ID,
+    PRIVATE_REPO_ID, PUBLIC_REPO_ID, SSO_ORG_ID, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
 };
 use hubdouble_testkit::{Answer, Delivery, GoGithub, Graphql, TestServer, validate};
 use serde_json::{Value, json};
@@ -155,6 +158,41 @@ async fn a_repository_answers_by_name_and_id_and_a_hidden_one_is_not_found() {
 }
 
 #[tokio::test]
+async fn a_personal_token_reads_a_private_repository_of_an_sso_org_only_after_sso() {
+    // Given a private repository of acme-sso, which enforces SSO, and alice's seeded personal
+    // token, which holds `repo`
+    let server = start(vec![json!({
+        "kind": "repository", "owner": "acme-sso", "name": "vault", "visibility": "private",
+        "files": {"README.md": "# vault\n"}
+    })])
+    .await;
+
+    // When she reads it without an SSO authorization
+    let blocked = alice(&server).get("repos/acme-sso/vault").await;
+
+    // Then
+    assert_eq!(blocked.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        blocked.header("x-github-sso"),
+        format!("required; url={}/orgs/acme-sso/sso", server.base)
+    );
+
+    // When SSO is recorded for her and acme-sso
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| hubdouble_auth::record_sso(tx, ALICE_ID, SSO_ORG_ID))
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    // Then
+    assert_eq!(
+        alice(&server).get("repos/acme-sso/vault").await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn org_repositories_page_and_filter_by_type() {
     // Given
     let server = start(Vec::new()).await;
@@ -195,6 +233,32 @@ fn release_seed() -> Value {
     let mut seed = release_body();
     seed["kind"] = json!("release");
     seed
+}
+
+#[tokio::test]
+async fn a_release_body_takes_at_most_125000_characters() {
+    // Given a release whose notes are 125,000 two-byte characters
+    let at_limit = "é".repeat(125_000);
+    let mut seed = release_seed();
+    seed["body"] = json!(at_limit);
+    let server = start(vec![seed]).await;
+
+    // When an admin seeds another release and edits the first with one character more
+    let over = format!("{at_limit}x");
+    let seeded = server
+        .admin(
+            Method::POST,
+            "release",
+            Some(&json!({"repository": "acme/public", "tag_name": "v9.0.0", "body": over})),
+        )
+        .await;
+    let edited = server
+        .admin(Method::PATCH, "releases/7001", Some(&json!({"body": over})))
+        .await;
+
+    // Then both are refused, as GitHub refuses a body over 125,000 characters
+    assert_eq!(seeded.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(edited.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -367,7 +431,11 @@ async fn a_private_asset_reaches_its_bytes_only_through_the_checked_redirect() {
         "Accept-Encoding, Accept, X-Requested-With"
     );
     assert_eq!(&checked.body[..], b"the asset bytes");
-    assert!(!landed.contains("7101"), "landed on {landed}");
+    let blob = landed
+        .strip_prefix("/_blobs/")
+        .and_then(|rest| rest.split('?').next())
+        .unwrap_or_default();
+    assert!(uuid::Uuid::parse_str(blob).is_ok(), "landed on {landed}");
     assert_eq!(guessed.status, StatusCode::NOT_FOUND);
     assert_eq!(unchecked.status, StatusCode::NOT_FOUND);
 }
@@ -665,20 +733,40 @@ async fn a_ruleset_tells_the_caller_whether_it_can_bypass() {
     let admin_repo = alice(&server)
         .get("repos/acme/public/rulesets/8102?includes_parents=true")
         .await;
-    // Then
+    let member_repo = bob
+        .get("repos/acme/public/rulesets/8102?includes_parents=true")
+        .await;
+    let anonymous_repo = GoGithub::new(&server)
+        .get("repos/acme/public/rulesets/8102")
+        .await;
+    // Then the org admin, who may edit both rulesets, sees their bypass actors, and the member
+    // and an anonymous caller do not, as GitHub returns them only with write access to the
+    // ruleset
     let admin_org = valid("repos/get-repo-ruleset", &admin_org);
     assert_eq!(admin_org["current_user_can_bypass"], json!("always"));
     assert_eq!(admin_org["source_type"], json!("Organization"));
     assert_eq!(admin_org["source"], json!("acme"));
     assert_eq!(
-        valid("repos/get-repo-ruleset", &member_org)["current_user_can_bypass"],
-        json!("never")
+        admin_org["bypass_actors"],
+        json!([{"actor_id": 1, "actor_type": "OrganizationAdmin", "bypass_mode": "always"}])
     );
+    let member_org = valid("repos/get-repo-ruleset", &member_org);
+    assert_eq!(member_org["current_user_can_bypass"], json!("never"));
+    assert_eq!(member_org.get("bypass_actors"), None);
     assert_eq!(without_parents.status, StatusCode::NOT_FOUND);
+    let admin_repo = valid("repos/get-repo-ruleset", &admin_repo);
     assert_eq!(
-        valid("repos/get-repo-ruleset", &admin_repo)["current_user_can_bypass"],
+        admin_repo["current_user_can_bypass"],
         json!("pull_requests_only")
     );
+    assert_eq!(
+        admin_repo["bypass_actors"][0]["actor_type"],
+        json!("RepositoryRole")
+    );
+    let member_repo = valid("repos/get-repo-ruleset", &member_repo);
+    assert_eq!(member_repo.get("bypass_actors"), None);
+    let anonymous_repo = valid("repos/get-repo-ruleset", &anonymous_repo);
+    assert_eq!(anonymous_repo.get("bypass_actors"), None);
 }
 
 fn commit_on(server: &TestServer, branch: &str, parent: ObjectId, path: &str) -> ObjectId {
@@ -1081,6 +1169,118 @@ async fn a_transfer_from_an_organization_names_it_as_the_previous_owner() {
 }
 
 #[tokio::test]
+async fn making_a_private_repository_public_delivers_the_public_event() {
+    // Given an App with metadata read that subscribes to public
+    let server = start(vec![
+        json!({"kind": "app", "id": 4002, "slug": "watcher", "owner": "acme",
+               "public_key": APP_PUBLIC_KEY,
+               "webhook": {"url": format!("{{{{env \"{WEBHOOK_URL_ENV}\"}}}}"),
+                           "secret": WEBHOOK_SECRET},
+               "permissions": {"metadata": "read"},
+               "events": ["public"]}),
+        json!({"kind": "installation", "id": 5002, "app": "watcher", "account": "acme",
+               "repository_selection": "all"}),
+    ])
+    .await;
+    // Given a repository hook and an organization hook that subscribe to public
+    let url = server.receiver.url().to_owned();
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            for owner in [HookOwner::Repo(PRIVATE_REPO_ID), HookOwner::Org(ORG_ID)] {
+                let id = tx.next_id();
+                tx.table_mut::<Hooks>().insert(Hook {
+                    id,
+                    owner,
+                    url: url.clone(),
+                    content_type: ContentType::Json,
+                    secret: None,
+                    insecure_ssl: false,
+                    events: vec!["public".to_owned()],
+                    active: true,
+                    created_at: Timestamp::SEED,
+                    updated_at: Timestamp::SEED,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the hooks: {e:?}"));
+    // When the private repository is made public
+    let public = server
+        .admin(
+            Method::PATCH,
+            "repos/acme/private",
+            Some(&json!({"private": false, "sender": "alice"})),
+        )
+        .await;
+    assert_eq!(public.status, StatusCode::OK, "{:?}", public.body);
+    // Then the App and each hook get one public event
+    let got = deliveries(&server, 3).await;
+    let mut targets: Vec<(&str, &str)> = got
+        .iter()
+        .map(|d| {
+            (
+                d.header("x-github-hook-installation-target-type"),
+                d.header("x-github-event"),
+            )
+        })
+        .collect();
+    targets.sort_unstable();
+    assert_eq!(
+        targets,
+        [
+            ("integration", "public"),
+            ("organization", "public"),
+            ("repository", "public"),
+        ]
+    );
+    // Then the App's event has no action and shows the public repository
+    let event = got
+        .iter()
+        .find(|d| d.header("x-github-hook-installation-target-type") == "integration")
+        .unwrap_or_else(|| panic!("no App delivery"))
+        .json();
+    assert_eq!(event.get("action"), None);
+    assert_eq!(event["repository"]["full_name"], json!("acme/private"));
+    assert_eq!(event["repository"]["private"], json!(false));
+    assert_eq!(event["sender"]["login"], json!("alice"));
+    assert_eq!(event["installation"]["id"], json!(5002));
+}
+
+#[tokio::test]
+async fn a_visibility_change_delivers_the_action_of_the_new_visibility() {
+    // Given an App that receives repository events of acme
+    let server = start(watcher().to_vec()).await;
+    for (visibility, want) in [
+        ("internal", vec![]),
+        ("private", vec!["privatized"]),
+        ("internal", vec![]),
+        ("public", vec!["publicized"]),
+    ] {
+        // When acme/public is given the visibility
+        let answer = server
+            .admin(
+                Method::PATCH,
+                "repos/acme/public",
+                Some(&json!({"visibility": visibility, "sender": "alice"})),
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+
+        // Then only a change to private or public delivers its repository action
+        let got: Vec<Value> = deliveries(&server, want.len())
+            .await
+            .iter()
+            .map(|d| d.json()["action"].clone())
+            .collect();
+        let want: Vec<Value> = want.into_iter().map(Value::from).collect();
+        assert_eq!(got, want, "{visibility}");
+    }
+}
+
+#[tokio::test]
 async fn repository_admin_writes_deliver_their_repository_actions() {
     // Given
     let server = start(watcher().to_vec()).await;
@@ -1115,7 +1315,7 @@ async fn repository_admin_writes_deliver_their_repository_actions() {
         .admin(Method::DELETE, "repos/acme/prompts", Some(&json!({})))
         .await;
     let gone = alice(&server).get("repos/acme/prompts").await;
-    let got = deliveries(&server, 7).await;
+    let got = deliveries(&server, 6).await;
     // Then
     assert!(create.status.is_success(), "{:?}", create.body);
     let created = delivered(&got, "repository", "created");
@@ -1143,5 +1343,9 @@ async fn repository_admin_writes_deliver_their_repository_actions() {
         delivered(&got, "repository", "publicized")["repository"]["private"],
         false
     );
-    delivered(&got, "repository", "deleted");
+    assert!(
+        !got.iter()
+            .any(|d| d.header("x-github-event") == "repository" && d.json()["action"] == "deleted"),
+        "GitHub Apps do not receive repository deleted"
+    );
 }

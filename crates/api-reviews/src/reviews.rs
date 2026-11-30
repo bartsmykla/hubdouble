@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use hubdouble_api_pulls::{StateKind, review_dismissed, via_app};
+use hubdouble_git::Git;
 use hubdouble_model::{ApiError, FieldError, Issue, Review, ReviewState, Timestamp, node_id};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Issues, ReviewComments, Reviews, TxMut};
 use serde::Deserialize;
 
-use crate::{READ, WRITE, anchors, comments, events, invalid, view};
+use crate::{READ, WRITE, anchors, comments, events, invalid, stale, view};
 
 pub fn register(registry: &mut Registry) {
     for (id, grant, handler) in [
@@ -147,14 +148,14 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let now = ctx.now();
     let state = request.event.as_deref().map(event_state).transpose()?;
     no_pending(ctx.tx(), &issue, sender)?;
-    let sha = anchors::commit(ctx.tx(), ctx.git(), &issue, request.commit_id.as_deref())?;
+    let at = anchors::commit(ctx.tx(), ctx.git(), &issue, request.commit_id.as_deref())?;
     let files = if request.comments.is_empty() {
         Vec::new()
     } else {
-        anchors::files(ctx.tx(), ctx.git(), &issue, sha)?
+        anchors::files(ctx.tx(), ctx.git(), &issue, at)?
     };
-    let sha = sha.to_string();
-    let tx = ctx.tx_mut()?;
+    let sha = at.to_string();
+    let (tx, git) = ctx.tx_mut_and_git()?;
     let id = tx.next_id();
     let review = tx
         .table_mut::<Reviews>()
@@ -175,10 +176,10 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     for draft in request.comments {
         let placement = draft.anchor.locate(&files)?;
-        comments::open(tx, &post, id, &sha, draft.body, placement)?;
+        comments::open(tx, git, &post, id, at, draft.body, placement)?;
     }
     let review = if let Some(state) = state {
-        publish(tx, &issue, &review, state, None, now)?
+        publish(tx, git, &issue, &review, state, None, now)?
     } else {
         review
     };
@@ -200,12 +201,14 @@ fn submit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     let state = event_state(&request.event)?;
     let now = ctx.now();
-    let review = publish(ctx.tx_mut()?, &issue, &review, state, request.body, now)?;
+    let (tx, git) = ctx.tx_mut_and_git()?;
+    let review = publish(tx, git, &issue, &review, state, request.body, now)?;
     Reply::json(&view::rest_view(ctx)?.review(&review, issue.number))
 }
 
 pub fn publish(
     tx: &mut TxMut<'_>,
+    git: &Git,
     issue: &Arc<Issue>,
     review: &Review,
     state: ReviewState,
@@ -253,6 +256,7 @@ pub fn publish(
         .replace(submitted.clone())
         .map_err(|e| ApiError::internal(e.to_string()))?;
     hubdouble_api_pulls::review_submitted(tx, submitted.id);
+    stale::approved(tx, git, issue, &submitted)?;
     let issue = remove_requested_user(tx, issue, review.user_id)?;
     events::review(tx, &issue, review.user_id, &submitted, "submitted", None)?;
     for comment in comments {

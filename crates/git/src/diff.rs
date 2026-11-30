@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use imara_diff::{Algorithm, Diff, Hunk, InternedInput};
 
@@ -71,23 +72,31 @@ fn walk(
 }
 
 pub(crate) fn renames(changes: &[Change]) -> HashMap<usize, usize> {
-    let mut removed: HashMap<ObjectId, Vec<usize>> = HashMap::new();
+    let mut removed: HashMap<(EntryMode, ObjectId), Vec<usize>> = HashMap::new();
     for (i, c) in changes.iter().enumerate() {
-        if let (Some((_, id)), None) = (c.old, c.new) {
-            removed.entry(id).or_default().push(i);
+        if let (Some((mode, id)), None) = (c.old, c.new) {
+            removed.entry((kind(mode), id)).or_default().push(i);
         }
     }
     let mut renamed_from: HashMap<usize, usize> = HashMap::new();
     for (i, c) in changes.iter().enumerate() {
-        if let (None, Some((_, id))) = (c.old, c.new)
-            && let Some(from) = removed
-                .get_mut(&id)
-                .and_then(|v| (!v.is_empty()).then(|| v.remove(0)))
+        if let (None, Some((mode, id))) = (c.old, c.new)
+            && let Some(candidates) = removed.get_mut(&(kind(mode), id))
+            && !candidates.is_empty()
         {
+            let pick = candidates
+                .iter()
+                .position(|&r| basename(&changes[r].path) == basename(&c.path))
+                .unwrap_or(0);
+            let from = candidates.remove(pick);
             renamed_from.insert(i, from);
         }
     }
     renamed_from
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 pub(crate) fn file_diffs(odb: &Odb, changes: &[Change]) -> Result<Vec<FileDiff>, GitError> {
@@ -99,45 +108,75 @@ pub(crate) fn file_diffs(odb: &Odb, changes: &[Change]) -> Result<Vec<FileDiff>,
             continue;
         }
         if let Some(from) = renamed_from.get(&i) {
-            let (_, id) = c.new.unwrap_or((EntryMode::File, ObjectId::NULL));
+            let (mode, id) = c.new.unwrap_or((EntryMode::File, ObjectId::NULL));
             out.push(FileDiff {
                 path: c.path.clone(),
                 previous_path: Some(changes[*from].path.clone()),
                 status: FileStatus::Renamed,
                 blob: id,
+                mode,
                 additions: 0,
                 deletions: 0,
                 patch: None,
             });
             continue;
         }
-        let status = match (c.old, c.new) {
-            (None, _) => FileStatus::Added,
-            (_, None) => FileStatus::Removed,
-            _ => FileStatus::Modified,
-        };
-        let blob = c.new.or(c.old).map_or(ObjectId::NULL, |(_, id)| id);
-        let (patch, additions, deletions) = patch(odb, c.old, c.new)?;
-        out.push(FileDiff {
-            path: c.path.clone(),
-            previous_path: None,
-            status,
-            blob,
-            additions,
-            deletions,
-            patch,
-        });
+        for (old, new) in sections(c.old, c.new) {
+            let status = match (old, new) {
+                (None, _) => FileStatus::Added,
+                (_, None) => FileStatus::Removed,
+                _ => FileStatus::Modified,
+            };
+            let (mode, blob) = new.or(old).unwrap_or((EntryMode::File, ObjectId::NULL));
+            let (patch, additions, deletions) = patch(odb, old, new)?;
+            out.push(FileDiff {
+                path: c.path.clone(),
+                previous_path: None,
+                status,
+                blob,
+                mode,
+                additions,
+                deletions,
+                patch,
+            });
+        }
     }
     out.sort_by(|x, y| x.path.cmp(&y.path));
     Ok(out)
 }
 
-fn content(odb: &Odb, side: Option<Leaf>) -> Result<Option<std::sync::Arc<[u8]>>, GitError> {
-    match side {
-        Some((EntryMode::Submodule, _)) => Ok(None),
-        Some((_, id)) => odb.blob(id).map(Some),
-        None => Ok(Some(std::sync::Arc::from([]))),
+fn kind(mode: EntryMode) -> EntryMode {
+    match mode {
+        EntryMode::Executable => EntryMode::File,
+        other => other,
     }
+}
+
+/// The sides of each section that git's patch output gives the change from `old` to `new` at
+/// one path: the change itself, or, when the entry changes type (a regular file, a symlink or
+/// a submodule), the removal of the old entry and then the addition of the new one.
+pub(crate) fn sections(
+    old: Option<Leaf>,
+    new: Option<Leaf>,
+) -> impl Iterator<Item = (Option<Leaf>, Option<Leaf>)> {
+    let split = matches!((old, new), (Some(a), Some(b)) if kind(a.0) != kind(b.0));
+    let parts = if split {
+        [Some((old, None)), Some((None, new))]
+    } else {
+        [Some((old, new)), None]
+    };
+    parts.into_iter().flatten()
+}
+
+pub(crate) fn data(odb: &Odb, (mode, id): Leaf) -> Result<Arc<[u8]>, GitError> {
+    if mode == EntryMode::Submodule {
+        return Ok(Arc::from(format!("Subproject commit {id}\n").into_bytes()));
+    }
+    odb.blob(id)
+}
+
+fn content(odb: &Odb, side: Option<Leaf>) -> Result<Arc<[u8]>, GitError> {
+    side.map_or_else(|| Ok(Arc::from([])), |leaf| data(odb, leaf))
 }
 
 pub(crate) fn text(bytes: &[u8]) -> Option<&str> {
@@ -152,9 +191,7 @@ fn patch(
     old: Option<Leaf>,
     new: Option<Leaf>,
 ) -> Result<(Option<String>, u64, u64), GitError> {
-    let (Some(a), Some(b)) = (content(odb, old)?, content(odb, new)?) else {
-        return Ok((None, 0, 0));
-    };
+    let (a, b) = (content(odb, old)?, content(odb, new)?);
     let (Some(a), Some(b)) = (text(&a), text(&b)) else {
         return Ok((None, 0, 0));
     };

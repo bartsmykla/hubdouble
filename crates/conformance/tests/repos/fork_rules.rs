@@ -52,6 +52,43 @@ async fn branch_rules_include_active_push_rules_from_the_fork_root() {
 }
 
 #[tokio::test]
+async fn a_push_ruleset_shows_only_through_a_private_repository_that_it_reaches() {
+    let restricted = json!([{"type": "file_path_restriction",
+                             "parameters": {"restricted_file_paths": ["test/**"]}}]);
+    let server = start(vec![
+        json!({"kind": "repository", "owner": "acme", "name": "upstream"}),
+        json!({"kind": "repository", "owner": "acme", "name": "closed", "private": true}),
+        json!({"kind": "ruleset", "id": 8255, "repository": "acme/upstream", "name": "push",
+               "target": "push", "enforcement": "active", "rules": restricted}),
+        json!({"kind": "ruleset", "id": 8256, "org": "acme", "name": "push", "target": "push",
+               "enforcement": "active", "rules": restricted,
+               "conditions": {"repository_name": {"include": ["~ALL"], "exclude": []}}}),
+        json!({"kind": "repository", "owner": "alice", "name": "fork", "fork_of": "acme/upstream"}),
+    ])
+    .await;
+    for (repo, id, expected) in [
+        ("alice/fork", 8255, StatusCode::NOT_FOUND),
+        ("acme/upstream", 8256, StatusCode::NOT_FOUND),
+        ("acme/closed", 8256, StatusCode::OK),
+    ] {
+        let rules = alice(&server)
+            .get(&format!("repos/{repo}/rules/branches/main"))
+            .await;
+        let shown = valid("repos/get-branch-rules", &rules)
+            .as_array()
+            .is_some_and(|rules| rules.iter().any(|rule| rule["ruleset_id"] == id));
+        let detail = alice(&server)
+            .get(&format!("repos/{repo}/rulesets/{id}"))
+            .await;
+        assert_eq!(
+            (detail.status, shown),
+            (expected, expected == StatusCode::OK),
+            "{repo}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn repository_property_conditions_distinguish_forks_from_other_repositories() {
     let fork = json!({"name": "fork", "source": "system", "property_values": ["true"]});
     let nonfork = json!({"name": "fork", "source": "system", "property_values": ["false"]});

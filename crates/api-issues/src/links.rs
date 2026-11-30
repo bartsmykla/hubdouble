@@ -1,14 +1,15 @@
 mod targets;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use hubdouble_admin::SeedCtx;
 use hubdouble_auth::repo_role;
 use hubdouble_git::{Git, ObjectId, RefChange};
 use hubdouble_model::{
-    Access, ApiError, Issue, IssueState, Repo, RepoRole, RepositorySelection, Timestamp, Visibility,
+    Access, ApiError, Issue, IssueState, Repo, RepoRole, RepositorySelection, Visibility,
 };
-use hubdouble_store::{Accounts, Entity, Installations, Issues, Repos, Rows, Tx, TxMut};
+use hubdouble_store::{Accounts, Deleted, Entity, Installations, Issues, Repos, Rows, Tx, TxMut};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -163,6 +164,31 @@ impl Entity for CommitClose {
 
 pub(crate) type CommitCloses = Rows<CommitClose>;
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a deletion subscriber returns a Result"
+)]
+pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    let Deleted::Repo(repo) = deleted else {
+        return Ok(());
+    };
+    let issues: BTreeSet<i64> = tx
+        .table::<Issues>()
+        .in_repo(repo.id)
+        .map(|i| i.id)
+        .collect();
+    tx.table_mut::<events::IssueEvents>()
+        .remove_in_repo(repo.id);
+    tx.table_mut::<IssueLinks>()
+        .remove_where(|l| l.repo_id == repo.id || issues.contains(&l.pull_issue_id));
+    tx.table_mut::<MergeCloses>()
+        .remove_all(issues.iter().copied());
+    let prefix = format!("{}/", repo.id);
+    tx.table_mut::<CommitCloses>()
+        .remove_where(|c| c.key.starts_with(&prefix));
+    Ok(())
+}
+
 pub(crate) fn ref_updated(
     tx: &mut TxMut<'_>,
     git: &Git,
@@ -195,7 +221,7 @@ pub(crate) fn ref_updated(
             .and_then(|p| p.merged_by)
             .unwrap_or(change.sender);
         for issue in closed_by_merge(tx, &pull, sender) {
-            close(tx, &issue, sender, git.now(), None)?;
+            close(tx, git, &issue, sender, None)?;
         }
     }
     Ok(())
@@ -215,7 +241,7 @@ fn from_commits(
     for (sha, commit) in git.newly_reachable_commits(tx, change)? {
         let message = (commit.message.as_str(), web.as_str());
         let closed = if default {
-            let Some(closed) = close_from(tx, (source, sender, now), sha, message)? else {
+            let Some(closed) = close_from(tx, git, (source, sender), sha, message)? else {
                 continue;
             };
             closed
@@ -245,7 +271,8 @@ fn from_commits(
 
 fn close_from(
     tx: &mut TxMut<'_>,
-    (source, sender, now): (i64, i64, Timestamp),
+    git: &Git,
+    (source, sender): (i64, i64),
     sha: ObjectId,
     (message, web): (&str, &str),
 ) -> Result<Option<Vec<i64>>, ApiError> {
@@ -270,18 +297,21 @@ fn close_from(
     tx.table_mut::<CommitCloses>()
         .insert(CommitClose { id, key })?;
     for issue in &issues {
-        close(tx, issue, sender, now, Some((source, sha)))?;
+        close(tx, git, issue, sender, Some((source, sha)))?;
     }
     Ok(Some(issues.iter().map(|i| i.id).collect()))
 }
 
 fn can_push(tx: &Tx, sender: i64, repo_id: i64) -> bool {
-    reaches(
-        tx,
-        sender,
-        repo_id,
-        ("contents", Access::Write, RepoRole::Write),
-    )
+    tx.table::<Repos>()
+        .get(repo_id)
+        .is_some_and(|r| !r.archived)
+        && reaches(
+            tx,
+            sender,
+            repo_id,
+            ("contents", Access::Write, RepoRole::Write),
+        )
 }
 
 fn can_read(tx: &Tx, sender: i64, repo_id: i64) -> bool {
@@ -363,11 +393,12 @@ fn named_issue<'a>(
 
 fn close(
     tx: &mut TxMut<'_>,
+    git: &Git,
     issue: &Issue,
     sender: i64,
-    now: Timestamp,
     commit: Option<(i64, ObjectId)>,
 ) -> Result<(), ApiError> {
+    let now = git.now();
     let repo: Arc<Repo> = tx
         .table::<Repos>()
         .get(issue.repo_id)
@@ -382,7 +413,7 @@ fn close(
         What::CommitClosed { repo_id, sha }
     });
     events::record(tx, &closed, sender, via_app, what, now)?;
-    emit_issue(tx, &repo, &closed, "closed", sender, Vec::new())
+    emit_issue(tx, git, &repo, &closed, "closed", sender, Vec::new())
 }
 
 #[derive(Deserialize)]

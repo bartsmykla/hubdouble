@@ -134,6 +134,73 @@ pub struct Account {
     pub updated_at: Timestamp,
 }
 
+const GHOST_ID: i64 = 10137;
+
+impl Account {
+    /// GitHub's `ghost` user, which stands in for the author of content whose account was
+    /// deleted. No row of the `Accounts` table holds it.
+    #[must_use]
+    pub fn ghost() -> Account {
+        Account {
+            id: GHOST_ID,
+            node_id: "MDQ6VXNlcjEwMTM3".into(),
+            login: "ghost".into(),
+            kind: AccountKind::User,
+            name: Some("Deleted user".into()),
+            email: None,
+            company: None,
+            blog: None,
+            location: Some("Nothing to see here, move along.".into()),
+            bio: Some(
+                "Hi, I'm @ghost! I take the place of user accounts that have been deleted.\n:ghost:\n"
+                    .into(),
+            ),
+            twitter_username: None,
+            description: None,
+            site_admin: false,
+            verified_email: false,
+            sso_enforced: false,
+            app_id: None,
+            created_at: Timestamp(1_210_659_265),
+            updated_at: Timestamp(1_523_380_953),
+        }
+    }
+
+    /// Whether `id` or `login` belongs to [`Account::ghost`], which no seeded or created
+    /// account may take.
+    #[must_use]
+    pub fn is_ghost(id: i64, login: &str) -> bool {
+        id == GHOST_ID || login.eq_ignore_ascii_case("ghost")
+    }
+
+    /// Whether GitHub takes `login` for an account of `kind`: 1 to 39 ASCII letters, digits and
+    /// `-`. A user's may end in `_` and a managed user's enterprise shortcode of 3 to 8 letters
+    /// and digits, within the 39, after a handle that neither starts nor ends with `-` nor holds
+    /// `--`. A bot's is such a login of its App's slug, then `[bot]`.
+    #[must_use]
+    pub fn valid_login(login: &str, kind: AccountKind) -> bool {
+        let handle = |s: &str| {
+            (1..=39).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        match kind {
+            AccountKind::Bot => login.strip_suffix("[bot]").is_some_and(handle),
+            AccountKind::Organization => handle(login),
+            AccountKind::User => match login.split_once('_') {
+                Some((name, shortcode)) => {
+                    login.len() <= 39
+                        && handle(name)
+                        && !name.starts_with('-')
+                        && !name.ends_with('-')
+                        && !name.contains("--")
+                        && (3..=8).contains(&shortcode.len())
+                        && shortcode.bytes().all(|b| b.is_ascii_alphanumeric())
+                }
+                None => handle(login),
+            },
+        }
+    }
+}
+
 /// A user's membership of an organization.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,6 +294,27 @@ impl Repo {
     #[must_use]
     pub fn is_private(&self) -> bool {
         self.visibility != Visibility::Public
+    }
+
+    /// Whether GitHub takes `name` as a repository name: 1 to 100 ASCII letters, digits, `-`,
+    /// `_` and `.`, other than `.` and `..`, not ending in `.wiki`, which a wiki takes, and not
+    /// ending in `.git`, which GitHub drops from a new name as the clone URL adds it.
+    #[must_use]
+    #[expect(
+        clippy::case_sensitive_file_extension_comparisons,
+        reason = "GitHub drops only a lowercase .git, so docs.GIT is a name of its own"
+    )]
+    pub fn valid_name(name: &str) -> bool {
+        (1..=100).contains(&name.len())
+            && name != "."
+            && name != ".."
+            && !name.ends_with(".git")
+            && !name
+                .get(name.len().saturating_sub(5)..)
+                .is_some_and(|end| end.eq_ignore_ascii_case(".wiki"))
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     }
 }
 
@@ -465,6 +553,18 @@ pub struct Reaction {
     pub user_id: i64,
     pub content: ReactionContent,
     pub created_at: Timestamp,
+}
+
+/// A deployment environment of a repository.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Environment {
+    pub id: i64,
+    pub node_id: String,
+    pub repo_id: i64,
+    pub name: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

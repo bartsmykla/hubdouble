@@ -19,8 +19,9 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if let Some(reply) = text(ctx, issue) {
         return reply;
     }
-    let reply = Reply::json(&render::detail(ctx.git(), ctx.tx(), ctx.urls(), issue)?)?
-        .modified(issue.updated_at);
+    let mut answer = render::pull_request(ctx.git(), ctx.tx(), ctx.urls(), issue)?;
+    render::hide_unreadable_repos(ctx.tx(), ctx.actor(), &mut answer.simple);
+    let reply = Reply::json(&answer)?.modified(issue.updated_at);
     mergeability::read(ctx.read_jobs(), ctx.tx(), issue);
     Ok(reply)
 }
@@ -131,7 +132,9 @@ impl<'a> ListFilter<'a> {
 fn pull_page(ctx: &Ctx<'_>, pulls: &[&Arc<Issue>]) -> Result<Reply, ApiError> {
     let name = render::full_name(ctx.tx(), ctx.repo()?.id)?;
     page(ctx, pulls, |issue| {
-        render::pull(ctx.tx(), ctx.urls(), issue, &name)
+        let mut pull = render::simple(ctx.tx(), ctx.urls(), issue, &name)?;
+        render::hide_unreadable_repos(ctx.tx(), ctx.actor(), &mut pull);
+        Ok(pull)
     })
 }
 
