@@ -137,30 +137,43 @@ async fn merge_feature(client: &GoGithub) -> Answer {
 }
 
 fn commit(server: &TestServer, sender: i64, branch: &str, path: Option<&str>) -> ObjectId {
-    let services = server.server.services();
-    let sig = Signature::seed();
     let changes: Vec<_> = path
-        .map(|path| FileChange::Write {
-            path: path.into(),
-            data: Arc::from(&b"change\n"[..]),
-            mode: EntryMode::File,
-        })
+        .map(|path| write(path, "change\n"))
         .into_iter()
         .collect();
+    commit_changes(server, sender, branch, &changes)
+}
+
+fn write(path: &str, text: &str) -> FileChange {
+    FileChange::Write {
+        path: path.into(),
+        data: Arc::from(text.as_bytes()),
+        mode: EntryMode::File,
+    }
+}
+
+fn commit_changes(
+    server: &TestServer,
+    sender: i64,
+    branch: &str,
+    changes: &[FileChange],
+) -> ObjectId {
+    let services = server.server.services();
+    let sig = Signature::seed();
     services
         .store
         .update(|tx| {
-            let parent =
-                services
-                    .git
-                    .resolve_ref(tx, PUBLIC_REPO_ID, &format!("refs/heads/{branch}"))?;
+            let parent = services
+                .git
+                .resolve_ref(tx, PUBLIC_REPO_ID, &format!("refs/heads/{branch}"))
+                .ok();
             Ok(services.git.commit(
                 tx,
                 PUBLIC_REPO_ID,
                 sender,
                 branch,
-                Some(parent),
-                &changes,
+                parent,
+                changes,
                 "change",
                 &sig,
                 &sig,
@@ -773,6 +786,62 @@ async fn every_read_of_the_diff_of_an_open_pull_request_follows_a_base_force_pus
         .await
         .json();
     assert_eq!(found["total_count"], 1, "{found}");
+}
+
+#[tokio::test]
+async fn the_files_and_the_text_diff_start_from_a_base_that_shares_no_history() {
+    // Given an open pull request from topic, and a main force-pushed to a commit with no parent
+    let server = server_with_pull(&[]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    topic_pull(&server).await;
+    let root = commit_changes(&server, ALICE_ID, "root", &[write("root.txt", "root\n")]);
+    force_branch(&server, "main", root);
+
+    // Then the files and the diff both remove root.txt, the one change from the tree of main
+    let files = alice.get(&format!("{REPO}/pulls/2/files")).await.json();
+    let removed: Vec<_> = files
+        .as_array()
+        .unwrap_or_else(|| panic!("invalid files: {files}"))
+        .iter()
+        .filter(|file| file["status"] == "removed")
+        .map(|file| file["filename"].clone())
+        .collect();
+    assert_eq!(removed, [json!("root.txt")]);
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static("application/vnd.github.diff"),
+    );
+    let answer = alice
+        .call_headers(Method::GET, &format!("{REPO}/pulls/2"), headers)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let text = String::from_utf8_lossy(&answer.body);
+    assert!(text.contains("diff --git a/root.txt b/root.txt"), "{text}");
+}
+
+#[tokio::test]
+async fn a_base_force_push_between_trees_that_share_no_history_with_the_head_dismisses_approvals() {
+    // Given a rule that dismisses stale approvals, a pull request from topic, a main force-pushed
+    // to a commit with no parent, and bob's approval
+    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    let alice = client(&server, ALICE_TOKEN);
+    topic_pull(&server).await;
+    let first = commit_changes(&server, ALICE_ID, "first", &[write("root.txt", "first\n")]);
+    force_branch(&server, "main", first);
+    approve(&server, 2).await;
+
+    // When main is force-pushed to another commit with no parent and another tree
+    let second = commit_changes(
+        &server,
+        ALICE_ID,
+        "second",
+        &[write("root.txt", "second\n")],
+    );
+    force_branch(&server, "main", second);
+
+    // Then the diff starts from another tree and the approval is dismissed
+    assert_eq!(review_states(&alice, 2).await, [json!("DISMISSED")]);
 }
 
 #[tokio::test]

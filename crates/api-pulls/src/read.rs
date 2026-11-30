@@ -37,7 +37,7 @@ fn text(ctx: &Ctx<'_>, issue: &Issue) -> Option<Result<Reply, ApiError>> {
         let base = state::diff_base(ctx.git(), ctx.tx(), issue)?;
         let cmp = ctx.git().compare(ctx.tx(), issue.repo_id, base, head)?;
         let ids = cmp.commits.iter().map(|(id, _)| *id).collect();
-        Ok((cmp.merge_base, head, ids))
+        Ok((Some(cmp.merge_base.unwrap_or(base)), head, ids))
     })
 }
 
