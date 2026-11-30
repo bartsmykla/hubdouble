@@ -372,6 +372,7 @@ fn bench(c: &mut Criterion) {
         });
     });
     head_push(c);
+    base_push(c);
 }
 
 fn head_push(c: &mut Criterion) {
@@ -425,6 +426,61 @@ fn head_push(c: &mut Criterion) {
                     store
                         .update_quiet(|tx| {
                             Ok(git.update_ref(tx, 2, 1, PULL_HEAD, Some(tip), Some(next), false)?)
+                        })
+                        .unwrap();
+                    spent += started.elapsed();
+                    tip = next;
+                    trees.swap(0, 1);
+                }
+                spent
+            });
+        },
+    );
+}
+
+fn base_push(c: &mut Criterion) {
+    let (store, git, rest) = world();
+    let (_, [noted, _]) = threaded_pull(&store, &git, &rest);
+    let sig = Signature::seed();
+    let root = store
+        .view(|tx| Ok(git.resolve_ref(tx, 2, "refs/heads/main")?))
+        .unwrap();
+    let mut tip = root;
+    let mut trees = [tree_of(&store, &git, noted), tree_of(&store, &git, root)];
+    c.bench_function(
+        "push_a_commit_that_keeps_the_merge_base_to_the_base_of_a_pull_with_1000_review_threads",
+        |b| {
+            b.iter_custom(|iters| {
+                let mut spent = Duration::ZERO;
+                for _ in 0..iters {
+                    let next = store
+                        .update_quiet(|tx| {
+                            Ok(git.write_commit(
+                                tx,
+                                2,
+                                &Commit {
+                                    tree: trees[0],
+                                    parents: vec![tip],
+                                    author: sig.clone(),
+                                    committer: sig.clone(),
+                                    message: "step\n".to_owned(),
+                                    gpg_signature: None,
+                                },
+                            )?)
+                        })
+                        .unwrap();
+                    let started = Instant::now();
+                    store
+                        .update_quiet(|tx| {
+                            Ok(git.update_ref(
+                                tx,
+                                2,
+                                1,
+                                "refs/heads/main",
+                                Some(tip),
+                                Some(next),
+                                false,
+                            )?)
                         })
                         .unwrap();
                     spent += started.elapsed();

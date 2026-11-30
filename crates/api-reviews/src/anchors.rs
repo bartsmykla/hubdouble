@@ -107,10 +107,10 @@ fn diff(
     issue: &Issue,
     head: ObjectId,
 ) -> Result<(ObjectId, Vec<FileDiff>), ApiError> {
-    let pull = pull_fields(issue)?;
+    let repo = pull_fields(issue)?.head.repo_id.unwrap_or(issue.repo_id);
     let base = diff_base(git, tx, issue)?;
-    let cmp = git.compare(tx, pull.head.repo_id.unwrap_or(issue.repo_id), base, head)?;
-    Ok((cmp.merge_base.unwrap_or(base), cmp.files))
+    let start = git.merge_base(tx, repo, base, head)?.unwrap_or(base);
+    Ok((start, git.commit_files(tx, repo, Some(start), head)?))
 }
 
 pub(crate) type Starts = Rows<Start>;
@@ -294,12 +294,34 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
             })
             .cloned()
             .collect();
+        let mut pushed = None;
         for issue in on_base {
-            let threads = followed(tx, &issue);
-            if threads.is_empty() {
+            if !open_for_threads(tx, &issue)
+                || !tx
+                    .table::<ReviewThreads>()
+                    .children(issue.id)
+                    .any(|thread| follows_head(thread))
+            {
                 continue;
             }
             let head = pull_fields(&issue)?.head.sha.parse()?;
+            if let Some(old) = change.old.filter(|_| !change.forced) {
+                let lowest: &Vec<ObjectId> = match &mut pushed {
+                    Some(lowest) => lowest,
+                    None => pushed.insert(lowest_pushed(tx, git, change.repo_id, (old, new))?),
+                };
+                let mut reached = false;
+                for &commit in lowest {
+                    reached = git.is_ancestor(tx, change.repo_id, commit, head)?;
+                    if reached {
+                        break;
+                    }
+                }
+                if !reached {
+                    continue;
+                }
+            }
+            let threads = followed(tx, &issue);
             move_threads(tx, git, &issue, &threads, (head, head), false)?;
         }
         return Ok(());
@@ -318,13 +340,31 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
     move_threads(tx, git, &issue, &threads, (old, new), change.forced)
 }
 
-fn followed(tx: &Tx, issue: &Issue) -> Vec<ReviewThread> {
-    let open = issue.state == IssueState::Open
+fn lowest_pushed(
+    tx: &Tx,
+    git: &Git,
+    repo: i64,
+    (old, new): (ObjectId, ObjectId),
+) -> Result<Vec<ObjectId>, ApiError> {
+    let pushed = git.exclusive_commits(tx, repo, new, &[old])?;
+    let ids: HashSet<ObjectId> = pushed.iter().map(|(id, _)| *id).collect();
+    Ok(pushed
+        .into_iter()
+        .filter(|(_, commit)| commit.parents.iter().all(|p| !ids.contains(p)))
+        .map(|(id, _)| id)
+        .collect())
+}
+
+fn open_for_threads(tx: &Tx, issue: &Issue) -> bool {
+    issue.state == IssueState::Open
         && tx
             .table::<Repos>()
             .get(issue.repo_id)
-            .is_some_and(|r| !r.archived);
-    if !open {
+            .is_some_and(|r| !r.archived)
+}
+
+fn followed(tx: &Tx, issue: &Issue) -> Vec<ReviewThread> {
+    if !open_for_threads(tx, issue) {
         return Vec::new();
     }
     tx.table::<ReviewThreads>()
