@@ -410,6 +410,70 @@ fn moment(text: &str) -> Option<Moment> {
     })
 }
 
+fn date_refusal(value: &str) -> Option<Refusal<'_>> {
+    let refusal = |read: Option<Moment>, shown| match read {
+        None => Some(Refusal::NotDate(shown)),
+        Some(Moment::Year(year)) => Some(Refusal::Year(year, shown)),
+        Some(_) => None,
+    };
+    let day = |end: &str| moment(end).filter(|_| end.len() >= 10);
+    let Some((left, right)) = value.rsplit_once("..") else {
+        return refusal(loosely(value), value);
+    };
+    if left.is_empty() || right.is_empty() {
+        let end = if left.is_empty() { right } else { left };
+        let year_alone = right.is_empty() && end.len() == 4 && number(end).is_some();
+        return if year_alone {
+            None
+        } else {
+            refusal(day(end), value)
+        };
+    }
+    let read = |end: &str| {
+        if end == "*" {
+            Some(Moment::Unusable)
+        } else {
+            loosely(end)
+        }
+    };
+    let first = if left.contains("..") {
+        left.split("..").find_map(|end| refusal(day(end), left))
+    } else {
+        refusal(read(left), left)
+    };
+    first.or_else(|| refusal(read(right), right))
+}
+
+fn loosely(text: &str) -> Option<Moment> {
+    if let Some(found) = moment(text) {
+        return Some(found);
+    }
+    let in_years = |year| {
+        if YEARS.contains(&year) {
+            Moment::Unusable
+        } else {
+            Moment::Year(year)
+        }
+    };
+    if text.len() == 8 && number(text).is_some() {
+        real_day(&format!("{}-{}-{}", &text[..4], &text[4..6], &text[6..]))?;
+        return Some(in_years(number(&text[..4])?));
+    }
+    let b = text.as_bytes();
+    let at = (0..b.len().saturating_sub(9)).find(|&at| {
+        (at == 0 || !b[at - 1].is_ascii_digit())
+            && text.get(at..at + 10).and_then(real_day).is_some()
+    })?;
+    match &b[at + 10..] {
+        [b'0'..=b'9' | b'+' | b'-', ..] | [b't', b'0'..=b'9', ..] => return None,
+        [b'T', b'0'..=b'9' | b'+' | b'-', ..] => {
+            shape(&text[at..])?;
+        }
+        _ => {}
+    }
+    Some(in_years(number(&text[at..at + 4])?))
+}
+
 fn shape(text: &str) -> Option<Moment> {
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
     let first = |y: u32, m: u32| Timestamp::parse(&format!("{y:04}-{m:02}-01T00:00:00Z")).ok();
@@ -839,27 +903,11 @@ impl<'q> Parser<'q> {
                     return self.refuse(Refusal::NotNumeric(side));
                 }
                 "created" | "updated" | "closed" | "merged" => {
-                    let sides = || without_operator(value).split("..");
-                    let year = |v| match moment(v) {
-                        Some(Moment::Year(year)) => Some((year, v)),
-                        _ => None,
-                    };
-                    if let Some((year, side)) = sides().find_map(year) {
-                        let open = sides().any(str::is_empty);
-                        let shown = if open { without_operator(value) } else { side };
-                        return self.refuse(Refusal::Year(year, shown));
+                    if let Some(refusal) = date_refusal(without_operator(value)) {
+                        return self.refuse(refusal);
                     }
-                    let readable = sides().all(|v| v.is_empty() || moment(v).is_some())
-                        && sides().any(|v| !v.is_empty());
-                    let unmatched = sides().count() > 2
-                        || sides().any(|v| v.is_empty() || moment(v) == Some(Moment::Unusable));
-                    if readable && unmatched {
-                        self.q.groups.push(Node::Any(Vec::new()));
-                        return true;
-                    }
-                    let side = bad_side(value, |v| moment(v).is_some());
-                    let side = side.unwrap_or_else(|| without_operator(value));
-                    return self.refuse(Refusal::NotDate(side));
+                    self.q.groups.push(Node::Any(Vec::new()));
+                    return true;
                 }
                 "status" => return self.refuse(Refusal::Status),
                 "linked" => return self.refuse(Refusal::Linked),
@@ -1168,6 +1216,70 @@ mod tests {
                 comments: true
             }
         );
+    }
+
+    #[test]
+    fn a_date_value_finds_nothing_or_names_the_first_bad_end_as_live_github_does() {
+        use Refusal::{NotDate, Year};
+        for (value, refusal) in [
+            ("garbage..1969", Some(NotDate("garbage"))),
+            ("1969..garbage", Some(Year(1969, "1969"))),
+            ("2011-13-45..1969", Some(NotDate("2011-13-45"))),
+            ("1969..2011-13-45", Some(Year(1969, "1969"))),
+            ("garbage..9999", Some(NotDate("garbage"))),
+            ("*..1969", Some(Year(1969, "1969"))),
+            ("garbage..*", Some(NotDate("garbage"))),
+            ("1969..", None),
+            ("2011..", None),
+            ("..2011", Some(NotDate("..2011"))),
+            ("..1969", Some(NotDate("..1969"))),
+            ("2011-05..", Some(NotDate("2011-05.."))),
+            ("..2011-05", Some(NotDate("..2011-05"))),
+            ("..1969-12-31", Some(Year(1969, "..1969-12-31"))),
+            ("1969-12-31..", Some(Year(1969, "1969-12-31.."))),
+            ("garbage..", Some(NotDate("garbage.."))),
+            ("..garbage", Some(NotDate("..garbage"))),
+            ("..x2011-05-10", Some(NotDate("..x2011-05-10"))),
+            ("2011-05-09T10..", None),
+            ("2011..2012..garbage", Some(NotDate("2011..2012"))),
+            ("garbage..2011..2012", Some(NotDate("garbage..2011"))),
+            ("1969..2011..2012", Some(NotDate("1969..2011"))),
+            (
+                "2011-05-09..garbage..2011-05-10",
+                Some(NotDate("2011-05-09..garbage")),
+            ),
+            (
+                "1969-12-31..2011-05-10..2011-05-11",
+                Some(Year(1969, "1969-12-31..2011-05-10")),
+            ),
+            ("2011-05-09..2011-05-10..garbage", Some(NotDate("garbage"))),
+            ("2011-05-09..2011-05-10..1969", Some(Year(1969, "1969"))),
+            ("2011-05-09..2011-05-10..2011-05-11", None),
+            ("x2011-05-10", None),
+            ("2011-05-10x", None),
+            ("2011-05-10Tx", None),
+            ("20110510", None),
+            ("x1969-12-31", Some(Year(1969, "x1969-12-31"))),
+            ("x2011-13-45", Some(NotDate("x2011-13-45"))),
+            ("2011/05/10", Some(NotDate("2011/05/10"))),
+            ("2026-01-01+01:00", Some(NotDate("2026-01-01+01:00"))),
+            ("2026-01-01t00:00:00", Some(NotDate("2026-01-01t00:00:00"))),
+            ("x2011-05-10..2011-05-11", None),
+            ("2011-05-09..x2011-05-11", None),
+        ] {
+            // Given a created: value that is no usable date or range
+            let text = format!("created:{value}");
+
+            // When REST search parses it
+            let q = Query::parse_rest(&text);
+
+            // Then it gets the refusal that live searches of octocat/Hello-World gave, or
+            // finds nothing where they answered 200 with no result
+            assert_eq!(q.refusal, refusal, "{value}");
+            if refusal.is_none() {
+                assert_eq!(q.groups, [Node::Any(Vec::new())], "{value}");
+            }
+        }
     }
 
     #[test]

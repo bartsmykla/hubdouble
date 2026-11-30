@@ -1108,14 +1108,20 @@ async fn rest_search_reads_times_zones_and_ranges_as_github_does() {
         "created:2026-01-01..",
         "created:..2027-01-01",
         "-created:2026-01-01..",
-        "created:2025..2026..2027",
+        "created:2026..",
+        "created:2025-01-01..2026-01-01..2027-01-01",
+        "created:x2026-01-01",
+        "created:2026-01-01x",
+        "created:20260101",
+        "created:x2026-01-01..2027-01-01",
         "created:2026-01-01T00.5",
         "created:2026-01-01T00.Z",
         "created:2026-01-01T00:00.5%2B01:00",
     ] {
         // When the time has a form that GitHub's validation lets through but its search
         // cannot read: hour 24, a fraction without digits, past nanoseconds or after the
-        // hour or minute, another zone, a range with an empty end or a range of three dates
+        // hour or minute, another zone, a range with an empty end, a range of three dates,
+        // or a day with text around it or without its dashes
         // Then the search finds nothing, also when negated, as live GitHub answered 200 with
         // no results
         assert_eq!(titles(time).await, Vec::<String>::new(), "{time}");
@@ -1225,6 +1231,11 @@ async fn rest_search_refuses_bad_qualifier_values_as_github_does() {
         "repo:acme/public+created:..",
         "repo:acme/public+created:*..",
         "repo:acme/public+created:garbage..",
+        "repo:acme/public+created:..2026",
+        "repo:acme/public+created:2026-01..",
+        "repo:acme/public+created:2025..2026..2027",
+        "repo:acme/public+created:garbage..1969",
+        "repo:acme/public+created:2026/01/01",
         "repo:acme/public+created:2026-01-01..x",
         "repo:acme/public+comments:1..0",
         "repo:acme/public+reactions:2..1",
@@ -1245,9 +1256,11 @@ async fn rest_search_refuses_bad_qualifier_values_as_github_does() {
     ] {
         // When a date is not a date or names a day that its month does not have, as live
         // created:2021-02-29 and created:2021-04-31 did, a time has a signed field, a lower
-        // case t or an hour, minute or second out of range, or a day alone has a zone, a
-        // date range has an empty end and no date at the other, a fraction after the hour or
-        // minute ends in Z, a year is outside 1970 to 2970, or a count range has its ends in
+        // case t or an hour, minute or second out of range, or a day alone has a zone or
+        // slashes, a date range has an empty end and no full day at the other (a year alone
+        // may start it), the first ends of a range of three are no full days, a fraction
+        // after the hour or minute ends in Z, a year is outside 1970 to 2970, or a count
+        // range has its ends in
         // the wrong order, as live searches of octocat/Hello-World did, status: or linked:
         // has a bad value, author: is *, or
         // the only named repository does not exist, also when a -repo: drops it or the page
