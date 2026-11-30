@@ -121,13 +121,13 @@ pub(crate) enum Filter<'q> {
 }
 
 impl Filter<'_> {
-    fn joins(&self, other: &Filter<'_>) -> bool {
-        match (self, other) {
-            (Filter::Head(_), Filter::Head(_)) | (Filter::Base(_), Filter::Base(_)) => true,
-            (Filter::Person(a, _), Filter::Person(b, _)) => {
-                a == b && matches!(a, Person::Author | Person::Involves)
-            }
-            _ => false,
+    fn joined_kind(&self) -> Option<usize> {
+        match self {
+            Filter::Head(_) => Some(0),
+            Filter::Base(_) => Some(1),
+            Filter::Person(Person::Author, _) => Some(2),
+            Filter::Person(Person::Involves, _) => Some(3),
+            _ => None,
         }
     }
 }
@@ -196,6 +196,7 @@ pub(crate) struct Query<'q> {
     /// Whether a REST `is:` qualifier, not `type:`, names issues or pull requests.
     pub(crate) is_kind: bool,
     pub(crate) clauses: Vec<Clause<'q>>,
+    joined: [Option<usize>; 4],
     pub(crate) scope: Scope,
     pub(crate) terms: Vec<String>,
     pub(crate) excluded: Vec<String>,
@@ -1255,6 +1256,7 @@ impl<'q> Parser<'q> {
                 dropped_owners: Vec::new(),
                 is_kind: false,
                 clauses: Vec::new(),
+                joined: [None; 4],
                 scope: Scope::default(),
                 terms: Vec::new(),
                 excluded: Vec::new(),
@@ -1560,14 +1562,16 @@ impl<'q> Query<'q> {
             (false, Filter::Repo(name)) => self.repos.push(name),
             (false, Filter::Owner(login)) => self.owners.push(login),
             (negated, filter) => {
-                if !negated
-                    && let Some(clause) = self
-                        .clauses
-                        .iter_mut()
-                        .find(|c| !c.negated && c.any[0].joins(&filter))
+                let kind = filter.joined_kind().filter(|_| !negated);
+                if let Some(clause) = kind
+                    .and_then(|k| self.joined[k])
+                    .and_then(|at| self.clauses.get_mut(at))
                 {
                     clause.any.push(filter);
                 } else {
+                    if let Some(k) = kind {
+                        self.joined[k] = Some(self.clauses.len());
+                    }
                     self.clauses.push(Clause {
                         negated,
                         any: vec![filter],

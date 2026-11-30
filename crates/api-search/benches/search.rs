@@ -129,6 +129,40 @@ fn issue(number: i64) -> Issue {
     }
 }
 
+type World<'a> = (
+    &'a Registry,
+    &'a hubdouble_store::Store,
+    &'a hubdouble_git::Git,
+    &'a ManualClock,
+    &'a Urls,
+);
+
+fn graphql_search(c: &mut Criterion, name: &str, query: &str, world: World<'_>) {
+    let (gql, store, git, clock, urls) = world;
+    let variables = json!({"query": query, "first": 50});
+    let variables =
+        hubdouble_gql::Variables::from(variables.as_object().cloned().unwrap_or_default());
+    c.bench_function(name, |b| {
+        b.iter(|| {
+            let answer = execute(
+                gql,
+                store,
+                git,
+                &Actor::Anonymous,
+                Request {
+                    query: QUERY,
+                    operation_name: None,
+                    variables: &variables,
+                    clock,
+                    urls,
+                    request_id: "",
+                },
+            );
+            black_box(answer)
+        });
+    });
+}
+
 fn bench(c: &mut Criterion) {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
@@ -158,31 +192,22 @@ fn bench(c: &mut Criterion) {
         })
         .unwrap_or_else(|e| panic!("seed the benchmark issues: {e:?}"));
     let clock = ManualClock::new(Timestamp::SEED);
-    let variables = json!({
-        "query": "repo:acme/repo is:pr head:prompts/proposal- sort:updated-desc",
-        "first": 50,
-    });
-    let variables =
-        hubdouble_gql::Variables::from(variables.as_object().cloned().unwrap_or_default());
-    c.bench_function("search proposals of 1000 items", |b| {
-        b.iter(|| {
-            let answer = execute(
-                &gql,
-                &store,
-                &git,
-                &Actor::Anonymous,
-                Request {
-                    query: QUERY,
-                    operation_name: None,
-                    variables: &variables,
-                    clock: &clock,
-                    urls: &urls,
-                    request_id: "",
-                },
-            );
-            black_box(answer)
-        });
-    });
+    let world = (&gql, &store, &git, &clock, &urls);
+    graphql_search(
+        c,
+        "search proposals of 1000 items",
+        "repo:acme/repo is:pr head:prompts/proposal- sort:updated-desc",
+        world,
+    );
+    let qualifiers: Vec<String> = (0..10_000)
+        .map(|i| format!("comments:>={i} head:h{i}"))
+        .collect();
+    graphql_search(
+        c,
+        "search with 20000 qualifiers",
+        &format!("repo:acme/repo {}", qualifiers.join(" ")),
+        world,
+    );
 
     let path = "/search/issues";
     let route = rest
