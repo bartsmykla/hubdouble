@@ -99,7 +99,11 @@ fn follow_renames(
         let merged = file(odb, how, was, at(side), Some(kept))?;
         let settled = if let Some(&(was, kept)) = onto.get(&(other, to)) {
             let also = file(odb, how, was, at(other), Some(kept))?;
-            merged.filter(|_| merged == also)
+            match (at(side) == at(other), side) {
+                (true, 0) => merged.filter(|_| also.is_some()),
+                (true, _) => also.filter(|_| merged.is_some()),
+                (false, _) => merged.filter(|_| merged == also),
+            }
         } else {
             match at(other) {
                 Some(added) if at(side) == Some(added) && side == 1 => Some(added),

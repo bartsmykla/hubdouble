@@ -1534,6 +1534,34 @@ fn merges_settle_a_rename_whose_new_path_the_other_side_also_fills_as_git_merge_
 }
 
 #[test]
+fn merges_keep_the_first_side_when_two_renames_bring_the_same_file_as_git_merge_ort_does() {
+    let (abc, a_edited, b_edited) = ("1\n2\n3\n", "A\n2\n3\n", "1\n2\nB\n");
+    let twins = vec![write("a", abc), write("b", abc)];
+    let into_c = |from: &str, edit: Option<(&str, &str)>| {
+        let mut changes = vec![delete(from), write("c", abc)];
+        changes.extend(edit.map(|(path, text)| write(path, text)));
+        changes
+    };
+    for (ours, theirs, merged, swapped) in [
+        (
+            into_c("a", Some(("b", b_edited))),
+            into_c("b", Some(("a", a_edited))),
+            a_edited,
+            b_edited,
+        ),
+        (
+            into_c("a", Some(("b", b_edited))),
+            into_c("b", None),
+            abc,
+            b_edited,
+        ),
+    ] {
+        merges_as_git_does(&twins, &ours, &theirs, Some(&[write("c", merged)]));
+        merges_as_git_does(&twins, &theirs, &ours, Some(&[write("c", swapped)]));
+    }
+}
+
+#[test]
 fn merges_find_directory_renames_and_renames_across_a_same_named_directory_as_git_merge_ort_does() {
     let files = |list: &[(&str, &str)]| -> Vec<FileChange> {
         list.iter().map(|(path, text)| write(path, text)).collect()
