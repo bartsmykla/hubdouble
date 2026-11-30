@@ -962,6 +962,7 @@ async fn rest_search_reads_a_year_a_month_and_a_leap_day_as_dates() {
     // Given the search records
     let server = server().await;
     let titles = async |query: &str| {
+        let query = query.replace('+', "%2B");
         let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
         item_titles(&found)
             .into_iter()
@@ -990,6 +991,74 @@ async fn rest_search_reads_a_year_a_month_and_a_leap_day_as_dates() {
 
     // Then it is a date, as live GitHub answered 200 for created:2020-02-29
     assert!(leap["total_count"].is_u64(), "{leap}");
+
+    // When a time leaves out its seconds or minutes, has a fraction or names a zone
+    let later = titles("created:>=2026-01-01T00:00:03").await;
+
+    // Then it reads as live searches of octocat/Hello-World did: a short time covers its hour
+    // or minute, a fraction counts in milliseconds, and a zone is Z, +HH:MM, +HHMM or +HH up
+    // to 18 hours
+    assert!(!later.is_empty() && later != year, "{later:?}");
+    for (time, same) in [
+        (
+            "created:2026-01-01T00",
+            "created:2026-01-01T00:00:00..2026-01-01T00:59:59",
+        ),
+        (
+            "created:2026-01-01T00:00",
+            "created:2026-01-01T00:00:00..2026-01-01T00:00:59",
+        ),
+        (
+            "created:>=2026-01-01T00:00:02.5",
+            "created:>=2026-01-01T00:00:03",
+        ),
+        (
+            "created:>=2026-01-01T00:00:03.0001",
+            "created:>=2026-01-01T00:00:03",
+        ),
+        (
+            "created:<=2026-01-01T00:00:03.5",
+            "created:<=2026-01-01T00:00:03",
+        ),
+        (
+            "created:>=2026-01-01T01:00:03+01:00",
+            "created:>=2026-01-01T00:00:03",
+        ),
+        (
+            "created:>=2026-01-01T01:00:03+0100",
+            "created:>=2026-01-01T00:00:03",
+        ),
+        (
+            "created:>=2026-01-01T01:00:03+01",
+            "created:>=2026-01-01T00:00:03",
+        ),
+        (
+            "created:>=2025-12-31T23:00:03-0100",
+            "created:>=2026-01-01T00:00:03",
+        ),
+        (
+            "created:>=2026-01-01T18:00:03+18:00",
+            "created:>=2026-01-01T00:00:03Z",
+        ),
+    ] {
+        assert_eq!(titles(time).await, titles(same).await, "{time}");
+    }
+
+    for time in [
+        "created:>=2026-01-01T00:00:00+-1:00",
+        "-created:>=2026-01-01T00:00:00+xx:yy",
+        "created:2026-01-01T24:00:00",
+        "created:>=2000-01-01T00:00:00+18:01",
+        "created:>=2000-01-01T00:00:00z",
+        "created:>=2000-01-01T00:00:00.",
+        "created:>=2000-01-01T00:00:00.1234567891",
+    ] {
+        // When the time has a form that GitHub's validation lets through but its search
+        // cannot read: hour 24, a fraction without digits or past nanoseconds, or another zone
+        // Then the search finds nothing, also when negated, as live GitHub answered 200 with
+        // no results
+        assert_eq!(titles(time).await, Vec::<String>::new(), "{time}");
+    }
 }
 
 #[tokio::test]
@@ -1080,6 +1149,12 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
         "repo:acme/public+created:2025-02-29",
         "repo:acme/public+created:2026-04-31",
         "repo:acme/public+created:2026-02-31T10:00:00",
+        "repo:acme/public+created:2026-01-01T-1:00:00",
+        "repo:acme/public+created:2026-01-01T00:-1:00",
+        "repo:acme/public+created:2026-01-01t00:00:00",
+        "repo:acme/public+created:2026-01-01T00:00:60",
+        "repo:acme/public+created:2026-01-01T25:00:00",
+        "repo:acme/public+created:2026-01-01%2B01:00",
         "repo:acme/public+status:zzz",
         "repo:acme/public+linked:zzz",
         "repo:acme/public+author:*",
@@ -1087,7 +1162,9 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
         "repo:acme/nothing&page=1000",
     ] {
         // When a date is not a date or names a day that its month does not have, as live
-        // created:2021-02-29 and created:2021-04-31 did, status: or linked: has a bad value,
+        // created:2021-02-29 and created:2021-04-31 did, a time has a signed field, a lower
+        // case t or an hour, minute or second out of range, or a day alone has a zone, as live
+        // searches of octocat/Hello-World did, status: or linked: has a bad value,
         // author: is *, or
         // the only named repository does not exist, also when a -repo: drops it or the page
         // is past the first thousand results

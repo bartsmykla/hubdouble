@@ -39,9 +39,7 @@ impl Timestamp {
             return Err(TimestampError);
         }
         let num = |from: usize, to: usize| -> Result<i64, TimestampError> {
-            text.get(from..to)
-                .and_then(|s| s.parse::<i64>().ok())
-                .ok_or(TimestampError)
+            text.get(from..to).and_then(unsigned).ok_or(TimestampError)
         };
         let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
         let (hour, minute, second) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
@@ -68,8 +66,8 @@ impl Timestamp {
                 && (rest.starts_with('+') || rest.starts_with('-'))
                 && &rest[3..4] == ":" =>
             {
-                let h: i64 = rest[1..3].parse().map_err(|_| TimestampError)?;
-                let m: i64 = rest[4..6].parse().map_err(|_| TimestampError)?;
+                let h = unsigned(&rest[1..3]).ok_or(TimestampError)?;
+                let m = unsigned(&rest[4..6]).ok_or(TimestampError)?;
                 let sign = if rest.starts_with('-') { -1 } else { 1 };
                 sign * (h * 3600 + m * 60)
             }
@@ -190,6 +188,14 @@ const MONTHS: [&str; 12] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("not an RFC 3339 timestamp")]
 pub struct TimestampError;
+
+fn unsigned(text: &str) -> Option<i64> {
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        text.parse().ok()
+    } else {
+        None
+    }
+}
 
 pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
@@ -404,6 +410,15 @@ mod tests {
         assert!(Timestamp::parse("2026-13-01T00:00:00Z").is_err());
         assert!(Timestamp::parse("2026-01-01T00:00:00+0é:0").is_err());
         assert!(Timestamp::parse("2026-01-01T00:00:00+01é0").is_err());
+        for signed in [
+            "2026-01-01T-1:00:00Z",
+            "2026-01-01T00:+1:00Z",
+            "+026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00+-1:00",
+            "2026-01-01T00:00:00+01:-1",
+        ] {
+            assert!(Timestamp::parse(signed).is_err(), "{signed}");
+        }
         assert!(Timestamp::parse("yesterday").is_err());
     }
 

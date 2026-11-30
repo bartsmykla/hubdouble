@@ -291,14 +291,17 @@ fn operators_join_words(words: &[&str]) -> bool {
     })
 }
 
-fn bad_side(value: &str, valid: impl Fn(&str) -> bool) -> &str {
-    let bare = [">=", "<=", ">", "<"]
+fn without_operator(value: &str) -> &str {
+    [">=", "<=", ">", "<"]
         .iter()
         .find_map(|op| value.strip_prefix(op))
-        .unwrap_or(value);
-    bare.split("..")
+        .unwrap_or(value)
+}
+
+fn bad_side(value: &str, valid: impl Fn(&str) -> bool) -> Option<&str> {
+    without_operator(value)
+        .split("..")
         .find(|side| *side != "*" && !valid(side))
-        .unwrap_or(bare)
 }
 
 pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
@@ -371,11 +374,26 @@ fn count(value: &str) -> Option<Bounds<i64>> {
     )
 }
 
-fn moment(text: &str) -> Option<(Timestamp, Timestamp)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    Span(Timestamp, Timestamp),
+    Unusable,
+}
+
+fn number(text: &str) -> Option<i64> {
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        text.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn moment(text: &str) -> Option<Moment> {
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
     let first = |y: u32, m: u32| Timestamp::parse(&format!("{y:04}-{m:02}-01T00:00:00Z")).ok();
-    let span =
-        |start: Option<Timestamp>, next: Option<Timestamp>| Some((start?, next?.plus_seconds(-1)));
+    let span = |start: Option<Timestamp>, next: Option<Timestamp>| {
+        Some(Moment::Span(start?, next?.plus_seconds(-1)))
+    };
     match text.split_once('-') {
         None if text.len() == 4 && digits(text) => {
             let year = text.parse().ok()?;
@@ -392,30 +410,96 @@ fn moment(text: &str) -> Option<(Timestamp, Timestamp)> {
         }
         _ => {}
     }
-    if !real_day(text) {
+    let start = real_day(text.get(..10)?)?;
+    let Some(time) = text.get(10..)?.strip_prefix('T') else {
+        return (text.len() == 10).then_some(Moment::Span(start, start.plus_seconds(86_399)));
+    };
+    let (hour, mut rest) = field(time, 24)?;
+    let (mut at, mut width) = (hour * 3600, 3600);
+    if let Some(after) = rest.strip_prefix(':') {
+        let (minute, after) = field(after, 59)?;
+        (at, width, rest) = (at + minute * 60, 60, after);
+        if let Some(after) = rest.strip_prefix(':') {
+            let (second, after) = field(after, 59)?;
+            (at, width, rest) = (at + second, 1, after);
+        }
+    }
+    let mut usable = hour < 24;
+    let mut between = false;
+    if width == 1
+        && let Some(after) = rest.strip_prefix('.')
+    {
+        let count = after.bytes().take_while(u8::is_ascii_digit).count();
+        usable &= (1..=9).contains(&count);
+        between = after[..count.min(MILLIS)].bytes().any(|b| b != b'0');
+        rest = &after[count..];
+    }
+    if rest.starts_with(':') {
         return None;
     }
-    if text.len() == 10 {
-        let start = Timestamp::parse(&format!("{text}T00:00:00Z")).ok()?;
-        return Some((start, start.plus_seconds(86_399)));
+    match zone(rest) {
+        Some(offset) if usable => {
+            let at = start.plus_seconds(at - offset);
+            Some(if between {
+                Moment::Span(at.plus_seconds(1), at)
+            } else {
+                Moment::Span(at, at.plus_seconds(width - 1))
+            })
+        }
+        _ => Some(Moment::Unusable),
     }
-    let at = Timestamp::parse(text)
-        .or_else(|_| Timestamp::parse(&format!("{text}Z")))
-        .ok()?;
-    Some((at, at))
 }
 
-fn real_day(text: &str) -> bool {
-    let num = |at: usize, len: usize| text.get(at..at + len)?.parse::<i64>().ok();
-    let (Some(year), Some(month), Some(day)) = (num(0, 4), num(5, 2), num(8, 2)) else {
-        return true;
+const MILLIS: usize = 3;
+
+fn field(text: &str, max: i64) -> Option<(i64, &str)> {
+    let value = number(text.get(..2)?)?;
+    (value <= max).then_some((value, text.get(2..)?))
+}
+
+fn zone(text: &str) -> Option<i64> {
+    if text.is_empty() || text == "Z" {
+        return Some(0);
+    }
+    let sign = match text.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
     };
-    Timestamp::parse(&format!("{year:04}-{month:02}-{day:02}T00:00:00Z"))
-        .is_ok_and(|t| civil_from_days(t.unix().div_euclid(86_400)) == (year, month, day))
+    let body = &text[1..];
+    let (hours, minutes) = match body.len() {
+        2 => (body, "00"),
+        4 => (body.get(..2)?, body.get(2..)?),
+        5 if body.as_bytes().get(2) == Some(&b':') => (body.get(..2)?, body.get(3..)?),
+        _ => return None,
+    };
+    let (hours, minutes) = (number(hours)?, number(minutes)?);
+    (minutes < 60 && hours * 60 + minutes <= MAX_OFFSET_MINUTES)
+        .then_some(sign * (hours * 3600 + minutes * 60))
+}
+
+const MAX_OFFSET_MINUTES: i64 = 18 * 60;
+
+fn real_day(text: &str) -> Option<Timestamp> {
+    let b = text.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let start = Timestamp::parse(&format!("{text}T00:00:00Z")).ok()?;
+    let day = (
+        number(&text[..4])?,
+        number(&text[5..7])?,
+        number(&text[8..])?,
+    );
+    (civil_from_days(start.unix().div_euclid(86_400)) == day).then_some(start)
 }
 
 fn date(value: &str) -> Option<Bounds<Timestamp>> {
-    bounds(value, moment, |t| t.plus_seconds(1), |t| t.plus_seconds(-1))
+    let usable = |text: &str| match moment(text)? {
+        Moment::Span(low, high) => Some((low, high)),
+        Moment::Unusable => None,
+    };
+    bounds(value, usable, |t| t.plus_seconds(1), |t| t.plus_seconds(-1))
 }
 
 pub(crate) fn sort_key(value: &str) -> Option<(SortKey, bool)> {
@@ -705,12 +789,22 @@ impl<'q> Parser<'q> {
                 }
                 "archived" | "no" => return true,
                 "comments" | "reactions" | "interactions" => {
-                    return self.refuse(Refusal::NotNumeric(bad_side(value, |v| {
-                        v.parse::<i64>().is_ok()
-                    })));
+                    let side = bad_side(value, |v| v.parse::<i64>().is_ok());
+                    let side = side.unwrap_or_else(|| without_operator(value));
+                    return self.refuse(Refusal::NotNumeric(side));
                 }
                 "created" | "updated" | "closed" | "merged" => {
-                    return self.refuse(Refusal::NotDate(bad_side(value, |v| moment(v).is_some())));
+                    let unusable = |v: &str| moment(v) == Some(Moment::Unusable);
+                    return match bad_side(value, |v| moment(v).is_some()) {
+                        None if without_operator(value).split("..").any(unusable) => {
+                            self.q.groups.push(Node::Any(Vec::new()));
+                            true
+                        }
+                        side => {
+                            let side = side.unwrap_or_else(|| without_operator(value));
+                            self.refuse(Refusal::NotDate(side))
+                        }
+                    };
                 }
                 "status" => return self.refuse(Refusal::Status),
                 "linked" => return self.refuse(Refusal::Linked),
@@ -1101,7 +1195,10 @@ mod tests {
     #[test]
     fn ranges_read_as_github_documents_them() {
         // Given the range forms of the search syntax docs
-        let day = |d: &str| moment(d).map(|m| m.0);
+        let day = |d: &str| match moment(d) {
+            Some(Moment::Span(low, _)) => Some(low),
+            _ => None,
+        };
         let cases = [
             (">10", Some(11), None),
             (">=10", Some(10), None),
