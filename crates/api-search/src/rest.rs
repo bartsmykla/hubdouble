@@ -451,9 +451,12 @@ fn fragments(
         let starting = &spans[first..spans.partition_point(|&(at, _, _)| at <= position)];
         if !starting.is_empty() {
             let term = text[start..end].to_lowercase();
+            let stemmed = kstem(&term);
             wait = starting
                 .iter()
-                .find(|&&(_, phrase, _)| phrases[phrase].contains(&term))
+                .find(|&&(_, phrase, _)| {
+                    phrases[phrase].contains(&term) || phrases[phrase].contains(&stemmed)
+                })
                 .map(|&(_, _, last)| last + 1);
         }
         if units >= FRAGMENT_UNITS * cuts.len() && size - units >= FRAGMENT_UNITS / 2 {
@@ -604,13 +607,17 @@ mod tests {
             "tail ".repeat(40)
         );
 
-        // When the field is cut for the word and for the phrase
+        // When the field is cut for the word, for the phrase and for a phrase that matches
+        // "practices" only through its KStem form
         let (word, _) = hits(&text, &["best"]);
         let (phrase, found) = hits(&text, &["best practices"]);
+        let (stemmed, stem_found) = hits(&text, &["best practice"]);
 
-        // Then the phrase moves the cut past the next token
+        // Then both phrases move the cut past the next token
         assert_eq!(word, text[..199]);
         assert_eq!(phrase, text[..204]);
         assert_eq!(found, [hit("best practices", [185, 199])]);
+        assert_eq!(stemmed, text[..204]);
+        assert_eq!(stem_found, found);
     }
 }
