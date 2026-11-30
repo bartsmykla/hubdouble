@@ -8,7 +8,7 @@ use hubdouble_store::{Accounts, IssueComments, Repos, Tx};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::query::{Filter, Is, Query, sort_key, tokens};
+use crate::query::{Filter, Is, Query, Refusal, is_operator, sort_key, tokens};
 use crate::search::{is_sha, review_comments, run, stem, targets, words};
 
 const OPERATION_DOCS: &str =
@@ -59,7 +59,21 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             ApiError::new(401, "Semantic search requires authentication").with_docs(OPERATION_DOCS),
         );
     }
-    let mut q = Query::parse(text);
+    let mut q = Query::parse_rest(text);
+    match q.refusal {
+        Some(Refusal::OnlyOperators) => {
+            let message = "The search contains only logical operators (AND / OR / NOT) without \
+                           any search terms. Logical operators only apply to text, not to \
+                           qualifiers.";
+            return Err(invalid("invalid", Some(message), LIMIT_DOCS));
+        }
+        Some(Refusal::NotNumeric(value)) => {
+            let message =
+                format!("\"{value}\" is not a numeric value - please provide an integer value");
+            return Err(invalid("invalid", Some(&message), LIMIT_DOCS));
+        }
+        None => {}
+    }
     if user_to_server(ctx.actor()) && !names_kind(&q) {
         return Err(
             ApiError::unprocessable("Query must include 'is:issue' or 'is:pull-request'")
@@ -131,10 +145,6 @@ fn invalid(code: &str, message: Option<&str>, docs: &str) -> ApiError {
             value: None,
         })
         .with_docs(docs)
-}
-
-fn is_operator(word: &str) -> bool {
-    matches!(word, "AND" | "OR" | "NOT")
 }
 
 fn check(text: &str) -> Result<(), ApiError> {

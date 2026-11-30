@@ -192,6 +192,14 @@ pub(crate) struct Query<'q> {
     pub(crate) groups: Vec<Node<'q>>,
     pub(crate) sort: SortKey,
     pub(crate) ascending: bool,
+    pub(crate) refusal: Option<Refusal<'q>>,
+}
+
+/// Why REST search refuses a query with a 422.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal<'q> {
+    OnlyOperators,
+    NotNumeric(&'q str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,27 +207,56 @@ enum Tok<'q> {
     Open,
     Close,
     Word(&'q str),
+    Text(&'q str),
 }
 
 fn toks(text: &str) -> Vec<Tok<'_>> {
     let mut out = Vec::new();
     for token in tokens(text) {
-        let mut word = token;
-        while let Some(rest) = word.strip_prefix('(') {
-            out.push(Tok::Open);
-            word = rest;
-        }
-        let mut closes = 0;
-        while word.ends_with(')') && word.matches(')').count() > word.matches('(').count() {
-            word = &word[..word.len() - 1];
-            closes += 1;
-        }
-        if !word.is_empty() {
-            out.push(Tok::Word(word));
-        }
-        out.extend(std::iter::repeat_n(Tok::Close, closes));
+        push_toks(token, Tok::Word, &mut out);
     }
     out
+}
+
+fn push_toks<'q>(token: &'q str, word: fn(&'q str) -> Tok<'q>, out: &mut Vec<Tok<'q>>) {
+    let mut rest = token;
+    while let Some(inner) = rest.strip_prefix('(') {
+        out.push(Tok::Open);
+        rest = inner;
+    }
+    let mut closes = 0;
+    while rest.ends_with(')') && rest.matches(')').count() > rest.matches('(').count() {
+        rest = &rest[..rest.len() - 1];
+        closes += 1;
+    }
+    if !rest.is_empty() {
+        out.push(word(rest));
+    }
+    out.extend(std::iter::repeat_n(Tok::Close, closes));
+}
+
+pub(crate) fn is_operator(word: &str) -> bool {
+    matches!(word, "AND" | "OR" | "NOT")
+}
+
+fn operators_join_words(words: &[&str]) -> bool {
+    let word = |i: usize| words.get(i).is_some_and(|w| !is_operator(w));
+    let negation = |i: usize| words.get(i) == Some(&"NOT");
+    words.iter().enumerate().all(|(i, w)| match *w {
+        "AND" | "OR" => i > 0 && word(i - 1) && (word(i + 1) || negation(i + 1)),
+        "NOT" => word(i + 1) || negation(i + 1),
+        _ => true,
+    })
+}
+
+fn not_numeric(value: &str) -> &str {
+    let bare = [">=", "<=", ">", "<"]
+        .iter()
+        .find_map(|op| value.strip_prefix(op))
+        .unwrap_or(value);
+    bare.split("..")
+        .find(|side| *side != "*" && side.parse::<i64>().is_err())
+        .unwrap_or(bare)
 }
 
 pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
@@ -401,6 +438,41 @@ struct Parser<'q> {
 }
 
 impl<'q> Parser<'q> {
+    fn new() -> Parser<'q> {
+        Parser {
+            q: Query {
+                repos: Vec::new(),
+                owners: Vec::new(),
+                clauses: Vec::new(),
+                scope: Scope::default(),
+                terms: Vec::new(),
+                excluded: Vec::new(),
+                groups: Vec::new(),
+                sort: SortKey::Created,
+                ascending: false,
+                refusal: None,
+            },
+            toks: Vec::new(),
+            at: 0,
+            scoped: false,
+        }
+    }
+
+    fn finish(mut self) -> Query<'q> {
+        for unit in self.units(0) {
+            self.flatten(unit);
+        }
+        let mut q = self.q;
+        if !self.scoped {
+            q.scope = Scope {
+                title: true,
+                body: true,
+                comments: true,
+            };
+        }
+        q
+    }
+
     fn units(&mut self, depth: usize) -> Vec<Node<'q>> {
         let mut units = Vec::new();
         while let Some(&tok) = self.toks.get(self.at) {
@@ -421,7 +493,10 @@ impl<'q> Parser<'q> {
     fn unit(&mut self, depth: usize) -> Node<'q> {
         let mut any = vec![self.atom(depth, false)];
         while self.toks.get(self.at) == Some(&Tok::Word("OR"))
-            && matches!(self.toks.get(self.at + 1), Some(Tok::Open | Tok::Word(_)))
+            && matches!(
+                self.toks.get(self.at + 1),
+                Some(Tok::Open | Tok::Word(_) | Tok::Text(_))
+            )
         {
             self.at += 1;
             any.push(self.atom(depth, false));
@@ -438,7 +513,10 @@ impl<'q> Parser<'q> {
             return Node::Always;
         };
         self.at += 1;
-        let follows = matches!(self.toks.get(self.at), Some(Tok::Open | Tok::Word(_)));
+        let follows = matches!(
+            self.toks.get(self.at),
+            Some(Tok::Open | Tok::Word(_) | Tok::Text(_))
+        );
         match tok {
             Tok::Word("NOT") if follows => self.atom(depth, !not),
             Tok::Word("AND" | "OR" | "NOT") | Tok::Close => Node::Always,
@@ -451,42 +529,66 @@ impl<'q> Parser<'q> {
                 }
             }
             Tok::Word(word) => self.leaf(word, not),
+            Tok::Text(word) => term(word, not),
         }
     }
 
     fn leaf(&mut self, token: &'q str, not: bool) -> Node<'q> {
-        let (dash, bare) = match token.strip_prefix('-') {
-            Some(rest) if rest.contains(':') => (true, rest),
-            _ => (false, token),
-        };
+        let (dash, bare) = negation(token);
         let negated = dash != not;
         let parsed = bare
             .split_once(':')
             .and_then(|(key, value)| self.q.qualifier(key, unquote(value), negated));
         match parsed {
-            Some(Parsed::Filter(filter)) => Node::Filter { negated, filter },
-            Some(Parsed::Positive(filter)) => Node::Filter {
+            Some(parsed) => self.qualifier_node(parsed, negated),
+            None => term(token, not),
+        }
+    }
+
+    fn qualifier_node(&mut self, parsed: Parsed<'q>, negated: bool) -> Node<'q> {
+        match parsed {
+            Parsed::Filter(filter) => Node::Filter { negated, filter },
+            Parsed::Positive(filter) => Node::Filter {
                 negated: false,
                 filter,
             },
-            Some(Parsed::Scope) => {
+            Parsed::Scope => {
                 self.scoped = true;
                 Node::Always
             }
-            Some(Parsed::Sort(key, ascending)) => {
+            Parsed::Sort(key, ascending) => {
                 (self.q.sort, self.q.ascending) = (key, ascending);
                 Node::Always
             }
-            Some(Parsed::Ignored) => Node::Always,
-            None => {
-                let term = unquote(token).to_lowercase();
-                if term.is_empty() {
-                    Node::Always
-                } else {
-                    Node::Term { negated: not, term }
-                }
-            }
+            Parsed::Ignored => Node::Always,
         }
+    }
+
+    fn extracted(&mut self, token: &'q str) -> bool {
+        let (negated, bare) = negation(token);
+        let Some((key, value)) = bare.split_once(':') else {
+            return false;
+        };
+        let value = unquote(value);
+        let parsed = match self.q.qualifier(key, value, negated) {
+            Some(parsed) => parsed,
+            None => match key.to_ascii_lowercase().as_str() {
+                "is" => {
+                    self.q.groups.push(Node::Any(Vec::new()));
+                    return true;
+                }
+                "comments" | "reactions" | "interactions" => {
+                    let refusal = Refusal::NotNumeric(not_numeric(value));
+                    self.q.refusal.get_or_insert(refusal);
+                    return true;
+                }
+                "draft" => Parsed::Filter(Filter::Draft(false)),
+                _ => return false,
+            },
+        };
+        let node = self.qualifier_node(parsed, negated);
+        self.flatten(node);
+        true
     }
 
     fn flatten(&mut self, node: Node<'q>) {
@@ -511,36 +613,56 @@ impl<'q> Parser<'q> {
     }
 }
 
+fn negation(token: &str) -> (bool, &str) {
+    match token.strip_prefix('-') {
+        Some(rest) if rest.contains(':') => (true, rest),
+        _ => (false, token),
+    }
+}
+
+fn term<'q>(token: &str, not: bool) -> Node<'q> {
+    let term = unquote(token).to_lowercase();
+    if term.is_empty() {
+        Node::Always
+    } else {
+        Node::Term { negated: not, term }
+    }
+}
+
 impl<'q> Query<'q> {
     pub(crate) fn parse(text: &'q str) -> Query<'q> {
-        let mut parser = Parser {
-            q: Query {
-                repos: Vec::new(),
-                owners: Vec::new(),
-                clauses: Vec::new(),
-                scope: Scope::default(),
-                terms: Vec::new(),
-                excluded: Vec::new(),
-                groups: Vec::new(),
-                sort: SortKey::Created,
-                ascending: false,
-            },
-            toks: toks(text),
-            at: 0,
-            scoped: false,
-        };
-        for unit in parser.units(0) {
-            parser.flatten(unit);
+        let mut parser = Parser::new();
+        parser.toks = toks(text);
+        parser.finish()
+    }
+
+    /// The query as REST `search/issues` reads it. A word that is a known qualifier, and does
+    /// not start with a parenthesis, applies to the whole search wherever it stands, and `AND`,
+    /// `OR` and `NOT` join only the words left. The search finds nothing when an operator lacks
+    /// a word on a side or an `is:` value is unknown. An unknown `draft:` value reads as
+    /// `false`.
+    pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
+        let mut parser = Parser::new();
+        let mut left = Vec::new();
+        for token in tokens(text) {
+            if !parser.extracted(token) {
+                left.push(token);
+            }
         }
-        let mut q = parser.q;
-        if !parser.scoped {
-            q.scope = Scope {
-                title: true,
-                body: true,
-                comments: true,
-            };
+        if !left.is_empty() && left.iter().all(|w| is_operator(w)) {
+            parser.q.refusal.get_or_insert(Refusal::OnlyOperators);
         }
-        q
+        if !operators_join_words(&left) {
+            parser.q.groups.push(Node::Any(Vec::new()));
+        }
+        for token in left {
+            if is_operator(token) {
+                parser.toks.push(Tok::Word(token));
+            } else {
+                push_toks(token, Tok::Text, &mut parser.toks);
+            }
+        }
+        parser.finish()
     }
 
     pub(crate) fn wanted_terms(&self) -> Vec<&str> {
@@ -765,6 +887,25 @@ mod tests {
                 },
             ])]
         );
+    }
+
+    #[test]
+    fn rest_operators_need_a_word_on_each_side() {
+        // Given the words that live REST searches of octocat/Hello-World left after qualifiers
+        let cases: &[(&[&str], bool)] = &[
+            (&["must", "OR", "world"], true),
+            (&["NOT", "must"], true),
+            (&["must", "(OR", "world)"], true),
+            (&["must", "OR", "OR", "world"], false),
+            (&["OR", "must"], false),
+            (&["must", "OR"], false),
+            (&["must", "NOT"], false),
+        ];
+
+        // Then only the searches that GitHub ran have their operators joined to words
+        for (words, joined) in cases {
+            assert_eq!(operators_join_words(words), *joined, "{words:?}");
+        }
     }
 
     #[test]

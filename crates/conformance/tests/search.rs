@@ -783,6 +783,71 @@ async fn words_join_with_and_or_and_not_as_github_joins_them() {
     assert_eq!(item_titles(&found), ["Proposal beta", "Proposal alpha"]);
 }
 
+#[tokio::test]
+async fn rest_search_applies_qualifiers_to_the_whole_search_and_joins_only_words() {
+    // Given the search records
+    let server = server().await;
+    let parser = rest_json(&server, "q=parser").await;
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "repo:acme/public+NOT+is:pr+parser",
+            &["Old proposal", "Proposal beta", "Proposal alpha"],
+        ),
+        (
+            "repo:acme/public+(is:pr+OR+parser)",
+            &["Write docs", "Parser crashes", "Fix the parser"],
+        ),
+        (
+            "repo:acme/public+draft:maybe",
+            &["Old proposal", "Fix the parser", "Proposal alpha"],
+        ),
+        ("repo:acme/public+parser+OR+is:pr", &[]),
+        ("repo:acme/public+parser+AND+is:pr", &[]),
+        ("repo:acme/public+is:pr+parser+OR", &[]),
+        ("repo:acme/public+is:foo", &[]),
+    ];
+    for (query, expected) in cases {
+        // When the query runs through REST
+        let found = rest_json(&server, &format!("q={query}")).await;
+
+        // Then a qualifier filters the whole search wherever it stands, unless a parenthesis
+        // starts its word, an operator without a word on each side finds nothing, an unknown
+        // is: value finds nothing and an unknown draft: value reads as false, as live searches
+        // of octocat/Hello-World gave
+        assert_eq!(item_titles(&found), *expected, "{query}");
+    }
+
+    // When a repository that does not exist follows a parenthesis in an OR group
+    let grouped = rest_json(&server, "q=(repo:acme/nothing+OR+parser)").await;
+
+    // Then it is a word and not a target, so the search covers every repository, as live GitHub
+    // answered 200 with the results of the other word alone
+    assert_eq!(item_titles(&grouped), item_titles(&parser));
+
+    for query in [
+        "repo:acme/public+OR+repo:acme/private",
+        "repo:acme/public+comments:many",
+    ] {
+        // When the words left are only operators, or a count qualifier is not a number
+        let answer = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+
+        // Then GitHub's validation error names the query
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+        let error = &answer.json()["errors"][0];
+        assert_eq!(
+            (&error["resource"], &error["field"], &error["code"]),
+            (&json!("Search"), &json!("q"), &json!("invalid")),
+            "{query}"
+        );
+    }
+}
+
 const TEXT_MATCH: &str = "application/vnd.github.text-match+json";
 
 fn repositories_url(found: &Value) -> String {
