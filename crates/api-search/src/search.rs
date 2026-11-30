@@ -375,21 +375,28 @@ fn reviewed(tx: &Tx, review: Review, i: &Issue, p: &Pull) -> bool {
 }
 
 fn comments(tx: &Tx, i: &Issue) -> i64 {
-    let reviews = tx.table::<Reviews>();
     let n = tx.table::<IssueComments>().children(i.id).count()
-        + tx.table::<ReviewComments>()
-            .children(i.id)
-            .filter(|c| {
-                c.review_id
-                    .and_then(|id| reviews.get(id))
-                    .is_none_or(|r| r.state != ReviewState::Pending)
-            })
-            .count()
-        + reviews
+        + review_comments(tx, i).count()
+        + tx.table::<Reviews>()
             .children(i.id)
             .filter(|r| r.state != ReviewState::Pending && !r.body.is_empty())
             .count();
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn review_comments<'t>(
+    tx: &'t Tx,
+    i: &Issue,
+) -> impl Iterator<Item = (i64, &'t str)> + 't {
+    let reviews = tx.table::<Reviews>();
+    tx.table::<ReviewComments>()
+        .children(i.id)
+        .filter(move |c| {
+            c.review_id
+                .and_then(|id| reviews.get(id))
+                .is_none_or(|r| r.state != ReviewState::Pending)
+        })
+        .map(|c| (c.id, c.body.as_str()))
 }
 
 fn reactions(tx: &Tx, i: &Issue, content: Option<ReactionContent>) -> i64 {
@@ -504,6 +511,9 @@ fn text(tx: &Tx, git: &Git, q: &Query<'_>, i: &Issue) -> bool {
     if q.scope.comments {
         for c in tx.table::<IssueComments>().children(i.id) {
             add(&c.body);
+        }
+        for (_, body) in review_comments(tx, i) {
+            add(body);
         }
     }
     let commits = match &i.pull {

@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::query::{Filter, Is, Query, sort_key};
-use crate::search::{is_sha, run, stem, words};
+use crate::search::{is_sha, review_comments, run, stem, words};
 
 const OPERATION_DOCS: &str =
     "https://docs.github.com/rest/search/search#search-issues-and-pull-requests";
@@ -254,6 +254,10 @@ fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch
         for c in tx.table::<IssueComments>().children(i.id) {
             let url = format!("{base}/issues/comments/{}", c.id);
             add(&url, "IssueComment", "body", &c.body);
+        }
+        for (id, body) in review_comments(tx, i) {
+            let url = format!("{base}/pulls/comments/{id}");
+            add(&url, "ReviewComment", "body", body);
         }
     }
     out

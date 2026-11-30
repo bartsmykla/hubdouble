@@ -1,15 +1,17 @@
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use hubdouble_admin::Registrar;
 use hubdouble_model::{
-    Access, ApiError, Issue, IssueState, Label, Pull, PullRef, Timestamp, Token, TokenKind, node_id,
+    Access, ApiError, Issue, IssueState, Label, Pull, PullRef, ReviewComment, Side, SubjectType,
+    Timestamp, Token, TokenKind, node_id,
 };
-use hubdouble_store::{Issues, Labels, Tokens, TxMut};
+use hubdouble_store::{Issues, Labels, ReviewComments, Tokens, TxMut};
 use hubdouble_testkit::{Answer, GoGithub, Graphql, TestServer, fixture};
 use serde_json::{Value, json};
 
 const DAVE_TOKEN: &str = "ghp_da4e0000000000000000000000000000000";
 const INSTALLATION_TOKEN: &str = "ghs_search_conformance";
 const APP_USER_TOKEN: &str = "ghu_search_conformance";
+const REVIEW_COMMENT_ID: i64 = 9_001;
 
 const SEARCH: &str = "query($query: String!, $first: Int!, $after: String) {
   search(query: $query, type: ISSUE, first: $first, after: $after) {
@@ -218,6 +220,43 @@ fn insert(tx: &mut TxMut<'_>, age: i64, item: &Item) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn review_comment(tx: &mut TxMut<'_>) -> Result<(), ApiError> {
+    let pull = tx
+        .table::<Issues>()
+        .by_number(PUBLIC, 3)
+        .map(|i| i.id)
+        .ok_or_else(ApiError::not_found)?;
+    tx.table_mut::<ReviewComments>().insert(ReviewComment {
+        id: REVIEW_COMMENT_ID,
+        node_id: node_id::entity(node_id::REVIEW_COMMENT, REVIEW_COMMENT_ID),
+        repo_id: PUBLIC,
+        issue_id: pull,
+        review_id: None,
+        thread_id: REVIEW_COMMENT_ID,
+        in_reply_to_id: None,
+        user_id: fixture::ALICE_ID,
+        body: "Thanks for the grammar fix".into(),
+        path: "src/parser.rs".into(),
+        diff_hunk: "@@ -0,0 +1 @@\n+fix".into(),
+        commit_id: "0".repeat(40),
+        original_commit_id: "0".repeat(40),
+        line: Some(1),
+        original_line: Some(1),
+        start_line: None,
+        original_start_line: None,
+        side: Some(Side::Right),
+        start_side: None,
+        position: Some(1),
+        original_position: Some(1),
+        subject_type: SubjectType::Line,
+        via_app_id: None,
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+        last_edited_at: None,
+    })?;
+    Ok(())
+}
+
 async fn server() -> TestServer {
     let server = TestServer::builder()
         .register(hubdouble_api_search::register)
@@ -266,6 +305,7 @@ async fn server() -> TestServer {
             };
             tx.table_mut::<Tokens>().insert(installation)?;
             tx.table_mut::<Tokens>().insert(user)?;
+            review_comment(tx)?;
             Ok(())
         })
         .unwrap_or_else(|e| panic!("seed the search records: {e}"));
@@ -613,6 +653,42 @@ async fn a_text_match_search_names_the_matched_field() {
         json!([{"object_url": format!("{base}/issues/4"), "object_type": "Issue",
                 "property": "title", "fragment": "Parser crashes",
                 "matches": [{"text": "Parser", "indices": [0, 6]}]}])
+    );
+}
+
+#[tokio::test]
+async fn a_search_in_comments_finds_a_review_comment() {
+    // Given a review comment on the pull request Fix the parser that thanks for a grammar fix
+    let server = server().await;
+
+    // When comments are searched for grammar through GraphQL, and through REST with the
+    // text-match media type
+    let titles = titles(
+        &server,
+        fixture::ALICE_TOKEN,
+        "repo:acme/public grammar in:comments",
+    )
+    .await;
+    let found = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=grammar+in:comments+repo:acme/public",
+        TEXT_MATCH,
+    )
+    .await
+    .json();
+
+    // Then both find the pull request, and the match names the review comment, as live GitHub
+    // answers a match in a review comment
+    assert_eq!(titles, ["Fix the parser"]);
+    assert_eq!(item_titles(&found), ["Fix the parser"]);
+    let base = repositories_url(&found);
+    assert_eq!(
+        found["items"][0]["text_matches"],
+        json!([{"object_url": format!("{base}/pulls/comments/{REVIEW_COMMENT_ID}"),
+                "object_type": "ReviewComment", "property": "body",
+                "fragment": "Thanks for the grammar fix",
+                "matches": [{"text": "grammar", "indices": [15, 22]}]}])
     );
 }
 
