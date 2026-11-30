@@ -91,6 +91,7 @@ struct Call<'r> {
     operation_id: &'static str,
     resource: &'static str,
     version: &'static str,
+    semantic: bool,
     result: Result<Reply, ApiError>,
     who: Who,
     parts: &'r RequestParts,
@@ -154,6 +155,7 @@ impl Inner {
                         operation_id: "graphql",
                         resource: "graphql",
                         version: "",
+                        semantic: false,
                         result: Err(e),
                         who,
                         parts: &parts,
@@ -276,6 +278,7 @@ impl Inner {
             operation_id,
             resource,
             version,
+            semantic: resource == "search" && semantic(&query),
             result,
             who,
             parts,
@@ -446,6 +449,7 @@ impl Inner {
             operation_id: "graphql",
             resource: "graphql",
             version: "",
+            semantic: false,
             result,
             who,
             parts,
@@ -464,6 +468,7 @@ impl Inner {
             operation_id: "graphql",
             resource: "graphql",
             version: "",
+            semantic: false,
             result,
             who,
             parts,
@@ -507,7 +512,7 @@ impl Inner {
         .status(StatusCode::FORBIDDEN);
         self.common_headers(
             &mut reply.headers,
-            (&HeaderMap::new(), None),
+            (&HeaderMap::new(), false),
             "graphql",
             None,
         );
@@ -551,7 +556,9 @@ impl Inner {
             StatusCode::from_u16(fault.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let mut reply = Reply::raw(hubdouble_rest::JSON, fault.body).status(status);
         let selected = (!version.is_empty()).then_some(version);
-        let request = (&parts.headers, parts.uri.query());
+        let semantic =
+            resource == "search" && semantic(&Query::parse(parts.uri.query().unwrap_or("")));
+        let request = (&parts.headers, semantic);
         self.common_headers(&mut reply.headers, request, resource, selected);
         for (name, value) in &fault.headers {
             if let (Ok(n), Ok(v)) = (
@@ -570,6 +577,7 @@ impl Inner {
             operation_id,
             resource,
             version,
+            semantic,
             result,
             who,
             parts,
@@ -581,7 +589,7 @@ impl Inner {
             reply.headers.insert(header::LAST_MODIFIED, value);
         }
         let selected = (!version.is_empty()).then_some(version);
-        let request = (&parts.headers, parts.uri.query());
+        let request = (&parts.headers, semantic);
         let media = self.common_headers(&mut reply.headers, request, resource, selected);
         if let Some(scopes) = &who.scopes {
             set(&mut reply.headers, "x-oauth-scopes", scopes);
@@ -661,7 +669,7 @@ impl Inner {
     fn common_headers(
         &self,
         out: &mut HeaderMap,
-        (request, query): (&HeaderMap, Option<&str>),
+        (request, semantic): (&HeaderMap, bool),
         resource: &str,
         selected: Option<&str>,
     ) -> String {
@@ -676,12 +684,6 @@ impl Inner {
         }
         set(out, "x-github-media-type", &media);
         let signed_in = request.contains_key(header::AUTHORIZATION);
-        let semantic = query.is_some_and(|q| {
-            matches!(
-                Query::parse(q).get("search_type"),
-                Some("semantic" | "hybrid")
-            )
-        });
         let (limit, window) = match resource {
             "search" if signed_in && !semantic => (SEARCH_RATE_LIMIT, 60),
             "search" => (ANONYMOUS_SEARCH_RATE_LIMIT, 60),
@@ -1200,10 +1202,15 @@ fn error_call<'r>(
         operation_id,
         resource,
         version,
+        semantic: false,
         result: Err(e),
         who: Who::default(),
         parts,
     }
+}
+
+fn semantic(query: &Query) -> bool {
+    matches!(query.get("search_type"), Some("semantic" | "hybrid"))
 }
 
 pub(crate) fn error_reply(e: &ApiError) -> Reply {
