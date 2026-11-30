@@ -49,6 +49,11 @@ struct Hit {
 pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let text = ctx.query().get("q").unwrap_or_default();
     check(text)?;
+    let mut q = Query::parse_rest(text);
+    if q.text_chars > TEXT_CHARS {
+        let message = "The search is longer than 256 characters.";
+        return Err(invalid("invalid", Some(message), LIMIT_DOCS));
+    }
     let semantic = match ctx.query().get("search_type") {
         Some("semantic") => Some("semantic"),
         Some("hybrid") => Some("hybrid"),
@@ -59,7 +64,6 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             ApiError::new(401, "Semantic search requires authentication").with_docs(OPERATION_DOCS),
         );
     }
-    let mut q = Query::parse_rest(text);
     match q.refusal {
         Some(Refusal::OnlyOperators) => {
             let message = "The search contains only logical operators (AND / OR / NOT) without \
@@ -151,19 +155,8 @@ fn check(text: &str) -> Result<(), ApiError> {
     if text.trim().is_empty() {
         return Err(invalid("missing", None, MISSING_DOCS));
     }
-    let words: Vec<&str> = tokens(text).collect();
-    if words.iter().filter(|w| is_operator(w)).count() > OPERATORS {
+    if tokens(text).filter(|w| is_operator(w)).count() > OPERATORS {
         let message = "More than five AND / OR / NOT operators were used.";
-        return Err(invalid("invalid", Some(message), LIMIT_DOCS));
-    }
-    let free: Vec<&str> = words
-        .into_iter()
-        .filter(|w| !is_operator(w) && !w.contains(':'))
-        .collect();
-    let length =
-        free.iter().map(|w| w.chars().count()).sum::<usize>() + free.len().saturating_sub(1);
-    if length > TEXT_CHARS {
-        let message = "The search is longer than 256 characters.";
         return Err(invalid("invalid", Some(message), LIMIT_DOCS));
     }
     Ok(())

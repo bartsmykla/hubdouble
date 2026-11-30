@@ -194,6 +194,7 @@ pub(crate) struct Query<'q> {
     pub(crate) sort: SortKey,
     pub(crate) ascending: bool,
     pub(crate) refusal: Option<Refusal<'q>>,
+    pub(crate) text_chars: usize,
 }
 
 /// Why REST search refuses a query with a 422.
@@ -234,6 +235,33 @@ fn push_toks<'q>(token: &'q str, word: fn(&'q str) -> Tok<'q>, out: &mut Vec<Tok
         out.push(word(rest));
     }
     out.extend(std::iter::repeat_n(Tok::Close, closes));
+}
+
+const DEPTH: usize = 256;
+
+fn nested_at_most(toks: Vec<Tok<'_>>, depth: usize) -> Vec<Tok<'_>> {
+    let (mut open, mut dropped) = (0, 0);
+    toks.into_iter()
+        .filter(|tok| match tok {
+            Tok::Open if open == depth => {
+                dropped += 1;
+                false
+            }
+            Tok::Open => {
+                open += 1;
+                true
+            }
+            Tok::Close if dropped > 0 => {
+                dropped -= 1;
+                false
+            }
+            Tok::Close => {
+                open = open.saturating_sub(1);
+                true
+            }
+            _ => true,
+        })
+        .collect()
 }
 
 pub(crate) fn is_operator(word: &str) -> bool {
@@ -452,6 +480,7 @@ impl<'q> Parser<'q> {
                 sort: SortKey::BestMatch,
                 ascending: false,
                 refusal: None,
+                text_chars: 0,
             },
             toks: Vec::new(),
             at: 0,
@@ -460,6 +489,7 @@ impl<'q> Parser<'q> {
     }
 
     fn finish(mut self) -> Query<'q> {
+        self.toks = nested_at_most(std::mem::take(&mut self.toks), DEPTH);
         for unit in self.units(0) {
             self.flatten(unit);
         }
@@ -509,28 +539,33 @@ impl<'q> Parser<'q> {
         }
     }
 
-    fn atom(&mut self, depth: usize, not: bool) -> Node<'q> {
-        let Some(&tok) = self.toks.get(self.at).filter(|&&t| t != Tok::Close) else {
-            return Node::Always;
-        };
-        self.at += 1;
-        let follows = matches!(
-            self.toks.get(self.at),
-            Some(Tok::Open | Tok::Word(_) | Tok::Text(_))
-        );
-        match tok {
-            Tok::Word("NOT") if follows => self.atom(depth, !not),
-            Tok::Word("AND" | "OR" | "NOT") | Tok::Close => Node::Always,
-            Tok::Open => {
-                let group = Node::All(self.units(depth + 1));
-                if not {
-                    Node::Not(Box::new(group))
-                } else {
-                    group
+    fn atom(&mut self, depth: usize, mut not: bool) -> Node<'q> {
+        loop {
+            let Some(&tok) = self.toks.get(self.at).filter(|&&t| t != Tok::Close) else {
+                return Node::Always;
+            };
+            self.at += 1;
+            let follows = matches!(
+                self.toks.get(self.at),
+                Some(Tok::Open | Tok::Word(_) | Tok::Text(_))
+            );
+            return match tok {
+                Tok::Word("NOT") if follows => {
+                    not = !not;
+                    continue;
                 }
-            }
-            Tok::Word(word) => self.leaf(word, not),
-            Tok::Text(word) => term(word, not),
+                Tok::Word("AND" | "OR" | "NOT") | Tok::Close => Node::Always,
+                Tok::Open => {
+                    let group = Node::All(self.units(depth + 1));
+                    if not {
+                        Node::Not(Box::new(group))
+                    } else {
+                        group
+                    }
+                }
+                Tok::Word(word) => self.leaf(word, not),
+                Tok::Text(word) => term(word, not),
+            };
         }
     }
 
@@ -656,6 +691,12 @@ impl<'q> Query<'q> {
         if !operators_join_words(&left) {
             parser.q.groups.push(Node::Any(Vec::new()));
         }
+        let words: Vec<usize> = left
+            .iter()
+            .filter(|w| !is_operator(w))
+            .map(|w| w.chars().count())
+            .collect();
+        parser.q.text_chars = words.iter().sum::<usize>() + words.len().saturating_sub(1);
         for token in left {
             if is_operator(token) {
                 parser.toks.push(Tok::Word(token));
@@ -888,6 +929,21 @@ mod tests {
                 },
             ])]
         );
+    }
+
+    #[test]
+    fn deep_parentheses_and_long_not_chains_parse_without_deep_recursion() {
+        // Given 100000 opening parentheses before a label, and 100000 NOT words before a word
+        let parens = format!("{}label:x", "(".repeat(100_000));
+        let nots = format!("{}x", "NOT ".repeat(100_000));
+
+        // When each is parsed
+        let grouped = Query::parse(&parens);
+        let negated = Query::parse(&nots);
+
+        // Then the parse ends with the label filter, and an even count of NOT keeps the word
+        assert_eq!(grouped.filters(), [(false, &Filter::Label(vec!["x"]))]);
+        assert_eq!(negated.terms, ["x"]);
     }
 
     #[test]

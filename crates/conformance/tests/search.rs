@@ -593,14 +593,17 @@ async fn rest_search_refuses_a_missing_long_or_overloaded_query_and_a_page_past_
     // Given the search records
     let server = server().await;
     let long = vec!["word"; 60].join("+");
+    let parens = "(".repeat(300);
     let operators = "a+OR+b+OR+c+OR+d+OR+e+OR+f+OR+g";
     for (query, code) in [
         (String::new(), "missing"),
         ("q=".to_owned(), "missing"),
         (format!("q={long}+repo:acme/public"), "invalid"),
+        (format!("q={parens}label:bug+repo:acme/public"), "invalid"),
         (format!("q={operators}+repo:acme/public"), "invalid"),
     ] {
-        // When the query is missing, longer than 256 characters or has six operators
+        // When the query is missing, longer than 256 characters, also with parentheses before
+        // a qualifier, which live GitHub counts as text, or has six operators
         let answer = rest(
             &server,
             Some(fixture::ALICE_TOKEN),
