@@ -209,6 +209,7 @@ pub(crate) enum Refusal<'q> {
     OnlyOperators,
     NotNumeric(&'q str),
     NotDate(&'q str),
+    Year(i64, &'q str),
     Status,
     Linked,
 }
@@ -386,7 +387,10 @@ fn count(value: &str) -> Option<Bounds<i64>> {
 enum Moment {
     Span(Timestamp, Timestamp),
     Unusable,
+    Year(i64),
 }
+
+pub(crate) const YEARS: std::ops::RangeInclusive<i64> = 1970..=2970;
 
 fn number(text: &str) -> Option<i64> {
     if text.bytes().all(|b| b.is_ascii_digit()) {
@@ -397,24 +401,33 @@ fn number(text: &str) -> Option<i64> {
 }
 
 fn moment(text: &str) -> Option<Moment> {
+    let found = shape(text)?;
+    let year = number(text.get(..4)?)?;
+    Some(if YEARS.contains(&year) {
+        found
+    } else {
+        Moment::Year(year)
+    })
+}
+
+fn shape(text: &str) -> Option<Moment> {
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
     let first = |y: u32, m: u32| Timestamp::parse(&format!("{y:04}-{m:02}-01T00:00:00Z")).ok();
-    let span = |start: Option<Timestamp>, next: Option<Timestamp>| {
-        Some(Moment::Span(start?, next?.plus_seconds(-1)))
+    let last = |y: u32, m: u32| {
+        let next = if m == 12 { None } else { first(y, m + 1) };
+        next.map_or_else(
+            || first(y, 12).map(|t| t.plus_seconds(31 * 86_400 - 1)),
+            |t| Some(t.plus_seconds(-1)),
+        )
     };
     match text.split_once('-') {
         None if text.len() == 4 && digits(text) => {
             let year = text.parse().ok()?;
-            return span(first(year, 1), first(year + 1, 1));
+            return Some(Moment::Span(first(year, 1)?, last(year, 12)?));
         }
         Some((year, month)) if text.len() == 7 && digits(year) && digits(month) => {
             let (year, month): (u32, u32) = (year.parse().ok()?, month.parse().ok()?);
-            let next = if month == 12 {
-                first(year + 1, 1)
-            } else {
-                first(year, month + 1)
-            };
-            return span(first(year, month), next);
+            return Some(Moment::Span(first(year, month)?, last(year, month)?));
         }
         _ => {}
     }
@@ -441,6 +454,11 @@ fn moment(text: &str) -> Option<Moment> {
         usable &= (1..=9).contains(&count);
         between = after[..count.min(MILLIS)].bytes().any(|b| b != b'0');
         rest = &after[count..];
+    } else if let Some(after) = rest.strip_prefix('.') {
+        let count = after.bytes().take_while(u8::is_ascii_digit).count();
+        if count > 0 && matches!(&after[count..], "Z" | "z") {
+            return None;
+        }
     }
     if rest.starts_with(':') {
         return None;
@@ -505,7 +523,7 @@ fn real_day(text: &str) -> Option<Timestamp> {
 fn date(value: &str) -> Option<Bounds<Timestamp>> {
     let usable = |text: &str| match moment(text)? {
         Moment::Span(low, high) => Some((low, high)),
-        Moment::Unusable => None,
+        Moment::Unusable | Moment::Year(_) => None,
     };
     let instant = |(low, high): (Timestamp, Timestamp)| {
         if low > high {
@@ -822,6 +840,15 @@ impl<'q> Parser<'q> {
                 }
                 "created" | "updated" | "closed" | "merged" => {
                     let sides = || without_operator(value).split("..");
+                    let year = |v| match moment(v) {
+                        Some(Moment::Year(year)) => Some((year, v)),
+                        _ => None,
+                    };
+                    if let Some((year, side)) = sides().find_map(year) {
+                        let open = sides().any(str::is_empty);
+                        let shown = if open { without_operator(value) } else { side };
+                        return self.refuse(Refusal::Year(year, shown));
+                    }
                     let readable = sides().all(|v| v.is_empty() || moment(v).is_some())
                         && sides().any(|v| !v.is_empty());
                     let unmatched = sides().count() > 2

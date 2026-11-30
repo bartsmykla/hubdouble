@@ -8,7 +8,7 @@ use hubdouble_store::{Accounts, IssueComments, Repos, Tx};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::query::{Filter, Is, Query, Refusal, is_operator, sort_key, tokens};
+use crate::query::{Filter, Is, Query, Refusal, YEARS, is_operator, sort_key, tokens};
 use crate::search::{is_sha, people_known, review_comments, run, stem, targets, words};
 
 const OPERATION_DOCS: &str =
@@ -175,6 +175,11 @@ fn refused(refusal: Refusal<'_>) -> ApiError {
         Refusal::NotDate(value) => format!(
             "\"{value}\" is not a recognized date/time format. Please provide an ISO 8601 \
              date/time value, such as YYYY-MM-DD."
+        ),
+        Refusal::Year(year, value) => format!(
+            "The year {year} in \"{value}\" is outside the accepted range {} to {}.",
+            YEARS.start(),
+            YEARS.end()
         ),
         Refusal::Status => "Issue status search is not available for this query.".to_owned(),
         Refusal::Linked => "Unsupported type for the closing reference filter.".to_owned(),

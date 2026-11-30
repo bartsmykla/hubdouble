@@ -991,6 +991,18 @@ async fn rest_search_reads_a_year_a_month_and_a_leap_day_as_dates() {
 
     // Then it is a date, as live GitHub answered 200 for created:2020-02-29
     assert!(leap["total_count"].is_u64(), "{leap}");
+
+    // When a date is in the first or the last year that GitHub accepts, also when its zone
+    // moves it out of that year
+    // Then it is a date, as live created:1970-01-01, created:<=2970-12-31 and
+    // created:1970-01-01T00:30:00+01:00 answered 200
+    for edge in [
+        "created:>=1970-01-01",
+        "created:<=2970-12-31",
+        "created:>=1970-01-01T00:30:00%2B01:00",
+    ] {
+        assert_eq!(titles(edge).await, year, "{edge}");
+    }
 }
 
 #[tokio::test]
@@ -1097,10 +1109,13 @@ async fn rest_search_reads_times_zones_and_ranges_as_github_does() {
         "created:..2027-01-01",
         "-created:2026-01-01..",
         "created:2025..2026..2027",
+        "created:2026-01-01T00.5",
+        "created:2026-01-01T00.Z",
+        "created:2026-01-01T00:00.5%2B01:00",
     ] {
         // When the time has a form that GitHub's validation lets through but its search
-        // cannot read: hour 24, a fraction without digits or past nanoseconds, another zone,
-        // a range with an empty end or a range of three dates
+        // cannot read: hour 24, a fraction without digits, past nanoseconds or after the
+        // hour or minute, another zone, a range with an empty end or a range of three dates
         // Then the search finds nothing, also when negated, as live GitHub answered 200 with
         // no results
         assert_eq!(titles(time).await, Vec::<String>::new(), "{time}");
@@ -1213,6 +1228,15 @@ async fn rest_search_refuses_bad_qualifier_values_as_github_does() {
         "repo:acme/public+created:2026-01-01..x",
         "repo:acme/public+comments:1..0",
         "repo:acme/public+reactions:2..1",
+        "repo:acme/public+created:2026-01-01T00.5Z",
+        "repo:acme/public+created:2026-01-01T00:00.5z",
+        "repo:acme/public+created:1969-12-31",
+        "repo:acme/public+-created:1969-12-31",
+        "repo:acme/public+created:>=2971-01-01",
+        "repo:acme/public+created:9999",
+        "repo:acme/public+created:1969-01-01..2026-01-01",
+        "repo:acme/public+created:1969-12-31..",
+        "repo:acme/public+created:1969-12-31T24:00:00",
         "repo:acme/public+status:zzz",
         "repo:acme/public+linked:zzz",
         "repo:acme/public+author:*",
@@ -1222,9 +1246,10 @@ async fn rest_search_refuses_bad_qualifier_values_as_github_does() {
         // When a date is not a date or names a day that its month does not have, as live
         // created:2021-02-29 and created:2021-04-31 did, a time has a signed field, a lower
         // case t or an hour, minute or second out of range, or a day alone has a zone, a
-        // date range has an empty end and no date at the other, or a count range has its
-        // ends in the wrong order, as live searches of octocat/Hello-World did, status: or
-        // linked: has a bad value, author: is *, or
+        // date range has an empty end and no date at the other, a fraction after the hour or
+        // minute ends in Z, a year is outside 1970 to 2970, or a count range has its ends in
+        // the wrong order, as live searches of octocat/Hello-World did, status: or linked:
+        // has a bad value, author: is *, or
         // the only named repository does not exist, also when a -repo: drops it or the page
         // is past the first thousand results
         let answer = rest(
