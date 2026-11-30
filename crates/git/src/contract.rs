@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -831,6 +832,39 @@ impl Git {
         of: ObjectId,
     ) -> Result<bool, GitError> {
         history::is_ancestor(&self.odb(tx, repo), ancestor, of)
+    }
+
+    /// Whether commit `from` is one of `targets` or has one of them in its history. The walk
+    /// reads no commit of a lower generation than the lowest target.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] for a missing commit on the walk.
+    pub fn reaches_any(
+        &self,
+        tx: &Tx,
+        repo: i64,
+        from: ObjectId,
+        targets: &HashSet<ObjectId>,
+    ) -> Result<bool, GitError> {
+        history::reaches_any(&self.odb(tx, repo), from, targets)
+    }
+
+    /// Whether commits `a` and `b` have a common ancestor, so that [`Git::merge_base`] finds
+    /// one. Two commits whose histories start at the same lowest root commit answer without a
+    /// walk.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] when a commit is missing.
+    pub fn shares_history(
+        &self,
+        tx: &Tx,
+        repo: i64,
+        a: ObjectId,
+        b: ObjectId,
+    ) -> Result<bool, GitError> {
+        history::shares_history(&self.odb(tx, repo), a, b)
     }
 
     /// The merge base that [`Git::compare`] reports for `a` and `b`, without the commits and

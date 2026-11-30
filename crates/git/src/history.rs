@@ -71,37 +71,23 @@ impl Git {
         tip: ObjectId,
         others: &[ObjectId],
     ) -> Result<Vec<(ObjectId, Arc<Commit>)>, GitError> {
-        let odb = self.odb(tx, repo);
-        let mut painter = Painter {
-            odb: &odb,
-            seen: HashMap::new(),
-            queue: BinaryHeap::new(),
-            only_tip: BTreeSet::new(),
-        };
-        for &other in others {
-            if let Some(other) = commit_of(&odb, other)? {
-                painter.paint(other, FROM_OTHERS)?;
-            }
-        }
-        let Some(tip) = commit_of(&odb, tip)? else {
-            return Ok(Vec::new());
-        };
-        painter.paint(tip, FROM_TIP)?;
-        while !painter.done() {
-            let Some((_, id)) = painter.queue.pop() else {
-                break;
-            };
-            let (flags, _, commit) = painter.seen[&id].clone();
-            for &parent in &commit.parents {
-                painter.paint(parent, flags)?;
-            }
-        }
-        Ok(painter
-            .only_tip
-            .iter()
-            .rev()
-            .map(|(_, id)| (*id, painter.seen[id].2.clone()))
-            .collect())
+        exclusive(&self.odb(tx, repo), tip, others, usize::MAX)
+    }
+
+    /// The first `limit` commits of [`Git::exclusive_commits`]. The walk stops once no commit
+    /// left to read can change them.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] when a commit is missing.
+    pub fn newest_exclusive_commits(
+        &self,
+        tx: &Tx,
+        repo: i64,
+        (tip, others): (ObjectId, &[ObjectId]),
+        limit: usize,
+    ) -> Result<Vec<(ObjectId, Arc<Commit>)>, GitError> {
+        exclusive(&self.odb(tx, repo), tip, others, limit)
     }
 
     /// The files a commit writes against its first parent, or every file of a root commit,
@@ -208,6 +194,59 @@ impl Git {
     }
 }
 
+fn exclusive(
+    odb: &Odb,
+    tip: ObjectId,
+    others: &[ObjectId],
+    limit: usize,
+) -> Result<Vec<(ObjectId, Arc<Commit>)>, GitError> {
+    let mut painter = Painter {
+        odb,
+        seen: HashMap::new(),
+        queue: BinaryHeap::new(),
+        only_tip: BTreeSet::new(),
+    };
+    for &other in others {
+        if let Some(other) = commit_of(odb, other)? {
+            painter.paint(other, FROM_OTHERS)?;
+        }
+    }
+    let Some(tip) = commit_of(odb, tip)? else {
+        return Ok(Vec::new());
+    };
+    painter.paint(tip, FROM_TIP)?;
+    let (mut settled, mut floor) = (0, u64::MAX);
+    while !painter.done() {
+        let Some(&(top, _)) = painter.queue.peek() else {
+            break;
+        };
+        if top < floor {
+            settled += painter
+                .only_tip
+                .range((top + 1, ObjectId::NULL)..=(floor, ObjectId([u8::MAX; 20])))
+                .count();
+            floor = top;
+            if settled >= limit {
+                break;
+            }
+        }
+        let Some((_, id)) = painter.queue.pop() else {
+            break;
+        };
+        let (flags, _, commit) = painter.seen[&id].clone();
+        for &parent in &commit.parents {
+            painter.paint(parent, flags)?;
+        }
+    }
+    Ok(painter
+        .only_tip
+        .iter()
+        .rev()
+        .take(limit)
+        .map(|(_, id)| (*id, painter.seen[id].2.clone()))
+        .collect())
+}
+
 fn commit_of(odb: &Odb, id: ObjectId) -> Result<Option<ObjectId>, GitError> {
     match odb.peel_commit(id) {
         Ok((commit, _)) => Ok(Some(commit)),
@@ -230,15 +269,25 @@ pub(crate) fn ancestors(odb: &Odb, start: ObjectId) -> Result<HashSet<ObjectId>,
 }
 
 pub(crate) fn is_ancestor(odb: &Odb, ancestor: ObjectId, of: ObjectId) -> Result<bool, GitError> {
-    if ancestor == of {
+    reaches_any(odb, of, &HashSet::from([ancestor]))
+}
+
+pub(crate) fn reaches_any(
+    odb: &Odb,
+    from: ObjectId,
+    targets: &HashSet<ObjectId>,
+) -> Result<bool, GitError> {
+    if targets.contains(&from) {
         return Ok(true);
     }
-    let floor = odb.generation(ancestor);
-    let mut seen = HashSet::from([of]);
-    let mut stack = vec![of];
+    let Some(floor) = targets.iter().map(|t| odb.generation(*t)).min() else {
+        return Ok(false);
+    };
+    let mut seen = HashSet::from([from]);
+    let mut stack = vec![from];
     while let Some(id) = stack.pop() {
         for parent in &odb.commit(id)?.parents {
-            if *parent == ancestor {
+            if targets.contains(parent) {
                 return Ok(true);
             }
             if odb.generation(*parent) >= floor && seen.insert(*parent) {
@@ -247,6 +296,14 @@ pub(crate) fn is_ancestor(odb: &Odb, ancestor: ObjectId, of: ObjectId) -> Result
         }
     }
     Ok(false)
+}
+
+pub(crate) fn shares_history(odb: &Odb, a: ObjectId, b: ObjectId) -> Result<bool, GitError> {
+    let root = odb.root(a);
+    if root != ObjectId::NULL && root == odb.root(b) {
+        return Ok(true);
+    }
+    Ok(merge_base(odb, a, b)?.is_some())
 }
 
 pub(crate) fn fast_forward(odb: &Odb, old: ObjectId, new: ObjectId) -> Result<bool, GitError> {

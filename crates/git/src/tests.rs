@@ -1035,6 +1035,129 @@ fn exclusive_commits_are_the_commits_only_the_tip_reaches() {
 }
 
 #[test]
+fn the_newest_exclusive_commits_are_the_first_of_the_whole_walk() {
+    // Given topic two commits past feature, a merge of base into topic that reaches base sooner
+    // than main does, one more commit, and side five commits past main
+    let fx = fixture();
+    let (base, main, feature) = divergent(&fx);
+    fx.branch(REPO, "refs/heads/topic", feature);
+    fx.commit("topic", &[write("t.txt", "1\n")], "topic one");
+    let two = fx.commit("topic", &[write("t.txt", "2\n")], "topic two");
+    let tree = fx.commit_object(REPO, two).tree;
+    let merge = fx
+        .store
+        .update(|tx| {
+            let commit = Commit {
+                tree,
+                parents: vec![two, base],
+                author: alice(),
+                committer: alice(),
+                message: "merge\n".to_owned(),
+                gpg_signature: None,
+            };
+            Ok(fx.git.write_commit(tx, REPO, &commit)?)
+        })
+        .unwrap();
+    fx.branch(REPO, "refs/heads/merged", merge);
+    let top = fx.commit("merged", &[write("t.txt", "3\n")], "topic three");
+    fx.branch(REPO, "refs/heads/side", main);
+    let mut side = main;
+    for n in 1..=5 {
+        side = fx.commit("side", &[write("s.txt", &n.to_string())], "side");
+    }
+    let walks: [(ObjectId, &[ObjectId]); 5] = [
+        (top, &[main]),
+        (top, &[side]),
+        (side, &[top]),
+        (top, &[]),
+        (feature, &[top]),
+    ];
+    for (tip, others) in walks {
+        // When
+        let (whole, firsts) = fx
+            .store
+            .view(|tx| {
+                let whole = fx.git.exclusive_commits(tx, REPO, tip, others)?;
+                let firsts: Vec<_> = (0..=whole.len() + 1)
+                    .map(|limit| {
+                        fx.git
+                            .newest_exclusive_commits(tx, REPO, (tip, others), limit)
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok((whole, firsts))
+            })
+            .unwrap();
+        // Then each limit gives the first commits of the whole walk
+        let whole: Vec<ObjectId> = whole.into_iter().map(|(id, _)| id).collect();
+        for (limit, first) in firsts.into_iter().enumerate() {
+            let first: Vec<ObjectId> = first.into_iter().map(|(id, _)| id).collect();
+            assert_eq!(
+                first,
+                whole[..limit.min(whole.len())],
+                "{tip} {others:?} {limit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_target() {
+    // Given divergent branches, an orphan commit with no parent, and a merge of the orphan and
+    // feature, whose lowest root is the root of only one of its two sides
+    let fx = fixture();
+    let (base, main, feature) = divergent(&fx);
+    let one = fx.commit_object(REPO, feature).parents[0];
+    let tree = fx.commit_object(REPO, main).tree;
+    let write = |parents: Vec<ObjectId>| {
+        fx.store
+            .update(|tx| {
+                let commit = Commit {
+                    tree,
+                    parents: parents.clone(),
+                    author: alice(),
+                    committer: alice(),
+                    message: "write\n".to_owned(),
+                    gpg_signature: None,
+                };
+                Ok(fx.git.write_commit(tx, REPO, &commit)?)
+            })
+            .unwrap()
+    };
+    let orphan = write(vec![]);
+    let joined = write(vec![orphan, feature]);
+    // When
+    let (shared, reached) = fx
+        .store
+        .view(|tx| {
+            let shares = |a, b| fx.git.shares_history(tx, REPO, a, b);
+            let reaches = |from, targets: &[ObjectId]| {
+                fx.git
+                    .reaches_any(tx, REPO, from, &targets.iter().copied().collect())
+            };
+            Ok((
+                [
+                    shares(main, feature)?,
+                    shares(orphan, main)?,
+                    shares(joined, main)?,
+                    shares(joined, orphan)?,
+                ],
+                [
+                    reaches(feature, &[main, one])?,
+                    reaches(main, &[feature, one])?,
+                    reaches(base, &[base])?,
+                    reaches(joined, &[main, base])?,
+                    reaches(main, &[])?,
+                ],
+            ))
+        })
+        .unwrap();
+    // Then two commits share history when git merge-base finds a common ancestor, and a walk
+    // reaches a target when one is in the history, as git merge-base --is-ancestor answers
+    assert_eq!(shared, [true, false, true, true]);
+    assert_eq!(reached, [true, false, true, true, false]);
+}
+
+#[test]
 fn ancestry_follows_each_parent_of_a_merge_and_no_other_branch() {
     // Given divergent branches and a merge of feature, the longer branch, into main
     let fx = fixture();

@@ -17,6 +17,7 @@ struct StoredObject {
     data: ObjectData,
     tree_depth: usize,
     generation: u64,
+    root: ObjectId,
 }
 
 type Objects = HashMap<ObjectId, StoredObject, FixedState>;
@@ -121,6 +122,10 @@ impl Odb {
             _ => 0,
         };
         let id = encode::hash(&data)?;
+        let root = match &data {
+            ObjectData::Commit(c) => c.parents.iter().map(|p| self.root(*p)).min().unwrap_or(id),
+            _ => ObjectId::NULL,
+        };
         let mut commits = matches!(data, ObjectData::Commit(_)).then(|| self.commits.write());
         let mut shard = self.shard(id).write();
         let new = !shard.contains_key(&id);
@@ -131,6 +136,7 @@ impl Odb {
                     data,
                     tree_depth,
                     generation,
+                    root,
                 },
             );
             if let Some(commits) = &mut commits {
@@ -151,6 +157,13 @@ impl Odb {
             .read()
             .get(&id)
             .map_or(u64::MAX, |object| object.generation)
+    }
+
+    pub(crate) fn root(&self, id: ObjectId) -> ObjectId {
+        self.shard(id)
+            .read()
+            .get(&id)
+            .map_or(ObjectId::NULL, |object| object.root)
     }
 
     fn tree_depth(&self, id: ObjectId) -> Result<usize, GitError> {
