@@ -131,7 +131,8 @@ fn merge_base_advanced(
     ) else {
         return Ok(false);
     };
-    Ok(git.compare(tx, repo, old, new)?.behind_by == 0)
+    Ok(git.compare(tx, repo, old, new)?.behind_by == 0
+        && git.is_ancestor(tx, repo, new, old_head)?)
 }
 
 fn dismiss_stale(

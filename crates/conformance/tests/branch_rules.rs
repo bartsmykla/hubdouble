@@ -808,7 +808,7 @@ async fn a_reopen_after_a_base_force_push_and_a_push_of_the_same_tree_needs_a_fr
     assert_eq!(topic_decision(&alice).await, json!("REVIEW_REQUIRED"));
 }
 
-fn merge_keeping_tree(server: &TestServer, sender: i64, branch: &str, other: &str) {
+fn commit_keeping_tree(server: &TestServer, sender: i64, branch: &str, parents: &[&str]) {
     let services = server.server.services();
     let git = &services.git;
     let name = format!("refs/heads/{branch}");
@@ -816,33 +816,54 @@ fn merge_keeping_tree(server: &TestServer, sender: i64, branch: &str, other: &st
         .store
         .update(|tx| {
             let head = git.resolve_ref(tx, PUBLIC_REPO_ID, &name)?;
-            let merged = git.resolve_ref(tx, PUBLIC_REPO_ID, &format!("refs/heads/{other}"))?;
             let ObjectData::Commit(commit) = git.object(tx, PUBLIC_REPO_ID, head)?.data else {
                 panic!("{branch} is no commit");
             };
-            let merge = git.write_commit(
+            let parents = parents
+                .iter()
+                .map(|parent| git.resolve_ref(tx, PUBLIC_REPO_ID, &format!("refs/heads/{parent}")))
+                .collect::<Result<_, _>>()?;
+            let new = git.write_commit(
                 tx,
                 PUBLIC_REPO_ID,
                 &Commit {
                     tree: commit.tree,
-                    parents: vec![head, merged],
+                    parents,
                     author: Signature::seed(),
                     committer: Signature::seed(),
-                    message: "merge".into(),
+                    message: "same tree".into(),
                     gpg_signature: None,
                 },
             )?;
+            let forced = !git.is_ancestor(tx, PUBLIC_REPO_ID, head, new)?;
             Ok(git.update_ref(
                 tx,
                 PUBLIC_REPO_ID,
                 sender,
                 &name,
                 Some(head),
-                Some(merge),
-                false,
+                Some(new),
+                forced,
             )?)
         })
-        .unwrap_or_else(|e| panic!("merge {other} into {branch}: {e:?}"));
+        .unwrap_or_else(|e| panic!("move {branch} to the same tree: {e:?}"));
+}
+
+#[tokio::test]
+async fn a_push_of_the_same_tree_onto_a_newer_base_that_takes_out_its_change_dismisses_approvals() {
+    // Given a rule that dismisses stale approvals, and bob's approval of a pull request from topic
+    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    let alice = client(&server, ALICE_TOKEN);
+    topic_pull(&server).await;
+    approve(&server, 2).await;
+
+    // When main gains later.txt, and alice force-pushes to topic a commit on main with the tree
+    // of topic, so the diff now takes later.txt out
+    commit(&server, ALICE_ID, "main", Some("later.txt"));
+    commit_keeping_tree(&server, ALICE_ID, "topic", &["main"]);
+
+    // Then the diff took a change that bob did not see, and the approval is dismissed
+    assert_eq!(review_states(&alice, 2).await, [json!("DISMISSED")]);
 }
 
 #[tokio::test]
@@ -860,7 +881,7 @@ async fn a_reopen_after_a_merge_that_takes_out_new_base_changes_makes_its_pusher
     // When main gains later.txt, bob pushes to topic a merge of main with the tree of topic, so
     // the diff now takes later.txt out, and bob reopens the pull request
     commit(&server, ALICE_ID, "main", Some("later.txt"));
-    merge_keeping_tree(&server, BOB_ID, "topic", "main");
+    commit_keeping_tree(&server, BOB_ID, "topic", &["topic", "main"]);
     set_topic_pull(&bob, &json!({"state": "open"})).await;
 
     // Then bob made the last push, so a new approval from bob does not count for it
