@@ -776,6 +776,29 @@ async fn every_read_of_the_diff_of_an_open_pull_request_follows_a_base_force_pus
 }
 
 #[tokio::test]
+async fn a_push_that_keeps_the_diff_before_the_last_push_rule_leaves_the_last_pusher() {
+    // Given bob's change to the head and then alice's push of a commit with the same tree, both
+    // before main needs an approval of the last push
+    let server = server_with_pull(&[computed_at_once()]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    commit(&server, BOB_ID, "feature", Some("bob.txt"));
+    commit(&server, ALICE_ID, "feature", None);
+    let mut rule = on_main(&json!([reviews_rule(1, false, true)]));
+    rule.as_object_mut().map(|fields| fields.remove("kind"));
+    let created = server.admin(Method::POST, "ruleset", Some(&rule)).await;
+    assert_eq!(created.status, StatusCode::CREATED);
+
+    // When bob approves
+    approve(&server, 1).await;
+
+    // Then bob made the last push that changed the diff, so the approval of bob does not count
+    assert_eq!(
+        decision(&alice).await,
+        (json!("blocked"), json!("REVIEW_REQUIRED"))
+    );
+}
+
+#[tokio::test]
 async fn a_reopen_after_main_takes_a_commit_of_topic_and_a_push_of_the_same_tree_keeps_approvals() {
     // Given a rule that dismisses stale approvals, and a pull request from topic two commits
     // past main, which bob approved and alice then closed

@@ -120,12 +120,6 @@ fn base_repo<'t>(tx: &'t Tx, p: &Pull) -> Option<&'t Repo> {
     tx.table::<Repos>().get(p.base.repo_id?).map(AsRef::as_ref)
 }
 
-fn requires_last_push(rules: &[&Rule]) -> bool {
-    rules
-        .iter()
-        .any(|r| r.rule_type == "pull_request" && flag(r, "require_last_push_approval"))
-}
-
 pub(crate) fn counts_as_push(
     tx: &Tx,
     git: &Git,
@@ -135,19 +129,15 @@ pub(crate) fn counts_as_push(
     let (Some(p), Some(new)) = (issue.pull.as_ref(), change.new) else {
         return Ok(false);
     };
-    let Some(repo) = base_repo(tx, p) else {
-        return Ok(false);
+    let Some(old) = change.old else {
+        return Ok(true);
     };
-    let tracked = requires_last_push(&branch_rules::rules(tx, None, repo, &p.base.ref_name, true));
-    if tracked && let Some(old) = change.old {
-        let base = match crate::state::live_tip(git, tx, &p.base)? {
-            Some(tip) => tip,
-            None => p.base.sha.parse()?,
-        };
-        let repo = issue.repo_id;
-        return Ok(diff_state(tx, git, repo, base, old)? != diff_state(tx, git, repo, base, new)?);
-    }
-    Ok(true)
+    let base = match crate::state::live_tip(git, tx, &p.base)? {
+        Some(tip) => tip,
+        None => p.base.sha.parse()?,
+    };
+    let repo = issue.repo_id;
+    Ok(diff_state(tx, git, repo, base, old)? != diff_state(tx, git, repo, base, new)?)
 }
 
 pub(crate) fn pushed(
