@@ -300,21 +300,149 @@ fn without_operator(value: &str) -> &str {
         .unwrap_or(value)
 }
 
-fn count_refusal(value: &str) -> Refusal<'_> {
+fn count_refusal(value: &str) -> Option<Refusal<'_>> {
     let bare = without_operator(value);
     let Some((low, high)) = bare.rsplit_once("..").filter(|_| bare == value) else {
-        return Refusal::NotNumeric(bare);
+        return ruby_float(bare)
+            .is_none()
+            .then_some(Refusal::NotNumeric(bare));
     };
     if low.is_empty() || high.is_empty() {
-        return Refusal::NotNumeric(value);
+        return Some(Refusal::NotNumeric(value));
     }
-    let number = |end: &str| (end != "*").then(|| end.parse::<i64>()).transpose();
+    let number = |end: &str| {
+        if end == "*" {
+            Some(None)
+        } else {
+            ruby_float(end).map(Some)
+        }
+    };
     match (number(low), number(high)) {
-        (Err(_), _) => Refusal::NotNumeric(low),
-        (_, Err(_)) => Refusal::NotNumeric(high),
-        (Ok(Some(a)), Ok(Some(b))) if a > b => Refusal::Reversed(low, high),
-        _ => Refusal::NotNumeric(value),
+        (None, _) => Some(Refusal::NotNumeric(low)),
+        (_, None) => Some(Refusal::NotNumeric(high)),
+        (Some(Some(a)), Some(Some(b))) if a > b => Some(Refusal::Reversed(low, high)),
+        _ => None,
     }
+}
+
+fn digit_run(text: &str, radix: u32) -> usize {
+    let bytes = text.as_bytes();
+    let digit = |at: usize| {
+        bytes
+            .get(at)
+            .is_some_and(|&b| char::from(b).is_digit(radix))
+    };
+    if !digit(0) {
+        return 0;
+    }
+    let mut end = 1;
+    loop {
+        if digit(end) {
+            end += 1;
+        } else if bytes.get(end) == Some(&b'_') && digit(end + 1) {
+            end += 2;
+        } else {
+            return end;
+        }
+    }
+}
+
+const RUBY_SPACE: [char; 6] = [' ', '\t', '\n', '\x0B', '\x0C', '\r'];
+
+fn ruby_float(text: &str) -> Option<f64> {
+    let text = text.trim_matches(RUBY_SPACE);
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let hex = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"));
+    let (radix, body, exponent_marks) = match hex {
+        Some(body) => (16, body, ['p', 'P']),
+        None => (10, unsigned, ['e', 'E']),
+    };
+    let int = digit_run(body, radix);
+    let dotted = body[int..].strip_prefix('.');
+    let (frac, rest) = match dotted {
+        Some(after) => after.split_at(digit_run(after, radix)),
+        None => ("", &body[int..]),
+    };
+    if int == 0 && frac.is_empty() && (hex.is_none() || dotted.is_none()) {
+        return None;
+    }
+    let (exponent, rest) = match rest.strip_prefix(exponent_marks) {
+        Some(after) => {
+            let digits = after.strip_prefix(['+', '-']).unwrap_or(after);
+            let end = after.len() - digits.len() + digit_run(digits, 10);
+            if end == after.len() - digits.len() {
+                return None;
+            }
+            after.split_at(end)
+        }
+        None => ("", rest),
+    };
+    if !rest.is_empty() {
+        return None;
+    }
+    let value = if hex.is_some() {
+        fn plain(part: &str) -> impl Iterator<Item = u8> {
+            part.bytes().filter(|&b| b != b'_')
+        }
+        let mantissa = plain(&body[..int])
+            .chain(plain(frac))
+            .filter_map(|b| char::from(b).to_digit(16))
+            .fold(0.0, |m, d| m * 16.0 + f64::from(d));
+        let power = plain(exponent.trim_start_matches(['+', '-']))
+            .fold(0.0, |p, b| p * 10.0 + f64::from(b - b'0'));
+        let power = if exponent.starts_with('-') {
+            -power
+        } else {
+            power
+        };
+        mantissa * plain(frac).fold(power, |p, _| p - 4.0).exp2()
+    } else if unsigned.contains('_') {
+        unsigned.replace('_', "").parse().ok()?
+    } else {
+        unsigned.parse().ok()?
+    };
+    Some(if text.starts_with('-') { -value } else { value })
+}
+
+fn whole(text: &str) -> Option<(i64, i64)> {
+    let text = text.trim_matches(RUBY_SPACE);
+    if let Ok(n) = text.parse::<i64>() {
+        return Some((n, n));
+    }
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = || int.bytes().chain(frac.bytes());
+    if int.len() + frac.len() == 0 || !digits().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let lead = digits().take_while(|&b| b == b'0').count();
+    let point = i64::try_from(int.len()).ok()? - i64::try_from(lead).ok()? + i64::from(exponent);
+    if point > 19 && lead < int.len() + frac.len() {
+        return None;
+    }
+    let magnitude = digits()
+        .skip(lead)
+        .chain(std::iter::repeat(b'0'))
+        .take(usize::try_from(point.clamp(0, 19)).ok()?)
+        .fold(0_u64, |m, b| m * 10 + u64::from(b - b'0'));
+    let truncated = i64::try_from(magnitude).ok()?;
+    let value: f64 = text.parse().ok()?;
+    let truncated = if text.starts_with('-') {
+        -truncated
+    } else {
+        truncated
+    };
+    let fraction = value.fract() != 0.0;
+    Some((
+        truncated + i64::from(fraction && value > 0.0),
+        truncated - i64::from(fraction && value < 0.0),
+    ))
 }
 
 pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
@@ -353,7 +481,6 @@ fn bounds<T: Copy>(
     parse: impl Fn(&str) -> Option<(T, T)>,
     after: impl Fn(T) -> T,
     before: impl Fn(T) -> T,
-    ordered: impl Fn((T, T), (T, T)) -> Option<((T, T), (T, T))>,
 ) -> Option<Bounds<T>> {
     let side = |text: &str| -> Option<Option<(T, T)>> {
         if text == "*" {
@@ -371,13 +498,8 @@ fn bounds<T: Copy>(
     } else if let Some(v) = value.strip_prefix('<') {
         (None, Some(before(parse(v)?.0)))
     } else if let Some((a, b)) = value.split_once("..") {
-        match (side(a)?, side(b)?) {
-            (Some(a), Some(b)) => {
-                let (a, b) = ordered(a, b)?;
-                (Some(a.0), Some(b.1))
-            }
-            (a, b) => (a.map(|r| r.0), b.map(|r| r.1)),
-        }
+        let (a, b) = (side(a)?, side(b)?);
+        (a.map(|r| r.0), b.map(|r| r.1))
     } else {
         let (low, high) = parse(value)?;
         (Some(low), Some(high))
@@ -386,12 +508,14 @@ fn bounds<T: Copy>(
 }
 
 fn count(value: &str) -> Option<Bounds<i64>> {
+    if count_refusal(value).is_some() {
+        return None;
+    }
     bounds(
         value,
-        |v| v.parse::<i64>().ok().map(|n| (n, n)),
+        whole,
         |n: i64| n.saturating_add(1),
         |n: i64| n.saturating_sub(1),
-        |a, b| (a.0 <= b.0).then_some((a, b)),
     )
 }
 
@@ -610,7 +734,6 @@ fn date(value: &str) -> Option<Bounds<Timestamp>> {
         usable,
         |t| t.plus_seconds(1),
         |t| t.plus_seconds(-1),
-        |a, b| Some((a, b)),
     )
 }
 
@@ -901,7 +1024,11 @@ impl<'q> Parser<'q> {
                 }
                 "archived" | "no" => return true,
                 "comments" | "reactions" | "interactions" => {
-                    return self.refuse(count_refusal(value));
+                    if let Some(refusal) = count_refusal(value) {
+                        return self.refuse(refusal);
+                    }
+                    self.q.groups.push(Node::Any(Vec::new()));
+                    return true;
                 }
                 "created" | "updated" | "closed" | "merged" => {
                     if let Some(refusal) = date_refusal(without_operator(value)) {
@@ -1290,26 +1417,162 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_count_range_names_the_value_that_live_github_names() {
+    fn a_bad_count_names_the_value_that_live_github_names() {
         use Refusal::{NotNumeric, Reversed};
         for (text, refusal) in [
             ("comments:1..0", Reversed("1", "0")),
             ("comments:05..2", Reversed("05", "2")),
             ("reactions:3..-1", Reversed("3", "-1")),
+            ("comments:2.5..1", Reversed("2.5", "1")),
+            ("comments:0x10..1", Reversed("0x10", "1")),
+            (
+                "comments:10000000000000000000..1",
+                Reversed("10000000000000000000", "1"),
+            ),
+            (
+                "comments:-5..-10000000000000000000",
+                Reversed("-5", "-10000000000000000000"),
+            ),
             ("comments:>2..1", NotNumeric("2..1")),
             ("comments:>=1..x", NotNumeric("1..x")),
             ("interactions:2..x", NotNumeric("x")),
+            ("comments:1.5..x", NotNumeric("x")),
             ("comments:1..0..3", NotNumeric("1..0")),
+            ("comments:5..2..1", NotNumeric("5..2")),
             ("comments:x..1..2", NotNumeric("x..1")),
             ("comments:1..2..x", NotNumeric("1..2")),
             ("comments:..5", NotNumeric("..5")),
             ("comments:5..", NotNumeric("5..")),
+            ("comments:1x", NotNumeric("1x")),
+            ("comments:1.2.3", NotNumeric("1.2.3")),
+            ("comments:1e", NotNumeric("1e")),
+            ("comments:e1", NotNumeric("e1")),
+            ("comments:-", NotNumeric("-")),
+            ("comments:--1", NotNumeric("--1")),
+            ("comments:NaN", NotNumeric("NaN")),
+            ("comments:Infinity", NotNumeric("Infinity")),
+            ("comments:inf", NotNumeric("inf")),
+            ("comments:0x", NotNumeric("0x")),
+            ("comments:1d", NotNumeric("1d")),
         ] {
-            // When REST search parses a count range that is out of order or no number
+            // When REST search parses a count that is out of order or no number
             let q = Query::parse_rest(text);
 
-            // Then it gets the refusal that live searches of octocat/Hello-World gave
+            // Then it gets the refusal that live searches gave
             assert_eq!(q.refusal, Some(refusal), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_count_reads_as_a_ruby_float_as_github_validates_it() {
+        for (value, valid) in [
+            ("1.e5", true),
+            ("+.5", true),
+            ("-0x1", true),
+            ("0x1.8p1", true),
+            ("0x.", true),
+            ("00.5", true),
+            ("1e1_0", true),
+            ("0x1_f", true),
+            ("0X1F", true),
+            (".", false),
+            ("+", false),
+            ("1_", false),
+            ("_1", false),
+            ("1__0", false),
+            ("1._5", false),
+            ("0x_1", false),
+            ("0x-1", false),
+            ("0xp1", false),
+            ("0x1p", false),
+            ("1e5.5", false),
+            ("1e_1", false),
+            ("1e-_5", false),
+            ("1.5e", false),
+        ] {
+            // Given a count value that Ruby's Float() accepts or refuses
+            let text = format!("comments:{value}");
+
+            // When REST search parses it
+            let q = Query::parse_rest(&text);
+
+            // Then only a value that Float() refuses is no number
+            assert_eq!(q.refusal.is_none(), valid, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_count_that_the_search_index_cannot_read_finds_nothing_even_negated() {
+        for text in [
+            "comments:0x1",
+            "comments:0x.",
+            "comments:1_0",
+            "comments:1.5_5",
+            "comments:1e19",
+            "comments:1e400",
+            "comments:10000000000000000000",
+            "comments:9223372036854775808",
+            "comments:<10000000000000000000",
+            "comments:0..10000000000000000000",
+            "-comments:>10000000000000000000",
+            "-comments:0x1",
+        ] {
+            // When REST search parses a number that GitHub accepts but its search index cannot
+            // read as a whole number
+            let q = Query::parse_rest(text);
+
+            // Then it finds nothing, as live searches gave
+            assert_eq!(q.refusal, None, "{text}");
+            assert_eq!(q.groups, [Node::Any(Vec::new())], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_count_finds_the_whole_counts_inside_its_value_as_live_github_does() {
+        for (value, found) in [
+            ("1", vec![1]),
+            ("1.0", vec![1]),
+            ("1e0", vec![1]),
+            ("1.", vec![1]),
+            ("01", vec![1]),
+            ("+5", vec![5]),
+            ("\" 1\"", vec![1]),
+            ("\"1 \"", vec![1]),
+            ("1.0000000000000000001", vec![1]),
+            ("1.5", vec![]),
+            (".5", vec![]),
+            ("1.5..3", vec![2, 3]),
+            ("1..1.5", vec![1]),
+            ("5e-1..2", vec![1, 2]),
+            (">1.5", vec![2, 3, 4, 5]),
+            (">=1.5", vec![2, 3, 4, 5]),
+            (">0.5", vec![1, 2, 3, 4, 5]),
+            ("<1.5", vec![0, 1]),
+            ("<=1.5", vec![0, 1]),
+            ("<-0.5", vec![]),
+            ("-0.5..0.5", vec![0]),
+        ] {
+            // Given a comments: value in a decimal form or with spaces in its quotes
+            let text = format!("comments:{value}");
+
+            // When REST search parses it
+            let q = Query::parse_rest(&text);
+
+            // Then it finds the comment counts from 0 to 5 that a live search found
+            let [
+                Clause {
+                    negated: false,
+                    any,
+                },
+            ] = q.clauses.as_slice()
+            else {
+                panic!("{value}: {:?}", q.clauses);
+            };
+            let [Filter::Count(Count::Comments, bounds)] = any.as_slice() else {
+                panic!("{value}: {any:?}");
+            };
+            let admitted: Vec<i64> = (0..=5).filter(|&n| bounds.admits(n)).collect();
+            assert_eq!(admitted, found, "{value}");
         }
     }
 
