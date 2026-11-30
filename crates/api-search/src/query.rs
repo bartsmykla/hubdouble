@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use hubdouble_model::{ReactionContent, Timestamp, civil_from_days};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,9 +322,132 @@ fn count_refusal(value: &str) -> Option<Refusal<'_>> {
     match (number(low), number(high)) {
         (None, _) => Some(Refusal::NotNumeric(low)),
         (_, None) => Some(Refusal::NotNumeric(high)),
-        (Some(Some(a)), Some(Some(b))) if a > b => Some(Refusal::Reversed(low, high)),
+        (Some(Some(a)), Some(Some(b))) if a.order(&b) == Ordering::Greater => {
+            Some(Refusal::Reversed(low, high))
+        }
         _ => None,
     }
+}
+
+#[derive(Debug)]
+enum RubyNumber {
+    Integer(Whole),
+    Float(f64),
+}
+
+impl RubyNumber {
+    fn order(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Integer(a), Self::Integer(b)) => a.cmp(b),
+            (Self::Integer(a), Self::Float(b)) => a.against(*b),
+            (Self::Float(a), Self::Integer(b)) => b.against(*a).reverse(),
+            (Self::Float(a), Self::Float(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Whole {
+    negative: bool,
+    magnitude: Vec<u32>,
+}
+
+impl Whole {
+    fn new(negative: bool, digits: impl Iterator<Item = u32>, radix: u32) -> Self {
+        let magnitude = digits.fold(Vec::new(), |mut limbs: Vec<u32>, digit| {
+            let mut carry = u64::from(digit);
+            for limb in &mut limbs {
+                let value = u64::from(*limb) * u64::from(radix) + carry;
+                *limb = low_half(value);
+                carry = value >> 32;
+            }
+            if carry > 0 {
+                limbs.push(low_half(carry));
+            }
+            limbs
+        });
+        Self {
+            negative: negative && !magnitude.is_empty(),
+            magnitude,
+        }
+    }
+
+    fn of_integral(value: f64) -> Self {
+        let bits = value.abs().to_bits();
+        let exponent = bits >> 52;
+        if exponent == 0 {
+            return Self::new(false, std::iter::empty(), 2);
+        }
+        let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
+        let shift = i64::try_from(exponent).unwrap_or(0) - 1075;
+        let (top, zeros) = if shift < 0 {
+            let right = u32::try_from(shift.unsigned_abs()).unwrap_or(u32::MAX);
+            (mantissa.checked_shr(right).unwrap_or(0), 0)
+        } else {
+            (mantissa, usize::try_from(shift).unwrap_or(0))
+        };
+        let bits = (0..64)
+            .rev()
+            .map(|at| u32::from((top >> at) & 1 == 1))
+            .chain(std::iter::repeat_n(0, zeros));
+        Self::new(value < 0.0, bits, 2)
+    }
+
+    fn sign(&self) -> i8 {
+        match (self.magnitude.is_empty(), self.negative) {
+            (true, _) => 0,
+            (false, true) => -1,
+            (false, false) => 1,
+        }
+    }
+
+    fn against(&self, real: f64) -> Ordering {
+        if real.is_nan() {
+            return Ordering::Equal;
+        }
+        if real.is_infinite() {
+            return if real > 0.0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let floor = real.floor();
+        self.cmp(&Self::of_integral(floor)).then(if real > floor {
+            Ordering::Less
+        } else {
+            Ordering::Equal
+        })
+    }
+}
+
+impl Ord for Whole {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let size = self
+            .magnitude
+            .len()
+            .cmp(&other.magnitude.len())
+            .then_with(|| {
+                self.magnitude
+                    .iter()
+                    .rev()
+                    .cmp(other.magnitude.iter().rev())
+            });
+        self.sign()
+            .cmp(&other.sign())
+            .then(if self.negative { size.reverse() } else { size })
+    }
+}
+
+impl PartialOrd for Whole {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn low_half(value: u64) -> u32 {
+    let [a, b, c, d, ..] = value.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
 }
 
 fn digit_run(text: &str, radix: u32) -> usize {
@@ -349,11 +474,13 @@ fn digit_run(text: &str, radix: u32) -> usize {
 
 const RUBY_SPACE: [char; 6] = [' ', '\t', '\n', '\x0B', '\x0C', '\r'];
 
-fn ruby_number(text: &str) -> Option<f64> {
-    ruby_integer(text).or_else(|| ruby_float(text))
+fn ruby_number(text: &str) -> Option<RubyNumber> {
+    ruby_integer(text)
+        .map(RubyNumber::Integer)
+        .or_else(|| ruby_float(text).map(RubyNumber::Float))
 }
 
-fn ruby_integer(text: &str) -> Option<f64> {
+fn ruby_integer(text: &str) -> Option<Whole> {
     let text = text.trim_matches(RUBY_SPACE);
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
     let prefixed = |prefix: &str| {
@@ -373,11 +500,11 @@ fn ruby_integer(text: &str) -> Option<f64> {
     if digits.is_empty() || digit_run(digits, radix) != digits.len() {
         return None;
     }
-    let value = digits
-        .bytes()
-        .filter_map(|b| char::from(b).to_digit(radix))
-        .fold(0.0, |n, d| n * f64::from(radix) + f64::from(d));
-    Some(if text.starts_with('-') { -value } else { value })
+    Some(Whole::new(
+        text.starts_with('-'),
+        digits.bytes().filter_map(|b| char::from(b).to_digit(radix)),
+        radix,
+    ))
 }
 
 fn ruby_float(text: &str) -> Option<f64> {
@@ -428,7 +555,8 @@ fn ruby_float(text: &str) -> Option<f64> {
         } else {
             power
         };
-        mantissa * plain(frac).fold(power, |p, _| p - 4.0).exp2()
+        let value = mantissa * plain(frac).fold(power, |p, _| p - 4.0).exp2();
+        if value.is_nan() { 0.0 } else { value }
     } else if unsigned.contains('_') {
         unsigned.replace('_', "").parse().ok()?
     } else {
@@ -614,9 +742,14 @@ fn date_refusal(value: &str) -> Option<Refusal<'_>> {
     first.or_else(|| refusal(read(right), right))
 }
 
+const STRICT_LENGTHS: [usize; 6] = [4, 7, 10, 13, 16, 19];
+
 fn loosely(text: &str) -> Option<Moment> {
     if let Some(found) = moment(text) {
         return Some(found);
+    }
+    if STRICT_LENGTHS.contains(&text.chars().count()) {
+        return None;
     }
     let in_years = |year| {
         if YEARS.contains(&year) {
@@ -630,10 +763,15 @@ fn loosely(text: &str) -> Option<Moment> {
         return Some(in_years(number(&text[..4])?));
     }
     let b = text.as_bytes();
-    let at = (0..b.len().saturating_sub(9)).find(|&at| {
-        (at == 0 || !b[at - 1].is_ascii_digit())
-            && text.get(at..at + 10).and_then(real_day).is_some()
-    })?;
+    let dashed = |day: &[u8]| {
+        day.iter().enumerate().all(|(i, &c)| match i {
+            4 | 7 => c == b'-',
+            _ => c.is_ascii_digit(),
+        })
+    };
+    let at = (0..b.len().saturating_sub(9))
+        .find(|&at| (at == 0 || !b[at - 1].is_ascii_digit()) && dashed(&b[at..at + 10]))?;
+    real_day(&text[at..at + 10])?;
     match &b[at + 10..] {
         [b'0'..=b'9' | b'+' | b'-', ..] | [b't', b'0'..=b'9', ..] => return None,
         [b'T', b'0'..=b'9' | b'+' | b'-', ..] => {
@@ -1442,6 +1580,23 @@ mod tests {
             (">=..2011", Some(NotDate("..2011"))),
             (">=2011..", None),
             ("<=2011-05-09..2011-05-10", None),
+            (">=2011-05-09..x", Some(NotDate("2011-05-09..x"))),
+            (">=2011-05-09..\u{e9}", Some(NotDate("2011-05-09..\u{e9}"))),
+            (">=2011-05-09..xx", None),
+            (">=2011-05-09..2011", Some(NotDate("2011-05-09..2011"))),
+            (">=2011-05-09T10:00..2011", None),
+            (
+                ">=2011-05-09..xxxxxxx",
+                Some(NotDate("2011-05-09..xxxxxxx")),
+            ),
+            (">=2011-05-09..xxxxxxxxxx", None),
+            (
+                ">=2011-02-30..2011-05-09",
+                Some(NotDate("2011-02-30..2011-05-09")),
+            ),
+            ("2011-05-09xxx", Some(NotDate("2011-05-09xxx"))),
+            ("2011-05-10Tx", None),
+            ("2011-05-09..2011-05-10xxx", Some(NotDate("2011-05-10xxx"))),
         ] {
             // Given a created: value that is no usable date or range
             let text = format!("created:{value}");
@@ -1481,6 +1636,25 @@ mod tests {
             (
                 "comments:-5..-10000000000000000000",
                 Reversed("-5", "-10000000000000000000"),
+            ),
+            (
+                "comments:9007199254740993..9007199254740992",
+                Reversed("9007199254740993", "9007199254740992"),
+            ),
+            (
+                "comments:0x20000000000001..9007199254740992.0",
+                Reversed("0x20000000000001", "9007199254740992.0"),
+            ),
+            (
+                "comments:-9007199254740992.0..-9007199254740993",
+                Reversed("-9007199254740992.0", "-9007199254740993"),
+            ),
+            (
+                "comments:100000000000000000000000000000000000000000..99999999999999999999999999999999999999999",
+                Reversed(
+                    "100000000000000000000000000000000000000000",
+                    "99999999999999999999999999999999999999999",
+                ),
             ),
             ("comments:>2..1", NotNumeric("2..1")),
             ("comments:>=1..x", NotNumeric("1..x")),
