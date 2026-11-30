@@ -205,9 +205,6 @@ fn item(
     if let Value::Object(fields) = &mut value {
         fields.remove("closed_by");
         fields.insert("score".to_owned(), json!(1.0));
-        if fields.get("body").is_none_or(Value::is_null) {
-            fields.insert("body".to_owned(), json!(""));
-        }
         if text_match {
             let matches = serde_json::to_value(text_matches(tx, urls, issue, q))
                 .map_err(|e| ApiError::internal(e.to_string()))?;

@@ -540,7 +540,8 @@ async fn rest_search_pages_the_matches_with_a_score() {
     )
     .await;
 
-    // Then it holds two of three lexical matches, each scored, in the search rate limit
+    // Then it holds two of three lexical matches, each scored and with the null body of an
+    // issue with no body, in the search rate limit
     assert_eq!(answer.status, StatusCode::OK);
     assert_eq!(answer.header("x-ratelimit-resource"), "search");
     assert!(answer.header("link").contains("rel=\"next\""), "{answer:?}");
@@ -551,6 +552,7 @@ async fn rest_search_pages_the_matches_with_a_score() {
     assert_eq!(item_titles(&found), ["Proposal alpha", "Proposal beta"]);
     let first = &found["items"][0];
     assert_eq!(first["score"], 1.0);
+    assert_eq!(first["body"], Value::Null, "{first}");
     assert_eq!(first.get("closed_by"), None, "{first}");
     assert!(first["pull_request"]["url"].is_string(), "{first}");
 
