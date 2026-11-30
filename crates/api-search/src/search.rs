@@ -881,6 +881,15 @@ mod tests {
     }
 
     #[test]
+    fn one_token_fills_the_places_of_two_phrase_words_that_it_holds() {
+        // Given a token that holds one phrase word as written and another as its KStem form,
+        // and Lucene's sloppy phrase matcher, which keeps places apart only for the same term
+        // Then the token fills both places, and a repeated word still needs two tokens
+        assert!(found("practices", "practices practice"));
+        assert!(!found("practices", "practices practices"));
+    }
+
+    #[test]
     fn a_mention_is_a_whole_handle() {
         // Given texts that name a user with and without a word boundary
         assert!(mentions("thanks @Caleb531, merged", "@caleb531"));
