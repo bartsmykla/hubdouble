@@ -316,11 +316,17 @@ fn leaf_within(
     })
 }
 
+fn patch_diff(input: &InternedInput<&str>) -> Diff {
+    let mut diff = Diff::compute(Algorithm::Histogram, input);
+    diff.postprocess_lines(input);
+    diff
+}
+
 fn lines_within(origin: &str, base: &str, head: &str) -> bool {
     let shown = InternedInput::new(origin, head);
-    let shown_diff = Diff::compute(Algorithm::Histogram, &shown);
+    let shown_diff = patch_diff(&shown);
     let taken = InternedInput::new(origin, base);
-    let taken_diff = Diff::compute(Algorithm::Histogram, &taken);
+    let taken_diff = patch_diff(&taken);
     let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
     let mut origin_line = 0;
     let kept: Vec<Option<u32>> = (0..count(taken.after.len()))
@@ -336,7 +342,7 @@ fn lines_within(origin: &str, base: &str, head: &str) -> bool {
         })
         .collect();
     let new = InternedInput::new(base, head);
-    let new_diff = Diff::compute(Algorithm::Histogram, &new);
+    let new_diff = patch_diff(&new);
     let removed_as_shown = (0..count(new.before.len())).all(|line| {
         !new_diff.is_removed(line) || kept[line as usize].is_some_and(|o| shown_diff.is_removed(o))
     });
@@ -347,8 +353,7 @@ fn lines_within(origin: &str, base: &str, head: &str) -> bool {
 
 pub(crate) fn text_patch(a: &str, b: &str) -> (Option<String>, u64, u64) {
     let input = InternedInput::new(a, b);
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
-    diff.postprocess_lines(&input);
+    let diff = patch_diff(&input);
     let hunks: Vec<Hunk> = diff.hunks().collect();
     if hunks.is_empty() {
         return (None, 0, 0);

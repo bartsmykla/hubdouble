@@ -1339,6 +1339,12 @@ fn changes_within_holds_only_for_changes_that_the_diff_from_the_origin_shows() {
         (other(), x("a\n"), x("a\nb\n"), true),
         (other(), x("a\n"), x("A\n"), false),
         (other(), x(""), vec![delete("x.txt")], false),
+        (
+            x("a\nx\nx\n    y\nz\n"),
+            x("a\nx\nx\n    Y\nz\n"),
+            x("a\nx\n    Y\nz\n"),
+            false,
+        ),
         (x(""), vec![delete("x.txt")], x(""), false),
         (
             vec![write("p.txt", "a\nb\n")],
