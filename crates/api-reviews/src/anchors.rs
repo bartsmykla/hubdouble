@@ -502,7 +502,7 @@ fn move_threads(
     Ok(())
 }
 
-type Touched<'c> = (&'c FileDiff, &'c LineMap);
+type Touched<'c> = &'c (FileDiff, OnceCell<LineMap>);
 
 struct Changes {
     files: Vec<(FileDiff, OnceCell<LineMap>)>,
@@ -522,9 +522,7 @@ impl Changes {
     }
 
     fn touching(&self, path: &str) -> Option<Touched<'_>> {
-        let (file, map) = self.files.get(*self.at.get(path)?)?;
-        let map = map.get_or_init(|| LineMap::new(file.patch.as_deref().unwrap_or_default()));
-        Some((file, map))
+        self.files.get(*self.at.get(path)?)
     }
 }
 
@@ -621,7 +619,9 @@ fn moved(
         match file {
             None => Some(line),
             Some((file, _)) if gone || file.status == FileStatus::Removed => None,
-            Some((_, lines)) => lines.line(line),
+            Some((file, lines)) => lines
+                .get_or_init(|| LineMap::new(file.patch.as_deref().unwrap_or_default()))
+                .line(line),
         }
     };
     let mut updated = thread.clone();
