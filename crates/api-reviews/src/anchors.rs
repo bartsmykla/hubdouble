@@ -1,6 +1,6 @@
 use hubdouble_api_pulls::diff_base;
 use hubdouble_git::{FileDiff, FileStatus, Git, ObjectId, RefChange};
-use hubdouble_model::{ApiError, Issue, IssueState, ReviewThread, Side, SubjectType};
+use hubdouble_model::{ApiError, FieldError, Issue, IssueState, ReviewThread, Side, SubjectType};
 use hubdouble_store::{Issues, Repos, ReviewComments, ReviewThreads, Tx, TxMut};
 use serde::Deserialize;
 
@@ -46,8 +46,11 @@ pub fn commit(
     let sha = requested.unwrap_or(&pull.head.sha);
     let id = sha.parse().map_err(|_| bad("commit_id"))?;
     let head_repo = pull.head.repo_id.unwrap_or(issue.repo_id);
-    if git.peel_to_commit(tx, head_repo, id).ok() != Some(id) || !in_pull(tx, git, issue, id)? {
+    if git.peel_to_commit(tx, head_repo, id).ok() != Some(id) {
         return Err(bad("commit_id"));
+    }
+    if !in_pull(tx, git, issue, id)? {
+        return Err(outside());
     }
     Ok(id)
 }
@@ -64,6 +67,17 @@ pub fn thread_commit(
         return Ok(id);
     }
     commit(tx, git, issue, None)
+}
+
+fn outside() -> ApiError {
+    let field = "pull_request_review_thread.end_commit_oid";
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: "PullRequestReviewComment".to_owned(),
+        field: field.to_owned(),
+        code: "custom".to_owned(),
+        message: Some(format!("{field} is not part of the pull request")),
+        value: None,
+    })
 }
 
 fn in_pull(tx: &Tx, git: &Git, issue: &Issue, id: ObjectId) -> Result<bool, ApiError> {

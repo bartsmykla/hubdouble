@@ -509,9 +509,19 @@ async fn a_review_or_review_comment_on_a_commit_outside_the_pull_request_is_refu
         )
         .await;
 
-    // Then GitHub answers 422 to both, as neither commit is part of the pull request (Stack
-    // Overflow question 71431369, a comment on the github.sha of a pull_request run)
+    // Then GitHub answers 422 to both, as neither commit is part of the pull request, and names
+    // the end commit of the thread for the comment (Stack Overflow question 71431369, a comment
+    // on the github.sha of a pull_request run)
     assert_eq!(comment.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let error = &comment.json()["errors"][0];
+    assert_eq!(
+        [&error["resource"], &error["code"], &error["field"]],
+        [
+            "PullRequestReviewComment",
+            "custom",
+            "pull_request_review_thread.end_commit_oid"
+        ]
+    );
     assert_eq!(review.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
