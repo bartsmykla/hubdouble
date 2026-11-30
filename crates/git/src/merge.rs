@@ -1,20 +1,28 @@
 use std::collections::BTreeMap;
 
-use crate::contract::{EntryMode, GitError, ObjectId, TreeEntry};
+use crate::contract::{EntryMode, GitError, ObjectData, ObjectId, TreeEntry};
+use crate::diff;
 use crate::odb::Odb;
 use crate::tree;
 
 type Entry = (EntryMode, ObjectId);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum How {
+    Check,
+    Write,
+    WriteLines,
+}
 
 pub(crate) fn trees(
     odb: &Odb,
     origin: Option<ObjectId>,
     ours: Option<ObjectId>,
     theirs: Option<ObjectId>,
-    write: bool,
+    how: How,
 ) -> Result<Option<ObjectId>, GitError> {
     let mut conflicts = Vec::new();
-    let tree = merge(odb, origin, ours, theirs, "", write, &mut conflicts)?;
+    let tree = merge(odb, origin, ours, theirs, "", how, &mut conflicts)?;
     if conflicts.is_empty() {
         Ok(tree)
     } else {
@@ -36,7 +44,7 @@ fn merge(
     ours: Option<ObjectId>,
     theirs: Option<ObjectId>,
     prefix: &str,
-    write: bool,
+    how: How,
     conflicts: &mut Vec<String>,
 ) -> Result<Option<ObjectId>, GitError> {
     if ours == theirs || theirs == origin {
@@ -67,8 +75,12 @@ fn merge(
             if is_dir(a) && is_dir(b) {
                 let dir =
                     |e: Option<Entry>| e.filter(|(m, _)| *m == EntryMode::Tree).map(|(_, id)| id);
-                merge(odb, dir(o), dir(a), dir(b), &path, write, conflicts)?
+                merge(odb, dir(o), dir(a), dir(b), &path, how, conflicts)?
                     .map(|id| (EntryMode::Tree, id))
+            } else if how == How::WriteLines
+                && let Some(file) = lines(odb, o, a, b)?
+            {
+                Some(file)
             } else {
                 conflicts.push(path);
                 None
@@ -81,8 +93,35 @@ fn merge(
     if out.is_empty() {
         return Ok(None);
     }
-    if !write || !conflicts.is_empty() {
+    if how == How::Check || !conflicts.is_empty() {
         return Ok(Some(ObjectId::NULL));
     }
     tree::put_sorted(odb, out).map(Some)
+}
+
+fn lines(
+    odb: &Odb,
+    o: Option<Entry>,
+    a: Option<Entry>,
+    b: Option<Entry>,
+) -> Result<Option<Entry>, GitError> {
+    let (Some(o), Some(a), Some(b)) = (o, a, b) else {
+        return Ok(None);
+    };
+    let regular = |(mode, _): Entry| matches!(mode, EntryMode::File | EntryMode::Executable);
+    if ![o, a, b].into_iter().all(regular) {
+        return Ok(None);
+    }
+    let mode = if a.0 == o.0 { b.0 } else { a.0 };
+    let (origin, ours, theirs) = (odb.blob(o.1)?, odb.blob(a.1)?, odb.blob(b.1)?);
+    let (Some(origin), Some(ours), Some(theirs)) =
+        (diff::text(&origin), diff::text(&ours), diff::text(&theirs))
+    else {
+        return Ok(None);
+    };
+    let Some(merged) = diff::merge_lines(origin, ours, theirs) else {
+        return Ok(None);
+    };
+    let id = odb.put(ObjectData::Blob(merged.into_bytes().into()))?;
+    Ok(Some((mode, id)))
 }

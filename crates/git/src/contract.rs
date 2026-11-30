@@ -1202,7 +1202,7 @@ impl Git {
             origin,
             Some(base_commit.tree),
             Some(head_commit.tree),
-            true,
+            merge::How::Write,
         )?;
         let tree = match tree {
             Some(t) => t,
@@ -1260,7 +1260,7 @@ impl Git {
             origin,
             Some(base_commit.tree),
             Some(head_commit.tree),
-            false,
+            merge::How::Check,
         ) {
             Ok(_) => Ok(true),
             Err(GitError::Conflict { .. }) => Ok(false),
@@ -1269,7 +1269,10 @@ impl Git {
     }
 
     /// The tree of the three-way merge of the commits `ours` and `theirs` from the commit
-    /// `origin`, written to the object store; `None` when the merge has a conflict.
+    /// `origin`, written to the object store; `None` when the merge has a conflict. Unlike
+    /// [`Git::merge`], it merges a text file that both sides change line by line, and only
+    /// two different changes of the same lines, or two different insertions at one place,
+    /// conflict.
     ///
     /// # Errors
     ///
@@ -1285,7 +1288,13 @@ impl Git {
         let odb = self.odb(tx, repo);
         let [origin, ours, theirs] =
             [origin, ours, theirs].map(|id| odb.peel_commit(id).map(|(_, c)| c.tree));
-        match merge::trees(&odb, Some(origin?), Some(ours?), Some(theirs?), true) {
+        match merge::trees(
+            &odb,
+            Some(origin?),
+            Some(ours?),
+            Some(theirs?),
+            merge::How::WriteLines,
+        ) {
             Ok(Some(tree)) => Ok(Some(tree)),
             Ok(None) => tree::empty(&odb).map(Some),
             Err(GitError::Conflict { .. }) => Ok(None),

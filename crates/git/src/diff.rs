@@ -226,6 +226,43 @@ fn line(out: &mut String, sign: char, text: &str) {
     }
 }
 
+pub(crate) fn merge_lines(origin: &str, ours: &str, theirs: &str) -> Option<String> {
+    let base = InternedInput::new(origin, ours);
+    let mut hunks = edits(&base);
+    hunks.extend(edits(&InternedInput::new(origin, theirs)));
+    hunks.sort_unstable();
+    hunks.dedup();
+    let line = |i: u32| base.interner[base.before[i as usize]];
+    let mut out = String::with_capacity(ours.len().max(theirs.len()));
+    let mut pos = 0;
+    let mut inserted_at = None;
+    for (start, end, lines) in hunks {
+        let insert = start == end;
+        if start < pos || (insert && inserted_at == Some(start)) {
+            return None;
+        }
+        out.extend((pos..start).map(line));
+        out.push_str(&lines);
+        pos = end;
+        inserted_at = insert.then_some(start);
+    }
+    let len = u32::try_from(base.before.len()).unwrap_or(u32::MAX);
+    out.extend((pos..len).map(line));
+    Some(out)
+}
+
+fn edits(input: &InternedInput<&str>) -> Vec<(u32, u32, String)> {
+    Diff::compute(Algorithm::Histogram, input)
+        .hunks()
+        .map(|h| {
+            let lines = (h.after.start..h.after.end)
+                .map(|i| input.interner[input.after[i as usize]])
+                .collect();
+            (h.before.start, h.before.end, lines)
+        })
+        .collect()
+}
+
 pub(crate) fn text_patch(a: &str, b: &str) -> (Option<String>, u64, u64) {
     let input = InternedInput::new(a, b);
     let mut diff = Diff::compute(Algorithm::Histogram, &input);

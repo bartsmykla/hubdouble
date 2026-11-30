@@ -1281,6 +1281,38 @@ fn merge_reports_a_conflict_and_changes_nothing() {
 }
 
 #[test]
+fn merged_tree_joins_changes_of_other_lines_and_refuses_two_changes_of_one_place() {
+    let origin = "a\nb\nc\nd\n";
+    for (ours, theirs, merged) in [
+        ("A\nb\nc\nd\n", "a\nb\nc\nD\n", Some("A\nb\nc\nD\n")),
+        ("A\nb\nc\nd\n", "A\nb\nc\nd\nE", Some("A\nb\nc\nd\nE")),
+        ("A\nb\nc\nd\n", "X\nb\nc\nd\n", None),
+        ("a\nx\nb\nc\nd\n", "a\ny\nb\nc\nd\n", None),
+    ] {
+        // Given x.txt changed on main and on feature from one base
+        let fx = fixture();
+        let base = fx.commit("main", &[write("x.txt", origin)], "base");
+        fx.branch(REPO, "refs/heads/feature", base);
+        fx.branch(REPO, "refs/heads/want", base);
+        let main = fx.commit("main", &[write("x.txt", ours)], "ours");
+        let feature = fx.commit("feature", &[write("x.txt", theirs)], "theirs");
+        let want = merged.map(|text| {
+            let want = fx.commit("want", &[write("x.txt", text)], "want");
+            fx.commit_object(REPO, want).tree
+        });
+
+        // When
+        let tree = fx
+            .store
+            .view(|tx| Ok(fx.git.merged_tree(tx, REPO, base, main, feature)?))
+            .unwrap();
+
+        // Then
+        assert_eq!(tree, want, "{ours:?} {theirs:?}");
+    }
+}
+
+#[test]
 fn log_follows_first_parents_or_committer_time() {
     let fx = fixture();
     let (base, main, feature) = divergent(&fx);

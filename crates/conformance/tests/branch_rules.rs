@@ -873,6 +873,47 @@ async fn a_merge_of_the_base_that_keeps_the_patch_leaves_the_last_pusher() {
 }
 
 #[tokio::test]
+async fn a_merge_of_a_base_that_edits_another_line_of_a_shown_file_leaves_the_last_pusher() {
+    // Given a main that needs one approval of the last push, x.txt with eight lines on main,
+    // and alice's pull request from topic that changes line 1 of x.txt
+    let rules = on_main(&json!([reviews_rule(1, false, true)]));
+    let server = server_with_pull(&[rules, computed_at_once()]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let lines = "a\nb\nc\nd\ne\nf\ng\nh\n";
+    commit_changes(&server, ALICE_ID, "main", &[write("x.txt", lines)]);
+    branch_at(&server, "topic", branch_tip(&alice, "main").await);
+    commit_changes(
+        &server,
+        ALICE_ID,
+        "topic",
+        &[write("x.txt", &lines.replace('a', "A"))],
+    );
+    open_topic_pull(&alice).await;
+
+    // When main changes line 8, bob pushes to topic a merge of main whose x.txt holds both
+    // changes, and bob approves
+    commit_changes(
+        &server,
+        ALICE_ID,
+        "main",
+        &[write("x.txt", &lines.replace('h', "H"))],
+    );
+    branch_at(&server, "both", branch_tip(&alice, "main").await);
+    commit_changes(
+        &server,
+        BOB_ID,
+        "both",
+        &[write("x.txt", &lines.replace('a', "A").replace('h', "H"))],
+    );
+    commit_tree_of(&server, BOB_ID, "topic", "both", &["topic", "main"]);
+    approve(&server, 2).await;
+
+    // Then the hunk of x.txt is the same, so alice made the last push that changed the diff
+    // and the approval of bob counts
+    assert_eq!(topic_decision(&alice).await, json!("APPROVED"));
+}
+
+#[tokio::test]
 async fn a_push_that_moves_an_edit_to_an_identical_block_makes_a_new_last_pusher() {
     // Given a main that needs one approval of the last push, x.txt on main with one block of
     // lines twice, and alice's pull request from topic that edits the first block
@@ -1197,6 +1238,10 @@ async fn a_reopen_after_a_base_force_push_and_a_push_of_the_same_tree_needs_a_fr
 }
 
 fn commit_keeping_tree(server: &TestServer, sender: i64, branch: &str, parents: &[&str]) {
+    commit_tree_of(server, sender, branch, branch, parents);
+}
+
+fn commit_tree_of(server: &TestServer, sender: i64, branch: &str, source: &str, parents: &[&str]) {
     let services = server.server.services();
     let git = &services.git;
     let name = format!("refs/heads/{branch}");
@@ -1204,8 +1249,9 @@ fn commit_keeping_tree(server: &TestServer, sender: i64, branch: &str, parents: 
         .store
         .update(|tx| {
             let head = git.resolve_ref(tx, PUBLIC_REPO_ID, &name)?;
-            let ObjectData::Commit(commit) = git.object(tx, PUBLIC_REPO_ID, head)?.data else {
-                panic!("{branch} is no commit");
+            let from = git.resolve_ref(tx, PUBLIC_REPO_ID, &format!("refs/heads/{source}"))?;
+            let ObjectData::Commit(commit) = git.object(tx, PUBLIC_REPO_ID, from)?.data else {
+                panic!("{source} is no commit");
             };
             let parents = parents
                 .iter()
