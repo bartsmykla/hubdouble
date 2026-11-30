@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hubdouble_admin::ruleset_repository;
@@ -745,41 +745,10 @@ pub fn same_changes(a: &[FileDiff], b: &[FileDiff]) -> bool {
         })
 }
 
-/// Whether every line that `new` adds or removes, file by file, is a line that `old` adds or
-/// removes, so that `new` brings no change that `old` did not show.
-#[must_use]
-pub fn adds_no_change(new: &[FileDiff], old: &[FileDiff]) -> bool {
-    new.iter().all(|file| {
-        old.iter()
-            .find(|seen| seen.path == file.path)
-            .is_some_and(|seen| match (&file.patch, &seen.patch) {
-                (Some(p), Some(q)) => {
-                    let mut shown: HashMap<&str, usize> = HashMap::new();
-                    for line in changed(q) {
-                        *shown.entry(line).or_default() += 1;
-                    }
-                    changed(p).all(|line| match shown.get_mut(line) {
-                        Some(n) if *n > 0 => {
-                            *n -= 1;
-                            true
-                        }
-                        _ => false,
-                    })
-                }
-                (None, None) => file.blob == seen.blob && file.status == seen.status,
-                _ => false,
-            })
-    })
-}
-
 fn hunks(patch: &str) -> impl Iterator<Item = &str> {
     patch
         .lines()
         .map(|line| if line.starts_with("@@") { "@@" } else { line })
-}
-
-fn changed(patch: &str) -> impl Iterator<Item = &str> {
-    patch.lines().filter(|line| line.starts_with(['+', '-']))
 }
 
 pub(crate) struct Guard<'a> {

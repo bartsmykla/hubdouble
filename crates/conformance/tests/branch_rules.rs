@@ -1179,6 +1179,30 @@ async fn a_base_that_takes_a_change_which_the_head_reverts_dismisses_approvals()
 }
 
 #[tokio::test]
+async fn a_base_that_takes_a_mode_change_which_the_head_reverts_dismisses_approvals() {
+    // Given a rule that dismisses stale approvals, and bob's approval of a pull request from
+    // topic, whose later commits make main.txt executable and then edit it as a plain file
+    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    let alice = client(&server, ALICE_TOKEN);
+    topic_pull(&server).await;
+    let executable = FileChange::Write {
+        path: "main.txt".into(),
+        data: Arc::from(&b"change\n"[..]),
+        mode: EntryMode::Executable,
+    };
+    let made_executable = commit_changes(&server, ALICE_ID, "topic", &[executable]);
+    commit_changes(&server, ALICE_ID, "topic", &[write("main.txt", "edited\n")]);
+    approve(&server, 2).await;
+
+    // When main moves to the commit that makes main.txt executable, so the merge base moves
+    // forward with the head tree kept, and the diff keeps the edit but now also drops the mode
+    force_branch(&server, "main", made_executable);
+
+    // Then the mode change is a change that bob did not see, and the approval is dismissed
+    assert_eq!(review_states(&alice, 2).await, [json!("DISMISSED")]);
+}
+
+#[tokio::test]
 async fn a_reopen_after_a_merge_that_takes_out_new_base_changes_makes_its_pusher_the_last_pusher() {
     // Given a rule on every branch that needs one approval of the last push and keeps stale
     // approvals, and a pull request from topic, which bob approved and alice then closed

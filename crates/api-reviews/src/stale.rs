@@ -1,4 +1,4 @@
-use hubdouble_api_gitdata::branch_rules::{self, adds_no_change, diff_state, flag};
+use hubdouble_api_gitdata::branch_rules::{self, diff_state, flag};
 use hubdouble_api_pulls::{StateKind, diff_base, merge_base_changed, review_dismissed};
 use hubdouble_git::{Git, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, Pull, Review, ReviewState, Rule};
@@ -132,9 +132,22 @@ fn merge_base_advanced_without_change(
     let (Some(old), Some(new)) = (before.merge_base, after.merge_base) else {
         return Ok(false);
     };
-    Ok(git.compare(tx, repo, old, new)?.behind_by == 0
-        && git.is_ancestor(tx, repo, new, old_head)?
-        && adds_no_change(&after.files, &before.files))
+    if git.compare(tx, repo, old, new)?.behind_by != 0
+        || !git.is_ancestor(tx, repo, new, old_head)?
+    {
+        return Ok(false);
+    }
+    let advanced = git.commit_files(tx, repo, Some(old), new)?;
+    let touched = |path: &str| {
+        advanced
+            .iter()
+            .any(|f| f.path == path || f.previous_path.as_deref() == Some(path))
+    };
+    Ok(after.files.iter().all(|file| {
+        !touched(&file.path)
+            && file.previous_path.as_deref().is_none_or(|p| !touched(p))
+            && before.files.contains(file)
+    }))
 }
 
 fn dismiss_stale(
