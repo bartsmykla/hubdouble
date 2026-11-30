@@ -969,14 +969,7 @@ async fn a_merge_of_a_base_that_renames_a_shown_file_leaves_the_last_pusher() {
     assert_eq!(topic_decision(&alice).await, json!("APPROVED"));
 }
 
-#[tokio::test]
-async fn a_merge_of_a_base_that_renames_a_twin_of_a_renamed_file_to_the_same_path_leaves_the_last_pusher()
- {
-    // Given a main that needs one approval of the last push, a.txt and b.txt with the same text
-    // on main, and alice's pull request from topic that renames a.txt to c.txt and edits b.txt
-    let rules = on_main(&json!([reviews_rule(1, false, true)]));
-    let server = server_with_pull(&[rules, computed_at_once()]).await;
-    let alice = client(&server, ALICE_TOKEN);
+async fn twin_renames(server: &TestServer, alice: &GoGithub) {
     let lines = "a\nb\nc\n";
     let to_c = |from: &str, edited: &str, text: &str| {
         [
@@ -988,40 +981,98 @@ async fn a_merge_of_a_base_that_renames_a_twin_of_a_renamed_file_to_the_same_pat
         ]
     };
     commit_changes(
-        &server,
+        server,
         ALICE_ID,
         "main",
         &[write("a.txt", lines), write("b.txt", lines)],
     );
-    branch_at(&server, "topic", branch_tip(&alice, "main").await);
+    branch_at(server, "topic", branch_tip(alice, "main").await);
     commit_changes(
-        &server,
+        server,
         ALICE_ID,
         "topic",
         &to_c("a.txt", "b.txt", &lines.replace('c', "C")),
     );
-    open_topic_pull(&alice).await;
-
-    // When main renames b.txt to c.txt and edits a.txt, bob merges main into topic, which keeps
-    // the rename of topic with the edit of main as git does, and bob approves
+    open_topic_pull(alice).await;
     commit_changes(
-        &server,
+        server,
         ALICE_ID,
         "main",
         &to_c("b.txt", "a.txt", &lines.replace('a', "A")),
     );
-    let merged = client(&server, BOB_TOKEN)
+}
+
+async fn merge_into(client: &GoGithub, base: &str, head: &str) -> Value {
+    let merged = client
         .post(
             &format!("{REPO}/merges"),
-            &json!({"base": "topic", "head": "main"}),
+            &json!({"base": base, "head": head}),
         )
         .await;
     assert_eq!(merged.status, StatusCode::CREATED, "{}", merged.json());
+    merged.json()
+}
+
+#[tokio::test]
+async fn a_merge_of_a_base_that_renames_a_twin_of_a_renamed_file_to_the_same_path_leaves_the_last_pusher()
+ {
+    // Given a main that needs one approval of the last push, a.txt and b.txt with the same text
+    // on main, alice's pull request from topic that renames a.txt to c.txt and edits b.txt, and
+    // a main that then renames b.txt to c.txt and edits a.txt
+    let rules = on_main(&json!([reviews_rule(1, false, true)]));
+    let server = server_with_pull(&[rules, computed_at_once()]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    twin_renames(&server, &alice).await;
+
+    // When bob merges main into topic, which keeps the rename of topic with the edit of main as
+    // git does, and bob approves
+    merge_into(&client(&server, BOB_TOKEN), "topic", "main").await;
     approve(&server, 2).await;
 
     // Then the merge resolved nothing, so alice made the last push and the approval of bob
     // counts
     assert_eq!(topic_decision(&alice).await, json!("APPROVED"));
+}
+
+#[tokio::test]
+async fn a_merge_of_the_base_with_the_tree_of_the_other_merge_order_makes_a_new_last_pusher() {
+    // Given the twin renames of topic and main, where git's merge with topic first keeps the
+    // rename of topic and the merge with main first keeps the rename of main
+    let rules = on_main(&json!([reviews_rule(1, false, true)]));
+    let server = server_with_pull(&[rules, computed_at_once()]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let bob = client(&server, BOB_TOKEN);
+    twin_renames(&server, &alice).await;
+    let (topic, main) = (tip(&alice, "topic").await, tip(&alice, "main").await);
+    branch_at(&server, "topic-first", branch_tip(&alice, "topic").await);
+    branch_at(&server, "main-first", branch_tip(&alice, "main").await);
+    let topic_first = merge_into(&bob, "topic-first", "main").await;
+    let main_first = merge_into(&bob, "main-first", "topic").await;
+    let tree = &main_first["commit"]["tree"]["sha"];
+    assert_ne!(&topic_first["commit"]["tree"]["sha"], tree);
+
+    // When bob pushes to topic a merge with topic as its first parent and main as its second,
+    // whose tree is the merge with main first, and bob approves
+    let commit = bob
+        .post(
+            &format!("{REPO}/git/commits"),
+            &json!({"message": "merge main", "tree": tree, "parents": [topic, main]}),
+        )
+        .await;
+    assert_eq!(commit.status, StatusCode::CREATED, "{}", commit.json());
+    let pushed = bob
+        .call_json(
+            Method::PATCH,
+            &format!("{REPO}/git/refs/heads/topic"),
+            &json!({"sha": commit.json()["sha"]}),
+        )
+        .await;
+    assert_eq!(pushed.status, StatusCode::OK, "{}", pushed.json());
+    approve(&server, 2).await;
+
+    // Then the merge changed what git's merge of its parents gives, so bob made the last push
+    // and the approval of bob does not count
+    assert_eq!(topic_decision(&alice).await, json!("REVIEW_REQUIRED"));
 }
 
 #[tokio::test]
