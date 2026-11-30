@@ -24,9 +24,10 @@ pub use checks::{
     CheckOutput, CheckRun, CheckSuite, CheckSuiteRef, CommitPerson, SimpleCommit, Status,
 };
 pub use issue::{
-    Href, Issue, IssueComment, IssuePullLinks, Label, PullBranch, PullLinks, PullRequest,
-    PullRequestMinimal, PullRequestMinimalRef, PullRequestMinimalRepo, PullRequestSimple, Reaction,
-    ReactionRollup, Review, ReviewComment, ReviewCommentLinks, ReviewLinks,
+    Href, Issue, IssueComment, IssueDependenciesSummary, IssuePullLinks, Label, PullBranch,
+    PullLinks, PullRequest, PullRequestMinimal, PullRequestMinimalRef, PullRequestMinimalRepo,
+    PullRequestSimple, Reaction, ReactionRollup, Review, ReviewComment, ReviewCommentLinks,
+    ReviewLinks, SubIssuesSummary,
 };
 pub use release::{Release, ReleaseAsset};
 pub use repo::{RepoPermissions, RepoUrls, Repository};

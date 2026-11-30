@@ -97,6 +97,7 @@ async fn start() -> TestServer {
                       "permissions": {"pull_requests": "write", "metadata": "read"}}),
         )
         .register(hubdouble_api_issues::register)
+        .register(hubdouble_api_search::register)
         .register(standins::query_repository)
         .register(stand_ins)
         .start()
@@ -551,6 +552,65 @@ async fn a_writer_labels_a_new_issue_and_a_reader_gets_the_labels_dropped() {
     assert_eq!(octokit(labeled[1])["label"]["name"], json!("agent"));
     let assigned = of(&all, "issues", "assigned");
     assert_eq!(octokit(assigned[0])["assignee"]["login"], json!(ALICE));
+}
+
+#[tokio::test]
+async fn an_issue_and_a_pull_request_carry_the_issue_fields_that_live_github_sends() {
+    // Given an issue and a pull request in acme/public
+    let server = start().await;
+    let alice = as_alice(&server);
+    let issue = open_issue(&alice, &json!({"title": "fields"})).await["number"].clone();
+    let pull = json!(pull_request(&server, "fields too", "b", IssueState::Open));
+
+    // When REST reads them one by one, in the list and in search, and a webhook carries one
+    let mut seen = Vec::new();
+    for number in [&issue, &pull] {
+        let one = alice.get(&format!("{REPO}/issues/{number}")).await;
+        seen.push((format!("get {number}"), valid("issues/get", &one)));
+    }
+    let listed = alice.get(&format!("{REPO}/issues?state=all")).await;
+    let found = alice.get("search/issues?q=repo:acme/public+fields").await;
+    for (what, list) in [
+        ("list", valid("issues/list-for-repo", &listed)),
+        (
+            "search",
+            valid("search/issues-and-pull-requests", &found)["items"].clone(),
+        ),
+    ] {
+        for item in list.as_array().unwrap_or_else(|| panic!("{what}: {list}")) {
+            seen.push((format!("{what} {}", item["number"]), item.clone()));
+        }
+    }
+    let all = deliveries(&server).await;
+    let opened = of(&all, "issues", "opened");
+    seen.push(("webhook".to_owned(), octokit(opened[0])["issue"].clone()));
+
+    // Then each carries no type and no field values, and only an issue carries the empty
+    // sub-issue and dependency summaries and no pinned comment, as live octocat/Hello-World
+    // answers and GH Archive payloads show
+    assert_eq!(seen.len(), 7, "{seen:?}");
+    for (what, item) in seen {
+        let is_issue = item["number"] == issue;
+        assert_eq!(item["type"], Value::Null, "{what}");
+        assert_eq!(item["issue_field_values"], json!([]), "{what}");
+        let issue_only = [
+            (
+                "sub_issues_summary",
+                json!({"total": 0, "completed": 0, "percent_completed": 0}),
+            ),
+            (
+                "issue_dependencies_summary",
+                json!({"blocked_by": 0, "total_blocked_by": 0, "blocking": 0, "total_blocking": 0}),
+            ),
+            ("pinned_comment", Value::Null),
+        ];
+        let fields = item.as_object().unwrap();
+        for (key, value) in issue_only {
+            let want = is_issue.then_some(&value);
+            assert_eq!(fields.get(key), want, "{what} {key}");
+        }
+        assert!(fields.contains_key("type"), "{what}");
+    }
 }
 
 #[tokio::test]
