@@ -251,6 +251,7 @@ fn from_commits(
         let mut named: Vec<Arc<Issue>> = references(message.0, message.1)
             .filter_map(|(qualifier, number)| named_issue(tx, source, qualifier, number))
             .filter(|i| !closed.contains(&i.id))
+            .filter(|i| writable(tx, i.repo_id))
             .filter(|i| i.repo_id == source || can_read(tx, sender, i.repo_id))
             .cloned()
             .collect();
@@ -302,10 +303,14 @@ fn close_from(
     Ok(Some(issues.iter().map(|i| i.id).collect()))
 }
 
-fn can_push(tx: &Tx, sender: i64, repo_id: i64) -> bool {
+fn writable(tx: &Tx, repo_id: i64) -> bool {
     tx.table::<Repos>()
         .get(repo_id)
         .is_some_and(|r| !r.archived)
+}
+
+fn can_push(tx: &Tx, sender: i64, repo_id: i64) -> bool {
+    writable(tx, repo_id)
         && reaches(
             tx,
             sender,
