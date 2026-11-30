@@ -233,7 +233,7 @@ impl Anchor {
             start_side: self.start_side,
             position: self.position,
             subject_type,
-            hunk: patch.to_owned(),
+            hunk: String::new(),
         };
         if subject_type == SubjectType::File {
             if placement.line.is_some()
@@ -267,8 +267,23 @@ impl Anchor {
             }
             placement.start_side = Some(side);
         }
+        if let Some(position) = placement.position {
+            hunk_through(patch, position).clone_into(&mut placement.hunk);
+        }
         Ok(placement)
     }
+}
+
+fn hunk_through(patch: &str, position: i64) -> &str {
+    let (mut header, mut end) = (0, 0);
+    for (_, row) in (0..=position).zip(patch.split_inclusive('\n')) {
+        if row.starts_with("@@ ") {
+            header = end;
+        }
+        end += row.len();
+    }
+    let hunk = &patch[header..end];
+    hunk.strip_suffix('\n').unwrap_or(hunk)
 }
 
 pub(crate) fn pull_head(name: &str) -> Option<i64> {

@@ -563,6 +563,49 @@ async fn a_position_comment_without_a_side_skips_a_first_entry_without_the_posit
 }
 
 #[tokio::test]
+async fn a_review_comment_keeps_its_hunk_from_the_header_through_the_commented_row() {
+    // Given a pull request that changes lines 2 and 15 of a file of 20 numbered lines, so the
+    // patch of the file has two hunks
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .register(hubdouble_api_reviews::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    let before: Vec<String> = (1..=20).map(|n| n.to_string()).collect();
+    let mut after = before.clone();
+    after[1] = "two".to_owned();
+    after[14] = "fifteen".to_owned();
+    let file = |rows: &[String]| json!([{"path": "f", "mode": "100644", "type": "blob", "content": rows.join("\n") + "\n"}]);
+    let head = pull_between(&client, &file(&before), &file(&after)).await;
+    // When line 16 is commented on, the comment gets a reply and the file is commented on
+    let comments = format!("{NUM}/comments");
+    let line = json!({"body": "here", "commit_id": head, "path": "f", "line": 16, "side": "RIGHT"});
+    let line = client.post(&comments, &line).await;
+    let line = checked("pulls/create-review-comment", StatusCode::CREATED, &line);
+    let reply = client
+        .post(
+            &format!("{comments}/{}/replies", line["id"]),
+            &json!({"body": "yes"}),
+        )
+        .await;
+    let file = json!({"body": "all", "commit_id": head, "path": "f", "subject_type": "file"});
+    let file = client.post(&comments, &file).await;
+    // Then the comment and its reply keep the second hunk from its header through line 16
+    // with no newline at the end, as GitHub's diff_hunk, and the file comment keeps none
+    let hunk = "@@ -12,7 +12,7 @@\n 12\n 13\n 14\n-15\n+fifteen\n 16";
+    assert_eq!(line["diff_hunk"], hunk);
+    let reply = checked(
+        "pulls/create-reply-for-review-comment",
+        StatusCode::CREATED,
+        &reply,
+    );
+    assert_eq!(reply["diff_hunk"], hunk);
+    let file = checked("pulls/create-review-comment", StatusCode::CREATED, &file);
+    assert_eq!(file["diff_hunk"], "");
+}
+
+#[tokio::test]
 async fn a_change_of_entry_type_counts_its_path_once_as_a_changed_file() {
     // Given a pull request that makes the file link a symlink
     let server = fixture()
