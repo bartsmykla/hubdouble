@@ -798,6 +798,69 @@ async fn a_push_that_keeps_the_diff_before_the_last_push_rule_leaves_the_last_pu
     );
 }
 
+async fn thread_on_the_first_commit_of_topic(server: &TestServer) -> ObjectId {
+    let alice = client(server, ALICE_TOKEN);
+    let bob = client(server, BOB_TOKEN);
+    topic_pull(server).await;
+    let first = branch_tip(&alice, "topic").await;
+    commit(server, ALICE_ID, "topic", Some("more.txt"));
+    let comment = json!({"body": "here", "commit_id": tip(&alice, "topic").await,
+                         "path": "topic.txt", "line": 1, "side": "RIGHT"});
+    let made = bob
+        .post(&format!("{REPO}/pulls/2/comments"), &comment)
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.json());
+    first
+}
+
+#[tokio::test]
+async fn a_base_push_that_takes_in_the_line_of_a_thread_outdates_it() {
+    // Given a pull request from topic two commits past main, and bob's thread on topic.txt,
+    // which the first commit of topic adds
+    let server = server_with_pull(&[]).await;
+    let first = thread_on_the_first_commit_of_topic(&server).await;
+
+    // When main moves to the first commit of topic, so topic.txt leaves the changes
+    force_branch(&server, "main", first);
+
+    // Then the thread is outdated, as GitHub's docs on a base change say a comment is outdated
+    // when its line is no longer part of the changes
+    topic_thread_is_outdated(&client(&server, ALICE_TOKEN)).await;
+}
+
+#[tokio::test]
+async fn a_base_change_that_takes_in_the_line_of_a_thread_outdates_it() {
+    // Given a pull request from topic two commits past main, bob's thread on topic.txt, which
+    // the first commit of topic adds, and a branch at that first commit
+    let server = server_with_pull(&[]).await;
+    let first = thread_on_the_first_commit_of_topic(&server).await;
+    branch_at(&server, "first", first);
+
+    // When alice moves the base to that branch, so topic.txt leaves the changes
+    set_topic_pull(&client(&server, ALICE_TOKEN), &json!({"base": "first"})).await;
+
+    // Then the thread is outdated, as for a base push
+    topic_thread_is_outdated(&client(&server, ALICE_TOKEN)).await;
+}
+
+async fn topic_thread_is_outdated(alice: &GoGithub) {
+    let comments = alice.get(&format!("{REPO}/pulls/2/comments")).await.json();
+    assert_eq!(comments[0]["line"], Value::Null, "{comments}");
+    assert_eq!(comments[0]["position"], Value::Null, "{comments}");
+    let threads = Graphql::new(alice.clone())
+        .query(
+            "query { repository(owner: \"acme\", name: \"public\") { pullRequest(number: 2) {
+               reviewThreads(first: 10) { nodes { isOutdated line } } } } }",
+            &json!({}),
+        )
+        .await
+        .json();
+    assert_eq!(
+        threads["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"],
+        json!([{"isOutdated": true, "line": null}])
+    );
+}
+
 #[tokio::test]
 async fn a_reopen_after_main_takes_a_commit_of_topic_and_a_push_of_the_same_tree_keeps_approvals() {
     // Given a rule that dismisses stale approvals, and a pull request from topic two commits

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use hubdouble_api_pulls::diff_base;
 use hubdouble_git::{FileDiff, FileStatus, Git, ObjectId, RefChange};
 use hubdouble_model::{ApiError, FieldError, Issue, IssueState, ReviewThread, Side, SubjectType};
@@ -232,33 +234,59 @@ pub(crate) fn pull_head(name: &str) -> Option<i64> {
 }
 
 pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), ApiError> {
-    let (Some(old), Some(new), Some(number)) = (change.old, change.new, pull_head(&change.name))
-    else {
+    let Some(new) = change.new else {
         return Ok(());
     };
-    if old == new {
+    if let Some(branch) = change.name.strip_prefix("refs/heads/") {
+        let on_base: Vec<Arc<Issue>> = tx
+            .table::<Issues>()
+            .in_repo(change.repo_id)
+            .filter(|issue| {
+                issue
+                    .pull
+                    .as_ref()
+                    .is_some_and(|p| p.base.ref_name == branch)
+            })
+            .cloned()
+            .collect();
+        for issue in on_base {
+            let threads = followed(tx, &issue);
+            if threads.is_empty() {
+                continue;
+            }
+            let head = pull_fields(&issue)?.head.sha.parse()?;
+            move_threads(tx, git, &issue, &threads, (head, head), false)?;
+        }
         return Ok(());
     }
+    let (Some(old), Some(number)) = (change.old, pull_head(&change.name)) else {
+        return Ok(());
+    };
     let Some(issue) = tx
         .table::<Issues>()
         .by_number(change.repo_id, number)
-        .filter(|i| i.state == IssueState::Open)
-        .filter(|i| {
-            tx.table::<Repos>()
-                .get(i.repo_id)
-                .is_some_and(|r| !r.archived)
-        })
-        .map(|i| i.id)
+        .cloned()
     else {
         return Ok(());
     };
-    let threads: Vec<_> = tx
-        .table::<ReviewThreads>()
-        .children(issue)
+    let threads = followed(tx, &issue);
+    move_threads(tx, git, &issue, &threads, (old, new), change.forced)
+}
+
+fn followed(tx: &Tx, issue: &Issue) -> Vec<ReviewThread> {
+    let open = issue.state == IssueState::Open
+        && tx
+            .table::<Repos>()
+            .get(issue.repo_id)
+            .is_some_and(|r| !r.archived);
+    if !open {
+        return Vec::new();
+    }
+    tx.table::<ReviewThreads>()
+        .children(issue.id)
         .filter(|thread| follows_head(thread))
         .map(|thread| ReviewThread::clone(thread))
-        .collect();
-    move_threads(tx, git, change.repo_id, &threads, (old, new), change.forced)
+        .collect()
 }
 
 fn follows_head(thread: &ReviewThread) -> bool {
@@ -282,7 +310,7 @@ pub(crate) fn follow_head(
     move_threads(
         tx,
         git,
-        issue.repo_id,
+        issue,
         std::slice::from_ref(thread),
         (at, head),
         forced,
@@ -292,7 +320,7 @@ pub(crate) fn follow_head(
 fn move_threads(
     tx: &mut TxMut<'_>,
     git: &Git,
-    repo: i64,
+    issue: &Issue,
     threads: &[ReviewThread],
     (old, new): (ObjectId, ObjectId),
     forced: bool,
@@ -300,16 +328,49 @@ fn move_threads(
     if threads.is_empty() {
         return Ok(());
     }
+    let shown = files(tx, git, issue, new)?;
+    let changed = if old == new {
+        Vec::new()
+    } else {
+        git.commit_files(tx, issue.repo_id, Some(old), new)?
+    };
     let new_sha = new.to_string();
-    let changed = git.commit_files(tx, repo, Some(old), new)?;
     for thread in threads {
-        if let Some(file) = changed.iter().find(|file| {
+        let file = changed.iter().find(|file| {
             file.path == thread.path || file.previous_path.as_ref() == Some(&thread.path)
-        }) {
-            update_thread(tx, thread, &new_sha, file, forced)?;
+        });
+        let mut updated = file.map_or_else(|| thread.clone(), |file| moved(thread, file, forced));
+        if !updated.is_outdated && !shows(&shown, &updated) {
+            outdate(&mut updated);
+        }
+        if file.is_some() || updated != *thread {
+            save(tx, thread, &updated, file.map(|_| new_sha.as_str()))?;
         }
     }
     Ok(())
+}
+
+fn shows(files: &[FileDiff], thread: &ReviewThread) -> bool {
+    let has = |side: Side, line: i64| {
+        files
+            .iter()
+            .filter(|file| file.path == thread.path)
+            .any(|file| {
+                file.patch.as_deref().is_none_or(|patch| {
+                    lines(patch).any(|entry| entry.side == side && entry.line == line)
+                })
+            })
+    };
+    thread.line.is_some_and(|line| has(thread.diff_side, line))
+        && thread
+            .start_line
+            .is_none_or(|start| has(thread.start_diff_side.unwrap_or(thread.diff_side), start))
+}
+
+fn outdate(thread: &mut ReviewThread) {
+    thread.is_outdated = true;
+    thread.line = None;
+    thread.start_line = None;
 }
 
 fn mapped_line(patch: &str, line: i64) -> Option<i64> {
@@ -340,13 +401,7 @@ fn mapped_line(patch: &str, line: i64) -> Option<i64> {
     Some(line + new - old)
 }
 
-fn update_thread(
-    tx: &mut TxMut<'_>,
-    thread: &ReviewThread,
-    sha: &str,
-    file: &FileDiff,
-    forced: bool,
-) -> Result<(), ApiError> {
+fn moved(thread: &ReviewThread, file: &FileDiff, forced: bool) -> ReviewThread {
     let patch = file.patch.as_deref();
     let map = |line: i64| patch.map_or(Some(line), |patch| mapped_line(patch, line));
     let mut updated = thread.clone();
@@ -359,13 +414,19 @@ fn update_thread(
             updated.start_line = thread.start_line.and_then(map);
         }
     }
-    updated.is_outdated =
-        updated.line.is_none() || (updated.start_line.is_none() && thread.start_line.is_some());
-    if updated.is_outdated {
-        updated.line = None;
-        updated.start_line = None;
+    if updated.line.is_none() || (updated.start_line.is_none() && thread.start_line.is_some()) {
+        outdate(&mut updated);
     }
-    if updated != *thread {
+    updated
+}
+
+fn save(
+    tx: &mut TxMut<'_>,
+    thread: &ReviewThread,
+    updated: &ReviewThread,
+    sha: Option<&str>,
+) -> Result<(), ApiError> {
+    if updated != thread {
         tx.table_mut::<ReviewThreads>()
             .replace(updated.clone())
             .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -382,7 +443,9 @@ fn update_thread(
         comment.line = updated.line;
         comment.start_line = updated.start_line;
         comment.position = None;
-        sha.clone_into(&mut comment.commit_id);
+        if let Some(sha) = sha {
+            sha.clone_into(&mut comment.commit_id);
+        }
         tx.table_mut::<ReviewComments>()
             .replace(comment)
             .map_err(|e| ApiError::internal(e.to_string()))?;
