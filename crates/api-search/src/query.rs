@@ -719,11 +719,12 @@ impl<'q> Parser<'q> {
             let by_is = key.eq_ignore_ascii_case("is");
             let state = matches!(v, Is::Open | Is::Closed);
             match (state, by_is, negated) {
-                (true, true, _) => self.slots.is_state = Some(v),
-                (true, false, false) => self.slots.states.push(v),
                 (true, false, true) => self.slots.not_states.push(v),
-                (false, true, _) => self.slots.is_kind = Some(v),
-                (false, false, _) => self.slots.type_kind = Some(v),
+                (_, _, true) => {}
+                (true, true, false) => self.slots.is_state = Some(v),
+                (true, false, false) => self.slots.states.push(v),
+                (false, true, false) => self.slots.is_kind = Some(v),
+                (false, false, false) => self.slots.type_kind = Some(v),
             }
             return true;
         }
