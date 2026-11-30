@@ -172,6 +172,11 @@ fn refused(refusal: Refusal<'_>) -> ApiError {
         Refusal::NotNumeric(value) => {
             format!("\"{value}\" is not a numeric value - please provide an integer value")
         }
+        Refusal::Reversed(low, high) => {
+            format!(
+                "the lower bound of the range ({low} .. {high}) is greater than the upper bound"
+            )
+        }
         Refusal::NotDate(value) => format!(
             "\"{value}\" is not a recognized date/time format. Please provide an ISO 8601 \
              date/time value, such as YYYY-MM-DD."

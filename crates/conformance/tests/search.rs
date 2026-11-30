@@ -1075,8 +1075,8 @@ async fn rest_search_reads_times_zones_and_ranges_as_github_does() {
     let between = titles("created:2026-01-01T00:00:02..2026-01-01T00:00:04").await;
 
     // Then its ends swap, as live created:2011-05-10..2011-05-09 found the issue of
-    // 2011-05-09, but ends that start at the same time keep their order, as live
-    // created:2011-05-09T19..2011-05-09T19:00 did not find the issue of 19:10
+    // 2011-05-09, and of ends that start together the wider comes first, as live
+    // created:2011-05-09T19..2011-05-09T19:00 and its reverse missed the issue of 19:10
     assert!(!between.is_empty() && between != later, "{between:?}");
     assert_ne!(titles("updated:2026-01-01T00").await, Vec::<String>::new());
     for (reversed, same) in [
@@ -1117,13 +1117,13 @@ async fn rest_search_reads_times_zones_and_ranges_as_github_does() {
         "created:2026-01-01T00.5",
         "created:2026-01-01T00.Z",
         "created:2026-01-01T00:00.5%2B01:00",
+        "created:2026-01-01T00:00.55z",
     ] {
         // When the time has a form that GitHub's validation lets through but its search
         // cannot read: hour 24, a fraction without digits, past nanoseconds or after the
-        // hour or minute, another zone, a range with an empty end, a range of three dates,
-        // or a day with text around it or without its dashes
-        // Then the search finds nothing, also when negated, as live GitHub answered 200 with
-        // no results
+        // hour or minute other than one digit and Z, another zone, an empty range end, a
+        // range of three dates, or a day with text around it or without its dashes
+        // Then the search finds nothing, also when negated, as live answers had no results
         assert_eq!(titles(time).await, Vec::<String>::new(), "{time}");
     }
 }
@@ -1259,10 +1259,9 @@ async fn rest_search_refuses_bad_qualifier_values_as_github_does() {
         // case t or an hour, minute or second out of range, or a day alone has a zone or
         // slashes, a date range has an empty end and no full day at the other (a year alone
         // may start it), the first ends of a range of three are no full days, a fraction
-        // after the hour or minute ends in Z, a year is outside 1970 to 2970, or a count
-        // range has its ends in
-        // the wrong order, as live searches of octocat/Hello-World did, status: or linked:
-        // has a bad value, author: is *, or
+        // of one digit after the hour or minute ends in Z, a year is outside 1970 to 2970,
+        // or a count range has its ends in the wrong order, as live searches of
+        // octocat/Hello-World did, status: or linked: has a bad value, author: is *, or
         // the only named repository does not exist, also when a -repo: drops it or the page
         // is past the first thousand results
         let answer = rest(

@@ -208,6 +208,7 @@ pub(crate) struct Query<'q> {
 pub(crate) enum Refusal<'q> {
     OnlyOperators,
     NotNumeric(&'q str),
+    Reversed(&'q str, &'q str),
     NotDate(&'q str),
     Year(i64, &'q str),
     Status,
@@ -520,7 +521,7 @@ fn shape(text: &str) -> Option<Moment> {
         rest = &after[count..];
     } else if let Some(after) = rest.strip_prefix('.') {
         let count = after.bytes().take_while(u8::is_ascii_digit).count();
-        if count > 0 && matches!(&after[count..], "Z" | "z") {
+        if count == 1 && matches!(&after[count..], "Z" | "z") {
             return None;
         }
     }
@@ -602,7 +603,8 @@ fn date(value: &str) -> Option<Bounds<Timestamp>> {
         |t| t.plus_seconds(1),
         |t| t.plus_seconds(-1),
         |a, b| {
-            Some(if instant(a) > instant(b) {
+            let wide_first = |(low, high)| (instant((low, high)), std::cmp::Reverse(high));
+            Some(if wide_first(a) > wide_first(b) {
                 (b, a)
             } else {
                 (a, b)
@@ -898,6 +900,12 @@ impl<'q> Parser<'q> {
                 }
                 "archived" | "no" => return true,
                 "comments" | "reactions" | "interactions" => {
+                    if let Some((low, high)) = value.split_once("..")
+                        && let (Ok(a), Ok(b)) = (low.parse::<i64>(), high.parse::<i64>())
+                        && a > b
+                    {
+                        return self.refuse(Refusal::Reversed(low, high));
+                    }
                     let side = bad_side(value, |v| v.parse::<i64>().is_ok());
                     let side = side.unwrap_or_else(|| without_operator(value));
                     return self.refuse(Refusal::NotNumeric(side));
@@ -1266,6 +1274,12 @@ mod tests {
             ("2026-01-01t00:00:00", Some(NotDate("2026-01-01t00:00:00"))),
             ("x2011-05-10..2011-05-11", None),
             ("2011-05-09..x2011-05-11", None),
+            ("2011-05-09T19.5Z", Some(NotDate("2011-05-09T19.5Z"))),
+            ("2011-05-09T19:10.5Z", Some(NotDate("2011-05-09T19:10.5Z"))),
+            ("2011-05-09T19.55Z", None),
+            ("2011-05-09T19.55z", None),
+            ("2011-05-09T19:10.55Z", None),
+            ("2011-05-09T19.123456789Z", None),
         ] {
             // Given a created: value that is no usable date or range
             let text = format!("created:{value}");
@@ -1279,6 +1293,44 @@ mod tests {
             if refusal.is_none() {
                 assert_eq!(q.groups, [Node::Any(Vec::new())], "{value}");
             }
+        }
+    }
+
+    #[test]
+    fn a_count_range_with_its_ends_in_the_wrong_order_names_both_ends_as_live_github_does() {
+        use Refusal::{NotNumeric, Reversed};
+        for (text, refusal) in [
+            ("comments:1..0", Reversed("1", "0")),
+            ("comments:05..2", Reversed("05", "2")),
+            ("reactions:3..-1", Reversed("3", "-1")),
+            ("comments:>2..1", NotNumeric("2..1")),
+            ("interactions:2..x", NotNumeric("x")),
+        ] {
+            // When REST search parses a count range that is out of order or no number
+            let q = Query::parse_rest(text);
+
+            // Then it gets the refusal that live searches of octocat/Hello-World gave
+            assert_eq!(q.refusal, Some(refusal), "{text}");
+        }
+    }
+
+    #[test]
+    fn date_ends_that_start_together_cover_the_narrower_end_as_live_github_does() {
+        // Given an hour and its first minute in either order, as live searches for
+        // 2011-05-09T19..2011-05-09T19:00 and its reverse both missed the issue of 19:10
+        for value in [
+            "2011-05-09T19:00..2011-05-09T19",
+            "2011-05-09T19..2011-05-09T19:00",
+        ] {
+            // When the range is read
+            let found = date(value);
+
+            // Then it covers the minute alone
+            assert_eq!(
+                found,
+                date("2011-05-09T19:00:00..2011-05-09T19:00:59"),
+                "{value}"
+            );
         }
     }
 
