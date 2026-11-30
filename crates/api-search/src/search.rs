@@ -115,7 +115,7 @@ pub(crate) fn targets(tx: &Tx, actor: &Actor, q: &Query<'_>) -> Targets {
         .any(&searchable);
     let accounts: Vec<&Arc<Account>> = owners
         .iter()
-        .filter_map(|login| tx.table::<Accounts>().by_login(login))
+        .filter_map(|login| lookup(tx, actor, login))
         .collect();
     let owned = accounts
         .iter()
@@ -127,6 +127,22 @@ pub(crate) fn targets(tx: &Tx, actor: &Actor, q: &Query<'_>) -> Targets {
     }
 }
 
+/// Whether each person qualifier key, such as `author:` or `assignee:`, names at least one
+/// account that exists, with `@me` the signed-in account.
+pub(crate) fn people_known(tx: &Tx, actor: &Actor, q: &Query<'_>) -> bool {
+    let mut keys: Vec<(Person, bool)> = Vec::new();
+    for (_, f) in q.filters() {
+        if let Filter::Person(role, login) = *f {
+            let known = lookup(tx, actor, login).is_some();
+            match keys.iter_mut().find(|(seen, _)| *seen == role) {
+                Some((_, any)) => *any |= known,
+                None => keys.push((role, known)),
+            }
+        }
+    }
+    keys.iter().all(|(_, known)| *known)
+}
+
 pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Issue>> {
     let mut env = Env {
         tx,
@@ -134,7 +150,7 @@ pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Ve
         actor,
         linked: None,
     };
-    let repos = repos(tx, q);
+    let repos = repos(tx, actor, q);
     if uses_links(q) {
         let issues = tx.table::<Issues>();
         let readable = |id: i64, req: &Requirement| {
@@ -186,13 +202,12 @@ pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Ve
     found
 }
 
-fn repos<'t>(tx: &'t Tx, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
-    let accounts = tx.table::<Accounts>();
+fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
     let table = tx.table::<Repos>();
     let owners: Vec<i64> = q
         .owners
         .iter()
-        .filter_map(|login| accounts.by_login(login).map(|a| a.id))
+        .filter_map(|login| lookup(tx, actor, login).map(|a| a.id))
         .collect();
     let mut repos: Vec<&Arc<Repo>> = if q.repos.is_empty() && q.owners.is_empty() {
         table.iter().collect()
@@ -358,11 +373,15 @@ fn is_state(is: Is, repo: &Repo, i: &Issue) -> bool {
 }
 
 fn account<'t>(env: &Env<'t>, login: &str) -> Option<&'t Arc<Account>> {
+    lookup(env.tx, env.actor, login)
+}
+
+fn lookup<'t>(tx: &'t Tx, actor: &Actor, login: &str) -> Option<&'t Arc<Account>> {
     if login.eq_ignore_ascii_case("@me") {
-        let me = env.actor.account()?;
-        return env.tx.table::<Accounts>().get(me.id);
+        let me = actor.account()?;
+        return tx.table::<Accounts>().get(me.id);
     }
-    let accounts = env.tx.table::<Accounts>();
+    let accounts = tx.table::<Accounts>();
     match login.strip_prefix("app/") {
         Some(slug) => accounts.by_login(&format!("{slug}[bot]")),
         None => accounts.by_login(login),

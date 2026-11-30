@@ -638,6 +638,72 @@ async fn rest_search_refuses_a_missing_long_or_overloaded_query_and_a_page_past_
 }
 
 #[tokio::test]
+async fn rest_search_refuses_a_person_qualifier_key_of_only_unknown_users() {
+    // Given the search records
+    let server = server().await;
+    let json = "application/vnd.github+json";
+    for (token, query, status) in [
+        (
+            Some(fixture::ALICE_TOKEN),
+            "repo:acme/public+author:nobody-at-all",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Some(fixture::ALICE_TOKEN),
+            "repo:acme/public+-assignee:nobody-at-all",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Some(fixture::ALICE_TOKEN),
+            "repo:acme/public+author:alice+assignee:nobody-at-all",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Some(fixture::ALICE_TOKEN),
+            "repo:acme/public+author:alice+author:nobody-at-all",
+            StatusCode::OK,
+        ),
+        (
+            Some(fixture::ALICE_TOKEN),
+            "repo:acme/public+(author:nobody-at-all",
+            StatusCode::OK,
+        ),
+        (
+            None,
+            "repo:acme/public+author:@me",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Some(fixture::ALICE_TOKEN),
+            "repo:acme/public+author:@me",
+            StatusCode::OK,
+        ),
+        (None, "user:@me+parser", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            Some(fixture::ALICE_TOKEN),
+            "user:@me+parser",
+            StatusCode::OK,
+        ),
+    ] {
+        // When the query names users by person qualifiers or as the owner
+        let answer = rest(&server, token, &format!("q={query}"), json).await;
+
+        // Then a key whose every login is unknown is refused, one known login of a key is
+        // enough, a word that starts with a parenthesis is text, and @me is the signed-in user,
+        // as live GitHub answered for octocat/Hello-World
+        assert_eq!(answer.status, status, "{query}: {}", answer.json());
+        if status == StatusCode::UNPROCESSABLE_ENTITY {
+            let error = &answer.json()["errors"][0];
+            assert_eq!(
+                (&error["resource"], &error["field"], &error["code"]),
+                (&json!("Search"), &json!("q"), &json!("invalid")),
+                "{query}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_text_search_without_a_sort_puts_title_matches_first() {
     // Given parser in the titles of two records and in the body of a newer one
     let server = server().await;
