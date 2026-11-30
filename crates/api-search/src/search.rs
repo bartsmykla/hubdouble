@@ -477,7 +477,7 @@ fn pull_commits(git: &Git, tx: &Tx, i: &Issue, p: &Pull) -> Vec<String> {
         .collect();
     let (Ok(head), Ok(base)) = (
         p.head.sha.parse::<ObjectId>(),
-        p.base.sha.parse::<ObjectId>(),
+        hubdouble_api_pulls::diff_base(git, tx, i),
     ) else {
         return shas;
     };

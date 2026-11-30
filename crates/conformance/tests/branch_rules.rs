@@ -729,6 +729,7 @@ async fn every_read_of_the_diff_of_an_open_pull_request_follows_a_base_force_pus
     let server = server_with_pull(&[]).await;
     let alice = client(&server, ALICE_TOKEN);
     let older = topic_pull(&server).await;
+    let grown_from = tip(&alice, "main").await;
 
     // When main is force-pushed back before the commit that topic grew from
     force_branch(&server, "main", older);
@@ -762,6 +763,16 @@ async fn every_read_of_the_diff_of_an_open_pull_request_follows_a_base_force_pus
             "{media}: {text}"
         );
     }
+
+    // Then a search for the commit that topic grew from finds the pull request, as that commit
+    // is now one of its commits
+    let found = alice
+        .get(&format!(
+            "search/issues?q={grown_from}+repo:acme/public+is:pr"
+        ))
+        .await
+        .json();
+    assert_eq!(found["total_count"], 1, "{found}");
 }
 
 #[tokio::test]
