@@ -222,7 +222,7 @@ fn toks(text: &str) -> Vec<Tok<'_>> {
     out
 }
 
-fn tokens(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {
         rest = rest.trim_start();

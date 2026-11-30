@@ -8,7 +8,7 @@ use hubdouble_store::{Accounts, IssueComments, Repos, Tx};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::query::{Filter, Is, Query, sort_key};
+use crate::query::{Filter, Is, Query, sort_key, tokens};
 use crate::search::{is_sha, review_comments, run, stem, targets, words};
 
 const OPERATION_DOCS: &str =
@@ -141,12 +141,13 @@ fn check(text: &str) -> Result<(), ApiError> {
     if text.trim().is_empty() {
         return Err(invalid("missing", None, MISSING_DOCS));
     }
-    if text.split_whitespace().filter(|w| is_operator(w)).count() > OPERATORS {
+    let words: Vec<&str> = tokens(text).collect();
+    if words.iter().filter(|w| is_operator(w)).count() > OPERATORS {
         let message = "More than five AND / OR / NOT operators were used.";
         return Err(invalid("invalid", Some(message), LIMIT_DOCS));
     }
-    let free: Vec<&str> = text
-        .split_whitespace()
+    let free: Vec<&str> = words
+        .into_iter()
         .filter(|w| !is_operator(w) && !w.contains(':'))
         .collect();
     let length =

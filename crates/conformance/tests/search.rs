@@ -635,6 +635,25 @@ async fn rest_search_refuses_a_missing_long_or_overloaded_query_and_a_page_past_
 }
 
 #[tokio::test]
+async fn operator_words_in_a_quoted_phrase_do_not_count_as_operators() {
+    // Given the search records
+    let server = server().await;
+
+    // When a quoted phrase holds six AND words
+    let answer = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=%22a+AND+AND+AND+AND+AND+AND+b%22+repo:acme/public",
+        "application/vnd.github+json",
+    )
+    .await;
+
+    // Then the phrase is text, as live GitHub answered 200 for the same phrase on
+    // octocat/Hello-World
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.json());
+}
+
+#[tokio::test]
 async fn a_page_that_starts_before_the_thousandth_result_is_served_in_full() {
     // Given 1100 issues that match one word
     let server = server().await;
