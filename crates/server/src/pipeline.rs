@@ -680,11 +680,11 @@ impl Inner {
             q.split('&')
                 .any(|p| matches!(p, "search_type=semantic" | "search_type=hybrid"))
         });
-        let (limit, window) = match (resource, signed_in && !semantic) {
-            ("search", true) => (SEARCH_RATE_LIMIT, 60),
-            ("search", false) => (ANONYMOUS_SEARCH_RATE_LIMIT, 60),
-            (_, true) => (RATE_LIMIT, 3600),
-            (_, false) => (ANONYMOUS_RATE_LIMIT, 3600),
+        let (limit, window) = match resource {
+            "search" if signed_in && !semantic => (SEARCH_RATE_LIMIT, 60),
+            "search" => (ANONYMOUS_SEARCH_RATE_LIMIT, 60),
+            _ if signed_in => (RATE_LIMIT, 3600),
+            _ => (ANONYMOUS_RATE_LIMIT, 3600),
         };
         set(out, "x-ratelimit-limit", &limit.to_string());
         set(out, "x-ratelimit-remaining", &(limit - 1).to_string());
