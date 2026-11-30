@@ -181,12 +181,15 @@ pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Ve
             (if i.pull.is_some() { pulls } else { issues }) && matches(&env, q, repo, i)
         }));
     }
+    let terms = q.wanted_terms();
     match q.sort {
-        SortKey::BestMatch => {
-            let terms: Vec<Vec<String>> = q.wanted_terms().into_iter().map(words).collect();
+        SortKey::BestMatch if !terms.is_empty() => {
+            let terms: Vec<Vec<String>> = terms.into_iter().map(words).collect();
             found.sort_by_cached_key(|i| (title_matches(i, &terms), i.created_at, i.id));
         }
-        SortKey::Created => found.sort_unstable_by_key(|i| (i.created_at, i.id)),
+        SortKey::BestMatch | SortKey::Created => {
+            found.sort_unstable_by_key(|i| (i.created_at, i.id));
+        }
         SortKey::Updated => found.sort_unstable_by_key(|i| (i.updated_at, i.id)),
         SortKey::Comments => found.sort_by_cached_key(|i| (comments(tx, i), i.id)),
         SortKey::Reactions(content) => {
