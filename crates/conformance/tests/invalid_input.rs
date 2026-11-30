@@ -487,24 +487,32 @@ async fn every_since_reads_free_text_as_ruby_time_parse_in_pacific_time() {
 }
 
 #[tokio::test]
-async fn a_review_comment_on_the_test_merge_commit_is_refused() {
+async fn a_review_or_review_comment_on_a_commit_outside_the_pull_request_is_refused() {
     // Given a pull request from feature with its test merge computed
     let (_server, client) = start().await;
     let number = pull(&client).await;
     let settled = client.settled_pull(&format!("{REPO}/pulls/{number}")).await;
 
-    // When a review comment names the test merge commit, where its line is in the diff
-    let answer = client
+    // When a review comment names the test merge commit, where its line is in the diff, and a
+    // review names the base commit that feature grew from
+    let comment = client
         .post(
             &format!("{REPO}/pulls/{number}/comments"),
             &json!({"body": "Line", "path": "src/feature.txt", "line": 1,
                     "commit_id": settled["merge_commit_sha"]}),
         )
         .await;
+    let review = client
+        .post(
+            &format!("{REPO}/pulls/{number}/reviews"),
+            &json!({"event": "COMMENT", "body": "see", "commit_id": settled["base"]["sha"]}),
+        )
+        .await;
 
-    // Then GitHub answers 422, as the commit is not part of the pull request (Stack Overflow
-    // question 71431369, a comment on the github.sha of a pull_request run)
-    assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    // Then GitHub answers 422 to both, as neither commit is part of the pull request (Stack
+    // Overflow question 71431369, a comment on the github.sha of a pull_request run)
+    assert_eq!(comment.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(review.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
