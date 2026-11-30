@@ -167,7 +167,8 @@ pub(crate) fn sync_reopened(
         crate::reviewing::pushed(tx, git, issue, &push)?;
     }
     if old.is_none() {
-        return sync_refs(tx, git, issue);
+        sync_refs(tx, git, issue)?;
+        return base_changed(tx, git, issue, sender);
     }
     sync_refs_by(tx, git, issue, pusher)
 }
