@@ -19,11 +19,11 @@ impl Table for Refs {}
 
 pub(crate) fn odb_key(tx: &Tx, repo: i64) -> i64 {
     let root = tx.table::<Repos>().root(repo);
-    tx.table::<Refs>()
-        .inherited_odbs
-        .get(&root)
-        .copied()
-        .unwrap_or(root)
+    let inherited = &tx.table::<Refs>().inherited_odbs;
+    if inherited.is_empty() {
+        return root;
+    }
+    inherited.get(&root).copied().unwrap_or(root)
 }
 
 #[expect(
