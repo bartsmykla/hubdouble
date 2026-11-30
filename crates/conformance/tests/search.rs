@@ -541,9 +541,12 @@ async fn rest_search_pages_the_matches_with_a_score() {
     .await;
 
     // Then it holds two of three lexical matches, each scored and with the null body of an
-    // issue with no body, in the search rate limit
+    // issue with no body, in the search rate limit of a signed-in caller
     assert_eq!(answer.status, StatusCode::OK);
     assert_eq!(answer.header("x-ratelimit-resource"), "search");
+    assert_eq!(answer.header("x-ratelimit-limit"), "30");
+    let minute = (Timestamp::SEED.unix() + 60).to_string();
+    assert_eq!(answer.header("x-ratelimit-reset"), minute);
     assert!(answer.header("link").contains("rel=\"next\""), "{answer:?}");
     let found = answer.json();
     assert_eq!(found["total_count"], 3);
@@ -574,6 +577,15 @@ async fn rest_search_pages_the_matches_with_a_score() {
         item_titles(&oldest),
         ["Proposal alpha", "Proposal beta", "Old proposal"]
     );
+
+    // When the same search runs without a token
+    let anonymous = rest(&server, None, proposals, "application/vnd.github+json").await;
+
+    // Then it finds the same pulls in the anonymous search limit of 10 a minute
+    assert_eq!(anonymous.status, StatusCode::OK);
+    assert_eq!(anonymous.json()["total_count"], 3);
+    assert_eq!(anonymous.header("x-ratelimit-limit"), "10");
+    assert_eq!(anonymous.header("x-ratelimit-reset"), minute);
 }
 
 #[tokio::test]

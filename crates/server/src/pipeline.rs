@@ -38,7 +38,9 @@ const ARCHIVED_WRITES: [&str; 7] = [
     "activity/unstar-repo-for-authenticated-user",
 ];
 const RATE_LIMIT: u32 = 5000;
+const ANONYMOUS_RATE_LIMIT: u32 = 60;
 const SEARCH_RATE_LIMIT: u32 = 30;
+const ANONYMOUS_SEARCH_RATE_LIMIT: u32 = 10;
 const WITHOUT_A_BODY_TO_A_TOKEN: [&str; 4] = [
     "link",
     "x-oauth-scopes",
@@ -666,14 +668,16 @@ impl Inner {
             set(out, "x-github-request-id", &self.request_id());
         }
         set(out, "x-github-media-type", &media);
-        let limit = if resource == "search" {
-            SEARCH_RATE_LIMIT
-        } else {
-            RATE_LIMIT
+        let signed_in = request.contains_key(header::AUTHORIZATION);
+        let (limit, window) = match (resource, signed_in) {
+            ("search", true) => (SEARCH_RATE_LIMIT, 60),
+            ("search", false) => (ANONYMOUS_SEARCH_RATE_LIMIT, 60),
+            (_, true) => (RATE_LIMIT, 3600),
+            (_, false) => (ANONYMOUS_RATE_LIMIT, 3600),
         };
         set(out, "x-ratelimit-limit", &limit.to_string());
         set(out, "x-ratelimit-remaining", &(limit - 1).to_string());
-        set(out, "x-ratelimit-reset", &(now.unix() + 3600).to_string());
+        set(out, "x-ratelimit-reset", &(now.unix() + window).to_string());
         set(out, "x-ratelimit-used", "1");
         set(out, "x-ratelimit-resource", resource);
         if let Some(v) = selected {
