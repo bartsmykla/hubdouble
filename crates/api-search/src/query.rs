@@ -565,7 +565,64 @@ fn ruby_float(text: &str) -> Option<f64> {
     Some(if text.starts_with('-') { -value } else { value })
 }
 
-fn whole(text: &str) -> Option<(i64, i64)> {
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is a whole number inside the i32 range"
+)]
+fn int_end(text: &str) -> Option<(i64, i64)> {
+    let value = java_double(text)?;
+    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value) {
+        return None;
+    }
+    let truncated = value.trunc() as i64;
+    let fraction = value.fract() != 0.0;
+    Some((
+        truncated + i64::from(fraction && value > 0.0),
+        truncated - i64::from(fraction && value < 0.0),
+    ))
+}
+
+fn java_double(text: &str) -> Option<f64> {
+    let text = text.trim_matches(|c: char| c <= ' ');
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let decimal = |b: u8| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-');
+    let value = if let Some(body) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        java_hex(body)?
+    } else if unsigned.bytes().all(decimal) {
+        unsigned.parse().ok()?
+    } else {
+        return None;
+    };
+    Some(if text.starts_with('-') { -value } else { value })
+}
+
+fn java_hex(body: &str) -> Option<f64> {
+    let (mantissa, exponent) = body.split_once(['p', 'P'])?;
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let power = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+    let hex = |part: &str| part.bytes().all(|b| b.is_ascii_hexdigit());
+    if int.len() + frac.len() == 0
+        || !hex(int)
+        || !hex(frac)
+        || power.is_empty()
+        || !power.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mantissa = int
+        .bytes()
+        .chain(frac.bytes())
+        .filter_map(|b| char::from(b).to_digit(16))
+        .fold(0.0, |m, d| m * 16.0 + f64::from(d));
+    let power: f64 = exponent.parse().ok()?;
+    let value = mantissa * frac.bytes().fold(power, |p, _| p - 4.0).exp2();
+    Some(if value.is_nan() { 0.0 } else { value })
+}
+
+fn long_end(text: &str) -> Option<(i64, i64)> {
     let text = text.trim_matches(RUBY_SPACE);
     if let Ok(n) = text.parse::<i64>() {
         return Some((n, n));
@@ -665,13 +722,13 @@ fn bounds<T: Copy>(
     Some(Bounds { low, high })
 }
 
-fn count(value: &str) -> Option<Bounds<i64>> {
+fn count(value: &str, end: fn(&str) -> Option<(i64, i64)>) -> Option<Bounds<i64>> {
     if count_refusal(value).is_some() {
         return None;
     }
     bounds(
         value,
-        whole,
+        end,
         |n: i64| n.saturating_add(1),
         |n: i64| n.saturating_sub(1),
     )
@@ -1407,9 +1464,9 @@ impl<'q> Query<'q> {
             "milestone" => Filter::Milestone,
             "project" => Filter::Project,
             "language" => Filter::Language(value),
-            "comments" => Filter::Count(Count::Comments, count(value)?),
-            "reactions" => Filter::Count(Count::Reactions, count(value)?),
-            "interactions" => Filter::Count(Count::Interactions, count(value)?),
+            "comments" => Filter::Count(Count::Comments, count(value, int_end)?),
+            "reactions" => Filter::Count(Count::Reactions, count(value, int_end)?),
+            "interactions" => Filter::Count(Count::Interactions, count(value, long_end)?),
             "created" => Filter::Date(When::Created, date(value)?),
             "updated" => Filter::Date(When::Updated, date(value)?),
             "closed" => Filter::Date(When::Closed, date(value)?),
@@ -1752,6 +1809,14 @@ mod tests {
             "comments:-9223372036854775809..0",
             "-comments:>10000000000000000000",
             "-comments:0x1",
+            "comments:0..2147483648",
+            "comments:0..2147483647.5",
+            "comments:-2147483648.5..5",
+            "comments:-9223372036854775808.5..0",
+            "reactions:0..2147483648",
+            "interactions:0x1.8p1",
+            "interactions:9223372036854775808",
+            "interactions:-9223372036854775809..0",
         ] {
             // When REST search parses a number that GitHub accepts but its search index cannot
             // read as a whole number
@@ -1787,7 +1852,11 @@ mod tests {
             ("<=1.5", vec![0, 1]),
             ("<-0.5", vec![]),
             ("-0.5..0.5", vec![0]),
-            ("-9223372036854775808.5..0", vec![0]),
+            ("-2147483648..0", vec![0]),
+            ("0..2147483647", vec![0, 1, 2, 3, 4, 5]),
+            ("0x1.8p1", vec![3]),
+            ("0x1P+1", vec![2]),
+            ("5.99999999999999999", vec![]),
             ("010..9", vec![]),
             ("1...2", vec![1, 2]),
         ] {
@@ -1812,6 +1881,34 @@ mod tests {
             };
             let admitted: Vec<i64> = (0..=5).filter(|&n| bounds.admits(n)).collect();
             assert_eq!(admitted, found, "{value}");
+        }
+    }
+
+    #[test]
+    fn an_interactions_end_reads_as_a_64_bit_whole_number_as_live_github_does() {
+        for (value, low, high) in [
+            ("0..9223372036854775807", 0, i64::MAX),
+            ("-9223372036854775808.5..0", i64::MIN, 0),
+            ("5.99999999999999999..6", 5, 6),
+        ] {
+            // Given an interactions: value at the edge of the 64-bit index field
+            let text = format!("interactions:{value}");
+
+            // When REST search parses it
+            let q = Query::parse_rest(&text);
+
+            // Then it keeps the ends that a live search kept
+            let [Clause { any, .. }] = q.clauses.as_slice() else {
+                panic!("{value}: {:?}", q.clauses);
+            };
+            let [Filter::Count(Count::Interactions, bounds)] = any.as_slice() else {
+                panic!("{value}: {any:?}");
+            };
+            assert_eq!(
+                (bounds.low, bounds.high),
+                (Some(low), Some(high)),
+                "{value}"
+            );
         }
     }
 
@@ -1953,9 +2050,9 @@ mod tests {
         // When each is read as a count
         // Then the bounds are inclusive
         for (text, low, high) in cases {
-            assert_eq!(count(text), Some(Bounds { low, high }), "{text}");
+            assert_eq!(count(text, long_end), Some(Bounds { low, high }), "{text}");
         }
-        assert_eq!(count("many"), None);
+        assert_eq!(count("many", long_end), None);
 
         // When a date is read
         // Then a bare day covers the whole UTC day
