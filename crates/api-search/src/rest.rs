@@ -346,8 +346,13 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
     }
     terms.sort_unstable();
     terms.dedup();
-    let (from, to) = best_fragment(&fragments(text, indents, &runs, phrases), &terms)?;
-    let mut hits: Vec<(usize, usize)> = Vec::new();
+    let tokens = lucene_tokens(text, indents);
+    let (from, to) = best_fragment(&fragments(text, indents, &tokens, &runs, phrases), &terms)?;
+    let token_of = |byte: usize| {
+        let at = tokens.partition_point(|&(start, _, _)| start <= byte);
+        at.checked_sub(1).filter(|&i| byte < tokens[i].1)
+    };
+    let mut hits: Vec<(usize, usize, Option<usize>)> = Vec::new();
     for &(start, end, ..) in words
         .iter()
         .zip(&lit)
@@ -357,9 +362,15 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
         if start < from || end > to {
             continue;
         }
+        let token = token_of(start);
         match hits.last_mut() {
-            Some(last) if text[last.1..start].chars().all(char::is_whitespace) => last.1 = end,
-            _ => hits.push((start, end)),
+            Some(last)
+                if (token.is_some() && last.2 == token)
+                    || text[last.1..start].chars().all(char::is_whitespace) =>
+            {
+                (last.1, last.2) = (end, token);
+            }
+            _ => hits.push((start, end, token)),
         }
     }
     let chars = |end: usize| {
@@ -367,7 +378,7 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
     };
     let matches = hits
         .iter()
-        .map(|&(start, end)| Hit {
+        .map(|&(start, end, _)| Hit {
             text: indents.expand(text, start, end),
             indices: [chars(start), chars(end)],
         })
@@ -436,10 +447,10 @@ fn best_fragment(fragments: &[(usize, usize)], terms: &[(usize, &str)]) -> Optio
 fn fragments(
     text: &str,
     indents: &Indents,
+    tokens: &[(usize, usize, usize)],
     runs: &[(usize, usize, usize)],
     phrases: &[Vec<String>],
 ) -> Vec<(usize, usize)> {
-    let tokens = lucene_tokens(text, indents);
     let token_at = |byte: usize| {
         tokens
             .partition_point(|&(start, _, _)| start <= byte)
@@ -616,6 +627,22 @@ mod tests {
         assert_eq!(
             hits("follow best practices here", &["best practices"]).1,
             [hit("best practices", [7, 21])]
+        );
+    }
+
+    #[test]
+    fn search_words_inside_one_unicode_word_are_one_match() {
+        // Given live title matches of octocat/Hello-World issues 155 and 4196: `can` matched
+        // `Can` of "Can't download", and "can t" or `can t` matched `Can't` and `can't` whole
+        let title = "Can't download";
+
+        // Then the words found inside one Unicode word match from the first to the last
+        assert_eq!(hits(title, &["can"]).1, [hit("Can", [0, 3])]);
+        assert_eq!(hits(title, &["can t"]).1, [hit("Can't", [0, 5])]);
+        assert_eq!(hits(title, &["can", "t"]).1, [hit("Can't", [0, 5])]);
+        assert_eq!(
+            hits("I can't find the lyrics", &["can t"]).1,
+            [hit("can't", [2, 7])]
         );
     }
 
