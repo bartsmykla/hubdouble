@@ -1034,6 +1034,50 @@ fn exclusive_commits_are_the_commits_only_the_tip_reaches() {
     );
 }
 
+#[test]
+fn ancestry_follows_each_parent_of_a_merge_and_no_other_branch() {
+    // Given divergent branches and a merge of feature, the longer branch, into main
+    let fx = fixture();
+    let (base, main, feature) = divergent(&fx);
+    let one = fx.commit_object(REPO, feature).parents[0];
+    let tree = fx.commit_object(REPO, main).tree;
+    let merge = fx
+        .store
+        .update(|tx| {
+            let commit = Commit {
+                tree,
+                parents: vec![main, feature],
+                author: alice(),
+                committer: alice(),
+                message: "merge\n".to_owned(),
+                gpg_signature: None,
+            };
+            Ok(fx.git.write_commit(tx, REPO, &commit)?)
+        })
+        .unwrap();
+    // When
+    let ancestry = |ancestor: ObjectId, of: ObjectId| {
+        fx.store
+            .view(|tx| Ok(fx.git.is_ancestor(tx, REPO, ancestor, of)?))
+            .unwrap()
+    };
+    // Then every commit is in the history of the merge and no tip is in the history of the
+    // other branch, as git merge-base --is-ancestor answers
+    assert_eq!(
+        [
+            ancestry(one, merge),
+            ancestry(base, merge),
+            ancestry(main, merge),
+            ancestry(merge, merge),
+            ancestry(main, feature),
+            ancestry(feature, main),
+            ancestry(one, main),
+            ancestry(merge, feature),
+        ],
+        [true, true, true, true, false, false, false, false]
+    );
+}
+
 type FileRow<'a> = (
     &'a str,
     FileStatus,

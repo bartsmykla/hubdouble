@@ -233,6 +233,7 @@ pub(crate) fn is_ancestor(odb: &Odb, ancestor: ObjectId, of: ObjectId) -> Result
     if ancestor == of {
         return Ok(true);
     }
+    let floor = odb.generation(ancestor);
     let mut seen = HashSet::from([of]);
     let mut stack = vec![of];
     while let Some(id) = stack.pop() {
@@ -240,7 +241,7 @@ pub(crate) fn is_ancestor(odb: &Odb, ancestor: ObjectId, of: ObjectId) -> Result
             if *parent == ancestor {
                 return Ok(true);
             }
-            if seen.insert(*parent) {
+            if odb.generation(*parent) >= floor && seen.insert(*parent) {
                 stack.push(*parent);
             }
         }
