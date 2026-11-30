@@ -315,6 +315,15 @@ fn bench(c: &mut Criterion) {
             1,
         ),
     );
+    graphql_search(
+        c,
+        "search a phrase of 100 repeated words that misses in a body of 29400 words",
+        &format!("repo:acme/repo \"{}{}\"", "a ".repeat(50), "b ".repeat(50)),
+        &world(
+            Some(&format!("{}{}", "a ".repeat(49), "b ".repeat(49)).repeat(300)),
+            1,
+        ),
+    );
     rest_search(
         c,
         "GET /search/issues a word in a body of 3000 nested list items with text matches",

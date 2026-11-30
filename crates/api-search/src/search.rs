@@ -612,79 +612,90 @@ fn title_matches(i: &Issue, terms: &[Phrase]) -> bool {
 
 struct Phrase {
     len: usize,
-    places: HashMap<String, Vec<usize>>,
-    group: Vec<usize>,
-    need: Vec<usize>,
+    group: HashMap<String, usize>,
+    runs: Vec<Vec<(usize, usize)>>,
+    slots: Vec<usize>,
 }
 
 impl Phrase {
     fn new(text: &str) -> Phrase {
         let words = words(text);
         let len = words.len();
-        let mut places: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut group: HashMap<String, usize> = HashMap::new();
+        let mut runs: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut slots: Vec<usize> = Vec::new();
         for (i, word) in words.into_iter().enumerate() {
-            places.entry(word).or_default().push(i);
-        }
-        let mut group = vec![0; len];
-        let mut need = vec![0; len];
-        for at in places.values() {
-            for &i in at {
-                group[i] = at[0];
+            let g = *group.entry(word).or_insert_with(|| {
+                runs.push(Vec::new());
+                slots.push(0);
+                runs.len() - 1
+            });
+            slots[g] += 1;
+            match runs[g].last_mut() {
+                Some((first, len)) if *first + *len == i => *len += 1,
+                _ => runs[g].push((i, 1)),
             }
-            need[at[0]] = at.len();
         }
         Phrase {
             len,
-            places,
             group,
-            need,
+            runs,
+            slots,
         }
+    }
+
+    /// Whether each phrase word can take its own position `p`, with `p + len - slot` from
+    /// `start` to `start + 10`. The slots of one word take its positions in order, so the
+    /// earliest free position that fits each slot decides.
+    fn fits(&self, at: &[Vec<usize>], order: &[usize], start: usize) -> bool {
+        order.iter().all(|&g| {
+            let mut free = 0;
+            self.runs[g].iter().all(|&(first, run)| {
+                let low = (start + first).saturating_sub(self.len).max(free);
+                let from = at[g].partition_point(|&p| p < low);
+                let Some(&last) = at[g].get(from + run - 1) else {
+                    return false;
+                };
+                free = last + 1;
+                last + self.len < start + first + run + PHRASE_SLOP
+            })
+        })
     }
 }
 
-/// Whether a Lucene phrase query with GitHub's slop of 10 finds the phrase in the words: each
-/// phrase word at a position whose word or `KStem` form is that word, with the positions less
-/// their place in the phrase at most 10 apart, in any order.
+/// Whether a Lucene phrase query with GitHub's slop of 10 finds the phrase in the words. Each
+/// phrase word takes a position whose word or `KStem` form is that word, a repeated phrase
+/// word takes a new position each time, and the positions less their place in the phrase are
+/// at most 10 apart, in any order.
 fn contains_phrase(haystack: &[(String, String)], phrase: &Phrase) -> bool {
-    let (n, group, need) = (phrase.len, &phrase.group, &phrase.need);
-    let groups = phrase.places.len();
-    let mut hits: Vec<(usize, usize, usize)> = Vec::new();
-    for (at, (word, stemmed)) in haystack.iter().enumerate() {
-        let mut add = |key: &str| {
-            for &i in phrase.places.get(key).into_iter().flatten() {
-                hits.push((at + n - 1 - i, group[i], at));
-            }
-        };
-        add(word);
-        if stemmed != word {
-            add(stemmed);
+    let mut at: Vec<Vec<usize>> = vec![Vec::new(); phrase.slots.len()];
+    for (p, (word, stemmed)) in haystack.iter().enumerate() {
+        let found = phrase.group.get(word);
+        if let Some(&g) = found {
+            at[g].push(p);
+        }
+        if let Some(&g) = phrase.group.get(stemmed).filter(|&g| Some(g) != found) {
+            at[g].push(p);
         }
     }
-    hits.sort_unstable();
-    let mut held: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut places = vec![0; n];
-    let mut full = 0;
-    let mut left = 0;
-    for &(value, g, at) in &hits {
-        let count = held.entry((g, at)).or_default();
-        *count += 1;
-        if *count == 1 {
-            places[g] += 1;
-            full += usize::from(places[g] == need[g]);
-        }
-        while value - hits[left].0 > PHRASE_SLOP {
-            let (_, g, at) = hits[left];
-            let count = held.entry((g, at)).or_default();
-            *count -= 1;
-            if *count == 0 {
-                full -= usize::from(places[g] == need[g]);
-                places[g] -= 1;
+    if at.iter().zip(&phrase.slots).any(|(at, &n)| at.len() < n) {
+        return false;
+    }
+    let mut order: Vec<usize> = (0..at.len()).collect();
+    order.sort_by_key(|&g| at[g].len());
+    let Some(&rarest) = order.first() else {
+        return false;
+    };
+    let first = phrase.runs[rarest][0].0;
+    let mut next = 0;
+    for &p in &at[rarest] {
+        let top = p + phrase.len - first;
+        for start in next.max(top.saturating_sub(PHRASE_SLOP))..=top {
+            if phrase.fits(&at, &order, start) {
+                return true;
             }
-            left += 1;
         }
-        if full == groups {
-            return true;
-        }
+        next = top + 1;
     }
     false
 }
@@ -843,6 +854,24 @@ mod tests {
         assert!(found("control practices. Source: Best", "practices best"));
         assert!(!found("the end", "the the"));
         assert!(found("the end of the line", "the the"));
+    }
+
+    #[test]
+    fn a_repeated_phrase_word_takes_its_own_position_within_the_slop() {
+        // Given Lucene's sloppy phrase matcher, which gives each place of a repeated phrase
+        // word its own position and holds all the places within the slop at once
+        let middle = "one two three four five six seven eight nine ten eleven";
+        let phrase = format!("the {middle} the");
+
+        // Then two positions of a word do not fill two places 12 apart when each fits only
+        // the same place, and do when each fits its own place
+        assert!(found(&phrase, &phrase));
+        assert!(!found(&format!("the the {middle}"), &phrase));
+        assert!(!found(&format!("{middle} the the"), &phrase));
+        assert!(found(&format!("the {middle} x the"), &phrase));
+        assert!(found("the the the", "the the the"));
+        assert!(!found("the the x", "the the the"));
+        assert!(found("the x the x x the", "the the the"));
     }
 
     #[test]
