@@ -64,6 +64,7 @@ impl Timestamp {
         let offset = match rest {
             "Z" | "z" => 0,
             _ if rest.len() == 6
+                && rest.is_ascii()
                 && (rest.starts_with('+') || rest.starts_with('-'))
                 && &rest[3..4] == ":" =>
             {
@@ -401,6 +402,8 @@ mod tests {
             Ok(Timestamp::SEED)
         );
         assert!(Timestamp::parse("2026-13-01T00:00:00Z").is_err());
+        assert!(Timestamp::parse("2026-01-01T00:00:00+0é:0").is_err());
+        assert!(Timestamp::parse("2026-01-01T00:00:00+01é0").is_err());
         assert!(Timestamp::parse("yesterday").is_err());
     }
 
