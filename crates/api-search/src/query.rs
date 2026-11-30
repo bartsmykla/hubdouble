@@ -340,6 +340,7 @@ fn bounds<T: Copy>(
     parse: impl Fn(&str) -> Option<(T, T)>,
     after: impl Fn(T) -> T,
     before: impl Fn(T) -> T,
+    ordered: impl Fn((T, T), (T, T)) -> Option<((T, T), (T, T))>,
 ) -> Option<Bounds<T>> {
     let side = |text: &str| -> Option<Option<(T, T)>> {
         if text == "*" {
@@ -357,7 +358,13 @@ fn bounds<T: Copy>(
     } else if let Some(v) = value.strip_prefix('<') {
         (None, Some(before(parse(v)?.0)))
     } else if let Some((a, b)) = value.split_once("..") {
-        (side(a)?.map(|r| r.0), side(b)?.map(|r| r.1))
+        match (side(a)?, side(b)?) {
+            (Some(a), Some(b)) => {
+                let (a, b) = ordered(a, b)?;
+                (Some(a.0), Some(b.1))
+            }
+            (a, b) => (a.map(|r| r.0), b.map(|r| r.1)),
+        }
     } else {
         let (low, high) = parse(value)?;
         (Some(low), Some(high))
@@ -371,6 +378,7 @@ fn count(value: &str) -> Option<Bounds<i64>> {
         |v| v.parse::<i64>().ok().map(|n| (n, n)),
         |n: i64| n.saturating_add(1),
         |n: i64| n.saturating_sub(1),
+        |a, b| (a.0 <= b.0).then_some((a, b)),
     )
 }
 
@@ -499,7 +507,26 @@ fn date(value: &str) -> Option<Bounds<Timestamp>> {
         Moment::Span(low, high) => Some((low, high)),
         Moment::Unusable => None,
     };
-    bounds(value, usable, |t| t.plus_seconds(1), |t| t.plus_seconds(-1))
+    let instant = |(low, high): (Timestamp, Timestamp)| {
+        if low > high {
+            2 * high.unix() + 1
+        } else {
+            2 * low.unix()
+        }
+    };
+    bounds(
+        value,
+        usable,
+        |t| t.plus_seconds(1),
+        |t| t.plus_seconds(-1),
+        |a, b| {
+            Some(if instant(a) > instant(b) {
+                (b, a)
+            } else {
+                (a, b)
+            })
+        },
+    )
 }
 
 pub(crate) fn sort_key(value: &str) -> Option<(SortKey, bool)> {
@@ -794,17 +821,18 @@ impl<'q> Parser<'q> {
                     return self.refuse(Refusal::NotNumeric(side));
                 }
                 "created" | "updated" | "closed" | "merged" => {
-                    let unusable = |v: &str| moment(v) == Some(Moment::Unusable);
-                    return match bad_side(value, |v| moment(v).is_some()) {
-                        None if without_operator(value).split("..").any(unusable) => {
-                            self.q.groups.push(Node::Any(Vec::new()));
-                            true
-                        }
-                        side => {
-                            let side = side.unwrap_or_else(|| without_operator(value));
-                            self.refuse(Refusal::NotDate(side))
-                        }
-                    };
+                    let sides = || without_operator(value).split("..");
+                    let readable = sides().all(|v| v.is_empty() || moment(v).is_some())
+                        && sides().any(|v| !v.is_empty());
+                    let unmatched = sides().count() > 2
+                        || sides().any(|v| v.is_empty() || moment(v) == Some(Moment::Unusable));
+                    if readable && unmatched {
+                        self.q.groups.push(Node::Any(Vec::new()));
+                        return true;
+                    }
+                    let side = bad_side(value, |v| moment(v).is_some());
+                    let side = side.unwrap_or_else(|| without_operator(value));
+                    return self.refuse(Refusal::NotDate(side));
                 }
                 "status" => return self.refuse(Refusal::Status),
                 "linked" => return self.refuse(Refusal::Linked),

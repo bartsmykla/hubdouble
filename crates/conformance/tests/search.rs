@@ -991,6 +991,21 @@ async fn rest_search_reads_a_year_a_month_and_a_leap_day_as_dates() {
 
     // Then it is a date, as live GitHub answered 200 for created:2020-02-29
     assert!(leap["total_count"].is_u64(), "{leap}");
+}
+
+#[tokio::test]
+async fn rest_search_reads_times_zones_and_ranges_as_github_does() {
+    // Given the search records, created a second apart from 2026-01-01T00:00:01Z
+    let server = server().await;
+    let titles = async |query: &str| {
+        let query = query.replace('+', "%2B");
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        item_titles(&found)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let year = titles("created:2026").await;
 
     // When a time leaves out its seconds or minutes, has a fraction or names a zone
     let later = titles("created:>=2026-01-01T00:00:03").await;
@@ -1044,6 +1059,32 @@ async fn rest_search_reads_a_year_a_month_and_a_leap_day_as_dates() {
         assert_eq!(titles(time).await, titles(same).await, "{time}");
     }
 
+    // When a range names its ends in the wrong order
+    let between = titles("created:2026-01-01T00:00:02..2026-01-01T00:00:04").await;
+
+    // Then its ends swap, as live created:2011-05-10..2011-05-09 found the issue of
+    // 2011-05-09, but ends that start at the same time keep their order, as live
+    // created:2011-05-09T19..2011-05-09T19:00 did not find the issue of 19:10
+    assert!(!between.is_empty() && between != later, "{between:?}");
+    assert_ne!(titles("updated:2026-01-01T00").await, Vec::<String>::new());
+    for (reversed, same) in [
+        (
+            "created:2026-01-01T00:00:04..2026-01-01T00:00:02",
+            "created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        ),
+        (
+            "created:2026-01-01T00:00:04.5..2026-01-01T00:00:02",
+            "created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        ),
+        ("created:2027..2025", "created:2025..2027"),
+        (
+            "updated:2026-01-01T00..2026-01-01T00:00",
+            "updated:2026-01-01T00:00:00..2026-01-01T00:00:59",
+        ),
+    ] {
+        assert_eq!(titles(reversed).await, titles(same).await, "{reversed}");
+    }
+
     for time in [
         "created:>=2026-01-01T00:00:00+-1:00",
         "-created:>=2026-01-01T00:00:00+xx:yy",
@@ -1052,9 +1093,14 @@ async fn rest_search_reads_a_year_a_month_and_a_leap_day_as_dates() {
         "created:>=2000-01-01T00:00:00z",
         "created:>=2000-01-01T00:00:00.",
         "created:>=2000-01-01T00:00:00.1234567891",
+        "created:2026-01-01..",
+        "created:..2027-01-01",
+        "-created:2026-01-01..",
+        "created:2025..2026..2027",
     ] {
         // When the time has a form that GitHub's validation lets through but its search
-        // cannot read: hour 24, a fraction without digits or past nanoseconds, or another zone
+        // cannot read: hour 24, a fraction without digits or past nanoseconds, another zone,
+        // a range with an empty end or a range of three dates
         // Then the search finds nothing, also when negated, as live GitHub answered 200 with
         // no results
         assert_eq!(titles(time).await, Vec::<String>::new(), "{time}");
@@ -1141,6 +1187,12 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
 
     // Then it is no unknown user, as live GitHub answered 200
     assert!(assigned["total_count"].is_u64(), "{assigned}");
+}
+
+#[tokio::test]
+async fn rest_search_refuses_bad_qualifier_values_as_github_does() {
+    // Given the search records
+    let server = server().await;
 
     for query in [
         "repo:acme/public+created:garbage",
@@ -1155,6 +1207,12 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
         "repo:acme/public+created:2026-01-01T00:00:60",
         "repo:acme/public+created:2026-01-01T25:00:00",
         "repo:acme/public+created:2026-01-01%2B01:00",
+        "repo:acme/public+created:..",
+        "repo:acme/public+created:*..",
+        "repo:acme/public+created:garbage..",
+        "repo:acme/public+created:2026-01-01..x",
+        "repo:acme/public+comments:1..0",
+        "repo:acme/public+reactions:2..1",
         "repo:acme/public+status:zzz",
         "repo:acme/public+linked:zzz",
         "repo:acme/public+author:*",
@@ -1163,9 +1221,10 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
     ] {
         // When a date is not a date or names a day that its month does not have, as live
         // created:2021-02-29 and created:2021-04-31 did, a time has a signed field, a lower
-        // case t or an hour, minute or second out of range, or a day alone has a zone, as live
-        // searches of octocat/Hello-World did, status: or linked: has a bad value,
-        // author: is *, or
+        // case t or an hour, minute or second out of range, or a day alone has a zone, a
+        // date range has an empty end and no date at the other, or a count range has its
+        // ends in the wrong order, as live searches of octocat/Hello-World did, status: or
+        // linked: has a bad value, author: is *, or
         // the only named repository does not exist, also when a -repo: drops it or the page
         // is past the first thousand results
         let answer = rest(
