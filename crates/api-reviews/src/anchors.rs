@@ -52,6 +52,20 @@ pub fn commit(
     Ok(id)
 }
 
+pub fn thread_commit(
+    tx: &Tx,
+    git: &Git,
+    issue: &Issue,
+    pending: Option<&str>,
+) -> Result<ObjectId, ApiError> {
+    if let Some(id) = pending.and_then(|sha| sha.parse().ok())
+        && in_pull(tx, git, issue, id)?
+    {
+        return Ok(id);
+    }
+    commit(tx, git, issue, None)
+}
+
 fn in_pull(tx: &Tx, git: &Git, issue: &Issue, id: ObjectId) -> Result<bool, ApiError> {
     let pull = pull_fields(issue)?;
     let repo = pull.head.repo_id.unwrap_or(issue.repo_id);

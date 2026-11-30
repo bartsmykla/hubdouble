@@ -596,6 +596,49 @@ async fn changes_to_the_head_ref_move_or_outdate_line_threads() {
 }
 
 #[tokio::test]
+async fn a_thread_of_a_pending_review_after_a_force_push_goes_on_the_head() {
+    // Given alice's pending review on a second commit of the head, and a force push of the head
+    // back to its first commit
+    let server = fixture_server().await;
+    let client = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let api = Graphql::new(client.clone());
+    let first = head_sha(&server);
+    update_feature(&server, "insert\nfirst\nchanged\nlast\n");
+    let review = rest!(
+        client,
+        POST,
+        format!("{PULL}/reviews"),
+        "pulls/create-review",
+        200,
+        json!({})
+    );
+    reset_feature(&server, &first);
+
+    // When alice adds a thread on line 1 of src/feature.txt to that review, which names no
+    // commit, as AddPullRequestReviewThreadInput has no commit field
+    let add = "mutation($review: ID!) {addPullRequestReviewThread(input: {pullRequestReviewId: \
+               $review, path: \"src/feature.txt\", line: 1, body: \"Here\"}) {thread {id}}}";
+    graphql(&api, add, &json!({"review": review["node_id"]})).await;
+
+    // Then the thread is on line 1 of the head, the only commit of the pull request it can take
+    let comments = rest!(
+        client,
+        GET,
+        format!("{PULL}/comments"),
+        "pulls/list-review-comments",
+        200
+    );
+    assert_eq!(
+        [
+            &comments[0]["line"],
+            &comments[0]["commit_id"],
+            &comments[0]["original_commit_id"]
+        ],
+        [&json!(1), &json!(first), &json!(first)]
+    );
+}
+
+#[tokio::test]
 async fn a_comment_on_an_older_commit_takes_the_later_changes_of_its_line() {
     // Given a pull request whose head moved past its first commit with a change of line 2 of
     // src/feature.txt and a new line above it
