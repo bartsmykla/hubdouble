@@ -652,19 +652,33 @@ impl Phrase {
 
     /// Whether each phrase word can take its own position `p`, with `p + len - slot` from
     /// `start` to `start + 10`. The slots of one word take its positions in order, so the
-    /// earliest free position that fits each slot decides.
-    fn fits(&self, at: &[Vec<usize>], order: &[usize], start: usize) -> bool {
+    /// earliest free position that fits each slot decides. `cursors` holds, for each run of
+    /// slots, the first position at or past the lowest place that the run can take. A call
+    /// moves them forward, so `start` must not go down between calls.
+    fn fits(
+        &self,
+        at: &[Vec<usize>],
+        order: &[usize],
+        start: usize,
+        cursors: &mut [Vec<usize>],
+    ) -> bool {
         order.iter().all(|&g| {
             let mut free = 0;
-            self.runs[g].iter().all(|&(first, run)| {
-                let low = (start + first).saturating_sub(self.len).max(free);
-                let from = at[g].partition_point(|&p| p < low);
-                let Some(&last) = at[g].get(from + run - 1) else {
-                    return false;
-                };
-                free = last + 1;
-                last + self.len < start + first + run + PHRASE_SLOP
-            })
+            self.runs[g]
+                .iter()
+                .zip(&mut cursors[g])
+                .all(|(&(first, run), cursor)| {
+                    let low = (start + first).saturating_sub(self.len);
+                    while at[g].get(*cursor).is_some_and(|&p| p < low) {
+                        *cursor += 1;
+                    }
+                    let from = (*cursor).max(free);
+                    let Some(&last) = at[g].get(from + run - 1) else {
+                        return false;
+                    };
+                    free = from + run;
+                    last + self.len < start + first + run + PHRASE_SLOP
+                })
         })
     }
 }
@@ -693,11 +707,12 @@ fn contains_phrase(haystack: &[(String, String)], phrase: &Phrase) -> bool {
         return false;
     };
     let first = phrase.runs[rarest][0].0;
+    let mut cursors: Vec<Vec<usize>> = phrase.runs.iter().map(|r| vec![0; r.len()]).collect();
     let mut next = 0;
     for &p in &at[rarest] {
         let top = p + phrase.len - first;
         for start in next.max(top.saturating_sub(PHRASE_SLOP))..=top {
-            if phrase.fits(&at, &order, start) {
+            if phrase.fits(&at, &order, start, &mut cursors) {
                 return true;
             }
         }

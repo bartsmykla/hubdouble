@@ -315,15 +315,6 @@ fn bench(c: &mut Criterion) {
             1,
         ),
     );
-    graphql_search(
-        c,
-        "search a phrase of 100 repeated words that misses in a body of 29400 words",
-        &format!("repo:acme/repo \"{}{}\"", "a ".repeat(50), "b ".repeat(50)),
-        &world(
-            Some(&format!("{}{}", "a ".repeat(49), "b ".repeat(49)).repeat(300)),
-            1,
-        ),
-    );
     rest_search(
         c,
         "GET /search/issues a word in a body of 3000 nested list items with text matches",
@@ -337,6 +328,50 @@ fn bench(c: &mut Criterion) {
             )),
             1,
         ),
+    );
+    phrases(c, &text_match);
+}
+
+fn phrases(c: &mut Criterion, text_match: &HeaderMap) {
+    graphql_search(
+        c,
+        "search a phrase of 100 repeated words that misses in a body of 29400 words",
+        &format!("repo:acme/repo \"{}{}\"", "a ".repeat(50), "b ".repeat(50)),
+        &world(
+            Some(&format!("{}{}", "a ".repeat(49), "b ".repeat(49)).repeat(300)),
+            1,
+        ),
+    );
+    graphql_search(
+        c,
+        "search a phrase of 124 words that fails at its last words in a body of 32768 words",
+        &format!(
+            "repo:acme/repo \"{}{}\"",
+            "a b ".repeat(50),
+            "a ".repeat(24)
+        ),
+        &world(Some(&"a b ".repeat(16_384)), 1),
+    );
+    rest_search(
+        c,
+        "GET /search/issues a phrase of 100 repeated words in a body of 30000 words with text matches",
+        &format!(
+            "q=repo:acme/repo+%22{}+{}%22",
+            ["a"; 50].join("+"),
+            ["b"; 50].join("+")
+        ),
+        text_match,
+        &world(
+            Some(&format!("{}{}", "a ".repeat(50), "b ".repeat(50)).repeat(300)),
+            1,
+        ),
+    );
+    rest_search(
+        c,
+        "GET /search/issues a phrase of one word 127 times in a body of 32768 words with text matches",
+        &format!("q=repo:acme/repo+%22{}%22", ["a"; 127].join("+")),
+        text_match,
+        &world(Some(&"a ".repeat(32_768)), 1),
     );
 }
 

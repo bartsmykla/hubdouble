@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use http::header::LINK;
 use hubdouble_api_issues::issue_view;
 use hubdouble_auth::Actor;
@@ -319,27 +321,43 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
     let mut runs = Vec::new();
     let mut terms: Vec<(usize, &str)> = Vec::new();
     for (index, phrase) in phrases.iter().enumerate() {
-        let places: Vec<Vec<usize>> = phrase
-            .iter()
-            .map(|want| {
-                words
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (_, _, word, stemmed))| word == want || stemmed == want)
-                    .map(|(at, _)| at)
-                    .collect()
-            })
-            .collect();
-        for (from, to) in phrase_spans(&places) {
+        let mut distinct: Vec<&str> = Vec::new();
+        let mut group: HashMap<&str, usize> = HashMap::new();
+        for want in phrase {
+            group.entry(want).or_insert_with(|| {
+                distinct.push(want);
+                distinct.len() - 1
+            });
+        }
+        let mut places = vec![Vec::new(); distinct.len()];
+        for (at, (_, _, word, stemmed)) in words.iter().enumerate() {
+            let found = group.get(word.as_str());
+            if let Some(&g) = found {
+                places[g].push(at);
+            }
+            if let Some(&g) = group.get(stemmed.as_str()).filter(|&g| Some(g) != found) {
+                places[g].push(at);
+            }
+        }
+        let mut covered: Vec<(usize, usize)> = Vec::new();
+        for (from, to) in phrase_spans(&places, phrase.len()) {
             if phrase.len() > 1 {
                 runs.push((words[from].0, words[to].1, index));
             }
-            for (want, at) in phrase.iter().zip(&places) {
-                let inside =
-                    &at[at.partition_point(|&p| p < from)..at.partition_point(|&p| p <= to)];
-                for &p in inside {
+            match covered.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => covered.push((from, to)),
+            }
+        }
+        for (want, at) in distinct.iter().zip(&places) {
+            let mut span = 0;
+            for &p in at {
+                while covered.get(span).is_some_and(|&(_, to)| to < p) {
+                    span += 1;
+                }
+                if covered.get(span).is_some_and(|&(from, _)| from <= p) {
                     lit[p] = true;
-                    terms.push((words[p].0, want.as_str()));
+                    terms.push((words[p].0, want));
                 }
             }
         }
@@ -386,20 +404,24 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
     Some((indents.expand(text, from, to), matches))
 }
 
-fn phrase_spans(places: &[Vec<usize>]) -> Vec<(usize, usize)> {
+fn phrase_spans(places: &[Vec<usize>], len: usize) -> Vec<(usize, usize)> {
     let mut starts = places.concat();
     starts.sort_unstable();
     starts.dedup();
+    let mut next = vec![0; places.len()];
     let mut spans = Vec::new();
     for from in starts {
         let mut to = from;
-        for at in places {
-            match at.get(at.partition_point(|&p| p < from)) {
-                Some(&p) => to = to.max(p),
-                None => return spans,
+        for (at, next) in places.iter().zip(&mut next) {
+            while at.get(*next).is_some_and(|&p| p < from) {
+                *next += 1;
             }
+            let Some(&p) = at.get(*next) else {
+                return spans;
+            };
+            to = to.max(p);
         }
-        if to - from < places.len() + PHRASE_SLOP {
+        if to - from < len + PHRASE_SLOP {
             spans.push((from, to));
         }
     }
@@ -643,6 +665,20 @@ mod tests {
         assert_eq!(
             hits("I can't find the lyrics", &["can t"]).1,
             [hit("can't", [2, 7])]
+        );
+    }
+
+    #[test]
+    fn each_place_of_a_repeated_phrase_word_widens_the_span() {
+        // Given Lucene's unordered SpanNearQuery, which takes one span for each phrase place,
+        // also for a repeated word, and lets the spans reach their count plus the slop of 10
+        let text = format!("a {}b", "x ".repeat(15));
+        let phrase = format!("{}b", "a ".repeat(12));
+
+        // Then a phrase of 12 places of `a` and one of `b` matches the two words 16 apart
+        assert_eq!(
+            hits(&text, &[&phrase]).1,
+            [hit("a", [0, 1]), hit("b", [32, 33])]
         );
     }
 
