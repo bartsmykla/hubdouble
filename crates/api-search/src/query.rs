@@ -801,8 +801,19 @@ fn date_refusal(value: &str) -> Option<Refusal<'_>> {
 
 const STRICT_LENGTHS: [usize; 6] = [4, 7, 10, 13, 16, 19];
 
+fn strictly(text: &str) -> Option<Moment> {
+    let plain = !STRICT_LENGTHS.contains(&text.chars().count())
+        || text.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            10 => b == b'T',
+            13 | 16 => b == b':',
+            _ => b.is_ascii_digit(),
+        });
+    moment(text).filter(|_| plain)
+}
+
 fn loosely(text: &str) -> Option<Moment> {
-    if let Some(found) = moment(text) {
+    if let Some(found) = strictly(text) {
         return Some(found);
     }
     if STRICT_LENGTHS.contains(&text.chars().count()) {
@@ -950,7 +961,7 @@ fn real_day(text: &str) -> Option<Timestamp> {
 }
 
 fn date(value: &str) -> Option<Bounds<Timestamp>> {
-    let usable = |text: &str| match moment(text)? {
+    let usable = |text: &str| match strictly(text)? {
         Moment::Span(low, high) => Some((low, high)),
         Moment::Unusable | Moment::Year(_) => None,
     };
@@ -1652,6 +1663,17 @@ mod tests {
                 Some(NotDate("2011-02-30..2011-05-09")),
             ),
             ("2011-05-09xxx", Some(NotDate("2011-05-09xxx"))),
+            ("2011-05-09T20+01:00", Some(NotDate("2011-05-09T20+01:00"))),
+            ("2011-05-09T1900Z", Some(NotDate("2011-05-09T1900Z"))),
+            (
+                ">=2011-05-09T20+01:00",
+                Some(NotDate("2011-05-09T20+01:00")),
+            ),
+            (
+                "2011-05-09..2011-05-09T20+01:00",
+                Some(NotDate("2011-05-09T20+01:00")),
+            ),
+            ("2011-05-09T20+01:00..", None),
             ("2011-05-10Tx", None),
             ("2011-05-09..2011-05-10xxx", Some(NotDate("2011-05-10xxx"))),
         ] {
