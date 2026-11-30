@@ -17,7 +17,7 @@ struct StoredObject {
     data: ObjectData,
     tree_depth: usize,
     generation: u64,
-    root: ObjectId,
+    roots: Option<Arc<[ObjectId]>>,
 }
 
 type Objects = HashMap<ObjectId, StoredObject, FixedState>;
@@ -122,9 +122,9 @@ impl Odb {
             _ => 0,
         };
         let id = encode::hash(&data)?;
-        let root = match &data {
-            ObjectData::Commit(c) => c.parents.iter().map(|p| self.root(*p)).min().unwrap_or(id),
-            _ => ObjectId::NULL,
+        let roots = match &data {
+            ObjectData::Commit(c) => self.commit_roots(id, &c.parents),
+            _ => None,
         };
         let mut commits = matches!(data, ObjectData::Commit(_)).then(|| self.commits.write());
         let mut shard = self.shard(id).write();
@@ -136,7 +136,7 @@ impl Odb {
                     data,
                     tree_depth,
                     generation,
-                    root,
+                    roots,
                 },
             );
             if let Some(commits) = &mut commits {
@@ -159,11 +159,29 @@ impl Odb {
             .map_or(u64::MAX, |object| object.generation)
     }
 
-    pub(crate) fn root(&self, id: ObjectId) -> ObjectId {
+    pub(crate) fn roots(&self, id: ObjectId) -> Option<Arc<[ObjectId]>> {
         self.shard(id)
             .read()
             .get(&id)
-            .map_or(ObjectId::NULL, |object| object.root)
+            .and_then(|object| object.roots.clone())
+    }
+
+    fn commit_roots(&self, id: ObjectId, parents: &[ObjectId]) -> Option<Arc<[ObjectId]>> {
+        let mut parents = parents.iter().map(|p| self.roots(*p));
+        let Some(first) = parents.next() else {
+            return Some(Arc::from([id]));
+        };
+        let mut roots = first?;
+        for other in parents {
+            let other = other?;
+            if other.iter().any(|root| roots.binary_search(root).is_err()) {
+                let mut union: Vec<ObjectId> = roots.iter().chain(other.iter()).copied().collect();
+                union.sort_unstable();
+                union.dedup();
+                roots = union.into();
+            }
+        }
+        Some(roots)
     }
 
     fn tree_depth(&self, id: ObjectId) -> Result<usize, GitError> {

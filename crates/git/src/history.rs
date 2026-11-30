@@ -299,11 +299,10 @@ pub(crate) fn reaches_any(
 }
 
 pub(crate) fn shares_history(odb: &Odb, a: ObjectId, b: ObjectId) -> Result<bool, GitError> {
-    let root = odb.root(a);
-    if root != ObjectId::NULL && root == odb.root(b) {
-        return Ok(true);
+    match (odb.roots(a), odb.roots(b)) {
+        (Some(left), Some(right)) => Ok(left.iter().any(|root| right.binary_search(root).is_ok())),
+        _ => Ok(merge_base(odb, a, b)?.is_some()),
     }
-    Ok(merge_base(odb, a, b)?.is_some())
 }
 
 pub(crate) fn fast_forward(odb: &Odb, old: ObjectId, new: ObjectId) -> Result<bool, GitError> {

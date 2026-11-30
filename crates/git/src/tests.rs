@@ -1102,13 +1102,13 @@ fn the_newest_exclusive_commits_are_the_first_of_the_whole_walk() {
 
 #[test]
 fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_target() {
-    // Given divergent branches, an orphan commit with no parent, and a merge of the orphan and
-    // feature, whose lowest root is the root of only one of its two sides
+    // Given divergent branches, two orphan commits with no parent, a merge of the first orphan
+    // and feature, and a merge of the two orphans
     let fx = fixture();
     let (base, main, feature) = divergent(&fx);
     let one = fx.commit_object(REPO, feature).parents[0];
     let tree = fx.commit_object(REPO, main).tree;
-    let write = |parents: Vec<ObjectId>| {
+    let write = |parents: Vec<ObjectId>, message: &str| {
         fx.store
             .update(|tx| {
                 let commit = Commit {
@@ -1116,15 +1116,17 @@ fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_targ
                     parents: parents.clone(),
                     author: alice(),
                     committer: alice(),
-                    message: "write\n".to_owned(),
+                    message: message.to_owned(),
                     gpg_signature: None,
                 };
                 Ok(fx.git.write_commit(tx, REPO, &commit)?)
             })
             .unwrap()
     };
-    let orphan = write(vec![]);
-    let joined = write(vec![orphan, feature]);
+    let orphan = write(vec![], "orphan\n");
+    let other = write(vec![], "other orphan\n");
+    let joined = write(vec![orphan, feature], "join\n");
+    let orphans = write(vec![other, orphan], "join the orphans\n");
     // When
     let (shared, reached) = fx
         .store
@@ -1140,6 +1142,9 @@ fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_targ
                     shares(orphan, main)?,
                     shares(joined, main)?,
                     shares(joined, orphan)?,
+                    shares(orphans, main)?,
+                    shares(orphans, joined)?,
+                    shares(other, joined)?,
                 ],
                 [
                     reaches(feature, &[main, one])?,
@@ -1153,7 +1158,7 @@ fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_targ
         .unwrap();
     // Then two commits share history when git merge-base finds a common ancestor, and a walk
     // reaches a target when one is in the history, as git merge-base --is-ancestor answers
-    assert_eq!(shared, [true, false, true, true]);
+    assert_eq!(shared, [true, false, true, true, false, true, false]);
     assert_eq!(reached, [true, false, true, true, false]);
 }
 

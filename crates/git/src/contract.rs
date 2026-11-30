@@ -851,8 +851,8 @@ impl Git {
     }
 
     /// Whether commits `a` and `b` have a common ancestor, so that [`Git::merge_base`] finds
-    /// one. Two commits whose histories start at the same lowest root commit answer without a
-    /// walk.
+    /// one. Two commits whose whole histories are stored answer without a walk, from the root
+    /// commits that each reaches.
     ///
     /// # Errors
     ///
