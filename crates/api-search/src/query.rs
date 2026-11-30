@@ -760,6 +760,8 @@ fn ldexp(mut x: f64, mut n: i64) -> f64 {
     x * f64::from_bits(u64::try_from(0x3FF + n).unwrap_or(0) << 52)
 }
 
+const JAVA_TEN_POWER_LIMIT: i64 = 536_870_920;
+
 fn long_end(text: &str) -> Option<(i64, i64)> {
     let text = text.trim_matches(RUBY_SPACE);
     if let Ok(n) = text.parse::<i64>() {
@@ -776,6 +778,11 @@ fn long_end(text: &str) -> Option<(i64, i64)> {
         return None;
     }
     let lead = digits().take_while(|&b| b == b'0').count();
+    let scale = i64::try_from(frac.len()).ok()? - i64::from(exponent);
+    let zero = lead == int.len() + frac.len();
+    if i32::try_from(scale).is_err() || (!zero && scale >= JAVA_TEN_POWER_LIMIT) {
+        return None;
+    }
     let point = i64::try_from(int.len()).ok()? - i64::try_from(lead).ok()? + i64::from(exponent);
     if point > 19 && lead < int.len() + frac.len() {
         return None;
@@ -1980,6 +1987,12 @@ mod tests {
             "interactions:0x1.8p1",
             "interactions:9223372036854775808",
             "interactions:-9223372036854775809..0",
+            "interactions:1.0e-2147483647",
+            "interactions:1e-2147483648",
+            "interactions:0.0e-2147483647",
+            "interactions:1.0e-2147483646",
+            "interactions:1e-536870920",
+            "interactions:>=1.0e-2147483647",
         ] {
             // When REST search parses a number that GitHub accepts but its search index cannot
             // read as a whole number
@@ -2105,6 +2118,9 @@ mod tests {
             ("0..9223372036854775807", 0, i64::MAX),
             ("-9223372036854775808.5..0", i64::MIN, 0),
             ("5.99999999999999999..6", 5, 6),
+            ("1e-1000", 0, 0),
+            ("1e-1000000", 0, 0),
+            ("0.0e-2147483646", 0, 0),
         ] {
             // Given an interactions: value at the edge of the 64-bit index field
             let text = format!("interactions:{value}");
