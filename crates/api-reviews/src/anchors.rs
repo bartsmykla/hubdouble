@@ -423,11 +423,17 @@ fn move_threads(
             None => None,
         };
         let mut updated = moved(thread, (file, base_file), forced);
-        let lines = shown_lines
-            .entry(updated.path.clone())
-            .or_insert_with(|| lines_of(&shown, &updated.path));
-        if !updated.is_outdated && !shows(lines, &updated) {
-            outdate(&mut updated);
+        if !updated.is_outdated {
+            if !shown_lines.contains_key(&updated.path) {
+                let lines = lines_of(&shown, &updated.path);
+                shown_lines.insert(updated.path.clone(), lines);
+            }
+            if !shown_lines
+                .get(&updated.path)
+                .is_some_and(|lines| shows(lines, &updated))
+            {
+                outdate(&mut updated);
+            }
         }
         if updated.is_outdated {
             tx.table_mut::<Starts>().remove(thread.id);
