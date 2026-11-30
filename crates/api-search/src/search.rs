@@ -166,6 +166,10 @@ pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Ve
         }));
     }
     match q.sort {
+        SortKey::BestMatch => {
+            let terms: Vec<Vec<String>> = q.wanted_terms().into_iter().map(words).collect();
+            found.sort_by_cached_key(|i| (title_matches(i, &terms), i.created_at, i.id));
+        }
         SortKey::Created => found.sort_unstable_by_key(|i| (i.created_at, i.id)),
         SortKey::Updated => found.sort_unstable_by_key(|i| (i.updated_at, i.id)),
         SortKey::Comments => found.sort_by_cached_key(|i| (comments(tx, i), i.id)),
@@ -516,6 +520,17 @@ pub(crate) fn words(text: &str) -> Vec<String> {
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect()
+}
+
+fn title_matches(i: &Issue, terms: &[Vec<String>]) -> bool {
+    let title: Vec<(String, String)> = words(&i.title)
+        .into_iter()
+        .map(|w| {
+            let stemmed = stem(&w);
+            (w, stemmed)
+        })
+        .collect();
+    terms.iter().any(|phrase| contains_phrase(&title, phrase))
 }
 
 fn contains_phrase(haystack: &[(String, String)], phrase: &[String]) -> bool {

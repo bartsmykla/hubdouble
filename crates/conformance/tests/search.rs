@@ -405,7 +405,7 @@ async fn every_qualifier_narrows_the_results() {
         ),
         (
             "repo:acme/public parser",
-            &["Write docs", "Parser crashes", "Fix the parser"],
+            &["Parser crashes", "Fix the parser", "Write docs"],
         ),
         (
             "repo:acme/public parser in:title",
@@ -635,6 +635,27 @@ async fn rest_search_refuses_a_missing_long_or_overloaded_query_and_a_page_past_
 }
 
 #[tokio::test]
+async fn a_text_search_without_a_sort_puts_title_matches_first() {
+    // Given parser in the titles of two records and in the body of a newer one
+    let server = server().await;
+
+    // When a search for parser gives no sort, and then sorts by creation time
+    let best = rest_json(&server, "q=repo:acme/public+parser").await;
+    let created = rest_json(&server, "q=repo:acme/public+parser&sort=created").await;
+
+    // Then the best match puts the title matches before the body match, as live searches of
+    // octocat/Hello-World and octocat/Spoon-Knife did, and the sort by creation does not
+    assert_eq!(
+        item_titles(&best),
+        ["Parser crashes", "Fix the parser", "Write docs"]
+    );
+    assert_eq!(
+        item_titles(&created),
+        ["Write docs", "Parser crashes", "Fix the parser"]
+    );
+}
+
+#[tokio::test]
 async fn operator_words_in_a_quoted_phrase_do_not_count_as_operators() {
     // Given the search records
     let server = server().await;
@@ -737,7 +758,7 @@ async fn a_search_of_only_unknown_or_hidden_repositories_and_users_is_refused() 
 
     // Then the unknown one is left out, as live GitHub answers
     assert_eq!(some.status, StatusCode::OK, "{}", some.json());
-    assert_eq!(item_titles(&some.json()), ["Write docs", "Parser crashes"]);
+    assert_eq!(item_titles(&some.json()), ["Parser crashes", "Write docs"]);
 }
 
 #[tokio::test]
@@ -795,7 +816,7 @@ async fn rest_search_applies_qualifiers_to_the_whole_search_and_joins_only_words
         ),
         (
             "repo:acme/public+(is:pr+OR+parser)",
-            &["Write docs", "Parser crashes", "Fix the parser"],
+            &["Parser crashes", "Fix the parser", "Write docs"],
         ),
         (
             "repo:acme/public+draft:maybe",

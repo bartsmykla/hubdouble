@@ -19,6 +19,7 @@ pub(crate) enum Is {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SortKey {
+    BestMatch,
     Created,
     Updated,
     Comments,
@@ -448,7 +449,7 @@ impl<'q> Parser<'q> {
                 terms: Vec::new(),
                 excluded: Vec::new(),
                 groups: Vec::new(),
-                sort: SortKey::Created,
+                sort: SortKey::BestMatch,
                 ascending: false,
                 refusal: None,
             },
