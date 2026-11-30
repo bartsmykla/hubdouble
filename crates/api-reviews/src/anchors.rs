@@ -501,8 +501,11 @@ fn moved(
         }
     };
     let mut updated = thread.clone();
-    let base_rename = base_file.filter(|f| f.previous_path.as_ref() == Some(&thread.path));
-    if let Some(file) = head_file.or(base_rename) {
+    let renamed = match thread.diff_side {
+        Side::Right => head_file,
+        Side::Left => base_file.filter(|f| f.previous_path.as_ref() == Some(&thread.path)),
+    };
+    if let Some(file) = renamed {
         updated.path.clone_from(&file.path);
     }
     updated.line = thread.line.and_then(|line| map(thread.diff_side, line));

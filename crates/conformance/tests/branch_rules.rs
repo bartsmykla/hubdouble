@@ -1196,6 +1196,50 @@ async fn a_base_change_that_renames_the_file_of_a_removed_line_keeps_its_thread(
 }
 
 #[tokio::test]
+async fn a_head_rename_keeps_a_thread_on_a_removed_line_where_the_diff_shows_it() {
+    // Given main with a.txt, a pull request from topic whose commit changes the last three
+    // lines of a.txt, and bob's thread on the removed line 4 of a.txt
+    let server = server_with_pull(&[]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    commit_changes(&server, ALICE_ID, "main", &[write("a.txt", "a\nb\nc\nd\n")]);
+    branch_at(&server, "topic", branch_tip(&alice, "main").await);
+    commit_changes(
+        &server,
+        ALICE_ID,
+        "topic",
+        &[write("a.txt", "a\nX\nY\nZ\n")],
+    );
+    thread_on_removed_line(&server, "a.txt", 4).await;
+
+    // When alice pushes a rename of a.txt to b.txt, after which the diff removes a.txt, with
+    // its line 4, and adds a b.txt too unlike a.txt to be its rename
+    let rename = [
+        FileChange::Delete {
+            path: "a.txt".into(),
+        },
+        write("b.txt", "a\nX\nY\nZ\n"),
+    ];
+    commit_changes(&server, ALICE_ID, "topic", &rename);
+
+    // Then the thread stays on line 4 of a.txt and is current
+    let comments = alice.get(&format!("{REPO}/pulls/2/comments")).await.json();
+    assert_eq!(comments[0]["path"], "a.txt", "{comments}");
+    assert_eq!(comments[0]["line"], 4, "{comments}");
+    let threads = Graphql::new(alice.clone())
+        .query(
+            "query { repository(owner: \"acme\", name: \"public\") { pullRequest(number: 2) {
+               reviewThreads(first: 10) { nodes { isOutdated line path } } } } }",
+            &json!({}),
+        )
+        .await
+        .json();
+    assert_eq!(
+        threads["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"],
+        json!([{"isOutdated": false, "line": 4, "path": "a.txt"}])
+    );
+}
+
+#[tokio::test]
 async fn a_push_that_makes_the_file_of_a_thread_binary_outdates_it() {
     // Given a pull request from topic, and bob's thread on line 1 of topic.txt
     let server = server_with_pull(&[]).await;
