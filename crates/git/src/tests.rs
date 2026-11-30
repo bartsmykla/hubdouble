@@ -1407,6 +1407,103 @@ fn merges_carry_a_change_through_an_exact_rename_as_git_merge_ort_does() {
 }
 
 #[test]
+fn merges_find_directory_renames_and_renames_across_a_same_named_directory_as_git_merge_ort_does() {
+    let files = |list: &[(&str, &str)]| -> Vec<FileChange> {
+        list.iter().map(|(path, text)| write(path, text)).collect()
+    };
+    let moves = |list: &[(&str, &str, &str)]| -> Vec<FileChange> {
+        list.iter()
+            .flat_map(|(from, to, text)| [delete(from), write(to, text)])
+            .collect()
+    };
+    let dir = [("d/a", "1\n"), ("d/b", "2\n")];
+    let moved_dir = moves(&[("d/a", "e/a", "1\n"), ("d/b", "e/b", "2\n")]);
+    let added = files(&[("d/c", "3\n")]);
+    for (base, ours, theirs, merged) in [
+        (&dir[..], moved_dir.clone(), added.clone(), None),
+        (
+            &dir[..],
+            moved_dir.clone(),
+            files(&[("d/s/c", "3\n")]),
+            Some(vec![("d/s/c", "3\n"), ("e/a", "1\n"), ("e/b", "2\n")]),
+        ),
+        (
+            &dir[..],
+            moves(&[("d/a", "e/a", "1\n")]),
+            added.clone(),
+            Some(vec![("d/b", "2\n"), ("d/c", "3\n"), ("e/a", "1\n")]),
+        ),
+        (
+            &dir[..],
+            [moves(&[("d/a", "e/a", "1\n")]), vec![delete("d/b")]].concat(),
+            added.clone(),
+            None,
+        ),
+        (
+            &dir[..],
+            moves(&[("d/a", "a", "1\n"), ("d/b", "b", "2\n")]),
+            added.clone(),
+            None,
+        ),
+        (
+            &dir[..],
+            moves(&[("d/a", "d/d/a", "1\n"), ("d/b", "d/d/b", "2\n")]),
+            added.clone(),
+            Some(vec![("d/c", "3\n"), ("d/d/a", "1\n"), ("d/d/b", "2\n")]),
+        ),
+        (
+            &[("p/d/a", "1\n"), ("p/d/b", "2\n")][..],
+            moves(&[("p/d/a", "q/d/a", "1\n"), ("p/d/b", "q/d/b", "2\n")]),
+            files(&[("p/c", "3\n")]),
+            None,
+        ),
+        (
+            &[("d/a", "1\n"), ("d/b", "2\n"), ("z", "9\n")][..],
+            moved_dir.clone(),
+            moves(&[("z", "d/z", "9\n")]),
+            None,
+        ),
+        (
+            &[("a", "a\nb\n")][..],
+            moves(&[("a", "a/x", "a\nb\n")]),
+            files(&[("a", "a\nB\n")]),
+            Some(vec![("a/x", "a\nB\n")]),
+        ),
+        (
+            &[("a/x", "a\nb\n")][..],
+            moves(&[("a/x", "a", "a\nb\n")]),
+            files(&[("a/x", "a\nB\n")]),
+            Some(vec![("a", "a\nB\n")]),
+        ),
+    ] {
+        // Given a base, then changes on main and on feature
+        let fx = fixture();
+        let start = fx.commit("main", &files(base), "base");
+        fx.branch(REPO, "refs/heads/feature", start);
+        let main = fx.commit("main", &ours, "ours");
+        let feature = fx.commit("feature", &theirs, "theirs");
+        let want = merged.map(|list| {
+            let want = fx.commit("want", &files(&list), "want");
+            fx.commit_object(REPO, want).tree
+        });
+
+        // When
+        let (tree, found) = fx
+            .store
+            .view(|tx| {
+                Ok((
+                    fx.git.merged_tree(tx, REPO, start, main, feature)?,
+                    fx.git.mergeable(tx, REPO, main, feature)?,
+                ))
+            })
+            .unwrap();
+
+        // Then
+        assert_eq!((tree, found), (want, want.is_some()), "{ours:?} {theirs:?}");
+    }
+}
+
+#[test]
 fn changes_within_holds_only_for_changes_that_the_diff_from_the_origin_shows() {
     let x = |text: &str| vec![write("x.txt", text)];
     let other = || vec![write("o.txt", "o\n")];

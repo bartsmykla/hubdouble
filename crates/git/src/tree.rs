@@ -145,7 +145,7 @@ pub(crate) fn edit(
             Some((mode, id)) => {
                 if matches!(
                     dir.get(*last),
-                    Some(Slot::Dir(_) | Slot::Leaf(EntryMode::Tree, _))
+                    Some(slot @ (Slot::Dir(_) | Slot::Leaf(EntryMode::Tree, _))) if !hollow(slot)
                 ) {
                     return Err(invalid("the path is a directory", path));
                 }
@@ -161,6 +161,10 @@ pub(crate) fn edit(
         Some(id) => Ok(id),
         None => empty(odb),
     }
+}
+
+fn hollow(slot: &Slot) -> bool {
+    matches!(slot, Slot::Dir(d) if d.values().all(hollow))
 }
 
 fn write_dir(odb: &Odb, dir: BTreeMap<String, Slot>) -> Result<Option<ObjectId>, GitError> {

@@ -1295,7 +1295,9 @@ impl Git {
     /// every merge here, an exact rename on one side carries the other side's change of the
     /// file to the new path, the same rename on both sides merges from the renamed file, and
     /// a rename meets a deletion, another rename or a change of the file's type (a regular
-    /// file, a symlink or a submodule) as a conflict.
+    /// file, a symlink or a submodule) as a conflict. A directory that one side empties and
+    /// renames files out of counts as renamed, so a file that the other side adds directly
+    /// in it is a conflict, as git's default `merge.directoryRenames=conflict` reports.
     ///
     /// # Errors
     ///
