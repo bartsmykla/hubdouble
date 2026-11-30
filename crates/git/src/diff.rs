@@ -288,6 +288,9 @@ fn leaf_within(
     base: Option<Leaf>,
     head: Option<Leaf>,
 ) -> Result<bool, GitError> {
+    if base.is_some() != head.is_some() && origin.is_some() != base.is_some() {
+        return Ok(false);
+    }
     let mode = |side: Option<Leaf>| side.map(|(mode, _)| mode);
     if base.is_some() && head.is_some() && mode(base) != mode(head) && mode(origin) != mode(base) {
         return Ok(false);
