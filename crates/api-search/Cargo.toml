@@ -22,6 +22,7 @@ hubdouble-model.workspace = true
 hubdouble-render.workspace = true
 hubdouble-rest.workspace = true
 hubdouble-store.workspace = true
+num-bigint.workspace = true
 rust-stemmers.workspace = true
 serde.workspace = true
 serde_json.workspace = true

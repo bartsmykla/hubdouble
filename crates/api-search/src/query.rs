@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
 use hubdouble_model::{ReactionContent, Timestamp, civil_from_days};
+use num_bigint::{BigInt, BigUint, Sign};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Is {
@@ -302,7 +303,7 @@ fn without_operator(value: &str) -> &str {
         .unwrap_or(value)
 }
 
-fn count_refusal(value: &str) -> Option<Refusal<'_>> {
+fn count_refusal<'v>(value: &'v str) -> Option<Refusal<'v>> {
     let bare = without_operator(value);
     let Some((low, high)) = bare.rsplit_once("..").filter(|_| bare == value) else {
         return ruby_number(bare)
@@ -312,7 +313,7 @@ fn count_refusal(value: &str) -> Option<Refusal<'_>> {
     if low.is_empty() || high.is_empty() {
         return Some(Refusal::NotNumeric(value));
     }
-    let number = |end: &str| {
+    let number = |end: &'v str| {
         if end == "*" {
             Some(None)
         } else {
@@ -330,15 +331,15 @@ fn count_refusal(value: &str) -> Option<Refusal<'_>> {
 }
 
 #[derive(Debug)]
-enum RubyNumber {
-    Integer(Whole),
+enum RubyNumber<'a> {
+    Integer(RubyInteger<'a>),
     Float(f64),
 }
 
-impl RubyNumber {
+impl RubyNumber<'_> {
     fn order(&self, other: &Self) -> Ordering {
         match (self, other) {
-            (Self::Integer(a), Self::Integer(b)) => a.cmp(b),
+            (Self::Integer(a), Self::Integer(b)) => a.order(b),
             (Self::Integer(a), Self::Float(b)) => a.against(*b),
             (Self::Float(a), Self::Integer(b)) => b.against(*a).reverse(),
             (Self::Float(a), Self::Float(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
@@ -346,59 +347,100 @@ impl RubyNumber {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct Whole {
+#[derive(Debug, Clone, Copy)]
+struct RubyInteger<'a> {
     negative: bool,
-    magnitude: Vec<u32>,
+    radix: u32,
+    digits: &'a str,
 }
 
-impl Whole {
-    fn new(negative: bool, digits: impl Iterator<Item = u32>, radix: u32) -> Self {
-        let magnitude = digits.fold(Vec::new(), |mut limbs: Vec<u32>, digit| {
-            let mut carry = u64::from(digit);
-            for limb in &mut limbs {
-                let value = u64::from(*limb) * u64::from(radix) + carry;
-                *limb = low_half(value);
-                carry = value >> 32;
-            }
-            if carry > 0 {
-                limbs.push(low_half(carry));
-            }
-            limbs
-        });
-        Self {
-            negative: negative && !magnitude.is_empty(),
-            magnitude,
-        }
-    }
+const DOUBLE_BITS: u64 = 1100;
 
-    fn of_integral(value: f64) -> Self {
-        let bits = value.abs().to_bits();
-        let exponent = bits >> 52;
-        if exponent == 0 {
-            return Self::new(false, std::iter::empty(), 2);
-        }
-        let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
-        let shift = i64::try_from(exponent).unwrap_or(0) - 1075;
-        let (top, zeros) = if shift < 0 {
-            let right = u32::try_from(shift.unsigned_abs()).unwrap_or(u32::MAX);
-            (mantissa.checked_shr(right).unwrap_or(0), 0)
-        } else {
-            (mantissa, usize::try_from(shift).unwrap_or(0))
-        };
-        let bits = (0..64)
-            .rev()
-            .map(|at| u32::from((top >> at) & 1 == 1))
-            .chain(std::iter::repeat_n(0, zeros));
-        Self::new(value < 0.0, bits, 2)
+impl RubyInteger<'_> {
+    fn significant(&self) -> impl Iterator<Item = u8> + Clone + '_ {
+        self.digits
+            .bytes()
+            .filter_map(|b| char::from(b).to_digit(self.radix))
+            .filter_map(|d| u8::try_from(d).ok())
+            .skip_while(|&d| d == 0)
     }
 
     fn sign(&self) -> i8 {
-        match (self.magnitude.is_empty(), self.negative) {
+        match (self.significant().next().is_none(), self.negative) {
             (true, _) => 0,
             (false, true) => -1,
             (false, false) => 1,
         }
+    }
+
+    fn bit_length(&self) -> (u64, u64) {
+        let count = u128::try_from(self.significant().count()).unwrap_or(u128::MAX);
+        let scaled = |n: u128, log2_ten: u128| {
+            u64::try_from(n.saturating_mul(log2_ten) / 1_000_000_000_000_000 + 1)
+                .unwrap_or(u64::MAX)
+        };
+        if self.radix.is_power_of_two() {
+            let first = self
+                .significant()
+                .next()
+                .map_or(0, |d| 8 - d.leading_zeros());
+            let width = u128::from(self.radix.trailing_zeros());
+            let exact = count
+                .saturating_sub(1)
+                .saturating_mul(width)
+                .saturating_add(u128::from(first));
+            let exact = u64::try_from(exact).unwrap_or(u64::MAX);
+            (exact, exact)
+        } else {
+            (
+                scaled(count.saturating_sub(1), 3_321_928_094_887_362),
+                scaled(count, 3_321_928_094_887_363),
+            )
+        }
+    }
+
+    fn magnitude(&self) -> BigUint {
+        let digits: Vec<u8> = self.significant().collect();
+        if self.radix.is_power_of_two() {
+            BigUint::from_radix_be(&digits, self.radix).unwrap_or_default()
+        } else {
+            decimal(&digits)
+        }
+    }
+
+    fn value(&self) -> BigInt {
+        let sign = if self.negative {
+            Sign::Minus
+        } else {
+            Sign::Plus
+        };
+        BigInt::from_biguint(sign, self.magnitude())
+    }
+
+    fn order(&self, other: &Self) -> Ordering {
+        let sign = self.sign();
+        sign.cmp(&other.sign()).then_with(|| {
+            if sign == 0 {
+                return Ordering::Equal;
+            }
+            let size = if self.radix == other.radix {
+                let (a, b) = (self.significant(), other.significant());
+                a.clone()
+                    .count()
+                    .cmp(&b.clone().count())
+                    .then_with(|| a.cmp(b))
+            } else {
+                let ((a_low, a_high), (b_low, b_high)) = (self.bit_length(), other.bit_length());
+                if a_high < b_low {
+                    Ordering::Less
+                } else if b_high < a_low {
+                    Ordering::Greater
+                } else {
+                    self.magnitude().cmp(&other.magnitude())
+                }
+            };
+            if sign < 0 { size.reverse() } else { size }
+        })
     }
 
     fn against(&self, real: f64) -> Ordering {
@@ -412,8 +454,12 @@ impl Whole {
                 Ordering::Greater
             };
         }
+        let sign = self.sign();
+        if sign != 0 && self.bit_length().0 > DOUBLE_BITS {
+            return sign.cmp(&0);
+        }
         let floor = real.floor();
-        self.cmp(&Self::of_integral(floor)).then(if real > floor {
+        self.value().cmp(&integral(floor)).then(if real > floor {
             Ordering::Less
         } else {
             Ordering::Equal
@@ -421,33 +467,29 @@ impl Whole {
     }
 }
 
-impl Ord for Whole {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let size = self
-            .magnitude
-            .len()
-            .cmp(&other.magnitude.len())
-            .then_with(|| {
-                self.magnitude
-                    .iter()
-                    .rev()
-                    .cmp(other.magnitude.iter().rev())
-            });
-        self.sign()
-            .cmp(&other.sign())
-            .then(if self.negative { size.reverse() } else { size })
+fn decimal(digits: &[u8]) -> BigUint {
+    if digits.len() <= 1024 {
+        return BigUint::from_radix_be(digits, 10).unwrap_or_default();
     }
+    let low = digits.len() / 2;
+    let (high, rest) = digits.split_at(digits.len() - low);
+    decimal(high) * BigUint::from(10_u8).pow(u32::try_from(low).unwrap_or(u32::MAX)) + decimal(rest)
 }
 
-impl PartialOrd for Whole {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn low_half(value: u64) -> u32 {
-    let [a, b, c, d, ..] = value.to_le_bytes();
-    u32::from_le_bytes([a, b, c, d])
+fn integral(value: f64) -> BigInt {
+    let bits = value.abs().to_bits();
+    let exponent = bits >> 52;
+    let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let magnitude = if exponent == 0 {
+        BigUint::default()
+    } else if exponent < 1075 {
+        let right = u32::try_from(1075 - exponent).unwrap_or(u32::MAX);
+        BigUint::from(mantissa.checked_shr(right).unwrap_or(0))
+    } else {
+        BigUint::from(mantissa) << (exponent - 1075)
+    };
+    let sign = if value < 0.0 { Sign::Minus } else { Sign::Plus };
+    BigInt::from_biguint(sign, magnitude)
 }
 
 fn digit_run(text: &str, radix: u32) -> usize {
@@ -474,13 +516,13 @@ fn digit_run(text: &str, radix: u32) -> usize {
 
 const RUBY_SPACE: [char; 6] = [' ', '\t', '\n', '\x0B', '\x0C', '\r'];
 
-fn ruby_number(text: &str) -> Option<RubyNumber> {
+fn ruby_number(text: &str) -> Option<RubyNumber<'_>> {
     ruby_integer(text)
         .map(RubyNumber::Integer)
         .or_else(|| ruby_float(text).map(RubyNumber::Float))
 }
 
-fn ruby_integer(text: &str) -> Option<Whole> {
+fn ruby_integer(text: &str) -> Option<RubyInteger<'_>> {
     let text = text.trim_matches(RUBY_SPACE);
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
     let prefixed = |prefix: &str| {
@@ -500,11 +542,11 @@ fn ruby_integer(text: &str) -> Option<Whole> {
     if digits.is_empty() || digit_run(digits, radix) != digits.len() {
         return None;
     }
-    Some(Whole::new(
-        text.starts_with('-'),
-        digits.bytes().filter_map(|b| char::from(b).to_digit(radix)),
+    Some(RubyInteger {
+        negative: text.starts_with('-'),
         radix,
-    ))
+        digits,
+    })
 }
 
 fn ruby_float(text: &str) -> Option<f64> {
@@ -541,22 +583,7 @@ fn ruby_float(text: &str) -> Option<f64> {
         return None;
     }
     let value = if hex.is_some() {
-        fn plain(part: &str) -> impl Iterator<Item = u8> {
-            part.bytes().filter(|&b| b != b'_')
-        }
-        let mantissa = plain(&body[..int])
-            .chain(plain(frac))
-            .filter_map(|b| char::from(b).to_digit(16))
-            .fold(0.0, |m, d| m * 16.0 + f64::from(d));
-        let power = plain(exponent.trim_start_matches(['+', '-']))
-            .fold(0.0, |p, b| p * 10.0 + f64::from(b - b'0'));
-        let power = if exponent.starts_with('-') {
-            -power
-        } else {
-            power
-        };
-        let value = mantissa * plain(frac).fold(power, |p, _| p - 4.0).exp2();
-        if value.is_nan() { 0.0 } else { value }
+        ruby_hex(&body[..int], frac, exponent)
     } else if unsigned.contains('_') {
         unsigned.replace('_', "").parse().ok()?
     } else {
@@ -612,14 +639,124 @@ fn java_hex(body: &str) -> Option<f64> {
     {
         return None;
     }
-    let mantissa = int
+    let mut digits = int
         .bytes()
         .chain(frac.bytes())
         .filter_map(|b| char::from(b).to_digit(16))
-        .fold(0.0, |m, d| m * 16.0 + f64::from(d));
-    let power: f64 = exponent.parse().ok()?;
-    let value = mantissa * frac.bytes().fold(power, |p, _| p - 4.0).exp2();
-    Some(if value.is_nan() { 0.0 } else { value })
+        .skip_while(|&d| d == 0);
+    let top = digits
+        .by_ref()
+        .take(16)
+        .fold(0_u64, |m, d| m << 4 | u64::from(d));
+    if top == 0 {
+        return Some(0.0);
+    }
+    let (mut rest, mut sticky) = (0_i64, false);
+    for d in digits {
+        rest += 1;
+        sticky |= d != 0;
+    }
+    let negative = exponent.starts_with('-');
+    let Ok(power) = power.parse::<i32>() else {
+        return Some(if negative { 0.0 } else { f64::INFINITY });
+    };
+    let power = if negative {
+        -i64::from(power)
+    } else {
+        i64::from(power)
+    };
+    let scale = power - 4 * i64::try_from(frac.len()).ok()? + 4 * rest;
+    Some(nearest(top, sticky, scale))
+}
+
+fn nearest(top: u64, sticky: bool, scale: i64) -> f64 {
+    let width = i64::from(top.bit_width());
+    let lead = scale + width - 1;
+    if lead > 1023 {
+        return f64::INFINITY;
+    }
+    let kept_bits = if lead >= -1022 { 53 } else { 1075 + lead };
+    let drop = width - kept_bits;
+    let top = u128::from(top);
+    let (mut kept, round, sticky) = if drop <= 0 {
+        let left = u32::try_from(-drop).unwrap_or(0);
+        (top << left, false, sticky)
+    } else {
+        let drop = u32::try_from(drop.min(100)).unwrap_or(100);
+        let below = top & ((1 << (drop - 1)) - 1);
+        (
+            top >> drop,
+            (top >> (drop - 1)) & 1 == 1,
+            sticky || below != 0,
+        )
+    };
+    if round && (sticky || kept & 1 == 1) {
+        kept += 1;
+    }
+    let kept = u64::try_from(kept).unwrap_or(0);
+    let bits = if lead >= -1022 {
+        (u64::try_from(lead + 1023).unwrap_or(0) << 52) + kept - (1 << 52)
+    } else {
+        kept
+    };
+    f64::from_bits(bits)
+}
+
+fn ruby_hex(int: &str, frac: &str, exponent: &str) -> f64 {
+    let digits = |part: &str| {
+        part.bytes()
+            .filter_map(|b| char::from(b).to_digit(16))
+            .collect::<Vec<_>>()
+    };
+    let (mut sum, mut weight, mut nd0) = (0.0_f64, 1.0_f64, -4_i64);
+    for d in digits(int).into_iter().skip_while(|&d| d == 0) {
+        sum += weight * f64::from(d);
+        nd0 += 4;
+        weight /= 16.0;
+    }
+    let mut frac = digits(frac).into_iter().peekable();
+    if nd0 < 0 {
+        while frac.next_if_eq(&0).is_some() {
+            nd0 -= 4;
+        }
+    }
+    for d in frac {
+        sum += weight * f64::from(d);
+        weight /= 16.0;
+        if weight == 0.0 {
+            break;
+        }
+    }
+    let sign = if exponent.starts_with('-') { -1 } else { 1 };
+    let mut power = 0_i64;
+    for b in exponent.bytes().filter(u8::is_ascii_digit) {
+        power = power * 10 + i64::from(b - b'0');
+        if power + sign * nd0 > 2095 {
+            break;
+        }
+    }
+    ldexp(sum, nd0 + power * sign)
+}
+
+fn ldexp(mut x: f64, mut n: i64) -> f64 {
+    let huge = f64::from_bits(0x7FE0_0000_0000_0000);
+    let tiny = f64::from_bits(0x0010_0000_0000_0000) * f64::from_bits(0x4340_0000_0000_0000);
+    if n > 1023 {
+        x *= huge;
+        n -= 1023;
+        if n > 1023 {
+            x *= huge;
+            n = (n - 1023).min(1023);
+        }
+    } else if n < -1022 {
+        x *= tiny;
+        n += 1022 - 53;
+        if n < -1022 {
+            x *= tiny;
+            n = (n + 1022 - 53).max(-1022);
+        }
+    }
+    x * f64::from_bits(u64::try_from(0x3FF + n).unwrap_or(0) << 52)
 }
 
 fn long_end(text: &str) -> Option<(i64, i64)> {
@@ -1878,6 +2015,11 @@ mod tests {
             ("0..2147483647", vec![0, 1, 2, 3, 4, 5]),
             ("0x1.8p1", vec![3]),
             ("0x1P+1", vec![2]),
+            ("0x1.0000000000000801p1", vec![]),
+            ("0x1.00000000000008p1", vec![2]),
+            ("0x1.00000000000018p1", vec![]),
+            ("0x1.00000000000008000001p0..1", vec![]),
+            ("0x1.000000000000081p-1100", vec![0]),
             ("5.99999999999999999", vec![]),
             ("010..9", vec![]),
             ("1...2", vec![1, 2]),
@@ -1904,6 +2046,45 @@ mod tests {
             let admitted: Vec<i64> = (0..=5).filter(|&n| bounds.admits(n)).collect();
             assert_eq!(admitted, found, "{value}");
         }
+    }
+
+    #[test]
+    fn a_long_count_reads_exactly_as_live_github_does() {
+        let ten = BigUint::from(10_u8).pow(1500);
+        let zeros = "0".repeat(300);
+        for (text, reversed) in [
+            (format!("comments:{ten}..0x{:x}", &ten - 1_u8), true),
+            (format!("comments:{ten}..0x{ten:x}"), false),
+            (format!("comments:0x1.{zeros}p0..0"), true),
+            (format!("comments:{}..1.5", "9".repeat(2000)), true),
+            (format!("comments:{}", "9".repeat(1_000_000)), false),
+        ] {
+            // When REST search parses a count with a long end
+            let q = Query::parse_rest(&text);
+
+            // Then it refuses a range only when Ruby orders its ends the wrong way, as live
+            // searches answered
+            assert_eq!(
+                matches!(q.refusal, Some(Refusal::Reversed(..))),
+                reversed,
+                "{}",
+                &text[..40]
+            );
+        }
+
+        // Given a hex count whose mantissa is longer than a double
+        let text = format!("comments:0x1.{zeros}p1");
+        let q = Query::parse_rest(&text);
+
+        // Then it finds the issues with two comments, as a live search did
+        let [Clause { any, .. }] = q.clauses.as_slice() else {
+            panic!("{:?}", q.clauses);
+        };
+        let [Filter::Count(Count::Comments, bounds)] = any.as_slice() else {
+            panic!("{any:?}");
+        };
+        let admitted: Vec<i64> = (0..=5).filter(|&n| bounds.admits(n)).collect();
+        assert_eq!(admitted, [2]);
     }
 
     #[test]
