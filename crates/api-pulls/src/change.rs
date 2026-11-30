@@ -7,7 +7,8 @@ use hubdouble_api_gitdata::{denied_workflow, workflow_refusal};
 use hubdouble_auth::{Actor, Target as AuthTarget, authorize, repo_role};
 use hubdouble_git::{Git, GitError, ObjectId};
 use hubdouble_model::{
-    ApiError, FieldError, Issue, IssueState, Pull, PullRef, Repo, RepoRole, Timestamp, node_id,
+    ApiError, FieldError, Issue, IssueState, Pull, PullRef, Repo, RepoRole, Timestamp,
+    body_too_long, node_id,
 };
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, Counters, Issues, Repos, Sequence, Tx, TxMut};
@@ -177,6 +178,9 @@ fn open(
         state::branch(git, tx, base.id, &input.base).map_err(|_| validation("base", "invalid"))?;
     if input.title.trim().is_empty() {
         return Err(validation("title", "missing_field"));
+    }
+    if input.body.as_deref().is_some_and(body_too_long) {
+        return Err(too_long_body());
     }
     ensure_unique(tx, base.id, &input.base, head.id, head_name, None)?;
     let diff = git.compare(tx, base.id, base_oid, head_oid)?;
@@ -449,6 +453,9 @@ fn edit(
     let title = input.title.filter(|title| *title != issue.title);
     if title.as_ref().is_some_and(|title| title.trim().is_empty()) {
         return Err(validation("title", "missing_field"));
+    }
+    if matches!(&input.body, BodyEdit::Set(Some(body)) if body_too_long(body)) {
+        return Err(too_long_body());
     }
     let target = input
         .state
@@ -820,6 +827,10 @@ pub(crate) fn sender(actor: &Actor) -> Result<i64, ApiError> {
         .account()
         .map(|account| account.id)
         .ok_or_else(ApiError::unauthorized)
+}
+
+fn too_long_body() -> ApiError {
+    ApiError::body_too_long("Issue", "custom", "body", "body")
 }
 
 fn validation(field: &str, code: &str) -> ApiError {

@@ -51,6 +51,7 @@ struct ReviewSeed {
 fn review(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
     let seed: ReviewSeed =
         serde_json::from_value(body).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    crate::refuse_long_body("PullRequestReview", &seed.body)?;
     let issue = seed.pull.find(&ctx.tx)?;
     let sender = ctx
         .tx

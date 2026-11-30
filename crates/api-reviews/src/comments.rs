@@ -164,6 +164,7 @@ fn validate_body(body: &str) -> Result<(), ApiError> {
             "The body is required",
         ));
     }
+    crate::refuse_long_body("PullRequestReviewComment", body)?;
     Ok(())
 }
 

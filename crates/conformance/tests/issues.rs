@@ -1234,3 +1234,68 @@ async fn issue_events_carry_intent_and_a_close_reason_only_when_not_completed() 
         .collect();
     assert_eq!(has_intent, [true, true, true, false, true, false, true]);
 }
+
+fn refused_body(a: &Answer) -> Value {
+    assert_eq!(a.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", a.json());
+    let error = &a.json()["errors"][0];
+    json!([error["resource"], error["code"], error["field"]])
+}
+
+#[tokio::test]
+async fn an_issue_and_its_comments_take_bodies_of_at_most_65536_characters() {
+    // Given bodies of 65536 two-byte characters and of one character more, which GitHub
+    // refuses with the errors that client logs show: `Issue`, `custom` and `body` for an issue,
+    // `IssueComment`, `unprocessable` and `data` for a new comment, and `IssueComment`,
+    // `custom` and `body` for an edited comment
+    let server = start().await;
+    let gh = as_alice(&server);
+    let at_limit = "é".repeat(65_536);
+    let over = format!("{at_limit}x");
+
+    // When alice writes an issue and a comment with each body
+    let issue = open_issue(&gh, &json!({"title": "Limit", "body": at_limit})).await;
+    let number = issue["number"].as_i64().unwrap();
+    let created = gh
+        .post(
+            &format!("{REPO}/issues"),
+            &json!({"title": "Over", "body": over}),
+        )
+        .await;
+    let edited = gh
+        .call_json(
+            Method::PATCH,
+            &format!("{REPO}/issues/{number}"),
+            &json!({"body": over}),
+        )
+        .await;
+    let kept = comment(&gh, number, &at_limit).await;
+    let commented = gh
+        .post(
+            &format!("{REPO}/issues/{number}/comments"),
+            &json!({"body": over}),
+        )
+        .await;
+    let comment_edited = gh
+        .call_json(
+            Method::PATCH,
+            &format!("{REPO}/issues/comments/{}", kept["id"]),
+            &json!({"body": over}),
+        )
+        .await;
+
+    // Then the bodies at the limit stay and each longer one is refused
+    assert_eq!(issue["body"], json!(at_limit));
+    assert_eq!(kept["body"], json!(at_limit));
+    assert_eq!(refused_body(&created), json!(["Issue", "custom", "body"]));
+    assert_eq!(refused_body(&edited), json!(["Issue", "custom", "body"]));
+    assert_eq!(
+        refused_body(&commented),
+        json!(["IssueComment", "unprocessable", "data"])
+    );
+    assert_eq!(
+        refused_body(&comment_edited),
+        json!(["IssueComment", "custom", "body"])
+    );
+    let stored = gh.get(&format!("{REPO}/issues/{number}")).await.json();
+    assert_eq!(stored["body"], json!(at_limit));
+}

@@ -50,6 +50,48 @@ async fn get(client: &GoGithub, path: &str, op: &str) -> Value {
 }
 
 #[tokio::test]
+async fn a_pull_request_body_takes_at_most_65536_characters() {
+    // Given PR 1 seeded with a body of 65536 two-byte characters, and a body of one character
+    // more, which GitHub refuses with an `Issue` error of code `custom` on `body`, as client
+    // logs of a pull request create show
+    let at_limit = "é".repeat(65_536);
+    let over = format!("{at_limit}x");
+    let mut seed = seeded("main", false);
+    seed["body"] = json!(at_limit);
+    let server = fixture().entry(seed).start().await;
+    let alice = writer(&server);
+
+    // When alice opens and edits a pull request with the longer body, and an admin seeds one
+    let created = alice
+        .post(
+            PULLS,
+            &json!({"title": "Over", "head": "feature", "base": "develop", "body": over}),
+        )
+        .await;
+    let edited = alice
+        .call_json(Method::PATCH, NUM, &json!({"body": over}))
+        .await;
+    let mut over_seed = seeded("develop", false);
+    over_seed["body"] = json!(over);
+    let seeded_over = server
+        .admin(Method::POST, "pull_request", Some(&over_seed))
+        .await;
+
+    // Then each is refused and PR 1 keeps its body
+    for refused in [&created, &edited] {
+        let error = &checked("pulls", StatusCode::UNPROCESSABLE_ENTITY, refused)["errors"][0];
+        assert_eq!(
+            [&error["resource"], &error["code"], &error["field"]],
+            [&json!("Issue"), &json!("custom"), &json!("body")]
+        );
+    }
+    assert_eq!(seeded_over.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(get(&alice, NUM, "pulls/get").await["body"], json!(at_limit));
+    let all = get(&alice, &format!("{PULLS}?state=all"), "pulls/list").await;
+    assert_eq!(all.as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
 async fn only_the_author_or_a_writer_edits_a_pull_request() {
     // Given PR 1 by alice and PR 2 by carol, who has no role on acme/public
     let mut by_carol = seeded("develop", false);

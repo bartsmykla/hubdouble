@@ -49,3 +49,14 @@ fn invalid(resource: &str, field: &str, message: &str) -> ApiError {
         value: None,
     })
 }
+
+fn refuse_long_body(resource: &str, body: &str) -> Result<(), ApiError> {
+    if hubdouble_model::body_too_long(body) {
+        return Err(invalid(
+            resource,
+            "body",
+            &hubdouble_model::body_too_long_message("Body"),
+        ));
+    }
+    Ok(())
+}

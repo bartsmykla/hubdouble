@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use hubdouble_model::{
-    ApiError, Issue, IssueComment, ReactionSubjectKind, Repo, RepoRole, node_id,
+    ApiError, Issue, IssueComment, ReactionSubjectKind, Repo, RepoRole, body_too_long, node_id,
 };
 use hubdouble_rest::{Ctx, PageLimit, Reply};
 use hubdouble_store::{IssueComments, Issues, Reactions, Tx, TxMut};
@@ -160,6 +160,14 @@ fn body_of(ctx: &Ctx<'_>) -> Result<String, ApiError> {
 
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let body = body_of(ctx)?;
+    if body_too_long(&body) {
+        return Err(ApiError::body_too_long(
+            "IssueComment",
+            "unprocessable",
+            "data",
+            "Body",
+        ));
+    }
     let repo = ctx.repo()?.clone();
     let number = ctx.param_i64("issue_number")?;
     let who = who(ctx, &repo)?;
@@ -195,6 +203,14 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let body = body_of(ctx)?;
+    if body_too_long(&body) {
+        return Err(ApiError::body_too_long(
+            "IssueComment",
+            "custom",
+            "body",
+            "body",
+        ));
+    }
     let repo = ctx.repo()?.clone();
     let id = ctx.param_i64("comment_id")?;
     let who = who(ctx, &repo)?;
