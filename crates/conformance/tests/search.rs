@@ -36,6 +36,8 @@ struct Item {
 
 const PUBLIC: i64 = fixture::PUBLIC_REPO_ID;
 const PRIVATE: i64 = fixture::PRIVATE_REPO_ID;
+const NOTES: i64 = 3003;
+const ERIN_ID: i64 = 1005;
 
 const ITEMS: &[Item] = &[
     Item {
@@ -131,6 +133,18 @@ const ITEMS: &[Item] = &[
         closed: false,
         labels: &[],
         branches: Some(("prompts/proposal-secret", "main")),
+        draft: false,
+        merged: false,
+    },
+    Item {
+        repo: NOTES,
+        number: 1,
+        title: "Erin notes",
+        body: "",
+        author: ERIN_ID,
+        closed: false,
+        labels: &[],
+        branches: None,
         draft: false,
         merged: false,
     },
@@ -265,6 +279,11 @@ async fn server() -> TestServer {
         .fixture()
         .entry(json!({"kind": "user", "id": 1004, "login": "dave",
                       "tokens": [{"token": DAVE_TOKEN}]}))
+        .entry(json!({"kind": "user", "id": ERIN_ID, "login": "erin"}))
+        .entry(
+            json!({"kind": "repository", "id": NOTES, "owner": "erin", "name": "notes",
+                      "visibility": "public", "has_issues": true}),
+        )
         .start()
         .await;
     server
@@ -939,6 +958,41 @@ async fn rest_search_applies_qualifiers_to_the_whole_search_and_joins_only_words
 }
 
 #[tokio::test]
+async fn rest_search_reads_a_year_a_month_and_a_leap_day_as_dates() {
+    // Given the search records
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        item_titles(&found)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    // When a date names only a year or a month, alone, with an operator or in a range
+    let year = titles("created:2026").await;
+
+    // Then it covers that whole year or month, as live GitHub answered 200 with the same
+    // results for created:2011 and created:2011-01-01..2011-12-31
+    assert_ne!(year, Vec::<String>::new());
+    for (short, full) in [
+        ("created:2026", "created:2026-01-01..2026-12-31"),
+        ("created:2026-01", "created:2026-01-01..2026-01-31"),
+        ("created:<2027", "created:<2027-01-01"),
+        ("created:>2025", "created:>2025-12-31"),
+        ("created:2025..2026", "created:2025-01-01..2026-12-31"),
+    ] {
+        assert_eq!(titles(short).await, titles(full).await, "{short}");
+    }
+
+    // When a date is the leap day of a leap year
+    let leap = rest_json(&server, "q=repo:acme/public+created:2024-02-29").await;
+
+    // Then it is a date, as live GitHub answered 200 for created:2020-02-29
+    assert!(leap["total_count"].is_u64(), "{leap}");
+}
+
+#[tokio::test]
 async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
     // Given the search records and the searches that each case must equal
     let server = server().await;
@@ -956,7 +1010,11 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
     let closed = titles("repo:acme/public+is:closed").await;
     let parser = titles("repo:acme/public+parser").await;
     let elsewhere = titles("-repo:acme/public").await;
+    let outside = titles("-user:acme").await;
+    let erins = titles("user:erin").await;
     let cases: &[(&str, &[String])] = &[
+        ("user:acme+-user:acme", &outside),
+        ("user:acme+user:erin+-user:acme", &erins),
         ("repo:acme/public+is:issue+is:pr", &pulls),
         ("repo:acme/public+type:pr+type:issue", &issues),
         ("repo:acme/public+is:pr+type:issue", &pulls),
@@ -989,6 +1047,7 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
     ];
     assert_ne!(pulls, issues);
     assert_ne!(open, closed);
+    assert_eq!(outside, ["Erin notes"]);
     for (query, expected) in cases {
         // When the query runs through REST
         let found = titles(query).await;
@@ -996,31 +1055,10 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
         // Then is: beats type: and state:, the last is: or type: value wins, state: values
         // add up and a negated state: beats them, a bad value of archived:, no: or in: is
         // ignored, a bad value of review:, state:, reason: or is: finds nothing and its
-        // negation is ignored, and an excluded repository leaves the scope, which widens to
-        // every repository when no named one is left, as live searches of
-        // octocat/Hello-World and octocat/Spoon-Knife gave
+        // negation is ignored, and an excluded repository or owner leaves the scope, which
+        // widens to every other repository when no named one is left, as live searches of
+        // octocat/Hello-World, octocat/Spoon-Knife and the octocat and github owners gave
         assert_eq!(found, *expected, "{query}");
-    }
-
-    // When a date names only a year or a month, alone, with an operator or in a range
-    let year = titles("repo:acme/public+created:2026").await;
-
-    // Then it covers that whole year or month, as live GitHub answered 200 with the same
-    // results for created:2011 and created:2011-01-01..2011-12-31
-    assert_ne!(year, Vec::<String>::new());
-    for (short, full) in [
-        ("created:2026", "created:2026-01-01..2026-12-31"),
-        ("created:2026-01", "created:2026-01-01..2026-01-31"),
-        ("created:<2027", "created:<2027-01-01"),
-        ("created:>2025", "created:>2025-12-31"),
-        ("created:2025..2026", "created:2025-01-01..2026-12-31"),
-    ] {
-        let found = titles(&format!("repo:acme/public+{short}")).await;
-        assert_eq!(
-            found,
-            titles(&format!("repo:acme/public+{full}")).await,
-            "{short}"
-        );
     }
 
     // When assignee:* asks for any assignee
@@ -1033,13 +1071,18 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
         "repo:acme/public+created:garbage",
         "repo:acme/public+-merged:garbage",
         "repo:acme/public+updated:>garbage",
+        "repo:acme/public+created:2025-02-29",
+        "repo:acme/public+created:2026-04-31",
+        "repo:acme/public+created:2026-02-31T10:00:00",
         "repo:acme/public+status:zzz",
         "repo:acme/public+linked:zzz",
         "repo:acme/public+author:*",
         "repo:acme/nothing+-repo:acme/nothing",
         "repo:acme/nothing&page=1000",
     ] {
-        // When a date is not a date, status: or linked: has a bad value, author: is *, or
+        // When a date is not a date or names a day that its month does not have, as live
+        // created:2021-02-29 and created:2021-04-31 did, status: or linked: has a bad value,
+        // author: is *, or
         // the only named repository does not exist, also when a -repo: drops it or the page
         // is past the first thousand results
         let answer = rest(

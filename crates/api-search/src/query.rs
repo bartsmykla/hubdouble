@@ -1,4 +1,4 @@
-use hubdouble_model::{ReactionContent, Timestamp};
+use hubdouble_model::{ReactionContent, Timestamp, civil_from_days};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Is {
@@ -188,6 +188,8 @@ pub(crate) struct Query<'q> {
     /// Repositories that a REST `-repo:` takes out of the scope that `repos` names.
     pub(crate) dropped_repos: Vec<&'q str>,
     pub(crate) owners: Vec<&'q str>,
+    /// Owners that a REST `-user:` or `-org:` takes out of the scope that `owners` names.
+    pub(crate) dropped_owners: Vec<&'q str>,
     pub(crate) clauses: Vec<Clause<'q>>,
     pub(crate) scope: Scope,
     pub(crate) terms: Vec<String>,
@@ -388,6 +390,9 @@ fn moment(text: &str) -> Option<(Timestamp, Timestamp)> {
         }
         _ => {}
     }
+    if !real_day(text) {
+        return None;
+    }
     if text.len() == 10 {
         let start = Timestamp::parse(&format!("{text}T00:00:00Z")).ok()?;
         return Some((start, start.plus_seconds(86_399)));
@@ -396,6 +401,15 @@ fn moment(text: &str) -> Option<(Timestamp, Timestamp)> {
         .or_else(|_| Timestamp::parse(&format!("{text}Z")))
         .ok()?;
     Some((at, at))
+}
+
+fn real_day(text: &str) -> bool {
+    let num = |at: usize, len: usize| text.get(at..at + len)?.parse::<i64>().ok();
+    let (Some(year), Some(month), Some(day)) = (num(0, 4), num(5, 2), num(8, 2)) else {
+        return true;
+    };
+    Timestamp::parse(&format!("{year:04}-{month:02}-{day:02}T00:00:00Z"))
+        .is_ok_and(|t| civil_from_days(t.unix().div_euclid(86_400)) == (year, month, day))
 }
 
 fn date(value: &str) -> Option<Bounds<Timestamp>> {
@@ -539,6 +553,7 @@ impl<'q> Parser<'q> {
                 repos: Vec::new(),
                 dropped_repos: Vec::new(),
                 owners: Vec::new(),
+                dropped_owners: Vec::new(),
                 clauses: Vec::new(),
                 scope: Scope::default(),
                 terms: Vec::new(),
@@ -801,15 +816,13 @@ impl<'q> Query<'q> {
         }
         std::mem::take(&mut parser.slots).apply(&mut parser.q);
         let mut q = parser.finish();
-        q.dropped_repos = q
-            .clauses
-            .iter()
-            .filter(|c| c.negated)
-            .filter_map(|c| match c.any[..] {
-                [Filter::Repo(name)] => Some(name),
-                _ => None,
-            })
-            .collect();
+        for clause in q.clauses.iter().filter(|c| c.negated) {
+            match clause.any[..] {
+                [Filter::Repo(name)] => q.dropped_repos.push(name),
+                [Filter::Owner(login)] => q.dropped_owners.push(login),
+                _ => {}
+            }
+        }
         q
     }
 

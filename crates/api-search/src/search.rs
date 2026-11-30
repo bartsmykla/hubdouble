@@ -208,10 +208,16 @@ pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Ve
 
 fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
     let table = tx.table::<Repos>();
-    let owners: Vec<i64> = q
-        .owners
-        .iter()
-        .filter_map(|login| lookup(tx, actor, login).map(|a| a.id))
+    let ids = |logins: &[&str]| -> Vec<i64> {
+        logins
+            .iter()
+            .filter_map(|login| lookup(tx, actor, login).map(|a| a.id))
+            .collect()
+    };
+    let dropped_owners = ids(&q.dropped_owners);
+    let owners: Vec<i64> = ids(&q.owners)
+        .into_iter()
+        .filter(|id| !dropped_owners.contains(id))
         .collect();
     let dropped: Vec<i64> = q
         .dropped_repos
@@ -224,8 +230,10 @@ fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
         .filter_map(|full| named_repo(tx, full))
         .filter(|r| !dropped.contains(&r.id))
         .collect();
-    let widened = !q.repos.is_empty() && named.is_empty() && !q.dropped_repos.is_empty();
-    let mut repos: Vec<&Arc<Repo>> = if q.owners.is_empty() && (q.repos.is_empty() || widened) {
+    let listed = !q.repos.is_empty() || !q.owners.is_empty();
+    let dropped_any = !q.dropped_repos.is_empty() || !q.dropped_owners.is_empty();
+    let widened = named.is_empty() && owners.is_empty() && dropped_any;
+    let mut repos: Vec<&Arc<Repo>> = if !listed || widened {
         table.iter().collect()
     } else {
         named
