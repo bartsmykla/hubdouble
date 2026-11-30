@@ -661,6 +661,32 @@ async fn rest_search_refuses_a_missing_long_or_overloaded_query_and_a_page_past_
 }
 
 #[tokio::test]
+async fn graphql_search_refuses_a_text_longer_than_256_characters() {
+    // Given the search records, and GitHub's documented limit of 256 characters for the text
+    // of a search, which leaves out qualifiers and operators
+    let server = server().await;
+    let api = Graphql::new(GoGithub::new(&server).with_token(fixture::ALICE_TOKEN));
+    let within = format!("repo:acme/public {}", vec!["word"; 51].join(" "));
+    let over = format!("repo:acme/public \"{}\"", vec!["word"; 60].join(" "));
+
+    // When each text is searched through GraphQL
+    let searched = api
+        .query(SEARCH, &json!({"query": within, "first": 50}))
+        .await;
+    let refused = api
+        .query(SEARCH, &json!({"query": over, "first": 50}))
+        .await;
+
+    // Then the text of 254 characters is searched and the one of 301 is refused
+    assert_eq!(searched.json().get("errors"), None);
+    let error = &refused.json()["errors"][0];
+    assert_eq!(
+        (&error["type"], &error["path"]),
+        (&json!("UNPROCESSABLE"), &json!(["search"]))
+    );
+}
+
+#[tokio::test]
 async fn rest_search_refuses_a_person_qualifier_key_of_only_unknown_users() {
     // Given the search records
     let server = server().await;

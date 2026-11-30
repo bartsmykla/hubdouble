@@ -12,7 +12,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::kstem::kstem;
 use crate::plain::{Indents, plain_text};
 use crate::query::{Filter, Is, Query, Refusal, YEARS, is_operator, sort_key, tokens};
-use crate::search::{PHRASE_SLOP, is_sha, people_known, review_comments, run, targets, words};
+use crate::search::{
+    PHRASE_SLOP, TEXT_CHARS, TOO_LONG, is_sha, people_known, review_comments, run, targets, words,
+};
 
 const OPERATION_DOCS: &str =
     "https://docs.github.com/rest/search/search#search-issues-and-pull-requests";
@@ -20,7 +22,6 @@ const MISSING_DOCS: &str = "https://docs.github.com/v3/search";
 const LIMIT_DOCS: &str = "https://docs.github.com/v3/search/";
 const RESULTS: usize = 1000;
 const REPOSITORIES: usize = 4000;
-const TEXT_CHARS: usize = 256;
 const OPERATORS: usize = 5;
 const FRAGMENT_UNITS: usize = 200;
 const TOKEN_UNITS: usize = 255;
@@ -55,8 +56,7 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     check(text)?;
     let mut q = Query::parse_rest(text);
     if q.text_chars > TEXT_CHARS {
-        let message = "The search is longer than 256 characters.";
-        return Err(invalid("invalid", Some(message), LIMIT_DOCS));
+        return Err(invalid("invalid", Some(TOO_LONG), LIMIT_DOCS));
     }
     let semantic = match ctx.query().get("search_type") {
         Some("semantic") => Some("semantic"),

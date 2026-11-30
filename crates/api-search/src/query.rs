@@ -1232,6 +1232,7 @@ struct Parser<'q> {
     at: usize,
     scoped: bool,
     slots: Slots,
+    text: (usize, usize),
 }
 
 #[derive(Default)]
@@ -1381,6 +1382,7 @@ impl<'q> Parser<'q> {
             at: 0,
             scoped: false,
             slots: Slots::default(),
+            text: (0, 0),
         }
     }
 
@@ -1390,6 +1392,7 @@ impl<'q> Parser<'q> {
             self.flatten(unit);
         }
         let mut q = self.q;
+        q.text_chars = self.text.0 + self.text.1.saturating_sub(1);
         if !self.scoped {
             q.scope = Scope {
                 title: true,
@@ -1460,7 +1463,7 @@ impl<'q> Parser<'q> {
                     }
                 }
                 Tok::Word(word) => self.leaf(word, not),
-                Tok::Text(word) => term(word, not),
+                Tok::Text(word) => self.text_term(word, not),
             };
         }
     }
@@ -1473,8 +1476,14 @@ impl<'q> Parser<'q> {
             .and_then(|(key, value)| self.q.qualifier(key, unquote(value), negated));
         match parsed {
             Some(parsed) => self.qualifier_node(parsed, negated),
-            None => term(token, not),
+            None => self.text_term(token, not),
         }
+    }
+
+    fn text_term(&mut self, token: &str, not: bool) -> Node<'q> {
+        self.text.0 += token.chars().count();
+        self.text.1 += 1;
+        term(token, not)
     }
 
     fn qualifier_node(&mut self, parsed: Parsed<'q>, negated: bool) -> Node<'q> {
@@ -1615,7 +1624,7 @@ impl<'q> Query<'q> {
             .filter(|w| !is_operator(w))
             .map(|w| w.chars().count())
             .collect();
-        parser.q.text_chars = words.iter().sum::<usize>() + words.len().saturating_sub(1);
+        let text_chars = words.iter().sum::<usize>() + words.len().saturating_sub(1);
         for token in left {
             if is_operator(token) {
                 parser.toks.push(Tok::Word(token));
@@ -1625,6 +1634,7 @@ impl<'q> Query<'q> {
         }
         std::mem::take(&mut parser.slots).apply(&mut parser.q);
         let mut q = parser.finish();
+        q.text_chars = text_chars;
         for clause in q.clauses.iter().filter(|c| c.negated) {
             match clause.any[..] {
                 [Filter::Repo(name)] => q.dropped_repos.push(name),

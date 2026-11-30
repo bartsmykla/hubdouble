@@ -33,6 +33,8 @@ const PULLS: Requirement = read(&[Grant::read("pull_requests")]);
 const ISSUES: Requirement = read(&[Grant::read("issues")]);
 const PULL_COMMITS: usize = 250;
 pub(crate) const PHRASE_SLOP: usize = 10;
+pub(crate) const TEXT_CHARS: usize = 256;
+pub(crate) const TOO_LONG: &str = "The search is longer than 256 characters.";
 
 pub(crate) fn search(cx: &Ctx<'_>, _: &Obj, args: &Args) -> Result<Resolved, GqlError> {
     let kind = args.get::<String>("type")?.unwrap_or_default();
@@ -43,7 +45,11 @@ pub(crate) fn search(cx: &Ctx<'_>, _: &Obj, args: &Args) -> Result<Resolved, Gql
         ));
     }
     let text = args.get::<String>("query")?.unwrap_or_default();
-    let found = run(cx.tx, cx.git, cx.actor, &Query::parse(&text), usize::MAX);
+    let q = Query::parse(&text);
+    if q.text_chars > TEXT_CHARS {
+        return Err(GqlError::new(ErrorType::Unprocessable, TOO_LONG));
+    }
+    let found = run(cx.tx, cx.git, cx.actor, &q, usize::MAX);
     connection(
         "SearchResultItemConnection",
         &found,
