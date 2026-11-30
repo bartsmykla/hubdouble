@@ -235,5 +235,51 @@ fn branches(c: &mut Criterion, store: &Store, git: &Git, base: ObjectId) -> (Obj
     (left, right)
 }
 
-criterion_group!(benches, bench);
+fn renames(c: &mut Criterion) {
+    let (store, git) = setup();
+    let base = commit(&store, &git, "main", &files(0, 1000));
+    for branch in ["refs/heads/moved", "refs/heads/edited"] {
+        store
+            .update(|tx| Ok(git.update_ref(tx, REPO, OWNER, branch, None, Some(base), false)?))
+            .unwrap();
+    }
+    let renaming: Vec<FileChange> = files(0, 1000)
+        .into_iter()
+        .flat_map(|write| match write {
+            FileChange::Write { path, data, mode } => vec![
+                FileChange::Delete { path: path.clone() },
+                FileChange::Write {
+                    path: format!("moved/{path}"),
+                    data,
+                    mode,
+                },
+            ],
+            FileChange::Delete { path } => vec![FileChange::Delete { path }],
+        })
+        .collect();
+    let moved = commit(&store, &git, "moved", &renaming);
+    let adds = (0..10).map(|i| FileChange::Write {
+        path: format!("dir{i}/sub/new.txt"),
+        data: b"new\n".as_slice().into(),
+        mode: EntryMode::File,
+    });
+    let edited = commit(
+        &store,
+        &git,
+        "edited",
+        &files(1, 100).into_iter().chain(adds).collect::<Vec<_>>(),
+    );
+    let mergeable = || {
+        store
+            .view(|tx| Ok(git.mergeable(tx, REPO, black_box(moved), black_box(edited))?))
+            .unwrap()
+    };
+    assert!(mergeable());
+    c.bench_function(
+        "git_mergeable_with_100_edits_through_a_rename_of_1000_files",
+        |b| b.iter(mergeable),
+    );
+}
+
+criterion_group!(benches, bench, renames);
 criterion_main!(benches);
