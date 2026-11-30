@@ -43,7 +43,7 @@ pub(crate) fn search(cx: &Ctx<'_>, _: &Obj, args: &Args) -> Result<Resolved, Gql
         ));
     }
     let text = args.get::<String>("query")?.unwrap_or_default();
-    let found = run(cx.tx, cx.git, cx.actor, &Query::parse(&text));
+    let found = run(cx.tx, cx.git, cx.actor, &Query::parse(&text), usize::MAX);
     connection(
         "SearchResultItemConnection",
         &found,
@@ -147,7 +147,15 @@ pub(crate) fn people_known(tx: &Tx, actor: &Actor, q: &Query<'_>) -> bool {
     keys.iter().all(|(_, known)| *known)
 }
 
-pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Issue>> {
+/// The issues and pull requests that the query finds, read from at most `repo_limit` of the
+/// repositories in its scope that the actor can search, in the order of their IDs.
+pub(crate) fn run<'t>(
+    tx: &'t Tx,
+    git: &Git,
+    actor: &Actor,
+    q: &Query<'_>,
+    repo_limit: usize,
+) -> Vec<&'t Arc<Issue>> {
     let mut env = Env {
         tx,
         git,
@@ -175,12 +183,12 @@ pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Ve
         env.linked = Some(linked);
     }
     let mut found = Vec::new();
-    for repo in repos {
+    let searchable = repos.into_iter().filter_map(|repo| {
         let pulls = authorize(tx, actor, &PULLS, Target::Repo(repo)).is_ok();
         let issues = authorize(tx, actor, &ISSUES, Target::Repo(repo)).is_ok();
-        if !(pulls || issues) {
-            continue;
-        }
+        (pulls || issues).then_some((repo, pulls, issues))
+    });
+    for (repo, pulls, issues) in searchable.take(repo_limit) {
         found.extend(tx.table::<Issues>().in_repo(repo.id).filter(|i| {
             (if i.pull.is_some() { pulls } else { issues }) && matches(&env, q, repo, i)
         }));

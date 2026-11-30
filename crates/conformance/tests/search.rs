@@ -1,10 +1,10 @@
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use hubdouble_admin::Registrar;
 use hubdouble_model::{
-    Access, ApiError, Issue, IssueState, Label, Pull, PullRef, ReviewComment, Side, SubjectType,
-    Timestamp, Token, TokenKind, node_id,
+    Access, ApiError, Issue, IssueState, Label, Pull, PullRef, Repo, ReviewComment, Side,
+    SubjectType, Timestamp, Token, TokenKind, node_id,
 };
-use hubdouble_store::{Issues, Labels, ReviewComments, Tokens, TxMut};
+use hubdouble_store::{Issues, Labels, Repos, ReviewComments, Tokens, TxMut};
 use hubdouble_testkit::{Answer, GoGithub, Graphql, TestServer, fixture};
 use serde_json::{Value, json};
 
@@ -1282,6 +1282,65 @@ async fn rest_search_reads_repeated_visibility_lock_and_draft_qualifiers_as_gith
         // as live searches of octocat/Hello-World gave
         assert_eq!(found, *expected, "{query}");
     }
+}
+
+#[tokio::test]
+async fn rest_search_reads_only_the_first_4000_repositories_of_its_scope() {
+    // Given erin's notes and 4000 more public repositories of erin, with an issue about a comet
+    // in the first and in the last of them
+    let server = server().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let notes = tx
+                .table::<Repos>()
+                .get(NOTES)
+                .cloned()
+                .ok_or_else(ApiError::not_found)?;
+            let mut added = Vec::new();
+            for n in 0..4000 {
+                let id = tx.next_id();
+                tx.table_mut::<Repos>().insert(Repo {
+                    id,
+                    node_id: node_id::entity(node_id::REPOSITORY, id),
+                    name: format!("more-{n}"),
+                    ..(*notes).clone()
+                })?;
+                added.push(id);
+            }
+            assert!(added.iter().all(|&id| id > NOTES));
+            for (age, (repo, title)) in (1..).zip([
+                (added[0], "Comet in the first"),
+                (added[3999], "Comet in the last"),
+            ]) {
+                let item = Item {
+                    repo,
+                    number: 1,
+                    title,
+                    body: "",
+                    author: ERIN_ID,
+                    closed: false,
+                    labels: &[],
+                    branches: None,
+                    draft: false,
+                    merged: false,
+                };
+                insert(tx, age, &item)?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the repositories: {e:?}"));
+
+    // When erin's repositories are searched for comets through REST and GraphQL
+    let rest = rest_json(&server, "q=user:erin+comet").await;
+    let graphql = titles(&server, fixture::ALICE_TOKEN, "user:erin comet").await;
+
+    // Then REST reads the first 4000 repositories by ID, as GitHub documents that it searches up
+    // to 4000 repositories, and GraphQL reads all of them
+    assert_eq!(item_titles(&rest), ["Comet in the first"]);
+    assert_eq!(graphql, ["Comet in the last", "Comet in the first"]);
 }
 
 #[tokio::test]

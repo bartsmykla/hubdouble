@@ -19,6 +19,7 @@ const OPERATION_DOCS: &str =
 const MISSING_DOCS: &str = "https://docs.github.com/v3/search";
 const LIMIT_DOCS: &str = "https://docs.github.com/v3/search/";
 const RESULTS: usize = 1000;
+const REPOSITORIES: usize = 4000;
 const TEXT_CHARS: usize = 256;
 const OPERATORS: usize = 5;
 const FRAGMENT_UNITS: usize = 200;
@@ -106,7 +107,7 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
                 .with_docs(LIMIT_DOCS),
         );
     }
-    let found = run(tx, ctx.git(), ctx.actor(), &q);
+    let found = run(tx, ctx.git(), ctx.actor(), &q, REPOSITORIES);
     let start = ((page - 1) * per_page).min(found.len());
     let end = start.saturating_add(per_page).min(found.len());
     let text_match = ctx
