@@ -876,16 +876,21 @@ async fn a_semantic_search_needs_a_sign_in_and_falls_back_on_quoted_text() {
         "q=%22fix+the%22+repo:acme/public+is:issue&search_type=semantic",
     )
     .await;
-    let word = rest_json(
+    let word = rest(
         &server,
+        Some(fixture::ALICE_TOKEN),
         "q=parser+repo:acme/public+is:issue&search_type=hybrid",
+        json,
     )
     .await;
 
-    // Then it needs a sign-in, a quoted phrase falls back to a lexical search, and a word does not
+    // Then it needs a sign-in, a quoted phrase falls back to a lexical search, and a word does
+    // not, in the semantic limit of 10 a minute that the docs give
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
     assert_eq!(quoted["search_type"], "lexical");
     assert_eq!(quoted["lexical_fallback_reason"], json!(["quoted_text"]));
+    assert_eq!(word.header("x-ratelimit-limit"), "10");
+    let word = word.json();
     assert_eq!(word["search_type"], "hybrid");
     assert_eq!(word.get("lexical_fallback_reason"), None);
 

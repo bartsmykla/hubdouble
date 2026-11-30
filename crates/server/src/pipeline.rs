@@ -505,7 +505,12 @@ impl Inner {
             serde_json::to_vec(&body).unwrap_or_default(),
         )
         .status(StatusCode::FORBIDDEN);
-        self.common_headers(&mut reply.headers, &HeaderMap::new(), "graphql", None);
+        self.common_headers(
+            &mut reply.headers,
+            (&HeaderMap::new(), None),
+            "graphql",
+            None,
+        );
         set(
             &mut reply.headers,
             "x-github-media-type",
@@ -546,7 +551,8 @@ impl Inner {
             StatusCode::from_u16(fault.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let mut reply = Reply::raw(hubdouble_rest::JSON, fault.body).status(status);
         let selected = (!version.is_empty()).then_some(version);
-        self.common_headers(&mut reply.headers, &parts.headers, resource, selected);
+        let request = (&parts.headers, parts.uri.query());
+        self.common_headers(&mut reply.headers, request, resource, selected);
         for (name, value) in &fault.headers {
             if let (Ok(n), Ok(v)) = (
                 HeaderName::from_bytes(name.as_bytes()),
@@ -575,7 +581,8 @@ impl Inner {
             reply.headers.insert(header::LAST_MODIFIED, value);
         }
         let selected = (!version.is_empty()).then_some(version);
-        let media = self.common_headers(&mut reply.headers, &parts.headers, resource, selected);
+        let request = (&parts.headers, parts.uri.query());
+        let media = self.common_headers(&mut reply.headers, request, resource, selected);
         if let Some(scopes) = &who.scopes {
             set(&mut reply.headers, "x-oauth-scopes", scopes);
             if resource == "graphql" {
@@ -654,7 +661,7 @@ impl Inner {
     fn common_headers(
         &self,
         out: &mut HeaderMap,
-        request: &HeaderMap,
+        (request, query): (&HeaderMap, Option<&str>),
         resource: &str,
         selected: Option<&str>,
     ) -> String {
@@ -669,7 +676,11 @@ impl Inner {
         }
         set(out, "x-github-media-type", &media);
         let signed_in = request.contains_key(header::AUTHORIZATION);
-        let (limit, window) = match (resource, signed_in) {
+        let semantic = query.is_some_and(|q| {
+            q.split('&')
+                .any(|p| matches!(p, "search_type=semantic" | "search_type=hybrid"))
+        });
+        let (limit, window) = match (resource, signed_in && !semantic) {
             ("search", true) => (SEARCH_RATE_LIMIT, 60),
             ("search", false) => (ANONYMOUS_SEARCH_RATE_LIMIT, 60),
             (_, true) => (RATE_LIMIT, 3600),
