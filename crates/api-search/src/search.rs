@@ -300,7 +300,8 @@ fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> bool {
         scope: q.scope,
         issue: i,
         phrases: &env.phrases,
-        fields: None,
+        fields: Vec::new(),
+        unread: None,
         commits: None,
         known: Vec::new(),
     };
@@ -560,6 +561,13 @@ pub(crate) fn review_comments<'t>(
         .map(|c| (c.id, c.body.as_str()))
 }
 
+pub(crate) fn review_bodies<'t>(tx: &'t Tx, i: &Issue) -> impl Iterator<Item = &'t str> + 't {
+    tx.table::<Reviews>()
+        .children(i.id)
+        .filter(|r| r.state != ReviewState::Pending && !r.body.is_empty())
+        .map(|r| r.body.as_str())
+}
+
 fn reactions(tx: &Tx, i: &Issue, content: Option<ReactionContent>) -> i64 {
     let n = tx
         .table::<Reactions>()
@@ -742,15 +750,41 @@ fn pull_commits(git: &Git, tx: &Tx, i: &Issue, p: &Pull) -> Vec<String> {
     ) else {
         return shas;
     };
-    if let Ok(commits) = git.exclusive_commits(tx, i.repo_id, head, &[base]) {
-        shas.extend(
-            commits
-                .into_iter()
-                .take(PULL_COMMITS)
-                .map(|(id, _)| id.to_string()),
-        );
+    if let Ok(commits) = git.newest_exclusive_commits(tx, i.repo_id, (head, &[base]), PULL_COMMITS)
+    {
+        shas.extend(commits.into_iter().map(|(id, _)| id.to_string()));
     }
     shas
+}
+
+fn sources<'t>(tx: &'t Tx, i: &'t Issue, scope: QueryScope) -> Vec<(&'t str, bool)> {
+    let mut out = Vec::new();
+    if scope.title {
+        out.push((i.title.as_str(), false));
+    }
+    if scope.body {
+        out.push((i.body.as_deref().unwrap_or_default(), true));
+    }
+    if scope.comments {
+        out.extend(
+            tx.table::<IssueComments>()
+                .children(i.id)
+                .map(|c| (c.body.as_str(), true)),
+        );
+        out.extend(review_comments(tx, i).map(|(_, body)| (body, true)));
+        out.extend(review_bodies(tx, i).map(|body| (body, true)));
+    }
+    out
+}
+
+fn analyzed(text: &str) -> Vec<(String, String)> {
+    words(text)
+        .into_iter()
+        .map(|w| {
+            let stemmed = kstem(&w);
+            (w, stemmed)
+        })
+        .collect()
 }
 
 struct Text<'a> {
@@ -759,7 +793,8 @@ struct Text<'a> {
     scope: QueryScope,
     issue: &'a Issue,
     phrases: &'a HashMap<String, (usize, Phrase)>,
-    fields: Option<Vec<Vec<(String, String)>>>,
+    fields: Vec<Vec<(String, String)>>,
+    unread: Option<std::vec::IntoIter<(&'a str, bool)>>,
     commits: Option<Vec<String>>,
     known: Vec<Option<bool>>,
 }
@@ -783,37 +818,27 @@ impl Text<'_> {
 
     fn find(&mut self, term: &str, phrase: &Phrase) -> bool {
         let (tx, i, scope) = (self.tx, self.issue, self.scope);
-        let fields = self.fields.get_or_insert_with(|| {
-            let mut fields = Vec::new();
-            let mut add = |text: &str| {
-                fields.push(
-                    words(text)
-                        .into_iter()
-                        .map(|w| {
-                            let stemmed = kstem(&w);
-                            (w, stemmed)
-                        })
-                        .collect(),
-                );
-            };
-            if scope.title {
-                add(&i.title);
-            }
-            if scope.body {
-                add(&plain_text(i.body.as_deref().unwrap_or_default()).text);
-            }
-            if scope.comments {
-                for c in tx.table::<IssueComments>().children(i.id) {
-                    add(&plain_text(&c.body).text);
-                }
-                for (_, body) in review_comments(tx, i) {
-                    add(&plain_text(body).text);
-                }
-            }
-            fields
-        });
-        if fields.iter().any(|field| contains_phrase(field, phrase)) {
+        if self
+            .fields
+            .iter()
+            .any(|field| contains_phrase(field, phrase))
+        {
             return true;
+        }
+        let unread = self
+            .unread
+            .get_or_insert_with(|| sources(tx, i, scope).into_iter());
+        for (text, markdown) in unread.by_ref() {
+            let field = if markdown {
+                analyzed(&plain_text(text).text)
+            } else {
+                analyzed(text)
+            };
+            let found = contains_phrase(&field, phrase);
+            self.fields.push(field);
+            if found {
+                return true;
+            }
         }
         let git = self.git;
         is_sha(term)

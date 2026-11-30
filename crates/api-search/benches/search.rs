@@ -9,12 +9,12 @@ use hubdouble_auth::Actor;
 use hubdouble_git::{EntryMode, FileChange, GitBuilder, ReadJobs, Signature};
 use hubdouble_gql::{Registry, Request, execute};
 use hubdouble_model::{
-    Account, AccountKind, Issue, IssueState, ManualClock, Pull, PullRef, Repo, Timestamp,
-    Visibility, node_id,
+    Account, AccountKind, Issue, IssueComment, IssueState, ManualClock, Pull, PullRef, Repo,
+    Timestamp, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query};
-use hubdouble_store::{Accounts, Issues, Repos, StoreBuilder};
+use hubdouble_store::{Accounts, IssueComments, Issues, Repos, StoreBuilder};
 use serde_json::json;
 
 const QUERY: &str = "query($query: String!, $first: Int!) {
@@ -283,6 +283,12 @@ fn bench(c: &mut Criterion) {
         "repo:acme/repo grammar",
         &bodies,
     );
+    graphql_search(
+        c,
+        "search a word in the titles of 1000 items with Markdown bodies",
+        "repo:acme/repo item",
+        &bodies,
+    );
     let mut text_match = HeaderMap::new();
     text_match.insert(
         ACCEPT,
@@ -330,7 +336,43 @@ fn bench(c: &mut Criterion) {
         ),
     );
     phrases(c, &text_match);
-    sha_search(c);
+    comment_search(c, &text_match);
+    sha_search(c, 250);
+    sha_search(c, 10_000);
+}
+
+fn comment_search(c: &mut Criterion, text_match: &HeaderMap) {
+    let world = world(None, 1);
+    let other = markdown_body().replace("grammar", "wording");
+    world
+        .store
+        .update_quiet(|tx| {
+            for n in 1..=1000 {
+                let id = tx.next_id();
+                let last = if n == 1000 { " grammar" } else { "" };
+                tx.table_mut::<IssueComments>().insert(IssueComment {
+                    id,
+                    node_id: node_id::entity(node_id::ISSUE_COMMENT, id),
+                    repo_id: 2,
+                    issue_id: 101,
+                    user_id: 1,
+                    body: format!("{other}{last}"),
+                    via_app_id: None,
+                    created_at: Timestamp::SEED,
+                    updated_at: Timestamp::SEED,
+                    last_edited_at: None,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the benchmark comments: {e:?}"));
+    rest_search(
+        c,
+        "GET /search/issues a word in the last of 1000 Markdown comments with text matches",
+        "q=repo:acme/repo+in:comments+grammar",
+        text_match,
+        &world,
+    );
 }
 
 fn phrases(c: &mut Criterion, text_match: &HeaderMap) {
@@ -383,7 +425,7 @@ fn phrases(c: &mut Criterion, text_match: &HeaderMap) {
     );
 }
 
-fn sha_search(c: &mut Criterion) {
+fn sha_search(c: &mut Criterion, pull_commits: usize) {
     let world = world(None, 2);
     let sig = Signature::seed();
     world
@@ -407,7 +449,7 @@ fn sha_search(c: &mut Criterion) {
                 .git
                 .update_ref(tx, 2, 1, "refs/heads/topic", None, tip, false)?;
             let mut head = tip;
-            for n in 0..250 {
+            for n in 0..pull_commits {
                 let topic = [note(n + 2_000)];
                 head = Some(
                     world
@@ -429,7 +471,10 @@ fn sha_search(c: &mut Criterion) {
         .unwrap_or_else(|e| panic!("seed the pull request history: {e:?}"));
     graphql_search(
         c,
-        "search a commit sha that no commit of a pull request of 250 commits on 2000 base commits has",
+        &format!(
+            "search a commit sha that no commit of a pull request of {pull_commits} commits on \
+             2000 base commits has"
+        ),
         "repo:acme/repo deadbeef is:pr",
         &world,
     );

@@ -1,10 +1,12 @@
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use hubdouble_admin::Registrar;
 use hubdouble_model::{
-    Access, ApiError, Issue, IssueState, Label, Pull, PullRef, Repo, ReviewComment, Side,
-    SubjectType, Timestamp, Token, TokenKind, node_id,
+    Access, ApiError, Issue, IssueComment, IssueState, Label, Pull, PullRef, Repo, Review,
+    ReviewComment, ReviewState, Side, SubjectType, Timestamp, Token, TokenKind, node_id,
 };
-use hubdouble_store::{Issues, Labels, Repos, ReviewComments, Tokens, TxMut};
+use hubdouble_store::{
+    IssueComments, Issues, Labels, Repos, ReviewComments, Reviews, Tokens, TxMut,
+};
 use hubdouble_testkit::{Answer, GoGithub, Graphql, TestServer, fixture};
 use serde_json::{Value, json};
 
@@ -668,6 +670,7 @@ async fn graphql_search_refuses_a_text_longer_than_256_characters() {
     let server = server().await;
     let api = Graphql::new(GoGithub::new(&server).with_token(fixture::ALICE_TOKEN));
     let words = vec!["word"; 51].join(" ");
+    let (open, close) = ("(".repeat(130), ")".repeat(130));
     for (text, refused) in [
         (format!("{words} x"), false),
         (format!("{words} AND x"), false),
@@ -675,6 +678,8 @@ async fn graphql_search_refuses_a_text_longer_than_256_characters() {
         (format!("({words} x)"), true),
         (format!("( {words} )"), true),
         (format!("({words})"), false),
+        (format!("x {open}AND{close} y"), true),
+        (format!("x {open}label:bug{close}"), true),
     ] {
         // When the text is searched through GraphQL
         let query = format!("repo:acme/public {text}");
@@ -1558,6 +1563,279 @@ async fn a_text_match_search_names_the_matched_field() {
                 "property": "title", "fragment": "Parser crashes",
                 "matches": [{"text": "Parser", "indices": [0, 6]}]}])
     );
+}
+
+#[tokio::test]
+async fn a_text_match_highlights_a_commit_sha_in_the_text() {
+    // Given an issue whose body names commit 7fd1a60
+    let server = server().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let item = Item {
+                repo: PUBLIC,
+                number: 7,
+                title: "Release notes",
+                body: "Fixed in 7fd1a60 on main",
+                author: fixture::ALICE_ID,
+                closed: false,
+                labels: &[],
+                branches: None,
+                draft: false,
+                merged: false,
+            };
+            insert(tx, 7, &item)
+        })
+        .unwrap_or_else(|e| panic!("seed the issue: {e:?}"));
+
+    // When 7fd1a60 is searched with the text-match media type
+    let found = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=7fd1a60+repo:acme/public",
+        TEXT_MATCH,
+    )
+    .await
+    .json();
+
+    // Then the body match highlights the SHA as a word, as live text matches of 7fd1a60 in
+    // octocat/Hello-World bodies do
+    assert_eq!(item_titles(&found), ["Release notes"]);
+    let base = repositories_url(&found);
+    assert_eq!(
+        found["items"][0]["text_matches"],
+        json!([{"object_url": format!("{base}/issues/7"), "object_type": "Issue",
+                "property": "body", "fragment": "Fixed in 7fd1a60 on main\n",
+                "matches": [{"text": "7fd1a60", "indices": [9, 16]}]}])
+    );
+}
+
+fn comment_on(tx: &mut TxMut<'_>, number: i64, body: &str, at: Timestamp) -> Result<i64, ApiError> {
+    let issue_id = tx
+        .table::<Issues>()
+        .by_number(PUBLIC, number)
+        .map(|i| i.id)
+        .ok_or_else(ApiError::not_found)?;
+    let id = tx.next_id();
+    tx.table_mut::<IssueComments>().insert(IssueComment {
+        id,
+        node_id: node_id::entity(node_id::ISSUE_COMMENT, id),
+        repo_id: PUBLIC,
+        issue_id,
+        user_id: fixture::BOB_ID,
+        body: body.into(),
+        via_app_id: None,
+        created_at: at,
+        updated_at: at,
+        last_edited_at: None,
+    })?;
+    Ok(id)
+}
+
+fn review_on(
+    tx: &mut TxMut<'_>,
+    number: i64,
+    (state, body): (ReviewState, &str),
+    at: Timestamp,
+) -> Result<(), ApiError> {
+    let issue_id = tx
+        .table::<Issues>()
+        .by_number(PUBLIC, number)
+        .map(|i| i.id)
+        .ok_or_else(ApiError::not_found)?;
+    let id = tx.next_id();
+    tx.table_mut::<Reviews>().insert(Review {
+        id,
+        node_id: node_id::entity(node_id::REVIEW, id),
+        repo_id: PUBLIC,
+        issue_id,
+        user_id: fixture::BOB_ID,
+        state,
+        body: body.into(),
+        commit_id: None,
+        submitted_at: (state != ReviewState::Pending).then_some(at),
+        created_at: at,
+        last_edited_at: None,
+    })?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_text_match_gives_the_first_matching_comment_before_the_title_and_the_body() {
+    // Given an issue about a quokka in its title and body, with a comment that does not name
+    // it, then two comments that do, the second of them with every query word
+    let server = server().await;
+    let second = server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let item = Item {
+                repo: PUBLIC,
+                number: 7,
+                title: "Quokka sighting",
+                body: "A quokka near the lake",
+                author: fixture::ALICE_ID,
+                closed: false,
+                labels: &[],
+                branches: None,
+                draft: false,
+                merged: false,
+            };
+            insert(tx, 7, &item)?;
+            comment_on(tx, 7, "Lovely photo", Timestamp::SEED)?;
+            let second = comment_on(tx, 7, "Another quokka here", Timestamp::SEED)?;
+            comment_on(tx, 7, "The quokka at the lake", Timestamp::SEED)?;
+            Ok(second)
+        })
+        .unwrap_or_else(|e| panic!("seed the issue: {e:?}"));
+
+    // When the issue is searched for a quokka at the lake with the text-match media type
+    let found = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=quokka+lake+repo:acme/public",
+        TEXT_MATCH,
+    )
+    .await
+    .json();
+
+    // Then the matches hold one comment, the first that holds a query word, ahead of the title
+    // and the body, as live searches show: each of ten rust-lang/rust items with 37 to 128
+    // comments had one comment match first, and in octocat/Hello-World issue 42 a search for
+    // hello archaeology matched the first comment with hello, not a later one with both
+    let base = repositories_url(&found);
+    assert_eq!(
+        found["items"][0]["text_matches"],
+        json!([{"object_url": format!("{base}/issues/comments/{second}"),
+                "object_type": "IssueComment", "property": "body",
+                "fragment": "Another quokka here\n",
+                "matches": [{"text": "quokka", "indices": [8, 14]}]},
+               {"object_url": format!("{base}/issues/7"), "object_type": "Issue",
+                "property": "title", "fragment": "Quokka sighting",
+                "matches": [{"text": "Quokka", "indices": [0, 6]}]},
+               {"object_url": format!("{base}/issues/7"), "object_type": "Issue",
+                "property": "body", "fragment": "A quokka near the lake\n",
+                "matches": [{"text": "quokka", "indices": [2, 8]},
+                            {"text": "lake", "indices": [18, 22]}]}])
+    );
+}
+
+#[tokio::test]
+async fn a_search_in_comments_reads_submitted_review_bodies_after_issue_comments() {
+    // Given a review body about a wombat on Fix the parser, an earlier review body and a later
+    // issue comment about a wombat on Proposal alpha, and a pending review about a wombat on
+    // Proposal beta
+    let server = server().await;
+    let later = Timestamp::SEED.plus_seconds(60);
+    let comment = server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            review_on(
+                tx,
+                3,
+                (ReviewState::Commented, "The wombat test passes now"),
+                Timestamp::SEED,
+            )?;
+            review_on(
+                tx,
+                1,
+                (ReviewState::Approved, "A wombat approves"),
+                Timestamp::SEED,
+            )?;
+            let comment = comment_on(tx, 1, "One more wombat", later)?;
+            review_on(
+                tx,
+                2,
+                (ReviewState::Pending, "wombat draft"),
+                Timestamp::SEED,
+            )?;
+            Ok(comment)
+        })
+        .unwrap_or_else(|e| panic!("seed the reviews: {e:?}"));
+
+    // When comments are searched for a wombat through GraphQL, and through REST with the
+    // text-match media type
+    let mut titles = titles(
+        &server,
+        fixture::ALICE_TOKEN,
+        "repo:acme/public wombat in:comments",
+    )
+    .await;
+    titles.sort();
+    let found = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=wombat+in:comments+repo:acme/public",
+        TEXT_MATCH,
+    )
+    .await
+    .json();
+
+    // Then both find the two pull requests with a submitted review body or comment, a review
+    // body matches with no object type and the API root as its URL, and an issue comment comes
+    // before an earlier review body, as live sharkdp/bat searches show
+    assert_eq!(titles, ["Fix the parser", "Proposal alpha"]);
+    let base = repositories_url(&found);
+    let api = base.trim_end_matches(&format!("/repositories/{PUBLIC}"));
+    let mut matches: Vec<(Value, Value)> = found["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no items in {found}"))
+        .iter()
+        .map(|i| (i["title"].clone(), i["text_matches"].clone()))
+        .collect();
+    matches.sort_by_key(|(title, _)| title.to_string());
+    assert_eq!(
+        matches,
+        [
+            (
+                json!("Fix the parser"),
+                json!([{"object_url": api, "object_type": null, "property": "body",
+                        "fragment": "The wombat test passes now\n",
+                        "matches": [{"text": "wombat", "indices": [4, 10]}]}])
+            ),
+            (
+                json!("Proposal alpha"),
+                json!([{"object_url": format!("{base}/issues/comments/{comment}"),
+                        "object_type": "IssueComment", "property": "body",
+                        "fragment": "One more wombat\n",
+                        "matches": [{"text": "wombat", "indices": [9, 15]}]}])
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn rest_search_leaves_out_empty_groups_and_finds_nothing_for_only_empty_groups() {
+    // Given the search records, and the issues that parser finds
+    let server = server().await;
+    let parser: Vec<String> = item_titles(&rest_json(&server, "q=repo:acme/public+parser").await)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_ne!(parser.len(), 0);
+    let (none, parser): (&[String], &[String]) = (&[], &parser);
+    for (text, expected) in [
+        ("()", none),
+        ("NOT+()", none),
+        ("()+()", none),
+        ("()+parser", parser),
+        ("parser+()", parser),
+        ("()+OR+parser", parser),
+        ("NOT+()+parser", parser),
+        ("parser+(()+OR+())", parser),
+    ] {
+        // When the text is searched
+        let found = rest_json(&server, &format!("q=repo:acme/public+{text}")).await;
+
+        // Then an empty group drops out, also after NOT, and a text of only empty groups finds
+        // nothing, as live octocat/Hello-World searches of these texts with must show
+        assert_eq!(item_titles(&found), expected, "{text}");
+    }
 }
 
 #[tokio::test]

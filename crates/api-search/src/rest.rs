@@ -16,7 +16,8 @@ use crate::kstem::kstem;
 use crate::plain::{Indents, plain_text};
 use crate::query::{Filter, Is, Query, Refusal, YEARS, is_operator, sort_key, tokens};
 use crate::search::{
-    PHRASE_SLOP, TEXT_CHARS, TOO_LONG, is_sha, people_known, review_comments, run, targets, words,
+    PHRASE_SLOP, TEXT_CHARS, TOO_LONG, people_known, review_bodies, review_comments, run, targets,
+    words,
 };
 
 const OPERATION_DOCS: &str =
@@ -42,7 +43,7 @@ struct Found {
 #[derive(Serialize)]
 struct TextMatch {
     object_url: String,
-    object_type: &'static str,
+    object_type: Option<&'static str>,
     property: &'static str,
     fragment: String,
     matches: Vec<Hit>,
@@ -256,12 +257,7 @@ fn item(
 
 fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch> {
     let mut phrases: Vec<Vec<String>> = Vec::new();
-    for phrase in q
-        .wanted_terms()
-        .into_iter()
-        .filter(|t| !is_sha(t))
-        .map(words)
-    {
+    for phrase in q.wanted_terms().into_iter().map(words) {
         if !phrase.is_empty() && !phrases.contains(&phrase) {
             phrases.push(phrase);
         }
@@ -272,44 +268,64 @@ fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch
     }
     let base = format!("{}/repositories/{}", urls.api, i.repo_id);
     let issue_url = format!("{base}/issues/{}", i.number);
-    let mut add = |object_url: &str, object_type, property, text: &str, indents: &Indents| {
-        if let Some((fragment, matches)) = matched(text, indents, &phrases) {
-            out.push(TextMatch {
-                object_url: object_url.to_owned(),
-                object_type,
-                property,
-                fragment,
-                matches,
-            });
-        }
+    let found = |object_url: String, object_type, property, text: &str, indents: &Indents| {
+        matched(text, indents, &phrases).map(|(fragment, matches)| TextMatch {
+            object_url,
+            object_type,
+            property,
+            fragment,
+            matches,
+        })
     };
-    if q.scope.title {
-        add(&issue_url, "Issue", "title", &i.title, &Indents::default());
-    }
-    let mut add_plain = |object_url: &str, object_type, markdown: &str| {
+    let plain = |object_url: String, object_type, markdown: &str| {
         let plain = plain_text(markdown);
-        add(object_url, object_type, "body", &plain.text, &plain.indents);
+        found(object_url, object_type, "body", &plain.text, &plain.indents)
     };
+    if q.scope.comments {
+        let issue_comments = tx
+            .table::<IssueComments>()
+            .children(i.id)
+            .map(|c| (Some(("issues", "IssueComment", c.id)), c.body.as_str()));
+        let review_comments =
+            review_comments(tx, i).map(|(id, body)| (Some(("pulls", "ReviewComment", id)), body));
+        let reviews = review_bodies(tx, i).map(|body| (None, body));
+        out.extend(
+            issue_comments
+                .chain(review_comments)
+                .chain(reviews)
+                .find_map(|(comment, body)| {
+                    let plain = plain_text(body);
+                    let (fragment, matches) = matched(&plain.text, &plain.indents, &phrases)?;
+                    let (object_url, object_type) = match comment {
+                        Some((path, kind, id)) => {
+                            (format!("{base}/{path}/comments/{id}"), Some(kind))
+                        }
+                        None => (urls.api.clone(), None),
+                    };
+                    Some(TextMatch {
+                        object_url,
+                        object_type,
+                        property: "body",
+                        fragment,
+                        matches,
+                    })
+                }),
+        );
+    }
+    if q.scope.title {
+        let title = found(
+            issue_url.clone(),
+            Some("Issue"),
+            "title",
+            &i.title,
+            &Indents::default(),
+        );
+        out.extend(title);
+    }
     if q.scope.body
         && let Some(body) = &i.body
     {
-        add_plain(&issue_url, "Issue", body);
-    }
-    if q.scope.comments {
-        for c in tx.table::<IssueComments>().children(i.id) {
-            add_plain(
-                &format!("{base}/issues/comments/{}", c.id),
-                "IssueComment",
-                &c.body,
-            );
-        }
-        for (id, body) in review_comments(tx, i) {
-            add_plain(
-                &format!("{base}/pulls/comments/{id}"),
-                "ReviewComment",
-                body,
-            );
-        }
+        out.extend(plain(issue_url, Some("Issue"), body));
     }
     out
 }
