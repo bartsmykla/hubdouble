@@ -22,13 +22,81 @@ pub(crate) fn trees(
     how: How,
 ) -> Result<Option<ObjectId>, GitError> {
     let mut conflicts = Vec::new();
+    let [origin, ours, theirs] = follow_renames(odb, [origin, ours, theirs], &mut conflicts)?;
     let tree = merge(odb, origin, ours, theirs, "", how, &mut conflicts)?;
     if conflicts.is_empty() {
         Ok(tree)
     } else {
         conflicts.sort();
+        conflicts.dedup();
         Err(GitError::Conflict { paths: conflicts })
     }
+}
+
+fn follow_renames(
+    odb: &Odb,
+    trees: [Option<ObjectId>; 3],
+    conflicts: &mut Vec<String>,
+) -> Result<[Option<ObjectId>; 3], GitError> {
+    let [origin, ours, theirs] = trees;
+    if ours == theirs || ours == origin || theirs == origin {
+        return Ok(trees);
+    }
+    let changes = [
+        diff::tree_changes(odb, origin, ours)?,
+        diff::tree_changes(odb, origin, theirs)?,
+    ];
+    let moved = changes.each_ref().map(|c| {
+        diff::renames(c)
+            .into_iter()
+            .map(|(to, from)| (c[from].path.as_str(), c[to].path.as_str(), c[from].old))
+            .collect::<Vec<_>>()
+    });
+    let mut edits: [Vec<(&str, Option<Entry>)>; 3] = Default::default();
+    for (side, other) in [(0, 1), (1, 0)] {
+        for &(from, to, was) in &moved[side] {
+            if let Some(&(_, also, _)) = moved[other].iter().find(|m| m.0 == from) {
+                if also != to {
+                    conflicts.push(from.to_owned());
+                }
+                continue;
+            }
+            let Ok(i) = changes[other].binary_search_by(|c| c.path.as_str().cmp(from)) else {
+                continue;
+            };
+            let Some(kept) = changes[other][i].new else {
+                conflicts.push(from.to_owned());
+                continue;
+            };
+            if occupied(odb, origin, to)? || occupied(odb, trees[other + 1], to)? {
+                continue;
+            }
+            edits[0].extend([(from, None), (to, was)]);
+            edits[other + 1].extend([(from, None), (to, Some(kept))]);
+        }
+    }
+    let mut out = trees;
+    for (tree, edits) in out.iter_mut().zip(&edits) {
+        if !edits.is_empty() {
+            *tree = Some(tree::edit(odb, *tree, edits)?);
+        }
+    }
+    Ok(out)
+}
+
+fn occupied(odb: &Odb, root: Option<ObjectId>, path: &str) -> Result<bool, GitError> {
+    let mut dir = root;
+    for name in path.split('/') {
+        let Some(id) = dir else {
+            return Ok(false);
+        };
+        match odb.tree(id)?.iter().find(|e| e.name == name) {
+            None => return Ok(false),
+            Some(e) if e.mode == EntryMode::Tree => dir = Some(e.id),
+            Some(_) => return Ok(true),
+        }
+    }
+    Ok(true)
 }
 
 fn entries(odb: &Odb, id: Option<ObjectId>) -> Result<Vec<TreeEntry>, GitError> {

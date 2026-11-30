@@ -1326,6 +1326,54 @@ fn merged_tree_joins_changes_apart_and_refuses_changes_that_meet_as_git_merge_fi
 }
 
 #[test]
+fn merges_carry_a_change_through_an_exact_rename_as_git_merge_ort_does() {
+    let edit = || vec![write("a.txt", "a\nB\n")];
+    let rename = |to: &str| vec![delete("a.txt"), write(to, "a\nb\n")];
+    for (ours, theirs, merged) in [
+        (rename("b.txt"), edit(), Some(("b.txt", "a\nB\n"))),
+        (edit(), rename("b.txt"), Some(("b.txt", "a\nB\n"))),
+        (rename("d/b.txt"), edit(), Some(("d/b.txt", "a\nB\n"))),
+        (rename("b.txt"), rename("b.txt"), Some(("b.txt", "a\nb\n"))),
+        (rename("b.txt"), vec![delete("a.txt")], None),
+        (rename("b.txt"), rename("c.txt"), None),
+        (
+            rename("b.txt"),
+            vec![write("a.txt", "a\nB\n"), write("b.txt", "x\n")],
+            None,
+        ),
+    ] {
+        // Given a.txt changed on main and on feature from one base
+        let fx = fixture();
+        let base = fx.commit("main", &[write("a.txt", "a\nb\n")], "base");
+        fx.branch(REPO, "refs/heads/feature", base);
+        let main = fx.commit("main", &ours, "ours");
+        let feature = fx.commit("feature", &theirs, "theirs");
+        let want = merged.map(|(path, text)| {
+            let want = fx.commit("want", &[write(path, text)], "want");
+            fx.commit_object(REPO, want).tree
+        });
+
+        // When
+        let (tree, mergeable) = fx
+            .store
+            .view(|tx| {
+                Ok((
+                    fx.git.merged_tree(tx, REPO, base, main, feature)?,
+                    fx.git.mergeable(tx, REPO, main, feature)?,
+                ))
+            })
+            .unwrap();
+
+        // Then
+        assert_eq!(
+            (tree, mergeable),
+            (want, want.is_some()),
+            "{ours:?} {theirs:?}"
+        );
+    }
+}
+
+#[test]
 fn changes_within_holds_only_for_changes_that_the_diff_from_the_origin_shows() {
     let x = |text: &str| vec![write("x.txt", text)];
     let other = || vec![write("o.txt", "o\n")];

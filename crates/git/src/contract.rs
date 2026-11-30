@@ -1291,7 +1291,9 @@ impl Git {
     /// `origin`, written to the object store; `None` when the merge has a conflict. Unlike
     /// [`Git::merge`], it merges a regular file that both sides change as `git merge-file`
     /// does: the mode and the blob come from the side that changes each, and a text file
-    /// merges line by line, where two different changes that overlap or meet conflict.
+    /// merges line by line, where two different changes that overlap or meet conflict. As in
+    /// every merge here, an exact rename on one side carries the other side's change of the
+    /// file to the new path, and a rename meets a deletion or another rename as a conflict.
     ///
     /// # Errors
     ///
