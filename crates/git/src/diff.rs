@@ -110,10 +110,10 @@ pub(crate) fn renames(changes: &[Change]) -> HashMap<usize, usize> {
     renamed_from
 }
 
-fn partners(changes: &[Change]) -> HashMap<&str, &str> {
-    renames(changes)
-        .into_iter()
-        .flat_map(|(to, from)| {
+fn partners<'c>(changes: &'c [Change], moves: &HashMap<usize, usize>) -> HashMap<&'c str, &'c str> {
+    moves
+        .iter()
+        .flat_map(|(&to, &from)| {
             let (to, from) = (changes[to].path.as_str(), changes[from].path.as_str());
             [(to, from), (from, to)]
         })
@@ -306,7 +306,8 @@ pub(crate) fn within(
     } else {
         Vec::new()
     };
-    let (was, is) = (partners(&shown), partners(&now));
+    let (shown_moves, moves) = (renames(&shown), renames(&now));
+    let (was, is) = (partners(&shown, &shown_moves), partners(&now, &moves));
     if now.iter().any(|c| {
         c.old.is_some() != c.new.is_some()
             && taken_at(&c.path).is_none()
@@ -314,13 +315,12 @@ pub(crate) fn within(
     }) {
         return Ok(false);
     }
-    let approved_from: HashMap<&str, Option<Leaf>> = renames(&shown)
+    let approved_from: HashMap<&str, Option<Leaf>> = shown_moves
         .into_iter()
         .map(|(to, from)| (shown[to].path.as_str(), shown[from].old))
         .collect();
     let origin_of = |i: usize| renamed.get(&i).map_or(taken[i].old, |&r| taken[r].old);
     let mode = |side: Option<Leaf>| side.map(|(mode, _)| mode);
-    let moves = renames(&now);
     for (&to, &from) in &moves {
         let (to, from) = (&now[to], &now[from]);
         if let Some(i) = taken_at(&from.path)
