@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use hubdouble_api_gitdata::branch_rules::{
-    self, Before, MergeMethod, Via, diff_state, flag, parameter,
+    self, Before, MergeMethod, Via, flag, parameter, same_changes,
 };
 use hubdouble_api_gitdata::codeowners;
 use hubdouble_auth::Actor;
@@ -137,7 +137,10 @@ pub(crate) fn counts_as_push(
         None => p.base.sha.parse()?,
     };
     let repo = issue.repo_id;
-    Ok(diff_state(tx, git, repo, base, old)? != diff_state(tx, git, repo, base, new)?)
+    Ok(!same_changes(
+        &git.compare(tx, repo, base, old)?.files,
+        &git.compare(tx, repo, base, new)?.files,
+    ))
 }
 
 pub(crate) fn pushed(

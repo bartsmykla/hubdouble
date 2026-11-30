@@ -845,6 +845,30 @@ async fn a_base_force_push_between_trees_that_share_no_history_with_the_head_dis
 }
 
 #[tokio::test]
+async fn a_merge_of_the_base_that_keeps_the_patch_leaves_the_last_pusher() {
+    // Given a main that needs one approval of the last push, and alice's pull request from topic
+    let rules = on_main(&json!([reviews_rule(1, false, true)]));
+    let server = server_with_pull(&[rules, computed_at_once()]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    topic_pull(&server).await;
+
+    // When main gains later.txt, bob merges main into topic, which moves both trees and keeps
+    // the patch, and bob approves
+    commit(&server, ALICE_ID, "main", Some("later.txt"));
+    let merged = client(&server, BOB_TOKEN)
+        .post(
+            &format!("{REPO}/merges"),
+            &json!({"base": "topic", "head": "main"}),
+        )
+        .await;
+    assert_eq!(merged.status, StatusCode::CREATED, "{}", merged.json());
+    approve(&server, 2).await;
+
+    // Then alice made the last push that changed the diff, so the approval of bob counts
+    assert_eq!(topic_decision(&alice).await, json!("APPROVED"));
+}
+
+#[tokio::test]
 async fn a_push_that_keeps_the_diff_before_the_last_push_rule_leaves_the_last_pusher() {
     // Given bob's change to the head and then alice's push of a commit with the same tree, both
     // before main needs an approval of the last push
