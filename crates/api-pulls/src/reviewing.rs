@@ -140,7 +140,10 @@ pub(crate) fn counts_as_push(
     };
     let tracked = requires_last_push(&branch_rules::rules(tx, None, repo, &p.base.ref_name, true));
     if tracked && let Some(old) = change.old {
-        let base: ObjectId = p.base.sha.parse()?;
+        let base = match crate::state::live_tip(git, tx, &p.base)? {
+            Some(tip) => tip,
+            None => p.base.sha.parse()?,
+        };
         let repo = issue.repo_id;
         return Ok(diff_state(tx, git, repo, base, old)? != diff_state(tx, git, repo, base, new)?);
     }

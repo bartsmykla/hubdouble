@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use http::{Method, StatusCode};
-use hubdouble_git::{EntryMode, FileChange, ObjectId, Signature};
+use hubdouble_git::{Commit, EntryMode, FileChange, ObjectData, ObjectId, Signature};
 use hubdouble_model::{Clock, Repo, Timestamp};
 use hubdouble_store::Repos;
 use hubdouble_testkit::fixture::{self, ALICE_ID, ALICE_TOKEN, BOB_ID, BOB_TOKEN, PUBLIC_REPO_ID};
@@ -760,6 +760,66 @@ async fn a_reopen_after_a_base_force_push_and_a_push_of_the_same_tree_needs_a_fr
 
     // Then main.txt is in the diff and the approval no longer counts for the last push
     assert_eq!(review_states(&alice, 2).await, [json!("APPROVED")]);
+    assert_eq!(topic_decision(&alice).await, json!("REVIEW_REQUIRED"));
+}
+
+fn merge_keeping_tree(server: &TestServer, sender: i64, branch: &str, other: &str) {
+    let services = server.server.services();
+    let git = &services.git;
+    let name = format!("refs/heads/{branch}");
+    services
+        .store
+        .update(|tx| {
+            let head = git.resolve_ref(tx, PUBLIC_REPO_ID, &name)?;
+            let merged = git.resolve_ref(tx, PUBLIC_REPO_ID, &format!("refs/heads/{other}"))?;
+            let ObjectData::Commit(commit) = git.object(tx, PUBLIC_REPO_ID, head)?.data else {
+                panic!("{branch} is no commit");
+            };
+            let merge = git.write_commit(
+                tx,
+                PUBLIC_REPO_ID,
+                &Commit {
+                    tree: commit.tree,
+                    parents: vec![head, merged],
+                    author: Signature::seed(),
+                    committer: Signature::seed(),
+                    message: "merge".into(),
+                    gpg_signature: None,
+                },
+            )?;
+            Ok(git.update_ref(
+                tx,
+                PUBLIC_REPO_ID,
+                sender,
+                &name,
+                Some(head),
+                Some(merge),
+                false,
+            )?)
+        })
+        .unwrap_or_else(|e| panic!("merge {other} into {branch}: {e:?}"));
+}
+
+#[tokio::test]
+async fn a_reopen_after_a_merge_that_takes_out_new_base_changes_makes_its_pusher_the_last_pusher() {
+    // Given a rule on every branch that needs one approval of the last push and keeps stale
+    // approvals, and a pull request from topic, which bob approved and alice then closed
+    let rules = ruleset("~ALL", &json!([]), &json!([reviews_rule(1, false, true)]));
+    let server = server_with_pull(&[rules, computed_at_once()]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let bob = client(&server, BOB_TOKEN);
+    topic_pull(&server).await;
+    approve(&server, 2).await;
+    set_topic_pull(&alice, &json!({"state": "closed"})).await;
+
+    // When main gains later.txt, bob pushes to topic a merge of main with the tree of topic, so
+    // the diff now takes later.txt out, and bob reopens the pull request
+    commit(&server, ALICE_ID, "main", Some("later.txt"));
+    merge_keeping_tree(&server, BOB_ID, "topic", "main");
+    set_topic_pull(&bob, &json!({"state": "open"})).await;
+
+    // Then bob made the last push, so a new approval from bob does not count for it
+    approve(&server, 2).await;
     assert_eq!(topic_decision(&alice).await, json!("REVIEW_REQUIRED"));
 }
 
