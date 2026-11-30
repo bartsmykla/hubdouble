@@ -237,19 +237,28 @@ pub(crate) enum Refusal<'q> {
 enum Tok<'q> {
     Open,
     Close,
-    Word(&'q str),
-    Text(&'q str),
+    Word(&'q str, usize),
+    Text(&'q str, usize),
 }
 
-fn toks(text: &str) -> Vec<Tok<'_>> {
+fn toks(text: &str) -> (Vec<Tok<'_>>, (usize, usize)) {
     let mut out = Vec::new();
+    let mut parens = (0, 0);
     for token in tokens(text) {
+        let first = out.len();
         push_toks(token, Tok::Word, &mut out);
+        if out[first..]
+            .iter()
+            .all(|t| matches!(t, Tok::Open | Tok::Close))
+        {
+            parens.0 += token.chars().count();
+            parens.1 += 1;
+        }
     }
-    out
+    (out, parens)
 }
 
-fn push_toks<'q>(token: &'q str, word: fn(&'q str) -> Tok<'q>, out: &mut Vec<Tok<'q>>) {
+fn push_toks<'q>(token: &'q str, word: fn(&'q str, usize) -> Tok<'q>, out: &mut Vec<Tok<'q>>) {
     let mut rest = token;
     while let Some(inner) = rest.strip_prefix('(') {
         out.push(Tok::Open);
@@ -265,7 +274,8 @@ fn push_toks<'q>(token: &'q str, word: fn(&'q str) -> Tok<'q>, out: &mut Vec<Tok
         closes += 1;
     }
     if !rest.is_empty() {
-        out.push(word(rest));
+        let parens = token.len() - rest.len();
+        out.push(word(rest, parens));
     }
     out.extend(std::iter::repeat_n(Tok::Close, closes));
 }
@@ -1413,7 +1423,7 @@ impl<'q> Parser<'q> {
                         break;
                     }
                 }
-                Tok::Word("AND" | "OR") => self.at += 1,
+                Tok::Word("AND" | "OR", _) => self.at += 1,
                 _ => units.push(self.unit(depth)),
             }
         }
@@ -1422,10 +1432,10 @@ impl<'q> Parser<'q> {
 
     fn unit(&mut self, depth: usize) -> Node<'q> {
         let mut any = vec![self.atom(depth, false)];
-        while self.toks.get(self.at) == Some(&Tok::Word("OR"))
+        while matches!(self.toks.get(self.at), Some(Tok::Word("OR", _)))
             && matches!(
                 self.toks.get(self.at + 1),
-                Some(Tok::Open | Tok::Word(_) | Tok::Text(_))
+                Some(Tok::Open | Tok::Word(..) | Tok::Text(..))
             )
         {
             self.at += 1;
@@ -1446,14 +1456,14 @@ impl<'q> Parser<'q> {
             self.at += 1;
             let follows = matches!(
                 self.toks.get(self.at),
-                Some(Tok::Open | Tok::Word(_) | Tok::Text(_))
+                Some(Tok::Open | Tok::Word(..) | Tok::Text(..))
             );
             return match tok {
-                Tok::Word("NOT") if follows => {
+                Tok::Word("NOT", _) if follows => {
                     not = !not;
                     continue;
                 }
-                Tok::Word("AND" | "OR" | "NOT") | Tok::Close => Node::Always,
+                Tok::Word("AND" | "OR" | "NOT", _) | Tok::Close => Node::Always,
                 Tok::Open => {
                     let group = Node::All(self.units(depth + 1));
                     if not {
@@ -1462,13 +1472,13 @@ impl<'q> Parser<'q> {
                         group
                     }
                 }
-                Tok::Word(word) => self.leaf(word, not),
-                Tok::Text(word) => self.text_term(word, not),
+                Tok::Word(word, parens) => self.leaf(word, parens, not),
+                Tok::Text(word, parens) => self.text_term(word, parens, not),
             };
         }
     }
 
-    fn leaf(&mut self, token: &'q str, not: bool) -> Node<'q> {
+    fn leaf(&mut self, token: &'q str, parens: usize, not: bool) -> Node<'q> {
         let (dash, bare) = negation(token);
         let negated = dash != not;
         let parsed = bare
@@ -1476,12 +1486,12 @@ impl<'q> Parser<'q> {
             .and_then(|(key, value)| self.q.qualifier(key, unquote(value), negated));
         match parsed {
             Some(parsed) => self.qualifier_node(parsed, negated),
-            None => self.text_term(token, not),
+            None => self.text_term(token, parens, not),
         }
     }
 
-    fn text_term(&mut self, token: &str, not: bool) -> Node<'q> {
-        self.text.0 += token.chars().count();
+    fn text_term(&mut self, token: &str, parens: usize, not: bool) -> Node<'q> {
+        self.text.0 += token.chars().count() + parens;
         self.text.1 += 1;
         term(token, not)
     }
@@ -1595,7 +1605,7 @@ fn term<'q>(token: &str, not: bool) -> Node<'q> {
 impl<'q> Query<'q> {
     pub(crate) fn parse(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
-        parser.toks = toks(text);
+        (parser.toks, parser.text) = toks(text);
         parser.finish()
     }
 
@@ -1627,7 +1637,7 @@ impl<'q> Query<'q> {
         let text_chars = words.iter().sum::<usize>() + words.len().saturating_sub(1);
         for token in left {
             if is_operator(token) {
-                parser.toks.push(Tok::Word(token));
+                parser.toks.push(Tok::Word(token, 0));
             } else {
                 push_toks(token, Tok::Text, &mut parser.toks);
             }

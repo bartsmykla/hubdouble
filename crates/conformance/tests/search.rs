@@ -662,28 +662,38 @@ async fn rest_search_refuses_a_missing_long_or_overloaded_query_and_a_page_past_
 
 #[tokio::test]
 async fn graphql_search_refuses_a_text_longer_than_256_characters() {
-    // Given the search records, and GitHub's documented limit of 256 characters for the text
-    // of a search, which leaves out qualifiers and operators
+    // Given the search records, GitHub's documented limit of 256 characters for the text of a
+    // search, which leaves out qualifiers and operators, and live REST searches, which count
+    // the parentheses of the text
     let server = server().await;
     let api = Graphql::new(GoGithub::new(&server).with_token(fixture::ALICE_TOKEN));
-    let within = format!("repo:acme/public {}", vec!["word"; 51].join(" "));
-    let over = format!("repo:acme/public \"{}\"", vec!["word"; 60].join(" "));
+    let words = vec!["word"; 51].join(" ");
+    for (text, refused) in [
+        (format!("{words} x"), false),
+        (format!("{words} AND x"), false),
+        (format!("\"{}\"", vec!["word"; 60].join(" ")), true),
+        (format!("({words} x)"), true),
+        (format!("( {words} )"), true),
+        (format!("({words})"), false),
+    ] {
+        // When the text is searched through GraphQL
+        let query = format!("repo:acme/public {text}");
+        let answer = api
+            .query(SEARCH, &json!({"query": query, "first": 50}))
+            .await;
 
-    // When each text is searched through GraphQL
-    let searched = api
-        .query(SEARCH, &json!({"query": within, "first": 50}))
-        .await;
-    let refused = api
-        .query(SEARCH, &json!({"query": over, "first": 50}))
-        .await;
-
-    // Then the text of 254 characters is searched and the one of 301 is refused
-    assert_eq!(searched.json().get("errors"), None);
-    let error = &refused.json()["errors"][0];
-    assert_eq!(
-        (&error["type"], &error["path"]),
-        (&json!("UNPROCESSABLE"), &json!(["search"]))
-    );
+        // Then a text over 256 characters is refused on the search field
+        let error = &answer.json()["errors"][0];
+        if refused {
+            assert_eq!(
+                (&error["type"], &error["path"]),
+                (&json!("UNPROCESSABLE"), &json!(["search"])),
+                "{text}"
+            );
+        } else {
+            assert_eq!(answer.json().get("errors"), None, "{text}");
+        }
+    }
 }
 
 #[tokio::test]
