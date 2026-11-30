@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use hubdouble_model::{ReactionContent, Timestamp, civil_from_days};
 use num_bigint::{BigInt, BigUint, Sign};
@@ -405,7 +406,7 @@ impl RubyInteger<'_> {
         if self.radix.is_power_of_two() {
             BigUint::from_radix_be(&digits, self.radix).unwrap_or_default()
         } else {
-            decimal(&digits)
+            decimal(&digits, &mut HashMap::new())
         }
     }
 
@@ -468,13 +469,17 @@ impl RubyInteger<'_> {
     }
 }
 
-fn decimal(digits: &[u8]) -> BigUint {
+fn decimal(digits: &[u8], powers: &mut HashMap<usize, BigUint>) -> BigUint {
     if digits.len() <= 1024 {
         return BigUint::from_radix_be(digits, 10).unwrap_or_default();
     }
     let low = digits.len() / 2;
     let (high, rest) = digits.split_at(digits.len() - low);
-    decimal(high) * BigUint::from(10_u8).pow(u32::try_from(low).unwrap_or(u32::MAX)) + decimal(rest)
+    let (high, rest) = (decimal(high, powers), decimal(rest, powers));
+    let power = powers
+        .entry(low)
+        .or_insert_with(|| BigUint::from(10_u8).pow(u32::try_from(low).unwrap_or(u32::MAX)));
+    high * &*power + rest
 }
 
 fn integral(value: f64) -> BigInt {
