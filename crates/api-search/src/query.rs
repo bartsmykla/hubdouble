@@ -1223,10 +1223,17 @@ struct Slots {
     not_states: Vec<Is>,
     is_kind: Option<Is>,
     type_kind: Option<Is>,
+    merge: Option<Is>,
+    not_merge: Option<Is>,
 }
 
 impl Slots {
     fn apply(self, q: &mut Query<'_>) {
+        if let Some(v) = self.not_merge {
+            q.add(true, Filter::Is(v));
+        } else if let Some(v) = self.merge {
+            q.add(false, Filter::Is(v));
+        }
         q.is_kind = self.is_kind.is_some();
         if let Some(kind) = self.is_kind.or(self.type_kind) {
             q.add(false, Filter::Is(kind));
@@ -1440,6 +1447,14 @@ impl<'q> Parser<'q> {
                 (true, false, false) => self.slots.states.push(v),
                 (false, true, false) => self.slots.is_kind = Some(v),
                 (false, false, false) => self.slots.type_kind = Some(v),
+            }
+            return true;
+        }
+        if let Parsed::Filter(Filter::Is(v @ (Is::Merged | Is::Unmerged))) = parsed {
+            if negated {
+                self.slots.not_merge = Some(v);
+            } else {
+                self.slots.merge = Some(v);
             }
             return true;
         }

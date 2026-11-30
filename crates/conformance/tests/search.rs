@@ -1152,7 +1152,18 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
     let elsewhere = titles("-repo:acme/public").await;
     let outside = titles("-user:acme").await;
     let erins = titles("user:erin").await;
+    let merged = titles("repo:acme/public+is:merged").await;
+    let unmerged = titles("repo:acme/public+is:unmerged").await;
+    let not_merged = titles("repo:acme/public+-is:merged").await;
+    let not_unmerged = titles("repo:acme/public+-is:unmerged").await;
     let cases: &[(&str, &[String])] = &[
+        ("repo:acme/public+is:merged+-is:unmerged", &not_unmerged),
+        ("repo:acme/public+-is:unmerged+is:merged", &not_unmerged),
+        ("repo:acme/public+-is:merged+is:merged", &not_merged),
+        ("repo:acme/public+is:merged+is:unmerged", &unmerged),
+        ("repo:acme/public+is:unmerged+is:merged", &merged),
+        ("repo:acme/public+-is:merged+-is:unmerged", &not_unmerged),
+        ("repo:acme/public+-is:unmerged+-is:merged", &not_merged),
         ("user:acme+-user:acme", &outside),
         ("repo:acme/public+-user:acme", &outside),
         ("user:acme+user:erin+-user:acme", &erins),
@@ -1194,11 +1205,14 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
     assert_ne!(pulls, issues);
     assert_ne!(open, closed);
     assert_eq!(outside, ["Erin notes"]);
+    assert!(!merged.is_empty() && !unmerged.is_empty());
+    assert_ne!(not_merged, not_unmerged);
     for (query, expected) in cases {
         // When the query runs through REST
         let found = titles(query).await;
 
-        // Then is: beats type: and state:, the last is: or type: value wins, state: values
+        // Then a negated is:merged or is:unmerged beats a positive one and otherwise the last
+        // one wins, is: beats type: and state:, the last is: or type: value wins, state: values
         // add up and a negated state: beats them, a bad value of archived:, no: or in: is
         // ignored, a bad value of review:, state:, reason: or is: finds nothing and its
         // negation is ignored, and an excluded repository or owner leaves the scope, which
