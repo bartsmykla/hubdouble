@@ -1,4 +1,4 @@
-use hubdouble_api_gitdata::branch_rules::{self, diff_state, flag};
+use hubdouble_api_gitdata::branch_rules::{self, adds_no_change, diff_state, flag};
 use hubdouble_api_pulls::{StateKind, diff_base, merge_base_changed, review_dismissed};
 use hubdouble_git::{Git, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, Pull, Review, ReviewState, Rule};
@@ -118,21 +118,23 @@ fn reviewed(p: &Pull, review: &Review) -> Result<ObjectId, ApiError> {
     Ok(review.commit_id.as_deref().unwrap_or(&p.head.sha).parse()?)
 }
 
-fn merge_base_advanced(
+fn merge_base_advanced_without_change(
     tx: &TxMut<'_>,
     git: &Git,
     repo: i64,
     (old_base, old_head): (ObjectId, ObjectId),
     (base, head): (ObjectId, ObjectId),
 ) -> Result<bool, ApiError> {
-    let (Some(old), Some(new)) = (
-        git.compare(tx, repo, old_base, old_head)?.merge_base,
-        git.compare(tx, repo, base, head)?.merge_base,
-    ) else {
+    let (before, after) = (
+        git.compare(tx, repo, old_base, old_head)?,
+        git.compare(tx, repo, base, head)?,
+    );
+    let (Some(old), Some(new)) = (before.merge_base, after.merge_base) else {
         return Ok(false);
     };
     Ok(git.compare(tx, repo, old, new)?.behind_by == 0
-        && git.is_ancestor(tx, repo, new, old_head)?)
+        && git.is_ancestor(tx, repo, new, old_head)?
+        && adds_no_change(&after.files, &before.files))
 }
 
 fn dismiss_stale(
@@ -193,7 +195,8 @@ fn dismiss_stale(
             };
             let old = diff_state(tx, git, repo_id, before.0, before.1)?;
             old == current
-                || (old.1 == current.1 && merge_base_advanced(tx, git, repo_id, before, now)?)
+                || (old.1 == current.1
+                    && merge_base_advanced_without_change(tx, git, repo_id, before, now)?)
         } else {
             true
         };

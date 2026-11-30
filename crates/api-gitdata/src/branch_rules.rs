@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use hubdouble_admin::ruleset_repository;
 use hubdouble_auth::{Actor, ruleset_bypass};
-use hubdouble_git::{Commit, Git, GitError, ObjectData, ObjectId, Ref, SignatureState};
+use hubdouble_git::{Commit, FileDiff, Git, GitError, ObjectData, ObjectId, Ref, SignatureState};
 use hubdouble_model::{ApiError, Conclusion, Repo, Rule, Ruleset, RunStatus, StatusState, glob};
 use hubdouble_store::{Apps, CheckRuns, CheckSuites, Repos, Rulesets, Statuses, Tx};
 use serde_json::Value;
@@ -724,6 +724,37 @@ pub fn diff_state(
         .merge_base
         .unwrap_or(base);
     Ok((tree_of(tx, git, repo, from)?, tree_of(tx, git, repo, head)?))
+}
+
+/// Whether every line that `new` adds or removes, file by file, is a line that `old` adds or
+/// removes, so that `new` brings no change that `old` did not show.
+#[must_use]
+pub fn adds_no_change(new: &[FileDiff], old: &[FileDiff]) -> bool {
+    new.iter().all(|file| {
+        old.iter()
+            .find(|seen| seen.path == file.path)
+            .is_some_and(|seen| match (&file.patch, &seen.patch) {
+                (Some(p), Some(q)) => {
+                    let mut shown: HashMap<&str, usize> = HashMap::new();
+                    for line in changed(q) {
+                        *shown.entry(line).or_default() += 1;
+                    }
+                    changed(p).all(|line| match shown.get_mut(line) {
+                        Some(n) if *n > 0 => {
+                            *n -= 1;
+                            true
+                        }
+                        _ => false,
+                    })
+                }
+                (None, None) => file.blob == seen.blob && file.status == seen.status,
+                _ => false,
+            })
+    })
+}
+
+fn changed(patch: &str) -> impl Iterator<Item = &str> {
+    patch.lines().filter(|line| line.starts_with(['+', '-']))
 }
 
 pub(crate) struct Guard<'a> {

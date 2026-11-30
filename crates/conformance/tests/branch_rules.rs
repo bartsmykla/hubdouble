@@ -1051,6 +1051,28 @@ async fn a_push_of_the_same_tree_onto_a_newer_base_that_takes_out_its_change_dis
 }
 
 #[tokio::test]
+async fn a_base_that_takes_a_change_which_the_head_reverts_dismisses_approvals() {
+    // Given a rule that dismisses stale approvals, and bob's approval of a pull request from
+    // topic, whose later commits add gone.txt and remove it again
+    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    let alice = client(&server, ALICE_TOKEN);
+    topic_pull(&server).await;
+    let added = commit(&server, ALICE_ID, "topic", Some("gone.txt"));
+    let removal = FileChange::Delete {
+        path: "gone.txt".into(),
+    };
+    commit_changes(&server, ALICE_ID, "topic", &[removal]);
+    approve(&server, 2).await;
+
+    // When main moves to the commit that adds gone.txt, so the merge base moves forward with the
+    // head tree kept, and the diff now removes gone.txt
+    force_branch(&server, "main", added);
+
+    // Then the removal is a change that bob did not see, and the approval is dismissed
+    assert_eq!(review_states(&alice, 2).await, [json!("DISMISSED")]);
+}
+
+#[tokio::test]
 async fn a_reopen_after_a_merge_that_takes_out_new_base_changes_makes_its_pusher_the_last_pusher() {
     // Given a rule on every branch that needs one approval of the last push and keeps stale
     // approvals, and a pull request from topic, which bob approved and alice then closed
