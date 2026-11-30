@@ -124,12 +124,12 @@ fn merge_base_advanced_without_change(
     repo: i64,
     (old_base, old_head): (ObjectId, ObjectId),
     (base, head): (ObjectId, ObjectId),
+    head_tree: ObjectId,
 ) -> Result<bool, ApiError> {
-    let (before, after) = (
-        git.compare(tx, repo, old_base, old_head)?,
-        git.compare(tx, repo, base, head)?,
-    );
-    let (Some(old), Some(new)) = (before.merge_base, after.merge_base) else {
+    let (Some(old), Some(new)) = (
+        git.compare(tx, repo, old_base, old_head)?.merge_base,
+        git.compare(tx, repo, base, head)?.merge_base,
+    ) else {
         return Ok(false);
     };
     if git.compare(tx, repo, old, new)?.behind_by != 0
@@ -137,17 +137,7 @@ fn merge_base_advanced_without_change(
     {
         return Ok(false);
     }
-    let advanced = git.commit_files(tx, repo, Some(old), new)?;
-    let touched = |path: &str| {
-        advanced
-            .iter()
-            .any(|f| f.path == path || f.previous_path.as_deref() == Some(path))
-    };
-    Ok(after.files.iter().all(|file| {
-        !touched(&file.path)
-            && file.previous_path.as_deref().is_none_or(|p| !touched(p))
-            && before.files.contains(file)
-    }))
+    Ok(git.merged_tree(tx, repo, old, new, old_head)? == Some(head_tree))
 }
 
 fn dismiss_stale(
@@ -209,7 +199,9 @@ fn dismiss_stale(
             let old = diff_state(tx, git, repo_id, before.0, before.1)?;
             old == current
                 || (old.1 == current.1
-                    && merge_base_advanced_without_change(tx, git, repo_id, before, now)?)
+                    && merge_base_advanced_without_change(
+                        tx, git, repo_id, before, now, current.1,
+                    )?)
         } else {
             true
         };
