@@ -1,8 +1,11 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use hubdouble_api_pulls::diff_base;
 use hubdouble_git::{FileDiff, FileStatus, Git, ObjectId, RefChange};
-use hubdouble_model::{ApiError, FieldError, Issue, IssueState, ReviewThread, Side, SubjectType};
+use hubdouble_model::{
+    ApiError, FieldError, Issue, IssueState, ReviewComment, ReviewThread, Side, SubjectType,
+};
 use hubdouble_store::{
     Deleted, Entity, Issues, Repos, ReviewComments, ReviewThreads, Rows, Tx, TxMut,
 };
@@ -382,18 +385,26 @@ fn move_threads(
         return Ok(());
     }
     let (start, shown) = diff(tx, git, issue, new)?;
-    let changed = if old == new {
+    let changed = Changes::new(if old == new {
         Vec::new()
     } else {
         git.commit_files(tx, issue.repo_id, Some(old), new)?
-    };
-    let mut base_changes: Vec<(ObjectId, Vec<FileDiff>)> = Vec::new();
+    });
+    let ids: HashSet<i64> = threads.iter().map(|t| t.id).collect();
+    let mut comments: HashMap<i64, Vec<Arc<ReviewComment>>> = HashMap::new();
+    for comment in tx.table::<ReviewComments>().children(issue.id) {
+        if ids.contains(&comment.thread_id) {
+            comments
+                .entry(comment.thread_id)
+                .or_default()
+                .push(Arc::clone(comment));
+        }
+    }
+    let mut shown_lines: HashMap<String, HashSet<(Side, i64)>> = HashMap::new();
+    let mut base_changes: Vec<(ObjectId, Changes)> = Vec::new();
     let new_sha = new.to_string();
     for thread in threads {
-        let touches = |file: &&FileDiff| {
-            file.path == thread.path || file.previous_path.as_ref() == Some(&thread.path)
-        };
-        let file = changed.iter().find(touches);
+        let file = changed.touching(&thread.path);
         let from = on_left(thread)
             .then(|| tx.table::<Starts>().get(thread.id).map(|s| s.commit))
             .flatten()
@@ -402,17 +413,20 @@ fn move_threads(
             Some(from) => {
                 if !base_changes.iter().any(|(seen, _)| *seen == from) {
                     let files = git.commit_files(tx, issue.repo_id, Some(from), start)?;
-                    base_changes.push((from, files));
+                    base_changes.push((from, Changes::new(files)));
                 }
                 base_changes
                     .iter()
                     .find(|(seen, _)| *seen == from)
-                    .and_then(|(_, files)| files.iter().find(touches))
+                    .and_then(|(_, changes)| changes.touching(&thread.path))
             }
             None => None,
         };
         let mut updated = moved(thread, (file, base_file), forced);
-        if !updated.is_outdated && !shows(&shown, &updated) {
+        let lines = shown_lines
+            .entry(updated.path.clone())
+            .or_insert_with(|| lines_of(&shown, &updated.path));
+        if !updated.is_outdated && !shows(lines, &updated) {
             outdate(&mut updated);
         }
         if updated.is_outdated {
@@ -424,23 +438,51 @@ fn move_threads(
             })?;
         }
         if file.is_some() || updated != *thread {
-            save(tx, thread, &updated, file.map(|_| new_sha.as_str()))?;
+            let comments = comments.get(&thread.id).map_or(&[][..], Vec::as_slice);
+            save(
+                tx,
+                (thread, &updated),
+                comments,
+                file.map(|_| new_sha.as_str()),
+            )?;
         }
     }
     Ok(())
 }
 
-fn shows(files: &[FileDiff], thread: &ReviewThread) -> bool {
-    let has = |side: Side, line: i64| {
-        files
-            .iter()
-            .filter(|file| file.path == thread.path)
-            .any(|file| {
-                file.patch.as_deref().is_some_and(|patch| {
-                    lines(patch).any(|entry| entry.side == side && entry.line == line)
-                })
-            })
-    };
+struct Changes {
+    files: Vec<FileDiff>,
+    at: HashMap<String, usize>,
+}
+
+impl Changes {
+    fn new(files: Vec<FileDiff>) -> Changes {
+        let mut at = HashMap::new();
+        for (i, file) in files.iter().enumerate() {
+            for path in std::iter::once(&file.path).chain(&file.previous_path) {
+                at.entry(path.clone()).or_insert(i);
+            }
+        }
+        Changes { files, at }
+    }
+
+    fn touching(&self, path: &str) -> Option<&FileDiff> {
+        self.at.get(path).and_then(|&i| self.files.get(i))
+    }
+}
+
+fn lines_of(files: &[FileDiff], path: &str) -> HashSet<(Side, i64)> {
+    files
+        .iter()
+        .filter(|file| file.path == path)
+        .filter_map(|file| file.patch.as_deref())
+        .flat_map(lines)
+        .map(|entry| (entry.side, entry.line))
+        .collect()
+}
+
+fn shows(lines: &HashSet<(Side, i64)>, thread: &ReviewThread) -> bool {
+    let has = |side: Side, line: i64| lines.contains(&(side, line));
     thread.line.is_some_and(|line| has(thread.diff_side, line))
         && thread
             .start_line
@@ -520,8 +562,8 @@ fn moved(
 
 fn save(
     tx: &mut TxMut<'_>,
-    thread: &ReviewThread,
-    updated: &ReviewThread,
+    (thread, updated): (&ReviewThread, &ReviewThread),
+    comments: &[Arc<ReviewComment>],
     sha: Option<&str>,
 ) -> Result<(), ApiError> {
     if updated != thread {
@@ -529,14 +571,8 @@ fn save(
             .replace(updated.clone())
             .map_err(|e| ApiError::internal(e.to_string()))?;
     }
-    let comments: Vec<_> = tx
-        .table::<ReviewComments>()
-        .children(thread.issue_id)
-        .filter(|c| c.thread_id == thread.id)
-        .cloned()
-        .collect();
     for comment in comments {
-        let mut comment = (*comment).clone();
+        let mut comment = ReviewComment::clone(comment);
         comment.path.clone_from(&updated.path);
         comment.line = updated.line;
         comment.start_line = updated.start_line;
