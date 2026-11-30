@@ -436,11 +436,11 @@ fn mentions(text: &str, handle: &str) -> bool {
 
 static ENGLISH: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::English));
 
-fn stem(word: &str) -> String {
+pub(crate) fn stem(word: &str) -> String {
     ENGLISH.stem(word).into_owned()
 }
 
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
@@ -457,7 +457,7 @@ fn contains_phrase(haystack: &[(String, String)], phrase: &[String]) -> bool {
         })
 }
 
-fn is_sha(term: &str) -> bool {
+pub(crate) fn is_sha(term: &str) -> bool {
     (7..=40).contains(&term.len()) && term.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

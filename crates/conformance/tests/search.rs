@@ -1,13 +1,15 @@
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use hubdouble_admin::Registrar;
 use hubdouble_model::{
     Access, ApiError, Issue, IssueState, Label, Pull, PullRef, Timestamp, Token, TokenKind, node_id,
 };
 use hubdouble_store::{Issues, Labels, Tokens, TxMut};
-use hubdouble_testkit::{GoGithub, Graphql, TestServer, fixture};
+use hubdouble_testkit::{Answer, GoGithub, Graphql, TestServer, fixture};
 use serde_json::{Value, json};
 
 const DAVE_TOKEN: &str = "ghp_da4e0000000000000000000000000000000";
 const INSTALLATION_TOKEN: &str = "ghs_search_conformance";
+const APP_USER_TOKEN: &str = "ghu_search_conformance";
 
 const SEARCH: &str = "query($query: String!, $first: Int!, $after: String) {
   search(query: $query, type: ISSUE, first: $first, after: $after) {
@@ -219,6 +221,7 @@ fn insert(tx: &mut TxMut<'_>, age: i64, item: &Item) -> Result<(), ApiError> {
 async fn server() -> TestServer {
     let server = TestServer::builder()
         .register(hubdouble_api_search::register)
+        .register(|r| hubdouble_api_pulls::register_tables(r.store))
         .register(search_parents)
         .fixture()
         .entry(json!({"kind": "user", "id": 1004, "login": "dave",
@@ -234,7 +237,7 @@ async fn server() -> TestServer {
                 insert(tx, age, item)?;
             }
             let id = tx.next_id();
-            tx.table_mut::<Tokens>().insert(Token {
+            let installation = Token {
                 id,
                 token: INSTALLATION_TOKEN.into(),
                 kind: TokenKind::Installation,
@@ -252,7 +255,17 @@ async fn server() -> TestServer {
                 revoked: false,
                 owner_seeded: false,
                 created_at: Timestamp::SEED,
-            })?;
+            };
+            let user = Token {
+                id: tx.next_id(),
+                token: APP_USER_TOKEN.into(),
+                kind: TokenKind::User,
+                installation_id: None,
+                user_id: Some(fixture::ALICE_ID),
+                ..installation.clone()
+            };
+            tx.table_mut::<Tokens>().insert(installation)?;
+            tx.table_mut::<Tokens>().insert(user)?;
             Ok(())
         })
         .unwrap_or_else(|e| panic!("seed the search records: {e}"));
@@ -434,4 +447,225 @@ async fn an_installation_sees_only_its_repositories_and_granted_kinds() {
 
     // Then it finds the public issue, but neither the pull nor the private issue
     assert_eq!(found, ["Parser crashes"]);
+}
+
+async fn rest(server: &TestServer, token: Option<&str>, query: &str, accept: &str) -> Answer {
+    let client = match token {
+        Some(token) => GoGithub::new(server).with_token(token),
+        None => GoGithub::new(server),
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ACCEPT,
+        HeaderValue::from_str(accept).unwrap_or_else(|e| panic!("accept {accept}: {e}")),
+    );
+    client
+        .call_headers(Method::GET, &format!("search/issues?{query}"), headers)
+        .await
+}
+
+async fn rest_json(server: &TestServer, query: &str) -> Value {
+    let answer = rest(
+        server,
+        Some(fixture::ALICE_TOKEN),
+        query,
+        "application/vnd.github+json",
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{query}: {}", answer.json());
+    answer.json()
+}
+
+fn item_titles(found: &Value) -> Vec<&str> {
+    found["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no items in {found}"))
+        .iter()
+        .map(|i| i["title"].as_str().unwrap_or_default())
+        .collect()
+}
+
+#[tokio::test]
+async fn rest_search_pages_the_matches_with_a_score() {
+    // Given three proposal pulls
+    let server = server().await;
+    let proposals = "q=repo:acme/public+is:pr+head:prompts/proposal-";
+
+    // When the first page of two is read by the latest update
+    let answer = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        &format!("{proposals}&sort=updated&order=desc&per_page=2"),
+        "application/vnd.github+json",
+    )
+    .await;
+
+    // Then it holds two of three lexical matches, each scored, in the search rate limit
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.header("x-ratelimit-resource"), "search");
+    assert!(answer.header("link").contains("rel=\"next\""), "{answer:?}");
+    let found = answer.json();
+    assert_eq!(found["total_count"], 3);
+    assert_eq!(found["incomplete_results"], false);
+    assert_eq!(found["search_type"], "lexical");
+    assert_eq!(item_titles(&found), ["Proposal alpha", "Proposal beta"]);
+    let first = &found["items"][0];
+    assert_eq!(first["score"], 1.0);
+    assert_eq!(first.get("closed_by"), None, "{first}");
+    assert!(first["pull_request"]["url"].is_string(), "{first}");
+
+    // Then the second page holds the third, and order alone keeps the default order, as the
+    // docs ignore it without sort
+    let next = rest_json(
+        &server,
+        &format!("{proposals}&sort=updated&order=desc&per_page=2&page=2"),
+    )
+    .await;
+    assert_eq!(item_titles(&next), ["Old proposal"]);
+    let unsorted = rest_json(&server, &format!("{proposals}&order=asc")).await;
+    assert_eq!(
+        item_titles(&unsorted),
+        ["Old proposal", "Proposal beta", "Proposal alpha"]
+    );
+    let oldest = rest_json(&server, &format!("{proposals}&sort=created&order=asc")).await;
+    assert_eq!(
+        item_titles(&oldest),
+        ["Proposal alpha", "Proposal beta", "Old proposal"]
+    );
+}
+
+#[tokio::test]
+async fn rest_search_refuses_a_missing_long_or_overloaded_query_and_a_page_past_1000() {
+    // Given the search records
+    let server = server().await;
+    let long = vec!["word"; 60].join("+");
+    let operators = "a+OR+b+OR+c+OR+d+OR+e+OR+f+OR+g";
+    for (query, code) in [
+        (String::new(), "missing"),
+        ("q=".to_owned(), "missing"),
+        (format!("q={long}+repo:acme/public"), "invalid"),
+        (format!("q={operators}+repo:acme/public"), "invalid"),
+    ] {
+        // When the query is missing, longer than 256 characters or has six operators
+        let answer = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &query,
+            "application/vnd.github+json",
+        )
+        .await;
+
+        // Then GitHub's validation error names the query
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+        let error = &answer.json()["errors"][0];
+        assert_eq!(
+            (&error["resource"], &error["field"], &error["code"]),
+            (&json!("Search"), &json!("q"), &json!(code)),
+            "{query}"
+        );
+    }
+
+    // When a page starts at the thousandth result, or just before it
+    let past = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=repo:acme/public&per_page=100&page=11",
+        "application/vnd.github+json",
+    )
+    .await;
+    let last = rest_json(&server, "q=repo:acme/public&page=34").await;
+
+    // Then only the first thousand results are served, as live GitHub answers
+    assert_eq!(past.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(last["items"], json!([]));
+}
+
+const TEXT_MATCH: &str = "application/vnd.github.text-match+json";
+
+fn repositories_url(found: &Value) -> String {
+    let repository = found["items"][0]["repository_url"]
+        .as_str()
+        .unwrap_or_default();
+    let api = repository.trim_end_matches("/repos/acme/public");
+    format!("{api}/repositories/{PUBLIC}")
+}
+
+#[tokio::test]
+async fn a_text_match_search_names_the_matched_field() {
+    // Given an issue titled Parser crashes
+    let server = server().await;
+
+    // When it is found by its title with the text-match media type
+    let found = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=parser+in:title+repo:acme/public+is:issue",
+        TEXT_MATCH,
+    )
+    .await
+    .json();
+
+    // Then the match names its object, field, fragment and the place of the match in it
+    assert_eq!(item_titles(&found), ["Parser crashes"]);
+    let base = repositories_url(&found);
+    assert_eq!(
+        found["items"][0]["text_matches"],
+        json!([{"object_url": format!("{base}/issues/4"), "object_type": "Issue",
+                "property": "title", "fragment": "Parser crashes",
+                "matches": [{"text": "Parser", "indices": [0, 6]}]}])
+    );
+}
+
+#[tokio::test]
+async fn an_app_user_token_must_name_issues_or_pulls() {
+    // Given a GitHub App user token
+    let server = server().await;
+    let json = "application/vnd.github+json";
+
+    // When it searches without and with a kind qualifier
+    let both = rest(
+        &server,
+        Some(APP_USER_TOKEN),
+        "q=parser+repo:acme/public",
+        json,
+    )
+    .await;
+    let issues = rest(
+        &server,
+        Some(APP_USER_TOKEN),
+        "q=parser+repo:acme/public+is:issue",
+        json,
+    )
+    .await;
+
+    // Then only the search for one kind answers, as the docs say for user access tokens
+    assert_eq!(both.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(issues.status, StatusCode::OK, "{}", issues.json());
+}
+
+#[tokio::test]
+async fn a_semantic_search_needs_a_sign_in_and_falls_back_on_quoted_text() {
+    // Given the search records
+    let server = server().await;
+    let json = "application/vnd.github+json";
+
+    // When a semantic search runs without a token, and with one for a quoted phrase and a word
+    let anonymous = rest(&server, None, "q=parser&search_type=semantic", json).await;
+    let quoted = rest_json(
+        &server,
+        "q=%22fix+the%22+repo:acme/public+is:issue&search_type=semantic",
+    )
+    .await;
+    let word = rest_json(
+        &server,
+        "q=parser+repo:acme/public+is:issue&search_type=hybrid",
+    )
+    .await;
+
+    // Then it needs a sign-in, a quoted phrase falls back to a lexical search, and a word does not
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(quoted["search_type"], "lexical");
+    assert_eq!(quoted["lexical_fallback_reason"], json!(["quoted_text"]));
+    assert_eq!(word["search_type"], "hybrid");
+    assert_eq!(word.get("lexical_fallback_reason"), None);
 }

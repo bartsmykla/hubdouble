@@ -38,6 +38,7 @@ const ARCHIVED_WRITES: [&str; 7] = [
     "activity/unstar-repo-for-authenticated-user",
 ];
 const RATE_LIMIT: u32 = 5000;
+const SEARCH_RATE_LIMIT: u32 = 30;
 const WITHOUT_A_BODY_TO_A_TOKEN: [&str; 4] = [
     "link",
     "x-oauth-scopes",
@@ -228,12 +229,17 @@ impl Inner {
             ));
         };
         let operation_id = route.operation_id;
+        let resource = if operation_id.starts_with("search/") {
+            "search"
+        } else {
+            "core"
+        };
         if let Some(fault) = self.fault(parts, operation_id).await {
-            return self.faulted(parts, operation_id, "core", version, fault);
+            return self.faulted(parts, operation_id, resource, version, fault);
         }
         let Some(entry) = route.entry else {
             let e = ApiError::not_implemented(operation_id);
-            return self.finish(error_call(parts, operation_id, "core", version, e));
+            return self.finish(error_call(parts, operation_id, resource, version, e));
         };
         let query = Query::parse(parts.uri.query().unwrap_or(""));
         let read = (parts.method == Method::GET || parts.method == Method::HEAD) && !entry.writes;
@@ -266,7 +272,7 @@ impl Inner {
         .unwrap_or_else(|_| Err(ApiError::internal("Internal Server Error")));
         self.finish(Call {
             operation_id,
-            resource: "core",
+            resource,
             version,
             result,
             who,
@@ -660,8 +666,13 @@ impl Inner {
             set(out, "x-github-request-id", &self.request_id());
         }
         set(out, "x-github-media-type", &media);
-        set(out, "x-ratelimit-limit", &RATE_LIMIT.to_string());
-        set(out, "x-ratelimit-remaining", &(RATE_LIMIT - 1).to_string());
+        let limit = if resource == "search" {
+            SEARCH_RATE_LIMIT
+        } else {
+            RATE_LIMIT
+        };
+        set(out, "x-ratelimit-limit", &limit.to_string());
+        set(out, "x-ratelimit-remaining", &(limit - 1).to_string());
         set(out, "x-ratelimit-reset", &(now.unix() + 3600).to_string());
         set(out, "x-ratelimit-used", "1");
         set(out, "x-ratelimit-resource", resource);

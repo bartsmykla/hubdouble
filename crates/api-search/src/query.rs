@@ -238,7 +238,7 @@ fn date(value: &str) -> Option<Bounds<Timestamp>> {
     bounds(value, moment, |t| t.plus_seconds(1), |t| t.plus_seconds(-1))
 }
 
-fn sort_key(value: &str) -> Option<(SortKey, bool)> {
+pub(crate) fn sort_key(value: &str) -> Option<(SortKey, bool)> {
     let lower = value.to_ascii_lowercase();
     let (field, ascending) = if let Some(f) = lower.strip_suffix("-asc") {
         (f, true)
@@ -281,6 +281,14 @@ fn is(value: &str) -> Option<Is> {
         "queued" => Is::Queued,
         "archived" => Is::Archived,
         _ => return None,
+    })
+}
+
+fn is_state(value: &str) -> Option<Is> {
+    is(value).or_else(|| {
+        value
+            .eq_ignore_ascii_case("pull-request")
+            .then_some(Is::Pull)
     })
 }
 
@@ -453,7 +461,7 @@ impl<'q> Query<'q> {
                 "not planned" | "not_planned" => Filter::NotPlanned(true),
                 _ => return None,
             },
-            "is" => match (is(value)?, negated) {
+            "is" => match (is_state(value)?, negated) {
                 (v, false) | (v @ (Is::Merged | Is::Unmerged), true) => Filter::Is(v),
                 (Is::Draft, true) => return Some(Parsed::Positive(Filter::Draft(false))),
                 (_, true) => return Some(Parsed::Ignored),

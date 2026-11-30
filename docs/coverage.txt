@@ -1,4 +1,4 @@
-operations: 159 of 1281 registered (12.4%)
+operations: 160 of 1281 registered (12.4%)
   actions: 22/208
   activity: 9/34
   agent-automations: 0/12
@@ -45,7 +45,7 @@ operations: 159 of 1281 registered (12.4%)
   reactions: 4/15
   releases: 3/13
   repos: 19/74
-  search: 0/7
+  search: 1/7
   secret-scanning: 0/17
   security-advisories: 0/14
   teams: 4/32
@@ -1105,7 +1105,6 @@ missing:
   search:
     search/code
     search/commits
-    search/issues-and-pull-requests
     search/labels
     search/repos
     search/topics

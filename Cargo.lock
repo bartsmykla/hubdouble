@@ -2712,7 +2712,9 @@ dependencies = [
 name = "hubdouble-api-search"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "criterion",
+ "http",
  "hubdouble-admin",
  "hubdouble-api-checks",
  "hubdouble-api-issues",
@@ -2726,6 +2728,7 @@ dependencies = [
  "hubdouble-rest",
  "hubdouble-store",
  "rust-stemmers",
+ "serde",
  "serde_json",
 ]
 

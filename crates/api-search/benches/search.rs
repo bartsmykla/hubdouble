@@ -1,15 +1,18 @@
 use std::hint::black_box;
 
+use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};
+use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
 use hubdouble_auth::Actor;
-use hubdouble_git::GitBuilder;
+use hubdouble_git::{GitBuilder, ReadJobs};
 use hubdouble_gql::{Registry, Request, execute};
 use hubdouble_model::{
     Account, AccountKind, Issue, IssueState, ManualClock, Pull, PullRef, Repo, Timestamp,
     Visibility, node_id,
 };
 use hubdouble_render::Urls;
+use hubdouble_rest::{Access, Ctx, Parts, Query};
 use hubdouble_store::{Accounts, Issues, Repos, StoreBuilder};
 use serde_json::json;
 
@@ -130,14 +133,16 @@ fn bench(c: &mut Criterion) {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
     let mut gql = Registry::new();
+    let mut rest = hubdouble_rest::Registry::new();
     let mut r = Registrar {
         store: &mut builder,
         git: &mut git,
-        rest: &mut hubdouble_rest::Registry::new(),
+        rest: &mut rest,
         gql: &mut gql,
         admin: &mut Admin::new(),
     };
     hubdouble_api_search::register(&mut r);
+    hubdouble_api_pulls::register_tables(r.store);
     r.gql.object::<Issue>("PullRequest");
     r.gql.object::<Issue>("Issue");
     let git = git.build();
@@ -176,6 +181,41 @@ fn bench(c: &mut Criterion) {
                 },
             );
             black_box(answer)
+        });
+    });
+
+    let path = "/search/issues";
+    let route = rest
+        .route(&Method::GET, path)
+        .unwrap_or_else(|| panic!("{path}"));
+    let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
+    let query =
+        Query::parse("q=repo:acme/repo+is:pr+head:prompts/proposal-&sort=updated&per_page=50");
+    let (headers, body) = (HeaderMap::new(), Bytes::new());
+    c.bench_function("GET /search/issues proposals of 1000 items", |b| {
+        b.iter(|| {
+            let reply = store
+                .view(|tx| {
+                    let read_jobs = ReadJobs::default();
+                    let mut ctx = Ctx::new(Parts {
+                        operation_id: entry.operation_id,
+                        path,
+                        params: &route.params,
+                        query: &query,
+                        headers: &headers,
+                        body: &body,
+                        actor: &Actor::Anonymous,
+                        repo: None,
+                        git: &git,
+                        read_jobs: &read_jobs,
+                        access: Access::Read(tx),
+                        clock: &clock,
+                        urls: &urls,
+                    });
+                    (entry.handler)(&mut ctx)
+                })
+                .unwrap_or_else(|e| panic!("{e}"));
+            black_box(reply)
         });
     });
 }
