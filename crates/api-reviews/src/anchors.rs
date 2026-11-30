@@ -225,8 +225,8 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
     };
     let threads: Vec<_> = tx
         .table::<ReviewThreads>()
-        .iter()
-        .filter(|thread| thread.issue_id == issue && follows_head(thread))
+        .children(issue)
+        .filter(|thread| follows_head(thread))
         .map(|thread| ReviewThread::clone(thread))
         .collect();
     move_threads(tx, git, change.repo_id, &threads, (old, new), change.forced)
