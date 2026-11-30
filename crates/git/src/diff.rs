@@ -71,6 +71,8 @@ fn walk(
     Ok(())
 }
 
+const RENAME_CANDIDATES: usize = 100;
+
 pub(crate) fn renames(changes: &[Change]) -> HashMap<usize, usize> {
     type Unused<'a> = (BTreeSet<usize>, HashMap<&'a str, VecDeque<usize>>);
     let mut removed: HashMap<(EntryMode, ObjectId), Unused<'_>> = HashMap::new();
@@ -95,7 +97,11 @@ pub(crate) fn renames(changes: &[Change]) -> HashMap<usize, usize> {
                 }
                 None
             });
-            if let Some(from) = same_name.or_else(|| unused.first().copied()) {
+            let checked = |r: &usize| unused.range(..*r).nth(RENAME_CANDIDATES - 1).is_none();
+            if let Some(from) = same_name
+                .filter(checked)
+                .or_else(|| unused.first().copied())
+            {
                 unused.remove(&from);
                 renamed_from.insert(i, from);
             }

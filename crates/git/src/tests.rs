@@ -1156,6 +1156,36 @@ fn compare_gives_binary_files_no_patch() {
 }
 
 #[test]
+fn compare_takes_a_same_named_rename_source_only_among_the_first_100_as_git_does() {
+    for (others, source) in [(99, "e/x"), (100, "d/f001")] {
+        // Given identical files in d and e/x, then a commit that replaces them all with z/x
+        let fx = fixture();
+        let names: Vec<String> = (1..=others).map(|i| format!("d/f{i:03}")).collect();
+        let mut base: Vec<FileChange> = names.iter().map(|n| write(n, "same\n")).collect();
+        base.push(write("e/x", "same\n"));
+        let start = fx.commit("main", &base, "base");
+        let mut moved: Vec<FileChange> = names.iter().map(|n| delete(n)).collect();
+        moved.extend([delete("e/x"), write("z/x", "same\n")]);
+        let next = fx.commit("main", &moved, "move");
+
+        // When
+        let cmp = fx
+            .store
+            .view(|tx| Ok(fx.git.compare(tx, REPO, start, next)?))
+            .unwrap();
+
+        // Then z/x renames the source that git 2.56 picks
+        let renamed: Vec<_> = cmp
+            .files
+            .iter()
+            .filter(|f| f.status == FileStatus::Renamed)
+            .map(|f| (f.path.as_str(), f.previous_path.as_deref()))
+            .collect();
+        assert_eq!(renamed, [("z/x", Some(source))], "{others}");
+    }
+}
+
+#[test]
 fn merge_joins_divergent_branches_with_a_signed_web_flow_commit() {
     let fx = fixture();
     let (_, main, feature) = divergent(&fx);
