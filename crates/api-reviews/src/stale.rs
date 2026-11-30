@@ -176,34 +176,37 @@ fn dismiss_stale(
     if approved.is_empty() {
         return Ok(());
     }
-    let (applies, fresh) = {
+    let (applies, asks) = {
         let rules = branch_rules::rules(tx, None, repo, &p.base.ref_name, true);
         (
             rules.iter().any(|rule| dismisses(rule)),
-            base_moved && rules.iter().any(|rule| asks_last_push(rule)),
+            rules.iter().any(|rule| asks_last_push(rule)),
         )
     };
     let repo_id = issue.repo_id;
-    let current = if applies || fresh {
-        Some(diff_state(tx, git, repo_id, now.0, now.1)?)
-    } else {
-        None
-    };
+    let mut live = None;
     let at = git.now();
-    let mut changed = false;
+    let mut fresh = false;
     for review in approved {
         let before = match tx.table::<Baselines>().get(review.id) {
             Some(baseline) => baseline.state,
             None => (p.base.sha.parse()?, reviewed(p, &review)?),
         };
-        let kept = match &current {
-            None => true,
-            Some(current) => {
-                diff_state(tx, git, repo_id, before.0, before.1)? == *current
-                    || (before.1 == now.1 && merge_base_advanced(tx, git, repo_id, before.0, now)?)
-            }
+        let moved = base_moved || before.0 != now.0;
+        let kept = if applies || (asks && moved) {
+            let current = if let Some(current) = live {
+                current
+            } else {
+                let current = diff_state(tx, git, repo_id, now.0, now.1)?;
+                live = Some(current);
+                current
+            };
+            diff_state(tx, git, repo_id, before.0, before.1)? == current
+                || (before.1 == now.1 && merge_base_advanced(tx, git, repo_id, before.0, now)?)
+        } else {
+            true
         };
-        changed |= !kept;
+        fresh |= asks && moved && !kept;
         if kept || !applies {
             if before != now {
                 tx.table_mut::<Baselines>().replace(Baseline {
@@ -228,7 +231,7 @@ fn dismiss_stale(
         review_dismissed(tx, issue, (sender, None), kind, at)?;
         events::review(tx, issue, sender, &dismissed, "dismissed", None)?;
     }
-    if fresh && changed {
+    if fresh {
         merge_base_changed(tx, issue)?;
     }
     Ok(())
