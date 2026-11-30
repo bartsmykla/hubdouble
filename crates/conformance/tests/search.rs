@@ -1287,7 +1287,7 @@ async fn rest_search_reads_repeated_visibility_lock_and_draft_qualifiers_as_gith
 #[tokio::test]
 async fn rest_search_reads_only_the_first_4000_repositories_of_its_scope() {
     // Given erin's notes and 4000 more public repositories of erin, with an issue about a comet
-    // in the first and in the last of them
+    // in the first and in the last of them, and the sixth of them archived
     let server = server().await;
     server
         .server
@@ -1306,6 +1306,7 @@ async fn rest_search_reads_only_the_first_4000_repositories_of_its_scope() {
                     id,
                     node_id: node_id::entity(node_id::REPOSITORY, id),
                     name: format!("more-{n}"),
+                    archived: n == 5,
                     ..(*notes).clone()
                 })?;
                 added.push(id);
@@ -1336,11 +1337,19 @@ async fn rest_search_reads_only_the_first_4000_repositories_of_its_scope() {
     // When erin's repositories are searched for comets through REST and GraphQL
     let rest = rest_json(&server, "q=user:erin+comet").await;
     let graphql = titles(&server, fixture::ALICE_TOKEN, "user:erin comet").await;
+    let excluded = rest_json(&server, "q=user:erin+comet+-repo:erin/more-0").await;
+    let unarchived = rest_json(&server, "q=user:erin+comet+archived:false").await;
 
-    // Then REST reads the first 4000 repositories by ID, as GitHub documents that it searches up
-    // to 4000 repositories, and GraphQL reads all of them
+    // Then REST reads the first 4000 repositories by ID that match the repository qualifiers,
+    // as GitHub documents that it searches up to 4000 repositories that match the filters, and
+    // GraphQL reads all of them
     assert_eq!(item_titles(&rest), ["Comet in the first"]);
     assert_eq!(graphql, ["Comet in the last", "Comet in the first"]);
+    assert_eq!(item_titles(&excluded), ["Comet in the last"]);
+    assert_eq!(
+        item_titles(&unarchived),
+        ["Comet in the last", "Comet in the first"]
+    );
 }
 
 #[tokio::test]

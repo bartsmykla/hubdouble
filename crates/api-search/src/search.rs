@@ -189,7 +189,8 @@ pub(crate) fn run<'t>(
         env.linked = Some(linked);
     }
     let mut found = Vec::new();
-    let searchable = repos.into_iter().filter_map(|repo| {
+    let in_scope = |repo: &&Arc<Repo>| q.clauses.iter().all(|c| holds_for_repo(&env, c, repo));
+    let searchable = repos.into_iter().filter(in_scope).filter_map(|repo| {
         let pulls = authorize(tx, actor, &PULLS, Target::Repo(repo)).is_ok();
         let issues = authorize(tx, actor, &ISSUES, Target::Repo(repo)).is_ok();
         (pulls || issues).then_some((repo, pulls, issues))
@@ -301,40 +302,60 @@ fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> bool {
 }
 
 fn holds(env: &Env<'_>, clause: &Clause<'_>, repo: &Repo, i: &Issue) -> bool {
-    clause.any.iter().any(|f| filter(env, f, repo, i)) != clause.negated
+    clause
+        .any
+        .iter()
+        .any(|f| filter(env, f, repo, Some(i)) == Some(true))
+        != clause.negated
+}
+
+fn holds_for_repo(env: &Env<'_>, clause: &Clause<'_>, repo: &Repo) -> bool {
+    clause
+        .any
+        .iter()
+        .try_fold(false, |any, f| Some(any | filter(env, f, repo, None)?))
+        .is_none_or(|any| any != clause.negated)
 }
 
 fn evaluate(env: &Env<'_>, node: &Node<'_>, repo: &Repo, i: &Issue, text: &mut Text<'_>) -> bool {
     match node {
         Node::Always => true,
         Node::Term { negated, term } => text.has(term) != *negated,
-        Node::Filter { negated, filter: f } => filter(env, f, repo, i) != *negated,
+        Node::Filter { negated, filter: f } => {
+            (filter(env, f, repo, Some(i)) == Some(true)) != *negated
+        }
         Node::All(nodes) => nodes.iter().all(|n| evaluate(env, n, repo, i, text)),
         Node::Any(nodes) => nodes.iter().any(|n| evaluate(env, n, repo, i, text)),
         Node::Not(node) => !evaluate(env, node, repo, i, text),
     }
 }
 
-fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, i: &Issue) -> bool {
+fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, issue: Option<&Issue>) -> Option<bool> {
     let tx = env.tx;
-    let pull = i.pull.as_ref();
-    match f {
-        Filter::Repo(full) => named_repo(tx, full).is_some_and(|r| r.id == repo.id),
-        Filter::Owner(login) => account(env, login).is_some_and(|a| a.id == repo.owner_id),
-        Filter::Is(is) => is_state(*is, repo, i),
-        Filter::Head(h) => pull.is_some_and(|p| starts_with_ignore_case(&p.head.ref_name, h)),
-        Filter::Base(b) => pull.is_some_and(|p| starts_with_ignore_case(&p.base.ref_name, b)),
-        Filter::Person(person, login) => involves(env, *person, login, i),
-        Filter::Team(name) => {
+    let pull = issue.and_then(|i| i.pull.as_ref());
+    Some(match (f, issue) {
+        (Filter::Repo(full), _) => named_repo(tx, full).is_some_and(|r| r.id == repo.id),
+        (Filter::Owner(login), _) => account(env, login).is_some_and(|a| a.id == repo.owner_id),
+        (Filter::Is(is), _) => return is_state(*is, repo, issue),
+        (Filter::Language(name), _) => repo
+            .language
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case(name)),
+        (Filter::Archived(archived), _) => repo.archived == *archived,
+        (_, None) => return None,
+        (Filter::Head(h), _) => pull.is_some_and(|p| starts_with_ignore_case(&p.head.ref_name, h)),
+        (Filter::Base(b), _) => pull.is_some_and(|p| starts_with_ignore_case(&p.base.ref_name, b)),
+        (Filter::Person(person, login), Some(i)) => involves(env, *person, login, i),
+        (Filter::Team(name), Some(i)) => {
             team_id(env, name).is_some() && {
                 let handle = format!("@{name}");
                 texts(tx, i).any(|t| mentions(t, &handle))
             }
         }
-        Filter::TeamReviewRequested(name) => pull
+        (Filter::TeamReviewRequested(name), _) => pull
             .zip(team_id(env, name))
             .is_some_and(|(p, id)| p.requested_teams.contains(&id)),
-        Filter::Label(group) => {
+        (Filter::Label(group), Some(i)) => {
             let labels = tx.table::<Labels>();
             i.label_ids
                 .iter()
@@ -345,8 +366,8 @@ fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, i: &Issue) -> bool {
                         .any(|name| label.name.eq_ignore_ascii_case(name))
                 })
         }
-        Filter::Milestone | Filter::Project => false,
-        Filter::Status(status) => pull.is_some_and(|p| {
+        (Filter::Milestone | Filter::Project, _) => false,
+        (Filter::Status(status), Some(i)) => pull.is_some_and(|p| {
             use hubdouble_api_checks::RollupState as R;
             let state = hubdouble_api_checks::rollup_state(tx, i.repo_id, &p.head.sha);
             matches!(
@@ -356,67 +377,63 @@ fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, i: &Issue) -> bool {
                     | (Status::Failure, R::Failure | R::Error)
             )
         }),
-        Filter::Language(name) => repo
-            .language
-            .as_deref()
-            .is_some_and(|l| l.eq_ignore_ascii_case(name)),
-        Filter::Count(kind, bounds) => bounds.admits(match kind {
+        (Filter::Count(kind, bounds), Some(i)) => bounds.admits(match kind {
             Count::Comments => comments(tx, i),
             Count::Reactions => reactions(tx, i, None),
             Count::Interactions => comments(tx, i) + reactions(tx, i, None),
         }),
-        Filter::Date(when, bounds) => match when {
+        (Filter::Date(when, bounds), Some(i)) => match when {
             When::Created => Some(i.created_at),
             When::Updated => Some(i.updated_at),
             When::Closed => i.closed_at,
             When::Merged => pull.and_then(|p| p.merged_at),
         }
         .is_some_and(|t| bounds.admits(t)),
-        Filter::Draft(draft) => pull.is_some_and(|p| p.draft == *draft),
-        Filter::Archived(archived) => repo.archived == *archived,
-        Filter::Review(review) => pull.is_some_and(|p| reviewed(tx, *review, i, p)),
-        Filter::Missing(missing) => match missing {
+        (Filter::Draft(draft), _) => pull.is_some_and(|p| p.draft == *draft),
+        (Filter::Review(review), Some(i)) => pull.is_some_and(|p| reviewed(tx, *review, i, p)),
+        (Filter::Missing(missing), Some(i)) => match missing {
             Missing::Label => i.label_ids.is_empty(),
             Missing::Assignee => i.assignee_ids.is_empty(),
             Missing::Milestone | Missing::Project => true,
         },
-        Filter::LinkedPull => {
+        (Filter::LinkedPull, Some(i)) => {
             pull.is_none()
                 && env
                     .linked
                     .as_ref()
                     .is_some_and(|l| l.issues.contains(&i.id))
         }
-        Filter::LinkedIssue => {
+        (Filter::LinkedIssue, Some(i)) => {
             pull.is_some() && env.linked.as_ref().is_some_and(|l| l.pulls.contains(&i.id))
         }
-        Filter::NotPlanned(not_planned) => {
+        (Filter::NotPlanned(not_planned), Some(i)) => {
             i.state == IssueState::Closed
                 && matches!(
                     i.state_reason,
                     Some(StateReason::NotPlanned | StateReason::Duplicate)
                 ) == *not_planned
         }
-    }
+    })
 }
 
-fn is_state(is: Is, repo: &Repo, i: &Issue) -> bool {
-    let pull = i.pull.as_ref();
-    match is {
-        Is::Pull => pull.is_some(),
-        Is::Issue => pull.is_none(),
-        Is::Open => i.state == IssueState::Open,
-        Is::Closed => i.state == IssueState::Closed,
-        Is::Merged => pull.is_some_and(|p| p.merged_at.is_some()),
-        Is::Unmerged => pull.is_some_and(|p| p.merged_at.is_none()),
-        Is::Draft => pull.is_some_and(|p| p.draft),
-        Is::Locked => i.locked,
-        Is::Unlocked => !i.locked,
-        Is::Public => repo.visibility == Visibility::Public,
-        Is::Private => repo.visibility != Visibility::Public,
-        Is::Archived => repo.archived,
-        Is::Queued => false,
-    }
+fn is_state(is: Is, repo: &Repo, issue: Option<&Issue>) -> Option<bool> {
+    let pull = issue.and_then(|i| i.pull.as_ref());
+    Some(match (is, issue) {
+        (Is::Public, _) => repo.visibility == Visibility::Public,
+        (Is::Private, _) => repo.visibility != Visibility::Public,
+        (Is::Archived, _) => repo.archived,
+        (_, None) => return None,
+        (Is::Pull, _) => pull.is_some(),
+        (Is::Issue, _) => pull.is_none(),
+        (Is::Open, Some(i)) => i.state == IssueState::Open,
+        (Is::Closed, Some(i)) => i.state == IssueState::Closed,
+        (Is::Merged, _) => pull.is_some_and(|p| p.merged_at.is_some()),
+        (Is::Unmerged, _) => pull.is_some_and(|p| p.merged_at.is_none()),
+        (Is::Draft, _) => pull.is_some_and(|p| p.draft),
+        (Is::Locked, Some(i)) => i.locked,
+        (Is::Unlocked, Some(i)) => !i.locked,
+        (Is::Queued, _) => false,
+    })
 }
 
 fn account<'t>(env: &Env<'t>, login: &str) -> Option<&'t Arc<Account>> {
