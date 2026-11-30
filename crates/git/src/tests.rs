@@ -1290,6 +1290,7 @@ fn merge_reports_a_conflict_and_changes_nothing() {
 fn merged_tree_joins_changes_apart_and_refuses_changes_that_meet_as_git_merge_file_does() {
     let abcd = "a\nb\nc\nd\n";
     let xyyz = "x\ny\ny\nz\n";
+    let indented = "a\nx\nx\n    y\nz\n";
     for (origin, ours, theirs, merged) in [
         (abcd, "A\nb\nc\nd\n", "a\nb\nc\nD\n", Some("A\nb\nc\nD\n")),
         (abcd, "A\nb\nc\nd\n", "A\nb\nc\nd\nE", Some("A\nb\nc\nd\nE")),
@@ -1301,6 +1302,25 @@ fn merged_tree_joins_changes_apart_and_refuses_changes_that_meet_as_git_merge_fi
         (abcd, "A\nB\nc\nd\n", "A\nb\nc\nd\n", None),
         (xyyz, "x\ny\nz\n", "X\ny\ny\nz\n", Some("X\ny\nz\n")),
         (xyyz, "x\ny\nz\n", "x\ny\ny\nZ\n", None),
+        (indented, "a\nx\n    y\nz\n", "a\nx\nx\n    Y\nz\n", None),
+        (
+            indented,
+            "a\nx\n    y\nz\n",
+            "A\nx\nx\n    y\nz\n",
+            Some("A\nx\n    y\nz\n"),
+        ),
+        (
+            "\n\n    y\na\na\n",
+            "\n    y\na\na\n",
+            "\n\n    y\n    y\na\na\n",
+            Some("\n    y\n    y\na\na\n"),
+        ),
+        (
+            "a\n\nx\nx\n    y\n    y\n    y\n",
+            "a\n\nx\nx\nx\n    y\n    y\n    y\n",
+            "a\nx\nx\n    y\n    y\n    y\n",
+            Some("a\nx\nx\nx\n    y\n    y\n    y\n"),
+        ),
     ] {
         // Given x.txt changed on main and on feature from one base
         let fx = fixture();
