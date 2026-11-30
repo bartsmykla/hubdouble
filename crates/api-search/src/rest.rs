@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::kstem::kstem;
-use crate::plain::plain_text;
+use crate::plain::{Indents, plain_text};
 use crate::query::{Filter, Is, Query, Refusal, YEARS, is_operator, sort_key, tokens};
 use crate::search::{PHRASE_SLOP, is_sha, people_known, review_comments, run, targets, words};
 
@@ -265,8 +265,8 @@ fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch
     }
     let base = format!("{}/repositories/{}", urls.api, i.repo_id);
     let issue_url = format!("{base}/issues/{}", i.number);
-    let mut add = |object_url: &str, object_type, property, text: &str| {
-        if let Some((fragment, matches)) = matched(text, &phrases) {
+    let mut add = |object_url: &str, object_type, property, text: &str, indents: &Indents| {
+        if let Some((fragment, matches)) = matched(text, indents, &phrases) {
             out.push(TextMatch {
                 object_url: object_url.to_owned(),
                 object_type,
@@ -277,27 +277,37 @@ fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch
         }
     };
     if q.scope.title {
-        add(&issue_url, "Issue", "title", &i.title);
+        add(&issue_url, "Issue", "title", &i.title, &Indents::default());
     }
+    let mut add_plain = |object_url: &str, object_type, markdown: &str| {
+        let plain = plain_text(markdown);
+        add(object_url, object_type, "body", &plain.text, &plain.indents);
+    };
     if q.scope.body
         && let Some(body) = &i.body
     {
-        add(&issue_url, "Issue", "body", &plain_text(body));
+        add_plain(&issue_url, "Issue", body);
     }
     if q.scope.comments {
         for c in tx.table::<IssueComments>().children(i.id) {
-            let url = format!("{base}/issues/comments/{}", c.id);
-            add(&url, "IssueComment", "body", &plain_text(&c.body));
+            add_plain(
+                &format!("{base}/issues/comments/{}", c.id),
+                "IssueComment",
+                &c.body,
+            );
         }
         for (id, body) in review_comments(tx, i) {
-            let url = format!("{base}/pulls/comments/{id}");
-            add(&url, "ReviewComment", "body", &plain_text(body));
+            add_plain(
+                &format!("{base}/pulls/comments/{id}"),
+                "ReviewComment",
+                body,
+            );
         }
     }
     out
 }
 
-fn matched(text: &str, phrases: &[Vec<String>]) -> Option<(String, Vec<Hit>)> {
+fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(String, Vec<Hit>)> {
     let words: Vec<(usize, usize, String, String)> = word_spans(text)
         .map(|(start, end)| {
             let lower = text[start..end].to_lowercase();
@@ -336,7 +346,7 @@ fn matched(text: &str, phrases: &[Vec<String>]) -> Option<(String, Vec<Hit>)> {
     }
     terms.sort_unstable();
     terms.dedup();
-    let (from, to) = best_fragment(&fragments(text, &runs, phrases), &terms)?;
+    let (from, to) = best_fragment(&fragments(text, indents, &runs, phrases), &terms)?;
     let mut hits: Vec<(usize, usize)> = Vec::new();
     for &(start, end, ..) in words
         .iter()
@@ -352,15 +362,17 @@ fn matched(text: &str, phrases: &[Vec<String>]) -> Option<(String, Vec<Hit>)> {
             _ => hits.push((start, end)),
         }
     }
-    let chars = |end: usize| text[from..end].chars().count();
+    let chars = |end: usize| {
+        text[from..end].chars().count() + indents.added_before(end) - indents.added_before(from)
+    };
     let matches = hits
         .iter()
         .map(|&(start, end)| Hit {
-            text: text[start..end].to_owned(),
+            text: indents.expand(text, start, end),
             indices: [chars(start), chars(end)],
         })
         .collect();
-    Some((text[from..to].to_owned(), matches))
+    Some((indents.expand(text, from, to), matches))
 }
 
 fn phrase_spans(places: &[Vec<usize>]) -> Vec<(usize, usize)> {
@@ -423,10 +435,11 @@ fn best_fragment(fragments: &[(usize, usize)], terms: &[(usize, &str)]) -> Optio
 
 fn fragments(
     text: &str,
+    indents: &Indents,
     runs: &[(usize, usize, usize)],
     phrases: &[Vec<String>],
 ) -> Vec<(usize, usize)> {
-    let tokens = lucene_tokens(text);
+    let tokens = lucene_tokens(text, indents);
     let token_at = |byte: usize| {
         tokens
             .partition_point(|&(start, _, _)| start <= byte)
@@ -437,7 +450,7 @@ fn fragments(
         .map(|&(start, end, phrase)| (token_at(start), phrase, token_at(end - 1)))
         .collect();
     spans.sort_unstable();
-    let size: usize = text.chars().map(char::len_utf16).sum();
+    let size = text.chars().map(char::len_utf16).sum::<usize>() + indents.added_before(text.len());
     let mut cuts = vec![0];
     let mut wait = None;
     for (i, &(start, end, units)) in tokens.iter().enumerate().skip(1) {
@@ -467,11 +480,13 @@ fn fragments(
     cuts.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
-fn lucene_tokens(text: &str) -> Vec<(usize, usize, usize)> {
+fn lucene_tokens(text: &str, indents: &Indents) -> Vec<(usize, usize, usize)> {
     let mut tokens = Vec::new();
     let (mut at, mut units) = (0, 0);
     for (start, word) in text.unicode_word_indices() {
-        units += text[at..start].chars().map(char::len_utf16).sum::<usize>();
+        units += text[at..start].chars().map(char::len_utf16).sum::<usize>()
+            + indents.added_before(start)
+            - indents.added_before(at);
         let (mut piece, mut piece_units) = (start, units);
         for (i, c) in word.char_indices() {
             if units + c.len_utf16() - piece_units > TOKEN_UNITS {
@@ -495,7 +510,7 @@ mod tests {
     }
 
     fn hits(text: &str, query: &[&str]) -> (String, Vec<(String, [usize; 2])>) {
-        let (fragment, hits) = matched(text, &phrases(query)).unwrap();
+        let (fragment, hits) = matched(text, &Indents::default(), &phrases(query)).unwrap();
         (
             fragment,
             hits.into_iter().map(|h| (h.text, h.indices)).collect(),
@@ -536,7 +551,14 @@ mod tests {
                 vec![hit("grammar", [4, 11])]
             )
         );
-        assert!(matched("the grammar fails", &phrases(&["syntax"])).is_none());
+        assert!(
+            matched(
+                "the grammar fails",
+                &Indents::default(),
+                &phrases(&["syntax"])
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -619,5 +641,75 @@ mod tests {
         assert_eq!(found, [hit("best practices", [185, 199])]);
         assert_eq!(stemmed, text[..204]);
         assert_eq!(stem_found, found);
+    }
+
+    fn body_hits(markdown: &str, query: &[&str]) -> (String, Vec<(String, [usize; 2])>) {
+        let plain = plain_text(markdown);
+        let (fragment, hits) = matched(&plain.text, &plain.indents, &phrases(query)).unwrap();
+        (
+            fragment,
+            hits.into_iter().map(|h| (h.text, h.indices)).collect(),
+        )
+    }
+
+    #[test]
+    fn a_fragment_and_its_indices_count_the_indent_of_a_wrapped_list_item() {
+        // Given the body of octocat/Hello-World issue 10771, whose live text match for
+        // `in:body code` gave the end of the body, with the indent of the wrapped list line
+        let body = "## Summary\nFixes the greeting in the README. The file's sole content was \
+                    `Hello World!`; this adds the comma so it reads as the canonical `Hello, \
+                    World!`.\n\n## Change\n```diff\n-Hello World!\n+Hello, World!\n```\n\n## \
+                    Notes\n- Minimal, single-line change \u{2014} no other content touched.\n\
+                    - Opened as a **draft** for human review: the original text was not \
+                    misspelled, so if the missing comma was not the intended \"greeting typo,\" \
+                    feel free to close.\n\n\u{1f916} Generated with [Claude \
+                    Code](https://claude.com/claude-code)\n";
+
+        // When the body is matched
+        let (fragment, found) = body_hits(body, &["code"]);
+
+        // Then the fragment and the indices are the live ones
+        assert_eq!(
+            fragment,
+            "\n\n  - Minimal, single-line change \u{2014} no other content touched.\n  - Opened \
+             as a draft for human review: the original text was not misspelled, so if the \
+             missing comma was not the\n    intended greeting typo, feel free to close.\n\n\
+             \u{1f916} Generated with Claude Code\n"
+        );
+        assert_eq!(found, [hit("Code", [249, 253])]);
+    }
+
+    #[test]
+    fn a_deep_list_matches_as_its_text_with_every_indent_written_out() {
+        // Given a list 30 levels deep, whose plain text indents each wrapped line by 330
+        // spaces, so that every line crosses a fragment end
+        let body = format!(
+            "{}{}grammar best practices {}",
+            "999999999. ".repeat(30),
+            "word ".repeat(300),
+            "tail ".repeat(300)
+        );
+        let plain = plain_text(&body);
+        let written = plain.indents.expand(&plain.text, 0, plain.text.len());
+
+        for query in [&["grammar"][..], &["best practices"], &["word", "tail"]] {
+            // When the body is matched with its indents and as the written out text
+            let indented = matched(&plain.text, &plain.indents, &phrases(query));
+            let full = matched(&written, &Indents::default(), &phrases(query));
+
+            // Then both give the same fragment and matches
+            let view = |m: Option<(String, Vec<Hit>)>| {
+                m.map(|(f, h)| {
+                    (
+                        f,
+                        h.into_iter()
+                            .map(|h| (h.text, h.indices))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+            };
+            assert_eq!(view(indented), view(full), "{query:?}");
+        }
+        assert!(plain.text.len() * 3 < written.len());
     }
 }

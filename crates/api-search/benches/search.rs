@@ -315,6 +315,20 @@ fn bench(c: &mut Criterion) {
             1,
         ),
     );
+    rest_search(
+        c,
+        "GET /search/issues a word in a body of 3000 nested list items with text matches",
+        "q=repo:acme/repo+grammar",
+        &text_match,
+        &world(
+            Some(&format!(
+                "{}grammar {}",
+                "- ".repeat(3_000),
+                "a ".repeat(29_000)
+            )),
+            1,
+        ),
+    );
 }
 
 criterion_group!(benches, bench);

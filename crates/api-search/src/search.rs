@@ -14,7 +14,7 @@ use hubdouble_store::{
 };
 
 use crate::kstem::kstem;
-use crate::plain::unindented_plain_text;
+use crate::plain::plain_text;
 use crate::query::{
     Clause, Count, Filter, Is, Missing, Node, Person, Query, Review, Scope as QueryScope, SortKey,
     Status, When,
@@ -729,16 +729,14 @@ impl Text<'_> {
                 add(&i.title);
             }
             if scope.body {
-                add(&unindented_plain_text(
-                    i.body.as_deref().unwrap_or_default(),
-                ));
+                add(&plain_text(i.body.as_deref().unwrap_or_default()).text);
             }
             if scope.comments {
                 for c in tx.table::<IssueComments>().children(i.id) {
-                    add(&unindented_plain_text(&c.body));
+                    add(&plain_text(&c.body).text);
                 }
                 for (_, body) in review_comments(tx, i) {
-                    add(&unindented_plain_text(body));
+                    add(&plain_text(body).text);
                 }
             }
             fields

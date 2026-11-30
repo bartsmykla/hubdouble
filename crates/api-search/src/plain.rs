@@ -4,32 +4,63 @@ use comrak::{Arena, Options, parse_document};
 
 const WIDTH: usize = 120;
 
-/// Renders Markdown as the plain text that GitHub's search shows in text
-/// matches: cmark-gfm's plain text output, wrapped at 120 columns.
-pub(crate) fn plain_text(markdown: &str) -> String {
-    render(markdown, Indent::Kept)
+/// The plain text that GitHub's search matches and shows in text matches: cmark-gfm's plain
+/// text output, wrapped at 120 columns. Each indent of a nested block is one space in `text`,
+/// which `indents` widens, so a deep list costs no copy of its indent on every line.
+pub(crate) struct PlainText {
+    pub(crate) text: String,
+    pub(crate) indents: Indents,
 }
 
-/// [`plain_text`] without the spaces that indent nested blocks, which a match of words does
-/// not read and which a deep list repeats on every wrapped line.
-pub(crate) fn unindented_plain_text(markdown: &str) -> String {
-    render(markdown, Indent::Dropped)
+/// The byte offset in a plain text of each space that stands for an indent, with the spaces
+/// that the indents up to and with it add to the text.
+#[derive(Default)]
+pub(crate) struct Indents(Vec<(usize, usize)>);
+
+impl Indents {
+    /// The spaces that the indents before byte `at` add to the text.
+    pub(crate) fn added_before(&self, at: usize) -> usize {
+        let before = self.0.partition_point(|&(offset, _)| offset < at);
+        self.0[..before].last().map_or(0, |&(_, added)| added)
+    }
+
+    /// `text[from..to]` with each indent written out in full.
+    pub(crate) fn expand(&self, text: &str, from: usize, to: usize) -> String {
+        let mut added = self.added_before(from);
+        let mut out = String::with_capacity(to - from + self.added_before(to) - added);
+        let mut at = from;
+        let first = self.0.partition_point(|&(offset, _)| offset < from);
+        for &(offset, through) in self.0[first..].iter().take_while(|&&(o, _)| o < to) {
+            out.push_str(&text[at..offset]);
+            out.extend(std::iter::repeat_n(' ', through - added + 1));
+            added = through;
+            at = offset + 1;
+        }
+        out.push_str(&text[at..to]);
+        out
+    }
+
+    fn push(&mut self, buf: &mut String, width: usize) {
+        if width == 0 {
+            return;
+        }
+        let added = self.0.last().map_or(0, |&(_, added)| added);
+        match self.0.last_mut() {
+            Some((offset, through)) if *offset + 1 == buf.len() => *through += width,
+            _ => {
+                self.0.push((buf.len(), added + width - 1));
+                buf.push(' ');
+            }
+        }
+    }
 }
 
-#[derive(Default, PartialEq, Eq)]
-enum Indent {
-    #[default]
-    Kept,
-    Dropped,
-}
-
-fn render(markdown: &str, indent: Indent) -> String {
+pub(crate) fn plain_text(markdown: &str) -> PlainText {
     let arena = Arena::new();
     let markdown = markdown.replace(['"', '\'', '&', '<', '>'], " ");
     let root = parse_document(&arena, &markdown, &options());
     let mut plain = Plain {
         begin_line: true,
-        indent,
         ..Plain::default()
     };
     for edge in root.traverse() {
@@ -42,7 +73,10 @@ fn render(markdown: &str, indent: Indent) -> String {
     if !plain.buf.ends_with('\n') {
         plain.buf.push('\n');
     }
-    plain.buf
+    PlainText {
+        text: plain.buf,
+        indents: plain.indents,
+    }
 }
 
 fn options() -> Options<'static> {
@@ -109,7 +143,8 @@ fn escapes_pipe<'a>(node: &'a AstNode<'a>) -> bool {
 #[derive(Default)]
 struct Plain {
     buf: String,
-    prefix: String,
+    indents: Indents,
+    prefix: usize,
     column: usize,
     need_cr: u8,
     last_breakable: usize,
@@ -119,14 +154,11 @@ struct Plain {
     footnotes: usize,
     items: Vec<usize>,
     markers: Vec<usize>,
-    indent: Indent,
 }
 
 impl Plain {
     fn push_prefix(&mut self) {
-        if self.indent == Indent::Kept {
-            self.buf.push_str(&self.prefix);
-        }
+        self.indents.push(&mut self.buf, self.prefix);
     }
 
     fn cr(&mut self) {
@@ -166,7 +198,7 @@ impl Plain {
         while let Some(c) = chars.next() {
             if self.begin_line {
                 self.push_prefix();
-                self.column = self.prefix.len();
+                self.column = self.prefix;
             }
             if escape_pipe && c == '|' {
                 self.buf.push('\\');
@@ -197,7 +229,7 @@ impl Plain {
                 self.buf.push('\n');
                 self.push_prefix();
                 self.buf.push_str(&remainder);
-                self.column = self.prefix.len() + remainder.len();
+                self.column = self.prefix + remainder.len();
                 self.last_breakable = 0;
             }
         }
@@ -235,9 +267,9 @@ impl Plain {
                     } else {
                         "- [ ] "
                     });
-                    self.prefix.push_str("  ");
+                    self.prefix += 2;
                 } else {
-                    self.prefix.truncate(self.prefix.len().saturating_sub(2));
+                    self.prefix = self.prefix.saturating_sub(2);
                     self.cr();
                 }
             }
@@ -280,9 +312,9 @@ impl Plain {
                     self.lit("[^");
                     self.lit(&self.footnotes.to_string());
                     self.lit("]: ");
-                    self.prefix.push_str("    ");
+                    self.prefix += 4;
                 } else {
-                    self.prefix.truncate(self.prefix.len().saturating_sub(4));
+                    self.prefix = self.prefix.saturating_sub(4);
                 }
             }
             _ => {}
@@ -311,12 +343,11 @@ impl Plain {
                 .and_then(list)
                 .map_or_else(String::new, |list| marker(&list, index));
             self.lit(&marker);
-            self.prefix.push_str(&" ".repeat(marker.len()));
+            self.prefix += marker.len();
             self.markers.push(marker.len());
         } else {
             let width = self.markers.pop().unwrap_or_default();
-            self.prefix
-                .truncate(self.prefix.len().saturating_sub(width));
+            self.prefix = self.prefix.saturating_sub(width);
             self.cr();
         }
     }
@@ -370,28 +401,9 @@ fn marker(list: &NodeList, index: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{plain_text, unindented_plain_text};
-    use crate::search::words;
-
-    #[test]
-    fn the_unindented_text_has_the_words_of_the_plain_text() {
-        // Given bodies whose lists, code blocks and footnotes indent the plain text
-        let bodies = [
-            format!("{}{}", "999999999. ".repeat(20), "word ".repeat(200)),
-            "- a\n  - b\n    1. c\n\n       ```\n       code\n       ```\n\nsee[^1]\n\n\
-             [^1]: note\n    more"
-                .to_owned(),
-        ];
-
-        for body in bodies {
-            // When the body renders with and without the indentation
-            let indented = plain_text(&body);
-            let unindented = unindented_plain_text(&body);
-
-            // Then only whitespace differs
-            assert!(unindented.len() < indented.len(), "{body:?}");
-            assert_eq!(words(&unindented), words(&indented), "{body:?}");
-        }
+    fn written(markdown: &str) -> String {
+        let plain = super::plain_text(markdown);
+        plain.indents.expand(&plain.text, 0, plain.text.len())
     }
 
     #[test]
@@ -444,7 +456,7 @@ mod tests {
 
         // Then each renders as the live fragment
         for (markdown, text) in rows {
-            assert_eq!(plain_text(markdown), text, "{markdown:?}");
+            assert_eq!(written(markdown), text, "{markdown:?}");
         }
     }
 
@@ -455,9 +467,6 @@ mod tests {
         let markdown = "| a | b |\n|:--|--:|\n| 1 | 2 |";
 
         // Then the rows keep their cells and the alignments
-        assert_eq!(
-            plain_text(markdown),
-            "| a | b |\n| :-- | --: |\n| 1 | 2 |\n"
-        );
+        assert_eq!(written(markdown), "| a | b |\n| :-- | --: |\n| 1 | 2 |\n");
     }
 }
