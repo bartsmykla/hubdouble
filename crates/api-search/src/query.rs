@@ -303,7 +303,7 @@ fn without_operator(value: &str) -> &str {
 fn count_refusal(value: &str) -> Option<Refusal<'_>> {
     let bare = without_operator(value);
     let Some((low, high)) = bare.rsplit_once("..").filter(|_| bare == value) else {
-        return ruby_float(bare)
+        return ruby_number(bare)
             .is_none()
             .then_some(Refusal::NotNumeric(bare));
     };
@@ -314,7 +314,7 @@ fn count_refusal(value: &str) -> Option<Refusal<'_>> {
         if end == "*" {
             Some(None)
         } else {
-            ruby_float(end).map(Some)
+            ruby_number(end).map(Some)
         }
     };
     match (number(low), number(high)) {
@@ -348,6 +348,37 @@ fn digit_run(text: &str, radix: u32) -> usize {
 }
 
 const RUBY_SPACE: [char; 6] = [' ', '\t', '\n', '\x0B', '\x0C', '\r'];
+
+fn ruby_number(text: &str) -> Option<f64> {
+    ruby_integer(text).or_else(|| ruby_float(text))
+}
+
+fn ruby_integer(text: &str) -> Option<f64> {
+    let text = text.trim_matches(RUBY_SPACE);
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let prefixed = |prefix: &str| {
+        unsigned
+            .get(..2)
+            .filter(|start| start.eq_ignore_ascii_case(prefix))
+            .and_then(|_| unsigned.get(2..))
+    };
+    let (radix, digits) = [("0b", 2), ("0o", 8), ("0d", 10), ("0x", 16)]
+        .into_iter()
+        .find_map(|(prefix, radix)| prefixed(prefix).map(|digits| (radix, digits)))
+        .unwrap_or(if unsigned.starts_with('0') {
+            (8, unsigned)
+        } else {
+            (10, unsigned)
+        });
+    if digits.is_empty() || digit_run(digits, radix) != digits.len() {
+        return None;
+    }
+    let value = digits
+        .bytes()
+        .filter_map(|b| char::from(b).to_digit(radix))
+        .fold(0.0, |n, d| n * f64::from(radix) + f64::from(d));
+    Some(if text.starts_with('-') { -value } else { value })
+}
 
 fn ruby_float(text: &str) -> Option<f64> {
     let text = text.trim_matches(RUBY_SPACE);
@@ -431,17 +462,16 @@ fn whole(text: &str) -> Option<(i64, i64)> {
         .chain(std::iter::repeat(b'0'))
         .take(usize::try_from(point.clamp(0, 19)).ok()?)
         .fold(0_u64, |m, b| m * 10 + u64::from(b - b'0'));
-    let truncated = i64::try_from(magnitude).ok()?;
-    let value: f64 = text.parse().ok()?;
     let truncated = if text.starts_with('-') {
-        -truncated
+        0_i64.checked_sub_unsigned(magnitude)?
     } else {
-        truncated
+        i64::try_from(magnitude).ok()?
     };
+    let value: f64 = text.parse().ok()?;
     let fraction = value.fract() != 0.0;
     Some((
-        truncated + i64::from(fraction && value > 0.0),
-        truncated - i64::from(fraction && value < 0.0),
+        truncated.saturating_add(i64::from(fraction && value > 0.0)),
+        truncated.saturating_sub(i64::from(fraction && value < 0.0)),
     ))
 }
 
@@ -497,7 +527,7 @@ fn bounds<T: Copy>(
         (Some(after(parse(v)?.1)), None)
     } else if let Some(v) = value.strip_prefix('<') {
         (None, Some(before(parse(v)?.0)))
-    } else if let Some((a, b)) = value.split_once("..") {
+    } else if let Some((a, b)) = value.rsplit_once("..") {
         let (a, b) = (side(a)?, side(b)?);
         (a.map(|r| r.0), b.map(|r| r.1))
     } else {
@@ -553,8 +583,12 @@ fn date_refusal(value: &str) -> Option<Refusal<'_>> {
         Some(_) => None,
     };
     let day = |end: &str| moment(end).filter(|_| end.len() >= 10);
-    let Some((left, right)) = value.rsplit_once("..") else {
-        return refusal(loosely(value), value);
+    let bare = without_operator(value);
+    let ranged = bare
+        .rsplit_once("..")
+        .filter(|(left, right)| bare == value || left.is_empty() || right.is_empty());
+    let Some((left, right)) = ranged else {
+        return refusal(loosely(bare), bare);
     };
     if left.is_empty() || right.is_empty() {
         let end = if left.is_empty() { right } else { left };
@@ -562,7 +596,7 @@ fn date_refusal(value: &str) -> Option<Refusal<'_>> {
         return if year_alone {
             None
         } else {
-            refusal(day(end), value)
+            refusal(day(end), bare)
         };
     }
     let read = |end: &str| {
@@ -1031,7 +1065,7 @@ impl<'q> Parser<'q> {
                     return true;
                 }
                 "created" | "updated" | "closed" | "merged" => {
-                    if let Some(refusal) = date_refusal(without_operator(value)) {
+                    if let Some(refusal) = date_refusal(value) {
                         return self.refuse(refusal);
                     }
                     self.q.groups.push(Node::Any(Vec::new()));
@@ -1400,6 +1434,14 @@ mod tests {
             ("2011-05-09T19.55z", None),
             ("2011-05-09T19:10.55Z", None),
             ("2011-05-09T19.123456789Z", None),
+            (">=2011..2012", Some(NotDate("2011..2012"))),
+            (">2011..2012", Some(NotDate("2011..2012"))),
+            ("<2011..x", Some(NotDate("2011..x"))),
+            (">=x..2011", Some(NotDate("x..2011"))),
+            (">=1969..2011", Some(NotDate("1969..2011"))),
+            (">=..2011", Some(NotDate("..2011"))),
+            (">=2011..", None),
+            ("<=2011-05-09..2011-05-10", None),
         ] {
             // Given a created: value that is no usable date or range
             let text = format!("created:{value}");
@@ -1425,6 +1467,13 @@ mod tests {
             ("reactions:3..-1", Reversed("3", "-1")),
             ("comments:2.5..1", Reversed("2.5", "1")),
             ("comments:0x10..1", Reversed("0x10", "1")),
+            ("comments:0b10..1", Reversed("0b10", "1")),
+            ("comments:0o20..1", Reversed("0o20", "1")),
+            ("comments:0d10..9", Reversed("0d10", "9")),
+            ("comments:09..8", Reversed("09", "8")),
+            ("comments:010.5..9", Reversed("010.5", "9")),
+            ("comments:0b10e1", NotNumeric("0b10e1")),
+            ("comments:0b10.1", NotNumeric("0b10.1")),
             (
                 "comments:10000000000000000000..1",
                 Reversed("10000000000000000000", "1"),
@@ -1439,6 +1488,7 @@ mod tests {
             ("comments:1.5..x", NotNumeric("x")),
             ("comments:1..0..3", NotNumeric("1..0")),
             ("comments:5..2..1", NotNumeric("5..2")),
+            ("comments:1....2", NotNumeric("1..")),
             ("comments:x..1..2", NotNumeric("x..1")),
             ("comments:1..2..x", NotNumeric("1..2")),
             ("comments:..5", NotNumeric("..5")),
@@ -1464,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn a_count_reads_as_a_ruby_float_as_github_validates_it() {
+    fn a_count_reads_as_a_ruby_number_as_github_validates_it() {
         for (value, valid) in [
             ("1.e5", true),
             ("+.5", true),
@@ -1475,6 +1525,16 @@ mod tests {
             ("1e1_0", true),
             ("0x1_f", true),
             ("0X1F", true),
+            ("0b10", true),
+            ("0O20", true),
+            ("0d10", true),
+            ("0_10", true),
+            ("08", true),
+            ("0b_1", false),
+            ("0b12", false),
+            ("0o8", false),
+            ("0d", false),
+            ("0d1.5", false),
             (".", false),
             ("+", false),
             ("1_", false),
@@ -1506,6 +1566,7 @@ mod tests {
         for text in [
             "comments:0x1",
             "comments:0x.",
+            "comments:0b10",
             "comments:1_0",
             "comments:1.5_5",
             "comments:1e19",
@@ -1514,6 +1575,7 @@ mod tests {
             "comments:9223372036854775808",
             "comments:<10000000000000000000",
             "comments:0..10000000000000000000",
+            "comments:-9223372036854775809..0",
             "-comments:>10000000000000000000",
             "-comments:0x1",
         ] {
@@ -1551,6 +1613,9 @@ mod tests {
             ("<=1.5", vec![0, 1]),
             ("<-0.5", vec![]),
             ("-0.5..0.5", vec![0]),
+            ("-9223372036854775808.5..0", vec![0]),
+            ("010..9", vec![]),
+            ("1...2", vec![1, 2]),
         ] {
             // Given a comments: value in a decimal form or with spaces in its quotes
             let text = format!("comments:{value}");
