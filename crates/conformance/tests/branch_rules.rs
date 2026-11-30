@@ -801,16 +801,19 @@ async fn the_files_and_the_text_diff_start_from_a_base_that_shares_no_history() 
     let root = commit_changes(&server, ALICE_ID, "root", &[write("root.txt", "root\n")]);
     force_branch(&server, "main", root);
 
-    // Then the files and the diff both remove root.txt, the one change from the tree of main
+    // Then the files and the diff both remove root.txt, the one change from the tree of main,
+    // and the removed file links to the commit of main that holds it
     let files = alice.get(&format!("{REPO}/pulls/2/files")).await.json();
     let removed: Vec<_> = files
         .as_array()
         .unwrap_or_else(|| panic!("invalid files: {files}"))
         .iter()
         .filter(|file| file["status"] == "removed")
-        .map(|file| file["filename"].clone())
         .collect();
-    assert_eq!(removed, [json!("root.txt")]);
+    assert_eq!(removed.len(), 1, "{files}");
+    assert_eq!(removed[0]["filename"], "root.txt");
+    let raw = removed[0]["raw_url"].as_str().unwrap_or_default();
+    assert!(raw.contains(&root.to_string()), "{raw}");
     let mut headers = http::HeaderMap::new();
     headers.insert(
         http::header::ACCEPT,
