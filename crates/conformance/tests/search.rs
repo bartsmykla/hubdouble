@@ -1028,4 +1028,18 @@ async fn a_semantic_search_needs_a_sign_in_and_falls_back_on_quoted_text() {
     // Then it keeps the signed-in core limit, as the semantic limit is a search limit
     assert_eq!(zen.header("x-ratelimit-resource"), "core");
     assert_eq!(zen.header("x-ratelimit-limit"), "5000");
+
+    // When a search repeats search_type and its last value is lexical
+    let repeated = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=parser+repo:acme/public&search_type=semantic&search_type=lexical",
+        json,
+    )
+    .await;
+
+    // Then the search and its limit both read the last value, as GitHub reads a repeated
+    // parameter
+    assert_eq!(repeated.json()["search_type"], "lexical");
+    assert_eq!(repeated.header("x-ratelimit-limit"), "30");
 }

@@ -677,8 +677,10 @@ impl Inner {
         set(out, "x-github-media-type", &media);
         let signed_in = request.contains_key(header::AUTHORIZATION);
         let semantic = query.is_some_and(|q| {
-            q.split('&')
-                .any(|p| matches!(p, "search_type=semantic" | "search_type=hybrid"))
+            matches!(
+                Query::parse(q).get("search_type"),
+                Some("semantic" | "hybrid")
+            )
         });
         let (limit, window) = match resource {
             "search" if signed_in && !semantic => (SEARCH_RATE_LIMIT, 60),
