@@ -95,6 +95,16 @@ pub(crate) fn renames(changes: &[Change]) -> HashMap<usize, usize> {
     renamed_from
 }
 
+fn partners(changes: &[Change]) -> HashMap<&str, &str> {
+    renames(changes)
+        .into_iter()
+        .flat_map(|(to, from)| {
+            let (to, from) = (changes[to].path.as_str(), changes[from].path.as_str());
+            [(to, from), (from, to)]
+        })
+        .collect()
+}
+
 fn basename(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
@@ -270,7 +280,23 @@ pub(crate) fn within(
 ) -> Result<bool, GitError> {
     let taken = tree_changes(odb, Some(origin), Some(base))?;
     let renamed = renames(&taken);
-    for change in tree_changes(odb, Some(base), Some(head))? {
+    let now = tree_changes(odb, Some(base), Some(head))?;
+    let added_or_deleted_alone = |c: &&Change| {
+        c.old.is_some() != c.new.is_some()
+            && taken.binary_search_by(|t| t.path.cmp(&c.path)).is_err()
+    };
+    if now.iter().any(|c| added_or_deleted_alone(&c)) {
+        let shown = tree_changes(odb, Some(origin), Some(head))?;
+        let (was, is) = (partners(&shown), partners(&now));
+        if now
+            .iter()
+            .filter(added_or_deleted_alone)
+            .any(|c| was.get(c.path.as_str()) != is.get(c.path.as_str()))
+        {
+            return Ok(false);
+        }
+    }
+    for change in now {
         let Ok(i) = taken.binary_search_by(|t| t.path.as_str().cmp(&change.path)) else {
             continue;
         };

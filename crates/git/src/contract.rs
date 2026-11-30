@@ -1330,7 +1330,9 @@ impl Git {
     /// `origin` line that the second removes, every line that it adds is one that the second
     /// adds, a file that it adds or deletes is one that the second adds or deletes, and a
     /// changed mode, binary file, symlink or submodule is the same change in both.
-    /// A file that `base` adds as an exact rename compares with the file that it renames.
+    /// A file that `base` adds as an exact rename compares with the file that it renames, and
+    /// a file that the first diff adds or deletes where `base` changed nothing is the same
+    /// exact rename, or no rename, in both diffs.
     ///
     /// # Errors
     ///
