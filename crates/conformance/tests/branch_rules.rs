@@ -824,6 +824,25 @@ async fn a_reopen_after_a_merge_that_takes_out_new_base_changes_makes_its_pusher
 }
 
 #[tokio::test]
+async fn an_approval_of_a_closed_pull_request_after_a_base_force_push_is_dismissed_on_reopen() {
+    // Given a pull request from topic that alice closed, and main then force-pushed back before
+    // the commit that topic grew from
+    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let older = topic_pull(&server).await;
+    set_topic_pull(&alice, &json!({"state": "closed"})).await;
+    force_branch(&server, "main", older);
+
+    // When bob approves the closed pull request, whose files still show the diff on its old
+    // base, and alice reopens it
+    approve(&server, 2).await;
+    set_topic_pull(&alice, &json!({"state": "open"})).await;
+
+    // Then main.txt comes into the diff on the reopen and the approval is dismissed
+    assert_eq!(review_states(&alice, 2).await, [json!("DISMISSED")]);
+}
+
+#[tokio::test]
 async fn a_merge_base_change_that_adds_changes_needs_a_fresh_approval_of_the_last_push() {
     // Given a rule on every branch that needs one approval of the last push and keeps stale
     // approvals, a branch old at main's tip before main.txt, and bob's approval of topic

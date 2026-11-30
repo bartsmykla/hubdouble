@@ -41,7 +41,12 @@ pub(crate) fn approved(
     if review.state != ReviewState::Approved {
         return Ok(());
     }
-    let state = (live_base(tx, git, p)?, p.head.sha.parse()?);
+    let base = if issue.state == IssueState::Open {
+        live_base(tx, git, p)?
+    } else {
+        p.base.sha.parse()?
+    };
+    let state = (base, p.head.sha.parse()?);
     tx.table_mut::<Baselines>().replace(Baseline {
         review_id: review.id,
         state,
