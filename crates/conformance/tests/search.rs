@@ -987,6 +987,27 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
         assert_eq!(found, *expected, "{query}");
     }
 
+    // When a date names only a year or a month, alone, with an operator or in a range
+    let year = titles("repo:acme/public+created:2026").await;
+
+    // Then it covers that whole year or month, as live GitHub answered 200 with the same
+    // results for created:2011 and created:2011-01-01..2011-12-31
+    assert_ne!(year, Vec::<String>::new());
+    for (short, full) in [
+        ("created:2026", "created:2026-01-01..2026-12-31"),
+        ("created:2026-01", "created:2026-01-01..2026-01-31"),
+        ("created:<2027", "created:<2027-01-01"),
+        ("created:>2025", "created:>2025-12-31"),
+        ("created:2025..2026", "created:2025-01-01..2026-12-31"),
+    ] {
+        let found = titles(&format!("repo:acme/public+{short}")).await;
+        assert_eq!(
+            found,
+            titles(&format!("repo:acme/public+{full}")).await,
+            "{short}"
+        );
+    }
+
     // When assignee:* asks for any assignee
     let assigned = rest_json(&server, "q=repo:acme/public+assignee:*").await;
 

@@ -366,6 +366,26 @@ fn count(value: &str) -> Option<Bounds<i64>> {
 }
 
 fn moment(text: &str) -> Option<(Timestamp, Timestamp)> {
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let first = |y: u32, m: u32| Timestamp::parse(&format!("{y:04}-{m:02}-01T00:00:00Z")).ok();
+    let span =
+        |start: Option<Timestamp>, next: Option<Timestamp>| Some((start?, next?.plus_seconds(-1)));
+    match text.split_once('-') {
+        None if text.len() == 4 && digits(text) => {
+            let year = text.parse().ok()?;
+            return span(first(year, 1), first(year + 1, 1));
+        }
+        Some((year, month)) if text.len() == 7 && digits(year) && digits(month) => {
+            let (year, month): (u32, u32) = (year.parse().ok()?, month.parse().ok()?);
+            let next = if month == 12 {
+                first(year + 1, 1)
+            } else {
+                first(year, month + 1)
+            };
+            return span(first(year, month), next);
+        }
+        _ => {}
+    }
     if text.len() == 10 {
         let start = Timestamp::parse(&format!("{text}T00:00:00Z")).ok()?;
         return Some((start, start.plus_seconds(86_399)));
