@@ -1496,31 +1496,267 @@ fn merges_find_directory_renames_and_renames_across_a_same_named_directory_as_gi
             Some(vec![("a", "a\nB\n")]),
         ),
     ] {
-        // Given a base, then changes on main and on feature
-        let fx = fixture();
-        let start = fx.commit("main", &files(base), "base");
-        fx.branch(REPO, "refs/heads/feature", start);
-        let main = fx.commit("main", &ours, "ours");
-        let feature = fx.commit("feature", &theirs, "theirs");
-        let want = merged.map(|list| {
-            let want = fx.commit("want", &files(&list), "want");
-            fx.commit_object(REPO, want).tree
-        });
-
-        // When
-        let (tree, found) = fx
-            .store
-            .view(|tx| {
-                Ok((
-                    fx.git.merged_tree(tx, REPO, start, main, feature)?,
-                    fx.git.mergeable(tx, REPO, main, feature)?,
-                ))
-            })
-            .unwrap();
-
-        // Then
-        assert_eq!((tree, found), (want, want.is_some()), "{ours:?} {theirs:?}");
+        let merged = merged.map(|list| files(&list));
+        merges_as_git_does(&files(base), &ours, &theirs, merged.as_deref());
     }
+}
+
+#[test]
+fn merges_move_a_file_into_the_place_of_files_that_its_side_removed_as_git_merge_ort_does() {
+    let file = |path: &str, text: &str, mode| FileChange::Write {
+        path: path.to_owned(),
+        data: text.as_bytes().into(),
+        mode,
+    };
+    let (regular, executable) = (EntryMode::File, EntryMode::Executable);
+    let (abc, edited) = ("1\n2\n3\n", "1\n2\nX\n");
+    let in_dir = || vec![write("d/a", abc), write("d/b", "2\n")];
+    let under_file = || vec![write("p/a", abc), write("p/b", "2\n"), write("q", "3\n")];
+    let into_dir = |mode| vec![delete("d/b"), delete("d/a"), file("d", abc, mode)];
+    let into_file = |mode| vec![delete("q"), delete("p/a"), file("q/a", abc, mode)];
+    for (base, ours, theirs, merged) in [
+        (
+            in_dir(),
+            into_dir(regular),
+            [into_dir(regular), vec![write("x", "x\n")]].concat(),
+            Some(vec![write("d", abc), write("x", "x\n")]),
+        ),
+        (
+            in_dir(),
+            into_dir(regular),
+            into_dir(executable),
+            Some(vec![file("d", abc, executable)]),
+        ),
+        (
+            under_file(),
+            into_file(regular),
+            into_file(executable),
+            Some(vec![write("p/b", "2\n"), file("q/a", abc, executable)]),
+        ),
+        (
+            in_dir(),
+            into_dir(regular),
+            vec![write("d/a", edited)],
+            Some(vec![write("d", edited)]),
+        ),
+        (
+            in_dir(),
+            vec![write("d/a", edited)],
+            into_dir(regular),
+            Some(vec![write("d", edited)]),
+        ),
+        (
+            in_dir(),
+            into_dir(regular),
+            vec![write("d/a", edited), delete("d/b")],
+            Some(vec![write("d", edited)]),
+        ),
+        (
+            in_dir(),
+            into_dir(regular),
+            vec![write("d/a", edited), write("d/b", "B\n")],
+            None,
+        ),
+        (
+            in_dir(),
+            into_dir(regular),
+            vec![write("d/a", edited), write("d/c", "C\n")],
+            None,
+        ),
+        (
+            under_file(),
+            into_file(regular),
+            vec![write("p/a", edited)],
+            Some(vec![write("p/b", "2\n"), write("q/a", edited)]),
+        ),
+        (
+            under_file(),
+            into_file(regular),
+            vec![write("p/a", edited), delete("q")],
+            Some(vec![write("p/b", "2\n"), write("q/a", edited)]),
+        ),
+        (
+            under_file(),
+            into_file(regular),
+            vec![write("p/a", edited), write("q", "Q\n")],
+            None,
+        ),
+    ] {
+        merges_as_git_does(&base, &ours, &theirs, merged.as_deref());
+    }
+}
+
+#[test]
+fn merges_keep_a_directory_rename_from_a_side_that_the_other_side_renamed_as_git_merge_ort_does() {
+    let files = |list: &[(&str, &str)]| -> Vec<FileChange> {
+        list.iter().map(|(path, text)| write(path, text)).collect()
+    };
+    let moves = |list: &[(&str, &str)]| -> Vec<FileChange> {
+        list.iter()
+            .flat_map(|(from, to)| [delete(from), write(to, from)])
+            .collect()
+    };
+    let base =
+        |list: &[&str]| -> Vec<FileChange> { list.iter().map(|path| write(path, path)).collect() };
+    let x_to_y = moves(&[("x/a", "y/a")]);
+    for (start, ours, theirs, merged) in [
+        (
+            base(&["x/a", "y/b"]),
+            x_to_y.clone(),
+            moves(&[("y/b", "x/b")]),
+            Some(vec![("x/b", "y/b"), ("y/a", "x/a")]),
+        ),
+        (
+            base(&["x/a", "y/b"]),
+            x_to_y.clone(),
+            [moves(&[("y/b", "x/b")]), files(&[("x/c", "c")])].concat(),
+            Some(vec![("x/b", "y/b"), ("x/c", "c"), ("y/a", "x/a")]),
+        ),
+        (
+            base(&["x/a", "y/b", "y/c"]),
+            x_to_y.clone(),
+            moves(&[("y/b", "x/b")]),
+            None,
+        ),
+        (
+            base(&["x/s/a", "y/b"]),
+            moves(&[("x/s/a", "y/s/a")]),
+            moves(&[("y/b", "x/b")]),
+            None,
+        ),
+        (
+            base(&["x/a", "y/b"]),
+            moves(&[("x/a", "z/a")]),
+            moves(&[("y/b", "x/b")]),
+            None,
+        ),
+        (
+            base(&["x/a", "y/b", "y/c", "y/e"]),
+            x_to_y.clone(),
+            moves(&[("y/b", "x/b"), ("y/c", "x/c"), ("y/e", "z/e")]),
+            Some(vec![
+                ("x/b", "y/b"),
+                ("x/c", "y/c"),
+                ("y/a", "x/a"),
+                ("z/e", "y/e"),
+            ]),
+        ),
+        (
+            base(&["x/a", "y/b", "y/c", "y/e"]),
+            x_to_y.clone(),
+            moves(&[("y/b", "x/b"), ("y/c", "z/c"), ("y/e", "z/e")]),
+            None,
+        ),
+        (
+            base(&["x/a", "y/b", "y/c"]),
+            x_to_y.clone(),
+            moves(&[("y/b", "x/b"), ("y/c", "z/c")]),
+            None,
+        ),
+    ] {
+        let merged = merged.map(|list| files(&list));
+        merges_as_git_does(&start, &ours, &theirs, merged.as_deref());
+    }
+}
+
+#[test]
+fn merges_take_a_directory_rename_only_where_git_merge_ort_looks_for_one() {
+    let files = |list: &[(&str, &str)]| -> Vec<FileChange> {
+        list.iter().map(|(path, text)| write(path, text)).collect()
+    };
+    let moves = |list: &[(&str, &str)]| -> Vec<FileChange> {
+        list.iter()
+            .flat_map(|(from, to)| [delete(from), write(to, from)])
+            .collect()
+    };
+    let base =
+        |list: &[&str]| -> Vec<FileChange> { list.iter().map(|path| write(path, path)).collect() };
+    let nested = files(&[("B/n/s/f", "f")]);
+    let away = [moves(&[("B/n/k", "Q/x/k")]), vec![delete("B/m")]].concat();
+    let split = [
+        moves(&[("B/n/k1", "Q/k1"), ("B/n/k2", "R/k2")]),
+        vec![delete("B/m")],
+    ]
+    .concat();
+    for (start, ours, theirs, merged) in [
+        (
+            base(&["d/a", "d/b", "d/c"]),
+            moves(&[("d/a", "e/a"), ("d/b", "e/b"), ("d/c", "f/c")]),
+            files(&[("d/x", "x")]),
+            None,
+        ),
+        (
+            base(&["d/a", "d/b"]),
+            moves(&[("d/a", "e/a"), ("d/b", "f/b")]),
+            files(&[("o", "o")]),
+            Some(vec![("e/a", "d/a"), ("f/b", "d/b"), ("o", "o")]),
+        ),
+        (
+            base(&["B/n/k", "B/m"]),
+            [nested.clone(), files(&[("B/z", "z")])].concat(),
+            away.clone(),
+            None,
+        ),
+        (
+            base(&["B/n/k", "B/m"]),
+            nested.clone(),
+            away.clone(),
+            Some(vec![("B/n/s/f", "f"), ("Q/x/k", "B/n/k")]),
+        ),
+        (
+            base(&["B/n/k1", "B/n/k2", "B/m"]),
+            files(&[("B/z", "z")]),
+            split.clone(),
+            None,
+        ),
+        (
+            base(&["B/n/k1", "B/n/k2", "B/m"]),
+            files(&[("o", "o")]),
+            split.clone(),
+            Some(vec![("Q/k1", "B/n/k1"), ("R/k2", "B/n/k2"), ("o", "o")]),
+        ),
+        (
+            base(&["d/s/a", "d/b"]),
+            moves(&[("d/s/a", "e/s/a"), ("d/b", "e/b")]),
+            files(&[("d/t/c", "c")]),
+            Some(vec![("d/t/c", "c"), ("e/b", "d/b"), ("e/s/a", "d/s/a")]),
+        ),
+    ] {
+        let merged = merged.map(|list| files(&list));
+        merges_as_git_does(&start, &ours, &theirs, merged.as_deref());
+    }
+}
+
+fn merges_as_git_does(
+    base: &[FileChange],
+    ours: &[FileChange],
+    theirs: &[FileChange],
+    merged: Option<&[FileChange]>,
+) {
+    // Given a base, then changes on main and on feature
+    let fx = fixture();
+    let start = fx.commit("main", base, "base");
+    fx.branch(REPO, "refs/heads/feature", start);
+    let main = fx.commit("main", ours, "ours");
+    let feature = fx.commit("feature", theirs, "theirs");
+    let want = merged.map(|files| {
+        let want = fx.commit("want", files, "want");
+        fx.commit_object(REPO, want).tree
+    });
+
+    // When
+    let (tree, found) = fx
+        .store
+        .view(|tx| {
+            Ok((
+                fx.git.merged_tree(tx, REPO, start, main, feature)?,
+                fx.git.mergeable(tx, REPO, main, feature)?,
+            ))
+        })
+        .unwrap();
+
+    // Then
+    assert_eq!((tree, found), (want, want.is_some()), "{ours:?} {theirs:?}");
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::contract::{EntryMode, GitError, ObjectData, ObjectId, TreeEntry};
 use crate::diff;
@@ -52,14 +52,15 @@ fn follow_renames(
             .map(|(to, from)| (c[from].path.as_str(), (c[to].path.as_str(), c[from].old)))
             .collect::<BTreeMap<_, _>>()
     });
-    let mut edits: [Vec<(&str, Option<Entry>)>; 3] = Default::default();
+    let mut edits: [BTreeMap<String, Option<Entry>>; 3] = Default::default();
     for (side, other) in [(0, 1), (1, 0)] {
         for (&from, &(to, was)) in &moved[side] {
             if let Some(&(also, _)) = moved[other].get(from) {
                 if also != to {
                     conflicts.push(from.to_owned());
                 } else if side == 0 {
-                    edits[0].extend([(from, None), (to, was)]);
+                    clear(odb, origin, to, from, &mut edits[0])?;
+                    edits[0].extend([(from.to_owned(), None), (to.to_owned(), was)]);
                 }
                 continue;
             }
@@ -74,18 +75,32 @@ fn follow_renames(
                 conflicts.push(to.to_owned());
                 continue;
             };
-            if occupied(odb, origin, to, from)? || occupied(odb, trees[other + 1], to, from)? {
+            let in_the_way = |path: &str| path == to || under(path, to) || under(to, path);
+            if changes[other]
+                .iter()
+                .any(|c| c.new.is_some() && c.path != from && in_the_way(&c.path))
+            {
                 continue;
             }
-            edits[0].extend([(from, None), (to, was)]);
-            edits[other + 1].extend([(from, None), (to, Some(kept))]);
+            clear(odb, origin, to, from, &mut edits[0])?;
+            clear(odb, trees[other + 1], to, from, &mut edits[other + 1])?;
+            edits[0].extend([(from.to_owned(), None), (to.to_owned(), was)]);
+            edits[other + 1].extend([(from.to_owned(), None), (to.to_owned(), Some(kept))]);
         }
     }
+    let renamed = [
+        dir_renames(odb, trees, &changes, &moved[0], 0, conflicts)?,
+        dir_renames(odb, trees, &changes, &moved[1], 1, conflicts)?,
+    ];
     for (side, other) in [(0, 1), (1, 0)] {
-        let dirs = renamed_dirs(&moved[side]);
         for added in changes[other].iter().filter(|c| c.old.is_none()) {
-            let dir = parent(&added.path);
-            if dirs.contains(dir) && !occupied(odb, trees[side + 1], dir, "")? {
+            let mut dir = parent(&added.path);
+            while !dir.is_empty() && !renamed[side].contains_key(dir) {
+                dir = parent(dir);
+            }
+            if let Some(&new) = renamed[side].get(dir)
+                && !renamed[other].contains_key(new)
+            {
                 conflicts.push(added.path.clone());
             }
         }
@@ -93,25 +108,137 @@ fn follow_renames(
     let mut out = trees;
     for (tree, edits) in out.iter_mut().zip(&edits) {
         if !edits.is_empty() {
-            *tree = Some(tree::edit(odb, *tree, edits)?);
+            let (removed, written): (Vec<_>, Vec<_>) = edits
+                .iter()
+                .map(|(path, entry)| (path.as_str(), *entry))
+                .partition(|(_, entry)| entry.is_none());
+            *tree = Some(tree::edit(odb, *tree, &[removed, written].concat())?);
         }
     }
     Ok(out)
 }
 
-fn renamed_dirs<'a>(moved: &BTreeMap<&'a str, (&'a str, Option<Entry>)>) -> BTreeSet<&'a str> {
-    let mut dirs = BTreeSet::new();
+fn dir_renames<'a>(
+    odb: &Odb,
+    trees: [Option<ObjectId>; 3],
+    changes: &[Vec<diff::Change>; 2],
+    moved: &BTreeMap<&'a str, (&'a str, Option<Entry>)>,
+    side: usize,
+    conflicts: &mut Vec<String>,
+) -> Result<BTreeMap<&'a str, &'a str>, GitError> {
+    let mut counts: BTreeMap<&str, BTreeMap<&str, (usize, usize)>> = BTreeMap::new();
     for (&from, &(to, _)) in moved {
         let (mut old, mut new) = (parent(from), parent(to));
+        let mut first = 1;
         while old != new && !old.is_empty() {
-            dirs.insert(old);
+            let count = counts.entry(old).or_default().entry(new).or_default();
+            *count = (count.0 + first, count.1 + 1);
             if new.is_empty() || name(old) != name(new) {
                 break;
             }
-            (old, new) = (parent(old), parent(new));
+            (old, new, first) = (parent(old), parent(new), 0);
         }
     }
-    dirs
+    let adds_in = |dir: &str| {
+        changes[1 - side]
+            .iter()
+            .any(|c| c.old.is_none() && parent(&c.path) == dir)
+    };
+    let mut renamed = BTreeMap::new();
+    for (dir, dests) in counts {
+        if is_dir(odb, trees[side + 1], dir)? {
+            continue;
+        }
+        let deep = adds_in(dir);
+        let (mut relevant, mut above) = (deep, parent(dir));
+        while !relevant && !above.is_empty() {
+            relevant = adds_in(above)
+                && is_dir(odb, trees[0], above)?
+                && !is_dir(odb, trees[side + 1], above)?;
+            above = parent(above);
+        }
+        if !relevant {
+            continue;
+        }
+        let (mut best, mut max, mut tied) = ("", 0, 0);
+        for (new, (first, all)) in dests {
+            let count = if deep { all } else { first };
+            if count == max {
+                tied = max;
+            } else if count > max {
+                (best, max) = (new, count);
+            }
+        }
+        if max == 0 {
+            continue;
+        }
+        if tied == max {
+            conflicts.push(dir.to_owned());
+        } else {
+            renamed.insert(dir, best);
+        }
+    }
+    Ok(renamed)
+}
+
+fn clear(
+    odb: &Odb,
+    root: Option<ObjectId>,
+    to: &str,
+    from: &str,
+    edits: &mut BTreeMap<String, Option<Entry>>,
+) -> Result<(), GitError> {
+    let mut dir = root;
+    let mut end = 0;
+    for part in to.split('/') {
+        let Some(id) = dir else {
+            return Ok(());
+        };
+        end += part.len();
+        let Some((mode, id)) = odb
+            .tree(id)?
+            .iter()
+            .find(|e| e.name == part)
+            .map(|e| (e.mode, e.id))
+        else {
+            return Ok(());
+        };
+        if mode != EntryMode::Tree {
+            if to[..end] != *from {
+                edits.insert(to[..end].to_owned(), None);
+            }
+            return Ok(());
+        }
+        dir = Some(id);
+        end += 1;
+    }
+    for change in diff::tree_changes(odb, dir, None)? {
+        let path = format!("{to}/{}", change.path);
+        if path != from {
+            edits.insert(path, None);
+        }
+    }
+    Ok(())
+}
+
+fn under(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_dir(odb: &Odb, root: Option<ObjectId>, path: &str) -> Result<bool, GitError> {
+    let mut dir = root;
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        let Some(id) = dir else {
+            return Ok(false);
+        };
+        dir = odb
+            .tree(id)?
+            .iter()
+            .find(|e| e.name == part && e.mode == EntryMode::Tree)
+            .map(|e| e.id);
+    }
+    Ok(dir.is_some())
 }
 
 fn parent(path: &str) -> &str {
@@ -120,48 +247,6 @@ fn parent(path: &str) -> &str {
 
 fn name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
-}
-
-fn occupied(odb: &Odb, root: Option<ObjectId>, path: &str, except: &str) -> Result<bool, GitError> {
-    let mut dir = root;
-    let mut walked = 0;
-    for part in path.split('/') {
-        let Some(id) = dir else {
-            return Ok(false);
-        };
-        walked += part.len();
-        match odb.tree(id)?.iter().find(|e| e.name == part) {
-            None => return Ok(false),
-            Some(e) if e.mode == EntryMode::Tree => dir = Some(e.id),
-            Some(_) => return Ok(path[..walked] != *except),
-        }
-        walked += 1;
-    }
-    match except
-        .strip_prefix(path)
-        .and_then(|rest| rest.strip_prefix('/'))
-    {
-        Some(rest) => Ok(!holds_only(odb, dir, rest)?),
-        None => Ok(true),
-    }
-}
-
-fn holds_only(odb: &Odb, dir: Option<ObjectId>, path: &str) -> Result<bool, GitError> {
-    let Some(id) = dir else {
-        return Ok(false);
-    };
-    let tree = odb.tree(id)?;
-    let [entry] = &*tree else {
-        return Ok(false);
-    };
-    Ok(match path.split_once('/') {
-        None => entry.name == path && entry.mode != EntryMode::Tree,
-        Some((first, rest)) => {
-            entry.name == first
-                && entry.mode == EntryMode::Tree
-                && holds_only(odb, Some(entry.id), rest)?
-        }
-    })
 }
 
 fn entries(odb: &Odb, id: Option<ObjectId>) -> Result<Vec<TreeEntry>, GitError> {
