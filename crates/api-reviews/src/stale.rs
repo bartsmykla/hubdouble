@@ -71,15 +71,21 @@ pub(crate) fn ref_changed(
         return Ok(());
     };
     if let Some(branch) = change.name.strip_prefix("refs/heads/") {
+        let reviews = tx.table::<Reviews>();
         let on_base: Vec<_> = tx
             .table::<Issues>()
-            .pulls_on_branch(change.repo_id, branch)
-            .filter(|issue| issue.state == IssueState::Open && issue.repo_id == change.repo_id)
+            .in_repo(change.repo_id)
+            .filter(|issue| issue.state == IssueState::Open)
             .filter(|issue| {
                 issue
                     .pull
                     .as_ref()
                     .is_some_and(|p| p.base.ref_name == branch)
+            })
+            .filter(|issue| {
+                reviews
+                    .children(issue.id)
+                    .any(|r| r.state == ReviewState::Approved)
             })
             .cloned()
             .collect();
@@ -155,9 +161,6 @@ fn dismiss_stale(
     else {
         return Ok(());
     };
-    let applies = branch_rules::rules(tx, None, repo, &p.base.ref_name, true)
-        .into_iter()
-        .any(dismisses);
     let approved: Vec<_> = tx
         .table::<Reviews>()
         .children(issue.id)
@@ -167,6 +170,9 @@ fn dismiss_stale(
     if approved.is_empty() {
         return Ok(());
     }
+    let applies = branch_rules::rules(tx, None, repo, &p.base.ref_name, true)
+        .into_iter()
+        .any(dismisses);
     let repo_id = issue.repo_id;
     let current = if applies {
         Some(diff_state(tx, git, repo_id, now.0, now.1)?)
