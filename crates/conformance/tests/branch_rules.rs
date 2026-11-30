@@ -970,6 +970,61 @@ async fn a_merge_of_a_base_that_renames_a_shown_file_leaves_the_last_pusher() {
 }
 
 #[tokio::test]
+async fn a_merge_of_a_base_that_renames_a_twin_of_a_renamed_file_to_the_same_path_leaves_the_last_pusher()
+ {
+    // Given a main that needs one approval of the last push, a.txt and b.txt with the same text
+    // on main, and alice's pull request from topic that renames a.txt to c.txt and edits b.txt
+    let rules = on_main(&json!([reviews_rule(1, false, true)]));
+    let server = server_with_pull(&[rules, computed_at_once()]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let lines = "a\nb\nc\n";
+    let to_c = |from: &str, edited: &str, text: &str| {
+        [
+            FileChange::Delete {
+                path: from.to_owned(),
+            },
+            write("c.txt", lines),
+            write(edited, text),
+        ]
+    };
+    commit_changes(
+        &server,
+        ALICE_ID,
+        "main",
+        &[write("a.txt", lines), write("b.txt", lines)],
+    );
+    branch_at(&server, "topic", branch_tip(&alice, "main").await);
+    commit_changes(
+        &server,
+        ALICE_ID,
+        "topic",
+        &to_c("a.txt", "b.txt", &lines.replace('c', "C")),
+    );
+    open_topic_pull(&alice).await;
+
+    // When main renames b.txt to c.txt and edits a.txt, bob merges main into topic, which keeps
+    // the rename of topic with the edit of main as git does, and bob approves
+    commit_changes(
+        &server,
+        ALICE_ID,
+        "main",
+        &to_c("b.txt", "a.txt", &lines.replace('a', "A")),
+    );
+    let merged = client(&server, BOB_TOKEN)
+        .post(
+            &format!("{REPO}/merges"),
+            &json!({"base": "topic", "head": "main"}),
+        )
+        .await;
+    assert_eq!(merged.status, StatusCode::CREATED, "{}", merged.json());
+    approve(&server, 2).await;
+
+    // Then the merge resolved nothing, so alice made the last push and the approval of bob
+    // counts
+    assert_eq!(topic_decision(&alice).await, json!("APPROVED"));
+}
+
+#[tokio::test]
 async fn a_push_that_moves_an_edit_to_an_identical_block_makes_a_new_last_pusher() {
     // Given a main that needs one approval of the last push, x.txt on main with one block of
     // lines twice, and alice's pull request from topic that edits the first block
