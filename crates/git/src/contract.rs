@@ -1288,15 +1288,21 @@ impl Git {
     }
 
     /// The tree of the three-way merge of the commits `ours` and `theirs` from the commit
-    /// `origin`, written to the object store; `None` when the merge has a conflict. Unlike
-    /// [`Git::merge`], it merges a regular file that both sides change as `git merge-file`
-    /// does: the mode and the blob come from the side that changes each, and a text file
-    /// merges line by line, where two different changes that overlap or meet conflict. As in
-    /// every merge here, an exact rename on one side carries the other side's change of the
-    /// file to the new path, the same rename on both sides merges from the renamed file, and
-    /// a rename meets a deletion, another rename or a change of the file's type (a regular
-    /// file, a symlink or a submodule) as a conflict. When the other side adds a file at the
-    /// new path, the merged rename must give that same file, or the merge has a conflict.
+    /// `origin`, written to the object store; `None` when the merge has a conflict. As in
+    /// every merge here, the mode and the blob of a regular file that both sides change come
+    /// from the side that changes each. Unlike [`Git::merge`], it also merges a text file
+    /// whose blob both sides change line by line as `git merge-file` does, where two
+    /// different changes that overlap or meet conflict. As in every merge here, an exact
+    /// rename on one side carries the other side's change of the file to the new path, the
+    /// same rename on both sides merges from the renamed file, and a rename meets a deletion,
+    /// another rename or a change of the file's type (a regular file, a symlink or a
+    /// submodule) as a conflict. When the other side adds a file at the new path, the merged
+    /// rename must give that same file, or the merge has a conflict, and two renames to one
+    /// new path must give the same file. As in git's merge-ort, when both sides held the same
+    /// file at the new path before the merge, the new path keeps the `ours` side's file: the
+    /// added file, or the renamed file with the other side's change. A change of the file's
+    /// type that also adds a file at the new path keeps the changed file at the old path and
+    /// merges the new path from the renamed file.
     /// A rename may take the place of files that its side removed. As in git's default `merge.directoryRenames=conflict`, a
     /// directory that one side empties and renames files out of counts as renamed to the
     /// directory that gets most of them when the other side adds a file directly in it, or

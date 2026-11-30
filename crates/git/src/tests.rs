@@ -1442,6 +1442,98 @@ fn merges_carry_a_change_through_an_exact_rename_as_git_merge_ort_does() {
 }
 
 #[test]
+fn merges_settle_a_rename_whose_new_path_the_other_side_also_fills_as_git_merge_ort_does() {
+    let file = |path: &str, text: &str, mode| FileChange::Write {
+        path: path.to_owned(),
+        data: text.as_bytes().into(),
+        mode,
+    };
+    let (regular, executable) = (EntryMode::File, EntryMode::Executable);
+    let (abc, edited, def) = ("1\n2\n3\n", "1\n2\nX\n", "4\n5\n6\n");
+    let link = || file("a", "b", EntryMode::Symlink);
+    let one = || vec![write("a", abc)];
+    let two = || vec![write("a", abc), write("b", def)];
+    let renamed = |mode| vec![delete("a"), file("b", abc, mode)];
+    let crossed = |a: &str, b: &str| {
+        (
+            vec![delete("a"), write("c", abc), write("b", a)],
+            vec![delete("b"), write("c", def), write("a", b)],
+        )
+    };
+    let (crossed_ours, crossed_theirs) = crossed(abc, def);
+    let (equal_ours, equal_theirs) = crossed("7\n8\n9\n", "7\n8\n9\n");
+    for (base, ours, theirs, merged, swapped) in [
+        (two(), crossed_ours, crossed_theirs, None, None),
+        (
+            two(),
+            equal_ours,
+            equal_theirs,
+            Some(vec![write("c", "7\n8\n9\n")]),
+            Some(vec![write("c", "7\n8\n9\n")]),
+        ),
+        (
+            one(),
+            renamed(executable),
+            vec![write("a", edited), file("b", edited, executable)],
+            Some(vec![file("b", edited, executable)]),
+            Some(vec![file("b", edited, executable)]),
+        ),
+        (
+            one(),
+            renamed(executable),
+            vec![write("a", edited), write("b", edited)],
+            None,
+            None,
+        ),
+        (
+            one(),
+            renamed(regular),
+            vec![file("a", edited, executable), file("b", edited, executable)],
+            Some(vec![file("b", edited, executable)]),
+            Some(vec![file("b", edited, executable)]),
+        ),
+        (
+            one(),
+            renamed(regular),
+            vec![write("a", edited), file("b", abc, executable)],
+            None,
+            None,
+        ),
+        (
+            one(),
+            vec![link(), write("b", abc)],
+            renamed(regular),
+            Some(vec![link(), write("b", abc)]),
+            Some(vec![link(), write("b", abc)]),
+        ),
+        (
+            one(),
+            renamed(regular),
+            vec![link(), write("b", "other\n")],
+            Some(vec![link(), write("b", "other\n")]),
+            Some(vec![link(), write("b", "other\n")]),
+        ),
+        (
+            one(),
+            vec![write("a", "new\n"), write("b", abc)],
+            renamed(regular),
+            Some(vec![write("b", abc)]),
+            Some(vec![write("b", "new\n")]),
+        ),
+        (
+            one(),
+            vec![file("a", "new\n", executable), write("b", abc)],
+            renamed(regular),
+            Some(vec![write("b", abc)]),
+            Some(vec![file("b", "new\n", executable)]),
+        ),
+    ] {
+        merges_as_git_does(&base, &ours, &theirs, merged.as_deref());
+        merges_as_git_does(&base, &theirs, &ours, swapped.as_deref());
+    }
+}
+
+#[test]
 fn merges_find_directory_renames_and_renames_across_a_same_named_directory_as_git_merge_ort_does() {
     let files = |list: &[(&str, &str)]| -> Vec<FileChange> {
         list.iter().map(|(path, text)| write(path, text)).collect()

@@ -54,6 +54,7 @@ fn follow_renames(
             .collect::<BTreeMap<_, _>>()
     });
     let mut edits: [BTreeMap<String, Option<Entry>>; 3] = Default::default();
+    let mut carried = Vec::new();
     for (side, other) in [(0, 1), (1, 0)] {
         for (&from, &(to, was)) in &moved[side] {
             if let Some(&(also, _)) = moved[other].get(from) {
@@ -69,24 +70,45 @@ fn follow_renames(
                 continue;
             };
             let kind = |entry: Option<Entry>| entry.map(|(mode, _)| diff::kind(mode));
-            let Some(kept) = change.new.filter(|&e| kind(Some(e)) == kind(was)) else {
-                conflicts.push(to.to_owned());
-                continue;
+            match change.new {
+                Some(kept) if kind(Some(kept)) == kind(was) => {
+                    if !in_the_way(&changes[other], from, to) {
+                        carried.push((side, from, to, was, kept));
+                    }
+                }
+                Some(_) if find(&changes[other], to).is_some_and(|c| c.new.is_some()) => {
+                    clear(odb, origin, to, from, &mut edits[0])?;
+                    edits[0].extend([(from.to_owned(), None), (to.to_owned(), was)]);
+                }
+                _ => conflicts.push(to.to_owned()),
+            }
+        }
+    }
+    for &(side, from, to, was, kept) in &carried {
+        let other = 1 - side;
+        let at = |which: usize| find(&changes[which], to).and_then(|c| c.new);
+        let merged = file(odb, how, was, at(side), Some(kept))?;
+        let settled =
+            if let Some(&(.., was, kept)) = carried.iter().find(|c| c.0 == other && c.2 == to) {
+                let also = file(odb, how, was, at(other), Some(kept))?;
+                merged.filter(|_| merged == also)
+            } else {
+                match at(other) {
+                    Some(added) if at(side) == Some(added) && side == 1 => Some(added),
+                    Some(added) if at(side) != Some(added) => merged.filter(|&m| m == added),
+                    _ => merged,
+                }
             };
-            if in_the_way(&changes[other], from, to) {
-                continue;
-            }
-            let at = |which: usize| find(&changes[which], to).and_then(|c| c.new);
-            if let Some(added) = at(other)
-                && file(odb, how, was, at(side), Some(kept))? != Some(added)
-            {
-                conflicts.push(to.to_owned());
-                continue;
-            }
-            clear(odb, origin, to, from, &mut edits[0])?;
-            clear(odb, trees[other + 1], to, from, &mut edits[other + 1])?;
-            edits[0].extend([(from.to_owned(), None), (to.to_owned(), was)]);
-            edits[other + 1].extend([(from.to_owned(), None), (to.to_owned(), Some(kept))]);
+        let Some(entry) = settled else {
+            conflicts.push(to.to_owned());
+            continue;
+        };
+        for tree in [0, other + 1] {
+            clear(odb, trees[tree], to, from, &mut edits[tree])?;
+            edits[tree].insert(from.to_owned(), None);
+        }
+        for edits in &mut edits {
+            edits.insert(to.to_owned(), Some(entry));
         }
     }
     let renamed = [
@@ -253,10 +275,8 @@ fn file(
         a
     } else if a == o {
         b
-    } else if how == How::WriteLines {
-        lines(odb, o, a, b)?
     } else {
-        None
+        lines(odb, how, o, a, b)?
     })
 }
 
@@ -337,9 +357,7 @@ fn merge(
                     |e: Option<Entry>| e.filter(|(m, _)| *m == EntryMode::Tree).map(|(_, id)| id);
                 merge(odb, dir(o), dir(a), dir(b), &path, how, conflicts)?
                     .map(|id| (EntryMode::Tree, id))
-            } else if how == How::WriteLines
-                && let Some(file) = lines(odb, o, a, b)?
-            {
+            } else if let Some(file) = lines(odb, how, o, a, b)? {
                 Some(file)
             } else {
                 conflicts.push(path);
@@ -361,6 +379,7 @@ fn merge(
 
 fn lines(
     odb: &Odb,
+    how: How,
     o: Option<Entry>,
     a: Option<Entry>,
     b: Option<Entry>,
@@ -377,6 +396,8 @@ fn lines(
         b.1
     } else if b.1 == o.1 {
         a.1
+    } else if how != How::WriteLines {
+        return Ok(None);
     } else {
         let (origin, ours, theirs) = (odb.blob(o.1)?, odb.blob(a.1)?, odb.blob(b.1)?);
         let (Some(origin), Some(ours), Some(theirs)) =
