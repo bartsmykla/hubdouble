@@ -1,5 +1,5 @@
 use hubdouble_api_gitdata::branch_rules::{self, diff_state, flag};
-use hubdouble_api_pulls::{StateKind, review_dismissed};
+use hubdouble_api_pulls::{StateKind, merge_base_changed, review_dismissed};
 use hubdouble_git::{Git, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, Pull, Review, ReviewState, Rule};
 use hubdouble_store::{Deleted, Entity, Issues, Repos, Reviews, Rows, Tx, TxMut};
@@ -23,6 +23,10 @@ impl Entity for Baseline {
 
 fn dismisses(rule: &Rule) -> bool {
     rule.rule_type == "pull_request" && flag(rule, "dismiss_stale_reviews_on_push")
+}
+
+fn asks_last_push(rule: &Rule) -> bool {
+    rule.rule_type == "pull_request" && flag(rule, "require_last_push_approval")
 }
 
 pub(crate) fn approved(
@@ -91,7 +95,7 @@ pub(crate) fn ref_changed(
             .collect();
         for issue in on_base {
             let head = pull(&issue)?.head.sha.parse()?;
-            dismiss_stale(tx, git, &issue, change.sender, (new, head))?;
+            dismiss_stale(tx, git, &issue, change.sender, (new, head), true)?;
         }
         return Ok(());
     }
@@ -102,7 +106,8 @@ pub(crate) fn ref_changed(
         return Ok(());
     };
     let now = (live_base(tx, git, pull(&issue)?)?, new);
-    dismiss_stale(tx, git, &issue, change.sender, now)
+    let base_moved = change.old == Some(new);
+    dismiss_stale(tx, git, &issue, change.sender, now, base_moved)
 }
 
 fn pull(issue: &Issue) -> Result<&Pull, ApiError> {
@@ -146,6 +151,7 @@ fn dismiss_stale(
     issue: &Issue,
     sender: i64,
     now: (ObjectId, ObjectId),
+    base_moved: bool,
 ) -> Result<(), ApiError> {
     let Some(p) = issue.pull.as_ref() else {
         return Ok(());
@@ -170,16 +176,21 @@ fn dismiss_stale(
     if approved.is_empty() {
         return Ok(());
     }
-    let applies = branch_rules::rules(tx, None, repo, &p.base.ref_name, true)
-        .into_iter()
-        .any(dismisses);
+    let (applies, fresh) = {
+        let rules = branch_rules::rules(tx, None, repo, &p.base.ref_name, true);
+        (
+            rules.iter().any(|rule| dismisses(rule)),
+            base_moved && rules.iter().any(|rule| asks_last_push(rule)),
+        )
+    };
     let repo_id = issue.repo_id;
-    let current = if applies {
+    let current = if applies || fresh {
         Some(diff_state(tx, git, repo_id, now.0, now.1)?)
     } else {
         None
     };
     let at = git.now();
+    let mut changed = false;
     for review in approved {
         let before = match tx.table::<Baselines>().get(review.id) {
             Some(baseline) => baseline.state,
@@ -192,7 +203,8 @@ fn dismiss_stale(
                     || (before.1 == now.1 && merge_base_advanced(tx, git, repo_id, before.0, now)?)
             }
         };
-        if kept {
+        changed |= !kept;
+        if kept || !applies {
             if before != now {
                 tx.table_mut::<Baselines>().replace(Baseline {
                     review_id: review.id,
@@ -215,6 +227,9 @@ fn dismiss_stale(
         };
         review_dismissed(tx, issue, (sender, None), kind, at)?;
         events::review(tx, issue, sender, &dismissed, "dismissed", None)?;
+    }
+    if fresh && changed {
+        merge_base_changed(tx, issue)?;
     }
     Ok(())
 }

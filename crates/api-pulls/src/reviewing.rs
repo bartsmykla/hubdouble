@@ -90,6 +90,18 @@ pub(crate) fn forget_reviews(tx: &mut TxMut<'_>, reviews: &[i64]) {
     }
 }
 
+/// Records that the merge base of `issue` changed and brought new changes, so the approval of
+/// the last push needs an approval submitted after now. The last pusher stays the same.
+///
+/// # Errors
+///
+/// A store error.
+pub fn merge_base_changed(tx: &mut TxMut<'_>, issue: &Issue) -> Result<(), ApiError> {
+    let (pusher, _) = last_push(tx, issue);
+    let order = next_order(tx);
+    record_push(tx, issue.id, Some((pusher, order)))
+}
+
 fn last_push(tx: &Tx, issue: &Issue) -> (i64, u64) {
     tx.table::<LastPushes>()
         .get(issue.id)

@@ -671,15 +671,14 @@ async fn a_base_change_that_adds_changes_dismisses_stale_approvals() {
     assert_eq!(hooks[0]["sender"]["login"], "bob");
 }
 
-#[tokio::test]
-async fn a_base_force_push_that_adds_changes_dismisses_stale_approvals() {
-    // Given a pull request from topic, one commit past main's tip, which bob approved
-    let server = server_with_pull(&dismissing_rules_everywhere()).await;
-    let alice = client(&server, ALICE_TOKEN);
+/// Opens pull request 2 from topic, one commit past main's tip after main.txt, and returns
+/// main's tip before main.txt.
+async fn topic_pull(server: &TestServer) -> ObjectId {
+    let alice = client(server, ALICE_TOKEN);
     let older = branch_tip(&alice, "main").await;
-    commit(&server, ALICE_ID, "main", Some("main.txt"));
-    branch_at(&server, "topic", branch_tip(&alice, "main").await);
-    commit(&server, ALICE_ID, "topic", Some("topic.txt"));
+    commit(server, ALICE_ID, "main", Some("main.txt"));
+    branch_at(server, "topic", branch_tip(&alice, "main").await);
+    commit(server, ALICE_ID, "topic", Some("topic.txt"));
     let opened = alice
         .post(
             &format!("{REPO}/pulls"),
@@ -687,6 +686,34 @@ async fn a_base_force_push_that_adds_changes_dismisses_stale_approvals() {
         )
         .await;
     assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.json());
+    older
+}
+
+async fn set_topic_pull(client: &GoGithub, change: &Value) {
+    let answer = client
+        .call_json(Method::PATCH, &format!("{REPO}/pulls/2"), change)
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.json());
+}
+
+async fn topic_decision(client: &GoGithub) -> Value {
+    let pull = client.get(&format!("{REPO}/pulls/2")).await.json();
+    let answer = Graphql::new(client.clone())
+        .query(
+            "query($id: ID!) {node(id: $id) {... on PullRequest {reviewDecision}}}",
+            &json!({"id": pull["node_id"]}),
+        )
+        .await
+        .json();
+    answer["data"]["node"]["reviewDecision"].clone()
+}
+
+#[tokio::test]
+async fn a_base_force_push_that_adds_changes_dismisses_stale_approvals() {
+    // Given a pull request from topic, one commit past main's tip, which bob approved
+    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let older = topic_pull(&server).await;
     approve(&server, 2).await;
 
     // When main is force-pushed back before the commit that topic grew from
@@ -694,6 +721,40 @@ async fn a_base_force_push_that_adds_changes_dismisses_stale_approvals() {
 
     // Then main.txt comes into the diff and the approval is dismissed
     assert_eq!(review_states(&alice, 2).await, [json!("DISMISSED")]);
+}
+
+#[tokio::test]
+async fn a_merge_base_change_that_adds_changes_needs_a_fresh_approval_of_the_last_push() {
+    // Given a rule on every branch that needs one approval of the last push and keeps stale
+    // approvals, a branch old at main's tip before main.txt, and bob's approval of topic
+    let rules = ruleset("~ALL", &json!([]), &json!([reviews_rule(1, false, true)]));
+    let server = server_with_pull(&[rules, computed_at_once()]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    let older = topic_pull(&server).await;
+    branch_at(&server, "old", older);
+    approve(&server, 2).await;
+    assert_eq!(topic_decision(&alice).await, json!("APPROVED"));
+
+    // When alice moves the base to old, so main.txt comes into the diff
+    set_topic_pull(&alice, &json!({"base": "old"})).await;
+
+    // Then the approval stays but no longer counts, and a new one does
+    assert_eq!(review_states(&alice, 2).await, [json!("APPROVED")]);
+    assert_eq!(topic_decision(&alice).await, json!("REVIEW_REQUIRED"));
+    approve(&server, 2).await;
+    assert_eq!(topic_decision(&alice).await, json!("APPROVED"));
+
+    // When alice moves the base back to main, so the diff only loses main.txt
+    set_topic_pull(&alice, &json!({"base": "main"})).await;
+
+    // Then no new change came in and the approval still counts
+    assert_eq!(topic_decision(&alice).await, json!("APPROVED"));
+
+    // When main is force-pushed back before the commit that topic grew from
+    force_branch(&server, "main", older);
+
+    // Then main.txt comes into the diff again and the approval no longer counts
+    assert_eq!(topic_decision(&alice).await, json!("REVIEW_REQUIRED"));
 }
 
 #[tokio::test]
