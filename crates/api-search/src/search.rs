@@ -92,6 +92,7 @@ fn uses_links(q: &Query<'_>) -> bool {
 pub(crate) struct Targets {
     pub(crate) listed: bool,
     pub(crate) visible: bool,
+    pub(crate) readable: bool,
 }
 
 pub(crate) fn targets(tx: &Tx, actor: &Actor, q: &Query<'_>) -> Targets {
@@ -116,9 +117,13 @@ pub(crate) fn targets(tx: &Tx, actor: &Actor, q: &Query<'_>) -> Targets {
         .iter()
         .filter_map(|login| tx.table::<Accounts>().by_login(login))
         .collect();
+    let owned = accounts
+        .iter()
+        .any(|a| tx.table::<Repos>().children(a.id).any(&searchable));
     Targets {
         listed: !(repos.is_empty() && owners.is_empty()),
         visible: named || !accounts.is_empty(),
+        readable: named || owned,
     }
 }
 

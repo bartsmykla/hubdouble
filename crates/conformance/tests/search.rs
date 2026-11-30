@@ -888,4 +888,24 @@ async fn a_semantic_search_needs_a_sign_in_and_falls_back_on_quoted_text() {
     assert_eq!(quoted["lexical_fallback_reason"], json!(["quoted_text"]));
     assert_eq!(word["search_type"], "hybrid");
     assert_eq!(word.get("lexical_fallback_reason"), None);
+
+    // When a semantic search reads only comments, or only the repositories of a user who has none
+    let comments = rest_json(
+        &server,
+        "q=grammar+in:comments+repo:acme/public&search_type=semantic",
+    )
+    .await;
+    let nothing = rest_json(&server, "q=parser+user:dave&search_type=semantic").await;
+
+    // Then each falls back for the reason that GitHub's enum names
+    assert_eq!(comments["search_type"], "lexical");
+    assert_eq!(
+        comments["lexical_fallback_reason"],
+        json!(["only_non_semantic_fields_requested"])
+    );
+    assert_eq!(nothing["total_count"], 0);
+    assert_eq!(
+        nothing["lexical_fallback_reason"],
+        json!(["no_accessible_repos"])
+    );
 }

@@ -101,7 +101,8 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .iter()
         .map(|i| item(tx, urls, i, &q, text_match))
         .collect::<Result<_, _>>()?;
-    let fallback = semantic.map_or_else(Vec::new, |_| fallback(text, &q));
+    let reaches_a_repo = !targets.listed || targets.readable;
+    let fallback = semantic.map_or_else(Vec::new, |_| fallback(text, &q, reaches_a_repo));
     let search_type = match semantic {
         Some(kind) if fallback.is_empty() => kind,
         _ => "lexical",
@@ -171,7 +172,7 @@ fn names_kind(q: &Query<'_>) -> bool {
     })
 }
 
-fn fallback(text: &str, q: &Query<'_>) -> Vec<&'static str> {
+fn fallback(text: &str, q: &Query<'_>, reaches_a_repo: bool) -> Vec<&'static str> {
     let mut reasons = Vec::new();
     if q.wanted_terms().is_empty() {
         reasons.push("no_text_terms");
@@ -187,6 +188,12 @@ fn fallback(text: &str, q: &Query<'_>) -> Vec<&'static str> {
     }
     if text.split_whitespace().any(|w| matches!(w, "OR" | "NOT")) {
         reasons.push("or_boolean_not_supported");
+    }
+    if !reaches_a_repo {
+        reasons.push("no_accessible_repos");
+    }
+    if !q.scope.title && !q.scope.body {
+        reasons.push("only_non_semantic_fields_requested");
     }
     reasons
 }
