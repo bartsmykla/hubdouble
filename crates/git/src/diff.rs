@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use imara_diff::{Algorithm, Diff, Hunk, InternedInput};
@@ -72,24 +72,33 @@ fn walk(
 }
 
 pub(crate) fn renames(changes: &[Change]) -> HashMap<usize, usize> {
-    let mut removed: HashMap<(EntryMode, ObjectId), Vec<usize>> = HashMap::new();
+    type Unused<'a> = (BTreeSet<usize>, HashMap<&'a str, VecDeque<usize>>);
+    let mut removed: HashMap<(EntryMode, ObjectId), Unused<'_>> = HashMap::new();
     for (i, c) in changes.iter().enumerate() {
         if let (Some((mode, id)), None) = (c.old, c.new) {
-            removed.entry((kind(mode), id)).or_default().push(i);
+            let (unused, by_name) = removed.entry((kind(mode), id)).or_default();
+            unused.insert(i);
+            by_name.entry(basename(&c.path)).or_default().push_back(i);
         }
     }
     let mut renamed_from: HashMap<usize, usize> = HashMap::new();
     for (i, c) in changes.iter().enumerate() {
         if let (None, Some((mode, id))) = (c.old, c.new)
-            && let Some(candidates) = removed.get_mut(&(kind(mode), id))
-            && !candidates.is_empty()
+            && let Some((unused, by_name)) = removed.get_mut(&(kind(mode), id))
         {
-            let pick = candidates
-                .iter()
-                .position(|&r| basename(&changes[r].path) == basename(&c.path))
-                .unwrap_or(0);
-            let from = candidates.remove(pick);
-            renamed_from.insert(i, from);
+            let same_name = by_name.get_mut(basename(&c.path)).and_then(|queue| {
+                while let Some(&r) = queue.front() {
+                    if unused.contains(&r) {
+                        return Some(r);
+                    }
+                    queue.pop_front();
+                }
+                None
+            });
+            if let Some(from) = same_name.or_else(|| unused.first().copied()) {
+                unused.remove(&from);
+                renamed_from.insert(i, from);
+            }
         }
     }
     renamed_from

@@ -258,6 +258,20 @@ fn renames(c: &mut Criterion) {
     ] {
         rename_merge(c, name, &spread(0, count, dirs), to, spread(1, 100, dirs));
     }
+    let empty: Vec<FileChange> = (0..10_000)
+        .map(|i| FileChange::Write {
+            path: format!("dir{}/file{i}.txt", i % 10),
+            data: b"".as_slice().into(),
+            mode: EntryMode::File,
+        })
+        .collect();
+    rename_merge(
+        c,
+        "git_mergeable_with_100_edits_through_a_rename_of_10000_empty_files",
+        &empty,
+        |path| format!("moved/{}", path.replace("file", "item")),
+        spread(1, 100, 10),
+    );
 }
 
 fn rename_merge(
