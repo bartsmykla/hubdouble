@@ -226,8 +226,12 @@ fn push_toks<'q>(token: &'q str, word: fn(&'q str) -> Tok<'q>, out: &mut Vec<Tok
         out.push(Tok::Open);
         rest = inner;
     }
+    let surplus = rest
+        .matches(')')
+        .count()
+        .saturating_sub(rest.matches('(').count());
     let mut closes = 0;
-    while rest.ends_with(')') && rest.matches(')').count() > rest.matches('(').count() {
+    while closes < surplus && rest.ends_with(')') {
         rest = &rest[..rest.len() - 1];
         closes += 1;
     }
@@ -933,8 +937,8 @@ mod tests {
 
     #[test]
     fn deep_parentheses_and_long_not_chains_parse_without_deep_recursion() {
-        // Given 100000 opening parentheses before a label, and 100000 NOT words before a word
-        let parens = format!("{}label:x", "(".repeat(100_000));
+        // Given 100000 pairs of parentheses around a label, and 100000 NOT words before a word
+        let parens = format!("{}label:x{}", "(".repeat(100_000), ")".repeat(100_000));
         let nots = format!("{}x", "NOT ".repeat(100_000));
 
         // When each is parsed
