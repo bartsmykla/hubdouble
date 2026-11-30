@@ -1056,6 +1056,66 @@ async fn a_base_change_keeps_a_thread_on_its_removed_line() {
     );
 }
 
+#[tokio::test]
+async fn a_base_change_that_renames_the_file_of_a_removed_line_keeps_its_thread() {
+    // Given main with a.txt, other one commit past main that renames a.txt to b.txt, topic one
+    // commit past other that removes the last line of b.txt, a pull request from topic into
+    // main, which removes a.txt and adds b.txt, and bob's thread on the removed line 4 of a.txt
+    let server = server_with_pull(&[]).await;
+    let alice = client(&server, ALICE_TOKEN);
+    commit_changes(&server, ALICE_ID, "main", &[write("a.txt", "a\nb\nc\nd\n")]);
+    branch_at(&server, "other", branch_tip(&alice, "main").await);
+    let rename = [
+        FileChange::Delete {
+            path: "a.txt".into(),
+        },
+        write("b.txt", "a\nb\nc\nd\n"),
+    ];
+    commit_changes(&server, ALICE_ID, "other", &rename);
+    branch_at(&server, "topic", branch_tip(&alice, "other").await);
+    commit_changes(&server, ALICE_ID, "topic", &[write("b.txt", "a\nb\nc\n")]);
+    thread_on_removed_line(&server, "a.txt", 4).await;
+
+    // When alice moves the base to other, where the removed line is line 4 of b.txt
+    set_topic_pull(&alice, &json!({"base": "other"})).await;
+
+    // Then the thread follows the line into b.txt and stays current
+    let comments = alice.get(&format!("{REPO}/pulls/2/comments")).await.json();
+    assert_eq!(comments[0]["path"], "b.txt", "{comments}");
+    assert_eq!(comments[0]["line"], 4, "{comments}");
+    assert_eq!(comments[0]["side"], "LEFT", "{comments}");
+    let threads = Graphql::new(alice.clone())
+        .query(
+            "query { repository(owner: \"acme\", name: \"public\") { pullRequest(number: 2) {
+               reviewThreads(first: 10) { nodes { isOutdated line path } } } } }",
+            &json!({}),
+        )
+        .await
+        .json();
+    assert_eq!(
+        threads["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"],
+        json!([{"isOutdated": false, "line": 4, "path": "b.txt"}])
+    );
+}
+
+#[tokio::test]
+async fn a_push_that_makes_the_file_of_a_thread_binary_outdates_it() {
+    // Given a pull request from topic, and bob's thread on line 1 of topic.txt
+    let server = server_with_pull(&[]).await;
+    thread_on_the_first_commit_of_topic(&server).await;
+
+    // When alice pushes topic.txt as a binary file, which the diff shows without lines
+    commit_changes(
+        &server,
+        ALICE_ID,
+        "topic",
+        &[write("topic.txt", "\0binary\n")],
+    );
+
+    // Then the line of the thread is no longer in the diff, and the thread is outdated
+    topic_thread_is_outdated(&client(&server, ALICE_TOKEN)).await;
+}
+
 async fn topic_thread_is_outdated(alice: &GoGithub) {
     let comments = alice.get(&format!("{REPO}/pulls/2/comments")).await.json();
     assert_eq!(comments[0]["line"], Value::Null, "{comments}");

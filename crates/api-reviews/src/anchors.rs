@@ -436,7 +436,7 @@ fn shows(files: &[FileDiff], thread: &ReviewThread) -> bool {
             .iter()
             .filter(|file| file.path == thread.path)
             .any(|file| {
-                file.patch.as_deref().is_none_or(|patch| {
+                file.patch.as_deref().is_some_and(|patch| {
                     lines(patch).any(|entry| entry.side == side && entry.line == line)
                 })
             })
@@ -501,7 +501,8 @@ fn moved(
         }
     };
     let mut updated = thread.clone();
-    if let Some(file) = head_file {
+    let base_rename = base_file.filter(|f| f.previous_path.as_ref() == Some(&thread.path));
+    if let Some(file) = head_file.or(base_rename) {
         updated.path.clone_from(&file.path);
     }
     updated.line = thread.line.and_then(|line| map(thread.diff_side, line));
