@@ -1502,6 +1502,33 @@ fn merges_find_directory_renames_and_renames_across_a_same_named_directory_as_gi
 }
 
 #[test]
+fn merges_move_a_file_onto_a_directory_that_its_side_emptied_as_git_merge_ort_does() {
+    let (abc, edited) = ("1\n2\n3\n", "1\n2\nX\n");
+    let base = [write("a", abc), write("b/y", "2\n")];
+    let onto_dir = |added: &[FileChange]| {
+        [
+            vec![delete("b/y"), delete("a"), write("b", abc)],
+            added.to_vec(),
+        ]
+        .concat()
+    };
+    for (ours, theirs, merged) in [
+        (
+            onto_dir(&[write("c", "c\n")]),
+            onto_dir(&[write("e", "e\n")]),
+            vec![write("b", abc), write("c", "c\n"), write("e", "e\n")],
+        ),
+        (
+            onto_dir(&[]),
+            vec![write("a", edited)],
+            vec![write("b", edited)],
+        ),
+    ] {
+        merges_as_git_does(&base, &ours, &theirs, Some(&merged));
+    }
+}
+
+#[test]
 fn merges_move_a_file_into_the_place_of_files_that_its_side_removed_as_git_merge_ort_does() {
     let file = |path: &str, text: &str, mode| FileChange::Write {
         path: path.to_owned(),
@@ -1764,7 +1791,24 @@ fn changes_within_holds_only_for_changes_that_the_diff_from_the_origin_shows() {
     let x = |text: &str| vec![write("x.txt", text)];
     let other = || vec![write("o.txt", "o\n")];
     let renamed = vec![delete("p.txt"), write("q.txt", "a\nb\n")];
+    let executable = |path: &str| FileChange::Write {
+        path: path.to_owned(),
+        data: b"a\nb\n".as_slice().into(),
+        mode: EntryMode::Executable,
+    };
     for (origin, base, head, within) in [
+        (
+            vec![executable("p.txt")],
+            vec![write("p.txt", "a\nb\n")],
+            vec![delete("p.txt"), executable("q.txt")],
+            false,
+        ),
+        (
+            vec![write("p.txt", "a\nb\n")],
+            vec![executable("p.txt")],
+            vec![delete("p.txt"), executable("q.txt")],
+            true,
+        ),
         (x("a\nb\nc\n"), x("A\nb\nc\n"), x("A\nB\nc\n"), true),
         (x("a\nb\nc\n"), x("A\nb\nc\n"), x("A\nb\nC\n"), true),
         (x("a\nb\n"), x("Z\nb\n"), x("A\nb\n"), false),

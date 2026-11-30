@@ -296,11 +296,23 @@ pub(crate) fn within(
             return Ok(false);
         }
     }
+    let taken_at = |path: &str| taken.binary_search_by(|t| t.path.as_str().cmp(path)).ok();
+    let origin_of = |i: usize| renamed.get(&i).map_or(taken[i].old, |&r| taken[r].old);
+    let mode = |side: Option<Leaf>| side.map(|(mode, _)| mode);
+    for (&to, &from) in &renames(&now) {
+        let (to, from) = (&now[to], &now[from]);
+        if let Some(i) = taken_at(&from.path)
+            && mode(from.old) != mode(to.new)
+            && mode(origin_of(i)) != mode(from.old)
+        {
+            return Ok(false);
+        }
+    }
     for change in now {
-        let Ok(i) = taken.binary_search_by(|t| t.path.as_str().cmp(&change.path)) else {
+        let Some(i) = taken_at(&change.path) else {
             continue;
         };
-        let from = renamed.get(&i).map_or(taken[i].old, |&r| taken[r].old);
+        let from = origin_of(i);
         if !leaf_within(odb, from, change.old, change.new)? {
             return Ok(false);
         }

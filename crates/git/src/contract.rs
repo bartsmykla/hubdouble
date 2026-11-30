@@ -1335,7 +1335,8 @@ impl Git {
     /// from the commit `origin` to `head` shows: every line that the first diff removes is an
     /// `origin` line that the second removes, every line that it adds is one that the second
     /// adds, a file that it adds or deletes is one that the second adds or deletes, and a
-    /// changed mode, binary file, symlink or submodule is the same change in both.
+    /// changed mode, binary file, symlink or submodule is the same change in both, also when
+    /// the first diff shows the file as an exact rename.
     /// A file that `base` adds as an exact rename compares with the file that it renames, and
     /// a file that the first diff adds or deletes where `base` changed nothing is the same
     /// exact rename, or no rename, in both diffs.
