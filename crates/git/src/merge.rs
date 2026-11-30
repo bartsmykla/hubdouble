@@ -65,45 +65,23 @@ fn follow_renames(
                 }
                 continue;
             }
-            let Ok(i) = changes[other].binary_search_by(|c| c.path.as_str().cmp(from)) else {
+            let Some(change) = find(&changes[other], from) else {
                 continue;
             };
             let kind = |entry: Option<Entry>| entry.map(|(mode, _)| diff::kind(mode));
-            let Some(kept) = changes[other][i]
-                .new
-                .filter(|&e| kind(Some(e)) == kind(was))
-            else {
+            let Some(kept) = change.new.filter(|&e| kind(Some(e)) == kind(was)) else {
                 conflicts.push(to.to_owned());
                 continue;
             };
-            let in_the_way = |path: &str| under(path, to) || under(to, path);
-            if changes[other]
-                .iter()
-                .any(|c| c.new.is_some() && c.path != from && in_the_way(&c.path))
-            {
+            if in_the_way(&changes[other], from, to) {
                 continue;
             }
-            let at = |which: usize| {
-                changes[which]
-                    .binary_search_by(|c| c.path.as_str().cmp(to))
-                    .ok()
-                    .and_then(|j| changes[which][j].new)
-            };
-            if let Some(added) = at(other) {
-                let renamed = at(side);
-                let merged = if renamed == Some(kept) || Some(kept) == was {
-                    renamed
-                } else if renamed == was {
-                    Some(kept)
-                } else if how == How::WriteLines {
-                    lines(odb, was, renamed, Some(kept))?
-                } else {
-                    None
-                };
-                if merged != Some(added) {
-                    conflicts.push(to.to_owned());
-                    continue;
-                }
+            let at = |which: usize| find(&changes[which], to).and_then(|c| c.new);
+            if let Some(added) = at(other)
+                && file(odb, how, was, at(side), Some(kept))? != Some(added)
+            {
+                conflicts.push(to.to_owned());
+                continue;
             }
             clear(odb, origin, to, from, &mut edits[0])?;
             clear(odb, trees[other + 1], to, from, &mut edits[other + 1])?;
@@ -219,10 +197,9 @@ fn clear(
             return Ok(());
         };
         end += part.len();
-        let Some((mode, id)) = odb
-            .tree(id)?
-            .iter()
-            .find(|e| e.name == part)
+        let tree = odb.tree(id)?;
+        let Some((mode, id)) = child(&tree, part, true)
+            .or_else(|| child(&tree, part, false))
             .map(|e| (e.mode, e.id))
         else {
             return Ok(());
@@ -245,9 +222,42 @@ fn clear(
     Ok(())
 }
 
-fn under(path: &str, dir: &str) -> bool {
-    path.strip_prefix(dir)
-        .is_some_and(|rest| rest.starts_with('/'))
+fn find<'c>(changes: &'c [diff::Change], path: &str) -> Option<&'c diff::Change> {
+    changes
+        .binary_search_by(|c| c.path.as_str().cmp(path))
+        .ok()
+        .map(|i| &changes[i])
+}
+
+fn in_the_way(changes: &[diff::Change], from: &str, to: &str) -> bool {
+    let written = |c: &diff::Change| c.new.is_some() && c.path != from;
+    let inside = || to.bytes().chain(*b"/");
+    let start = changes.partition_point(|c| c.path.bytes().lt(inside()));
+    changes[start..]
+        .iter()
+        .take_while(|c| c.path.bytes().take(to.len() + 1).eq(inside()))
+        .any(written)
+        || std::iter::successors(Some(parent(to)), |dir| Some(parent(dir)))
+            .take_while(|dir| !dir.is_empty())
+            .any(|dir| find(changes, dir).is_some_and(written))
+}
+
+fn file(
+    odb: &Odb,
+    how: How,
+    o: Option<Entry>,
+    a: Option<Entry>,
+    b: Option<Entry>,
+) -> Result<Option<Entry>, GitError> {
+    Ok(if a == b || b == o {
+        a
+    } else if a == o {
+        b
+    } else if how == How::WriteLines {
+        lines(odb, o, a, b)?
+    } else {
+        None
+    })
 }
 
 fn is_dir(odb: &Odb, root: Option<ObjectId>, path: &str) -> Result<bool, GitError> {
@@ -256,13 +266,21 @@ fn is_dir(odb: &Odb, root: Option<ObjectId>, path: &str) -> Result<bool, GitErro
         let Some(id) = dir else {
             return Ok(false);
         };
-        dir = odb
-            .tree(id)?
-            .iter()
-            .find(|e| e.name == part && e.mode == EntryMode::Tree)
-            .map(|e| e.id);
+        dir = child(&odb.tree(id)?, part, true).map(|e| e.id);
     }
     Ok(dir.is_some())
+}
+
+fn child<'t>(entries: &'t [TreeEntry], name: &str, dir: bool) -> Option<&'t TreeEntry> {
+    let key = |e: &'t TreeEntry| {
+        e.name
+            .bytes()
+            .chain((e.mode == EntryMode::Tree).then_some(b'/'))
+    };
+    entries
+        .binary_search_by(|e| key(e).cmp(name.bytes().chain(dir.then_some(b'/'))))
+        .ok()
+        .map(|i| &entries[i])
 }
 
 fn parent(path: &str) -> &str {
