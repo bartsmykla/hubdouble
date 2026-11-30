@@ -431,6 +431,8 @@ async fn every_qualifier_narrows_the_results() {
             &["Parser crashes", "Fix the parser"],
         ),
         ("repo:acme/public parser in:body", &["Write docs"]),
+        (r#"repo:acme/public "fails on""#, &["Parser crashes"]),
+        (r#"repo:acme/public "crashes it""#, &[]),
         (
             "org:acme is:issue parser in:title",
             &["Private parser issue", "Parser crashes"],
@@ -452,7 +454,9 @@ async fn every_qualifier_narrows_the_results() {
         // When the query runs as an admin of every repository
         let found = titles(&server, fixture::ALICE_TOKEN, query).await;
 
-        // Then exactly the matching records come back, in the expected order
+        // Then exactly the matching records come back, in the expected order, and a quoted
+        // phrase matches only inside one title or body, as live GitHub left out a pull request
+        // of octocat/Hello-World whose phrase ran from the end of its title into its body
         assert_eq!(found, *expected, "{query}");
     }
 }

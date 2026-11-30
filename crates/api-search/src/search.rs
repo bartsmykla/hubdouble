@@ -617,7 +617,7 @@ struct Text<'a> {
     git: &'a Git,
     scope: QueryScope,
     issue: &'a Issue,
-    fields: Option<Vec<(String, String)>>,
+    fields: Option<Vec<Vec<(String, String)>>>,
     commits: Option<Vec<String>>,
 }
 
@@ -627,10 +627,15 @@ impl Text<'_> {
         let fields = self.fields.get_or_insert_with(|| {
             let mut fields = Vec::new();
             let mut add = |text: &str| {
-                fields.extend(words(text).into_iter().map(|w| {
-                    let stemmed = stem(&w);
-                    (w, stemmed)
-                }));
+                fields.push(
+                    words(text)
+                        .into_iter()
+                        .map(|w| {
+                            let stemmed = stem(&w);
+                            (w, stemmed)
+                        })
+                        .collect(),
+                );
             };
             if scope.title {
                 add(&i.title);
@@ -648,7 +653,8 @@ impl Text<'_> {
             }
             fields
         });
-        if contains_phrase(fields, &words(term)) {
+        let phrase = words(term);
+        if fields.iter().any(|field| contains_phrase(field, &phrase)) {
             return true;
         }
         let git = self.git;
