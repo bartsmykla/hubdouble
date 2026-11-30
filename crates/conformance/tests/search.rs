@@ -1184,7 +1184,6 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
         ("repo:acme/public+-is:open", &all),
         ("repo:acme/public+is:pr+-is:issue", &pulls),
         ("repo:acme/public+is:open+-is:open", &open),
-        ("repo:acme/public+archived:maybe", &all),
         ("repo:acme/public+no:zzz", &all),
         ("repo:acme/public+-review:zzz", &all),
         ("repo:acme/public+-is:zzz", &all),
@@ -1213,8 +1212,8 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
 
         // Then a negated is:merged or is:unmerged beats a positive one and otherwise the last
         // one wins, is: beats type: and state:, the last is: or type: value wins, state: values
-        // add up and a negated state: beats them, a bad value of archived:, no: or in: is
-        // ignored, a bad value of review:, state:, reason: or is: finds nothing and its
+        // add up and a negated state: beats them, a bad value of no: or in: is ignored, a
+        // bad value of review:, state:, reason: or is: finds nothing and its
         // negation is ignored, and an excluded repository or owner leaves the scope, which
         // widens to every other repository when no named one is left, as live searches of
         // octocat/Hello-World, octocat/Spoon-Knife and the octocat and github owners gave
@@ -1280,6 +1279,70 @@ async fn rest_search_reads_repeated_visibility_lock_and_draft_qualifiers_as_gith
         // their negations are ignored, -is:draft beats is:draft, which beats draft:, and
         // draft: values add up less the negated ones, which apply alone when no value is left,
         // as live searches of octocat/Hello-World gave
+        assert_eq!(found, *expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn rest_search_reads_repeated_and_bad_archived_qualifiers_as_github_does() {
+    // Given the search records with erin's notes archived, and the searches of the archived
+    // and of the live repository that each case must equal
+    let server = server().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let notes = tx
+                .table::<Repos>()
+                .get(NOTES)
+                .cloned()
+                .ok_or_else(ApiError::not_found)?;
+            tx.table_mut::<Repos>().replace(Repo {
+                archived: true,
+                ..(*notes).clone()
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("archive erin's notes: {e:?}"));
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q={query}")).await;
+        item_titles(&found)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let archived = titles("repo:erin/notes").await;
+    let live = titles("repo:acme/public").await;
+    let cases: &[(&str, &[String])] = &[
+        ("archived:false+archived:true", &live),
+        ("archived:true+archived:false", &archived),
+        ("-archived:true", &live),
+        ("-archived:false", &archived),
+        ("archived:false+-archived:false", &archived),
+        ("-archived:false+archived:false", &archived),
+        ("archived:true+-archived:true", &live),
+        ("-archived:true+archived:true", &live),
+        ("-archived:true+-archived:false", &live),
+        ("-archived:false+-archived:true", &archived),
+        ("archived:bogus", &live),
+        ("-archived:bogus", &archived),
+        ("archived:bogus+archived:true", &live),
+        ("archived:true+archived:bogus", &archived),
+        ("archived:false+archived:true+-archived:true", &live),
+        ("archived:true+-archived:false+-archived:true", &archived),
+        ("archived:false+is:archived", &live),
+        ("is:archived+archived:false", &live),
+        ("-is:archived+archived:true", &archived),
+    ];
+    assert!(!archived.is_empty() && !live.is_empty());
+    for (query, expected) in cases {
+        // When the archived and the live repository are searched through REST
+        let found = titles(&format!("repo:acme/public+repo:erin/notes+{query}")).await;
+
+        // Then a value other than true reads as false, the first negated archived: decides,
+        // else the first archived:, and either one beats is:archived, as live searches of
+        // octocat/Hello-World and the archived atom/atom gave
         assert_eq!(found, *expected, "{query}");
     }
 }

@@ -1249,10 +1249,56 @@ struct Slots {
     not_is_draft: bool,
     drafts: Vec<bool>,
     not_drafts: Vec<bool>,
+    is_archived: bool,
+    archived: Option<bool>,
+    not_archived: Option<bool>,
 }
 
 impl Slots {
+    fn take<'q>(&mut self, parsed: Parsed<'q>, key: &str, negated: bool) -> Option<Parsed<'q>> {
+        match parsed {
+            Parsed::Filter(Filter::Is(v @ (Is::Public | Is::Private))) => self.visibility = Some(v),
+            Parsed::Filter(Filter::Is(v @ (Is::Locked | Is::Unlocked))) => self.lock = Some(v),
+            Parsed::Filter(Filter::Is(Is::Draft)) => self.is_draft = true,
+            Parsed::Positive(Filter::Draft(false)) => self.not_is_draft = true,
+            Parsed::Filter(Filter::Draft(v)) if negated => self.not_drafts.push(v),
+            Parsed::Filter(Filter::Draft(v)) => self.drafts.push(v),
+            Parsed::Filter(Filter::Is(Is::Archived)) => self.is_archived = true,
+            Parsed::Filter(Filter::Archived(v)) if negated => {
+                self.not_archived.get_or_insert(v);
+            }
+            Parsed::Filter(Filter::Archived(v)) => {
+                self.archived.get_or_insert(v);
+            }
+            Parsed::Filter(Filter::Is(v @ (Is::Open | Is::Closed | Is::Pull | Is::Issue))) => {
+                let by_is = key.eq_ignore_ascii_case("is");
+                let state = matches!(v, Is::Open | Is::Closed);
+                match (state, by_is, negated) {
+                    (true, false, true) => self.not_states.push(v),
+                    (_, _, true) => {}
+                    (true, true, false) => self.is_state = Some(v),
+                    (true, false, false) => self.states.push(v),
+                    (false, true, false) => self.is_kind = Some(v),
+                    (false, false, false) => self.type_kind = Some(v),
+                }
+            }
+            Parsed::Filter(Filter::Is(v @ (Is::Merged | Is::Unmerged))) if negated => {
+                self.not_merge = Some(v);
+            }
+            Parsed::Filter(Filter::Is(v @ (Is::Merged | Is::Unmerged))) => self.merge = Some(v),
+            parsed => return Some(parsed),
+        }
+        None
+    }
+
     fn apply(self, q: &mut Query<'_>) {
+        if let Some(v) = self.not_archived {
+            q.add(true, Filter::Archived(v));
+        } else if let Some(v) = self.archived {
+            q.add(false, Filter::Archived(v));
+        } else if self.is_archived {
+            q.add(false, Filter::Is(Is::Archived));
+        }
         if let Some(v) = self.not_merge {
             q.add(true, Filter::Is(v));
         } else if let Some(v) = self.merge {
@@ -1460,13 +1506,14 @@ impl<'q> Parser<'q> {
             Some(parsed) => parsed,
             None => match key.to_ascii_lowercase().as_str() {
                 "draft" => Parsed::Filter(Filter::Draft(false)),
+                "archived" => Parsed::Filter(Filter::Archived(false)),
                 "is" | "type" | "state" | "review" | "reason" => {
                     if !negated {
                         self.q.groups.push(Node::Any(Vec::new()));
                     }
                     return true;
                 }
-                "archived" | "no" => return true,
+                "no" => return true,
                 "comments" | "reactions" | "interactions" => {
                     if let Some(refusal) = count_refusal(value) {
                         return self.refuse(refusal);
@@ -1486,58 +1533,10 @@ impl<'q> Parser<'q> {
                 _ => return false,
             },
         };
-        match parsed {
-            Parsed::Filter(Filter::Is(v @ (Is::Public | Is::Private))) => {
-                self.slots.visibility = Some(v);
-                return true;
-            }
-            Parsed::Filter(Filter::Is(v @ (Is::Locked | Is::Unlocked))) => {
-                self.slots.lock = Some(v);
-                return true;
-            }
-            Parsed::Filter(Filter::Is(Is::Draft)) => {
-                self.slots.is_draft = true;
-                return true;
-            }
-            Parsed::Positive(Filter::Draft(false)) => {
-                self.slots.not_is_draft = true;
-                return true;
-            }
-            Parsed::Filter(Filter::Draft(v)) => {
-                if negated {
-                    self.slots.not_drafts.push(v);
-                } else {
-                    self.slots.drafts.push(v);
-                }
-                return true;
-            }
-            _ => {}
+        if let Some(parsed) = self.slots.take(parsed, key, negated) {
+            let node = self.qualifier_node(parsed, negated);
+            self.flatten(node);
         }
-        if let Parsed::Filter(Filter::Is(v @ (Is::Open | Is::Closed | Is::Pull | Is::Issue))) =
-            parsed
-        {
-            let by_is = key.eq_ignore_ascii_case("is");
-            let state = matches!(v, Is::Open | Is::Closed);
-            match (state, by_is, negated) {
-                (true, false, true) => self.slots.not_states.push(v),
-                (_, _, true) => {}
-                (true, true, false) => self.slots.is_state = Some(v),
-                (true, false, false) => self.slots.states.push(v),
-                (false, true, false) => self.slots.is_kind = Some(v),
-                (false, false, false) => self.slots.type_kind = Some(v),
-            }
-            return true;
-        }
-        if let Parsed::Filter(Filter::Is(v @ (Is::Merged | Is::Unmerged))) = parsed {
-            if negated {
-                self.slots.not_merge = Some(v);
-            } else {
-                self.slots.merge = Some(v);
-            }
-            return true;
-        }
-        let node = self.qualifier_node(parsed, negated);
-        self.flatten(node);
         true
     }
 
@@ -1594,8 +1593,9 @@ impl<'q> Query<'q> {
     /// The query as REST `search/issues` reads it. A word that is a known qualifier, and does
     /// not start with a parenthesis, applies to the whole search wherever it stands, and `AND`,
     /// `OR` and `NOT` join only the words left. The search finds nothing when an operator lacks
-    /// a word on a side or an `is:` value is unknown. An unknown `draft:` value reads as
-    /// `false`.
+    /// a word on a side or an `is:` value is unknown. An unknown `draft:` or `archived:` value
+    /// reads as `false`. The first negated `archived:` decides, else the first `archived:`, and
+    /// either one replaces `is:archived`.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         let mut left = Vec::new();
