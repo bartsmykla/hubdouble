@@ -1230,6 +1230,12 @@ struct Slots {
     type_kind: Option<Is>,
     merge: Option<Is>,
     not_merge: Option<Is>,
+    visibility: Option<Is>,
+    lock: Option<Is>,
+    is_draft: bool,
+    not_is_draft: bool,
+    drafts: Vec<bool>,
+    not_drafts: Vec<bool>,
 }
 
 impl Slots {
@@ -1238,6 +1244,33 @@ impl Slots {
             q.add(true, Filter::Is(v));
         } else if let Some(v) = self.merge {
             q.add(false, Filter::Is(v));
+        }
+        for v in self.visibility.into_iter().chain(self.lock) {
+            q.add(false, Filter::Is(v));
+        }
+        if self.not_is_draft {
+            q.add(false, Filter::Draft(false));
+        } else if self.is_draft {
+            q.add(false, Filter::Is(Is::Draft));
+        } else {
+            let kept: Vec<Filter<'_>> = [true, false]
+                .into_iter()
+                .filter(|v| self.drafts.contains(v) && !self.not_drafts.contains(v))
+                .map(Filter::Draft)
+                .collect();
+            if kept.is_empty() {
+                for v in [true, false]
+                    .into_iter()
+                    .filter(|v| self.not_drafts.contains(v))
+                {
+                    q.add(true, Filter::Draft(v));
+                }
+            } else {
+                q.clauses.push(Clause {
+                    negated: false,
+                    any: kept,
+                });
+            }
         }
         q.is_kind = self.is_kind.is_some();
         if let Some(kind) = self.is_kind.or(self.type_kind) {
@@ -1440,6 +1473,33 @@ impl<'q> Parser<'q> {
                 _ => return false,
             },
         };
+        match parsed {
+            Parsed::Filter(Filter::Is(v @ (Is::Public | Is::Private))) => {
+                self.slots.visibility = Some(v);
+                return true;
+            }
+            Parsed::Filter(Filter::Is(v @ (Is::Locked | Is::Unlocked))) => {
+                self.slots.lock = Some(v);
+                return true;
+            }
+            Parsed::Filter(Filter::Is(Is::Draft)) => {
+                self.slots.is_draft = true;
+                return true;
+            }
+            Parsed::Positive(Filter::Draft(false)) => {
+                self.slots.not_is_draft = true;
+                return true;
+            }
+            Parsed::Filter(Filter::Draft(v)) => {
+                if negated {
+                    self.slots.not_drafts.push(v);
+                } else {
+                    self.slots.drafts.push(v);
+                }
+                return true;
+            }
+            _ => {}
+        }
         if let Parsed::Filter(Filter::Is(v @ (Is::Open | Is::Closed | Is::Pull | Is::Issue))) =
             parsed
         {

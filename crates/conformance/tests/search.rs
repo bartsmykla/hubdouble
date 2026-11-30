@@ -1229,6 +1229,62 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
 }
 
 #[tokio::test]
+async fn rest_search_reads_repeated_visibility_lock_and_draft_qualifiers_as_github_does() {
+    // Given the search records, where acme/public is public, no item is locked, and Proposal
+    // beta is a draft, and the searches that each case must equal
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        item_titles(&found)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let all = titles("").await;
+    let pulls = titles("is:pr").await;
+    let issues = titles("is:issue").await;
+    let drafts = titles("draft:true").await;
+    let ready = titles("draft:false").await;
+    let not_drafts = titles("-draft:true").await;
+    let not_ready = titles("-draft:false").await;
+    let cases: &[(&str, &[String])] = &[
+        ("is:private+is:public", &all),
+        ("is:public+is:private", &[]),
+        ("-is:public", &all),
+        ("is:locked+is:unlocked", &all),
+        ("is:unlocked+is:locked", &[]),
+        ("is:locked+is:public+is:unlocked", &all),
+        ("-is:locked", &all),
+        ("draft:true+draft:false", &pulls),
+        ("draft:false+draft:true", &pulls),
+        ("is:draft+draft:false", &drafts),
+        ("draft:false+is:draft", &drafts),
+        ("is:draft+-draft:true", &drafts),
+        ("-draft:false+draft:false", &not_ready),
+        ("draft:true+-draft:true", &not_drafts),
+        ("draft:true+draft:false+-draft:true", &ready),
+        ("-draft:true+-draft:false", &issues),
+        ("-is:draft", &ready),
+        ("-is:draft+is:draft", &ready),
+        ("is:draft+-is:draft", &ready),
+        ("draft:true+-is:draft", &ready),
+        ("-is:draft+-draft:false", &ready),
+    ];
+    assert!(!drafts.is_empty() && !ready.is_empty() && !issues.is_empty());
+    assert!(![&not_drafts, &not_ready, &pulls].contains(&&all));
+    for (query, expected) in cases {
+        // When the query runs through REST
+        let found = titles(query).await;
+
+        // Then the last is:public or is:private and the last is:locked or is:unlocked win and
+        // their negations are ignored, -is:draft beats is:draft, which beats draft:, and
+        // draft: values add up less the negated ones, which apply alone when no value is left,
+        // as live searches of octocat/Hello-World gave
+        assert_eq!(found, *expected, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn rest_search_refuses_bad_qualifier_values_as_github_does() {
     // Given the search records
     let server = server().await;
