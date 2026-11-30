@@ -92,13 +92,12 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(invalid("invalid", Some(message), LIMIT_DOCS));
     }
     let found = run(tx, ctx.git(), ctx.actor(), &q);
-    let served = &found[..found.len().min(RESULTS)];
-    let start = ((page - 1) * per_page).min(served.len());
-    let end = start.saturating_add(per_page).min(served.len());
+    let start = ((page - 1) * per_page).min(found.len());
+    let end = start.saturating_add(per_page).min(found.len());
     let text_match = ctx
         .header("accept")
         .is_some_and(|a| a.contains("text-match"));
-    let items = served[start..end]
+    let items = found[start..end]
         .iter()
         .map(|i| item(tx, urls, i, &q, text_match))
         .collect::<Result<_, _>>()?;
@@ -114,7 +113,8 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         search_type,
         lexical_fallback_reason: fallback,
     })?;
-    match ctx.link_header(page, served.len().div_ceil(per_page).max(1)) {
+    let served = found.len().min(RESULTS);
+    match ctx.link_header(page, served.div_ceil(per_page).max(1)) {
         Some(link) => reply.header(LINK, &link),
         None => Ok(reply),
     }

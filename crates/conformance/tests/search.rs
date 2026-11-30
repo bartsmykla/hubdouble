@@ -635,6 +635,55 @@ async fn rest_search_refuses_a_missing_long_or_overloaded_query_and_a_page_past_
 }
 
 #[tokio::test]
+async fn a_page_that_starts_before_the_thousandth_result_is_served_in_full() {
+    // Given 1100 issues that match one word
+    let server = server().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            for number in 100..1200 {
+                let item = Item {
+                    repo: PUBLIC,
+                    number,
+                    title: "Bulk item",
+                    body: "",
+                    author: fixture::ALICE_ID,
+                    closed: false,
+                    labels: &[],
+                    branches: None,
+                    draft: false,
+                    merged: false,
+                };
+                insert(tx, number, &item)?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the bulk issues: {e:?}"));
+
+    // When page 34 of 30 is read, which starts at result 991
+    let answer = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=bulk+repo:acme/public&per_page=30&page=34",
+        "application/vnd.github+json",
+    )
+    .await;
+
+    // Then it holds all 30 items, as live GitHub served page 34 of 30 of cli/cli issues, and the
+    // last page is still the one that holds the thousandth result
+    assert_eq!(answer.status, StatusCode::OK);
+    let found = answer.json();
+    assert_eq!(found["total_count"], 1100);
+    assert_eq!(found["items"].as_array().map(Vec::len), Some(30));
+    assert!(
+        !answer.header("link").contains("rel=\"next\""),
+        "{answer:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_search_of_only_unknown_or_hidden_repositories_and_users_is_refused() {
     // Given the search records, where dave cannot read acme/private
     let server = server().await;
