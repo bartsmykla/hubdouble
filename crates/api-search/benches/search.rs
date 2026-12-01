@@ -251,6 +251,27 @@ fn rest_search(c: &mut Criterion, name: &str, query: &str, headers: &HeaderMap, 
     });
 }
 
+fn qualifier_searches(c: &mut Criterion, items: &World) {
+    let qualifiers: Vec<String> = (0..10_000)
+        .map(|i| format!("comments:>={i} head:h{i}"))
+        .collect();
+    graphql_search(
+        c,
+        "search with 20000 qualifiers",
+        &format!("repo:acme/repo {}", qualifiers.join(" ")),
+        items,
+    );
+    let ranges: Vec<String> = (0..2_000)
+        .map(|i| format!("comments:{i}..1_000_000 created:2011-05-09T19:00:00.123+01:00..*"))
+        .collect();
+    graphql_search(
+        c,
+        "search 1 item with 4000 count and date ranges",
+        &format!("repo:acme/repo {}", ranges.join(" ")),
+        &world(None, 1),
+    );
+}
+
 fn bench(c: &mut Criterion) {
     let items = world(None, 1000);
     graphql_search(
@@ -259,15 +280,7 @@ fn bench(c: &mut Criterion) {
         "repo:acme/repo is:pr head:prompts/proposal- sort:updated-desc",
         &items,
     );
-    let qualifiers: Vec<String> = (0..10_000)
-        .map(|i| format!("comments:>={i} head:h{i}"))
-        .collect();
-    graphql_search(
-        c,
-        "search with 20000 qualifiers",
-        &format!("repo:acme/repo {}", qualifiers.join(" ")),
-        &items,
-    );
+    qualifier_searches(c, &items);
     rest_search(
         c,
         "GET /search/issues proposals of 1000 items",

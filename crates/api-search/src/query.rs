@@ -244,19 +244,19 @@ pub(crate) enum Refusal<'q> {
 enum Tok<'q> {
     Open,
     Close,
-    Word(&'q str, usize),
+    Word(&'q str, usize, usize),
     Text(&'q str, usize),
 }
 
 fn toks(text: &str) -> (Vec<Tok<'_>>, (usize, usize)) {
     let mut out = Vec::new();
     let mut parens = (0, 0);
-    for token in tokens(text) {
+    for (at, token) in tokens(text).enumerate() {
         let first = out.len();
         if token.starts_with('(') && token.contains(':') {
             push_toks(token, Tok::Text, &mut out);
         } else {
-            push_toks(token, Tok::Word, &mut out);
+            push_toks(token, |word, parens| Tok::Word(word, parens, at), &mut out);
         }
         if out[first..]
             .iter()
@@ -269,7 +269,7 @@ fn toks(text: &str) -> (Vec<Tok<'_>>, (usize, usize)) {
     (out, parens)
 }
 
-fn push_toks<'q>(token: &'q str, word: fn(&'q str, usize) -> Tok<'q>, out: &mut Vec<Tok<'q>>) {
+fn push_toks<'q>(token: &'q str, word: impl Fn(&'q str, usize) -> Tok<'q>, out: &mut Vec<Tok<'q>>) {
     let mut rest = token;
     while let Some(inner) = rest.strip_prefix('(') {
         out.push(Tok::Open);
@@ -1247,7 +1247,7 @@ fn person(key: &str) -> Option<Person> {
 enum Parsed<'q> {
     Filter(Filter<'q>),
     Positive(Filter<'q>),
-    Scope,
+    In(Scope),
     Sort(SortKey, bool),
     Ignored,
 }
@@ -1255,6 +1255,7 @@ enum Parsed<'q> {
 struct Parser<'q> {
     q: Query<'q>,
     toks: Vec<Tok<'q>>,
+    read: Vec<Option<Parsed<'q>>>,
     at: usize,
     scoped: bool,
     slots: Slots,
@@ -1407,6 +1408,7 @@ impl<'q> Parser<'q> {
                 text_chars: 0,
             },
             toks: Vec::new(),
+            read: Vec::new(),
             at: 0,
             scoped: false,
             slots: Slots::default(),
@@ -1444,7 +1446,7 @@ impl<'q> Parser<'q> {
                     self.at += 1;
                     break;
                 }
-                Tok::Word("AND" | "OR", parens) => {
+                Tok::Word("AND" | "OR", parens, _) => {
                     self.at += 1;
                     self.parens(parens);
                 }
@@ -1476,7 +1478,7 @@ impl<'q> Parser<'q> {
 
     fn or_next(&self) -> Option<usize> {
         match self.toks.get(self.at) {
-            Some(&Tok::Word("OR", parens))
+            Some(&Tok::Word("OR", parens, _))
                 if matches!(
                     self.toks.get(self.at + 1),
                     Some(Tok::Open | Tok::Word(..) | Tok::Text(..))
@@ -1497,12 +1499,12 @@ impl<'q> Parser<'q> {
                 Some(Tok::Open | Tok::Word(..) | Tok::Text(..))
             );
             return match tok {
-                Tok::Word("NOT", parens) if follows => {
+                Tok::Word("NOT", parens, _) if follows => {
                     self.parens(parens);
                     not = !not;
                     continue;
                 }
-                Tok::Word("AND" | "OR" | "NOT", parens) => {
+                Tok::Word("AND" | "OR" | "NOT", parens, _) => {
                     self.parens(parens);
                     None
                 }
@@ -1520,18 +1522,21 @@ impl<'q> Parser<'q> {
                         group
                     })
                 }
-                Tok::Word(word, parens) => self.leaf(word, parens, not),
+                Tok::Word(word, parens, at) => self.leaf(word, parens, at, not),
                 Tok::Text(word, parens) => self.text_term(word, parens, not),
             };
         }
     }
 
-    fn leaf(&mut self, token: &'q str, parens: usize, not: bool) -> Option<Node<'q>> {
+    fn leaf(&mut self, token: &'q str, parens: usize, at: usize, not: bool) -> Option<Node<'q>> {
         let (dash, bare) = negation(token);
         let negated = dash != not;
-        let parsed = bare
-            .split_once(':')
-            .and_then(|(key, value)| self.q.qualifier(key, unquote(value), negated));
+        let parsed = match self.read.get_mut(at) {
+            Some(read) if parens == 0 && !not => read.take(),
+            _ => bare
+                .split_once(':')
+                .and_then(|(key, value)| Query::qualifier(key, unquote(value), negated)),
+        };
         match parsed {
             Some(parsed) => {
                 self.parens(parens);
@@ -1561,8 +1566,14 @@ impl<'q> Parser<'q> {
                 negated: false,
                 filter,
             }),
-            Parsed::Scope => {
-                self.scoped = true;
+            Parsed::In(named) => {
+                self.q.in_named = true;
+                if named != Scope::default() {
+                    self.scoped = true;
+                    self.q.scope.title |= named.title;
+                    self.q.scope.body |= named.body;
+                    self.q.scope.comments |= named.comments;
+                }
                 None
             }
             Parsed::Sort(key, ascending) => {
@@ -1579,7 +1590,7 @@ impl<'q> Parser<'q> {
             return false;
         };
         let value = unquote(value);
-        let parsed = match self.q.qualifier(key, value, negated) {
+        let parsed = match Query::qualifier(key, value, negated) {
             Some(parsed) => parsed,
             None => match key.to_ascii_lowercase().as_str() {
                 "draft" => Parsed::Filter(Filter::Draft(false)),
@@ -1663,36 +1674,35 @@ impl<'q> Query<'q> {
     /// where it stands, unless it only sets the scope or the order or is ignored. A word
     /// that starts with a parenthesis is text, also when it holds a qualifier. A scope,
     /// order or ignored qualifier, an empty group and an empty quoted text are no operand.
-    /// The search finds
-    /// nothing when an operator lacks a word on a side, or when the first word that is no
-    /// qualifier starts with an empty quoted text and another such word follows, as REST
-    /// `search/issues` does.
+    /// The search finds nothing when an operator lacks a word on a side, or when the first
+    /// word that is no qualifier starts with an empty quoted text and another such word
+    /// follows, as REST `search/issues` does.
     pub(crate) fn parse(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         (parser.toks, parser.text) = toks(text);
-        let words: Vec<&str> = tokens(text)
-            .filter(|token| {
-                !matches!(
-                    parser.q.read_qualifier(token),
-                    Some(Parsed::Scope | Parsed::Sort(..) | Parsed::Ignored)
-                )
-            })
-            .collect();
-        let texts: Vec<&str> = words
-            .iter()
-            .copied()
-            .filter(|token| parser.q.read_qualifier(token).is_none())
-            .collect();
+        let (mut words, mut texts) = (Vec::new(), Vec::new());
+        for token in tokens(text) {
+            let read = Query::read_qualifier(token);
+            match &read {
+                Some(Parsed::In(_) | Parsed::Sort(..) | Parsed::Ignored) => {}
+                Some(_) => words.push(token),
+                None => {
+                    words.push(token);
+                    texts.push(token);
+                }
+            }
+            parser.read.push(read);
+        }
         if !operators_join_words(&words) || empty_quote_leads(&texts) {
             parser.q.groups.push(Node::Any(Vec::new()));
         }
         parser.finish()
     }
 
-    fn read_qualifier(&mut self, token: &'q str) -> Option<Parsed<'q>> {
+    fn read_qualifier(token: &'q str) -> Option<Parsed<'q>> {
         let (negated, bare) = negation(token);
         bare.split_once(':')
-            .and_then(|(key, value)| self.qualifier(key, unquote(value), negated))
+            .and_then(|(key, value)| Self::qualifier(key, unquote(value), negated))
     }
 
     /// The query as REST `search/issues` reads it. A word that is a known qualifier, and does
@@ -1722,9 +1732,9 @@ impl<'q> Query<'q> {
             .map(|w| w.chars().count())
             .collect();
         let text_chars = words.iter().sum::<usize>() + words.len().saturating_sub(1);
-        for token in left {
+        for (at, token) in left.into_iter().enumerate() {
             if is_operator(token) {
-                parser.toks.push(Tok::Word(token, 0));
+                parser.toks.push(Tok::Word(token, 0, at));
             } else {
                 push_toks(token, Tok::Text, &mut parser.toks);
             }
@@ -1801,27 +1811,26 @@ impl<'q> Query<'q> {
         }
     }
 
-    fn scope_in(&mut self, value: &str) -> Parsed<'q> {
-        self.in_named |= list(value).next().is_some();
-        let mut named = false;
+    fn scope_in(value: &str) -> Parsed<'q> {
+        let mut named = Scope::default();
+        let mut listed = false;
         for field in list(value) {
-            let flag = match field.to_ascii_lowercase().as_str() {
-                "title" => &mut self.scope.title,
-                "body" => &mut self.scope.body,
-                "comments" | "comment" => &mut self.scope.comments,
-                _ => continue,
-            };
-            *flag = true;
-            named = true;
+            listed = true;
+            match field.to_ascii_lowercase().as_str() {
+                "title" => named.title = true,
+                "body" => named.body = true,
+                "comments" | "comment" => named.comments = true,
+                _ => {}
+            }
         }
-        if named {
-            Parsed::Scope
+        if listed {
+            Parsed::In(named)
         } else {
             Parsed::Ignored
         }
     }
 
-    fn qualifier(&mut self, key: &str, value: &'q str, negated: bool) -> Option<Parsed<'q>> {
+    fn qualifier(key: &str, value: &'q str, negated: bool) -> Option<Parsed<'q>> {
         let key = key.to_ascii_lowercase();
         if let Some(role) = person(&key) {
             return Some(Parsed::Filter(Filter::Person(role, value)));
@@ -1897,7 +1906,7 @@ impl<'q> Query<'q> {
                 _ => return None,
             },
             "in" if negated => return Some(Parsed::Ignored),
-            "in" => return Some(self.scope_in(value)),
+            "in" => return Some(Self::scope_in(value)),
             "sort" => {
                 return Some(match sort_key(value) {
                     Some((key, ascending)) => Parsed::Sort(key, ascending),
@@ -2456,6 +2465,28 @@ mod tests {
         assert_eq!(grouped.terms, ["x"]);
         assert_eq!(grouped.filters(), [(false, &Filter::Label(vec!["x"]))]);
         assert_eq!(negated.terms, ["x"]);
+    }
+
+    #[test]
+    fn not_before_a_qualifier_reads_as_a_dash() {
+        for qualifier in [
+            "is:open",
+            "is:draft",
+            "is:merged",
+            "type:pr",
+            "no:label",
+            "label:bug",
+            "comments:>1",
+        ] {
+            // Given a word and a qualifier that is an operand, after NOT and after a dash
+            let (not, dash) = (format!("x NOT {qualifier}"), format!("x -{qualifier}"));
+
+            // When each is parsed
+            let (not, dash) = (Query::parse(&not), Query::parse(&dash));
+
+            // Then both read the same, as GraphQL search reads NOT before a qualifier as a dash
+            assert_eq!(not, dash, "{qualifier}");
+        }
     }
 
     #[test]
