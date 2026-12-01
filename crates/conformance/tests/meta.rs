@@ -19,6 +19,8 @@ fn text(answer: &Answer) -> &str {
     std::str::from_utf8(&answer.body).unwrap_or_else(|e| panic!("the body is not text: {e}"))
 }
 
+const LIVE_ROOT: &str = r#"{"current_user_url":"https://api.github.com/user","current_user_authorizations_html_url":"https://github.com/settings/connections/applications{/client_id}","authorizations_url":"https://api.github.com/authorizations","code_search_url":"https://api.github.com/search/code?q={query}{&page,per_page,sort,order}","commit_search_url":"https://api.github.com/search/commits?q={query}{&page,per_page,sort,order}","emails_url":"https://api.github.com/user/emails","emojis_url":"https://api.github.com/emojis","events_url":"https://api.github.com/events","feeds_url":"https://api.github.com/feeds","followers_url":"https://api.github.com/user/followers","following_url":"https://api.github.com/user/following{/target}","gists_url":"https://api.github.com/gists{/gist_id}","hub_url":"https://api.github.com/hub","issue_search_url":"https://api.github.com/search/issues?q={query}{&page,per_page,sort,order}","issues_url":"https://api.github.com/issues","keys_url":"https://api.github.com/user/keys","label_search_url":"https://api.github.com/search/labels?q={query}&repository_id={repository_id}{&page,per_page}","notifications_url":"https://api.github.com/notifications","organization_url":"https://api.github.com/orgs/{org}","organization_repositories_url":"https://api.github.com/orgs/{org}/repos{?type,page,per_page,sort}","organization_teams_url":"https://api.github.com/orgs/{org}/teams","public_gists_url":"https://api.github.com/gists/public","rate_limit_url":"https://api.github.com/rate_limit","repository_url":"https://api.github.com/repos/{owner}/{repo}","repository_search_url":"https://api.github.com/search/repositories?q={query}{&page,per_page,sort,order}","current_user_repositories_url":"https://api.github.com/user/repos{?type,page,per_page,sort}","starred_url":"https://api.github.com/user/starred{/owner}{/repo}","starred_gists_url":"https://api.github.com/gists/starred","topic_search_url":"https://api.github.com/search/topics?q={query}{&page,per_page}","user_url":"https://api.github.com/users/{user}","user_organizations_url":"https://api.github.com/user/orgs","user_repositories_url":"https://api.github.com/users/{user}/repos{?type,page,per_page,sort}","user_search_url":"https://api.github.com/search/users?q={query}{&page,per_page,sort,order}"}"#;
+
 #[tokio::test]
 async fn the_root_links_to_the_api_on_the_base_the_request_came_in_on() {
     // Given an anonymous client on the plain base and one on the enterprise base
@@ -32,25 +34,15 @@ async fn the_root_links_to_the_api_on_the_base_the_request_came_in_on() {
 
     // Then the links are GitHub's templates on that base, and the first of them answers
     let base = plain.base().trim_end_matches('/');
-    assert_eq!(root["rate_limit_url"], format!("{base}/rate_limit"));
-    assert_eq!(
-        root["repository_url"],
-        format!("{base}/repos/{{owner}}/{{repo}}")
-    );
-    assert_eq!(
-        root["issue_search_url"],
-        format!("{base}/search/issues?q={{query}}{{&page,per_page,sort,order}}")
-    );
-    assert_eq!(
-        root["following_url"],
-        format!("{base}/user/following{{/target}}")
-    );
+    let live_on = |api: &str| -> Value {
+        let moved = LIVE_ROOT
+            .replace("https://api.github.com", api)
+            .replace("https://github.com", base);
+        serde_json::from_str(&moved).unwrap()
+    };
+    assert_eq!(root, live_on(base));
     assert_eq!(root.as_object().unwrap().len(), 33);
-    assert_eq!(prefixed["emojis_url"], format!("{base}/api/v3/emojis"));
-    let html = root["current_user_authorizations_html_url"]
-        .as_str()
-        .unwrap();
-    assert!(html.ends_with("/settings/connections/applications{/client_id}"));
+    assert_eq!(prefixed, live_on(&format!("{base}/api/v3")));
     let emojis = root["emojis_url"].as_str().unwrap();
     let path = emojis.strip_prefix(plain.base()).unwrap();
     assert_eq!(plain.get(path).await.status, StatusCode::OK);
@@ -141,4 +133,56 @@ async fn the_zen_is_plain_text_and_the_octocat_says_it_or_the_words_it_is_given(
     assert_eq!(hello.header("content-type"), "application/octocat-stream");
     assert!(text(&hello).contains("   | Hello there |\n"));
     assert!(text(&hello).contains("   |_   _________|\n"));
+}
+
+#[tokio::test]
+async fn the_octocat_says_only_plain_words_and_a_saying_for_anything_else() {
+    // Given an anonymous client, the saying of the paused clock, and words as live GitHub took
+    // or refused them on 2026-12-01
+    let server = start().await;
+    let client = GoGithub::new(&server);
+    let zen = client.get("zen").await;
+    let saying = text(&zen).to_owned();
+    let spoken = [
+        ("a-b", "a-b"),
+        ("a_b", "a_b"),
+        ("a%2Cb", "a,b"),
+        ("a%2Fb", "a/b"),
+        ("a1", "a1"),
+        ("%20%20a%20", "  a "),
+    ];
+    let refused = [
+        "one%0Atwo",
+        "%F0%9F%98%80",
+        "caf%C3%A9",
+        "a%09b",
+        "a%7Cb",
+        "a.",
+        "a%27b",
+        "a%3F",
+        "a%2Bb",
+        "%20",
+        "",
+    ];
+
+    // When the octocat is asked to say each of them
+    let mut bubbles = Vec::new();
+    for (sent, words) in spoken {
+        let answer = client.get(&format!("octocat?s={sent}")).await;
+        bubbles.push((sent, words.to_owned(), answer));
+    }
+    for sent in refused {
+        let answer = client.get(&format!("octocat?s={sent}")).await;
+        bubbles.push((sent, saying.clone(), answer));
+    }
+
+    // Then it says the plain words as they are, and the saying in place of the others
+    for (sent, words, answer) in bubbles {
+        assert_eq!(answer.status, StatusCode::OK, "{sent}");
+        assert!(
+            text(&answer).contains(&format!("   | {words} |\n")),
+            "{sent}: {}",
+            text(&answer)
+        );
+    }
 }

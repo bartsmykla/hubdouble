@@ -54,9 +54,16 @@ pub(crate) fn octocat(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let words = ctx
         .query()
         .get("s")
-        .filter(|s| !s.is_empty())
+        .filter(|s| speakable(s))
         .unwrap_or_else(|| saying(ctx.now()));
     Ok(Reply::raw(OCTOCAT, draw(words)))
+}
+
+pub(crate) fn speakable(words: &str) -> bool {
+    words
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b',' | b'/'))
+        && words.bytes().any(|b| b != b' ')
 }
 
 pub(crate) fn draw(words: &str) -> String {
