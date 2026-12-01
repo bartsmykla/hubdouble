@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_admin::ruleset_repository;
-use hubdouble_auth::Actor;
+use hubdouble_auth::{Actor, Target, authorize};
 use hubdouble_git::{Git, GitError, ObjectId};
 use hubdouble_hooks::emit;
 use hubdouble_model::{
-    ApiError, Conclusion, Environment, Event, FieldError, Repo, RunStatus, StatusState, Timestamp,
-    node_id,
+    ApiError, Conclusion, Environment, Event, FieldError, Grant, Repo, Requirement, RunStatus,
+    Scope, StatusState, Timestamp, TokenKind, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
@@ -22,6 +22,12 @@ use crate::view::{View, webhook_form};
 const CREATE_DOCS: &str =
     "https://docs.github.com/rest/deployments/deployments#create-a-deployment";
 const MAX_ENVIRONMENT_NAME: usize = 255;
+const WRITE_WORKFLOWS: Requirement = Requirement {
+    any_of: &[Grant::write("workflows")],
+    all_of: &[],
+    scope: Scope::Repo,
+    scopes: &["workflow"],
+};
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Author {
     pub(crate) account: i64,
@@ -43,9 +49,11 @@ pub(crate) fn author(ctx: &Ctx<'_>) -> Result<Author, ApiError> {
 }
 
 pub(crate) fn same_name(a: &str, b: &str) -> bool {
-    a.chars()
-        .flat_map(char::to_lowercase)
-        .eq(b.chars().flat_map(char::to_lowercase))
+    a.eq_ignore_ascii_case(b)
+}
+
+fn valid_environment(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= MAX_ENVIRONMENT_NAME
 }
 pub(crate) fn ensure_environment(
     tx: &mut TxMut<'_>,
@@ -56,7 +64,7 @@ pub(crate) fn ensure_environment(
     if let Some(found) = tx.table::<Environments>().by_name(repo_id, name) {
         return Ok(found.clone());
     }
-    if name.is_empty() || name.chars().count() > MAX_ENVIRONMENT_NAME {
+    if !valid_environment(name) {
         return Err(ApiError::unprocessable("Invalid environment name"));
     }
     let id = tx.next_id();
@@ -169,13 +177,7 @@ pub(crate) fn commit(tx: &Tx, git: &Git, repo: i64, reference: &str) -> Option<O
 pub(crate) fn no_ref(reference: &str) -> ApiError {
     ApiError::unprocessable(format!("No ref found for: {reference}"))
 }
-fn branch_behind_default(
-    tx: &Tx,
-    git: &Git,
-    repo: &Repo,
-    reference: &str,
-    head: ObjectId,
-) -> Option<String> {
+fn branch(tx: &Tx, git: &Git, repo: &Repo, reference: &str, head: ObjectId) -> Option<String> {
     let full = if reference.starts_with("refs/") {
         reference.to_owned()
     } else {
@@ -188,14 +190,75 @@ fn branch_behind_default(
         }
         format!("refs/heads/{reference}")
     };
-    let default = format!("refs/heads/{}", repo.default_branch);
-    if full == default || !full.starts_with("refs/heads/") {
-        return None;
-    }
     let tip = git.resolve_ref(tx, repo.id, &full).ok()?;
-    let default = git.resolve_ref(tx, repo.id, &default).ok()?;
-    let behind = tip == head && !git.is_ancestor(tx, repo.id, default, tip).ok()?;
-    behind.then_some(full)
+    (full.starts_with("refs/heads/") && tip == head).then_some(full)
+}
+
+fn workflows(tx: &Tx, git: &Git, repo: i64, commit: ObjectId) -> Option<ObjectId> {
+    git.expression(tx, repo, &format!("{commit}:.github/workflows"))
+        .ok()
+        .map(|tree| tree.id)
+}
+
+fn acts_for_an_app(actor: &Actor) -> bool {
+    match actor {
+        Actor::Installation { .. } => true,
+        Actor::User { token, .. } => token.kind != TokenKind::Personal && token.app_id.is_some(),
+        Actor::Anonymous | Actor::App { .. } => false,
+    }
+}
+
+struct Merge<'a> {
+    repo: &'a Arc<Repo>,
+    actor: &'a Actor,
+    sender: i64,
+    reference: &'a str,
+    head: ObjectId,
+}
+
+fn auto_merge(tx: &mut TxMut<'_>, git: &Git, merge: &Merge<'_>) -> Result<Option<Reply>, ApiError> {
+    let Merge {
+        repo,
+        actor,
+        sender,
+        reference,
+        head,
+    } = *merge;
+    let default = &repo.default_branch;
+    let source = format!("refs/heads/{default}");
+    let Ok(tip) = git.resolve_ref(tx, repo.id, &source) else {
+        return Ok(None);
+    };
+    if git.is_ancestor(tx, repo.id, tip, head)? {
+        return Ok(None);
+    }
+    let conflict =
+        |into: &str| ApiError::conflict(format!("Conflict merging {default} into {into}"));
+    let Some(full) = branch(tx, git, repo, reference, head) else {
+        return if git.mergeable(tx, repo.id, head, tip)? {
+            Ok(None)
+        } else {
+            Err(conflict(reference))
+        };
+    };
+    let name = full.strip_prefix("refs/heads/").unwrap_or(&full);
+    if governed(tx, repo, name) {
+        return Err(conflict(name));
+    }
+    let message = format!("Auto-merged {default} into {name} on deployment.");
+    let merged = match git.merge(tx, repo.id, sender, &full, &source, &message) {
+        Ok(merged) => merged.commit,
+        Err(GitError::Conflict { .. }) => return Err(conflict(name)),
+        Err(other) => return Err(other.into()),
+    };
+    if acts_for_an_app(actor)
+        && workflows(tx, git, repo.id, head) != workflows(tx, git, repo.id, merged)
+    {
+        authorize(tx, actor, &WRITE_WORKFLOWS, Target::Repo(repo))?;
+    }
+    Ok(Some(
+        Reply::json(&json!({ "message": message }))?.status(StatusCode::ACCEPTED),
+    ))
 }
 
 fn check_state(status: RunStatus, conclusion: Option<Conclusion>) -> &'static str {
@@ -220,19 +283,22 @@ fn contexts(tx: &Tx, repo: i64, sha: &str) -> Vec<(String, &'static str)> {
             (status.context.clone(), status.state.as_str()),
         );
     }
-    let mut checks: BTreeMap<&str, &'static str> = BTreeMap::new();
+    let mut checks: BTreeMap<String, (&str, &'static str)> = BTreeMap::new();
     for run in tx
         .table::<CheckRuns>()
         .in_repo(repo)
         .filter(|r| r.head_sha == sha)
     {
-        checks.insert(&run.name, check_state(run.status, run.conclusion));
+        checks.insert(
+            run.name.to_lowercase(),
+            (&run.name, check_state(run.status, run.conclusion)),
+        );
     }
     statuses
         .into_values()
         .chain(
             checks
-                .into_iter()
+                .into_values()
                 .map(|(name, state)| (name.to_owned(), state)),
         )
         .collect()
@@ -319,30 +385,29 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter(|r| !r.is_empty())
         .ok_or_else(|| ApiError::unprocessable("Invalid request.\n\n\"ref\" wasn't supplied."))?;
     let payload = stored_payload(body.payload)?;
+    if body
+        .environment
+        .as_deref()
+        .is_some_and(|name| !name.is_empty() && !valid_environment(name))
+    {
+        return Err(ApiError::unprocessable("Invalid environment name"));
+    }
     let repo = ctx.repo()?.clone();
+    let actor = ctx.actor().clone();
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;
     let head = commit(tx, git, repo.id, &reference).ok_or_else(|| no_ref(&reference))?;
-    if body.auto_merge.unwrap_or(true)
-        && let Some(full) = branch_behind_default(tx, git, &repo, &reference, head)
-    {
-        let default = &repo.default_branch;
-        let branch = full.strip_prefix("refs/heads/").unwrap_or(&full);
-        if governed(tx, &repo, branch) {
-            return Err(ApiError::conflict("Repository rule violations found"));
-        }
-        let message = format!("Merge {default} into {branch}");
-        let source = format!("refs/heads/{default}");
-        return match git.merge(tx, repo.id, author.account, &full, &source, &message) {
-            Ok(_) => Ok(Reply::json(&json!({
-                "message": format!("Auto-merged {default} into {branch} on deployment."),
-            }))?
-            .status(StatusCode::ACCEPTED)),
-            Err(GitError::Conflict { .. }) => Err(ApiError::conflict(format!(
-                "Conflict merging {default} into {branch}"
-            ))),
-            Err(other) => Err(other.into()),
+    if body.auto_merge.unwrap_or(true) {
+        let merge = Merge {
+            repo: &repo,
+            actor: &actor,
+            sender: author.account,
+            reference: &reference,
+            head,
         };
+        if let Some(merged) = auto_merge(tx, git, &merge)? {
+            return Ok(merged);
+        }
     }
     let sha = head.to_string();
     if body

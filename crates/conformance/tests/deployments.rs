@@ -281,7 +281,7 @@ async fn a_deployment_needs_a_ref_that_the_repository_has() {
     let server = start(vec![]).await;
     let client = app_client(&server);
 
-    // When a deployment names no ref, a ref the repository lacks, or a payload that is neither an object nor a string
+    // When a deployment names no ref, a ref the repository lacks, a payload that is neither an object nor a string, or an environment name of 256 characters
     let missing = client.post(DEPLOYMENTS, &json!({"task": "deploy"})).await;
     let unknown = client.post(DEPLOYMENTS, &json!({"ref": "no-such"})).await;
     let array_payload = client
@@ -290,6 +290,12 @@ async fn a_deployment_needs_a_ref_that_the_repository_has() {
     let null_payload = client
         .post(DEPLOYMENTS, &json!({"ref": "main", "payload": null}))
         .await;
+    let long_name = client
+        .post(
+            DEPLOYMENTS,
+            &json!({"ref": "main", "environment": "e".repeat(256)}),
+        )
+        .await;
     let listed = checked(&client.get(DEPLOYMENTS).await, 200);
 
     // Then each is refused and nothing is stored
@@ -297,6 +303,7 @@ async fn a_deployment_needs_a_ref_that_the_repository_has() {
     assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(array_payload.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(null_payload.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(long_name.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(listed, json!([]));
 }
 
@@ -314,6 +321,12 @@ async fn a_branch_behind_the_default_branch_is_merged_before_it_deploys() {
     let merged = client.post(DEPLOYMENTS, &json!({"ref": "feature"})).await;
     let tip = sha(&server, "feature");
     let after = deploy(&client, &json!({"ref": "feature"})).await;
+    let commit = checked(
+        &client
+            .get(&format!("repos/acme/public/commits/{tip}"))
+            .await,
+        200,
+    );
 
     // Then the first deploys the branch as it was, the second merges main and creates no deployment, and the third deploys the merge
     assert_eq!(unmerged["sha"], behind);
@@ -321,6 +334,11 @@ async fn a_branch_behind_the_default_branch_is_merged_before_it_deploys() {
     assert!(merged.json()["message"].is_string());
     assert_ne!(tip, behind);
     assert_eq!(after["sha"], tip);
+
+    // And the merge commit is the deployer's, with GitHub's message for it, which the answer repeats
+    assert_eq!(commit["commit"]["message"], merged.json()["message"]);
+    assert_eq!(commit["parents"].as_array().map(Vec::len), Some(2));
+    assert_eq!(commit["commit"]["committer"]["name"], "GitHub");
     assert_eq!(
         checked(&client.get(DEPLOYMENTS).await, 200)
             .as_array()
@@ -337,11 +355,13 @@ async fn a_branch_that_conflicts_with_the_default_branch_is_not_deployed() {
     push_to_main(&server, "src/feature.txt", "another feature\n");
     let before = sha(&server, "feature");
 
-    // When feature is deployed with the default merge
+    // When feature is deployed with the default merge, by its name and by its SHA
     let answer = client.post(DEPLOYMENTS, &json!({"ref": "feature"})).await;
+    let by_sha = client.post(DEPLOYMENTS, &json!({"ref": before})).await;
 
-    // Then GitHub answers 409, the branch stays and no deployment exists
+    // Then GitHub answers 409 for both, the branch stays and no deployment exists
     assert_eq!(answer.status, StatusCode::CONFLICT);
+    assert_eq!(by_sha.status, StatusCode::CONFLICT);
     assert_eq!(sha(&server, "feature"), before);
     assert_eq!(checked(&client.get(DEPLOYMENTS).await, 200), json!([]));
 }
@@ -1099,4 +1119,26 @@ async fn a_text_payload_stays_text_in_the_answer_and_the_webhooks() {
         .map(|d| d.json()["deployment"]["payload"].clone())
         .collect();
     assert_eq!(payloads, [json!("hello"), json!("hello")]);
+}
+
+#[tokio::test]
+async fn an_app_without_the_workflows_permission_merges_no_workflow_change() {
+    // Given main with a new workflow file that feature lacks, and an installation without the workflows permission
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    push_to_main(&server, ".github/workflows/ci.yml", "on: push\n");
+    let before = sha(&server, "feature");
+
+    // When the installation deploys feature with the default merge, and then alice does
+    let by_app = client.post(DEPLOYMENTS, &json!({"ref": "feature"})).await;
+    let kept = sha(&server, "feature");
+    let by_user = alice.post(DEPLOYMENTS, &json!({"ref": "feature"})).await;
+
+    // Then the App is refused and the branch stays, and the user's merge is made
+    assert_eq!(by_app.status, StatusCode::FORBIDDEN);
+    assert_ne!(by_app.header("x-accepted-github-permissions"), "");
+    assert_eq!(kept, before);
+    assert_eq!(by_user.status, StatusCode::ACCEPTED);
+    assert_ne!(sha(&server, "feature"), before);
 }
