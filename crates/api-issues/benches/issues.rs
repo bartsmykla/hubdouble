@@ -294,6 +294,37 @@ fn pull_label_edit(c: &mut Criterion) {
             black_box(call(Method::PATCH, "/repos/alice/public/issues/1", body))
         });
     });
+    let new_issue = Bytes::from(r#"{"title":"listed"}"#);
+    for _ in 0..100 {
+        call(Method::POST, "/repos/alice/public/issues", &new_issue);
+    }
+    let everything = Query::parse("filter=all&per_page=100");
+    let route = rest.route(&Method::GET, "/issues").unwrap();
+    let handler = route.entry.unwrap().handler;
+    let none = Bytes::new();
+    c.bench_function("issues_list_100_across_repositories", |b| {
+        b.iter(|| {
+            store
+                .view(|tx| {
+                    black_box(handler(&mut Ctx::new(Parts {
+                        operation_id: route.operation_id,
+                        path: "/issues",
+                        params: &route.params,
+                        query: &everything,
+                        headers: &headers,
+                        body: &none,
+                        actor: &actor,
+                        repo: None,
+                        git: &git,
+                        read_jobs: &ReadJobs::default(),
+                        access: Access::Read(tx),
+                        clock: &clock,
+                        urls: &urls,
+                    })))
+                })
+                .unwrap()
+        });
+    });
 }
 
 fn closed_by_one_body(c: &mut Criterion) {

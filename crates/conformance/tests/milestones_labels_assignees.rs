@@ -6,7 +6,7 @@ use hubdouble_model::{Clock, Token, TokenKind};
 use hubdouble_store::Tokens;
 use hubdouble_testkit::fixture::{
     ALICE, ALICE_TOKEN, APP_PUBLIC_KEY, BOB, BOB_TOKEN, CAROL, CAROL_TOKEN, ORG, PUBLIC_REPO_ID,
-    SSO_ORG, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
+    SSO_ORG, SSO_ORG_ID, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
 };
 use hubdouble_testkit::validate::webhook_payload;
 use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer};
@@ -20,6 +20,7 @@ const REPO: &str = "repos/acme/public";
 const PRIVATE: &str = "repos/acme/private";
 const OWN: &str = "repos/alice/own";
 const TEAM_REPO_ID: i64 = 3004;
+const GUARDED_REPO_ID: i64 = 3005;
 const TEAM: &str = "repos/acme/team";
 
 async fn start() -> TestServer {
@@ -32,6 +33,11 @@ async fn start() -> TestServer {
                       "visibility": "public", "has_issues": true,
                       "files": {"README.md": "# own\n"},
                       "collaborators": [{"login": CAROL, "permission": "triage"}]}),
+        )
+        .entry(
+            json!({"kind": "repository", "id": GUARDED_REPO_ID, "owner": SSO_ORG,
+                      "name": "guarded", "visibility": "private", "has_issues": true,
+                      "files": {"README.md": "# guarded\n"}}),
         )
         .entry(
             json!({"kind": "repository", "id": TEAM_REPO_ID, "owner": ORG, "name": "team",
@@ -620,6 +626,14 @@ async fn assignees_are_listed_checked_added_and_removed() {
     let organization = alice.get(&format!("{TEAM}/assignees/{ORG}")).await;
     let on_issue = alice.get(&format!("{assignees}/{BOB}")).await;
     let author = alice.get(&format!("{REPO}/issues/1/assignees/{BOB}")).await;
+    made(
+        &bob,
+        &format!("{REPO}/issues/1/comments"),
+        &json!({"body": "mine"}),
+    )
+    .await;
+    let commenter = alice.get(&format!("{REPO}/issues/1/assignees/{BOB}")).await;
+    let elsewhere = alice.get(&format!("{REPO}/assignees/{BOB}")).await;
     let no_issue = alice
         .get(&format!("{TEAM}/issues/99/assignees/{ALICE}"))
         .await;
@@ -635,6 +649,8 @@ async fn assignees_are_listed_checked_added_and_removed() {
     assert_eq!(nobody.status, StatusCode::NOT_FOUND);
     assert_eq!(on_issue.status, StatusCode::NO_CONTENT);
     assert_eq!(author.status, StatusCode::NOT_FOUND);
+    assert_eq!(commenter.status, StatusCode::NO_CONTENT);
+    assert_eq!(elsewhere.status, StatusCode::NOT_FOUND);
     assert_eq!(no_issue.status, StatusCode::NOT_FOUND);
     assert_eq!(organization.status, StatusCode::NOT_FOUND);
 
@@ -877,6 +893,8 @@ async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outs
     let outsider = carol.get("orgs/acme/issues").await;
     let no_org = alice.get("orgs/nobody/issues").await;
     let without_sso = alice.get(&format!("orgs/{SSO_ORG}/issues")).await;
+    let partial = alice.get("issues?filter=all").await;
+    let whole = carol.get("issues?filter=all").await;
     let installation = client(&server, EVENTS_APP_TOKEN).get("issues").await;
 
     // Then the value is a validation error, the organization is hidden, and the
@@ -896,6 +914,12 @@ async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outs
     assert_eq!(no_org.status, StatusCode::NOT_FOUND);
     assert_eq!(without_sso.status, StatusCode::FORBIDDEN);
     assert!(without_sso.header("x-github-sso").starts_with("required"));
+    assert_eq!(partial.status, StatusCode::OK);
+    assert_eq!(
+        partial.header("x-github-sso"),
+        format!("partial-results; organizations={SSO_ORG_ID}")
+    );
+    assert_eq!(whole.header("x-github-sso"), "");
     assert_eq!(installation.status, StatusCode::FORBIDDEN);
 }
 

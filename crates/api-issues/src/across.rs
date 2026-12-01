@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use http::HeaderName;
 use hubdouble_api_pulls::{StateEvents, StateKind};
 use hubdouble_auth::{Actor, Target, authorize, repo_role};
 use hubdouble_model::{
@@ -94,8 +95,69 @@ fn me(ctx: &Ctx<'_>) -> Result<Arc<Account>, ApiError> {
     }
 }
 
-fn readable(tx: &Tx, actor: &Actor, repo: &Arc<Repo>) -> bool {
-    authorize(tx, actor, &ISSUES_READ, Target::Repo(repo)).is_ok()
+const SSO_HEADER: &str = "x-github-sso";
+
+/// The repositories whose issues the token may read, and the organizations whose
+/// repositories are left out only because the token has no SSO for them.
+fn readable<'r>(tx: &Tx, actor: &Actor, repos: &'r [Arc<Repo>]) -> (Vec<&'r Arc<Repo>>, Vec<i64>) {
+    let mut withheld: Vec<i64> = Vec::new();
+    let kept = repos
+        .iter()
+        .filter(
+            |repo| match authorize(tx, actor, &ISSUES_READ, Target::Repo(repo)) {
+                Ok(()) => true,
+                Err(refused) => {
+                    let sso = refused
+                        .headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case(SSO_HEADER));
+                    if sso && !withheld.contains(&repo.owner_id) {
+                        withheld.push(repo.owner_id);
+                    }
+                    false
+                }
+            },
+        )
+        .collect();
+    (kept, withheld)
+}
+
+fn repository(
+    tx: &Tx,
+    urls: &r::Urls,
+    user: &Account,
+    repo: &Repo,
+    counted: &mut Vec<(i64, i64, i64)>,
+) -> r::Repository {
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let known = counted
+        .iter()
+        .find(|(id, _, _)| *id == repo.id)
+        .map(|(_, open, forks)| (*open, *forks));
+    let (open, forks) = known.unwrap_or_else(|| {
+        let open = tx
+            .table::<Issues>()
+            .in_repo(repo.id)
+            .filter(|i| i.state == IssueState::Open)
+            .count();
+        let forks = tx
+            .table::<Repos>()
+            .iter()
+            .filter(|f| f.fork_of == Some(repo.id))
+            .count();
+        counted.push((repo.id, count(open), count(forks)));
+        (count(open), count(forks))
+    });
+    let owner = tx.table::<Accounts>().author(repo.owner_id);
+    let mut out = r::Repository::new(urls, repo, owner);
+    out.open_issues_count = open;
+    out.open_issues = open;
+    out.forks_count = forks;
+    out.forks = forks;
+    out.permissions = Some(r::RepoPermissions::of(
+        repo_role(tx, user.id, repo).unwrap_or(RepoRole::Read),
+    ));
+    out
 }
 
 fn is_org(tx: &Tx, account_id: i64) -> bool {
@@ -139,6 +201,7 @@ fn listed(
         .filter(|n| !n.is_empty())
         .collect();
     let tx = ctx.tx();
+    let (repos, withheld) = readable(tx, ctx.actor(), repos);
     let labels = tx.table::<Labels>();
     let comments = tx.table::<IssueComments>();
     let sort = q.get("sort").unwrap_or("created");
@@ -177,38 +240,24 @@ fn listed(
         rows.reverse();
     }
     let urls = ctx.urls();
-    let accounts = tx.table::<Accounts>();
-    ctx.page(&rows, |(_, repo, issue)| {
-        let mut repository = r::Repository::new(urls, repo, accounts.author(repo.owner_id));
-        let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
-        let open = tx
-            .table::<Issues>()
-            .in_repo(repo.id)
-            .filter(|i| i.state == IssueState::Open)
-            .count();
-        let forks = tx
-            .table::<Repos>()
-            .iter()
-            .filter(|f| f.fork_of == Some(repo.id))
-            .count();
-        repository.open_issues_count = count(open);
-        repository.open_issues = count(open);
-        repository.forks_count = count(forks);
-        repository.forks = count(forks);
-        repository.permissions = Some(r::RepoPermissions::of(
-            repo_role(tx, user.id, repo).unwrap_or(RepoRole::Read),
-        ));
-        Listed {
-            issue: issue_view(tx, urls, repo, &full_name(tx, repo), issue),
-            repository,
-        }
-    })
+    let mut counted = Vec::new();
+    let reply = ctx.page(&rows, |(_, repo, issue)| Listed {
+        issue: issue_view(tx, urls, repo, &full_name(tx, repo), issue),
+        repository: repository(tx, urls, user, repo, &mut counted),
+    })?;
+    if withheld.is_empty() {
+        return Ok(reply);
+    }
+    let ids: Vec<String> = withheld.iter().map(i64::to_string).collect();
+    reply.header(
+        HeaderName::from_static(SSO_HEADER),
+        &format!("partial-results; organizations={}", ids.join(",")),
+    )
 }
 
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
     let tx = ctx.tx();
-    let actor = ctx.actor();
     let (collab, orgs, owned) = (flag(ctx, "collab"), flag(ctx, "orgs"), flag(ctx, "owned"));
     let kept = |flag: Option<bool>| flag != Some(false);
     let repos: Vec<Arc<Repo>> = tx
@@ -223,7 +272,6 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
                 && (kept(orgs) || !is_org(tx, repo.owner_id))
                 && (kept(collab) || owns)
         })
-        .filter(|repo| readable(tx, actor, repo))
         .cloned()
         .collect();
     let pulls = flag(ctx, "pulls") != Some(false);
@@ -233,12 +281,10 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
     let tx = ctx.tx();
-    let actor = ctx.actor();
     let repos: Vec<Arc<Repo>> = tx
         .table::<Repos>()
         .iter()
         .filter(|repo| repo.owner_id == user.id || collaborates(repo, user.id))
-        .filter(|repo| readable(tx, actor, repo))
         .cloned()
         .collect();
     listed(ctx, &user, &repos, true, USER_DOCS)
@@ -268,7 +314,6 @@ pub(crate) fn list_for_org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .table::<Repos>()
         .children(org.id)
         .filter(|_| !typed)
-        .filter(|repo| readable(tx, actor, repo))
         .cloned()
         .collect();
     listed(ctx, &user, &repos, true, ORG_DOCS)
