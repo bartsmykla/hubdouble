@@ -10,7 +10,7 @@ use hubdouble_model::{
 };
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Handler, Registry, Reply};
-use hubdouble_store::{Accounts, Apps, Installations, Tokens, Tx, TxMut};
+use hubdouble_store::{Accounts, Apps, Counters, Installations, Tokens, Tx, TxMut};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -333,7 +333,9 @@ fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .permissions
         .entry("metadata".into())
         .or_insert(Access::Read);
+    let owner_seeded = token.owner_seeded && tx.table::<Counters>().is_seeded(installation.id);
     let like = Token {
+        owner_seeded,
         installation_id: Some(installation.id),
         repo_ids: narrowed.repo_ids,
         permissions: narrowed.permissions,

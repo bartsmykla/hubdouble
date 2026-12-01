@@ -29,6 +29,9 @@ fn setup() -> Builder {
             entry["client_id"] = json!(CLIENT_ID);
             entry["client_secret"] = json!(CLIENT_SECRET);
         }
+        if entry["kind"] == "app" || entry["kind"] == "installation" {
+            entry["permissions"]["members"] = json!("read");
+        }
     }
     let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
     for entry in seed {
@@ -579,4 +582,60 @@ async fn a_scope_outside_what_the_token_and_the_installation_hold_is_refused() {
 
     // Then GitHub refuses it
     assert_eq!(answer.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_scoped_token_stays_inside_its_installation_and_goes_with_it_on_reset() {
+    // Given alice's user access token, which a reset keeps as she is seeded, and an
+    // installation of the App on her own account that was made after the seed
+    let server = started().await;
+    let store = &server.server.services().store;
+    store
+        .update(|tx| {
+            let token = tx.table::<Tokens>().by_value(ALICE_ACCESS).cloned();
+            let token = token.unwrap_or_else(|| panic!("the token of alice"));
+            tx.table_mut::<Tokens>().replace(Token {
+                owner_seeded: true,
+                ..(*token).clone()
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("mark the token: {e:?}"));
+    let created = server
+        .admin(
+            Method::POST,
+            "installation",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::ALICE})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+
+    // When the App scopes the token to that installation
+    let answer = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ALICE}),
+    )
+    .await;
+    let scoped = ok(&answer)["token"].as_str().unwrap_or_default().to_owned();
+
+    // Then the scoped token reads an organization of another installation as a token of an
+    // App that is not installed there: a membership check redirects to the public members
+    let whole = GoGithub::new(&server).with_token(ALICE_ACCESS);
+    let narrow = GoGithub::new(&server).with_token(&scoped);
+    assert_eq!(
+        whole.get("orgs/acme/members/bob").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        narrow.get("orgs/acme/members/bob").await.status,
+        StatusCode::FOUND
+    );
+
+    // When the state is reset to the seed, which has no such installation
+    let reset = server.admin(Method::POST, "reset", None).await;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT);
+
+    // Then the scoped token went with its installation, and alice's own token stays
+    assert_eq!(check(&server, &scoped).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(check(&server, ALICE_ACCESS).await.status, StatusCode::OK);
 }
