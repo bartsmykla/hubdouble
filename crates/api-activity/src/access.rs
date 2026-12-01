@@ -1,12 +1,15 @@
 use std::sync::Arc;
 
+use http::HeaderName;
 use hubdouble_auth::{Actor, can_see, installation_covers, repo_role, require_sso};
 use hubdouble_model::{Access, Account, ApiError, IssueState, Repo, RepoRole, TokenKind};
 use hubdouble_render::{RepoPermissions, Repository, Urls};
-use hubdouble_rest::Ctx;
+use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, Apps, Issues, Repos, Tx};
 
 use crate::tables::Stars;
+
+const ACCEPTED_SCOPES: HeaderName = HeaderName::from_static("x-accepted-oauth-scopes");
 
 pub(crate) fn signed_in<'c>(ctx: &'c Ctx<'_>) -> Result<&'c Arc<Account>, ApiError> {
     match ctx.actor() {
@@ -79,13 +82,24 @@ pub(crate) fn classic_scope(ctx: &Ctx<'_>, accepted: &[&str]) -> Result<(), ApiE
     }
 }
 
+fn classic(ctx: &Ctx<'_>) -> bool {
+    matches!(ctx.actor(), Actor::User { token, .. } if token.kind == TokenKind::Personal)
+}
+
 pub(crate) fn absent(ctx: &Ctx<'_>, docs: &'static str, accepted: &[&str]) -> ApiError {
     let e = ApiError::not_found().with_docs(docs);
-    match ctx.actor() {
-        Actor::User { token, .. } if token.kind == TokenKind::Personal => {
-            e.with_header("X-Accepted-OAuth-Scopes", accepted.join(", "))
-        }
-        _ => e,
+    if classic(ctx) {
+        e.with_header("X-Accepted-OAuth-Scopes", accepted.join(", "))
+    } else {
+        e
+    }
+}
+
+pub(crate) fn scoped(ctx: &Ctx<'_>, reply: Reply, accepted: &[&str]) -> Result<Reply, ApiError> {
+    if classic(ctx) {
+        reply.header(ACCEPTED_SCOPES, &accepted.join(", "))
+    } else {
+        Ok(reply)
     }
 }
 
@@ -98,7 +112,7 @@ pub(crate) fn collaborators_only<'c>(
     let actor = ctx.actor();
     let hidden = || ApiError::not_found().with_docs(docs);
     if !can_see(tx, actor, repo) {
-        return Err(hidden());
+        return Err(ApiError::not_found());
     }
     require_sso(tx, actor, repo)?;
     match actor {

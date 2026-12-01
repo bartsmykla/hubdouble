@@ -5,16 +5,19 @@ use hubdouble_render::{Repository, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Repos};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 
 use crate::access::{
-    AppGrant, WATCH_SCOPES, absent, app_grant, classic_scope, collaborators_only, repository, sees,
-    signed_in, visible_repo,
+    AppGrant, WATCH_SCOPES, absent, app_grant, classic_scope, collaborators_only, repository,
+    scoped, sees, signed_in, visible_repo,
 };
 use crate::tables::{Subscription, Subscriptions, pair};
 
 const WATCHERS_DOCS: &str = "https://docs.github.com/rest/activity/watching#list-watchers";
 const SUBSCRIPTION_DOCS: &str =
     "https://docs.github.com/rest/activity/watching#get-a-repository-subscription";
+const WATCHED_BY_USER_DOCS: &str =
+    "https://docs.github.com/rest/activity/watching#list-repositories-watched-by-a-user";
 const WATCHING: &str = "watching";
 const WATCHING_GRANT: AppGrant = AppGrant {
     permission: WATCHING,
@@ -111,7 +114,11 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .table::<Subscriptions>()
         .by_key(&pair(repo.id, user))
         .ok_or_else(|| absent(ctx, SUBSCRIPTION_DOCS, &WATCH_SCOPES))?;
-    Reply::json(&view(ctx, repo, subscription))
+    scoped(
+        ctx,
+        Reply::json(&view(ctx, repo, subscription))?,
+        &WATCH_SCOPES,
+    )
 }
 
 fn boolean<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
@@ -129,11 +136,9 @@ struct SubscriptionBody {
 pub(crate) fn set(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (user_id, repo) = own_subscription(ctx)?;
     let repo = repo.clone();
-    let body: SubscriptionBody = if ctx.raw_body().is_empty() {
-        SubscriptionBody::default()
-    } else {
-        ctx.body()?
-    };
+    let fields: Map<String, Value> = ctx.body()?;
+    let body: SubscriptionBody = serde_json::from_value(Value::Object(fields))
+        .map_err(|e| ApiError::unprocessable(format!("Invalid request.\n\n{e}")))?;
     let before = ctx
         .tx()
         .table::<Subscriptions>()
@@ -153,7 +158,11 @@ pub(crate) fn set(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     tx.table_mut::<Subscriptions>()
         .replace(subscription.clone())?;
-    Reply::json(&view(ctx, &repo, &subscription))
+    scoped(
+        ctx,
+        Reply::json(&view(ctx, &repo, &subscription))?,
+        &WATCH_SCOPES,
+    )
 }
 
 pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -167,7 +176,7 @@ pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if let Some(id) = subscription {
         ctx.tx_mut()?.table_mut::<Subscriptions>().remove(id);
     }
-    Ok(Reply::empty())
+    scoped(ctx, Reply::empty(), &WATCH_SCOPES)
 }
 
 pub(crate) fn watched_by_me(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -188,7 +197,6 @@ pub(crate) fn watched_by_me(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn watched_by_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    crate::events::account(ctx.tx(), ctx.param("username")?)?;
-    ctx.page_params()?;
-    Reply::json::<[Repository; 0]>(&[])
+    crate::events::account(ctx.tx(), ctx.param("username")?, WATCHED_BY_USER_DOCS)?;
+    ctx.page(&[], Repository::clone)
 }

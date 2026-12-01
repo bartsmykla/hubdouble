@@ -459,6 +459,22 @@ async fn the_star_lists_stop_at_40_000_results() {
         assert_eq!(ok(&last, path), json!([]), "{path}");
         assert_eq!(past.status.as_u16(), 422, "{path}: {:?}", past.body);
     }
+
+    // And a page past the integer range gets the answer of this limit on the stargazer list
+    // and the answer of every page list on the starred lists, as live GitHub orders them
+    let limit = "https://docs.github.com/v3/#pagination";
+    let overflow = "https://docs.github.com/rest/guides/using-pagination-in-the-rest-api";
+    for (path, docs) in [
+        ("repos/acme/public/stargazers", limit),
+        ("user/starred", overflow),
+        ("users/alice/starred", overflow),
+    ] {
+        let answer = alice
+            .get(&format!("{path}?per_page=100&page=9223372036854775807"))
+            .await;
+        assert_eq!(answer.status.as_u16(), 422, "{path}: {:?}", answer.body);
+        assert_eq!(answer.json()["documentation_url"], docs, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -471,18 +487,24 @@ async fn a_star_media_range_without_the_json_suffix_gets_star_times() {
         204
     );
 
-    // When he lists his stars with the older spelling of the star media type
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        ACCEPT,
-        HeaderValue::from_static("application/vnd.github.v3.star"),
-    );
-    let answer = bob.call_headers(Method::GET, "user/starred", headers).await;
+    for range in [
+        "application/vnd.github.v3.star",
+        "application/vnd.github.v4.star+json",
+    ] {
+        // When he lists his stars with another spelling of the star media type
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static(range));
+        let answer = bob.call_headers(Method::GET, "user/starred", headers).await;
 
-    // Then the items carry the star time, as live GitHub answers that range
-    let starred = ok(&answer, "starred");
-    assert_eq!(starred[0]["repo"]["full_name"], "acme/public");
-    assert_eq!(starred[0]["starred_at"], json!(server.clock.now()));
+        // Then the items carry the star time, as live GitHub answers that range
+        let starred = ok(&answer, range);
+        assert_eq!(starred[0]["repo"]["full_name"], "acme/public", "{range}");
+        assert_eq!(
+            starred[0]["starred_at"],
+            json!(server.clock.now()),
+            "{range}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -796,7 +818,12 @@ async fn a_subscription_needs_the_notifications_or_the_repo_scope() {
     // And the token with the notifications scope does all three
     let set = notifications.call_json(Method::PUT, path, &body).await;
     assert_eq!(set.status.as_u16(), 200, "{:?}", set.body);
-    assert_eq!(status(&notifications, Method::GET, path).await, 200);
+    let read = notifications.get(path).await;
+    assert_eq!(read.status.as_u16(), 200, "{:?}", read.body);
+    assert_eq!(
+        read.header("x-accepted-oauth-scopes"),
+        "notifications, repo"
+    );
     assert_eq!(status(&notifications, Method::DELETE, path).await, 204);
 }
 
@@ -807,8 +834,13 @@ async fn a_subscription_value_that_is_not_a_boolean_is_refused() {
     let bob = as_user(&server, fixture::BOB_TOKEN);
     let path = "repos/acme/public/subscription";
 
-    for body in [json!({"subscribed": "false"}), json!({"ignored": null})] {
-        // When he sets one with a string or a null where the description has a boolean
+    for body in [
+        json!({"subscribed": "false"}),
+        json!({"ignored": null}),
+        json!([true, true]),
+    ] {
+        // When he sets one with a string or a null where the description has a boolean, or
+        // with an array where it has an object
         let answer = bob.call_json(Method::PUT, path, &body).await;
 
         // Then the request is refused and nothing is stored

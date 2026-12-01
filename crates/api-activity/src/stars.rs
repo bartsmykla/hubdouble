@@ -12,8 +12,8 @@ use hubdouble_auth::Actor;
 
 use crate::REPO_METADATA;
 use crate::access::{
-    AppGrant, STAR_SCOPES, absent, app_grant, classic_scope, collaborators_only, repository, sees,
-    signed_in, stargazers, visible_repo,
+    AppGrant, STAR_SCOPES, absent, app_grant, classic_scope, collaborators_only, repository,
+    scoped, sees, signed_in, stargazers, visible_repo,
 };
 use crate::tables::{Star, Stars, pair};
 
@@ -40,6 +40,8 @@ const HISTORY_PER_PAGE: usize = 30;
 const HISTORY_PAGES: usize = 100;
 const STARGAZERS_DOCS: &str = "https://docs.github.com/rest/activity/starring#list-stargazers";
 const CHECK_DOCS: &str = "https://docs.github.com/rest/activity/starring#check-if-a-repository-is-starred-by-the-authenticated-user";
+const STARRED_BY_USER_DOCS: &str =
+    "https://docs.github.com/rest/activity/starring#list-repositories-starred-by-a-user";
 const HISTORY_DOCS: &str =
     "https://docs.github.com/rest/activity/starring#get-repository-star-history";
 
@@ -108,12 +110,17 @@ fn is_star_media(range: &str) -> bool {
         == Some("star")
 }
 
-const STAR_LISTS: PageLimit = PageLimit {
+const STARGAZERS: PageLimit = PageLimit {
     results: 40_000,
     lookahead: 0,
     message: "In order to keep the API fast for everyone, pagination is limited for this resource.",
     documentation_url: "https://docs.github.com/v3/#pagination",
     before_overflow: true,
+};
+
+const STARRED: PageLimit = PageLimit {
+    before_overflow: false,
+    ..STARGAZERS
 };
 
 fn wants_star_times(ctx: &Ctx<'_>) -> bool {
@@ -153,7 +160,7 @@ pub(crate) fn list_stargazers(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     stars.sort_unstable_by_key(|s| (s.starred_at, s.id));
     let timed = wants_star_times(ctx);
     let urls = ctx.urls();
-    ctx.page_within(&STAR_LISTS, &stars, |s| {
+    ctx.page_within(&STARGAZERS, &stars, |s| {
         let user = SimpleUser::new(urls, accounts.author(s.user_id));
         if timed {
             StargazerView::Timed {
@@ -255,7 +262,7 @@ fn starred(ctx: &Ctx<'_>, user_id: i64, private: bool) -> Result<Reply, ApiError
     });
     let timed = wants_star_times(ctx);
     let urls = ctx.urls();
-    ctx.page_within(&STAR_LISTS, &rows, |(s, r)| {
+    ctx.page_within(&STARRED, &rows, |(s, r)| {
         let repo = Box::new(repository(tx, urls, actor, r));
         if timed {
             StarredView::Timed {
@@ -275,7 +282,7 @@ pub(crate) fn starred_by_me(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn starred_by_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let user = crate::events::account(ctx.tx(), ctx.param("username")?)?.id;
+    let user = crate::events::account(ctx.tx(), ctx.param("username")?, STARRED_BY_USER_DOCS)?.id;
     let own = matches!(ctx.actor(), Actor::User { user: caller, .. } if caller.id == user);
     let private = own && app_grant(ctx, &LIST_GRANT).is_ok();
     starred(ctx, user, private)
@@ -291,11 +298,15 @@ fn own_star<'c>(ctx: &'c Ctx<'_>, grant: &AppGrant) -> Result<(i64, &'c Arc<Repo
 
 pub(crate) fn check(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (user, repo) = own_star(ctx, &CHECK_GRANT)?;
-    ctx.tx()
+    if ctx
+        .tx()
         .table::<Stars>()
         .by_key(&pair(repo.id, user))
-        .map(|_| Reply::empty())
-        .ok_or_else(|| absent(ctx, CHECK_DOCS, &STAR_SCOPES))
+        .is_none()
+    {
+        return Err(absent(ctx, CHECK_DOCS, &STAR_SCOPES));
+    }
+    scoped(ctx, Reply::empty(), &STAR_SCOPES)
 }
 
 fn announce(
@@ -340,7 +351,7 @@ pub(crate) fn star(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .by_key(&pair(repo.id, user_id))
         .is_some()
     {
-        return Ok(Reply::empty());
+        return scoped(ctx, Reply::empty(), &STAR_SCOPES);
     }
     let starred_at = ctx.now();
     let tx = ctx.tx_mut()?;
@@ -359,7 +370,7 @@ pub(crate) fn star(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         Some(json!(starred_at)),
     )?;
     announce(tx, &repo, user_id, ("watch", "started"), None)?;
-    Ok(Reply::empty())
+    scoped(ctx, Reply::empty(), &STAR_SCOPES)
 }
 
 pub(crate) fn unstar(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -371,12 +382,12 @@ pub(crate) fn unstar(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .by_key(&pair(repo.id, user_id))
         .map(|s| s.id)
     else {
-        return Ok(Reply::empty());
+        return scoped(ctx, Reply::empty(), &STAR_SCOPES);
     };
     let tx = ctx.tx_mut()?;
     tx.table_mut::<Stars>().remove(star);
     announce(tx, &repo, user_id, ("star", "deleted"), Some(Value::Null))?;
-    Ok(Reply::empty())
+    scoped(ctx, Reply::empty(), &STAR_SCOPES)
 }
 
 #[cfg(test)]
@@ -385,8 +396,6 @@ mod tests {
 
     #[test]
     fn only_the_star_media_type_asks_for_star_times() {
-        // The ranges that live GitHub answered with and without star times for
-        // `gh api 'user/starred?per_page=1' -H 'Accept: <range>'` on 2026-12-01
         for (range, expected) in [
             ("application/vnd.github.star+json", true),
             ("application/vnd.github.v3.star+json", true),
