@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use http::{Method, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use hubdouble_api_orgs::OrgSettings;
 use hubdouble_model::{Timestamp, Token, TokenKind};
 use hubdouble_store::Tokens;
@@ -728,6 +728,37 @@ async fn an_owner_updates_the_organization_and_sees_its_settings() {
 }
 
 #[tokio::test]
+async fn the_newer_api_version_leaves_out_the_removed_custom_link_setting() {
+    // Given acme's owner alice and the setting that the 2026-03-10 description removes
+    let server = setup().start().await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let custom_link_flag = "secret_scanning_push_protection_custom_link_enabled";
+    let mut version = HeaderMap::new();
+    version.insert(
+        "x-github-api-version",
+        HeaderValue::from_static("2026-03-10"),
+    );
+
+    // When she reads the organization with the default version and with 2026-03-10
+    let older = expect(alice.get("orgs/acme").await, 200).json();
+    let newer = expect(
+        alice.call_headers(Method::GET, "orgs/acme", version).await,
+        200,
+    )
+    .json();
+
+    // Then only the default version holds it, as live `GET /orgs/kumahq` answers, and both hold the link
+    assert_eq!(older[custom_link_flag], false);
+    assert!(newer.get(custom_link_flag).is_none(), "{newer}");
+    for body in [&older, &newer] {
+        assert_eq!(
+            body.get("secret_scanning_push_protection_custom_link"),
+            Some(&Value::Null)
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_organization_update_refuses_a_member_and_an_unlisted_value() {
     // Given acme's owner alice and its member bob
     let server = setup().start().await;
@@ -1164,6 +1195,14 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
             "kind": "repository", "owner": "carol", "name": "onward", "visibility": "private",
             "fork_of": "bob/shared",
         }))
+        .entry(json!({
+            "kind": "repository", "owner": "carol", "name": "mirror", "visibility": "private",
+            "fork_of": "acme/private",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "work", "visibility": "private",
+            "fork_of": "carol/mirror",
+        }))
         .start()
         .await;
     let alice = as_user(&server, fixture::ALICE_TOKEN);
@@ -1187,6 +1226,9 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
     assert_eq!(onward["fork"], true);
     assert_eq!(onward["parent"]["full_name"], "acme/private");
     assert_eq!(onward["source"]["full_name"], "acme/private");
+
+    // And bob keeps his fork of another account's fork, which that account controls
+    expect(bob.get("repos/bob/work").await, 200);
 }
 
 #[tokio::test]
