@@ -861,7 +861,12 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
                         .iter()
                         .any(|(op, m)| *op == id && m.contains(&media)));
             let custom = ok && named && undocumented_form(id, media);
-            if !documented && !custom {
+            if form && any_first(asked) && content.contains_key("application/json") {
+                errors.push(format!(
+                    "{id} {}: {answered:?} answered to Accept {asked:?}, where */* ranks first",
+                    x.status
+                ));
+            } else if !documented && !custom {
                 errors.push(format!(
                     "{id} {}: {answered:?} answered to Accept {asked:?}",
                     x.status
@@ -908,13 +913,20 @@ fn listed_media<'a>(
         .unwrap_or(media)
 }
 
+fn any_first(asked: &str) -> bool {
+    hubdouble_rest::ranked(asked)
+        .next()
+        .is_some_and(|r| r.media == "*/*")
+}
+
 fn accepts_object(id: &str, asked: &str) -> bool {
-    accept_ranges(asked).any(|range| {
-        matches!(
-            github_media_variant(id, media_type(range)),
-            Some("object" | "object+json")
-        )
-    })
+    !any_first(asked)
+        && accept_ranges(asked).any(|range| {
+            matches!(
+                github_media_variant(id, media_type(range)),
+                Some("object" | "object+json")
+            )
+        })
 }
 
 fn schema_type(status: u16, object: bool, media: &str) -> &str {
@@ -949,14 +961,11 @@ fn json_refused(
     };
     let directory = id == "repos/get-content"
         && !serde_json::from_slice::<Value>(body).is_ok_and(|body| body["type"] == "file");
-    let wildcard = hubdouble_rest::ranked(asked)
-        .next()
-        .is_some_and(|r| r.media == "*/*");
     let form = |r: &str| {
         FORMS.into_iter().any(|form| names_form(id, r, form))
             && serves(id, status, Some(content), r)
     };
-    !directory && !wildcard && ranges().any(form)
+    !directory && !any_first(asked) && ranges().any(form)
 }
 
 fn serves(
@@ -2043,6 +2052,23 @@ mod tests {
         }
         let any_first = "*/*, application/vnd.github.raw;q=0.5";
         assert_eq!(answer_with(content, 200, any_first, json, &file), Ok(()));
+        // When the file answers raw where */* ranks first, which live GitHub answered as JSON
+        // Then the checker refuses it, and takes the raw answer when the raw range ranks first
+        let raw = "application/vnd.github.raw; charset=utf-8";
+        assert!(answer_with(content, 200, any_first, raw, b"hello").is_err());
+        let raw_first = "application/vnd.github.raw, */*;q=0.4";
+        assert_eq!(answer_with(content, 200, raw_first, raw, b"hello"), Ok(()));
+        // When the directory answers its list to an object range that */* ranks over, which
+        // live GitHub answered with the list on 2026-12-01, and to an object range that ranks
+        // first, which GitHub answered with an object
+        // Then the checker takes the first and refuses the second
+        let object_after = "*/*, application/vnd.github.object;q=0.5";
+        assert_eq!(
+            answer_with(content, 200, object_after, json, &directory),
+            Ok(())
+        );
+        let object_first = "application/vnd.github.object;q=0.5, */*;q=0.4";
+        assert!(answer_with(content, 200, object_first, json, &directory).is_err());
     }
 
     #[test]
