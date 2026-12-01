@@ -772,6 +772,25 @@ fn a_scoped_user_token_reaches_only_its_installation_repositories_and_permission
     };
     assert_eq!(on_acme("ghu_dave"), 200);
     assert_eq!(on_acme("ghu_dave_scoped"), 403);
+
+    // When the App holds an account permission and each token asks for an operation of the
+    // signed-in user that needs it
+    store
+        .update(|tx| {
+            let app = tx.table::<Apps>().get(APP).cloned().expect("the App");
+            tx.table_mut::<Apps>().replace(App {
+                permissions: perms(&[("emails", Access::Read)]),
+                ..(*app).clone()
+            })?;
+            Ok(())
+        })
+        .expect("update the App");
+    let on_account =
+        |actor: &Actor| status(store.view(|tx| authorize(tx, actor, &USER_EMAILS, Target::None)));
+
+    // Then the scoped token, which was not given that permission, is refused
+    assert_eq!(on_account(&whole), 200);
+    assert_eq!(on_account(&scoped), 403);
 }
 
 #[test]

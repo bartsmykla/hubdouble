@@ -2,8 +2,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use hubdouble_model::{
-    Access, Account, AccountKind, ApiError, App, Grant, Installation, MembershipState, OrgRole,
-    Repo, RepoRole, Requirement, Scope, Token, TokenKind, Visibility,
+    Access, Account, AccountKind, ApiError, Grant, Installation, MembershipState, OrgRole, Repo,
+    RepoRole, Requirement, Scope, Token, TokenKind, Visibility,
 };
 use hubdouble_store::{Accounts, Apps, Installations, Memberships, Repos, Teams, Tx};
 
@@ -47,7 +47,9 @@ pub(crate) fn authorize(
         },
         Scope::User => match actor {
             Actor::User { token, .. } => match token.app_id {
-                Some(app) if token.kind == TokenKind::User => account_permissions(tx, app, req),
+                Some(app) if token.kind == TokenKind::User => {
+                    account_permissions(tx, token, app, req)
+                }
                 _ => account_scopes(token, req),
             },
             Actor::Anonymous => Err(requires_authentication()),
@@ -459,15 +461,24 @@ fn user_to_server<'t>(
     }
 }
 
-fn account_permissions(tx: &Tx, app_id: i64, req: &Requirement) -> Result<(), ApiError> {
-    let held = |app: &App, permission: &str| {
-        let level = |name| app.permissions.get(name).copied();
-        level(permission).max(level(other_name(permission)))
+fn account_permissions(
+    tx: &Tx,
+    token: &Token,
+    app_id: i64,
+    req: &Requirement,
+) -> Result<(), ApiError> {
+    let level = |held: &std::collections::BTreeMap<String, Access>, permission: &str| {
+        let named = |name| held.get(name).copied();
+        implicit_metadata(
+            permission,
+            named(permission).max(named(other_name(permission))),
+        )
     };
     let app = tx.table::<Apps>().get(app_id);
-    if satisfies(req, |p| {
-        implicit_metadata(p, app.and_then(|app| held(app, p)))
-    }) {
+    let app_holds = satisfies(req, |p| app.and_then(|app| level(&app.permissions, p)));
+    let token_holds =
+        token.installation_id.is_none() || satisfies(req, |p| level(&token.permissions, p));
+    if app_holds && token_holds {
         Ok(())
     } else {
         Err(integration_denied(req))
