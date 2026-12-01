@@ -833,13 +833,31 @@ struct Segment<'p, 'k> {
 struct Stepper<'m, 'p> {
     groups: Groups<'m>,
     built: Built,
-    memo: HashMap<(u32, &'p str), Stepped, FixedState>,
+    memo: HashMap<(u32, &'p str), (u32, u32), FixedState>,
+    parts: Vec<Stepped>,
     known: HashMap<Box<[u32]>, Stepped, FixedState>,
     known_bytes: usize,
+    wide: HashMap<(u32, u32), Stepped, FixedState>,
     sig: Vec<u32>,
+    spread: Vec<u32>,
     key: Vec<u32>,
     found: Steps,
     scratch: [Vec<u32>; 3],
+    budget: usize,
+    outside: usize,
+}
+
+impl Stepper<'_, '_> {
+    fn room(&self) -> Option<usize> {
+        let held = self.memo.len() * size_of::<((u32, &str), (u32, u32))>()
+            + self.parts.len() * size_of::<Stepped>()
+            + self.known_bytes
+            + self.wide.len() * size_of::<((u32, u32), Stepped)>()
+            + self.built.bytes
+            + self.groups.bytes
+            + self.outside;
+        self.budget.checked_sub(held)
+    }
 }
 
 type Steps = Vec<(u32, u32)>;
@@ -1010,10 +1028,18 @@ struct Built {
 }
 
 impl Built {
-    fn add(&mut self, entries: Steps, states: &[State], groups: &mut Groups<'_>) -> u32 {
+    fn add(
+        &mut self,
+        entries: Steps,
+        (states, room): (&[State], &mut usize),
+        groups: &mut Groups<'_>,
+    ) -> Option<u32> {
         if let Some(&id) = self.ids.get(entries.as_slice()) {
-            return id;
+            return Some(id);
         }
+        let most = 2 * entries.len() * (size_of::<(u64, (u32, u32))>() + size_of::<Fan>())
+            + 3 * entries.len() * size_of::<(u32, u32)>();
+        *room = room.checked_sub(most)?;
         let key: Box<[(u32, u32)]> = entries.as_slice().into();
         let index = Index::of(entries, states, groups);
         self.bytes += index.bytes()
@@ -1022,7 +1048,7 @@ impl Built {
         self.indexes.push(index);
         let id = narrow(self.indexes.len() + 1);
         self.ids.insert(key, id);
-        id
+        Some(id)
     }
 }
 
@@ -1133,15 +1159,66 @@ impl Matcher {
         at: &mut Stepper<'_, 'p>,
         source: u32,
         segment: &Segment<'p, '_>,
-    ) -> Stepped {
-        if let Some(&stepped) = at.memo.get(&(source, segment.text)) {
-            return stepped;
+        out: &mut Vec<Stepped>,
+    ) -> Option<()> {
+        out.clear();
+        if let Some(&(from, to)) = at.memo.get(&(source, segment.text)) {
+            out.extend_from_slice(at.parts.get(from as usize..to as usize)?);
+            return Some(());
         }
         at.sig.clear();
+        at.spread.clear();
         at.found.clear();
-        let work = self.index(&at.built.indexes, source).map_or(0, |index| {
-            index.find((text, self), segment, (&mut at.sig, &mut at.found))
-        });
+        let mut work = 0;
+        if let Some(index) = self.index(&at.built.indexes, source) {
+            work = index.find((text, self), segment, (&mut at.sig, &mut at.found));
+            at.sig.retain(|&fan| {
+                let wide = index
+                    .fans
+                    .get(fan as usize)
+                    .is_some_and(|fan| fan.steps.len() >= WIDE);
+                if wide {
+                    at.spread.push(fan);
+                }
+                !wide
+            });
+        }
+        if !at.sig.is_empty() || !at.found.is_empty() {
+            out.push(self.narrow_step(at, source)?);
+        }
+        for i in 0..at.spread.len() {
+            let fan = *at.spread.get(i)?;
+            let stepped = if let Some(&stepped) = at.wide.get(&(source, fan)) {
+                stepped
+            } else {
+                at.found.clear();
+                if let Some(index) = self.index(&at.built.indexes, source) {
+                    index.expand(&[fan], &mut at.found);
+                }
+                let room = at.room()?;
+                let stepped = self.stepped(
+                    (&mut at.found, room),
+                    (&mut at.groups, &mut at.built),
+                    &mut at.scratch,
+                )?;
+                at.wide.insert((source, fan), stepped);
+                stepped
+            };
+            out.push(stepped);
+        }
+        let shared = out
+            .iter()
+            .any(|stepped| stepped.frame.is_some() || stepped.scope.is_some());
+        if source != START && (shared || work > CHEAP) {
+            let from = narrow(at.parts.len());
+            at.parts.extend_from_slice(out);
+            at.memo
+                .insert((source, segment.text), (from, narrow(at.parts.len())));
+        }
+        Some(())
+    }
+
+    fn narrow_step(&self, at: &mut Stepper<'_, '_>, source: u32) -> Option<Stepped> {
         at.sig.sort_unstable();
         at.found.sort_unstable();
         at.found.dedup();
@@ -1151,29 +1228,23 @@ impl Matcher {
         at.key.push(NONE);
         at.key
             .extend(at.found.iter().flat_map(|&(state, group)| [state, group]));
-        let stepped = if let Some(&stepped) = at.known.get(at.key.as_slice()) {
-            stepped
-        } else {
-            if let Some(index) = self.index(&at.built.indexes, source) {
-                index.expand(&at.sig, &mut at.found);
-            }
-            let stepped = self.stepped(
-                &mut at.found,
-                (&mut at.groups, &mut at.built),
-                &mut at.scratch,
-            );
-            if at.found.len() > CHEAP || stepped.frame.is_some() || stepped.scope.is_some() {
-                at.known_bytes +=
-                    at.key.len() * size_of::<u32>() + size_of::<(Box<[u32]>, Stepped)>();
-                at.known.insert(at.key.as_slice().into(), stepped);
-            }
-            stepped
-        };
-        let shared = stepped.frame.is_some() || stepped.scope.is_some();
-        if source != START && (shared || work > CHEAP) {
-            at.memo.insert((source, segment.text), stepped);
+        if let Some(&stepped) = at.known.get(at.key.as_slice()) {
+            return Some(stepped);
         }
-        stepped
+        if let Some(index) = self.index(&at.built.indexes, source) {
+            index.expand(&at.sig, &mut at.found);
+        }
+        let room = at.room()?;
+        let stepped = self.stepped(
+            (&mut at.found, room),
+            (&mut at.groups, &mut at.built),
+            &mut at.scratch,
+        )?;
+        if at.found.len() > CHEAP || stepped.frame.is_some() || stepped.scope.is_some() {
+            at.known_bytes += at.key.len() * size_of::<u32>() + size_of::<(Box<[u32]>, Stepped)>();
+            at.known.insert(at.key.as_slice().into(), stepped);
+        }
+        Some(stepped)
     }
 
     fn walk(&self, text: &str, paths: &[impl AsRef<str>], budget: usize) -> Option<Walk<'_>> {
@@ -1182,12 +1253,17 @@ impl Matcher {
             groups: Groups::new(&self.groups),
             built: Built::default(),
             memo: HashMap::with_capacity_and_hasher(nodes.len(), FixedState::default()),
+            parts: Vec::new(),
             known: HashMap::default(),
             known_bytes: 0,
+            wide: HashMap::default(),
             sig: Vec::new(),
+            spread: Vec::new(),
             key: Vec::new(),
             found: Vec::new(),
             scratch: [Vec::new(), Vec::new(), Vec::new()],
+            budget,
+            outside: 0,
         };
         let mut frames: Vec<Vec<u32>> = vec![Vec::new(); nodes.len()];
         if let Some(root) = frames.first_mut() {
@@ -1196,7 +1272,7 @@ impl Matcher {
         let mut chains: Vec<(u32, u32)> = vec![(ANYWHERE, NONE)];
         let mut link = vec![0_u32; nodes.len()];
         let mut hits: Vec<(u32, u32)> = Vec::new();
-        let (mut keys, mut sources) = (Vec::new(), Vec::new());
+        let (mut keys, mut sources, mut parts) = (Vec::new(), Vec::new(), Vec::new());
         let mut spent = 0;
         for (n, kids) in children.iter().enumerate() {
             if kids.is_empty() {
@@ -1226,16 +1302,19 @@ impl Matcher {
                 };
                 let (mut frame, mut inner) = (Vec::new(), outer);
                 for &source in &sources {
-                    let stepped = self.step(text, &mut at, source, &segment);
-                    let hit = if node.file { stepped.file } else { stepped.dir };
-                    hits.extend(hit.map(|group| (c, group)));
-                    if node.file {
-                        continue;
-                    }
-                    frame.extend(stepped.frame);
-                    if let Some(scope) = stepped.scope.filter(|scope| !sources.contains(scope)) {
-                        chains.push((scope, inner));
-                        inner = narrow(chains.len() - 1);
+                    self.step(text, &mut at, source, &segment, &mut parts)?;
+                    for stepped in &parts {
+                        let hit = if node.file { stepped.file } else { stepped.dir };
+                        hits.extend(hit.map(|group| (c, group)));
+                        if node.file {
+                            continue;
+                        }
+                        frame.extend(stepped.frame);
+                        if let Some(scope) = stepped.scope.filter(|scope| !sources.contains(scope))
+                        {
+                            chains.push((scope, inner));
+                            inner = narrow(chains.len() - 1);
+                        }
                     }
                 }
                 frame.sort_unstable();
@@ -1247,14 +1326,8 @@ impl Matcher {
                 if let Some(at) = link.get_mut(c as usize) {
                     *at = inner;
                 }
-            }
-            let held = at.memo.len() * size_of::<((u32, &str), Stepped)>()
-                + at.known_bytes
-                + at.built.bytes
-                + at.groups.bytes
-                + (hits.len() + chains.len()) * size_of::<(u32, u32)>();
-            if spent + held > budget {
-                return None;
+                at.outside = spent + (hits.len() + chains.len()) * size_of::<(u32, u32)>();
+                at.room()?;
             }
         }
         hits.sort_unstable();
@@ -1362,13 +1435,13 @@ impl Matcher {
 
     fn stepped(
         &self,
-        found: &mut [(u32, u32)],
+        (found, mut room): (&mut [(u32, u32)], usize),
         (groups, built): (&mut Groups<'_>, &mut Built),
         scratch: &mut [Vec<u32>; 3],
-    ) -> Stepped {
+    ) -> Option<Stepped> {
         let mut stepped = Stepped::default();
         if found.is_empty() {
-            return stepped;
+            return Some(stepped);
         }
         found.sort_unstable();
         let [file, dir, parts] = scratch;
@@ -1398,19 +1471,25 @@ impl Matcher {
         }
         enclosed.sort_unstable();
         let mut index = |entries: Steps, groups: &mut Groups<'_>| {
-            (!entries.is_empty()).then(|| built.add(entries, &self.states, groups))
+            if entries.is_empty() {
+                return Some(None);
+            }
+            built
+                .add(entries, (&self.states, &mut room), groups)
+                .map(Some)
         };
         stepped.file = (!file.is_empty()).then(|| groups.union(file));
         stepped.dir = (!dir.is_empty()).then(|| groups.union(dir));
-        stepped.frame = index(plain, groups);
-        stepped.scope = index(enclosed, groups);
-        stepped
+        stepped.frame = index(plain, groups)?;
+        stepped.scope = index(enclosed, groups)?;
+        Some(stepped)
     }
 }
 
 const START: u32 = 0;
 const ANYWHERE: u32 = 1;
 const CHEAP: usize = 8;
+const WIDE: usize = 64;
 
 #[derive(Clone, Copy, Default)]
 struct Stepped {
@@ -2716,5 +2795,28 @@ mod tests {
             let who = Writers(&["*"]);
             assert_eq!(classes.groups(&who), last_valid_owners(&text, &paths, &who));
         }
+    }
+
+    #[test]
+    fn sibling_directories_that_one_wide_glob_covers_share_the_rules_it_leads_to() {
+        // Given 4096 rules `/p*/qN` and a rule `/pM/own` for each of 256 sibling directories,
+        // where one copy of the 4096 rules for each directory needs more than the walk room
+        let wide = (0..4096).fold(String::new(), |text, n| text + &format!("/p*/q{n} @w{n}\n"));
+        let own = (0..256).fold(String::new(), |text, m| {
+            text + &format!("/p{m}/own @o{m}\n")
+        });
+        let text = format!("{wide}{own}");
+        let rules = Rules::of(text.clone());
+        let paths: Vec<String> = (0..256).map(|m| format!("p{m}/own")).collect();
+
+        // When the index of the files is built in the walk room of the server
+        let classes = Classes::of(&rules, &paths, (OWNER_INDEX_BYTES, WALK_BYTES));
+
+        // Then it fits, and each file takes the owner of its own directory
+        let Some(classes) = classes else {
+            panic!("the walk passed its limit");
+        };
+        let who = Writers(&["*"]);
+        assert_eq!(classes.groups(&who), last_valid_owners(&text, &paths, &who));
     }
 }

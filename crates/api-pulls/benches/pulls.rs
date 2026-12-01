@@ -621,6 +621,18 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    let wide = (0..65_536).fold(String::new(), |text, n| {
+        text + &format!("/p*/q{n} @owner\n")
+    });
+    let own = (0..2000).fold(wide, |text, n| text + &format!("/p{n}/own @owner\n"));
+    let files: Vec<String> = (0..2000).map(|n| format!("p{n}/own")).collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_2000_directories_that_65536_rules_of_one_glob_and_a_rule_each_match",
+        &own,
+        &files,
+        1,
+    );
     codeowners_change_beside_closed_pulls(c);
 }
 
