@@ -145,12 +145,12 @@ pub(crate) struct PushMemo {
 }
 
 struct Rule {
-    number: usize,
-    raw: Range<usize>,
-    pattern: Range<usize>,
-    next: Option<usize>,
-    before: Option<usize>,
-    last: usize,
+    number: u32,
+    raw: Range<u32>,
+    pattern: Range<u32>,
+    next: Option<u32>,
+    before: Option<u32>,
+    last: u32,
 }
 
 const ROOT: u8 = 0;
@@ -162,7 +162,7 @@ const FRAGMENT: usize = 8;
 struct Rules {
     text: String,
     all: Vec<Rule>,
-    first: HashMap<u64, usize, FixedState>,
+    first: HashMap<u64, u32, FixedState>,
     ends: Vec<usize>,
     holds: Vec<usize>,
     any: Vec<usize>,
@@ -178,23 +178,33 @@ impl Eq for Rules {}
 
 impl Rules {
     fn of(text: String) -> Self {
-        let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
-        let mut all: Vec<Rule> = Vec::with_capacity(lines);
-        let mut first: HashMap<u64, usize, FixedState> =
-            HashMap::with_capacity_and_hasher(lines, FixedState::default());
+        let kept = newest_copies(&text);
+        let rules = kept.iter().filter(|&&keep| keep).count();
+        let mut all: Vec<Rule> = Vec::with_capacity(rules);
+        let mut first: HashMap<u64, u32, FixedState> =
+            HashMap::with_capacity_and_hasher(rules, FixedState::default());
         let (mut ends, mut holds, mut any, mut wild) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut head_of: HashMap<&str, usize, FixedState> =
-            HashMap::with_capacity_and_hasher(lines, FixedState::default());
-        for (i, (number, raw, pattern, reach)) in codeowners::spans(&text).enumerate() {
+        let mut head_of: HashMap<&str, u32, FixedState> =
+            HashMap::with_capacity_and_hasher(rules, FixedState::default());
+        let spans = codeowners::spans(&text)
+            .zip(kept)
+            .filter_map(|(span, keep)| keep.then_some(span));
+        for (number, raw, pattern, reach) in spans {
+            let i = narrow(all.len());
+            let (number, raw_at) = (narrow(number), narrow(raw.start)..narrow(raw.end));
+            let pattern_at = narrow(pattern.start)..narrow(pattern.end);
             let same = text.get(pattern.clone()).unwrap_or_default();
-            if let Some(head) = head_of.get(same).and_then(|&head| all.get_mut(head)) {
+            if let Some(head) = head_of
+                .get(same)
+                .and_then(|&head| all.get_mut(head as usize))
+            {
                 let before = Some(head.last);
                 head.last = i;
                 all.push(Rule {
                     number,
-                    raw,
-                    pattern,
+                    raw: raw_at,
+                    pattern: pattern_at,
                     next: None,
                     before,
                     last: i,
@@ -206,18 +216,18 @@ impl Rules {
                 Reach::Root(prefix) => first.insert(key_of(ROOT, prefix.as_bytes()), i),
                 Reach::Name(name) => first.insert(key_of(NAME, name.as_bytes()), i),
                 Reach::Ends(_) | Reach::Holds(_) => {
-                    wild.push((i, pattern.clone(), reach));
+                    wild.push((i, pattern, reach));
                     None
                 }
                 Reach::Any => {
-                    any.push(i);
+                    any.push(i as usize);
                     None
                 }
             };
             all.push(Rule {
                 number,
-                raw,
-                pattern,
+                raw: raw_at,
+                pattern: pattern_at,
                 next,
                 before: None,
                 last: i,
@@ -242,7 +252,7 @@ impl Rules {
                 .iter()
                 .min_by_key(|&&(key, kind, _)| (counts.get(&key), kind, key))
             else {
-                any.push(i);
+                any.push(i as usize);
                 continue;
             };
             match kind {
@@ -250,7 +260,7 @@ impl Rules {
                 HOLDS => holds.push(len),
                 _ => {}
             }
-            if let Some(rule) = all.get_mut(i) {
+            if let Some(rule) = all.get_mut(i as usize) {
                 rule.next = first.insert(key, i);
             }
         }
@@ -270,18 +280,22 @@ impl Rules {
 
     fn line(&self, i: usize) -> Option<codeowners::Line<'_>> {
         let rule = self.all.get(i)?;
-        let line = codeowners::lines(self.text.get(rule.raw.clone())?).next()?;
+        let line = codeowners::lines(self.text.get(wide(&rule.raw))?).next()?;
         Some(codeowners::Line {
-            number: rule.number,
+            number: rule.number as usize,
             ..line
         })
     }
 
     fn newest_first(&self, head: usize) -> impl Iterator<Item = usize> + '_ {
-        let mut at = self.all.get(head).map(|rule| rule.last);
+        let mut at = self.all.get(head).map(|rule| rule.last as usize);
         std::iter::from_fn(move || {
             let i = at?;
-            at = self.all.get(i).and_then(|rule| rule.before);
+            at = self
+                .all
+                .get(i)
+                .and_then(|rule| rule.before)
+                .map(|before| before as usize);
             Some(i)
         })
     }
@@ -322,7 +336,7 @@ impl Rules {
         let longest = path.split('/').map(str::len).max().unwrap_or_default();
         found.retain(|&i| {
             self.all.get(i).is_some_and(|rule| {
-                let pattern = self.text.get(rule.pattern.clone()).unwrap_or_default();
+                let pattern = self.text.get(wide(&rule.pattern)).unwrap_or_default();
                 let room = if pattern.trim_end_matches('/').contains('/') {
                     path.len()
                 } else {
@@ -339,10 +353,34 @@ impl Rules {
     fn chain(&self, key: u64, out: &mut Vec<usize>) {
         let mut at = self.first.get(&key).copied();
         while let Some(i) = at {
-            out.push(i);
-            at = self.all.get(i).and_then(|rule| rule.next);
+            out.push(i as usize);
+            at = self.all.get(i as usize).and_then(|rule| rule.next);
         }
     }
+}
+
+fn newest_copies(text: &str) -> Vec<bool> {
+    let mut newest: HashMap<&str, usize, FixedState> = HashMap::default();
+    let mut spans = 0;
+    for (i, (_, raw, ..)) in codeowners::spans(text).enumerate() {
+        newest.insert(text.get(raw).unwrap_or_default(), i);
+        spans = i + 1;
+    }
+    let mut kept = vec![false; spans];
+    for i in newest.into_values() {
+        if let Some(keep) = kept.get_mut(i) {
+            *keep = true;
+        }
+    }
+    kept
+}
+
+fn narrow(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn wide(range: &Range<u32>) -> Range<usize> {
+    range.start as usize..range.end as usize
 }
 
 fn candidates<'t>(pattern: &'t str, reach: Reach<'t>, out: &mut Vec<(u8, &'t [u8])>) {
@@ -624,7 +662,7 @@ mod tests {
         // that the index keys them by, one of them cut inside a character, and wildcard rules
         // that share the end of their text or a literal segment, also after a `**/` that joins
         // its segment to the text before it, alone or followed by more `**/`, and patterns
-        // that repeat
+        // that repeat with other owners
         let patterns = [
             "**/pay-service/",
             "**/bill-service/",
@@ -665,7 +703,8 @@ mod tests {
         ];
         let text = patterns
             .iter()
-            .fold(String::new(), |text, p| text + p + " @o\n");
+            .enumerate()
+            .fold(String::new(), |text, (i, p)| text + &format!("{p} @o{i}\n"));
         let rules = Rules::of(text);
         let paths = [
             "src/apps/main.js",
@@ -722,5 +761,24 @@ mod tests {
                 .collect();
             assert_eq!(found, covered, "{path}");
         }
+    }
+
+    #[test]
+    fn only_the_last_copy_of_a_line_stays_in_the_index() {
+        // Given copies of one line, beside a line of its pattern with other owners and a line
+        // of another pattern
+        let rules = Rules::of("* @a\n* @b\n* @a\ndocs/ @c\n* @a\n".to_owned());
+
+        // When the index finds the rules of a path that every pattern covers
+        let mut lines: Vec<usize> = rules
+            .covering("docs/x.md")
+            .into_iter()
+            .flat_map(|head| rules.newest_first(head))
+            .filter_map(|i| rules.line(i).map(|line| line.number))
+            .collect();
+        lines.sort_unstable();
+
+        // Then it holds the last copy of the line and the other lines
+        assert_eq!(lines, [2, 4, 5]);
     }
 }
