@@ -95,12 +95,22 @@ async fn the_codes_of_conduct_list_two_and_serve_a_third_by_key() {
             .unwrap()
             .starts_with("# Citizen Code of Conduct\n")
     );
-    assert_eq!(citizen["body"].as_str().map(str::len), Some(6733));
+    let citizen_body = citizen["body"].as_str().unwrap();
+    assert_eq!(citizen_body.len(), 6733);
+    assert!(citizen_body.contains(
+        "under a [Creative Commons Attribution-ShareAlike license](http://creativecommons.org/licenses/by-sa/3.0/)"
+    ));
+    assert!(body.contains(
+        "version 2.0, available at\nhttps://www.contributor-covenant.org/version/2/0/code_of_conduct.html."
+    ));
     assert_eq!(django["name"], "Django");
     assert_eq!(django["url"], listed[0]["url"]);
     let django_body = django["body"].as_str().unwrap();
     assert!(django_body.starts_with("# [COMMUNITY_NAME] Code of Conduct\n\nLike the technical"));
     assert_eq!(django_body.len(), 4450);
+    assert!(django_body.contains(
+        "Original text courtesy of the [Speak Up! project](http://web.archive.org/web/20141109123859/http://speakup.io/coc.html)."
+    ));
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     assert_eq!(other_case.status, StatusCode::NOT_FOUND);
     assert_eq!(
