@@ -905,6 +905,45 @@ async fn a_byte_outside_ascii_in_accept_keeps_the_other_ranges() {
 }
 
 #[tokio::test]
+async fn a_form_range_with_a_json_format_or_before_a_lower_wildcard_answers_that_form() {
+    // Given a commit, and Accept headers whose answers GitHub gave for octocat/Hello-World on
+    // 2026-12-01: a diff or sha range with a `+json` format, and a diff range before a `*/*`
+    // of lower quality
+    let s = server().await;
+    let client = alice(&s);
+    let feature = head(&s, "refs/heads/feature").to_string();
+    let commit = "repos/acme/public/commits/feature";
+    for (accept, types, start) in [
+        (
+            "application/vnd.github.diff+json",
+            "application/vnd.github.diff+json",
+            "diff --git",
+        ),
+        (
+            "application/vnd.github.sha+json",
+            "application/vnd.github.sha+json",
+            feature.as_str(),
+        ),
+        (
+            "application/vnd.github.diff, */*;q=0.1",
+            "application/vnd.github.diff,*/*",
+            "diff --git",
+        ),
+    ] {
+        // When
+        let answer = get_with(&client, commit, &[("accept", accept)]).await;
+        // Then
+        assert_eq!(answer.status, StatusCode::OK, "{accept}");
+        assert_eq!(
+            answer.header("content-type"),
+            format!("{types}; charset=utf-8"),
+            "{accept}"
+        );
+        assert!(answer.body.starts_with(start.as_bytes()), "{accept}");
+    }
+}
+
+#[tokio::test]
 async fn a_raw_diff_sha_or_object_answer_follows_the_ranked_github_ranges() {
     // Given a file, a directory, a blob and a commit, and Accept headers whose answers GitHub
     // gave for octocat/Hello-World and octocat/Spoon-Knife on 2026-12-01: the form that a
@@ -1040,6 +1079,18 @@ async fn a_raw_diff_sha_or_object_answer_follows_the_ranked_github_ranges() {
             "application/json, application/vnd.github.sha",
             "application/json,application/vnd.github.sha",
             &feature,
+        ),
+        (
+            file,
+            "*/*, application/vnd.github.raw",
+            "application/vnd.github.raw,*/*",
+            "# public",
+        ),
+        (
+            file,
+            "application/*, application/vnd.github.raw;q=0.5",
+            "application/*,application/vnd.github.raw",
+            "# public",
         ),
     ];
     for (path, accept, types, start) in cases {

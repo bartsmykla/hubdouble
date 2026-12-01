@@ -798,8 +798,11 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
     }
     let names_raw = accept_ranges(asked).any(|range| names_form(id, media_type(range), "raw"));
     let content_success = id == "repos/get-content" && x.status == 200;
-    let raw_json = content_success && names_form(id, media, "raw");
-    let is_json = !raw_json && is_json(media);
+    let form = x.status == 200
+        && FORMS
+            .into_iter()
+            .any(|form| names_form(id, media, form) && serves(id, x.status, content, media));
+    let is_json = !form && is_json(media);
     let schema_type = schema_type(
         x.status,
         content_success && accepts_object(id, asked),
@@ -2240,27 +2243,58 @@ mod tests {
 
     #[test]
     fn a_commit_answer_follows_a_diff_or_patch_named_anywhere_in_a_github_range() {
-        // Given a commit read, and Accept headers that live GitHub answered with a diff or a
-        // patch on 2026-12-01: the form as the last dotted name, before a format, and after a
-        // JSON range
+        // Given a commit read, and Accept headers that live GitHub answered with a diff, a
+        // patch or a sha on 2026-12-01: the form as the last dotted name, before a format,
+        // after a JSON range and before a */* of lower quality
         let commit = "/repos/o/r/commits/7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
-        let diff = b"diff --git a/README b/README\n";
+        let diff: &[u8] = b"diff --git a/README b/README\n";
+        let sha: &[u8] = b"7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
         let json = "application/json";
         let mut documented = documented_example("/repos/{owner}/{repo}/commits/{ref}", "default");
         documented["files"] = Value::Array(Vec::new());
         let commit_json = serde_json::to_vec(&documented).unwrap();
         assert_eq!(answer_with(commit, 200, json, json, &commit_json), Ok(()));
-        for accept in [
-            "application/vnd.github.foo.diff",
-            "application/vnd.github.diff+foo",
-            "application/json, application/vnd.github.diff",
-            "application/vnd.github.v3+json, application/vnd.github.foo.patch",
+        for (accept, content_type, text) in [
+            (
+                "application/vnd.github.foo.diff",
+                "application/vnd.github.foo.diff; charset=utf-8",
+                diff,
+            ),
+            (
+                "application/vnd.github.diff+foo",
+                "application/vnd.github.diff+foo; charset=utf-8",
+                diff,
+            ),
+            (
+                "application/vnd.github.diff+json",
+                "application/vnd.github.diff+json; charset=utf-8",
+                diff,
+            ),
+            (
+                "application/vnd.github.sha+json",
+                "application/vnd.github.sha+json; charset=utf-8",
+                sha,
+            ),
+            (
+                "application/json, application/vnd.github.diff",
+                "application/json,application/vnd.github.diff; charset=utf-8",
+                diff,
+            ),
+            (
+                "application/vnd.github.v3+json, application/vnd.github.foo.patch",
+                "application/vnd.github.v3+json,application/vnd.github.foo.patch; charset=utf-8",
+                diff,
+            ),
+            (
+                "application/vnd.github.diff, */*;q=0.1",
+                "application/vnd.github.diff,*/*; charset=utf-8",
+                diff,
+            ),
         ] {
-            let content_type = format!("{}; charset=utf-8", accept.replace(", ", ","));
             // When the read answers the text with that type
             // Then the checker takes it, and refuses a JSON answer
             assert_eq!(
-                answer_with(commit, 200, accept, &content_type, diff),
+                answer_with(commit, 200, accept, content_type, text),
                 Ok(()),
                 "{accept}"
             );
