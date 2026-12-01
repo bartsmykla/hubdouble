@@ -185,7 +185,12 @@ where
     let accounts = tx.table::<Accounts>();
     let mut streams: Vec<_> = newest_first
         .into_iter()
-        .map(|events| events.filter(move |e| e.created_at >= oldest).peekable())
+        .map(|events| {
+            events
+                .take_while(move |e| e.newest_so_far >= oldest)
+                .filter(move |e| e.created_at >= oldest)
+                .peekable()
+        })
         .collect();
     let mut heads: BinaryHeap<(i64, usize)> = streams
         .iter_mut()

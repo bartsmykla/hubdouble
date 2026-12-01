@@ -84,6 +84,11 @@ fn prepare(store: &Store, repos: i64, count: i64, recent: i64) -> Result<(), Api
         let mut events = tx.table_mut::<ActivityEvents>();
         for id in 0..count {
             let repo_id = 1_000 + id % repos;
+            let created_at = if id >= count - recent {
+                Timestamp::SEED
+            } else {
+                expired
+            };
             events.insert(ActivityEvent {
                 id: 100 + id,
                 kind: "IssuesEvent",
@@ -93,11 +98,8 @@ fn prepare(store: &Store, repos: i64, count: i64, recent: i64) -> Result<(), Api
                 org_id: None,
                 payload: json!({"action": "opened", "issue": {"number": id}}),
                 public: id % 4 != 0,
-                created_at: if id >= count - recent {
-                    Timestamp::SEED
-                } else {
-                    expired
-                },
+                created_at,
+                newest_so_far: created_at,
             })?;
         }
         Ok(())
@@ -109,6 +111,7 @@ fn bench(c: &mut Criterion) {
     feeds(c, 1, 1_000, 1_000, &own);
     feeds(c, 1, 100_000, 100_000, &own);
     feeds(c, 1, 100_000, 400, &["/events"]);
+    feeds(c, 1, 100_000, 100, &["/events"]);
     feeds(
         c,
         1_000,

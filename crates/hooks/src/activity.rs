@@ -320,6 +320,11 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
     let id = tx.table_mut::<Counters>().next(Sequence::Event);
     let now = tx.now();
     let actor_id = e.sender_id;
+    let newest_so_far = tx
+        .table::<ActivityEvents>()
+        .iter()
+        .next_back()
+        .map_or(now, |last| last.newest_so_far.max(now));
     let row = ActivityEvent {
         id,
         kind,
@@ -330,6 +335,7 @@ pub(crate) fn record(tx: &mut TxMut<'_>, e: Event) {
         payload: Value::Object(payload(kind, e, (repo_id, id), now)),
         public,
         created_at: now,
+        newest_so_far,
     };
     let oldest = row
         .created_at
@@ -469,6 +475,10 @@ mod tests {
     fn trimmed(days: &[i64], oldest: Timestamp) -> Result<Vec<i64>, hubdouble_model::ApiError> {
         let store = hubdouble_store::StoreBuilder::new().build();
         store.update_quiet(|tx| {
+            let newest = days
+                .iter()
+                .max()
+                .map_or(Timestamp(0), |&day| Timestamp(day * DAY));
             for (id, &day) in (1..).zip(days) {
                 tx.table_mut::<ActivityEvents>().insert(ActivityEvent {
                     id,
@@ -480,6 +490,7 @@ mod tests {
                     payload: Value::Null,
                     public: true,
                     created_at: Timestamp(day * DAY),
+                    newest_so_far: newest,
                 })?;
             }
             Ok(())

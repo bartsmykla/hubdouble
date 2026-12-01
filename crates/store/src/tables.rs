@@ -596,6 +596,10 @@ pub struct ActivityEvent {
     /// Whether the repository was public when the event happened.
     pub public: bool,
     pub created_at: Timestamp,
+    /// At least the newest `created_at` of this event and of every event with a lower ID, so a
+    /// feed can stop at the first event below which every event has expired, also after the
+    /// clock moved back.
+    pub newest_so_far: Timestamp,
 }
 
 impl ActivityEvent {
