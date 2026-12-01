@@ -12,17 +12,18 @@ use hubdouble_api_issues::{comment_view, issue_view};
 use hubdouble_auth::Actor;
 use hubdouble_git::{EntryMode, FileChange, Git, GitBuilder, ReadJobs, Signature};
 use hubdouble_model::{
-    Account, AccountKind, Config, Issue, IssueComment, IssueState, ManualClock, Pull, PullRef,
+    Account, AccountKind, ApiError, Config, Issue, IssueComment, IssueState, ManualClock, Pull, PullRef,
     Repo, Timestamp, Token, TokenKind, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, IssueComments, Issues, Repos, Store, StoreBuilder};
+use hubdouble_store::{Accounts, Deleted, IssueComments, Issues, Repos, Store, StoreBuilder};
 
 const OWNER: i64 = 1;
 const REPO: i64 = 2;
 const ISSUE: i64 = 3;
 const COMMENTS: i64 = 30;
+const SMALL: i64 = 9;
 
 fn account(id: i64, login: &str) -> Account {
     Account {
@@ -393,5 +394,63 @@ fn closed_by_one_body(c: &mut Criterion) {
     );
 }
 
-criterion_group!(benches, bench, pull_label_edit, closed_by_one_body);
+fn repository_deletion_beside_closing_commits(c: &mut Criterion) {
+    const COMMITS: usize = 10_000;
+    let mut builder = StoreBuilder::new();
+    let mut git = GitBuilder::new(&mut builder);
+    let mut rest = Registry::new();
+    let mut gql = hubdouble_gql::Registry::new();
+    let mut registrar = Registrar {
+        store: &mut builder,
+        git: &mut git,
+        rest: &mut rest,
+        gql: &mut gql,
+        admin: &mut Admin::new(),
+    };
+    hubdouble_api_pulls::register(&mut registrar);
+    hubdouble_api_issues::register(&mut registrar);
+    let git = git.build();
+    let store = builder.build();
+    let small = store
+        .update_quiet(|tx| {
+            tx.table_mut::<Accounts>().insert(account(OWNER, "alice"))?;
+            tx.table_mut::<Repos>().insert(repo())?;
+            let small = tx.table_mut::<Repos>().insert(Repo {
+                id: SMALL,
+                node_id: node_id::entity(node_id::REPOSITORY, SMALL),
+                name: "small".to_owned(),
+                ..repo()
+            })?;
+            let sig = Signature::seed();
+            let mut parent = None;
+            for _ in 0..COMMITS {
+                parent = Some(git.commit(
+                    tx, REPO, OWNER, "main", parent, &[], "Fixes #1", &sig, &sig, false,
+                )?);
+            }
+            Ok(small)
+        })
+        .unwrap();
+    c.bench_function(
+        "issues_delete_a_repository_beside_10000_commits_of_another_that_close_an_issue",
+        |b| {
+            b.iter(|| {
+                store
+                    .update(|tx| {
+                        tx.delete(&Deleted::Repo(black_box(small.clone())))?;
+                        Err::<(), _>(ApiError::not_found())
+                    })
+                    .unwrap_err()
+            });
+        },
+    );
+}
+
+criterion_group!(
+    benches,
+    bench,
+    pull_label_edit,
+    closed_by_one_body,
+    repository_deletion_beside_closing_commits
+);
 criterion_main!(benches);
