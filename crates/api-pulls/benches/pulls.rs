@@ -570,6 +570,7 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    codeowners_change_beside_closed_pulls(c);
 }
 
 fn owners_file(owners: &str, n: u64) -> FileChange {
@@ -589,8 +590,54 @@ fn codeowners_change_push(
 ) {
     let (store, git, _) = world();
     seed_git(&store, &git);
+    let tip = seed_codeowners(&store, &git, owners, paths, pulls);
+    push_codeowners_changes(c, name, (&store, &git), owners, tip);
+}
+
+fn codeowners_change_beside_closed_pulls(c: &mut Criterion) {
+    let (store, git, _) = world();
+    seed_git(&store, &git);
+    let owners = "* @owner\n";
+    let tip = seed_codeowners(&store, &git, owners, &["f.txt".to_owned()], 0);
+    store
+        .update_quiet(|tx| {
+            let head = git.resolve_ref(tx, 2, "refs/heads/feature")?;
+            for number in 1..=20_000 {
+                open_pull(tx, number, (tip, head));
+                let issue = tx
+                    .table::<Issues>()
+                    .by_number(2, number)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("pull {number}"));
+                hubdouble_api_pulls::sync_refs(tx, &git, &issue)?;
+                let closed = Issue {
+                    state: IssueState::Closed,
+                    ..Issue::clone(&issue)
+                };
+                tx.table_mut::<Issues>().replace(closed.clone())?;
+                hubdouble_api_pulls::sync_refs(tx, &git, &closed)?;
+            }
+            open_pull(tx, 20_001, (tip, head));
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the closed pulls: {e:?}"));
+    push_codeowners_changes(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_beside_20000_closed_pulls",
+        (&store, &git),
+        owners,
+        tip,
+    );
+}
+
+fn push_codeowners_changes(
+    c: &mut Criterion,
+    name: &str,
+    (store, git): (&Store, &Git),
+    owners: &str,
+    mut tip: ObjectId,
+) {
     let sig = Signature::seed();
-    let mut tip = seed_codeowners(&store, &git, owners, paths, pulls);
     let mut n = 0;
     c.bench_function(name, |b| {
         b.iter_custom(|iters| {

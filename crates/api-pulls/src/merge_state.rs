@@ -51,7 +51,17 @@ impl Default for OwnerIndex {
     }
 }
 
+fn blob_key(blob: ObjectId) -> i64 {
+    let mut prefix = [0; 8];
+    prefix.copy_from_slice(&blob.0[..8]);
+    i64::from_le_bytes(prefix)
+}
+
 impl Owners {
+    fn parsed(&self) -> Option<ObjectId> {
+        self.rules.as_ref().and(self.read).map(|(blob, _)| blob)
+    }
+
     fn closed(self, tx: &Tx, repo: i64) -> Self {
         match *self.index {
             OwnerIndex::Fixed(_) => self,
@@ -426,6 +436,12 @@ impl Entity for MergeFacts {
     }
     fn repo_id(&self) -> Option<i64> {
         Some(self.repo_id)
+    }
+    fn references(&self) -> Vec<i64> {
+        self.owners.parsed().map(blob_key).into_iter().collect()
+    }
+    fn same_references(&self, old: &Self) -> bool {
+        self.owners.parsed() == old.owners.parsed()
     }
 }
 
@@ -829,14 +845,14 @@ impl PushMemo {
         {
             return Ok(rules.clone());
         }
-        let kept = tx.table::<MergeStates>().in_repo(repo).find_map(|f| {
-            let owners = &f.owners;
-            owners
-                .read
-                .is_some_and(|(read, _)| read == blob)
-                .then(|| owners.rules.clone())
-                .flatten()
-        });
+        let kept = tx
+            .table::<MergeStates>()
+            .referring(blob_key(blob))
+            .find_map(|f| {
+                (f.owners.parsed() == Some(blob))
+                    .then(|| f.owners.rules.clone())
+                    .flatten()
+            });
         let rules = match kept {
             Some(rules) => rules,
             None => Arc::new(Rules::of(codeowners::text_of(tx, git, repo, blob)?)),
