@@ -413,6 +413,10 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             (false, false) => "none",
         };
         changed.insert(ALLOWED, Value::String(allowed.to_owned()));
+        changed.insert(
+            "members_can_create_repositories",
+            Value::Bool(allowed != "none"),
+        );
     }
     updated.updated_at = ctx.now();
     let shown = view(ctx, &org);
@@ -427,10 +431,10 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let since = ctx
-        .query()
-        .get("since")
-        .unwrap_or_default()
+    let since = ctx.query().get("since").unwrap_or_default().trim_start();
+    let since = since
+        .strip_prefix('+')
+        .unwrap_or(since)
         .bytes()
         .take_while(u8::is_ascii_digit)
         .fold(0_i64, |id, digit| {
@@ -442,7 +446,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .tx()
         .table::<Accounts>()
         .since(since.saturating_add(1))
-        .filter(|a| a.kind == AccountKind::Organization);
+        .filter(|a| a.id > since && a.kind == AccountKind::Organization);
     let page: Vec<_> = orgs.by_ref().take(per_page).collect();
     let api = &ctx.urls().api;
     let mut link = String::new();

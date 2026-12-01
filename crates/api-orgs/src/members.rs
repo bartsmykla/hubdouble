@@ -187,7 +187,7 @@ fn active(tx: &Tx, org_id: i64) -> impl Iterator<Item = &Arc<Membership>> {
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let org = organization(tx, ctx.param("org")?)?;
-    if !sso_passed(ctx, org) {
+    if !sso_passed(ctx, org) && viewer(ctx, org) != Viewer::Outside {
         auth::authorize_operation(tx, ctx.actor(), &MEMBER_LIST, Target::Org(org), true)?;
     }
     let viewer = if app_holds(ctx, org, "members", Access::Read) {
