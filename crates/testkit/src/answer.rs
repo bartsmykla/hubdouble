@@ -20,12 +20,14 @@ const PROSE_REDIRECTS: [u16; 3] = [301, 302, 307];
 const RAW_BY_CONTENT: [(&str, [&str; 2]); 1] =
     [("git/get-blob", ["text/plain", "application/octet-stream"])];
 
-const UNDOCUMENTED_FORMS: [(&str, &[&str]); 2] = [
+const UNDOCUMENTED_FORMS: [(&str, &[&str]); 4] = [
     ("pulls/get", &["diff", "patch"]),
     ("repos/get-content", &["raw"]),
+    ("gitignore/get-template", &["raw"]),
+    ("licenses/get-for-repo", &["raw", "html"]),
 ];
 
-const FORMS: [&str; 4] = ["diff", "patch", "sha", "raw"];
+const FORMS: [&str; 5] = ["diff", "patch", "sha", "raw", "html"];
 
 /// An answer where live GitHub differs from its docs, and live GitHub wins.
 struct LiveEvidence {
