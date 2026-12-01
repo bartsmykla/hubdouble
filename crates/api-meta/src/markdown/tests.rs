@@ -659,6 +659,23 @@ fn a_raw_table_left_open_is_closed_with_its_frame() {
 }
 
 #[test]
+fn a_bare_address_in_a_raw_block_keeps_its_query() {
+    // Given bare addresses with two query parameters inside a raw block, one with `&` and one
+    // with `&amp;`, which live GitHub linked whole on 2026-12-01, beside a named reference
+    let text =
+        "<div>https://example.com/?a=1&b=2 https://example.com/?c=1&amp;d=2 &copy; &amp;lt;</div>";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then each link has both parameters, and the references stay as they are written
+    assert_eq!(
+        html,
+        "<div><a href=\"https://example.com/?a=1&amp;b=2\" rel=\"nofollow\">https://example.com/?a=1&amp;b=2</a> <a href=\"https://example.com/?c=1&amp;d=2\" rel=\"nofollow\">https://example.com/?c=1&amp;d=2</a> &copy; &amp;lt;</div>\n"
+    );
+}
+
+#[test]
 fn images_link_to_themselves() {
     // Given live samples of an image with a relative address, one on GitHub's own host and
     // one with a data address
@@ -850,6 +867,11 @@ fn broken_and_hostile_markup_renders_in_every_mode() {
         "x/y#1z ",
         "<a b ",
         "<a x=\"",
+        "<p title=\"&#1&#1",
+        "<p title=\"&#x&#x",
+        "&#1&#1",
+        "<div>&a&a",
+        "<div>&amp;&amp;",
         "<a x='\" ",
     ] {
         texts.push(unit.repeat(size / unit.len()));

@@ -15,9 +15,8 @@ const FILTERED: [&str; 9] = [
     "script",
     "plaintext",
 ];
-const ELEMENTS: [&str; 62] = [
+const ELEMENTS: [&str; 59] = [
     "a",
-    "abbr",
     "b",
     "bdo",
     "blockquote",
@@ -72,14 +71,12 @@ const ELEMENTS: [&str; 62] = [
     "tfoot",
     "th",
     "thead",
-    "time",
     "tr",
     "tt",
     "ul",
     "var",
-    "wbr",
 ];
-const VOID: [&str; 5] = ["br", "hr", "img", "source", "wbr"];
+const VOID: [&str; 4] = ["br", "hr", "img", "source"];
 const ATTRIBUTES: [&str; 68] = [
     "abbr",
     "accept",
@@ -151,6 +148,7 @@ const ATTRIBUTES: [&str; 68] = [
     "longdesc",
 ];
 const DIRECTED: [&str; 10] = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol"];
+const MAX_REFERENCE_BYTES: usize = 34;
 const SCHEMES: [&str; 4] = ["http", "https", "mailto", "xmpp"];
 
 /// Appends `text` with `&`, `<` and `>` escaped, as GitHub writes text.
@@ -348,8 +346,8 @@ fn numbered(text: &str) -> Option<(usize, char)> {
         Some(hex) => (16, hex),
         None => (10, digits),
     };
-    let end = digits.find(';')?;
-    if end == 0 || end > 8 {
+    let end = digits.bytes().take(9).position(|b| b == b';')?;
+    if end == 0 {
         return None;
     }
     let code = u32::from_str_radix(&digits[..end], radix).ok()?;
@@ -736,21 +734,58 @@ pub(crate) fn sanitize(
 
 /// Appends the text between two raw tags of a block. GitHub's filters read it as they read any
 /// text outside code and links: bare addresses in the default mode, mentions and references in
-/// `gfm` mode, and emoji names in both. Character references stay as they are written.
+/// `gfm` mode, and emoji names in both. They read the text that its character references
+/// stand for, and a reference that names no character of [`unescaped`] stays as it is written.
 fn between(out: &mut String, source: &str, settings: &Settings<'_>, raw: &Raw, linked: bool) {
     if linked || raw.in_anchor() || raw.in_code() {
         out.push_str(source);
         return;
     }
+    let mut read = String::new();
     let mut rest = source;
     while let Some(at) = rest.find('&') {
-        inline::between_tags(out, &rest[..at], settings);
-        let reference = rest[at + 1..]
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '#'))
-            .filter(|end| rest.as_bytes()[at + 1 + *end] == b';')
-            .map_or(1, |end| end + 2);
-        out.push_str(&rest[at..at + reference]);
-        rest = &rest[at + reference..];
+        read.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let escaped_reference = rest
+            .strip_prefix("&amp;")
+            .is_some_and(|after| reference(after.as_bytes()).is_some());
+        let length = if escaped_reference {
+            read.push_str("&amp;");
+            "&amp;".len()
+        } else {
+            let length = reference(&rest.as_bytes()[1..]).map_or(1, |length| length + 1);
+            read.push_str(&unescaped(&rest[..length]));
+            length
+        };
+        rest = &rest[length..];
     }
-    inline::between_tags(out, rest, settings);
+    read.push_str(rest);
+    inline::between_tags(out, &read, settings);
+}
+
+/// The length of the name and the `;` of a character reference whose `&` stands before
+/// `after`, or none when `after` starts no reference.
+pub(crate) fn reference(after: &[u8]) -> Option<usize> {
+    let name = after
+        .iter()
+        .take(MAX_REFERENCE_BYTES)
+        .position(|b| !(b.is_ascii_alphanumeric() || *b == b'#'))?;
+    (name > 0 && after[name] == b';').then_some(name + 1)
+}
+
+/// Appends `text` as [`text`] does, but with each character reference in it left as it is.
+pub(crate) fn text_with_references(out: &mut String, text: &str) {
+    let mut rest = text;
+    while let Some(at) = rest.find(['&', '<', '>']) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        match rest.as_bytes()[at] {
+            b'&' if reference(after.as_bytes()).is_some() => out.push('&'),
+            b'&' => out.push_str("&amp;"),
+            b'<' => out.push_str("&lt;"),
+            _ => out.push_str("&gt;"),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
 }
