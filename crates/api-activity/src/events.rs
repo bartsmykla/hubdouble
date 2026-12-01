@@ -199,7 +199,9 @@ where
         && let Some(e) = events.next()
     {
         kept.push((e.as_ref(), accounts.author(e.actor_id).as_ref()));
-        if let Some(next) = events.peek() {
+        if kept.len() < EVENTS.results
+            && let Some(next) = events.peek()
+        {
             heads.push((next.id, at));
         }
     }
