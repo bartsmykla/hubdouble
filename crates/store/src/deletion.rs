@@ -93,8 +93,7 @@ fn delete_with(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result
         }
         let bots: Vec<_> = tx
             .table::<Apps>()
-            .iter()
-            .filter(|a| a.owner_id == account.id)
+            .children(account.id)
             .filter_map(|a| tx.table::<Accounts>().get(a.bot_id).cloned())
             .collect();
         for bot in bots {

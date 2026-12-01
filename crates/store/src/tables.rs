@@ -342,6 +342,10 @@ impl Entity for App {
     fn node_id(&self) -> Option<&str> {
         Some(&self.node_id)
     }
+    /// The owner, so that [`Rows::children`] lists the apps of an account.
+    fn parent_id(&self) -> Option<i64> {
+        Some(self.owner_id)
+    }
     fn keys(&self) -> Vec<String> {
         vec![
             format!("slug:{}", self.slug.to_ascii_lowercase()),

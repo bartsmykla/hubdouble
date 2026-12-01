@@ -68,12 +68,13 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
     let Deleted::Account(account) = deleted else {
         return Ok(());
     };
-    let gone: Vec<i64> = tx
-        .table::<Memberships>()
-        .iter()
-        .filter(|m| m.org_id == account.id || m.user_id == account.id)
+    let memberships = tx.table::<Memberships>();
+    let public = tx.table::<PublicMemberships>();
+    let gone: Vec<i64> = memberships
+        .children(account.id)
+        .chain(memberships.memberships_of(account.id))
         .map(|m| m.id)
-        .filter(|id| tx.table::<PublicMemberships>().0.contains(id))
+        .filter(|id| public.0.contains(id))
         .collect();
     if !gone.is_empty() {
         let mut public = tx.table_mut::<PublicMemberships>();
