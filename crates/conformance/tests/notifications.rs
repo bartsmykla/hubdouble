@@ -961,3 +961,26 @@ async fn deleting_a_repository_removes_its_threads() {
         ["Kept"]
     );
 }
+
+#[tokio::test]
+async fn an_archived_repository_still_lists_and_marks_its_notifications() {
+    // Given bob's unread thread in an archived repository
+    let server = start_with(vec![
+        json!({"kind": "repository", "owner": "acme", "name": "old", "visibility": "public",
+               "archived": true}),
+        json!({"kind": "notification", "user": "bob", "repository": "acme/old",
+               "subject": release("Last words")}),
+    ])
+    .await;
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+
+    // When bob lists its notifications and marks them as read
+    let path = "repos/acme/old/notifications";
+    let listed = list(&bob, path).await;
+    let marked = bob.call(Method::PUT, path).await;
+
+    // Then both pass, as neither changes the repository
+    assert_eq!(titles(&listed), ["Last words"]);
+    assert_eq!(marked.status.as_u16(), 205, "{:?}", marked.body);
+    assert_eq!(list(&bob, path).await, NOTHING);
+}

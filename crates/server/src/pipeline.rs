@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 const VERSIONS: [&str; 2] = hubdouble_rest::API_VERSIONS;
-const ARCHIVED_WRITES: [&str; 9] = [
+const ARCHIVED_WRITES: [&str; 11] = [
     "repos/update",
     "repos/delete",
     "repos/update-by-id",
@@ -41,6 +41,8 @@ const ARCHIVED_WRITES: [&str; 9] = [
     "activity/delete-repo-subscription",
     "activity/star-repo-for-authenticated-user",
     "activity/unstar-repo-for-authenticated-user",
+    "activity/list-repo-notifications-for-authenticated-user",
+    "activity/mark-repo-notifications-as-read",
 ];
 const NAMED_REPO_PREFIXES: [&str; 2] = ["/networks/", "/user/starred/"];
 const WITHOUT_A_BODY_TO_A_TOKEN: [&str; 4] = [
