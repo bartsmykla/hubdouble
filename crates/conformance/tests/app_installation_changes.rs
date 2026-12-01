@@ -1038,7 +1038,7 @@ async fn an_installation_never_holds_the_permission_of_user_access_tokens() {
             "public_key": fixture::APP_PUBLIC_KEY,
             "webhook": {"url": format!("{{{{env \"{}\"}}}}", fixture::WEBHOOK_URL_ENV),
                         "secret": fixture::WEBHOOK_SECRET},
-            "permissions": {"contents": "read", "email_addresses": "read",
+            "permissions": {"contents": "read", "emails": "read",
                             "installation_repositories": "write"}
         }))
         .entry(json!({
@@ -1057,8 +1057,9 @@ async fn an_installation_never_holds_the_permission_of_user_access_tokens() {
         )
         .await;
 
-    // Then it holds the App's other permissions only, and its payload is one GitHub can send,
-    // with the emails permission under the name of GitHub's webhook payloads
+    // Then it holds the App's other permissions only, with the emails permission, which the
+    // App holds as `emails`, under the name of the REST schema, and its payload names it as
+    // the pinned webhook schema does
     assert_eq!(
         read.json()["permissions"],
         json!({"contents": "read", "email_addresses": "read"})

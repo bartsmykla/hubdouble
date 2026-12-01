@@ -59,13 +59,21 @@ pub(crate) fn render(
         .get(installation.account_id)
         .ok_or_else(ApiError::not_found)?;
     let suspended_by = installation.suspended_by.and_then(|id| accounts.get(id));
-    Ok(render::Installation::new(
+    let mut rendered = render::Installation::new(
         urls,
         installation,
         app,
         account,
         suspended_by.map(AsRef::as_ref),
-    ))
+    );
+    if let Some(level) = rendered.permissions.remove("emails") {
+        let held = rendered
+            .permissions
+            .entry("email_addresses".to_owned())
+            .or_insert(level);
+        *held = (*held).max(level);
+    }
+    Ok(rendered)
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
