@@ -125,6 +125,7 @@ hubdouble implements the GitHub operations in the [client inventory](inventory/r
 | Zen and octocat | GitHub picks a saying at random. hubdouble picks it by the second of the server's clock, so a paused clock repeats it. The fifteen sayings are those of 75 live reads (2026-12-01). `GET /octocat` says the words of `s` only when they hold nothing but ASCII letters, digits, spaces, `-`, `_`, `,` and `/` and are not all spaces, and a saying otherwise, as 40 live reads with one character each show (2026-12-01). Both answers carry the `ETag`, `X-GitHub-Media-Type`, `Cache-Control` with `max-age=60` and `Vary` of every hubdouble read, where live GitHub sends no `ETag`, media type or `Cache-Control` and the shorter `Vary: Accept-Encoding, Accept, X-Requested-With` (2026-12-01), so a cache may repeat a saying for a minute. Live `GET /octocat?s[]=one` answers `500` with an empty body; hubdouble reads no `s` there and draws a saying. |
 | Emojis | The values are the addresses of GitHub's images, as listed on 2026-12-01. hubdouble serves no image. |
 | Codes of conduct | The list holds `django` and `contributor_covenant`, and a read by key also finds `citizen_code_of_conduct`, as on live GitHub (2026-12-01). A key matches exactly, as live `GET /codes_of_conduct/Django` answers `404` (2026-12-01). |
+
 GitHub documents redirect responses for the [repository endpoint](https://docs.github.com/en/rest/repos/repos#get-a-repository).
 
 ## REST, IDs, and commits
