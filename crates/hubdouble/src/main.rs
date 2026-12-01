@@ -262,7 +262,7 @@ mod tests {
 
         // When
         let (_, missing) =
-            inventory_report(&registries.rest, "GET /rate_limit\nPOST /graphql\n").unwrap();
+            inventory_report(&registries.rest, "GET /classrooms\nPOST /graphql\n").unwrap();
 
         // Then
         assert_eq!(missing, 1);

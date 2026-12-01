@@ -3,6 +3,7 @@ use hubdouble_model::Requirement;
 
 mod octocat;
 mod overview;
+mod rate;
 mod root;
 
 #[cfg(test)]
@@ -19,4 +20,5 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("meta/get-octocat", public, octocat::octocat);
     rest.handle("meta/get-zen", public, octocat::zen);
     rest.handle("meta/get-all-versions", public, root::versions);
+    rest.handle("rate-limit/get", public, rate::get);
 }
