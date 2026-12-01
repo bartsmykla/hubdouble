@@ -6,7 +6,7 @@ use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Table, Tx, TxMut};
 
-use crate::users::me;
+use crate::users::{builtin, me};
 
 const READ: Requirement = Requirement {
     any_of: &[Grant::read("followers")],
@@ -129,13 +129,24 @@ fn page(ctx: &Ctx<'_>, ids: impl Iterator<Item = i64>) -> Result<Reply, ApiError
     ctx.page(&listed, |a| SimpleUser::new(ctx.urls(), a))
 }
 
+/// The ID of the account whose list is read: a row, or an account GitHub always has, which
+/// follows nobody and has no follower here.
+fn listed(tx: &Tx, login: &str) -> Result<i64, ApiError> {
+    if let Some(account) = tx.table::<Accounts>().by_login(login) {
+        return Ok(account.id);
+    }
+    builtin(tx, |a| a.login.eq_ignore_ascii_case(login))
+        .map(|a| a.id)
+        .ok_or_else(ApiError::not_found)
+}
+
 fn followers_of_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let id = named(ctx.tx(), ctx.param("username")?)?.id;
+    let id = listed(ctx.tx(), ctx.param("username")?)?;
     page(ctx, ctx.tx().table::<Follows>().followers(id))
 }
 
 fn following_of_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let id = named(ctx.tx(), ctx.param("username")?)?.id;
+    let id = listed(ctx.tx(), ctx.param("username")?)?;
     page(ctx, ctx.tx().table::<Follows>().following(id))
 }
 

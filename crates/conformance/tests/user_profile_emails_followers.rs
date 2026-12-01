@@ -11,6 +11,10 @@ const APP_WITH_ACCOUNT_PERMISSIONS: &str = "ghu_alice_with_account_permissions";
 const ACCOUNT_APP_ID: i64 = 4020;
 const EMAIL_SCOPE_TOKEN: &str = "ghp_alice_with_only_user_email";
 const NO_SCOPE_TOKEN: &str = "ghp_alice_without_scopes";
+const APP_THAT_IS_GONE: &str = "ghu_alice_of_an_app_that_is_gone";
+const MISSING_APP_ID: i64 = 4999;
+const OAUTH_WITHOUT_SCOPES: &str = "gho_alice_user_token_without_scopes";
+const OAUTH_WITH_EMAIL_SCOPE: &str = "gho_alice_user_token_with_user_email";
 
 async fn start() -> TestServer {
     let server = TestServer::builder()
@@ -38,9 +42,16 @@ async fn start() -> TestServer {
         .services()
         .store
         .update(|tx| {
-            for (token, app_id) in [
-                (APP_WITHOUT_ACCOUNT_PERMISSIONS, fixture::APP_ID),
-                (APP_WITH_ACCOUNT_PERMISSIONS, ACCOUNT_APP_ID),
+            for (token, app_id, scopes) in [
+                (
+                    APP_WITHOUT_ACCOUNT_PERMISSIONS,
+                    Some(fixture::APP_ID),
+                    vec![],
+                ),
+                (APP_WITH_ACCOUNT_PERMISSIONS, Some(ACCOUNT_APP_ID), vec![]),
+                (APP_THAT_IS_GONE, Some(MISSING_APP_ID), vec![]),
+                (OAUTH_WITHOUT_SCOPES, None, vec![]),
+                (OAUTH_WITH_EMAIL_SCOPE, None, vec!["user:email".to_owned()]),
             ] {
                 let id = tx.next_id();
                 tx.table_mut::<Tokens>().insert(Token {
@@ -48,11 +59,11 @@ async fn start() -> TestServer {
                     token: token.into(),
                     kind: TokenKind::User,
                     user_id: Some(fixture::ALICE_ID),
-                    app_id: Some(app_id),
+                    app_id,
                     installation_id: None,
                     repo_ids: None,
                     permissions: BTreeMap::new(),
-                    scopes: Vec::new(),
+                    scopes,
                     expires_at: None,
                     revoked: false,
                     owner_seeded: true,
@@ -149,21 +160,212 @@ async fn a_user_updates_their_own_profile() {
     assert_eq!(public["bio"], "Curious.");
     assert!(public.get("plan").is_none(), "{public}");
 
-    // When she clears a field with null and sets a public email
+    // When she clears two fields with null
     let cleared = alice
         .call_json(
             Method::PATCH,
             "user",
-            &json!({"twitter_username": null, "email": "alice@work.example"}),
+            &json!({"twitter_username": null, "hireable": null}),
         )
         .await;
 
     // Then only those fields change
     let user = body(&cleared, 200, "clear");
     assert_eq!(user["twitter_username"], Value::Null);
-    assert_eq!(user["email"], "alice@work.example");
+    assert_eq!(user["hireable"], Value::Null);
+    assert_eq!(user["email"], "alice@example.com");
     assert_eq!(user["name"], "Alice Liddell");
-    assert_eq!(user["hireable"], true);
+}
+
+#[tokio::test]
+async fn the_profile_email_is_one_of_the_users_verified_addresses() {
+    // Given alice with her primary address and an address that GitHub has not verified
+    let server = start().await;
+    let alice = alice(&server);
+    let set = |email: Value| {
+        let alice = alice.clone();
+        async move {
+            let answer = alice
+                .call_json(Method::PATCH, "user", &json!({"email": email}))
+                .await;
+            body(&answer, 200, "profile email")["email"].clone()
+        }
+    };
+    alice
+        .post("user/emails", &json!({"emails": ["alice@work.example"]}))
+        .await;
+
+    // When she sets an address she does not hold, and the unverified one
+    let unknown = set(json!("nobody@example.com")).await;
+    let unverified = set(json!("alice@work.example")).await;
+
+    // Then the profile keeps its email
+    assert_eq!(unknown, "alice@example.com");
+    assert_eq!(unverified, "alice@example.com");
+
+    // When GitHub verifies the address and she sets it
+    server
+        .admin(
+            Method::POST,
+            "user_email",
+            Some(&json!({"user": "alice", "email": "alice@work.example"})),
+        )
+        .await;
+    let verified = set(json!("ALICE@work.example")).await;
+
+    // Then the profile shows it, it is the public address, and the primary one stays primary
+    assert_eq!(verified, "alice@work.example");
+    assert_eq!(
+        body(&alice.get("user/emails").await, 200, "list"),
+        json!([{"email": "alice@example.com", "primary": true, "verified": true,
+                "visibility": null},
+               {"email": "alice@work.example", "primary": false, "verified": true,
+                "visibility": "public"}])
+    );
+    assert_eq!(
+        addresses(&body(&alice.get("user/public_emails").await, 200, "public")),
+        ["alice@work.example"]
+    );
+
+    // When she clears the profile email
+    let cleared = set(json!("")).await;
+
+    // Then no address is public, and she holds the same addresses
+    assert_eq!(cleared, Value::Null);
+    assert_eq!(
+        body(&alice.get("user/public_emails").await, 200, "public"),
+        json!([])
+    );
+    assert_eq!(
+        addresses(&body(&alice.get("user/emails").await, 200, "list")),
+        ["alice@example.com", "alice@work.example"]
+    );
+
+    // When she deletes the address that the profile shows
+    set(json!("alice@work.example")).await;
+    let deleted = alice
+        .call_json(
+            Method::DELETE,
+            "user/emails",
+            &json!({"emails": ["alice@work.example"]}),
+        )
+        .await;
+
+    // Then the profile shows none
+    assert_eq!(deleted.status.as_u16(), 204);
+    let profile = body(&bob(&server).get("users/alice").await, 200, "profile");
+    assert_eq!(profile["email"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_private_primary_email_keeps_the_profile_email_hidden() {
+    // Given alice hides her primary address
+    let server = start().await;
+    let alice = alice(&server);
+    let hidden = alice
+        .call_json(
+            Method::PATCH,
+            "user/email/visibility",
+            &json!({"visibility": "private"}),
+        )
+        .await;
+    assert_eq!(hidden.status.as_u16(), 200);
+
+    // When she sends that address as her profile email
+    let updated = alice
+        .call_json(
+            Method::PATCH,
+            "user",
+            &json!({"email": "alice@example.com", "bio": "still private"}),
+        )
+        .await;
+
+    // Then the rest of the update applies, and neither she nor another user reads the address
+    let user = body(&updated, 200, "update");
+    assert_eq!(user["bio"], "still private");
+    assert_eq!(user["email"], Value::Null);
+    let profile = body(&bob(&server).get("users/alice").await, 200, "profile");
+    assert_eq!(profile["email"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_user_without_an_email_gets_no_address_from_a_profile_update() {
+    // Given bob, who has no email
+    let server = start().await;
+    let bob = bob(&server);
+    let list = |bob: GoGithub| async move { body(&bob.get("user/emails").await, 200, "list") };
+
+    // When he sends a profile email
+    let updated = bob
+        .call_json(Method::PATCH, "user", &json!({"email": "bob@new.example"}))
+        .await;
+
+    // Then he holds no address, has no primary one, and the address is free for alice
+    assert_eq!(body(&updated, 200, "update")["email"], Value::Null);
+    assert_eq!(list(bob.clone()).await, json!([]));
+    let visibility = bob
+        .call_json(
+            Method::PATCH,
+            "user/email/visibility",
+            &json!({"visibility": "private"}),
+        )
+        .await;
+    assert_eq!(visibility.status.as_u16(), 404);
+    let added = alice(&server)
+        .post("user/emails", &json!({"emails": ["bob@new.example"]}))
+        .await;
+    assert_eq!(added.status.as_u16(), 201);
+
+    // When he adds an address and deletes it again
+    bob.post("user/emails", &json!({"emails": ["bob@work.example"]}))
+        .await;
+    let deleted = bob
+        .call_json(
+            Method::DELETE,
+            "user/emails",
+            &json!({"emails": ["bob@work.example"]}),
+        )
+        .await;
+
+    // Then he holds none again
+    assert_eq!(deleted.status.as_u16(), 204);
+    assert_eq!(list(bob.clone()).await, json!([]));
+}
+
+#[tokio::test]
+async fn two_seeded_users_with_one_email_do_not_both_hold_it() {
+    // Given dana is created with the email that alice holds, after alice's addresses changed
+    let server = start().await;
+    let alice = alice(&server);
+    alice
+        .post("user/emails", &json!({"emails": ["alice@work.example"]}))
+        .await;
+    let created = server
+        .admin(
+            Method::POST,
+            "user",
+            Some(&json!({"login": "dana", "email": "Alice@example.com",
+                         "tokens": [{"token": "ghp_dana"}]})),
+        )
+        .await;
+    assert_eq!(created.status.as_u16(), 201, "{:?}", created.body);
+    let dana = GoGithub::new(&server).with_token("ghp_dana");
+
+    // When dana reads and changes her addresses
+    let before = body(&dana.get("user/emails").await, 200, "list");
+    let added = dana
+        .post("user/emails", &json!({"emails": ["dana@example.com"]}))
+        .await;
+    let after = body(&dana.get("user/emails").await, 200, "list");
+
+    // Then she never holds alice's address, and alice keeps it
+    assert_eq!(before, json!([]));
+    assert_eq!(added.status.as_u16(), 201);
+    assert_eq!(addresses(&after), ["dana@example.com"]);
+    assert_eq!(
+        addresses(&body(&alice.get("user/emails").await, 200, "list")),
+        ["alice@example.com", "alice@work.example"]
+    );
 }
 
 #[tokio::test]
@@ -172,17 +374,25 @@ async fn a_profile_field_of_the_wrong_type_is_refused_with_422_and_changes_nothi
     let server = start().await;
     let alice = alice(&server);
 
-    // When she sends a number for a string and a string for a boolean
+    // When she sends a number for a string, a string for a boolean, and a list for the object
     let name = alice
         .call_json(Method::PATCH, "user", &json!({"name": 1, "bio": "kept?"}))
         .await;
     let hireable = alice
         .call_json(Method::PATCH, "user", &json!({"hireable": "yes"}))
         .await;
+    let list = alice
+        .call_json(
+            Method::PATCH,
+            "user",
+            &json!(["Mallory", null, null, null, null, null, null, false]),
+        )
+        .await;
 
-    // Then both are refused and the profile is as it was
+    // Then each is refused and the profile is as it was
     assert_eq!(name.status.as_u16(), 422);
     assert_eq!(hireable.status.as_u16(), 422);
+    assert_eq!(list.status.as_u16(), 422);
     let user = body(&alice.get("user").await, 200, "read");
     assert_eq!(user["name"], "Alice");
     assert_eq!(user["bio"], Value::Null);
@@ -272,17 +482,42 @@ async fn a_classic_token_needs_the_scope_of_each_operation() {
         .await;
 
     // Then user:email reads emails but does not add one, and no scope reads followers but
-    // neither emails, a follow nor a profile update
+    // neither a follow nor a profile update, and finds no emails, as live GitHub answers a
+    // token without the scope (`gh api -i user/emails`, 2026-12-01)
     assert_eq!(read.status.as_u16(), 200);
     assert_eq!(add.status.as_u16(), 403);
     assert_eq!(add.header("x-accepted-oauth-scopes"), "user");
-    assert_eq!(unread.status.as_u16(), 403);
-    assert_eq!(unread.header("x-accepted-oauth-scopes"), "user:email");
+    assert_eq!(unread.status.as_u16(), 404);
+    assert_eq!(unread.header("x-accepted-oauth-scopes"), "user, user:email");
     assert_eq!(followers.status.as_u16(), 200);
     assert_eq!(follow.status.as_u16(), 403);
     assert_eq!(follow.header("x-accepted-oauth-scopes"), "user:follow");
     assert_eq!(profile.status.as_u16(), 403);
     assert_eq!(profile.header("x-accepted-oauth-scopes"), "user");
+}
+
+#[tokio::test]
+async fn a_user_token_without_an_app_needs_scopes_and_one_of_a_missing_app_is_refused() {
+    // Given alice's user tokens that name no App, with and without user:email, and one whose
+    // App no longer exists
+    let server = start().await;
+    let without = GoGithub::new(&server).with_token(OAUTH_WITHOUT_SCOPES);
+    let with = GoGithub::new(&server).with_token(OAUTH_WITH_EMAIL_SCOPE);
+    let orphan = GoGithub::new(&server).with_token(APP_THAT_IS_GONE);
+
+    // When each reads her emails and follows bob
+    let hidden = status(&without, Method::GET, "user/emails").await;
+    let unfollowed = status(&without, Method::PUT, "user/following/bob").await;
+    let read = status(&with, Method::GET, "user/emails").await;
+    let lost = orphan.get("user/emails").await;
+    let lost_follow = status(&orphan, Method::PUT, "user/following/bob").await;
+
+    // Then only the scope reads the emails, and the token of the missing App holds no permission
+    assert_eq!((hidden, unfollowed, read), (404, 403, 200));
+    assert_eq!(lost.status.as_u16(), 403);
+    assert_eq!(lost.header("x-accepted-github-permissions"), "emails=read");
+    assert_eq!(lost_follow, 403);
+    assert_eq!(status(&orphan, Method::GET, "user").await, 200);
 }
 
 #[tokio::test]
@@ -416,6 +651,10 @@ async fn an_email_that_is_malformed_taken_or_missing_is_refused_with_422() {
         .await;
     let empty = alice.post("user/emails", &json!({"emails": []})).await;
     let missing = alice.post("user/emails", &json!({})).await;
+    let keyed_string = alice
+        .post("user/emails", &json!({"emails": "alice@keyed.example"}))
+        .await;
+    assert_eq!(keyed_string.status.as_u16(), 422);
 
     // Then each is refused, with the field named where an address is at fault
     let error = &body(&malformed, 422, "malformed")["errors"][0];
@@ -763,13 +1002,50 @@ async fn the_user_list_pages_every_account_by_id_with_since() {
         "{all}"
     );
 
-    // When the list is read after the last account
+    // When the list is read after the ID before the github organization's
+    let builtin = anonymous.get("users?since=9918&per_page=1").await;
+    let both = anonymous.get("users?since=9918&per_page=2").await;
+
+    // Then the accounts GitHub always has follow in ID order, the ghost user among them, as
+    // live `gh api 'users?since=10136&per_page=1'` lists it (2026-12-01)
+    assert_eq!(logins(&body(&builtin, 200, "builtin")), ["github"]);
+    assert!(
+        builtin
+            .header("link")
+            .contains("users?since=9919&per_page=1>; rel=\"next\"")
+    );
+    let users = body(&both, 200, "both");
+    assert_eq!(logins(&users), ["github", "ghost"]);
+    assert_eq!(users[1]["id"], 10137);
+    assert!(!both.header("link").contains("rel=\"next\""));
+
+    // When the list is read after the last account and after the largest ID
     let past = anonymous.get("users?since=9000000000").await;
+    let largest = anonymous.get("users?since=9223372036854775807").await;
 
     // Then it is empty and links only to the first page
     assert_eq!(body(&past, 200, "past"), json!([]));
+    assert_eq!(body(&largest, 200, "largest"), json!([]));
     assert!(!past.header("link").contains("rel=\"next\""));
     assert!(past.header("link").contains("rel=\"first\""));
+}
+
+#[tokio::test]
+async fn the_ghost_user_has_empty_follower_lists() {
+    // Given the ghost user, which GitHub always has
+    let server = start().await;
+    let anonymous = GoGithub::new(&server);
+
+    // When its lists are read
+    let followers = anonymous.get("users/ghost/followers").await;
+    let following = anonymous.get("users/GHOST/following").await;
+    let check = status(&anonymous, Method::GET, "users/ghost/following/alice").await;
+
+    // Then they answer 200, as live `gh api users/ghost/followers` does (2026-12-01), and it
+    // follows nobody
+    assert_eq!(body(&followers, 200, "followers"), json!([]));
+    assert_eq!(body(&following, 200, "following"), json!([]));
+    assert_eq!(check, 404);
 }
 
 #[tokio::test]

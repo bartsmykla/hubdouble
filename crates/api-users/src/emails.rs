@@ -9,13 +9,13 @@ use hubdouble_store::{Accounts, Entity, Rows, Tx, TxMut};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::users::me;
+use crate::users::{self, Profile, Profiles, me};
 
 const READ: Requirement = Requirement {
     any_of: &[Grant::read("emails")],
     all_of: &[],
     scope: Scope::User,
-    scopes: &["user:email"],
+    scopes: &["user", "user:email"],
 };
 const WRITE: Requirement = Requirement {
     any_of: &[Grant::write("emails")],
@@ -76,56 +76,92 @@ struct Rendered {
     visibility: Option<&'static str>,
 }
 
-fn render(e: &Address) -> Rendered {
+fn same(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// `public` for the address that the profile shows, `private` for a primary address that the
+/// user hides, and none for every other address.
+fn render(e: &Address, profile_email: Option<&str>) -> Rendered {
+    let shown = profile_email.is_some_and(|p| same(p, &e.email));
     Rendered {
         email: e.email.clone(),
         primary: e.primary,
         verified: e.verified,
-        visibility: e
-            .primary
-            .then_some(if e.private { "private" } else { "public" }),
+        visibility: if shown {
+            Some("public")
+        } else if e.primary && e.private {
+            Some("private")
+        } else {
+            None
+        },
     }
 }
 
-fn implied(account: &Account) -> Option<Address> {
-    account.email.as_ref().map(|email| Address {
-        id: 0,
-        user_id: account.id,
-        email: email.clone(),
-        primary: true,
-        verified: account.verified_email,
-        private: false,
-    })
+fn holds_addresses(tx: &Tx, user_id: i64) -> bool {
+    tx.table::<Profiles>()
+        .get(user_id)
+        .is_some_and(|p| p.holds_addresses)
+}
+
+/// The address that the account's `email` stands for until the user's addresses are rows: none
+/// once they are, and none when another user holds that address.
+fn implied(tx: &Tx, account: &Account) -> Option<Address> {
+    if holds_addresses(tx, account.id) {
+        return None;
+    }
+    account
+        .email
+        .as_ref()
+        .filter(|email| tx.table::<Emails>().by_key(&email.to_lowercase()).is_none())
+        .map(|email| Address {
+            id: 0,
+            user_id: account.id,
+            email: email.clone(),
+            primary: true,
+            verified: account.verified_email,
+            private: false,
+        })
 }
 
 fn held(tx: &Tx, account: &Account) -> Vec<Arc<Address>> {
-    let rows: Vec<Arc<Address>> = tx.table::<Emails>().children(account.id).cloned().collect();
-    if rows.is_empty() {
-        implied(account).map(Arc::new).into_iter().collect()
+    if holds_addresses(tx, account.id) {
+        tx.table::<Emails>().children(account.id).cloned().collect()
     } else {
-        rows
+        implied(tx, account).map(Arc::new).into_iter().collect()
     }
 }
 
-/// Writes the row of the address that the account's `email` stands for, once, so that later
-/// changes of the profile leave the user's addresses as they are.
+/// Writes the row of the address that the account's `email` stands for, once, and marks the
+/// user's addresses as rows, so that no later change of the profile or of the rows makes the
+/// account's `email` an address again.
 pub(crate) fn adopt(tx: &mut TxMut<'_>, account: &Account) -> Result<(), ApiError> {
-    if tx.table::<Emails>().children(account.id).next().is_some() {
+    if holds_addresses(tx, account.id) {
         return Ok(());
     }
-    let Some(row) = implied(account) else {
-        return Ok(());
+    if let Some(row) = implied(tx, account) {
+        let id = tx.next_id();
+        tx.table_mut::<Emails>().insert(Address { id, ..row })?;
+    }
+    let profile = Profile {
+        holds_addresses: true,
+        ..users::profile(tx, account.id)
     };
-    if tx
-        .table::<Emails>()
-        .by_key(&row.email.to_lowercase())
-        .is_some()
-    {
-        return Ok(());
-    }
-    let id = tx.next_id();
-    tx.table_mut::<Emails>().insert(Address { id, ..row })?;
+    tx.table_mut::<Profiles>().replace(profile)?;
     Ok(())
+}
+
+/// The spelling of `email` that the profile may show: an address of the user that GitHub
+/// verified, unless the user hides the primary address. Call it after [`adopt`].
+pub(crate) fn shown_on_profile(tx: &Tx, user_id: i64, email: &str) -> Option<String> {
+    let emails = tx.table::<Emails>();
+    if emails.children(user_id).any(|e| e.primary && e.private) {
+        return None;
+    }
+    emails
+        .by_key(&email.trim().to_lowercase())
+        .filter(|e| e.user_id == user_id && e.verified)
+        .map(|e| e.email.clone())
 }
 
 fn invalid_request(detail: &str) -> ApiError {
@@ -144,7 +180,12 @@ fn refused(code: &str, email: &str) -> ApiError {
 
 fn named(ctx: &Ctx<'_>) -> Result<Vec<String>, ApiError> {
     let list = match ctx.body::<Value>()? {
-        Value::Object(mut map) => map.remove("emails"),
+        Value::Object(mut map) => match map.remove("emails") {
+            Some(Value::String(_)) => {
+                return Err(invalid_request("\"emails\" is not an array."));
+            }
+            list => list,
+        },
         other => Some(other),
     };
     let texts = match list {
@@ -182,26 +223,25 @@ fn taken(tx: &Tx, user_id: i64, email: &str) -> bool {
         || tx.table::<Accounts>().iter().any(|a| {
             a.id != user_id
                 && a.kind == AccountKind::User
-                && tx.table::<Emails>().children(a.id).next().is_none()
-                && a.email
-                    .as_deref()
-                    .is_some_and(|held| held.eq_ignore_ascii_case(email))
+                && !holds_addresses(tx, a.id)
+                && a.email.as_deref().is_some_and(|held| same(held, email))
         })
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
     let emails = held(ctx.tx(), &user);
-    ctx.page(&emails, |e| render(e))
+    ctx.page(&emails, |e| render(e, user.email.as_deref()))
 }
 
 fn public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
+    let shown = user.email.as_deref();
     let emails: Vec<Arc<Address>> = held(ctx.tx(), &user)
         .into_iter()
-        .filter(|e| e.primary && !e.private)
+        .filter(|e| shown.is_some_and(|s| same(s, &e.email)))
         .collect();
-    ctx.page(&emails, |e| render(e))
+    ctx.page(&emails, |e| render(e, shown))
 }
 
 fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -212,7 +252,7 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         if !well_formed(&email) {
             return Err(refused("invalid", &email));
         }
-        if wanted.iter().any(|w| w.eq_ignore_ascii_case(&email)) {
+        if wanted.iter().any(|w| same(w, &email)) {
             continue;
         }
         wanted.push(email);
@@ -234,15 +274,17 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             private: false,
         })?);
     }
-    let rendered: Vec<Rendered> = added.iter().map(|e| render(e)).collect();
+    let rendered: Vec<Rendered> = added.iter().map(|e| render(e, None)).collect();
     Ok(Reply::json(&rendered)?.status(StatusCode::CREATED))
 }
 
 fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
     let names = named(ctx)?;
+    let now = ctx.now();
     let tx = ctx.tx_mut()?;
     adopt(tx, &user)?;
+    let mut shown = user.email.is_some();
     let mut doomed = Vec::with_capacity(names.len());
     for name in &names {
         let row = tx
@@ -253,9 +295,19 @@ fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         if row.primary {
             return Err(refused("invalid", &row.email));
         }
+        if user.email.as_deref().is_some_and(|s| same(s, &row.email)) {
+            shown = false;
+        }
         doomed.push(row.id);
     }
     tx.table_mut::<Emails>().remove_all(doomed);
+    if user.email.is_some() && !shown {
+        tx.table_mut::<Accounts>().replace(Account {
+            email: None,
+            updated_at: now,
+            ..(*user).clone()
+        })?;
+    }
     Ok(Reply::empty())
 }
 
@@ -285,7 +337,8 @@ fn set_visibility(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         ..(*primary).clone()
     };
     publish(tx, &user, &updated, now)?;
-    let reply = Reply::json(&[render(&updated)])?;
+    let shown = (!private).then_some(updated.email.as_str());
+    let reply = Reply::json(&[render(&updated, shown)])?;
     tx.table_mut::<Emails>().replace(updated)?;
     Ok(reply)
 }

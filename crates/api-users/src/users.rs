@@ -9,6 +9,7 @@ use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Entity, Repos, Rows, Tx};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::emails;
 use crate::followers::Follows;
@@ -39,6 +40,18 @@ pub(crate) fn register(registry: &mut Registry) {
 pub(crate) struct Profile {
     pub(crate) user_id: i64,
     pub(crate) hireable: Option<bool>,
+    /// The user's addresses are rows now, and the account's `email` no longer stands for one.
+    pub(crate) holds_addresses: bool,
+}
+
+impl Profile {
+    fn new(user_id: i64) -> Profile {
+        Profile {
+            user_id,
+            hireable: None,
+            holds_addresses: false,
+        }
+    }
 }
 
 impl Entity for Profile {
@@ -159,54 +172,70 @@ fn authenticated(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 #[derive(Default)]
-enum Sent {
+enum Sent<T> {
     #[default]
     Absent,
-    Value(Option<String>),
+    Value(Option<T>),
 }
 
-impl<'de> Deserialize<'de> for Sent {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Sent, D::Error> {
-        Option::<String>::deserialize(d).map(Sent::Value)
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Sent<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Sent<T>, D::Error> {
+        Option::<T>::deserialize(d).map(Sent::Value)
     }
 }
 
 #[derive(Deserialize)]
 struct Update {
     #[serde(default)]
-    name: Sent,
+    name: Sent<String>,
     #[serde(default)]
-    email: Sent,
+    email: Sent<String>,
     #[serde(default)]
-    blog: Sent,
+    blog: Sent<String>,
     #[serde(default)]
-    twitter_username: Sent,
+    twitter_username: Sent<String>,
     #[serde(default)]
-    company: Sent,
+    company: Sent<String>,
     #[serde(default)]
-    location: Sent,
+    location: Sent<String>,
     #[serde(default)]
-    bio: Sent,
-    hireable: Option<bool>,
+    bio: Sent<String>,
+    #[serde(default)]
+    hireable: Sent<bool>,
 }
 
-fn set(field: &mut Option<String>, sent: Sent) {
+fn set(field: &mut Option<String>, sent: Sent<String>) {
     if let Sent::Value(value) = sent {
         *field = value.filter(|v| !v.is_empty());
     }
 }
 
+fn invalid_request(detail: impl std::fmt::Display) -> ApiError {
+    ApiError::unprocessable(format!("Invalid request.\n\n{detail}"))
+}
+
 fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
-    let body: Update = ctx.body()?;
+    let sent: Value = ctx.body()?;
+    if !sent.is_object() {
+        return Err(invalid_request("The body is not an object."));
+    }
+    let body: Update = serde_json::from_value(sent).map_err(invalid_request)?;
     let now = ctx.now();
     let tx = ctx.tx_mut()?;
     let mut account = (*user).clone();
-    if matches!(body.email, Sent::Value(_)) {
+    if let Sent::Value(email) = body.email {
         emails::adopt(tx, &user)?;
+        match email.filter(|e| !e.is_empty()) {
+            None => account.email = None,
+            Some(email) => {
+                if let Some(shown) = emails::shown_on_profile(tx, user.id, &email) {
+                    account.email = Some(shown);
+                }
+            }
+        }
     }
     set(&mut account.name, body.name);
-    set(&mut account.email, body.email);
     set(&mut account.twitter_username, body.twitter_username);
     set(&mut account.company, body.company);
     set(&mut account.location, body.location);
@@ -216,11 +245,12 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     account.updated_at = now;
     tx.table_mut::<Accounts>().replace(account.clone())?;
-    if let Some(hireable) = body.hireable {
-        tx.table_mut::<Profiles>().replace(Profile {
-            user_id: account.id,
-            hireable: Some(hireable),
-        })?;
+    if let Sent::Value(hireable) = body.hireable {
+        let profile = Profile {
+            hireable,
+            ..profile(tx, account.id)
+        };
+        tx.table_mut::<Profiles>().replace(profile)?;
     }
     Ok(Reply::json(&render(ctx.tx(), ctx.urls(), &account, true))?.modified(now))
 }
@@ -232,16 +262,25 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .and_then(|s| s.trim().parse::<i64>().ok())
         .map_or(0, |n| n.max(0));
     let per_page = ctx.per_page();
-    let mut rows = ctx.tx().table::<Accounts>().since(since.saturating_add(1));
-    let page: Vec<&Arc<Account>> = rows.by_ref().take(per_page).collect();
-    let more = rows.next().is_some();
-    let rendered: Vec<SimpleUser> = page
+    let tx = ctx.tx();
+    let mut rows: Vec<Arc<Account>> = since
+        .checked_add(1)
+        .into_iter()
+        .flat_map(|first| tx.table::<Accounts>().since(first))
+        .take(per_page.saturating_add(1))
+        .cloned()
+        .collect();
+    rows.extend(builtins(tx).filter(|a| a.id > since).map(Arc::new));
+    rows.sort_by_key(|a| a.id);
+    let more = rows.len() > per_page;
+    rows.truncate(per_page);
+    let rendered: Vec<SimpleUser> = rows
         .iter()
         .map(|a| SimpleUser::new(ctx.urls(), a))
         .collect();
     let api = &ctx.urls().api;
     let mut link = String::new();
-    if let Some(last) = page.last().filter(|_| more) {
+    if let Some(last) = rows.last().filter(|_| more) {
         let query = ctx.link_query("since", &last.id.to_string());
         let _ = write!(link, "<{api}/users?{query}>; rel=\"next\", ");
     }
@@ -249,14 +288,26 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Reply::json(&rendered)?.header(LINK, &link)
 }
 
-fn builtin(tx: &Tx, matches: impl Fn(&Account) -> bool) -> Option<Account> {
+/// The accounts GitHub always has and no row holds: the owner of GitHub Actions, while no
+/// account took its login or ID, and the ghost user.
+fn builtins(tx: &Tx) -> impl Iterator<Item = Account> {
     let owner = actions::owner();
     let accounts = tx.table::<Accounts>();
     let free = accounts.by_login(&owner.login).is_none() && accounts.get(owner.id).is_none();
-    if free && matches(&owner) {
-        return Some(owner);
-    }
-    Some(Account::ghost()).filter(matches)
+    free.then_some(owner)
+        .into_iter()
+        .chain(std::iter::once(Account::ghost()))
+}
+
+pub(crate) fn builtin(tx: &Tx, matches: impl Fn(&Account) -> bool) -> Option<Account> {
+    builtins(tx).find(|a| matches(a))
+}
+
+/// The profile row of a user, or a new one.
+pub(crate) fn profile(tx: &Tx, user_id: i64) -> Profile {
+    tx.table::<Profiles>()
+        .get(user_id)
+        .map_or_else(|| Profile::new(user_id), |p| (**p).clone())
 }
 
 fn reply(
