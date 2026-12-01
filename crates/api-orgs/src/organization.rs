@@ -465,12 +465,13 @@ fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .ok_or_else(ApiError::not_found)?;
     let public = &tx.table::<PublicMemberships>().0;
     let accounts = tx.table::<Accounts>();
-    let orgs: Vec<_> = tx
+    let mut orgs: Vec<_> = tx
         .table::<Memberships>()
         .iter()
         .filter(|m| m.user_id == account.id && m.state == MembershipState::Active)
         .filter(|m| public.contains(&m.id))
         .filter_map(|m| accounts.get(m.org_id))
         .collect();
+    orgs.sort_by_key(|org| org.id);
     ctx.page(&orgs, |org| OrganizationSimple::new(ctx.urls(), org))
 }

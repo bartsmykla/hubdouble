@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
-use hubdouble_model::{Account, ApiError, Membership, MembershipState, OrgRole, Repo, Timestamp};
-use hubdouble_store::{Deleted, Memberships, Repos, Teams, Tx, TxMut};
+use hubdouble_model::{
+    Account, AccountKind, ApiError, Membership, MembershipState, OrgRole, Repo, Timestamp,
+};
+use hubdouble_store::{Accounts, Deleted, Memberships, Repos, Teams, Tx, TxMut};
 
 use crate::{PublicMemberships, admin_teams, events};
 
@@ -20,7 +22,11 @@ fn forked_from(tx: &Tx, fork: &Repo, owner_id: i64) -> bool {
         parent.fork_of.and_then(|id| repos.get(id))
     })
     .take(repos.len())
-    .find(|parent| parent.owner_id != fork.owner_id)
+    .find(|parent| {
+        tx.table::<Accounts>()
+            .get(parent.owner_id)
+            .is_some_and(|owner| owner.kind == AccountKind::Organization)
+    })
     .is_some_and(|parent| parent.owner_id == owner_id)
 }
 

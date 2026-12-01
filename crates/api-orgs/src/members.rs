@@ -205,10 +205,9 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     } else {
         Viewer::Outside
     };
-    let audit = matches!(
-        ctx.query().get("filter"),
-        Some("2fa_disabled" | "2fa_insecure")
-    );
+    let filter = ctx.query().get("filter");
+    let audit = matches!(filter, Some("2fa_disabled" | "2fa_insecure"));
+    let insecure = filter == Some("2fa_insecure");
     if audit && viewer != Viewer::Owner {
         return Err(
             ApiError::unprocessable("Only owners can use this filter.").with_docs(TWO_FACTOR_AUDIT)
@@ -223,7 +222,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let members = sorted(
         tx,
         active(tx, org.id)
-            .filter(|_| !audit)
+            .filter(|_| !insecure)
             .filter(|m| role.is_none_or(|role| m.role == role))
             .filter(|m| viewer != Viewer::Outside || public.contains(&m.id)),
     );
@@ -382,12 +381,13 @@ fn own_list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         }
     };
     let accounts = tx.table::<Accounts>();
-    let (memberships, behind_sso): (Vec<_>, Vec<_>) = tx
+    let (mut memberships, behind_sso): (Vec<_>, Vec<_>) = tx
         .table::<Memberships>()
         .iter()
         .filter(|m| m.user_id == me.id && state.is_none_or(|state| m.state == state))
         .filter_map(|m| Some((m, accounts.get(m.org_id)?)))
         .partition(|(_, org)| sso_passed(ctx, org));
+    memberships.sort_by_key(|(_, org)| org.id);
     let reply = ctx.page(&memberships, |(membership, org)| {
         direct(ctx.urls(), membership, org, &me)
     })?;
