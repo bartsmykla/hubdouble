@@ -24,12 +24,54 @@ pub struct MediaRange<'a> {
     params: usize,
 }
 
-impl<'a> MediaRange<'a> {
-    /// Whether the range is a GitHub media type, `application/vnd.github` with `application`
-    /// and `github` in any case but `vnd.` only in lower case, as GitHub reads it.
+/// How an operation reads the `vnd.` of a GitHub range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vnd {
+    /// `vnd.` in lower case only, as most operations read it.
+    Lower,
+    /// `vnd.` in any case, as the content read reads it.
+    AnyCase,
+}
+
+impl Vnd {
+    /// How the operation `operation_id` reads `vnd.`: in any case for `repos/get-content`, as
+    /// live GitHub answered `application/VND.github.raw` there with the raw file and with `415`
+    /// on a blob, commit or compare read.
     #[must_use]
-    pub fn is_github(self) -> bool {
-        Vendor::parse(self.media).is_some()
+    pub fn of(operation_id: &str) -> Self {
+        if operation_id == "repos/get-content" {
+            Vnd::AnyCase
+        } else {
+            Vnd::Lower
+        }
+    }
+
+    fn starts(self, subtype: &str) -> Option<&str> {
+        let (vnd, rest) = subtype.split_at_checked(4)?;
+        let read = match self {
+            Vnd::Lower => vnd == "vnd.",
+            Vnd::AnyCase => vnd.eq_ignore_ascii_case("vnd."),
+        };
+        read.then_some(rest)
+    }
+
+    fn named_in(self, accept: &str) -> bool {
+        match self {
+            Vnd::Lower => accept.contains("vnd."),
+            Vnd::AnyCase => accept
+                .as_bytes()
+                .windows(4)
+                .any(|w| w.eq_ignore_ascii_case(b"vnd.")),
+        }
+    }
+}
+
+impl<'a> MediaRange<'a> {
+    /// Whether the range is a GitHub media type, a subtype `vnd.github` under any type, with
+    /// the type and `github` in any case and `vnd.` as `vnd` reads it, as GitHub reads it.
+    #[must_use]
+    pub fn is_github(self, vnd: Vnd) -> bool {
+        Vendor::parse(self.media, vnd).is_some()
     }
 
     /// Whether the range is `application/json`, `application/*` or `text/*`, in any case.
@@ -44,12 +86,12 @@ impl<'a> MediaRange<'a> {
         self.media == "*/*"
     }
 
-    fn serves_json(self) -> bool {
-        self.is_github() || self.is_json() || self.is_any()
+    fn serves_json(self, vnd: Vnd) -> bool {
+        self.is_github(vnd) || self.is_json() || self.is_any()
     }
 
-    fn vendor(self) -> Option<Vendor<'a>> {
-        Vendor::parse(self.media)
+    fn vendor(self, vnd: Vnd) -> Option<Vendor<'a>> {
+        Vendor::parse(self.media, vnd)
     }
 }
 
@@ -98,8 +140,9 @@ pub fn ranked(accept: &str) -> impl Iterator<Item = MediaRange<'_>> + Clone {
 /// range's, the names of every GitHub range join the param once each, and the format is the
 /// one of the first range that GitHub serves when that range is a GitHub one. `unknown, `
 /// comes first when the first range is not one GitHub serves, and `unknown` alone when none is.
+/// `vnd` says how the operation reads the `vnd.` of a GitHub range.
 #[must_use]
-pub fn media_type(accept: Option<&str>, default: &str) -> String {
+pub fn media_type(accept: Option<&str>, default: &str, vnd: Vnd) -> String {
     const PARAM: &str = "; param=";
     let accept = accept.unwrap_or("");
     let mut ranges = ranked(accept);
@@ -117,7 +160,7 @@ pub fn media_type(accept: Option<&str>, default: &str) -> String {
     let (mut served, mut format, mut names_at) = (false, None, None);
     let mut named: HashSet<&str> = HashSet::new();
     for range in std::iter::once(first).chain(ranges) {
-        let vendor = range.vendor();
+        let vendor = range.vendor(vnd);
         if vendor.is_none() && !range.is_json() && !range.is_any() {
             if !served && out.is_empty() {
                 out.push_str("unknown, ");
@@ -156,12 +199,13 @@ pub fn media_type(accept: Option<&str>, default: &str) -> String {
 
 /// The ranges of an `Accept` header in [`ranked`] order when GitHub answers it with `415`:
 /// it has a range, and none is a GitHub or JSON type, `*/*` or one of `served`. A header with
-/// no media type in it, such as `foo`, gives its comma-separated parts as written.
+/// no media type in it, such as `foo`, gives its comma-separated parts as written. `vnd` says
+/// how the operation reads the `vnd.` of a GitHub range.
 #[must_use]
-pub fn unsupported_ranges<'a>(accept: &'a str, served: &[&str]) -> Option<Vec<&'a str>> {
+pub fn unsupported_ranges<'a>(accept: &'a str, served: &[&str], vnd: Vnd) -> Option<Vec<&'a str>> {
     if is_blank(accept)
         || media_ranges(accept)
-            .any(|r| r.serves_json() || served.iter().any(|m| r.media.eq_ignore_ascii_case(m)))
+            .any(|r| r.serves_json(vnd) || served.iter().any(|m| r.media.eq_ignore_ascii_case(m)))
     {
         return None;
     }
@@ -183,28 +227,30 @@ pub fn unsupported_ranges<'a>(accept: &'a str, served: &[&str]) -> Option<Vec<&'
 #[derive(Debug, Clone, Copy)]
 pub struct GithubMedia<'a> {
     accept: &'a str,
+    vnd: Vnd,
 }
 
 impl<'a> GithubMedia<'a> {
-    /// The GitHub media type of `accept`, or `None` when no range is a GitHub one or the first
-    /// range in [`ranked`] order is `*/*`, which GitHub answers with its default media type.
+    /// The GitHub media type of `accept` for an operation that reads `vnd.` as `vnd` does, or
+    /// `None` when no range is a GitHub one or the first range in [`ranked`] order is `*/*`,
+    /// which GitHub answers with its default media type.
     #[must_use]
-    pub fn of(accept: &'a str) -> Option<Self> {
-        if !accept.contains("vnd.") {
+    pub fn of(accept: &'a str, vnd: Vnd) -> Option<Self> {
+        if !vnd.named_in(accept) {
             return None;
         }
         let mut github = false;
         let first = media_ranges(accept)
-            .inspect(|r| github |= r.is_github())
+            .inspect(|r| github |= r.is_github(vnd))
             .min_by(rank)?;
-        (github && !first.is_any()).then_some(GithubMedia { accept })
+        (github && !first.is_any()).then_some(GithubMedia { accept, vnd })
     }
 
     /// The names after the version of each GitHub range in [`ranked`] order, a repeat
     /// included.
     pub fn params(self) -> impl Iterator<Item = &'a str> {
         ranked(self.accept)
-            .filter_map(MediaRange::vendor)
+            .filter_map(move |range| range.vendor(self.vnd))
             .flat_map(Vendor::names)
     }
 }
@@ -217,12 +263,10 @@ struct Vendor<'a> {
 }
 
 impl<'a> Vendor<'a> {
-    fn parse(media: &'a str) -> Option<Self> {
-        let (kind, subtype) = media.split_once('/')?;
-        let vendor = subtype.strip_prefix("vnd.")?;
-        if !kind.eq_ignore_ascii_case("application")
-            || !vendor.get(..VENDOR.len())?.eq_ignore_ascii_case(VENDOR)
-        {
+    fn parse(media: &'a str, vnd: Vnd) -> Option<Self> {
+        let (_, subtype) = media.split_once('/')?;
+        let vendor = vnd.starts(subtype)?;
+        if !vendor.get(..VENDOR.len())?.eq_ignore_ascii_case(VENDOR) {
             return None;
         }
         let rest = vendor.get(VENDOR.len()..)?;

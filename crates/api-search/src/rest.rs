@@ -6,7 +6,7 @@ use hubdouble_api_issues::issue_view;
 use hubdouble_auth::Actor;
 use hubdouble_model::{ApiError, FieldError, Issue, TokenKind};
 use hubdouble_render::Urls;
-use hubdouble_rest::{Ctx, GithubMedia, Page, Reply, accept_header};
+use hubdouble_rest::{Ctx, GithubMedia, Page, Reply, Vnd, accept_header};
 use hubdouble_store::{Accounts, IssueComments, Repos, Tx};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -226,7 +226,8 @@ fn fallback(text: &str, q: &Query<'_>, reaches_a_repo: bool) -> Vec<&'static str
 }
 
 fn wants_text_matches(accept: &str) -> bool {
-    GithubMedia::of(accept).is_some_and(|github| github.params().any(|p| p == "text-match"))
+    GithubMedia::of(accept, Vnd::Lower)
+        .is_some_and(|github| github.params().any(|p| p == "text-match"))
 }
 
 fn item(

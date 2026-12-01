@@ -213,8 +213,7 @@ async fn an_accept_header_without_json_answers_github_415() {
 }
 
 #[tokio::test]
-async fn a_github_media_type_needs_vnd_in_lower_case_but_takes_application_and_github_in_any_case()
-{
+async fn a_github_media_type_needs_vnd_in_lower_case_but_takes_any_type_and_github_in_any_case() {
     // Given an anonymous caller
     let server = whole_server(&[]).await;
     let anonymous = GoGithub::new(&server);
@@ -246,8 +245,10 @@ async fn a_github_media_type_needs_vnd_in_lower_case_but_takes_application_and_g
             "github.v3; param=V3; format=json",
         ),
         ("application/vnd.github+JSON", "github.v3; format=JSON"),
+        ("audio/vnd.github+json", "github.v3; format=json"),
     ] {
-        // When it reads with application or github in another case, or more after github
+        // When it reads with another type, application or github in another case, or more
+        // after github
         let answer = anonymous
             .call_headers(Method::GET, REPO, accepting(accept))
             .await;

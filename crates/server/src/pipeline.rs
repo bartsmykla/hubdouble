@@ -22,7 +22,8 @@ use hubdouble_git::ReadJobs;
 use hubdouble_model::{Account, AccountKind, ApiError, FieldError, Repo, Scope, Timestamp};
 use hubdouble_render::Urls;
 use hubdouble_rest::{
-    Access, Ctx, Entry, Params, Parts, Query, Reply, accept_header, media_type, unsupported_ranges,
+    Access, Ctx, Entry, Params, Parts, Query, Reply, Vnd, accept_header, media_type,
+    unsupported_ranges,
 };
 use hubdouble_store::{Accounts, RepoRedirects, Repos, Tx};
 use hyper::body::Incoming;
@@ -311,7 +312,7 @@ impl Inner {
         } else {
             &[]
         };
-        if let Some(unsupported) = unsupported_accept(r.headers, served) {
+        if let Some(unsupported) = unsupported_accept(r.headers, served, r.entry.operation_id) {
             if matches!(actor, Actor::Anonymous) && !r.entry.authenticates {
                 let requirement = &r.entry.requirement;
                 if requirement.scope == Scope::App {
@@ -408,7 +409,7 @@ impl Inner {
             .unwrap_or_default();
         let request_id = self.request_id();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(unsupported) = unsupported_accept(&parts.headers, &[]) {
+            if let Some(unsupported) = unsupported_accept(&parts.headers, &[], "graphql") {
                 return Err(unsupported);
             }
             let request = match &request {
@@ -460,7 +461,7 @@ impl Inner {
     }
 
     fn graphql_schema(&self, parts: &RequestParts, who: Who) -> HttpResponse {
-        let result = match unsupported_accept(&parts.headers, &[]) {
+        let result = match unsupported_accept(&parts.headers, &[], "graphql") {
             Some(unsupported) => Err(unsupported),
             None => Ok(Reply::raw(
                 hubdouble_rest::JSON,
@@ -516,7 +517,7 @@ impl Inner {
         self.common_headers(
             &mut reply.headers,
             (&HeaderMap::new(), false),
-            "graphql",
+            ("graphql", "graphql"),
             None,
         );
         set(
@@ -562,7 +563,12 @@ impl Inner {
         let semantic =
             resource == "search" && semantic(&Query::parse(parts.uri.query().unwrap_or("")));
         let request = (&parts.headers, semantic);
-        self.common_headers(&mut reply.headers, request, resource, selected);
+        self.common_headers(
+            &mut reply.headers,
+            request,
+            (operation_id, resource),
+            selected,
+        );
         for (name, value) in &fault.headers {
             if let (Ok(n), Ok(v)) = (
                 HeaderName::from_bytes(name.as_bytes()),
@@ -593,7 +599,12 @@ impl Inner {
         }
         let selected = (!version.is_empty()).then_some(version);
         let request = (&parts.headers, semantic);
-        let media = self.common_headers(&mut reply.headers, request, resource, selected);
+        let media = self.common_headers(
+            &mut reply.headers,
+            request,
+            (operation_id, resource),
+            selected,
+        );
         if let Some(scopes) = &who.scopes {
             set(&mut reply.headers, "x-oauth-scopes", scopes);
             if resource == "graphql" {
@@ -673,12 +684,13 @@ impl Inner {
         &self,
         out: &mut HeaderMap,
         (request, semantic): (&HeaderMap, bool),
-        resource: &str,
+        (operation_id, resource): (&str, &str),
         selected: Option<&str>,
     ) -> String {
         let now = self.services.clock.now();
         let default = if resource == "graphql" { "v4" } else { "v3" };
-        let media = media_type(accept_header(request).as_deref(), default);
+        let vnd = Vnd::of(operation_id);
+        let media = media_type(accept_header(request).as_deref(), default, vnd);
         if !out.contains_key("x-github-request-id") {
             set(out, "x-github-request-id", &self.request_id());
         }
@@ -1433,9 +1445,13 @@ fn join_accept_fields(headers: &mut HeaderMap) {
     }
 }
 
-fn unsupported_accept(headers: &HeaderMap, served: &[&str]) -> Option<ApiError> {
+fn unsupported_accept(
+    headers: &HeaderMap,
+    served: &[&str],
+    operation_id: &str,
+) -> Option<ApiError> {
     let accept = accept_header(headers)?;
-    let names = unsupported_ranges(&accept, served)?;
+    let names = unsupported_ranges(&accept, served, Vnd::of(operation_id))?;
     Some(
         ApiError::new(
             415,
@@ -2064,9 +2080,20 @@ mod unit {
                 "v4",
                 "github.v4; param=merge-info-preview; format=json",
             ),
+            (
+                Some("audio/vnd.github+json"),
+                "v3",
+                "github.v3; format=json",
+            ),
+            (Some("audio/vnd.github.diff"), "v3", "github.v3; param=diff"),
+            (Some("application/VND.github.diff"), "v3", "unknown"),
         ] {
-            assert_eq!(media_type(accept, default), want, "{accept:?}");
+            assert_eq!(media_type(accept, default, Vnd::Lower), want, "{accept:?}");
         }
+        assert_eq!(
+            media_type(Some("application/VND.github.object"), "v3", Vnd::AnyCase),
+            "github.v3; param=object"
+        );
     }
 
     #[test]

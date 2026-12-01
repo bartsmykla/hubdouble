@@ -8,7 +8,7 @@ use hubdouble_git::{Commit, Git, ObjectData, ObjectId, ObjectKind, Signature, Si
 use hubdouble_model::node_id::{self, Part};
 use hubdouble_model::{Account, ApiError, FieldError, Repo, Timestamp};
 use hubdouble_render::{SimpleUser, Urls};
-use hubdouble_rest::{Ctx, GithubMedia, Reply, accept_header, ranked};
+use hubdouble_rest::{Ctx, GithubMedia, Reply, Vnd, accept_header, ranked};
 use hubdouble_store::{Accounts, Repos, Tx};
 use serde::Serialize;
 
@@ -103,16 +103,17 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn accepts(ctx: &Ctx<'_>, name: &str) -> bool {
-    accept_header(ctx.headers()).is_some_and(|accept| names(&accept, name))
+    accept_header(ctx.headers()).is_some_and(|accept| names(ctx, &accept, name))
 }
 
-fn names(accept: &str, name: &str) -> bool {
-    GithubMedia::of(accept).is_some_and(|media| media.params().any(|param| param == name))
+fn names(ctx: &Ctx<'_>, accept: &str, name: &str) -> bool {
+    GithubMedia::of(accept, Vnd::of(ctx.operation_id()))
+        .is_some_and(|media| media.params().any(|param| param == name))
 }
 
 pub(crate) fn accepted_type(ctx: &Ctx<'_>, name: &str) -> Option<String> {
     let accept = accept_header(ctx.headers())?;
-    names(&accept, name).then(|| {
+    names(ctx, &accept, name).then(|| {
         let mut joined = String::new();
         for range in ranked(&accept) {
             if !joined.is_empty() {

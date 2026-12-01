@@ -1,7 +1,7 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use hubdouble_rest::{GithubMedia, media_type, ranked, unsupported_ranges};
+use hubdouble_rest::{GithubMedia, Vnd, media_type, ranked, unsupported_ranges};
 
 fn distinct_qualities(kind: &str, count: usize) -> String {
     (0..count)
@@ -11,7 +11,7 @@ fn distinct_qualities(kind: &str, count: usize) -> String {
 }
 
 fn read(accept: &str) -> usize {
-    GithubMedia::of(accept).map_or(0, |github| github.params().count())
+    GithubMedia::of(accept, Vnd::Lower).map_or(0, |github| github.params().count())
 }
 
 fn bench(c: &mut Criterion) {
@@ -30,7 +30,7 @@ fn bench(c: &mut Criterion) {
             b.iter(|| read(black_box(&accept)));
         });
         group.bench_function(format!("media_type_of_{name}"), |b| {
-            b.iter(|| media_type(black_box(Some(&accept)), "v3"));
+            b.iter(|| media_type(black_box(Some(&accept)), "v3", Vnd::Lower));
         });
     }
     let many = distinct_qualities("application/vnd.github.n", 2000);
@@ -44,12 +44,14 @@ fn bench(c: &mut Criterion) {
     group.bench_function(
         "media_type_of_40000_github_ranges_of_distinct_quality",
         |b| {
-            b.iter(|| media_type(black_box(Some(&wide)), "v3"));
+            b.iter(|| media_type(black_box(Some(&wide)), "v3", Vnd::Lower));
         },
     );
     let refused = distinct_qualities("text/x", 40000);
     group.bench_function("refuse_40000_ranges_of_distinct_quality", |b| {
-        b.iter(|| unsupported_ranges(black_box(&refused), &[]).map(|names| names.len()));
+        b.iter(|| {
+            unsupported_ranges(black_box(&refused), &[], Vnd::Lower).map(|names| names.len())
+        });
     });
     let names = format!(
         "application/vnd.github.{}+json",
@@ -59,7 +61,7 @@ fn bench(c: &mut Criterion) {
             .join(".")
     );
     group.bench_function("media_type_of_one_github_range_with_40000_names", |b| {
-        b.iter(|| media_type(black_box(Some(&names)), "v3"));
+        b.iter(|| media_type(black_box(Some(&names)), "v3", Vnd::Lower));
     });
     group.finish();
 }

@@ -910,7 +910,8 @@ async fn a_raw_diff_sha_or_object_answer_follows_the_ranked_github_ranges() {
     // gave for octocat/Hello-World and octocat/Spoon-Knife on 2026-12-01: the form that a
     // GitHub range names unless a first ranked `*/*` asks for JSON, a diff over a patch over a
     // sha in any order, and the media types of every range in ranked order as the type of a
-    // raw, diff, patch or sha answer
+    // raw, diff, patch or sha answer. A GitHub range may have any type, a quoted comma stays
+    // inside its range, and only a content read takes `vnd.` in upper case
     let s = server().await;
     let client = alice(&s);
     let blob = client
@@ -924,10 +925,11 @@ async fn a_raw_diff_sha_or_object_answer_follows_the_ranked_github_ranges() {
         blob.json()["sha"].as_str().unwrap()
     );
     let feature = head(&s, "refs/heads/feature").to_string();
-    let (file, dir, commit) = (
+    let (file, dir, commit, compare) = (
         "repos/acme/public/contents/README.md",
         "repos/acme/public/contents/src?ref=feature",
         "repos/acme/public/commits/feature",
+        "repos/acme/public/compare/main...feature",
     );
     let json = "application/json; charset=utf-8";
     let cases = [
@@ -962,8 +964,53 @@ async fn a_raw_diff_sha_or_object_answer_follows_the_ranked_github_ranges() {
             json,
             "{",
         ),
+        (
+            file,
+            r#"application/vnd.github.raw;x="a,b", application/json"#,
+            "application/vnd.github.raw,application/json",
+            "# public",
+        ),
+        (
+            file,
+            "application/json, application/vnd.github.raw+json",
+            "application/json,application/vnd.github.raw+json",
+            "# public",
+        ),
+        (
+            file,
+            "application/VND.GitHub.v3.raw",
+            "application/VND.GitHub.v3.raw",
+            "# public",
+        ),
+        (
+            file,
+            "audio/vnd.github.raw",
+            "audio/vnd.github.raw",
+            "# public",
+        ),
+        (file, "application/VND.github+json", json, "{"),
+        (dir, "application/VND.github.object", json, "{"),
         (&blob, "Application/vnd.github.raw", "text/plain", "hello"),
+        (&blob, "audio/vnd.github.raw", "text/plain", "hello"),
         (&blob, "*/*, application/vnd.github.raw;q=0.4", json, "{"),
+        (
+            commit,
+            "audio/vnd.github.diff",
+            "audio/vnd.github.diff",
+            "diff --git",
+        ),
+        (
+            commit,
+            "audio/vnd.github.sha",
+            "audio/vnd.github.sha",
+            &feature,
+        ),
+        (
+            compare,
+            "audio/vnd.github.diff",
+            "audio/vnd.github.diff",
+            "diff --git",
+        ),
         (
             commit,
             "application/vnd.github.patch, application/vnd.github.diff;q=0.5",
@@ -1007,6 +1054,16 @@ async fn a_raw_diff_sha_or_object_answer_follows_the_ranked_github_ranges() {
         };
         assert_eq!(answer.header("content-type"), content_type, "{accept}");
         assert!(answer.body.starts_with(start.as_bytes()), "{accept}");
+    }
+    for (path, accept) in [
+        (blob.as_str(), "application/VND.github.raw"),
+        (commit, "application/VND.github.diff"),
+        (compare, "application/VND.github.diff"),
+    ] {
+        // When a read other than the content read gets vnd. in upper case
+        let answer = get_with(&client, path, &[("accept", accept)]).await;
+        // Then GitHub refuses the header
+        assert_eq!(answer.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}");
     }
 }
 
