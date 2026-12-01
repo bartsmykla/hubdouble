@@ -8,7 +8,9 @@ use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
-use hubdouble_api_issues::{comment_view, issue_view};
+use hubdouble_api_issues::{
+    IssueMilestone, IssueMilestones, Milestone, Milestones, comment_view, issue_view,
+};
 use hubdouble_auth::Actor;
 use hubdouble_git::{EntryMode, FileChange, Git, GitBuilder, ReadJobs, Signature};
 use hubdouble_model::{
@@ -455,11 +457,69 @@ fn repository_deletion_beside_closing_commits(c: &mut Criterion) {
     );
 }
 
+fn milestone_issue(c: &mut Criterion) {
+    const MILESTONE: i64 = 900;
+    const ISSUES: i64 = 100;
+    let mut builder = StoreBuilder::new();
+    builder.register_table::<Milestones>();
+    builder.register_table::<IssueMilestones>();
+    let store = builder.build();
+    store
+        .update(|tx| {
+            tx.table_mut::<Accounts>().insert(account(OWNER, "alice"))?;
+            tx.table_mut::<Repos>().insert(repo())?;
+            tx.table_mut::<Milestones>().insert(Milestone {
+                id: MILESTONE,
+                node_id: node_id::entity("MI", MILESTONE),
+                repo_id: REPO,
+                number: 1,
+                title: "v1".to_owned(),
+                description: None,
+                creator_id: OWNER,
+                open: true,
+                created_at: Timestamp::SEED,
+                updated_at: Timestamp::SEED,
+                due_on: None,
+                closed_at: None,
+            })?;
+            for n in 0..ISSUES {
+                let id = 1000 + n;
+                tx.table_mut::<Issues>().insert(Issue {
+                    id,
+                    node_id: node_id::entity(node_id::ISSUE, id),
+                    number: n + 1,
+                    ..issue()
+                })?;
+                tx.table_mut::<IssueMilestones>().insert(IssueMilestone {
+                    issue_id: id,
+                    repo_id: REPO,
+                    milestone_id: MILESTONE,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let urls = Urls::new(&Config::default(), "");
+    c.bench_function("issues_render_one_issue_of_a_milestone_of_100", |b| {
+        b.iter(|| {
+            store
+                .view(|tx| {
+                    let repo = tx.table::<Repos>().get(REPO).unwrap();
+                    let issue = tx.table::<Issues>().get(1000).unwrap();
+                    let v = issue_view(tx, &urls, repo, "alice/public", issue);
+                    Ok(serde_json::to_vec(black_box(&v)).unwrap())
+                })
+                .unwrap()
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench,
     pull_label_edit,
     closed_by_one_body,
-    repository_deletion_beside_closing_commits
+    repository_deletion_beside_closing_commits,
+    milestone_issue
 );
 criterion_main!(benches);
