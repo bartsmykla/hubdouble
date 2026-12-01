@@ -26,7 +26,8 @@ const WRITE: Requirement = Requirement {
 
 const LOCAL_MARKS: &str = "!#$%&'*+/=?^_`{|}~-";
 const MAX_LOCAL: usize = 64;
-const MAX_DOMAIN: usize = 254;
+const MAX_DOMAIN: usize = 253;
+const MAX_ADDRESS: usize = 254;
 const MAX_LABEL: usize = 63;
 
 pub(crate) fn register(registry: &mut Registry) {
@@ -164,14 +165,22 @@ pub(crate) fn adopt(tx: &mut TxMut<'_>, account: &Account) -> Result<(), ApiErro
         ..users::profile(tx, account.id)
     };
     tx.table_mut::<Profiles>().replace(profile)?;
-    if changes_profile {
+    let current = tx.table::<Accounts>().get(account.id).cloned();
+    if let Some(current) = current.filter(|_| changes_profile) {
         let now = tx.now();
         tx.table_mut::<Accounts>().replace(Account {
             updated_at: now,
-            ..account.clone()
+            ..(*current).clone()
         })?;
     }
     Ok(())
+}
+
+pub(crate) fn holder<'t>(tx: &'t Tx, login: &str) -> Result<&'t Arc<Account>, ApiError> {
+    tx.table::<Accounts>()
+        .by_login(login)
+        .filter(|a| a.kind != AccountKind::Organization)
+        .ok_or_else(|| ApiError::unprocessable(format!("no user or bot {login}")))
 }
 
 pub(crate) fn shown_on_profile(tx: &Tx, account: &Account, email: &str) -> Option<String> {
@@ -265,7 +274,8 @@ fn well_formed(email: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || LOCAL_MARKS.contains(c))
     };
-    local.len() <= MAX_LOCAL
+    email.len() <= MAX_ADDRESS
+        && local.len() <= MAX_LOCAL
         && domain.len() <= MAX_DOMAIN
         && local.split('.').all(atom)
         && domain.split('.').count() >= 2

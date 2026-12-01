@@ -208,7 +208,7 @@ An email address of a user, with what only GitHub decides for it: whether it is 
 
 | Field | Type | Required | Default |
 | --- | --- | --- | --- |
-| `user` | User login string | Yes | None |
+| `user` | Login string of a user or bot | Yes | None |
 | `email` | String | Yes | None |
 | `primary` | Boolean | No | `false`. `true` moves the primary address to this one. `false` leaves a primary address as it is. |
 | `verified` | Boolean | No | `true` |

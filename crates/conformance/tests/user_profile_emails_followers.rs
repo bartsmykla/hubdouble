@@ -943,6 +943,12 @@ async fn an_email_that_is_malformed_taken_or_missing_is_refused_with_422() {
         .call_json(Method::DELETE, "user/emails", &json!({"emails": [longest]}))
         .await;
     assert_eq!(removed.status.as_u16(), 204);
+    let label = "d".repeat(63);
+    let long_domain = format!("a@{label}.{label}.{label}.{}", "d".repeat(62));
+    let wide = alice
+        .post("user/emails", &json!({"emails": [long_domain]}))
+        .await;
+    assert_eq!(wide.status.as_u16(), 422);
     let taken = alice
         .post(
             "user/emails",
@@ -1604,6 +1610,20 @@ async fn a_bot_created_with_an_email_holds_it_and_a_malformed_email_is_no_addres
     );
     assert_eq!(profile["email"], "release@example.com");
     assert_eq!(none, json!([]));
+
+    // When the admin API verifies the bot's added address
+    let verified = server
+        .admin(
+            Method::POST,
+            "user_email",
+            Some(&json!({"user": "release[bot]", "email": "release@work.example"})),
+        )
+        .await;
+
+    // Then it is verified, as a user's is
+    assert_eq!(verified.status.as_u16(), 201, "{:?}", verified.body);
+    let list = body(&bot.get("user/emails").await, 200, "list");
+    assert_eq!(list[1]["verified"], true);
 }
 
 #[tokio::test]

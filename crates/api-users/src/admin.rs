@@ -53,7 +53,7 @@ struct EmailSeed {
 fn email_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(), ApiError> {
     let s: EmailSeed =
         serde_json::from_value(v).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-    let user = state::person(&ctx.tx, &s.user)?.clone();
+    let user = emails::holder(&ctx.tx, &s.user)?.clone();
     let now = ctx.clock.now();
     emails::seed(
         &mut ctx.tx,
