@@ -62,6 +62,7 @@ async fn the_codes_of_conduct_list_two_and_serve_a_third_by_key() {
     );
     let django = ok(&client.get("codes_of_conduct/django").await, "django");
     let unknown = client.get("codes_of_conduct/nope").await;
+    let other_case = client.get("codes_of_conduct/Django").await;
 
     // Then the list is GitHub's two without bodies, a read adds the body, and an unknown key is a 404
     assert_eq!(
@@ -101,6 +102,7 @@ async fn the_codes_of_conduct_list_two_and_serve_a_third_by_key() {
     assert!(django_body.starts_with("# [COMMUNITY_NAME] Code of Conduct\n\nLike the technical"));
     assert_eq!(django_body.len(), 4450);
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(other_case.status, StatusCode::NOT_FOUND);
     assert_eq!(
         unknown.json()["documentation_url"],
         "https://docs.github.com/rest/codes-of-conduct/codes-of-conduct#get-a-code-of-conduct"
