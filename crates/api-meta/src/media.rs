@@ -1,41 +1,33 @@
-use hubdouble_rest::Ctx;
+use bytes::Bytes;
+use http::header::CONTENT_TYPE;
+use hubdouble_model::ApiError;
+use hubdouble_rest::{Ctx, GithubMedia, JSON, Reply, Vnd, accept_header, ranked};
 
-/// One GitHub media type that a route serves beside JSON, with the content type of each form
-/// that names it: plain, `+json`, `v3.` and `v3.` with `+json`.
-pub(crate) struct Media {
-    name: &'static str,
-    types: [&'static str; 4],
+/// The content type of the answer when the `Accept` header names the GitHub media form `name`,
+/// such as `raw` or `html`, as GitHub reads the header: the media types of its ranges in
+/// GitHub's order, then the charset.
+pub(crate) fn asked(ctx: &Ctx<'_>, name: &str) -> Option<String> {
+    let accept = accept_header(ctx.headers())?;
+    let named = GithubMedia::of(&accept, Vnd::of(ctx.operation_id()))
+        .is_some_and(|media| media.params().any(|param| param == name));
+    named.then(|| {
+        let mut joined = String::new();
+        for range in ranked(&accept) {
+            if !joined.is_empty() {
+                joined.push(',');
+            }
+            joined.push_str(range.media);
+        }
+        joined.push_str("; charset=utf-8");
+        joined
+    })
 }
 
-pub(crate) const RAW: Media = Media {
-    name: "raw",
-    types: [
-        "application/vnd.github.raw; charset=utf-8",
-        "application/vnd.github.raw+json; charset=utf-8",
-        "application/vnd.github.v3.raw; charset=utf-8",
-        "application/vnd.github.v3.raw+json; charset=utf-8",
-    ],
-};
-
-pub(crate) const HTML: Media = Media {
-    name: "html",
-    types: [
-        "application/vnd.github.html; charset=utf-8",
-        "application/vnd.github.html+json; charset=utf-8",
-        "application/vnd.github.v3.html; charset=utf-8",
-        "application/vnd.github.v3.html+json; charset=utf-8",
-    ],
-};
-
-impl Media {
-    /// The content type of the answer when a range of `Accept` asks for this media type.
-    pub(crate) fn asked(&self, ctx: &Ctx<'_>) -> Option<&'static str> {
-        ctx.header("accept")?.split(',').find_map(|range| {
-            let media = range.split(';').next()?.trim();
-            let kind = media.strip_prefix("application/vnd.github.")?;
-            let (versioned, kind) = kind.strip_prefix("v3.").map_or((0, kind), |k| (2, k));
-            let (json, kind) = kind.strip_suffix("+json").map_or((0, kind), |k| (1, k));
-            (kind == self.name).then(|| self.types[versioned + json])
-        })
-    }
+/// `200` with `body` under `content_type`.
+///
+/// # Errors
+///
+/// `500` when `content_type` is no header value.
+pub(crate) fn typed(content_type: &str, body: impl Into<Bytes>) -> Result<Reply, ApiError> {
+    Reply::raw(JSON, body).header(CONTENT_TYPE, content_type)
 }

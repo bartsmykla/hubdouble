@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use super::Simple;
 use super::detect::{MAX_LICENSE_BYTES, file_score, license_of};
-use crate::media::{HTML, RAW};
+use crate::media;
 
 const DOCS: &str =
     "https://docs.github.com/rest/licenses/licenses#get-the-license-for-a-repository";
@@ -147,10 +147,11 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(missing());
     };
     let modified = commit.committer.time;
-    if let Some(content_type) = RAW.asked(ctx) {
-        return Ok(Reply::raw(content_type, Bytes::from_owner(data)).modified(modified));
+    if let Some(content_type) = media::asked(ctx, "raw") {
+        let reply = media::typed(&content_type, Bytes::from_owner(data))?;
+        return Ok(reply.modified(modified));
     }
-    if let Some(content_type) = HTML.asked(ctx) {
+    if let Some(content_type) = media::asked(ctx, "html") {
         let shown: &[u8] = if data.len() > MAX_INLINE_BYTES {
             &[]
         } else {
@@ -162,7 +163,7 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         } else {
             plain_html(name, &text)
         };
-        return Ok(Reply::raw(content_type, page).modified(modified));
+        return Ok(media::typed(&content_type, page)?.modified(modified));
     }
     let license = (data.len() <= MAX_LICENSE_BYTES)
         .then(|| license_of(&String::from_utf8_lossy(&data)))

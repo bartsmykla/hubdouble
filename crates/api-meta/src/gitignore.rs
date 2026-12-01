@@ -2,7 +2,7 @@ use hubdouble_model::ApiError;
 use hubdouble_rest::{Ctx, Reply};
 use serde::Serialize;
 
-use crate::media::RAW;
+use crate::media;
 
 const DOCS: &str = "https://docs.github.com/v3/gitignore";
 
@@ -197,8 +197,8 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .copied()
         .find(|(known, _)| *known == name)
         .ok_or_else(|| ApiError::not_found().with_docs(DOCS))?;
-    match RAW.asked(ctx) {
-        Some(content_type) => Ok(Reply::raw(content_type, source)),
+    match media::asked(ctx, "raw") {
+        Some(content_type) => media::typed(&content_type, source),
         None => Reply::json(&Template { name, source }),
     }
 }
