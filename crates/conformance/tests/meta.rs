@@ -19,6 +19,24 @@ fn text(answer: &Answer) -> &str {
     std::str::from_utf8(&answer.body).unwrap_or_else(|e| panic!("the body is not text: {e}"))
 }
 
+const LIVE_SAYINGS: [&str; 15] = [
+    "Accessible for all.",
+    "Anything added dilutes everything else.",
+    "Approachable is better than simple.",
+    "Avoid administrative distraction.",
+    "Design for failure.",
+    "Encourage flow.",
+    "Favor focus over features.",
+    "Half measures are as bad as nothing at all.",
+    "It's not fully shipped until it's fast.",
+    "Keep it logically awesome.",
+    "Mind your words, they are important.",
+    "Non-blocking is better than blocking.",
+    "Practicality beats purity.",
+    "Responsive is better than fast.",
+    "Speak like a human.",
+];
+
 const LIVE_ROOT: &str = r#"{"current_user_url":"https://api.github.com/user","current_user_authorizations_html_url":"https://github.com/settings/connections/applications{/client_id}","authorizations_url":"https://api.github.com/authorizations","code_search_url":"https://api.github.com/search/code?q={query}{&page,per_page,sort,order}","commit_search_url":"https://api.github.com/search/commits?q={query}{&page,per_page,sort,order}","emails_url":"https://api.github.com/user/emails","emojis_url":"https://api.github.com/emojis","events_url":"https://api.github.com/events","feeds_url":"https://api.github.com/feeds","followers_url":"https://api.github.com/user/followers","following_url":"https://api.github.com/user/following{/target}","gists_url":"https://api.github.com/gists{/gist_id}","hub_url":"https://api.github.com/hub","issue_search_url":"https://api.github.com/search/issues?q={query}{&page,per_page,sort,order}","issues_url":"https://api.github.com/issues","keys_url":"https://api.github.com/user/keys","label_search_url":"https://api.github.com/search/labels?q={query}&repository_id={repository_id}{&page,per_page}","notifications_url":"https://api.github.com/notifications","organization_url":"https://api.github.com/orgs/{org}","organization_repositories_url":"https://api.github.com/orgs/{org}/repos{?type,page,per_page,sort}","organization_teams_url":"https://api.github.com/orgs/{org}/teams","public_gists_url":"https://api.github.com/gists/public","rate_limit_url":"https://api.github.com/rate_limit","repository_url":"https://api.github.com/repos/{owner}/{repo}","repository_search_url":"https://api.github.com/search/repositories?q={query}{&page,per_page,sort,order}","current_user_repositories_url":"https://api.github.com/user/repos{?type,page,per_page,sort}","starred_url":"https://api.github.com/user/starred{/owner}{/repo}","starred_gists_url":"https://api.github.com/gists/starred","topic_search_url":"https://api.github.com/search/topics?q={query}{&page,per_page}","user_url":"https://api.github.com/users/{user}","user_organizations_url":"https://api.github.com/user/orgs","user_repositories_url":"https://api.github.com/users/{user}/repos{?type,page,per_page,sort}","user_search_url":"https://api.github.com/search/users?q={query}{&page,per_page,sort,order}"}"#;
 
 fn live_root_on(api: &str, web: &str) -> Value {
@@ -124,11 +142,12 @@ async fn the_zen_is_plain_text_and_the_octocat_says_it_or_the_words_it_is_given(
     let octocat = client.get("octocat").await;
     let hello = client.get("octocat?s=Hello%20there").await;
 
-    // Then the zen is one line of plain text, and each octocat is a stream with a bubble
+    // Then the zen is one of the sayings of live GitHub as plain text, and each octocat is a
+    // stream with a bubble
     assert_eq!(zen.status, StatusCode::OK);
     assert_eq!(zen.header("content-type"), "text/plain;charset=utf-8");
     let saying = text(&zen);
-    assert!(!saying.is_empty() && !saying.contains('\n'));
+    assert!(LIVE_SAYINGS.contains(&saying), "{saying}");
     assert_eq!(octocat.status, StatusCode::OK);
     assert_eq!(octocat.header("content-type"), "application/octocat-stream");
     assert!(text(&octocat).contains(&format!("| {saying} |")));
@@ -145,6 +164,7 @@ async fn the_octocat_says_only_plain_words_and_a_saying_for_anything_else() {
     let client = GoGithub::new(&server);
     let zen = client.get("zen").await;
     let saying = text(&zen).to_owned();
+    assert!(LIVE_SAYINGS.contains(&saying.as_str()), "{saying}");
     let spoken = [
         ("a-b", "a-b"),
         ("a_b", "a_b"),
