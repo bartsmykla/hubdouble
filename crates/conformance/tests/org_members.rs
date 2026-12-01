@@ -778,6 +778,54 @@ async fn the_newer_api_version_leaves_out_the_removed_custom_link_setting() {
 }
 
 #[tokio::test]
+async fn an_unchanged_organization_answers_304_to_its_last_modified_time() {
+    // Given acme and the Last-Modified time of its read
+    let server = setup().start().await;
+    let anonymous = GoGithub::new(&server);
+    let first = expect(anonymous.get("orgs/acme").await, 200);
+    let modified = first.header("last-modified").to_owned();
+    assert_ne!(modified, "");
+
+    // When it is read again with that time in If-Modified-Since
+    let mut since = HeaderMap::new();
+    since.insert(
+        "if-modified-since",
+        HeaderValue::from_str(&modified).unwrap(),
+    );
+    let again = anonymous
+        .call_headers(Method::GET, "orgs/acme", since)
+        .await;
+
+    // Then the unchanged organization answers 304 without a body, as live `GET /orgs/cli` does
+    assert_eq!(again.status, StatusCode::NOT_MODIFIED);
+    assert!(again.body.is_empty());
+}
+
+#[tokio::test]
+async fn an_installation_that_only_reads_the_administration_cannot_update() {
+    // Given an installation on acme with organization administration read
+    let server = setup_with(&[("organization_administration", "read")])
+        .start()
+        .await;
+    add_token(&server, INSTALLATION_TOKEN, TokenKind::Installation, None);
+    let installation = as_user(&server, INSTALLATION_TOKEN);
+
+    // When it updates the organization
+    let refused = installation
+        .call_json(Method::PATCH, "orgs/acme", &json!({"location": "Mesa"}))
+        .await;
+
+    // Then GitHub answers 403 and names the write permission, and nothing changed
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{:?}", refused.body);
+    assert_eq!(
+        refused.header("x-accepted-github-permissions"),
+        "organization_administration=write"
+    );
+    let organization = expect(installation.get("orgs/acme").await, 200).json();
+    assert_eq!(organization["location"], Value::Null);
+}
+
+#[tokio::test]
 async fn an_organization_update_refuses_a_member_and_an_unlisted_value() {
     // Given acme's owner alice and its member bob
     let server = setup().start().await;
