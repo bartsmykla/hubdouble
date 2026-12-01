@@ -312,7 +312,7 @@ fn repo_access(
                     .then_some(RepoRole::Read));
             if held >= Some(needed_role(req)) {
                 Ok(())
-            } else if hidden(req) {
+            } else if hidden(req) || (held.is_none() && reads_administration(req)) {
                 Err(ApiError::not_found())
             } else {
                 Err(user_denied(token, req))
@@ -577,6 +577,17 @@ fn hidden(req: &Requirement) -> bool {
         .iter()
         .chain(req.all_of)
         .any(|g| matches!(g.permission, "repository_hooks" | "organization_hooks"))
+}
+
+fn reads_administration(req: &Requirement) -> bool {
+    req.all_of.is_empty()
+        && matches!(
+            req.any_of,
+            [Grant {
+                permission: "administration",
+                access: Access::Read
+            }]
+        )
 }
 
 fn role_for(g: &Grant) -> RepoRole {

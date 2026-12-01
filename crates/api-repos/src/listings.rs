@@ -147,14 +147,14 @@ fn permission(role: RepoRole) -> &'static str {
     }
 }
 
-enum Viewer {
+pub(crate) enum Viewer {
     All,
     Member(i64),
     Outside,
 }
 
 impl Viewer {
-    fn of(tx: &Tx, actor: &Actor, org_id: i64) -> Viewer {
+    pub(crate) fn of(tx: &Tx, actor: &Actor, org_id: i64) -> Viewer {
         let Actor::User { user, .. } = actor else {
             return Viewer::All;
         };
@@ -169,7 +169,7 @@ impl Viewer {
         }
     }
 
-    fn sees(&self, team: &Team) -> bool {
+    pub(crate) fn sees(&self, team: &Team) -> bool {
         match self {
             Viewer::All => true,
             Viewer::Member(id) => {
@@ -186,8 +186,8 @@ fn teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let urls = ctx.urls();
     let owner = crate::owner(tx, repo)?;
     let table = tx.table::<Teams>();
+    let viewer = Viewer::of(tx, ctx.actor(), owner.id);
     let with_access: Vec<(&Arc<Team>, RepoRole)> = if owner.kind == AccountKind::Organization {
-        let viewer = Viewer::of(tx, ctx.actor(), owner.id);
         table
             .children(owner.id)
             .filter(|t| viewer.sees(t))
@@ -197,7 +197,10 @@ fn teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         Vec::new()
     };
     ctx.page(&with_access, |(team, role)| {
-        let parent = team.parent_id.and_then(|p| table.get(p));
+        let parent = team
+            .parent_id
+            .and_then(|p| table.get(p))
+            .filter(|p| viewer.sees(p));
         let mut out = hubdouble_render::Team::new(urls, team, owner, parent.map(AsRef::as_ref));
         out.team.permission = permission(*role);
         out

@@ -165,8 +165,10 @@ pub(crate) fn full(
     let repos = tx.table::<Repos>();
     let root = repos.root(r.id);
     let network = count(repos.fork_count_below(root));
+    let mut repo = render(tx, urls, actor, r, owner);
+    repo.pushed_at = repo.pushed_at.or(repo.created_at);
     Ok(FullRepository {
-        repo: render(tx, urls, actor, r, owner),
+        repo,
         merging: pushes(tx, actor, r).then(|| merging(tx, r)),
         network_count: network,
         subscribers_count: 0,

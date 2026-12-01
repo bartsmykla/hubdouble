@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::Map;
 
 use crate::edit::{self, Edit, NAME_TAKEN, Text, field_error};
+use crate::listings::Viewer;
 use crate::settings::{self, Settings, SettingsBody};
 
 const CREATE_GRANTS: &[Grant] = &[
@@ -146,13 +147,19 @@ fn readme(name: &str, description: Option<&str>) -> String {
     }
 }
 
-fn team_of(tx: &Tx, org: &Account, team_id: Option<i64>) -> Result<Option<Arc<Team>>, ApiError> {
+fn team_of(
+    tx: &Tx,
+    actor: &Actor,
+    org: &Account,
+    team_id: Option<i64>,
+) -> Result<Option<Arc<Team>>, ApiError> {
     let Some(id) = team_id.filter(|_| org.kind == AccountKind::Organization) else {
         return Ok(None);
     };
+    let viewer = Viewer::of(tx, actor, org.id);
     tx.table::<Teams>()
         .get(id)
-        .filter(|t| t.org_id == org.id)
+        .filter(|t| t.org_id == org.id && viewer.sees(t))
         .cloned()
         .map(Some)
         .ok_or_else(|| creation_failed("team_id", "invalid", None))
@@ -305,7 +312,7 @@ fn create(ctx: &mut Ctx<'_>, owner: &Arc<Account>) -> Result<Reply, ApiError> {
     if ctx.tx().table::<Repos>().by_name(owner.id, &name).is_some() {
         return Err(creation_failed("name", "custom", Some(NAME_TAKEN)));
     }
-    let team = team_of(ctx.tx(), owner, body.team_id)?;
+    let team = team_of(ctx.tx(), &actor, owner, body.team_id)?;
     let now = ctx.now();
     let urls = ctx.urls().clone();
     let (tx, git) = ctx.tx_mut_and_git()?;

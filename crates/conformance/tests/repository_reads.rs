@@ -128,7 +128,8 @@ async fn tags_list_newest_version_first_with_the_commit_each_peels_to() {
 #[tokio::test]
 async fn teams_of_a_repository_list_each_team_with_its_permission() {
     // Given a team with admin on both repositories, its child team, a closed team that a
-    // member is on and a secret team without members, both with access to the private one
+    // member is on and a secret team without members, both with access to the private one,
+    // and a closed team with that member that holds the public one
     let server = start(vec![
         json!({"kind": "team", "id": OWNERS_TEAM_ID, "org": "acme", "name": "Owners",
                "repositories": [{"repository": "acme/public", "permission": "admin"},
@@ -140,6 +141,9 @@ async fn teams_of_a_repository_list_each_team_with_its_permission() {
                "repositories": [{"repository": "acme/private", "permission": "read"}]}),
         json!({"kind": "team", "org": "acme", "name": "Hidden", "privacy": "secret",
                "repositories": [{"repository": "acme/private", "permission": "write"}]}),
+        json!({"kind": "team", "org": "acme", "name": "Open",
+               "members": [{"login": "bob"}],
+               "repositories": [{"repository": "acme/public", "permission": "read"}]}),
         notes(),
     ])
     .await;
@@ -154,13 +158,15 @@ async fn teams_of_a_repository_list_each_team_with_its_permission() {
     let private = client.get("repos/acme/private/teams").await;
     let member = teams_of(BOB_TOKEN, "repos/acme/private/teams").await;
     let outsider = teams_of(CAROL_TOKEN, "repos/acme/private/teams").await;
+    let no_role = teams_of(CAROL_TOKEN, "repos/acme/public/teams").await;
+    let through_team = teams_of(BOB_TOKEN, "repos/acme/public/teams").await;
     let personal = client.get("repos/alice/notes/teams").await;
     let anonymous = GoGithub::new(&server).get("repos/acme/public/teams").await;
 
     // Then a public repository lists only the team that holds it, a private one also the
     // child that inherits the access, and each caller only the teams they may see
     assert_eq!(public.status, StatusCode::OK, "{:?}", public.body);
-    assert_eq!(names(&public, "slug"), ["owners"]);
+    assert_eq!(names(&public, "slug"), ["owners", "open"]);
     assert_eq!(
         names(&private, "slug"),
         ["owners", "core", "elsewhere", "hidden"]
@@ -172,6 +178,8 @@ async fn teams_of_a_repository_list_each_team_with_its_permission() {
     assert_eq!(private.json()[1]["parent"]["id"], json!(OWNERS_TEAM_ID));
     assert_eq!(names(&member, "slug"), ["owners", "core", "elsewhere"]);
     assert_eq!(outsider.json(), json!([]));
+    assert_eq!(no_role.status, StatusCode::NOT_FOUND);
+    assert_eq!(names(&through_team, "slug"), ["owners", "open"]);
     assert_eq!(personal.json(), json!([]));
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
 }

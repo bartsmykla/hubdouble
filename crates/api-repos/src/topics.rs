@@ -62,7 +62,7 @@ fn valid(topic: &str) -> bool {
 }
 
 fn cleaned(names: Vec<String>) -> Result<Vec<String>, ApiError> {
-    let mut topics: Vec<String> = Vec::with_capacity(names.len());
+    let mut topics: Vec<String> = Vec::with_capacity(names.len().min(MAX_TOPICS + 1));
     for name in names {
         let topic = name.to_lowercase();
         if !valid(&topic) {
@@ -74,12 +74,12 @@ fn cleaned(names: Vec<String>) -> Result<Vec<String>, ApiError> {
         if !topics.contains(&topic) {
             topics.push(topic);
         }
-    }
-    if topics.len() > MAX_TOPICS {
-        return Err(
-            ApiError::unprocessable("A repository cannot have more than 20 topics.")
-                .with_docs(REPLACE_DOCS),
-        );
+        if topics.len() > MAX_TOPICS {
+            return Err(
+                ApiError::unprocessable("A repository cannot have more than 20 topics.")
+                    .with_docs(REPLACE_DOCS),
+            );
+        }
     }
     Ok(topics)
 }

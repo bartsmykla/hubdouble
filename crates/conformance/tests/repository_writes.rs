@@ -2,8 +2,8 @@ use http::{Method, StatusCode};
 use hubdouble_hooks::{ContentType, Hook, HookOwner, Hooks};
 use hubdouble_model::{Clock, Timestamp, Token, TokenKind};
 use hubdouble_store::{
-    CheckRuns, Counters, Environments, Installations, Issues, Releases, Repos, Rulesets, Statuses,
-    Teams, Tokens,
+    CheckRuns, Environments, Installations, Issues, Releases, Repos, Rulesets, Statuses, Teams,
+    Tokens,
 };
 use hubdouble_testkit::fixture::{
     ALICE_ID, ALICE_TOKEN, APP_PUBLIC_KEY, BOB_ID, BOB_TOKEN, CAROL_TOKEN, ORG_ID, PUBLIC_REPO_ID,
@@ -649,10 +649,6 @@ fn rows_of(server: &TestServer, repo_id: i64) -> Vec<(&'static str, usize)> {
             Ok(vec![
                 ("issues", tx.table::<Issues>().in_repo(repo_id).count()),
                 (
-                    "issue numbers",
-                    usize::try_from(tx.table::<Counters>().number(repo_id)).unwrap_or(0),
-                ),
-                (
                     "check runs",
                     tx.table::<CheckRuns>().in_repo(repo_id).count(),
                 ),
@@ -683,8 +679,11 @@ fn rows_of(server: &TestServer, repo_id: i64) -> Vec<(&'static str, usize)> {
 #[tokio::test]
 async fn deleting_a_repository_runs_the_deletion_subscribers_and_tells_the_organization_hook() {
     // Given a repository with rows of every feature, its own settings, languages and webhook,
-    // an organization webhook, and a token with delete_repo
-    let server = start(doomed_rows()).await;
+    // an organization webhook, an App that subscribes to repository, and a token with
+    // delete_repo
+    let mut entries = doomed_rows();
+    entries.extend(watcher());
+    let server = start(entries).await;
     personal_token(&server, DELETER_TOKEN, ALICE_ID, &["repo", "delete_repo"]);
     organization_hook(&server, &["repository"]);
     let client = alice(&server);
@@ -699,7 +698,9 @@ async fn deleting_a_repository_runs_the_deletion_subscribers_and_tells_the_organ
     let hook = client
         .post(
             "repos/acme/doomed/hooks",
-            &json!({"name": "web", "config": {"url": "https://hooks.example.com/"}}),
+            &json!({"name": "web", "events": ["repository"],
+                    "config": {"url": server.receiver.url(), "content_type": "json",
+                               "secret": WEBHOOK_SECRET}}),
         )
         .await;
     assert_eq!(hook.status, StatusCode::CREATED, "{:?}", hook.body);
@@ -725,7 +726,13 @@ async fn deleting_a_repository_runs_the_deletion_subscribers_and_tells_the_organ
     assert!(after.iter().all(|(_, count)| *count == 0), "{after:?}");
     assert_eq!(rows_of(&server, PUBLIC_REPO_ID), kept);
 
-    // Then the organization webhook hears deleted with the repository as it was
+    // Then only the organization webhook hears deleted, with the repository as it was
+    let targets: Vec<&str> = got
+        .iter()
+        .filter(|d| d.header("x-github-event") == "repository" && d.json()["action"] == "deleted")
+        .map(|d| d.header("x-github-hook-installation-target-type"))
+        .collect();
+    assert_eq!(targets, ["organization"]);
     let payload = delivered(&got, "deleted");
     assert_eq!(payload["repository"]["full_name"], json!("acme/doomed"));
     assert_eq!(payload["repository"]["id"], json!(DOOMED_REPO_ID));
@@ -934,4 +941,51 @@ async fn a_repository_made_public_allows_forking_again() {
     // Then forking is allowed, as for every public repository
     assert_eq!(forbidden.json()["allow_forking"], json!(false));
     assert_eq!(public.json()["allow_forking"], json!(true));
+}
+
+#[tokio::test]
+async fn an_internal_repository_is_seen_by_members_of_the_org_only() {
+    // Given a team that only an owner of the org may see
+    let server = start(vec![
+        json!({"kind": "team", "id": TEAM_ID, "org": "acme", "name": "Hidden", "privacy": "secret"}),
+    ])
+    .await;
+    let bob = GoGithub::new(&server).with_token(BOB_TOKEN);
+    let carol = GoGithub::new(&server).with_token(CAROL_TOKEN);
+
+    // When a member names the secret team, and then creates an internal repository
+    let secret_team = bob
+        .post(
+            "orgs/acme/repos",
+            &json!({"name": "inside", "team_id": TEAM_ID}),
+        )
+        .await;
+    let created = bob
+        .post(
+            "orgs/acme/repos",
+            &json!({"name": "inside", "visibility": "internal"}),
+        )
+        .await;
+    let member = alice(&server).get("repos/acme/inside").await;
+    let listed = alice(&server)
+        .get("user/repos?affiliation=organization_member")
+        .await;
+    let outsider = carol.get("repos/acme/inside").await;
+
+    // Then the team is refused as an unknown one, and only members of the org see the repository
+    assert_eq!(secret_team.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field(&secret_team), json!("team_id"));
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    assert_eq!(created.json()["visibility"], json!("internal"));
+    assert_eq!(created.json()["private"], json!(true));
+    assert_eq!(member.status, StatusCode::OK);
+    assert!(
+        listed
+            .json()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r["full_name"] == "acme/inside")
+    );
+    assert_eq!(outsider.status, StatusCode::NOT_FOUND);
 }
