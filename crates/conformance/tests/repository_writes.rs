@@ -120,6 +120,10 @@ fn delivered(deliveries: &[Delivery], action: &str) -> Value {
         .iter()
         .find(|d| d.header("x-github-event") == "repository" && d.json()["action"] == action)
         .unwrap_or_else(|| panic!("no repository.{action} in {:?}", actions(deliveries)));
+    assert!(
+        found.signed_with(WEBHOOK_SECRET),
+        "repository.{action} is not signed with the webhook secret"
+    );
     let payload = found.json();
     if let Err(e) = validate::webhook_payload("repository", Some(action), &payload) {
         panic!("repository.{action}: {e:?}");

@@ -1,6 +1,9 @@
 use http::StatusCode;
+use hubdouble_model::{Clock, Token, TokenKind};
+use hubdouble_store::Tokens;
 use hubdouble_testkit::fixture::{
-    ALICE_ID, ALICE_TOKEN, BOB_TOKEN, CAROL_TOKEN, PRIVATE_REPO_ID, PUBLIC_REPO_ID, SSO_ORG_ID,
+    ALICE_ID, ALICE_TOKEN, APP_PUBLIC_KEY, BOB_TOKEN, CAROL_TOKEN, PRIVATE_REPO_ID, PUBLIC_REPO_ID,
+    SSO_ORG_ID,
 };
 use hubdouble_testkit::{Answer, GoGithub, TestServer};
 use serde_json::{Value, json};
@@ -9,6 +12,35 @@ const NOTES_REPO_ID: i64 = 3301;
 const EMPTY_REPO_ID: i64 = 3302;
 const OWNERS_TEAM_ID: i64 = 6301;
 const CORE_TEAM_ID: i64 = 6302;
+const OUTSIDE_APP_TOKEN: &str = "ghs_f04ce400000000000000000000000000000000";
+
+fn installation_token(server: &TestServer, token: &str, app: i64, installation: i64) {
+    let now = server.clock.now();
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: token.to_owned(),
+                kind: TokenKind::Installation,
+                app_id: Some(app),
+                installation_id: Some(installation),
+                user_id: None,
+                repo_ids: None,
+                permissions: std::collections::BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: now,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the token: {e:?}"));
+}
 
 async fn start(entries: Vec<Value>) -> TestServer {
     entries
@@ -437,13 +469,18 @@ async fn the_authenticated_users_repositories_filter_by_update_time() {
     let since_after = client.get("user/repos?since=2027-01-01T00:00:00Z").await;
     let before_after = client.get("user/repos?before=2027-01-01T00:00:00Z").await;
     let before_before = client.get("user/repos?before=2025-12-31T00:00:00Z").await;
+    let at_both = client
+        .get("user/repos?since=2026-01-01T00:00:00Z&before=2026-01-01T00:00:00Z")
+        .await;
     let unreadable = client.get("user/repos?since=not-a-time").await;
 
-    // Then since keeps the repositories updated after it and before those updated before it
+    // Then since keeps the repositories updated at or after it, and before those updated at or
+    // before it
     assert_eq!(names(&since_before, "full_name").len(), 3);
     assert_eq!(since_after.json(), json!([]));
     assert_eq!(names(&before_after, "full_name").len(), 3);
     assert_eq!(before_before.json(), json!([]));
+    assert_eq!(names(&at_both, "full_name").len(), 3);
     assert_eq!(unreadable.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
@@ -468,25 +505,39 @@ async fn repositories_behind_sso_are_left_out_and_named_in_the_sso_header() {
 
 #[tokio::test]
 async fn access_through_a_team_of_the_upstream_org_counts_for_a_fork() {
-    // Given a user's private fork of an org repository that a team of that org may read
+    // Given a user's private fork of an org repository that a team of that org may read, and
+    // an App with administration read that is installed on the user only
     let server = start(vec![
         json!({"kind": "repository", "owner": "alice", "name": "fork", "visibility": "private",
                "fork_of": "acme/private"}),
         json!({"kind": "team", "org": "acme", "name": "Builders",
                "members": [{"login": "bob"}],
                "repositories": [{"repository": "alice/fork", "permission": "read"}]}),
+        json!({"kind": "app", "id": 4301, "slug": "forker", "owner": "alice",
+               "public_key": APP_PUBLIC_KEY,
+               "permissions": {"administration": "read", "metadata": "read"}, "events": []}),
+        json!({"kind": "installation", "id": 5301, "app": "forker", "account": "alice"}),
     ])
     .await;
+    installation_token(&server, OUTSIDE_APP_TOKEN, 4301, 5301);
     let bob = GoGithub::new(&server).with_token(BOB_TOKEN);
 
-    // When a member of the team lists their repositories and the teams of the fork
+    // When a member of the team lists their repositories and the teams of the fork, and the
+    // App lists the teams too
     let member = bob.get("user/repos?affiliation=organization_member").await;
     let teams = bob.get("repos/alice/fork/teams").await;
     let bot = bob.get("users/fixture-app%5Bbot%5D/repos").await;
+    let outside_app = GoGithub::new(&server)
+        .with_token(OUTSIDE_APP_TOKEN)
+        .get("repos/alice/fork/teams")
+        .await;
 
-    // Then the fork is theirs through the org, the team is listed, and a bot owns nothing
+    // Then the fork is theirs through the org, the team is listed, a bot owns nothing, and
+    // the App sees no team of an organization it is not installed on
     assert_eq!(names(&member, "full_name"), ["alice/fork"]);
     assert_eq!(names(&teams, "slug"), ["builders"]);
+    assert_eq!(outside_app.status, StatusCode::OK, "{:?}", outside_app.body);
+    assert_eq!(outside_app.json(), json!([]));
     assert_eq!(bot.status, StatusCode::OK);
     assert_eq!(bot.json(), json!([]));
 }

@@ -505,8 +505,8 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
                 .split(',')
                 .any(|a| affiliated(tx, user, r, a.trim())),
         })
-        .filter(|r| since.is_none_or(|t| r.updated_at > t))
-        .filter(|r| before.is_none_or(|t| r.updated_at < t))
+        .filter(|r| since.is_none_or(|t| r.updated_at >= t))
+        .filter(|r| before.is_none_or(|t| r.updated_at <= t))
         .collect();
     sort(tx, &mut repos, ctx, "full_name");
     let urls = ctx.urls();

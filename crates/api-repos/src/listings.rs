@@ -157,8 +157,12 @@ impl Viewer {
     pub(crate) fn of(tx: &Tx, actor: &Actor, org_id: i64) -> Viewer {
         let user = match actor {
             Actor::User { user, .. } => user,
-            Actor::Installation { .. } => return Viewer::All,
-            Actor::Anonymous | Actor::App { .. } => return Viewer::Outside,
+            Actor::Installation { installation, .. } if installation.account_id == org_id => {
+                return Viewer::All;
+            }
+            Actor::Installation { .. } | Actor::Anonymous | Actor::App { .. } => {
+                return Viewer::Outside;
+            }
         };
         let membership = tx
             .table::<Memberships>()
