@@ -35,6 +35,19 @@ pub trait Entity: Send + Sync + 'static {
     fn keys(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Numbers that the row refers to, which [`Rows::referring`] finds it by. Many rows may
+    /// refer to one number.
+    fn references(&self) -> Vec<i64> {
+        Vec::new()
+    }
+    /// Whether the row refers to the same numbers as `old`, the row it replaces, so that the
+    /// replace keeps their index without reading [`Entity::references`] again.
+    fn same_references(&self, _old: &Self) -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
     /// Whether [`Table::restore`] keeps the current row over the seeded state.
     fn keep_on_reset(&self) -> bool {
         false
@@ -74,6 +87,7 @@ pub struct Rows<E> {
     by_parent: Groups,
     by_number: HashMap<(i64, i64), i64, FixedState>,
     by_key: HashMap<String, i64>,
+    by_reference: Groups,
 }
 
 type Groups = HashMap<i64, BTreeSet<i64>, FixedState>;
@@ -88,6 +102,7 @@ impl<E> Default for Rows<E> {
             by_parent: Groups::default(),
             by_number: HashMap::default(),
             by_key: HashMap::new(),
+            by_reference: Groups::default(),
         }
     }
 }
@@ -102,6 +117,7 @@ impl<E> Clone for Rows<E> {
             by_parent: self.by_parent.clone(),
             by_number: self.by_number.clone(),
             by_key: self.by_key.clone(),
+            by_reference: self.by_reference.clone(),
         }
     }
 }
@@ -174,6 +190,11 @@ impl<E: Entity> Rows<E> {
         self.ids_in(&self.by_parent, parent_id)
     }
 
+    /// The rows whose [`Entity::references`] hold `number`, in ID order.
+    pub fn referring(&self, number: i64) -> impl DoubleEndedIterator<Item = &Arc<E>> {
+        self.ids_in(&self.by_reference, number)
+    }
+
     fn ids_in<'a>(
         &'a self,
         index: &'a Groups,
@@ -224,12 +245,24 @@ impl<E: Entity> Rows<E> {
     }
 
     fn raw_replace(&mut self, e: Arc<E>) -> Option<Arc<E>> {
-        let old = self.raw_remove(e.id());
-        self.raw_insert(e);
+        let moved = self
+            .by_id
+            .get(&e.id())
+            .is_none_or(|old| !e.same_references(old));
+        let old = self.unindex(e.id(), moved);
+        self.index(e, moved);
         old
     }
 
     fn raw_insert(&mut self, e: Arc<E>) {
+        self.index(e, true);
+    }
+
+    fn raw_remove(&mut self, id: i64) -> Option<Arc<E>> {
+        self.unindex(id, true)
+    }
+
+    fn index(&mut self, e: Arc<E>, references: bool) {
         let id = e.id();
         for node in [e.node_id(), e.alt_node_id()].into_iter().flatten() {
             self.by_node.insert(node.into(), id);
@@ -249,10 +282,15 @@ impl<E: Entity> Rows<E> {
         for k in e.keys() {
             self.by_key.insert(k, id);
         }
+        if references {
+            for number in e.references() {
+                self.by_reference.entry(number).or_default().insert(id);
+            }
+        }
         self.by_id.insert(id, e);
     }
 
-    fn raw_remove(&mut self, id: i64) -> Option<Arc<E>> {
+    fn unindex(&mut self, id: i64, references: bool) -> Option<Arc<E>> {
         let e = self.by_id.remove(&id)?;
         for node in [e.node_id(), e.alt_node_id()].into_iter().flatten() {
             self.by_node.remove(node);
@@ -271,6 +309,11 @@ impl<E: Entity> Rows<E> {
         }
         for k in e.keys() {
             self.by_key.remove(&k);
+        }
+        if references {
+            for number in e.references() {
+                remove_from(&mut self.by_reference, number, id);
+            }
         }
         Some(e)
     }

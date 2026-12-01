@@ -152,9 +152,9 @@ fn world(body: Option<&str>, issues: i64) -> World {
         admin: &mut Admin::new(),
     };
     hubdouble_api_search::register(&mut r);
+    hubdouble_api_issues::register(&mut r);
     hubdouble_api_pulls::register_tables(r.store);
     r.gql.object::<Issue>("PullRequest");
-    r.gql.object::<Issue>("Issue");
     let git = git.build();
     let store = builder.build();
     let urls = store
@@ -297,6 +297,44 @@ fn unscoped_search(c: &mut Criterion) {
     );
 }
 
+fn linked_search(c: &mut Criterion) {
+    let linked = world(None, 20_000);
+    linked
+        .store
+        .update_quiet(|tx| {
+            for number in (2..=20_000).step_by(2) {
+                tx.table_mut::<Issues>().replace(Issue {
+                    body: Some(format!("Fixes #{}", number - 1)),
+                    ..issue(number)
+                })?;
+            }
+            tx.table_mut::<Repos>().insert(Repo {
+                id: 3,
+                node_id: node_id::entity(node_id::REPOSITORY, 3),
+                name: "other".into(),
+                ..repo()
+            })?;
+            for number in 1..=10 {
+                let id = 2_000_000 + number;
+                tx.table_mut::<Issues>().insert(Issue {
+                    id,
+                    node_id: node_id::entity(node_id::ISSUE, id),
+                    repo_id: 3,
+                    pull: None,
+                    ..issue(number)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the benchmark links: {e:?}"));
+    graphql_search(
+        c,
+        "search linked:pr in a repository of 10 issues beside 10000 closing pull requests",
+        "repo:acme/other linked:pr",
+        &linked,
+    );
+}
+
 fn bench(c: &mut Criterion) {
     let items = world(None, 1000);
     graphql_search(
@@ -393,6 +431,7 @@ fn bench(c: &mut Criterion) {
         ),
     );
     unscoped_search(c);
+    linked_search(c);
     phrases(c, &text_match);
     comment_search(c, &text_match);
     sha_search(c, 250);

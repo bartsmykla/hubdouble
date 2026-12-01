@@ -10,31 +10,14 @@ use hubdouble_model::{
 use hubdouble_store::{Accounts, IssueComments, Issues, Repos};
 use serde::{Deserialize, Serialize};
 
-use crate::links::{IssueLinks, closing_references, pull_closing_issues};
-use crate::shared::{ISSUES_READ, READ, full_name};
+use crate::links::{IssueLinks, pull_closing_issues};
+use crate::shared::{ISSUES_READ, READ};
 
 const PULLS_READ: Requirement = Requirement {
     any_of: &[Grant::read("pull_requests")],
     all_of: &[],
     ..ISSUES_READ
 };
-
-fn closes(text: &str, (web, full_name, number): (&str, &str, i64), local: bool) -> bool {
-    closing_references(text, web).any(|(qualifier, target)| {
-        target == number
-            && ((local && qualifier.is_empty()) || qualifier.eq_ignore_ascii_case(full_name))
-    })
-}
-
-fn keyword_link(source: &Repo, pull: &Issue, issue_repo: i64, named: (&str, &str, i64)) -> bool {
-    pull.pull
-        .as_ref()
-        .is_some_and(|p| p.base.ref_name == source.default_branch)
-        && pull
-            .body
-            .as_deref()
-            .is_some_and(|body| closes(body, named, source.id == issue_repo))
-}
 
 fn association(cx: &Ctx<'_>, repo_id: i64, user_id: i64) -> Result<Resolved, GqlError> {
     let repo =
@@ -129,25 +112,13 @@ fn closed_by(ctx: &Ctx<'_>, obj: &Obj, args: &Args) -> Result<Resolved, GqlError
     let user_linked_only = args.get::<bool>("userLinkedOnly")?.unwrap_or(false);
     let exclude_user_linked = args.get::<bool>("excludeUserLinked")?.unwrap_or(false);
     let repo = read_repo(ctx, issue.repo_id, &PULLS_READ)?;
-    let full = full_name(ctx.tx, repo);
-    let named = (
-        ctx.tx.config().web_url.as_str(),
-        full.as_str(),
-        issue.number,
-    );
     let issues = ctx.tx.table::<Issues>();
     let mut pulls: Vec<&Arc<Issue>> = if user_linked_only {
         Vec::new()
     } else {
-        ctx.tx
-            .table::<Repos>()
-            .iter()
-            .filter(|source| source.id == repo.id || read_repo(ctx, source.id, &PULLS_READ).is_ok())
-            .flat_map(|source| {
-                issues
-                    .in_repo(source.id)
-                    .filter(move |i| keyword_link(source, i, repo.id, named))
-            })
+        issues
+            .referring(issue.number)
+            .filter(|p| p.repo_id == repo.id || read_repo(ctx, p.repo_id, &PULLS_READ).is_ok())
             .collect()
     };
     if !exclude_user_linked {
@@ -352,21 +323,4 @@ pub(crate) fn register(gql: &mut Registry) {
     });
 
     gql.field("Repository", "issue", repository_issue);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::closes;
-
-    #[test]
-    fn a_closing_keyword_links_the_issue_it_names() {
-        let named = ("https://github.com", "acme/public", 12);
-        assert!(closes("Fixes #12", named, true));
-        assert!(closes("This resolves: acme/public#12.", named, false));
-        assert!(closes("(closes #12)", ("", "ACME/Public", 12), true));
-        assert!(!closes("Fixes #12", named, false));
-        assert!(!closes("Fixes #123", named, true));
-        assert!(!closes("See #12", named, true));
-        assert!(!closes("fixes other/repo#12", named, true));
-    }
 }

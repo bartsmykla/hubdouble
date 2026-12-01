@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use hubdouble_model::{
-    Account, App, CheckRun, CheckSuite, Delivery, Environment, Installation, Issue, IssueComment,
-    Label, Membership, Pull, Reaction, Release, ReleaseAsset, Repo, Review, ReviewComment,
-    ReviewThread, Ruleset, Status, Team, Timestamp, Token, WorkflowJob, WorkflowRun,
+    Account, App, CLOSING_KEYWORDS, CheckRun, CheckSuite, Delivery, Environment, Installation,
+    Issue, IssueComment, Label, Membership, Pull, Reaction, Release, ReleaseAsset, Repo, Review,
+    ReviewComment, ReviewThread, Ruleset, Status, Team, Timestamp, Token, WorkflowJob, WorkflowRun,
 };
 
 use crate::blobs::Blobs;
@@ -358,6 +358,57 @@ impl Entity for Issue {
     fn parent_id(&self) -> Option<i64> {
         self.pull.as_ref()?.head.repo_id
     }
+    /// For a pull request, each number in a word that follows a closing keyword of its body: a
+    /// superset of the numbers of the issues that the body closes, whatever repository or URL
+    /// names them.
+    fn references(&self) -> Vec<i64> {
+        let Some(body) = self.body.as_deref().filter(|_| self.pull.is_some()) else {
+            return Vec::new();
+        };
+        let mut numbers = Vec::new();
+        let mut after_keyword = false;
+        let mut read = |word: &[u8]| {
+            if after_keyword {
+                numbers.extend(word.split(|b| !b.is_ascii_digit()).filter_map(digits));
+            }
+            let mut keyword = word;
+            while let [b'(', rest @ ..] = keyword {
+                keyword = rest;
+            }
+            while let [rest @ .., b':'] = keyword {
+                keyword = rest;
+            }
+            after_keyword = CLOSING_KEYWORDS
+                .iter()
+                .any(|k| k.as_bytes().eq_ignore_ascii_case(keyword));
+        };
+        for part in body
+            .as_bytes()
+            .split(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+            .filter(|part| !part.is_empty())
+        {
+            if part.is_ascii() {
+                read(part);
+            } else if let Ok(part) = std::str::from_utf8(part) {
+                part.split_whitespace().for_each(|w| read(w.as_bytes()));
+            }
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers
+    }
+    fn same_references(&self, old: &Issue) -> bool {
+        self.pull.is_some() == old.pull.is_some() && self.body == old.body
+    }
+}
+
+fn digits(run: &[u8]) -> Option<i64> {
+    if run.is_empty() {
+        return None;
+    }
+    run.iter().try_fold(0_i64, |n, d| {
+        n.checked_mul(10)?.checked_add(i64::from(d - b'0'))
+    })
 }
 
 impl Rows<Issue> {

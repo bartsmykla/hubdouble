@@ -7,7 +7,8 @@ use hubdouble_admin::SeedCtx;
 use hubdouble_auth::repo_role;
 use hubdouble_git::{Git, ObjectId, RefChange};
 use hubdouble_model::{
-    Access, ApiError, Issue, IssueState, Repo, RepoRole, RepositorySelection, Visibility,
+    Access, ApiError, CLOSING_KEYWORDS, Issue, IssueState, Repo, RepoRole, RepositorySelection,
+    Visibility,
 };
 use hubdouble_store::{Accounts, Deleted, Entity, Installations, Issues, Repos, Rows, Tx, TxMut};
 use serde::Deserialize;
@@ -17,12 +18,8 @@ use crate::events::{self, What};
 use crate::issues::apply_state;
 use crate::shared::emit_issue;
 
-pub use targets::closing_links;
 pub(crate) use targets::pull_closing_issues;
-
-const CLOSING_KEYWORDS: [&str; 9] = [
-    "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
-];
+pub use targets::{closing_issues, closing_pulls};
 
 pub(crate) fn closing_references<'t>(
     text: &'t str,
@@ -130,6 +127,9 @@ impl Entity for IssueLink {
     }
     fn keys(&self) -> Vec<String> {
         vec![format!("{}:{}", self.issue_id, self.pull_issue_id)]
+    }
+    fn references(&self) -> Vec<i64> {
+        vec![self.pull_issue_id]
     }
 }
 
@@ -476,9 +476,75 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
 
 #[cfg(test)]
 mod tests {
+    use hubdouble_model::{Issue, IssueState, Pull, PullRef, Timestamp};
+    use hubdouble_store::Entity;
+
     use super::{closing_references, references};
 
     const WEB: &str = "https://github.com";
+
+    fn pull_with(body: &str) -> Issue {
+        let side = PullRef {
+            repo_id: Some(1),
+            ref_name: "main".into(),
+            sha: String::new(),
+        };
+        Issue {
+            id: 2,
+            node_id: String::new(),
+            repo_id: 1,
+            number: 2,
+            title: String::new(),
+            body: Some(body.into()),
+            user_id: 3,
+            state: IssueState::Open,
+            state_reason: None,
+            locked: false,
+            active_lock_reason: None,
+            label_ids: Vec::new(),
+            assignee_ids: Vec::new(),
+            closed_by: None,
+            created_at: Timestamp::SEED,
+            updated_at: Timestamp::SEED,
+            closed_at: None,
+            last_edited_at: None,
+            pull: Some(Pull {
+                id: 4,
+                node_id: String::new(),
+                head: side.clone(),
+                base: side,
+                draft: false,
+                merged_at: None,
+                merge_commit_sha: None,
+                merged_by: None,
+                mergeable: None,
+                rebaseable: None,
+                maintainer_can_modify: false,
+                requested_reviewers: Vec::new(),
+                requested_teams: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_store_finds_a_pull_request_by_each_number_that_its_body_closes() {
+        for text in [
+            "See #2. (Fixes #12), resolves: Acme/other#13!\nClosed #bad; close #15.\n\
+             Fixes GH-25284 fixes: https://github.com/H3rmt/hyprshell/issues/533 closes see#16",
+            "FIXES\u{2003}#0042 Resolved https://github.com/a/b/pull/7#issuecomment-1",
+            "closes <https://github.com/a/b/issues/18> fix a/b#19,a/b#20 (resolve: gh-21)",
+        ] {
+            // Given a pull request body with closing references
+            let closed: Vec<i64> = closing_references(text, WEB).map(|(_, n)| n).collect();
+            assert!(!closed.is_empty(), "{text}");
+            // When the store indexes the pull request
+            let indexed = pull_with(text).references();
+            // Then each closed number is among the numbers the store finds it by
+            for number in closed {
+                assert!(indexed.contains(&number), "{number} of {text}");
+            }
+        }
+    }
 
     #[test]
     fn closing_references_return_only_the_named_targets() {

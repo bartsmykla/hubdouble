@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use hubdouble_api_orgs::TeamViewer;
@@ -84,7 +84,6 @@ struct Env<'a> {
     tx: &'a Tx,
     git: &'a Git,
     actor: &'a Actor,
-    linked: Option<Linked>,
     phrases: Phrases,
     numbers: Vec<i64>,
     shas: Vec<&'a str>,
@@ -93,16 +92,11 @@ struct Env<'a> {
 
 type Histories = HashMap<(i64, ObjectId), Ancestry>;
 
-#[derive(Default)]
-struct Linked {
-    issues: HashSet<i64>,
-    pulls: HashSet<i64>,
-}
-
-fn uses_links(q: &Query<'_>) -> bool {
-    q.filters()
-        .iter()
-        .any(|(_, f)| matches!(f, Filter::LinkedPull | Filter::LinkedIssue))
+fn readable(env: &Env<'_>, issue: &Issue, requirement: &Requirement) -> bool {
+    env.tx
+        .table::<Repos>()
+        .get(issue.repo_id)
+        .is_some_and(|repo| authorize(env.tx, env.actor, requirement, Target::Repo(repo)).is_ok())
 }
 
 pub(crate) struct Targets {
@@ -174,36 +168,16 @@ pub(crate) fn run<'t>(
     if q.finds_nothing() {
         return Vec::new();
     }
-    let mut env = Env {
+    let env = Env {
         tx,
         git,
         actor,
-        linked: None,
         phrases: Phrases::new(q.every_term()),
         numbers: query_numbers(q),
         shas: query_shas(q),
         histories: RefCell::default(),
     };
     let repos = repos(tx, actor, q);
-    if uses_links(q) {
-        let issues = tx.table::<Issues>();
-        let readable = |id: i64, req: &Requirement| {
-            issues
-                .get(id)
-                .and_then(|i| tx.table::<Repos>().get(i.repo_id))
-                .is_some_and(|repo| authorize(tx, actor, req, Target::Repo(repo)).is_ok())
-        };
-        let mut linked = Linked::default();
-        for (pull, issue) in hubdouble_api_issues::closing_links(tx) {
-            if readable(issue, &ISSUES) {
-                linked.pulls.insert(pull);
-            }
-            if readable(pull, &PULLS) {
-                linked.issues.insert(issue);
-            }
-        }
-        env.linked = Some(linked);
-    }
     let mut found = Vec::new();
     let in_scope = |repo: &&Arc<Repo>| q.clauses.iter().all(|c| holds_for_repo(&env, c, repo));
     let searchable = repos.into_iter().filter(in_scope).filter_map(|repo| {
@@ -456,13 +430,11 @@ fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, issue: Option<&Issue>) -> 
         },
         (Filter::LinkedPull, Some(i)) => {
             pull.is_none()
-                && env
-                    .linked
-                    .as_ref()
-                    .is_some_and(|l| l.issues.contains(&i.id))
+                && hubdouble_api_issues::closing_pulls(tx, i).any(|p| readable(env, p, &PULLS))
         }
         (Filter::LinkedIssue, Some(i)) => {
-            pull.is_some() && env.linked.as_ref().is_some_and(|l| l.pulls.contains(&i.id))
+            pull.is_some()
+                && hubdouble_api_issues::closing_issues(tx, i).any(|c| readable(env, c, &ISSUES))
         }
         (Filter::Reason(StateReason::Completed), Some(i)) => {
             i.state == IssueState::Closed

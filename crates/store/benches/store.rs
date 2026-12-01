@@ -4,8 +4,9 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Issue, IssueState, Repo, SquashMergeCommitMessage,
-    SquashMergeCommitTitle, Team, TeamPrivacy, Timestamp, Visibility, node_id,
+    Account, AccountKind, ApiError, Issue, IssueState, MAX_BODY_CHARS, Pull, PullRef, Repo,
+    SquashMergeCommitMessage, SquashMergeCommitTitle, Team, TeamPrivacy, Timestamp, Visibility,
+    node_id,
 };
 use hubdouble_store::{Accounts, Deleted, Issues, Repos, StoreBuilder, Teams};
 
@@ -99,6 +100,7 @@ fn bench(c: &mut Criterion) {
     });
     fork_chain_deletion(c);
     team_chain_deletion(c);
+    pull_with_a_long_body(c);
 }
 
 fn fork_chain_deletion(c: &mut Criterion) {
@@ -176,6 +178,73 @@ fn issue(id: i64, repo_id: i64, number: i64, user_id: i64) -> Issue {
         last_edited_at: None,
         pull: None,
     }
+}
+
+fn pull_with_a_long_body(c: &mut Criterion) {
+    let side = PullRef {
+        repo_id: Some(2),
+        ref_name: "main".into(),
+        sha: "0".repeat(40),
+    };
+    let words = "fixes #12 see the log line ".repeat(MAX_BODY_CHARS / 27);
+    let pull = Issue {
+        body: Some(words),
+        pull: Some(Pull {
+            id: 4,
+            node_id: node_id::entity(node_id::PULL_REQUEST, 4),
+            head: side.clone(),
+            base: side,
+            draft: false,
+            merged_at: None,
+            merge_commit_sha: None,
+            merged_by: None,
+            mergeable: None,
+            rebaseable: None,
+            maintainer_can_modify: false,
+            requested_reviewers: Vec::new(),
+            requested_teams: Vec::new(),
+        }),
+        ..issue(3, 2, 1, 1)
+    };
+    let store = StoreBuilder::new().build();
+    store
+        .update(|tx| {
+            tx.table_mut::<Accounts>().insert(account(1))?;
+            tx.table_mut::<Repos>().insert(private_repo(2, 1, None))?;
+            tx.table_mut::<Issues>().insert(pull.clone())?;
+            Ok(())
+        })
+        .unwrap();
+    c.bench_function(
+        "store_replace_a_pull_request_keeping_its_64_kib_body",
+        |b| {
+            b.iter(|| {
+                store
+                    .update(|tx| {
+                        Ok(tx
+                            .table_mut::<Issues>()
+                            .replace(black_box(pull.clone()))?
+                            .is_some())
+                    })
+                    .unwrap()
+            });
+        },
+    );
+    let edited = Issue {
+        body: pull.body.as_ref().map(|b| b.replace("see", "saw")),
+        ..pull.clone()
+    };
+    c.bench_function("store_edit_a_64_kib_pull_request_body_and_back", |b| {
+        b.iter(|| {
+            store
+                .update(|tx| {
+                    let mut table = tx.table_mut::<Issues>();
+                    table.replace(black_box(edited.clone()))?;
+                    Ok(table.replace(black_box(pull.clone()))?.is_some())
+                })
+                .unwrap()
+        });
+    });
 }
 
 fn team_chain_deletion(c: &mut Criterion) {

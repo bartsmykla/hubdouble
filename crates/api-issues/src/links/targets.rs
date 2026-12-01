@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, btree_map::IntoValues};
+use std::collections::{BTreeMap, btree_map::IntoValues};
 use std::sync::Arc;
 
 use hubdouble_model::{Issue, Repo};
@@ -26,10 +26,33 @@ pub(crate) fn pull_closing_issues<'a>(tx: &'a Tx, pull: &Issue, repo: &Repo) -> 
     let issues = tx.table::<Issues>();
     let manual = tx
         .table::<IssueLinks>()
-        .iter()
-        .filter(|link| link.pull_issue_id == pull.id)
+        .referring(pull.id)
         .filter_map(|link| issues.get(link.issue_id));
     select(tx, pull, repo, manual)
+}
+
+/// The issues that the pull request closes, by a closing keyword or a manual link.
+pub fn closing_issues<'a>(tx: &'a Tx, pull: &Issue) -> impl Iterator<Item = &'a Arc<Issue>> {
+    tx.table::<Repos>()
+        .get(pull.repo_id)
+        .map(|repo| pull_closing_issues(tx, pull, repo))
+        .into_iter()
+        .flatten()
+        .map(|link| link.issue)
+}
+
+/// The pull requests that close the issue, by a closing keyword or a manual link. A pull
+/// request may occur twice.
+pub fn closing_pulls<'a>(tx: &'a Tx, issue: &'a Issue) -> impl Iterator<Item = &'a Arc<Issue>> {
+    let issues = tx.table::<Issues>();
+    let manual = tx
+        .table::<IssueLinks>()
+        .children(issue.id)
+        .filter_map(|link| issues.get(link.pull_issue_id));
+    issues
+        .referring(issue.number)
+        .chain(manual)
+        .filter(move |pull| closing_issues(tx, pull).any(|closed| closed.id == issue.id))
 }
 
 fn select<'a>(
@@ -86,25 +109,4 @@ fn select<'a>(
         });
     }
     targets.into_values()
-}
-
-/// The `(pull issue ID, issue ID)` pairs for the closing links of each pull request.
-#[must_use]
-pub fn closing_links(tx: &Tx) -> Vec<(i64, i64)> {
-    let issues = tx.table::<Issues>();
-    let repos = tx.table::<Repos>();
-    let mut by_pull: HashMap<i64, Vec<_>> = HashMap::new();
-    for link in tx.table::<IssueLinks>().iter() {
-        if let Some(issue) = issues.get(link.issue_id) {
-            by_pull.entry(link.pull_issue_id).or_default().push(issue);
-        }
-    }
-    let mut links = Vec::new();
-    for pull in issues.iter().filter(|issue| issue.pull.is_some()) {
-        if let Some(repo) = repos.get(pull.repo_id) {
-            let manual = by_pull.remove(&pull.id).into_iter().flatten();
-            links.extend(select(tx, pull, repo, manual).map(|link| (pull.id, link.issue.id)));
-        }
-    }
-    links
 }
