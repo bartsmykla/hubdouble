@@ -151,9 +151,6 @@ const ATTRIBUTES: [&str; 68] = [
     "longdesc",
 ];
 const DIRECTED: [&str; 10] = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol"];
-/// The mark in the attributes of an image where its `src` goes, a character that no attribute
-/// of the cleaner holds.
-pub(crate) const SOURCE: char = '\u{0}';
 const SCHEMES: [&str; 4] = ["http", "https", "mailto", "xmpp"];
 
 /// Appends `text` with `&`, `<` and `>` escaped, as GitHub writes text.
@@ -243,13 +240,12 @@ pub(crate) fn foreign(url: &str, settings: &Settings<'_>) -> bool {
 }
 
 /// Appends an image as GitHub frames one: inside a link to itself, unless a link holds it.
-/// `attributes` are written as they are, with the place of `src` among them marked by
-/// [`SOURCE`], or before them without a mark.
+/// `attributes` are written as they are, with `src` between `attributes.0` and `attributes.1`.
 pub(crate) fn image(
     out: &mut String,
     settings: &Settings<'_>,
     source: &str,
-    attributes: &str,
+    attributes: (&str, &str),
     height: Option<&str>,
     linked: bool,
 ) {
@@ -271,10 +267,9 @@ pub(crate) fn image(
     } else {
         String::new()
     };
-    let (before, after) = attributes.split_once(SOURCE).unwrap_or(("", attributes));
-    out.push_str(before);
+    out.push_str(attributes.0);
     out.push_str(&written);
-    out.push_str(after);
+    out.push_str(attributes.1);
     out.push_str(" style=\"max-width: 100%;");
     if let Some(height) = height.filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_digit()))
     {
@@ -514,6 +509,7 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
     let mut kept = String::new();
     let mut directed = false;
     let mut named = false;
+    let mut source_at = None;
     for (key, value) in &tag.attributes {
         let own = match name {
             "a" => key == "href",
@@ -525,7 +521,7 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
         };
         let refused = key == "href" && !value.is_some_and(|url| allowed_url(&unescaped(url)));
         if name == "img" && key == "src" {
-            kept.push(SOURCE);
+            source_at.get_or_insert(kept.len());
             continue;
         }
         if !own && !ATTRIBUTES.contains(&key.as_str()) || refused {
@@ -563,7 +559,7 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
             out,
             settings,
             &unescaped(value("src").unwrap_or("")),
-            &kept,
+            kept.split_at(source_at.unwrap_or(0)),
             value("height"),
             linked || raw.in_anchor(),
         ),

@@ -498,7 +498,7 @@ impl<'a> Writer<'_, 'a> {
             &mut self.out,
             self.settings,
             &picture.target,
-            &attributes,
+            ("", &attributes),
             None,
             linked,
         );
@@ -593,8 +593,10 @@ impl<'a> Writer<'_, 'a> {
             self.events(events.into_iter());
             let back = self.back_links(place);
             if self.out.ends_with("</p>\n") {
-                let at = self.out.len() - "</p>\n".len();
-                self.out.insert_str(at, &format!(" {back}"));
+                self.out.truncate(self.out.len() - "</p>\n".len());
+                self.out.push(' ');
+                self.out.push_str(&back);
+                self.out.push_str("</p>\n");
             } else {
                 self.line();
                 self.out.push_str(&back);
@@ -1021,21 +1023,40 @@ impl<'a> Writer<'_, 'a> {
     }
 }
 
+/// The lines of `text` as the parser ends them: at a line feed, a carriage return or the two
+/// together.
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest.find(['\n', '\r']).unwrap_or(rest.len());
+        let (line, after) = rest.split_at(end);
+        rest = after
+            .strip_prefix("\r\n")
+            .or_else(|| after.get(1..))
+            .unwrap_or("");
+        Some(line)
+    })
+}
+
 /// At least as many cells as the tables of `text` have once each row is as wide as its table:
 /// every line under a line of dashes and bars, up to a blank line, counts as a row of the
 /// widest such line above it.
 fn table_cells(text: &str) -> usize {
     let mut cells = 0usize;
     let mut columns = 0usize;
-    for line in text.lines() {
-        let line = line.trim_start_matches([' ', '\t', '>']).trim_end();
-        if line.is_empty() {
+    let space = |b: u8| matches!(b, b' ' | b'\t' | 0x0b | 0x0c);
+    for line in lines(text) {
+        let line = line.trim_start_matches([' ', '\t', '>']);
+        if line.bytes().all(space) {
             columns = 0;
             continue;
         }
         if line
             .bytes()
-            .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+            .all(|b| matches!(b, b'|' | b'-' | b':') || space(b))
         {
             let dashed = line.split('|').filter(|part| part.contains('-')).count();
             columns = columns.max(dashed);
@@ -1055,6 +1076,13 @@ fn run_of(text: &str) -> String {
 
 /// The HTML of the Markdown `text`, as the rules of `settings` write it.
 pub(crate) fn render(text: &str, settings: &Settings<'_>) -> String {
+    let replaced;
+    let text = if text.contains('\0') {
+        replaced = text.replace('\0', "\u{fffd}");
+        replaced.as_str()
+    } else {
+        text
+    };
     let mut options = Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH;
     if table_cells(text) <= MAX_TABLE_CELLS {
         options |= Options::ENABLE_TABLES;

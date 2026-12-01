@@ -458,6 +458,66 @@ fn a_raw_tag_over_several_lines_of_a_block_is_one_tag() {
 }
 
 #[test]
+fn a_nul_character_cannot_add_an_attribute_to_an_image() {
+    // Given images whose alternative text, title and raw attributes hold U+0000 before text
+    // that reads as attributes
+    let texts = [
+        "![a\u{0} src=x onerror=alert(1) ](y)",
+        "![a](y \"t\u{0} src=x onerror=alert(1) \")",
+        "<img alt=\"\u{0} src=x onerror=alert(1) \" src=\"y\">",
+        "<img title=\"\u{0}\" src=\"y\" alt=\"\u{0} onerror=alert(1) \">",
+    ];
+
+    // When each is rendered in each mode
+    let rendered: Vec<String> = texts
+        .iter()
+        .flat_map(|text| EVERY_MODE.map(|mode| rendered(text, mode)))
+        .collect();
+
+    // Then each image has one address, and the text stays inside its quoted value
+    for html in rendered {
+        assert_eq!(html.matches(" src=\"y\"").count(), 1, "{html}");
+        assert!(!html.contains("\" src=x"), "{html}");
+        assert!(!html.contains("\" onerror"), "{html}");
+        assert!(!html.contains('\u{0}'), "{html}");
+    }
+}
+
+#[test]
+fn the_table_bound_counts_rows_as_the_parser_ends_lines() {
+    // Given 20 tables of 362 columns with 724 one-cell rows each, written with carriage
+    // returns alone, with a row of no-break spaces under each delimiter row, and with a
+    // vertical tab in each delimiter row
+    let table = |end: &str, first_row: &str, delimiter: &str| {
+        format!(
+            "{}{end}{}{end}{first_row}{}{end}",
+            "a|".repeat(362),
+            delimiter.repeat(362),
+            format!("x{end}").repeat(724)
+        )
+        .repeat(20)
+    };
+    let texts = [
+        table("\r", "", "-|"),
+        table("\n", "\u{a0}\n", "-|"),
+        table("\n", "", "-\u{b}|"),
+        table("\r\n", "", "-|"),
+    ];
+
+    // When each is rendered in the default mode
+    let rendered: Vec<String> = texts
+        .iter()
+        .map(|text| rendered(text, Mode::Markdown))
+        .collect();
+
+    // Then none is read as tables, so no answer holds the millions of filled cells
+    for (html, text) in rendered.iter().zip(&texts) {
+        assert!(!html.contains("<table"));
+        assert!(html.len() < 4 * text.len(), "{}", html.len());
+    }
+}
+
+#[test]
 fn images_link_to_themselves() {
     // Given live samples of an image with a relative address, one on GitHub's own host and
     // one with a data address
