@@ -317,6 +317,49 @@ async fn the_default_branch_is_read_also_beside_a_tag_of_its_name() {
 }
 
 #[tokio::test]
+async fn a_license_file_of_more_than_a_mebibyte_has_no_text_in_json_or_html() {
+    // Given a repository whose license file is larger than 1 MiB
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(
+            json!({"kind": "repository", "owner": fixture::ORG, "name": "long-terms",
+                   "visibility": "public",
+                   "files": {"LICENSE": "<&>\n".repeat(300_000)}}),
+        )
+        .start()
+        .await;
+    let client = GoGithub::new(&server);
+    let path = "repos/acme/long-terms/license";
+
+    // When the license is read as JSON, as HTML and raw
+    let file = ok(&client.get(path).await, "json");
+    let page = client
+        .call_headers(
+            Method::GET,
+            path,
+            accept("application/vnd.github.html+json"),
+        )
+        .await;
+    let raw = client
+        .call_headers(Method::GET, path, accept("application/vnd.github.raw+json"))
+        .await;
+
+    // Then the JSON form has no content, as the contents route has none for such a file, the
+    // HTML form is the frame without the text, and the raw form is the whole file
+    assert_eq!(file["size"], 1_200_000);
+    assert_eq!(file["encoding"], "none");
+    assert_eq!(file["content"], "");
+    assert_eq!(file["license"]["key"], "other");
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(
+        String::from_utf8_lossy(&page.body),
+        "<div id=\"readme\" class=\"\" data-path=\"LICENSE\"><div class=\"plain\"><pre style=\"white-space: pre-wrap\"></pre></div></div>"
+    );
+    assert_eq!(raw.body.len(), 1_200_000);
+}
+
+#[tokio::test]
 async fn the_license_answer_carries_the_time_of_its_commit() {
     // Given a repository whose seeded commit has the fixed seed time
     let server = start().await;

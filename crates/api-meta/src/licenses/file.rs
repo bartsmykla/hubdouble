@@ -142,7 +142,12 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Ok(Reply::raw(content_type, data.to_vec()).modified(modified));
     }
     if let Some(content_type) = HTML.asked(ctx) {
-        let text = String::from_utf8_lossy(&data);
+        let shown: &[u8] = if data.len() > MAX_INLINE_BYTES {
+            &[]
+        } else {
+            &data
+        };
+        let text = String::from_utf8_lossy(shown);
         let page = if is_markdown(name) && data.len() <= MAX_RENDERED_BYTES {
             markdown_html(name, &crate::markdown::file(&text, &ctx.urls().web))
         } else {
