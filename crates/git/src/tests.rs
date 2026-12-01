@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use crate::odb::Networks;
 use crate::{
-    Archive, ArchiveFormat, Commit, EntryMode, FileChange, FileStatus, Git, GitBuilder, GitError,
-    ObjectData, ObjectId, ObjectKind, ReadJobs, RefChange, RefSubscriber, Signature,
+    Ancestry, Archive, ArchiveFormat, Commit, EntryMode, FileChange, FileStatus, Git, GitBuilder,
+    GitError, ObjectData, ObjectId, ObjectKind, ReadJobs, RefChange, RefSubscriber, Signature,
     SignatureState, Tag, TreeEntry, archive_commit,
 };
 
@@ -1034,6 +1034,277 @@ fn exclusive_commits_are_the_commits_only_the_tip_reaches() {
     );
 }
 
+#[test]
+fn the_newest_commits_outside_a_history_are_the_first_of_the_whole_walk() {
+    // Given topic two commits past feature, a merge of base into topic that reaches base sooner
+    // than main does, one more commit, and side five commits past main
+    let fx = fixture();
+    let (base, main, feature) = divergent(&fx);
+    fx.branch(REPO, "refs/heads/topic", feature);
+    fx.commit("topic", &[write("t.txt", "1\n")], "topic one");
+    let two = fx.commit("topic", &[write("t.txt", "2\n")], "topic two");
+    let tree = fx.commit_object(REPO, two).tree;
+    let merge = fx
+        .store
+        .update(|tx| {
+            let commit = Commit {
+                tree,
+                parents: vec![two, base],
+                author: alice(),
+                committer: alice(),
+                message: "merge\n".to_owned(),
+                gpg_signature: None,
+            };
+            Ok(fx.git.write_commit(tx, REPO, &commit)?)
+        })
+        .unwrap();
+    fx.branch(REPO, "refs/heads/merged", merge);
+    let top = fx.commit("merged", &[write("t.txt", "3\n")], "topic three");
+    fx.branch(REPO, "refs/heads/side", main);
+    let mut side = main;
+    for n in 1..=5 {
+        side = fx.commit("side", &[write("s.txt", &n.to_string())], "side");
+    }
+    let walks = [(top, main), (top, side), (side, top), (feature, top)];
+    let mut histories = std::collections::HashMap::new();
+    for (tip, other) in walks {
+        // When
+        let (whole, outside) = fx
+            .store
+            .view(|tx| {
+                let whole = fx.git.exclusive_commits(tx, REPO, tip, &[other])?;
+                let history = histories
+                    .entry(other)
+                    .or_insert_with(|| Ancestry::new(REPO, other));
+                let outside: Vec<Vec<ObjectId>> = (0..=whole.len() + 1)
+                    .map(|limit| history.newest_outside(tx, &fx.git, tip, limit))
+                    .collect::<Result<_, _>>()?;
+                Ok((whole, outside))
+            })
+            .unwrap();
+        // Then each limit gives the first commits of the whole walk, also from a history of
+        // the other commit that earlier walks read
+        let whole: Vec<ObjectId> = whole.into_iter().map(|(id, _)| id).collect();
+        for (limit, first) in outside.into_iter().enumerate() {
+            assert_eq!(
+                first,
+                whole[..limit.min(whole.len())],
+                "{tip} {other} {limit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_target() {
+    // Given divergent branches, two orphan commits with no parent, a merge of the first orphan
+    // and feature, a merge of the two orphans, a commit after a merge of feature with more
+    // orphans than the roots that a commit keeps, two branches from that commit, and a commit
+    // after a merge of as many other orphans
+    let fx = fixture();
+    let (base, main, feature) = divergent(&fx);
+    let one = fx.commit_object(REPO, feature).parents[0];
+    let tree = fx.commit_object(REPO, main).tree;
+    let write = |parents: Vec<ObjectId>, message: &str| {
+        fx.store
+            .update(|tx| {
+                let commit = Commit {
+                    tree,
+                    parents: parents.clone(),
+                    author: alice(),
+                    committer: alice(),
+                    message: message.to_owned(),
+                    gpg_signature: None,
+                };
+                Ok(fx.git.write_commit(tx, REPO, &commit)?)
+            })
+            .unwrap()
+    };
+    let orphan = write(vec![], "orphan\n");
+    let other = write(vec![], "other orphan\n");
+    let joined = write(vec![orphan, feature], "join\n");
+    let orphans = write(vec![other, orphan], "join the orphans\n");
+    let mut crowd: Vec<ObjectId> = (0..crate::odb::MAX_ROOTS)
+        .map(|n| write(vec![], &format!("crowd {n}\n")))
+        .collect();
+    let member = crowd[0];
+    crowd.push(feature);
+    let after = write(vec![write(crowd, "join the crowd\n")], "after the crowd\n");
+    let left = write(vec![after], "left of the crowd\n");
+    let right = write(vec![after], "right of the crowd\n");
+    let apart = (0..=crate::odb::MAX_ROOTS)
+        .map(|n| write(vec![], &format!("apart {n}\n")))
+        .collect();
+    let apart = write(vec![write(apart, "join apart\n")], "after apart\n");
+    // When
+    let (shared, reached, history) = fx
+        .store
+        .view(|tx| {
+            let mut history = Ancestry::new(REPO, after);
+            let history = [
+                history.contains(tx, &fx.git, after)?,
+                history.contains(tx, &fx.git, feature)?,
+                history.contains(tx, &fx.git, main)?,
+                history.contains(tx, &fx.git, base)?,
+                history.contains(tx, &fx.git, member)?,
+                history.contains(tx, &fx.git, orphan)?,
+                history.shares_history(tx, &fx.git, right)?,
+                history.shares_history(tx, &fx.git, main)?,
+                history.shares_history(tx, &fx.git, apart)?,
+                history.shares_history(tx, &fx.git, orphan)?,
+            ];
+            let shares = |a, b| Ancestry::new(REPO, b).shares_history(tx, &fx.git, a);
+            let reaches = |from, targets: &[ObjectId]| {
+                fx.git
+                    .reaches_any(tx, REPO, from, &targets.iter().copied().collect())
+            };
+            Ok((
+                [
+                    shares(main, feature)?,
+                    shares(orphan, main)?,
+                    shares(joined, main)?,
+                    shares(joined, orphan)?,
+                    shares(orphans, main)?,
+                    shares(orphans, joined)?,
+                    shares(other, joined)?,
+                    shares(after, main)?,
+                    shares(member, after)?,
+                    shares(after, orphan)?,
+                    shares(left, right)?,
+                    shares(apart, left)?,
+                ],
+                [
+                    reaches(feature, &[main, one])?,
+                    reaches(main, &[feature, one])?,
+                    reaches(base, &[base])?,
+                    reaches(joined, &[main, base])?,
+                    reaches(main, &[])?,
+                ],
+                history,
+            ))
+        })
+        .unwrap();
+    // Then two commits share history when git merge-base finds a common ancestor, and a walk
+    // reaches a target when one is in the history, as git merge-base --is-ancestor answers,
+    // also when one history answers questions out of generation order
+    assert_eq!(
+        shared,
+        [
+            true, false, true, true, false, true, false, true, true, false, true, false
+        ]
+    );
+    assert_eq!(reached, [true, false, true, true, false]);
+    assert_eq!(
+        history,
+        [
+            true, true, false, true, true, false, true, true, false, false
+        ]
+    );
+}
+
+#[test]
+fn ancestry_follows_each_parent_of_a_merge_and_no_other_branch() {
+    // Given divergent branches and a merge of feature, the longer branch, into main
+    let fx = fixture();
+    let (base, main, feature) = divergent(&fx);
+    let one = fx.commit_object(REPO, feature).parents[0];
+    let tree = fx.commit_object(REPO, main).tree;
+    let merge = fx
+        .store
+        .update(|tx| {
+            let commit = Commit {
+                tree,
+                parents: vec![main, feature],
+                author: alice(),
+                committer: alice(),
+                message: "merge\n".to_owned(),
+                gpg_signature: None,
+            };
+            Ok(fx.git.write_commit(tx, REPO, &commit)?)
+        })
+        .unwrap();
+    // When
+    let ancestry = |ancestor: ObjectId, of: ObjectId| {
+        fx.store
+            .view(|tx| Ok(fx.git.is_ancestor(tx, REPO, ancestor, of)?))
+            .unwrap()
+    };
+    // Then every commit is in the history of the merge and no tip is in the history of the
+    // other branch, as git merge-base --is-ancestor answers
+    assert_eq!(
+        [
+            ancestry(one, merge),
+            ancestry(base, merge),
+            ancestry(main, merge),
+            ancestry(merge, merge),
+            ancestry(main, feature),
+            ancestry(feature, main),
+            ancestry(one, main),
+            ancestry(merge, feature),
+        ],
+        [true, true, true, true, false, false, false, false]
+    );
+}
+
+#[test]
+fn an_ancestry_of_a_tip_that_names_no_commit_answers_no_question() {
+    // Given the tree of main and an object ID that names no object
+    let fx = fixture();
+    let (_, main, _) = divergent(&fx);
+    let tree = fx.commit_object(REPO, main).tree;
+    let missing = ObjectId([7; 20]);
+    for (tip, error) in [(tree, GitError::WrongKind), (missing, GitError::NotFound)] {
+        // When the history of each is asked about the tip itself
+        let answers = fx
+            .store
+            .view(|tx| {
+                Ok((
+                    Ancestry::new(REPO, tip).contains(tx, &fx.git, tip),
+                    Ancestry::new(REPO, tip).shares_history(tx, &fx.git, tip),
+                    Ancestry::new(REPO, tip).newest_outside(tx, &fx.git, tip, 1),
+                    Ancestry::new(REPO, tip).newest_outside(tx, &fx.git, main, 0),
+                ))
+            })
+            .unwrap();
+
+        // Then each question fails, as no commit has that history, also one that asks for no
+        // commits
+        assert_eq!(
+            answers,
+            (
+                Err(error.clone()),
+                Err(error.clone()),
+                Err(error.clone()),
+                Err(error.clone())
+            ),
+            "{tip}"
+        );
+    }
+}
+
+#[test]
+fn a_walk_from_a_head_that_names_no_commit_fails_at_any_limit() {
+    // Given the tree of main and an object ID that names no object
+    let fx = fixture();
+    let (_, main, _) = divergent(&fx);
+    let tree = fx.commit_object(REPO, main).tree;
+    let missing = ObjectId([7; 20]);
+    for (head, error) in [(tree, GitError::WrongKind), (missing, GitError::NotFound)] {
+        // When the commits of each that main does not reach are asked for, also none of them
+        let answers = fx
+            .store
+            .view(|tx| {
+                Ok([0, 1].map(|limit| {
+                    Ancestry::new(REPO, main).newest_outside(tx, &fx.git, head, limit)
+                }))
+            })
+            .unwrap();
+
+        // Then each limit fails the same way, as the walk has no commit to start from
+        assert_eq!(answers, [Err(error.clone()), Err(error.clone())], "{head}");
+    }
+}
+
 type FileRow<'a> = (
     &'a str,
     FileStatus,
@@ -1048,12 +1319,18 @@ fn compare_counts_divergent_branches_from_their_merge_base() {
     let fx = fixture();
     let (base, main, feature) = divergent(&fx);
 
-    let cmp = fx
+    let (cmp, merge_base) = fx
         .store
-        .view(|tx| Ok(fx.git.compare(tx, REPO, main, feature)?))
+        .view(|tx| {
+            Ok((
+                fx.git.compare(tx, REPO, main, feature)?,
+                fx.git.merge_base(tx, REPO, main, feature)?,
+            ))
+        })
         .unwrap();
 
     assert_eq!(cmp.merge_base, Some(base));
+    assert_eq!(merge_base, Some(base));
     assert_eq!((cmp.ahead_by, cmp.behind_by), (2, 1));
     let messages: Vec<&str> = cmp
         .commits
@@ -1147,6 +1424,36 @@ fn compare_gives_binary_files_no_patch() {
     assert_eq!(cmp.files.len(), 1);
     assert_eq!(cmp.files[0].status, FileStatus::Added);
     assert_eq!(cmp.files[0].patch, None);
+}
+
+#[test]
+fn compare_takes_a_same_named_rename_source_only_among_the_first_100_as_git_does() {
+    for (others, source) in [(99, "e/x"), (100, "d/f001")] {
+        // Given identical files in d and e/x, then a commit that replaces them all with z/x
+        let fx = fixture();
+        let names: Vec<String> = (1..=others).map(|i| format!("d/f{i:03}")).collect();
+        let mut base: Vec<FileChange> = names.iter().map(|n| write(n, "same\n")).collect();
+        base.push(write("e/x", "same\n"));
+        let start = fx.commit("main", &base, "base");
+        let mut moved: Vec<FileChange> = names.iter().map(|n| delete(n)).collect();
+        moved.extend([delete("e/x"), write("z/x", "same\n")]);
+        let next = fx.commit("main", &moved, "move");
+
+        // When
+        let cmp = fx
+            .store
+            .view(|tx| Ok(fx.git.compare(tx, REPO, start, next)?))
+            .unwrap();
+
+        // Then z/x renames the source that git 2.56 picks
+        let renamed: Vec<_> = cmp
+            .files
+            .iter()
+            .filter(|f| f.status == FileStatus::Renamed)
+            .map(|f| (f.path.as_str(), f.previous_path.as_deref()))
+            .collect();
+        assert_eq!(renamed, [("z/x", Some(source))], "{others}");
+    }
 }
 
 #[test]
@@ -1278,6 +1585,824 @@ fn merge_reports_a_conflict_and_changes_nothing() {
         })
         .unwrap();
     assert_eq!(mergeable, (false, true));
+}
+
+#[test]
+fn merged_tree_joins_changes_apart_and_refuses_changes_that_meet_as_git_merge_file_does() {
+    let abcd = "a\nb\nc\nd\n";
+    let xyyz = "x\ny\ny\nz\n";
+    let indented = "a\nx\nx\n    y\nz\n";
+    for (origin, ours, theirs, merged) in [
+        (abcd, "A\nb\nc\nd\n", "a\nb\nc\nD\n", Some("A\nb\nc\nD\n")),
+        (abcd, "A\nb\nc\nd\n", "A\nb\nc\nd\nE", Some("A\nb\nc\nd\nE")),
+        (abcd, "A\nb\nc\nd\n", "A\nb\nc\nD\n", Some("A\nb\nc\nD\n")),
+        (abcd, "A\nb\nc\nd\n", "X\nb\nc\nd\n", None),
+        (abcd, "a\nx\nb\nc\nd\n", "a\ny\nb\nc\nd\n", None),
+        (abcd, "a\nB\nc\nd\n", "a\nb\nC\nd\n", None),
+        (abcd, "a\nb\nX\nc\nd\n", "a\nb\nC\nd\n", None),
+        (abcd, "A\nB\nc\nd\n", "A\nb\nc\nd\n", None),
+        (xyyz, "x\ny\nz\n", "X\ny\ny\nz\n", Some("X\ny\nz\n")),
+        (xyyz, "x\ny\nz\n", "x\ny\ny\nZ\n", None),
+        (indented, "a\nx\n    y\nz\n", "a\nx\nx\n    Y\nz\n", None),
+        (
+            indented,
+            "a\nx\n    y\nz\n",
+            "A\nx\nx\n    y\nz\n",
+            Some("A\nx\n    y\nz\n"),
+        ),
+        (
+            "\n\n    y\na\na\n",
+            "\n    y\na\na\n",
+            "\n\n    y\n    y\na\na\n",
+            Some("\n    y\n    y\na\na\n"),
+        ),
+        (
+            "a\n\nx\nx\n    y\n    y\n    y\n",
+            "a\n\nx\nx\nx\n    y\n    y\n    y\n",
+            "a\nx\nx\n    y\n    y\n    y\n",
+            Some("a\nx\nx\nx\n    y\n    y\n    y\n"),
+        ),
+    ] {
+        // Given x.txt changed on main and on feature from one base
+        let fx = fixture();
+        let base = fx.commit("main", &[write("x.txt", origin)], "base");
+        fx.branch(REPO, "refs/heads/feature", base);
+        fx.branch(REPO, "refs/heads/want", base);
+        let main = fx.commit("main", &[write("x.txt", ours)], "ours");
+        let feature = fx.commit("feature", &[write("x.txt", theirs)], "theirs");
+        let want = merged.map(|text| {
+            let want = fx.commit("want", &[write("x.txt", text)], "want");
+            fx.commit_object(REPO, want).tree
+        });
+
+        // When
+        let tree = fx
+            .store
+            .view(|tx| Ok(fx.git.merged_tree(tx, REPO, base, main, feature)?))
+            .unwrap();
+
+        // Then
+        assert_eq!(tree, want, "{ours:?} {theirs:?}");
+    }
+}
+
+#[test]
+fn merges_carry_a_change_through_an_exact_rename_as_git_merge_ort_does() {
+    let abcd = "a\nb\nc\nd\n";
+    let file = |path: &str, text: &str, mode| FileChange::Write {
+        path: path.to_owned(),
+        data: text.as_bytes().into(),
+        mode,
+    };
+    let edit = || vec![write("a.txt", "a\nB\nc\nd\n")];
+    let link = || vec![file("a.txt", "target", EntryMode::Symlink)];
+    let rename = |to: &str| vec![delete("a.txt"), write(to, abcd)];
+    let executable = EntryMode::Executable;
+    let regular = EntryMode::File;
+    for (ours, theirs, merged) in [
+        (
+            rename("b.txt"),
+            edit(),
+            Some(("b.txt", "a\nB\nc\nd\n", regular)),
+        ),
+        (
+            edit(),
+            rename("b.txt"),
+            Some(("b.txt", "a\nB\nc\nd\n", regular)),
+        ),
+        (
+            rename("d/b.txt"),
+            edit(),
+            Some(("d/b.txt", "a\nB\nc\nd\n", regular)),
+        ),
+        (
+            rename("b.txt"),
+            rename("b.txt"),
+            Some(("b.txt", abcd, regular)),
+        ),
+        (rename("b.txt"), vec![delete("a.txt")], None),
+        (rename("b.txt"), rename("c.txt"), None),
+        (
+            rename("b.txt"),
+            vec![write("a.txt", "a\nB\nc\nd\n"), write("b.txt", "x\n")],
+            None,
+        ),
+        (
+            rename("b.txt"),
+            [edit(), vec![write("b.txt", "a\nB\nc\nd\n")]].concat(),
+            Some(("b.txt", "a\nB\nc\nd\n", regular)),
+        ),
+        (
+            [edit(), vec![write("b.txt", "a\nB\nc\nd\n")]].concat(),
+            rename("b.txt"),
+            Some(("b.txt", "a\nB\nc\nd\n", regular)),
+        ),
+        (
+            rename("b.txt"),
+            [edit(), vec![file("b.txt", "a\nB\nc\nd\n", executable)]].concat(),
+            None,
+        ),
+        (rename("b.txt"), link(), None),
+        (link(), rename("b.txt"), None),
+        (
+            rename("b.txt"),
+            vec![file("a.txt", abcd, executable)],
+            Some(("b.txt", abcd, executable)),
+        ),
+        (
+            rename("b.txt"),
+            vec![delete("a.txt"), file("b.txt", abcd, executable)],
+            Some(("b.txt", abcd, executable)),
+        ),
+    ] {
+        // Given a.txt changed on main and on feature from one base
+        let fx = fixture();
+        let base = fx.commit("main", &[write("a.txt", abcd)], "base");
+        fx.branch(REPO, "refs/heads/feature", base);
+        let main = fx.commit("main", &ours, "ours");
+        let feature = fx.commit("feature", &theirs, "theirs");
+        let want = merged.map(|(path, text, mode)| {
+            let want = fx.commit("want", &[file(path, text, mode)], "want");
+            fx.commit_object(REPO, want).tree
+        });
+
+        // When
+        let (tree, found) = fx
+            .store
+            .view(|tx| {
+                Ok((
+                    fx.git.merged_tree(tx, REPO, base, main, feature)?,
+                    fx.git.mergeable(tx, REPO, main, feature)?,
+                ))
+            })
+            .unwrap();
+
+        // Then
+        assert_eq!((tree, found), (want, want.is_some()), "{ours:?} {theirs:?}");
+    }
+}
+
+#[test]
+fn merges_settle_a_rename_whose_new_path_the_other_side_also_fills_as_git_merge_ort_does() {
+    let file = |path: &str, text: &str, mode| FileChange::Write {
+        path: path.to_owned(),
+        data: text.as_bytes().into(),
+        mode,
+    };
+    let (regular, executable) = (EntryMode::File, EntryMode::Executable);
+    let (abc, edited, def) = ("1\n2\n3\n", "1\n2\nX\n", "4\n5\n6\n");
+    let link = || file("a", "b", EntryMode::Symlink);
+    let one = || vec![write("a", abc)];
+    let two = || vec![write("a", abc), write("b", def)];
+    let renamed = |mode| vec![delete("a"), file("b", abc, mode)];
+    let crossed = |a: &str, b: &str| {
+        (
+            vec![delete("a"), write("c", abc), write("b", a)],
+            vec![delete("b"), write("c", def), write("a", b)],
+        )
+    };
+    let (crossed_ours, crossed_theirs) = crossed(abc, def);
+    let (equal_ours, equal_theirs) = crossed("7\n8\n9\n", "7\n8\n9\n");
+    for (base, ours, theirs, merged, swapped) in [
+        (two(), crossed_ours, crossed_theirs, None, None),
+        (
+            two(),
+            equal_ours,
+            equal_theirs,
+            Some(vec![write("c", "7\n8\n9\n")]),
+            Some(vec![write("c", "7\n8\n9\n")]),
+        ),
+        (
+            one(),
+            renamed(executable),
+            vec![write("a", edited), file("b", edited, executable)],
+            Some(vec![file("b", edited, executable)]),
+            Some(vec![file("b", edited, executable)]),
+        ),
+        (
+            one(),
+            renamed(executable),
+            vec![write("a", edited), write("b", edited)],
+            None,
+            None,
+        ),
+        (
+            one(),
+            renamed(regular),
+            vec![file("a", edited, executable), file("b", edited, executable)],
+            Some(vec![file("b", edited, executable)]),
+            Some(vec![file("b", edited, executable)]),
+        ),
+        (
+            one(),
+            renamed(regular),
+            vec![write("a", edited), file("b", abc, executable)],
+            None,
+            None,
+        ),
+        (
+            one(),
+            vec![link(), write("b", abc)],
+            renamed(regular),
+            Some(vec![link(), write("b", abc)]),
+            Some(vec![link(), write("b", abc)]),
+        ),
+        (
+            one(),
+            renamed(regular),
+            vec![link(), write("b", "other\n")],
+            Some(vec![link(), write("b", "other\n")]),
+            Some(vec![link(), write("b", "other\n")]),
+        ),
+        (
+            one(),
+            vec![write("a", "new\n"), write("b", abc)],
+            renamed(regular),
+            Some(vec![write("b", abc)]),
+            Some(vec![write("b", "new\n")]),
+        ),
+        (
+            one(),
+            vec![file("a", "new\n", executable), write("b", abc)],
+            renamed(regular),
+            Some(vec![write("b", abc)]),
+            Some(vec![file("b", "new\n", executable)]),
+        ),
+    ] {
+        merges_as_git_does(&base, &ours, &theirs, merged.as_deref());
+        merges_as_git_does(&base, &theirs, &ours, swapped.as_deref());
+    }
+}
+
+#[test]
+fn merges_keep_the_first_side_when_two_renames_bring_the_same_file_as_git_merge_ort_does() {
+    let (abc, a_edited, b_edited) = ("1\n2\n3\n", "A\n2\n3\n", "1\n2\nB\n");
+    let twins = vec![write("a", abc), write("b", abc)];
+    let into_c = |from: &str, edit: Option<(&str, &str)>| {
+        let mut changes = vec![delete(from), write("c", abc)];
+        changes.extend(edit.map(|(path, text)| write(path, text)));
+        changes
+    };
+    for (ours, theirs, merged, swapped) in [
+        (
+            into_c("a", Some(("b", b_edited))),
+            into_c("b", Some(("a", a_edited))),
+            a_edited,
+            b_edited,
+        ),
+        (
+            into_c("a", Some(("b", b_edited))),
+            into_c("b", None),
+            abc,
+            b_edited,
+        ),
+    ] {
+        merges_as_git_does(&twins, &ours, &theirs, Some(&[write("c", merged)]));
+        merges_as_git_does(&twins, &theirs, &ours, Some(&[write("c", swapped)]));
+    }
+}
+
+#[test]
+fn merges_find_directory_renames_and_renames_across_a_same_named_directory_as_git_merge_ort_does() {
+    let files = |list: &[(&str, &str)]| -> Vec<FileChange> {
+        list.iter().map(|(path, text)| write(path, text)).collect()
+    };
+    let moves = |list: &[(&str, &str, &str)]| -> Vec<FileChange> {
+        list.iter()
+            .flat_map(|(from, to, text)| [delete(from), write(to, text)])
+            .collect()
+    };
+    let dir = [("d/a", "1\n"), ("d/b", "2\n")];
+    let moved_dir = moves(&[("d/a", "e/a", "1\n"), ("d/b", "e/b", "2\n")]);
+    let added = files(&[("d/c", "3\n")]);
+    for (base, ours, theirs, merged) in [
+        (&dir[..], moved_dir.clone(), added.clone(), None),
+        (
+            &dir[..],
+            moved_dir.clone(),
+            files(&[("d/s/c", "3\n")]),
+            Some(vec![("d/s/c", "3\n"), ("e/a", "1\n"), ("e/b", "2\n")]),
+        ),
+        (
+            &dir[..],
+            moves(&[("d/a", "e/a", "1\n")]),
+            added.clone(),
+            Some(vec![("d/b", "2\n"), ("d/c", "3\n"), ("e/a", "1\n")]),
+        ),
+        (
+            &dir[..],
+            [moves(&[("d/a", "e/a", "1\n")]), vec![delete("d/b")]].concat(),
+            added.clone(),
+            None,
+        ),
+        (
+            &dir[..],
+            moves(&[("d/a", "a", "1\n"), ("d/b", "b", "2\n")]),
+            added.clone(),
+            None,
+        ),
+        (
+            &dir[..],
+            moves(&[("d/a", "d/d/a", "1\n"), ("d/b", "d/d/b", "2\n")]),
+            added.clone(),
+            Some(vec![("d/c", "3\n"), ("d/d/a", "1\n"), ("d/d/b", "2\n")]),
+        ),
+        (
+            &[("p/d/a", "1\n"), ("p/d/b", "2\n")][..],
+            moves(&[("p/d/a", "q/d/a", "1\n"), ("p/d/b", "q/d/b", "2\n")]),
+            files(&[("p/c", "3\n")]),
+            None,
+        ),
+        (
+            &[("d/a", "1\n"), ("d/b", "2\n"), ("z", "9\n")][..],
+            moved_dir.clone(),
+            moves(&[("z", "d/z", "9\n")]),
+            None,
+        ),
+        (
+            &[("a", "a\nb\n")][..],
+            moves(&[("a", "a/x", "a\nb\n")]),
+            files(&[("a", "a\nB\n")]),
+            Some(vec![("a/x", "a\nB\n")]),
+        ),
+        (
+            &[("a/x", "a\nb\n")][..],
+            moves(&[("a/x", "a", "a\nb\n")]),
+            files(&[("a/x", "a\nB\n")]),
+            Some(vec![("a", "a\nB\n")]),
+        ),
+    ] {
+        let merged = merged.map(|list| files(&list));
+        merges_as_git_does(&files(base), &ours, &theirs, merged.as_deref());
+    }
+}
+
+#[test]
+fn merges_move_a_file_onto_a_directory_that_its_side_emptied_as_git_merge_ort_does() {
+    let (abc, edited) = ("1\n2\n3\n", "1\n2\nX\n");
+    let base = [write("a", abc), write("b/y", "2\n")];
+    let onto_dir = |added: &[FileChange]| {
+        [
+            vec![delete("b/y"), delete("a"), write("b", abc)],
+            added.to_vec(),
+        ]
+        .concat()
+    };
+    for (ours, theirs, merged) in [
+        (
+            onto_dir(&[write("c", "c\n")]),
+            onto_dir(&[write("e", "e\n")]),
+            vec![write("b", abc), write("c", "c\n"), write("e", "e\n")],
+        ),
+        (
+            onto_dir(&[]),
+            vec![write("a", edited)],
+            vec![write("b", edited)],
+        ),
+    ] {
+        merges_as_git_does(&base, &ours, &theirs, Some(&merged));
+    }
+}
+
+#[test]
+fn merges_move_a_file_into_the_place_of_files_that_its_side_removed_as_git_merge_ort_does() {
+    let file = |path: &str, text: &str, mode| FileChange::Write {
+        path: path.to_owned(),
+        data: text.as_bytes().into(),
+        mode,
+    };
+    let (regular, executable) = (EntryMode::File, EntryMode::Executable);
+    let (abc, edited) = ("1\n2\n3\n", "1\n2\nX\n");
+    let in_dir = || vec![write("d/a", abc), write("d/b", "2\n")];
+    let under_file = || vec![write("p/a", abc), write("p/b", "2\n"), write("q", "3\n")];
+    let into_dir = |mode| vec![delete("d/b"), delete("d/a"), file("d", abc, mode)];
+    let into_file = |mode| vec![delete("q"), delete("p/a"), file("q/a", abc, mode)];
+    for (base, ours, theirs, merged) in [
+        (
+            in_dir(),
+            into_dir(regular),
+            [into_dir(regular), vec![write("x", "x\n")]].concat(),
+            Some(vec![write("d", abc), write("x", "x\n")]),
+        ),
+        (
+            in_dir(),
+            into_dir(regular),
+            into_dir(executable),
+            Some(vec![file("d", abc, executable)]),
+        ),
+        (
+            under_file(),
+            into_file(regular),
+            into_file(executable),
+            Some(vec![write("p/b", "2\n"), file("q/a", abc, executable)]),
+        ),
+        (
+            in_dir(),
+            into_dir(regular),
+            vec![write("d/a", edited)],
+            Some(vec![write("d", edited)]),
+        ),
+        (
+            in_dir(),
+            vec![write("d/a", edited)],
+            into_dir(regular),
+            Some(vec![write("d", edited)]),
+        ),
+        (
+            in_dir(),
+            into_dir(regular),
+            vec![write("d/a", edited), delete("d/b")],
+            Some(vec![write("d", edited)]),
+        ),
+        (
+            in_dir(),
+            into_dir(regular),
+            vec![write("d/a", edited), write("d/b", "B\n")],
+            None,
+        ),
+        (
+            in_dir(),
+            into_dir(regular),
+            vec![write("d/a", edited), write("d/c", "C\n")],
+            None,
+        ),
+        (
+            under_file(),
+            into_file(regular),
+            vec![write("p/a", edited)],
+            Some(vec![write("p/b", "2\n"), write("q/a", edited)]),
+        ),
+        (
+            under_file(),
+            into_file(regular),
+            vec![write("p/a", edited), delete("q")],
+            Some(vec![write("p/b", "2\n"), write("q/a", edited)]),
+        ),
+        (
+            under_file(),
+            into_file(regular),
+            vec![write("p/a", edited), write("q", "Q\n")],
+            None,
+        ),
+    ] {
+        merges_as_git_does(&base, &ours, &theirs, merged.as_deref());
+    }
+}
+
+#[test]
+fn merges_move_a_file_into_a_path_that_another_rename_of_its_side_frees_as_git_merge_ort_does() {
+    let (abc, edited, def, changed) = ("1\n2\n3\n", "1\n2\nX\n", "4\n5\n6\n", "4\n5\nY\n");
+    let edit_both = |first: &str| vec![write(first, edited), write("b", changed)];
+    for (base, ours, theirs, merged) in [
+        (
+            vec![write("a/f", abc), write("b", def)],
+            vec![delete("a/f"), write("c", abc), delete("b"), write("a", def)],
+            edit_both("a/f"),
+            Some(vec![write("a", changed), write("c", edited)]),
+        ),
+        (
+            vec![write("a", abc), write("b", def)],
+            vec![delete("a"), write("c", abc), delete("b"), write("a/x", def)],
+            edit_both("a"),
+            Some(vec![write("a/x", changed), write("c", edited)]),
+        ),
+        (
+            vec![write("a/f", abc), write("b", def)],
+            vec![delete("a/f"), write("c", abc), delete("b"), write("a", def)],
+            [edit_both("a/f"), vec![write("a/g", "new\n")]].concat(),
+            None,
+        ),
+    ] {
+        merges_as_git_does(&base, &ours, &theirs, merged.as_deref());
+        merges_as_git_does(&base, &theirs, &ours, merged.as_deref());
+    }
+}
+
+#[test]
+fn merges_put_a_file_or_a_directory_where_both_sides_emptied_the_other_as_git_merge_ort_does() {
+    let (abc, def, changed) = ("1\n2\n3\n", "4\n5\n6\n", "4\n5\nY\n");
+    let in_dir = || vec![write("d/f", abc), write("e", def)];
+    let into_file = || vec![delete("d/f"), write("d", "new\n")];
+    for (base, ours, theirs, merged) in [
+        (
+            in_dir(),
+            into_file(),
+            vec![delete("d/f"), write("e", changed)],
+            Some(vec![write("d", "new\n"), write("e", changed)]),
+        ),
+        (in_dir(), into_file(), vec![write("d/g", "x\n")], None),
+        (in_dir(), into_file(), vec![write("d/f", "1\n2\nX\n")], None),
+        (
+            vec![write("d", abc), write("e", def)],
+            vec![delete("d"), write("d/g", "x\n")],
+            vec![delete("d"), write("e", changed)],
+            Some(vec![write("d/g", "x\n"), write("e", changed)]),
+        ),
+    ] {
+        merges_as_git_does(&base, &ours, &theirs, merged.as_deref());
+        merges_as_git_does(&base, &theirs, &ours, merged.as_deref());
+    }
+}
+
+#[test]
+fn merges_keep_a_directory_rename_from_a_side_that_the_other_side_renamed_as_git_merge_ort_does() {
+    let files = |list: &[(&str, &str)]| -> Vec<FileChange> {
+        list.iter().map(|(path, text)| write(path, text)).collect()
+    };
+    let moves = |list: &[(&str, &str)]| -> Vec<FileChange> {
+        list.iter()
+            .flat_map(|(from, to)| [delete(from), write(to, from)])
+            .collect()
+    };
+    let base =
+        |list: &[&str]| -> Vec<FileChange> { list.iter().map(|path| write(path, path)).collect() };
+    let x_to_y = moves(&[("x/a", "y/a")]);
+    for (start, ours, theirs, merged) in [
+        (
+            base(&["x/a", "y/b"]),
+            x_to_y.clone(),
+            moves(&[("y/b", "x/b")]),
+            Some(vec![("x/b", "y/b"), ("y/a", "x/a")]),
+        ),
+        (
+            base(&["x/a", "y/b"]),
+            x_to_y.clone(),
+            [moves(&[("y/b", "x/b")]), files(&[("x/c", "c")])].concat(),
+            Some(vec![("x/b", "y/b"), ("x/c", "c"), ("y/a", "x/a")]),
+        ),
+        (
+            base(&["x/a", "y/b", "y/c"]),
+            x_to_y.clone(),
+            moves(&[("y/b", "x/b")]),
+            None,
+        ),
+        (
+            base(&["x/s/a", "y/b"]),
+            moves(&[("x/s/a", "y/s/a")]),
+            moves(&[("y/b", "x/b")]),
+            None,
+        ),
+        (
+            base(&["x/a", "y/b"]),
+            moves(&[("x/a", "z/a")]),
+            moves(&[("y/b", "x/b")]),
+            None,
+        ),
+        (
+            base(&["x/a", "y/b", "y/c", "y/e"]),
+            x_to_y.clone(),
+            moves(&[("y/b", "x/b"), ("y/c", "x/c"), ("y/e", "z/e")]),
+            Some(vec![
+                ("x/b", "y/b"),
+                ("x/c", "y/c"),
+                ("y/a", "x/a"),
+                ("z/e", "y/e"),
+            ]),
+        ),
+        (
+            base(&["x/a", "y/b", "y/c", "y/e"]),
+            x_to_y.clone(),
+            moves(&[("y/b", "x/b"), ("y/c", "z/c"), ("y/e", "z/e")]),
+            None,
+        ),
+        (
+            base(&["x/a", "y/b", "y/c"]),
+            x_to_y.clone(),
+            moves(&[("y/b", "x/b"), ("y/c", "z/c")]),
+            None,
+        ),
+    ] {
+        let merged = merged.map(|list| files(&list));
+        merges_as_git_does(&start, &ours, &theirs, merged.as_deref());
+    }
+}
+
+#[test]
+fn merges_take_a_directory_rename_only_where_git_merge_ort_looks_for_one() {
+    let files = |list: &[(&str, &str)]| -> Vec<FileChange> {
+        list.iter().map(|(path, text)| write(path, text)).collect()
+    };
+    let moves = |list: &[(&str, &str)]| -> Vec<FileChange> {
+        list.iter()
+            .flat_map(|(from, to)| [delete(from), write(to, from)])
+            .collect()
+    };
+    let base =
+        |list: &[&str]| -> Vec<FileChange> { list.iter().map(|path| write(path, path)).collect() };
+    let nested = files(&[("B/n/s/f", "f")]);
+    let away = [moves(&[("B/n/k", "Q/x/k")]), vec![delete("B/m")]].concat();
+    let split = [
+        moves(&[("B/n/k1", "Q/k1"), ("B/n/k2", "R/k2")]),
+        vec![delete("B/m")],
+    ]
+    .concat();
+    for (start, ours, theirs, merged) in [
+        (
+            base(&["d/a", "d/b", "d/c"]),
+            moves(&[("d/a", "e/a"), ("d/b", "e/b"), ("d/c", "f/c")]),
+            files(&[("d/x", "x")]),
+            None,
+        ),
+        (
+            base(&["d/a", "d/b"]),
+            moves(&[("d/a", "e/a"), ("d/b", "f/b")]),
+            files(&[("o", "o")]),
+            Some(vec![("e/a", "d/a"), ("f/b", "d/b"), ("o", "o")]),
+        ),
+        (
+            base(&["B/n/k", "B/m"]),
+            [nested.clone(), files(&[("B/z", "z")])].concat(),
+            away.clone(),
+            None,
+        ),
+        (
+            base(&["B/n/k", "B/m"]),
+            nested.clone(),
+            away.clone(),
+            Some(vec![("B/n/s/f", "f"), ("Q/x/k", "B/n/k")]),
+        ),
+        (
+            base(&["B/n/k1", "B/n/k2", "B/m"]),
+            files(&[("B/z", "z")]),
+            split.clone(),
+            None,
+        ),
+        (
+            base(&["B/n/k1", "B/n/k2", "B/m"]),
+            files(&[("o", "o")]),
+            split.clone(),
+            Some(vec![("Q/k1", "B/n/k1"), ("R/k2", "B/n/k2"), ("o", "o")]),
+        ),
+        (
+            base(&["d/s/a", "d/b"]),
+            moves(&[("d/s/a", "e/s/a"), ("d/b", "e/b")]),
+            files(&[("d/t/c", "c")]),
+            Some(vec![("d/t/c", "c"), ("e/b", "d/b"), ("e/s/a", "d/s/a")]),
+        ),
+    ] {
+        let merged = merged.map(|list| files(&list));
+        merges_as_git_does(&start, &ours, &theirs, merged.as_deref());
+    }
+}
+
+fn merges_as_git_does(
+    base: &[FileChange],
+    ours: &[FileChange],
+    theirs: &[FileChange],
+    merged: Option<&[FileChange]>,
+) {
+    // Given a base, then changes on main and on feature
+    let fx = fixture();
+    let start = fx.commit("main", base, "base");
+    fx.branch(REPO, "refs/heads/feature", start);
+    let main = fx.commit("main", ours, "ours");
+    let feature = fx.commit("feature", theirs, "theirs");
+    let want = merged.map(|files| {
+        let want = fx.commit("want", files, "want");
+        fx.commit_object(REPO, want).tree
+    });
+
+    // When
+    let (tree, found) = fx
+        .store
+        .view(|tx| {
+            Ok((
+                fx.git.merged_tree(tx, REPO, start, main, feature)?,
+                fx.git.mergeable(tx, REPO, main, feature)?,
+            ))
+        })
+        .unwrap();
+
+    // Then
+    assert_eq!((tree, found), (want, want.is_some()), "{ours:?} {theirs:?}");
+}
+
+#[test]
+fn changes_within_holds_only_for_changes_that_the_diff_from_the_origin_shows() {
+    let x = |text: &str| vec![write("x.txt", text)];
+    let other = || vec![write("o.txt", "o\n")];
+    let renamed = vec![delete("p.txt"), write("q.txt", "a\nb\n")];
+    let executable = |path: &str| FileChange::Write {
+        path: path.to_owned(),
+        data: b"a\nb\n".as_slice().into(),
+        mode: EntryMode::Executable,
+    };
+    for (origin, base, head, within) in [
+        (
+            vec![executable("p.txt")],
+            vec![write("p.txt", "a\nb\n")],
+            vec![delete("p.txt"), executable("q.txt")],
+            false,
+        ),
+        (
+            vec![write("p.txt", "a\nb\n")],
+            vec![executable("p.txt")],
+            vec![delete("p.txt"), executable("q.txt")],
+            true,
+        ),
+        (
+            vec![write("p.txt", "a\nb\n")],
+            vec![executable("p.txt")],
+            vec![delete("p.txt")],
+            false,
+        ),
+        (x("a\nb\nc\n"), x("A\nb\nc\n"), x("A\nB\nc\n"), true),
+        (x("a\nb\nc\n"), x("A\nb\nc\n"), x("A\nb\nC\n"), true),
+        (x("a\nb\n"), x("Z\nb\n"), x("A\nb\n"), false),
+        (x("a\n"), x("a\nX\n"), x("a\n"), false),
+        (x("a\n"), x("a\nY\n"), x("a\nZ\n"), false),
+        (other(), x("a\n"), x("a\nb\n"), true),
+        (other(), x("a\n"), x("A\n"), false),
+        (other(), x(""), vec![delete("x.txt")], false),
+        (
+            x("a\nx\nx\n    y\nz\n"),
+            x("a\nx\nx\n    Y\nz\n"),
+            x("a\nx\n    Y\nz\n"),
+            false,
+        ),
+        (x(""), vec![delete("x.txt")], x(""), false),
+        (
+            vec![write("p.txt", "a\nb\n")],
+            renamed,
+            vec![write("q.txt", "a\nB\n")],
+            true,
+        ),
+        (
+            vec![write("p.txt", "a\nb\n")],
+            vec![delete("p.txt")],
+            vec![write("q.txt", "a\nb\n")],
+            false,
+        ),
+        (
+            vec![write("p.txt", "a\nb\n")],
+            vec![write("q.txt", "a\nb\n")],
+            vec![delete("p.txt")],
+            false,
+        ),
+        (
+            vec![write("p.txt", "a\nb\n"), write("o.txt", "o\n")],
+            vec![write("o.txt", "O\n")],
+            vec![delete("p.txt"), write("q.txt", "a\nb\n")],
+            true,
+        ),
+        (
+            vec![write("p.txt", "a\nb\n")],
+            vec![delete("p.txt"), write("q.txt", "a\n")],
+            vec![write("q.txt", "a\nb\n")],
+            false,
+        ),
+        (
+            vec![write("p.txt", "a\nb\n")],
+            vec![write("p.txt", "a\n"), write("q.txt", "a\nb\n")],
+            vec![delete("p.txt")],
+            false,
+        ),
+    ] {
+        // Given a history of origin, then base, then head
+        let fx = fixture();
+        let origin_id = fx.commit("main", &origin, "origin");
+        let base_id = fx.commit("main", &base, "base");
+        let head_id = fx.commit("main", &head, "head");
+
+        // When
+        let found = fx
+            .store
+            .view(|tx| {
+                Ok(fx
+                    .git
+                    .changes_within(tx, REPO, origin_id, base_id, head_id)?)
+            })
+            .unwrap();
+
+        // Then
+        assert_eq!(found, within, "{base:?} {head:?}");
+    }
+}
+
+#[test]
+fn merged_tree_joins_a_mode_change_with_a_binary_change_of_one_file() {
+    // Given a binary file whose mode main changes and whose bytes feature changes
+    let file = |data: &[u8], mode| FileChange::Write {
+        path: "x.bin".to_owned(),
+        data: data.into(),
+        mode,
+    };
+    let fx = fixture();
+    let base = fx.commit("main", &[file(b"\0old", EntryMode::File)], "base");
+    fx.branch(REPO, "refs/heads/feature", base);
+    fx.branch(REPO, "refs/heads/want", base);
+    let main = fx.commit("main", &[file(b"\0old", EntryMode::Executable)], "ours");
+    let feature = fx.commit("feature", &[file(b"\0new", EntryMode::File)], "theirs");
+    let want = fx.commit("want", &[file(b"\0new", EntryMode::Executable)], "want");
+
+    // When
+    let tree = fx
+        .store
+        .view(|tx| Ok(fx.git.merged_tree(tx, REPO, base, main, feature)?))
+        .unwrap();
+
+    // Then
+    assert_eq!(tree, Some(fx.commit_object(REPO, want).tree));
 }
 
 #[test]

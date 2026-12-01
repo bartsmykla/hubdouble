@@ -71,37 +71,7 @@ impl Git {
         tip: ObjectId,
         others: &[ObjectId],
     ) -> Result<Vec<(ObjectId, Arc<Commit>)>, GitError> {
-        let odb = self.odb(tx, repo);
-        let mut painter = Painter {
-            odb: &odb,
-            seen: HashMap::new(),
-            queue: BinaryHeap::new(),
-            only_tip: BTreeSet::new(),
-        };
-        for &other in others {
-            if let Some(other) = commit_of(&odb, other)? {
-                painter.paint(other, FROM_OTHERS)?;
-            }
-        }
-        let Some(tip) = commit_of(&odb, tip)? else {
-            return Ok(Vec::new());
-        };
-        painter.paint(tip, FROM_TIP)?;
-        while !painter.done() {
-            let Some((_, id)) = painter.queue.pop() else {
-                break;
-            };
-            let (flags, _, commit) = painter.seen[&id].clone();
-            for &parent in &commit.parents {
-                painter.paint(parent, flags)?;
-            }
-        }
-        Ok(painter
-            .only_tip
-            .iter()
-            .rev()
-            .map(|(_, id)| (*id, painter.seen[id].2.clone()))
-            .collect())
+        exclusive(&self.odb(tx, repo), tip, others)
     }
 
     /// The files a commit writes against its first parent, or every file of a root commit,
@@ -208,6 +178,43 @@ impl Git {
     }
 }
 
+fn exclusive(
+    odb: &Odb,
+    tip: ObjectId,
+    others: &[ObjectId],
+) -> Result<Vec<(ObjectId, Arc<Commit>)>, GitError> {
+    let mut painter = Painter {
+        odb,
+        seen: HashMap::new(),
+        queue: BinaryHeap::new(),
+        only_tip: BTreeSet::new(),
+    };
+    for &other in others {
+        if let Some(other) = commit_of(odb, other)? {
+            painter.paint(other, FROM_OTHERS)?;
+        }
+    }
+    let Some(tip) = commit_of(odb, tip)? else {
+        return Ok(Vec::new());
+    };
+    painter.paint(tip, FROM_TIP)?;
+    while !painter.done() {
+        let Some((_, id)) = painter.queue.pop() else {
+            break;
+        };
+        let (flags, _, commit) = painter.seen[&id].clone();
+        for &parent in &commit.parents {
+            painter.paint(parent, flags)?;
+        }
+    }
+    Ok(painter
+        .only_tip
+        .iter()
+        .rev()
+        .map(|(_, id)| (*id, painter.seen[id].2.clone()))
+        .collect())
+}
+
 fn commit_of(odb: &Odb, id: ObjectId) -> Result<Option<ObjectId>, GitError> {
     match odb.peel_commit(id) {
         Ok((commit, _)) => Ok(Some(commit)),
@@ -230,22 +237,168 @@ pub(crate) fn ancestors(odb: &Odb, start: ObjectId) -> Result<HashSet<ObjectId>,
 }
 
 pub(crate) fn is_ancestor(odb: &Odb, ancestor: ObjectId, of: ObjectId) -> Result<bool, GitError> {
-    if ancestor == of {
+    reaches_any(odb, of, &HashSet::from([ancestor]))
+}
+
+pub(crate) fn reaches_any(
+    odb: &Odb,
+    from: ObjectId,
+    targets: &HashSet<ObjectId>,
+) -> Result<bool, GitError> {
+    if targets.contains(&from) {
         return Ok(true);
     }
-    let mut seen = HashSet::from([of]);
-    let mut stack = vec![of];
+    let Some(floor) = targets.iter().map(|t| odb.generation(*t)).min() else {
+        return Ok(false);
+    };
+    let mut seen = HashSet::from([from]);
+    let mut stack = vec![from];
     while let Some(id) = stack.pop() {
         for parent in &odb.commit(id)?.parents {
-            if *parent == ancestor {
+            if targets.contains(parent) {
                 return Ok(true);
             }
-            if seen.insert(*parent) {
+            if odb.generation(*parent) >= floor && seen.insert(*parent) {
                 stack.push(*parent);
             }
         }
     }
     Ok(false)
+}
+
+/// The history of one commit, read back by generation only as far as the questions about it
+/// need, so that many questions read each of its commits at most once.
+pub struct Ancestry {
+    repo: i64,
+    tip: ObjectId,
+    reached: HashSet<ObjectId>,
+    queue: BinaryHeap<(u64, ObjectId)>,
+}
+
+impl Ancestry {
+    /// The history of commit `tip` in `repo`. Nothing is read before the first question. A tag
+    /// is not peeled: each question about a `tip` that names no commit fails with
+    /// [`GitError::NotFound`] or [`GitError::WrongKind`].
+    #[must_use]
+    pub fn new(repo: i64, tip: ObjectId) -> Ancestry {
+        Ancestry {
+            repo,
+            tip,
+            reached: HashSet::new(),
+            queue: BinaryHeap::new(),
+        }
+    }
+
+    /// Whether `commit` is the tip or in its history, as [`Git::is_ancestor`] answers.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] for a missing commit on the walk.
+    pub fn contains(&mut self, tx: &Tx, git: &Git, commit: ObjectId) -> Result<bool, GitError> {
+        let odb = git.odb(tx, self.repo);
+        self.read_down_to(&odb, odb.generation(commit))?;
+        Ok(self.reached.contains(&commit))
+    }
+
+    /// Whether `commit` has a common ancestor with the tip, so that [`Git::merge_base`] finds
+    /// one. Two commits that each reach at most 64 root commits answer without a walk, from
+    /// those root commits. Otherwise the walk from `commit` goes back by generation and stops
+    /// at its first commit that the history of the tip holds, so both read only the commits
+    /// newer than it.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] for a missing commit on the walk.
+    pub fn shares_history(
+        &mut self,
+        tx: &Tx,
+        git: &Git,
+        commit: ObjectId,
+    ) -> Result<bool, GitError> {
+        let odb = git.odb(tx, self.repo);
+        let odb = odb.as_ref();
+        if let (Some(left), Some(right)) = (odb.roots(commit), odb.roots(self.tip)) {
+            return Ok(left.iter().any(|root| right.binary_search(root).is_ok()));
+        }
+        let mut seen = HashSet::from([commit]);
+        let mut queue = BinaryHeap::from([(odb.generation(commit), commit)]);
+        while let Some((generation, id)) = queue.pop() {
+            self.read_down_to(odb, generation)?;
+            if self.reached.contains(&id) {
+                return Ok(true);
+            }
+            for &parent in &odb.commit(id)?.parents {
+                if seen.insert(parent) {
+                    queue.push((odb.generation(parent), parent));
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The newest `limit` commits of `head`'s history that the tip does not reach, newest
+    /// first, the first `limit` of [`Git::exclusive_commits`] for `head` and the tip. The walk
+    /// from `head` stops at each commit that the tip reaches.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] for a missing `head` at any limit, also 0, or for a missing commit
+    /// on the walk.
+    pub fn newest_outside(
+        &mut self,
+        tx: &Tx,
+        git: &Git,
+        head: ObjectId,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, GitError> {
+        let odb = git.odb(tx, self.repo);
+        let odb = odb.as_ref();
+        self.read_tip(odb)?;
+        odb.commit(head)?;
+        let mut found = Vec::new();
+        let mut seen = HashSet::from([head]);
+        let mut queue = BinaryHeap::from([(odb.generation(head), head)]);
+        while found.len() < limit
+            && let Some((generation, id)) = queue.pop()
+        {
+            self.read_down_to(odb, generation)?;
+            if self.reached.contains(&id) {
+                continue;
+            }
+            found.push(id);
+            for &parent in &odb.commit(id)?.parents {
+                if seen.insert(parent) {
+                    queue.push((odb.generation(parent), parent));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn read_tip(&mut self, odb: &Odb) -> Result<(), GitError> {
+        if !self.reached.contains(&self.tip) {
+            odb.commit(self.tip)?;
+            self.reached.insert(self.tip);
+            self.queue.push((odb.generation(self.tip), self.tip));
+        }
+        Ok(())
+    }
+
+    fn read_down_to(&mut self, odb: &Odb, floor: u64) -> Result<(), GitError> {
+        self.read_tip(odb)?;
+        while let Some(&(generation, id)) = self.queue.peek()
+            && generation > floor
+        {
+            let commit = odb.commit(id)?;
+            self.queue.pop();
+            for &parent in &commit.parents {
+                if self.reached.insert(parent) {
+                    self.queue.push((odb.generation(parent), parent));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn fast_forward(odb: &Odb, old: ObjectId, new: ObjectId) -> Result<bool, GitError> {

@@ -13,6 +13,7 @@ mod tree;
 
 pub use archive::{Archive, ArchiveFormat, archive_commit};
 pub use contract::*;
+pub use history::Ancestry;
 pub use tree::{MAX_TREE_DEPTH, check_tree_depth};
 
 #[cfg(test)]

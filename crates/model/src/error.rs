@@ -2,6 +2,23 @@ use serde::Serialize;
 
 pub const DOCS: &str = "https://docs.github.com/rest";
 
+/// The most characters that GitHub keeps in the body of an issue, a pull request, a review or a
+/// comment on one of them.
+pub const MAX_BODY_CHARS: usize = 65_536;
+
+/// Whether `body` has more than [`MAX_BODY_CHARS`] characters.
+#[must_use]
+pub fn body_too_long(body: &str) -> bool {
+    body.len() > MAX_BODY_CHARS && body.chars().nth(MAX_BODY_CHARS).is_some()
+}
+
+/// GitHub's message for a body over [`MAX_BODY_CHARS`] characters, which starts with `body` or
+/// `Body` as the endpoint writes it.
+#[must_use]
+pub fn body_too_long_message(word: &str) -> String {
+    format!("{word} is too long (maximum is {MAX_BODY_CHARS} characters)")
+}
+
 /// One entry of a `422` answer's `errors[]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FieldError {
@@ -41,6 +58,19 @@ impl ApiError {
             errors_text: None,
             headers: Vec::new(),
         }
+    }
+
+    /// GitHub's `Validation Failed` 422 for a body over [`MAX_BODY_CHARS`] characters: one error
+    /// of `resource`, `code` and `field` with [`body_too_long_message`] of `word`.
+    #[must_use]
+    pub fn body_too_long(resource: &str, code: &str, field: &str, word: &str) -> ApiError {
+        ApiError::unprocessable("Validation Failed").with_error(FieldError {
+            resource: resource.to_owned(),
+            field: field.to_owned(),
+            code: code.to_owned(),
+            message: Some(body_too_long_message(word)),
+            value: None,
+        })
     }
 
     #[must_use]

@@ -1,4 +1,8 @@
-use hubdouble_model::{ReactionContent, Timestamp};
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use hubdouble_model::{ReactionContent, StateReason, Timestamp, civil_from_days};
+use num_bigint::{BigInt, BigUint, Sign};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Is {
@@ -19,6 +23,7 @@ pub(crate) enum Is {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SortKey {
+    BestMatch,
     Created,
     Updated,
     Comments,
@@ -113,17 +118,17 @@ pub(crate) enum Filter<'q> {
     Missing(Missing),
     LinkedPull,
     LinkedIssue,
-    NotPlanned(bool),
+    Reason(StateReason),
 }
 
 impl Filter<'_> {
-    fn joins(&self, other: &Filter<'_>) -> bool {
-        match (self, other) {
-            (Filter::Head(_), Filter::Head(_)) | (Filter::Base(_), Filter::Base(_)) => true,
-            (Filter::Person(a, _), Filter::Person(b, _)) => {
-                a == b && matches!(a, Person::Author | Person::Involves)
-            }
-            _ => false,
+    fn joined_kind(&self) -> Option<usize> {
+        match self {
+            Filter::Head(_) => Some(0),
+            Filter::Base(_) => Some(1),
+            Filter::Person(Person::Author, _) => Some(2),
+            Filter::Person(Person::Involves, _) => Some(3),
+            _ => None,
         }
     }
 }
@@ -135,25 +140,709 @@ pub(crate) struct Clause<'q> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag names one field that a search reads"
+)]
 pub(crate) struct Scope {
     pub(crate) title: bool,
     pub(crate) body: bool,
     pub(crate) comments: bool,
+    /// Whether a SHA finds the pull requests that hold its commit, which only a search
+    /// without a positive `in:` value does, also when the value names no known field.
+    pub(crate) commits: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Node<'q> {
+    Term {
+        negated: bool,
+        term: String,
+    },
+    Filter {
+        negated: bool,
+        filter: Filter<'q>,
+    },
+    Any(Vec<Node<'q>>),
+    /// Words that one field must hold all of: the title, the body, or the comments.
+    OneField(Vec<String>),
+}
+
+impl<'q> Node<'q> {
+    fn filters<'n>(&'n self, out: &mut Vec<(bool, &'n Filter<'q>)>) {
+        match self {
+            Node::Filter { negated, filter } => out.push((*negated, filter)),
+            Node::Any(nodes) => {
+                for node in nodes {
+                    node.filters(out);
+                }
+            }
+            Node::Term { .. } | Node::OneField(_) => {}
+        }
+    }
+
+    fn every_term<'n>(&'n self, out: &mut Vec<&'n str>) {
+        match self {
+            Node::Term { term, .. } => out.push(term),
+            Node::OneField(words) => out.extend(words.iter().map(String::as_str)),
+            Node::Any(nodes) => {
+                for node in nodes {
+                    node.every_term(out);
+                }
+            }
+            Node::Filter { .. } => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Query<'q> {
     pub(crate) repos: Vec<&'q str>,
+    /// Repositories that a REST `-repo:` takes out of the scope that `repos` names.
+    pub(crate) dropped_repos: Vec<&'q str>,
     pub(crate) owners: Vec<&'q str>,
+    /// Owners that a REST `-user:` or `-org:` takes out of the scope that `owners` names.
+    pub(crate) dropped_owners: Vec<&'q str>,
+    /// Whether a REST `is:` qualifier, not `type:`, names issues or pull requests.
+    pub(crate) is_kind: bool,
     pub(crate) clauses: Vec<Clause<'q>>,
+    joined: [Option<usize>; 4],
     pub(crate) scope: Scope,
+    in_named: bool,
     pub(crate) terms: Vec<String>,
     pub(crate) excluded: Vec<String>,
+    /// Words joined by `OR` beside a required word: they find nothing more, as GitHub reads
+    /// them, but rank and light the items that hold them.
+    pub(crate) optional: Vec<String>,
+    pub(crate) groups: Vec<Node<'q>>,
     pub(crate) sort: SortKey,
     pub(crate) ascending: bool,
+    pub(crate) refusal: Option<Refusal<'q>>,
+    pub(crate) text_chars: usize,
 }
 
-fn tokens(text: &str) -> impl Iterator<Item = &str> {
+/// Why REST search refuses a query with a 422.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal<'q> {
+    OnlyOperators,
+    NotNumeric(&'q str),
+    Reversed(&'q str, &'q str),
+    NotDate(&'q str),
+    Year(i64, &'q str),
+    Status,
+    Linked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tok<'q> {
+    Open,
+    Close,
+    Word(&'q str, usize, usize),
+    Text(&'q str, usize),
+}
+
+fn toks(text: &str) -> (Vec<Tok<'_>>, (usize, usize)) {
+    let mut out = Vec::new();
+    let mut parens = (0, 0);
+    for (at, token) in tokens(text).enumerate() {
+        let first = out.len();
+        if token.starts_with('(') && token.contains(':') {
+            push_toks(token, Tok::Text, &mut out);
+        } else {
+            push_toks(token, |word, parens| Tok::Word(word, parens, at), &mut out);
+        }
+        if out[first..]
+            .iter()
+            .all(|t| matches!(t, Tok::Open | Tok::Close))
+        {
+            parens.0 += token.chars().count();
+            parens.1 += 1;
+        }
+    }
+    (out, parens)
+}
+
+fn push_toks<'q>(token: &'q str, word: impl Fn(&'q str, usize) -> Tok<'q>, out: &mut Vec<Tok<'q>>) {
+    let mut rest = token;
+    while let Some(inner) = rest.strip_prefix('(') {
+        out.push(Tok::Open);
+        rest = inner;
+    }
+    let surplus = rest
+        .matches(')')
+        .count()
+        .saturating_sub(rest.matches('(').count());
+    let mut closes = 0;
+    while closes < surplus && rest.ends_with(')') {
+        rest = &rest[..rest.len() - 1];
+        closes += 1;
+    }
+    if !rest.is_empty() {
+        let parens = token.len() - rest.len();
+        out.push(word(rest, parens));
+    }
+    out.extend(std::iter::repeat_n(Tok::Close, closes));
+}
+
+const DEPTH: usize = 256;
+
+fn paired_within(toks: Vec<Tok<'_>>, depth: usize) -> Vec<Tok<'_>> {
+    let (mut open, mut dropped) = (0, 0);
+    toks.into_iter()
+        .filter(|tok| match tok {
+            Tok::Open if open == depth => {
+                dropped += 1;
+                false
+            }
+            Tok::Open => {
+                open += 1;
+                true
+            }
+            Tok::Close if dropped > 0 => {
+                dropped -= 1;
+                false
+            }
+            Tok::Close if open == 0 => false,
+            Tok::Close => {
+                open -= 1;
+                true
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+pub(crate) fn is_operator(word: &str) -> bool {
+    matches!(word, "AND" | "OR" | "NOT")
+}
+
+fn operators_join_words(words: &[&str]) -> bool {
+    let word = |i: usize| words.get(i).is_some_and(|w| !is_operator(w));
+    let negation = |i: usize| words.get(i) == Some(&"NOT");
+    words.iter().enumerate().all(|(i, w)| match *w {
+        "AND" | "OR" => i > 0 && word(i - 1) && (word(i + 1) || negation(i + 1)),
+        "NOT" => word(i + 1),
+        _ => true,
+    })
+}
+
+fn empty_quote_leads(words: &[&str]) -> bool {
+    words.first().is_some_and(|w| w.starts_with("\"\"")) && words.iter().any(|w| *w != "\"\"")
+}
+
+fn without_operator(value: &str) -> &str {
+    [">=", "<=", ">", "<"]
+        .iter()
+        .find_map(|op| value.strip_prefix(op))
+        .unwrap_or(value)
+}
+
+fn count_refusal<'v>(value: &'v str) -> Option<Refusal<'v>> {
+    let bare = without_operator(value);
+    let Some((low, high)) = bare.rsplit_once("..").filter(|_| bare == value) else {
+        return ruby_number(bare)
+            .is_none()
+            .then_some(Refusal::NotNumeric(bare));
+    };
+    if low.is_empty() || high.is_empty() {
+        return Some(Refusal::NotNumeric(value));
+    }
+    let number = |end: &'v str| {
+        if end == "*" {
+            Some(None)
+        } else {
+            ruby_number(end).map(Some)
+        }
+    };
+    match (number(low), number(high)) {
+        (None, _) => Some(Refusal::NotNumeric(low)),
+        (_, None) => Some(Refusal::NotNumeric(high)),
+        (Some(Some(a)), Some(Some(b))) if a.order(&b) == Ordering::Greater => {
+            Some(Refusal::Reversed(low, high))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+enum RubyNumber<'a> {
+    Integer(RubyInteger<'a>),
+    Float(f64),
+}
+
+impl RubyNumber<'_> {
+    fn order(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Integer(a), Self::Integer(b)) => a.order(b),
+            (Self::Integer(a), Self::Float(b)) => a.against(*b),
+            (Self::Float(a), Self::Integer(b)) => b.against(*a).reverse(),
+            (Self::Float(a), Self::Float(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RubyInteger<'a> {
+    negative: bool,
+    radix: u32,
+    digits: &'a str,
+}
+
+const DOUBLE_BITS: u64 = 1100;
+
+impl RubyInteger<'_> {
+    fn significant(&self) -> impl Iterator<Item = u8> + Clone + '_ {
+        self.digits
+            .bytes()
+            .filter_map(|b| char::from(b).to_digit(self.radix))
+            .filter_map(|d| u8::try_from(d).ok())
+            .skip_while(|&d| d == 0)
+    }
+
+    fn sign(&self) -> i8 {
+        match (self.significant().next().is_none(), self.negative) {
+            (true, _) => 0,
+            (false, true) => -1,
+            (false, false) => 1,
+        }
+    }
+
+    fn bit_length(&self) -> (u64, u64) {
+        let count = u128::try_from(self.significant().count()).unwrap_or(u128::MAX);
+        let scaled = |n: u128, log2_ten: u128| {
+            u64::try_from(n.saturating_mul(log2_ten) / 1_000_000_000_000_000 + 1)
+                .unwrap_or(u64::MAX)
+        };
+        if self.radix.is_power_of_two() {
+            let first = self
+                .significant()
+                .next()
+                .map_or(0, |d| 8 - d.leading_zeros());
+            let width = u128::from(self.radix.trailing_zeros());
+            let exact = count
+                .saturating_sub(1)
+                .saturating_mul(width)
+                .saturating_add(u128::from(first));
+            let exact = u64::try_from(exact).unwrap_or(u64::MAX);
+            (exact, exact)
+        } else {
+            (
+                scaled(count.saturating_sub(1), 3_321_928_094_887_362),
+                scaled(count, 3_321_928_094_887_363),
+            )
+        }
+    }
+
+    fn magnitude(&self) -> BigUint {
+        let digits: Vec<u8> = self.significant().collect();
+        if self.radix.is_power_of_two() {
+            BigUint::from_radix_be(&digits, self.radix).unwrap_or_default()
+        } else {
+            decimal(&digits, &mut HashMap::new())
+        }
+    }
+
+    fn value(&self) -> BigInt {
+        let sign = if self.negative {
+            Sign::Minus
+        } else {
+            Sign::Plus
+        };
+        BigInt::from_biguint(sign, self.magnitude())
+    }
+
+    fn order(&self, other: &Self) -> Ordering {
+        let sign = self.sign();
+        sign.cmp(&other.sign()).then_with(|| {
+            if sign == 0 {
+                return Ordering::Equal;
+            }
+            let size = if self.radix == other.radix {
+                let (a, b) = (self.significant(), other.significant());
+                a.clone()
+                    .count()
+                    .cmp(&b.clone().count())
+                    .then_with(|| a.cmp(b))
+            } else {
+                let ((a_low, a_high), (b_low, b_high)) = (self.bit_length(), other.bit_length());
+                if a_high < b_low {
+                    Ordering::Less
+                } else if b_high < a_low {
+                    Ordering::Greater
+                } else {
+                    self.magnitude().cmp(&other.magnitude())
+                }
+            };
+            if sign < 0 { size.reverse() } else { size }
+        })
+    }
+
+    fn against(&self, real: f64) -> Ordering {
+        if real.is_nan() {
+            return Ordering::Equal;
+        }
+        if real.is_infinite() {
+            return if real > 0.0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let sign = self.sign();
+        if sign != 0 && self.bit_length().0 > DOUBLE_BITS {
+            return sign.cmp(&0);
+        }
+        let floor = real.floor();
+        self.value().cmp(&integral(floor)).then(if real > floor {
+            Ordering::Less
+        } else {
+            Ordering::Equal
+        })
+    }
+}
+
+fn decimal(digits: &[u8], powers: &mut HashMap<usize, BigUint>) -> BigUint {
+    if digits.len() <= 1024 {
+        return BigUint::from_radix_be(digits, 10).unwrap_or_default();
+    }
+    let low = digits.len() / 2;
+    let (high, rest) = digits.split_at(digits.len() - low);
+    let (high, rest) = (decimal(high, powers), decimal(rest, powers));
+    let power = powers
+        .entry(low)
+        .or_insert_with(|| BigUint::from(10_u8).pow(u32::try_from(low).unwrap_or(u32::MAX)));
+    high * &*power + rest
+}
+
+fn integral(value: f64) -> BigInt {
+    let bits = value.abs().to_bits();
+    let exponent = bits >> 52;
+    let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let magnitude = if exponent == 0 {
+        BigUint::default()
+    } else if exponent < 1075 {
+        let right = u32::try_from(1075 - exponent).unwrap_or(u32::MAX);
+        BigUint::from(mantissa.checked_shr(right).unwrap_or(0))
+    } else {
+        BigUint::from(mantissa) << (exponent - 1075)
+    };
+    let sign = if value < 0.0 { Sign::Minus } else { Sign::Plus };
+    BigInt::from_biguint(sign, magnitude)
+}
+
+fn digit_run(text: &str, radix: u32) -> usize {
+    let bytes = text.as_bytes();
+    let digit = |at: usize| {
+        bytes
+            .get(at)
+            .is_some_and(|&b| char::from(b).is_digit(radix))
+    };
+    if !digit(0) {
+        return 0;
+    }
+    let mut end = 1;
+    loop {
+        if digit(end) {
+            end += 1;
+        } else if bytes.get(end) == Some(&b'_') && digit(end + 1) {
+            end += 2;
+        } else {
+            return end;
+        }
+    }
+}
+
+const RUBY_SPACE: [char; 6] = [' ', '\t', '\n', '\x0B', '\x0C', '\r'];
+
+fn ruby_number(text: &str) -> Option<RubyNumber<'_>> {
+    ruby_integer(text)
+        .map(RubyNumber::Integer)
+        .or_else(|| ruby_float(text).map(RubyNumber::Float))
+}
+
+fn ruby_integer(text: &str) -> Option<RubyInteger<'_>> {
+    let text = text.trim_matches(RUBY_SPACE);
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let prefixed = |prefix: &str| {
+        unsigned
+            .get(..2)
+            .filter(|start| start.eq_ignore_ascii_case(prefix))
+            .and_then(|_| unsigned.get(2..))
+    };
+    let (radix, digits) = [("0b", 2), ("0o", 8), ("0d", 10), ("0x", 16)]
+        .into_iter()
+        .find_map(|(prefix, radix)| prefixed(prefix).map(|digits| (radix, digits)))
+        .unwrap_or(if unsigned.starts_with('0') {
+            (8, unsigned)
+        } else {
+            (10, unsigned)
+        });
+    if digits.is_empty() || digit_run(digits, radix) != digits.len() {
+        return None;
+    }
+    Some(RubyInteger {
+        negative: text.starts_with('-'),
+        radix,
+        digits,
+    })
+}
+
+fn ruby_float(text: &str) -> Option<f64> {
+    let text = text.trim_matches(RUBY_SPACE);
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let hex = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"));
+    let (radix, body, exponent_marks) = match hex {
+        Some(body) => (16, body, ['p', 'P']),
+        None => (10, unsigned, ['e', 'E']),
+    };
+    let int = digit_run(body, radix);
+    let dotted = body[int..].strip_prefix('.');
+    let (frac, rest) = match dotted {
+        Some(after) => after.split_at(digit_run(after, radix)),
+        None => ("", &body[int..]),
+    };
+    if int == 0 && frac.is_empty() && (hex.is_none() || dotted.is_none()) {
+        return None;
+    }
+    let (exponent, rest) = match rest.strip_prefix(exponent_marks) {
+        Some(after) => {
+            let digits = after.strip_prefix(['+', '-']).unwrap_or(after);
+            let end = after.len() - digits.len() + digit_run(digits, 10);
+            if end == after.len() - digits.len() {
+                return None;
+            }
+            after.split_at(end)
+        }
+        None => ("", rest),
+    };
+    if !rest.is_empty() {
+        return None;
+    }
+    let value = if hex.is_some() {
+        ruby_hex(&body[..int], frac, exponent)
+    } else if unsigned.contains('_') {
+        unsigned.replace('_', "").parse().ok()?
+    } else {
+        unsigned.parse().ok()?
+    };
+    Some(if text.starts_with('-') { -value } else { value })
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is a whole number inside the i32 range"
+)]
+fn int_end(text: &str) -> Option<(i64, i64)> {
+    let value = java_double(text)?;
+    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value) {
+        return None;
+    }
+    let truncated = value.trunc() as i64;
+    let fraction = value.fract() != 0.0;
+    Some((
+        truncated + i64::from(fraction && value > 0.0),
+        truncated - i64::from(fraction && value < 0.0),
+    ))
+}
+
+fn java_double(text: &str) -> Option<f64> {
+    let text = text.trim_matches(|c: char| c <= ' ');
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let decimal = |b: u8| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-');
+    let value = if let Some(body) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        java_hex(body)?
+    } else if unsigned.bytes().all(decimal) {
+        unsigned.parse().ok()?
+    } else {
+        return None;
+    };
+    Some(if text.starts_with('-') { -value } else { value })
+}
+
+fn java_hex(body: &str) -> Option<f64> {
+    let (mantissa, exponent) = body.split_once(['p', 'P'])?;
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let power = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+    let hex = |part: &str| part.bytes().all(|b| b.is_ascii_hexdigit());
+    if int.len() + frac.len() == 0
+        || !hex(int)
+        || !hex(frac)
+        || power.is_empty()
+        || !power.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits = int
+        .bytes()
+        .chain(frac.bytes())
+        .filter_map(|b| char::from(b).to_digit(16))
+        .skip_while(|&d| d == 0);
+    let top = digits
+        .by_ref()
+        .take(16)
+        .fold(0_u64, |m, d| m << 4 | u64::from(d));
+    if top == 0 {
+        return Some(0.0);
+    }
+    let (mut rest, mut sticky) = (0_i64, false);
+    for d in digits {
+        rest += 1;
+        sticky |= d != 0;
+    }
+    let negative = exponent.starts_with('-');
+    let Ok(power) = power.parse::<i32>() else {
+        return Some(if negative { 0.0 } else { f64::INFINITY });
+    };
+    let power = if negative {
+        -i64::from(power)
+    } else {
+        i64::from(power)
+    };
+    let scale = power - 4 * i64::try_from(frac.len()).ok()? + 4 * rest;
+    Some(nearest(top, sticky, scale))
+}
+
+fn nearest(top: u64, sticky: bool, scale: i64) -> f64 {
+    let width = i64::from(top.bit_width());
+    let lead = scale + width - 1;
+    if lead > 1023 {
+        return f64::INFINITY;
+    }
+    let kept_bits = if lead >= -1022 { 53 } else { 1075 + lead };
+    let drop = width - kept_bits;
+    let top = u128::from(top);
+    let (mut kept, round, sticky) = if drop <= 0 {
+        let left = u32::try_from(-drop).unwrap_or(0);
+        (top << left, false, sticky)
+    } else {
+        let drop = u32::try_from(drop.min(100)).unwrap_or(100);
+        let below = top & ((1 << (drop - 1)) - 1);
+        (
+            top >> drop,
+            (top >> (drop - 1)) & 1 == 1,
+            sticky || below != 0,
+        )
+    };
+    if round && (sticky || kept & 1 == 1) {
+        kept += 1;
+    }
+    let kept = u64::try_from(kept).unwrap_or(0);
+    let bits = if lead >= -1022 {
+        (u64::try_from(lead + 1023).unwrap_or(0) << 52) + kept - (1 << 52)
+    } else {
+        kept
+    };
+    f64::from_bits(bits)
+}
+
+fn ruby_hex(int: &str, frac: &str, exponent: &str) -> f64 {
+    let digits = |part: &str| {
+        part.bytes()
+            .filter_map(|b| char::from(b).to_digit(16))
+            .collect::<Vec<_>>()
+    };
+    let (mut sum, mut weight, mut nd0) = (0.0_f64, 1.0_f64, -4_i64);
+    for d in digits(int).into_iter().skip_while(|&d| d == 0) {
+        sum += weight * f64::from(d);
+        nd0 += 4;
+        weight /= 16.0;
+    }
+    let mut frac = digits(frac).into_iter().peekable();
+    if nd0 < 0 {
+        while frac.next_if_eq(&0).is_some() {
+            nd0 -= 4;
+        }
+    }
+    for d in frac {
+        sum += weight * f64::from(d);
+        weight /= 16.0;
+        if weight == 0.0 {
+            break;
+        }
+    }
+    let sign = if exponent.starts_with('-') { -1 } else { 1 };
+    let mut power = 0_i64;
+    for b in exponent.bytes().filter(u8::is_ascii_digit) {
+        power = power * 10 + i64::from(b - b'0');
+        if power + sign * nd0 > 2095 {
+            break;
+        }
+    }
+    ldexp(sum, nd0 + power * sign)
+}
+
+fn ldexp(mut x: f64, mut n: i64) -> f64 {
+    let huge = f64::from_bits(0x7FE0_0000_0000_0000);
+    let tiny = f64::from_bits(0x0010_0000_0000_0000) * f64::from_bits(0x4340_0000_0000_0000);
+    if n > 1023 {
+        x *= huge;
+        n -= 1023;
+        if n > 1023 {
+            x *= huge;
+            n = (n - 1023).min(1023);
+        }
+    } else if n < -1022 {
+        x *= tiny;
+        n += 1022 - 53;
+        if n < -1022 {
+            x *= tiny;
+            n = (n + 1022 - 53).max(-1022);
+        }
+    }
+    x * f64::from_bits(u64::try_from(0x3FF + n).unwrap_or(0) << 52)
+}
+
+const JAVA_TEN_POWER_LIMIT: i64 = 536_870_920;
+
+fn long_end(text: &str) -> Option<(i64, i64)> {
+    let text = text.trim_matches(RUBY_SPACE);
+    if let Ok(n) = text.parse::<i64>() {
+        return Some((n, n));
+    }
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (unsigned, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = || int.bytes().chain(frac.bytes());
+    if int.len() + frac.len() == 0 || !digits().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let lead = digits().take_while(|&b| b == b'0').count();
+    let scale = i64::try_from(frac.len()).ok()? - i64::from(exponent);
+    let zero = lead == int.len() + frac.len();
+    if i32::try_from(scale).is_err() || (!zero && scale >= JAVA_TEN_POWER_LIMIT) {
+        return None;
+    }
+    let point = i64::try_from(int.len()).ok()? - i64::try_from(lead).ok()? + i64::from(exponent);
+    if point > 19 && lead < int.len() + frac.len() {
+        return None;
+    }
+    let magnitude = digits()
+        .skip(lead)
+        .chain(std::iter::repeat(b'0'))
+        .take(usize::try_from(point.clamp(0, 19)).ok()?)
+        .fold(0_u64, |m, b| m * 10 + u64::from(b - b'0'));
+    let truncated = if text.starts_with('-') {
+        0_i64.checked_sub_unsigned(magnitude)?
+    } else {
+        i64::try_from(magnitude).ok()?
+    };
+    let value: f64 = text.parse().ok()?;
+    let fraction = value.fract() != 0.0;
+    Some((
+        truncated.saturating_add(i64::from(fraction && value > 0.0)),
+        truncated.saturating_sub(i64::from(fraction && value < 0.0)),
+    ))
+}
+
+pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {
         rest = rest.trim_start();
@@ -205,8 +894,9 @@ fn bounds<T: Copy>(
         (Some(after(parse(v)?.1)), None)
     } else if let Some(v) = value.strip_prefix('<') {
         (None, Some(before(parse(v)?.0)))
-    } else if let Some((a, b)) = value.split_once("..") {
-        (side(a)?.map(|r| r.0), side(b)?.map(|r| r.1))
+    } else if let Some((a, b)) = value.rsplit_once("..") {
+        let (a, b) = (side(a)?, side(b)?);
+        (a.map(|r| r.0), b.map(|r| r.1))
     } else {
         let (low, high) = parse(value)?;
         (Some(low), Some(high))
@@ -214,31 +904,262 @@ fn bounds<T: Copy>(
     Some(Bounds { low, high })
 }
 
-fn count(value: &str) -> Option<Bounds<i64>> {
+fn count(value: &str, end: fn(&str) -> Option<(i64, i64)>) -> Option<Bounds<i64>> {
+    if count_refusal(value).is_some() {
+        return None;
+    }
     bounds(
         value,
-        |v| v.parse::<i64>().ok().map(|n| (n, n)),
+        end,
         |n: i64| n.saturating_add(1),
         |n: i64| n.saturating_sub(1),
     )
 }
 
-fn moment(text: &str) -> Option<(Timestamp, Timestamp)> {
-    if text.len() == 10 {
-        let start = Timestamp::parse(&format!("{text}T00:00:00Z")).ok()?;
-        return Some((start, start.plus_seconds(86_399)));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    Span(Timestamp, Timestamp),
+    Unusable,
+    Year(i64),
+}
+
+pub(crate) const YEARS: std::ops::RangeInclusive<i64> = 1970..=2970;
+
+fn number(text: &str) -> Option<i64> {
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        text.parse().ok()
+    } else {
+        None
     }
-    let at = Timestamp::parse(text)
-        .or_else(|_| Timestamp::parse(&format!("{text}Z")))
-        .ok()?;
-    Some((at, at))
+}
+
+fn moment(text: &str) -> Option<Moment> {
+    let found = shape(text)?;
+    let year = number(text.get(..4)?)?;
+    Some(if YEARS.contains(&year) {
+        found
+    } else {
+        Moment::Year(year)
+    })
+}
+
+fn date_refusal(value: &str) -> Option<Refusal<'_>> {
+    let refusal = |read: Option<Moment>, shown| match read {
+        None => Some(Refusal::NotDate(shown)),
+        Some(Moment::Year(year)) => Some(Refusal::Year(year, shown)),
+        Some(_) => None,
+    };
+    let day = |end: &str| moment(end).filter(|_| end.len() >= 10);
+    let bare = without_operator(value);
+    let ranged = bare
+        .rsplit_once("..")
+        .filter(|(left, right)| bare == value || left.is_empty() || right.is_empty());
+    let Some((left, right)) = ranged else {
+        return refusal(loosely(bare), bare);
+    };
+    if left.is_empty() || right.is_empty() {
+        let end = if left.is_empty() { right } else { left };
+        let year_alone = right.is_empty() && end.len() == 4 && number(end).is_some();
+        return if year_alone {
+            None
+        } else {
+            refusal(day(end), bare)
+        };
+    }
+    let read = |end: &str| {
+        if end == "*" {
+            Some(Moment::Unusable)
+        } else {
+            loosely(end)
+        }
+    };
+    let first = if left.contains("..") {
+        left.split("..").find_map(|end| refusal(day(end), left))
+    } else {
+        refusal(read(left), left)
+    };
+    first.or_else(|| refusal(read(right), right))
+}
+
+const STRICT_LENGTHS: [usize; 6] = [4, 7, 10, 13, 16, 19];
+
+fn strictly(text: &str) -> Option<Moment> {
+    let plain = !STRICT_LENGTHS.contains(&text.chars().count())
+        || text.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            10 => b == b'T',
+            13 | 16 => b == b':',
+            _ => b.is_ascii_digit(),
+        });
+    moment(text).filter(|_| plain)
+}
+
+fn loosely(text: &str) -> Option<Moment> {
+    if let Some(found) = strictly(text) {
+        return Some(found);
+    }
+    if STRICT_LENGTHS.contains(&text.chars().count()) {
+        return None;
+    }
+    let in_years = |year| {
+        if YEARS.contains(&year) {
+            Moment::Unusable
+        } else {
+            Moment::Year(year)
+        }
+    };
+    if text.len() == 8 && number(text).is_some() {
+        real_day(&format!("{}-{}-{}", &text[..4], &text[4..6], &text[6..]))?;
+        return Some(in_years(number(&text[..4])?));
+    }
+    let b = text.as_bytes();
+    let dashed = |day: &[u8]| {
+        day.iter().enumerate().all(|(i, &c)| match i {
+            4 | 7 => c == b'-',
+            _ => c.is_ascii_digit(),
+        })
+    };
+    let at = (0..b.len().saturating_sub(9))
+        .find(|&at| (at == 0 || !b[at - 1].is_ascii_digit()) && dashed(&b[at..at + 10]))?;
+    real_day(&text[at..at + 10])?;
+    match &b[at + 10..] {
+        [b'0'..=b'9' | b'+' | b'-', ..] | [b't', b'0'..=b'9', ..] => return None,
+        [b'T', b'0'..=b'9' | b'+' | b'-', ..] => {
+            shape(&text[at..])?;
+        }
+        _ => {}
+    }
+    Some(in_years(number(&text[at..at + 4])?))
+}
+
+fn shape(text: &str) -> Option<Moment> {
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let first = |y: u32, m: u32| Timestamp::parse(&format!("{y:04}-{m:02}-01T00:00:00Z")).ok();
+    let last = |y: u32, m: u32| {
+        let next = if m == 12 { None } else { first(y, m + 1) };
+        next.map_or_else(
+            || first(y, 12).map(|t| t.plus_seconds(31 * 86_400 - 1)),
+            |t| Some(t.plus_seconds(-1)),
+        )
+    };
+    match text.split_once('-') {
+        None if text.len() == 4 && digits(text) => {
+            let year = text.parse().ok()?;
+            return Some(Moment::Span(first(year, 1)?, last(year, 12)?));
+        }
+        Some((year, month)) if text.len() == 7 && digits(year) && digits(month) => {
+            let (year, month): (u32, u32) = (year.parse().ok()?, month.parse().ok()?);
+            return Some(Moment::Span(first(year, month)?, last(year, month)?));
+        }
+        _ => {}
+    }
+    let start = real_day(text.get(..10)?)?;
+    let Some(time) = text.get(10..)?.strip_prefix('T') else {
+        return (text.len() == 10).then_some(Moment::Span(start, start.plus_seconds(86_399)));
+    };
+    let (hour, mut rest) = field(time, 24)?;
+    let (mut at, mut width) = (hour * 3600, 3600);
+    if let Some(after) = rest.strip_prefix(':') {
+        let (minute, after) = field(after, 59)?;
+        (at, width, rest) = (at + minute * 60, 60, after);
+        if let Some(after) = rest.strip_prefix(':') {
+            let (second, after) = field(after, 59)?;
+            (at, width, rest) = (at + second, 1, after);
+        }
+    }
+    let mut usable = hour < 24;
+    let mut between = false;
+    if width == 1
+        && let Some(after) = rest.strip_prefix('.')
+    {
+        let count = after.bytes().take_while(u8::is_ascii_digit).count();
+        usable &= (1..=9).contains(&count);
+        between = after[..count.min(MILLIS)].bytes().any(|b| b != b'0');
+        rest = &after[count..];
+    } else if let Some(after) = rest.strip_prefix('.') {
+        let count = after.bytes().take_while(u8::is_ascii_digit).count();
+        if count == 1 && matches!(&after[count..], "Z" | "z") {
+            return None;
+        }
+    }
+    if rest.starts_with(':') {
+        return None;
+    }
+    match zone(rest) {
+        Some(offset) if usable => {
+            let at = start.plus_seconds(at - offset);
+            Some(if between {
+                Moment::Span(at.plus_seconds(1), at)
+            } else {
+                Moment::Span(at, at.plus_seconds(width - 1))
+            })
+        }
+        _ => Some(Moment::Unusable),
+    }
+}
+
+const MILLIS: usize = 3;
+
+fn field(text: &str, max: i64) -> Option<(i64, &str)> {
+    let value = number(text.get(..2)?)?;
+    (value <= max).then_some((value, text.get(2..)?))
+}
+
+fn zone(text: &str) -> Option<i64> {
+    if text.is_empty() || text == "Z" {
+        return Some(0);
+    }
+    let sign = match text.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let body = &text[1..];
+    let (hours, minutes) = match body.len() {
+        2 => (body, "00"),
+        4 => (body.get(..2)?, body.get(2..)?),
+        5 if body.as_bytes().get(2) == Some(&b':') => (body.get(..2)?, body.get(3..)?),
+        _ => return None,
+    };
+    let (hours, minutes) = (number(hours)?, number(minutes)?);
+    (minutes < 60 && hours * 60 + minutes <= MAX_OFFSET_MINUTES)
+        .then_some(sign * (hours * 3600 + minutes * 60))
+}
+
+const MAX_OFFSET_MINUTES: i64 = 18 * 60;
+
+fn real_day(text: &str) -> Option<Timestamp> {
+    let b = text.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let start = Timestamp::parse(&format!("{text}T00:00:00Z")).ok()?;
+    let day = (
+        number(&text[..4])?,
+        number(&text[5..7])?,
+        number(&text[8..])?,
+    );
+    (civil_from_days(start.unix().div_euclid(86_400)) == day).then_some(start)
 }
 
 fn date(value: &str) -> Option<Bounds<Timestamp>> {
-    bounds(value, moment, |t| t.plus_seconds(1), |t| t.plus_seconds(-1))
+    let usable = |text: &str| match strictly(text)? {
+        Moment::Span(low, high) => Some((low, high)),
+        Moment::Unusable | Moment::Year(_) => None,
+    };
+    let reversed = value
+        .split_once("..")
+        .filter(|&(a, b)| a > b && a != "*" && b != "*")
+        .map(|(a, b)| format!("{b}..{a}"));
+    bounds(
+        reversed.as_deref().unwrap_or(value),
+        usable,
+        |t| t.plus_seconds(1),
+        |t| t.plus_seconds(-1),
+    )
 }
 
-fn sort_key(value: &str) -> Option<(SortKey, bool)> {
+pub(crate) fn sort_key(value: &str) -> Option<(SortKey, bool)> {
     let lower = value.to_ascii_lowercase();
     let (field, ascending) = if let Some(f) = lower.strip_suffix("-asc") {
         (f, true)
@@ -284,6 +1205,14 @@ fn is(value: &str) -> Option<Is> {
     })
 }
 
+fn is_state(value: &str) -> Option<Is> {
+    is(value).or_else(|| {
+        value
+            .eq_ignore_ascii_case("pull-request")
+            .then_some(Is::Pull)
+    })
+}
+
 fn boolean(value: &str) -> Option<bool> {
     match value.to_ascii_lowercase().as_str() {
         "true" => Some(true),
@@ -311,63 +1240,704 @@ fn person(key: &str) -> Option<Person> {
 enum Parsed<'q> {
     Filter(Filter<'q>),
     Positive(Filter<'q>),
-    Scope,
+    In(Scope),
     Sort(SortKey, bool),
     Ignored,
 }
 
-impl<'q> Query<'q> {
-    pub(crate) fn parse(text: &'q str) -> Query<'q> {
-        let mut q = Query {
-            repos: Vec::new(),
-            owners: Vec::new(),
-            clauses: Vec::new(),
-            scope: Scope::default(),
-            terms: Vec::new(),
-            excluded: Vec::new(),
-            sort: SortKey::Created,
-            ascending: false,
-        };
-        let mut scoped = false;
-        let mut not = false;
-        for token in tokens(text) {
-            if token == "NOT" {
-                not = true;
-                continue;
-            }
-            let (negated, bare) = match token.strip_prefix('-') {
-                Some(rest) if rest.contains(':') => (true, rest),
-                _ => (false, token),
-            };
-            let parsed = bare
-                .split_once(':')
-                .and_then(|(key, value)| q.qualifier(key, unquote(value), negated));
-            match parsed {
-                Some(Parsed::Filter(filter)) => q.add(negated, filter),
-                Some(Parsed::Positive(filter)) => q.add(false, filter),
-                Some(Parsed::Scope) => scoped = true,
-                Some(Parsed::Sort(key, ascending)) => (q.sort, q.ascending) = (key, ascending),
-                Some(Parsed::Ignored) => {}
-                None => {
-                    let term = unquote(token).to_lowercase();
-                    if !term.is_empty() {
-                        if std::mem::take(&mut not) {
-                            q.excluded.push(term);
-                        } else {
-                            q.terms.push(term);
-                        }
-                    }
+enum Leaf<'q> {
+    Node(Option<Node<'q>>),
+    NoOperand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Occur {
+    Must,
+    Should,
+    Not,
+}
+
+enum Piece<'q> {
+    Conj(Occur),
+    Not,
+    Clause(Option<Node<'q>>, bool),
+    EmptyGroup,
+}
+
+fn plain(word: &str) -> bool {
+    !word.contains('"')
+}
+
+fn add_clause<'q>(
+    clauses: &mut Vec<(Occur, Node<'q>)>,
+    conj: Option<Occur>,
+    not: bool,
+    node: Option<Node<'q>>,
+) {
+    if let (Some(conj), Some((last, _))) = (conj, clauses.last_mut())
+        && *last != Occur::Not
+    {
+        *last = conj;
+    }
+    let Some(node) = node else {
+        return;
+    };
+    let occur = match (not, &node, conj) {
+        (true, ..) | (_, Node::Filter { negated: true, .. }, _) => Occur::Not,
+        (_, _, Some(Occur::Should)) => Occur::Should,
+        _ => Occur::Must,
+    };
+    clauses.push((occur, node));
+}
+
+fn one_field_runs(pieces: Vec<Piece<'_>>) -> Vec<Piece<'_>> {
+    let word = |piece: Option<&Piece<'_>>| {
+        matches!(
+            piece,
+            Some(Piece::Clause(Some(Node::Term { negated: false, .. }), true))
+        )
+    };
+    let joined = |piece: Option<&Piece<'_>>| matches!(piece, Some(Piece::Conj(_)));
+    let past_empty_groups = |mut at: usize| {
+        while matches!(pieces.get(at), Some(Piece::EmptyGroup)) {
+            at += 1;
+        }
+        at
+    };
+    if !pieces
+        .iter()
+        .any(|piece| matches!(piece, Piece::Conj(_) | Piece::Not))
+    {
+        return pieces;
+    }
+    let mut runs = Vec::new();
+    let mut at = 0;
+    while at < pieces.len() {
+        let mut end = at + 1;
+        let starts = at == 0
+            || matches!(
+                pieces.get(at - 1),
+                Some(Piece::Clause(..) | Piece::EmptyGroup)
+            );
+        if starts && word(pieces.get(at)) {
+            loop {
+                let next = past_empty_groups(end);
+                if !word(pieces.get(next)) || joined(pieces.get(next + 1)) {
+                    break;
                 }
+                end = next + 1;
             }
         }
-        if !scoped {
+        if end - at > 1 {
+            runs.push(at..end);
+        }
+        at = end;
+    }
+    let mut runs = runs.into_iter().peekable();
+    let mut words = Vec::new();
+    let mut out = Vec::with_capacity(pieces.len());
+    for (at, piece) in pieces.into_iter().enumerate() {
+        let Some(run) = runs.peek().filter(|run| run.contains(&at)) else {
+            out.push(piece);
+            continue;
+        };
+        let end = run.end;
+        if let Piece::Clause(Some(Node::Term { term, .. }), _) = piece {
+            words.push(term);
+        }
+        if at + 1 == end {
+            out.push(Piece::Clause(
+                Some(Node::OneField(std::mem::take(&mut words))),
+                false,
+            ));
+            runs.next();
+        }
+    }
+    out
+}
+
+struct Parser<'q> {
+    q: Query<'q>,
+    toks: Vec<Tok<'q>>,
+    read: Vec<Option<Parsed<'q>>>,
+    scoped: bool,
+    slots: Slots,
+    text: (usize, usize),
+    empty_group: bool,
+}
+
+#[derive(Default)]
+struct Slots {
+    is_state: Option<Is>,
+    states: Vec<Is>,
+    not_states: Vec<Is>,
+    is_kind: Option<Is>,
+    type_kind: Option<Is>,
+    merge: Option<Is>,
+    not_merge: Option<Is>,
+    visibility: Option<Is>,
+    lock: Option<Is>,
+    is_draft: bool,
+    not_is_draft: bool,
+    drafts: Vec<bool>,
+    not_drafts: Vec<bool>,
+    is_archived: bool,
+    archived: Option<bool>,
+    not_archived: Option<bool>,
+    reason: Option<Reason>,
+    not_reason: Option<Reason>,
+}
+
+#[derive(Clone, Copy)]
+enum Reason {
+    Known(StateReason),
+    Unknown,
+}
+
+impl Slots {
+    fn take<'q>(&mut self, parsed: Parsed<'q>, key: &str, negated: bool) -> Option<Parsed<'q>> {
+        match parsed {
+            Parsed::Filter(Filter::Is(v @ (Is::Public | Is::Private))) => self.visibility = Some(v),
+            Parsed::Filter(Filter::Is(v @ (Is::Locked | Is::Unlocked))) => self.lock = Some(v),
+            Parsed::Filter(Filter::Is(Is::Draft)) => self.is_draft = true,
+            Parsed::Positive(Filter::Draft(false)) => self.not_is_draft = true,
+            Parsed::Filter(Filter::Draft(v)) if negated => self.not_drafts.push(v),
+            Parsed::Filter(Filter::Draft(v)) => self.drafts.push(v),
+            Parsed::Filter(Filter::Is(Is::Archived)) => self.is_archived = true,
+            Parsed::Filter(Filter::Archived(v)) if negated => {
+                self.not_archived.get_or_insert(v);
+            }
+            Parsed::Filter(Filter::Archived(v)) => {
+                self.archived.get_or_insert(v);
+            }
+            Parsed::Filter(Filter::Reason(v)) => self.reason_of(Reason::Known(v), negated),
+            Parsed::Filter(Filter::Is(v @ (Is::Open | Is::Closed | Is::Pull | Is::Issue))) => {
+                let by_is = key.eq_ignore_ascii_case("is");
+                let state = matches!(v, Is::Open | Is::Closed);
+                match (state, by_is, negated) {
+                    (true, false, true) => self.not_states.push(v),
+                    (_, _, true) => {}
+                    (true, true, false) => self.is_state = Some(v),
+                    (true, false, false) => self.states.push(v),
+                    (false, true, false) => self.is_kind = Some(v),
+                    (false, false, false) => self.type_kind = Some(v),
+                }
+            }
+            Parsed::Filter(Filter::Is(v @ (Is::Merged | Is::Unmerged))) if negated => {
+                self.not_merge = Some(v);
+            }
+            Parsed::Filter(Filter::Is(v @ (Is::Merged | Is::Unmerged))) => self.merge = Some(v),
+            parsed => return Some(parsed),
+        }
+        None
+    }
+
+    fn reason_of(&mut self, reason: Reason, negated: bool) {
+        if negated {
+            self.not_reason.get_or_insert(reason);
+        } else {
+            self.reason.get_or_insert(reason);
+        }
+    }
+
+    fn apply(self, q: &mut Query<'_>) {
+        match (self.reason, self.not_reason) {
+            (Some(Reason::Known(v)), _) => q.add(false, Filter::Reason(v)),
+            (Some(Reason::Unknown), _) => q.groups.push(Node::Any(Vec::new())),
+            (None, Some(Reason::Known(v))) => q.add(true, Filter::Reason(v)),
+            (None, _) => {}
+        }
+        if let Some(v) = self.not_archived {
+            q.add(true, Filter::Archived(v));
+        } else if let Some(v) = self.archived {
+            q.add(false, Filter::Archived(v));
+        } else if self.is_archived {
+            q.add(false, Filter::Is(Is::Archived));
+        }
+        if let Some(v) = self.not_merge {
+            q.add(true, Filter::Is(v));
+        } else if let Some(v) = self.merge {
+            q.add(false, Filter::Is(v));
+        }
+        for v in self.visibility.into_iter().chain(self.lock) {
+            q.add(false, Filter::Is(v));
+        }
+        if self.not_is_draft {
+            q.add(false, Filter::Draft(false));
+        } else if self.is_draft {
+            q.add(false, Filter::Is(Is::Draft));
+        } else {
+            let kept: Vec<Filter<'_>> = [true, false]
+                .into_iter()
+                .filter(|v| self.drafts.contains(v) && !self.not_drafts.contains(v))
+                .map(Filter::Draft)
+                .collect();
+            if kept.is_empty() {
+                for v in [true, false]
+                    .into_iter()
+                    .filter(|v| self.not_drafts.contains(v))
+                {
+                    q.add(true, Filter::Draft(v));
+                }
+            } else {
+                q.clauses.push(Clause {
+                    negated: false,
+                    any: kept,
+                });
+            }
+        }
+        q.is_kind = self.is_kind.is_some();
+        if let Some(kind) = self.is_kind.or(self.type_kind) {
+            q.add(false, Filter::Is(kind));
+        }
+        if let Some(state) = self.is_state {
+            q.add(false, Filter::Is(state));
+            return;
+        }
+        let allowed: Vec<Is> = [Is::Open, Is::Closed]
+            .into_iter()
+            .filter(|s| {
+                if self.not_states.is_empty() {
+                    self.states.contains(s)
+                } else {
+                    !self.not_states.contains(s)
+                }
+            })
+            .collect();
+        match allowed[..] {
+            [] if !self.not_states.is_empty() => q.groups.push(Node::Any(Vec::new())),
+            [state] => q.add(false, Filter::Is(state)),
+            _ => {}
+        }
+    }
+}
+
+impl<'q> Parser<'q> {
+    fn new() -> Parser<'q> {
+        Parser {
+            q: Query {
+                repos: Vec::new(),
+                dropped_repos: Vec::new(),
+                owners: Vec::new(),
+                dropped_owners: Vec::new(),
+                is_kind: false,
+                clauses: Vec::new(),
+                joined: [None; 4],
+                scope: Scope::default(),
+                in_named: false,
+                terms: Vec::new(),
+                excluded: Vec::new(),
+                optional: Vec::new(),
+                groups: Vec::new(),
+                sort: SortKey::BestMatch,
+                ascending: false,
+                refusal: None,
+                text_chars: 0,
+            },
+            toks: Vec::new(),
+            read: Vec::new(),
+            scoped: false,
+            slots: Slots::default(),
+            text: (0, 0),
+            empty_group: false,
+        }
+    }
+
+    fn finish(mut self) -> Query<'q> {
+        let toks = paired_within(std::mem::take(&mut self.toks), DEPTH);
+        let clauses = self.clauses(&toks);
+        self.emit(clauses);
+        if self.empty_group && self.q.every_term().is_empty() {
+            self.q.groups.push(Node::Any(Vec::new()));
+        }
+        let mut q = self.q;
+        q.text_chars = self.text.0 + self.text.1.saturating_sub(1);
+        if !self.scoped {
             q.scope = Scope {
                 title: true,
                 body: true,
                 comments: true,
+                commits: !q.in_named,
             };
         }
         q
+    }
+
+    fn clauses(&mut self, toks: &[Tok<'q>]) -> Vec<(Occur, Node<'q>)> {
+        let pieces = self.pieces(toks);
+        let mut clauses = Vec::new();
+        let (mut conj, mut not) = (None, false);
+        for piece in one_field_runs(pieces) {
+            let node = match piece {
+                Piece::Conj(occur) => {
+                    conj = Some(occur);
+                    continue;
+                }
+                Piece::Not => {
+                    not = true;
+                    continue;
+                }
+                Piece::Clause(node, _) => node,
+                Piece::EmptyGroup => None,
+            };
+            add_clause(&mut clauses, conj.take(), std::mem::take(&mut not), node);
+        }
+        clauses
+    }
+
+    fn pieces(&mut self, toks: &[Tok<'q>]) -> Vec<Piece<'q>> {
+        let mut pieces = Vec::new();
+        let mut not = false;
+        let mut opened: Vec<bool> = Vec::new();
+        for &tok in toks {
+            let piece = match tok {
+                Tok::Open => {
+                    opened.push(false);
+                    continue;
+                }
+                Tok::Close => {
+                    if opened.pop() == Some(true) {
+                        if let Some(outer) = opened.last_mut() {
+                            *outer = true;
+                        }
+                        continue;
+                    }
+                    self.empty_group = true;
+                    Piece::EmptyGroup
+                }
+                Tok::Word(op @ ("AND" | "OR" | "NOT"), parens, _) => {
+                    self.parens(parens);
+                    pieces.push(match op {
+                        "NOT" => {
+                            not = true;
+                            Piece::Not
+                        }
+                        "OR" => Piece::Conj(Occur::Should),
+                        _ => Piece::Conj(Occur::Must),
+                    });
+                    continue;
+                }
+                Tok::Word(word, parens, at) => match self.leaf(word, parens, at, not) {
+                    Leaf::Node(node) => Piece::Clause(node, plain(word)),
+                    Leaf::NoOperand => continue,
+                },
+                Tok::Text(word, parens) => {
+                    Piece::Clause(self.text_term(word, parens, not), plain(word))
+                }
+            };
+            if let Some(last) = opened.last_mut() {
+                *last = true;
+            }
+            not = false;
+            pieces.push(piece);
+        }
+        pieces
+    }
+
+    fn emit(&mut self, clauses: Vec<(Occur, Node<'q>)>) {
+        let required = clauses
+            .iter()
+            .any(|(occur, node)| *occur == Occur::Must && !matches!(node, Node::Filter { .. }));
+        let mut either = Vec::new();
+        for (occur, node) in clauses {
+            match (occur, node) {
+                (Occur::Should, Node::Term { term, .. }) if required => self.q.optional.push(term),
+                (Occur::Should, Node::OneField(words)) if required => self.q.optional.extend(words),
+                (Occur::Should, _) if required => {}
+                (Occur::Should, node) => either.push(node),
+                (_, node) => self.flatten(node),
+            }
+        }
+        match either.len() {
+            0 => {}
+            1 => either.into_iter().for_each(|node| self.flatten(node)),
+            _ => self.q.groups.push(Node::Any(either)),
+        }
+    }
+
+    fn leaf(&mut self, token: &'q str, parens: usize, at: usize, not: bool) -> Leaf<'q> {
+        let (dash, bare) = negation(token);
+        let negated = dash != not;
+        let read = match self.read.get_mut(at) {
+            Some(read) if parens == 0 => read.take(),
+            _ => Query::read_qualifier(token),
+        };
+        let parsed = match read {
+            Some(parsed @ (Parsed::In(_) | Parsed::Sort(..) | Parsed::Ignored)) => {
+                self.parens(parens);
+                self.qualifier_node(parsed, dash);
+                return Leaf::NoOperand;
+            }
+            Some(parsed) if !not => Some(parsed),
+            Some(_) => bare
+                .split_once(':')
+                .and_then(|(key, value)| Query::qualifier(key, unquote(value), negated)),
+            None => None,
+        };
+        Leaf::Node(match parsed {
+            Some(parsed) => {
+                self.parens(parens);
+                self.qualifier_node(parsed, negated)
+            }
+            None => self.text_term(token, parens, not),
+        })
+    }
+
+    fn text_term(&mut self, token: &str, parens: usize, not: bool) -> Option<Node<'q>> {
+        self.text.0 += token.chars().count() + parens;
+        self.text.1 += 1;
+        term(token, not)
+    }
+
+    fn parens(&mut self, parens: usize) {
+        if parens > 0 {
+            self.text.0 += parens;
+            self.text.1 += 1;
+        }
+    }
+
+    fn qualifier_node(&mut self, parsed: Parsed<'q>, negated: bool) -> Option<Node<'q>> {
+        match parsed {
+            Parsed::Filter(filter) => Some(Node::Filter { negated, filter }),
+            Parsed::Positive(filter) => Some(Node::Filter {
+                negated: false,
+                filter,
+            }),
+            Parsed::In(named) => {
+                self.q.in_named = true;
+                if named != Scope::default() {
+                    self.scoped = true;
+                    self.q.scope.title |= named.title;
+                    self.q.scope.body |= named.body;
+                    self.q.scope.comments |= named.comments;
+                }
+                None
+            }
+            Parsed::Sort(key, ascending) => {
+                (self.q.sort, self.q.ascending) = (key, ascending);
+                None
+            }
+            Parsed::Ignored => None,
+        }
+    }
+
+    fn extracted(&mut self, token: &'q str) -> bool {
+        let (negated, bare) = negation(token);
+        let Some((key, value)) = bare.split_once(':') else {
+            return false;
+        };
+        let value = unquote(value);
+        let parsed = match Query::qualifier(key, value, negated) {
+            Some(parsed) => parsed,
+            None => match key.to_ascii_lowercase().as_str() {
+                "draft" => Parsed::Filter(Filter::Draft(false)),
+                "archived" => Parsed::Filter(Filter::Archived(false)),
+                "reason" => {
+                    self.slots.reason_of(Reason::Unknown, negated);
+                    return true;
+                }
+                "is" | "type" | "state" | "review" => {
+                    if !negated {
+                        self.q.groups.push(Node::Any(Vec::new()));
+                    }
+                    return true;
+                }
+                "no" => return true,
+                "comments" | "reactions" | "interactions" => {
+                    if let Some(refusal) = count_refusal(value) {
+                        return self.refuse(refusal);
+                    }
+                    self.q.groups.push(Node::Any(Vec::new()));
+                    return true;
+                }
+                "created" | "updated" | "closed" | "merged" => {
+                    if let Some(refusal) = date_refusal(value) {
+                        return self.refuse(refusal);
+                    }
+                    self.q.groups.push(Node::Any(Vec::new()));
+                    return true;
+                }
+                "status" => return self.refuse(Refusal::Status),
+                "linked" => return self.refuse(Refusal::Linked),
+                _ => return false,
+            },
+        };
+        if let Some(node) = self
+            .slots
+            .take(parsed, key, negated)
+            .and_then(|parsed| self.qualifier_node(parsed, negated))
+        {
+            self.flatten(node);
+        }
+        true
+    }
+
+    fn refuse(&mut self, refusal: Refusal<'q>) -> bool {
+        self.q.refusal.get_or_insert(refusal);
+        true
+    }
+
+    fn flatten(&mut self, node: Node<'q>) {
+        match node {
+            Node::Term {
+                negated: false,
+                term,
+            } => self.q.terms.push(term),
+            Node::Term {
+                negated: true,
+                term,
+            } => self.q.excluded.push(term),
+            Node::Filter { negated, filter } => self.q.add(negated, filter),
+            group => self.q.groups.push(group),
+        }
+    }
+}
+
+fn negation(token: &str) -> (bool, &str) {
+    match token.strip_prefix('-') {
+        Some(rest) if rest.contains(':') => (true, rest),
+        _ => (false, token),
+    }
+}
+
+fn term<'q>(token: &str, not: bool) -> Option<Node<'q>> {
+    let term = unquote(token).to_owned();
+    (!term.is_empty()).then_some(Node::Term { negated: not, term })
+}
+
+impl<'q> Query<'q> {
+    /// The query as GraphQL `search` reads it. Words, qualifiers and operators join as the
+    /// Lucene query parser joins clauses with `AND` as the default, and parentheses group
+    /// nothing: a word next to `OR` finds nothing more beside a required word, `AND` makes
+    /// the word before it required, and `NOT` leaves out the next word. Once the text holds
+    /// an operator, a run of words without one between them must stand in one field. An empty
+    /// group inside a run does not end it, but an empty quoted text does. A word that starts
+    /// with a parenthesis is text, also when it holds a qualifier. A scope, order or ignored
+    /// qualifier is no operand, and an empty group or empty quoted text is one that drops
+    /// out. The search finds nothing when an operator lacks a word on a side, also for `NOT`
+    /// before `NOT`, or when the first word that is no qualifier starts with an empty quoted
+    /// text and another such word follows, as REST `search/issues` does.
+    pub(crate) fn parse(text: &'q str) -> Query<'q> {
+        let mut parser = Parser::new();
+        (parser.toks, parser.text) = toks(text);
+        let (mut words, mut texts) = (Vec::new(), Vec::new());
+        for token in tokens(text) {
+            let read = Query::read_qualifier(token);
+            match &read {
+                Some(Parsed::In(_) | Parsed::Sort(..) | Parsed::Ignored) => {}
+                Some(_) => words.push(token),
+                None => {
+                    words.push(token);
+                    texts.push(token);
+                }
+            }
+            parser.read.push(read);
+        }
+        if !operators_join_words(&words) || empty_quote_leads(&texts) {
+            parser.q.groups.push(Node::Any(Vec::new()));
+        }
+        parser.finish()
+    }
+
+    fn read_qualifier(token: &'q str) -> Option<Parsed<'q>> {
+        let (negated, bare) = negation(token);
+        bare.split_once(':')
+            .and_then(|(key, value)| Self::qualifier(key, unquote(value), negated))
+    }
+
+    /// The query as REST `search/issues` reads it. A word that is a known qualifier, and does
+    /// not start with a parenthesis, applies to the whole search wherever it stands, and `AND`,
+    /// `OR` and `NOT` join only the words left. The search finds nothing when an operator lacks
+    /// a word on a side, also for `NOT` before `NOT`, when the first word left starts with an
+    /// empty quoted text and another
+    /// word follows, or when an `is:` value is unknown. An unknown `draft:` or `archived:` value
+    /// reads as `false`. The first negated `archived:` decides, else the first `archived:`, and
+    /// either one replaces `is:archived`. The first `reason:` decides, also when its value is
+    /// unknown, which finds nothing, else the first negated `reason:` with a known value.
+    pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
+        let mut parser = Parser::new();
+        let mut left = Vec::new();
+        for token in tokens(text) {
+            if !parser.extracted(token) {
+                left.push(token);
+            }
+        }
+        if !left.is_empty() && left.iter().all(|w| is_operator(w)) {
+            parser.q.refusal.get_or_insert(Refusal::OnlyOperators);
+        }
+        if !operators_join_words(&left) || empty_quote_leads(&left) {
+            parser.q.groups.push(Node::Any(Vec::new()));
+        }
+        let words: Vec<usize> = left
+            .iter()
+            .filter(|w| !is_operator(w))
+            .map(|w| w.chars().count())
+            .collect();
+        let text_chars = words.iter().sum::<usize>() + words.len().saturating_sub(1);
+        for (at, token) in left.into_iter().enumerate() {
+            if is_operator(token) {
+                parser.toks.push(Tok::Word(token, 0, at));
+            } else {
+                push_toks(token, Tok::Text, &mut parser.toks);
+            }
+        }
+        std::mem::take(&mut parser.slots).apply(&mut parser.q);
+        let mut q = parser.finish();
+        q.text_chars = text_chars;
+        for clause in q.clauses.iter().filter(|c| c.negated) {
+            match clause.any[..] {
+                [Filter::Repo(name)] => q.dropped_repos.push(name),
+                [Filter::Owner(login)] => q.dropped_owners.push(login),
+                _ => {}
+            }
+        }
+        q
+    }
+
+    pub(crate) fn finds_nothing(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| matches!(group, Node::Any(nodes) if nodes.is_empty()))
+    }
+
+    pub(crate) fn wanted_terms(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .terms
+            .iter()
+            .chain(&self.optional)
+            .map(String::as_str)
+            .collect();
+        for group in &self.groups {
+            group.every_term(&mut out);
+        }
+        out
+    }
+
+    pub(crate) fn every_term(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .terms
+            .iter()
+            .chain(&self.excluded)
+            .map(String::as_str)
+            .collect();
+        for group in &self.groups {
+            group.every_term(&mut out);
+        }
+        out
+    }
+
+    /// Every qualifier filter of the query with whether it is negated, besides the repositories
+    /// and owners that scope it.
+    pub(crate) fn filters(&self) -> Vec<(bool, &Filter<'q>)> {
+        let mut out: Vec<_> = self
+            .clauses
+            .iter()
+            .flat_map(|c| c.any.iter().map(|f| (c.negated, f)))
+            .collect();
+        for group in &self.groups {
+            group.filters(&mut out);
+        }
+        out
     }
 
     fn add(&mut self, negated: bool, filter: Filter<'q>) {
@@ -375,14 +1945,16 @@ impl<'q> Query<'q> {
             (false, Filter::Repo(name)) => self.repos.push(name),
             (false, Filter::Owner(login)) => self.owners.push(login),
             (negated, filter) => {
-                if !negated
-                    && let Some(clause) = self
-                        .clauses
-                        .iter_mut()
-                        .find(|c| !c.negated && c.any[0].joins(&filter))
+                let kind = filter.joined_kind().filter(|_| !negated);
+                if let Some(clause) = kind
+                    .and_then(|k| self.joined[k])
+                    .and_then(|at| self.clauses.get_mut(at))
                 {
                     clause.any.push(filter);
                 } else {
+                    if let Some(k) = kind {
+                        self.joined[k] = Some(self.clauses.len());
+                    }
                     self.clauses.push(Clause {
                         negated,
                         any: vec![filter],
@@ -392,7 +1964,26 @@ impl<'q> Query<'q> {
         }
     }
 
-    fn qualifier(&mut self, key: &str, value: &'q str, negated: bool) -> Option<Parsed<'q>> {
+    fn scope_in(value: &str) -> Parsed<'q> {
+        let mut named = Scope::default();
+        let mut listed = false;
+        for field in list(value) {
+            listed = true;
+            match field.to_ascii_lowercase().as_str() {
+                "title" => named.title = true,
+                "body" => named.body = true,
+                "comments" => named.comments = true,
+                _ => {}
+            }
+        }
+        if listed {
+            Parsed::In(named)
+        } else {
+            Parsed::Ignored
+        }
+    }
+
+    fn qualifier(key: &str, value: &'q str, negated: bool) -> Option<Parsed<'q>> {
         let key = key.to_ascii_lowercase();
         if let Some(role) = person(&key) {
             return Some(Parsed::Filter(Filter::Person(role, value)));
@@ -408,9 +1999,9 @@ impl<'q> Query<'q> {
             "milestone" => Filter::Milestone,
             "project" => Filter::Project,
             "language" => Filter::Language(value),
-            "comments" => Filter::Count(Count::Comments, count(value)?),
-            "reactions" => Filter::Count(Count::Reactions, count(value)?),
-            "interactions" => Filter::Count(Count::Interactions, count(value)?),
+            "comments" => Filter::Count(Count::Comments, count(value, int_end)?),
+            "reactions" => Filter::Count(Count::Reactions, count(value, int_end)?),
+            "interactions" => Filter::Count(Count::Interactions, count(value, long_end)?),
             "created" => Filter::Date(When::Created, date(value)?),
             "updated" => Filter::Date(When::Updated, date(value)?),
             "closed" => Filter::Date(When::Closed, date(value)?),
@@ -448,12 +2039,14 @@ impl<'q> Query<'q> {
                 "issue" => Filter::LinkedIssue,
                 _ => return None,
             },
-            "reason" => match value.to_ascii_lowercase().as_str() {
-                "completed" => Filter::NotPlanned(false),
-                "not planned" | "not_planned" => Filter::NotPlanned(true),
+            "reason" => Filter::Reason(match value.to_ascii_lowercase().as_str() {
+                "completed" => StateReason::Completed,
+                "not planned" | "not_planned" => StateReason::NotPlanned,
+                "duplicate" => StateReason::Duplicate,
+                "reopened" => StateReason::Reopened,
                 _ => return None,
-            },
-            "is" => match (is(value)?, negated) {
+            }),
+            "is" => match (is_state(value)?, negated) {
                 (v, false) | (v @ (Is::Merged | Is::Unmerged), true) => Filter::Is(v),
                 (Is::Draft, true) => return Some(Parsed::Positive(Filter::Draft(false))),
                 (_, true) => return Some(Parsed::Ignored),
@@ -467,17 +2060,8 @@ impl<'q> Query<'q> {
                 v @ (Is::Open | Is::Closed) => Filter::Is(v),
                 _ => return None,
             },
-            "in" => {
-                for field in list(value) {
-                    match field.to_ascii_lowercase().as_str() {
-                        "title" => self.scope.title = true,
-                        "body" => self.scope.body = true,
-                        "comments" | "comment" => self.scope.comments = true,
-                        _ => {}
-                    }
-                }
-                return Some(Parsed::Scope);
-            }
+            "in" if negated => return Some(Parsed::Ignored),
+            "in" => return Some(Self::scope_in(value)),
             "sort" => {
                 return Some(match sort_key(value) {
                     Some((key, ascending)) => Parsed::Sort(key, ascending),
@@ -524,9 +2108,457 @@ mod tests {
             Scope {
                 title: true,
                 body: true,
-                comments: true
+                comments: true,
+                commits: true
             }
         );
+    }
+
+    #[test]
+    fn a_date_value_finds_nothing_or_names_the_first_bad_end_as_live_github_does() {
+        use Refusal::{NotDate, Year};
+        for (value, refusal) in [
+            ("garbage..1969", Some(NotDate("garbage"))),
+            ("1969..garbage", Some(Year(1969, "1969"))),
+            ("2011-13-45..1969", Some(NotDate("2011-13-45"))),
+            ("1969..2011-13-45", Some(Year(1969, "1969"))),
+            ("garbage..9999", Some(NotDate("garbage"))),
+            ("*..1969", Some(Year(1969, "1969"))),
+            ("garbage..*", Some(NotDate("garbage"))),
+            ("1969..", None),
+            ("2011..", None),
+            ("..2011", Some(NotDate("..2011"))),
+            ("..1969", Some(NotDate("..1969"))),
+            ("2011-05..", Some(NotDate("2011-05.."))),
+            ("..2011-05", Some(NotDate("..2011-05"))),
+            ("..1969-12-31", Some(Year(1969, "..1969-12-31"))),
+            ("1969-12-31..", Some(Year(1969, "1969-12-31.."))),
+            ("garbage..", Some(NotDate("garbage.."))),
+            ("..garbage", Some(NotDate("..garbage"))),
+            ("..x2011-05-10", Some(NotDate("..x2011-05-10"))),
+            ("2011-05-09T10..", None),
+            ("2011..2012..garbage", Some(NotDate("2011..2012"))),
+            ("garbage..2011..2012", Some(NotDate("garbage..2011"))),
+            ("1969..2011..2012", Some(NotDate("1969..2011"))),
+            (
+                "2011-05-09..garbage..2011-05-10",
+                Some(NotDate("2011-05-09..garbage")),
+            ),
+            (
+                "1969-12-31..2011-05-10..2011-05-11",
+                Some(Year(1969, "1969-12-31..2011-05-10")),
+            ),
+            ("2011-05-09..2011-05-10..garbage", Some(NotDate("garbage"))),
+            ("2011-05-09..2011-05-10..1969", Some(Year(1969, "1969"))),
+            ("2011-05-09..2011-05-10..2011-05-11", None),
+            ("x2011-05-10", None),
+            ("2011-05-10x", None),
+            ("2011-05-10Tx", None),
+            ("20110510", None),
+            ("x1969-12-31", Some(Year(1969, "x1969-12-31"))),
+            ("x2011-13-45", Some(NotDate("x2011-13-45"))),
+            ("2011/05/10", Some(NotDate("2011/05/10"))),
+            ("2026-01-01+01:00", Some(NotDate("2026-01-01+01:00"))),
+            ("2026-01-01t00:00:00", Some(NotDate("2026-01-01t00:00:00"))),
+            ("x2011-05-10..2011-05-11", None),
+            ("2011-05-09..x2011-05-11", None),
+            ("2011-05-09T19.5Z", Some(NotDate("2011-05-09T19.5Z"))),
+            ("2011-05-09T19:10.5Z", Some(NotDate("2011-05-09T19:10.5Z"))),
+            ("2011-05-09T19.55Z", None),
+            ("2011-05-09T19.55z", None),
+            ("2011-05-09T19:10.55Z", None),
+            ("2011-05-09T19.123456789Z", None),
+            (">=2011..2012", Some(NotDate("2011..2012"))),
+            (">2011..2012", Some(NotDate("2011..2012"))),
+            ("<2011..x", Some(NotDate("2011..x"))),
+            (">=x..2011", Some(NotDate("x..2011"))),
+            (">=1969..2011", Some(NotDate("1969..2011"))),
+            (">=..2011", Some(NotDate("..2011"))),
+            (">=2011..", None),
+            ("<=2011-05-09..2011-05-10", None),
+            (">=2011-05-09..x", Some(NotDate("2011-05-09..x"))),
+            (">=2011-05-09..\u{e9}", Some(NotDate("2011-05-09..\u{e9}"))),
+            (">=2011-05-09..xx", None),
+            (">=2011-05-09..2011", Some(NotDate("2011-05-09..2011"))),
+            (">=2011-05-09T10:00..2011", None),
+            (
+                ">=2011-05-09..xxxxxxx",
+                Some(NotDate("2011-05-09..xxxxxxx")),
+            ),
+            (">=2011-05-09..xxxxxxxxxx", None),
+            (
+                ">=2011-02-30..2011-05-09",
+                Some(NotDate("2011-02-30..2011-05-09")),
+            ),
+            ("2011-05-09xxx", Some(NotDate("2011-05-09xxx"))),
+            ("2011-05-09T20+01:00", Some(NotDate("2011-05-09T20+01:00"))),
+            ("2011-05-09T1900Z", Some(NotDate("2011-05-09T1900Z"))),
+            (
+                ">=2011-05-09T20+01:00",
+                Some(NotDate("2011-05-09T20+01:00")),
+            ),
+            (
+                "2011-05-09..2011-05-09T20+01:00",
+                Some(NotDate("2011-05-09T20+01:00")),
+            ),
+            ("2011-05-09T20+01:00..", None),
+            ("2011-05-10Tx", None),
+            ("2011-05-09..2011-05-10xxx", Some(NotDate("2011-05-10xxx"))),
+        ] {
+            // Given a created: value that is no usable date or range
+            let text = format!("created:{value}");
+
+            // When REST search parses it
+            let q = Query::parse_rest(&text);
+
+            // Then it gets the refusal that live searches of octocat/Hello-World gave, or
+            // finds nothing where they answered 200 with no result
+            assert_eq!(q.refusal, refusal, "{value}");
+            if refusal.is_none() {
+                assert_eq!(q.groups, [Node::Any(Vec::new())], "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_count_names_the_value_that_live_github_names() {
+        use Refusal::{NotNumeric, Reversed};
+        for (text, refusal) in [
+            ("comments:1..0", Reversed("1", "0")),
+            ("comments:05..2", Reversed("05", "2")),
+            ("reactions:3..-1", Reversed("3", "-1")),
+            ("comments:2.5..1", Reversed("2.5", "1")),
+            ("comments:0x10..1", Reversed("0x10", "1")),
+            ("comments:0b10..1", Reversed("0b10", "1")),
+            ("comments:0o20..1", Reversed("0o20", "1")),
+            ("comments:0d10..9", Reversed("0d10", "9")),
+            ("comments:09..8", Reversed("09", "8")),
+            ("comments:010.5..9", Reversed("010.5", "9")),
+            ("comments:0b10e1", NotNumeric("0b10e1")),
+            ("comments:0b10.1", NotNumeric("0b10.1")),
+            (
+                "comments:10000000000000000000..1",
+                Reversed("10000000000000000000", "1"),
+            ),
+            (
+                "comments:-5..-10000000000000000000",
+                Reversed("-5", "-10000000000000000000"),
+            ),
+            (
+                "comments:9007199254740993..9007199254740992",
+                Reversed("9007199254740993", "9007199254740992"),
+            ),
+            (
+                "comments:0x20000000000001..9007199254740992.0",
+                Reversed("0x20000000000001", "9007199254740992.0"),
+            ),
+            (
+                "comments:-9007199254740992.0..-9007199254740993",
+                Reversed("-9007199254740992.0", "-9007199254740993"),
+            ),
+            (
+                "comments:100000000000000000000000000000000000000000..99999999999999999999999999999999999999999",
+                Reversed(
+                    "100000000000000000000000000000000000000000",
+                    "99999999999999999999999999999999999999999",
+                ),
+            ),
+            ("comments:>2..1", NotNumeric("2..1")),
+            ("comments:>=1..x", NotNumeric("1..x")),
+            ("interactions:2..x", NotNumeric("x")),
+            ("comments:1.5..x", NotNumeric("x")),
+            ("comments:1..0..3", NotNumeric("1..0")),
+            ("comments:5..2..1", NotNumeric("5..2")),
+            ("comments:1....2", NotNumeric("1..")),
+            ("comments:x..1..2", NotNumeric("x..1")),
+            ("comments:1..2..x", NotNumeric("1..2")),
+            ("comments:..5", NotNumeric("..5")),
+            ("comments:5..", NotNumeric("5..")),
+            ("comments:1x", NotNumeric("1x")),
+            ("comments:1.2.3", NotNumeric("1.2.3")),
+            ("comments:1e", NotNumeric("1e")),
+            ("comments:e1", NotNumeric("e1")),
+            ("comments:-", NotNumeric("-")),
+            ("comments:--1", NotNumeric("--1")),
+            ("comments:NaN", NotNumeric("NaN")),
+            ("comments:Infinity", NotNumeric("Infinity")),
+            ("comments:inf", NotNumeric("inf")),
+            ("comments:0x", NotNumeric("0x")),
+            ("comments:1d", NotNumeric("1d")),
+        ] {
+            // When REST search parses a count that is out of order or no number
+            let q = Query::parse_rest(text);
+
+            // Then it gets the refusal that live searches gave
+            assert_eq!(q.refusal, Some(refusal), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_count_reads_as_a_ruby_number_as_github_validates_it() {
+        for (value, valid) in [
+            ("1.e5", true),
+            ("+.5", true),
+            ("-0x1", true),
+            ("0x1.8p1", true),
+            ("0x.", true),
+            ("00.5", true),
+            ("1e1_0", true),
+            ("0x1_f", true),
+            ("0X1F", true),
+            ("0b10", true),
+            ("0O20", true),
+            ("0d10", true),
+            ("0_10", true),
+            ("08", true),
+            ("0b_1", false),
+            ("0b12", false),
+            ("0o8", false),
+            ("0d", false),
+            ("0d1.5", false),
+            (".", false),
+            ("+", false),
+            ("1_", false),
+            ("_1", false),
+            ("1__0", false),
+            ("1._5", false),
+            ("0x_1", false),
+            ("0x-1", false),
+            ("0xp1", false),
+            ("0x1p", false),
+            ("1e5.5", false),
+            ("1e_1", false),
+            ("1e-_5", false),
+            ("1.5e", false),
+        ] {
+            // Given a count value that Ruby's Float() accepts or refuses
+            let text = format!("comments:{value}");
+
+            // When REST search parses it
+            let q = Query::parse_rest(&text);
+
+            // Then only a value that Float() refuses is no number
+            assert_eq!(q.refusal.is_none(), valid, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_count_that_the_search_index_cannot_read_finds_nothing_even_negated() {
+        for text in [
+            "comments:0x1",
+            "comments:0x.",
+            "comments:0b10",
+            "comments:1_0",
+            "comments:1.5_5",
+            "comments:1e19",
+            "comments:1e400",
+            "comments:10000000000000000000",
+            "comments:9223372036854775808",
+            "comments:<10000000000000000000",
+            "comments:0..10000000000000000000",
+            "comments:-9223372036854775809..0",
+            "-comments:>10000000000000000000",
+            "-comments:0x1",
+            "comments:0..2147483648",
+            "comments:0..2147483647.5",
+            "comments:-2147483648.5..5",
+            "comments:-9223372036854775808.5..0",
+            "reactions:0..2147483648",
+            "interactions:0x1.8p1",
+            "interactions:9223372036854775808",
+            "interactions:-9223372036854775809..0",
+            "interactions:1.0e-2147483647",
+            "interactions:1e-2147483648",
+            "interactions:0.0e-2147483647",
+            "interactions:1.0e-2147483646",
+            "interactions:1e-536870920",
+            "interactions:>=1.0e-2147483647",
+        ] {
+            // When REST search parses a number that GitHub accepts but its search index cannot
+            // read as a whole number
+            let q = Query::parse_rest(text);
+
+            // Then it finds nothing, as live searches gave
+            assert_eq!(q.refusal, None, "{text}");
+            assert_eq!(q.groups, [Node::Any(Vec::new())], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_count_finds_the_whole_counts_inside_its_value_as_live_github_does() {
+        for (value, found) in [
+            ("1", vec![1]),
+            ("1.0", vec![1]),
+            ("1e0", vec![1]),
+            ("1.", vec![1]),
+            ("01", vec![1]),
+            ("+5", vec![5]),
+            ("\" 1\"", vec![1]),
+            ("\"1 \"", vec![1]),
+            ("1.0000000000000000001", vec![1]),
+            ("1.5", vec![]),
+            (".5", vec![]),
+            ("1.5..3", vec![2, 3]),
+            ("1..1.5", vec![1]),
+            ("5e-1..2", vec![1, 2]),
+            (">1.5", vec![2, 3, 4, 5]),
+            (">=1.5", vec![2, 3, 4, 5]),
+            (">0.5", vec![1, 2, 3, 4, 5]),
+            ("<1.5", vec![0, 1]),
+            ("<=1.5", vec![0, 1]),
+            ("<-0.5", vec![]),
+            ("-0.5..0.5", vec![0]),
+            ("-2147483648..0", vec![0]),
+            ("0..2147483647", vec![0, 1, 2, 3, 4, 5]),
+            ("0x1.8p1", vec![3]),
+            ("0x1P+1", vec![2]),
+            ("0x1.0000000000000801p1", vec![]),
+            ("0x1.00000000000008p1", vec![2]),
+            ("0x1.00000000000018p1", vec![]),
+            ("0x1.00000000000008000001p0..1", vec![]),
+            ("0x1.000000000000081p-1100", vec![0]),
+            ("5.99999999999999999", vec![]),
+            ("010..9", vec![]),
+            ("1...2", vec![1, 2]),
+        ] {
+            // Given a comments: value in a decimal form or with spaces in its quotes
+            let text = format!("comments:{value}");
+
+            // When REST search parses it
+            let q = Query::parse_rest(&text);
+
+            // Then it finds the comment counts from 0 to 5 that a live search found
+            let [
+                Clause {
+                    negated: false,
+                    any,
+                },
+            ] = q.clauses.as_slice()
+            else {
+                panic!("{value}: {:?}", q.clauses);
+            };
+            let [Filter::Count(Count::Comments, bounds)] = any.as_slice() else {
+                panic!("{value}: {any:?}");
+            };
+            let admitted: Vec<i64> = (0..=5).filter(|&n| bounds.admits(n)).collect();
+            assert_eq!(admitted, found, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_long_count_reads_exactly_as_live_github_does() {
+        let ten = BigUint::from(10_u8).pow(1500);
+        let zeros = "0".repeat(300);
+        let tiny = format!("0x1{}p-1500", "0".repeat(150));
+        for (text, reversed) in [
+            (format!("comments:{ten}..0x{:x}", &ten - 1_u8), true),
+            (format!("comments:{ten}..0x{ten:x}"), false),
+            (format!("comments:0x1.{zeros}p0..0"), true),
+            (format!("comments:{tiny}..0"), true),
+            (format!("comments:{}..1.5", "9".repeat(2000)), true),
+            (format!("comments:{}", "9".repeat(1_000_000)), false),
+        ] {
+            // When REST search parses a count with a long end
+            let q = Query::parse_rest(&text);
+
+            // Then it refuses a range only when Ruby orders its ends the wrong way, as live
+            // searches answered
+            assert_eq!(
+                matches!(q.refusal, Some(Refusal::Reversed(..))),
+                reversed,
+                "{}",
+                &text[..40]
+            );
+        }
+
+        for (value, found) in [
+            (format!("0x1.{zeros}p1"), vec![2]),
+            (format!("0x{}p-1199", "f".repeat(300)), vec![2]),
+            (tiny, vec![]),
+        ] {
+            // Given a hex count whose mantissa or exponent is beyond a double
+            let text = format!("comments:{value}");
+            let q = Query::parse_rest(&text);
+
+            // Then it finds the comment counts that a live search found
+            let [Clause { any, .. }] = q.clauses.as_slice() else {
+                panic!("{:?}", q.clauses);
+            };
+            let [Filter::Count(Count::Comments, bounds)] = any.as_slice() else {
+                panic!("{any:?}");
+            };
+            let admitted: Vec<i64> = (0..=5).filter(|&n| bounds.admits(n)).collect();
+            assert_eq!(admitted, found, "{}", &value[..12]);
+        }
+    }
+
+    #[test]
+    fn an_interactions_end_reads_as_a_64_bit_whole_number_as_live_github_does() {
+        for (value, low, high) in [
+            ("0..9223372036854775807", 0, i64::MAX),
+            ("-9223372036854775808.5..0", i64::MIN, 0),
+            ("5.99999999999999999..6", 5, 6),
+            ("1e-1000", 0, 0),
+            ("1e-1000000", 0, 0),
+            ("0.0e-2147483646", 0, 0),
+        ] {
+            // Given an interactions: value at the edge of the 64-bit index field
+            let text = format!("interactions:{value}");
+
+            // When REST search parses it
+            let q = Query::parse_rest(&text);
+
+            // Then it keeps the ends that a live search kept
+            let [Clause { any, .. }] = q.clauses.as_slice() else {
+                panic!("{value}: {:?}", q.clauses);
+            };
+            let [Filter::Count(Count::Interactions, bounds)] = any.as_slice() else {
+                panic!("{value}: {any:?}");
+            };
+            assert_eq!(
+                (bounds.low, bounds.high),
+                (Some(low), Some(high)),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn date_range_ends_swap_when_the_first_sorts_after_the_second_as_live_github_does() {
+        let issue = Timestamp::parse("2011-05-09T19:10:00Z").ok();
+        for (ends, found) in [
+            ("T19:00..2011-05-09T19", false),
+            ("T19..2011-05-09T19:00", false),
+            ("T19..2011-05-09T19", true),
+            ("T19:10:00Z..2011-05-09T19:10:00.9Z", false),
+            ("T19:10:00.9Z..2011-05-09T19:10:00Z", false),
+            ("T19:10:00..2011-05-09T19:10:00.9", true),
+            ("T19:10:00.0Z..2011-05-09T19:10:00.9Z", true),
+            ("T19:10:00.9Z..2011-05-09T19:10:01Z", false),
+            ("T19:10:00.5..2011-05-09T19:09:59", true),
+            ("T20:00:00+01:00..2011-05-09T19:30:00Z", false),
+            ("T19:30:00Z..2011-05-09T20:00:00+01:00", false),
+            ("T19..2011-05-09", true),
+        ] {
+            // Given a range of two times of 2011-05-09
+            let value = format!("2011-05-09{ends}");
+
+            // When it is read
+            let Some(Bounds { low, high }) = date(&value) else {
+                panic!("{value}");
+            };
+
+            // Then it covers issue 1 of octocat/Hello-World exactly when the live search found it
+            assert_eq!(low <= issue && issue <= high, found, "{value}");
+        }
+        for (value, same) in [
+            ("2011-05-10..*", ">=2011-05-10"),
+            ("*..2011-05-10", "<=2011-05-10"),
+        ] {
+            // When an open end is a star
+            // Then the ends keep their order
+            assert_eq!(date(value), date(same), "{value}");
+        }
     }
 
     #[test]
@@ -545,15 +2577,134 @@ mod tests {
                 vec![Filter::Label(vec!["Docs"])]
             ]
         );
-        assert_eq!(q.terms, ["exact phrase", "color:v1"]);
+        assert_eq!(q.terms, ["Exact Phrase", "color:v1"]);
         assert!(q.scope.title && !q.scope.body);
         assert_eq!((q.sort, q.ascending), (SortKey::Created, true));
     }
 
     #[test]
+    fn parentheses_group_only_outside_quotes_and_unbalanced_ends() {
+        // Given a group of a word with balanced parentheses and a quoted label with some
+        let q = Query::parse(r#"(f(x) OR label:"needs (triage)") AND plain"#);
+
+        // Then both parts stay whole, AND is no word and makes the label before it required,
+        // and f(x) beside OR only ranks, as live must OR readme AND created found the 31 of
+        // readme created
+        assert_eq!(q.terms, ["plain"]);
+        assert_eq!(q.optional, ["f(x)"]);
+        assert_eq!(
+            q.filters(),
+            [(false, &Filter::Label(vec!["needs (triage)"]))]
+        );
+        assert_eq!(q.groups, []);
+    }
+
+    #[test]
+    fn deep_parentheses_and_long_not_chains_parse_without_deep_recursion() {
+        // Given 100000 pairs of parentheses around a word and a label, and 100000 NOT words
+        // before a word
+        let parens = format!("{}x label:x{}", "(".repeat(100_000), ")".repeat(100_000));
+        let nots = format!("{}x", "NOT ".repeat(100_000));
+
+        // When each is parsed
+        let grouped = Query::parse(&parens);
+        let negated = Query::parse(&nots);
+
+        // Then the parse ends with the word and the label filter, and NOT before NOT finds
+        // nothing, as live NOT NOT readme did
+        assert_eq!(grouped.terms, ["x"]);
+        assert_eq!(grouped.filters(), [(false, &Filter::Label(vec!["x"]))]);
+        assert!(negated.finds_nothing());
+    }
+
+    #[test]
+    fn not_before_a_qualifier_reads_as_a_dash() {
+        for qualifier in [
+            "is:open",
+            "is:draft",
+            "is:merged",
+            "type:pr",
+            "no:label",
+            "label:bug",
+            "comments:>1",
+        ] {
+            // Given a word and a qualifier that is an operand, after NOT and after a dash
+            let (not, dash) = (format!("x NOT {qualifier}"), format!("x -{qualifier}"));
+
+            // When each is parsed
+            let (not, dash) = (Query::parse(&not), Query::parse(&dash));
+
+            // Then both read the same, as GraphQL search reads NOT before a qualifier as a dash
+            assert_eq!(not, dash, "{qualifier}");
+        }
+    }
+
+    #[test]
+    fn a_qualifier_without_an_operand_leaves_not_and_or_to_the_next_word() {
+        for (text, same_as) in [
+            ("parser NOT in:xyz proposal", "parser NOT proposal in:xyz"),
+            (
+                "parser NOT in:title proposal",
+                "parser NOT proposal in:title",
+            ),
+            ("parser OR in:title proposal", "parser OR proposal in:title"),
+            ("parser in:title OR proposal", "parser OR proposal in:title"),
+            (
+                "parser NOT sort:created-asc proposal",
+                "parser NOT proposal sort:created-asc",
+            ),
+            ("parser OR -in:title proposal", "parser OR proposal"),
+            ("parser NOT -is:open proposal", "parser NOT proposal"),
+        ] {
+            // Given a text where NOT or OR stands next to a qualifier that applies to the whole
+            // search or is ignored
+            // When it is parsed
+            let (q, same) = (Query::parse(text), Query::parse(same_as));
+
+            // Then NOT and OR join the words around the qualifier, as live octocat/Hello-World
+            // searches found 905 items for both readme NOT in:xyz must and readme NOT must, and
+            // 925 for both must OR in:xyz readme and must OR readme
+            assert_eq!(q, same, "{text}");
+        }
+
+        // When NOT stands before in:title
+        let q = Query::parse("parser NOT in:title proposal");
+
+        // Then it leaves out proposal and the search reads only titles
+        assert_eq!(q.terms, ["parser"]);
+        assert_eq!(q.excluded, ["proposal"]);
+        assert!(q.scope.title && !q.scope.body && !q.scope.comments);
+    }
+
+    #[test]
+    fn rest_operators_need_a_word_on_each_side() {
+        // Given the words that live REST searches of octocat/Hello-World left after qualifiers
+        let cases: &[(&[&str], bool)] = &[
+            (&["must", "OR", "world"], true),
+            (&["NOT", "must"], true),
+            (&["must", "(OR", "world)"], true),
+            (&["must", "OR", "OR", "world"], false),
+            (&["OR", "must"], false),
+            (&["must", "OR"], false),
+            (&["must", "NOT"], false),
+            (&["must", "AND", "NOT", "readme"], true),
+            (&["NOT", "NOT", "readme"], false),
+            (&["readme", "NOT", "NOT", "created"], false),
+        ];
+
+        // Then only the searches that GitHub ran have their operators joined to words
+        for (words, joined) in cases {
+            assert_eq!(operators_join_words(words), *joined, "{words:?}");
+        }
+    }
+
+    #[test]
     fn ranges_read_as_github_documents_them() {
         // Given the range forms of the search syntax docs
-        let day = |d: &str| moment(d).map(|m| m.0);
+        let day = |d: &str| match moment(d) {
+            Some(Moment::Span(low, _)) => Some(low),
+            _ => None,
+        };
         let cases = [
             (">10", Some(11), None),
             (">=10", Some(10), None),
@@ -570,9 +2721,9 @@ mod tests {
         // When each is read as a count
         // Then the bounds are inclusive
         for (text, low, high) in cases {
-            assert_eq!(count(text), Some(Bounds { low, high }), "{text}");
+            assert_eq!(count(text, long_end), Some(Bounds { low, high }), "{text}");
         }
-        assert_eq!(count("many"), None);
+        assert_eq!(count("many", long_end), None);
 
         // When a date is read
         // Then a bare day covers the whole UTC day

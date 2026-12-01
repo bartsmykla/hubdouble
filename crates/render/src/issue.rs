@@ -97,7 +97,25 @@ pub struct IssuePullLinks {
     pub merged_at: Option<m::Timestamp>,
 }
 
-/// GitHub's `issue`; for a pull request it carries `pull_request` and `draft`.
+/// GitHub's `sub-issues-summary`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct SubIssuesSummary {
+    pub total: i64,
+    pub completed: i64,
+    pub percent_completed: i64,
+}
+
+/// GitHub's `issue-dependencies-summary`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct IssueDependenciesSummary {
+    pub blocked_by: i64,
+    pub total_blocked_by: i64,
+    pub blocking: i64,
+    pub total_blocking: i64,
+}
+
+/// GitHub's `issue`; for a pull request it carries `pull_request` and `draft`, and otherwise
+/// the sub-issue and dependency summaries and `pinned_comment`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Issue {
     pub id: i64,
@@ -130,9 +148,18 @@ pub struct Issue {
     pub draft: Option<bool>,
     pub closed_by: Option<SimpleUser>,
     pub author_association: &'static str,
+    pub issue_field_values: Vec<serde_json::Value>,
+    #[serde(rename = "type")]
+    pub issue_type: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_issues_summary: Option<SubIssuesSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_dependencies_summary: Option<IssueDependenciesSummary>,
     pub performed_via_github_app: Option<Integration>,
     pub timeline_url: String,
     pub reactions: ReactionRollup,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_comment: Option<serde_json::Value>,
 }
 
 impl Issue {
@@ -184,7 +211,12 @@ impl Issue {
             updated_at: i.updated_at,
             closed_by: None,
             author_association: "NONE",
+            issue_field_values: Vec::new(),
+            issue_type: None,
+            sub_issues_summary: i.pull.is_none().then(SubIssuesSummary::default),
+            issue_dependencies_summary: i.pull.is_none().then(IssueDependenciesSummary::default),
             performed_via_github_app: None,
+            pinned_comment: i.pull.is_none().then_some(serde_json::Value::Null),
         }
     }
 }

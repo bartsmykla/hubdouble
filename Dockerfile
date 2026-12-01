@@ -44,7 +44,11 @@ RUN --network=none --mount=type=cache,target=/src/target \
     && printf '\n%s\nRust 1.100.0 standard library (MIT OR Apache-2.0)\n\nUsed by:\n    the standard library of the static binary\n\n' \
     ================================================================================ \
     >> /licenses/THIRD-PARTY-NOTICES \
-    && cat notices/rust-std >> /licenses/THIRD-PARTY-NOTICES
+    && cat notices/rust-std >> /licenses/THIRD-PARTY-NOTICES \
+    && printf '\n%s\nApache Lucene KStem (Apache-2.0 AND BSD-style)\n\nUsed by:\n    hubdouble-api-search\n\n' \
+    ================================================================================ \
+    >> /licenses/THIRD-PARTY-NOTICES \
+    && cat notices/kstem >> /licenses/THIRD-PARTY-NOTICES
 
 FROM scratch
 COPY --from=build /hubdouble /hubdouble

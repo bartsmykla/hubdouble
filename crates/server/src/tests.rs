@@ -355,10 +355,13 @@ async fn every_api_answer_has_githubs_headers() {
     ] {
         assert_ne!(a.header("x-github-request-id"), "");
         assert_eq!(a.header("x-github-media-type"), "github.v3; format=json");
-        assert_eq!(a.header("x-ratelimit-limit"), "5000");
+        assert_eq!(a.header("x-ratelimit-limit"), "60");
         let remaining: u32 = a.header("x-ratelimit-remaining").parse().unwrap();
         assert!(remaining > 0);
-        assert_ne!(a.header("x-ratelimit-reset"), "");
+        assert_eq!(
+            a.header("x-ratelimit-reset"),
+            (Timestamp::SEED.unix() + 3600).to_string()
+        );
     }
 }
 

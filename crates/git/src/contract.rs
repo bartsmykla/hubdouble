@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -818,6 +819,13 @@ impl Git {
         self.odb(tx, repo).unique_commit(prefix)
     }
 
+    /// Whether a commit of `repo`'s network has an ID that starts with the lowercase hex digits
+    /// of `prefix`, of which at most 40 count.
+    #[must_use]
+    pub fn has_commit_prefix(&self, tx: &Tx, repo: i64, prefix: &str) -> bool {
+        self.odb(tx, repo).has_commit_prefix(prefix)
+    }
+
     /// Whether commit `ancestor` is in the history of commit `of`, itself included.
     ///
     /// # Errors
@@ -831,6 +839,41 @@ impl Git {
         of: ObjectId,
     ) -> Result<bool, GitError> {
         history::is_ancestor(&self.odb(tx, repo), ancestor, of)
+    }
+
+    /// Whether commit `from` is one of `targets` or has one of them in its history. The walk
+    /// reads no commit of a lower generation than the lowest target.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] for a missing commit on the walk.
+    pub fn reaches_any(
+        &self,
+        tx: &Tx,
+        repo: i64,
+        from: ObjectId,
+        targets: &HashSet<ObjectId>,
+    ) -> Result<bool, GitError> {
+        history::reaches_any(&self.odb(tx, repo), from, targets)
+    }
+
+    /// The merge base that [`Git::compare`] reports for `a` and `b`, without the commits and
+    /// files of a comparison. Tags peel to their commits.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] when a commit is missing.
+    pub fn merge_base(
+        &self,
+        tx: &Tx,
+        repo: i64,
+        a: ObjectId,
+        b: ObjectId,
+    ) -> Result<Option<ObjectId>, GitError> {
+        let odb = self.odb(tx, repo);
+        let (a, _) = odb.peel_commit(a)?;
+        let (b, _) = odb.peel_commit(b)?;
+        history::merge_base(&odb, a, b)
     }
 
     /// The history from `head`, newest first: by committer time like `git log`, or along first
@@ -1202,7 +1245,7 @@ impl Git {
             origin,
             Some(base_commit.tree),
             Some(head_commit.tree),
-            true,
+            merge::How::Write,
         )?;
         let tree = match tree {
             Some(t) => t,
@@ -1260,12 +1303,96 @@ impl Git {
             origin,
             Some(base_commit.tree),
             Some(head_commit.tree),
-            false,
+            merge::How::Check,
         ) {
             Ok(_) => Ok(true),
             Err(GitError::Conflict { .. }) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// The tree of the three-way merge of the commits `ours` and `theirs` from the commit
+    /// `origin`, written to the object store; `None` when the merge has a conflict. As in
+    /// every merge here, the mode and the blob of a regular file that both sides change come
+    /// from the side that changes each. Unlike [`Git::merge`], it also merges a text file
+    /// whose blob both sides change line by line as `git merge-file` does, where two
+    /// different changes that overlap or meet conflict. As in every merge here, an exact
+    /// rename on one side carries the other side's change of the file to the new path, the
+    /// same rename on both sides merges from the renamed file, and a rename meets a deletion,
+    /// another rename or a change of the file's type (a regular file, a symlink or a
+    /// submodule) as a conflict. When the other side adds a file at the new path, the merged
+    /// rename must give that same file, or the merge has a conflict, and two renames to one
+    /// new path must give the same file. As in git's merge-ort, when both sides held the same
+    /// file at the new path before the merge, the new path keeps the `ours` side's file: the
+    /// added file, or the renamed file with the other side's change. A change of the file's
+    /// type that also adds a file at the new path keeps the changed file at the old path and
+    /// merges the new path from the renamed file. A rename may take the place of files that
+    /// its side removed or renamed, unless the other side added a file there or changed one
+    /// that the rename's side did not rename. A file and a directory at one path merge apart,
+    /// so one side may put a file where both sides emptied a directory, or a directory where
+    /// both sides removed a file. As in git's default `merge.directoryRenames=conflict`, a
+    /// directory that one side empties and renames files out of counts as renamed to the
+    /// directory that gets most of them when the other side adds a file directly in it, or
+    /// in an emptied directory above it. A file that the other side adds in or below such a
+    /// directory is then a conflict, unless the other side renamed that destination in the
+    /// same way, and so is such a directory with no single destination.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] when a commit is missing.
+    pub fn merged_tree(
+        &self,
+        tx: &Tx,
+        repo: i64,
+        origin: ObjectId,
+        ours: ObjectId,
+        theirs: ObjectId,
+    ) -> Result<Option<ObjectId>, GitError> {
+        let odb = self.odb(tx, repo);
+        let [origin, ours, theirs] =
+            [origin, ours, theirs].map(|id| odb.peel_commit(id).map(|(_, c)| c.tree));
+        match merge::trees(
+            &odb,
+            Some(origin?),
+            Some(ours?),
+            Some(theirs?),
+            merge::How::WriteLines,
+        ) {
+            Ok(Some(tree)) => Ok(Some(tree)),
+            Ok(None) => tree::empty(&odb).map(Some),
+            Err(GitError::Conflict { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether each change from the commit `base` to the commit `head` is one that the diff
+    /// from the commit `origin` to `head` shows: every line that the first diff removes is an
+    /// `origin` line that the second removes, every line that it adds is one that the second
+    /// adds, a file that it adds or deletes is one that the second adds or deletes, and a
+    /// changed mode, binary file, symlink or submodule is the same change in both, also when
+    /// the first diff shows the file as an exact rename. A file that the first diff deletes
+    /// has the same mode in both. A file that the second diff shows as an exact rename
+    /// compares with the file that it renames, and a file that the second diff renames away
+    /// is the same exact rename in the first diff. Otherwise a file that `base` adds as an
+    /// exact rename compares with the file that it renames, and a file that the first diff
+    /// adds or deletes where `base` changed nothing is the same exact rename, or no rename,
+    /// in both diffs.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] when a commit is missing.
+    pub fn changes_within(
+        &self,
+        tx: &Tx,
+        repo: i64,
+        origin: ObjectId,
+        base: ObjectId,
+        head: ObjectId,
+    ) -> Result<bool, GitError> {
+        let odb = self.odb(tx, repo);
+        let [origin, base, head] =
+            [origin, base, head].map(|id| odb.peel_commit(id).map(|(_, c)| c.tree));
+        diff::within(&odb, origin?, base?, head?)
     }
 }
 

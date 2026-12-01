@@ -6,6 +6,7 @@ use hubdouble_model::{ApiError, Grant, Repo, Requirement, Scope};
 use hubdouble_store::{Deleted, Issues, Reviews, StoreBuilder, Tx, TxMut};
 
 mod association;
+mod base_push;
 mod change;
 mod events;
 mod graphql;
@@ -22,14 +23,15 @@ mod state;
 mod timeline;
 
 pub use association::association;
+pub use base_push::BasePush;
 pub use change::kept;
 pub use mentions::record_mentions;
 pub use merge_state::mergeable_state;
 pub use render::{hide_unreadable_repos, pull_request, pull_request_simple};
 pub use reopen::{reopen, reopened};
 pub use review_requests::{Reviewer, change_reviewers};
-pub use reviewing::{review_decision, review_submitted};
-pub use state::{sync_refs, unarchived};
+pub use reviewing::{merge_base_changed, review_decision, review_submitted};
+pub use state::{diff_base, sync_refs, unarchived};
 pub use timeline::{StateEvent, StateEvents, StateKind, referenced, review_dismissed, via_app};
 
 const fn repo_requirement(grants: &'static [Grant]) -> Requirement {

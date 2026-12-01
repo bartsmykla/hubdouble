@@ -231,6 +231,29 @@ fn a_panicking_update_rolls_back_every_table_and_keeps_no_outbox_entry() {
 }
 
 #[test]
+fn a_panic_while_a_batch_removal_reads_its_ids_keeps_every_row() {
+    // Given a seeded repository
+    let s = store();
+    seed(&s);
+    let before = seen(&s);
+
+    // When a batch removal reads the repository's ID and then panics on the next ID
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        s.update(|tx| -> Result<(), ApiError> {
+            let ids = [2, 0]
+                .into_iter()
+                .inspect(|&id| assert_ne!(id, 0, "unknown id"));
+            tx.table_mut::<Repos>().remove_all(ids);
+            Ok(())
+        })
+    }));
+
+    // Then the update rolls back and the repository is still there
+    assert!(result.is_err());
+    assert_eq!(seen(&s), before);
+}
+
+#[test]
 fn rollback_work_runs_latest_first_for_a_rolled_back_write_and_never_otherwise() {
     // Given work registered in a failed update, a panicking one, a committed one and a view,
     // and then a failed update that registers none

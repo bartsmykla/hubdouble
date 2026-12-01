@@ -487,6 +487,45 @@ async fn every_since_reads_free_text_as_ruby_time_parse_in_pacific_time() {
 }
 
 #[tokio::test]
+async fn a_review_or_review_comment_on_a_commit_outside_the_pull_request_is_refused() {
+    // Given a pull request from feature with its test merge computed
+    let (_server, client) = start().await;
+    let number = pull(&client).await;
+    let settled = client.settled_pull(&format!("{REPO}/pulls/{number}")).await;
+
+    // When a review comment names the test merge commit, where its line is in the diff, and a
+    // review names the base commit that feature grew from
+    let comment = client
+        .post(
+            &format!("{REPO}/pulls/{number}/comments"),
+            &json!({"body": "Line", "path": "src/feature.txt", "line": 1,
+                    "commit_id": settled["merge_commit_sha"]}),
+        )
+        .await;
+    let review = client
+        .post(
+            &format!("{REPO}/pulls/{number}/reviews"),
+            &json!({"event": "COMMENT", "body": "see", "commit_id": settled["base"]["sha"]}),
+        )
+        .await;
+
+    // Then GitHub answers 422 to both, as neither commit is part of the pull request, and names
+    // the end commit of the thread for the comment (Stack Overflow question 71431369, a comment
+    // on the github.sha of a pull_request run)
+    assert_eq!(comment.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let error = &comment.json()["errors"][0];
+    assert_eq!(
+        [&error["resource"], &error["code"], &error["field"]],
+        [
+            "PullRequestReviewComment",
+            "custom",
+            "pull_request_review_thread.end_commit_oid"
+        ]
+    );
+    assert_eq!(review.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
 async fn a_comment_list_keeps_the_since_fraction_and_the_issue_list_drops_it() {
     // Given an issue, its comment, a pull request and its review comment at 2026-11-18T17:16:26Z
     let (server, client) = start().await;

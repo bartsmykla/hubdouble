@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use hubdouble_api_gitdata::branch_rules::{
-    self, Before, MergeMethod, Via, diff_state, flag, parameter,
-};
+use hubdouble_api_gitdata::branch_rules::{self, Before, MergeMethod, Via, flag, parameter};
 use hubdouble_api_gitdata::codeowners;
 use hubdouble_auth::Actor;
 use hubdouble_git::{Git, ObjectId, RefChange};
@@ -90,6 +88,18 @@ pub(crate) fn forget_reviews(tx: &mut TxMut<'_>, reviews: &[i64]) {
     }
 }
 
+/// Records that the merge base of `issue` changed and brought new changes, so the approval of
+/// the last push needs an approval submitted after now. The last pusher stays the same.
+///
+/// # Errors
+///
+/// A store error.
+pub fn merge_base_changed(tx: &mut TxMut<'_>, issue: &Issue) -> Result<(), ApiError> {
+    let (pusher, _) = last_push(tx, issue);
+    let order = next_order(tx);
+    record_push(tx, issue.id, Some((pusher, order)))
+}
+
 fn last_push(tx: &Tx, issue: &Issue) -> (i64, u64) {
     tx.table::<LastPushes>()
         .get(issue.id)
@@ -108,12 +118,6 @@ fn base_repo<'t>(tx: &'t Tx, p: &Pull) -> Option<&'t Repo> {
     tx.table::<Repos>().get(p.base.repo_id?).map(AsRef::as_ref)
 }
 
-fn requires_last_push(rules: &[&Rule]) -> bool {
-    rules
-        .iter()
-        .any(|r| r.rule_type == "pull_request" && flag(r, "require_last_push_approval"))
-}
-
 pub(crate) fn counts_as_push(
     tx: &Tx,
     git: &Git,
@@ -123,16 +127,40 @@ pub(crate) fn counts_as_push(
     let (Some(p), Some(new)) = (issue.pull.as_ref(), change.new) else {
         return Ok(false);
     };
-    let Some(repo) = base_repo(tx, p) else {
-        return Ok(false);
+    let Some(old) = change.old else {
+        return Ok(true);
     };
-    let tracked = requires_last_push(&branch_rules::rules(tx, None, repo, &p.base.ref_name, true));
-    if tracked && let Some(old) = change.old {
-        let base: ObjectId = p.base.sha.parse()?;
-        let repo = issue.repo_id;
-        return Ok(diff_state(tx, git, repo, base, old)? != diff_state(tx, git, repo, base, new)?);
-    }
-    Ok(true)
+    let base = match crate::state::live_tip(git, tx, &p.base)? {
+        Some(tip) => tip,
+        None => p.base.sha.parse()?,
+    };
+    let repo = issue.repo_id;
+    let commit = |id| crate::state::commit_node(git, tx, repo, id).map(|c| c.commit);
+    let from = git.merge_base(tx, repo, base, old)?;
+    let to = git.merge_base(tx, repo, base, new)?;
+    let pushed = commit(new)?;
+    let kept = match (from, to) {
+        _ if from == to => commit(old)?.tree == pushed.tree,
+        (Some(from), Some(to)) => {
+            let merge_of_both = matches!(
+                pushed.parents[..],
+                [a, b] if (a, b) == (old, to) || (a, b) == (to, old)
+            );
+            let mut kept = false;
+            for sides in [[old, to], [to, old]] {
+                if merge_of_both && pushed.parents != sides {
+                    continue;
+                }
+                if git.merged_tree(tx, repo, from, sides[0], sides[1])? == Some(pushed.tree) {
+                    kept = true;
+                    break;
+                }
+            }
+            kept
+        }
+        _ => false,
+    };
+    Ok(!kept)
 }
 
 pub(crate) fn pushed(

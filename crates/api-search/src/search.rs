@@ -1,11 +1,10 @@
-use std::collections::HashSet;
-use std::sync::{Arc, LazyLock};
-
-use rust_stemmers::{Algorithm, Stemmer};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use hubdouble_api_orgs::TeamViewer;
 use hubdouble_auth::{Actor, Target, authorize};
-use hubdouble_git::{Git, ObjectId};
+use hubdouble_git::{Ancestry, Git, ObjectId};
 use hubdouble_gql::{Args, Conn, Ctx, ErrorType, GqlError, Obj, Resolved, connection};
 use hubdouble_model::{
     Account, Grant, Issue, IssueState, Pull, ReactionContent, ReactionSubjectKind, Repo,
@@ -15,8 +14,11 @@ use hubdouble_store::{
     Accounts, IssueComments, Issues, Labels, Reactions, Repos, ReviewComments, Reviews, Teams, Tx,
 };
 
+use crate::kstem::kstem;
+use crate::plain::plain_text;
 use crate::query::{
-    Clause, Count, Filter, Is, Missing, Person, Query, Review, SortKey, Status, When,
+    Clause, Count, Filter, Is, Missing, Node, Person, Query, Review, Scope as QueryScope, SortKey,
+    Status, When,
 };
 
 const fn read(grants: &'static [Grant]) -> Requirement {
@@ -31,6 +33,9 @@ const fn read(grants: &'static [Grant]) -> Requirement {
 const PULLS: Requirement = read(&[Grant::read("pull_requests")]);
 const ISSUES: Requirement = read(&[Grant::read("issues")]);
 const PULL_COMMITS: usize = 250;
+pub(crate) const PHRASE_SLOP: usize = 10;
+pub(crate) const TEXT_CHARS: usize = 256;
+pub(crate) const TOO_LONG: &str = "The search is longer than 256 characters.";
 
 pub(crate) fn search(cx: &Ctx<'_>, _: &Obj, args: &Args) -> Result<Resolved, GqlError> {
     let kind = args.get::<String>("type")?.unwrap_or_default();
@@ -41,7 +46,11 @@ pub(crate) fn search(cx: &Ctx<'_>, _: &Obj, args: &Args) -> Result<Resolved, Gql
         ));
     }
     let text = args.get::<String>("query")?.unwrap_or_default();
-    let found = run(cx.tx, cx.git, cx.actor, &Query::parse(&text));
+    let q = Query::parse(&text);
+    if q.text_chars > TEXT_CHARS {
+        return Err(GqlError::new(ErrorType::Unprocessable, TOO_LONG));
+    }
+    let found = run(cx.tx, cx.git, cx.actor, &q, usize::MAX);
     connection(
         "SearchResultItemConnection",
         &found,
@@ -74,7 +83,12 @@ struct Env<'a> {
     git: &'a Git,
     actor: &'a Actor,
     linked: Option<Linked>,
+    phrases: Phrases,
+    shas: Vec<&'a str>,
+    histories: RefCell<Histories>,
 }
+
+type Histories = HashMap<(i64, ObjectId), Ancestry>;
 
 #[derive(Default)]
 struct Linked {
@@ -83,20 +97,90 @@ struct Linked {
 }
 
 fn uses_links(q: &Query<'_>) -> bool {
-    q.clauses
+    q.filters()
         .iter()
-        .flat_map(|c| &c.any)
-        .any(|f| matches!(f, Filter::LinkedPull | Filter::LinkedIssue))
+        .any(|(_, f)| matches!(f, Filter::LinkedPull | Filter::LinkedIssue))
 }
 
-pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Issue>> {
+pub(crate) struct Targets {
+    pub(crate) listed: bool,
+    pub(crate) visible: bool,
+    pub(crate) readable: bool,
+}
+
+pub(crate) fn targets(tx: &Tx, actor: &Actor, q: &Query<'_>) -> Targets {
+    let mut repos: Vec<&str> = q.repos.clone();
+    let mut owners: Vec<&str> = q.owners.clone();
+    for (negated, f) in q.filters() {
+        match *f {
+            Filter::Repo(name) if !negated => repos.push(name),
+            Filter::Owner(login) if !negated => owners.push(login),
+            _ => {}
+        }
+    }
+    let searchable = |repo: &Arc<Repo>| {
+        authorize(tx, actor, &PULLS, Target::Repo(repo)).is_ok()
+            || authorize(tx, actor, &ISSUES, Target::Repo(repo)).is_ok()
+    };
+    let named = repos
+        .iter()
+        .filter_map(|full| named_repo(tx, full))
+        .any(&searchable);
+    let mut accounts: Vec<&Arc<Account>> = owners
+        .iter()
+        .filter_map(|login| lookup(tx, actor, login))
+        .collect();
+    accounts.sort_unstable_by_key(|a| a.id);
+    accounts.dedup_by_key(|a| a.id);
+    let owned = accounts
+        .iter()
+        .any(|a| tx.table::<Repos>().children(a.id).any(&searchable));
+    Targets {
+        listed: !(repos.is_empty() && owners.is_empty()),
+        visible: named || !accounts.is_empty(),
+        readable: named || owned,
+    }
+}
+
+/// Whether each person qualifier key, such as `author:` or `assignee:`, names at least one
+/// account that exists, with `@me` the signed-in account and `assignee:*` any assignee.
+pub(crate) fn people_known(tx: &Tx, actor: &Actor, q: &Query<'_>) -> bool {
+    let mut keys: Vec<(Person, bool)> = Vec::new();
+    for (_, f) in q.filters() {
+        if let Filter::Person(role, login) = *f {
+            let known =
+                (role, login) == (Person::Assignee, "*") || lookup(tx, actor, login).is_some();
+            match keys.iter_mut().find(|(seen, _)| *seen == role) {
+                Some((_, any)) => *any |= known,
+                None => keys.push((role, known)),
+            }
+        }
+    }
+    keys.iter().all(|(_, known)| *known)
+}
+
+/// The issues and pull requests that the query finds, read from at most `repo_limit` of the
+/// repositories in its scope that the actor can search, in the order of their IDs.
+pub(crate) fn run<'t>(
+    tx: &'t Tx,
+    git: &Git,
+    actor: &Actor,
+    q: &Query<'_>,
+    repo_limit: usize,
+) -> Vec<&'t Arc<Issue>> {
+    if q.finds_nothing() {
+        return Vec::new();
+    }
     let mut env = Env {
         tx,
         git,
         actor,
         linked: None,
+        phrases: Phrases::new(q.every_term()),
+        shas: query_shas(q),
+        histories: RefCell::default(),
     };
-    let repos = repos(tx, q);
+    let repos = repos(tx, actor, q);
     if uses_links(q) {
         let issues = tx.table::<Issues>();
         let readable = |id: i64, req: &Requirement| {
@@ -117,47 +201,100 @@ pub(crate) fn run<'t>(tx: &'t Tx, git: &Git, actor: &Actor, q: &Query<'_>) -> Ve
         env.linked = Some(linked);
     }
     let mut found = Vec::new();
-    for repo in repos {
+    let in_scope = |repo: &&Arc<Repo>| q.clauses.iter().all(|c| holds_for_repo(&env, c, repo));
+    let searchable = repos.into_iter().filter(in_scope).filter_map(|repo| {
         let pulls = authorize(tx, actor, &PULLS, Target::Repo(repo)).is_ok();
         let issues = authorize(tx, actor, &ISSUES, Target::Repo(repo)).is_ok();
-        if !(pulls || issues) {
-            continue;
-        }
-        found.extend(tx.table::<Issues>().in_repo(repo.id).filter(|i| {
-            (if i.pull.is_some() { pulls } else { issues }) && matches(&env, q, repo, i)
-        }));
+        (pulls || issues).then_some((repo, pulls, issues))
+    });
+    for (repo, pulls, issues) in searchable.take(repo_limit) {
+        found.extend(
+            tx.table::<Issues>()
+                .in_repo(repo.id)
+                .filter(|i| if i.pull.is_some() { pulls } else { issues })
+                .filter_map(|i| Some((i, matches(&env, q, repo, i)?))),
+        );
     }
+    let terms = q.wanted_terms();
     match q.sort {
-        SortKey::Created => found.sort_unstable_by_key(|i| (i.created_at, i.id)),
-        SortKey::Updated => found.sort_unstable_by_key(|i| (i.updated_at, i.id)),
-        SortKey::Comments => found.sort_by_cached_key(|i| (comments(tx, i), i.id)),
+        SortKey::BestMatch if !terms.is_empty() || !env.shas.is_empty() => {
+            let terms = Phrases::new(terms);
+            found.sort_by_cached_key(|&(i, hit)| {
+                (hit, title_matches(i, &terms), i.created_at, i.id)
+            });
+        }
+        SortKey::BestMatch | SortKey::Created => {
+            found.sort_unstable_by_key(|(i, _)| (i.created_at, i.id));
+        }
+        SortKey::Updated => found.sort_unstable_by_key(|(i, _)| (i.updated_at, i.id)),
+        SortKey::Comments => found.sort_by_cached_key(|(i, _)| (comments(tx, i), i.id)),
         SortKey::Reactions(content) => {
-            found.sort_by_cached_key(|i| (reactions(tx, i, content), i.id));
+            found.sort_by_cached_key(|(i, _)| (reactions(tx, i, content), i.id));
         }
         SortKey::Interactions => {
-            found.sort_by_cached_key(|i| (comments(tx, i) + reactions(tx, i, None), i.id));
+            found.sort_by_cached_key(|(i, _)| (comments(tx, i) + reactions(tx, i, None), i.id));
         }
     }
     if !q.ascending {
         found.reverse();
     }
-    found
+    found.into_iter().map(|(i, _)| i).collect()
 }
 
-fn repos<'t>(tx: &'t Tx, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
-    let accounts = tx.table::<Accounts>();
-    let table = tx.table::<Repos>();
-    let owners: Vec<i64> = q
-        .owners
-        .iter()
-        .filter_map(|login| accounts.by_login(login).map(|a| a.id))
+fn query_shas<'q>(q: &'q Query<'_>) -> Vec<&'q str> {
+    if !q.scope.commits {
+        return Vec::new();
+    }
+    let mut shas: Vec<&str> = q
+        .every_term()
+        .into_iter()
+        .chain(q.optional.iter().map(String::as_str))
+        .flat_map(|term| term.split(|c: char| !c.is_ascii_alphanumeric()))
+        .filter(|word| is_sha(word))
         .collect();
-    let mut repos: Vec<&Arc<Repo>> = if q.repos.is_empty() && q.owners.is_empty() {
+    shas.sort_unstable();
+    shas.dedup();
+    shas
+}
+
+fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
+    let table = tx.table::<Repos>();
+    let sorted = |mut ids: Vec<i64>| {
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let ids = |logins: &[&str]| {
+        sorted(
+            logins
+                .iter()
+                .filter_map(|login| lookup(tx, actor, login).map(|a| a.id))
+                .collect(),
+        )
+    };
+    let dropped_owners = ids(&q.dropped_owners);
+    let kept_owner = |id: &i64| dropped_owners.binary_search(id).is_err();
+    let owners: Vec<i64> = ids(&q.owners).into_iter().filter(kept_owner).collect();
+    let dropped = sorted(
+        q.dropped_repos
+            .iter()
+            .filter_map(|full| named_repo(tx, full).map(|r| r.id))
+            .collect(),
+    );
+    let named: Vec<&Arc<Repo>> = q
+        .repos
+        .iter()
+        .filter_map(|full| named_repo(tx, full))
+        .filter(|r| dropped.binary_search(&r.id).is_err() && kept_owner(&r.owner_id))
+        .collect();
+    let listed = !q.repos.is_empty() || !q.owners.is_empty();
+    let dropped_any = !q.dropped_repos.is_empty() || !q.dropped_owners.is_empty();
+    let widened = named.is_empty() && owners.is_empty() && dropped_any;
+    let mut repos: Vec<&Arc<Repo>> = if !listed || widened {
         table.iter().collect()
     } else {
-        q.repos
-            .iter()
-            .filter_map(|full| named_repo(tx, full))
+        named
+            .into_iter()
             .chain(owners.iter().flat_map(|id| table.children(*id)))
             .collect()
     };
@@ -177,34 +314,92 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
         && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> bool {
-    q.clauses.iter().all(|c| holds(env, c, repo, i)) && text(env.tx, env.git, q, i)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Hit {
+    Text,
+    Commit,
+}
+
+fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> Option<Hit> {
+    if !q.clauses.iter().all(|c| holds(env, c, repo, i)) {
+        return None;
+    }
+    let mut text = Text {
+        tx: env.tx,
+        git: env.git,
+        scope: q.scope,
+        issue: i,
+        phrases: &env.phrases,
+        histories: &env.histories,
+        unread: None,
+        commits: None,
+        found: Default::default(),
+        places: Vec::new(),
+    };
+    if text.in_commits(&env.shas) {
+        return Some(Hit::Commit);
+    }
+    (q.terms.iter().all(|t| text.has(t))
+        && !q.excluded.iter().any(|t| text.has(t))
+        && q.groups
+            .iter()
+            .all(|g| evaluate(env, g, repo, i, &mut text)))
+    .then_some(Hit::Text)
 }
 
 fn holds(env: &Env<'_>, clause: &Clause<'_>, repo: &Repo, i: &Issue) -> bool {
-    clause.any.iter().any(|f| filter(env, f, repo, i)) != clause.negated
+    clause
+        .any
+        .iter()
+        .any(|f| filter(env, f, repo, Some(i)) == Some(true))
+        != clause.negated
 }
 
-fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, i: &Issue) -> bool {
+fn holds_for_repo(env: &Env<'_>, clause: &Clause<'_>, repo: &Repo) -> bool {
+    clause
+        .any
+        .iter()
+        .try_fold(false, |any, f| Some(any | filter(env, f, repo, None)?))
+        .is_none_or(|any| any != clause.negated)
+}
+
+fn evaluate(env: &Env<'_>, node: &Node<'_>, repo: &Repo, i: &Issue, text: &mut Text<'_>) -> bool {
+    match node {
+        Node::Term { negated, term } => text.has(term) != *negated,
+        Node::Filter { negated, filter: f } => {
+            (filter(env, f, repo, Some(i)) == Some(true)) != *negated
+        }
+        Node::Any(nodes) => nodes.iter().any(|n| evaluate(env, n, repo, i, text)),
+        Node::OneField(words) => text.in_one_field(words),
+    }
+}
+
+fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, issue: Option<&Issue>) -> Option<bool> {
     let tx = env.tx;
-    let pull = i.pull.as_ref();
-    match f {
-        Filter::Repo(full) => named_repo(tx, full).is_some_and(|r| r.id == repo.id),
-        Filter::Owner(login) => account(env, login).is_some_and(|a| a.id == repo.owner_id),
-        Filter::Is(is) => is_state(*is, repo, i),
-        Filter::Head(h) => pull.is_some_and(|p| starts_with_ignore_case(&p.head.ref_name, h)),
-        Filter::Base(b) => pull.is_some_and(|p| starts_with_ignore_case(&p.base.ref_name, b)),
-        Filter::Person(person, login) => involves(env, *person, login, i),
-        Filter::Team(name) => {
+    let pull = issue.and_then(|i| i.pull.as_ref());
+    Some(match (f, issue) {
+        (Filter::Repo(full), _) => named_repo(tx, full).is_some_and(|r| r.id == repo.id),
+        (Filter::Owner(login), _) => account(env, login).is_some_and(|a| a.id == repo.owner_id),
+        (Filter::Is(is), _) => return is_state(*is, repo, issue),
+        (Filter::Language(name), _) => repo
+            .language
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case(name)),
+        (Filter::Archived(archived), _) => repo.archived == *archived,
+        (_, None) => return None,
+        (Filter::Head(h), _) => pull.is_some_and(|p| starts_with_ignore_case(&p.head.ref_name, h)),
+        (Filter::Base(b), _) => pull.is_some_and(|p| starts_with_ignore_case(&p.base.ref_name, b)),
+        (Filter::Person(person, login), Some(i)) => involves(env, *person, login, i),
+        (Filter::Team(name), Some(i)) => {
             team_id(env, name).is_some() && {
                 let handle = format!("@{name}");
                 texts(tx, i).any(|t| mentions(t, &handle))
             }
         }
-        Filter::TeamReviewRequested(name) => pull
+        (Filter::TeamReviewRequested(name), _) => pull
             .zip(team_id(env, name))
             .is_some_and(|(p, id)| p.requested_teams.contains(&id)),
-        Filter::Label(group) => {
+        (Filter::Label(group), Some(i)) => {
             let labels = tx.table::<Labels>();
             i.label_ids
                 .iter()
@@ -215,8 +410,8 @@ fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, i: &Issue) -> bool {
                         .any(|name| label.name.eq_ignore_ascii_case(name))
                 })
         }
-        Filter::Milestone | Filter::Project => false,
-        Filter::Status(status) => pull.is_some_and(|p| {
+        (Filter::Milestone | Filter::Project, _) => false,
+        (Filter::Status(status), Some(i)) => pull.is_some_and(|p| {
             use hubdouble_api_checks::RollupState as R;
             let state = hubdouble_api_checks::rollup_state(tx, i.repo_id, &p.head.sha);
             matches!(
@@ -226,75 +421,81 @@ fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, i: &Issue) -> bool {
                     | (Status::Failure, R::Failure | R::Error)
             )
         }),
-        Filter::Language(name) => repo
-            .language
-            .as_deref()
-            .is_some_and(|l| l.eq_ignore_ascii_case(name)),
-        Filter::Count(kind, bounds) => bounds.admits(match kind {
+        (Filter::Count(kind, bounds), Some(i)) => bounds.admits(match kind {
             Count::Comments => comments(tx, i),
             Count::Reactions => reactions(tx, i, None),
             Count::Interactions => comments(tx, i) + reactions(tx, i, None),
         }),
-        Filter::Date(when, bounds) => match when {
+        (Filter::Date(when, bounds), Some(i)) => match when {
             When::Created => Some(i.created_at),
             When::Updated => Some(i.updated_at),
             When::Closed => i.closed_at,
             When::Merged => pull.and_then(|p| p.merged_at),
         }
         .is_some_and(|t| bounds.admits(t)),
-        Filter::Draft(draft) => pull.is_some_and(|p| p.draft == *draft),
-        Filter::Archived(archived) => repo.archived == *archived,
-        Filter::Review(review) => pull.is_some_and(|p| reviewed(tx, *review, i, p)),
-        Filter::Missing(missing) => match missing {
+        (Filter::Draft(draft), _) => pull.is_some_and(|p| p.draft == *draft),
+        (Filter::Review(review), Some(i)) => pull.is_some_and(|p| reviewed(tx, *review, i, p)),
+        (Filter::Missing(missing), Some(i)) => match missing {
             Missing::Label => i.label_ids.is_empty(),
             Missing::Assignee => i.assignee_ids.is_empty(),
             Missing::Milestone | Missing::Project => true,
         },
-        Filter::LinkedPull => {
+        (Filter::LinkedPull, Some(i)) => {
             pull.is_none()
                 && env
                     .linked
                     .as_ref()
                     .is_some_and(|l| l.issues.contains(&i.id))
         }
-        Filter::LinkedIssue => {
+        (Filter::LinkedIssue, Some(i)) => {
             pull.is_some() && env.linked.as_ref().is_some_and(|l| l.pulls.contains(&i.id))
         }
-        Filter::NotPlanned(not_planned) => {
+        (Filter::Reason(StateReason::Completed), Some(i)) => {
             i.state == IssueState::Closed
-                && matches!(
+                && !matches!(
                     i.state_reason,
                     Some(StateReason::NotPlanned | StateReason::Duplicate)
-                ) == *not_planned
+                )
         }
-    }
+        (Filter::Reason(StateReason::Reopened), Some(i)) => {
+            i.state_reason == Some(StateReason::Reopened)
+        }
+        (Filter::Reason(reason), Some(i)) => {
+            i.state == IssueState::Closed && i.state_reason == Some(*reason)
+        }
+    })
 }
 
-fn is_state(is: Is, repo: &Repo, i: &Issue) -> bool {
-    let pull = i.pull.as_ref();
-    match is {
-        Is::Pull => pull.is_some(),
-        Is::Issue => pull.is_none(),
-        Is::Open => i.state == IssueState::Open,
-        Is::Closed => i.state == IssueState::Closed,
-        Is::Merged => pull.is_some_and(|p| p.merged_at.is_some()),
-        Is::Unmerged => pull.is_some_and(|p| p.merged_at.is_none()),
-        Is::Draft => pull.is_some_and(|p| p.draft),
-        Is::Locked => i.locked,
-        Is::Unlocked => !i.locked,
-        Is::Public => repo.visibility == Visibility::Public,
-        Is::Private => repo.visibility != Visibility::Public,
-        Is::Archived => repo.archived,
-        Is::Queued => false,
-    }
+fn is_state(is: Is, repo: &Repo, issue: Option<&Issue>) -> Option<bool> {
+    let pull = issue.and_then(|i| i.pull.as_ref());
+    Some(match (is, issue) {
+        (Is::Public, _) => repo.visibility == Visibility::Public,
+        (Is::Private, _) => repo.visibility != Visibility::Public,
+        (Is::Archived, _) => repo.archived,
+        (_, None) => return None,
+        (Is::Pull, _) => pull.is_some(),
+        (Is::Issue, _) => pull.is_none(),
+        (Is::Open, Some(i)) => i.state == IssueState::Open,
+        (Is::Closed, Some(i)) => i.state == IssueState::Closed,
+        (Is::Merged, _) => pull.is_some_and(|p| p.merged_at.is_some()),
+        (Is::Unmerged, _) => pull.is_some_and(|p| p.merged_at.is_none()),
+        (Is::Draft, _) => pull.is_some_and(|p| p.draft),
+        (Is::Locked, Some(i)) => i.locked,
+        (Is::Unlocked, Some(i)) => !i.locked,
+        (Is::Queued, _) => false,
+    })
 }
 
 fn account<'t>(env: &Env<'t>, login: &str) -> Option<&'t Arc<Account>> {
+    lookup(env.tx, env.actor, login)
+}
+
+fn lookup<'t>(tx: &'t Tx, actor: &Actor, login: &str) -> Option<&'t Arc<Account>> {
     if login.eq_ignore_ascii_case("@me") {
-        let me = env.actor.account()?;
-        return env.tx.table::<Accounts>().get(me.id);
+        let me = actor.account()?;
+        return tx.table::<Accounts>().get(me.id);
     }
-    let accounts = env.tx.table::<Accounts>();
+    let accounts = tx.table::<Accounts>();
     match login.strip_prefix("app/") {
         Some(slug) => accounts.by_login(&format!("{slug}[bot]")),
         None => accounts.by_login(login),
@@ -375,21 +576,35 @@ fn reviewed(tx: &Tx, review: Review, i: &Issue, p: &Pull) -> bool {
 }
 
 fn comments(tx: &Tx, i: &Issue) -> i64 {
-    let reviews = tx.table::<Reviews>();
     let n = tx.table::<IssueComments>().children(i.id).count()
-        + tx.table::<ReviewComments>()
-            .children(i.id)
-            .filter(|c| {
-                c.review_id
-                    .and_then(|id| reviews.get(id))
-                    .is_none_or(|r| r.state != ReviewState::Pending)
-            })
-            .count()
-        + reviews
+        + review_comments(tx, i).count()
+        + tx.table::<Reviews>()
             .children(i.id)
             .filter(|r| r.state != ReviewState::Pending && !r.body.is_empty())
             .count();
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+pub(crate) fn review_comments<'t>(
+    tx: &'t Tx,
+    i: &Issue,
+) -> impl Iterator<Item = (i64, &'t str)> + 't {
+    let reviews = tx.table::<Reviews>();
+    tx.table::<ReviewComments>()
+        .children(i.id)
+        .filter(move |c| {
+            c.review_id
+                .and_then(|id| reviews.get(id))
+                .is_none_or(|r| r.state != ReviewState::Pending)
+        })
+        .map(|c| (c.id, c.body.as_str()))
+}
+
+pub(crate) fn review_bodies<'t>(tx: &'t Tx, i: &Issue) -> impl Iterator<Item = &'t str> + 't {
+    tx.table::<Reviews>()
+        .children(i.id)
+        .filter(|r| r.state != ReviewState::Pending && !r.body.is_empty())
+        .map(|r| r.body.as_str())
 }
 
 fn reactions(tx: &Tx, i: &Issue, content: Option<ReactionContent>) -> i64 {
@@ -434,116 +649,424 @@ fn mentions(text: &str, handle: &str) -> bool {
     })
 }
 
-static ENGLISH: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::English));
-
-fn stem(word: &str) -> String {
-    ENGLISH.stem(word).into_owned()
-}
-
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect()
 }
 
-fn contains_phrase(haystack: &[(String, String)], phrase: &[String]) -> bool {
-    !phrase.is_empty()
-        && haystack.windows(phrase.len()).any(|window| {
-            window
-                .iter()
-                .zip(phrase)
-                .all(|((word, stemmed), want)| word == want || stemmed == want)
-        })
+fn title_matches(i: &Issue, terms: &Phrases) -> bool {
+    let mut found = vec![false; terms.list.len()];
+    terms.find_in(&analyzed(&i.title), &mut found, &mut Vec::new());
+    found.contains(&true)
 }
 
-fn is_sha(term: &str) -> bool {
-    (7..=40).contains(&term.len()) && term.bytes().all(|b| b.is_ascii_hexdigit())
+/// One phrase of a query. Its distinct words are its groups, and `words` holds for each
+/// group the index of its word among the distinct words of all phrases of the query.
+struct Phrase {
+    len: usize,
+    words: Vec<usize>,
+    runs: Vec<Vec<(usize, usize)>>,
+    slots: Vec<usize>,
 }
 
-fn pull_commits(git: &Git, tx: &Tx, i: &Issue, p: &Pull) -> Vec<String> {
-    let mut shas: Vec<String> = p
-        .merge_commit_sha
-        .iter()
-        .chain([&p.head.sha])
-        .cloned()
-        .collect();
-    let (Ok(head), Ok(base)) = (
-        p.head.sha.parse::<ObjectId>(),
-        p.base.sha.parse::<ObjectId>(),
-    ) else {
-        return shas;
-    };
-    if let Ok(log) = git.log(tx, i.repo_id, head, false, PULL_COMMITS) {
-        shas.extend(
-            log.into_iter()
-                .filter(|(id, _)| !git.is_ancestor(tx, i.repo_id, *id, base).unwrap_or(false))
-                .map(|(id, _)| id.to_string()),
-        );
-    }
-    shas
-}
-
-fn text(tx: &Tx, git: &Git, q: &Query<'_>, i: &Issue) -> bool {
-    if q.terms.is_empty() && q.excluded.is_empty() {
-        return true;
-    }
-    let mut fields: Vec<(String, String)> = Vec::new();
-    let mut add = |text: &str| {
-        fields.extend(words(text).into_iter().map(|w| {
-            let stemmed = stem(&w);
-            (w, stemmed)
-        }));
-    };
-    if q.scope.title {
-        add(&i.title);
-    }
-    if q.scope.body {
-        add(i.body.as_deref().unwrap_or_default());
-    }
-    if q.scope.comments {
-        for c in tx.table::<IssueComments>().children(i.id) {
-            add(&c.body);
+impl Phrase {
+    fn new(text: &str, distinct: &mut HashMap<String, usize>) -> Phrase {
+        let words = words(text);
+        let len = words.len();
+        let mut group: HashMap<usize, usize> = HashMap::new();
+        let mut ids: Vec<usize> = Vec::new();
+        let mut runs: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut slots: Vec<usize> = Vec::new();
+        for (i, word) in words.into_iter().enumerate() {
+            let next = distinct.len();
+            let w = *distinct.entry(word).or_insert(next);
+            let g = *group.entry(w).or_insert_with(|| {
+                ids.push(w);
+                runs.push(Vec::new());
+                slots.push(0);
+                runs.len() - 1
+            });
+            slots[g] += 1;
+            match runs[g].last_mut() {
+                Some((first, len)) if *first + *len == i => *len += 1,
+                _ => runs[g].push((i, 1)),
+            }
+        }
+        Phrase {
+            len,
+            words: ids,
+            runs,
+            slots,
         }
     }
-    let commits = match &i.pull {
-        Some(p) if q.terms.iter().any(|t| is_sha(t)) => pull_commits(git, tx, i, p),
-        _ => Vec::new(),
+
+    /// Whether each phrase word can take its own position `p`, with `p + len - slot` from
+    /// `start` to `start + 10`. The slots of one word take its positions in order, so the
+    /// earliest free position that fits each slot decides. `cursors` holds, for each run of
+    /// slots, the first position at or past the lowest place that the run can take. A call
+    /// moves them forward, so `start` must not go down between calls.
+    fn fits(
+        &self,
+        at: &[Vec<usize>],
+        order: &[usize],
+        start: usize,
+        cursors: &mut [Vec<usize>],
+    ) -> bool {
+        order.iter().all(|&g| {
+            let at = &at[self.words[g]];
+            let mut free = 0;
+            self.runs[g]
+                .iter()
+                .zip(&mut cursors[g])
+                .all(|(&(first, run), cursor)| {
+                    let low = (start + first).saturating_sub(self.len);
+                    while at.get(*cursor).is_some_and(|&p| p < low) {
+                        *cursor += 1;
+                    }
+                    let from = (*cursor).max(free);
+                    let Some(&last) = at.get(from + run - 1) else {
+                        return false;
+                    };
+                    free = from + run;
+                    last + self.len < start + first + run + PHRASE_SLOP
+                })
+        })
+    }
+
+    /// Whether a Lucene phrase query with GitHub's slop of 10 finds the phrase at the
+    /// positions `at`, which hold for each distinct query word the positions whose word or
+    /// `KStem` form is that word. A repeated phrase word takes a new position each time, and
+    /// the positions less their place in the phrase are at most 10 apart, in any order.
+    fn placed(&self, at: &[Vec<usize>]) -> bool {
+        if self
+            .words
+            .iter()
+            .zip(&self.slots)
+            .any(|(&w, &n)| at[w].len() < n)
+        {
+            return false;
+        }
+        let mut order: Vec<usize> = (0..self.words.len()).collect();
+        order.sort_by_key(|&g| at[self.words[g]].len());
+        let Some(&rarest) = order.first() else {
+            return false;
+        };
+        let first = self.runs[rarest][0].0;
+        let mut cursors: Vec<Vec<usize>> = self.runs.iter().map(|r| vec![0; r.len()]).collect();
+        let mut next = 0;
+        for &p in &at[self.words[rarest]] {
+            let top = p + self.len - first;
+            for start in next.max(top.saturating_sub(PHRASE_SLOP))..=top {
+                if self.fits(at, &order, start, &mut cursors) {
+                    return true;
+                }
+            }
+            next = top + 1;
+        }
+        false
+    }
+}
+
+/// The distinct phrases of a query and the distinct words of those phrases.
+struct Phrases {
+    ids: HashMap<String, usize>,
+    list: Vec<Phrase>,
+    words: HashMap<String, usize>,
+}
+
+impl Phrases {
+    fn new<'t>(terms: impl IntoIterator<Item = &'t str>) -> Phrases {
+        let mut phrases = Phrases {
+            ids: HashMap::new(),
+            list: Vec::new(),
+            words: HashMap::new(),
+        };
+        for term in terms {
+            if phrases.ids.contains_key(term) {
+                continue;
+            }
+            phrases.ids.insert(term.to_owned(), phrases.list.len());
+            let phrase = Phrase::new(term, &mut phrases.words);
+            phrases.list.push(phrase);
+        }
+        phrases
+    }
+
+    /// Marks in `found` each phrase that `field` holds, from one pass over its words that
+    /// keeps the positions of each distinct query word once. `at` is room for the positions
+    /// that the call clears and reuses.
+    fn find_in(&self, field: &[(String, String)], found: &mut [bool], at: &mut Vec<Vec<usize>>) {
+        at.resize_with(self.words.len(), Vec::new);
+        at.iter_mut().for_each(Vec::clear);
+        for (p, (word, stemmed)) in field.iter().enumerate() {
+            if let Some(&w) = self.words.get(word) {
+                at[w].push(p);
+            }
+            if stemmed != word
+                && let Some(&w) = self.words.get(stemmed)
+            {
+                at[w].push(p);
+            }
+        }
+        for (found, phrase) in found.iter_mut().zip(&self.list) {
+            *found = *found || phrase.placed(at);
+        }
+    }
+}
+
+pub(crate) fn is_sha(term: &str) -> bool {
+    (7..=40).contains(&term.len())
+        && term
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn pull_commits(
+    git: &Git,
+    tx: &Tx,
+    histories: &RefCell<Histories>,
+    i: &Issue,
+    p: &Pull,
+) -> Vec<String> {
+    let (Ok(head), Ok(base)) = (
+        p.head.sha.parse::<ObjectId>(),
+        hubdouble_api_pulls::diff_base(git, tx, i),
+    ) else {
+        return Vec::new();
     };
-    let found = |term: &String| {
-        contains_phrase(&fields, &words(term))
-            || (is_sha(term) && commits.iter().any(|sha| sha.starts_with(term.as_str())))
-    };
-    q.terms.iter().all(found) && !q.excluded.iter().any(found)
+    histories
+        .borrow_mut()
+        .entry((i.repo_id, base))
+        .or_insert_with(|| Ancestry::new(i.repo_id, base))
+        .newest_outside(tx, git, head, PULL_COMMITS)
+        .map_or_else(
+            |_| Vec::new(),
+            |commits| commits.iter().map(ObjectId::to_string).collect(),
+        )
+}
+
+fn sources<'t>(tx: &'t Tx, i: &'t Issue, scope: QueryScope) -> Sources<'t> {
+    let title = scope.title.then_some((Field::Title, i.title.as_str()));
+    let body = scope
+        .body
+        .then(|| (Field::Body, i.body.as_deref().unwrap_or_default()));
+    let comments = scope.comments.then(|| {
+        tx.table::<IssueComments>()
+            .children(i.id)
+            .map(|c| c.body.as_str())
+            .chain(review_comments(tx, i).map(|(_, body)| body))
+            .chain(review_bodies(tx, i))
+            .map(|body| (Field::Comments, body))
+    });
+    Box::new(
+        title
+            .into_iter()
+            .chain(body)
+            .chain(comments.into_iter().flatten()),
+    )
+}
+
+type Sources<'t> = Box<dyn Iterator<Item = (Field, &'t str)> + 't>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Title,
+    Body,
+    Comments,
+}
+
+fn field_words(field: Field, text: &str) -> Vec<(String, String)> {
+    if field == Field::Title {
+        analyzed(text)
+    } else {
+        analyzed(&plain_text(text).text)
+    }
+}
+
+fn analyzed(text: &str) -> Vec<(String, String)> {
+    words(text)
+        .into_iter()
+        .map(|w| {
+            let stemmed = kstem(&w);
+            (w, stemmed)
+        })
+        .collect()
+}
+
+struct Text<'a> {
+    tx: &'a Tx,
+    git: &'a Git,
+    scope: QueryScope,
+    issue: &'a Issue,
+    phrases: &'a Phrases,
+    histories: &'a RefCell<Histories>,
+    unread: Option<Sources<'a>>,
+    commits: Option<Vec<String>>,
+    found: [Vec<bool>; 3],
+    places: Vec<Vec<usize>>,
+}
+
+impl Text<'_> {
+    fn has(&mut self, term: &str) -> bool {
+        let Some(&id) = self.phrases.ids.get(term) else {
+            return false;
+        };
+        let holds = |found: &[bool]| found.get(id) == Some(&true);
+        self.found.iter().any(|found| holds(found)) || self.read_until(holds)
+    }
+
+    fn in_one_field(&mut self, words: &[String]) -> bool {
+        let phrases = self.phrases;
+        let ids: Vec<usize> = words
+            .iter()
+            .filter_map(|w| phrases.ids.get(w.as_str()).copied())
+            .collect();
+        if ids.len() < words.len() {
+            return false;
+        }
+        let holds = |found: &[bool]| ids.iter().all(|&id| found.get(id) == Some(&true));
+        self.found.iter().any(|found| holds(found)) || self.read_until(holds)
+    }
+
+    fn read_until(&mut self, holds: impl Fn(&[bool]) -> bool) -> bool {
+        let (tx, i, scope, phrases) = (self.tx, self.issue, self.scope, self.phrases);
+        let unread = self.unread.get_or_insert_with(|| sources(tx, i, scope));
+        for (field, text) in unread.by_ref() {
+            let found = &mut self.found[field as usize];
+            found.resize(phrases.list.len(), false);
+            phrases.find_in(&field_words(field, text), found, &mut self.places);
+            if holds(found) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn in_commits(&mut self, shas: &[&str]) -> bool {
+        let (git, tx, i, histories) = (self.git, self.tx, self.issue, self.histories);
+        let Some(p) = i.pull.as_ref() else {
+            return false;
+        };
+        let merged = p
+            .merge_commit_sha
+            .as_deref()
+            .filter(|_| p.merged_at.is_some());
+        shas.iter().any(|&sha| {
+            p.head.sha.starts_with(sha)
+                || merged.is_some_and(|merge| merge.starts_with(sha))
+                || (git.has_commit_prefix(tx, i.repo_id, sha)
+                    && self
+                        .commits
+                        .get_or_insert_with(|| pull_commits(git, tx, histories, i, p))
+                        .iter()
+                        .any(|commit| commit.starts_with(sha)))
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn found(haystack: &str, query: &str) -> bool {
+        let mut found = [false];
+        Phrases::new([query]).find_in(&analyzed(haystack), &mut found, &mut Vec::new());
+        found[0]
+    }
+
     #[test]
-    fn a_query_word_finds_its_inflections_but_not_its_stem() {
-        // Given the words of live atom/language-toml searches: `spec` found `specs` and not
-        // `specific`, `specs` did not find `spec`, and `fix` found `fixed` and `fixes`
-        let text = |t: &str| -> Vec<(String, String)> {
-            words(t)
-                .into_iter()
-                .map(|w| {
-                    let s = stem(&w);
-                    (w, s)
-                })
-                .collect()
-        };
-        let found = |haystack: &str, query: &str| contains_phrase(&text(haystack), &words(query));
+    fn one_pass_over_each_field_finds_every_phrase_only_inside_one_field() {
+        // Given five query phrases, and two fields that hold a and b only apart
+        let phrases = Phrases::new(["spec", "best practices", "a b", "specific", "practice best"]);
+        let fields = [analyzed("The specs of a"), analyzed("b and best practice")];
+
+        // When the fields are read in turn
+        let (mut found, mut places) = (vec![false; 5], Vec::new());
+        for field in &fields {
+            phrases.find_in(field, &mut found, &mut places);
+        }
+
+        // Then spec finds specs and practice best finds best practice by their KStem forms,
+        // best practices finds no practice, specific is not there, and a and b in two fields
+        // are no phrase, as live searches of these words show
+        assert_eq!(found, [true, false, false, false, true]);
+    }
+
+    #[test]
+    fn a_query_word_finds_the_words_whose_kstem_it_is() {
+        // Given the words of live atom/language-toml and octocat/Hello-World searches and their
+        // text matches: `spec` found `specs` and not `specific`, `specs` did not find `spec`,
+        // `fix` found `fixes` and not the title `fixed dates`, `practice` found `practices` and
+        // `practicing` and not `practising`, `practices` found only `practices`, `code` found
+        // `coders` and `coding` and not `codebase`, and `link` found `linked` and `linker` and
+        // not `links`
 
         // Then each finds what GitHub found
         assert!(found("add specs", "spec"));
         assert!(!found("a specific case", "spec"));
         assert!(!found("the spec file", "specs"));
-        assert!(found("Fixed dates", "fix"));
+        assert!(!found("fixed dates", "fix"));
         assert!(found("more fixes", "fix"));
+        assert!(found("best practices", "practice"));
+        assert!(found("practicing the flow", "practice"));
+        assert!(!found("practising the flow", "practice"));
+        assert!(!found("a practice run", "practices"));
+        assert!(!found("practicing the flow", "practices"));
+        assert!(found("for coders", "code"));
+        assert!(found("coding style", "code"));
+        assert!(!found("the codebase", "code"));
+        assert!(found("linked issue", "link"));
+        assert!(found("as linker script", "link"));
+        assert!(!found("links to the page", "link"));
         assert!(found("changed line endings by accident", "line endings"));
-        assert!(!found("line and endings", "line endings"));
+    }
+
+    #[test]
+    fn a_quoted_phrase_finds_its_words_within_a_slop_of_ten() {
+        // Given live octocat/Hello-World searches: "license follow" found the words 9 and 10
+        // positions from a phrase match and not 11, and "practices best" found "best
+        // practices" and "practices. Source: Best"
+        let apart = |gap: usize| format!("license {} follow", "x ".repeat(gap));
+
+        // Then the phrase holds up to a slop of 10, in either order
+        assert!(found(&apart(0), "license follow"));
+        assert!(found(&apart(10), "license follow"));
+        assert!(!found(&apart(11), "license follow"));
+        assert!(found("follow x x x x x x x x license", "license follow"));
+        assert!(!found("follow x x x x x x x x x license", "license follow"));
+        assert!(found("best practices", "practices best"));
+        assert!(found("control practices. Source: Best", "practices best"));
+        assert!(!found("the end", "the the"));
+        assert!(found("the end of the line", "the the"));
+    }
+
+    #[test]
+    fn a_repeated_phrase_word_takes_its_own_position_within_the_slop() {
+        // Given Lucene's sloppy phrase matcher, which gives each place of a repeated phrase
+        // word its own position and holds all the places within the slop at once
+        let middle = "one two three four five six seven eight nine ten eleven";
+        let phrase = format!("the {middle} the");
+
+        // Then two positions of a word do not fill two places 12 apart when each fits only
+        // the same place, and do when each fits its own place
+        assert!(found(&phrase, &phrase));
+        assert!(!found(&format!("the the {middle}"), &phrase));
+        assert!(!found(&format!("{middle} the the"), &phrase));
+        assert!(found(&format!("the {middle} x the"), &phrase));
+        assert!(found("the the the", "the the the"));
+        assert!(!found("the the x", "the the the"));
+        assert!(found("the x the x x the", "the the the"));
+    }
+
+    #[test]
+    fn one_token_fills_the_places_of_two_phrase_words_that_it_holds() {
+        // Given a token that holds one phrase word as written and another as its KStem form,
+        // and Lucene's sloppy phrase matcher, which keeps places apart only for the same term
+        // Then the token fills both places, and a repeated word still needs two tokens
+        assert!(found("practices", "practices practice"));
+        assert!(!found("practices", "practices practices"));
     }
 
     #[test]

@@ -37,7 +37,8 @@ pub(crate) static OPENAPI: LazyLock<OpenApi> = LazyLock::new(|| {
     OpenApi { doc, registry }
 });
 
-const GITHUB_NULLS: [&str; 10] = [
+const GITHUB_NULLS: [&str; 11] = [
+    "/schemas/issue-search-result-item/properties/body",
     "/schemas/pull-request/properties/head/properties/repo",
     "/schemas/pull-request-simple/properties/head/properties/repo",
     "/schemas/activity-pull-request-minimal/properties/head/properties/repo",
@@ -80,6 +81,19 @@ fn allow_github_nulls(mut components: Value) -> Value {
     components
 }
 
+fn counts(names: &[&str]) -> Value {
+    let properties: Map<String, Value> = names
+        .iter()
+        .map(|name| ((*name).to_owned(), json!({ "type": "integer" })))
+        .collect();
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": names,
+        "additionalProperties": false,
+    })
+}
+
 fn allow_newer_fields(mut schema: Value) -> Value {
     let newer = [
         ("user", "user_view_type", json!({ "type": "string" })),
@@ -94,6 +108,32 @@ fn allow_newer_fields(mut schema: Value) -> Value {
             "release-asset",
             "digest",
             json!({ "type": ["string", "null"] }),
+        ),
+        ("issue", "type", json!({ "type": ["object", "null"] })),
+        (
+            "issue",
+            "issue_field_values",
+            json!({ "type": "array", "items": { "type": "object" } }),
+        ),
+        (
+            "issue",
+            "sub_issues_summary",
+            counts(&["total", "completed", "percent_completed"]),
+        ),
+        (
+            "issue",
+            "issue_dependencies_summary",
+            counts(&[
+                "blocked_by",
+                "total_blocked_by",
+                "blocking",
+                "total_blocking",
+            ]),
+        ),
+        (
+            "issue",
+            "pinned_comment",
+            json!({ "oneOf": [{ "$ref": "#/definitions/issue-comment" }, { "type": "null" }] }),
         ),
         (
             "repository$transferred/properties/changes/properties/owner/properties/from",

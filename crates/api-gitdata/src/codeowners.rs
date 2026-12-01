@@ -39,28 +39,77 @@ pub fn lines(text: &str) -> impl Iterator<Item = Line<'_>> {
 }
 
 /// The rules of [`lines`] as byte ranges into `text`: the line number, the line as written and
-/// the pattern, without reading the owners.
+/// the pattern, with the [`reach`] of the pattern, without reading the owners.
 pub fn spans(
     text: &str,
-) -> impl Iterator<Item = (usize, std::ops::Range<usize>, std::ops::Range<usize>)> {
-    let mut start = 0;
-    text.split_inclusive('\n')
-        .enumerate()
-        .filter_map(move |(i, chunk)| {
+) -> impl Iterator<
+    Item = (
+        usize,
+        std::ops::Range<usize>,
+        std::ops::Range<usize>,
+        Reach<'_>,
+    ),
+> {
+    let bytes = text.as_bytes();
+    let mut ends = memchr::memchr_iter(b'\n', bytes);
+    let mut wild = memchr::memchr2_iter(b'*', b'?', bytes).peekable();
+    let mut doubled = memchr::memmem::find_iter(bytes, b"//").peekable();
+    let (mut start, mut number) = (0, 0);
+    std::iter::from_fn(move || {
+        while start < text.len() {
             let at = start;
-            start += chunk.len();
-            let raw = chunk
-                .strip_suffix('\n')
-                .map_or(chunk, |r| r.strip_suffix('\r').unwrap_or(r));
-            let (column, pattern) = tokens(raw).next()?;
+            let (end, newline) = ends.next().map_or((text.len(), false), |end| (end, true));
+            start = end + 1;
+            number += 1;
+            let line = text.get(at..end).unwrap_or_default();
+            let raw = if newline {
+                line.strip_suffix('\r').unwrap_or(line)
+            } else {
+                line
+            };
+            let Some(first) = raw.bytes().position(|b| b != b' ') else {
+                continue;
+            };
+            let rest = raw.get(first..).unwrap_or_default();
+            let len = memchr::memchr(b' ', rest.as_bytes()).unwrap_or(rest.len());
+            let pattern = rest.get(..len).unwrap_or_default();
             if pattern.starts_with('#')
                 || (pattern.starts_with(char::is_whitespace) && rule_of(raw).is_none())
             {
-                return None;
+                continue;
             }
-            let from = at + column - 1;
-            Some((i + 1, at..at + raw.len(), from..from + pattern.len()))
-        })
+            let from = at + first;
+            let reach =
+                if marked(&mut wild, from..from + len) || marked(&mut doubled, from..from + len) {
+                    reach(pattern)
+                } else {
+                    plain_reach(pattern)
+                };
+            return Some((number, at..at + raw.len(), from..from + len, reach));
+        }
+        None
+    })
+}
+
+fn marked(
+    found: &mut std::iter::Peekable<impl Iterator<Item = usize>>,
+    span: std::ops::Range<usize>,
+) -> bool {
+    while found.next_if(|&at| at < span.start).is_some() {}
+    found.peek().is_some_and(|&at| at < span.end)
+}
+
+fn plain_reach(pattern: &str) -> Reach<'_> {
+    let lead = pattern.starts_with('/');
+    let trail = pattern.len() > 1 && pattern.ends_with('/');
+    let p = &pattern[usize::from(lead)..pattern.len() - usize::from(trail)];
+    if p.is_empty() {
+        Reach::Any
+    } else if lead || p.contains('/') {
+        Reach::Root(p)
+    } else {
+        Reach::Name(p)
+    }
 }
 
 fn rule_of(raw: &str) -> Option<&str> {
@@ -122,11 +171,15 @@ pub fn covers(pattern: &str, path: &str) -> bool {
 
 /// The paths that a pattern can cover, for an index of rules: [`covers`] is true only when
 /// the path starts with the segments of [`Reach::Root`], the literal segments that lead the
-/// pattern, or for [`Reach::Name`] when one of its segments is the name.
+/// pattern, for [`Reach::Name`] when one of its segments is the name, for [`Reach::Ends`]
+/// when the path up to the end of one of its segments ends with the text, and for
+/// [`Reach::Holds`] when the path holds the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reach<'p> {
     Root(&'p str),
     Name(&'p str),
+    Ends(&'p str),
+    Holds(&'p str),
     Any,
 }
 
@@ -140,7 +193,7 @@ pub fn reach(pattern: &str) -> Reach<'_> {
         if p.as_bytes()[at] != b'/' || at == start {
             return start
                 .checked_sub(1)
-                .map_or(Reach::Any, |end| Reach::Root(&p[..end]));
+                .map_or_else(|| literal_reach(p), |end| Reach::Root(&p[..end]));
         }
         start = at + 1;
     }
@@ -151,6 +204,22 @@ pub fn reach(pattern: &str) -> Reach<'_> {
     } else {
         Reach::Name(p)
     }
+}
+
+fn literal_reach(p: &str) -> Reach<'_> {
+    let tail = unrooted(p.rsplit(['*', '?']).next().unwrap_or_default());
+    if !tail.is_empty() {
+        return Reach::Ends(tail);
+    }
+    p.split(['*', '?'])
+        .map(unrooted)
+        .max_by_key(|run| run.len())
+        .filter(|run| !run.is_empty())
+        .map_or(Reach::Any, Reach::Holds)
+}
+
+fn unrooted(run: &str) -> &str {
+    run.strip_prefix('/').unwrap_or(run)
 }
 
 /// The owners of `path`: those of the last rule whose pattern covers it. `None` when no rule
@@ -213,7 +282,10 @@ pub fn blob_at(
 /// A git error, also when `blob` is not a blob.
 pub fn text_of(tx: &Tx, git: &Git, repo: i64, blob: ObjectId) -> Result<String, ApiError> {
     match git.object(tx, repo, blob)?.data {
-        ObjectData::Blob(data) => Ok(String::from_utf8_lossy(&data).into_owned()),
+        ObjectData::Blob(data) => Ok(std::str::from_utf8(&data).map_or_else(
+            |_| String::from_utf8_lossy(&data).into_owned(),
+            str::to_owned,
+        )),
         _ => Err(GitError::WrongKind.into()),
     }
 }
@@ -392,7 +464,7 @@ mod tests {
         let text = "# owners\r\n*.js @a # web\r\n\r\n  /docs/  @b\n\t#x\nlogs @c";
         // When its spans are read
         let read: Vec<(usize, &str, &str)> = spans(text)
-            .map(|(n, raw, pattern)| (n, &text[raw], &text[pattern]))
+            .map(|(n, raw, pattern, _)| (n, &text[raw], &text[pattern]))
             .collect();
         // Then they are the rules of lines, by number, line and pattern
         let expected: Vec<(usize, &str, &str)> = lines(text)
@@ -428,6 +500,14 @@ mod tests {
             "logs",
             "docs/*/",
             "a*/",
+            "**/docs/*",
+            "*test*",
+            "a*b",
+            "x?/",
+            "*.d/",
+            "***/y",
+            "?",
+            "**/*",
         ];
         let paths = [
             "docs/sub/a.md",
@@ -446,18 +526,32 @@ mod tests {
             "x.js",
             "apps.js",
             "src/apps",
+            "unit_test_data/x",
+            "a/x/b",
+            "ab",
+            "x1/z",
+            "lib.d/f",
+            "z/y",
+            "y",
+            "q",
         ];
         // When each pattern meets each path
         for pattern in patterns {
             let reach = reach(pattern);
             for path in paths {
                 let segments: Vec<&str> = path.split('/').collect();
+                let mut ends = path
+                    .match_indices('/')
+                    .map(|(at, _)| at)
+                    .chain([path.len()]);
                 let admitted = match reach {
                     Reach::Root(prefix) => {
                         let literal: Vec<&str> = prefix.split('/').collect();
                         segments.starts_with(&literal)
                     }
                     Reach::Name(name) => segments.contains(&name),
+                    Reach::Ends(tail) => ends.any(|end| path[..end].ends_with(tail)),
+                    Reach::Holds(run) => path.contains(run),
                     Reach::Any => true,
                 };
                 // Then a covered path is in the reach of the pattern
@@ -467,13 +561,26 @@ mod tests {
                 );
             }
         }
+        assert!(covers("**/docs/*", "docs/a.md") && covers("**/logs", "logs"));
+        let text = patterns
+            .iter()
+            .chain(&["//a/b//", "a//b", "/a", "a/b", "/", "\ta", "x?/"])
+            .fold(String::new(), |text, p| text + p + " @o\n");
+        for (_, _, pattern, found) in spans(&text) {
+            assert_eq!(found, reach(&text[pattern.clone()]), "{}", &text[pattern]);
+        }
         assert_eq!(reach("/build/logs/"), Reach::Root("build/logs"));
         assert_eq!(reach("docs/*"), Reach::Root("docs"));
         assert_eq!(reach("/src/a*/b"), Reach::Root("src"));
         assert_eq!(reach("/src//docs/*"), Reach::Root("src"));
         assert_eq!(reach("apps/"), Reach::Name("apps"));
-        assert_eq!(reach("*.js"), Reach::Any);
-        assert_eq!(reach("/a?c/"), Reach::Any);
+        assert_eq!(reach("*.js"), Reach::Ends(".js"));
+        assert_eq!(reach("/a?c/"), Reach::Ends("c"));
+        assert_eq!(reach("**/logs"), Reach::Ends("logs"));
+        assert_eq!(reach("**/docs/*"), Reach::Holds("docs/"));
+        assert_eq!(reach("*test*"), Reach::Holds("test"));
+        assert_eq!(reach("*"), Reach::Any);
+        assert_eq!(reach("**/*"), Reach::Any);
     }
 
     #[test]

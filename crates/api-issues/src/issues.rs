@@ -381,6 +381,10 @@ struct NewIssue {
     labels: Option<Value>,
 }
 
+fn too_long_body() -> ApiError {
+    ApiError::body_too_long("Issue", "custom", "body", "body")
+}
+
 fn title_of(v: Option<&Value>) -> Result<Option<String>, ApiError> {
     match v {
         None | Some(Value::Null) => Ok(None),
@@ -398,6 +402,13 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     let title = title_of(input.title.as_ref())?
         .ok_or_else(|| invalid("Issue", "title", "missing_field"))?;
+    if input
+        .body
+        .as_deref()
+        .is_some_and(hubdouble_model::body_too_long)
+    {
+        return Err(too_long_body());
+    }
     let who = who(ctx, &repo)?;
     let mut logins = input.assignees;
     logins.extend(input.assignee);
@@ -487,6 +498,9 @@ impl Edit {
         let body = match input.get("body") {
             None => None,
             Some(Value::Null) => Some(None),
+            Some(Value::String(s)) if hubdouble_model::body_too_long(s) => {
+                return Err(too_long_body());
+            }
             Some(Value::String(s)) => Some(Some(s.clone())),
             Some(_) => return Err(invalid("Issue", "body", "invalid")),
         };

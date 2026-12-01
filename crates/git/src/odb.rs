@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use foldhash::fast::FixedState;
@@ -11,12 +12,14 @@ use crate::tree::check_tree_depth;
 
 const SHARDS: usize = 16;
 const MAX_PEEL: usize = 16;
+pub(crate) const MAX_ROOTS: usize = 64;
 
 #[derive(Clone)]
 struct StoredObject {
     data: ObjectData,
     tree_depth: usize,
     generation: u64,
+    roots: Option<Arc<[ObjectId]>>,
 }
 
 type Objects = HashMap<ObjectId, StoredObject, FixedState>;
@@ -81,22 +84,14 @@ impl Odb {
     }
 
     pub(crate) fn unique_commit(&self, prefix: &str) -> Option<ObjectId> {
-        let (mut low, mut high) = ([0; 20], [0; 20]);
-        for at in 0..40 {
-            let nibble = match prefix.as_bytes().get(at) {
-                Some(c @ b'0'..=b'9') => (c - b'0', c - b'0'),
-                Some(c @ b'a'..=b'f') => (c - b'a' + 10, c - b'a' + 10),
-                Some(_) => return None,
-                None => (0, 0xf),
-            };
-            let shift = if at % 2 == 0 { 4 } else { 0 };
-            low[at / 2] |= nibble.0 << shift;
-            high[at / 2] |= nibble.1 << shift;
-        }
         let commits = self.commits.read();
-        let mut found = commits.range(ObjectId(low)..=ObjectId(high));
+        let mut found = commits.range(prefixed(prefix)?);
         let id = *found.next()?;
         found.next().is_none().then_some(id)
+    }
+
+    pub(crate) fn has_commit_prefix(&self, prefix: &str) -> bool {
+        prefixed(prefix).is_some_and(|ids| self.commits.read().range(ids).next().is_some())
     }
 
     pub(crate) fn put(&self, data: ObjectData) -> Result<ObjectId, GitError> {
@@ -121,6 +116,10 @@ impl Odb {
             _ => 0,
         };
         let id = encode::hash(&data)?;
+        let roots = match &data {
+            ObjectData::Commit(c) => self.commit_roots(id, &c.parents),
+            _ => None,
+        };
         let mut commits = matches!(data, ObjectData::Commit(_)).then(|| self.commits.write());
         let mut shard = self.shard(id).write();
         let new = !shard.contains_key(&id);
@@ -131,6 +130,7 @@ impl Odb {
                     data,
                     tree_depth,
                     generation,
+                    roots,
                 },
             );
             if let Some(commits) = &mut commits {
@@ -151,6 +151,39 @@ impl Odb {
             .read()
             .get(&id)
             .map_or(u64::MAX, |object| object.generation)
+    }
+
+    pub(crate) fn roots(&self, id: ObjectId) -> Option<Arc<[ObjectId]>> {
+        self.shard(id)
+            .read()
+            .get(&id)
+            .and_then(|object| object.roots.clone())
+    }
+
+    fn commit_roots(&self, id: ObjectId, parents: &[ObjectId]) -> Option<Arc<[ObjectId]>> {
+        let Some((first, rest)) = parents.split_first() else {
+            return Some(Arc::from([id]));
+        };
+        let first = self.roots(*first)?;
+        let rest = rest
+            .iter()
+            .map(|p| self.roots(*p))
+            .collect::<Option<Vec<_>>>()?;
+        let mut union: BTreeSet<ObjectId> = first.iter().copied().collect();
+        let mut added = false;
+        for root in rest.iter().flat_map(|roots| roots.iter()) {
+            if union.insert(*root) {
+                added = true;
+                if union.len() > MAX_ROOTS {
+                    return None;
+                }
+            }
+        }
+        Some(if added {
+            union.into_iter().collect()
+        } else {
+            first
+        })
     }
 
     fn tree_depth(&self, id: ObjectId) -> Result<usize, GitError> {
@@ -198,4 +231,20 @@ impl Odb {
         }
         Err(GitError::WrongKind)
     }
+}
+
+fn prefixed(prefix: &str) -> Option<RangeInclusive<ObjectId>> {
+    let (mut low, mut high) = ([0; 20], [0; 20]);
+    for at in 0..40 {
+        let nibble = match prefix.as_bytes().get(at) {
+            Some(c @ b'0'..=b'9') => (c - b'0', c - b'0'),
+            Some(c @ b'a'..=b'f') => (c - b'a' + 10, c - b'a' + 10),
+            Some(_) => return None,
+            None => (0, 0xf),
+        };
+        let shift = if at % 2 == 0 { 4 } else { 0 };
+        low[at / 2] |= nibble.0 << shift;
+        high[at / 2] |= nibble.1 << shift;
+    }
+    Some(ObjectId(low)..=ObjectId(high))
 }

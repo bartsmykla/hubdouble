@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use imara_diff::{Algorithm, Diff, Hunk, InternedInput};
@@ -71,28 +71,53 @@ fn walk(
     Ok(())
 }
 
+const RENAME_CANDIDATES: usize = 100;
+
 pub(crate) fn renames(changes: &[Change]) -> HashMap<usize, usize> {
-    let mut removed: HashMap<(EntryMode, ObjectId), Vec<usize>> = HashMap::new();
+    type Unused<'a> = (BTreeSet<usize>, HashMap<&'a str, VecDeque<usize>>);
+    let mut removed: HashMap<(EntryMode, ObjectId), Unused<'_>> = HashMap::new();
     for (i, c) in changes.iter().enumerate() {
         if let (Some((mode, id)), None) = (c.old, c.new) {
-            removed.entry((kind(mode), id)).or_default().push(i);
+            let (unused, by_name) = removed.entry((kind(mode), id)).or_default();
+            unused.insert(i);
+            by_name.entry(basename(&c.path)).or_default().push_back(i);
         }
     }
     let mut renamed_from: HashMap<usize, usize> = HashMap::new();
     for (i, c) in changes.iter().enumerate() {
         if let (None, Some((mode, id))) = (c.old, c.new)
-            && let Some(candidates) = removed.get_mut(&(kind(mode), id))
-            && !candidates.is_empty()
+            && let Some((unused, by_name)) = removed.get_mut(&(kind(mode), id))
         {
-            let pick = candidates
-                .iter()
-                .position(|&r| basename(&changes[r].path) == basename(&c.path))
-                .unwrap_or(0);
-            let from = candidates.remove(pick);
-            renamed_from.insert(i, from);
+            let same_name = by_name.get_mut(basename(&c.path)).and_then(|queue| {
+                while let Some(&r) = queue.front() {
+                    if unused.contains(&r) {
+                        return Some(r);
+                    }
+                    queue.pop_front();
+                }
+                None
+            });
+            let checked = |r: &usize| unused.range(..*r).nth(RENAME_CANDIDATES - 1).is_none();
+            if let Some(from) = same_name
+                .filter(checked)
+                .or_else(|| unused.first().copied())
+            {
+                unused.remove(&from);
+                renamed_from.insert(i, from);
+            }
         }
     }
     renamed_from
+}
+
+fn partners<'c>(changes: &'c [Change], moves: &HashMap<usize, usize>) -> HashMap<&'c str, &'c str> {
+    moves
+        .iter()
+        .flat_map(|(&to, &from)| {
+            let (to, from) = (changes[to].path.as_str(), changes[from].path.as_str());
+            [(to, from), (from, to)]
+        })
+        .collect()
 }
 
 fn basename(path: &str) -> &str {
@@ -145,7 +170,7 @@ pub(crate) fn file_diffs(odb: &Odb, changes: &[Change]) -> Result<Vec<FileDiff>,
     Ok(out)
 }
 
-fn kind(mode: EntryMode) -> EntryMode {
+pub(crate) fn kind(mode: EntryMode) -> EntryMode {
     match mode {
         EntryMode::Executable => EntryMode::File,
         other => other,
@@ -226,10 +251,184 @@ fn line(out: &mut String, sign: char, text: &str) {
     }
 }
 
+pub(crate) fn merge_lines(origin: &str, ours: &str, theirs: &str) -> Option<String> {
+    let base = InternedInput::new(origin, ours);
+    let mut hunks = edits(&base);
+    hunks.extend(edits(&InternedInput::new(origin, theirs)));
+    hunks.sort_unstable();
+    hunks.dedup();
+    let line = |i: u32| base.interner[base.before[i as usize]];
+    let mut out = String::with_capacity(ours.len().max(theirs.len()));
+    let mut pos = 0;
+    let mut changed = false;
+    for (start, end, lines) in hunks {
+        if changed && start <= pos {
+            return None;
+        }
+        out.extend((pos..start).map(line));
+        out.push_str(&lines);
+        pos = end;
+        changed = true;
+    }
+    let len = u32::try_from(base.before.len()).unwrap_or(u32::MAX);
+    out.extend((pos..len).map(line));
+    Some(out)
+}
+
+fn edits(input: &InternedInput<&str>) -> Vec<(u32, u32, String)> {
+    Diff::compute(Algorithm::Histogram, input)
+        .hunks()
+        .map(|h| {
+            let lines = (h.after.start..h.after.end)
+                .map(|i| input.interner[input.after[i as usize]])
+                .collect();
+            (h.before.start, h.before.end, lines)
+        })
+        .collect()
+}
+
+pub(crate) fn within(
+    odb: &Odb,
+    origin: ObjectId,
+    base: ObjectId,
+    head: ObjectId,
+) -> Result<bool, GitError> {
+    let taken = tree_changes(odb, Some(origin), Some(base))?;
+    let renamed = renames(&taken);
+    let now = tree_changes(odb, Some(base), Some(head))?;
+    let taken_at = |path: &str| taken.binary_search_by(|t| t.path.as_str().cmp(path)).ok();
+    let at_origin = |c: &Change| taken_at(&c.path).map_or(c.old, |i| taken[i].old);
+    let shown = if now
+        .iter()
+        .any(|c| at_origin(c).is_some() != c.new.is_some())
+    {
+        tree_changes(odb, Some(origin), Some(head))?
+    } else {
+        Vec::new()
+    };
+    let (shown_moves, moves) = (renames(&shown), renames(&now));
+    let (was, is) = (partners(&shown, &shown_moves), partners(&now, &moves));
+    if now.iter().any(|c| {
+        c.old.is_some() != c.new.is_some()
+            && taken_at(&c.path).is_none()
+            && was.get(c.path.as_str()) != is.get(c.path.as_str())
+    }) {
+        return Ok(false);
+    }
+    let approved_from: HashMap<&str, Option<Leaf>> = shown_moves
+        .into_iter()
+        .map(|(to, from)| (shown[to].path.as_str(), shown[from].old))
+        .collect();
+    let origin_of = |i: usize| renamed.get(&i).map_or(taken[i].old, |&r| taken[r].old);
+    let mode = |side: Option<Leaf>| side.map(|(mode, _)| mode);
+    for (&to, &from) in &moves {
+        let (to, from) = (&now[to], &now[from]);
+        if let Some(i) = taken_at(&from.path)
+            && mode(from.old) != mode(to.new)
+            && mode(origin_of(i)) != mode(from.old)
+        {
+            return Ok(false);
+        }
+    }
+    let sources: std::collections::HashSet<usize> = moves.into_values().collect();
+    for (k, change) in now.iter().enumerate() {
+        let Some(i) = taken_at(&change.path) else {
+            continue;
+        };
+        let path = change.path.as_str();
+        if let Some(to) = was.get(path).filter(|_| !approved_from.contains_key(path)) {
+            if is.get(path) == Some(to) {
+                continue;
+            }
+            return Ok(false);
+        }
+        let from = approved_from
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| origin_of(i));
+        let deleted = change.new.is_none() && !sources.contains(&k);
+        if deleted && mode(from) != mode(change.old) {
+            return Ok(false);
+        }
+        if !leaf_within(odb, from, change.old, change.new)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn leaf_within(
+    odb: &Odb,
+    origin: Option<Leaf>,
+    base: Option<Leaf>,
+    head: Option<Leaf>,
+) -> Result<bool, GitError> {
+    if base.is_some() != head.is_some() && origin.is_some() != base.is_some() {
+        return Ok(false);
+    }
+    let mode = |side: Option<Leaf>| side.map(|(mode, _)| mode);
+    if base.is_some() && head.is_some() && mode(base) != mode(head) && mode(origin) != mode(base) {
+        return Ok(false);
+    }
+    let blob = |side: Option<Leaf>| side.map(|(_, id)| id);
+    if blob(base) == blob(head) || blob(base) == blob(origin) {
+        return Ok(true);
+    }
+    let regular = |side: Option<Leaf>| {
+        side.is_none_or(|(mode, _)| matches!(mode, EntryMode::File | EntryMode::Executable))
+    };
+    if ![origin, base, head].into_iter().all(regular) {
+        return Ok(false);
+    }
+    let (o, b, h) = (
+        content(odb, origin)?,
+        content(odb, base)?,
+        content(odb, head)?,
+    );
+    Ok(match (text(&o), text(&b), text(&h)) {
+        (Some(o), Some(b), Some(h)) => lines_within(o, b, h),
+        _ => false,
+    })
+}
+
+fn patch_diff(input: &InternedInput<&str>) -> Diff {
+    let mut diff = Diff::compute(Algorithm::Histogram, input);
+    diff.postprocess_lines(input);
+    diff
+}
+
+fn lines_within(origin: &str, base: &str, head: &str) -> bool {
+    let shown = InternedInput::new(origin, head);
+    let shown_diff = patch_diff(&shown);
+    let taken = InternedInput::new(origin, base);
+    let taken_diff = patch_diff(&taken);
+    let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
+    let mut origin_line = 0;
+    let kept: Vec<Option<u32>> = (0..count(taken.after.len()))
+        .map(|line| {
+            if taken_diff.is_added(line) {
+                return None;
+            }
+            while taken_diff.is_removed(origin_line) {
+                origin_line += 1;
+            }
+            origin_line += 1;
+            Some(origin_line - 1)
+        })
+        .collect();
+    let new = InternedInput::new(base, head);
+    let new_diff = patch_diff(&new);
+    let removed_as_shown = (0..count(new.before.len())).all(|line| {
+        !new_diff.is_removed(line) || kept[line as usize].is_some_and(|o| shown_diff.is_removed(o))
+    });
+    removed_as_shown
+        && (0..count(new.after.len()))
+            .all(|line| !new_diff.is_added(line) || shown_diff.is_added(line))
+}
+
 pub(crate) fn text_patch(a: &str, b: &str) -> (Option<String>, u64, u64) {
     let input = InternedInput::new(a, b);
-    let mut diff = Diff::compute(Algorithm::Histogram, &input);
-    diff.postprocess_lines(&input);
+    let diff = patch_diff(&input);
     let hunks: Vec<Hunk> = diff.hunks().collect();
     if hunks.is_empty() {
         return (None, 0, 0);

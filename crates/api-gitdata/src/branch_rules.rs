@@ -705,8 +705,9 @@ fn tree_of(tx: &Tx, git: &Git, repo: i64, id: ObjectId) -> Result<ObjectId, ApiE
     }
 }
 
-/// The state of a pull request's diff: the trees of the merge base and of the head. GitHub
-/// records it when a review approves, and a change of either tree makes the approval stale.
+/// The state of a pull request's diff: the tree the diff starts from (the merge base, or the
+/// base itself when the two share no history) and the tree of the head. GitHub records it
+/// when a review approves, and a change of either tree makes the approval stale.
 ///
 /// # Errors
 ///
@@ -717,12 +718,9 @@ pub fn diff_state(
     repo: i64,
     base: ObjectId,
     head: ObjectId,
-) -> Result<(Option<ObjectId>, ObjectId), ApiError> {
-    let merge_base = match git.compare(tx, repo, base, head)?.merge_base {
-        Some(id) => Some(tree_of(tx, git, repo, id)?),
-        None => None,
-    };
-    Ok((merge_base, tree_of(tx, git, repo, head)?))
+) -> Result<(ObjectId, ObjectId), ApiError> {
+    let from = git.merge_base(tx, repo, base, head)?.unwrap_or(base);
+    Ok((tree_of(tx, git, repo, from)?, tree_of(tx, git, repo, head)?))
 }
 
 pub(crate) struct Guard<'a> {

@@ -7,11 +7,12 @@ use foldhash::fast::FixedState;
 
 use hubdouble_api_gitdata::branch_rules::{self, CheckResults, MergeMethod, RequiredChecks, Via};
 use hubdouble_api_gitdata::codeowners::{self, Reach};
-use hubdouble_git::{Git, GitError, ObjectId};
+use hubdouble_git::{Ancestry, Git, GitError, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, Pull};
 use hubdouble_store::{Entity, Repos, Rows, Tx, TxMut};
 use sha2::{Digest as _, Sha256};
 
+use crate::BasePush;
 use crate::reviewing;
 
 pub(crate) type MergeStates = Rows<MergeFacts>;
@@ -132,14 +133,15 @@ pub fn mergeable_state(tx: &Tx, issue: &Issue) -> &'static str {
 }
 
 /// What a push that moves the base of many pull requests reads once for all of them: the
-/// CODEOWNERS blob of the last base tip, the rules of the last blob read, and each ancestry
-/// answer.
+/// CODEOWNERS blob of the last base tip, the rules of the last blob read, each ancestry
+/// answer, and the commits that a forward push adds.
 #[derive(Default)]
 pub(crate) struct PushMemo {
     at: Option<(i64, ObjectId)>,
     blob: Option<ObjectId>,
     rules: Option<(ObjectId, Arc<Rules>)>,
-    reaches: Vec<((i64, ObjectId, ObjectId), bool)>,
+    histories: HashMap<(i64, ObjectId), Ancestry>,
+    push: Option<BasePush>,
 }
 
 struct Rule {
@@ -151,11 +153,16 @@ struct Rule {
 
 const ROOT: u8 = 0;
 const NAME: u8 = 1;
+const ENDS: u8 = 2;
+const HOLDS: u8 = 3;
+const FRAGMENT: usize = 8;
 
 struct Rules {
     text: String,
     all: Vec<Rule>,
     first: HashMap<u64, usize, FixedState>,
+    ends: Vec<usize>,
+    holds: Vec<usize>,
     any: Vec<usize>,
 }
 
@@ -165,18 +172,20 @@ impl Rules {
         let mut all = Vec::with_capacity(lines);
         let mut first: HashMap<u64, usize, FixedState> =
             HashMap::with_capacity_and_hasher(lines, FixedState::default());
-        let mut any = Vec::new();
-        for (i, (number, raw, pattern)) in codeowners::spans(&text).enumerate() {
-            let key = match codeowners::reach(text.get(pattern.clone()).unwrap_or_default()) {
-                Reach::Root(prefix) => Some(prefix.split('/').fold(key_of(ROOT, ""), step)),
-                Reach::Name(name) => Some(key_of(NAME, name)),
-                Reach::Any => None,
-            };
-            let next = if let Some(key) = key {
-                first.insert(key, i)
-            } else {
-                any.push(i);
-                None
+        let (mut ends, mut holds, mut any, mut wild) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (i, (number, raw, pattern, reach)) in codeowners::spans(&text).enumerate() {
+            let next = match reach {
+                Reach::Root(prefix) => first.insert(key_of(ROOT, prefix.as_bytes()), i),
+                Reach::Name(name) => first.insert(key_of(NAME, name.as_bytes()), i),
+                Reach::Ends(_) | Reach::Holds(_) => {
+                    wild.push((i, pattern.clone(), reach));
+                    None
+                }
+                Reach::Any => {
+                    any.push(i);
+                    None
+                }
             };
             all.push(Rule {
                 number,
@@ -185,10 +194,47 @@ impl Rules {
                 next,
             });
         }
+        let mut counts: HashMap<u64, u32, FixedState> = HashMap::with_hasher(FixedState::default());
+        let (mut keys, mut options, mut chosen) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, pattern, reach) in wild {
+            candidates(text.get(pattern).unwrap_or_default(), reach, &mut keys);
+            let from = options.len();
+            for &(kind, bytes) in &keys {
+                let key = key_of(kind, bytes);
+                *counts.entry(key).or_default() += 1;
+                options.push((key, kind, bytes.len()));
+            }
+            chosen.push((i, from..options.len()));
+        }
+        for (i, range) in chosen {
+            let Some(&(key, kind, len)) = options
+                .get(range)
+                .unwrap_or_default()
+                .iter()
+                .min_by_key(|&&(key, kind, _)| (counts.get(&key), kind, key))
+            else {
+                any.push(i);
+                continue;
+            };
+            match kind {
+                ENDS => ends.push(len),
+                HOLDS => holds.push(len),
+                _ => {}
+            }
+            if let Some(rule) = all.get_mut(i) {
+                rule.next = first.insert(key, i);
+            }
+        }
+        for lengths in [&mut ends, &mut holds] {
+            lengths.sort_unstable();
+            lengths.dedup();
+        }
         Self {
             text,
             all,
             first,
+            ends,
+            holds,
             any,
         }
     }
@@ -198,21 +244,45 @@ impl Rules {
     }
 
     fn covering(&self, path: &str) -> Vec<usize> {
-        let mut found = self.any.clone();
-        let mut prefix = key_of(ROOT, "");
+        let bytes = path.as_bytes();
+        let mut keys = Vec::new();
+        let mut end = 0;
         for segment in path.split('/') {
-            prefix = step(prefix, segment);
-            self.chain(prefix, &mut found);
-            self.chain(key_of(NAME, segment), &mut found);
+            end += segment.len();
+            keys.push(key_of(ROOT, bytes.get(..end).unwrap_or_default()));
+            keys.push(key_of(NAME, segment.as_bytes()));
+            for &len in self.ends.iter().take_while(|&&len| len <= end) {
+                keys.push(key_of(ENDS, bytes.get(end - len..end).unwrap_or_default()));
+            }
+            end += 1;
+        }
+        for &len in self.holds.iter().take_while(|&&len| len <= bytes.len()) {
+            keys.extend(
+                (0..=bytes.len() - len)
+                    .filter_map(|from| bytes.get(from..from + len))
+                    .map(|run| key_of(HOLDS, run)),
+            );
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut found = self.any.clone();
+        for key in keys {
+            self.chain(key, &mut found);
         }
         found.sort_unstable();
         found.dedup();
+        let longest = path.split('/').map(str::len).max().unwrap_or_default();
         found.retain(|&i| {
             self.all.get(i).is_some_and(|rule| {
-                codeowners::covers(
-                    self.text.get(rule.pattern.clone()).unwrap_or_default(),
-                    path,
-                )
+                let pattern = self.text.get(rule.pattern.clone()).unwrap_or_default();
+                let room = if pattern.trim_end_matches('/').contains('/') {
+                    path.len()
+                } else {
+                    longest
+                };
+                literal_runs(pattern).map(str::len).sum::<usize>() <= room
+                    && literal_runs(pattern).all(|run| path.contains(run))
+                    && codeowners::covers(pattern, path)
             })
         });
         found
@@ -227,15 +297,59 @@ impl Rules {
     }
 }
 
-fn key_of(kind: u8, name: &str) -> u64 {
+fn candidates<'t>(pattern: &'t str, reach: Reach<'t>, out: &mut Vec<(u8, &'t [u8])>) {
+    out.clear();
+    match reach {
+        Reach::Ends(tail) => {
+            let tail = tail.as_bytes();
+            let fragment = tail.get(tail.len().saturating_sub(FRAGMENT)..);
+            out.push((ENDS, fragment.unwrap_or_default()));
+        }
+        Reach::Holds(_) => {}
+        Reach::Root(_) | Reach::Name(_) | Reach::Any => return,
+    }
+    let mut bounded = true;
+    for segment in pattern.split('/').filter(|&segment| segment != "**") {
+        if bounded && !segment.is_empty() && !segment.contains(['*', '?']) {
+            out.push((NAME, segment.as_bytes()));
+        }
+        bounded = !segment.ends_with("**");
+    }
+    for run in literal_runs(pattern).map(str::as_bytes) {
+        let len = run.len().min(FRAGMENT);
+        let last = run.get(run.len() - len..);
+        out.extend(
+            run.windows(len)
+                .step_by(FRAGMENT)
+                .chain(last)
+                .map(|window| (HOLDS, window)),
+        );
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
+fn literal_runs(pattern: &str) -> impl Iterator<Item = &str> {
+    pattern
+        .trim_end_matches('/')
+        .trim_start_matches('/')
+        .split(['*', '?'])
+        .map(|run| run.strip_prefix('/').unwrap_or(run))
+        .filter(|run| !run.is_empty())
+}
+
+fn key_of(kind: u8, name: &[u8]) -> u64 {
     FixedState::default().hash_one((kind, name))
 }
 
-fn step(prefix: u64, segment: &str) -> u64 {
-    FixedState::default().hash_one((prefix, segment))
-}
-
 impl PushMemo {
+    pub(crate) fn of(change: &RefChange) -> PushMemo {
+        PushMemo {
+            push: BasePush::of(change),
+            ..PushMemo::default()
+        }
+    }
+
     pub(crate) fn is_ancestor(
         &mut self,
         tx: &Tx,
@@ -243,13 +357,10 @@ impl PushMemo {
         repo: i64,
         (ancestor, of): (ObjectId, ObjectId),
     ) -> Result<bool, GitError> {
-        let key = (repo, ancestor, of);
-        if let Some(&(_, known)) = self.reaches.iter().find(|(k, _)| *k == key) {
-            return Ok(known);
-        }
-        let answer = git.is_ancestor(tx, repo, ancestor, of)?;
-        self.reaches.push((key, answer));
-        Ok(answer)
+        self.histories
+            .entry((repo, of))
+            .or_insert_with(|| Ancestry::new(repo, of))
+            .contains(tx, git, ancestor)
     }
 
     fn blob(
@@ -358,6 +469,16 @@ fn owners(
     if kept.at == Some(at) {
         return Ok(kept);
     }
+    if kept.read.is_some_and(|(read, _)| read == blob)
+        && let Some((before, push)) = kept.at.zip(memo.push.as_mut())
+        && push.moved(repo, before, at)
+        && push.keeps_merge_base(tx, git, at.1)?
+    {
+        return Ok(Owners {
+            at: Some(at),
+            ..kept
+        });
+    }
     let paths = match git.changed_paths(tx, repo, at.0, at.1) {
         Ok(paths) => paths,
         Err(GitError::NotFound) => Vec::new(),
@@ -439,5 +560,105 @@ fn open_state(
         "clean"
     } else {
         "unstable"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rule_index_finds_every_rule_whose_pattern_covers_a_path() {
+        // Given rules of each reach, also with wildcards first, a `**/` that can match no
+        // directory, names of more than one byte and literal parts longer than the fragment
+        // that the index keys them by, one of them cut inside a character, and wildcard rules
+        // that share the end of their text or a literal segment, also after a `**/` that joins
+        // its segment to the text before it, alone or followed by more `**/`
+        let patterns = [
+            "**/pay-service/",
+            "**/bill-service/",
+            "*/components/button/**",
+            "*/components/card/**",
+            "*payments-service",
+            "*billings-service",
+            "*xxxxxxxxxxxx*t1*",
+            "*xxxxxxxxxxxx*t2*",
+            "*a/**/b?",
+            "foo**/bar",
+            "foo**/**/bar",
+            "*migrations*",
+            "**/migrations",
+            "*ééééé",
+            "**/ééééé/*",
+            "*",
+            "*.js",
+            "**/docs/*",
+            "*test*",
+            "/a?c/",
+            "**/logs",
+            "src/apps/",
+            "apps",
+            "*.é",
+            "**/é/x",
+            "x?/",
+            "?*",
+            "a*b",
+            "**/area-1/",
+            "/",
+        ];
+        let text = patterns
+            .iter()
+            .fold(String::new(), |text, p| text + p + " @o\n");
+        let rules = Rules::of(text);
+        let paths = [
+            "src/apps/main.js",
+            "docs/a.md",
+            "x/docs/b/c.md",
+            "unit_test/x",
+            "abc/d",
+            "deep/logs",
+            "logs/x",
+            "é/x",
+            "a/é/x",
+            "file.é",
+            "x1/z",
+            "a/x/b",
+            "q",
+            "test",
+            "area-1/f",
+            "src/area-1/f.txt",
+            "src/area-10/f.txt",
+            "db/migrations/1.sql",
+            "migrations",
+            "x/aééééé",
+            "ééééé/y",
+            "ééééé",
+            "src/pay-service/f.txt",
+            "src/bill-service/f.txt",
+            "src/other-service/f.txt",
+            "ui/components/button/a.js",
+            "ui/components/card",
+            "ui/components/other/a.js",
+            "x/my-payments-service",
+            "x/billings-service/y",
+            "payments/x-service",
+            "dir/axxxxxxxxxxxxt1z",
+            "dir/xxxxxxxxxxxxxt2",
+            "dir/xxxxxxxxxxxxxt3",
+            "xa/b1",
+            "xa/c/b2",
+            "foobar",
+            "foo/x/bar",
+        ];
+        for path in paths {
+            // When the index finds the rules of a path
+            let found = rules.covering(path);
+
+            // Then they are the rules whose pattern covers it
+            let covered: Vec<usize> = (0..patterns.len())
+                .filter(|&i| codeowners::covers(patterns[i], path))
+                .collect();
+            assert_eq!(found, covered, "{path}");
+        }
     }
 }

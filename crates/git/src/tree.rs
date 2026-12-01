@@ -93,23 +93,34 @@ pub(crate) fn apply(
     base: Option<ObjectId>,
     changes: &[FileChange],
 ) -> Result<ObjectId, GitError> {
-    let mut root = match base {
-        Some(id) => load(odb, id)?,
-        None => BTreeMap::new(),
-    };
+    let mut edits = Vec::with_capacity(changes.len());
     for change in changes {
-        let (path, value) = match change {
+        edits.push(match change {
             FileChange::Write { path, data, mode } => {
                 if matches!(mode, EntryMode::Tree | EntryMode::Submodule) {
                     return Err(invalid("a file change cannot write a tree", path));
                 }
                 (
-                    path,
+                    path.as_str(),
                     Some((*mode, odb.put(ObjectData::Blob(data.clone()))?)),
                 )
             }
-            FileChange::Delete { path } => (path, None),
-        };
+            FileChange::Delete { path } => (path.as_str(), None),
+        });
+    }
+    edit(odb, base, &edits)
+}
+
+pub(crate) fn edit(
+    odb: &Odb,
+    base: Option<ObjectId>,
+    edits: &[(&str, Option<(EntryMode, ObjectId)>)],
+) -> Result<ObjectId, GitError> {
+    let mut root = match base {
+        Some(id) => load(odb, id)?,
+        None => BTreeMap::new(),
+    };
+    for &(path, value) in edits {
         let parts = split(path)?;
         let Some((last, dirs)) = parts.split_last() else {
             return Err(invalid("invalid path", path));
@@ -134,7 +145,7 @@ pub(crate) fn apply(
             Some((mode, id)) => {
                 if matches!(
                     dir.get(*last),
-                    Some(Slot::Dir(_) | Slot::Leaf(EntryMode::Tree, _))
+                    Some(slot @ (Slot::Dir(_) | Slot::Leaf(EntryMode::Tree, _))) if !hollow(slot)
                 ) {
                     return Err(invalid("the path is a directory", path));
                 }
@@ -150,6 +161,10 @@ pub(crate) fn apply(
         Some(id) => Ok(id),
         None => empty(odb),
     }
+}
+
+fn hollow(slot: &Slot) -> bool {
+    matches!(slot, Slot::Dir(d) if d.values().all(hollow))
 }
 
 fn write_dir(odb: &Odb, dir: BTreeMap<String, Slot>) -> Result<Option<ObjectId>, GitError> {

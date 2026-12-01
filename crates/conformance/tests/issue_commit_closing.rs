@@ -365,7 +365,7 @@ async fn a_merged_pull_request_body_closes_another_repositorys_issue_only_with_p
 }
 
 #[tokio::test]
-async fn a_commit_message_leaves_an_issue_of_an_archived_repository_open() {
+async fn a_commit_message_leaves_an_issue_of_an_archived_repository_open_and_unreferenced() {
     // Given an open issue in acme/private, which alice then archives
     let server = TestServer::builder()
         .fixture()
@@ -384,11 +384,17 @@ async fn a_commit_message_leaves_an_issue_of_an_archived_repository_open() {
     let fixes = commit(&server, base, &format!("Fixes acme/private#{cross}"));
     push(&server, MAIN, base, fixes);
 
-    // Then the issue stays open, as an archived repository is read-only
+    // Then the issue stays open and gets no referenced event, as an archived repository is
+    // read-only
     assert_eq!(
         checked(&alice.get(&cross_path).await, StatusCode::OK)["state"],
         "open"
     );
+    let events = checked(
+        &alice.get(&format!("{cross_path}/events")).await,
+        StatusCode::OK,
+    );
+    assert_eq!(events, json!([]));
 }
 
 #[tokio::test]

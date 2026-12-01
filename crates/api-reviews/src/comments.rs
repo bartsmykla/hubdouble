@@ -164,6 +164,7 @@ fn validate_body(body: &str) -> Result<(), ApiError> {
             "The body is required",
         ));
     }
+    crate::refuse_long_body("PullRequestReviewComment", body)?;
     Ok(())
 }
 
@@ -183,6 +184,7 @@ pub fn remove(tx: &mut TxMut<'_>, comment: &ReviewComment) {
         .any(|other| other.thread_id == comment.thread_id);
     if !has_comments {
         tx.table_mut::<ReviewThreads>().remove(comment.thread_id);
+        tx.table_mut::<anchors::Starts>().remove(comment.thread_id);
     }
 }
 

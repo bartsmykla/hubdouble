@@ -50,6 +50,48 @@ async fn get(client: &GoGithub, path: &str, op: &str) -> Value {
 }
 
 #[tokio::test]
+async fn a_pull_request_body_takes_at_most_65536_characters() {
+    // Given PR 1 seeded with a body of 65536 two-byte characters, and a body of one character
+    // more, which GitHub refuses with an `Issue` error of code `custom` on `body`, as client
+    // logs of a pull request create show
+    let at_limit = "é".repeat(65_536);
+    let over = format!("{at_limit}x");
+    let mut seed = seeded("main", false);
+    seed["body"] = json!(at_limit);
+    let server = fixture().entry(seed).start().await;
+    let alice = writer(&server);
+
+    // When alice opens and edits a pull request with the longer body, and an admin seeds one
+    let created = alice
+        .post(
+            PULLS,
+            &json!({"title": "Over", "head": "feature", "base": "develop", "body": over}),
+        )
+        .await;
+    let edited = alice
+        .call_json(Method::PATCH, NUM, &json!({"body": over}))
+        .await;
+    let mut over_seed = seeded("develop", false);
+    over_seed["body"] = json!(over);
+    let seeded_over = server
+        .admin(Method::POST, "pull_request", Some(&over_seed))
+        .await;
+
+    // Then each is refused and PR 1 keeps its body
+    for refused in [&created, &edited] {
+        let error = &checked("pulls", StatusCode::UNPROCESSABLE_ENTITY, refused)["errors"][0];
+        assert_eq!(
+            [&error["resource"], &error["code"], &error["field"]],
+            [&json!("Issue"), &json!("custom"), &json!("body")]
+        );
+    }
+    assert_eq!(seeded_over.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(get(&alice, NUM, "pulls/get").await["body"], json!(at_limit));
+    let all = get(&alice, &format!("{PULLS}?state=all"), "pulls/list").await;
+    assert_eq!(all.as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
 async fn only_the_author_or_a_writer_edits_a_pull_request() {
     // Given PR 1 by alice and PR 2 by carol, who has no role on acme/public
     let mut by_carol = seeded("develop", false);
@@ -518,6 +560,49 @@ async fn a_position_comment_without_a_side_skips_a_first_entry_without_the_posit
         created["diff_hunk"].as_str().unwrap().contains("+target"),
         "{created}"
     );
+}
+
+#[tokio::test]
+async fn a_review_comment_keeps_its_hunk_from_the_header_through_the_commented_row() {
+    // Given a pull request that changes lines 2 and 15 of a file of 20 numbered lines, so the
+    // patch of the file has two hunks
+    let server = fixture()
+        .register(hubdouble_api_gitdata::register)
+        .register(hubdouble_api_reviews::register)
+        .start()
+        .await;
+    let client = writer(&server);
+    let before: Vec<String> = (1..=20).map(|n| n.to_string()).collect();
+    let mut after = before.clone();
+    after[1] = "two".to_owned();
+    after[14] = "fifteen".to_owned();
+    let file = |rows: &[String]| json!([{"path": "f", "mode": "100644", "type": "blob", "content": rows.join("\n") + "\n"}]);
+    let head = pull_between(&client, &file(&before), &file(&after)).await;
+    // When line 16 is commented on, the comment gets a reply and the file is commented on
+    let comments = format!("{NUM}/comments");
+    let line = json!({"body": "here", "commit_id": head, "path": "f", "line": 16, "side": "RIGHT"});
+    let line = client.post(&comments, &line).await;
+    let line = checked("pulls/create-review-comment", StatusCode::CREATED, &line);
+    let reply = client
+        .post(
+            &format!("{comments}/{}/replies", line["id"]),
+            &json!({"body": "yes"}),
+        )
+        .await;
+    let file = json!({"body": "all", "commit_id": head, "path": "f", "subject_type": "file"});
+    let file = client.post(&comments, &file).await;
+    // Then the comment and its reply keep the second hunk from its header through line 16
+    // with no newline at the end, as GitHub's diff_hunk, and the file comment keeps none
+    let hunk = "@@ -12,7 +12,7 @@\n 12\n 13\n 14\n-15\n+fifteen\n 16";
+    assert_eq!(line["diff_hunk"], hunk);
+    let reply = checked(
+        "pulls/create-reply-for-review-comment",
+        StatusCode::CREATED,
+        &reply,
+    );
+    assert_eq!(reply["diff_hunk"], hunk);
+    let file = checked("pulls/create-review-comment", StatusCode::CREATED, &file);
+    assert_eq!(file["diff_hunk"], "");
 }
 
 #[tokio::test]

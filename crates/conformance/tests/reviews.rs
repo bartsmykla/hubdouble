@@ -163,6 +163,98 @@ async fn go_github_can_reply_through_the_review_comment_collection() {
 }
 
 #[tokio::test]
+async fn a_review_and_its_comments_take_bodies_of_at_most_65536_characters() {
+    // Given a body of 65536 two-byte characters and one of a character more, which GitHub
+    // refuses with a 422 for a review and its comments, as client logs of a review show
+    let server = fixture_server().await;
+    let client = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let api = Graphql::new(client.clone());
+    let at_limit = "é".repeat(65_536);
+    let over = format!("{at_limit}x");
+    let reviews = format!("{PULL}/reviews");
+    let comments = format!("{PULL}/comments");
+    let sha = head_sha(&server);
+    let on_line =
+        |body: &str| json!({"body": body, "path": "src/feature.txt", "line": 1, "commit_id": sha});
+
+    // When alice writes reviews, review comments and a thread with each body, and an admin
+    // seeds a review with the longer one
+    let root = rest!(
+        client,
+        POST,
+        comments,
+        "pulls/create-review-comment",
+        201,
+        on_line(&at_limit)
+    );
+    let id = field_id(&root, "id");
+    let mut refused = vec![
+        client.post(&comments, &on_line(&over)).await,
+        client
+            .post(&format!("{comments}/{id}/replies"), &json!({"body": over}))
+            .await,
+        client
+            .call_json(
+                Method::PATCH,
+                &format!("{COMMENTS}/{id}"),
+                &json!({"body": over}),
+            )
+            .await,
+        client.post(&reviews, &json!({"body": over})).await,
+        client
+            .post(&reviews, &json!({"comments": [on_line(&over)]}))
+            .await,
+    ];
+    let pending = rest!(
+        client,
+        POST,
+        reviews,
+        "pulls/create-review",
+        200,
+        json!({"body": at_limit})
+    );
+    let review = format!("{reviews}/{}", field_id(&pending, "id"));
+    refused.push(
+        client
+            .call_json(Method::PUT, &review, &json!({"body": over}))
+            .await,
+    );
+    refused.push(
+        client
+            .post(
+                &format!("{review}/events"),
+                &json!({"event": "COMMENT", "body": over}),
+            )
+            .await,
+    );
+    let thread = api
+        .query(
+            doc!("fileThread"),
+            &json!({"review": pending["node_id"], "path": "src/feature.txt", "body": over}),
+        )
+        .await
+        .json();
+    let seeded = server
+        .admin(
+            Method::POST,
+            "review",
+            Some(&json!({"repository": "acme/public", "pull_number": 1,
+                "author": fixture::BOB, "body": over})),
+        )
+        .await;
+
+    // Then the bodies at the limit stay and each longer one is refused
+    assert_eq!(root["body"], json!(at_limit));
+    assert_eq!(pending["body"], json!(at_limit));
+    for answer in &refused {
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert!(thread["data"]["addPullRequestReviewThread"].is_null());
+    assert_eq!(thread["errors"].as_array().map(Vec::len), Some(1));
+    assert_eq!(seeded.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
 async fn review_comments_replies_and_reactions_share_the_same_records() {
     let server = fixture_server().await;
     let client = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
@@ -593,6 +685,49 @@ async fn changes_to_the_head_ref_move_or_outdate_line_threads() {
     let threads = &data["repository"]["pullRequest"]["reviewThreads"]["nodes"];
     assert_eq!(threads[0]["isOutdated"], true);
     assert!(threads[0]["line"].is_null());
+}
+
+#[tokio::test]
+async fn a_thread_of_a_pending_review_after_a_force_push_goes_on_the_head() {
+    // Given alice's pending review on a second commit of the head, and a force push of the head
+    // back to its first commit
+    let server = fixture_server().await;
+    let client = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let api = Graphql::new(client.clone());
+    let first = head_sha(&server);
+    update_feature(&server, "insert\nfirst\nchanged\nlast\n");
+    let review = rest!(
+        client,
+        POST,
+        format!("{PULL}/reviews"),
+        "pulls/create-review",
+        200,
+        json!({})
+    );
+    reset_feature(&server, &first);
+
+    // When alice adds a thread on line 1 of src/feature.txt to that review, which names no
+    // commit, as AddPullRequestReviewThreadInput has no commit field
+    let add = "mutation($review: ID!) {addPullRequestReviewThread(input: {pullRequestReviewId: \
+               $review, path: \"src/feature.txt\", line: 1, body: \"Here\"}) {thread {id}}}";
+    graphql(&api, add, &json!({"review": review["node_id"]})).await;
+
+    // Then the thread is on line 1 of the head, the only commit of the pull request it can take
+    let comments = rest!(
+        client,
+        GET,
+        format!("{PULL}/comments"),
+        "pulls/list-review-comments",
+        200
+    );
+    assert_eq!(
+        [
+            &comments[0]["line"],
+            &comments[0]["commit_id"],
+            &comments[0]["original_commit_id"]
+        ],
+        [&json!(1), &json!(first), &json!(first)]
+    );
 }
 
 #[tokio::test]

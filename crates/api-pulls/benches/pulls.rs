@@ -1,14 +1,24 @@
-use std::{collections::BTreeMap, hint::black_box, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    hint::black_box,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
 use hubdouble_auth::Actor;
-use hubdouble_git::{FileChange, Git, GitBuilder, ReadJobs, Signature};
-use hubdouble_model::{Account, AccountKind, ManualClock, Repo, Timestamp, Visibility, node_id};
+use hubdouble_git::{
+    Commit, EntryMode, FileChange, Git, GitBuilder, ObjectData, ObjectId, ReadJobs, Signature,
+};
+use hubdouble_model::{
+    Account, AccountKind, Issue, IssueState, ManualClock, Pull, PullRef, Repo, Timestamp,
+    Visibility, node_id,
+};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, Repos, Store, StoreBuilder};
+use hubdouble_store::{Accounts, Issues, Repos, Store, StoreBuilder};
 
 fn account() -> Account {
     Account {
@@ -125,7 +135,7 @@ fn personal(user: Arc<Account>) -> Actor {
     }
 }
 
-fn bench(c: &mut Criterion) {
+fn world() -> (Store, Git, Registry) {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
     let mut rest = Registry::new();
@@ -136,8 +146,11 @@ fn bench(c: &mut Criterion) {
         gql: &mut hubdouble_gql::Registry::new(),
         admin: &mut Admin::new(),
     });
-    let git = git.build();
-    let store = builder.build();
+    (builder.build(), git.build(), rest)
+}
+
+fn bench(c: &mut Criterion) {
+    let (store, git, rest) = world();
     let clock = ManualClock::new(Timestamp::SEED);
     let (repo, account, urls) = seed_git(&store, &git);
     let actor = personal(account);
@@ -215,6 +228,311 @@ fn bench(c: &mut Criterion) {
             });
         });
     }
+    codeowners_base_push(
+        c,
+        "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_pulls_with_codeowners",
+        0,
+    );
+    codeowners_base_push(
+        c,
+        "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_pulls_with_codeowners_after_a_merge_of_65_root_commits",
+        64,
+    );
+    codeowners_changes(c);
+}
+
+fn codeowners_changes(c: &mut Criterion) {
+    let areas: String = (1..=1000).fold("* @owner\n".to_owned(), |text, n| {
+        text + &format!("**/area-{n}/ @owner\n")
+    });
+    let files: Vec<String> = (1..=50)
+        .map(|n| format!("src/area-{}/file.txt", n * 20))
+        .collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_10_pulls_of_50_files_with_1000_rules_that_start_with_a_wildcard",
+        &areas,
+        &files,
+        10,
+    );
+    let lengths: String = (1..=1000).fold("* @owner\n".to_owned(), |text, n| {
+        let run = "x".repeat(n);
+        text + &format!("{run}* @owner\n*{run} @owner\n")
+    });
+    let deep = format!("y{}/", "x".repeat(48)).repeat(20);
+    let files: Vec<String> = (1..=10).map(|n| format!("{deep}{n}.txt")).collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_10_files_of_1000_bytes_with_2000_rules_of_distinct_lengths",
+        &lengths,
+        &files,
+        1,
+    );
+    let shared: String = (1..=500).fold("* @owner\n".to_owned(), |text, n| {
+        text + &format!("**/team-{n}-service/ @owner\n*/components/widget-{n}/** @owner\n")
+    });
+    let files: Vec<String> = (1..=25)
+        .flat_map(|n| {
+            [
+                format!("src/team-{}-service/file.txt", n * 20),
+                format!("ui/components/widget-{}/file.txt", n * 20),
+            ]
+        })
+        .collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_10_pulls_of_50_files_with_1000_wildcard_rules_that_share_a_suffix_or_a_segment",
+        &shared,
+        &files,
+        10,
+    );
+    let long = "x".repeat(100);
+    let rules: String = (1..=1000).fold("* @owner\n".to_owned(), |text, n| {
+        text + &format!("*{long}t{n}* @owner\n")
+    });
+    let name = "x".repeat(255);
+    let files: Vec<String> = (1..=10).map(|n| format!("src/d{n}/{name}")).collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_10_files_with_1000_rules_that_share_a_long_literal",
+        &rules,
+        &files,
+        1,
+    );
+}
+
+fn codeowners_change_push(
+    c: &mut Criterion,
+    name: &str,
+    owners: &str,
+    paths: &[String],
+    pulls: i64,
+) {
+    let (store, git, _) = world();
+    seed_git(&store, &git);
+    let sig = Signature::seed();
+    let owners_file = |n: u64| FileChange::Write {
+        path: ".github/CODEOWNERS".into(),
+        mode: EntryMode::File,
+        data: format!("{owners}# {n}\n").into_bytes().into(),
+    };
+    let mut tip = store
+        .update_quiet(|tx| {
+            let main = git.resolve_ref(tx, 2, "refs/heads/main")?;
+            let owned = git.commit(
+                tx,
+                2,
+                1,
+                "main",
+                Some(main),
+                &[owners_file(0)],
+                "owners",
+                &sig,
+                &sig,
+                false,
+            )?;
+            git.update_ref(tx, 2, 1, "refs/heads/owners", None, Some(owned), false)?;
+            let files: Vec<FileChange> = paths
+                .iter()
+                .map(|path| FileChange::Write {
+                    path: path.as_str().into(),
+                    mode: EntryMode::File,
+                    data: b"change\n".to_vec().into(),
+                })
+                .collect();
+            let feature = git.resolve_ref(tx, 2, "refs/heads/feature")?;
+            let head = git.commit(
+                tx,
+                2,
+                1,
+                "feature",
+                Some(feature),
+                &files,
+                "wide",
+                &sig,
+                &sig,
+                false,
+            )?;
+            for number in 1..=pulls {
+                open_pull(tx, number, (owned, head));
+            }
+            Ok(owned)
+        })
+        .unwrap_or_else(|e| panic!("seed the code owners: {e:?}"));
+    let mut n = 0;
+    c.bench_function(name, |b| {
+        b.iter_custom(|iters| {
+            let mut spent = Duration::ZERO;
+            for _ in 0..iters {
+                n += 1;
+                let next = store
+                    .update_quiet(|tx| {
+                        Ok(git.commit(
+                            tx,
+                            2,
+                            1,
+                            "owners",
+                            Some(tip),
+                            &[owners_file(n)],
+                            "owners",
+                            &sig,
+                            &sig,
+                            false,
+                        )?)
+                    })
+                    .unwrap_or_else(|e| panic!("write the owners: {e:?}"));
+                let started = Instant::now();
+                store
+                    .update_quiet(|tx| {
+                        Ok(git.update_ref(
+                            tx,
+                            2,
+                            1,
+                            "refs/heads/main",
+                            Some(tip),
+                            Some(next),
+                            false,
+                        )?)
+                    })
+                    .unwrap_or_else(|e| panic!("push the owners: {e:?}"));
+                spent += started.elapsed();
+                tip = next;
+            }
+            spent
+        });
+    });
+}
+
+fn open_pull(tx: &mut hubdouble_store::TxMut<'_>, number: i64, (base, head): (ObjectId, ObjectId)) {
+    let side = |ref_name: &str, sha: ObjectId| PullRef {
+        repo_id: Some(2),
+        ref_name: ref_name.to_owned(),
+        sha: sha.to_string(),
+    };
+    let (id, pull_id) = (tx.next_id(), tx.next_id());
+    tx.table_mut::<Issues>()
+        .insert(Issue {
+            id,
+            node_id: node_id::entity(node_id::ISSUE, id),
+            repo_id: 2,
+            number,
+            title: "feature".to_owned(),
+            body: None,
+            user_id: 1,
+            state: IssueState::Open,
+            state_reason: None,
+            locked: false,
+            active_lock_reason: None,
+            label_ids: vec![],
+            assignee_ids: vec![],
+            closed_by: None,
+            created_at: Timestamp::SEED,
+            updated_at: Timestamp::SEED,
+            closed_at: None,
+            last_edited_at: None,
+            pull: Some(Pull {
+                id: pull_id,
+                node_id: node_id::entity(node_id::PULL_REQUEST, pull_id),
+                head: side("feature", head),
+                base: side("main", base),
+                draft: false,
+                merged_at: None,
+                merge_commit_sha: None,
+                merged_by: None,
+                mergeable: None,
+                rebaseable: None,
+                maintainer_can_modify: true,
+                requested_reviewers: vec![],
+                requested_teams: vec![],
+            }),
+        })
+        .unwrap_or_else(|e| panic!("open pull {number}: {e:?}"));
+}
+
+fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize) {
+    let (store, git, _) = world();
+    seed_git(&store, &git);
+    let sig = Signature::seed();
+    let commit_of = |tree: ObjectId, parents: Vec<ObjectId>, message: &str| Commit {
+        tree,
+        parents,
+        author: sig.clone(),
+        committer: sig.clone(),
+        message: message.to_owned(),
+        gpg_signature: None,
+    };
+    let step = |tree: ObjectId, parent: ObjectId| commit_of(tree, vec![parent], "step\n");
+    let (tree, mut tip) = store
+        .update_quiet(|tx| {
+            let owners = FileChange::Write {
+                path: ".github/CODEOWNERS".into(),
+                mode: EntryMode::File,
+                data: b"* @owner\n".to_vec().into(),
+            };
+            let main = git.resolve_ref(tx, 2, "refs/heads/main")?;
+            let owned = git.commit(
+                tx,
+                2,
+                1,
+                "main",
+                Some(main),
+                &[owners],
+                "owners",
+                &sig,
+                &sig,
+                false,
+            )?;
+            let ObjectData::Commit(commit) = git.object(tx, 2, owned)?.data else {
+                panic!("{owned} is not a commit");
+            };
+            let mut parents = vec![owned];
+            for n in 0..orphans {
+                let orphan = commit_of(commit.tree, Vec::new(), &format!("orphan {n}\n"));
+                parents.push(git.write_commit(tx, 2, &orphan)?);
+            }
+            let mut tip = if orphans == 0 {
+                owned
+            } else {
+                git.write_commit(tx, 2, &commit_of(commit.tree, parents, "merge\n"))?
+            };
+            for _ in 0..5000 {
+                tip = git.write_commit(tx, 2, &step(commit.tree, tip))?;
+            }
+            git.update_ref(tx, 2, 1, "refs/heads/main", Some(owned), Some(tip), false)?;
+            let head = git.resolve_ref(tx, 2, "refs/heads/feature")?;
+            for number in 1..=100 {
+                open_pull(tx, number, (tip, head));
+            }
+            Ok((commit.tree, tip))
+        })
+        .unwrap_or_else(|e| panic!("seed the base history: {e:?}"));
+    c.bench_function(name, |b| {
+        b.iter_custom(|iters| {
+            let mut spent = Duration::ZERO;
+            for _ in 0..iters {
+                let next = store
+                    .update_quiet(|tx| Ok(git.write_commit(tx, 2, &step(tree, tip))?))
+                    .unwrap_or_else(|e| panic!("write a step: {e:?}"));
+                let started = Instant::now();
+                store
+                    .update_quiet(|tx| {
+                        Ok(git.update_ref(
+                            tx,
+                            2,
+                            1,
+                            "refs/heads/main",
+                            Some(tip),
+                            Some(next),
+                            false,
+                        )?)
+                    })
+                    .unwrap_or_else(|e| panic!("push the step: {e:?}"));
+                spent += started.elapsed();
+                tip = next;
+            }
+            spent
+        });
+    });
 }
 
 criterion_group!(benches, bench);

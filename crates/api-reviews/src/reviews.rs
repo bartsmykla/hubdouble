@@ -7,7 +7,7 @@ use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Issues, ReviewComments, Reviews, TxMut};
 use serde::Deserialize;
 
-use crate::{READ, WRITE, anchors, comments, events, invalid, stale, view};
+use crate::{READ, WRITE, anchors, comments, events, invalid, refuse_long_body, stale, view};
 
 pub fn register(registry: &mut Registry) {
     for (id, grant, handler) in [
@@ -140,6 +140,7 @@ pub fn no_pending(tx: &hubdouble_store::Tx, issue: &Issue, sender: i64) -> Resul
 fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let issue = view::pull(ctx)?;
     let request: Create = ctx.body()?;
+    refuse_long_body("PullRequestReview", &request.body)?;
     if !request.body.is_empty() || !request.comments.is_empty() {
         comments::refuse_locked(ctx, &issue)?;
     }
@@ -196,6 +197,10 @@ fn submit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let issue = view::pull(ctx)?;
     let review = find(ctx, &issue)?;
     let request: Submit = ctx.body()?;
+    refuse_long_body(
+        "PullRequestReview",
+        request.body.as_deref().unwrap_or_default(),
+    )?;
     if request.body.as_deref().is_some_and(|b| !b.is_empty()) {
         comments::refuse_locked(ctx, &issue)?;
     }
@@ -329,6 +334,7 @@ fn edit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::forbidden("Only the review author can edit it"));
     }
     let Body { body } = ctx.body()?;
+    refuse_long_body("PullRequestReview", &body)?;
     if body == review.body {
         return Reply::json(&view::rest_view(ctx)?.review(&review, issue.number));
     }

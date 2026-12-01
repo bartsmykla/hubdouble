@@ -32,6 +32,9 @@ pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<stale::Baselines>()
         .on_delete(stale::forget);
+    r.store
+        .register_table::<anchors::Starts>()
+        .on_delete(anchors::forget);
     r.git.on_ref_update(anchors::ref_changed);
     r.git.on_ref_update(stale::ref_changed);
     seed::register(r.admin);
@@ -45,4 +48,15 @@ fn invalid(resource: &str, field: &str, message: &str) -> ApiError {
         message: None,
         value: None,
     })
+}
+
+fn refuse_long_body(resource: &str, body: &str) -> Result<(), ApiError> {
+    if hubdouble_model::body_too_long(body) {
+        return Err(invalid(
+            resource,
+            "body",
+            &hubdouble_model::body_too_long_message("Body"),
+        ));
+    }
+    Ok(())
 }

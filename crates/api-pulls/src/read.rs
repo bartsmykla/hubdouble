@@ -29,11 +29,15 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn text(ctx: &Ctx<'_>, issue: &Issue) -> Option<Result<Reply, ApiError>> {
     hubdouble_api_gitdata::text_reply(ctx, issue.repo_id, || {
         let pull = state::pull(issue)?;
-        let side = |sha: &str| sha.parse::<ObjectId>().map_err(|_| ApiError::not_found());
-        let (base, head) = (side(&pull.base.sha)?, side(&pull.head.sha)?);
+        let head = pull
+            .head
+            .sha
+            .parse::<ObjectId>()
+            .map_err(|_| ApiError::not_found())?;
+        let base = state::diff_base(ctx.git(), ctx.tx(), issue)?;
         let cmp = ctx.git().compare(ctx.tx(), issue.repo_id, base, head)?;
         let ids = cmp.commits.iter().map(|(id, _)| *id).collect();
-        Ok((cmp.merge_base, head, ids))
+        Ok((Some(cmp.merge_base.unwrap_or(base)), head, ids))
     })
 }
 
@@ -173,11 +177,12 @@ fn page_linked<'a, T, R: Serialize>(
 pub(crate) fn files(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let issue = issue(ctx)?;
     let pull = state::pull(issue)?;
-    let comparison = state::compare(ctx.git(), ctx.tx(), issue)?;
+    let from = state::diff_base(ctx.git(), ctx.tx(), issue)?;
+    let comparison = ctx
+        .git()
+        .compare(ctx.tx(), issue.repo_id, from, pull.head.sha.parse()?)?;
     let full = render::full_name(ctx.tx(), issue.repo_id)?;
-    let base = comparison
-        .merge_base
-        .map_or_else(|| pull.base.sha.clone(), |id| id.to_string());
+    let base = comparison.merge_base.unwrap_or(from).to_string();
     page(
         ctx,
         &comparison.files[..comparison.files.len().min(3_000)],
