@@ -504,7 +504,9 @@ async fn marking_all_as_read_keeps_what_was_updated_after_last_read_at() {
         json!({"last_read_at": 5}),
         json!({"last_read_at": "Nov 31 2025"}),
         json!({"last_read_at": "2026-01-01"}),
+        json!({"last_read_at": "2026-02-30T00:00:00Z"}),
         json!({"read": "no"}),
+        json!({"read": null}),
     ] {
         let refused = carol.call_json(Method::PUT, "notifications", &body).await;
         assert_eq!(refused.status.as_u16(), 422, "{:?}", refused.body);
@@ -1246,4 +1248,40 @@ async fn an_assignment_notifies_the_user_who_was_assigned_then_though_not_now() 
     let his = list(&bob, "notifications").await;
     assert_eq!(his[0]["reason"], "assign");
     assert_eq!(titles(&his), ["Fix the build"]);
+}
+
+#[tokio::test]
+async fn an_assignment_takes_priority_over_an_earlier_comment_and_a_later_mention() {
+    // Given bob, who follows alice's issue because he commented on it
+    let server = start_with(vec![json!({"kind": "repository", "owner": "acme",
+        "name": "tools", "visibility": "public",
+        "collaborators": [{"login": "bob", "permission": "write"}]})])
+    .await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    let number = open_issue(&alice, "acme/tools", "Fix the build", "").await;
+    comment(&bob, "acme/tools", number, "Same here").await;
+
+    // When alice assigns him and then mentions him
+    ok(
+        &alice
+            .call_json(
+                Method::PATCH,
+                &format!("repos/acme/tools/issues/{number}"),
+                &json!({"assignees": ["bob"]}),
+            )
+            .await,
+        "assign",
+    );
+    comment(&alice, "acme/tools", number, "@bob please look").await;
+
+    // Then his thread and its subscription have the reason assign
+    let his = list(&bob, "notifications").await;
+    assert_eq!(his[0]["reason"], "assign");
+    let subscription = ok(
+        &bob.get(&format!("{}/subscription", thread_path(&his[0])))
+            .await,
+        "subscription",
+    );
+    assert_eq!(subscription["reason"], "assign");
 }

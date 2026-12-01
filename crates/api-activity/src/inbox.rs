@@ -172,6 +172,7 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
                 .map(|listed| listed.iter().filter_map(|a| a["id"].as_i64()).collect())
                 .unwrap_or(assignees);
             only = Some(assignees.iter().copied().collect());
+            causes.extend(assignees.iter().map(|id| (*id, ASSIGN, How::Named)));
             None
         }
         ("IssueCommentEvent", "created") => {
@@ -302,8 +303,7 @@ fn take(tx: &mut TxMut<'_>, index: &mut Followers, event: &ActivityEvent) -> Res
             continue;
         }
         let mut thread = thread(tx, user_id, issue, &activity.title);
-        let assigned = thread.following.is_some_and(|f| f.reason == ASSIGN)
-            && issue.assignee_ids.contains(&user_id);
+        let assigned = issue.assignee_ids.contains(&user_id);
         if let Some(following) = followed(&thread, reason, how, at) {
             thread.following = Some(Following {
                 reason: if assigned && reason == MENTION {

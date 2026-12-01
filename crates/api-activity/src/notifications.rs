@@ -399,7 +399,27 @@ fn boolean<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
 struct MarkBody {
     #[serde(default, deserialize_with = "timestamp")]
     last_read_at: Option<String>,
+    #[serde(default, deserialize_with = "given")]
     read: Option<Value>,
+}
+
+fn given<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+fn real_day(text: &str) -> bool {
+    let part = |from: usize, to: usize| text.get(from..to).and_then(|n| n.parse::<u32>().ok());
+    let (Some(year), Some(month), Some(day)) = (part(0, 4), part(5, 7), part(8, 10)) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=days).contains(&day)
 }
 
 fn typed<T: for<'de> Deserialize<'de>>(ctx: &Ctx<'_>, docs: &str) -> Result<T, ApiError> {
@@ -422,7 +442,7 @@ fn marked(
         .map(|text| {
             Timestamp::parse(&text)
                 .ok()
-                .filter(|at| at.is_datetime())
+                .filter(|at| at.is_datetime() && real_day(&text))
                 .ok_or_else(|| {
                     ApiError::unprocessable(
                         "Invalid request.\n\nlast_read_at is not a valid timestamp.",
