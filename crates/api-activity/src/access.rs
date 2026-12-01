@@ -4,7 +4,7 @@ use http::HeaderName;
 use hubdouble_auth::{
     Actor, can_see, installation_covers, installation_selects, repo_role, require_sso,
 };
-use hubdouble_model::{Access, Account, ApiError, IssueState, Repo, RepoRole, TokenKind};
+use hubdouble_model::{Access, Account, ApiError, IssueState, Repo, RepoRole, Token, TokenKind};
 use hubdouble_render::{RepoPermissions, Repository, Urls};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, Apps, Installations, Issues, Repos, Tx};
@@ -39,6 +39,28 @@ pub(crate) struct AppGrant {
     pub(crate) accepted: &'static str,
 }
 
+fn installed_on(tx: &Tx, app_id: i64, repo: &Repo) -> bool {
+    tx.table::<Installations>()
+        .of(app_id, repo.owner_id)
+        .is_some_and(|i| i.suspended_at.is_none() && installation_selects(i, repo))
+}
+
+fn app_reaches(tx: &Tx, token: &Token, repo: &Repo) -> bool {
+    token
+        .app_id
+        .filter(|_| token.kind == TokenKind::User)
+        .is_none_or(|app_id| installed_on(tx, app_id, repo))
+}
+
+pub(crate) fn account_id(tx: &Tx, login: &str, docs: &'static str) -> Result<i64, ApiError> {
+    let ghost = Account::ghost();
+    tx.table::<Accounts>()
+        .by_login(login)
+        .map(|a| a.id)
+        .or_else(|| Account::is_ghost(0, login).then_some(ghost.id))
+        .ok_or_else(|| ApiError::not_found().with_docs(docs))
+}
+
 pub(crate) fn app_grant(ctx: &Ctx<'_>, grant: &AppGrant) -> Result<(), ApiError> {
     app_grant_on(ctx, grant, None)
 }
@@ -64,11 +86,7 @@ pub(crate) fn app_grant_on(
         .table::<Apps>()
         .get(app_id)
         .and_then(|app| app.permissions.get(permission).copied());
-    let installed = repo.is_none_or(|repo| {
-        tx.table::<Installations>()
-            .of(app_id, repo.owner_id)
-            .is_some_and(|i| i.suspended_at.is_none() && installation_selects(i, repo))
-    });
+    let installed = repo.is_none_or(|repo| installed_on(tx, app_id, repo));
     if installed && held >= Some(access) {
         Ok(())
     } else {
@@ -132,7 +150,11 @@ pub(crate) fn collaborators_only<'c>(
     require_sso(tx, actor, repo)?;
     match actor {
         Actor::Anonymous => Err(ApiError::new(401, "Requires authentication").with_docs(docs)),
-        Actor::User { user, .. } if repo_role(tx, user.id, repo).is_some() => Ok(repo),
+        Actor::User { user, token }
+            if repo_role(tx, user.id, repo).is_some() && app_reaches(tx, token, repo) =>
+        {
+            Ok(repo)
+        }
         actor if installation_covers(actor, repo) => Ok(repo),
         _ => Err(hidden()),
     }

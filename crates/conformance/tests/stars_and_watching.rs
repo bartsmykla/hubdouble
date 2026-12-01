@@ -533,17 +533,20 @@ async fn a_star_check_by_an_old_repository_name_redirects() {
 
 #[tokio::test]
 async fn an_organization_login_has_empty_starred_and_watched_lists() {
-    // Given the organization acme, which cannot star or watch
+    // Given the organization acme, which cannot star or watch, and GitHub's ghost user
     let server = start().await;
     let anonymous = GoGithub::new(&server);
 
-    // When its starred and watched repositories are listed
-    let starred = list(&anonymous, "users/acme/starred").await;
-    let watched = list(&anonymous, "users/acme/subscriptions").await;
+    for login in ["acme", "ghost"] {
+        // When its starred and watched repositories are listed
+        let starred = list(&anonymous, &format!("users/{login}/starred")).await;
+        let watched = list(&anonymous, &format!("users/{login}/subscriptions")).await;
 
-    // Then both are empty lists, as live GitHub answers for the organization github
-    assert_eq!(starred, NOTHING);
-    assert_eq!(watched, NOTHING);
+        // Then both are empty lists, as live GitHub answers for the organization github and
+        // for ghost
+        assert_eq!(starred, NOTHING, "{login}");
+        assert_eq!(watched, NOTHING, "{login}");
+    }
 }
 
 #[tokio::test]
@@ -790,7 +793,8 @@ async fn a_user_token_of_an_app_stars_only_where_the_app_is_installed() {
     // Given a public repository of carol, where the App with the starring permission is not
     // installed
     let server = start_with(vec![json!({"kind": "repository", "owner": "carol",
-        "name": "notes", "visibility": "public", "files": {"README.md": "# notes\n"}})])
+        "name": "notes", "visibility": "public", "files": {"README.md": "# notes\n"},
+        "collaborators": [{"login": "alice", "permission": "read"}]})])
     .await;
     let app_token = as_user(&server, ALICE_STAR_APP_TOKEN);
     let alice = as_user(&server, fixture::ALICE_TOKEN);
@@ -821,6 +825,16 @@ async fn a_user_token_of_an_app_stars_only_where_the_app_is_installed() {
         status(&app_token, Method::PUT, "user/starred/acme/public").await,
         204
     );
+
+    // And alice, a collaborator of carol's repository, reads its stargazers and watchers with
+    // her personal token but not with the App token, which reaches only what the App reaches
+    for path in [
+        "repos/carol/notes/stargazers",
+        "repos/carol/notes/subscribers",
+    ] {
+        assert_eq!(status(&alice, Method::GET, path).await, 200, "{path}");
+        assert_eq!(status(&app_token, Method::GET, path).await, 404, "{path}");
+    }
 }
 
 #[tokio::test]

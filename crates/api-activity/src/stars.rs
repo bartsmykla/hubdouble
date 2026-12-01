@@ -11,8 +11,8 @@ use serde_json::{Map, Value, json};
 use hubdouble_auth::Actor;
 
 use crate::access::{
-    AppGrant, STAR_SCOPES, absent, app_grant, app_grant_on, classic_scope, collaborators_only,
-    repository, scoped, sees, signed_in, stargazers, visible_repo,
+    AppGrant, STAR_SCOPES, absent, account_id, app_grant, app_grant_on, classic_scope,
+    collaborators_only, repository, scoped, sees, signed_in, stargazers, visible_repo,
 };
 use crate::tables::{Star, Stars, pair};
 use crate::{REPO_METADATA, SIGNED_IN};
@@ -284,7 +284,7 @@ pub(crate) fn starred_by_me(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn starred_by_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let user = crate::events::account(ctx.tx(), ctx.param("username")?, STARRED_BY_USER_DOCS)?.id;
+    let user = account_id(ctx.tx(), ctx.param("username")?, STARRED_BY_USER_DOCS)?;
     let own = matches!(ctx.actor(), Actor::User { user: caller, .. } if caller.id == user);
     let private = own && app_grant(ctx, &LIST_GRANT).is_ok();
     starred(ctx, user, private)

@@ -9,8 +9,8 @@ use serde_json::{Map, Value};
 
 use crate::SIGNED_IN;
 use crate::access::{
-    AppGrant, WATCH_SCOPES, absent, app_grant, classic_scope, collaborators_only, repository,
-    scoped, sees, signed_in, visible_repo,
+    AppGrant, WATCH_SCOPES, absent, account_id, app_grant, classic_scope, collaborators_only,
+    repository, scoped, sees, signed_in, visible_repo,
 };
 use crate::tables::{Subscription, Subscriptions, pair};
 
@@ -183,6 +183,6 @@ pub(crate) fn watched_by_me(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn watched_by_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    crate::events::account(ctx.tx(), ctx.param("username")?, WATCHED_BY_USER_DOCS)?;
+    account_id(ctx.tx(), ctx.param("username")?, WATCHED_BY_USER_DOCS)?;
     ctx.page(&[], Repository::clone)
 }
