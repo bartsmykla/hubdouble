@@ -16,7 +16,7 @@ use crate::kstem::kstem;
 use crate::plain::{Indents, plain_text};
 use crate::query::{Filter, Is, Query, Refusal, Word, YEARS, is_operator, sort_key, tokens};
 use crate::search::{
-    PHRASE_SLOP, TEXT_CHARS, TOO_LONG, Token, analyzed, people_known, review_bodies,
+    PHRASE_SLOP, TEXT_CHARS, TOO_LONG, Token, analyzed, folded, people_known, review_bodies,
     review_comments, run, targets, words,
 };
 
@@ -541,7 +541,7 @@ impl<'t> PhraseStarts<'t> {
                     return;
                 };
                 let (term, stemmed) = term.get_or_insert_with(|| {
-                    let term = text[from..to].to_lowercase();
+                    let term = folded(&text[from..to]);
                     let stemmed = kstem(&term).into_owned();
                     (term, stemmed)
                 });

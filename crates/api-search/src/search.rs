@@ -651,9 +651,29 @@ fn mentions(text: &str, handle: &str) -> bool {
     })
 }
 
-/// The tokens of a word of the search text: its Unicode words in lower case, each whole.
+/// The tokens of a word of the search text: its Unicode words, each whole and [`folded`].
 pub(crate) fn words(text: &str) -> Vec<String> {
-    text.unicode_words().map(str::to_lowercase).collect()
+    text.unicode_words().map(folded).collect()
+}
+
+/// The form in which search compares a token: in lower case, with `‘` and `’` read as `'`.
+pub(crate) fn folded(written: &str) -> String {
+    let mut out = String::new();
+    fold_into(&mut out, written);
+    out
+}
+
+fn fold_into(out: &mut String, written: &str) {
+    out.clear();
+    if written.is_ascii() {
+        out.push_str(written);
+        out.make_ascii_lowercase();
+    } else {
+        out.extend(written.to_lowercase().chars().map(|c| match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            c => c,
+        }));
+    }
 }
 
 /// A token of a field, with its byte offsets, its lower case and `KStem` forms and its
@@ -670,14 +690,7 @@ pub(crate) struct Token<W = String> {
 fn each_token(text: &str, mut each: impl FnMut(Token<&str>)) {
     let mut lower = String::new();
     let mut emit = |(start, end): (usize, usize), at: usize, whole: bool| {
-        let written = &text[start..end];
-        lower.clear();
-        if written.is_ascii() {
-            lower.push_str(written);
-            lower.make_ascii_lowercase();
-        } else {
-            lower.push_str(&written.to_lowercase());
-        }
+        fold_into(&mut lower, &text[start..end]);
         let stemmed = kstem(&lower);
         each(Token {
             start,

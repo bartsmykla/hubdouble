@@ -2337,6 +2337,77 @@ async fn a_word_split_by_a_hyphen_needs_its_parts_in_one_field_and_an_underscore
 }
 
 #[tokio::test]
+async fn a_curly_apostrophe_reads_as_a_straight_one_that_joins_a_title_word_but_splits_a_body_word()
+{
+    // Given an issue with doesn't in its title, one with doesn’t in its body, and one with
+    // doesn't in its body
+    let server = server().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let item = |number, title, body| Item {
+                repo: PUBLIC,
+                number,
+                title,
+                body,
+                author: fixture::ALICE_ID,
+                closed: false,
+                labels: &[],
+                branches: None,
+                draft: false,
+                merged: false,
+            };
+            insert(tx, 7, &item(7, "It doesn't close", ""))?;
+            insert(tx, 8, &item(8, "Curly pane", "It doesn’t close"))?;
+            insert(tx, 9, &item(9, "Straight pane", "It doesn't stop"))
+        })
+        .unwrap_or_else(|e| panic!("seed the issues: {e:?}"));
+    let (title, curly) = ("It doesn't close", "Curly pane");
+    for (text, expected) in [
+        ("doesn't in:body", [curly]),
+        ("doesn’t in:body", [curly]),
+        ("doesn‘t in:body", [curly]),
+        ("doesn't in:title", [title]),
+        ("doesn’t in:title", [title]),
+        ("doesn‘t in:title", [title]),
+    ] {
+        // When the text is searched through REST and GraphQL
+        let text = format!("repo:acme/public {text}");
+        let query = text
+            .replace(' ', "+")
+            .replace('\'', "%27")
+            .replace('’', "%E2%80%99")
+            .replace('‘', "%E2%80%98");
+        let found = rest_json(&server, &format!("q={query}")).await;
+        let graphql = titles(&server, fixture::ALICE_TOKEN, &text).await;
+
+        // Then ‘, ’ and ' are one character, and a body reads ' as a break, as live cli/cli
+        // searches on 2026-12-01 show: doesn't, doesn’t and doesn‘t each found the same 13
+        // bodies, all with doesn’t, and the same 138 titles, with doesn't
+        assert_eq!(item_titles(&found), expected, "{text}");
+        assert_eq!(graphql, expected, "{text}");
+    }
+
+    // When doesn't is searched in bodies with the text-match media type
+    let found = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=repo:acme/public+doesn%27t+in:body",
+        TEXT_MATCH,
+    )
+    .await
+    .json();
+
+    // Then the curly word lights whole, as each of the 13 live matches lit doesn’t
+    assert_eq!(
+        found["items"][0]["text_matches"][0]["matches"],
+        json!([{"text": "doesn’t", "indices": [3, 10]}])
+    );
+}
+
+#[tokio::test]
 async fn a_word_that_only_sets_the_search_or_an_unpaired_parenthesis_leaves_or_and_not_to_the_words()
  {
     // Given the search records, and the issues that parser and parser OR proposal find through
