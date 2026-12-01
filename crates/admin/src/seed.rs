@@ -121,7 +121,8 @@ fn forks_first(entries: Vec<Entry>) -> Vec<Entry> {
     order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
-const SEQUENCE_ID_KINDS: [&str; 14] = [
+const SEQUENCE_ID_KINDS: [&str; 15] = [
+    "deployment",
     "user",
     "org",
     "repository",
