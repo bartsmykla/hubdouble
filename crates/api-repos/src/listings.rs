@@ -10,11 +10,11 @@ use hubdouble_api_gitdata::account_by_email;
 use hubdouble_auth::Actor;
 use hubdouble_model::{
     Account, AccountKind, ApiError, Grant, MembershipState, OrgRole, Repo, RepoRole, Requirement,
-    Scope, Team, TeamPrivacy,
+    Scope, Team, TeamPrivacy, Token, TokenKind,
 };
 use hubdouble_render::{SimpleUser, Urls, escape};
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Accounts, Memberships, Repos, Teams, Tx};
+use hubdouble_store::{Accounts, Installations, Memberships, Repos, Teams, Tx};
 use serde::Serialize;
 
 use crate::METADATA;
@@ -147,6 +147,15 @@ fn permission(role: RepoRole) -> &'static str {
     }
 }
 
+fn app_reaches(tx: &Tx, token: &Token, org_id: i64) -> bool {
+    let Some(app) = token.app_id.filter(|_| token.kind == TokenKind::User) else {
+        return true;
+    };
+    tx.table::<Installations>()
+        .of(app, org_id)
+        .is_some_and(|i| i.suspended_at.is_none())
+}
+
 pub(crate) enum Viewer {
     All,
     Member(i64),
@@ -156,6 +165,9 @@ pub(crate) enum Viewer {
 impl Viewer {
     pub(crate) fn of(tx: &Tx, actor: &Actor, org_id: i64) -> Viewer {
         let user = match actor {
+            Actor::User { token, .. } if !app_reaches(tx, token, org_id) => {
+                return Viewer::Outside;
+            }
             Actor::User { user, .. } => user,
             Actor::Installation { installation, .. } if installation.account_id == org_id => {
                 return Viewer::All;

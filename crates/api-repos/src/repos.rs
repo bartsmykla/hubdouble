@@ -431,8 +431,9 @@ fn affiliated(tx: &Tx, user: &Account, r: &Repo, affiliation: &str) -> bool {
                 .of(r.owner_id, user.id)
                 .is_some_and(|m| m.state == MembershipState::Active);
             let through_team = || {
-                r.collaborators.iter().all(|c| c.user_id != user.id)
-                    && repo_role(tx, user.id, r).is_some()
+                let mut without_collaborators = Repo::clone(r);
+                without_collaborators.collaborators.clear();
+                repo_role(tx, user.id, &without_collaborators).is_some()
             };
             !owned && (member || through_team())
         }
@@ -483,13 +484,6 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .iter()
         .filter(|r| repo_role(tx, user.id, r).is_some() && can_see(tx, actor, r))
         .filter(|r| app_covers(tx, actor, r))
-        .filter(|r| {
-            let allowed = require_sso(tx, actor, r).is_ok();
-            if !allowed && !blocked.contains(&r.owner_id) {
-                blocked.push(r.owner_id);
-            }
-            allowed
-        })
         .filter(|r| match visibility {
             "public" => !r.is_private(),
             "private" => r.is_private(),
@@ -507,6 +501,13 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         })
         .filter(|r| since.is_none_or(|t| r.updated_at >= t))
         .filter(|r| before.is_none_or(|t| r.updated_at <= t))
+        .filter(|r| {
+            let allowed = require_sso(tx, actor, r).is_ok();
+            if !allowed && !blocked.contains(&r.owner_id) {
+                blocked.push(r.owner_id);
+            }
+            allowed
+        })
         .collect();
     sort(tx, &mut repos, ctx, "full_name");
     let urls = ctx.urls();

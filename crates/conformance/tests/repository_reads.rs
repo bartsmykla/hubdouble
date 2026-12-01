@@ -13,8 +13,9 @@ const EMPTY_REPO_ID: i64 = 3302;
 const OWNERS_TEAM_ID: i64 = 6301;
 const CORE_TEAM_ID: i64 = 6302;
 const OUTSIDE_APP_TOKEN: &str = "ghs_f04ce400000000000000000000000000000000";
+const OUTSIDE_USER_TOKEN: &str = "ghu_f04ce400000000000000000000000000000000";
 
-fn installation_token(server: &TestServer, token: &str, app: i64, installation: i64) {
+fn app_token(server: &TestServer, token: &str, kind: TokenKind, app: i64, installation: i64) {
     let now = server.clock.now();
     server
         .server
@@ -25,10 +26,10 @@ fn installation_token(server: &TestServer, token: &str, app: i64, installation: 
             tx.table_mut::<Tokens>().insert(Token {
                 id,
                 token: token.to_owned(),
-                kind: TokenKind::Installation,
+                kind,
                 app_id: Some(app),
-                installation_id: Some(installation),
-                user_id: None,
+                installation_id: (kind == TokenKind::Installation).then_some(installation),
+                user_id: (kind == TokenKind::User).then_some(ALICE_ID),
                 repo_ids: None,
                 permissions: std::collections::BTreeMap::new(),
                 scopes: Vec::new(),
@@ -494,8 +495,12 @@ async fn repositories_behind_sso_are_left_out_and_named_in_the_sso_header() {
 
     // When
     let listed = alice(&server).get("user/repos").await;
+    let public = alice(&server).get("user/repos?visibility=public").await;
 
-    // Then the list is partial and the header names the org
+    // Then the list is partial and the header names the org, but not for a list that the
+    // repository would not be in anyway
+    assert_eq!(names(&public, "full_name"), ["acme/public"]);
+    assert_eq!(public.header("x-github-sso"), "");
     assert_eq!(names(&listed, "full_name"), ["acme/private", "acme/public"]);
     assert_eq!(
         listed.header("x-github-sso"),
@@ -519,7 +524,14 @@ async fn access_through_a_team_of_the_upstream_org_counts_for_a_fork() {
         json!({"kind": "installation", "id": 5301, "app": "forker", "account": "alice"}),
     ])
     .await;
-    installation_token(&server, OUTSIDE_APP_TOKEN, 4301, 5301);
+    app_token(
+        &server,
+        OUTSIDE_APP_TOKEN,
+        TokenKind::Installation,
+        4301,
+        5301,
+    );
+    app_token(&server, OUTSIDE_USER_TOKEN, TokenKind::User, 4301, 5301);
     let bob = GoGithub::new(&server).with_token(BOB_TOKEN);
 
     // When a member of the team lists their repositories and the teams of the fork, and the
@@ -531,13 +543,29 @@ async fn access_through_a_team_of_the_upstream_org_counts_for_a_fork() {
         .with_token(OUTSIDE_APP_TOKEN)
         .get("repos/alice/fork/teams")
         .await;
+    let outside_user_token = GoGithub::new(&server)
+        .with_token(OUTSIDE_USER_TOKEN)
+        .get("repos/alice/fork/teams")
+        .await;
+    let added = server
+        .admin(
+            http::Method::PUT,
+            "repository/alice/fork/collaborators/bob",
+            Some(&json!({"permission": "read"})),
+        )
+        .await;
+    let both = bob.get("user/repos?affiliation=organization_member").await;
 
-    // Then the fork is theirs through the org, the team is listed, a bot owns nothing, and
-    // the App sees no team of an organization it is not installed on
+    // Then the fork is theirs through the org, also once they collaborate on it directly, the
+    // team is listed, a bot owns nothing, and neither token of the App sees a team of an
+    // organization it is not installed on
     assert_eq!(names(&member, "full_name"), ["alice/fork"]);
     assert_eq!(names(&teams, "slug"), ["builders"]);
     assert_eq!(outside_app.status, StatusCode::OK, "{:?}", outside_app.body);
     assert_eq!(outside_app.json(), json!([]));
+    assert_eq!(outside_user_token.json(), json!([]));
+    assert_eq!(added.status, StatusCode::NO_CONTENT);
+    assert_eq!(names(&both, "full_name"), ["alice/fork"]);
     assert_eq!(bot.status, StatusCode::OK);
     assert_eq!(bot.json(), json!([]));
 }
