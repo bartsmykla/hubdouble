@@ -115,9 +115,7 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let found = run(tx, ctx.git(), ctx.actor(), &q, REPOSITORIES);
     let start = ((page - 1) * per_page).min(found.len());
     let end = start.saturating_add(per_page).min(found.len());
-    let text_match = ctx
-        .header("accept")
-        .is_some_and(|a| a.contains("text-match"));
+    let text_match = ctx.header("accept").is_some_and(wants_text_matches);
     let items = found[start..end]
         .iter()
         .map(|i| item(tx, urls, i, &q, text_match))
@@ -225,6 +223,26 @@ fn fallback(text: &str, q: &Query<'_>, reaches_a_repo: bool) -> Vec<&'static str
         reasons.push("only_non_semantic_fields_requested");
     }
     reasons
+}
+
+fn wants_text_matches(accept: &str) -> bool {
+    const VENDOR: &str = "application/vnd.github";
+    let vendor = accept.split(',').find_map(|range| {
+        let media = range.split(';').next().unwrap_or_default().trim();
+        media
+            .get(..VENDOR.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(VENDOR))
+            .and_then(|_| media.get(VENDOR.len()..))
+    });
+    vendor.is_some_and(|rest| {
+        let names = rest.split('+').next().unwrap_or_default();
+        let mut names = names.split('.').filter(|name| !name.is_empty()).peekable();
+        names.next_if(|name| {
+            name.strip_prefix('v')
+                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        });
+        names.next() == Some("text-match")
+    })
 }
 
 fn item(

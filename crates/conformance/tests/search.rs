@@ -1760,6 +1760,47 @@ async fn a_text_match_search_names_the_matched_field() {
 }
 
 #[tokio::test]
+async fn only_a_github_media_type_with_the_text_match_param_adds_text_matches() {
+    // Given an issue titled Parser crashes
+    let server = server().await;
+    for (accept, expected) in [
+        (TEXT_MATCH, true),
+        ("application/vnd.github.v3.text-match+json", true),
+        (
+            "application/vnd.github.text-match+json; charset=utf-8",
+            true,
+        ),
+        ("application/vnd.github.text-match", true),
+        (
+            "application/json, application/vnd.github.text-match+json",
+            true,
+        ),
+        ("application/json; x=text-match", false),
+        ("application/vnd.github.text-matches+json", false),
+        ("application/vnd.github+json", false),
+    ] {
+        // When it is found by its title with each Accept header
+        let found = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            "q=parser+in:title+repo:acme/public+is:issue",
+            accept,
+        )
+        .await
+        .json();
+
+        // Then only the text-match param of a GitHub media type adds the text matches, as
+        // live searches on 2026-12-01 gave them for each of these forms but not for
+        // application/json; x=text-match or the param text-matches
+        assert_eq!(
+            found["items"][0].get("text_matches").is_some(),
+            expected,
+            "{accept}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_text_match_highlights_a_commit_sha_in_the_text() {
     // Given an issue whose body names commit 7fd1a60
     let server = server().await;
