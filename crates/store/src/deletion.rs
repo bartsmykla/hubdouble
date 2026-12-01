@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use foldhash::fast::FixedState;
-use hubdouble_model::{Account, ApiError, Environment, Repo, RulesetSource, Team};
+use hubdouble_model::{Account, ApiError, Environment, Installation, Repo, RulesetSource, Team};
 
 use crate::blobs::Blobs;
 use crate::rows::{Entity, Rows};
@@ -22,6 +22,9 @@ pub enum Deleted {
     /// A user or an organization.
     Account(Arc<Account>),
     Environment(Arc<Environment>),
+    /// An App installation: every token made for it goes with it. An account's installations,
+    /// and those of the Apps it owns, go before the account.
+    Installation(Arc<Installation>),
 }
 
 /// Removes a crate's own rows of a deleted entity inside the deleting transaction. It runs
@@ -135,7 +138,7 @@ impl Gone {
             Deleted::Repo(repo) => self.repos.insert(repo.id),
             Deleted::Team(team) => self.teams.insert(team.id),
             Deleted::Account(account) => self.accounts.insert(account.id),
-            Deleted::Environment(_) => true,
+            Deleted::Environment(_) | Deleted::Installation(_) => true,
         }
     }
 }
@@ -158,12 +161,22 @@ fn children(tx: &TxMut<'_>, deleted: &Deleted, step: Step) -> Vec<Work> {
                 .map(|t| Work::Team(t.id))
                 .collect()
         }
-        (Step::Bots, Deleted::Account(account)) => tx
-            .table::<Apps>()
-            .children(account.id)
-            .filter_map(|a| tx.table::<Accounts>().get(a.bot_id).cloned())
-            .map(|bot| Work::Start(Deleted::Account(bot)))
-            .collect(),
+        (Step::Bots, Deleted::Account(account)) => {
+            let apps = tx.table::<Apps>();
+            let installations = tx
+                .table::<Installations>()
+                .iter()
+                .filter(|i| {
+                    i.account_id == account.id
+                        || apps.get(i.app_id).is_some_and(|a| a.owner_id == account.id)
+                })
+                .map(|i| Work::Start(Deleted::Installation(i.clone())));
+            let bots = apps
+                .children(account.id)
+                .filter_map(|a| tx.table::<Accounts>().get(a.bot_id).cloned())
+                .map(|bot| Work::Start(Deleted::Account(bot)));
+            bots.chain(installations).collect()
+        }
         (Step::Nested, Deleted::Team(team)) => descendants(tx, team.id, |tx, id| {
             tx.table::<Teams>().child_teams(id).map(|t| t.id).collect()
         })
@@ -206,6 +219,12 @@ fn finish(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
         Deleted::Account(_) => {}
         Deleted::Environment(environment) => {
             tx.table_mut::<Environments>().remove(environment.id);
+        }
+        Deleted::Installation(installation) => {
+            let id = installation.id;
+            tx.table_mut::<Tokens>()
+                .remove_where(|t| t.installation_id == Some(id));
+            tx.table_mut::<Installations>().remove(id);
         }
     }
     Ok(())
