@@ -220,14 +220,18 @@ fn show(
 /// holds verified, and its `users.noreply.github.com` addresses.
 pub(crate) struct Verified<'a> {
     account: &'a Account,
-    held: Vec<Arc<Address>>,
+    held: HashSet<String>,
 }
 
 impl<'a> Verified<'a> {
     pub(crate) fn of(tx: &Tx, account: &'a Account) -> Verified<'a> {
         Verified {
             account,
-            held: held(tx, account),
+            held: held(tx, account)
+                .iter()
+                .filter(|e| e.verified)
+                .map(|e| folded(&e.email))
+                .collect(),
         }
     }
 
@@ -243,11 +247,7 @@ impl<'a> Verified<'a> {
                 };
                 login.eq_ignore_ascii_case(&self.account.login)
             });
-        noreply
-            || self
-                .held
-                .iter()
-                .any(|e| e.verified && same(&e.email, email))
+        noreply || self.held.contains(&folded(email))
     }
 }
 

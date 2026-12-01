@@ -232,7 +232,7 @@ A public SSH key of a user: `user_key` for access to Git, `user_ssh_signing_key`
 | `user` | User login string | Yes | None |
 | `key` | One line in the OpenSSH public key format | Yes | None |
 | `title` | String | No | The comment of the key, or an empty title. For a key that the user holds, the current title. |
-| `last_used` | RFC 3339 timestamp | No | `null`. `user_key` only. |
+| `last_used` | RFC 3339 timestamp | No | `null`. For a key that the user holds, the current time, also for an entry with `null`. `user_key` only. |
 
 An entry for a key that the user already holds for that use updates its `title` and `last_used` and keeps its ID. A text that is no key, and a key that another user holds for that use, fail with `422`.
 
