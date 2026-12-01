@@ -2675,6 +2675,7 @@ dependencies = [
 name = "hubdouble-api-repos"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "comrak",
  "criterion",

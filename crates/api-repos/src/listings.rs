@@ -1,0 +1,261 @@
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use http::StatusCode;
+use hubdouble_admin::Registrar;
+use hubdouble_api_gitdata::account_by_email;
+use hubdouble_model::{Account, AccountKind, ApiError, Grant, RepoRole, Requirement, Scope, Team};
+use hubdouble_render::{SimpleUser, Urls, escape};
+use hubdouble_rest::{Ctx, Reply};
+use hubdouble_store::{Teams, Tx};
+use serde::Serialize;
+
+use crate::METADATA;
+
+const TEAMS: Requirement = Requirement {
+    any_of: &[Grant::read("administration")],
+    all_of: &[],
+    scope: Scope::Repo,
+    scopes: &["public_repo", "repo"],
+};
+
+const TAGS: &str = "refs/tags/";
+const MAX_TEAM_DEPTH: usize = 32;
+
+pub(crate) fn register(r: &mut Registrar<'_>) {
+    r.rest.handle("repos/list-tags", METADATA, tags);
+    r.rest.handle("repos/list-teams", TEAMS, teams);
+    r.rest
+        .handle("repos/list-contributors", METADATA, contributors);
+}
+
+#[derive(Serialize)]
+struct TagCommit {
+    sha: String,
+    url: String,
+}
+
+#[derive(Serialize)]
+struct Tag {
+    name: String,
+    zipball_url: String,
+    tarball_url: String,
+    commit: TagCommit,
+    node_id: String,
+}
+
+fn runs(name: &str) -> impl Iterator<Item = &str> {
+    let mut rest = name;
+    std::iter::from_fn(move || {
+        let first = rest.chars().next()?;
+        let digits = first.is_ascii_digit();
+        let end = rest
+            .find(|c: char| c.is_ascii_digit() != digits)
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        Some(run)
+    })
+}
+
+fn number(run: &str) -> Option<&str> {
+    run.starts_with(|c: char| c.is_ascii_digit())
+        .then(|| run.trim_start_matches('0'))
+}
+
+/// Orders tag names as versions: runs of digits compare as numbers, the rest as text, so
+/// `v1.9.0` comes before `v1.10.0`. Names that differ only in leading zeros order as text.
+#[must_use]
+pub fn version_order(a: &str, b: &str) -> Ordering {
+    let mut left = runs(a);
+    let mut right = runs(b);
+    loop {
+        let order = match (left.next(), right.next()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) => match (number(x), number(y)) {
+                (Some(x), Some(y)) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
+                _ => x.cmp(y),
+            },
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+}
+
+fn tags(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?;
+    let tx = ctx.tx();
+    let git = ctx.git();
+    let mut found: Vec<(String, String)> = git
+        .refs(tx, repo.id, TAGS)
+        .into_iter()
+        .filter_map(|r| {
+            let commit = git.peel_to_commit(tx, repo.id, r.target).ok()?;
+            Some((r.name.strip_prefix(TAGS)?.to_owned(), commit.to_string()))
+        })
+        .collect();
+    found.sort_by(|a, b| version_order(&b.0, &a.0));
+    let api = format!("{}/repos/{}", ctx.urls().api, crate::full_name(tx, repo)?);
+    ctx.page(&found, |(name, sha)| Tag {
+        zipball_url: format!("{api}/zipball/refs/tags/{}", escape(name)),
+        tarball_url: format!("{api}/tarball/refs/tags/{}", escape(name)),
+        commit: TagCommit {
+            url: format!("{api}/commits/{sha}"),
+            sha: sha.clone(),
+        },
+        node_id: STANDARD.encode(format!("03:Ref{}:{TAGS}{name}", repo.id)),
+        name: name.clone(),
+    })
+}
+
+fn team_role(teams: &Teams, team: &Team, repo_id: i64) -> Option<RepoRole> {
+    let mut best = None;
+    let mut current = Some(team);
+    for _ in 0..MAX_TEAM_DEPTH {
+        let Some(t) = current else { break };
+        let role = t
+            .repos
+            .iter()
+            .filter(|r| r.repo_id == repo_id)
+            .map(|r| r.role)
+            .max();
+        best = best.max(role);
+        current = t.parent_id.and_then(|p| teams.get(p)).map(AsRef::as_ref);
+    }
+    best
+}
+
+fn permission(role: RepoRole) -> &'static str {
+    match role {
+        RepoRole::Read => "pull",
+        RepoRole::Triage => "triage",
+        RepoRole::Write => "push",
+        RepoRole::Maintain => "maintain",
+        RepoRole::Admin => "admin",
+    }
+}
+
+fn teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?;
+    let tx = ctx.tx();
+    let urls = ctx.urls();
+    let owner = crate::owner(tx, repo)?;
+    let table = tx.table::<Teams>();
+    let with_access: Vec<(&Arc<Team>, RepoRole)> = if owner.kind == AccountKind::Organization {
+        table
+            .children(owner.id)
+            .filter_map(|t| Some((t, team_role(table, t, repo.id)?)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    ctx.page(&with_access, |(team, role)| {
+        let parent = team.parent_id.and_then(|p| table.get(p));
+        let mut out = hubdouble_render::Team::new(urls, team, owner, parent.map(AsRef::as_ref));
+        out.team.permission = permission(*role);
+        out
+    })
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Contributor {
+    Account {
+        #[serde(flatten)]
+        user: SimpleUser,
+        contributions: usize,
+    },
+    Anonymous {
+        email: String,
+        name: String,
+        #[serde(rename = "type")]
+        kind: &'static str,
+        contributions: usize,
+    },
+}
+
+enum Author<'t> {
+    Account(&'t Arc<Account>),
+    Anonymous { email: String, name: String },
+}
+
+fn author<'t>(account: Option<&'t Arc<Account>>, commit: &hubdouble_git::Commit) -> Author<'t> {
+    match account {
+        Some(account) => Author::Account(account),
+        None => Author::Anonymous {
+            email: commit.author.email.clone(),
+            name: commit.author.name.clone(),
+        },
+    }
+}
+
+fn authors<'t>(
+    tx: &'t Tx,
+    commits: &[(hubdouble_git::ObjectId, Arc<hubdouble_git::Commit>)],
+) -> Vec<(Author<'t>, usize)> {
+    let mut by_email: HashMap<String, usize> = HashMap::new();
+    let mut by_account: HashMap<i64, usize> = HashMap::new();
+    let mut found: Vec<(Author<'t>, usize)> = Vec::new();
+    for (_, commit) in commits {
+        let email = commit.author.email.to_lowercase();
+        let known = by_email.get(&email).copied();
+        let at = known.unwrap_or_else(|| {
+            let account = account_by_email(tx, &email);
+            let at = account
+                .and_then(|a| by_account.get(&a.id).copied())
+                .unwrap_or(found.len());
+            if at == found.len() {
+                found.push((author(account, commit), 0));
+            }
+            if let Some(a) = account {
+                by_account.insert(a.id, at);
+            }
+            by_email.insert(email, at);
+            at
+        });
+        found[at].1 += 1;
+    }
+    found.sort_by_key(|(_, contributions)| std::cmp::Reverse(*contributions));
+    found
+}
+
+fn render(urls: &Urls, author: &Author<'_>, contributions: usize) -> Contributor {
+    match author {
+        Author::Account(account) => Contributor::Account {
+            user: SimpleUser::new(urls, account),
+            contributions,
+        },
+        Author::Anonymous { email, name } => Contributor::Anonymous {
+            email: email.clone(),
+            name: name.clone(),
+            kind: "Anonymous",
+            contributions,
+        },
+    }
+}
+
+fn contributors(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?;
+    let tx = ctx.tx();
+    let git = ctx.git();
+    let branch = format!("refs/heads/{}", repo.default_branch);
+    let Ok(head) = git.resolve_ref(tx, repo.id, &branch) else {
+        return Ok(Reply::empty().status(StatusCode::NO_CONTENT));
+    };
+    let commits = git.log(tx, repo.id, head, false, usize::MAX)?;
+    let anonymous = matches!(ctx.query().get("anon"), Some("1" | "true"));
+    let found: Vec<(Author<'_>, usize)> = authors(tx, &commits)
+        .into_iter()
+        .filter(|(author, _)| anonymous || matches!(author, Author::Account(_)))
+        .collect();
+    let urls = ctx.urls();
+    ctx.page(&found, |(author, contributions)| {
+        render(urls, author, *contributions)
+    })
+}

@@ -596,6 +596,23 @@ A deployment with a larger ID is the newer one: the list is newest first by ID, 
       environment_url: https://staging.example.com
 ```
 
+## `repository_languages`
+
+GitHub computes the languages of a repository from its files. hubdouble stores what this kind gives and answers it from `GET /repos/{owner}/{repo}/languages`, most bytes first. The kind also sets the repository's `language` to the language with the most bytes. A second object for the same repository replaces the first, and an empty map removes the languages.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `repository` | `owner/repo` string | Yes | None |
+| `languages` | Map from language names to bytes of code | Yes | None |
+
+```yaml
+- kind: repository_languages
+  repository: workshop/demo
+  languages:
+    Rust: 48213
+    Shell: 912
+```
+
 ## `ruleset`
 
 | Field | Type | Required | Default |

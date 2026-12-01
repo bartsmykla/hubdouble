@@ -1,0 +1,368 @@
+use http::StatusCode;
+use hubdouble_testkit::fixture::{
+    ALICE_ID, ALICE_TOKEN, BOB_TOKEN, CAROL_TOKEN, PRIVATE_REPO_ID, PUBLIC_REPO_ID,
+};
+use hubdouble_testkit::{Answer, GoGithub, TestServer};
+use serde_json::{Value, json};
+
+const NOTES_REPO_ID: i64 = 3301;
+const EMPTY_REPO_ID: i64 = 3302;
+const OWNERS_TEAM_ID: i64 = 6301;
+const CORE_TEAM_ID: i64 = 6302;
+
+async fn start(entries: Vec<Value>) -> TestServer {
+    entries
+        .into_iter()
+        .fold(
+            TestServer::builder()
+                .frame(hubdouble_api::register_all)
+                .fixture(),
+            hubdouble_testkit::Builder::entry,
+        )
+        .start()
+        .await
+}
+
+fn alice(server: &TestServer) -> GoGithub {
+    GoGithub::new(server).with_token(ALICE_TOKEN)
+}
+
+fn names(answer: &Answer, member: &str) -> Vec<String> {
+    answer
+        .json()
+        .as_array()
+        .unwrap_or_else(|| panic!("{} {:?}", answer.status, answer.body))
+        .iter()
+        .map(|item| item[member].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+fn notes() -> Value {
+    json!({"kind": "repository", "id": NOTES_REPO_ID, "owner": "alice", "name": "notes",
+           "visibility": "public", "files": {"README.md": "# notes\n"},
+           "collaborators": [{"login": "bob", "permission": "write"}],
+           "tags": [{"name": "v1.2.0"}, {"name": "v1.10.0"}, {"name": "v1.9.0"},
+                    {"name": "nightly"}]})
+}
+
+#[tokio::test]
+async fn languages_answer_the_seeded_bytes_with_the_most_bytes_first() {
+    // Given a repository with seeded languages and one without
+    let server = start(vec![json!({"kind": "repository_languages",
+        "repository": "acme/public",
+        "languages": {"Makefile": 4141, "Go": 9_513_862, "Shell": 106_585}})])
+    .await;
+    let client = GoGithub::new(&server);
+
+    // When an anonymous caller reads both
+    let seeded = client.get("repos/acme/public/languages").await;
+    let repo = client.get("repos/acme/public").await;
+    let hidden = client.get("repos/acme/private/languages").await;
+    let none = alice(&server).get("repos/acme/private/languages").await;
+
+    // Then the bytes come back in order, the top language is the repository's, and a
+    // repository without languages answers an empty object
+    assert_eq!(seeded.status, StatusCode::OK);
+    assert_eq!(
+        String::from_utf8_lossy(&seeded.body),
+        r#"{"Go":9513862,"Shell":106585,"Makefile":4141}"#
+    );
+    assert_eq!(repo.json()["language"], json!("Go"));
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND);
+    assert_eq!(none.json(), json!({}));
+}
+
+#[tokio::test]
+async fn tags_list_newest_version_first_with_the_commit_each_peels_to() {
+    // Given a repository with lightweight tags, and the fixture's annotated tag
+    let server = start(vec![notes()]).await;
+    let client = GoGithub::new(&server);
+
+    // When
+    let tags = client.get("repos/alice/notes/tags").await;
+    let page = client.get("repos/alice/notes/tags?per_page=2&page=2").await;
+    let annotated = client.get("repos/acme/public/tags").await;
+    let head = client.get("repos/acme/public/commits/main").await;
+
+    // Then version numbers order the names, and each tag names its commit and archives
+    assert_eq!(tags.status, StatusCode::OK);
+    assert_eq!(
+        names(&tags, "name"),
+        ["v1.10.0", "v1.9.0", "v1.2.0", "nightly"]
+    );
+    assert_eq!(names(&page, "name"), ["v1.2.0", "nightly"]);
+    assert!(
+        page.header("link").contains(&format!(
+            "/repositories/{NOTES_REPO_ID}/tags?per_page=2&page=1"
+        )),
+        "{}",
+        page.header("link")
+    );
+    let tag = &annotated.json()[0];
+    assert_eq!(tag["name"], json!("v1.0.0"));
+    assert_eq!(tag["commit"]["sha"], head.json()["sha"]);
+    assert!(
+        tag["commit"]["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with(&format!(
+                "/repos/acme/public/commits/{}",
+                head.json()["sha"].as_str().unwrap_or_default()
+            )))
+    );
+    assert!(
+        tag["zipball_url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/repos/acme/public/zipball/refs/tags/v1.0.0"))
+    );
+    assert!(
+        tag["tarball_url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/repos/acme/public/tarball/refs/tags/v1.0.0"))
+    );
+    assert_eq!(
+        tag["node_id"],
+        json!("MDM6UmVmMzAwMTpyZWZzL3RhZ3MvdjEuMC4w")
+    );
+}
+
+#[tokio::test]
+async fn teams_of_a_repository_list_each_team_with_its_permission() {
+    // Given a team with admin on the repository, its child team, and a team without access
+    let server = start(vec![
+        json!({"kind": "team", "id": OWNERS_TEAM_ID, "org": "acme", "name": "Owners",
+               "repositories": [{"repository": "acme/public", "permission": "admin"}]}),
+        json!({"kind": "team", "id": CORE_TEAM_ID, "org": "acme", "name": "Core",
+               "parent": "owners"}),
+        json!({"kind": "team", "org": "acme", "name": "Elsewhere",
+               "repositories": [{"repository": "acme/private", "permission": "read"}]}),
+        notes(),
+    ])
+    .await;
+    let client = alice(&server);
+
+    // When
+    let teams = client.get("repos/acme/public/teams").await;
+    let personal = client.get("repos/alice/notes/teams").await;
+    let anonymous = GoGithub::new(&server).get("repos/acme/public/teams").await;
+
+    // Then the team and the child that inherits its access are listed, and no one reads
+    // them without signing in
+    assert_eq!(teams.status, StatusCode::OK, "{:?}", teams.body);
+    assert_eq!(names(&teams, "slug"), ["owners", "core"]);
+    assert_eq!(names(&teams, "permission"), ["admin", "admin"]);
+    assert_eq!(teams.json()[1]["parent"]["id"], json!(OWNERS_TEAM_ID));
+    assert_eq!(personal.json(), json!([]));
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn contributors_count_the_commits_of_each_author_on_the_default_branch() {
+    // Given a repository whose default branch has three commits by an account, two by another
+    // account through its noreply address and one by an unknown address, and an empty one
+    let by = |name: &str, email: &str| json!({"name": name, "email": email});
+    let server = start(vec![
+        json!({"kind": "repository", "id": NOTES_REPO_ID, "owner": "alice", "name": "notes",
+               "visibility": "public",
+               "commits": [
+                   {"branch": "main", "message": "one", "files": {"a": "1\n"},
+                    "author": by("Alice", "alice@example.com")},
+                   {"branch": "main", "message": "two", "files": {"a": "2\n"},
+                    "author": by("Alice", "ALICE@example.com")},
+                   {"branch": "main", "message": "three", "files": {"a": "3\n"},
+                    "author": by("Bob", "1002+bob@users.noreply.github.com")},
+                   {"branch": "main", "message": "more", "files": {"a": "3a\n"},
+                    "author": by("Alice", "alice@example.com")},
+                   {"branch": "main", "message": "again", "files": {"a": "3b\n"},
+                    "author": by("Bob", "bob@users.noreply.github.com")},
+                   {"branch": "main", "message": "four", "files": {"a": "4\n"},
+                    "author": by("Stranger", "stranger@example.net")},
+                   {"branch": "side", "message": "five", "files": {"b": "5\n"},
+                    "author": by("Stranger", "stranger@example.net")}]}),
+        json!({"kind": "repository", "id": EMPTY_REPO_ID, "owner": "alice", "name": "empty",
+               "visibility": "public"}),
+    ])
+    .await;
+    let client = GoGithub::new(&server);
+
+    // When
+    let known = client.get("repos/alice/notes/contributors").await;
+    let all = client.get("repos/alice/notes/contributors?anon=1").await;
+    let empty = client.get("repos/alice/empty/contributors").await;
+
+    // Then accounts come with their counts, most first, anonymous authors only when asked
+    // for, and an empty repository has no content
+    assert_eq!(known.status, StatusCode::OK, "{:?}", known.body);
+    assert_eq!(names(&known, "login"), ["alice", "bob"]);
+    assert_eq!(known.json()[0]["contributions"], json!(3));
+    assert_eq!(known.json()[0]["id"], json!(ALICE_ID));
+    assert_eq!(known.json()[1]["contributions"], json!(2));
+    let anonymous = &all.json()[2];
+    assert_eq!(anonymous["type"], json!("Anonymous"));
+    assert_eq!(anonymous["email"], json!("stranger@example.net"));
+    assert_eq!(anonymous["name"], json!("Stranger"));
+    assert_eq!(anonymous["contributions"], json!(1));
+    assert_eq!(empty.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_users_repositories_list_only_the_public_ones_by_full_name() {
+    // Given a user with two public repositories and a private one, who collaborates on another
+    let server = start(vec![
+        notes(),
+        json!({"kind": "repository", "owner": "alice", "name": "Atlas", "visibility": "public"}),
+        json!({"kind": "repository", "owner": "alice", "name": "diary", "visibility": "private"}),
+        json!({"kind": "repository", "owner": "bob", "name": "shared", "visibility": "public",
+               "collaborators": [{"login": "alice"}]}),
+    ])
+    .await;
+    let client = GoGithub::new(&server);
+
+    // When
+    let owned = client.get("users/alice/repos").await;
+    let owner_too = alice(&server).get("users/alice/repos?type=owner").await;
+    let all = client
+        .get("users/alice/repos?type=all&direction=desc")
+        .await;
+    let member = client.get("users/alice/repos?type=member").await;
+    let page = client.get("users/alice/repos?per_page=1&page=2").await;
+    let org = client.get("users/acme/repos").await;
+    let nobody = client.get("users/nobody/repos").await;
+
+    // Then private repositories stay out, even for their owner
+    assert_eq!(owned.status, StatusCode::OK);
+    assert_eq!(names(&owned, "full_name"), ["alice/Atlas", "alice/notes"]);
+    assert_eq!(
+        names(&owner_too, "full_name"),
+        ["alice/Atlas", "alice/notes"]
+    );
+    assert_eq!(
+        names(&all, "full_name"),
+        ["bob/shared", "alice/notes", "alice/Atlas"]
+    );
+    assert_eq!(names(&member, "full_name"), ["bob/shared"]);
+    assert_eq!(names(&page, "full_name"), ["alice/notes"]);
+    assert!(
+        page.header("link")
+            .contains(&format!("/user/{ALICE_ID}/repos?per_page=1&page=1")),
+        "{}",
+        page.header("link")
+    );
+    assert_eq!(names(&org, "full_name"), ["acme/public"]);
+    assert_eq!(nobody.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn public_repositories_list_by_id_after_since() {
+    // Given
+    let server = start(vec![notes()]).await;
+    let client = GoGithub::new(&server);
+
+    // When
+    let all = client.get("repositories").await;
+    let later = client
+        .get(&format!("repositories?since={PUBLIC_REPO_ID}"))
+        .await;
+    let bad = client.get("repositories?since=abc").await;
+
+    // Then only public repositories are listed, in ID order, and since must be an integer
+    assert_eq!(all.status, StatusCode::OK);
+    let ids: Vec<Value> = all
+        .json()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| r["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(PUBLIC_REPO_ID), json!(NOTES_REPO_ID)]);
+    assert!(!ids.contains(&json!(PRIVATE_REPO_ID)));
+    assert!(
+        all.header("link")
+            .ends_with("/repositories{?since}>; rel=\"first\""),
+        "{}",
+        all.header("link")
+    );
+    assert_eq!(names(&later, "full_name"), ["alice/notes"]);
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn a_full_page_of_public_repositories_links_to_the_next_by_the_last_id() {
+    // Given 101 more public repositories
+    let extra: Vec<Value> = (0..101)
+        .map(|n| {
+            json!({"kind": "repository", "id": 7000 + n, "owner": "alice",
+                   "name": format!("r{n}"), "visibility": "public"})
+        })
+        .collect();
+    let server = start(extra).await;
+
+    // When
+    let first = GoGithub::new(&server).get("repositories").await;
+
+    // Then the page holds 100 and names the last ID as the next since
+    assert_eq!(first.json().as_array().map(Vec::len), Some(100));
+    assert!(
+        first
+            .header("link")
+            .contains("/repositories?since=7098>; rel=\"next\""),
+        "{}",
+        first.header("link")
+    );
+}
+
+#[tokio::test]
+async fn the_authenticated_users_repositories_filter_by_affiliation_visibility_and_type() {
+    // Given a user who owns one repository, collaborates on another, and is an owner of an org
+    let server = start(vec![
+        notes(),
+        json!({"kind": "repository", "owner": "bob", "name": "shared", "visibility": "private",
+               "collaborators": [{"login": "alice"}]}),
+        json!({"kind": "repository", "owner": "carol", "name": "unrelated",
+               "visibility": "public"}),
+    ])
+    .await;
+    let client = alice(&server);
+    let get = |path: &'static str| {
+        let client = client.clone();
+        async move { client.get(path).await }
+    };
+
+    // When
+    let all = get("user/repos").await;
+    let owner = get("user/repos?affiliation=owner").await;
+    let collaborator = get("user/repos?affiliation=collaborator").await;
+    let org = get("user/repos?affiliation=organization_member&sort=created&direction=asc").await;
+    let private = get("user/repos?visibility=private").await;
+    let member = get("user/repos?type=member").await;
+    let both = get("user/repos?type=owner&visibility=public").await;
+    let bob = GoGithub::new(&server)
+        .with_token(BOB_TOKEN)
+        .get("user/repos")
+        .await;
+    let carol = GoGithub::new(&server)
+        .with_token(CAROL_TOKEN)
+        .get("user/repos?type=member")
+        .await;
+    let anonymous = GoGithub::new(&server).get("user/repos").await;
+
+    // Then each filter keeps its repositories, by full name, with the caller's permissions
+    assert_eq!(all.status, StatusCode::OK, "{:?}", all.body);
+    assert_eq!(
+        names(&all, "full_name"),
+        ["acme/private", "acme/public", "alice/notes", "bob/shared"]
+    );
+    assert_eq!(all.json()[3]["permissions"]["push"], json!(true));
+    assert_eq!(all.json()[3]["permissions"]["admin"], json!(false));
+    assert_eq!(names(&owner, "full_name"), ["alice/notes"]);
+    assert_eq!(names(&collaborator, "full_name"), ["bob/shared"]);
+    assert_eq!(names(&org, "full_name"), ["acme/public", "acme/private"]);
+    assert_eq!(names(&private, "full_name"), ["acme/private", "bob/shared"]);
+    assert_eq!(
+        names(&member, "full_name"),
+        ["acme/private", "acme/public", "bob/shared"]
+    );
+    assert_eq!(both.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(names(&bob, "full_name"), ["alice/notes", "bob/shared"]);
+    assert_eq!(names(&carol, "full_name"), ["acme/private"]);
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+}

@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 comrak = { workspace = true, features = ["shortcodes"] }
 http.workspace = true

@@ -1,12 +1,18 @@
 mod activity;
 mod admin;
 mod codeowners;
+mod edit;
 mod graphql;
 mod hooks;
+mod languages;
+mod listings;
 mod markdown;
 mod releases;
 mod repos;
 mod rules;
+mod settings;
+mod topics;
+mod write;
 
 use std::sync::Arc;
 
@@ -15,6 +21,7 @@ use hubdouble_model::{Account, ApiError, Event, Grant, Repo, Requirement, Scope}
 use hubdouble_store::{Accounts, Tx, TxMut};
 
 pub use admin::DeletedRepos;
+pub use listings::version_order;
 
 /// GitHub's `short_description_html` of the release `body` of `owner/repo` at `tag`, with `web`
 /// as the web host, and whether it was cut, when no account, issue, commit or repository that
@@ -36,11 +43,29 @@ pub fn release_short_description(
     markdown::short_description(body, &place, &markdown::Unknown)
 }
 
+/// The number of rows that this crate's own tables hold for the repository `repo_id`: its
+/// settings, languages, branch activities and webhooks. A deleted repository has none.
+#[must_use]
+pub fn kept_rows(tx: &Tx, repo_id: i64) -> usize {
+    usize::from(tx.table::<settings::RepoSettings>().holds(repo_id))
+        + usize::from(tx.table::<languages::RepoLanguages>().holds(repo_id))
+        + tx.table::<activity::Activities>().count_in_repo(repo_id)
+        + tx.table::<hubdouble_hooks::Hooks>()
+            .children(repo_id)
+            .filter(|h| h.owner == hubdouble_hooks::HookOwner::Repo(repo_id))
+            .count()
+}
+
 /// Registers what this crate owns: tables, REST operations, GraphQL fields, ref subscribers, seed kinds
 /// and admin routes.
 pub fn register(r: &mut Registrar<'_>) {
     activity::register(r);
+    settings::register(r);
     repos::register(r);
+    write::register(r);
+    topics::register(r);
+    languages::register(r);
+    listings::register(r);
     codeowners::register(r);
     rules::register(r);
     releases::register(r);

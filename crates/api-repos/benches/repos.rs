@@ -6,7 +6,7 @@ use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
-use hubdouble_api_repos::release_short_description;
+use hubdouble_api_repos::{release_short_description, version_order};
 use hubdouble_auth::Actor;
 use hubdouble_git::{GitBuilder, ReadJobs};
 use hubdouble_model::{
@@ -254,10 +254,24 @@ fn release_short_descriptions(c: &mut Criterion) {
     }
 }
 
+fn tag_ordering(c: &mut Criterion) {
+    let names: Vec<String> = (0..1000)
+        .map(|n| format!("v{}.{}.{}", n % 7, (n * 37) % 101, (n * 13) % 17))
+        .collect();
+    c.bench_function("version order of 1000 tag names", |b| {
+        b.iter(|| {
+            let mut sorted = black_box(&names).clone();
+            sorted.sort_by(|a, b| version_order(b, a));
+            sorted
+        });
+    });
+}
+
 criterion_group!(
     benches,
     branch_rule_matching,
     release_short_descriptions,
-    repository_reads
+    repository_reads,
+    tag_ordering
 );
 criterion_main!(benches);
