@@ -176,8 +176,9 @@ async fn tags_list_newest_version_first_with_the_commit_each_peels_to() {
 #[tokio::test]
 async fn teams_of_a_repository_list_each_team_with_its_permission() {
     // Given a team with admin on both repositories, its child team, a closed team that a
-    // member is on and a secret team without members, both with access to the private one,
-    // and a closed team with that member that holds the public one
+    // member is on, with admin, and a secret team without members, both with access to the
+    // private one, a closed team with that member that reads the public one, and a
+    // repository with a team where an outside collaborator is an admin
     let server = start(vec![
         json!({"kind": "team", "id": OWNERS_TEAM_ID, "org": "acme", "name": "Owners",
                "repositories": [{"repository": "acme/public", "permission": "admin"},
@@ -186,13 +187,18 @@ async fn teams_of_a_repository_list_each_team_with_its_permission() {
                "parent": "owners"}),
         json!({"kind": "team", "org": "acme", "name": "Elsewhere",
                "members": [{"login": "bob"}],
-               "repositories": [{"repository": "acme/private", "permission": "read"}]}),
+               "repositories": [{"repository": "acme/private", "permission": "admin"}]}),
         json!({"kind": "team", "org": "acme", "name": "Hidden", "privacy": "secret",
                "repositories": [{"repository": "acme/private", "permission": "write"}]}),
         json!({"kind": "team", "org": "acme", "name": "Open",
                "members": [{"login": "bob"}],
                "repositories": [{"repository": "acme/public", "permission": "read"}]}),
         notes(),
+        json!({"kind": "repository", "owner": "acme", "name": "shared", "visibility": "private",
+               "files": {"README.md": "# shared\n"},
+               "collaborators": [{"login": "carol", "permission": "admin"}]}),
+        json!({"kind": "team", "org": "acme", "name": "Readers",
+               "repositories": [{"repository": "acme/shared", "permission": "read"}]}),
     ])
     .await;
     let client = alice(&server);
@@ -201,18 +207,21 @@ async fn teams_of_a_repository_list_each_team_with_its_permission() {
         async move { client.get(path).await }
     };
 
-    // When an owner of the org, a member and an outside collaborator read the teams
+    // When an owner of the org, a member with admin through a team, one with only read, an
+    // outside collaborator with admin and one with only read ask for the teams
     let public = client.get("repos/acme/public/teams").await;
     let private = client.get("repos/acme/private/teams").await;
     let member = teams_of(BOB_TOKEN, "repos/acme/private/teams").await;
-    let outsider = teams_of(CAROL_TOKEN, "repos/acme/private/teams").await;
+    let outsider = teams_of(CAROL_TOKEN, "repos/acme/shared/teams").await;
+    let reader = teams_of(CAROL_TOKEN, "repos/acme/private/teams").await;
     let no_role = teams_of(CAROL_TOKEN, "repos/acme/public/teams").await;
     let through_team = teams_of(BOB_TOKEN, "repos/acme/public/teams").await;
     let personal = client.get("repos/alice/notes/teams").await;
     let anonymous = GoGithub::new(&server).get("repos/acme/public/teams").await;
 
     // Then a public repository lists only the team that holds it, a private one also the
-    // child that inherits the access, and each caller only the teams they may see
+    // child that inherits the access, an admin sees only the teams they may see, and a
+    // user below admin gets 404 as live GitHub answers one with push access
     assert_eq!(public.status, StatusCode::OK, "{:?}", public.body);
     assert_eq!(names(&public, "slug"), ["owners", "open"]);
     assert_eq!(
@@ -221,13 +230,20 @@ async fn teams_of_a_repository_list_each_team_with_its_permission() {
     );
     assert_eq!(
         names(&private, "permission"),
-        ["admin", "admin", "pull", "push"]
+        ["admin", "admin", "admin", "push"]
     );
+    assert_eq!(
+        private.json()[3]["permissions"],
+        json!({"pull": true, "triage": true, "push": true, "maintain": false, "admin": false})
+    );
+    assert_eq!(private.json()[3]["access_source"], json!("direct"));
     assert_eq!(private.json()[1]["parent"]["id"], json!(OWNERS_TEAM_ID));
     assert_eq!(names(&member, "slug"), ["owners", "core", "elsewhere"]);
+    assert_eq!(outsider.status, StatusCode::OK);
     assert_eq!(outsider.json(), json!([]));
+    assert_eq!(reader.status, StatusCode::NOT_FOUND);
     assert_eq!(no_role.status, StatusCode::NOT_FOUND);
-    assert_eq!(names(&through_team, "slug"), ["owners", "open"]);
+    assert_eq!(through_team.status, StatusCode::NOT_FOUND);
     assert_eq!(personal.json(), json!([]));
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
 }
@@ -580,10 +596,11 @@ async fn access_through_a_team_of_the_upstream_org_counts_for_a_fork() {
     app_token(&server, OUTSIDE_USER_TOKEN, TokenKind::User, 4301, 5301);
     let bob = GoGithub::new(&server).with_token(BOB_TOKEN);
 
-    // When a member of the team lists their repositories and the teams of the fork, and the
-    // App lists the teams too
+    // When a member of the team lists their repositories and asks for the teams of the fork,
+    // and its owner and the App list the teams too
     let member = bob.get("user/repos?affiliation=organization_member").await;
-    let teams = bob.get("repos/alice/fork/teams").await;
+    let below_admin = bob.get("repos/alice/fork/teams").await;
+    let teams = alice(&server).get("repos/alice/fork/teams").await;
     let bot = bob.get("users/fixture-app%5Bbot%5D/repos").await;
     let outside_app = GoGithub::new(&server)
         .with_token(OUTSIDE_APP_TOKEN)
@@ -603,9 +620,10 @@ async fn access_through_a_team_of_the_upstream_org_counts_for_a_fork() {
     let both = bob.get("user/repos?affiliation=organization_member").await;
 
     // Then the fork is theirs through the org, also once they collaborate on it directly, the
-    // team is listed, a bot owns nothing, and neither token of the App sees a team of an
+    // team is listed for the owner alone, a bot owns nothing, and neither token of the App sees a team of an
     // organization it is not installed on
     assert_eq!(names(&member, "full_name"), ["alice/fork"]);
+    assert_eq!(below_admin.status, StatusCode::NOT_FOUND);
     assert_eq!(names(&teams, "slug"), ["builders"]);
     assert_eq!(outside_app.status, StatusCode::OK, "{:?}", outside_app.body);
     assert_eq!(outside_app.json(), json!([]));

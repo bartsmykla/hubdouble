@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
 use hubdouble_admin::Registrar;
 use hubdouble_api_gitdata::account_by_email;
-use hubdouble_auth::Actor;
+use hubdouble_auth::{Actor, repo_role};
 use hubdouble_model::{
     Account, AccountKind, ApiError, Grant, MembershipState, OrgRole, Repo, RepoRole, Requirement,
     Scope, Team, TeamPrivacy, Token, TokenKind, Visibility,
@@ -254,13 +254,39 @@ pub(crate) fn through_organization(tx: &Tx, user_id: i64, repo: &Repo) -> bool {
     })
 }
 
+#[derive(Clone, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the five members of GitHub's team permissions object"
+)]
+struct TeamPermissions {
+    pull: bool,
+    triage: bool,
+    push: bool,
+    maintain: bool,
+    admin: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct RepositoryTeam {
+    #[serde(flatten)]
+    team: hubdouble_render::Team,
+    permissions: TeamPermissions,
+    access_source: &'static str,
+}
+
 fn teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let tx = ctx.tx();
+    if let Actor::User { user, .. } = ctx.actor()
+        && repo_role(tx, user.id, repo) < Some(RepoRole::Admin)
+    {
+        return Err(ApiError::not_found());
+    }
     crate::require_org_sso(tx, ctx.actor(), repo)?;
     let urls = ctx.urls();
     let table = tx.table::<Teams>();
-    let mut with_access: Vec<hubdouble_render::Team> = Vec::new();
+    let mut with_access: Vec<RepositoryTeam> = Vec::new();
     for org in organizations(tx, repo) {
         if crate::lacks_sso(tx, ctx.actor(), org) {
             continue;
@@ -276,7 +302,17 @@ fn teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
                 .filter(|p| viewer.sees(p));
             let mut out = hubdouble_render::Team::new(urls, team, org, parent.map(AsRef::as_ref));
             out.team.permission = permission(role);
-            with_access.push(out);
+            with_access.push(RepositoryTeam {
+                team: out,
+                permissions: TeamPermissions {
+                    pull: true,
+                    triage: role >= RepoRole::Triage,
+                    push: role >= RepoRole::Write,
+                    maintain: role >= RepoRole::Maintain,
+                    admin: role >= RepoRole::Admin,
+                },
+                access_source: "direct",
+            });
         }
     }
     ctx.page(&with_access, Clone::clone)
