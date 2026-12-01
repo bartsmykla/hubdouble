@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -7,13 +8,14 @@ use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
 use hubdouble_model::{Account, ApiError, FieldError, Grant, Requirement, Scope, Timestamp};
 use hubdouble_rest::{Ctx, Registry, Reply};
-use hubdouble_store::{Accounts, Entity, Rows, Tx, TxMut};
+use hubdouble_store::{Accounts, Entity, Rows, TxMut};
+use pgp::armor::Dearmor;
 use pgp::composed::{Deserializable, SignedPublicKey};
-use pgp::packet::{Signature, SignatureType};
+use pgp::packet::{PacketParser, PacketTrait, Signature, SignatureType};
 use pgp::types::{KeyDetails, PacketHeaderVersion, Tag};
 use serde::Serialize;
 
-use crate::emails;
+use crate::emails::Verified;
 use crate::followers::listed;
 use crate::keys::{Millis, object, required, text};
 use crate::users::me;
@@ -192,8 +194,32 @@ fn one_block(armored: &str) -> bool {
         && text.matches("-----END ").count() == 1
 }
 
+fn only_public_packets(armored: &str) -> bool {
+    let mut bytes = Vec::new();
+    if Dearmor::new(armored.as_bytes())
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return false;
+    }
+    PacketParser::new(bytes.as_slice()).all(|packet| {
+        packet.is_ok_and(|p| {
+            matches!(
+                p.tag(),
+                Tag::PublicKey
+                    | Tag::PublicSubkey
+                    | Tag::UserId
+                    | Tag::UserAttribute
+                    | Tag::Signature
+                    | Tag::Trust
+                    | Tag::Marker
+            )
+        })
+    })
+}
+
 fn read(armored: &str) -> Option<Read> {
-    if !one_block(armored) {
+    if !one_block(armored) || !only_public_packets(armored) {
         return None;
     }
     let (mut keys, _) = SignedPublicKey::from_string_many(armored).ok()?;
@@ -327,7 +353,7 @@ fn part<'k>(key: &'k GpgKey, m: &'k Material) -> Rendered<'k> {
     }
 }
 
-fn render<'k>(tx: &Tx, owner: Option<&Account>, key: &'k GpgKey, named: bool) -> Rendered<'k> {
+fn render<'k>(owner: Option<&Verified<'_>>, key: &'k GpgKey, named: bool) -> Rendered<'k> {
     Rendered {
         name: if named || key.name.is_some() {
             Name::Shown(key.name.as_deref())
@@ -341,7 +367,7 @@ fn render<'k>(tx: &Tx, owner: Option<&Account>, key: &'k GpgKey, named: bool) ->
             .iter()
             .map(|email| Email {
                 email,
-                verified: owner.is_some_and(|a| emails::verified(tx, a, email)),
+                verified: owner.is_some_and(|o| o.holds(email)),
             })
             .collect(),
         subkeys: key.subkeys.iter().map(|m| part(key, m)).collect(),
@@ -351,11 +377,12 @@ fn render<'k>(tx: &Tx, owner: Option<&Account>, key: &'k GpgKey, named: bool) ->
 
 fn page(ctx: &Ctx<'_>, user_id: i64, named: bool) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
-    let owner = tx.table::<Accounts>().get(user_id);
+    let owner = tx
+        .table::<Accounts>()
+        .get(user_id)
+        .map(|account| Verified::of(tx, account));
     let keys: Vec<&Arc<GpgKey>> = tx.table::<GpgKeys>().children(user_id).collect();
-    ctx.page(&keys, |key| {
-        render(tx, owner.map(AsRef::as_ref), key, named)
-    })
+    ctx.page(&keys, |key| render(owner.as_ref(), key, named))
 }
 
 fn of_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -403,9 +430,12 @@ pub(crate) fn add(
     let table = tx.table::<GpgKeys>();
     let mut holders = std::iter::once(&read.primary)
         .chain(&read.subkeys)
-        .filter_map(|m| table.by_key(&m.key_id));
-    if let Some(existing) = holders.next().cloned() {
-        let same = existing.user_id == user_id && existing.primary.key_id == read.primary.key_id;
+        .filter_map(|m| table.by_key(&m.key_id))
+        .peekable();
+    if let Some(existing) = holders.peek().copied().cloned() {
+        let same = existing.user_id == user_id
+            && existing.primary.key_id == read.primary.key_id
+            && holders.all(|holder| holder.primary.id == existing.primary.id);
         if !(update && same) {
             return Err(refused(&[
                 (Some("key_id"), "key_id already exists"),
@@ -452,7 +482,10 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     let now = ctx.now();
     let row = add(ctx.tx_mut()?, user.id, added, false, now)?;
-    Ok(Reply::json(&render(ctx.tx(), Some(&user), &row, true))?.status(StatusCode::CREATED))
+    Ok(
+        Reply::json(&render(Some(&Verified::of(ctx.tx(), &user)), &row, true))?
+            .status(StatusCode::CREATED),
+    )
 }
 
 fn mine(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<GpgKey>), ApiError> {
@@ -470,7 +503,7 @@ fn mine(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<GpgKey>), ApiError> {
 
 fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (user, key) = mine(ctx)?;
-    Reply::json(&render(ctx.tx(), Some(&user), &key, true))
+    Reply::json(&render(Some(&Verified::of(ctx.tx(), &user)), &key, true))
 }
 
 fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -499,6 +532,15 @@ mod tests {
             m.can_encrypt_comms,
             m.can_encrypt_storage,
         ]
+    }
+
+    fn with_packet(armored: &str, packet: &[u8]) -> String {
+        let mut bytes = Vec::new();
+        Dearmor::new(armored.as_bytes())
+            .read_to_end(&mut bytes)
+            .expect("armor");
+        bytes.extend_from_slice(packet);
+        format!("{ARMOR_START}\n\n{}\n{ARMOR_END}\n", STANDARD.encode(bytes))
     }
 
     fn first_byte(m: &Material) -> u8 {
@@ -561,17 +603,22 @@ mod tests {
     #[test]
     fn a_text_that_is_not_one_armored_public_key_is_refused() {
         // Given two keys in one block, a cut key, a key with a second block or other text
-        // around it, an SSH key and texts that are no key
+        // around it, a key followed by a data packet or a secret key packet in its block, an
+        // SSH key and texts that are no key
         let cut = &RSA[..RSA.len() / 2];
         let two_blocks = format!("{RSA}{EXPIRING}");
         let trailing = format!("{RSA}more text");
         let leading = format!("more text\n{RSA}");
+        let with_data = with_packet(EXPIRING, &[0xCB, 8, b'b', 0, 0, 0, 0, 0, b'h', b'i']);
+        let with_secret = with_packet(EXPIRING, &[0xC5, 1, 4]);
         let refused = [
             TWO_KEYS,
             cut,
             &two_blocks,
             &trailing,
             &leading,
+            &with_data,
+            &with_secret,
             "",
             "not a key",
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINWPivR3v4/VnGq7wcJwBo6H+QTNJB9Ko5d1bHZtrQCH",

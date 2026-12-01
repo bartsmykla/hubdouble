@@ -216,24 +216,39 @@ fn show(
     Ok(())
 }
 
-/// Whether GitHub counts an address as a verified one of the account: an address that the
-/// account holds verified, or one of its `users.noreply.github.com` addresses.
-pub(crate) fn verified(tx: &Tx, account: &Account, email: &str) -> bool {
-    let noreply = email
-        .rsplit_once('@')
-        .filter(|(_, domain)| domain.eq_ignore_ascii_case("users.noreply.github.com"))
-        .is_some_and(|(local, _)| {
-            let login = match local.split_once('+') {
-                Some((id, login)) if id == account.id.to_string() => login,
-                Some(_) => return false,
-                None => local,
-            };
-            login.eq_ignore_ascii_case(&account.login)
-        });
-    noreply
-        || held(tx, account)
-            .iter()
-            .any(|e| e.verified && same(&e.email, email))
+/// The addresses that GitHub counts as verified ones of an account: those that the account
+/// holds verified, and its `users.noreply.github.com` addresses.
+pub(crate) struct Verified<'a> {
+    account: &'a Account,
+    held: Vec<Arc<Address>>,
+}
+
+impl<'a> Verified<'a> {
+    pub(crate) fn of(tx: &Tx, account: &'a Account) -> Verified<'a> {
+        Verified {
+            account,
+            held: held(tx, account),
+        }
+    }
+
+    pub(crate) fn holds(&self, email: &str) -> bool {
+        let noreply = email
+            .rsplit_once('@')
+            .filter(|(_, domain)| domain.eq_ignore_ascii_case("users.noreply.github.com"))
+            .is_some_and(|(local, _)| {
+                let login = match local.split_once('+') {
+                    Some((id, login)) if id == self.account.id.to_string() => login,
+                    Some(_) => return false,
+                    None => local,
+                };
+                login.eq_ignore_ascii_case(&self.account.login)
+            });
+        noreply
+            || self
+                .held
+                .iter()
+                .any(|e| e.verified && same(&e.email, email))
+    }
 }
 
 fn invalid_request(detail: &str) -> ApiError {
