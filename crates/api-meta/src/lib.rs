@@ -4,6 +4,7 @@ use hubdouble_model::Requirement;
 mod conduct;
 mod emojis;
 mod gitignore;
+mod licenses;
 mod media;
 mod octocat;
 mod overview;
@@ -34,4 +35,6 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("codes-of-conduct/get-conduct-code", public, conduct::get);
     rest.handle("gitignore/get-all-templates", public, gitignore::list);
     rest.handle("gitignore/get-template", public, gitignore::get);
+    rest.handle("licenses/get-all-commonly-used", public, licenses::list);
+    rest.handle("licenses/get", public, licenses::get);
 }

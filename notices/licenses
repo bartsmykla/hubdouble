@@ -1,0 +1,21 @@
+The license data of hubdouble-api-meta (crates/api-meta/data/licenses.json
+and crates/api-meta/data/licenses) is what
+GET https://api.github.com/licenses/{key} answered on 2026-12-01 for the
+47 licenses of github/choosealicense.com
+(https://github.com/github/choosealicense.com), commit
+875433b30a0c9482b2a75e857052b13849d4deee. hubdouble serves it as data,
+and compares license files with the texts. Only the LICENSE file in the
+root of the source applies to hubdouble itself.
+
+licenses.json
+    The names, descriptions, implementation notes and rules of each
+    license are content of choosealicense.com, copyright GitHub, Inc. and
+    contributors, licensed under the Creative Commons Attribution 3.0
+    Unported license, https://creativecommons.org/licenses/by/3.0/
+
+licenses/{key}.txt
+    The text of each license, as its steward publishes it. Each text
+    states its own terms for copies of the text. Those of the Free
+    Software Foundation (agpl-3.0, gfdl-1.3, gpl-2.0, gpl-3.0, lgpl-2.1,
+    lgpl-3.0) and of Creative Commons (cc-by-4.0, cc-by-sa-4.0, cc0-1.0)
+    may be copied verbatim and are unchanged.
