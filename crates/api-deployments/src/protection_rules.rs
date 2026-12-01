@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_auth::{Actor, installation_selects, repo_role};
-use hubdouble_model::{Access, ApiError, App, Environment, Repo, RepoRole};
+use hubdouble_model::{Access, ApiError, App, Environment, FieldError, Repo, RepoRole};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Apps, Installations, Tx};
@@ -163,9 +163,9 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let environment = found(ctx)?;
     object_body(ctx)?;
     let body: Body = ctx.body()?;
-    let integration = body.integration_id.ok_or_else(|| {
-        ApiError::unprocessable("Invalid request.\n\n\"integration_id\" wasn't supplied.")
-    })?;
+    let integration = body
+        .integration_id
+        .ok_or_else(|| invalid(RESOURCE, "integration_id", "missing_field"))?;
     let repo = ctx.repo()?.clone();
     let app = available(ctx.tx(), &repo)
         .into_iter()
@@ -187,7 +187,18 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(invalid(RESOURCE, "integration_id", "already_exists"));
     }
     if kept.len() >= MAX_RULES {
-        return Err(invalid(RESOURCE, "base", "custom"));
+        return Err(
+            ApiError::unprocessable("Validation Failed").with_error(FieldError {
+                resource: RESOURCE.to_owned(),
+                field: "base".to_owned(),
+                code: "custom".to_owned(),
+                message: Some(
+                    "A maximum of 6 deployment protection rules can be enabled on an environment"
+                        .to_owned(),
+                ),
+                value: None,
+            }),
+        );
     }
     let id = tx.next_id();
     let created = tx.table_mut::<CustomRules>().insert(CustomRule {

@@ -342,6 +342,9 @@ async fn custom_protection_rules_are_enabled_listed_read_and_disabled() {
     assert_eq!(checked(&paged, 200)["total_count"], 2);
     assert_eq!(paged.json()[member].as_array().map(Vec::len), Some(1));
     assert!(paged.header("link").contains("rel=\"next\""));
+    let second = client.get(&format!("{RULES}/apps?per_page=1&page=2")).await;
+    assert_eq!(checked(&second, 200)["total_count"], 2);
+    assert_eq!(second.json()[member], json!([available[member][1]]));
 
     // When a rule is enabled for one of them
     let empty = checked(&client.get(RULES).await, 200);
