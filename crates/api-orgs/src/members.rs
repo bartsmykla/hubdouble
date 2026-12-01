@@ -417,6 +417,12 @@ fn own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let org = organization(tx, ctx.param("org")?)?;
     let me = me(ctx)?;
+    if !app_holds(ctx, org, "members", Access::Read) {
+        return Err(
+            ApiError::forbidden("Resource not accessible by integration")
+                .with_header("X-Accepted-GitHub-Permissions", "members=read"),
+        );
+    }
     let membership = tx
         .table::<Memberships>()
         .of(org.id, me.id)

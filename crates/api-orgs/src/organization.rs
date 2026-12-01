@@ -473,10 +473,13 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
-    let account = tx
-        .table::<Accounts>()
-        .by_login(ctx.param("username")?)
-        .ok_or_else(ApiError::not_found)?;
+    let login = ctx.param("username")?;
+    let ghost = Account::ghost();
+    let account = match tx.table::<Accounts>().by_login(login) {
+        Some(account) => account.as_ref(),
+        None if login.eq_ignore_ascii_case(&ghost.login) => &ghost,
+        None => return Err(ApiError::not_found()),
+    };
     let public = &tx.table::<PublicMemberships>().0;
     let accounts = tx.table::<Accounts>();
     let mut orgs: Vec<_> = tx

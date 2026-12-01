@@ -23,12 +23,14 @@ fn forked_from(tx: &Tx, fork: &Repo, owner_id: i64) -> bool {
         parent.fork_of.and_then(|id| repos.get(id))
     })
     .take(repos.len())
-    .find(|parent| {
-        tx.table::<Accounts>()
-            .get(parent.owner_id)
-            .is_some_and(|owner| owner.kind == AccountKind::Organization)
-    })
+    .find(|parent| owned_by_organization(tx, parent))
     .is_some_and(|parent| parent.owner_id == owner_id)
+}
+
+fn owned_by_organization(tx: &Tx, repo: &Repo) -> bool {
+    tx.table::<Accounts>()
+        .get(repo.owner_id)
+        .is_some_and(|owner| owner.kind == AccountKind::Organization)
 }
 
 fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Result<(), ApiError> {
@@ -131,7 +133,10 @@ pub fn remove(
             .table::<Repos>()
             .iter()
             .filter(|r| r.collaborators.iter().any(|c| c.user_id == user.id))
-            .filter(|r| r.owner_id == org.id || r.is_private() && forked_from(tx, r, org.id))
+            .filter(|r| {
+                r.owner_id == org.id
+                    || r.is_private() && !owned_by_organization(tx, r) && forked_from(tx, r, org.id)
+            })
             .cloned()
             .collect();
         for repo in repos {
