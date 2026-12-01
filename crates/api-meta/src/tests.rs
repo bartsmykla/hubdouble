@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use bytes::Bytes;
@@ -5,7 +6,7 @@ use http::{HeaderMap, HeaderValue, Method};
 use hubdouble_admin::{Admin, Registrar};
 use hubdouble_auth::Actor;
 use hubdouble_git::{GitBuilder, ReadJobs};
-use hubdouble_model::{Clock, Timestamp};
+use hubdouble_model::{Clock, Config, ManualClock, Timestamp};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry, Reply};
 use hubdouble_store::StoreBuilder;
@@ -21,7 +22,7 @@ impl Clock for TickingClock {
     }
 }
 
-fn answer(path: &str, headers: &HeaderMap, clock: &dyn Clock) -> Reply {
+fn answer(path: &str, headers: &HeaderMap, clock: &dyn Clock, config: Config) -> Reply {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
     let mut rest = Registry::new();
@@ -33,7 +34,7 @@ fn answer(path: &str, headers: &HeaderMap, clock: &dyn Clock) -> Reply {
         admin: &mut Admin::new(),
     });
     let git = git.build();
-    let store = builder.build();
+    let store = builder.build_with(Arc::new(config));
     let route = rest.route(&Method::GET, path).unwrap();
     let entry = route.entry.unwrap();
     let body = Bytes::new();
@@ -72,8 +73,8 @@ fn the_rate_limit_reset_header_is_the_reset_of_the_body_while_the_clock_runs() {
 
     // When each reads the rate limit
     let answers = [
-        answer("/rate_limit", &HeaderMap::new(), &clock),
-        answer("/rate_limit", &signed_in, &clock),
+        answer("/rate_limit", &HeaderMap::new(), &clock, Config::default()),
+        answer("/rate_limit", &signed_in, &clock, Config::default()),
     ];
 
     // Then each answer sets the reset header, and it is the reset of `core` and of every other
@@ -179,4 +180,38 @@ fn the_sayings_that_the_clock_picks_are_the_fifteen_of_live_github() {
             "Speak like a human.",
         ]
     );
+}
+
+#[test]
+fn the_root_links_to_the_web_origin_only_for_the_settings_page() {
+    // Given a server whose web origin is another host than its API
+    let config = Config {
+        base_url: "http://api.hubdouble.test".to_owned(),
+        web_url: "https://web.hubdouble.test".to_owned(),
+        ..Config::default()
+    };
+    let clock = ManualClock::new(Timestamp::SEED);
+
+    // When the API root is read
+    let reply = answer("/", &HeaderMap::new(), &clock, config);
+
+    // Then the page of a person's authorizations is on the web origin, as on GitHub, where it
+    // is on github.com, and every other link is on the API
+    let root: Value = serde_json::from_slice(&reply.body).unwrap();
+    let links = root.as_object().unwrap();
+    assert_eq!(links.len(), 33);
+    for (name, link) in links {
+        let link = link.as_str().unwrap();
+        if name == "current_user_authorizations_html_url" {
+            assert_eq!(
+                link,
+                "https://web.hubdouble.test/settings/connections/applications{/client_id}"
+            );
+        } else {
+            assert!(
+                link.starts_with("http://api.hubdouble.test/"),
+                "{name}: {link}"
+            );
+        }
+    }
 }
