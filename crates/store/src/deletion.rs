@@ -23,7 +23,7 @@ pub enum Deleted {
     Account(Arc<Account>),
     Environment(Arc<Environment>),
     /// An App installation: every token made for it goes with it. An account's installations,
-    /// and those of the Apps it owns, go before the account.
+    /// and those of the Apps it owns, go before the account and before the bots of those Apps.
     Installation(Arc<Installation>),
 }
 
@@ -175,7 +175,7 @@ fn children(tx: &TxMut<'_>, deleted: &Deleted, step: Step) -> Vec<Work> {
                 .children(account.id)
                 .filter_map(|a| tx.table::<Accounts>().get(a.bot_id).cloned())
                 .map(|bot| Work::Start(Deleted::Account(bot)));
-            bots.chain(installations).collect()
+            installations.chain(bots).collect()
         }
         (Step::Nested, Deleted::Team(team)) => descendants(tx, team.id, |tx, id| {
             tx.table::<Teams>().child_teams(id).map(|t| t.id).collect()
@@ -394,19 +394,9 @@ fn drop_accounts(tx: &mut TxMut<'_>, accounts: &BTreeSet<i64>) {
         .iter()
         .flat_map(|&id| tx.table::<Apps>().children(id).map(|a| a.id))
         .collect();
-    let installations: HashSet<i64> = tx
-        .table::<Installations>()
-        .iter()
-        .filter(|i| gone(&i.account_id) || apps.contains(&i.app_id))
-        .map(|i| i.id)
-        .collect();
     tx.table_mut::<Tokens>().remove_where(|t| {
-        t.user_id.is_some_and(|u| gone(&u))
-            || t.app_id.is_some_and(|a| apps.contains(&a))
-            || t.installation_id
-                .is_some_and(|i| installations.contains(&i))
+        t.user_id.is_some_and(|u| gone(&u)) || t.app_id.is_some_and(|a| apps.contains(&a))
     });
-    tx.table_mut::<Installations>().remove_all(installations);
     for app in &apps {
         tx.table_mut::<Deliveries>().remove_children(*app);
     }
