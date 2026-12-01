@@ -129,6 +129,8 @@ Events the client consumes (its `internal/metrics/metrics.go` `knownEvents`, plu
 | `installation` (created, deleted, suspend, unsuspend, new_permissions_accepted), `installation_repositories` (added, removed), `installation_target` (renamed), `github_app_authorization` (revoked) | admin API | T1 |
 | `organization` (member_added, member_removed, member_invited; `membership.user.id`), `membership` (added, removed; `member.id`), `member` (added, removed, edited; `member.id`), `team` (created, deleted, edited, added_to_repository, removed_from_repository) | admin API calls for org members, invitations, team membership and team repositories (the client's `internal/webhook/handler.go:2419-2440`) | T3 |
 
+A track that sends an event or an action that this table does not list adds it to the table in the change that sends it, with itself as owner, also when the client does not consume it. The conformance gate then needs a signed delivery for it.
+
 `POST /_hubdouble/events` injects an arbitrary event for one App, for what a test cannot cause through the API (for example `check_run.requested_action`): an event name, an action, a payload, the target App or its hook, and optionally an installation, a repository and a sender, which hooks renders as for any event. The App gets it whatever it subscribes to, signed and logged as every other delivery (`docs/admin-api.md`).
 
 ### 4.4 OAuth and SSO

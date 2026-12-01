@@ -120,7 +120,12 @@ fn write_coverage(root: &Path) -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
-    std::fs::write(root.join(COVERAGE), &out.stdout)?;
+    let report = String::from_utf8(out.stdout)?;
+    let list = report
+        .find("\nmissing:\n")
+        .map(|at| &report[at + 1..])
+        .ok_or("hubdouble coverage printed no missing list")?;
+    std::fs::write(root.join(COVERAGE), list)?;
     eprintln!("xtask: wrote {COVERAGE}");
     Ok(())
 }
