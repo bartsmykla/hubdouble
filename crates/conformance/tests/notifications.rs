@@ -1339,3 +1339,36 @@ async fn a_request_that_answers_not_found_still_keeps_the_threads_it_made() {
         ["Fix the build"]
     );
 }
+
+#[tokio::test]
+async fn an_event_of_a_private_repository_stays_private_after_the_repository_is_public() {
+    // Given alice's issue in the private repository that mentions dave, who has no role there
+    let server = start().await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let dave = as_user(&server, DAVE_TOKEN);
+    let carol = as_user(&server, fixture::CAROL_TOKEN);
+    open_issue(
+        &alice,
+        "acme/private",
+        "Internal incident",
+        "@dave and @carol",
+    )
+    .await;
+
+    // When the repository becomes public before anyone reads notifications
+    let public = server
+        .admin(
+            Method::PATCH,
+            "repos/acme/private",
+            Some(&json!({"visibility": "public"})),
+        )
+        .await;
+    assert!(public.status.is_success(), "{:?}", public.body);
+
+    // Then dave gets no thread for the event, and carol, a collaborator, gets hers
+    assert_eq!(list(&dave, "notifications?all=true").await, NOTHING);
+    assert_eq!(
+        titles(&list(&carol, "notifications").await),
+        ["Internal incident"]
+    );
+}

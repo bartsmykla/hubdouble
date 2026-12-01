@@ -141,12 +141,15 @@ fn settled(
         answer => return answer,
     };
     let status = StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::BAD_REQUEST);
-    let mut reply = Reply::json(&json!({
+    let mut body = json!({
         "message": refusal.message,
         "documentation_url": refusal.documentation_url,
         "status": refusal.status.to_string(),
-    }))?
-    .status(status);
+    });
+    if !refusal.errors.is_empty() {
+        body["errors"] = json!(refusal.errors);
+    }
+    let mut reply = Reply::json(&body)?.status(status);
     for (name, value) in &refusal.headers {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -163,6 +166,21 @@ struct RepositoryView<'t> {
     html_url: String,
 }
 
+struct Link<'a>(&'a str, &'static str);
+
+impl std::fmt::Display for Link<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)?;
+        f.write_str(self.1)
+    }
+}
+
+impl Serialize for Link<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
 impl Serialize for RepositoryView<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut out = s.serialize_struct("Repository", 10 + REPOSITORY_LINKS.len())?;
@@ -177,7 +195,7 @@ impl Serialize for RepositoryView<'_> {
         out.serialize_field("fork", &self.repo.fork_of.is_some())?;
         out.serialize_field("url", &self.url)?;
         for (key, tail) in &REPOSITORY_LINKS {
-            out.serialize_field(key, &[self.url.as_str(), tail].concat())?;
+            out.serialize_field(key, &Link(&self.url, tail))?;
         }
         out.end()
     }

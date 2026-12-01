@@ -62,7 +62,12 @@ fn inline<'t>(text: &'t str, found: &mut Vec<&'t str>) {
             .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
             .count();
         let end = at + length;
-        let team = bytes.get(end) == Some(&b'/');
+        let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+        let team = match bytes.get(end) {
+            Some(b'/' | b'_') => true,
+            Some(b'.') => bytes.get(end + 1).is_some_and(word),
+            _ => false,
+        };
         if let Some(login) = text.get(at..end).map(|l| l.trim_end_matches('-'))
             && !login.is_empty()
             && login.len() <= LOGIN_LENGTH
@@ -215,11 +220,11 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
     })
 }
 
-fn sees(tx: &Tx, user_id: i64, repo: &Repo, at: Timestamp) -> bool {
+fn sees(tx: &Tx, user_id: i64, repo: &Repo, event: &ActivityEvent) -> bool {
     tx.table::<Accounts>()
         .get(user_id)
-        .is_some_and(|a| a.kind == AccountKind::User && a.created_at <= at)
-        && (!repo.is_private() || repo_role(tx, user_id, repo).is_some())
+        .is_some_and(|a| a.kind == AccountKind::User && a.created_at <= event.created_at)
+        && ((event.public && !repo.is_private()) || repo_role(tx, user_id, repo).is_some())
 }
 
 fn followed(thread: &Thread, reason: &'static str, how: How, at: Timestamp) -> Option<Following> {
@@ -299,7 +304,7 @@ fn take(tx: &mut TxMut<'_>, index: &mut Followers, event: &ActivityEvent) -> Res
     let at = event.created_at;
     let known = followers(tx, index, issue);
     for (user_id, reason, how) in activity.causes.iter().copied() {
-        if !sees(tx, user_id, &repo, at) {
+        if !sees(tx, user_id, &repo, event) {
             continue;
         }
         let mut thread = thread(tx, user_id, issue, &activity.title);
@@ -333,7 +338,7 @@ fn take(tx: &mut TxMut<'_>, index: &mut Followers, event: &ActivityEvent) -> Res
         if user_id == event.actor_id
             || left_out
             || ignores_repo == Some(true)
-            || !sees(tx, user_id, &repo, at)
+            || !sees(tx, user_id, &repo, event)
         {
             continue;
         }
@@ -408,6 +413,7 @@ mod tests {
             ("```\n@alice", vec![]),
             ("```@alice``` and @bob", vec!["bob"]),
             ("@alice- and @", vec!["alice"]),
+            ("ping @alice_bob and @carol.dave, then @erin.", vec!["erin"]),
             ("@@alice", vec![]),
             ("", vec![]),
         ] {
