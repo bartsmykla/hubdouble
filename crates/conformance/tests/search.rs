@@ -1,12 +1,12 @@
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use hubdouble_admin::Registrar;
 use hubdouble_model::{
-    Access, ApiError, Issue, IssueComment, IssueState, Label, Pull, PullRef, Repo, Review,
-    ReviewComment, ReviewState, Side, StateReason, SubjectType, Timestamp, Token, TokenKind,
-    node_id,
+    Access, ApiError, Enforcement, Issue, IssueComment, IssueState, Label, Pull, PullRef, Repo,
+    Review, ReviewComment, ReviewState, Rule, Ruleset, RulesetSource, RulesetTarget, Side,
+    StateReason, SubjectType, Timestamp, Token, TokenKind, node_id,
 };
 use hubdouble_store::{
-    IssueComments, Issues, Labels, Repos, ReviewComments, Reviews, Tokens, TxMut,
+    IssueComments, Issues, Labels, Repos, ReviewComments, Reviews, Rulesets, Tokens, TxMut,
 };
 use hubdouble_testkit::{Answer, GoGithub, Graphql, TestServer, fixture};
 use serde_json::{Value, json};
@@ -2012,6 +2012,16 @@ fn review_on(
     (state, body): (ReviewState, &str),
     at: Timestamp,
 ) -> Result<(), ApiError> {
+    review_by(tx, number, fixture::BOB_ID, (state, body), at)
+}
+
+fn review_by(
+    tx: &mut TxMut<'_>,
+    number: i64,
+    user_id: i64,
+    (state, body): (ReviewState, &str),
+    at: Timestamp,
+) -> Result<(), ApiError> {
     let issue_id = tx
         .table::<Issues>()
         .by_number(PUBLIC, number)
@@ -2023,7 +2033,7 @@ fn review_on(
         node_id: node_id::entity(node_id::REVIEW, id),
         repo_id: PUBLIC,
         issue_id,
-        user_id: fixture::BOB_ID,
+        user_id,
         state,
         body: body.into(),
         commit_id: None,
@@ -3047,4 +3057,112 @@ async fn a_semantic_search_needs_a_sign_in_and_falls_back_on_quoted_text() {
     // parameter
     assert_eq!(repeated.json()["search_type"], "lexical");
     assert_eq!(repeated.header("x-ratelimit-limit"), "30");
+}
+
+#[tokio::test]
+async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_review_rule() {
+    // Given pull requests by bob on main without a review rule: one that alice, an admin,
+    // approves, one that only carol, who cannot write, approves after a comment of alice,
+    // one by alice without a review, and one on develop where alice asked for changes and
+    // then commented, as live searches of sindresorhus/execa and NixOS/nixpkgs read them on
+    // 2026-12-01
+    let server = &server().await;
+    let store = &server.server.services().store;
+    store
+        .update_quiet(|tx| {
+            let at = Timestamp::SEED;
+            let later = at.plus_seconds(60);
+            review_by(tx, 1, fixture::ALICE_ID, (ReviewState::Approved, ""), at)?;
+            review_by(tx, 6, fixture::ALICE_ID, (ReviewState::Commented, "hm"), at)?;
+            review_by(tx, 6, fixture::CAROL_ID, (ReviewState::Approved, ""), later)?;
+            review_by(
+                tx,
+                3,
+                fixture::ALICE_ID,
+                (ReviewState::ChangesRequested, ""),
+                at,
+            )?;
+            review_by(
+                tx,
+                3,
+                fixture::ALICE_ID,
+                (ReviewState::Commented, "ok"),
+                later,
+            )
+        })
+        .unwrap_or_else(|e| panic!("seed the reviews: {e:?}"));
+    let found = |query: &'static str| async move {
+        let query = format!("q=repo:acme/public+is:pr+{}", query.replace(' ', "+"));
+        let found = rest_json(server, &query).await;
+        let mut found: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        found.sort_unstable();
+        found
+    };
+    let (alpha, beta, fix, old) = (
+        "Proposal alpha",
+        "Proposal beta",
+        "Fix the parser",
+        "Old proposal",
+    );
+    // When the pull requests are searched by review state
+    // Then an approval or a change request counts only from a reviewer with write access, a
+    // comment counts for neither, the last review: qualifier wins, a -review: counts only
+    // without one, and nothing needs a review
+    for (query, expected) in [
+        ("review:approved", vec![alpha]),
+        ("review:changes_requested", vec![fix]),
+        ("review:none", vec![old, beta]),
+        ("review:required", vec![]),
+        ("review:changes_requested review:approved", vec![alpha]),
+        ("review:approved review:changes_requested", vec![fix]),
+        ("-review:approved review:approved", vec![alpha]),
+        ("review:approved -review:approved", vec![alpha]),
+        (
+            "-review:approved -review:changes_requested",
+            vec![old, beta],
+        ),
+    ] {
+        assert_eq!(found(query).await, expected, "{query}");
+    }
+
+    // When a rule on main asks for one approval, as on cli/cli
+    store
+        .update_quiet(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Rulesets>().insert(Ruleset {
+                id,
+                node_id: node_id::entity(node_id::RULESET, id),
+                source_type: RulesetSource::Repository,
+                source_id: PUBLIC,
+                repo_id: Some(PUBLIC),
+                name: "reviews".to_owned(),
+                target: RulesetTarget::Branch,
+                enforcement: Enforcement::Active,
+                bypass_actors: Vec::new(),
+                conditions: Some(json!({"ref_name": {
+                    "include": ["refs/heads/main"], "exclude": []}})),
+                rules: vec![Rule {
+                    rule_type: "pull_request".to_owned(),
+                    parameters: Some(json!({"dismiss_stale_reviews_on_push": false,
+                                            "require_code_owner_review": false,
+                                            "require_last_push_approval": false,
+                                            "required_approving_review_count": 1,
+                                            "required_review_thread_resolution": false})),
+                }],
+                created_at: Timestamp::SEED,
+                updated_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the rule: {e:?}"));
+
+    // Then the pull requests on main that are not approved need a review and still have none
+    for (query, expected) in [
+        ("review:approved", vec![alpha]),
+        ("review:required", vec![old, beta]),
+        ("review:none", vec![old, beta]),
+        ("review:changes_requested", vec![fix]),
+    ] {
+        assert_eq!(found(query).await, expected, "{query}");
+    }
 }

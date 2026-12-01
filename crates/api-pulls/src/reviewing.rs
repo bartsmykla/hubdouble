@@ -340,11 +340,30 @@ fn tally(tx: &Tx, issue: &Issue, repo: &Repo) -> Tally {
 pub fn review_decision(tx: &Tx, issue: &Issue, p: &Pull) -> Option<&'static str> {
     let repo = base_repo(tx, p)?;
     let asks = Asks::of(&branch_rules::rules(tx, None, repo, &p.base.ref_name, true));
-    if !asks.any() {
-        return None;
+    asks.any().then(|| decided(tx, issue, repo, &asks))
+}
+
+/// The review state that search's `review:` qualifier reads: the [`review_decision`] when a
+/// rule on the base branch asks for reviews, and otherwise `CHANGES_REQUESTED` or `APPROVED`
+/// from the latest review of each reviewer with write access, or `None` without either.
+#[must_use]
+pub fn review_state(tx: &Tx, issue: &Issue, p: &Pull) -> Option<&'static str> {
+    let repo = base_repo(tx, p)?;
+    let asks = Asks::of(&branch_rules::rules(tx, None, repo, &p.base.ref_name, true));
+    if asks.any() {
+        return Some(decided(tx, issue, repo, &asks));
     }
     let tally = tally(tx, issue, repo);
-    Some(if tally.changes > 0 {
+    if tally.changes > 0 {
+        Some("CHANGES_REQUESTED")
+    } else {
+        (tally.approvals > 0).then_some("APPROVED")
+    }
+}
+
+fn decided(tx: &Tx, issue: &Issue, repo: &Repo, asks: &Asks) -> &'static str {
+    let tally = tally(tx, issue, repo);
+    if tally.changes > 0 {
         "CHANGES_REQUESTED"
     } else if tally.approvals >= asks.approvals.max(1)
         && (!asks.last_push || tally.approved_since_push)
@@ -353,7 +372,7 @@ pub fn review_decision(tx: &Tx, issue: &Issue, p: &Pull) -> Option<&'static str>
         "APPROVED"
     } else {
         "REVIEW_REQUIRED"
-    })
+    }
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {

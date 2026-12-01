@@ -569,12 +569,12 @@ fn involves(env: &Env<'_>, person: Person, login: &str, i: &Issue) -> bool {
 }
 
 fn reviewed(tx: &Tx, review: Review, i: &Issue, p: &Pull) -> bool {
-    let decision = hubdouble_api_pulls::review_decision(tx, i, p);
+    let state = hubdouble_api_pulls::review_state(tx, i, p);
     match review {
-        Review::None => decision.is_none(),
-        Review::Required => decision == Some("REVIEW_REQUIRED"),
-        Review::Approved => decision == Some("APPROVED"),
-        Review::ChangesRequested => decision == Some("CHANGES_REQUESTED"),
+        Review::None => matches!(state, None | Some("REVIEW_REQUIRED")),
+        Review::Required => state == Some("REVIEW_REQUIRED"),
+        Review::Approved => state == Some("APPROVED"),
+        Review::ChangesRequested => state == Some("CHANGES_REQUESTED"),
     }
 }
 
