@@ -502,9 +502,9 @@ fn link_errors(x: &Exchange<'_>, id: &str) -> Vec<String> {
             .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
             .unwrap_or("");
         let variables = |v: &str| {
-            !v.is_empty()
-                && v.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ',')
+            v.split(',').all(|name| {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
         };
         let path = match target.split_once("{?") {
             Some((path, rest)) if rest.strip_suffix('}').is_some_and(variables) => path,
@@ -1564,6 +1564,7 @@ mod tests {
             "/users{broken",
             "/users{?since",
             "/users{?}",
+            "/users{?since,}",
             "/users{since}",
         ] {
             let mut headers = github_headers();

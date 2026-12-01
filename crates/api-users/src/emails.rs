@@ -162,14 +162,13 @@ pub(crate) fn adopt(tx: &mut TxMut<'_>, account: &Account) -> Result<(), ApiErro
     Ok(())
 }
 
-pub(crate) fn shown_on_profile(tx: &Tx, user_id: i64, email: &str) -> Option<String> {
-    let emails = tx.table::<Emails>();
-    if emails.children(user_id).any(|e| e.primary && e.private) {
+pub(crate) fn shown_on_profile(tx: &Tx, account: &Account, email: &str) -> Option<String> {
+    let held = held(tx, account);
+    if held.iter().any(|e| e.primary && e.private) {
         return None;
     }
-    emails
-        .by_key(&folded(email.trim()))
-        .filter(|e| e.user_id == user_id && e.verified)
+    held.iter()
+        .find(|e| e.verified && same(&e.email, email.trim()))
         .map(|e| e.email.clone())
 }
 
@@ -444,10 +443,11 @@ pub(crate) fn seed(
             })?;
         }
         publish(tx, account, &row, now)?;
-    } else if !row.verified {
+    } else {
         let shown = users::profile(tx, account.id).email;
         if shown.as_deref().is_some_and(|s| same(s, &row.email)) {
-            show(tx, account, None, now)?;
+            let kept = row.verified.then(|| row.email.clone());
+            show(tx, account, kept, now)?;
         }
     }
     tx.table_mut::<Emails>().replace(row)?;

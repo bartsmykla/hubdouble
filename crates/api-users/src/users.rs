@@ -241,16 +241,18 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx_mut()?;
     let mut account = (*user).clone();
     if let Sent::Value(email) = body.email {
-        emails::adopt(tx, &user)?;
-        let current = profile(tx, user.id);
         let shown = match email.filter(|e| !e.is_empty()) {
-            None => None,
-            Some(email) => emails::shown_on_profile(tx, user.id, &email).or(current.email.clone()),
+            None => Some(None),
+            Some(email) => emails::shown_on_profile(tx, &user, &email).map(Some),
         };
-        tx.table_mut::<Profiles>().replace(Profile {
-            email: shown,
-            ..current
-        })?;
+        if let Some(shown) = shown {
+            emails::adopt(tx, &user)?;
+            let current = profile(tx, user.id);
+            tx.table_mut::<Profiles>().replace(Profile {
+                email: shown,
+                ..current
+            })?;
+        }
     }
     set(&mut account.name, body.name);
     set(&mut account.twitter_username, body.twitter_username);
@@ -307,14 +309,20 @@ fn leading_integer(text: &str) -> i64 {
         Some(rest) => (true, rest),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
-    let value = digits
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .fold(0_i64, |value, digit| {
-            value
+    let mut value = 0_i64;
+    let mut after_digit = false;
+    for byte in digits.bytes() {
+        if byte.is_ascii_digit() {
+            value = value
                 .saturating_mul(10)
-                .saturating_add(i64::from(digit - b'0'))
-        });
+                .saturating_add(i64::from(byte - b'0'));
+            after_digit = true;
+        } else if byte == b'_' && after_digit {
+            after_digit = false;
+        } else {
+            break;
+        }
+    }
     if negative { 0 } else { value }
 }
 

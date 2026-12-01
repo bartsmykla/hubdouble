@@ -1338,6 +1338,86 @@ async fn the_user_list_pages_every_account_by_id_with_since() {
     assert_eq!(logins(&body(&prefixed, 200, "prefixed")), ["bob"]);
     assert_eq!(body(&huge, 200, "huge"), json!([]));
     assert_eq!(logins(&body(&word, 200, "word")), ["alice"]);
+
+    // When since separates its digits with one underscore, and with two
+    let grouped = anonymous.get("users?since=1_001&per_page=1").await;
+    let doubled = anonymous.get("users?since=1__001&per_page=1").await;
+
+    // Then one underscore joins the digits and two end the number, as live
+    // `gh api 'users?since=1_000&per_page=1'` lists the account after 1000 and `1__000` the
+    // account after 1 (2026-12-01)
+    assert_eq!(fixture::ALICE_ID, 1001);
+    assert_eq!(logins(&body(&grouped, 200, "grouped")), ["bob"]);
+    assert_eq!(logins(&body(&doubled, 200, "doubled")), ["alice"]);
+}
+
+#[tokio::test]
+async fn a_profile_email_that_does_not_apply_changes_nothing() {
+    // Given erin and then dana are created with one verified email, which only erin holds
+    let server = start().await;
+    for login in ["erin", "dana"] {
+        let created = server
+            .admin(
+                Method::POST,
+                "user",
+                Some(&json!({"login": login, "email": "shared@example.com",
+                             "tokens": [{"token": format!("ghp_{login}")}]})),
+            )
+            .await;
+        assert_eq!(created.status.as_u16(), 201, "{:?}", created.body);
+    }
+    let dana = GoGithub::new(&server).with_token("ghp_dana");
+    let before = body(&dana.get("user").await, 200, "before")["email"].clone();
+
+    // When dana sends a profile email that she does not hold
+    let updated = dana
+        .call_json(
+            Method::PATCH,
+            "user",
+            &json!({"email": "nobody@example.com"}),
+        )
+        .await;
+
+    // Then her profile email is as it was
+    assert_eq!(body(&updated, 200, "updated")["email"], before);
+    assert_eq!(body(&dana.get("user").await, 200, "after")["email"], before);
+}
+
+#[tokio::test]
+async fn the_profile_follows_a_new_spelling_of_the_address_it_shows() {
+    // Given alice shows a verified second address on her profile
+    let server = start().await;
+    let alice = alice(&server);
+    let seed = |email: &'static str| {
+        let server = &server;
+        async move {
+            let answer = server
+                .admin(
+                    Method::POST,
+                    "user_email",
+                    Some(&json!({"user": "alice", "email": email})),
+                )
+                .await;
+            assert_eq!(answer.status.as_u16(), 201, "{:?}", answer.body);
+        }
+    };
+    seed("alice@work.example").await;
+    alice
+        .call_json(
+            Method::PATCH,
+            "user",
+            &json!({"email": "alice@work.example"}),
+        )
+        .await;
+
+    // When the admin API writes the address in another case
+    seed("ALICE@work.example").await;
+
+    // Then the profile and the public list show the same spelling
+    let profile = body(&bob(&server).get("users/alice").await, 200, "profile");
+    let public = body(&alice.get("user/public_emails").await, 200, "public");
+    assert_eq!(profile["email"], "ALICE@work.example");
+    assert_eq!(addresses(&public), ["ALICE@work.example"]);
 }
 
 #[tokio::test]
