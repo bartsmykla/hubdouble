@@ -179,7 +179,10 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         }),
     );
     for (name, value) in set {
-        overview.insert(name.clone(), value.clone());
+        let no_ranges = name == "shared_ingress" && value.as_array().is_some_and(Vec::is_empty);
+        if !no_ranges {
+            overview.insert(name.clone(), value.clone());
+        }
     }
     Reply::json(&overview)
 }

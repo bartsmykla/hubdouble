@@ -90,7 +90,8 @@ async fn the_unset_meta_information_has_the_keys_of_a_live_read_and_answers_a_co
     let again = client.call_headers(Method::GET, "meta", tagged).await;
 
     // Then the body has the keys that live GitHub answered on 2026-12-01, empty but for the
-    // signing key, without the keys that were absent there, and the second read is not modified
+    // signing key, without `shared_ingress`, which GitHub omits when it has no ranges, and without
+    // the keys that were absent there, and the second read is not modified
     let keys = body["commit_signing_keys"].take();
     assert_eq!(keys.as_array().map(Vec::len), Some(1));
     assert_eq!(
@@ -194,12 +195,21 @@ async fn the_meta_kind_takes_every_described_field_and_refuses_what_the_descript
         refused.push((bad, answer.status));
     }
     let after = ok(&client.get("meta").await, "after the refusals");
+    let emptied = server
+        .admin(Method::POST, "meta", Some(&json!({"shared_ingress": []})))
+        .await;
+    let without_ranges = ok(&client.get("meta").await, "without ingress ranges");
 
-    // Then the read answers exactly what was set, and each bad change is refused and changes nothing
+    // Then the read answers exactly what was set, each bad change is refused and changes nothing,
+    // and `shared_ingress` without a range is omitted, as the description says
     assert_eq!(set.status, StatusCode::CREATED);
     assert_eq!(whole, described);
     for (bad, status) in refused {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
     }
     assert_eq!(after, described);
+    assert_eq!(emptied.status, StatusCode::CREATED);
+    let mut expected = described.clone();
+    expected.as_object_mut().unwrap().remove("shared_ingress");
+    assert_eq!(without_ranges, expected);
 }

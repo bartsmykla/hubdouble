@@ -653,7 +653,8 @@ Sets fields of `GET /meta`. An entry sets the fields that it gives and keeps the
 | `verifiable_password_authentication` | Boolean | No | `false` |
 | `ssh_key_fingerprints` | Mapping of `SHA256_RSA`, `SHA256_DSA`, `SHA256_ECDSA`, and `SHA256_ED25519` to strings | No | `{}` |
 | `ssh_keys`, `hooks`, `web`, `api`, `git`, `github_enterprise_importer`, `packages`, `pages`, `importer`, `actions`, `actions_macos`, `codespaces`, `copilot` | List of strings | No | `[]` |
-| `shared_ingress`, `dependabot` | List of strings | No | The field is absent |
+| `shared_ingress` | List of strings. An empty list leaves the field out, as GitHub omits it without ranges | No | The field is absent |
+| `dependabot` | List of strings | No | The field is absent |
 | `commit_signing_keys` | List of strings | No | The public key that signs the commits hubdouble writes |
 | `domains` | Mapping. `website`, `codespaces`, `copilot`, `packages`, `storage`, and `actions` are lists of strings. `actions_inbound` holds the lists `full_domains` and `wildcard_domains`. `artifact_attestations` holds the string `trust_domain` and the list `services`. The mapping replaces the whole default | No | Empty lists, without `storage`, and an empty `trust_domain` |
 
