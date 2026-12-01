@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_auth::{Actor, installation_selects, repo_role};
-use hubdouble_model::{Access, ApiError, App, Environment, Installation, Repo, RepoRole};
+use hubdouble_model::{Access, ApiError, App, Environment, Repo, RepoRole};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Apps, Installations, Tx};
@@ -54,25 +54,18 @@ fn app_view<'a>(urls: &Urls, app: &'a App) -> AppView<'a> {
     }
 }
 
-fn installed<'a>(
-    tx: &'a Tx,
-    repo: &'a Repo,
-) -> impl Iterator<Item = (&'a Arc<Installation>, &'a Arc<App>)> {
-    let apps = tx.table::<Apps>();
-    tx.table::<Installations>()
-        .iter()
-        .filter(|i| installation_selects(i, repo))
-        .filter_map(|i| Some((i, apps.get(i.app_id)?)))
-}
-
 fn available<'a>(tx: &'a Tx, repo: &'a Repo) -> Vec<&'a Arc<App>> {
-    let mut apps: Vec<&Arc<App>> = installed(tx, repo)
-        .filter(|(i, app)| {
-            i.suspended_at.is_none()
+    let apps = tx.table::<Apps>();
+    let mut apps: Vec<&Arc<App>> = tx
+        .table::<Installations>()
+        .iter()
+        .filter(|i| {
+            installation_selects(i, repo)
+                && i.suspended_at.is_none()
                 && i.permissions.get("deployments") >= Some(&Access::Read)
-                && app.events.iter().any(|e| e == EVENT)
         })
-        .map(|(_, app)| app)
+        .filter_map(|i| apps.get(i.app_id))
+        .filter(|app| app.events.iter().any(|e| e == EVENT))
         .collect();
     apps.sort_unstable_by_key(|a| a.id);
     apps
@@ -83,12 +76,15 @@ fn enabled<'a>(
     repo: &'a Repo,
     environment: &Environment,
 ) -> Vec<(&'a Arc<CustomRule>, &'a Arc<App>)> {
-    let apps: Vec<&Arc<App>> = installed(tx, repo).map(|(_, app)| app).collect();
+    let installations = tx.table::<Installations>();
+    let apps = tx.table::<Apps>();
     tx.table::<CustomRules>()
         .children(environment.id)
         .filter_map(|rule| {
-            let app = apps.iter().find(|a| a.id == rule.app_id)?;
-            Some((rule, *app))
+            installations
+                .of(rule.app_id, repo.owner_id)
+                .filter(|i| installation_selects(i, repo))?;
+            Some((rule, apps.get(rule.app_id)?))
         })
         .collect()
 }

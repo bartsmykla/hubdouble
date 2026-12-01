@@ -70,12 +70,32 @@ pub(crate) fn invalid(resource: &str, field: &str, code: &str) -> ApiError {
 }
 
 pub(crate) fn leading_id(segment: &str) -> Result<i64, ApiError> {
-    let text = segment.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let text = segment.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
     let text = text.strip_prefix('+').unwrap_or(text);
-    let digits = text
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(text.len());
-    text[..digits].parse().map_err(|_| ApiError::not_found())
+    let bytes = text.as_bytes();
+    let mut id: i64 = 0;
+    let mut read = 0;
+    for (at, byte) in bytes.iter().enumerate() {
+        let separates = *byte == b'_'
+            && at > 0
+            && bytes[at - 1].is_ascii_digit()
+            && bytes.get(at + 1).is_some_and(u8::is_ascii_digit);
+        if separates {
+            continue;
+        }
+        if !byte.is_ascii_digit() {
+            break;
+        }
+        id = id
+            .checked_mul(10)
+            .and_then(|id| id.checked_add(i64::from(byte - b'0')))
+            .ok_or_else(ApiError::not_found)?;
+        read += 1;
+    }
+    if read == 0 {
+        return Err(ApiError::not_found());
+    }
+    Ok(id)
 }
 
 fn selected(ctx: &Ctx<'_>) -> Result<Arc<Environment>, ApiError> {

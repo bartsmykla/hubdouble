@@ -621,12 +621,21 @@ async fn an_id_is_read_as_its_leading_digits() {
     let padded = client.get(&format!("{POLICIES}/0{}.5", main["id"])).await;
     let gate = client.get(&format!("{RULES}/{}xyz", rule["id"])).await;
     let text_first = client.get(&format!("{RULES}/x{}", rule["id"])).await;
+    let id = rule["id"].as_i64().unwrap_or_default();
+    let grouped = format!("{RULES}/{}_{}", id / 10, id % 10);
+    let underscored = client.get(&grouped).await;
+    let removed = client.call(Method::DELETE, &format!("{grouped}_")).await;
 
     // Then the digits before the text name it, and text before the digits names nothing
     assert_eq!(checked(&policy, 200), main);
     assert_eq!(checked(&padded, 200), main);
     assert_eq!(checked(&gate, 200), rule);
     assert_eq!(text_first.status, StatusCode::NOT_FOUND);
+
+    // And an underscore between digits is skipped, so no shorter ID is read
+    assert_eq!(checked(&underscored, 200), rule);
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert_eq!(checked(&client.get(RULES).await, 200)["total_count"], 0);
 }
 
 #[tokio::test]
