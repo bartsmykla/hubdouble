@@ -2032,6 +2032,7 @@ mod tests {
         // Then the checker refuses it, and takes the JSON when */* ranks first, as GitHub does
         for accept in [
             "*/*, application/vnd.github.raw",
+            "application/vnd.github.raw, */*;q=0.4",
             "application/*, application/vnd.github.raw",
             "application/*, application/vnd.github.raw;q=0.5",
         ] {
