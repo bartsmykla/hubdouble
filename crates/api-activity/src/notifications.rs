@@ -146,7 +146,9 @@ fn settled(
         "documentation_url": refusal.documentation_url,
         "status": refusal.status.to_string(),
     });
-    if !refusal.errors.is_empty() {
+    if let Some(text) = &refusal.errors_text {
+        body["errors"] = json!(text);
+    } else if !refusal.errors.is_empty() {
         body["errors"] = json!(refusal.errors);
     }
     let mut reply = Reply::json(&body)?.status(status);
@@ -428,7 +430,10 @@ fn listed(
         reply = reply.modified(newest.updated_at);
     }
     let last = threads.len().div_ceil(page.per_page).max(1);
-    if let Some(link) = ctx.link_header(page.page, last) {
+    if let Some(link) = ctx
+        .link_header(page.page, last)
+        .filter(|_| !threads.is_empty())
+    {
         reply = reply.header(http::header::LINK, &link)?;
     }
     polled(ctx, reply)

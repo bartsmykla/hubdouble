@@ -801,6 +801,12 @@ async fn a_list_holds_at_most_fifty_threads_a_page_and_answers_304_when_nothing_
         let past = bob.get(&format!("{path}?per_page=100&page=3")).await;
         assert_eq!(ok(&past, path), json!([]), "{path}");
         assert_eq!(past.header("last-modified"), "", "{path}");
+        assert!(past.header("link").contains("rel=\"last\""), "{path}");
+        let none = bob
+            .get(&format!("{path}?since=2099-12-01T00:00:00Z&page=2"))
+            .await;
+        assert_eq!(ok(&none, path), json!([]), "{path}");
+        assert_eq!(none.header("link"), "", "{path}");
         let default = list(&bob, path).await;
         assert_eq!(default.len(), 50, "{path}");
     }
