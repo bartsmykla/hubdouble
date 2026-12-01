@@ -13,7 +13,7 @@ use pgp::armor::Dearmor;
 use pgp::composed::{Deserializable, SignedPublicKey};
 use pgp::packet::{Signature, SignatureType, SubpacketData};
 use pgp::ser::Serialize as _;
-use pgp::types::{KeyDetails, PacketHeaderVersion, Tag};
+use pgp::types::{KeyDetails, PacketHeaderVersion, PublicParams, Tag};
 use serde::Serialize;
 
 use crate::emails::Verified;
@@ -134,12 +134,30 @@ fn newest<'s>(
         .max_by_key(|s| s.created().map(pgp::types::Timestamp::as_secs))
 }
 
+/// Whether a key is of an algorithm that GitHub takes, with parameters that the reader knows.
+fn supported(params: &PublicParams) -> bool {
+    match params {
+        PublicParams::RSA(_)
+        | PublicParams::DSA(_)
+        | PublicParams::Elgamal(_)
+        | PublicParams::EdDSALegacy(_)
+        | PublicParams::Ed25519(_)
+        | PublicParams::X25519(_) => true,
+        PublicParams::ECDSA(curve) => curve.is_supported(),
+        PublicParams::ECDH(curve) => curve.is_supported(),
+        _ => false,
+    }
+}
+
 fn material(
     tag: Tag,
     key: &(impl KeyDetails + pgp::ser::Serialize),
     binding: Option<&Signature>,
     primary: bool,
 ) -> Option<Material> {
+    if !supported(key.public_params()) {
+        return None;
+    }
     let stated = binding.is_some_and(|s| {
         s.config().is_some_and(|c| {
             c.hashed_subpackets()
@@ -263,6 +281,11 @@ fn read(armored: &str) -> Option<Read> {
             )
         })
         .collect::<Option<Vec<_>>>()?;
+    let mut ids: HashSet<&str> = HashSet::from([primary.key_id.as_str()]);
+    let repeated = !subkeys.iter().all(|m| ids.insert(&m.key_id));
+    if repeated {
+        return None;
+    }
     Some(Read {
         emails,
         primary,
@@ -375,6 +398,7 @@ fn page(ctx: &Ctx<'_>, user_id: i64, named: bool) -> Result<Reply, ApiError> {
 
 const WEB_FLOW: &str = "web-flow";
 const WEB_FLOW_KEY_ID: i64 = 3_040_729;
+const WEB_FLOW_KEY_ADDED: Timestamp = Timestamp(1_705_428_837);
 
 /// The key that signs the commits hubdouble writes itself, as the one GPG key of the
 /// `web-flow` user, unless a stored account holds that login.
@@ -389,7 +413,7 @@ fn web_flow(ctx: &Ctx<'_>) -> Result<Reply, ApiError> {
         name: None,
         raw_key,
         emails: read.emails,
-        created_at: Timestamp::SEED,
+        created_at: WEB_FLOW_KEY_ADDED,
         primary: Material {
             id: WEB_FLOW_KEY_ID,
             ..read.primary
@@ -643,7 +667,8 @@ mod tests {
     #[test]
     fn a_text_that_is_not_one_armored_public_key_is_refused() {
         // Given two keys in one block, a cut key, a key with a second block or other text
-        // around it, a key followed by a data, a secret key or a trust packet in its block, an
+        // around it, a key followed by a data, a secret key or a trust packet in its block, a key
+        // of a private-use algorithm, a key with one subkey twice, an
         // SSH key and texts that are no key
         let cut = &RSA[..RSA.len() / 2];
         let two_blocks = format!("{RSA}{EXPIRING}");
@@ -652,6 +677,23 @@ mod tests {
         let with_data = with_packet(EXPIRING, &[0xCB, 8, b'b', 0, 0, 0, 0, 0, b'h', b'i']);
         let with_secret = with_packet(EXPIRING, &[0xC5, 1, 4]);
         let with_trust = with_packet(EXPIRING, &[0xCC, 1, 0]);
+        let private_algorithm = format!(
+            "{ARMOR_START}\n\n{}\n{ARMOR_END}\n",
+            STANDARD.encode([0xC6, 8, 4, 0, 0, 0, 0, 100, 1, 2])
+        );
+        let twice = {
+            let mut bytes = Vec::new();
+            Dearmor::new(CERTIFY_ONLY.as_bytes())
+                .read_to_end(&mut bytes)
+                .expect("armor");
+            let subkey = bytes
+                .windows(2)
+                .rposition(|w| w[0] == 0xB8)
+                .expect("a subkey packet");
+            let again = bytes[subkey..].to_vec();
+            bytes.extend_from_slice(&again);
+            format!("{ARMOR_START}\n\n{}\n{ARMOR_END}\n", STANDARD.encode(bytes))
+        };
         let refused = [
             TWO_KEYS,
             cut,
@@ -661,6 +703,8 @@ mod tests {
             &with_data,
             &with_secret,
             &with_trust,
+            &private_algorithm,
+            &twice,
             "",
             "not a key",
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINWPivR3v4/VnGq7wcJwBo6H+QTNJB9Ko5d1bHZtrQCH",
