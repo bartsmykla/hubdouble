@@ -193,19 +193,14 @@ async fn a_user_adds_reads_and_deletes_a_gpg_key() {
     assert_eq!(body(&alice.get(&path).await, 200, "get"), key);
     assert_eq!(body(&alice.get(KEYS).await, 200, "list"), json!([key]));
 
-    // And anyone reads it in her public list, which leaves out the name, as live
-    // `users/web-flow/gpg_keys` has no `name` (2026-12-01)
+    // And anyone reads it with its name in her public list, as live `users/{username}/gpg_keys`
+    // shows the name of a key that has one (2026-12-01)
     let public = body(
         &GoGithub::new(&server).get("users/alice/gpg_keys").await,
         200,
         "public",
     );
-    let mut unnamed = key.clone();
-    unnamed
-        .as_object_mut()
-        .unwrap_or_else(|| panic!("{key}"))
-        .remove("name");
-    assert_eq!(public, json!([unnamed]));
+    assert_eq!(public, json!([key]));
 
     // And the subkey is no key of its own
     let by_subkey = format!("{KEYS}/{}", subkey["id"]);
@@ -278,6 +273,12 @@ async fn a_key_shows_its_expiry_and_which_of_its_keys_signs() {
     );
     assert_eq!(email(&expiring, "bob@example.com")["verified"], false);
     assert_eq!(expiring["name"], Value::Null);
+
+    // And his public list leaves the name out, as live `users/web-flow/gpg_keys` has no `name`
+    // for a key without one (2026-12-01)
+    let public = body(&bob.get("users/bob/gpg_keys").await, 200, "public");
+    assert_eq!(public[0]["key_id"], "D975ACFA85F452CD");
+    assert!(public[0].get("name").is_none(), "{public}");
 
     // When carol adds a key whose primary key only certifies, with her noreply address
     let split = add(&carol, CERTIFY_ONLY).await;

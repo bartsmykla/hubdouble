@@ -329,7 +329,7 @@ fn part<'k>(key: &'k GpgKey, m: &'k Material) -> Rendered<'k> {
 
 fn render<'k>(tx: &Tx, owner: Option<&Account>, key: &'k GpgKey, named: bool) -> Rendered<'k> {
     Rendered {
-        name: if named {
+        name: if named || key.name.is_some() {
             Name::Shown(key.name.as_deref())
         } else {
             Name::Omitted
