@@ -222,8 +222,7 @@ fn finish(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
         }
         Deleted::Installation(installation) => {
             let id = installation.id;
-            tx.table_mut::<Tokens>()
-                .remove_where(|t| t.installation_id == Some(id));
+            tx.table_mut::<Tokens>().remove_children(id);
             tx.table_mut::<Installations>().remove(id);
         }
     }
