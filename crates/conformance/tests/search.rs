@@ -769,24 +769,28 @@ async fn rest_search_refuses_a_person_qualifier_key_of_only_unknown_users() {
 }
 
 #[tokio::test]
-async fn a_text_search_without_a_sort_puts_title_matches_first() {
+async fn a_text_search_without_a_known_sort_puts_title_matches_first() {
     // Given parser in the titles of two records and in the body of a newer one
     let server = server().await;
 
-    // When a search for parser gives no sort, and then sorts by creation time
+    // When a search for parser gives no sort, a sort in capitals, and a sort by creation time,
+    // also with an order in capitals
     let best = rest_json(&server, "q=repo:acme/public+parser").await;
+    let capitals = rest_json(&server, "q=repo:acme/public+parser&sort=CREATED").await;
     let created = rest_json(&server, "q=repo:acme/public+parser&sort=created").await;
+    let upper_order =
+        rest_json(&server, "q=repo:acme/public+parser&sort=created&order=ASC").await;
 
     // Then the best match puts the title matches before the body match, as live searches of
-    // octocat/Hello-World and octocat/Spoon-Knife did, and the sort by creation does not
-    assert_eq!(
-        item_titles(&best),
-        ["Parser crashes", "Fix the parser", "Write docs"]
-    );
-    assert_eq!(
-        item_titles(&created),
-        ["Write docs", "Parser crashes", "Fix the parser"]
-    );
+    // octocat/Hello-World and octocat/Spoon-Knife did, also for a sort in capitals, and the
+    // sort by creation does not and is newest first for an order in capitals, as live
+    // octocat/Hello-World searches ignored sort=CREATED and order=ASC
+    let best_order = ["Parser crashes", "Fix the parser", "Write docs"];
+    let newest_first = ["Write docs", "Parser crashes", "Fix the parser"];
+    assert_eq!(item_titles(&best), best_order);
+    assert_eq!(item_titles(&capitals), best_order);
+    assert_eq!(item_titles(&created), newest_first);
+    assert_eq!(item_titles(&upper_order), newest_first);
 }
 
 #[tokio::test]

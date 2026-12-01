@@ -88,6 +88,7 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if let Some((key, ascending)) = ctx
         .query()
         .get("sort")
+        .filter(|sort| !sort.bytes().any(|b| b.is_ascii_uppercase()))
         .and_then(|sort| sort_key(&format!("{sort}-{order}")))
     {
         (q.sort, q.ascending) = (key, ascending);
