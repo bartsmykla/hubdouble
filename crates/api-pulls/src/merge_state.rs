@@ -713,6 +713,7 @@ enum Key {
 struct State {
     step: Step,
     glob: Range<u32>,
+    text: u32,
     next: u32,
     first: u32,
     tokens: Range<u32>,
@@ -723,9 +724,6 @@ struct State {
 }
 
 type Mark = (usize, Range<usize>, Run);
-
-const REGION: u8 = 0;
-const NAME: u8 = 1;
 
 const TAG: u32 = 29;
 const PAYLOAD: u32 = (1 << TAG) - 1;
@@ -863,7 +861,7 @@ struct Index {
 }
 
 impl Index {
-    fn of(entries: Steps, (text, states): (&str, &[State]), groups: &mut Groups<'_>) -> Self {
+    fn of(entries: Steps, states: &[State], groups: &mut Groups<'_>) -> Self {
         let firsts = entries.iter().filter_map(|&(state, group)| {
             let first = states.get(state as usize)?.first;
             (first != NONE).then_some((first, group))
@@ -875,10 +873,9 @@ impl Index {
             let Some(at) = states.get(state as usize) else {
                 continue;
             };
-            let glob = text.get(wide(&at.glob)).unwrap_or_default();
             match at.key {
                 Key::Keyed(key) if at.tokens.is_empty() => {
-                    keyed.push((key, glob, at.glob.clone(), at.next, group));
+                    keyed.push((key, at.text, at.next, group, state));
                 }
                 Key::Keyed(key) => spans.push((key, state, group)),
                 Key::Loose(count, star) => loose.push((count, star, at.next, group)),
@@ -886,14 +883,18 @@ impl Index {
                 Key::None => {}
             }
         }
-        keyed.sort_unstable_by(|a, b| (a.0, a.1, a.3, a.4).cmp(&(b.0, b.1, b.3, b.4)));
+        keyed.sort_unstable();
+        index
+            .keyed
+            .reserve(keyed.chunk_by(|a, b| a.0 == b.0).count());
         let mut scratch = Vec::new();
         for same in keyed.chunk_by(|a, b| a.0 == b.0) {
             let from = narrow(index.fans.len());
             for fan in same.chunk_by(|a, b| a.1 == b.1) {
-                let steps = fan.iter().map(|e| (e.3, e.4));
+                let steps = fan.iter().map(|e| (e.2, e.3));
                 let steps = index.fan(steps, groups, &mut scratch);
-                let glob = fan.first().map_or(0..0, |e| e.2.clone());
+                let glob = fan.first().and_then(|e| states.get(e.4 as usize));
+                let glob = glob.map_or(0..0, |at| at.glob.clone());
                 index.fans.push(Fan { glob, steps });
             }
             if let Some(&(key, ..)) = same.first() {
@@ -1009,12 +1010,12 @@ struct Built {
 }
 
 impl Built {
-    fn add(&mut self, entries: Steps, at: (&str, &[State]), groups: &mut Groups<'_>) -> u32 {
+    fn add(&mut self, entries: Steps, states: &[State], groups: &mut Groups<'_>) -> u32 {
         if let Some(&id) = self.ids.get(entries.as_slice()) {
             return id;
         }
         let key: Box<[(u32, u32)]> = entries.as_slice().into();
-        let index = Index::of(entries, at, groups);
+        let index = Index::of(entries, states, groups);
         self.bytes += index.bytes()
             + key.len() * size_of::<(u32, u32)>()
             + size_of::<(Box<[(u32, u32)]>, u32)>();
@@ -1083,9 +1084,9 @@ impl Matcher {
         let (ends, holds) = choose_keys(text, &mut states);
         let mut groups = Groups::new(&[]);
         let start = grouped(start, &mut groups);
-        let start = Index::of(start, (text, &states), &mut groups);
+        let start = Index::of(start, &states, &mut groups);
         let anywhere = grouped(anywhere, &mut groups);
-        let anywhere = Index::of(anywhere, (text, &states), &mut groups);
+        let anywhere = Index::of(anywhere, &states, &mut groups);
         Self {
             states,
             tokens,
@@ -1157,7 +1158,6 @@ impl Matcher {
                 index.expand(&at.sig, &mut at.found);
             }
             let stepped = self.stepped(
-                text,
                 &mut at.found,
                 (&mut at.groups, &mut at.built),
                 &mut at.scratch,
@@ -1362,7 +1362,6 @@ impl Matcher {
 
     fn stepped(
         &self,
-        text: &str,
         found: &mut [(u32, u32)],
         (groups, built): (&mut Groups<'_>, &mut Built),
         scratch: &mut [Vec<u32>; 3],
@@ -1399,7 +1398,7 @@ impl Matcher {
         }
         enclosed.sort_unstable();
         let mut index = |entries: Steps, groups: &mut Groups<'_>| {
-            (!entries.is_empty()).then(|| built.add(entries, (text, &self.states), groups))
+            (!entries.is_empty()).then(|| built.add(entries, &self.states, groups))
         };
         stepped.file = (!file.is_empty()).then(|| groups.union(file));
         stepped.dir = (!dir.is_empty()).then(|| groups.union(dir));
@@ -1468,7 +1467,9 @@ struct Build<'t> {
     states: Vec<State>,
     tokens: Vec<u32>,
     exits: Vec<(u32, u32)>,
-    ids: HashMap<(&'t str, u32, u8), u32, FixedState>,
+    texts: HashMap<&'t str, (u32, u32, u32), FixedState>,
+    globs: HashMap<(u32, u32), u32, FixedState>,
+    regions: HashMap<(&'t str, u32), u32, FixedState>,
     scopes: HashMap<u32, u32, FixedState>,
     done: HashMap<Takes, u32, FixedState>,
 }
@@ -1484,6 +1485,7 @@ impl State {
         Self {
             step,
             glob: narrow(glob.start)..narrow(glob.end),
+            text: NONE,
             next,
             first: NONE,
             tokens: 0..0,
@@ -1502,7 +1504,9 @@ impl<'t> Build<'t> {
             states: Vec::with_capacity(patterns),
             tokens: Vec::new(),
             exits: Vec::new(),
-            ids: HashMap::with_capacity_and_hasher(patterns, FixedState::default()),
+            texts: HashMap::with_capacity_and_hasher(patterns, FixedState::default()),
+            globs: HashMap::default(),
+            regions: HashMap::default(),
             scopes: HashMap::default(),
             done: HashMap::default(),
         }
@@ -1522,14 +1526,28 @@ impl<'t> Build<'t> {
         id
     }
 
+    fn text_id(&mut self, range: Range<usize>) -> u32 {
+        let name = self.text.get(range).unwrap_or_default();
+        let fresh = narrow(self.texts.len());
+        self.texts.entry(name).or_insert((fresh, NONE, NONE)).0
+    }
+
     fn glob(&mut self, glob: Range<usize>, next: u32, takes: Takes) -> u32 {
-        let text = self.text.get(glob.clone()).unwrap_or_default();
-        if let Some(&id) = self.ids.get(&(text, next, NAME)) {
-            return id;
+        let id = narrow(self.states.len());
+        let name = self.text.get(glob.clone()).unwrap_or_default();
+        let fresh = narrow(self.texts.len());
+        let &mut (text, first, state) = self.texts.entry(name).or_insert((fresh, next, id));
+        let state = if first == next {
+            state
+        } else {
+            *self.globs.entry((text, next)).or_insert(id)
+        };
+        if state != id {
+            return state;
         }
-        let id = self.add(State::of(Step::Glob, glob, next, takes));
-        self.ids.insert((text, next, NAME), id);
-        id
+        let mut at = State::of(Step::Glob, glob, next, takes);
+        at.text = text;
+        self.add(at)
     }
 
     fn scope(&mut self, next: u32) -> u32 {
@@ -1555,6 +1573,7 @@ impl<'t> Build<'t> {
         };
         let first = self.glob(piece.glob.start..run.start + 2, target, takes);
         let mut state = State::of(Step::Glob, piece.glob.clone(), next, takes);
+        state.text = self.text_id(piece.glob);
         state.first = first;
         if let Some(((_, later, _), _)) = exits.next() {
             state.tokens = narrow(piece.tokens.start)..narrow(piece.tokens.end);
@@ -1590,11 +1609,11 @@ impl<'t> Build<'t> {
         (takes, last): (Takes, bool),
     ) -> u32 {
         let text = self.text.get(range.clone()).unwrap_or_default();
-        if let Some(&id) = self.ids.get(&(text, next, REGION)) {
-            return id;
-        }
         if (last && text == "**") || runs.iter().all(|&(_, run)| run == Run::Star) {
             return self.glob(range, next, takes);
+        }
+        if let Some(&id) = self.regions.get(&(text, next)) {
+            return id;
         }
         let base = self.tokens.len();
         let mut marks: Vec<(Mark, u32)> = Vec::with_capacity(runs.len());
@@ -1670,37 +1689,39 @@ impl<'t> Build<'t> {
                 self.span(piece, (next, takes), &marks)
             }
         };
-        self.ids.insert((text, next, REGION), start);
+        self.regions.insert((text, next), start);
         start
     }
 }
 
 fn scan(text: &str, core: Range<usize>) -> (Vec<usize>, Vec<(Range<usize>, Run)>) {
-    let bytes = text.as_bytes();
-    let byte = |i: usize| bytes.get(i).copied().filter(|_| i < core.end);
+    let bytes = text.as_bytes().get(core.clone()).unwrap_or_default();
     let (mut slashes, mut runs): (Vec<usize>, Vec<(Range<usize>, Run)>) = (Vec::new(), Vec::new());
-    let mut i = core.start;
-    while i < core.end {
-        let (len, kind) = match (byte(i), byte(i + 1), byte(i + 2)) {
-            (Some(b'*'), Some(b'*'), Some(b'/')) => (3, Some(Run::Segments)),
-            (Some(b'*'), Some(b'*'), _) => (2, Some(Run::Any)),
-            (Some(b'*'), ..) => (1, Some(Run::Star)),
+    let mut i = 0;
+    while let Some(skip) = bytes
+        .get(i..)
+        .and_then(|rest| rest.iter().position(|&b| b == b'*' || b == b'/'))
+    {
+        i += skip;
+        let at = core.start + i;
+        let (len, kind) = match (bytes.get(i), bytes.get(i + 1), bytes.get(i + 2)) {
             (Some(b'/'), ..) => {
-                slashes.push(i);
-                (1, None)
+                slashes.push(at);
+                i += 1;
+                continue;
             }
-            _ => (1, None),
+            (_, Some(b'*'), Some(b'/')) => (3, Run::Segments),
+            (_, Some(b'*'), _) => (2, Run::Any),
+            _ => (1, Run::Star),
         };
-        if let Some(kind) = kind {
-            match runs.last_mut() {
-                Some((run, before)) if run.end == i => {
-                    run.end = i + len;
-                    if !(*before == Run::Segments && kind == Run::Segments) {
-                        *before = Run::Any;
-                    }
+        match runs.last_mut() {
+            Some((run, before)) if run.end == at => {
+                run.end = at + len;
+                if !(*before == Run::Segments && kind == Run::Segments) {
+                    *before = Run::Any;
                 }
-                _ => runs.push((i..i + len, kind)),
             }
+            _ => runs.push((at..at + len, kind)),
         }
         i += len;
     }
