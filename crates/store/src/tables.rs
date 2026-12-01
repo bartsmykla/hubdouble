@@ -99,7 +99,11 @@ impl RepoRedirects {
 
     /// Drops every redirect to a deleted repository.
     pub fn forget(&mut self, repo_id: i64) {
-        self.names.retain(|_, id| *id != repo_id);
+        self.forget_all(|id| id == repo_id);
+    }
+
+    pub(crate) fn forget_all(&mut self, gone: impl Fn(i64) -> bool) {
+        self.names.retain(|_, id| !gone(*id));
     }
 }
 

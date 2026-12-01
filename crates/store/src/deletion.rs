@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use hubdouble_model::{Account, ApiError, Environment, Repo, RulesetSource, Team};
@@ -28,39 +28,49 @@ pub enum Deleted {
 /// still there to find the side rows they key.
 pub type DeletionSubscriber = fn(&mut TxMut<'_>, &Deleted) -> Result<(), ApiError>;
 
+#[derive(Default)]
+struct Gone {
+    teams: HashSet<i64>,
+    repos: HashSet<i64>,
+    accounts: BTreeSet<i64>,
+}
+
 pub(crate) fn delete(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
-    let mut teams = HashSet::new();
-    delete_with(tx, deleted, &mut teams)?;
-    drop_team_requests(tx, &teams);
+    let mut gone = Gone::default();
+    delete_with(tx, deleted, &mut gone)?;
+    drop_repo_grants(tx, &gone.repos);
+    drop_issue_references(tx, &gone);
+    drop_accounts(tx, &gone.accounts);
     Ok(())
 }
 
-fn drop_team_requests(tx: &mut TxMut<'_>, teams: &HashSet<i64>) {
-    if teams.is_empty() {
+fn drop_issue_references(tx: &mut TxMut<'_>, gone: &Gone) {
+    if gone.teams.is_empty() && gone.accounts.is_empty() {
         return;
     }
-    let requested: Vec<_> = tx
+    let account = |id: &i64| gone.accounts.contains(id);
+    let named: Vec<_> = tx
         .table::<Issues>()
         .iter()
         .filter(|i| {
-            i.pull
-                .as_ref()
-                .is_some_and(|p| p.requested_teams.iter().any(|t| teams.contains(t)))
+            i.assignee_ids.iter().any(account)
+                || i.pull.as_ref().is_some_and(|p| {
+                    p.requested_reviewers.iter().any(account)
+                        || p.requested_teams.iter().any(|t| gone.teams.contains(t))
+                })
         })
         .cloned()
         .collect();
-    replace_each(tx, requested, |issue| {
+    replace_each(tx, named, |issue| {
+        issue.assignee_ids.retain(|a| !account(a));
         if let Some(pull) = issue.pull.as_mut() {
-            pull.requested_teams.retain(|t| !teams.contains(t));
+            pull.requested_reviewers.retain(|r| !account(r));
+            pull.requested_teams.retain(|t| !gone.teams.contains(t));
         }
     });
 }
 
-fn delete_with(
-    tx: &mut TxMut<'_>,
-    deleted: &Deleted,
-    teams: &mut HashSet<i64>,
-) -> Result<(), ApiError> {
+fn delete_with(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result<(), ApiError> {
     if let Deleted::Account(account) = deleted {
         let repos: Vec<i64> = tx
             .table::<Repos>()
@@ -69,7 +79,7 @@ fn delete_with(
             .collect();
         for id in repos {
             if let Some(repo) = tx.table::<Repos>().get(id).cloned() {
-                delete_with(tx, &Deleted::Repo(repo), teams)?;
+                delete_with(tx, &Deleted::Repo(repo), gone)?;
             }
         }
         let table = tx.table::<Teams>();
@@ -79,7 +89,7 @@ fn delete_with(
             .cloned()
             .collect();
         for team in roots {
-            delete_with(tx, &Deleted::Team(team), teams)?;
+            delete_with(tx, &Deleted::Team(team), gone)?;
         }
         let bots: Vec<_> = tx
             .table::<Apps>()
@@ -88,10 +98,10 @@ fn delete_with(
             .filter_map(|a| tx.table::<Accounts>().get(a.bot_id).cloned())
             .collect();
         for bot in bots {
-            delete_with(tx, &Deleted::Account(bot), teams)?;
+            delete_with(tx, &Deleted::Account(bot), gone)?;
         }
     }
-    delete_nested(tx, deleted, teams)?;
+    delete_nested(tx, deleted, gone)?;
     if let Deleted::Repo(repo) = deleted {
         let environments: Vec<_> = tx
             .table::<Environments>()
@@ -99,7 +109,7 @@ fn delete_with(
             .cloned()
             .collect();
         for environment in environments {
-            delete_with(tx, &Deleted::Environment(environment), teams)?;
+            delete_with(tx, &Deleted::Environment(environment), gone)?;
         }
     }
     for subscriber in tx.deletion_subscribers().iter() {
@@ -109,12 +119,15 @@ fn delete_with(
         Deleted::Repo(repo) => {
             adopt_forks(tx, repo);
             drop_repo(tx, repo.id);
+            gone.repos.insert(repo.id);
         }
         Deleted::Team(team) => {
-            teams.insert(team.id);
+            gone.teams.insert(team.id);
             tx.table_mut::<Teams>().remove(team.id);
         }
-        Deleted::Account(account) => drop_account(tx, account.id),
+        Deleted::Account(account) => {
+            gone.accounts.insert(account.id);
+        }
         Deleted::Environment(environment) => {
             tx.table_mut::<Environments>().remove(environment.id);
         }
@@ -122,18 +135,14 @@ fn delete_with(
     Ok(())
 }
 
-fn delete_nested(
-    tx: &mut TxMut<'_>,
-    deleted: &Deleted,
-    teams: &mut HashSet<i64>,
-) -> Result<(), ApiError> {
+fn delete_nested(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result<(), ApiError> {
     if let Deleted::Team(team) = deleted {
         let children = descendants(tx, team.id, |tx, id| {
             tx.table::<Teams>().child_teams(id).map(|t| t.id).collect()
         });
         for id in children {
             if let Some(child) = tx.table::<Teams>().get(id).cloned() {
-                delete_with(tx, &Deleted::Team(child), teams)?;
+                delete_with(tx, &Deleted::Team(child), gone)?;
             }
         }
     }
@@ -149,7 +158,7 @@ fn delete_nested(
         });
         for id in forks {
             if let Some(fork) = tx.table::<Repos>().get(id).cloned() {
-                delete_with(tx, &Deleted::Repo(fork), teams)?;
+                delete_with(tx, &Deleted::Repo(fork), gone)?;
             }
         }
     }
@@ -239,23 +248,30 @@ fn drop_repo(tx: &mut TxMut<'_>, repo_id: i64) {
             pull.head.repo_id = None;
         }
     });
+    tx.table_mut::<Repos>().remove(repo_id);
+}
+
+fn drop_repo_grants(tx: &mut TxMut<'_>, repos: &HashSet<i64>) {
+    if repos.is_empty() {
+        return;
+    }
     let teams: Vec<_> = tx
         .table::<Teams>()
         .iter()
-        .filter(|t| t.repos.iter().any(|r| r.repo_id == repo_id))
+        .filter(|t| t.repos.iter().any(|r| repos.contains(&r.repo_id)))
         .cloned()
         .collect();
     replace_each(tx, teams, |team| {
-        team.repos.retain(|r| r.repo_id != repo_id);
+        team.repos.retain(|r| !repos.contains(&r.repo_id));
     });
     let installations: Vec<_> = tx
         .table::<Installations>()
         .iter()
-        .filter(|i| i.repo_ids.contains(&repo_id))
+        .filter(|i| i.repo_ids.iter().any(|id| repos.contains(id)))
         .cloned()
         .collect();
     replace_each(tx, installations, |i| {
-        i.repo_ids.retain(|id| *id != repo_id);
+        i.repo_ids.retain(|id| !repos.contains(id));
     });
     let tokens: Vec<_> = tx
         .table::<Tokens>()
@@ -263,66 +279,64 @@ fn drop_repo(tx: &mut TxMut<'_>, repo_id: i64) {
         .filter(|t| {
             t.repo_ids
                 .as_ref()
-                .is_some_and(|ids| ids.contains(&repo_id))
+                .is_some_and(|ids| ids.iter().any(|id| repos.contains(id)))
         })
         .cloned()
         .collect();
     replace_each(tx, tokens, |t| {
         if let Some(ids) = t.repo_ids.as_mut() {
-            ids.retain(|id| *id != repo_id);
+            ids.retain(|id| !repos.contains(id));
         }
     });
-    tx.table_mut::<RepoRedirects>().get_mut().forget(repo_id);
-    tx.table_mut::<Repos>().remove(repo_id);
+    tx.table_mut::<RepoRedirects>()
+        .get_mut()
+        .forget_all(|id| repos.contains(&id));
 }
 
-fn drop_account(tx: &mut TxMut<'_>, account_id: i64) {
+fn drop_accounts(tx: &mut TxMut<'_>, accounts: &BTreeSet<i64>) {
+    if accounts.is_empty() {
+        return;
+    }
+    let gone = |id: &i64| accounts.contains(id);
     tx.table_mut::<Memberships>()
-        .remove_where(|m| m.org_id == account_id || m.user_id == account_id);
-    let teams: Vec<_> = tx.table::<Teams>().teams_of(account_id).cloned().collect();
+        .remove_where(|m| gone(&m.org_id) || gone(&m.user_id));
+    let mut teams: Vec<_> = accounts
+        .iter()
+        .flat_map(|&id| {
+            tx.table::<Teams>()
+                .teams_of(id)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    teams.sort_unstable_by_key(|t| t.id);
+    teams.dedup_by_key(|t| t.id);
     replace_each(tx, teams, |team| {
-        team.members.retain(|m| m.user_id != account_id);
+        team.members.retain(|m| !gone(&m.user_id));
     });
     let repos: Vec<_> = tx
         .table::<Repos>()
         .iter()
-        .filter(|r| r.collaborators.iter().any(|c| c.user_id == account_id))
+        .filter(|r| r.collaborators.iter().any(|c| gone(&c.user_id)))
         .cloned()
         .collect();
     replace_each(tx, repos, |repo| {
-        repo.collaborators.retain(|c| c.user_id != account_id);
+        repo.collaborators.retain(|c| !gone(&c.user_id));
     });
-    let named: Vec<_> = tx
-        .table::<Issues>()
-        .iter()
-        .filter(|i| {
-            i.assignee_ids.contains(&account_id)
-                || i.pull
-                    .as_ref()
-                    .is_some_and(|p| p.requested_reviewers.contains(&account_id))
-        })
-        .cloned()
-        .collect();
-    replace_each(tx, named, |issue| {
-        issue.assignee_ids.retain(|a| *a != account_id);
-        if let Some(pull) = issue.pull.as_mut() {
-            pull.requested_reviewers.retain(|r| *r != account_id);
-        }
-    });
-    let apps: Vec<i64> = tx
+    let apps: HashSet<i64> = tx
         .table::<Apps>()
         .iter()
-        .filter(|a| a.owner_id == account_id)
+        .filter(|a| gone(&a.owner_id))
         .map(|a| a.id)
         .collect();
-    let installations: Vec<i64> = tx
+    let installations: HashSet<i64> = tx
         .table::<Installations>()
         .iter()
-        .filter(|i| i.account_id == account_id || apps.contains(&i.app_id))
+        .filter(|i| gone(&i.account_id) || apps.contains(&i.app_id))
         .map(|i| i.id)
         .collect();
     tx.table_mut::<Tokens>().remove_where(|t| {
-        t.user_id == Some(account_id)
+        t.user_id.is_some_and(|u| gone(&u))
             || t.app_id.is_some_and(|a| apps.contains(&a))
             || t.installation_id
                 .is_some_and(|i| installations.contains(&i))
@@ -332,8 +346,10 @@ fn drop_account(tx: &mut TxMut<'_>, account_id: i64) {
         tx.table_mut::<Deliveries>().remove_children(*app);
     }
     tx.table_mut::<Apps>().remove_all(apps);
-    tx.table_mut::<Rulesets>().remove_where(|r| {
-        r.source_type == RulesetSource::Organization && r.source_id == account_id
-    });
-    tx.table_mut::<Accounts>().remove(account_id);
+    tx.table_mut::<Rulesets>()
+        .remove_where(|r| r.source_type == RulesetSource::Organization && gone(&r.source_id));
+    let mut table = tx.table_mut::<Accounts>();
+    for &id in accounts {
+        table.remove(id);
+    }
 }

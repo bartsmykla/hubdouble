@@ -1,14 +1,15 @@
 #![expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 
+use std::collections::BTreeMap;
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Issue, IssueState, MAX_BODY_CHARS, Pull, PullRef, Repo,
+    Account, AccountKind, ApiError, App, Issue, IssueState, MAX_BODY_CHARS, Pull, PullRef, Repo,
     SquashMergeCommitMessage, SquashMergeCommitTitle, Team, TeamPrivacy, Timestamp, Visibility,
     node_id,
 };
-use hubdouble_store::{Accounts, Deleted, Issues, Repos, StoreBuilder, Teams};
+use hubdouble_store::{Accounts, Apps, Deleted, Issues, Repos, StoreBuilder, Teams};
 
 fn account(id: i64) -> Account {
     Account {
@@ -288,5 +289,81 @@ fn team_chain_deletion(c: &mut Criterion) {
     );
 }
 
-criterion_group!(benches, bench);
+fn app(id: i64, owner_id: i64, bot_id: i64) -> App {
+    App {
+        id,
+        node_id: node_id::entity(node_id::APP, id),
+        slug: format!("app{id}"),
+        name: format!("app{id}"),
+        owner_id,
+        bot_id,
+        description: None,
+        external_url: String::new(),
+        client_id: format!("Iv1.app{id}"),
+        client_secret: String::new(),
+        public_key_pem: String::new(),
+        private_key_pem: None,
+        webhook: None,
+        permissions: BTreeMap::new(),
+        events: Vec::new(),
+        device_flow: false,
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
+}
+
+fn org_deletion(c: &mut Criterion) {
+    let store = StoreBuilder::new().build();
+    let org = store
+        .update(|tx| {
+            let org = tx.next_id();
+            let other = tx.next_id();
+            tx.table_mut::<Accounts>().insert(account(org))?;
+            tx.table_mut::<Accounts>().insert(account(other))?;
+            let kept = tx.next_id();
+            tx.table_mut::<Repos>()
+                .insert(private_repo(kept, other, None))?;
+            for number in 1..=10_000 {
+                let id = tx.next_id();
+                tx.table_mut::<Issues>()
+                    .insert(issue(id, kept, number, other))?;
+            }
+            for _ in 0..1000 {
+                let id = tx.next_id();
+                tx.table_mut::<Repos>().insert(Repo {
+                    name: format!("repo{id}"),
+                    ..private_repo(id, org, None)
+                })?;
+                let team_id = tx.next_id();
+                tx.table_mut::<Teams>().insert(team(team_id, other, None))?;
+            }
+            for _ in 0..100 {
+                let bot = tx.next_id();
+                tx.table_mut::<Accounts>().insert(Account {
+                    kind: AccountKind::Bot,
+                    ..account(bot)
+                })?;
+                let id = tx.next_id();
+                tx.table_mut::<Apps>().insert(app(id, org, bot))?;
+            }
+            Ok(tx.table::<Accounts>().get(org).cloned())
+        })
+        .unwrap()
+        .unwrap();
+    c.bench_function(
+        "store_delete_an_organization_of_100_apps_and_1000_repositories_beside_10000_issues_and_1000_teams",
+        |b| {
+            b.iter(|| {
+                store
+                    .update(|tx| {
+                        tx.delete(&Deleted::Account(black_box(org.clone())))?;
+                        Err::<(), _>(ApiError::not_found())
+                    })
+                    .unwrap_err()
+            });
+        },
+    );
+}
+
+criterion_group!(benches, bench, org_deletion);
 criterion_main!(benches);
