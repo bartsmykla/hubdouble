@@ -206,7 +206,8 @@ async fn a_deployment_is_created_listed_read_and_deleted() {
     let main = sha(&server, "main");
 
     // When the installation deploys main with GitHub's defaults and alice deploys a tag to staging
-    let first = deploy(&client, &json!({"ref": "main"})).await;
+    let created = client.post(DEPLOYMENTS, &json!({"ref": "main"})).await;
+    let first = checked(&created, 201);
     let second = deploy(
         &alice,
         &json!({"ref": "v1.0.0", "environment": "staging", "task": "deploy:migrations",
@@ -225,7 +226,7 @@ async fn a_deployment_is_created_listed_read_and_deleted() {
     let other_case = checked(
         &client
             .get(&format!(
-                "{DEPLOYMENTS}?environment=STAGING&task=DEPLOY:MIGRATIONS&sha={}",
+                "{DEPLOYMENTS}?environment=STAGING&task=DEPLOY:MIGRATIONS&sha={}%20",
                 main.to_uppercase()
             ))
             .await,
@@ -245,6 +246,7 @@ async fn a_deployment_is_created_listed_read_and_deleted() {
     let gone = client.get(&one).await;
 
     // Then the first has the documented defaults and names the App's bot, without an App, as live GitHub answers for a bot
+    assert_eq!(created.header("location"), first["url"]);
     assert_eq!(first["sha"], main);
     assert_eq!(first["ref"], "main");
     assert_eq!(first["task"], "deploy");
@@ -954,10 +956,13 @@ async fn a_classic_token_with_the_deployment_scope_alone_writes_statuses() {
 
 #[tokio::test]
 async fn a_team_reviewer_needs_access_to_a_private_repository() {
-    // Given a private repository, a team without access to it and a team that reads it
+    // Given a private repository and its private fork under a user, a team without access and a team that reads both
     let server = start(vec![
+        json!({"kind": "repository", "owner": fixture::ALICE, "name": "private-fork",
+            "visibility": "private", "fork_of": "acme/private"}),
         json!({"kind": "team", "id": READERS_TEAM_ID, "org": fixture::ORG, "name": "Readers",
-            "repositories": [{"repository": fixture::PRIVATE_REPO}]}),
+            "repositories": [{"repository": fixture::PRIVATE_REPO},
+                             {"repository": "alice/private-fork"}]}),
     ])
     .await;
     let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
@@ -969,9 +974,17 @@ async fn a_team_reviewer_needs_access_to_a_private_repository() {
     let reader = alice
         .call_json(Method::PUT, path, &reviewer(READERS_TEAM_ID))
         .await;
+    let on_fork = alice
+        .call_json(
+            Method::PUT,
+            "repos/alice/private-fork/environments/staging",
+            &reviewer(READERS_TEAM_ID),
+        )
+        .await;
 
-    // Then only the team that reads the repository is accepted
+    // Then only the team that reads the repository is accepted, also on the fork outside its organization
     assert_eq!(outsider.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(on_fork.status, StatusCode::OK);
     assert_eq!(
         checked(&reader, 200)["protection_rules"][0]["reviewers"][0]["reviewer"]["id"],
         READERS_TEAM_ID

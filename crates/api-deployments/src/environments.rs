@@ -119,8 +119,10 @@ fn reviewer(tx: &Tx, repo: &Repo, body: &ReviewerBody) -> Result<Reviewer, ApiEr
         Some("Team") => tx
             .table::<Teams>()
             .get(id)
-            .filter(|t| t.org_id == repo.owner_id)
-            .filter(|t| repo.visibility == Visibility::Public || team_reads(tx, t, repo))
+            .filter(|t| {
+                team_reads(tx, t, repo)
+                    || repo.visibility == Visibility::Public && t.org_id == repo.owner_id
+            })
             .map(|t| Reviewer::Team(t.id))
             .ok_or_else(unknown),
         _ => Err(unknown()),

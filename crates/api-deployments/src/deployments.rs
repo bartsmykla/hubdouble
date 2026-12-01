@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use http::StatusCode;
+use http::header::LOCATION;
 use hubdouble_admin::ruleset_repository;
 use hubdouble_auth::{Actor, Target, authorize};
 use hubdouble_git::{EntryMode, Git, GitError, ObjectData, ObjectId, TreeEntry};
@@ -569,7 +570,10 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     let deployment = insert(tx, author, new, None, now)?;
     let view = View::new(ctx.tx(), ctx.urls(), &repo)?;
-    Ok(Reply::json(&view.deployment(&deployment))?.status(StatusCode::CREATED))
+    let rendered = view.deployment(&deployment);
+    Reply::json(&rendered)?
+        .status(StatusCode::CREATED)
+        .header(LOCATION, &rendered.url)
 }
 
 pub(crate) fn found(ctx: &Ctx<'_>) -> Result<Arc<Deployment>, ApiError> {
@@ -597,7 +601,7 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .in_repo(repo.id)
         .rev()
         .filter(|d| {
-            sha.is_none_or(|v| v.eq_ignore_ascii_case(&d.sha))
+            sha.is_none_or(|v| v.trim_end().eq_ignore_ascii_case(&d.sha))
                 && reference.is_none_or(|v| v == d.reference)
                 && task.is_none_or(|v| same_name(v, &d.task))
                 && environment.is_none_or(|v| same_name(v, &d.environment))
