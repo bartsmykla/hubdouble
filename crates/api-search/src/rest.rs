@@ -393,8 +393,7 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
 
 struct WordPlaces<'p> {
     keys: HashMap<&'p str, usize>,
-    as_word: Vec<Vec<usize>>,
-    as_stem: Vec<Vec<usize>>,
+    at: Vec<Vec<usize>>,
     stem_of: Vec<Option<usize>>,
 }
 
@@ -406,15 +405,14 @@ impl<'p> WordPlaces<'p> {
             keys.entry(want.as_str()).or_insert(next);
         }
         let mut places = WordPlaces {
-            as_word: vec![Vec::new(); keys.len()],
-            as_stem: vec![Vec::new(); keys.len()],
+            at: vec![Vec::new(); keys.len()],
             stem_of: vec![None; keys.len()],
             keys,
         };
         for (at, (_, _, word, stemmed)) in words.iter().enumerate() {
             let own = places.keys.get(word.as_str()).copied();
             if let Some(key) = own {
-                places.as_word[key].push(at);
+                places.at[key].push(at);
             }
             if let Some(key) = places
                 .keys
@@ -422,19 +420,13 @@ impl<'p> WordPlaces<'p> {
                 .copied()
                 .filter(|&key| Some(key) != own)
             {
-                places.as_stem[key].push(at);
+                places.at[key].push(at);
                 if let Some(word_key) = own {
                     places.stem_of[word_key] = Some(key);
                 }
             }
         }
         places
-    }
-
-    fn of_key(&self, key: usize) -> Vec<usize> {
-        let mut at = [self.as_word[key].as_slice(), self.as_stem[key].as_slice()].concat();
-        at.sort_unstable();
-        at
     }
 }
 
@@ -457,10 +449,13 @@ fn light(
             })
         })
         .collect();
-    let places: Vec<Vec<usize>> = distinct
+    let places: Vec<&[usize]> = distinct
         .iter()
-        .map(|&(_, key)| word_places.of_key(key))
+        .map(|&(_, key)| word_places.at[key].as_slice())
         .collect();
+    if places.iter().any(|at| at.is_empty()) {
+        return;
+    }
     let shared = distinct
         .iter()
         .any(|&(_, key)| word_places.stem_of[key].is_some_and(|stem| group.contains_key(&stem)));
@@ -479,7 +474,7 @@ fn light(
             _ => covered.push((from, to)),
         }
     }
-    for (&(want, _), at) in distinct.iter().zip(&places) {
+    for (&(want, _), &at) in distinct.iter().zip(&places) {
         let mut span = 0;
         for &p in at {
             while covered.get(span).is_some_and(|&(_, to)| to < p) {
@@ -502,7 +497,7 @@ fn push_span(spans: &mut Vec<(usize, usize)>, len: usize, span: (usize, usize)) 
     }
 }
 
-fn group_spans(places: &[Vec<usize>], clauses: &[usize]) -> Vec<(usize, usize)> {
+fn group_spans(places: &[&[usize]], clauses: &[usize]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut count = vec![0; places.len()];
     for &g in clauses {
@@ -533,9 +528,9 @@ fn group_spans(places: &[Vec<usize>], clauses: &[usize]) -> Vec<(usize, usize)> 
     spans
 }
 
-fn clause_spans(places: &[Vec<usize>], clauses: &[usize]) -> Vec<(usize, usize)> {
+fn clause_spans(places: &[&[usize]], clauses: &[usize]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
-    let lists: Vec<&[usize]> = clauses.iter().map(|&g| places[g].as_slice()).collect();
+    let lists: Vec<&[usize]> = clauses.iter().map(|&g| places[g]).collect();
     let mut cursors = vec![0; lists.len()];
     let mut heap: Vec<(usize, usize)> = Vec::with_capacity(lists.len());
     let mut last = 0;
@@ -901,6 +896,7 @@ mod tests {
                 .iter()
                 .map(|w| (0..body.len()).filter(|&at| body[at] == *w).collect())
                 .collect();
+            let places: Vec<&[usize]> = places.iter().map(Vec::as_slice).collect();
 
             // Then taking the places of one word together gives the spans of the queue
             assert_eq!(

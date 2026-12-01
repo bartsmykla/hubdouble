@@ -458,6 +458,14 @@ fn phrases(c: &mut Criterion, text_match: &HeaderMap) {
         text_match,
         &world(Some(&format!("{} ", words.join(" ")).repeat(512)), 1),
     );
+    let phrases: Vec<String> = (0..5).map(|n| format!("%22a+b{n}%22")).collect();
+    rest_search(
+        c,
+        "GET /search/issues 5 phrases that share a word of a body of 32768 words and miss with text matches",
+        &format!("q=repo:acme/repo+{}+OR+a", phrases.join("+OR+")),
+        text_match,
+        &world(Some(&"a ".repeat(32_768)), 1),
+    );
     let query: Vec<String> = ('a'..='m')
         .map(|letter| format!("\"specs {letter}\" \"spec {letter}\""))
         .collect();
