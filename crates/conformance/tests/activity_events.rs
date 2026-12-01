@@ -184,6 +184,77 @@ async fn a_push_an_issue_and_a_pull_request_reach_the_repository_user_and_org_fe
 }
 
 #[tokio::test]
+async fn an_issue_in_the_feed_has_no_closed_by_status_or_association_and_a_comment_keeps_pin_and_minimized()
+ {
+    // Given alice opened, commented on and closed an issue, and commented on a pull request
+    let server = start().await;
+    let (issue, pull) = act(&server).await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    for number in [&issue["number"], &pull["number"]] {
+        ok(
+            &alice
+                .post(
+                    &format!("repos/acme/public/issues/{number}/comments"),
+                    &json!({"body": "noted"}),
+                )
+                .await,
+            "comment",
+        );
+    }
+    ok(
+        &alice
+            .call_json(
+                Method::PATCH,
+                &format!("repos/acme/public/issues/{}", issue["number"]),
+                &json!({"state": "closed"}),
+            )
+            .await,
+        "close",
+    );
+
+    // When the repository's events are read
+    let events = feed(&alice, "repos/acme/public/events").await;
+
+    // Then no issue of an IssuesEvent or IssueCommentEvent has `closed_by`, `status` or
+    // `author_association`, and each comment keeps `minimized` and, on an issue, `pin`, as
+    // GH Archive payloads of 2026-11-30 show
+    let mut issues = 0;
+    let mut comments = Vec::new();
+    for event in &events {
+        let payload = &event["payload"];
+        if !matches!(
+            event["type"].as_str(),
+            Some("IssuesEvent" | "IssueCommentEvent")
+        ) {
+            continue;
+        }
+        issues += 1;
+        let fields = payload["issue"].as_object().unwrap();
+        for dropped in ["closed_by", "status", "author_association"] {
+            assert_eq!(fields.get(dropped), None, "{dropped} in {event}");
+        }
+        if let Some(comment) = payload["comment"].as_object() {
+            let on_issue = payload["issue"]["number"] == issue["number"];
+            comments.push((
+                on_issue,
+                comment.get("pin").cloned(),
+                comment.get("minimized").cloned(),
+                comment.get("author_association").cloned(),
+            ));
+        }
+    }
+    assert_eq!(issues, 4, "{events:?}");
+    comments.sort_by_key(|c| c.0);
+    assert_eq!(
+        comments,
+        [
+            (false, None, Some(Value::Null), None),
+            (true, Some(Value::Null), Some(Value::Null), None),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_submitted_edited_and_dismissed_review_reach_the_feed_as_three_review_events() {
     // Given alice opened a pull request
     let server = start().await;

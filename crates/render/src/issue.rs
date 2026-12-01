@@ -224,7 +224,7 @@ impl Issue {
     }
 }
 
-/// GitHub's `issue-comment`.
+/// GitHub's `issue-comment`; only a comment on an issue that is not a pull request carries `pin`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct IssueComment {
     pub id: i64,
@@ -237,8 +237,11 @@ pub struct IssueComment {
     pub updated_at: m::Timestamp,
     pub issue_url: String,
     pub author_association: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin: Option<serde_json::Value>,
     pub performed_via_github_app: Option<Integration>,
     pub reactions: ReactionRollup,
+    pub minimized: Option<serde_json::Value>,
 }
 
 impl IssueComment {
@@ -270,7 +273,9 @@ impl IssueComment {
             updated_at: c.updated_at,
             issue_url: url!("{}/repos/{full_name}/issues/{number}", urls.api),
             author_association: "NONE",
+            pin: (!is_pull).then_some(serde_json::Value::Null),
             performed_via_github_app: None,
+            minimized: None,
         }
     }
 }

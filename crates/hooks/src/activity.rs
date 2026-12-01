@@ -185,10 +185,14 @@ fn with_lists_after(
     payload
 }
 
-fn without_author_association(subject: Option<Value>) -> Value {
+const EVENT_ISSUE_DROPS: [&str; 3] = ["author_association", "closed_by", "status"];
+
+fn without(subject: Option<Value>, fields: &[&str]) -> Value {
     let mut subject = subject.unwrap_or_default();
-    if let Some(fields) = subject.as_object_mut() {
-        fields.remove("author_association");
+    if let Some(map) = subject.as_object_mut() {
+        for field in fields {
+            map.remove(*field);
+        }
     }
     subject
 }
@@ -236,25 +240,18 @@ fn payload(
             out
         }
         "IssuesEvent" => {
-            let issue = without_author_association(p.remove("issue"));
+            let issue = without(p.remove("issue"), &EVENT_ISSUE_DROPS);
             let mut out = with_lists_after(with_action(Map::new(), action), action, Some(&issue));
             out.insert("issue".to_owned(), issue);
             out
         }
         "IssueCommentEvent" => {
-            let mut out = keep(p, &["issue", "comment"]);
-            for key in ["issue", "comment"] {
-                match out.get_mut(key) {
-                    Some(Value::Object(subject)) => {
-                        subject.remove("author_association");
-                    }
-                    Some(_) => {}
-                    None => {
-                        out.insert(key.to_owned(), Value::Null);
-                    }
-                }
-            }
-            with_action(out, action)
+            let issue = without(p.remove("issue"), &EVENT_ISSUE_DROPS);
+            let comment = without(p.remove("comment"), &["author_association"]);
+            with_action(
+                Map::from_iter([("issue".to_owned(), issue), ("comment".to_owned(), comment)]),
+                action,
+            )
         }
         "PullRequestEvent" => {
             let subject = p.get("pull_request");
