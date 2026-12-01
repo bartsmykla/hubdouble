@@ -246,7 +246,7 @@ async fn contributors_count_the_commits_of_each_author_on_the_default_branch() {
                    {"branch": "main", "message": "more", "files": {"a": "3a\n"},
                     "author": by("Alice", "alice@example.com")},
                    {"branch": "main", "message": "again", "files": {"a": "3b\n"},
-                    "author": by("Bob", "bob@users.noreply.github.com")},
+                    "author": by("Bob", "1002+robert@users.noreply.github.com")},
                    {"branch": "main", "message": "four", "files": {"a": "4\n"},
                     "author": by("Stranger", "stranger@example.net")},
                    {"branch": "side", "message": "five", "files": {"b": "5\n"},

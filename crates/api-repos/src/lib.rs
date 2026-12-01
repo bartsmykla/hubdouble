@@ -95,16 +95,21 @@ fn owner<'t>(tx: &'t Tx, repo: &Repo) -> Result<&'t Arc<Account>, ApiError> {
         .ok_or_else(|| ApiError::internal("the repository has no owner"))
 }
 
+fn lacks_sso(tx: &Tx, actor: &Actor, account: &Account) -> bool {
+    match actor {
+        Actor::User { user, .. } => {
+            account.kind == AccountKind::Organization
+                && account.sso_enforced
+                && !hubdouble_auth::has_sso(tx, user.id, account.id)
+        }
+        _ => false,
+    }
+}
+
 fn require_org_sso(tx: &Tx, actor: &Actor, repo: &Repo) -> Result<(), ApiError> {
-    let Actor::User { user, .. } = actor else {
-        return Ok(());
-    };
-    let enforcing = tx
-        .table::<Accounts>()
-        .get(repo.owner_id)
-        .filter(|a| a.kind == AccountKind::Organization && a.sso_enforced);
-    match enforcing {
-        Some(org) if !hubdouble_auth::has_sso(tx, user.id, org.id) => Err(ApiError::forbidden(
+    let owner = tx.table::<Accounts>().get(repo.owner_id);
+    match owner {
+        Some(org) if lacks_sso(tx, actor, org) => Err(ApiError::forbidden(
             "Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.",
         )
         .with_header(

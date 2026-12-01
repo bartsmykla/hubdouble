@@ -225,6 +225,9 @@ fn teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let table = tx.table::<Teams>();
     let mut with_access: Vec<hubdouble_render::Team> = Vec::new();
     for org in organizations(tx, repo) {
+        if crate::lacks_sso(tx, ctx.actor(), org) {
+            continue;
+        }
         let viewer = Viewer::of(tx, ctx.actor(), org.id);
         for team in table.children(org.id).filter(|t| viewer.sees(t)) {
             let Some(role) = team_role(table, team, repo.id, repo.is_private()) else {
@@ -264,6 +267,13 @@ enum Author<'t> {
     Anonymous { email: String, name: String },
 }
 
+fn noreply_account<'t>(tx: &'t Tx, email: &str) -> Option<&'t Arc<Account>> {
+    let (id, _) = email
+        .strip_suffix("@users.noreply.github.com")?
+        .split_once('+')?;
+    tx.table::<Accounts>().get(id.parse().ok()?)
+}
+
 fn author<'t>(account: Option<&'t Arc<Account>>, commit: &hubdouble_git::Commit) -> Author<'t> {
     match account {
         Some(account) => Author::Account(account),
@@ -286,7 +296,7 @@ fn authors<'t>(
         let known = by_email.get(&email).copied();
         let at = known.unwrap_or_else(|| {
             let account = (by_email.len() < LINKED_EMAILS)
-                .then(|| account_by_email(tx, &email))
+                .then(|| noreply_account(tx, &email).or_else(|| account_by_email(tx, &email)))
                 .flatten();
             let at = account
                 .and_then(|a| by_account.get(&a.id).copied())

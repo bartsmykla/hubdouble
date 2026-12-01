@@ -248,6 +248,9 @@ pub(crate) fn change(
         new.archived = a;
     }
     let mut kept = tx.table::<RepoSettings>().of(old.id);
+    if new.visibility == Visibility::Public {
+        kept.allow_forking = true;
+    }
     e.settings.apply(&mut new, &mut kept)?;
     settings::store(tx, old.id, kept);
     new.updated_at = now;

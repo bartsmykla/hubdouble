@@ -8,11 +8,11 @@ use hubdouble_git::{EntryMode, FileChange, Git, Signature};
 use hubdouble_model::{
     Account, AccountKind, ApiError, Collaborator, Grant, Installation, MembershipState, OrgRole,
     Repo, RepoRole, RepositorySelection, Requirement, Scope, SquashMergeCommitMessage,
-    SquashMergeCommitTitle, Team, TeamRepo, Timestamp, Token, TokenKind, Visibility, node_id,
+    SquashMergeCommitTitle, Team, TeamRepo, Timestamp, TokenKind, Visibility, node_id,
 };
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{
-    Accounts, Deleted, Installations, Memberships, RepoRedirects, Repos, Teams, Tokens, Tx, TxMut,
+    Accounts, Deleted, Installations, Memberships, RepoRedirects, Repos, Teams, Tx, TxMut,
 };
 use serde::Deserialize;
 use serde_json::Map;
@@ -287,12 +287,7 @@ fn owns_org(tx: &Tx, org: &Account, user: &Account) -> bool {
 }
 
 fn select(tx: &mut TxMut<'_>, actor: &mut Actor, repo_id: i64) -> Result<(), ApiError> {
-    let Actor::Installation {
-        installation,
-        token,
-        ..
-    } = actor
-    else {
+    let Actor::Installation { installation, .. } = actor else {
         return Ok(());
     };
     if installation.repository_selection == RepositorySelection::Selected
@@ -302,16 +297,6 @@ fn select(tx: &mut TxMut<'_>, actor: &mut Actor, repo_id: i64) -> Result<(), Api
         selecting.repo_ids.push(repo_id);
         *installation = Arc::new(selecting.clone());
         tx.table_mut::<Installations>().replace(selecting)?;
-    }
-    if token.repo_ids.is_some()
-        && let Some(current) = tx.table::<Tokens>().get(token.id).cloned()
-    {
-        let mut reaching = Token::clone(&current);
-        if let Some(ids) = reaching.repo_ids.as_mut() {
-            ids.push(repo_id);
-        }
-        *token = Arc::new(reaching.clone());
-        tx.table_mut::<Tokens>().replace(reaching)?;
     }
     Ok(())
 }

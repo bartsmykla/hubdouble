@@ -16,6 +16,7 @@ const DOOMED_REPO_ID: i64 = 3201;
 const TEAM_ID: i64 = 6201;
 const DELETER_TOKEN: &str = "ghp_de1e7e000000000000000000000000000000";
 const BOB_DELETER_TOKEN: &str = "ghp_b0bde1e7e0000000000000000000000000000";
+const LIMITED_TOKEN: &str = "ghs_11417ed0000000000000000000000000000000";
 const PUBLIC_ONLY_TOKEN: &str = "ghp_9b11c0000000000000000000000000000000";
 
 async fn start(entries: Vec<Value>) -> TestServer {
@@ -901,8 +902,8 @@ async fn an_app_creates_and_lists_repositories_of_a_user_only_within_its_install
 
 #[tokio::test]
 async fn a_repository_that_an_installation_creates_joins_its_selected_repositories() {
-    // Given an App with administration on selected repositories of the org, and its token
-    // limited to one of them
+    // Given an App with administration on selected repositories of the org, and a second
+    // token of it that is limited to one of them
     let entries = app_on(
         4103,
         "builder",
@@ -919,6 +920,7 @@ async fn a_repository_that_an_installation_creates_joins_its_selected_repositori
         4103,
         5103,
     );
+    app_token(&server, LIMITED_TOKEN, TokenKind::Installation, 4103, 5103);
     server
         .server
         .services()
@@ -926,7 +928,7 @@ async fn a_repository_that_an_installation_creates_joins_its_selected_repositori
         .update(|tx| {
             let token = tx
                 .table::<Tokens>()
-                .by_value("ghs_b011de40000000000000000000000000000000")
+                .by_value(LIMITED_TOKEN)
                 .cloned()
                 .ok_or_else(hubdouble_model::ApiError::not_found)?;
             let mut limited = Token::clone(&token);
@@ -937,7 +939,7 @@ async fn a_repository_that_an_installation_creates_joins_its_selected_repositori
         .unwrap_or_else(|e| panic!("limit the token: {e:?}"));
     let app = GoGithub::new(&server).with_token("ghs_b011de40000000000000000000000000000000");
 
-    // When it creates a private repository and reads it
+    // When each token creates a private repository and reads it
     let created = app
         .post(
             "orgs/acme/repos",
@@ -945,12 +947,23 @@ async fn a_repository_that_an_installation_creates_joins_its_selected_repositori
         )
         .await;
     let read = app.get("repos/acme/built").await;
+    let limited = GoGithub::new(&server).with_token(LIMITED_TOKEN);
+    let narrow = limited
+        .post(
+            "orgs/acme/repos",
+            &json!({"name": "narrow", "private": true}),
+        )
+        .await;
+    let unreached = limited.get("repos/acme/narrow").await;
 
-    // Then the installation covers the new repository, which has no collaborator
+    // Then the installation covers the new repository, which has no collaborator, and the
+    // limited token keeps the reach it was made with
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
     assert_eq!(created.json()["allow_forking"], json!(false));
     assert_eq!(created.json()["merge_commit_title"], json!("MERGE_MESSAGE"));
     assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(narrow.status, StatusCode::CREATED, "{:?}", narrow.body);
+    assert_eq!(unreached.status, StatusCode::NOT_FOUND);
     let id = created.json()["id"].as_i64().unwrap_or_default();
     let (selected, collaborators) = server
         .server
