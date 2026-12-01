@@ -437,6 +437,85 @@ pub(crate) fn read_around_description_defects(
     schema
 }
 
+const READ_AT_ITS_API_VERSION: [(&str, &str); 2] = [
+    ("meta/root", "2026-03-10"),
+    ("rate-limit/get", "2026-03-10"),
+];
+
+fn merge_patch(target: &mut Value, patch: &Value) {
+    let Some(fields) = patch.as_object() else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = json!({});
+    }
+    let Some(object) = target.as_object_mut() else {
+        return;
+    };
+    for (name, value) in fields {
+        if value.is_null() {
+            object.remove(name);
+        } else {
+            merge_patch(object.entry(name.clone()).or_insert(Value::Null), value);
+        }
+    }
+}
+
+fn patch_operation(target: &mut Value, operation: &Value) {
+    let text = |name| operation.get(name).and_then(Value::as_str);
+    let Some((parent, last)) = text("path").and_then(|path| path.rsplit_once('/')) else {
+        return;
+    };
+    let last = last.replace("~1", "/").replace("~0", "~");
+    let value = operation.get("value").cloned().unwrap_or(Value::Null);
+    match (text("op"), target.pointer_mut(parent)) {
+        (Some("remove"), Some(Value::Object(object))) => {
+            object.remove(&last);
+        }
+        (Some("remove"), Some(Value::Array(items))) => {
+            if let Ok(at) = last.parse::<usize>()
+                && at < items.len()
+            {
+                items.remove(at);
+            }
+        }
+        (Some("replace" | "add"), Some(Value::Object(object))) => {
+            object.insert(last, value);
+        }
+        _ => {}
+    }
+}
+
+/// The schema of an answer of `operation_id` as the description changes it for API `version`
+/// (`x-github-breaking-changes`, a JSON merge patch or a list of JSON patch operations), for
+/// the operations whose answers follow their version; any other schema is returned as it is.
+pub(crate) fn at_api_version(operation_id: &str, version: &str, schema: &Value) -> Value {
+    if !READ_AT_ITS_API_VERSION.contains(&(operation_id, version)) {
+        return schema.clone();
+    }
+    let described = resolve(&OPENAPI.doc, schema);
+    let mut versioned = described.clone();
+    let changes = described
+        .get("x-github-breaking-changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|change| change.get("version").and_then(Value::as_str) == Some(version));
+    for change in changes {
+        match change.get("patch") {
+            Some(Value::Array(operations)) => {
+                for operation in operations {
+                    patch_operation(&mut versioned, operation);
+                }
+            }
+            Some(patch) => merge_patch(&mut versioned, patch),
+            None => {}
+        }
+    }
+    versioned
+}
+
 pub(crate) fn resolve<'a>(doc: &'a Value, v: &'a Value) -> &'a Value {
     match v
         .get("$ref")
