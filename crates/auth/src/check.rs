@@ -473,21 +473,27 @@ fn account_scopes(token: &Token, req: &Requirement) -> Result<(), ApiError> {
     if req.scopes.is_empty() || req.scopes.iter().any(|w| holds_scope(&token.scopes, w)) {
         return Ok(());
     }
-    let reads_emails = req
-        .any_of
-        .iter()
-        .any(|g| other_name(g.permission) != g.permission && g.access == Access::Read);
-    if reads_emails {
+    if hides_a_missing_scope(req) {
         Err(ApiError::not_found().with_header("X-Accepted-OAuth-Scopes", req.scopes.join(", ")))
     } else {
         Err(scope_denied(req.scopes))
     }
 }
 
+fn hides_a_missing_scope(req: &Requirement) -> bool {
+    req.any_of.iter().any(|g| match g.permission {
+        "keys" | "git_ssh_keys" | "gpg_keys" | "git_signing_ssh_public_keys" => true,
+        "emails" | "email_addresses" | "blocking" => g.access == Access::Read,
+        _ => false,
+    })
+}
+
 fn other_name(permission: &str) -> &str {
     match permission {
         "emails" => "email_addresses",
         "email_addresses" => "emails",
+        "keys" => "git_ssh_keys",
+        "git_ssh_keys" => "keys",
         other => other,
     }
 }
