@@ -803,8 +803,11 @@ fn versioned_schema(
     schema: &Value,
     body: &Value,
 ) -> Result<(), Vec<String>> {
-    let version = header(x.request_headers, "x-github-api-version");
-    openapi_schema(id, x.status, &at_api_version(id, version, schema), body)
+    let asked = (
+        header(x.request_headers, "x-github-api-version"),
+        x.request_headers.contains_key("authorization"),
+    );
+    openapi_schema(id, x.status, &at_api_version(id, asked, schema), body)
 }
 
 fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String> {

@@ -95,8 +95,10 @@ async fn an_anonymous_rate_limit_reports_the_counters_of_the_answers() {
     assert_eq!(body["rate"], resources["core"]);
     assert_eq!(resources["code_search"], resources["core"]);
     assert_eq!(resources["search"], counters(&search));
-    assert_eq!(resources["search"]["limit"], 10);
-    assert_eq!(resources["search"]["reset"], now + MINUTE);
+    assert_eq!(
+        resources["search"],
+        json!({"limit": 10, "remaining": 9, "reset": now + MINUTE, "used": 1})
+    );
     assert_eq!(resources["graphql"], counters(&graphql));
     assert_eq!(resources["graphql"]["limit"], 0);
     assert_eq!(
@@ -104,6 +106,26 @@ async fn an_anonymous_rate_limit_reports_the_counters_of_the_answers() {
         json!({"limit": 5000, "remaining": 5000, "reset": now + HOUR, "used": 0})
     );
     assert_eq!(answer.header("x-ratelimit-resource"), "core");
+}
+
+#[tokio::test]
+async fn the_rate_limit_is_not_cached_and_answers_a_conditional_read() {
+    // Given a user's client and its first read of the rate limit
+    let server = start().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let first = alice.get("rate_limit").await;
+    assert_eq!(first.status, StatusCode::OK);
+
+    // When it reads again with the tag of the first answer
+    let mut tagged = HeaderMap::new();
+    tagged.insert("if-none-match", first.headers["etag"].clone());
+    let again = alice.call_headers(Method::GET, "rate_limit", tagged).await;
+
+    // Then a cache must ask again before it reuses the answer, as live GitHub says, and the
+    // unchanged answer is not modified
+    assert_eq!(first.header("cache-control"), "no-cache");
+    assert_eq!(again.status, StatusCode::NOT_MODIFIED);
+    assert!(again.body.is_empty());
 }
 
 #[tokio::test]
@@ -145,7 +167,10 @@ async fn a_signed_in_rate_limit_reports_the_higher_counters_of_the_answers() {
     assert_eq!(resources["core"], counters(&answer));
     assert_eq!(body["rate"], resources["core"]);
     assert_eq!(resources["search"], counters(&search));
-    assert_eq!(resources["search"]["limit"], 30);
+    assert_eq!(
+        resources["search"],
+        json!({"limit": 30, "remaining": 29, "reset": now + MINUTE, "used": 1})
+    );
     assert_eq!(resources["graphql"], counters(&graphql));
     assert_eq!(resources["graphql"]["limit"], 5000);
     assert_eq!(

@@ -437,10 +437,9 @@ pub(crate) fn read_around_description_defects(
     schema
 }
 
-const READ_AT_ITS_API_VERSION: [(&str, &str); 2] = [
-    ("meta/root", "2026-03-10"),
-    ("rate-limit/get", "2026-03-10"),
-];
+const READ_AT_ITS_API_VERSION: [(&str, &str); 1] = [("meta/root", "2026-03-10")];
+const READ_AT_ITS_API_VERSION_WHEN_SIGNED_IN: [(&str, &str); 1] =
+    [("rate-limit/get", "2026-03-10")];
 
 fn merge_patch(target: &mut Value, patch: &Value) {
     let Some(fields) = patch.as_object() else {
@@ -490,8 +489,15 @@ fn patch_operation(target: &mut Value, operation: &Value) {
 /// The schema of an answer of `operation_id` as the description changes it for API `version`
 /// (`x-github-breaking-changes`, a JSON merge patch or a list of JSON patch operations), for
 /// the operations whose answers follow their version; any other schema is returned as it is.
-pub(crate) fn at_api_version(operation_id: &str, version: &str, schema: &Value) -> Value {
-    if !READ_AT_ITS_API_VERSION.contains(&(operation_id, version)) {
+pub(crate) fn at_api_version(
+    operation_id: &str,
+    (version, signed_in): (&str, bool),
+    schema: &Value,
+) -> Value {
+    let asked = (operation_id, version);
+    let follows = READ_AT_ITS_API_VERSION.contains(&asked)
+        || signed_in && READ_AT_ITS_API_VERSION_WHEN_SIGNED_IN.contains(&asked);
+    if !follows {
         return schema.clone();
     }
     let described = resolve(&OPENAPI.doc, schema);

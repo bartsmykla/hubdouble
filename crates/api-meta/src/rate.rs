@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use http::HeaderName;
-use http::header::AUTHORIZATION;
+use http::header::{AUTHORIZATION, CACHE_CONTROL};
 use hubdouble_model::ApiError;
 use hubdouble_rest::{Ctx, RateLimit, Reply};
 use serde::Serialize;
@@ -83,5 +83,6 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         resources,
         rate: (!removed).then_some(core),
     })?
+    .header(CACHE_CONTROL, "no-cache")?
     .header(RESET, &core.reset.to_string())
 }
