@@ -48,7 +48,15 @@ RUN --network=none --mount=type=cache,target=/src/target \
     && printf '\n%s\nApache Lucene KStem (Apache-2.0 AND BSD-style)\n\nUsed by:\n    hubdouble-api-search\n\n' \
     ================================================================================ \
     >> /licenses/THIRD-PARTY-NOTICES \
-    && cat notices/kstem >> /licenses/THIRD-PARTY-NOTICES
+    && cat notices/kstem >> /licenses/THIRD-PARTY-NOTICES \
+    && printf '\n%s\ngithub/gemoji emoji names (MIT)\n\nUsed by:\n    hubdouble-api-meta\n\n' \
+    ================================================================================ \
+    >> /licenses/THIRD-PARTY-NOTICES \
+    && cat notices/gemoji >> /licenses/THIRD-PARTY-NOTICES \
+    && printf '\n%s\nCodes of conduct (CC-BY-4.0 AND CC-BY-3.0 AND CC-BY-SA-3.0)\n\nUsed by:\n    hubdouble-api-meta\n\n' \
+    ================================================================================ \
+    >> /licenses/THIRD-PARTY-NOTICES \
+    && cat notices/codes-of-conduct >> /licenses/THIRD-PARTY-NOTICES
 
 FROM scratch
 COPY --from=build /hubdouble /hubdouble
