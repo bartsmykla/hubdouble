@@ -289,6 +289,13 @@ fn bench(c: &mut Criterion) {
         "repo:acme/repo item",
         &bodies,
     );
+    let words: Vec<String> = (0..63).map(|n| format!("a{n}")).collect();
+    graphql_search(
+        c,
+        "search 64 words whose first misses in 1000 Markdown bodies",
+        &format!("repo:acme/repo zz {}", words.join(" ")),
+        &bodies,
+    );
     let mut text_match = HeaderMap::new();
     text_match.insert(
         ACCEPT,

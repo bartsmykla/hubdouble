@@ -82,7 +82,7 @@ struct Env<'a> {
     git: &'a Git,
     actor: &'a Actor,
     linked: Option<Linked>,
-    phrases: HashMap<String, (usize, Phrase)>,
+    phrases: Phrases,
 }
 
 #[derive(Default)]
@@ -163,19 +163,12 @@ pub(crate) fn run<'t>(
     q: &Query<'_>,
     repo_limit: usize,
 ) -> Vec<&'t Arc<Issue>> {
-    let mut phrases = HashMap::new();
-    for term in q.every_term() {
-        let id = phrases.len();
-        phrases
-            .entry(term.to_owned())
-            .or_insert_with(|| (id, Phrase::new(term)));
-    }
     let mut env = Env {
         tx,
         git,
         actor,
         linked: None,
-        phrases,
+        phrases: Phrases::new(q.every_term()),
     };
     let repos = repos(tx, actor, q);
     if uses_links(q) {
@@ -303,6 +296,7 @@ fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> bool {
         unread: None,
         commits: None,
         found: Vec::new(),
+        places: Vec::new(),
     };
     q.terms.iter().all(|t| text.has(t))
         && !q.excluded.iter().any(|t| text.has(t))
@@ -708,27 +702,102 @@ fn contains_phrase(haystack: &[(String, String)], phrase: &Phrase) -> bool {
             at[g].push(p);
         }
     }
-    if at.iter().zip(&phrase.slots).any(|(at, &n)| at.len() < n) {
-        return false;
+    phrase.placed(&at)
+}
+
+impl Phrase {
+    /// Whether the phrase fits the positions `at` of the words, which hold for each phrase
+    /// word the positions whose word or `KStem` form is that word.
+    fn placed(&self, at: &[Vec<usize>]) -> bool {
+        if at.iter().zip(&self.slots).any(|(at, &n)| at.len() < n) {
+            return false;
+        }
+        let mut order: Vec<usize> = (0..at.len()).collect();
+        order.sort_by_key(|&g| at[g].len());
+        let Some(&rarest) = order.first() else {
+            return false;
+        };
+        let first = self.runs[rarest][0].0;
+        let mut cursors: Vec<Vec<usize>> = self.runs.iter().map(|r| vec![0; r.len()]).collect();
+        let mut next = 0;
+        for &p in &at[rarest] {
+            let top = p + self.len - first;
+            for start in next.max(top.saturating_sub(PHRASE_SLOP))..=top {
+                if self.fits(at, &order, start, &mut cursors) {
+                    return true;
+                }
+            }
+            next = top + 1;
+        }
+        false
     }
-    let mut order: Vec<usize> = (0..at.len()).collect();
-    order.sort_by_key(|&g| at[g].len());
-    let Some(&rarest) = order.first() else {
-        return false;
-    };
-    let first = phrase.runs[rarest][0].0;
-    let mut cursors: Vec<Vec<usize>> = phrase.runs.iter().map(|r| vec![0; r.len()]).collect();
-    let mut next = 0;
-    for &p in &at[rarest] {
-        let top = p + phrase.len - first;
-        for start in next.max(top.saturating_sub(PHRASE_SLOP))..=top {
-            if phrase.fits(&at, &order, start, &mut cursors) {
-                return true;
+}
+
+/// The distinct phrases of a query, and for each word the phrase words that it fills.
+struct Phrases {
+    ids: HashMap<String, usize>,
+    list: Vec<Phrase>,
+    places: HashMap<String, Vec<(usize, usize)>>,
+}
+
+impl Phrases {
+    fn new<'t>(terms: impl IntoIterator<Item = &'t str>) -> Phrases {
+        let mut phrases = Phrases {
+            ids: HashMap::new(),
+            list: Vec::new(),
+            places: HashMap::new(),
+        };
+        for term in terms {
+            if phrases.ids.contains_key(term) {
+                continue;
+            }
+            let id = phrases.list.len();
+            phrases.ids.insert(term.to_owned(), id);
+            let phrase = Phrase::new(term);
+            for (word, &g) in &phrase.group {
+                phrases
+                    .places
+                    .entry(word.clone())
+                    .or_default()
+                    .push((id, g));
+            }
+            phrases.list.push(phrase);
+        }
+        phrases
+    }
+
+    /// Marks in `found` each phrase that `field` holds, from one pass over its words. `at`
+    /// is room for the positions that the call clears and reuses.
+    fn find_in(
+        &self,
+        field: &[(String, String)],
+        found: &mut [bool],
+        at: &mut Vec<Vec<Vec<usize>>>,
+    ) {
+        at.resize_with(self.list.len(), Vec::new);
+        for (places, phrase) in at.iter_mut().zip(&self.list) {
+            places.resize_with(phrase.slots.len(), Vec::new);
+            places.iter_mut().for_each(Vec::clear);
+        }
+        let none: &[(usize, usize)] = &[];
+        for (p, (word, stemmed)) in field.iter().enumerate() {
+            let own = self.places.get(word).map_or(none, Vec::as_slice);
+            for &(id, g) in own.iter().filter(|(id, _)| !found[*id]) {
+                at[id][g].push(p);
+            }
+            if stemmed == word {
+                continue;
+            }
+            for &(id, g) in self.places.get(stemmed).map_or(none, Vec::as_slice) {
+                if !found[id] && !own.contains(&(id, g)) {
+                    at[id][g].push(p);
+                }
             }
         }
-        next = top + 1;
+        for ((found, phrase), places) in found.iter_mut().zip(&self.list).zip(at.iter()) {
+            *found = *found || phrase.placed(places);
+        }
     }
-    false
 }
 
 pub(crate) fn is_sha(term: &str) -> bool {
@@ -791,23 +860,24 @@ struct Text<'a> {
     git: &'a Git,
     scope: QueryScope,
     issue: &'a Issue,
-    phrases: &'a HashMap<String, (usize, Phrase)>,
+    phrases: &'a Phrases,
     unread: Option<std::vec::IntoIter<(&'a str, bool)>>,
     commits: Option<Vec<String>>,
     found: Vec<bool>,
+    places: Vec<Vec<Vec<usize>>>,
 }
 
 impl Text<'_> {
     fn has(&mut self, term: &str) -> bool {
         let (tx, i, scope, phrases) = (self.tx, self.issue, self.scope, self.phrases);
-        let Some(&(id, _)) = phrases.get(term) else {
+        let Some(&id) = phrases.ids.get(term) else {
             return false;
         };
         if self.found.get(id) == Some(&true) || self.in_commits(term) {
             return true;
         }
         if self.found.is_empty() {
-            self.found = vec![false; phrases.len()];
+            self.found = vec![false; phrases.list.len()];
         }
         let unread = self
             .unread
@@ -818,11 +888,7 @@ impl Text<'_> {
             } else {
                 analyzed(text)
             };
-            for (other, phrase) in phrases.values() {
-                if !self.found[*other] && contains_phrase(&field, phrase) {
-                    self.found[*other] = true;
-                }
-            }
+            phrases.find_in(&field, &mut self.found, &mut self.places);
             if self.found[id] {
                 return true;
             }
@@ -859,6 +925,24 @@ mod tests {
             })
             .collect();
         contains_phrase(&text, &Phrase::new(query))
+    }
+
+    #[test]
+    fn one_pass_over_each_field_finds_every_phrase_only_inside_one_field() {
+        // Given five query phrases, and two fields that hold a and b only apart
+        let phrases = Phrases::new(["spec", "best practices", "a b", "specific", "practice best"]);
+        let fields = [analyzed("The specs of a"), analyzed("b and best practice")];
+
+        // When the fields are read in turn
+        let (mut found, mut places) = (vec![false; 5], Vec::new());
+        for field in &fields {
+            phrases.find_in(field, &mut found, &mut places);
+        }
+
+        // Then spec finds specs and practice best finds best practice by their KStem forms,
+        // best practices finds no practice, specific is not there, and a and b in two fields
+        // are no phrase, as live searches of these words show
+        assert_eq!(found, [true, false, false, false, true]);
     }
 
     #[test]
