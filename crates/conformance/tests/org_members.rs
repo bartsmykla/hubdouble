@@ -342,6 +342,14 @@ async fn member_lists_show_a_concealed_member_only_to_members() {
         ["alice", "bob"]
     );
 
+    // And a caller outside the organization cannot tell the roles of public members apart, as
+    // live `GET /orgs/cli/members` lists the same users for `role=admin` and `role=member`
+    for role in ["admin", "member"] {
+        let path = format!("orgs/acme/members?role={role}");
+        assert_eq!(logins(&anonymous.get(&path).await), ["alice"]);
+        assert_eq!(logins(&carol.get(&path).await), ["alice"]);
+    }
+
     // And a page links to the next one by the organization's ID
     let first = bob.get("orgs/acme/members?per_page=1").await;
     assert_eq!(logins(&first), ["alice"]);
