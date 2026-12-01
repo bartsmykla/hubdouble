@@ -2110,6 +2110,14 @@ async fn a_sha_finds_the_pull_request_of_its_commit_only_without_an_in_scope() {
 
     // Then the value is ignored, as live searches of readme -in:title found what readme found
     assert_eq!(negated, found("parser").await);
+
+    // When parser is searched in:comment, a field name that GitHub does not know
+    let singular = found("parser+in:comment").await;
+
+    // Then it reads the title and the body as an unknown field name does, as live
+    // octocat/Hello-World searches found 917 items for readme in:comment and 67 for readme
+    // in:comments
+    assert_eq!(singular, ["Parser crashes", "Fix the parser", "Write docs"]);
 }
 
 #[tokio::test]

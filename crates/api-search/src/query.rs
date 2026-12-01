@@ -1825,7 +1825,7 @@ impl<'q> Query<'q> {
             match field.to_ascii_lowercase().as_str() {
                 "title" => named.title = true,
                 "body" => named.body = true,
-                "comments" | "comment" => named.comments = true,
+                "comments" => named.comments = true,
                 _ => {}
             }
         }
