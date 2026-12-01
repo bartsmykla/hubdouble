@@ -1,0 +1,376 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use http::header::LINK;
+use hubdouble_auth::Actor;
+use hubdouble_model::{
+    Account, AccountKind, ApiError, FieldError, MembershipState, Requirement, Timestamp, TokenKind,
+};
+use hubdouble_render::{OrganizationSimple, Urls};
+use hubdouble_rest::{Ctx, Registry, Reply};
+use hubdouble_store::{Accounts, Memberships, Repos, Table, Tx};
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+use crate::members::{Viewer, viewer};
+use crate::rest::organization;
+use crate::{ORGANIZATION, ORGANIZATION_WRITE, PublicMemberships};
+
+pub fn register(rest: &mut Registry) {
+    rest.handle("orgs/list", Requirement::public(), list);
+    rest.handle("orgs/list-for-user", Requirement::public(), list_for_user);
+    rest.handle("orgs/get", ORGANIZATION, get);
+    rest.handle("orgs/update", ORGANIZATION_WRITE, update);
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Flag(bool),
+    Text,
+    Choice(&'static [&'static str], &'static str),
+}
+
+const PUBLIC_SETTINGS: usize = 2;
+
+const SETTINGS: [(&str, Kind); 23] = [
+    ("has_organization_projects", Kind::Flag(true)),
+    ("has_repository_projects", Kind::Flag(true)),
+    ("billing_email", Kind::Text),
+    (
+        "default_repository_permission",
+        Kind::Choice(&["read", "write", "admin", "none"], "read"),
+    ),
+    ("members_can_create_repositories", Kind::Flag(true)),
+    (
+        "members_allowed_repository_creation_type",
+        Kind::Choice(&["all", "private", "none"], "all"),
+    ),
+    ("members_can_create_public_repositories", Kind::Flag(true)),
+    ("members_can_create_private_repositories", Kind::Flag(true)),
+    (
+        "members_can_create_internal_repositories",
+        Kind::Flag(false),
+    ),
+    ("members_can_create_pages", Kind::Flag(true)),
+    ("members_can_create_public_pages", Kind::Flag(true)),
+    ("members_can_create_private_pages", Kind::Flag(true)),
+    ("members_can_fork_private_repositories", Kind::Flag(false)),
+    ("web_commit_signoff_required", Kind::Flag(false)),
+    (
+        "advanced_security_enabled_for_new_repositories",
+        Kind::Flag(false),
+    ),
+    (
+        "dependabot_alerts_enabled_for_new_repositories",
+        Kind::Flag(false),
+    ),
+    (
+        "dependabot_security_updates_enabled_for_new_repositories",
+        Kind::Flag(false),
+    ),
+    (
+        "dependency_graph_enabled_for_new_repositories",
+        Kind::Flag(false),
+    ),
+    (
+        "secret_scanning_enabled_for_new_repositories",
+        Kind::Flag(false),
+    ),
+    (
+        "secret_scanning_push_protection_enabled_for_new_repositories",
+        Kind::Flag(false),
+    ),
+    (
+        "secret_scanning_push_protection_custom_link_enabled",
+        Kind::Flag(false),
+    ),
+    ("secret_scanning_push_protection_custom_link", Kind::Text),
+    ("deploy_keys_enabled_for_repositories", Kind::Flag(false)),
+];
+
+const PROFILE: [&str; 7] = [
+    "name",
+    "company",
+    "blog",
+    "location",
+    "email",
+    "twitter_username",
+    "description",
+];
+
+/// The settings of each organization that `PATCH /orgs/{org}` changed, by organization ID. A
+/// setting that was never changed has GitHub's default for a new organization.
+#[derive(Clone, Default)]
+pub struct OrgSettings(BTreeMap<i64, Arc<BTreeMap<&'static str, Value>>>);
+
+impl Table for OrgSettings {}
+
+impl OrgSettings {
+    /// Whether the organization has a changed setting.
+    #[must_use]
+    pub fn holds(&self, org_id: i64) -> bool {
+        self.0.contains_key(&org_id)
+    }
+
+    pub(crate) fn forget(&mut self, org_id: i64) {
+        self.0.remove(&org_id);
+    }
+
+    fn value(&self, org_id: i64, name: &str, kind: Kind) -> Value {
+        match self.0.get(&org_id).and_then(|changed| changed.get(name)) {
+            Some(value) => value.clone(),
+            None => match kind {
+                Kind::Flag(flag) => Value::Bool(flag),
+                Kind::Text => Value::Null,
+                Kind::Choice(_, choice) => Value::String(choice.to_owned()),
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Plan {
+    name: &'static str,
+    space: u32,
+    private_repos: u32,
+    filled_seats: usize,
+    seats: usize,
+}
+
+#[derive(Serialize)]
+struct OwnerView {
+    total_private_repos: usize,
+    owned_private_repos: usize,
+    private_gists: usize,
+    disk_usage: usize,
+    collaborators: usize,
+    plan: Plan,
+    two_factor_requirement_enabled: bool,
+}
+
+#[derive(Serialize)]
+struct Organization<'a> {
+    #[serde(flatten)]
+    org: OrganizationSimple,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    company: Option<&'a str>,
+    blog: Option<&'a str>,
+    location: Option<&'a str>,
+    email: Option<&'a str>,
+    twitter_username: Option<&'a str>,
+    is_verified: bool,
+    public_repos: usize,
+    public_gists: usize,
+    followers: usize,
+    following: usize,
+    html_url: String,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    archived_at: Option<Timestamp>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(flatten)]
+    settings: BTreeMap<&'static str, Value>,
+    #[serde(flatten)]
+    private: Option<OwnerView>,
+}
+
+fn private(tx: &Tx, org: &Account) -> OwnerView {
+    let repos = tx.table::<Repos>();
+    let private_repos = repos.children(org.id).filter(|r| r.is_private()).count();
+    let members: BTreeSet<i64> = tx
+        .table::<Memberships>()
+        .children(org.id)
+        .filter(|m| m.state == MembershipState::Active)
+        .map(|m| m.user_id)
+        .collect();
+    let outside: BTreeSet<i64> = repos
+        .children(org.id)
+        .flat_map(|r| r.collaborators.iter().map(|c| c.user_id))
+        .filter(|id| !members.contains(id))
+        .collect();
+    OwnerView {
+        total_private_repos: private_repos,
+        owned_private_repos: private_repos,
+        private_gists: 0,
+        disk_usage: 0,
+        collaborators: outside.len(),
+        plan: Plan {
+            name: "free",
+            space: 976_562_499,
+            private_repos: 10_000,
+            filled_seats: members.len(),
+            seats: members.len(),
+        },
+        two_factor_requirement_enabled: false,
+    }
+}
+
+fn render<'a>(tx: &Tx, urls: &Urls, org: &'a Account, full: bool) -> Organization<'a> {
+    let stored = tx.table::<OrgSettings>();
+    let shown = if full {
+        SETTINGS.len()
+    } else {
+        PUBLIC_SETTINGS
+    };
+    Organization {
+        org: OrganizationSimple::new(urls, org),
+        name: org.name.as_deref(),
+        company: org.company.as_deref(),
+        blog: org.blog.as_deref(),
+        location: org.location.as_deref(),
+        email: org.email.as_deref(),
+        twitter_username: org.twitter_username.as_deref(),
+        is_verified: false,
+        public_repos: tx
+            .table::<Repos>()
+            .children(org.id)
+            .filter(|r| !r.is_private())
+            .count(),
+        public_gists: 0,
+        followers: 0,
+        following: 0,
+        html_url: format!("{}/{}", urls.web, org.login),
+        created_at: org.created_at,
+        updated_at: org.updated_at,
+        archived_at: None,
+        kind: "Organization",
+        settings: SETTINGS[..shown]
+            .iter()
+            .map(|(name, kind)| (*name, stored.value(org.id, name, *kind)))
+            .collect(),
+        private: full.then(|| private(tx, org)),
+    }
+}
+
+fn sees_all(ctx: &Ctx<'_>, org: &Account) -> bool {
+    let scoped = match ctx.actor() {
+        Actor::User { token, .. } if token.kind == TokenKind::Personal => {
+            token.scopes.iter().any(|scope| scope == "admin:org")
+        }
+        _ => true,
+    };
+    scoped && viewer(ctx, org) == Viewer::Owner
+}
+
+fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let tx = ctx.tx();
+    let org = organization(tx, ctx.param("org")?)?;
+    Reply::json(&render(tx, ctx.urls(), org, sees_all(ctx, org)))
+}
+
+fn invalid(field: &str) -> ApiError {
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: "Organization".to_owned(),
+        field: field.to_owned(),
+        code: "invalid".to_owned(),
+        message: None,
+        value: None,
+    })
+}
+
+fn text(name: &str, value: &Value) -> Result<Option<String>, ApiError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) => Ok(Some(text.clone())),
+        _ => Err(invalid(name)),
+    }
+}
+
+fn setting(name: &str, kind: Kind, value: &Value) -> Result<(), ApiError> {
+    let fits = match (kind, value) {
+        (Kind::Flag(_), Value::Bool(_)) | (Kind::Text, Value::String(_) | Value::Null) => true,
+        (Kind::Choice(choices, _), Value::String(choice)) => choices.contains(&choice.as_str()),
+        _ => false,
+    };
+    if fits { Ok(()) } else { Err(invalid(name)) }
+}
+
+fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let org = organization(ctx.tx(), ctx.param("org")?)?.clone();
+    let body: Map<String, Value> = ctx.body()?;
+    let mut updated = (*org).clone();
+    for name in PROFILE {
+        let Some(value) = body.get(name) else {
+            continue;
+        };
+        let value = text(name, value)?;
+        match name {
+            "name" => updated.name = value,
+            "company" => updated.company = value,
+            "blog" => updated.blog = value,
+            "location" => updated.location = value,
+            "email" => updated.email = value,
+            "twitter_username" => updated.twitter_username = value,
+            _ => updated.description = value,
+        }
+    }
+    let mut changed = ctx
+        .tx()
+        .table::<OrgSettings>()
+        .0
+        .get(&org.id)
+        .map_or_default(|stored| (**stored).clone());
+    for (name, kind) in SETTINGS {
+        if let Some(value) = body.get(name) {
+            setting(name, kind, value)?;
+            changed.insert(name, value.clone());
+        }
+    }
+    updated.updated_at = ctx.now();
+    let urls = ctx.urls().clone();
+    let tx = ctx.tx_mut()?;
+    if !changed.is_empty() {
+        let mut table = tx.table_mut::<OrgSettings>();
+        table.get_mut().0.insert(org.id, Arc::new(changed));
+    }
+    tx.table_mut::<Accounts>().replace(updated.clone())?;
+    Reply::json(&render(tx, &urls, &updated, true))
+}
+
+fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let since = ctx
+        .query()
+        .get("since")
+        .and_then(|since| since.parse::<i64>().ok())
+        .unwrap_or(0);
+    let per_page = ctx.per_page();
+    let mut orgs = ctx
+        .tx()
+        .table::<Accounts>()
+        .since(since.saturating_add(1))
+        .filter(|a| a.kind == AccountKind::Organization);
+    let page: Vec<_> = orgs.by_ref().take(per_page).collect();
+    let api = &ctx.urls().api;
+    let mut link = String::new();
+    if let Some(last) = page.last().filter(|_| orgs.next().is_some()) {
+        let query = ctx.link_query("since", &last.id.to_string());
+        link = format!("<{api}/organizations?{query}>; rel=\"next\", ");
+    }
+    let _ = write!(link, "<{api}/organizations{{?since}}>; rel=\"first\"");
+    let rendered: Vec<_> = page
+        .iter()
+        .map(|org| OrganizationSimple::new(ctx.urls(), org))
+        .collect();
+    Reply::json(&rendered)?.header(LINK, &link)
+}
+
+fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let tx = ctx.tx();
+    let account = tx
+        .table::<Accounts>()
+        .by_login(ctx.param("username")?)
+        .ok_or_else(ApiError::not_found)?;
+    let public = &tx.table::<PublicMemberships>().0;
+    let accounts = tx.table::<Accounts>();
+    let orgs: Vec<_> = tx
+        .table::<Memberships>()
+        .iter()
+        .filter(|m| m.user_id == account.id && m.state == MembershipState::Active)
+        .filter(|m| public.contains(&m.id))
+        .filter_map(|m| accounts.get(m.org_id))
+        .collect();
+    ctx.page(&orgs, |org| OrganizationSimple::new(ctx.urls(), org))
+}
