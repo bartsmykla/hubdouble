@@ -89,6 +89,7 @@ struct Env<'a> {
     shas: Vec<&'a str>,
     histories: RefCell<Histories>,
     closed_by_pull: RefCell<HashMap<i64, Vec<i64>>>,
+    teams_of: RefCell<HashMap<i64, Vec<i64>>>,
 }
 
 type Histories = HashMap<(i64, ObjectId), Ancestry>;
@@ -104,6 +105,26 @@ impl Env<'_> {
                     .collect()
             })
             .contains(&issue_id)
+    }
+
+    fn on_requested_team(&self, p: &Pull, user: i64) -> bool {
+        if p.requested_teams.is_empty() {
+            return false;
+        }
+        let mut teams_of = self.teams_of.borrow_mut();
+        let teams = teams_of.entry(user).or_insert_with(|| {
+            let mut ids: Vec<i64> = self
+                .tx
+                .table::<Teams>()
+                .teams_of(user)
+                .map(|t| t.id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        });
+        p.requested_teams
+            .iter()
+            .any(|t| teams.binary_search(t).is_ok())
     }
 }
 
@@ -192,6 +213,7 @@ pub(crate) fn run<'t>(
         shas: query_shas(q),
         histories: RefCell::default(),
         closed_by_pull: RefCell::default(),
+        teams_of: RefCell::default(),
     };
     let repos = repos(tx, actor, q);
     let mut found = Vec::new();
@@ -515,12 +537,6 @@ fn team_id(env: &Env<'_>, name: &str) -> Option<i64> {
         .map(|t| t.id)
 }
 
-fn on_requested_team(tx: &Tx, p: &Pull, user: i64) -> bool {
-    tx.table::<Teams>()
-        .teams_of(user)
-        .any(|t| p.requested_teams.contains(&t.id))
-}
-
 fn has_reviewed(tx: &Tx, i: &Issue, user: i64) -> bool {
     tx.table::<Reviews>()
         .children(i.id)
@@ -556,12 +572,12 @@ fn involves(env: &Env<'_>, person: Person, login: &str, i: &Issue) -> bool {
         }
         Person::ReviewedBy => pull.is_some() && has_reviewed(tx, i, who.id),
         Person::ReviewRequested => {
-            pull.is_some_and(|p| requested(p) || on_requested_team(tx, p, who.id))
+            pull.is_some_and(|p| requested(p) || env.on_requested_team(p, who.id))
         }
         Person::UserReviewRequested => pull.is_some_and(requested),
-        Person::TeamReviewRequestedUser => pull.is_some_and(|p| on_requested_team(tx, p, who.id)),
+        Person::TeamReviewRequestedUser => pull.is_some_and(|p| env.on_requested_team(p, who.id)),
         Person::ReviewInvolves => pull.is_some_and(|p| {
-            requested(p) || on_requested_team(tx, p, who.id) || has_reviewed(tx, i, who.id)
+            requested(p) || env.on_requested_team(p, who.id) || has_reviewed(tx, i, who.id)
         }),
     }
 }

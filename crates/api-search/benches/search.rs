@@ -504,6 +504,13 @@ fn review_search(c: &mut Criterion) {
     items
         .store
         .update_quiet(|tx| {
+            tx.table_mut::<Accounts>().insert(Account {
+                id: 5_000_000,
+                node_id: node_id::entity(node_id::USER, 5_000_000),
+                login: "reviewer".into(),
+                kind: AccountKind::User,
+                ..account()
+            })?;
             for t in 1..=5_000_i64 {
                 tx.table_mut::<Teams>().insert(Team {
                     id: 1_000_000 + t,
@@ -516,8 +523,10 @@ fn review_search(c: &mut Criterion) {
                     notifications_enabled: true,
                     parent_id: None,
                     members: (0..10)
-                        .map(|m| TeamMember {
-                            user_id: 2_000_000 + t * 10 + m,
+                        .map(|m| 2_000_000 + t * 10 + m)
+                        .chain([5_000_000])
+                        .map(|user_id| TeamMember {
+                            user_id,
                             role: TeamRole::Member,
                         })
                         .collect(),
@@ -551,6 +560,12 @@ fn review_search(c: &mut Criterion) {
         c,
         "search pulls of no review among 500 pulls of 3 reviews in an organization of 5000 teams",
         "repo:acme/repo is:pr review:none",
+        &items,
+    );
+    graphql_search(
+        c,
+        "search pulls that ask a review of a user in 5000 teams among 500 pulls without team requests",
+        "repo:acme/repo is:pr review-requested:reviewer",
         &items,
     );
 }
