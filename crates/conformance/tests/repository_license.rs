@@ -31,7 +31,8 @@ async fn start() -> TestServer {
             json!({"kind": "repository", "owner": fixture::ORG, "name": "dual",
                    "visibility": "public",
                    "files": {"LICENSE-MIT": filled_mit(), "LICENSE-APACHE": APACHE,
-                             "PATENTS": "No patents.\n"}}),
+                             "PATENTS": "No patents.\n",
+                             "COPYRIGHT": "Copyright (c) Acme.\n"}}),
         )
         .entry(
             json!({"kind": "repository", "owner": fixture::ORG, "name": "retagged",
@@ -195,7 +196,8 @@ async fn a_ref_reads_the_license_at_that_commit() {
 
 #[tokio::test]
 async fn the_best_named_file_in_the_root_is_the_license_file() {
-    // Given a repository with `LICENSE-APACHE`, `LICENSE-MIT` and `PATENTS` in its root, as
+    // Given a repository with `COPYRIGHT`, `LICENSE-APACHE`, `LICENSE-MIT` and `PATENTS` in its
+    // root, as
     // rust-lang/rust has the first two, and one with another license below the root
     let server = start().await;
     let client = GoGithub::new(&server);

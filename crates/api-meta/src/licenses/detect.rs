@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
+use fancy_regex::Regex;
+
 use super::{LICENSES, License};
 
 const END_OF_TERMS: &str = "end of terms and conditions";
@@ -24,10 +26,7 @@ const TITLE_WORDS: usize = 10;
 const LENGTH_TOLERANCE: usize = 50;
 pub(crate) const MAX_LICENSE_BYTES: usize = 128 * 1024;
 const SIMILAR_PER_MILLE: usize = 980;
-const PREFERRED_EXTENSIONS: [&str; 4] = ["md", "markdown", "txt", "html"];
-const UNSCORED_EXTENSIONS: [&str; 3] = ["spdx", "header", "gemspec"];
-const LICENSE: [&str; 4] = ["unlicense", "unlicence", "license", "licence"];
-const COPYING: [&str; 2] = ["copying", "copyright"];
+const MAX_NAME_BYTES: usize = 255;
 
 struct Normalized {
     words: Vec<Box<str>>,
@@ -147,59 +146,50 @@ pub(crate) fn license_of(text: &str) -> Option<&'static License> {
         .map(|(_, license)| license)
 }
 
-fn after<'a>(stem: &'a str, words: &[&str]) -> Option<&'a str> {
-    words.iter().find_map(|word| stem.strip_prefix(word))
-}
+/// The patterns of licensee's `LicenseFile::FILENAME_REGEXES` with their scores in percent, in
+/// its order: the first that matches a name gives its score.
+static FILE_NAMES: LazyLock<Vec<(Regex, u32)>> = LazyLock::new(|| {
+    const LICENSE: &str = "(un)?licen[sc]e";
+    const COPYING: &str = "copying";
+    const COPYRIGHT: &str = "copyright";
+    const PREFERRED: &str = r"\.(md|markdown|txt|html)";
+    const LICENSE_EXT: &str = r"\.(?!spdx|header)([^./]|\.\d)+";
+    const OTHER_EXT: &str = r"\.(?!xml|sh|go|gemspec)([^./]|\.\d)+";
+    const ANY_EXT: &str = r"\.([^./]|\.\d)+";
+    [
+        (format!(r"\A{LICENSE}\z"), 100),
+        (format!(r"\A{LICENSE}{PREFERRED}\z"), 95),
+        (format!(r"\A{COPYING}\z"), 90),
+        (format!(r"\A{COPYING}{PREFERRED}\z"), 85),
+        (format!(r"\A{LICENSE}{LICENSE_EXT}\z"), 80),
+        (format!(r"\A{COPYING}{ANY_EXT}\z"), 75),
+        (format!(r"\A{LICENSE}[-_][^.]*({OTHER_EXT})?\z"), 70),
+        (format!(r"\A{COPYING}[-_][^.]*({OTHER_EXT})?\z"), 65),
+        (format!(r"\A\w+[-_]{LICENSE}[^.]*({OTHER_EXT})?\z"), 60),
+        (format!(r"\A\w+[-_]{COPYING}[^.]*({OTHER_EXT})?\z"), 55),
+        (format!(r"\Aofl{PREFERRED}\z"), 50),
+        (format!(r"\Aofl{OTHER_EXT}\z"), 45),
+        (r"\Aofl\z".to_owned(), 40),
+        (format!(r"\A{COPYRIGHT}\z"), 35),
+        (format!(r"\A{COPYRIGHT}{PREFERRED}\z"), 30),
+        (format!(r"\A{COPYRIGHT}{OTHER_EXT}\z"), 25),
+        (format!(r"\A{COPYRIGHT}[-_][^.]*({OTHER_EXT})?\z"), 20),
+        (r"\Apatents\z".to_owned(), 15),
+        (format!(r"\Apatents{OTHER_EXT}\z"), 10),
+    ]
+    .into_iter()
+    .filter_map(|(pattern, score)| Some((Regex::new(&format!("(?i){pattern}")).ok()?, score)))
+    .collect()
+});
 
-fn stem_score(stem: &str) -> Option<(u32, bool)> {
-    for (words, exact, suffixed) in [(&LICENSE[..], 100, 70), (&COPYING[..], 90, 65)] {
-        match after(stem, words) {
-            Some("") => return Some((exact, true)),
-            Some(rest) if rest.starts_with(['-', '_']) => return Some((suffixed, false)),
-            _ => {}
-        }
-    }
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let words = stem.find(|c: char| !word(c)).unwrap_or(stem.len());
-    let named = |kinds: &[&str]| {
-        stem.match_indices(['-', '_'])
-            .any(|(at, _)| at > 0 && at <= words && after(&stem[at + 1..], kinds).is_some())
-    };
-    if named(&LICENSE) {
-        Some((60, false))
-    } else if named(&COPYING) {
-        Some((55, false))
-    } else {
-        None
-    }
-}
-
-/// How well `name` fits a license file, from 0 for no fit to 100 for `LICENSE`, in the order
-/// in which GitHub's licensee prefers file names.
+/// How well `name` fits a license file, from 0 for no fit to 100 for `LICENSE`, by the
+/// file name patterns of GitHub's licensee.
 pub(crate) fn file_score(name: &str) -> u32 {
-    let lower = name.to_ascii_lowercase();
-    let (stem, extension) = match lower.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
-            (stem, Some(extension))
-        }
-        Some(_) => return 0,
-        None => (lower.as_str(), None),
-    };
-    if stem.contains('.') || extension.is_some_and(|e| UNSCORED_EXTENSIONS.contains(&e)) {
+    if name.len() > MAX_NAME_BYTES {
         return 0;
     }
-    let preferred = extension.is_some_and(|e| PREFERRED_EXTENSIONS.contains(&e));
-    match (stem, extension) {
-        ("ofl", None) => 40,
-        ("ofl", Some(_)) if preferred => 50,
-        ("ofl", Some(_)) => 45,
-        ("patents", None) => 35,
-        ("patents", Some(_)) => 30,
-        _ => match (stem_score(stem), extension) {
-            (None, _) => 0,
-            (Some((score, _)), None) | (Some((score, false)), Some(_)) => score,
-            (Some((score, true)), Some(_)) if preferred => score - 5,
-            (Some((score, true)), Some(_)) => score - 20 + u32::from(score == 90) * 5,
-        },
-    }
+    FILE_NAMES
+        .iter()
+        .find(|(pattern, _)| pattern.is_match(name).unwrap_or(false))
+        .map_or(0, |(_, score)| *score)
 }

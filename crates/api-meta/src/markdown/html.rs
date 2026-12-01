@@ -150,6 +150,7 @@ const ATTRIBUTES: [&str; 68] = [
 ];
 const DIRECTED: [&str; 10] = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol"];
 const MAX_REFERENCE_BYTES: usize = 34;
+const MAX_NUMBER_DIGITS: usize = 8;
 const SCHEMES: [&str; 5] = ["http", "https", "mailto", "xmpp", "github-mac"];
 
 /// Appends `text` with `&`, `<` and `>` escaped, as GitHub writes text.
@@ -354,25 +355,27 @@ fn unescaped(value: &str) -> Cow<'_, str> {
 }
 
 /// The length and the character of the numeric character reference that starts `text`, such as
-/// `&#38;` or `&#x26;`, with U+FFFD for a number that is no character.
+/// `&#38;`, `&#x26;` or `&#62` without its `;`, with U+FFFD for a number that is no character.
 fn numbered(text: &str) -> Option<(usize, char)> {
     let digits = text.strip_prefix("&#")?;
     let (radix, digits) = match digits.strip_prefix(['x', 'X']) {
         Some(hex) => (16, hex),
         None => (10, digits),
     };
-    let end = digits.bytes().take(16).position(|b| b == b';')?;
+    let end = digits
+        .bytes()
+        .take(MAX_NUMBER_DIGITS)
+        .position(|b| !char::from(b).is_digit(radix))
+        .unwrap_or(digits.len().min(MAX_NUMBER_DIGITS));
     if end == 0 {
-        return None;
-    }
-    if !digits[..end].bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let code = u32::from_str_radix(&digits[..end], radix).ok()?;
     let character = char::from_u32(code)
         .filter(|c| *c != '\0')
         .unwrap_or(char::REPLACEMENT_CHARACTER);
-    Some((text.len() - digits.len() + end + 1, character))
+    let closed = usize::from(digits.as_bytes().get(end) == Some(&b';'));
+    Some((text.len() - digits.len() + end + closed, character))
 }
 
 /// Whether `source` is one `<img>` tag and nothing else, which GitHub puts in a paragraph.

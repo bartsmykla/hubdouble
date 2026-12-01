@@ -174,6 +174,7 @@ struct Writer<'s, 'a> {
     framed: bool,
     marks: Vec<usize>,
     notes: HashMap<String, Vec<Event<'a>>>,
+    note_labels: HashMap<String, String>,
     cited: Vec<Cited>,
     cited_places: HashMap<String, usize>,
     run: String,
@@ -526,7 +527,8 @@ impl<'a> Writer<'_, 'a> {
 
     fn note_name(&self, label: &str, reference: bool, again: usize) -> String {
         let mut name = String::from(if reference { "fnref-" } else { "fn-" });
-        html::attribute(&mut name, label);
+        let written = self.note_labels.get(label).map_or(label, String::as_str);
+        html::attribute(&mut name, written);
         if again > 1 {
             let _ = write!(name, "-{again}");
         }
@@ -1090,6 +1092,25 @@ fn table_cells(text: &str) -> usize {
     cells
 }
 
+/// The label of each footnote definition of `text` as it is written, by its lower-case form.
+/// GitHub matches a reference in any case and names the note as its definition does.
+fn note_labels(text: &str) -> HashMap<String, String> {
+    let mut labels = HashMap::new();
+    for line in lines(text) {
+        let label = line
+            .trim_start_matches([' ', '\t', '>'])
+            .strip_prefix("[^")
+            .and_then(|rest| rest.split_once("]:"))
+            .map(|(label, _)| label);
+        if let Some(label) = label {
+            labels
+                .entry(label.to_lowercase())
+                .or_insert_with(|| label.to_owned());
+        }
+    }
+    labels
+}
+
 fn run_of(text: &str) -> String {
     let mut first = DefaultHasher::new();
     text.hash(&mut first);
@@ -1140,6 +1161,7 @@ pub(crate) fn render(text: &str, settings: &Settings<'_>) -> String {
         framed: false,
         marks: Vec::new(),
         notes: HashMap::new(),
+        note_labels: note_labels(text),
         cited: Vec::new(),
         cited_places: HashMap::new(),
         run: run_of(text),

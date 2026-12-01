@@ -262,6 +262,23 @@ fn a_footnote_label_matches_in_any_case() {
 }
 
 #[test]
+fn a_footnote_is_named_as_its_definition_writes_it() {
+    // Given a note `ReleaseNotes` cited in that and in lower case, and numeric references
+    // without their `;` in a raw block, whose live answer of 2026-12-01 is below
+    let text = "A[^ReleaseNotes] b[^releasenotes]\n\n[^ReleaseNotes]: The text.\n\n<div>Threshold &#62 10 &#x41z</div>";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then both references name the note as its definition writes it, and each numeric
+    // reference is its character
+    assert_eq!(
+        html,
+        "<p>A<sup><a href=\"#fn-ReleaseNotes\" id=\"user-content-fnref-ReleaseNotes\" data-footnote-ref=\"\">1</a></sup> b<sup><a href=\"#fn-ReleaseNotes\" id=\"user-content-fnref-ReleaseNotes-2\" data-footnote-ref=\"\">1</a></sup></p>\n<div>Threshold &gt; 10 Az</div>\n<section data-footnotes=\"\">\n<ol>\n<li id=\"user-content-fn-ReleaseNotes\">\n<p>The text. <a href=\"#fnref-ReleaseNotes\" data-footnote-backref=\"\" aria-label=\"Back to reference 1\">↩</a> <a href=\"#fnref-ReleaseNotes-2\" data-footnote-backref=\"\" aria-label=\"Back to reference 1-2\">↩<sup>2</sup></a></p>\n</li>\n</ol>\n</section>\n"
+    );
+}
+
+#[test]
 fn links_keep_only_the_schemes_that_github_keeps() {
     // Given live samples of links: to GitHub, relative, to an anchor, to a mail address, with
     // a script, FTP, IRC and data scheme, with characters to escape and with a title

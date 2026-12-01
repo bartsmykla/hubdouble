@@ -125,45 +125,47 @@ fn a_text_that_is_no_license_is_no_known_license() {
 }
 
 #[test]
-fn license_file_names_rank_as_github_prefers_them() {
-    // Given file names in the order in which GitHub's licensee prefers them
-    let ranked = [
-        "LICENSE",
-        "LICENCE.md",
-        "COPYING",
-        "copying.txt",
-        "LICENSE.textile",
-        "COPYING.rst",
-        "LICENSE-MIT",
-        "COPYING_GPL",
-        "MIT-LICENSE",
-        "GPL-COPYING",
-        "OFL.txt",
-        "OFL.rst",
-        "OFL",
-        "PATENTS",
-        "PATENTS.txt",
+fn license_file_names_score_as_licensee_scores_them() {
+    // Given the example name of each pattern of licensee's `FILENAME_REGEXES`, with its score
+    let expected = [
+        ("LICENSE", 100),
+        ("LICENCE.md", 95),
+        ("UNLICENSE", 100),
+        ("COPYING", 90),
+        ("copying.txt", 85),
+        ("LICENSE.textile", 80),
+        ("COPYING.textile", 75),
+        ("LICENSE-MIT", 70),
+        ("LICENSE_1_0.txt", 70),
+        ("COPYING-MIT", 65),
+        ("MIT-LICENSE", 60),
+        ("my_project_license", 60),
+        ("MIT-COPYING", 55),
+        ("OFL.md", 50),
+        ("OFL.textile", 45),
+        ("OFL", 40),
+        ("COPYRIGHT", 35),
+        ("COPYRIGHT.txt", 30),
+        ("COPYRIGHT.textile", 25),
+        ("COPYRIGHT-MIT", 20),
+        ("PATENTS", 15),
+        ("PATENTS.txt", 10),
+        ("README.md", 0),
+        ("LICENSES", 0),
+        ("LICENSE.spdx", 0),
+        ("license.header", 0),
+        (".license", 0),
+        ("my.LICENSE.md", 0),
+        ("relicense", 0),
     ];
 
     // When each is scored
-    let scores: Vec<u32> = ranked.iter().map(|name| file_score(name)).collect();
+    let scores: Vec<(&str, u32)> = expected
+        .iter()
+        .map(|(name, _)| (*name, file_score(name)))
+        .collect();
 
-    // Then each scores above the next, an unlicense counts as a license, and other files do
-    // not count
-    assert!(scores.is_sorted_by(|a, b| a > b), "{scores:?}");
-    assert_eq!(file_score("UNLICENSE"), file_score("LICENSE"));
-    assert_eq!(file_score("LICENSE_1_0.txt"), file_score("LICENSE-MIT"));
-    assert_eq!(file_score("my_project_license"), file_score("MIT-LICENSE"));
-    assert_eq!(file_score("my.project-license"), 0);
-    for other in [
-        "README.md",
-        "LICENSES",
-        "LICENSE.spdx",
-        "license.header",
-        ".license",
-        "my.LICENSE.md",
-        "relicense",
-    ] {
-        assert_eq!(file_score(other), 0, "{other}");
-    }
+    // Then each has licensee's score, so that `COPYRIGHT` ranks below `LICENSE-APACHE`, the
+    // file that live GitHub serves for rust-lang/rust, which has both
+    assert_eq!(scores, expected);
 }
