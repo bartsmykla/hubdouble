@@ -1261,6 +1261,7 @@ enum Piece<'q> {
     Conj(Occur),
     Not,
     Clause(Option<Node<'q>>, bool),
+    EmptyGroup,
 }
 
 fn plain(word: &str) -> bool {
@@ -1297,6 +1298,12 @@ fn one_field_runs(pieces: Vec<Piece<'_>>) -> Vec<Piece<'_>> {
         )
     };
     let joined = |piece: Option<&Piece<'_>>| matches!(piece, Some(Piece::Conj(_)));
+    let past_empty_groups = |mut at: usize| {
+        while matches!(pieces.get(at), Some(Piece::EmptyGroup)) {
+            at += 1;
+        }
+        at
+    };
     if !pieces
         .iter()
         .any(|piece| matches!(piece, Piece::Conj(_) | Piece::Not))
@@ -1307,10 +1314,18 @@ fn one_field_runs(pieces: Vec<Piece<'_>>) -> Vec<Piece<'_>> {
     let mut at = 0;
     while at < pieces.len() {
         let mut end = at + 1;
-        let starts = at == 0 || matches!(pieces.get(at - 1), Some(Piece::Clause(..)));
+        let starts = at == 0
+            || matches!(
+                pieces.get(at - 1),
+                Some(Piece::Clause(..) | Piece::EmptyGroup)
+            );
         if starts && word(pieces.get(at)) {
-            while word(pieces.get(end)) && !joined(pieces.get(end + 1)) {
-                end += 1;
+            loop {
+                let next = past_empty_groups(end);
+                if !word(pieces.get(next)) || joined(pieces.get(next + 1)) {
+                    break;
+                }
+                end = next + 1;
             }
         }
         if end - at > 1 {
@@ -1563,6 +1578,7 @@ impl<'q> Parser<'q> {
                     continue;
                 }
                 Piece::Clause(node, _) => node,
+                Piece::EmptyGroup => None,
             };
             add_clause(&mut clauses, conj.take(), std::mem::take(&mut not), node);
         }
@@ -1587,7 +1603,7 @@ impl<'q> Parser<'q> {
                         continue;
                     }
                     self.empty_group = true;
-                    Piece::Clause(None, false)
+                    Piece::EmptyGroup
                 }
                 Tok::Word(op @ ("AND" | "OR" | "NOT"), parens, _) => {
                     self.parens(parens);
@@ -1794,12 +1810,13 @@ impl<'q> Query<'q> {
     /// Lucene query parser joins clauses with `AND` as the default, and parentheses group
     /// nothing: a word next to `OR` finds nothing more beside a required word, `AND` makes
     /// the word before it required, and `NOT` leaves out the next word. Once the text holds
-    /// an operator, a run of words without one between them must stand in one field. A word
-    /// that starts with a parenthesis is text, also when it holds a qualifier. A scope, order
-    /// or ignored qualifier is no operand, and an empty group or empty quoted text is one
-    /// that drops out. The search finds nothing when an operator lacks a word on a side, also
-    /// for `NOT` before `NOT`, or when the first word that is no qualifier starts with an
-    /// empty quoted text and another such word follows, as REST `search/issues` does.
+    /// an operator, a run of words without one between them must stand in one field. An empty
+    /// group inside a run does not end it, but an empty quoted text does. A word that starts
+    /// with a parenthesis is text, also when it holds a qualifier. A scope, order or ignored
+    /// qualifier is no operand, and an empty group or empty quoted text is one that drops
+    /// out. The search finds nothing when an operator lacks a word on a side, also for `NOT`
+    /// before `NOT`, or when the first word that is no qualifier starts with an empty quoted
+    /// text and another such word follows, as REST `search/issues` does.
     pub(crate) fn parse(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         (parser.toks, parser.text) = toks(text);

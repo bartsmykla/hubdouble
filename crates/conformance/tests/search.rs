@@ -988,10 +988,15 @@ async fn words_without_an_operator_between_them_share_one_field_once_the_text_ho
         ("parser+crashes+NOT+zzz", crashes),
         ("zzz+OR+crashes+fails", crashes),
         ("crashes+fails+OR+zzz", crashes),
+        ("crashes+()+fails+NOT+zzz", &[]),
+        ("crashes+%22%22+fails+NOT+zzz", crashes),
     ] {
         // When the words run through REST and GraphQL
         let rest = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
-        let text = format!("repo:acme/public {}", query.replace('+', " "));
+        let text = format!(
+            "repo:acme/public {}",
+            query.replace('+', " ").replace("%22", "\"")
+        );
         let graphql = titles(&server, fixture::ALICE_TOKEN, &text).await;
 
         // Then the words count across fields without an operator, but once the text holds
@@ -1001,7 +1006,9 @@ async fn words_without_an_operator_between_them_share_one_field_once_the_text_ho
         // title, the body or the comments for readme created NOT zzzzqqq and
         // readme created zzzzqqq OR zzzzqqq, readme created hello AND hello found 4 where
         // readme created hello found 10, and readme created OR zzzzqqq found the 919 of
-        // readme and zzzzqqq OR readme created the 3072 of created
+        // readme and zzzzqqq OR readme created the 3072 of created. An empty group inside a run
+        // does not end it, but an empty quoted text does, as readme () created NOT zzzzqqq
+        // found 19 and readme "" created NOT zzzzqqq found 31
         assert_eq!(item_titles(&rest), expected, "{query}");
         assert_eq!(graphql, expected, "{query}");
     }
