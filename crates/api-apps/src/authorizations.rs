@@ -272,11 +272,7 @@ struct ScopeBody {
 fn target<'t>(tx: &'t Tx, body: &ScopeBody) -> Result<&'t Arc<Account>, ApiError> {
     let accounts = tx.table::<Accounts>();
     let account = match (body.target_id, body.target.as_deref()) {
-        (None, None) => {
-            return Err(ApiError::unprocessable(
-                "Invalid request.\n\nNo subschema in \"anyOf\" matched.\n\"target\" wasn't supplied.\n\"target_id\" wasn't supplied.",
-            ));
-        }
+        (None, None) => return Err(ApiError::not_found()),
         (Some(id), name) => {
             let account = accounts.get(id).ok_or_else(ApiError::not_found)?;
             if name.is_some_and(|name| !name.eq_ignore_ascii_case(&account.login)) {
@@ -298,6 +294,16 @@ fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let app = client(ctx)?;
     let mut body: ScopeBody = ctx.body()?;
     let value = supplied(body.access_token.take())?;
+    if body.target.is_none() && body.target_id.is_none() {
+        return Err(ApiError::unprocessable(
+            "Invalid request.\n\nNo subschema in \"anyOf\" matched.\n\"target\" wasn't supplied.\n\"target_id\" wasn't supplied.",
+        ));
+    }
+    if body.repositories.is_some() && body.repository_ids.is_some() {
+        return Err(ApiError::unprocessable(
+            "repositories and repository_ids may not be specified together",
+        ));
+    }
     let now = ctx.now();
     let tx = ctx.tx();
     let (token, user) = held(tx, &app, &value, now)?;
@@ -314,11 +320,6 @@ fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .ok_or_else(ApiError::not_found)?;
     if installation.suspended_at.is_some() {
         return Err(ApiError::forbidden("This installation has been suspended"));
-    }
-    if body.repositories.is_some() && body.repository_ids.is_some() {
-        return Err(ApiError::unprocessable(
-            "repositories and repository_ids may not be specified together",
-        ));
     }
     let mut narrowed = narrow(
         tx,
