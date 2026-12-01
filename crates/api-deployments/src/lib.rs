@@ -1,5 +1,46 @@
 use hubdouble_admin::Registrar;
+use hubdouble_model::{Grant, Requirement, Scope};
+
+mod deployments;
+mod rows;
+mod view;
+
+const fn repo(grants: &'static [Grant], scopes: &'static [&'static str]) -> Requirement {
+    Requirement {
+        any_of: grants,
+        all_of: &[],
+        scope: Scope::Repo,
+        scopes,
+    }
+}
+
+const DEPLOYMENTS_READ: Requirement = repo(&[Grant::read("deployments")], &[]);
+const DEPLOYMENTS_WRITE: Requirement =
+    repo(&[Grant::write("deployments")], &["repo", "repo_deployment"]);
 
 /// Registers what this crate owns: deployments, their statuses, environments, branch policies
 /// and protection rules.
-pub fn register(_: &mut Registrar<'_>) {}
+pub fn register(r: &mut Registrar<'_>) {
+    r.store
+        .register_table::<rows::Deployments>()
+        .register_table::<rows::DeploymentStatuses>()
+        .register_table::<rows::Protections>()
+        .on_delete(rows::forget);
+    let rest = &mut *r.rest;
+    rest.handle(
+        "repos/list-deployments",
+        DEPLOYMENTS_READ,
+        deployments::list,
+    );
+    rest.handle(
+        "repos/create-deployment",
+        DEPLOYMENTS_WRITE,
+        deployments::create,
+    );
+    rest.handle("repos/get-deployment", DEPLOYMENTS_READ, deployments::get);
+    rest.handle(
+        "repos/delete-deployment",
+        DEPLOYMENTS_WRITE,
+        deployments::delete,
+    );
+}

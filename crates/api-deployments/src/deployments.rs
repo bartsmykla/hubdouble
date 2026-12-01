@@ -1,0 +1,415 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use http::StatusCode;
+use hubdouble_auth::Actor;
+use hubdouble_git::{Git, GitError, ObjectId};
+use hubdouble_hooks::emit;
+use hubdouble_model::{
+    ApiError, Conclusion, Environment, Event, FieldError, Repo, RunStatus, StatusState, Timestamp,
+    node_id,
+};
+use hubdouble_render::Urls;
+use hubdouble_rest::{Ctx, Reply};
+use hubdouble_store::{CheckRuns, Environments, Statuses, Tx, TxMut};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use crate::rows::{DEPLOYMENT, Deployment, DeploymentStatuses, Deployments, State, latest};
+use crate::view::{View, webhook_form};
+
+const CREATE_DOCS: &str =
+    "https://docs.github.com/rest/deployments/deployments#create-a-deployment";
+const MAX_ENVIRONMENT_NAME: usize = 255;
+
+/// Who writes: the account that the answer names, and the App it acts through.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Author {
+    pub(crate) account: i64,
+    pub(crate) app: Option<i64>,
+}
+
+pub(crate) fn author(ctx: &Ctx<'_>) -> Result<Author, ApiError> {
+    match ctx.actor() {
+        Actor::Installation { app, bot, .. } => Ok(Author {
+            account: bot.id,
+            app: Some(app.id),
+        }),
+        Actor::User { user, .. } => Ok(Author {
+            account: user.id,
+            app: None,
+        }),
+        Actor::Anonymous | Actor::App { .. } => Err(ApiError::unauthorized()),
+    }
+}
+
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Creates the environment `name` of the repository unless it has one, as GitHub does for a
+/// deployment or a status that names a new environment.
+pub(crate) fn ensure_environment(
+    tx: &mut TxMut<'_>,
+    repo_id: i64,
+    name: &str,
+    now: Timestamp,
+) -> Result<Arc<Environment>, ApiError> {
+    if let Some(found) = tx.table::<Environments>().by_name(repo_id, name) {
+        return Ok(found.clone());
+    }
+    if name.is_empty() || name.chars().count() > MAX_ENVIRONMENT_NAME {
+        return Err(ApiError::unprocessable("Invalid environment name"));
+    }
+    let id = tx.next_id();
+    Ok(tx.table_mut::<Environments>().insert(Environment {
+        id,
+        node_id: node_id::entity(node_id::ENVIRONMENT, id),
+        repo_id,
+        name: name.to_owned(),
+        created_at: now,
+        updated_at: now,
+    })?)
+}
+
+pub(crate) struct NewDeployment {
+    pub(crate) repo_id: i64,
+    pub(crate) sha: String,
+    pub(crate) reference: String,
+    pub(crate) task: Option<String>,
+    pub(crate) payload: Option<Value>,
+    pub(crate) environment: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) transient_environment: Option<bool>,
+    pub(crate) production_environment: Option<bool>,
+}
+
+fn stored_payload(payload: Option<Value>) -> Value {
+    match payload {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(&text) {
+            Ok(parsed @ Value::Object(_)) => parsed,
+            _ if text.is_empty() => json!({}),
+            _ => Value::String(text),
+        },
+        Some(other) => other,
+    }
+}
+
+/// Stores a deployment, creates its environment when the repository has none of that name, and
+/// emits `deployment` `created`.
+pub(crate) fn insert(
+    tx: &mut TxMut<'_>,
+    author: Author,
+    new: NewDeployment,
+    id: Option<i64>,
+    now: Timestamp,
+) -> Result<Arc<Deployment>, ApiError> {
+    let environment = new
+        .environment
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| "production".to_owned());
+    ensure_environment(tx, new.repo_id, &environment, now)?;
+    let id = id.unwrap_or_else(|| tx.next_id());
+    let deployment = tx.table_mut::<Deployments>().insert(Deployment {
+        id,
+        node_id: node_id::entity(DEPLOYMENT, id),
+        repo_id: new.repo_id,
+        sha: new.sha,
+        reference: new.reference,
+        task: new.task.unwrap_or_else(|| "deploy".to_owned()),
+        payload: stored_payload(new.payload),
+        production_environment: new
+            .production_environment
+            .unwrap_or(environment == "production"),
+        original_environment: environment.clone(),
+        environment,
+        description: new.description,
+        creator_id: author.account,
+        app_id: author.app,
+        transient_environment: new.transient_environment.unwrap_or(false),
+        created_at: now,
+        updated_at: now,
+    })?;
+    let urls = Urls::new(tx.config(), "");
+    let rendered = webhook_form(&View::of(tx, &urls, deployment.repo_id)?.deployment(&deployment))?;
+    emit(
+        tx,
+        Event {
+            name: "deployment",
+            action: Some("created"),
+            repo_id: Some(deployment.repo_id),
+            org_id: None,
+            sender_id: author.account,
+            app_id: None,
+            installation_id: None,
+            payload: Map::from_iter([
+                ("deployment".to_owned(), rendered),
+                ("workflow".to_owned(), Value::Null),
+                ("workflow_run".to_owned(), Value::Null),
+            ]),
+        },
+    );
+    Ok(deployment)
+}
+
+pub(crate) fn commit(tx: &Tx, git: &Git, repo: i64, reference: &str) -> Option<ObjectId> {
+    let object = git.expression(tx, repo, reference).ok()?;
+    git.peel_to_commit(tx, repo, object.id).ok()
+}
+
+pub(crate) fn no_ref(reference: &str) -> ApiError {
+    ApiError::unprocessable(format!("No ref found for: {reference}"))
+}
+
+/// The branch that `reference` names when the default branch holds commits it lacks.
+fn branch_behind_default<'r>(
+    tx: &Tx,
+    git: &Git,
+    repo: &Repo,
+    reference: &'r str,
+    head: ObjectId,
+) -> Option<&'r str> {
+    let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference);
+    if branch == repo.default_branch {
+        return None;
+    }
+    let tip = git
+        .resolve_ref(tx, repo.id, &format!("refs/heads/{branch}"))
+        .ok()?;
+    let default = git
+        .resolve_ref(tx, repo.id, &format!("refs/heads/{}", repo.default_branch))
+        .ok()?;
+    let behind = tip == head && !git.is_ancestor(tx, repo.id, default, tip).ok()?;
+    behind.then_some(branch)
+}
+
+fn check_state(status: RunStatus, conclusion: Option<Conclusion>) -> &'static str {
+    match (status, conclusion) {
+        (
+            RunStatus::Completed,
+            Some(Conclusion::Success | Conclusion::Neutral | Conclusion::Skipped),
+        ) => "success",
+        (RunStatus::Completed, _) => "failure",
+        _ => "pending",
+    }
+}
+
+/// The newest state of each commit status context and of each check run name on `sha`.
+fn contexts(tx: &Tx, repo: i64, sha: &str) -> Vec<(String, &'static str)> {
+    let mut statuses: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
+    for status in tx
+        .table::<Statuses>()
+        .in_repo(repo)
+        .filter(|s| s.sha == sha)
+    {
+        statuses.insert(
+            status.context.to_lowercase(),
+            (status.context.clone(), status.state.as_str()),
+        );
+    }
+    let mut checks: BTreeMap<&str, &'static str> = BTreeMap::new();
+    for run in tx
+        .table::<CheckRuns>()
+        .in_repo(repo)
+        .filter(|r| r.head_sha == sha)
+    {
+        checks.insert(&run.name, check_state(run.status, run.conclusion));
+    }
+    statuses
+        .into_values()
+        .chain(
+            checks
+                .into_iter()
+                .map(|(name, state)| (name.to_owned(), state)),
+        )
+        .collect()
+}
+
+fn failed_contexts(
+    known: Vec<(String, &'static str)>,
+    required: Option<&[String]>,
+) -> Vec<(String, &'static str)> {
+    let passed = StatusState::Success.as_str();
+    let Some(required) = required else {
+        return known.into_iter().filter(|(_, s)| *s != passed).collect();
+    };
+    let mut failed = Vec::new();
+    for name in required {
+        let mut found = false;
+        for (context, state) in known.iter().filter(|(c, _)| same_name(c, name)) {
+            found = true;
+            if *state != passed {
+                failed.push((context.clone(), *state));
+            }
+        }
+        if !found {
+            failed.push((name.clone(), StatusState::Pending.as_str()));
+        }
+    }
+    failed
+}
+
+fn checks_failed(reference: &str, failed: &[(String, &'static str)]) -> Result<Reply, ApiError> {
+    let contexts: Vec<Value> = failed
+        .iter()
+        .map(|(context, state)| json!({"context": context, "state": state}))
+        .collect();
+    let body = json!({
+        "message": format!("Conflict: Commit status checks failed for {reference}."),
+        "errors": [{
+            "contexts": contexts,
+            "resource": "Deployment",
+            "field": "required_contexts",
+            "code": "invalid",
+        }],
+        "documentation_url": CREATE_DOCS,
+        "status": "409",
+    });
+    Ok(Reply::json(&body)?.status(StatusCode::CONFLICT))
+}
+
+#[derive(Deserialize)]
+struct Body {
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    task: Option<String>,
+    auto_merge: Option<bool>,
+    required_contexts: Option<Vec<String>>,
+    payload: Option<Value>,
+    environment: Option<String>,
+    description: Option<String>,
+    transient_environment: Option<bool>,
+    production_environment: Option<bool>,
+}
+
+pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let author = author(ctx)?;
+    let body: Body = ctx.body()?;
+    let reference = body
+        .reference
+        .filter(|r| !r.is_empty())
+        .ok_or_else(|| ApiError::unprocessable("Invalid request.\n\n\"ref\" wasn't supplied."))?;
+    let repo = ctx.repo()?.clone();
+    let now = ctx.now();
+    let (tx, git) = ctx.tx_mut_and_git()?;
+    let head = commit(tx, git, repo.id, &reference).ok_or_else(|| no_ref(&reference))?;
+    if body.auto_merge.unwrap_or(true)
+        && let Some(branch) = branch_behind_default(tx, git, &repo, &reference, head)
+    {
+        let default = &repo.default_branch;
+        let message = format!("Merge {default} into {branch}");
+        return match git.merge(tx, repo.id, author.account, branch, default, &message) {
+            Ok(_) => Ok(Reply::json(&json!({
+                "message": format!("Auto-merged {default} into {branch} on deployment."),
+            }))?
+            .status(StatusCode::ACCEPTED)),
+            Err(GitError::Conflict { .. }) => Err(ApiError::conflict(format!(
+                "Conflict merging {default} into {branch}"
+            ))),
+            Err(other) => Err(other.into()),
+        };
+    }
+    let sha = head.to_string();
+    if body
+        .required_contexts
+        .as_ref()
+        .is_none_or(|c| !c.is_empty())
+    {
+        let failed = failed_contexts(
+            contexts(tx, repo.id, &sha),
+            body.required_contexts.as_deref(),
+        );
+        if !failed.is_empty() {
+            return checks_failed(&reference, &failed);
+        }
+    }
+    let new = NewDeployment {
+        repo_id: repo.id,
+        sha,
+        reference,
+        task: body.task,
+        payload: body.payload,
+        environment: body.environment,
+        description: body.description,
+        transient_environment: body.transient_environment,
+        production_environment: body.production_environment,
+    };
+    let deployment = insert(tx, author, new, None, now)?;
+    let view = View::new(ctx.tx(), ctx.urls(), &repo)?;
+    Ok(Reply::json(&view.deployment(&deployment))?.status(StatusCode::CREATED))
+}
+
+pub(crate) fn found(ctx: &Ctx<'_>) -> Result<Arc<Deployment>, ApiError> {
+    let repo = ctx.repo()?.id;
+    ctx.tx()
+        .table::<Deployments>()
+        .get(ctx.param_i64("deployment_id")?)
+        .filter(|d| d.repo_id == repo)
+        .cloned()
+        .ok_or_else(ApiError::not_found)
+}
+
+pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?;
+    let filter = |name: &str| ctx.query().get(name).filter(|v| !v.is_empty());
+    let (sha, reference, task, environment) = (
+        filter("sha"),
+        filter("ref"),
+        filter("task"),
+        filter("environment"),
+    );
+    let rows: Vec<&Arc<Deployment>> = ctx
+        .tx()
+        .table::<Deployments>()
+        .in_repo(repo.id)
+        .rev()
+        .filter(|d| {
+            sha.is_none_or(|v| v == d.sha)
+                && reference.is_none_or(|v| v == d.reference)
+                && task.is_none_or(|v| v == d.task)
+                && environment.is_none_or(|v| v == d.environment)
+        })
+        .collect();
+    let view = View::new(ctx.tx(), ctx.urls(), repo)?;
+    ctx.page(&rows, |d| view.deployment(d))
+}
+
+pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let deployment = found(ctx)?;
+    let view = View::new(ctx.tx(), ctx.urls(), ctx.repo()?)?;
+    Reply::json(&view.deployment(&deployment))
+}
+
+pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let deployment = found(ctx)?;
+    let tx = ctx.tx_mut()?;
+    let statuses = tx.table::<DeploymentStatuses>();
+    let active = latest(statuses, deployment.id).is_some_and(|s| s.state == State::Success);
+    let alone = !tx
+        .table::<Deployments>()
+        .in_repo(deployment.repo_id)
+        .any(|d| d.id != deployment.id && same_name(&d.environment, &deployment.environment));
+    if active && !alone {
+        return Err(
+            ApiError::unprocessable("Validation Failed").with_error(FieldError {
+                resource: String::new(),
+                field: String::new(),
+                code: String::new(),
+                message: Some(
+                    "We cannot delete an active deployment unless it is the only deployment in a given environment."
+                        .to_owned(),
+                ),
+                value: None,
+            }),
+        );
+    }
+    let children: Vec<i64> = statuses.children(deployment.id).map(|s| s.id).collect();
+    for id in children {
+        tx.table_mut::<DeploymentStatuses>().remove(id);
+    }
+    tx.table_mut::<Deployments>().remove(deployment.id);
+    Ok(Reply::empty())
+}
