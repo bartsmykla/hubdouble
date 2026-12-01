@@ -1252,6 +1252,11 @@ enum Parsed<'q> {
     Ignored,
 }
 
+enum Leaf<'q> {
+    Node(Option<Node<'q>>),
+    NoOperand,
+}
+
 struct Parser<'q> {
     q: Query<'q>,
     toks: Vec<Tok<'q>>,
@@ -1491,7 +1496,11 @@ impl<'q> Parser<'q> {
     }
 
     fn atom(&mut self, depth: usize, mut not: bool) -> Option<Node<'q>> {
+        let mut skipped = false;
         loop {
+            if skipped && matches!(self.toks.get(self.at), Some(Tok::Word("AND" | "OR", ..))) {
+                return None;
+            }
             let &tok = self.toks.get(self.at).filter(|&&t| t != Tok::Close)?;
             self.at += 1;
             let follows = matches!(
@@ -1522,28 +1531,44 @@ impl<'q> Parser<'q> {
                         group
                     })
                 }
-                Tok::Word(word, parens, at) => self.leaf(word, parens, at, not),
+                Tok::Word(word, parens, at) => match self.leaf(word, parens, at, not) {
+                    Leaf::Node(node) => node,
+                    Leaf::NoOperand => {
+                        skipped = true;
+                        continue;
+                    }
+                },
                 Tok::Text(word, parens) => self.text_term(word, parens, not),
             };
         }
     }
 
-    fn leaf(&mut self, token: &'q str, parens: usize, at: usize, not: bool) -> Option<Node<'q>> {
+    fn leaf(&mut self, token: &'q str, parens: usize, at: usize, not: bool) -> Leaf<'q> {
         let (dash, bare) = negation(token);
         let negated = dash != not;
-        let parsed = match self.read.get_mut(at) {
-            Some(read) if parens == 0 && !not => read.take(),
-            _ => bare
+        let read = match self.read.get_mut(at) {
+            Some(read) if parens == 0 => read.take(),
+            _ => Query::read_qualifier(token),
+        };
+        let parsed = match read {
+            Some(parsed @ (Parsed::In(_) | Parsed::Sort(..) | Parsed::Ignored)) => {
+                self.parens(parens);
+                self.qualifier_node(parsed, dash);
+                return Leaf::NoOperand;
+            }
+            Some(parsed) if !not => Some(parsed),
+            Some(_) => bare
                 .split_once(':')
                 .and_then(|(key, value)| Query::qualifier(key, unquote(value), negated)),
+            None => None,
         };
-        match parsed {
+        Leaf::Node(match parsed {
             Some(parsed) => {
                 self.parens(parens);
                 self.qualifier_node(parsed, negated)
             }
             None => self.text_term(token, parens, not),
-        }
+        })
     }
 
     fn text_term(&mut self, token: &str, parens: usize, not: bool) -> Option<Node<'q>> {
@@ -2495,6 +2520,43 @@ mod tests {
             // Then both read the same, as GraphQL search reads NOT before a qualifier as a dash
             assert_eq!(not, dash, "{qualifier}");
         }
+    }
+
+    #[test]
+    fn a_qualifier_without_an_operand_leaves_not_and_or_to_the_next_word() {
+        for (text, same_as) in [
+            ("parser NOT in:xyz proposal", "parser NOT proposal in:xyz"),
+            (
+                "parser NOT in:title proposal",
+                "parser NOT proposal in:title",
+            ),
+            ("parser OR in:title proposal", "parser OR proposal in:title"),
+            ("parser in:title OR proposal", "parser OR proposal in:title"),
+            (
+                "parser NOT sort:created-asc proposal",
+                "parser NOT proposal sort:created-asc",
+            ),
+            ("parser OR -in:title proposal", "parser OR proposal"),
+            ("parser NOT -is:open proposal", "parser NOT proposal"),
+        ] {
+            // Given a text where NOT or OR stands next to a qualifier that applies to the whole
+            // search or is ignored
+            // When it is parsed
+            let (q, same) = (Query::parse(text), Query::parse(same_as));
+
+            // Then NOT and OR join the words around the qualifier, as live octocat/Hello-World
+            // searches found 905 items for both readme NOT in:xyz must and readme NOT must, and
+            // 925 for both must OR in:xyz readme and must OR readme
+            assert_eq!(q, same, "{text}");
+        }
+
+        // When NOT stands before in:title
+        let q = Query::parse("parser NOT in:title proposal");
+
+        // Then it leaves out proposal and the search reads only titles
+        assert_eq!(q.terms, ["parser"]);
+        assert_eq!(q.excluded, ["proposal"]);
+        assert!(q.scope.title && !q.scope.body && !q.scope.comments);
     }
 
     #[test]

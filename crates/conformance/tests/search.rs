@@ -778,8 +778,7 @@ async fn a_text_search_without_a_known_sort_puts_title_matches_first() {
     let best = rest_json(&server, "q=repo:acme/public+parser").await;
     let capitals = rest_json(&server, "q=repo:acme/public+parser&sort=CREATED").await;
     let created = rest_json(&server, "q=repo:acme/public+parser&sort=created").await;
-    let upper_order =
-        rest_json(&server, "q=repo:acme/public+parser&sort=created&order=ASC").await;
+    let upper_order = rest_json(&server, "q=repo:acme/public+parser&sort=created&order=ASC").await;
 
     // Then the best match puts the title matches before the body match, as live searches of
     // octocat/Hello-World and octocat/Spoon-Knife did, also for a sort in capitals, and the
@@ -1333,7 +1332,11 @@ async fn a_close_reason_finds_the_issues_closed_for_it() {
         ("reopened", "Reopened"),
     ] {
         // When the issues are searched by each reason through REST and GraphQL
-        let rest = rest_json(&server, &format!("q=repo:acme/public+is:issue+reason:{reason}")).await;
+        let rest = rest_json(
+            &server,
+            &format!("q=repo:acme/public+is:issue+reason:{reason}"),
+        )
+        .await;
         let text = format!("repo:acme/public is:issue reason:{reason}")
             .replace("%22", "\"")
             .replace('+', " ");
@@ -1993,7 +1996,8 @@ async fn rest_search_leaves_out_empty_groups_and_finds_nothing_for_only_empty_gr
 }
 
 #[tokio::test]
-async fn a_word_that_only_sets_the_search_or_an_unpaired_parenthesis_leaves_an_or_to_the_words() {
+async fn a_word_that_only_sets_the_search_or_an_unpaired_parenthesis_leaves_or_and_not_to_the_words()
+ {
     // Given the search records, and the issues that parser and parser OR proposal find through
     // GraphQL and REST
     let server = server().await;
@@ -2018,6 +2022,8 @@ async fn a_word_that_only_sets_the_search_or_an_unpaired_parenthesis_leaves_an_o
         "parser sort:created-desc OR proposal",
         "parser sort:bogus OR proposal",
         "parser in:xyz OR proposal",
+        "parser OR in:xyz proposal",
+        "parser OR sort:created-desc proposal",
         "parser -no:label OR proposal",
         r#"parser "" OR proposal"#,
         "parser) OR proposal",
@@ -2031,6 +2037,15 @@ async fn a_word_that_only_sets_the_search_or_an_unpaired_parenthesis_leaves_an_o
         assert_eq!(found, either, "{text}");
         assert_eq!(found_rest, either_rest, "{text}");
     }
+
+    // When NOT stands before a word that only sets the search
+    let not = public("parser NOT in:xyz crashes");
+    let without = ["Fix the parser", "Write docs"];
+
+    // Then NOT leaves out the word after it, as live octocat/Hello-World searches found 905
+    // items for both readme NOT in:xyz must and readme NOT must
+    assert_eq!(graphql(&not).await, without);
+    assert_eq!(rest(&not).await, without);
     for text in [
         "in:title OR parser",
         "parser OR sort:created-desc",
