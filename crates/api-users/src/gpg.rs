@@ -208,11 +208,12 @@ fn read(armored: &str) -> Option<Read> {
     };
     let users = &key.details.users;
     let revoked_user = |signatures: &[Signature]| {
-        newest(
-            signatures.iter().filter(own),
-            &[SignatureType::CertRevocation],
-        )
-        .is_some()
+        let at = |kinds: &[SignatureType]| {
+            newest(signatures.iter().filter(own), kinds)
+                .map(|s| s.created().map(pgp::types::Timestamp::as_secs))
+        };
+        let revoked = at(&[SignatureType::CertRevocation]);
+        revoked.is_some() && revoked >= at(CERTIFICATIONS)
     };
     let mut emails: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
