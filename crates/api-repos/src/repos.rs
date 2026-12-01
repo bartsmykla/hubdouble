@@ -400,8 +400,8 @@ fn list_public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let first = format!("<{api}/repositories{{?since}}>; rel=\"first\"");
     let link = match repos.last().filter(|_| repos.len() == PUBLIC_PAGE) {
         Some(last) => format!(
-            "<{api}/repositories?since={}>; rel=\"next\", {first}",
-            last.id
+            "<{api}/repositories?{}>; rel=\"next\", {first}",
+            ctx.link_query("since", &last.id.to_string())
         ),
         None => first,
     };

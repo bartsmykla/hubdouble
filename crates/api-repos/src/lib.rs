@@ -44,8 +44,9 @@ pub fn release_short_description(
     markdown::short_description(body, &place, &markdown::Unknown)
 }
 
-/// The number of rows that this crate's own tables hold for the repository `repo_id`: its
-/// settings, languages, branch activities and webhooks. A deleted repository has none.
+/// The number of rows that this crate's tables and the webhook table hold for the repository
+/// `repo_id`: its settings, languages, branch activities and webhooks. A deleted repository
+/// has none.
 #[must_use]
 pub fn kept_rows(tx: &Tx, repo_id: i64) -> usize {
     usize::from(tx.table::<settings::RepoSettings>().holds(repo_id))

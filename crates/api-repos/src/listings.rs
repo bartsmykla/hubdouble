@@ -72,8 +72,9 @@ fn number(run: &str) -> Option<&str> {
 }
 
 /// Orders tag names as versions: runs of digits compare as numbers, the rest as text, so
-/// `v1.9.0` comes before `v1.10.0`. A name with a suffix that starts with `-` comes before the
-/// name without it, so `v1.10.0-rc1` comes before `v1.10.0`, which comes before `v1.10.0.1`.
+/// `v1.9.0` comes before `v1.10.0`. A part that starts with `-` comes before the end of a name
+/// and before any other part in its place, so `v1.10.0-rc1` and `v1.10.0-rc1+b1` come before
+/// `v1.10.0` and `v1.10.0+b1`, which come before `v1.10.0.1`.
 /// Names that differ only in leading zeros order as text.
 #[must_use]
 pub fn version_order(a: &str, b: &str) -> Ordering {
@@ -88,7 +89,11 @@ pub fn version_order(a: &str, b: &str) -> Ordering {
             (Some(_), None) => Ordering::Greater,
             (Some(x), Some(y)) => match (number(x), number(y)) {
                 (Some(x), Some(y)) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
-                _ => x.cmp(y),
+                _ => match (x.starts_with('-'), y.starts_with('-')) {
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    _ => x.cmp(y),
+                },
             },
         };
         if order != Ordering::Equal {
@@ -98,7 +103,10 @@ pub fn version_order(a: &str, b: &str) -> Ordering {
 }
 
 fn escaped_ref(name: &str) -> String {
-    name.split('/').map(escape).collect::<Vec<_>>().join("/")
+    name.split('/')
+        .map(|part| escape(part).replace("%2B", "+"))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn tags(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

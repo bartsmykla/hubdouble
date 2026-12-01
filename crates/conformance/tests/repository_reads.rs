@@ -399,6 +399,9 @@ async fn a_full_page_of_public_repositories_links_to_the_next_by_the_last_id() {
 
     // When
     let first = GoGithub::new(&server).get("repositories").await;
+    let sized = GoGithub::new(&server)
+        .get("repositories?since=1&per_page=1")
+        .await;
 
     // Then the page holds 100 and names the last ID as the next since
     assert_eq!(first.json().as_array().map(Vec::len), Some(100));
@@ -408,6 +411,14 @@ async fn a_full_page_of_public_repositories_links_to_the_next_by_the_last_id() {
             .contains("/repositories?since=7098>; rel=\"next\""),
         "{}",
         first.header("link")
+    );
+    assert_eq!(sized.json().as_array().map(Vec::len), Some(100));
+    assert!(
+        sized
+            .header("link")
+            .contains("/repositories?since=7098&per_page=1>; rel=\"next\""),
+        "{}",
+        sized.header("link")
     );
 }
 
@@ -601,4 +612,35 @@ async fn access_through_a_team_of_the_upstream_org_counts_for_a_fork() {
     assert_eq!(names(&both, "full_name"), ["alice/fork"]);
     assert_eq!(bot.status, StatusCode::OK);
     assert_eq!(bot.json(), json!([]));
+}
+
+#[tokio::test]
+async fn a_pre_release_tag_comes_after_its_release_also_with_build_metadata() {
+    // Given tags as k3s names them: a release and release candidates, each with build metadata
+    let server = start(vec![json!({
+        "kind": "repository", "owner": "alice", "name": "kube", "visibility": "public",
+        "files": {"README.md": "# kube\n"},
+        "tags": [{"name": "v1.37.2-rc2+k3s1"}, {"name": "v1.37.3-rc1+k3s1"},
+                 {"name": "v1.37.2+k3s1"}, {"name": "v1.37.2-rc1+k3s1"}]
+    })])
+    .await;
+
+    // When
+    let tags = GoGithub::new(&server).get("repos/alice/kube/tags").await;
+
+    // Then the order is the one that live k3s-io/k3s lists, and the plus sign stays in the URLs
+    assert_eq!(
+        names(&tags, "name"),
+        [
+            "v1.37.3-rc1+k3s1",
+            "v1.37.2+k3s1",
+            "v1.37.2-rc2+k3s1",
+            "v1.37.2-rc1+k3s1"
+        ]
+    );
+    assert!(
+        tags.json()[1]["tarball_url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/tarball/refs/tags/v1.37.2+k3s1"))
+    );
 }
