@@ -88,7 +88,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Member<T> {
     }
 }
 
-const MAX_TEAM_DEPTH: usize = 64;
+const MAX_TEAM_DEPTH: usize = 32;
 
 fn team_reads(tx: &Tx, team: &Team, repo: &Repo) -> bool {
     let teams = tx.table::<Teams>();
@@ -128,17 +128,17 @@ fn reviewer(tx: &Tx, repo: &Repo, body: &ReviewerBody) -> Result<Reviewer, ApiEr
 }
 
 fn reviewers(tx: &Tx, repo: &Repo, listed: &[ReviewerBody]) -> Result<Vec<Reviewer>, ApiError> {
-    if listed.len() > MAX_REVIEWERS {
-        return Err(ApiError::unprocessable(
-            "An environment can have at most 6 reviewers",
-        ));
-    }
     let mut reviewers = Vec::with_capacity(listed.len());
     for entry in listed {
         let reviewer = reviewer(tx, repo, entry)?;
         if !reviewers.contains(&reviewer) {
             reviewers.push(reviewer);
         }
+    }
+    if reviewers.len() > MAX_REVIEWERS {
+        return Err(ApiError::unprocessable(
+            "An environment can have at most 6 reviewers",
+        ));
     }
     Ok(reviewers)
 }

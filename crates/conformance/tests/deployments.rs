@@ -114,6 +114,33 @@ fn push_to_main(server: &TestServer, path: &str, content: &str) {
         .unwrap_or_else(|e| panic!("push to main: {e}"));
 }
 
+fn classic_token(server: &TestServer, token: &str, scopes: &[&str]) {
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: token.to_owned(),
+                kind: TokenKind::Personal,
+                app_id: None,
+                installation_id: None,
+                user_id: Some(fixture::ALICE_ID),
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the classic token {token}: {e}"));
+}
+
 fn other_app() -> Value {
     json!({"kind": "app", "id": OTHER_APP_ID, "slug": "other-deployer", "name": "Other Deployer",
         "owner": fixture::ORG, "public_key": fixture::APP_PUBLIC_KEY,
@@ -1152,7 +1179,7 @@ async fn an_app_without_the_workflows_permission_merges_no_workflow_change() {
 
 #[tokio::test]
 async fn a_classic_token_without_the_workflow_scope_merges_no_workflow_deletion() {
-    // Given a workflow file on main and on a topic branch made from it, which main then deletes, and alice with a classic token without the workflow scope
+    // Given a workflow file on main and on a topic branch made from it, which main then replaces with a directory of that name, and alice with a classic token without the workflow scope
     let server = start(vec![]).await;
     let services = server.server.services();
     let write = |branch: &'static str, change: FileChange| {
@@ -1209,40 +1236,21 @@ async fn a_classic_token_without_the_workflow_scope_merges_no_workflow_deletion(
             path: ".github/workflows/ci.yml".to_owned(),
         },
     );
-    let scoped = Token {
-        id: 0,
-        token: "ghp_deployments_conformance_repo_only".to_owned(),
-        kind: TokenKind::Personal,
-        app_id: None,
-        installation_id: None,
-        user_id: Some(fixture::ALICE_ID),
-        repo_ids: None,
-        permissions: BTreeMap::new(),
-        scopes: vec!["repo".to_owned()],
-        expires_at: None,
-        revoked: false,
-        owner_seeded: false,
-        created_at: Timestamp::SEED,
-    };
-    services
-        .store
-        .update_quiet(|tx| {
-            let id = tx.next_id();
-            tx.table_mut::<Tokens>().insert(Token {
-                id,
-                ..scoped.clone()
-            })?;
-            let id = tx.next_id();
-            tx.table_mut::<Tokens>().insert(Token {
-                id,
-                token: "ghp_deployments_conformance_workflow".to_owned(),
-                scopes: vec!["repo_deployment".to_owned(), "workflow".to_owned()],
-                ..scoped.clone()
-            })?;
-            Ok(())
-        })
-        .unwrap_or_else(|e| panic!("insert the classic token: {e}"));
-    let without = GoGithub::new(&server).with_token(&scoped.token);
+    write(
+        "main",
+        FileChange::Write {
+            path: ".github/workflows/ci.yml/nested.yml".to_owned(),
+            data: b"on: push\n".as_slice().into(),
+            mode: EntryMode::File,
+        },
+    );
+    classic_token(&server, "ghp_deployments_conformance_repo_only", &["repo"]);
+    classic_token(
+        &server,
+        "ghp_deployments_conformance_workflow",
+        &["repo_deployment", "workflow"],
+    );
+    let without = GoGithub::new(&server).with_token("ghp_deployments_conformance_repo_only");
     let with = GoGithub::new(&server).with_token("ghp_deployments_conformance_workflow");
     let before = sha(&server, "topic");
 

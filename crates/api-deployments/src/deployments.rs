@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use http::StatusCode;
@@ -224,58 +224,86 @@ impl Trees<'_> {
         }
     }
 
-    fn entries(&self, tree: Option<ObjectId>) -> Result<Option<Arc<[TreeEntry]>>, ApiError> {
-        let Some(tree) = tree else {
-            return Ok(None);
+    fn entries(&self, id: Option<ObjectId>) -> Result<Arc<[TreeEntry]>, ApiError> {
+        let Some(id) = id else {
+            return Ok(Arc::from([]));
         };
-        match self.git.object(self.tx, self.repo, tree)?.data {
-            ObjectData::Tree(entries) => Ok(Some(entries)),
-            _ => Ok(None),
+        match self.git.object(self.tx, self.repo, id)?.data {
+            ObjectData::Tree(entries) => Ok(entries),
+            _ => Err(GitError::WrongKind.into()),
         }
     }
 
-    fn changed_outside(
+    fn changed_path(
         &self,
-        prefix: &str,
         (before, after): (Option<ObjectId>, Option<ObjectId>),
         held: Option<ObjectId>,
     ) -> Result<Option<String>, ApiError> {
-        if before == after {
-            return Ok(None);
-        }
-        let (old, new, kept) = (
-            self.entries(before)?,
-            self.entries(after)?,
-            self.entries(held)?,
-        );
-        let entry = |tree: &Option<Arc<[TreeEntry]>>, name: &str| {
-            tree.iter()
-                .flat_map(|entries| entries.iter())
-                .find(|e| e.name == name)
-                .map(|e| (e.mode, e.id))
-        };
-        let id = |entry: Option<(EntryMode, ObjectId)>| entry.map(|(_, id)| id);
-        let names: BTreeSet<&str> = [&old, &new]
-            .into_iter()
-            .flatten()
-            .flat_map(|entries| entries.iter())
-            .map(|e| e.name.as_str())
-            .collect();
-        for name in names {
-            let (was, is, kept) = (entry(&old, name), entry(&new, name), entry(&kept, name));
-            let path = format!("{prefix}/{name}");
-            if was == is || is.is_some() && id(is) == id(kept) {
+        let mut changed = Vec::new();
+        self.changes(before, after, WORKFLOWS, &mut changed)?;
+        for (path, new) in changed {
+            if let (Some(new), Some(tip)) = (new, held)
+                && self.holds(tip, &path, new)?
+            {
                 continue;
             }
-            if self.entries(id(is))?.is_none() {
-                return Ok(Some(path));
-            }
-            let inner = self.changed_outside(&path, (id(was), id(is)), id(kept))?;
-            if inner.is_some() {
-                return Ok(inner);
-            }
+            return Ok(Some(path));
         }
         Ok(None)
+    }
+
+    fn holds(&self, tip: ObjectId, path: &str, blob: ObjectId) -> Result<bool, ApiError> {
+        match self
+            .git
+            .expression(self.tx, self.repo, &format!("{tip}:{path}"))
+        {
+            Ok(object) => Ok(object.id == blob),
+            Err(GitError::NotFound | GitError::WrongKind) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn changes(
+        &self,
+        before: Option<ObjectId>,
+        after: Option<ObjectId>,
+        prefix: &str,
+        out: &mut Vec<(String, Option<ObjectId>)>,
+    ) -> Result<(), ApiError> {
+        if before == after {
+            return Ok(());
+        }
+        let before = self.entries(before)?;
+        let after = self.entries(after)?;
+        let prior = before.iter().map(|entry| {
+            (
+                Some(entry),
+                after.iter().find(|next| next.name == entry.name),
+            )
+        });
+        let added = after
+            .iter()
+            .filter(|next| before.iter().all(|entry| entry.name != next.name))
+            .map(|entry| (None, Some(entry)));
+        for (old, new) in prior.chain(added) {
+            if old == new {
+                continue;
+            }
+            let Some(name) = old.or(new).map(|e| &e.name) else {
+                continue;
+            };
+            let path = format!("{prefix}/{name}");
+            let tree =
+                |e: Option<&TreeEntry>| e.filter(|e| e.mode == EntryMode::Tree).map(|e| e.id);
+            let file = new.filter(|e| e.mode != EntryMode::Tree);
+            if old.is_some_and(|e| e.mode != EntryMode::Tree) || file.is_some() {
+                out.push((path.clone(), file.map(|e| e.id)));
+            }
+            if tree(old).is_some() || tree(new).is_some() {
+                self.changes(tree(old), tree(new), &path, out)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -362,12 +390,8 @@ fn auto_merge(tx: &mut TxMut<'_>, git: &Git, merge: &Merge<'_>) -> Result<Option
         repo: repo.id,
     };
     let change = (trees.workflows(head)?, trees.workflows(merged)?);
-    let held = if acts_for_an_app(actor) {
-        None
-    } else {
-        trees.workflows(tip)?
-    };
-    if let Some(path) = trees.changed_outside(WORKFLOWS, change, held)?
+    let held = (!acts_for_an_app(actor)).then_some(tip);
+    if let Some(path) = trees.changed_path(change, held)?
         && !writes_workflows(tx, actor, repo)?
     {
         return Err(workflow_refusal(actor, &path));
