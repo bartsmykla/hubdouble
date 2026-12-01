@@ -51,6 +51,16 @@ pub(crate) fn authorize(
                 _ => account_scopes(token, req),
             },
             Actor::Anonymous => Err(requires_authentication()),
+            Actor::Installation {
+                token,
+                installation,
+                ..
+            } if on_user_account(tx, installation)
+                && !(req.any_of.is_empty() && req.all_of.is_empty())
+                && satisfies(req, |p| installation_level(token, installation, p)) =>
+            {
+                Ok(())
+            }
             Actor::App { .. } | Actor::Installation { .. } => Err(integration_denied(req)),
         },
         Scope::Repo => match target {
@@ -62,6 +72,14 @@ pub(crate) fn authorize(
             Target::Repo(_) | Target::None => Err(no_target()),
         },
     }
+}
+
+fn on_user_account(tx: &Tx, installation: &Installation) -> bool {
+    installation.suspended_at.is_none()
+        && tx
+            .table::<Accounts>()
+            .get(installation.account_id)
+            .is_some_and(|a| a.kind == AccountKind::User)
 }
 
 pub(crate) fn signed_in(

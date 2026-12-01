@@ -6,12 +6,14 @@ use hubdouble_admin::Registrar;
 use hubdouble_auth::{ARCHIVED_REST, Actor};
 use hubdouble_git::{EntryMode, FileChange, Git, Signature};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Collaborator, Grant, Repo, RepoRole, Requirement, Scope,
-    SquashMergeCommitMessage, SquashMergeCommitTitle, Team, TeamRepo, Timestamp, TokenKind,
-    Visibility, node_id,
+    Account, AccountKind, ApiError, Collaborator, Grant, Installation, MembershipState, OrgRole,
+    Repo, RepoRole, RepositorySelection, Requirement, Scope, SquashMergeCommitMessage,
+    SquashMergeCommitTitle, Team, TeamRepo, Timestamp, TokenKind, Visibility, node_id,
 };
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Accounts, Deleted, RepoRedirects, Repos, Teams, Tx, TxMut};
+use hubdouble_store::{
+    Accounts, Deleted, Installations, Memberships, RepoRedirects, Repos, Teams, Tx, TxMut,
+};
 use serde::Deserialize;
 use serde_json::Map;
 
@@ -226,8 +228,57 @@ fn initial_commit(
     Ok(())
 }
 
+fn app_grant(tx: &Tx, actor: &Actor) -> Result<(), ApiError> {
+    let Actor::User { token, user } = actor else {
+        return Ok(());
+    };
+    let Some(app) = token.app_id.filter(|_| token.kind == TokenKind::User) else {
+        return Ok(());
+    };
+    let granted = tx
+        .table::<Installations>()
+        .of(app, user.id)
+        .filter(|i| i.suspended_at.is_none())
+        .is_some_and(|i| {
+            CREATE_GRANTS.iter().any(|g| {
+                i.permissions
+                    .get(g.permission)
+                    .is_some_and(|a| *a >= g.access)
+            })
+        });
+    if granted {
+        Ok(())
+    } else {
+        Err(
+            ApiError::forbidden("Resource not accessible by integration").with_header(
+                "X-Accepted-GitHub-Permissions",
+                "administration=write; repository_creation=write",
+            ),
+        )
+    }
+}
+
+fn owns_org(tx: &Tx, org: &Account, user: &Account) -> bool {
+    tx.table::<Memberships>()
+        .of(org.id, user.id)
+        .is_some_and(|m| m.state == MembershipState::Active && m.role == OrgRole::Admin)
+}
+
+fn select(tx: &mut TxMut<'_>, actor: &Actor, repo_id: i64) -> Result<(), ApiError> {
+    if let Actor::Installation { installation, .. } = actor
+        && installation.repository_selection == RepositorySelection::Selected
+        && let Some(current) = tx.table::<Installations>().get(installation.id).cloned()
+    {
+        let mut selecting = Installation::clone(&current);
+        selecting.repo_ids.push(repo_id);
+        tx.table_mut::<Installations>().replace(selecting)?;
+    }
+    Ok(())
+}
+
 fn create(ctx: &mut Ctx<'_>, owner: &Arc<Account>) -> Result<Reply, ApiError> {
     let mut body: CreateBody = ctx.body()?;
+    body.settings.for_create();
     let actor = ctx.actor().clone();
     let sender = actor
         .account()
@@ -244,6 +295,13 @@ fn create(ctx: &mut Ctx<'_>, owner: &Arc<Account>) -> Result<Reply, ApiError> {
         return Err(creation_failed("visibility", "invalid", None));
     }
     private_scope(&actor, visibility)?;
+    if owner.kind == AccountKind::Organization
+        && sender.kind == AccountKind::User
+        && body.settings.deletes_branches()
+        && !owns_org(ctx.tx(), owner, &sender)
+    {
+        return Err(creation_failed("delete_branch_on_merge", "invalid", None));
+    }
     if ctx.tx().table::<Repos>().by_name(owner.id, &name).is_some() {
         return Err(creation_failed("name", "custom", Some(NAME_TAKEN)));
     }
@@ -263,6 +321,7 @@ fn create(ctx: &mut Ctx<'_>, owner: &Arc<Account>) -> Result<Reply, ApiError> {
     let id = repo.id;
     tx.table_mut::<Repos>().insert(repo.clone())?;
     settings::store(tx, id, kept);
+    select(tx, &actor, id)?;
     tx.table_mut::<RepoRedirects>()
         .get_mut()
         .claim(&owner.login, &repo.name);
@@ -291,10 +350,19 @@ fn create(ctx: &mut Ctx<'_>, owner: &Arc<Account>) -> Result<Reply, ApiError> {
 }
 
 fn create_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let Actor::User { user, .. } = ctx.actor() else {
-        return Err(ApiError::new(401, "Requires authentication"));
+    let owner = match ctx.actor() {
+        Actor::User { user, .. } => user.clone(),
+        Actor::Installation { installation, .. } => ctx
+            .tx()
+            .table::<Accounts>()
+            .get(installation.account_id)
+            .cloned()
+            .ok_or_else(ApiError::not_found)?,
+        Actor::Anonymous | Actor::App { .. } => {
+            return Err(ApiError::new(401, "Requires authentication"));
+        }
     };
-    let owner = user.clone();
+    app_grant(ctx.tx(), ctx.actor())?;
     create(ctx, &owner)
 }
 

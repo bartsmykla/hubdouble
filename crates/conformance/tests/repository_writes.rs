@@ -2,7 +2,8 @@ use http::{Method, StatusCode};
 use hubdouble_hooks::{ContentType, Hook, HookOwner, Hooks};
 use hubdouble_model::{Clock, Timestamp, Token, TokenKind};
 use hubdouble_store::{
-    CheckRuns, Environments, Issues, Releases, Repos, Rulesets, Statuses, Teams, Tokens,
+    CheckRuns, Counters, Environments, Installations, Issues, Releases, Repos, Rulesets, Statuses,
+    Teams, Tokens,
 };
 use hubdouble_testkit::fixture::{
     ALICE_ID, ALICE_TOKEN, APP_PUBLIC_KEY, BOB_ID, BOB_TOKEN, CAROL_TOKEN, ORG_ID, PUBLIC_REPO_ID,
@@ -148,7 +149,7 @@ async fn a_member_creates_an_initialized_repository_in_the_org_and_its_app_hears
             "orgs/acme/repos",
             &json!({"name": "fresh start", "description": "A fresh start",
                     "homepage": "https://example.com", "auto_init": true, "has_wiki": false,
-                    "allow_squash_merge": false, "delete_branch_on_merge": true,
+                    "allow_squash_merge": false,
                     "merge_commit_title": "PR_TITLE", "merge_commit_message": "PR_BODY",
                     "team_id": TEAM_ID}),
         )
@@ -172,7 +173,6 @@ async fn a_member_creates_an_initialized_repository_in_the_org_and_its_app_hears
     assert_eq!(repo["default_branch"], json!("main"));
     assert_eq!(repo["has_wiki"], json!(false));
     assert_eq!(repo["allow_squash_merge"], json!(false));
-    assert_eq!(repo["delete_branch_on_merge"], json!(true));
     assert_eq!(repo["merge_commit_title"], json!("PR_TITLE"));
     assert_eq!(repo["merge_commit_message"], json!("PR_BODY"));
     assert_eq!(repo["permissions"]["admin"], json!(true));
@@ -297,6 +297,19 @@ async fn create_refuses_a_missing_name_a_taken_name_and_an_outsider() {
     let outsider = carol
         .post("orgs/acme/repos", &json!({"name": "mine"}))
         .await;
+    let member_setting = GoGithub::new(&server)
+        .with_token(BOB_TOKEN)
+        .post(
+            "orgs/acme/repos",
+            &json!({"name": "tidy", "delete_branch_on_merge": true}),
+        )
+        .await;
+    let message_alone = client
+        .post(
+            "user/repos",
+            &json!({"name": "alone", "squash_merge_commit_message": "BLANK"}),
+        )
+        .await;
     let nowhere = client
         .post("orgs/nobody/repos", &json!({"name": "mine"}))
         .await;
@@ -307,6 +320,10 @@ async fn create_refuses_a_missing_name_a_taken_name_and_an_outsider() {
     assert_eq!(unnamed.json()["errors"][0]["code"], json!("missing_field"));
     assert_eq!(taken.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(field(&taken), json!("name"));
+    assert_eq!(member_setting.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field(&member_setting), json!("delete_branch_on_merge"));
+    assert_eq!(message_alone.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field(&message_alone), json!("squash_merge_commit_title"));
     assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(internal.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(field(&internal), json!("visibility"));
@@ -485,6 +502,12 @@ async fn update_refuses_a_taken_name_an_absent_branch_and_a_caller_without_admin
             &json!({"merge_commit_title": "SUBJECT"}),
         )
         .await;
+    let message_alone = patch(
+        &client,
+        "repos/acme/public",
+        json!({"merge_commit_message": "PR_BODY"}),
+    )
+    .await;
     let member = bob
         .call_json(
             Method::PATCH,
@@ -499,6 +522,8 @@ async fn update_refuses_a_taken_name_an_absent_branch_and_a_caller_without_admin
     assert_eq!(field(&taken), json!("name"));
     assert_eq!(branch.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(field(&branch), json!("default_branch"));
+    assert_eq!(message_alone.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field(&message_alone), json!("merge_commit_title"));
     assert_eq!(title.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(member.status, StatusCode::FORBIDDEN);
     assert_eq!(read.json()["name"], json!("public"));
@@ -624,6 +649,10 @@ fn rows_of(server: &TestServer, repo_id: i64) -> Vec<(&'static str, usize)> {
             Ok(vec![
                 ("issues", tx.table::<Issues>().in_repo(repo_id).count()),
                 (
+                    "issue numbers",
+                    usize::try_from(tx.table::<Counters>().number(repo_id)).unwrap_or(0),
+                ),
+                (
                     "check runs",
                     tx.table::<CheckRuns>().in_repo(repo_id).count(),
                 ),
@@ -717,4 +746,192 @@ async fn a_member_without_admin_cannot_delete_a_repository() {
     // Then
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     assert_eq!(read.status, StatusCode::OK);
+}
+
+fn app_token(server: &TestServer, token: &str, kind: TokenKind, app: i64, installation: i64) {
+    let now = server.clock.now();
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: token.to_owned(),
+                kind,
+                app_id: Some(app),
+                installation_id: (kind == TokenKind::Installation).then_some(installation),
+                user_id: (kind == TokenKind::User).then_some(ALICE_ID),
+                repo_ids: None,
+                permissions: std::collections::BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: now,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the token: {e:?}"));
+}
+
+fn app_on(
+    id: i64,
+    slug: &str,
+    account: &str,
+    permissions: &Value,
+    selected: &[&str],
+) -> [Value; 2] {
+    [
+        json!({"kind": "app", "id": id, "slug": slug, "owner": "acme",
+               "public_key": APP_PUBLIC_KEY, "permissions": permissions, "events": []}),
+        json!({"kind": "installation", "id": id + 1000, "app": slug, "account": account,
+               "repositories": selected}),
+    ]
+}
+
+#[tokio::test]
+async fn an_app_creates_a_repository_for_a_user_only_with_the_creation_grant() {
+    // Given an App on the user's account with repository_creation, and one with metadata only
+    let mut entries = app_on(
+        4101,
+        "creator",
+        "alice",
+        &json!({"repository_creation": "write"}),
+        &[],
+    )
+    .to_vec();
+    entries.extend(app_on(
+        4102,
+        "reader",
+        "alice",
+        &json!({"metadata": "read"}),
+        &[],
+    ));
+    let server = start(entries).await;
+    app_token(
+        &server,
+        "ghu_c4ea7040000000000000000000000000000000",
+        TokenKind::User,
+        4101,
+        5101,
+    );
+    app_token(
+        &server,
+        "ghs_c4ea7040000000000000000000000000000000",
+        TokenKind::Installation,
+        4101,
+        5101,
+    );
+    app_token(
+        &server,
+        "ghu_4ead040000000000000000000000000000000",
+        TokenKind::User,
+        4102,
+        5102,
+    );
+    let as_token = |token: &str| GoGithub::new(&server).with_token(token);
+
+    // When a user token of each App and the installation token of the first create one
+    let granted = as_token("ghu_c4ea7040000000000000000000000000000000")
+        .post("user/repos", &json!({"name": "by-user-token"}))
+        .await;
+    let installation = as_token("ghs_c4ea7040000000000000000000000000000000")
+        .post("user/repos", &json!({"name": "by-installation"}))
+        .await;
+    let refused = as_token("ghu_4ead040000000000000000000000000000000")
+        .post("user/repos", &json!({"name": "by-reader"}))
+        .await;
+
+    // Then only the App with the grant creates, in the account of its installation
+    assert_eq!(granted.status, StatusCode::CREATED, "{:?}", granted.body);
+    assert_eq!(granted.json()["full_name"], json!("alice/by-user-token"));
+    assert_eq!(
+        installation.status,
+        StatusCode::CREATED,
+        "{:?}",
+        installation.body
+    );
+    assert_eq!(
+        installation.json()["full_name"],
+        json!("alice/by-installation")
+    );
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert!(
+        refused
+            .header("x-accepted-github-permissions")
+            .contains("repository_creation=write")
+    );
+}
+
+#[tokio::test]
+async fn a_repository_that_an_installation_creates_joins_its_selected_repositories() {
+    // Given an App with administration on selected repositories of the org
+    let entries = app_on(
+        4103,
+        "builder",
+        "acme",
+        &json!({"administration": "write", "metadata": "read"}),
+        &["public"],
+    )
+    .to_vec();
+    let server = start(entries).await;
+    app_token(
+        &server,
+        "ghs_b011de40000000000000000000000000000000",
+        TokenKind::Installation,
+        4103,
+        5103,
+    );
+    let app = GoGithub::new(&server).with_token("ghs_b011de40000000000000000000000000000000");
+
+    // When it creates a private repository and reads it
+    let created = app
+        .post(
+            "orgs/acme/repos",
+            &json!({"name": "built", "private": true}),
+        )
+        .await;
+    let read = app.get("repos/acme/built").await;
+
+    // Then the installation covers the new repository, which has no collaborator
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    assert_eq!(read.status, StatusCode::OK);
+    let id = created.json()["id"].as_i64().unwrap_or_default();
+    let (selected, collaborators) = server
+        .server
+        .services()
+        .store
+        .view(|tx| {
+            let selected = tx
+                .table::<Installations>()
+                .get(5103)
+                .is_some_and(|i| i.repo_ids.contains(&id));
+            let collaborators = tx.table::<Repos>().get(id).map(|r| r.collaborators.len());
+            Ok((selected, collaborators))
+        })
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(selected);
+    assert_eq!(collaborators, Some(0));
+}
+
+#[tokio::test]
+async fn a_repository_made_public_allows_forking_again() {
+    // Given a private repository that forbids forks
+    let server = start(Vec::new()).await;
+    let client = alice(&server);
+    let forbidden = patch(
+        &client,
+        "repos/acme/private",
+        json!({"allow_forking": false}),
+    )
+    .await;
+
+    // When it becomes public
+    let public = patch(&client, "repos/acme/private", json!({"private": false})).await;
+
+    // Then forking is allowed, as for every public repository
+    assert_eq!(forbidden.json()["allow_forking"], json!(false));
+    assert_eq!(public.json()["allow_forking"], json!(true));
 }

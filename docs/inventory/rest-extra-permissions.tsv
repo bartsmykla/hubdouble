@@ -11,4 +11,5 @@ oauth/sso	-	no	the SAML sign-in page of an organization, which a browser submits
 oauth/sso-page	-	no	the SAML sign-in page of an organization, which a browser opens without a token
 orgs/check-public-membership-for-user-by-id	members=read	yes	orgs/check-public-membership-for-user, which GitHub redirects to by organization ID
 repos/get-by-id	metadata=read	yes	repos/get, which GitHub serves by repository ID
+repos/list-for-user-by-id	-	yes	repos/list-for-user, which GitHub serves by account ID and names in the Link header of the list (GET /users/cli/repos?per_page=3, 2026-12-01)
 repos/test-push-webhook-at-test-url	repository_hooks=read	no	repos/test-push-webhook, which GitHub also serves at the test_url of a hook

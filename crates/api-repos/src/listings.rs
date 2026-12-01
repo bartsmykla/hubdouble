@@ -7,10 +7,14 @@ use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
 use hubdouble_admin::Registrar;
 use hubdouble_api_gitdata::account_by_email;
-use hubdouble_model::{Account, AccountKind, ApiError, Grant, RepoRole, Requirement, Scope, Team};
+use hubdouble_auth::Actor;
+use hubdouble_model::{
+    Account, AccountKind, ApiError, Grant, MembershipState, OrgRole, RepoRole, Requirement, Scope,
+    Team, TeamPrivacy,
+};
 use hubdouble_render::{SimpleUser, Urls, escape};
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Teams, Tx};
+use hubdouble_store::{Memberships, Teams, Tx};
 use serde::Serialize;
 
 use crate::METADATA;
@@ -24,6 +28,7 @@ const TEAMS: Requirement = Requirement {
 
 const TAGS: &str = "refs/tags/";
 const MAX_TEAM_DEPTH: usize = 32;
+const LINKED_EMAILS: usize = 500;
 
 pub(crate) fn register(r: &mut Registrar<'_>) {
     r.rest.handle("repos/list-tags", METADATA, tags);
@@ -114,10 +119,11 @@ fn tags(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     })
 }
 
-fn team_role(teams: &Teams, team: &Team, repo_id: i64) -> Option<RepoRole> {
+fn team_role(teams: &Teams, team: &Team, repo_id: i64, inherited: bool) -> Option<RepoRole> {
     let mut best = None;
     let mut current = Some(team);
-    for _ in 0..MAX_TEAM_DEPTH {
+    let depth = if inherited { MAX_TEAM_DEPTH } else { 1 };
+    for _ in 0..depth {
         let Some(t) = current else { break };
         let role = t
             .repos
@@ -141,6 +147,39 @@ fn permission(role: RepoRole) -> &'static str {
     }
 }
 
+enum Viewer {
+    All,
+    Member(i64),
+    Outside,
+}
+
+impl Viewer {
+    fn of(tx: &Tx, actor: &Actor, org_id: i64) -> Viewer {
+        let Actor::User { user, .. } = actor else {
+            return Viewer::All;
+        };
+        let membership = tx
+            .table::<Memberships>()
+            .of(org_id, user.id)
+            .filter(|m| m.state == MembershipState::Active);
+        match membership.map(|m| m.role) {
+            Some(OrgRole::Admin) => Viewer::All,
+            Some(OrgRole::Member) => Viewer::Member(user.id),
+            None => Viewer::Outside,
+        }
+    }
+
+    fn sees(&self, team: &Team) -> bool {
+        match self {
+            Viewer::All => true,
+            Viewer::Member(id) => {
+                team.privacy == TeamPrivacy::Closed || team.members.iter().any(|m| m.user_id == *id)
+            }
+            Viewer::Outside => false,
+        }
+    }
+}
+
 fn teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let tx = ctx.tx();
@@ -148,9 +187,11 @@ fn teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let owner = crate::owner(tx, repo)?;
     let table = tx.table::<Teams>();
     let with_access: Vec<(&Arc<Team>, RepoRole)> = if owner.kind == AccountKind::Organization {
+        let viewer = Viewer::of(tx, ctx.actor(), owner.id);
         table
             .children(owner.id)
-            .filter_map(|t| Some((t, team_role(table, t, repo.id)?)))
+            .filter(|t| viewer.sees(t))
+            .filter_map(|t| Some((t, team_role(table, t, repo.id, repo.is_private())?)))
             .collect()
     } else {
         Vec::new()
@@ -206,7 +247,9 @@ fn authors<'t>(
         let email = commit.author.email.to_lowercase();
         let known = by_email.get(&email).copied();
         let at = known.unwrap_or_else(|| {
-            let account = account_by_email(tx, &email);
+            let account = (by_email.len() < LINKED_EMAILS)
+                .then(|| account_by_email(tx, &email))
+                .flatten();
             let at = account
                 .and_then(|a| by_account.get(&a.id).copied())
                 .unwrap_or(found.len());

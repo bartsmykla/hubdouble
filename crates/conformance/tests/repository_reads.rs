@@ -127,30 +127,51 @@ async fn tags_list_newest_version_first_with_the_commit_each_peels_to() {
 
 #[tokio::test]
 async fn teams_of_a_repository_list_each_team_with_its_permission() {
-    // Given a team with admin on the repository, its child team, and a team without access
+    // Given a team with admin on both repositories, its child team, a closed team that a
+    // member is on and a secret team without members, both with access to the private one
     let server = start(vec![
         json!({"kind": "team", "id": OWNERS_TEAM_ID, "org": "acme", "name": "Owners",
-               "repositories": [{"repository": "acme/public", "permission": "admin"}]}),
+               "repositories": [{"repository": "acme/public", "permission": "admin"},
+                                {"repository": "acme/private", "permission": "admin"}]}),
         json!({"kind": "team", "id": CORE_TEAM_ID, "org": "acme", "name": "Core",
                "parent": "owners"}),
         json!({"kind": "team", "org": "acme", "name": "Elsewhere",
+               "members": [{"login": "bob"}],
                "repositories": [{"repository": "acme/private", "permission": "read"}]}),
+        json!({"kind": "team", "org": "acme", "name": "Hidden", "privacy": "secret",
+               "repositories": [{"repository": "acme/private", "permission": "write"}]}),
         notes(),
     ])
     .await;
     let client = alice(&server);
+    let teams_of = |token: &'static str, path: &'static str| {
+        let client = GoGithub::new(&server).with_token(token);
+        async move { client.get(path).await }
+    };
 
-    // When
-    let teams = client.get("repos/acme/public/teams").await;
+    // When an owner of the org, a member and an outside collaborator read the teams
+    let public = client.get("repos/acme/public/teams").await;
+    let private = client.get("repos/acme/private/teams").await;
+    let member = teams_of(BOB_TOKEN, "repos/acme/private/teams").await;
+    let outsider = teams_of(CAROL_TOKEN, "repos/acme/private/teams").await;
     let personal = client.get("repos/alice/notes/teams").await;
     let anonymous = GoGithub::new(&server).get("repos/acme/public/teams").await;
 
-    // Then the team and the child that inherits its access are listed, and no one reads
-    // them without signing in
-    assert_eq!(teams.status, StatusCode::OK, "{:?}", teams.body);
-    assert_eq!(names(&teams, "slug"), ["owners", "core"]);
-    assert_eq!(names(&teams, "permission"), ["admin", "admin"]);
-    assert_eq!(teams.json()[1]["parent"]["id"], json!(OWNERS_TEAM_ID));
+    // Then a public repository lists only the team that holds it, a private one also the
+    // child that inherits the access, and each caller only the teams they may see
+    assert_eq!(public.status, StatusCode::OK, "{:?}", public.body);
+    assert_eq!(names(&public, "slug"), ["owners"]);
+    assert_eq!(
+        names(&private, "slug"),
+        ["owners", "core", "elsewhere", "hidden"]
+    );
+    assert_eq!(
+        names(&private, "permission"),
+        ["admin", "admin", "pull", "push"]
+    );
+    assert_eq!(private.json()[1]["parent"]["id"], json!(OWNERS_TEAM_ID));
+    assert_eq!(names(&member, "slug"), ["owners", "core", "elsewhere"]);
+    assert_eq!(outsider.json(), json!([]));
     assert_eq!(personal.json(), json!([]));
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
 }
@@ -207,6 +228,7 @@ async fn contributors_count_the_commits_of_each_author_on_the_default_branch() {
 #[tokio::test]
 async fn a_users_repositories_list_only_the_public_ones_by_full_name() {
     // Given a user with two public repositories and a private one, who collaborates on another
+    // and owns an organization with a public repository
     let server = start(vec![
         notes(),
         json!({"kind": "repository", "owner": "alice", "name": "Atlas", "visibility": "public"}),
@@ -225,6 +247,9 @@ async fn a_users_repositories_list_only_the_public_ones_by_full_name() {
         .await;
     let member = client.get("users/alice/repos?type=member").await;
     let page = client.get("users/alice/repos?per_page=1&page=2").await;
+    let linked = client
+        .get(&format!("user/{ALICE_ID}/repos?per_page=1&page=1"))
+        .await;
     let org = client.get("users/acme/repos").await;
     let nobody = client.get("users/nobody/repos").await;
 
@@ -237,9 +262,9 @@ async fn a_users_repositories_list_only_the_public_ones_by_full_name() {
     );
     assert_eq!(
         names(&all, "full_name"),
-        ["bob/shared", "alice/notes", "alice/Atlas"]
+        ["bob/shared", "alice/notes", "alice/Atlas", "acme/public"]
     );
-    assert_eq!(names(&member, "full_name"), ["bob/shared"]);
+    assert_eq!(names(&member, "full_name"), ["acme/public", "bob/shared"]);
     assert_eq!(names(&page, "full_name"), ["alice/notes"]);
     assert!(
         page.header("link")
@@ -247,6 +272,7 @@ async fn a_users_repositories_list_only_the_public_ones_by_full_name() {
         "{}",
         page.header("link")
     );
+    assert_eq!(names(&linked, "full_name"), ["alice/Atlas"]);
     assert_eq!(names(&org, "full_name"), ["acme/public"]);
     assert_eq!(nobody.status, StatusCode::NOT_FOUND);
 }
@@ -365,4 +391,50 @@ async fn the_authenticated_users_repositories_filter_by_affiliation_visibility_a
     assert_eq!(names(&bob, "full_name"), ["alice/notes", "bob/shared"]);
     assert_eq!(names(&carol, "full_name"), ["acme/private"]);
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_member_who_is_also_a_collaborator_matches_both_affiliations() {
+    // Given a member of the org who is a direct collaborator on one of its private repositories
+    let server = start(vec![
+        notes(),
+        json!({"kind": "repository", "owner": "acme", "name": "extra", "visibility": "private",
+               "collaborators": [{"login": "bob"}]}),
+    ])
+    .await;
+    let bob = GoGithub::new(&server).with_token(BOB_TOKEN);
+
+    // When
+    let collaborator = bob.get("user/repos?affiliation=collaborator").await;
+    let member = bob.get("user/repos?affiliation=organization_member").await;
+    let owner = bob.get("user/repos?affiliation=owner").await;
+
+    // Then the repository is listed under both, and under neither as an owner
+    assert_eq!(
+        names(&collaborator, "full_name"),
+        ["acme/extra", "alice/notes"]
+    );
+    assert_eq!(names(&member, "full_name"), ["acme/extra"]);
+    assert_eq!(owner.json(), json!([]));
+}
+
+#[tokio::test]
+async fn the_authenticated_users_repositories_filter_by_update_time() {
+    // Given repositories last updated at the seed time, 2026-01-01
+    let server = start(vec![notes()]).await;
+    let client = alice(&server);
+
+    // When
+    let since_before = client.get("user/repos?since=2025-12-31T00:00:00Z").await;
+    let since_after = client.get("user/repos?since=2027-01-01T00:00:00Z").await;
+    let before_after = client.get("user/repos?before=2027-01-01T00:00:00Z").await;
+    let before_before = client.get("user/repos?before=2025-12-31T00:00:00Z").await;
+    let unreadable = client.get("user/repos?since=not-a-time").await;
+
+    // Then since keeps the repositories updated after it and before those updated before it
+    assert_eq!(names(&since_before, "full_name").len(), 3);
+    assert_eq!(since_after.json(), json!([]));
+    assert_eq!(names(&before_after, "full_name").len(), 3);
+    assert_eq!(before_before.json(), json!([]));
+    assert_eq!(unreadable.status, StatusCode::UNPROCESSABLE_ENTITY);
 }

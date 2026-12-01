@@ -32,6 +32,8 @@ const SIGNED_IN: Requirement = Requirement {
 
 const PUBLIC_PAGE: usize = 100;
 const PUBLIC_DOCS: &str = "https://docs.github.com/rest/repos/repos#list-public-repositories";
+const TYPE_DOCS: &str =
+    "https://docs.github.com/rest/reference/repos#list-repositories-for-the-authenticated-user";
 const OWN_DOCS: &str =
     "https://docs.github.com/rest/repos/repos#list-repositories-for-the-authenticated-user";
 
@@ -48,6 +50,13 @@ pub(crate) fn register(r: &mut Registrar<'_>) {
         .handle("repos/list-for-org", ORG_METADATA, list_for_org);
     r.rest
         .handle("repos/list-for-user", Requirement::public(), list_for_user);
+    r.rest.extra(
+        Method::GET,
+        "/user/{account_id}/repos",
+        "repos/list-for-user-by-id",
+        Requirement::public(),
+        list_for_user,
+    );
     r.rest
         .handle("repos/list-public", Requirement::public(), list_public);
     r.rest.handle(
@@ -101,7 +110,7 @@ pub(crate) fn render(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo, owner: &Acco
     out.forks = forks;
     out.open_issues_count = open;
     out.open_issues = open;
-    out.allow_forking = settings.allow_forking;
+    out.allow_forking = !r.is_private() || settings.allow_forking;
     out.web_commit_signoff_required = settings.web_commit_signoff_required;
     out.permissions = permissions(tx, actor, r);
     out
@@ -286,11 +295,13 @@ fn links(ctx: &Ctx<'_>, path: &str, page: usize, last: usize) -> Option<String> 
 fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let actor = ctx.actor();
-    let account = tx
-        .table::<Accounts>()
-        .by_login(ctx.param("username")?)
-        .filter(|a| a.kind != AccountKind::Bot)
-        .ok_or_else(ApiError::not_found)?;
+    let accounts = tx.table::<Accounts>();
+    let account = match ctx.params().get("account_id") {
+        Some(id) => id.parse().ok().and_then(|id| accounts.get(id)),
+        None => accounts.by_login(ctx.param("username")?),
+    }
+    .filter(|a| a.kind != AccountKind::Bot)
+    .ok_or_else(ApiError::not_found)?;
     let kind = ctx.query().get("type").unwrap_or("owner");
     let mut repos: Vec<&Arc<Repo>> = tx
         .table::<Repos>()
@@ -298,10 +309,9 @@ fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter(|r| !r.is_private())
         .filter(|r| {
             let owned = r.owner_id == account.id;
-            let collaborates = r.collaborators.iter().any(|c| c.user_id == account.id);
             match kind {
-                "all" => owned || collaborates,
-                "member" => !owned && collaborates,
+                "all" => owned || repo_role(tx, account.id, r).is_some(),
+                "member" => !owned && repo_role(tx, account.id, r).is_some(),
                 _ => owned,
             }
         })
@@ -359,35 +369,19 @@ fn list_public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Reply::json(&shown)?.header(LINK, &link)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Affiliation {
-    Owner,
-    Collaborator,
-    OrganizationMember,
-}
-
-impl Affiliation {
-    fn as_str(self) -> &'static str {
-        match self {
-            Affiliation::Owner => "owner",
-            Affiliation::Collaborator => "collaborator",
-            Affiliation::OrganizationMember => "organization_member",
+fn affiliated(tx: &Tx, user: &Account, r: &Repo, affiliation: &str) -> bool {
+    let owned = r.owner_id == user.id;
+    match affiliation {
+        "owner" => owned,
+        "collaborator" => !owned && r.collaborators.iter().any(|c| c.user_id == user.id),
+        "organization_member" => {
+            !owned
+                && tx
+                    .table::<Memberships>()
+                    .of(r.owner_id, user.id)
+                    .is_some_and(|m| m.state == MembershipState::Active)
         }
-    }
-}
-
-fn affiliation(tx: &Tx, user: &Account, r: &Repo) -> Affiliation {
-    if r.owner_id == user.id {
-        return Affiliation::Owner;
-    }
-    let member = tx
-        .table::<Memberships>()
-        .of(r.owner_id, user.id)
-        .is_some_and(|m| m.state == MembershipState::Active);
-    if member {
-        Affiliation::OrganizationMember
-    } else {
-        Affiliation::Collaborator
+        _ => false,
     }
 }
 
@@ -420,7 +414,7 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::unprocessable(
             "If you specify visibility or affiliation, you cannot specify type.",
         )
-        .with_docs(OWN_DOCS));
+        .with_docs(TYPE_DOCS));
     }
     let visibility = query.get("visibility").unwrap_or("all");
     let affiliations = query
@@ -438,16 +432,15 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             "private" => r.is_private(),
             _ => true,
         })
-        .filter(|r| {
-            let held = affiliation(tx, user, r);
-            match kind {
-                Some("owner") => held == Affiliation::Owner,
-                Some("member") => held != Affiliation::Owner,
-                Some("public") => !r.is_private(),
-                Some("private") => r.is_private(),
-                Some(_) => true,
-                None => affiliations.split(',').any(|a| a.trim() == held.as_str()),
-            }
+        .filter(|r| match kind {
+            Some("owner") => r.owner_id == user.id,
+            Some("member") => r.owner_id != user.id,
+            Some("public") => !r.is_private(),
+            Some("private") => r.is_private(),
+            Some(_) => true,
+            None => affiliations
+                .split(',')
+                .any(|a| affiliated(tx, user, r, a.trim())),
         })
         .filter(|r| since.is_none_or(|t| r.updated_at > t))
         .filter(|r| before.is_none_or(|t| r.updated_at < t))

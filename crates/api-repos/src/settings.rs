@@ -169,12 +169,47 @@ fn set<T>(slot: &mut T, value: Option<T>) {
 }
 
 impl SettingsBody {
+    pub(crate) fn deletes_branches(&self) -> bool {
+        self.delete_branch_on_merge == Some(true)
+    }
+
+    /// Drops the settings that only an update takes.
+    pub(crate) fn for_create(&mut self) {
+        self.allow_update_branch = None;
+        self.allow_forking = None;
+        self.web_commit_signoff_required = None;
+    }
+
+    fn paired(&self) -> Result<(), ApiError> {
+        let pairs = [
+            (
+                "squash_merge_commit_title",
+                &self.squash_merge_commit_title,
+                &self.squash_merge_commit_message,
+            ),
+            (
+                "merge_commit_title",
+                &self.merge_commit_title,
+                &self.merge_commit_message,
+            ),
+        ];
+        match pairs
+            .iter()
+            .find(|(_, title, message)| title.is_none() && message.is_some())
+        {
+            Some((title, _, _)) => Err(crate::edit::invalid(title, "missing_field", None)),
+            None => Ok(()),
+        }
+    }
+
     /// Writes the given settings into `repo` and `settings`.
     ///
     /// # Errors
     ///
-    /// `422` for a merge title or message outside GitHub's values.
+    /// `422` for a merge title or message outside GitHub's values, and for a message without
+    /// its title.
     pub(crate) fn apply(&self, repo: &mut Repo, settings: &mut Settings) -> Result<(), ApiError> {
+        self.paired()?;
         let squash_title = choice(
             "squash_merge_commit_title",
             self.squash_merge_commit_title.as_deref(),
