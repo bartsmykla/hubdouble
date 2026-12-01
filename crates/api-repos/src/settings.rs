@@ -206,8 +206,8 @@ impl SettingsBody {
     ///
     /// # Errors
     ///
-    /// `422` for a merge title or message outside GitHub's values, and for a message without
-    /// its title.
+    /// `422` for a merge title or message outside GitHub's values, for a message without its
+    /// title, and for a body that leaves no merge method allowed.
     pub(crate) fn apply(&self, repo: &mut Repo, settings: &mut Settings) -> Result<(), ApiError> {
         self.paired()?;
         let squash_title = choice(
@@ -238,6 +238,19 @@ impl SettingsBody {
         set(&mut repo.allow_squash_merge, self.allow_squash_merge);
         set(&mut repo.allow_merge_commit, self.allow_merge_commit);
         set(&mut repo.allow_rebase_merge, self.allow_rebase_merge);
+        let asked = self
+            .allow_squash_merge
+            .or(self.allow_merge_commit)
+            .or(self.allow_rebase_merge);
+        if asked.is_some()
+            && !(repo.allow_squash_merge || repo.allow_merge_commit || repo.allow_rebase_merge)
+        {
+            return Err(crate::edit::invalid(
+                "merge_commit_allowed",
+                "invalid",
+                Some("Sorry, you need to allow at least one merge strategy. (no_merge_method)"),
+            ));
+        }
         set(&mut repo.allow_auto_merge, self.allow_auto_merge);
         set(
             &mut repo.delete_branch_on_merge,

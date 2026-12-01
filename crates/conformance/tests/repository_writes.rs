@@ -521,6 +521,20 @@ async fn update_refuses_a_taken_name_an_absent_branch_and_a_caller_without_admin
         json!({"merge_commit_message": "PR_BODY"}),
     )
     .await;
+    let no_method = patch(
+        &client,
+        "repos/acme/public",
+        json!({"allow_merge_commit": false, "allow_squash_merge": false,
+               "allow_rebase_merge": false}),
+    )
+    .await;
+    let unmergeable = client
+        .post(
+            "user/repos",
+            &json!({"name": "stuck", "allow_merge_commit": false,
+                    "allow_squash_merge": false, "allow_rebase_merge": false}),
+        )
+        .await;
     let member = bob
         .call_json(
             Method::PATCH,
@@ -538,6 +552,11 @@ async fn update_refuses_a_taken_name_an_absent_branch_and_a_caller_without_admin
     assert_eq!(message_alone.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(field(&message_alone), json!("merge_commit_title"));
     assert_eq!(title.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(no_method.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(field(&no_method), json!("merge_commit_allowed"));
+    assert_eq!(no_method.json()["errors"][0]["code"], json!("invalid"));
+    assert_eq!(unmergeable.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(read.json()["allow_merge_commit"], json!(true));
     assert_eq!(member.status, StatusCode::FORBIDDEN);
     assert_eq!(read.json()["name"], json!("public"));
     assert_eq!(read.json()["default_branch"], json!("main"));
@@ -1085,12 +1104,19 @@ async fn a_write_to_an_old_name_redirects_to_the_repository_by_id() {
     )
     .await;
     let updated = patch(&client, &by_id, json!({"description": "moved"})).await;
+    let moved_delete = client.call(Method::DELETE, "repos/acme/public").await;
     let deleted = client.call(Method::DELETE, &by_id).await;
     let gone = client.get("repos/acme/prompts").await;
 
     // Then the redirect names the by-ID route, which takes both writes
     assert_eq!(moved.status, StatusCode::TEMPORARY_REDIRECT);
     assert!(moved.header("location").ends_with(&format!("/{by_id}")));
+    assert_eq!(moved_delete.status, StatusCode::TEMPORARY_REDIRECT);
+    assert!(
+        moved_delete
+            .header("location")
+            .ends_with(&format!("/{by_id}"))
+    );
     assert_eq!(updated.status, StatusCode::OK, "{:?}", updated.body);
     assert_eq!(updated.json()["description"], json!("moved"));
     assert_eq!(updated.json()["full_name"], json!("acme/prompts"));
