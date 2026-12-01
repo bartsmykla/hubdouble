@@ -65,7 +65,7 @@ pub fn register_tables(b: &mut StoreBuilder) {
         .register_table::<state::HeldPushes>()
         .register_table::<merge_state::MergeStates>()
         .register_table::<reviewing::LastPushes>()
-        .register_table::<reviewing::ReviewOrder>()
+        .register_table::<reviewing::ReviewOrders>()
         .register_table::<association::Contributors>()
         .on_delete(forget);
 }

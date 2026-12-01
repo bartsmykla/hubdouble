@@ -250,6 +250,36 @@ fn bench(c: &mut Criterion) {
     codeowners_changes(c);
     codeowners_reads(c);
     one_more_pull(c);
+    merge_base_change_beside_reviews(c);
+}
+
+fn merge_base_change_beside_reviews(c: &mut Criterion) {
+    let (store, git, _) = world();
+    seed_git(&store, &git);
+    let issue = store
+        .update_quiet(|tx| {
+            let main = git.resolve_ref(tx, 2, "refs/heads/main")?;
+            open_pull(tx, 1, (main, main));
+            for _ in 0..100_000 {
+                let review = tx.next_id();
+                hubdouble_api_pulls::review_submitted(tx, review)?;
+            }
+            Ok(tx.table::<Issues>().by_number(2, 1).cloned())
+        })
+        .unwrap_or_else(|e| panic!("seed the reviews: {e:?}"))
+        .unwrap_or_else(|| panic!("no pull request 1"));
+    c.bench_function(
+        "record_a_merge_base_change_beside_100000_submitted_reviews",
+        |b| {
+            b.iter(|| {
+                store
+                    .update_quiet(|tx| {
+                        hubdouble_api_pulls::merge_base_changed(tx, black_box(&issue))
+                    })
+                    .unwrap_or_else(|e| panic!("record the merge base change: {e:?}"));
+            });
+        },
+    );
 }
 
 fn shared_rules_and_own_rules(shared: u32, files: usize) -> (String, Vec<String>) {
