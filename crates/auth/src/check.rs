@@ -167,34 +167,63 @@ pub fn repo_role(tx: &Tx, user_id: i64, repo: &Repo) -> Option<RepoRole> {
     best
 }
 
-/// The IDs of the repositories where [`repo_role`] may give `user_id` a role, found from the
-/// user's side: those it owns or collaborates on, those of an organization it administers, and
-/// those of its teams and their parent teams. A superset, in which [`repo_role`] decides.
+/// The IDs of the repositories where [`repo_role`] gives `user_id` at least write, found in
+/// one pass from the user's side: those it owns, those it collaborates on with write, those of
+/// an organization it administers, and the write grants of its teams and their parent teams.
 #[must_use]
-pub fn role_candidates(tx: &Tx, user_id: i64) -> BTreeSet<i64> {
+pub fn write_repos(tx: &Tx, user_id: i64) -> BTreeSet<i64> {
     let repos = tx.table::<Repos>();
+    let accounts = tx.table::<Accounts>();
+    let is_org = |id: i64| {
+        accounts
+            .get(id)
+            .is_some_and(|o| o.kind == AccountKind::Organization)
+    };
     let mut ids: BTreeSet<i64> = repos.children(user_id).map(|r| r.id).collect();
-    ids.extend(repos.collaborating(user_id).map(|r| r.id));
+    ids.extend(
+        repos
+            .collaborating(user_id)
+            .filter(|r| {
+                r.collaborators
+                    .iter()
+                    .any(|c| c.user_id == user_id && c.role >= RepoRole::Write)
+            })
+            .map(|r| r.id),
+    );
     for m in tx
         .table::<Memberships>()
         .memberships_of(user_id)
         .filter(|m| m.state == MembershipState::Active && m.role == OrgRole::Admin)
+        .filter(|m| is_org(m.org_id))
     {
         ids.extend(repos.children(m.org_id).map(|r| r.id));
     }
     let teams = tx.table::<Teams>();
-    let mut steps_left: HashMap<i64, usize> = HashMap::new();
-    for team in teams.teams_of(user_id) {
+    let mut steps_left: HashMap<(i64, i64), usize> = HashMap::new();
+    for team in teams.teams_of(user_id).filter(|t| is_org(t.org_id)) {
+        let org = team.org_id;
         let mut current = Some(team);
         for left in (0..MAX_TEAM_DEPTH).rev() {
             let Some(t) = current else { break };
-            match steps_left.insert(t.id, left) {
+            match steps_left.insert((org, t.id), left) {
                 Some(before) if before >= left => {
-                    steps_left.insert(t.id, before);
+                    steps_left.insert((org, t.id), before);
                     break;
                 }
                 Some(_) => {}
-                None => ids.extend(t.repos.iter().map(|r| r.repo_id)),
+                None => ids.extend(
+                    t.repos
+                        .iter()
+                        .filter(|g| g.role >= RepoRole::Write)
+                        .filter_map(|g| repos.get(g.repo_id))
+                        .filter(|r| {
+                            r.owner_id == org
+                                || r.fork_of
+                                    .and_then(|parent| repos.get(parent))
+                                    .is_some_and(|parent| parent.owner_id == org)
+                        })
+                        .map(|r| r.id),
+                ),
             }
             current = t.parent_id.and_then(|p| teams.get(p));
         }

@@ -4,7 +4,7 @@ use common::*;
 use http::HeaderMap;
 use hubdouble_auth::{
     Actor, AuthError, NarrowRequest, Target, accepts_token, authenticate, authenticate_admin,
-    authorize, can_see, narrow, record_sso, repo_role, verify_app_jwt,
+    authorize, can_see, narrow, record_sso, repo_role, verify_app_jwt, write_repos,
 };
 use hubdouble_model::{
     Access, ApiError, App, Grant, ManualClock, RepoRole, Requirement, Scope, TeamRepo, Timestamp,
@@ -605,6 +605,70 @@ fn a_team_grant_reaches_a_fork_of_its_orgs_repository_owned_by_a_user() {
         .expect("view");
     // Then
     assert_eq!(role, (Some(RepoRole::Write), None));
+}
+
+#[test]
+fn write_repos_lists_the_repositories_where_a_user_can_write() {
+    // Given acme's repositories, alice's fork of the private one, and a repository of another
+    // organization, both granted with write to carol's parent team
+    let store = store();
+    let (fork_id, other_id) = (105, 106);
+    store
+        .update(|tx| {
+            let private = (**tx.table::<Repos>().get(PRIVATE).expect("repo")).clone();
+            let mut fork = private.clone();
+            fork.id = fork_id;
+            fork.node_id = format!("R_{fork_id}");
+            fork.owner_id = ALICE;
+            fork.fork_of = Some(PRIVATE);
+            fork.collaborators.clear();
+            let mut other = private;
+            other.id = other_id;
+            other.node_id = format!("R_{other_id}");
+            other.owner_id = SSO_ORG;
+            other.name = "other".to_owned();
+            other.collaborators.clear();
+            tx.table_mut::<Repos>().insert(fork)?;
+            tx.table_mut::<Repos>().insert(other)?;
+            let mut team = (**tx.table::<Teams>().get(PARENT_TEAM).expect("team")).clone();
+            for repo_id in [fork_id, other_id] {
+                team.repos.push(TeamRepo {
+                    repo_id,
+                    role: RepoRole::Write,
+                });
+            }
+            tx.table_mut::<Teams>().replace(team)?;
+            Ok(())
+        })
+        .expect("update");
+    // When
+    let users = [ALICE, BOB, CAROL, DAVE];
+    let (found, by_role) = store
+        .view(|tx| {
+            let found = users.map(|user| write_repos(tx, user).into_iter().collect::<Vec<_>>());
+            let by_role = users.map(|user| {
+                tx.table::<Repos>()
+                    .iter()
+                    .filter(|r| repo_role(tx, user, r) >= Some(RepoRole::Write))
+                    .map(|r| r.id)
+                    .collect::<Vec<_>>()
+            });
+            Ok((found, by_role))
+        })
+        .expect("view");
+    // Then alice writes as a collaborator and as the fork's owner, bob only reads, carol writes
+    // through her parent team on acme's repository and its fork but not on another
+    // organization's, and dave administers every repository of acme, as repo_role finds
+    assert_eq!(
+        found,
+        [
+            vec![PRIVATE, SSO_PRIVATE, fork_id],
+            vec![],
+            vec![PRIVATE, fork_id],
+            vec![PUBLIC, PRIVATE, UNINSTALLED, INTERNAL],
+        ]
+    );
+    assert_eq!(found, by_role);
 }
 
 #[test]

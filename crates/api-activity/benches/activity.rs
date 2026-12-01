@@ -9,12 +9,13 @@ use hubdouble_admin::{Admin, Registrar};
 use hubdouble_auth::Actor;
 use hubdouble_git::{GitBuilder, ReadJobs};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, ManualClock, Repo, SquashMergeCommitMessage,
-    SquashMergeCommitTitle, Timestamp, Token, TokenKind, Visibility, node_id,
+    Account, AccountKind, ApiError, ManualClock, Repo, RepoRole, SquashMergeCommitMessage,
+    SquashMergeCommitTitle, Team, TeamMember, TeamPrivacy, TeamRepo, TeamRole, Timestamp, Token,
+    TokenKind, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, Repos, Store, StoreBuilder};
+use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, Repos, Store, StoreBuilder, Teams};
 use serde_json::json;
 
 fn user(id: i64, login: &str) -> Account {
@@ -76,10 +77,8 @@ fn repository(id: i64) -> Repo {
 
 fn prepare(
     store: &Store,
-    repos: i64,
-    count: i64,
-    recent: i64,
-    public: bool,
+    (repos, count, recent, public): (i64, i64, i64, bool),
+    team: bool,
 ) -> Result<(), ApiError> {
     let expired = Timestamp::SEED.plus_seconds(-ActivityEvent::RETENTION_SECONDS - 1);
     store.update(|tx| {
@@ -92,7 +91,36 @@ fn prepare(
             })?;
         }
         for repo in 0..repos {
-            tx.table_mut::<Repos>().insert(repository(1_000 + repo))?;
+            let owner_id = if team { 3 } else { 2 };
+            tx.table_mut::<Repos>().insert(Repo {
+                owner_id,
+                ..repository(1_000 + repo)
+            })?;
+        }
+        if team {
+            tx.table_mut::<Teams>().insert(Team {
+                id: 9,
+                node_id: node_id::entity(node_id::TEAM, 9),
+                org_id: 3,
+                name: "pushers".into(),
+                slug: "pushers".into(),
+                description: None,
+                privacy: TeamPrivacy::Closed,
+                notifications_enabled: true,
+                parent_id: None,
+                members: vec![TeamMember {
+                    user_id: 1,
+                    role: TeamRole::Member,
+                }],
+                repos: (0..repos)
+                    .map(|repo| TeamRepo {
+                        repo_id: 1_000 + repo,
+                        role: RepoRole::Write,
+                    })
+                    .collect(),
+                created_at: Timestamp::SEED,
+                updated_at: Timestamp::SEED,
+            })?;
         }
         let mut events = tx.table_mut::<ActivityEvents>();
         for id in 0..count {
@@ -182,11 +210,23 @@ fn bench(c: &mut Criterion) {
         &anonymous,
         &["/users/octocat/received_events/public"],
     );
+    feeds_with(
+        c,
+        (10_000, 0, 0, true),
+        true,
+        &anonymous,
+        &["/users/octocat/received_events/public"],
+    );
 }
 
-fn feeds(
+fn feeds(c: &mut Criterion, world: (i64, i64, i64, bool), actor: &Actor, paths: &[&str]) {
+    feeds_with(c, world, false, actor, paths);
+}
+
+fn feeds_with(
     c: &mut Criterion,
     (repos, count, recent, public): (i64, i64, i64, bool),
+    team: bool,
     actor: &Actor,
     paths: &[&str],
 ) {
@@ -204,7 +244,7 @@ fn feeds(
     git.clock(clock.clone());
     let git = git.build();
     let store = builder.build();
-    prepare(&store, repos, count, recent, public).unwrap_or_else(|e| panic!("{e}"));
+    prepare(&store, (repos, count, recent, public), team).unwrap_or_else(|e| panic!("{e}"));
     let headers = HeaderMap::new();
     let body = Bytes::new();
     let query = Query::parse("per_page=100");
@@ -224,10 +264,10 @@ fn feeds(
         } else {
             format!("{path} of {count} {events}")
         };
-        let name = if repos > 1 {
-            format!("{name} in {repos} repositories")
-        } else {
-            name
+        let name = match (repos > 1, team) {
+            (true, true) => format!("{name} in {repos} repositories that one team grants"),
+            (true, false) => format!("{name} in {repos} repositories"),
+            (false, _) => name,
         };
         c.bench_function(&name, |b| {
             b.iter(|| {

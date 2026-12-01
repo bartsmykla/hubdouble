@@ -4,8 +4,8 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use http::HeaderName;
-use hubdouble_auth::{Actor, Target, authorize, repo_role, role_candidates};
-use hubdouble_model::{Account, AccountKind, ApiError, Repo, RepoRole, Timestamp, Visibility};
+use hubdouble_auth::{Actor, Target, authorize, write_repos};
+use hubdouble_model::{Account, AccountKind, ApiError, Repo, Timestamp, Visibility};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::{Ctx, PageLimit, Reply};
 use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, EventList, Repos, Tx};
@@ -362,14 +362,9 @@ fn received_by(ctx: &Ctx<'_>, only_public: bool) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let user = person(tx, ctx.param("username")?)?;
     let own = (!only_public && is_user(ctx.actor(), user)).then(Reached::default);
-    let repos = tx.table::<Repos>();
-    let watched = role_candidates(tx, user.id).into_iter().filter(|id| {
-        repos
-            .get(*id)
-            .is_some_and(|r| repo_role(tx, user.id, r) >= Some(RepoRole::Write))
-    });
     let rows = tx.table::<ActivityEvents>();
-    let events: Vec<Stream<'_>> = watched
+    let events: Vec<Stream<'_>> = write_repos(tx, user.id)
+        .into_iter()
         .map(|id| match own {
             Some(_) => newest(rows.in_repo(id)),
             None => newest(rows.events_in(EventList::PublicRepo(id))),
