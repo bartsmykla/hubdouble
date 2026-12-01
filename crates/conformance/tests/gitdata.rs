@@ -879,6 +879,32 @@ async fn the_commit_list_and_compare_order_their_links_as_github_does() {
 }
 
 #[tokio::test]
+async fn a_byte_outside_ascii_in_accept_keeps_the_other_ranges() {
+    // Given an Accept header whose first range holds a byte that is not UTF-8, which Rack hands
+    // to Sinatra's scan as an ordinary character
+    let s = server().await;
+    let client = alice(&s);
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_bytes(b"text/html; x=\xe9, application/vnd.github.raw").unwrap(),
+    );
+
+    // When the client reads a file with it
+    let answer = client
+        .call_headers(Method::GET, "repos/acme/public/contents/README.md", headers)
+        .await;
+
+    // Then the raw range still chooses the raw answer, typed by both ranges
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(
+        answer.header("content-type"),
+        "text/html,application/vnd.github.raw; charset=utf-8"
+    );
+    assert!(answer.body.starts_with(b"# public"));
+}
+
+#[tokio::test]
 async fn a_raw_diff_sha_or_object_answer_follows_the_ranked_github_ranges() {
     // Given a file, a directory, a blob and a commit, and Accept headers whose answers GitHub
     // gave for octocat/Hello-World and octocat/Spoon-Knife on 2026-12-01: the form that a

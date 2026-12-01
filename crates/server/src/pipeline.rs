@@ -22,7 +22,7 @@ use hubdouble_git::ReadJobs;
 use hubdouble_model::{Account, AccountKind, ApiError, FieldError, Repo, Scope, Timestamp};
 use hubdouble_render::Urls;
 use hubdouble_rest::{
-    Access, Ctx, Entry, Params, Parts, Query, Reply, media_type, unsupported_ranges,
+    Access, Ctx, Entry, Params, Parts, Query, Reply, accept_header, media_type, unsupported_ranges,
 };
 use hubdouble_store::{Accounts, RepoRedirects, Repos, Tx};
 use hyper::body::Incoming;
@@ -678,10 +678,7 @@ impl Inner {
     ) -> String {
         let now = self.services.clock.now();
         let default = if resource == "graphql" { "v4" } else { "v3" };
-        let media = media_type(
-            request.get(header::ACCEPT).and_then(|v| v.to_str().ok()),
-            default,
-        );
+        let media = media_type(accept_header(request).as_deref(), default);
         if !out.contains_key("x-github-request-id") {
             set(out, "x-github-request-id", &self.request_id());
         }
@@ -1437,8 +1434,8 @@ fn join_accept_fields(headers: &mut HeaderMap) {
 }
 
 fn unsupported_accept(headers: &HeaderMap, served: &[&str]) -> Option<ApiError> {
-    let accept = headers.get(header::ACCEPT)?.to_str().ok()?;
-    let names = unsupported_ranges(accept, served)?;
+    let accept = accept_header(headers)?;
+    let names = unsupported_ranges(&accept, served)?;
     Some(
         ApiError::new(
             415,

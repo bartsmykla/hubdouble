@@ -11,7 +11,7 @@ use hubdouble_model::{
     node_id,
 };
 use hubdouble_render::{self as render, SimpleUser, Urls};
-use hubdouble_rest::{Ctx, Page, PageLimit, Reply, media_ranges};
+use hubdouble_rest::{Ctx, Page, PageLimit, Reply, accept_header, media_ranges};
 use hubdouble_store::{
     Accounts, Blob, Blobs, Issues, ReleaseAssets, Releases, RepoRedirects, Repos, Tx, TxMut,
 };
@@ -211,8 +211,8 @@ fn by_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 fn wants_bytes(ctx: &Ctx<'_>) -> bool {
-    ctx.header("accept")
-        .is_some_and(|a| media_ranges(a).any(|r| r.media.eq_ignore_ascii_case(OCTET_STREAM)))
+    accept_header(ctx.headers())
+        .is_some_and(|a| media_ranges(&a).any(|r| r.media.eq_ignore_ascii_case(OCTET_STREAM)))
 }
 
 fn asset(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

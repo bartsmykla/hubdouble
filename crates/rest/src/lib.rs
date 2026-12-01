@@ -6,7 +6,9 @@ mod reply;
 mod selected;
 
 pub use ctx::{Access, Ctx, Page, PageLimit, Parts};
-pub use media::{GithubMedia, MediaRange, media_ranges, media_type, ranked, unsupported_ranges};
+pub use media::{
+    GithubMedia, MediaRange, accept_header, media_ranges, media_type, ranked, unsupported_ranges,
+};
 pub use params::{Params, Query};
 pub use registry::{Entry, OperationInfo, Registry, Route};
 pub use reply::{JSON, Reply};

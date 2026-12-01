@@ -229,7 +229,7 @@ fn joined_header(headers: &HeaderMap, name: &str) -> String {
     headers
         .get_all(name)
         .iter()
-        .filter_map(|v| v.to_str().ok())
+        .map(|v| String::from_utf8_lossy(v.as_bytes()))
         .collect::<Vec<_>>()
         .join(", ")
 }

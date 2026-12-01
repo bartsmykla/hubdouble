@@ -5,7 +5,7 @@ use hubdouble_model::{
     Account, AccountKind, ApiError, MembershipState, Repo, Requirement, Team, TeamMember, TokenKind,
 };
 use hubdouble_render::{RepoPermissions, Repository, TeamMembership};
-use hubdouble_rest::{Ctx, Registry, Reply};
+use hubdouble_rest::{Ctx, Registry, Reply, accept_header, media_ranges};
 use hubdouble_store::{Accounts, Installations, Memberships, Teams, Tx};
 
 use crate::hierarchy::{TeamViewer, pushes};
@@ -186,18 +186,13 @@ fn team_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let t = team(ctx, org)?;
     let repo = ctx.repo()?;
     let role = hierarchy::repo_role(ctx.tx(), t, repo.id).ok_or_else(ApiError::not_found)?;
-    let repository_media = ctx
-        .headers()
-        .get_all(http::header::ACCEPT)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|item| item.split(';').next())
-        .any(|media| {
-            media
-                .trim()
+    let repository_media = accept_header(ctx.headers()).is_some_and(|accept| {
+        media_ranges(&accept).any(|range| {
+            range
+                .media
                 .eq_ignore_ascii_case("application/vnd.github.v3.repository+json")
-        });
+        })
+    });
     if !repository_media {
         return Ok(Reply::empty());
     }

@@ -8,7 +8,7 @@ use hubdouble_git::{Commit, Git, ObjectData, ObjectId, ObjectKind, Signature, Si
 use hubdouble_model::node_id::{self, Part};
 use hubdouble_model::{Account, ApiError, FieldError, Repo, Timestamp};
 use hubdouble_render::{SimpleUser, Urls};
-use hubdouble_rest::{Ctx, GithubMedia, Reply, ranked};
+use hubdouble_rest::{Ctx, GithubMedia, Reply, accept_header, ranked};
 use hubdouble_store::{Accounts, Repos, Tx};
 use serde::Serialize;
 
@@ -103,8 +103,7 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn accepts(ctx: &Ctx<'_>, name: &str) -> bool {
-    ctx.header("accept")
-        .is_some_and(|accept| names(accept, name))
+    accept_header(ctx.headers()).is_some_and(|accept| names(&accept, name))
 }
 
 fn names(accept: &str, name: &str) -> bool {
@@ -112,10 +111,10 @@ fn names(accept: &str, name: &str) -> bool {
 }
 
 pub(crate) fn accepted_type(ctx: &Ctx<'_>, name: &str) -> Option<String> {
-    let accept = ctx.header("accept")?;
-    names(accept, name).then(|| {
+    let accept = accept_header(ctx.headers())?;
+    names(&accept, name).then(|| {
         let mut joined = String::new();
-        for range in ranked(accept) {
+        for range in ranked(&accept) {
             if !joined.is_empty() {
                 joined.push(',');
             }

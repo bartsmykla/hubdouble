@@ -6,7 +6,7 @@ use hubdouble_api_issues::issue_view;
 use hubdouble_auth::Actor;
 use hubdouble_model::{ApiError, FieldError, Issue, TokenKind};
 use hubdouble_render::Urls;
-use hubdouble_rest::{Ctx, GithubMedia, Page, Reply};
+use hubdouble_rest::{Ctx, GithubMedia, Page, Reply, accept_header};
 use hubdouble_store::{Accounts, IssueComments, Repos, Tx};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -115,7 +115,7 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let found = run(tx, ctx.git(), ctx.actor(), &q, REPOSITORIES);
     let start = ((page - 1) * per_page).min(found.len());
     let end = start.saturating_add(per_page).min(found.len());
-    let text_match = ctx.header("accept").is_some_and(wants_text_matches);
+    let text_match = accept_header(ctx.headers()).is_some_and(|a| wants_text_matches(&a));
     let items = found[start..end]
         .iter()
         .map(|i| item(tx, urls, i, &q, text_match))

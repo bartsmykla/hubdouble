@@ -1,7 +1,11 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::ops::Range;
+
+use http::HeaderMap;
+use http::header::ACCEPT;
 
 const VENDOR: &str = "github";
 const VERSIONS: [&str; 2] = ["v3", "v4"];
@@ -47,6 +51,15 @@ impl<'a> MediaRange<'a> {
     fn vendor(self) -> Option<Vendor<'a>> {
         Vendor::parse(self.media)
     }
+}
+
+/// The `Accept` header, with bytes outside ASCII read as text and bytes that are not UTF-8 as
+/// U+FFFD, as GitHub reads a header with such bytes instead of ignoring it.
+#[must_use]
+pub fn accept_header(headers: &HeaderMap) -> Option<Cow<'_, str>> {
+    headers
+        .get(ACCEPT)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()))
 }
 
 /// The ranges of an `Accept` header in header order, as Sinatra finds them. A type is a word
