@@ -609,8 +609,8 @@ async fn the_labels_of_an_issue_are_listed_replaced_and_removed() {
 }
 
 #[tokio::test]
-async fn a_milestone_and_the_labels_of_an_issue_answer_304_while_unchanged() {
-    // Given a milestone and an issue with a label
+async fn a_milestone_answers_304_until_it_or_one_of_its_issues_changes() {
+    // Given a milestone with an open issue
     let server = start().await;
     let alice = as_alice(&server);
     made(
@@ -622,27 +622,35 @@ async fn a_milestone_and_the_labels_of_an_issue_answer_304_while_unchanged() {
     made(
         &alice,
         &format!("{REPO}/issues"),
-        &json!({"title": "a", "labels": ["one"]}),
+        &json!({"title": "a", "milestone": 1}),
     )
     .await;
+    let path = format!("{REPO}/milestones/1");
 
-    for path in [
-        format!("{REPO}/milestones/1"),
-        format!("{REPO}/issues/1/labels"),
-    ] {
-        // When a read is repeated with the time of its `Last-Modified`
-        let first = alice.get(&path).await;
-        let mut since = HeaderMap::new();
-        since.insert(
-            IF_MODIFIED_SINCE,
-            HeaderValue::from_str(first.header("last-modified")).unwrap(),
-        );
-        let again = alice.call_headers(Method::GET, &path, since).await;
+    // When the read is repeated with the time of its `Last-Modified`, before and after the
+    // issue closes
+    let first = alice.get(&path).await;
+    let mut since = HeaderMap::new();
+    since.insert(
+        IF_MODIFIED_SINCE,
+        HeaderValue::from_str(first.header("last-modified")).unwrap(),
+    );
+    let unchanged = alice.call_headers(Method::GET, &path, since.clone()).await;
+    server.clock.advance(60);
+    patch(
+        &alice,
+        &format!("{REPO}/issues/1"),
+        &json!({"state": "closed"}),
+    )
+    .await;
+    let changed = alice.call_headers(Method::GET, &path, since).await;
 
-        // Then the unchanged resource answers 304
-        assert_eq!(first.status, StatusCode::OK, "{path}");
-        assert_eq!(again.status, StatusCode::NOT_MODIFIED, "{path}");
-    }
+    // Then the unchanged milestone answers 304, and the close gives new counts and a new time
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(unchanged.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(changed.status, StatusCode::OK);
+    assert_eq!(changed.json()["closed_issues"], json!(1));
+    assert_ne!(changed.json()["updated_at"], first.json()["updated_at"]);
 }
 
 #[tokio::test]

@@ -110,22 +110,26 @@ fn state_name(open: bool) -> &'static str {
     if open { "open" } else { "closed" }
 }
 
-fn counts(tx: &Tx, milestone_id: i64) -> (usize, usize) {
+/// The open and closed issues of a milestone, and the latest change of one of them.
+fn counts(tx: &Tx, milestone_id: i64) -> (usize, usize, Option<Timestamp>) {
     let issues = tx.table::<Issues>();
-    let (mut open, mut closed) = (0, 0);
+    let (mut open, mut closed, mut changed) = (0, 0, None);
     for row in tx.table::<IssueMilestones>().children(milestone_id) {
-        match issues.get(row.issue_id).map(|i| i.state) {
-            Some(IssueState::Open) => open += 1,
-            Some(IssueState::Closed) => closed += 1,
-            None => {}
+        let Some(issue) = issues.get(row.issue_id) else {
+            continue;
+        };
+        match issue.state {
+            IssueState::Open => open += 1,
+            IssueState::Closed => closed += 1,
         }
+        changed = changed.max(Some(issue.updated_at));
     }
-    (open, closed)
+    (open, closed, changed)
 }
 
 pub(crate) fn view(tx: &Tx, urls: &Urls, full: &str, m: &Milestone) -> View {
     let url = format!("{}/repos/{full}/milestones/{}", urls.api, m.number);
-    let (open_issues, closed_issues) = counts(tx, m.id);
+    let (open_issues, closed_issues, changed) = counts(tx, m.id);
     View {
         html_url: format!("{}/{full}/milestone/{}", urls.web, m.number),
         labels_url: format!("{url}/labels"),
@@ -140,7 +144,7 @@ pub(crate) fn view(tx: &Tx, urls: &Urls, full: &str, m: &Milestone) -> View {
         closed_issues,
         state: state_name(m.open),
         created_at: m.created_at,
-        updated_at: m.updated_at,
+        updated_at: changed.map_or(m.updated_at, |at| at.max(m.updated_at)),
         due_on: m.due_on,
         closed_at: m.closed_at,
     }
@@ -366,7 +370,7 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter(|m| open.is_none_or(|o| m.open == o))
         .map(|m| {
             let key = if by_completeness {
-                let (open, closed) = counts(tx, m.id);
+                let (open, closed, _) = counts(tx, m.id);
                 i64::try_from(completeness(open, closed)).ok()
             } else {
                 m.due_on.map(Timestamp::unix)
@@ -396,7 +400,8 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let m = found(ctx, &repo)?;
     let tx = ctx.tx();
-    Ok(Reply::json(&view(tx, ctx.urls(), &full_name(tx, &repo), &m))?.modified(m.updated_at))
+    let view = view(tx, ctx.urls(), &full_name(tx, &repo), &m);
+    Ok(Reply::json(&view)?.modified(view.updated_at))
 }
 
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

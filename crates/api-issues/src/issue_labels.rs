@@ -23,9 +23,7 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     rows.sort_unstable_by_key(|l| l.id);
     let urls = ctx.urls();
     let full = full_name(tx, &repo);
-    Ok(ctx
-        .page(&rows, |l| label_view(urls, &full, l))?
-        .modified(issue.updated_at))
+    ctx.page(&rows, |l| label_view(urls, &full, l))
 }
 
 fn names(ctx: &Ctx<'_>) -> Result<Vec<String>, ApiError> {
