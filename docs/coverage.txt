@@ -965,15 +965,12 @@ missing:
     repos/create-attestation
     repos/create-autolink
     repos/create-dispatch-event
-    repos/create-for-authenticated-user
     repos/create-fork
-    repos/create-in-org
     repos/create-or-update-file-contents
     repos/create-repo-ruleset
     repos/create-using-template
     repos/custom-properties-for-repos-create-or-update-repository-values
     repos/custom-properties-for-repos-get-repository-values
-    repos/delete
     repos/delete-autolink
     repos/delete-file
     repos/delete-repo-ruleset
@@ -987,7 +984,6 @@ missing:
     repos/enable-immutable-releases
     repos/enable-private-vulnerability-reporting
     repos/enable-vulnerability-alerts
-    repos/get-all-topics
     repos/get-autolink
     repos/get-hash-algorithm
     repos/get-readme
@@ -999,19 +995,10 @@ missing:
     repos/get-repo-rulesets
     repos/list-attestations
     repos/list-autolinks
-    repos/list-contributors
-    repos/list-for-authenticated-user
-    repos/list-for-user
     repos/list-forks
     repos/list-issue-types
-    repos/list-languages
     repos/list-planning-statuses
-    repos/list-public
-    repos/list-tags
-    repos/list-teams
-    repos/replace-all-topics
     repos/transfer
-    repos/update
     repos/update-repo-ruleset
   search:
     search/code
