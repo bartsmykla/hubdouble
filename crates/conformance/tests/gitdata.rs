@@ -377,6 +377,15 @@ async fn a_blob_reads_back_as_json_and_as_raw_bytes() {
     for accept in ["application/vnd.github.raw", RAW_ACCEPT] {
         raw.push(get_with(&client, &path, &[("accept", accept)]).await);
     }
+    let quoted = get_with(
+        &client,
+        &path,
+        &[(
+            "accept",
+            "application/json;x=\"a, application/vnd.github.raw, b\"",
+        )],
+    )
+    .await;
     let binary = client
         .post(
             "repos/acme/public/git/blobs",
@@ -407,6 +416,9 @@ async fn a_blob_reads_back_as_json_and_as_raw_bytes() {
         assert_eq!(raw.header("content-type"), "text/plain; charset=utf-8");
         assert_eq!(&raw.body[..], b"hello\n");
     }
+    // And a raw type inside a quoted parameter is no range, as GitHub's Accept scan found no
+    // range in a quoted comma on 2026-12-01, so the blob reads as JSON
+    assert_eq!(valid("git/get-blob", &quoted)["content"], "aGVsbG8K\n");
     assert_eq!(binary_raw.status, StatusCode::OK);
     assert_eq!(
         binary_raw.header("content-type"),

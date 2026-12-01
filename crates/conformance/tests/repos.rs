@@ -363,6 +363,16 @@ async fn an_asset_asked_for_as_octet_stream_redirects_to_its_bytes() {
     let path = "repos/acme/public/releases/assets/7101";
     // When
     let metadata = alice(&server).get(path).await;
+    let quoted = alice(&server)
+        .call_headers(
+            Method::GET,
+            path,
+            HeaderMap::from_iter([(
+                ACCEPT,
+                HeaderValue::from_static("application/json;x=\"a, application/octet-stream\""),
+            )]),
+        )
+        .await;
     let redirect = alice(&server)
         .call_headers(
             Method::GET,
@@ -381,6 +391,7 @@ async fn an_asset_asked_for_as_octet_stream_redirects_to_its_bytes() {
     let asset = valid("repos/get-release-asset", &metadata);
     assert_eq!(asset["name"], json!("prompts.tar"));
     assert_eq!(asset["content_type"], json!("application/x-tar"));
+    assert_eq!(valid("repos/get-release-asset", &quoted)["id"], json!(7101));
     assert!(landed.starts_with("/_blobs/"), "landed on {landed}");
     assert_eq!(&bytes[..], b"the asset bytes");
     let statuses: Vec<&Value> = log["entries"]
@@ -390,7 +401,7 @@ async fn an_asset_asked_for_as_octet_stream_redirects_to_its_bytes() {
         .filter(|e| e["operation_id"] == json!("repos/get-release-asset"))
         .map(|e| &e["status"])
         .collect();
-    assert_eq!(statuses, vec![&json!(200), &json!(302)]);
+    assert_eq!(statuses, vec![&json!(200), &json!(200), &json!(302)]);
 }
 
 #[tokio::test]

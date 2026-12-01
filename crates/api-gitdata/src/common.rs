@@ -7,7 +7,7 @@ use hubdouble_git::{Commit, Git, ObjectData, ObjectId, ObjectKind, Signature, Si
 use hubdouble_model::node_id::{self, Part};
 use hubdouble_model::{Account, ApiError, FieldError, Repo, Timestamp};
 use hubdouble_render::{SimpleUser, Urls};
-use hubdouble_rest::Ctx;
+use hubdouble_rest::{Ctx, media_ranges};
 use hubdouble_store::{Accounts, Repos, Tx};
 use serde::Serialize;
 
@@ -104,8 +104,8 @@ pub(crate) fn accepts(ctx: &Ctx<'_>, name: &str) -> bool {
 }
 
 pub(crate) fn accepted_media<'a>(ctx: &'a Ctx<'_>, name: &str) -> Option<&'a str> {
-    ctx.header("accept")?.split(',').find_map(|range| {
-        let media = range.split(';').next()?.trim();
+    media_ranges(ctx.header("accept")?).find_map(|range| {
+        let media = range.media;
         let kind = media.strip_prefix("application/vnd.github.")?;
         let kind = kind.strip_prefix("v3.").unwrap_or(kind);
         (kind.strip_suffix("+json").unwrap_or(kind) == name).then_some(media)
