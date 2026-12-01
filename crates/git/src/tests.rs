@@ -1246,6 +1246,35 @@ fn ancestry_follows_each_parent_of_a_merge_and_no_other_branch() {
     );
 }
 
+#[test]
+fn an_ancestry_of_a_tip_that_names_no_commit_answers_no_question() {
+    // Given the tree of main and an object ID that names no object
+    let fx = fixture();
+    let (_, main, _) = divergent(&fx);
+    let tree = fx.commit_object(REPO, main).tree;
+    let missing = ObjectId([7; 20]);
+    for (tip, error) in [(tree, GitError::WrongKind), (missing, GitError::NotFound)] {
+        // When the history of each is asked about the tip itself
+        let answers = fx
+            .store
+            .view(|tx| {
+                Ok((
+                    Ancestry::new(REPO, tip).contains(tx, &fx.git, tip),
+                    Ancestry::new(REPO, tip).shares_history(tx, &fx.git, tip),
+                    Ancestry::new(REPO, tip).newest_outside(tx, &fx.git, tip, 1),
+                ))
+            })
+            .unwrap();
+
+        // Then each question fails, as no commit has that history
+        assert_eq!(
+            answers,
+            (Err(error.clone()), Err(error.clone()), Err(error.clone())),
+            "{tip}"
+        );
+    }
+}
+
 type FileRow<'a> = (
     &'a str,
     FileStatus,

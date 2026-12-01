@@ -276,7 +276,9 @@ pub struct Ancestry {
 }
 
 impl Ancestry {
-    /// The history of commit `tip` in `repo`. Nothing is read before the first question.
+    /// The history of commit `tip` in `repo`. Nothing is read before the first question. A tag
+    /// is not peeled: each question about a `tip` that names no commit fails with
+    /// [`GitError::NotFound`] or [`GitError::WrongKind`].
     #[must_use]
     pub fn new(repo: i64, tip: ObjectId) -> Ancestry {
         Ancestry {
@@ -371,7 +373,9 @@ impl Ancestry {
     }
 
     fn read_down_to(&mut self, odb: &Odb, floor: u64) -> Result<(), GitError> {
-        if self.reached.insert(self.tip) {
+        if !self.reached.contains(&self.tip) {
+            odb.commit(self.tip)?;
+            self.reached.insert(self.tip);
             self.queue.push((odb.generation(self.tip), self.tip));
         }
         while let Some(&(generation, id)) = self.queue.peek()
