@@ -586,8 +586,9 @@ async fn an_issue_and_a_pull_request_carry_the_issue_fields_that_live_github_sen
     seen.push(("webhook".to_owned(), octokit(opened[0])["issue"].clone()));
 
     // Then each carries no type and no field values, and only an issue carries the empty
-    // sub-issue and dependency summaries and no pinned comment, as live octocat/Hello-World
-    // answers and GH Archive payloads show
+    // sub-issue and dependency summaries, no pinned comment and no status, as live
+    // octocat/Hello-World answers and GH Archive payloads show, and live search and GitHub's
+    // webhook schema show for the status on 2026-12-01
     assert_eq!(seen.len(), 7, "{seen:?}");
     for (what, item) in seen {
         let is_issue = item["number"] == issue;
@@ -603,6 +604,7 @@ async fn an_issue_and_a_pull_request_carry_the_issue_fields_that_live_github_sen
                 json!({"blocked_by": 0, "total_blocked_by": 0, "blocking": 0, "total_blocking": 0}),
             ),
             ("pinned_comment", Value::Null),
+            ("status", Value::Null),
         ];
         let fields = item.as_object().unwrap();
         for (key, value) in issue_only {

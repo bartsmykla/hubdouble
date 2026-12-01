@@ -110,6 +110,7 @@ fn allow_newer_fields(mut schema: Value) -> Value {
             json!({ "type": ["string", "null"] }),
         ),
         ("issue", "type", json!({ "type": ["object", "null"] })),
+        ("issue", "status", json!({ "type": ["object", "null"] })),
         (
             "issue",
             "issue_field_values",
