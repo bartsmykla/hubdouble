@@ -21,7 +21,8 @@ const RAW_DOCS: &str =
     "https://docs.github.com/rest/markdown/markdown#render-a-markdown-document-in-raw-mode";
 const MAX_BODY_BYTES: usize = 401 * 1024;
 const MAX_TEXT_CHARS: usize = 400 * 1024;
-const MAX_LINKS: usize = 10_000;
+const MAX_MENTIONS: usize = 10_000;
+const MAX_REFERENCES: usize = 500;
 const RAW_TYPES: [&str; 2] = ["text/plain", "text/x-markdown"];
 
 const READ_CONTENTS: Requirement = Requirement {
@@ -84,7 +85,8 @@ struct Stored<'a> {
     tx: &'a Tx,
     actor: &'a Actor,
     context: Option<Arc<Repo>>,
-    links_left: Cell<usize>,
+    mentions_left: Cell<usize>,
+    references_left: Cell<usize>,
 }
 
 impl Stored<'_> {
@@ -98,10 +100,10 @@ impl Stored<'_> {
 
 impl Lookup for Stored<'_> {
     fn account(&self, login: &str) -> Option<Mentioned> {
-        let left = self.links_left.get().checked_sub(1)?;
+        let left = self.mentions_left.get().checked_sub(1)?;
         let account = self.tx.table::<Accounts>().by_login(login)?;
         (account.kind != AccountKind::Bot).then(|| {
-            self.links_left.set(left);
+            self.mentions_left.set(left);
             Mentioned {
                 login: account.login.clone(),
                 organization: account.kind == AccountKind::Organization,
@@ -110,7 +112,7 @@ impl Lookup for Stored<'_> {
     }
 
     fn issue(&self, repo: Option<(&str, &str)>, number: i64) -> Option<Referenced> {
-        let left = self.links_left.get().checked_sub(1)?;
+        let left = self.references_left.get().checked_sub(1)?;
         let repo = match repo {
             Some((owner, name)) => self.readable(owner, name)?,
             None => self.context.clone()?,
@@ -122,7 +124,7 @@ impl Lookup for Stored<'_> {
             &READ_ISSUES
         };
         authorize(self.tx, self.actor, needed, Target::Repo(&repo)).ok()?;
-        self.links_left.set(left);
+        self.references_left.set(left);
         let owner = self.tx.table::<Accounts>().get(repo.owner_id)?;
         Some(Referenced {
             id: issue.id,
@@ -183,7 +185,8 @@ fn answer(ctx: &Ctx<'_>, text: &str, gfm: bool, context: Option<&str>) -> Result
         tx: ctx.tx(),
         actor: ctx.actor(),
         context: None,
-        links_left: Cell::new(MAX_LINKS),
+        mentions_left: Cell::new(MAX_MENTIONS),
+        references_left: Cell::new(MAX_REFERENCES),
     };
     stored.context = context
         .filter(|_| gfm)

@@ -287,21 +287,44 @@ async fn an_installation_that_reads_contents_but_no_issues_gets_no_issue_links()
 }
 
 #[tokio::test]
-async fn mentions_and_references_past_the_bound_stay_text() {
-    // Given a text that mentions a user 10 010 times
+async fn mentions_and_references_past_their_bounds_stay_text() {
+    // Given an issue of the public repository, a text that refers to it 600 times, and one
+    // that mentions a user 10 010 times
     let server = start().await;
+    let issue = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .post("repos/acme/public/issues", &json!({"title": "A question"}))
+        .await;
+    assert_eq!(issue.status, StatusCode::CREATED, "{:?}", issue.body);
+    let number = issue.json()["number"].as_i64().unwrap_or_default();
     let client = GoGithub::new(&server);
-    let text = "@alice ".repeat(10_010);
 
-    // When it is rendered in gfm mode
-    let answer = client
-        .post("markdown", &json!({"text": text, "mode": "gfm"}))
+    // When each is rendered in gfm mode
+    let references = client
+        .post(
+            "markdown",
+            &json!({"text": format!("#{number} ").repeat(600), "mode": "gfm",
+                    "context": "acme/public"}),
+        )
+        .await;
+    let mentions = client
+        .post(
+            "markdown",
+            &json!({"text": "@alice ".repeat(10_010), "mode": "gfm"}),
+        )
         .await;
 
-    // Then the first 10 000 are links and the rest text, the bound that `docs/fidelity.md`
-    // records
+    // Then the first 500 references are links, as live `POST /markdown` linked 500 of 600,
+    // 1 200, 3 000 and 6 000 references to `cli/cli` issue 1 on 2026-12-01, and the first
+    // 10 000 mentions, the bound that `docs/fidelity.md` records
     assert_eq!(
-        html(&answer, "mentions")
+        html(&references, "references")
+            .matches("class=\"issue-link js-issue-link\"")
+            .count(),
+        500
+    );
+    assert_eq!(
+        html(&mentions, "mentions")
             .matches("class=\"user-mention")
             .count(),
         10_000

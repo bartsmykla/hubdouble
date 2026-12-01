@@ -442,6 +442,22 @@ fn a_text_with_more_table_cells_than_the_bound_is_rendered_without_tables() {
 }
 
 #[test]
+fn a_raw_tag_over_several_lines_of_a_block_is_one_tag() {
+    // Given an image and a link whose tags run over lines inside block elements, whose live
+    // answer of 2026-12-01 is below
+    let text = "<p align=\"center\">\n  <img\n    src=\"a.png\"\n    width=\"100\">\n</p>\n\n<div>\n  <a\n    href=\"/x\">link</a>\n</div>";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then each tag is read whole
+    assert_eq!(
+        html,
+        "<p align=\"center\">\n  <a target=\"_blank\" rel=\"noopener noreferrer\" href=\"a.png\"><img src=\"a.png\" width=\"100\" style=\"max-width: 100%;\"></a>\n</p>\n<div>\n  <a href=\"/x\">link</a>\n</div>\n"
+    );
+}
+
+#[test]
 fn images_link_to_themselves() {
     // Given live samples of an image with a relative address, one on GitHub's own host and
     // one with a data address

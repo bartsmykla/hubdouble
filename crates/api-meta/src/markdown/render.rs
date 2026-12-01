@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use pulldown_cmark::{
-    Alignment, BlockQuoteKind, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd,
+    Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd,
 };
 
 use super::html::{self, Raw};
@@ -176,31 +176,38 @@ struct Merged<'a, I: Iterator<Item = Event<'a>>> {
     held: Option<Event<'a>>,
 }
 
+impl<'a, I: Iterator<Item = Event<'a>>> Merged<'a, I> {
+    /// `first` and the events of its kind that follow it, as one: text, or with `html` the
+    /// lines of an HTML block, which the parser gives one by one.
+    fn run(&mut self, first: CowStr<'a>, html: bool) -> CowStr<'a> {
+        let mut run: Option<String> = None;
+        loop {
+            let more = match self.events.next() {
+                Some(Event::Text(more)) if !html => more,
+                Some(Event::Html(more)) if html => more,
+                other => {
+                    self.held = other;
+                    break;
+                }
+            };
+            let run = run.get_or_insert_with(|| {
+                let mut run = String::with_capacity(2 * (first.len() + more.len()));
+                run.push_str(&first);
+                run
+            });
+            run.push_str(&more);
+        }
+        run.map_or(first, Into::into)
+    }
+}
+
 impl<'a, I: Iterator<Item = Event<'a>>> Iterator for Merged<'a, I> {
     type Item = Event<'a>;
 
     fn next(&mut self) -> Option<Event<'a>> {
         match self.held.take().or_else(|| self.events.next())? {
-            Event::Text(first) => {
-                let mut run: Option<String> = None;
-                loop {
-                    match self.events.next() {
-                        Some(Event::Text(more)) => {
-                            let run = run.get_or_insert_with(|| {
-                                let mut run = String::with_capacity(2 * (first.len() + more.len()));
-                                run.push_str(&first);
-                                run
-                            });
-                            run.push_str(&more);
-                        }
-                        other => {
-                            self.held = other;
-                            break;
-                        }
-                    }
-                }
-                Some(Event::Text(run.map_or(first, Into::into)))
-            }
+            Event::Text(first) => Some(Event::Text(self.run(first, false))),
+            Event::Html(first) => Some(Event::Html(self.run(first, true))),
             Event::TaskListMarker(done) => {
                 self.held = self.events.next();
                 if matches!(
