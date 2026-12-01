@@ -7,7 +7,7 @@ use hubdouble_admin::{
 };
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, App, Installation, RepositorySelection, Timestamp,
-    Token, TokenKind, Webhook,
+    Token, Webhook,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::Params;
@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::{events, installations};
+use crate::{authorizations, events, installations};
 
 pub(crate) fn register(admin: &mut Admin) {
     admin.route(Method::PATCH, "/app/{slug}", patch(update_app));
@@ -359,15 +359,13 @@ fn revoke_authorization(tx: &mut TxMut<'_>, params: &Params) -> Result<(), ApiEr
         .filter(|a| a.kind == AccountKind::User)
         .ok_or_else(ApiError::not_found)?
         .clone();
-    revoke_tokens(tx, |token| {
-        token.app_id == Some(app_id)
-            && token.user_id == Some(account.id)
-            && matches!(token.kind, TokenKind::User | TokenKind::Refresh)
-    })?;
-    events::authorization_revoked(tx, app_id, &account)
+    authorizations::revoke(tx, app_id, &account)
 }
 
-fn revoke_tokens(tx: &mut TxMut<'_>, matches: impl Fn(&Token) -> bool) -> Result<(), ApiError> {
+pub(crate) fn revoke_tokens(
+    tx: &mut TxMut<'_>,
+    matches: impl Fn(&Token) -> bool,
+) -> Result<(), ApiError> {
     let tokens: Vec<_> = tx
         .table::<Tokens>()
         .iter()

@@ -1,4 +1,5 @@
 mod admin;
+mod authorizations;
 mod deliveries;
 mod events;
 mod graphql;
@@ -27,6 +28,7 @@ pub fn register(r: &mut Registrar<'_>) {
         .handle("apps/get-by-slug", Requirement::public(), by_slug);
     installations::register(r.rest);
     user_installations::register(r.rest);
+    authorizations::register(r.rest);
     deliveries::register(r.rest);
     graphql::register(r.gql);
     admin::register(r.admin);

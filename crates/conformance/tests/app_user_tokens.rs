@@ -1,0 +1,582 @@
+use std::collections::BTreeMap;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use http::header::AUTHORIZATION;
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use hubdouble_model::{Clock, Token, TokenKind};
+use hubdouble_store::Tokens;
+use hubdouble_testkit::{Answer, Builder, GoGithub, TestServer, fixture, validate};
+use serde_json::{Value, json};
+
+const CLIENT_ID: &str = "Iv23lifixtureclient0";
+const CLIENT_SECRET: &str = "fixture-client-secret";
+const OTHER_CLIENT_ID: &str = "Iv23liotherclient000";
+const OTHER_CLIENT_SECRET: &str = "other-client-secret";
+const OTHER_APP_ID: i64 = 4002;
+const SSO_INSTALLATION_ID: i64 = 5002;
+const ALICE_ACCESS: &str = "ghu_a11ce000000000000000000000000000000";
+const ALICE_SECOND: &str = "ghu_a11ce000000000000000000000000000002";
+const ALICE_REFRESH: &str = "ghr_a11ce000000000000000000000000000000";
+const BOB_ACCESS: &str = "ghu_b0b00000000000000000000000000000000";
+const CAROL_ACCESS: &str = "ghu_ca401000000000000000000000000000000";
+const OTHER_APP_ACCESS: &str = "ghu_07he4000000000000000000000000000000";
+const USER_TOKEN_SECONDS: i64 = 8 * 3600;
+
+fn setup() -> Builder {
+    let mut seed = fixture::seed();
+    for entry in &mut seed {
+        if entry["kind"] == "app" {
+            entry["client_id"] = json!(CLIENT_ID);
+            entry["client_secret"] = json!(CLIENT_SECRET);
+        }
+    }
+    let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for entry in seed {
+        builder = builder.entry(entry);
+    }
+    builder
+        .entry(json!({
+            "kind": "app", "id": OTHER_APP_ID, "slug": "other-app", "owner": fixture::ALICE,
+            "client_id": OTHER_CLIENT_ID, "client_secret": OTHER_CLIENT_SECRET,
+            "public_key": fixture::APP_PUBLIC_KEY
+        }))
+        .entry(json!({
+            "kind": "installation", "id": SSO_INSTALLATION_ID, "app": fixture::APP_SLUG,
+            "account": fixture::SSO_ORG, "suspended": true
+        }))
+}
+
+fn insert(server: &TestServer, value: &str, kind: TokenKind, app_id: i64, user_id: i64) {
+    let now = server.clock.now();
+    let seconds = if kind == TokenKind::User {
+        USER_TOKEN_SECONDS
+    } else {
+        184 * 86_400
+    };
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: value.to_owned(),
+                kind,
+                app_id: Some(app_id),
+                installation_id: None,
+                user_id: Some(user_id),
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: Some(now.plus_seconds(seconds)),
+                revoked: false,
+                owner_seeded: false,
+                created_at: now,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("add the token {value}: {e:?}"));
+}
+
+async fn started() -> TestServer {
+    let server = setup().start().await;
+    for (value, kind, app, user) in [
+        (
+            ALICE_ACCESS,
+            TokenKind::User,
+            fixture::APP_ID,
+            fixture::ALICE_ID,
+        ),
+        (
+            ALICE_SECOND,
+            TokenKind::User,
+            fixture::APP_ID,
+            fixture::ALICE_ID,
+        ),
+        (
+            ALICE_REFRESH,
+            TokenKind::Refresh,
+            fixture::APP_ID,
+            fixture::ALICE_ID,
+        ),
+        (
+            BOB_ACCESS,
+            TokenKind::User,
+            fixture::APP_ID,
+            fixture::BOB_ID,
+        ),
+        (
+            CAROL_ACCESS,
+            TokenKind::User,
+            fixture::APP_ID,
+            fixture::CAROL_ID,
+        ),
+        (
+            OTHER_APP_ACCESS,
+            TokenKind::User,
+            OTHER_APP_ID,
+            fixture::ALICE_ID,
+        ),
+    ] {
+        insert(&server, value, kind, app, user);
+    }
+    server
+}
+
+fn basic(id: &str, secret: &str) -> HeaderMap {
+    let value = format!("Basic {}", STANDARD.encode(format!("{id}:{secret}")));
+    let mut headers = HeaderMap::new();
+    let value = HeaderValue::from_str(&value).unwrap_or_else(|e| panic!("encode {id}: {e}"));
+    headers.insert(AUTHORIZATION, value);
+    headers
+}
+
+async fn send(
+    server: &TestServer,
+    method: Method,
+    path: &str,
+    body: &Value,
+    headers: HeaderMap,
+) -> Answer {
+    let mut bytes = serde_json::to_vec(body).unwrap_or_else(|e| panic!("encode the body: {e}"));
+    bytes.push(b'\n');
+    GoGithub::new(server)
+        .call_json_headers(method, path, bytes, headers)
+        .await
+}
+
+async fn as_app(server: &TestServer, method: Method, suffix: &str, body: &Value) -> Answer {
+    let path = format!("applications/{CLIENT_ID}/{suffix}");
+    send(server, method, &path, body, basic(CLIENT_ID, CLIENT_SECRET)).await
+}
+
+async fn check(server: &TestServer, token: &str) -> Answer {
+    as_app(
+        server,
+        Method::POST,
+        "token",
+        &json!({"access_token": token}),
+    )
+    .await
+}
+
+fn ok(answer: &Answer) -> Value {
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    answer.json()
+}
+
+async fn bearer_status(server: &TestServer, token: &str) -> StatusCode {
+    GoGithub::new(server)
+        .with_token(token)
+        .get("user/installations")
+        .await
+        .status
+}
+
+const ROUTES: [(Method, &str); 5] = [
+    (Method::POST, "token"),
+    (Method::PATCH, "token"),
+    (Method::DELETE, "token"),
+    (Method::DELETE, "grant"),
+    (Method::POST, "token/scoped"),
+];
+
+#[tokio::test]
+async fn an_app_checks_a_user_token_with_its_client_credentials() {
+    // Given a user access token that the App holds for alice
+    let server = started().await;
+
+    // When the App checks it with its client ID and secret as Basic credentials
+    let authorization = ok(&check(&server, ALICE_ACCESS).await);
+
+    // Then the answer names the token, the App and the user, without scopes or an installation
+    assert_eq!(authorization["token"], ALICE_ACCESS);
+    assert_eq!(authorization["token_last_eight"], "00000000");
+    assert_eq!(
+        authorization["hashed_token"].as_str().map(str::len),
+        Some(64)
+    );
+    assert_eq!(authorization["scopes"], json!([]));
+    assert_eq!(authorization["app"]["client_id"], CLIENT_ID);
+    assert_eq!(authorization["app"]["name"], "Fixture App");
+    assert_eq!(authorization["user"]["login"], fixture::ALICE);
+    assert_eq!(authorization["installation"], Value::Null);
+    assert_eq!(authorization["created_at"], "2026-01-01T00:00:00Z");
+    assert_eq!(authorization["expires_at"], "2026-01-01T08:00:00Z");
+
+    // When the token is not a valid user access token of the App: an unknown value, a refresh
+    // token, a classic token, and a token of another App
+    for token in [
+        "ghu_unknown",
+        ALICE_REFRESH,
+        fixture::ALICE_TOKEN,
+        OTHER_APP_ACCESS,
+    ] {
+        let answer = check(&server, token).await;
+
+        // Then GitHub answers 404, as its docs say for an invalid token
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{token}");
+    }
+
+    // When the token has expired
+    server.clock.advance(USER_TOKEN_SECONDS);
+
+    // Then it is invalid too
+    assert_eq!(
+        check(&server, ALICE_ACCESS).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn the_token_routes_need_the_client_credentials_of_the_named_app_and_a_token() {
+    // Given two Apps, each with its client ID and secret
+    let server = started().await;
+    let body = json!({"access_token": ALICE_ACCESS, "target": fixture::ORG});
+
+    for (method, suffix) in ROUTES {
+        let path = format!("applications/{CLIENT_ID}/{suffix}");
+
+        // When the request has no credentials, a bearer token, or a wrong secret
+        let mut bearer = HeaderMap::new();
+        bearer.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", fixture::ALICE_TOKEN)).unwrap(),
+        );
+        for headers in [
+            HeaderMap::new(),
+            bearer,
+            basic(CLIENT_ID, "wrong"),
+            basic("Iv23liunknown", CLIENT_SECRET),
+        ] {
+            let answer = send(&server, method.clone(), &path, &body, headers).await;
+
+            // Then the caller is not authenticated
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{method} {suffix}");
+        }
+
+        // When another App names this App's client ID with its own credentials
+        let headers = basic(OTHER_CLIENT_ID, OTHER_CLIENT_SECRET);
+        let answer = send(&server, method.clone(), &path, &body, headers).await;
+
+        // Then there is nothing to find
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{method} {suffix}");
+
+        // When the body has no token
+        let answer = as_app(&server, method.clone(), suffix, &json!({})).await;
+
+        // Then the body is invalid
+        assert_eq!(
+            answer.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{method} {suffix}"
+        );
+    }
+
+    // Then no refused request changed the token
+    assert_eq!(check(&server, ALICE_ACCESS).await.status, StatusCode::OK);
+    assert_eq!(server.deliveries_in_queue_order().await.len(), 0);
+}
+
+#[tokio::test]
+async fn resetting_a_token_replaces_it_and_deleting_a_token_revokes_only_it() {
+    // Given two user access tokens that the App holds for alice
+    let server = started().await;
+
+    // When the App resets the first
+    let answer = as_app(
+        &server,
+        Method::PATCH,
+        "token",
+        &json!({"access_token": ALICE_ACCESS}),
+    )
+    .await;
+
+    // Then a new token of the same user takes its place at once
+    let authorization = ok(&answer);
+    let fresh = authorization["token"].as_str().unwrap().to_owned();
+    assert_ne!(fresh, ALICE_ACCESS);
+    assert!(fresh.starts_with("ghu_"), "{fresh}");
+    assert_eq!(authorization["user"]["login"], fixture::ALICE);
+    assert_eq!(authorization["expires_at"], "2026-01-01T08:00:00Z");
+    assert_eq!(
+        check(&server, ALICE_ACCESS).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        bearer_status(&server, ALICE_ACCESS).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(ok(&check(&server, &fresh).await)["token"], fresh);
+    assert_eq!(bearer_status(&server, &fresh).await, StatusCode::OK);
+
+    // When the App resets the old value again
+    let again = as_app(
+        &server,
+        Method::PATCH,
+        "token",
+        &json!({"access_token": ALICE_ACCESS}),
+    )
+    .await;
+
+    // Then it is an invalid token
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+
+    // When the App deletes the new token
+    let answer = as_app(
+        &server,
+        Method::DELETE,
+        "token",
+        &json!({"access_token": fresh}),
+    )
+    .await;
+
+    // Then that token is gone, alice's other token stays, and no event is sent
+    assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    assert_eq!(check(&server, &fresh).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        bearer_status(&server, &fresh).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(check(&server, ALICE_SECOND).await.status, StatusCode::OK);
+    assert_eq!(server.deliveries_in_queue_order().await.len(), 0);
+
+    // When the App deletes it again
+    let again = as_app(
+        &server,
+        Method::DELETE,
+        "token",
+        &json!({"access_token": fresh}),
+    )
+    .await;
+
+    // Then it is an invalid token
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn deleting_an_authorization_revokes_every_token_of_the_user_and_tells_the_app() {
+    // Given two access tokens and a refresh token that the App holds for alice, and one for bob
+    let server = started().await;
+
+    // When the App deletes the grant of the owner of one of alice's tokens
+    let answer = as_app(
+        &server,
+        Method::DELETE,
+        "grant",
+        &json!({"access_token": ALICE_ACCESS}),
+    )
+    .await;
+
+    // Then the App gets the authorization event in alice's name
+    assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    let deliveries = server.deliveries_in_queue_order().await;
+    let [delivery] = &deliveries[..] else {
+        panic!("expected one delivery, got {deliveries:?}");
+    };
+    assert_eq!(
+        delivery.header("X-GitHub-Event"),
+        "github_app_authorization"
+    );
+    assert!(delivery.signed_with(fixture::WEBHOOK_SECRET));
+    let payload = delivery.json();
+    assert_eq!(payload["action"], "revoked");
+    assert_eq!(payload["sender"]["login"], fixture::ALICE);
+    validate::webhook_payload("github_app_authorization", Some("revoked"), &payload)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+
+    // Then every token of alice for the App is revoked, the refresh token included
+    for token in [ALICE_ACCESS, ALICE_SECOND] {
+        assert_eq!(
+            check(&server, token).await.status,
+            StatusCode::NOT_FOUND,
+            "{token}"
+        );
+        assert_eq!(
+            bearer_status(&server, token).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let revoked = server
+        .server
+        .services()
+        .store
+        .view(|tx| {
+            Ok(tx
+                .table::<Tokens>()
+                .by_value(ALICE_REFRESH)
+                .map(|t| t.revoked))
+        })
+        .unwrap();
+    assert_eq!(revoked, Some(true));
+
+    // Then bob's token, and alice's token of another App, stay
+    assert_eq!(check(&server, BOB_ACCESS).await.status, StatusCode::OK);
+    assert_eq!(
+        bearer_status(&server, OTHER_APP_ACCESS).await,
+        StatusCode::OK
+    );
+
+    // When the App deletes the grant again with the revoked token
+    let again = as_app(
+        &server,
+        Method::DELETE,
+        "grant",
+        &json!({"access_token": ALICE_ACCESS}),
+    )
+    .await;
+
+    // Then it is an invalid token, and no second event is sent
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+    assert_eq!(server.deliveries_in_queue_order().await.len(), 0);
+}
+
+async fn scope(server: &TestServer, body: &Value) -> Answer {
+    as_app(server, Method::POST, "token/scoped", body).await
+}
+
+#[tokio::test]
+async fn a_scoped_token_reaches_one_installation_its_repositories_and_permissions() {
+    // Given alice's user access token, which reaches the installation on acme, and an issue
+    let server = started().await;
+    let whole = GoGithub::new(&server).with_token(ALICE_ACCESS);
+    let listed = format!(
+        "user/installations/{}/repositories",
+        fixture::INSTALLATION_ID
+    );
+    assert_eq!(ok(&whole.get("user/installations").await)["total_count"], 2);
+
+    // When the App scopes it to acme, the public repository and read access to issues
+    let answer = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+                "repositories": [fixture::PUBLIC_REPO], "permissions": {"issues": "read"}}),
+    )
+    .await;
+
+    // Then the answer holds a new token with the scope as its installation
+    let authorization = ok(&answer);
+    let scoped = authorization["token"].as_str().unwrap().to_owned();
+    assert_ne!(scoped, ALICE_ACCESS);
+    assert!(scoped.starts_with("ghu_"), "{scoped}");
+    assert_eq!(authorization["user"]["login"], fixture::ALICE);
+    let installation = &authorization["installation"];
+    assert_eq!(
+        installation["permissions"],
+        json!({"issues": "read", "metadata": "read"})
+    );
+    assert_eq!(installation["repository_selection"], "selected");
+    assert_eq!(installation["account"]["login"], fixture::ORG);
+    assert_eq!(installation["single_file_name"], Value::Null);
+    assert_eq!(
+        ok(&check(&server, &scoped).await)["installation"],
+        *installation
+    );
+
+    // Then the scoped token sees only that installation and that repository
+    let narrow = GoGithub::new(&server).with_token(&scoped);
+    let installations = ok(&narrow.get("user/installations").await);
+    assert_eq!(installations["total_count"], 1);
+    assert_eq!(
+        installations["installations"][0]["id"],
+        fixture::INSTALLATION_ID
+    );
+    let repositories = ok(&narrow.get(&listed).await);
+    assert_eq!(repositories["total_count"], 1);
+    assert_eq!(repositories["repository_selection"], "selected");
+    assert_eq!(repositories["repositories"][0]["full_name"], "acme/public");
+
+    // Then it holds the permission it was given, and no more: the installation may write
+    // issues, the scoped token only reads them
+    let issue = json!({"title": "scoped"});
+    let refused = narrow.post("repos/acme/public/issues", &issue).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        refused.header("x-accepted-github-permissions"),
+        "issues=write"
+    );
+    assert_eq!(
+        narrow.get("repos/acme/public/issues").await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        whole.post("repos/acme/public/issues", &issue).await.status,
+        StatusCode::CREATED
+    );
+
+    // Then the first token still works, as the scoped one is a new token
+    assert_eq!(check(&server, ALICE_ACCESS).await.status, StatusCode::OK);
+
+    // When the App scopes by the ID of the account, with repository IDs
+    let by_id = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target_id": fixture::ORG_ID,
+                "repository_ids": [fixture::PUBLIC_REPO_ID]}),
+    )
+    .await;
+
+    // Then the token keeps the permissions of the installation
+    let installation = &ok(&by_id)["installation"];
+    assert_eq!(installation["account"]["id"], fixture::ORG_ID);
+    assert_eq!(installation["permissions"]["issues"], "write");
+    assert_eq!(installation["repository_selection"], "selected");
+}
+
+#[tokio::test]
+async fn a_scope_outside_what_the_token_and_the_installation_hold_is_refused() {
+    // Given user access tokens of alice, an owner of acme, and of carol, who holds no role on
+    // a repository of the installation on acme
+    let server = started().await;
+    let scoped_once = ok(&scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG}),
+    )
+    .await)["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // When the body does not describe a scope the installation can give
+    for body in [
+        json!({"access_token": ALICE_ACCESS}),
+        json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+               "permissions": {"contents": "write"}}),
+        json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+               "repositories": [fixture::PRIVATE_REPO]}),
+        json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+               "repositories": [fixture::PUBLIC_REPO],
+               "repository_ids": [fixture::PUBLIC_REPO_ID]}),
+        json!({"access_token": scoped_once, "target": fixture::ORG}),
+    ] {
+        let answer = scope(&server, &body).await;
+
+        // Then it is invalid
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    // When the target has no installation of the App that the user reaches: an unknown account,
+    // an account without the App, and an installation where carol holds no role
+    for body in [
+        json!({"access_token": ALICE_ACCESS, "target": "absent"}),
+        json!({"access_token": ALICE_ACCESS, "target_id": 999_999}),
+        json!({"access_token": ALICE_ACCESS, "target": fixture::BOB}),
+        json!({"access_token": CAROL_ACCESS, "target": fixture::ORG}),
+        json!({"access_token": "ghu_unknown", "target": fixture::ORG}),
+    ] {
+        let answer = scope(&server, &body).await;
+
+        // Then there is nothing to find
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    // When the installation of the target is suspended
+    let answer = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::SSO_ORG}),
+    )
+    .await;
+
+    // Then GitHub refuses it
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+}

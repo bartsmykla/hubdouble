@@ -132,6 +132,24 @@ impl Registry {
         }
     }
 
+    /// [`Registry::handle`] for an operation whose credential is not a GitHub token, such as the
+    /// client ID and secret that `/applications/{client_id}/token` takes as Basic authentication.
+    /// The handler checks the `Authorization` header itself and runs as `Actor::Anonymous`.
+    ///
+    /// # Panics
+    ///
+    /// As [`Registry::handle`].
+    pub fn handle_authenticating(&mut self, operation_id: &str, req: Requirement, h: Handler) {
+        self.handle(operation_id, req, h);
+        if let Some(entry) = self
+            .by_id
+            .get(operation_id)
+            .and_then(|&i| self.handlers[i].as_mut())
+        {
+            entry.authenticates = true;
+        }
+    }
+
     /// [`Registry::extra`] for a `GET` that GitHub answers with a state change, such as
     /// `/orgs/{org}/sso`, which records SSO and redirects.
     ///
