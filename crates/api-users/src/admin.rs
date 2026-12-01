@@ -3,8 +3,10 @@ use std::sync::Arc;
 use http::{Method, StatusCode};
 use hubdouble_admin::{Admin, AdminRequest, AdminResponse, SeedCtx, error_response, read_json};
 use hubdouble_model::{ApiError, Timestamp};
+use hubdouble_store::Accounts;
 use serde::Deserialize;
 
+use crate::blocks;
 use crate::emails::{self, Seeded};
 use crate::gpg;
 use crate::keys::{self, Use};
@@ -18,6 +20,7 @@ pub(crate) fn register(admin: &mut Admin) {
         key_kind(ctx, v, Use::Signing)
     });
     admin.kind("user_gpg_key", gpg_key_kind);
+    admin.kind("user_block", block_kind);
     admin.route(
         Method::POST,
         "/oauth/device/{user_code}",
@@ -122,6 +125,27 @@ fn gpg_key_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(), ApiEr
     };
     gpg::add(&mut ctx.tx, user, added, true, now)?;
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlockSeed {
+    user: String,
+    blocked: String,
+}
+
+fn block_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(), ApiError> {
+    let s: BlockSeed =
+        serde_json::from_value(v).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let user = state::person(&ctx.tx, &s.user)?.id;
+    let blocked = ctx
+        .tx
+        .table::<Accounts>()
+        .by_login(&s.blocked)
+        .ok_or_else(|| ApiError::unprocessable(format!("no account {}", s.blocked)))?
+        .id;
+    let now = ctx.clock.now();
+    blocks::add(&mut ctx.tx, user, blocked, now)
 }
 
 #[derive(Deserialize)]

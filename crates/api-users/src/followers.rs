@@ -6,6 +6,7 @@ use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Table, Tx, TxMut};
 
+use crate::blocks;
 use crate::users::{builtin, me};
 
 const READ: Requirement = Requirement {
@@ -216,7 +217,7 @@ fn i_follow(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn follow(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let follower = me(ctx)?.id;
     let target = named(ctx.tx(), ctx.param("username")?)?.id;
-    if target == follower {
+    if target == follower || blocks::blocks(ctx.tx(), target, follower) {
         return Err(refused());
     }
     let now = ctx.now();
