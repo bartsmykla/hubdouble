@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use http::Method;
 use hubdouble_model::{Timestamp, Token, TokenKind};
-use hubdouble_store::Tokens;
+use hubdouble_store::{Accounts, Tokens};
 use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 
@@ -425,6 +425,137 @@ async fn the_older_of_two_untouched_users_with_one_email_holds_it_whoever_writes
 }
 
 #[tokio::test]
+async fn a_user_created_with_an_unverified_email_shows_no_public_address() {
+    // Given finn is created with an email that GitHub has not verified
+    let server = start().await;
+    let created = server
+        .admin(
+            Method::POST,
+            "user",
+            Some(&json!({"login": "finn", "email": "finn@example.com",
+                         "verified_email": false, "tokens": [{"token": "ghp_finn"}]})),
+        )
+        .await;
+    assert_eq!(created.status.as_u16(), 201, "{:?}", created.body);
+    let finn = GoGithub::new(&server).with_token("ghp_finn");
+    let unverified = json!([{"email": "finn@example.com", "primary": true, "verified": false,
+                             "visibility": null}]);
+
+    // When the profile and the lists are read, before and after he adds an address
+    let profile = body(&alice(&server).get("users/finn").await, 200, "profile");
+    let list = body(&finn.get("user/emails").await, 200, "list");
+    let public = body(&finn.get("user/public_emails").await, 200, "public");
+    finn.post("user/emails", &json!({"emails": ["finn@work.example"]}))
+        .await;
+    let later = body(&alice(&server).get("users/finn").await, 200, "profile");
+    let later_public = body(&finn.get("user/public_emails").await, 200, "public");
+
+    // Then he holds the address as an unverified primary one, and nothing shows it
+    assert_eq!(profile["email"], Value::Null);
+    assert_eq!(list, unverified);
+    assert_eq!(public, json!([]));
+    assert_eq!(later["email"], Value::Null);
+    assert_eq!(later_public, json!([]));
+}
+
+#[tokio::test]
+async fn an_address_that_loses_its_verification_leaves_the_profile() {
+    // Given alice shows a verified second address on her profile
+    let server = start().await;
+    let alice = alice(&server);
+    let seed = |verified: bool| {
+        let server = &server;
+        async move {
+            let answer = server
+                .admin(
+                    Method::POST,
+                    "user_email",
+                    Some(&json!({"user": "alice", "email": "alice@work.example",
+                                 "verified": verified})),
+                )
+                .await;
+            assert_eq!(answer.status.as_u16(), 201, "{:?}", answer.body);
+        }
+    };
+    seed(true).await;
+    let shown = alice
+        .call_json(
+            Method::PATCH,
+            "user",
+            &json!({"email": "alice@work.example"}),
+        )
+        .await;
+    assert_eq!(body(&shown, 200, "shown")["email"], "alice@work.example");
+
+    // When the admin API marks that address unverified
+    seed(false).await;
+
+    // Then the profile and the public list show no address
+    let profile = body(&bob(&server).get("users/alice").await, 200, "profile");
+    assert_eq!(profile["email"], Value::Null);
+    assert_eq!(
+        body(&alice.get("user/public_emails").await, 200, "public"),
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn the_profile_email_leaves_the_address_that_names_the_account_as_it_was() {
+    // Given alice, whose account email attributes her commits
+    let server = start().await;
+    let alice = alice(&server);
+    let account_email = || {
+        server
+            .server
+            .services()
+            .store
+            .view(|tx| {
+                Ok(tx
+                    .table::<Accounts>()
+                    .get(fixture::ALICE_ID)
+                    .and_then(|a| a.email.clone()))
+            })
+            .unwrap_or_else(|error| panic!("{error}"))
+    };
+
+    // When she hides her primary address and clears her profile email
+    let hidden = alice
+        .call_json(
+            Method::PATCH,
+            "user/email/visibility",
+            &json!({"visibility": "private"}),
+        )
+        .await;
+    let cleared = alice
+        .call_json(Method::PATCH, "user", &json!({"email": ""}))
+        .await;
+
+    // Then the profile shows none, and the account keeps the address
+    assert_eq!(hidden.status.as_u16(), 200);
+    assert_eq!(body(&cleared, 200, "cleared")["email"], Value::Null);
+    assert_eq!(account_email().as_deref(), Some("alice@example.com"));
+}
+
+#[tokio::test]
+async fn an_address_outside_ascii_is_refused_so_that_case_has_one_spelling() {
+    // Given alice
+    let server = start().await;
+    let alice = alice(&server);
+
+    // When she adds addresses whose capitals and small letters fold in more than one way
+    let capitals = alice
+        .post("user/emails", &json!({"emails": ["ΑΣ@example.com"]}))
+        .await;
+    let small = alice
+        .post("user/emails", &json!({"emails": ["alice@exämple.com"]}))
+        .await;
+
+    // Then both are refused, as the description's email format takes neither
+    assert_eq!(capitals.status.as_u16(), 422);
+    assert_eq!(small.status.as_u16(), 422);
+}
+
+#[tokio::test]
 async fn an_unverified_primary_email_is_not_shown_on_the_profile() {
     // Given bob's primary address, which GitHub has not verified
     let server = start().await;
@@ -795,6 +926,13 @@ async fn an_email_that_is_malformed_taken_or_missing_is_refused_with_422() {
         .post("user/emails", &json!({"emails": ["alice@example?.com"]}))
         .await;
     assert_eq!(bad_domain.status.as_u16(), 422);
+    for local in ["a..b", ".ab", "ab.", "a,b", "a<b"] {
+        let address = format!("{local}@example.com");
+        let bad_local = alice
+            .post("user/emails", &json!({"emails": [address]}))
+            .await;
+        assert_eq!(bad_local.status.as_u16(), 422, "{local}");
+    }
     let taken = alice
         .post(
             "user/emails",
@@ -1186,6 +1324,20 @@ async fn the_user_list_pages_every_account_by_id_with_since() {
     assert_eq!(body(&beyond, 200, "beyond"), json!([]));
     assert!(!past.header("link").contains("rel=\"next\""));
     assert!(past.header("link").contains("rel=\"first\""));
+
+    // When since starts with a number, is longer than any integer, or is no number
+    let path = format!("users?since={}oops&per_page=1", fixture::ALICE_ID);
+    let prefixed = anonymous.get(&path).await;
+    let huge = anonymous
+        .get("users?since=99999999999999999999999999999999999999999999999999")
+        .await;
+    let word = anonymous.get("users?since=oops&per_page=1").await;
+
+    // Then the leading number counts, as live `gh api 'users?since=23oops&per_page=1'` lists
+    // the account after 23 (2026-12-01), and no number starts the list
+    assert_eq!(logins(&body(&prefixed, 200, "prefixed")), ["bob"]);
+    assert_eq!(body(&huge, 200, "huge"), json!([]));
+    assert_eq!(logins(&body(&word, 200, "word")), ["alice"]);
 }
 
 #[tokio::test]

@@ -4,7 +4,9 @@ use std::sync::Arc;
 use http::header::LINK;
 use hubdouble_api_checks::actions;
 use hubdouble_auth::Actor;
-use hubdouble_model::{Account, ApiError, Grant, Requirement, Scope, Timestamp, Visibility};
+use hubdouble_model::{
+    Account, AccountKind, ApiError, Grant, Requirement, Scope, Timestamp, Visibility,
+};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Entity, Repos, Rows, Tx};
@@ -40,6 +42,7 @@ pub(crate) struct Profile {
     pub(crate) user_id: i64,
     pub(crate) hireable: Option<bool>,
     pub(crate) holds_addresses: bool,
+    pub(crate) email: Option<String>,
 }
 
 impl Profile {
@@ -48,7 +51,16 @@ impl Profile {
             user_id,
             hireable: None,
             holds_addresses: false,
+            email: None,
         }
+    }
+}
+
+pub(crate) fn profile_email(tx: &Tx, a: &Account) -> Option<String> {
+    match tx.table::<Profiles>().get(a.id) {
+        Some(profile) if profile.holds_addresses => profile.email.clone(),
+        _ if a.kind == AccountKind::User && !a.verified_email => None,
+        _ => a.email.clone(),
     }
 }
 
@@ -121,7 +133,7 @@ pub(crate) fn render(tx: &Tx, urls: &Urls, a: &Account, own: bool) -> User {
         company: a.company.clone(),
         blog: a.blog.clone(),
         location: a.location.clone(),
-        email: a.email.clone(),
+        email: profile_email(tx, a),
         hireable: tx.table::<Profiles>().get(a.id).and_then(|p| p.hireable),
         bio: a.bio.clone(),
         twitter_username: a.twitter_username.clone(),
@@ -230,14 +242,15 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let mut account = (*user).clone();
     if let Sent::Value(email) = body.email {
         emails::adopt(tx, &user)?;
-        match email.filter(|e| !e.is_empty()) {
-            None => account.email = None,
-            Some(email) => {
-                if let Some(shown) = emails::shown_on_profile(tx, user.id, &email) {
-                    account.email = Some(shown);
-                }
-            }
-        }
+        let current = profile(tx, user.id);
+        let shown = match email.filter(|e| !e.is_empty()) {
+            None => None,
+            Some(email) => emails::shown_on_profile(tx, user.id, &email).or(current.email.clone()),
+        };
+        tx.table_mut::<Profiles>().replace(Profile {
+            email: shown,
+            ..current
+        })?;
     }
     set(&mut account.name, body.name);
     set(&mut account.twitter_username, body.twitter_username);
@@ -260,11 +273,7 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let since = ctx
-        .query()
-        .get("since")
-        .and_then(|s| s.trim().parse::<i128>().ok())
-        .map_or(0, |n| i64::try_from(n.max(0)).unwrap_or(i64::MAX));
+    let since = ctx.query().get("since").map_or(0, leading_integer);
     let per_page = ctx.per_page();
     let tx = ctx.tx();
     let mut rows: Vec<Arc<Account>> = since
@@ -290,6 +299,23 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     let _ = write!(link, "<{api}/users{{?since}}>; rel=\"first\"");
     Reply::json(&rendered)?.header(LINK, &link)
+}
+
+fn leading_integer(text: &str) -> i64 {
+    let text = text.trim_start();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let value = digits
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0_i64, |value, digit| {
+            value
+                .saturating_mul(10)
+                .saturating_add(i64::from(digit - b'0'))
+        });
+    if negative { 0 } else { value }
 }
 
 fn builtins(tx: &Tx) -> impl Iterator<Item = Account> {

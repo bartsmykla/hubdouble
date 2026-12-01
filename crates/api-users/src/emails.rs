@@ -24,6 +24,8 @@ const WRITE: Requirement = Requirement {
     scopes: &["user"],
 };
 
+const LOCAL_MARKS: &str = "!#$%&'*+/=?^_`{|}~-";
+
 pub(crate) fn register(registry: &mut Registry) {
     registry.handle("users/list-emails-for-authenticated-user", READ, list);
     registry.handle(
@@ -58,7 +60,7 @@ impl Entity for Address {
         Some(self.user_id)
     }
     fn keys(&self) -> Vec<String> {
-        vec![self.email.to_lowercase()]
+        vec![folded(&self.email)]
     }
 }
 
@@ -72,6 +74,10 @@ struct Rendered {
     visibility: Option<&'static str>,
 }
 
+fn folded(email: &str) -> String {
+    email.chars().flat_map(char::to_lowercase).collect()
+}
+
 fn same(a: &str, b: &str) -> bool {
     a.chars()
         .flat_map(char::to_lowercase)
@@ -79,7 +85,7 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 fn render(e: &Address, profile_email: Option<&str>) -> Rendered {
-    let shown = profile_email.is_some_and(|p| same(p, &e.email));
+    let shown = e.verified && profile_email.is_some_and(|p| same(p, &e.email));
     Rendered {
         email: e.email.clone(),
         primary: e.primary,
@@ -101,7 +107,7 @@ fn holds_addresses(tx: &Tx, user_id: i64) -> bool {
 }
 
 fn implied_holder(tx: &Tx, email: &str) -> Option<i64> {
-    if tx.table::<Emails>().by_key(&email.to_lowercase()).is_some() {
+    if tx.table::<Emails>().by_key(&folded(email)).is_some() {
         return None;
     }
     tx.table::<Accounts>()
@@ -141,12 +147,15 @@ pub(crate) fn adopt(tx: &mut TxMut<'_>, account: &Account) -> Result<(), ApiErro
     if holds_addresses(tx, account.id) {
         return Ok(());
     }
-    if let Some(row) = implied(tx, account) {
+    let row = implied(tx, account);
+    let shown = row.as_ref().filter(|r| r.verified).map(|r| r.email.clone());
+    if let Some(row) = row {
         let id = tx.next_id();
         tx.table_mut::<Emails>().insert(Address { id, ..row })?;
     }
     let profile = Profile {
         holds_addresses: true,
+        email: shown,
         ..users::profile(tx, account.id)
     };
     tx.table_mut::<Profiles>().replace(profile)?;
@@ -159,9 +168,31 @@ pub(crate) fn shown_on_profile(tx: &Tx, user_id: i64, email: &str) -> Option<Str
         return None;
     }
     emails
-        .by_key(&email.trim().to_lowercase())
+        .by_key(&folded(email.trim()))
         .filter(|e| e.user_id == user_id && e.verified)
         .map(|e| e.email.clone())
+}
+
+fn show(
+    tx: &mut TxMut<'_>,
+    account: &Account,
+    email: Option<String>,
+    now: Timestamp,
+) -> Result<(), ApiError> {
+    let profile = users::profile(tx, account.id);
+    if profile.email == email {
+        return Ok(());
+    }
+    tx.table_mut::<Profiles>()
+        .replace(Profile { email, ..profile })?;
+    let current = tx.table::<Accounts>().get(account.id).cloned();
+    if let Some(current) = current {
+        tx.table_mut::<Accounts>().replace(Account {
+            updated_at: now,
+            ..(*current).clone()
+        })?;
+    }
+    Ok(())
 }
 
 fn invalid_request(detail: &str) -> ApiError {
@@ -207,40 +238,44 @@ fn named(ctx: &Ctx<'_>) -> Result<Vec<String>, ApiError> {
 }
 
 fn well_formed(email: &str) -> bool {
-    let Some((local, domain)) = email.split_once('@') else {
+    let Some((local, domain)) = email.rsplit_once('@') else {
         return false;
     };
     let label = |label: &str| {
         !label.is_empty()
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     };
-    !local.is_empty()
-        && !local.chars().any(|c| c.is_whitespace() || c.is_control())
-        && domain.split('.').count() >= 2
-        && domain.split('.').all(label)
+    let atom = |atom: &str| {
+        !atom.is_empty()
+            && atom
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || LOCAL_MARKS.contains(c))
+    };
+    local.split('.').all(atom) && domain.split('.').count() >= 2 && domain.split('.').all(label)
 }
 
 fn taken(tx: &Tx, user_id: i64, email: &str) -> bool {
-    tx.table::<Emails>().by_key(&email.to_lowercase()).is_some()
+    tx.table::<Emails>().by_key(&folded(email)).is_some()
         || implied_holder(tx, email).is_some_and(|holder| holder != user_id)
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
+    let shown = users::profile_email(ctx.tx(), &user);
     let emails = held(ctx.tx(), &user);
-    ctx.page(&emails, |e| render(e, user.email.as_deref()))
+    ctx.page(&emails, |e| render(e, shown.as_deref()))
 }
 
 fn public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
-    let shown = user.email.as_deref();
+    let shown = users::profile_email(ctx.tx(), &user);
     let emails: Vec<Arc<Address>> = held(ctx.tx(), &user)
         .into_iter()
-        .filter(|e| shown.is_some_and(|s| same(s, &e.email)))
+        .filter(|e| e.verified && shown.as_deref().is_some_and(|s| same(s, &e.email)))
         .collect();
-    ctx.page(&emails, |e| render(e, shown))
+    ctx.page(&emails, |e| render(e, shown.as_deref()))
 }
 
 fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -283,29 +318,24 @@ fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let now = ctx.now();
     let tx = ctx.tx_mut()?;
     adopt(tx, &user)?;
-    let mut shown = user.email.is_some();
+    let shown = users::profile(tx, user.id).email;
+    let mut hides = false;
     let mut doomed = Vec::with_capacity(names.len());
     for name in &names {
         let row = tx
             .table::<Emails>()
-            .by_key(&name.trim().to_lowercase())
+            .by_key(&folded(name.trim()))
             .filter(|e| e.user_id == user.id)
             .ok_or_else(ApiError::not_found)?;
         if row.primary {
             return Err(refused("invalid", &row.email));
         }
-        if user.email.as_deref().is_some_and(|s| same(s, &row.email)) {
-            shown = false;
-        }
+        hides |= shown.as_deref().is_some_and(|s| same(s, &row.email));
         doomed.push(row.id);
     }
     tx.table_mut::<Emails>().remove_all(doomed);
-    if user.email.is_some() && !shown {
-        tx.table_mut::<Accounts>().replace(Account {
-            email: None,
-            updated_at: now,
-            ..(*user).clone()
-        })?;
+    if hides {
+        show(tx, &user, None, now)?;
     }
     Ok(Reply::empty())
 }
@@ -335,9 +365,8 @@ fn set_visibility(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         private,
         ..(*primary).clone()
     };
-    publish(tx, &user, &updated, now)?;
-    let shown = (!private && updated.verified).then_some(updated.email.as_str());
-    let reply = Reply::json(&[render(&updated, shown)])?;
+    let shown = publish(tx, &user, &updated, now)?;
+    let reply = Reply::json(&[render(&updated, shown.as_deref())])?;
     tx.table_mut::<Emails>().replace(updated)?;
     Ok(reply)
 }
@@ -347,18 +376,18 @@ fn publish(
     account: &Account,
     primary: &Address,
     now: Timestamp,
-) -> Result<(), ApiError> {
-    let email = (!primary.private && primary.verified).then(|| primary.email.clone());
-    if account.email == email && account.verified_email == primary.verified {
-        return Ok(());
+) -> Result<Option<String>, ApiError> {
+    let shown = (!primary.private && primary.verified).then(|| primary.email.clone());
+    show(tx, account, shown.clone(), now)?;
+    let current = tx.table::<Accounts>().get(account.id).cloned();
+    if let Some(current) = current.filter(|a| a.verified_email != primary.verified) {
+        tx.table_mut::<Accounts>().replace(Account {
+            verified_email: primary.verified,
+            updated_at: now,
+            ..(*current).clone()
+        })?;
     }
-    tx.table_mut::<Accounts>().replace(Account {
-        email,
-        verified_email: primary.verified,
-        updated_at: now,
-        ..account.clone()
-    })?;
-    Ok(())
+    Ok(shown)
 }
 
 pub(crate) struct Seeded {
@@ -378,10 +407,7 @@ pub(crate) fn seed(
         return Err(refused("invalid", &s.email));
     }
     adopt(tx, account)?;
-    let existing = tx
-        .table::<Emails>()
-        .by_key(&s.email.to_lowercase())
-        .cloned();
+    let existing = tx.table::<Emails>().by_key(&folded(&s.email)).cloned();
     if existing.as_ref().is_some_and(|e| e.user_id != account.id)
         || existing.is_none() && taken(tx, account.id, &s.email)
     {
@@ -418,6 +444,11 @@ pub(crate) fn seed(
             })?;
         }
         publish(tx, account, &row, now)?;
+    } else if !row.verified {
+        let shown = users::profile(tx, account.id).email;
+        if shown.as_deref().is_some_and(|s| same(s, &row.email)) {
+            show(tx, account, None, now)?;
+        }
     }
     tx.table_mut::<Emails>().replace(row)?;
     Ok(())
