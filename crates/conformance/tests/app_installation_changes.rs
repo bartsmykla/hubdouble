@@ -611,15 +611,12 @@ async fn a_repository_admin_adds_and_removes_a_repository_of_an_installation() {
     assert_eq!(events(&server).await, Vec::<Value>::new());
     assert_eq!(ok(&reader.get(&listed).await)["total_count"], 1);
 
-    // When a caller may not change the installation: carol is no admin of the repository, and
-    // a user token of the App is not a classic token
-    for client in [&carol, &reader] {
-        for method in [Method::PUT, Method::DELETE] {
-            let answer = client.call(method.clone(), &private).await;
+    // When carol, who is no admin of the repository, asks for the change
+    for method in [Method::PUT, Method::DELETE] {
+        let answer = carol.call(method.clone(), &private).await;
 
-            // Then GitHub refuses the change
-            assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method}");
-        }
+        // Then GitHub refuses it
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method}");
     }
 
     // When an installation token, which no user stands behind, asks for the change
@@ -811,4 +808,71 @@ async fn narrowing_an_installation_of_all_repositories_sends_an_empty_removed_li
     assert_eq!(removed["repositories_removed"], json!([]));
     assert_eq!(removed["repositories_added"], json!([]));
     assert_eq!(removed["installation"]["repository_selection"], "all");
+}
+
+#[tokio::test]
+async fn a_user_access_token_of_the_app_changes_the_repositories_of_its_installation() {
+    // Given the installation on acme with the public repository, alice's user access token of
+    // its App, which holds the permission that GitHub names for the change, and her user
+    // access token of another App
+    let server = setup().start().await;
+    let granted = server
+        .admin(
+            Method::PATCH,
+            "app/fixture-app",
+            Some(&json!({"permissions": {
+                "contents": "write", "issues": "write", "pull_requests": "write",
+                "checks": "write", "metadata": "read", "installation_repositories": "write"
+            }})),
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
+    let alice = user_token(
+        &server,
+        ALICE_USER_TOKEN,
+        fixture::APP_ID,
+        fixture::ALICE_ID,
+    );
+    let outsider = user_token(
+        &server,
+        OTHER_APP_USER_TOKEN,
+        OTHER_APP_ID,
+        fixture::ALICE_ID,
+    );
+    let private = format!(
+        "user/installations/{}/repositories/{}",
+        fixture::INSTALLATION_ID,
+        fixture::PRIVATE_REPO_ID
+    );
+
+    // When she adds the private repository, which the installation does not hold yet
+    let added = alice.call(Method::PUT, &private).await;
+
+    // Then the change is taken as from a classic token, in her name
+    assert_eq!(added.status, StatusCode::NO_CONTENT);
+    let payload = event(&server, "installation_repositories", "added").await;
+    assert_eq!(
+        payload["repositories_added"][0]["full_name"],
+        "acme/private"
+    );
+    assert_eq!(payload["sender"]["login"], fixture::ALICE);
+
+    // When the token of the other App names the installation
+    for method in [Method::PUT, Method::DELETE] {
+        let answer = outsider.call(method.clone(), &private).await;
+
+        // Then there is no such installation for it
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{method}");
+    }
+
+    // When she removes the repository again
+    let removed = alice.call(Method::DELETE, &private).await;
+
+    // Then the installation is back to the public repository
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    let payload = event(&server, "installation_repositories", "removed").await;
+    assert_eq!(
+        payload["repositories_removed"][0]["full_name"],
+        "acme/private"
+    );
 }

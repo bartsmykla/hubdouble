@@ -30,11 +30,15 @@ const REPOSITORIES: Requirement = Requirement {
     all_of: &[],
     scopes: &[],
 };
-const CHANGE: Requirement = Requirement {
+const ADD: Requirement = Requirement {
     scope: Scope::User,
     any_of: &[Grant::write("installation_repositories")],
     all_of: &[],
+    scopes: &[],
+};
+const REMOVE: Requirement = Requirement {
     scopes: &["repo"],
+    ..ADD
 };
 
 pub(crate) fn register(registry: &mut Registry) {
@@ -46,12 +50,12 @@ pub(crate) fn register(registry: &mut Registry) {
     );
     registry.handle(
         "apps/add-repo-to-installation-for-authenticated-user",
-        CHANGE,
+        ADD,
         add,
     );
     registry.handle(
         "apps/remove-repo-from-installation-for-authenticated-user",
-        CHANGE,
+        REMOVE,
         remove,
     );
 }
@@ -176,18 +180,20 @@ fn change(ctx: &mut Ctx<'_>, add: bool, docs: &'static str) -> Result<Reply, Api
     let Actor::User { token, user } = ctx.actor() else {
         return Err(ApiError::unauthorized());
     };
-    if token.kind != TokenKind::Personal {
-        return Err(ApiError::forbidden("Resource not accessible by integration").with_docs(docs));
-    }
     let missing = || ApiError::not_found().with_docs(docs);
     let tx = ctx.tx();
     let before = tx
         .table::<Installations>()
         .get(ctx.param_i64("installation_id")?)
+        .filter(|i| app_of(token).is_none_or(|app| i.app_id == app && reaches(token, i)))
         .map(|i| Installation::clone(i))
         .ok_or_else(missing)?;
     let repo = ctx.repo()?;
-    if !can_see(tx, ctx.actor(), repo) {
+    let seen = match app_of(token) {
+        Some(_) => !repo.is_private() || repo_role(tx, user.id, repo).is_some(),
+        None => can_see(tx, ctx.actor(), repo),
+    };
+    if !seen {
         return Err(missing());
     }
     require_sso(tx, ctx.actor(), repo).map_err(|e| e.with_docs(docs))?;
