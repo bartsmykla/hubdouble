@@ -314,8 +314,8 @@ fn create(ctx: &mut Ctx<'_>, owner: &Arc<Account>) -> Result<Reply, ApiError> {
             .map_err(|_| creation_failed("name", "custom", Some("name is invalid")))?,
         _ => return Err(creation_failed("name", "missing_field", None)),
     };
-    let visibility = edit::asked_visibility(body.visibility.as_deref(), body.private)?
-        .unwrap_or(Visibility::Public);
+    let named = edit::named_visibility(body.visibility.as_deref())?;
+    let visibility = edit::asked_visibility(named, body.private).unwrap_or(Visibility::Public);
     if visibility == Visibility::Internal && owner.kind != AccountKind::Organization {
         return Err(creation_failed("visibility", "invalid", None));
     }
@@ -421,7 +421,8 @@ fn change(ctx: &mut Ctx<'_>, refresh_workflows: bool) -> Result<Reply, ApiError>
         return Err(ApiError::forbidden(ARCHIVED_REST).with_docs(UPDATE_DOCS));
     }
     let owner = crate::owner(ctx.tx(), &repo)?;
-    let asked = edit::asked_visibility(body.visibility.as_deref(), body.private)?;
+    let named = edit::named_visibility(body.visibility.as_deref())?;
+    let asked = edit::asked_visibility(named, body.private);
     if asked == Some(Visibility::Internal) && owner.kind != AccountKind::Organization {
         return Err(edit::invalid("visibility", "invalid", None));
     }
@@ -436,7 +437,7 @@ fn change(ctx: &mut Ctx<'_>, refresh_workflows: bool) -> Result<Reply, ApiError>
         default_branch: body.default_branch,
         topics: None,
         archived: body.archived,
-        visibility: body.visibility,
+        visibility: named,
         private: body.private,
         settings: body.settings,
     };

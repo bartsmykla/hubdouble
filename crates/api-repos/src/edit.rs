@@ -24,7 +24,7 @@ pub(crate) struct Edit {
     pub(crate) default_branch: Option<String>,
     pub(crate) topics: Option<Vec<String>>,
     pub(crate) archived: Option<bool>,
-    pub(crate) visibility: Option<String>,
+    pub(crate) visibility: Option<Visibility>,
     pub(crate) private: Option<bool>,
     pub(crate) settings: SettingsBody,
 }
@@ -122,33 +122,42 @@ fn new_owner(tx: &Tx, login: &str, current: i64) -> Result<Option<i64>, ApiError
     Ok((to.id != current).then_some(to.id))
 }
 
-/// The visibility that `visibility` and `private` ask for, `visibility` first.
+/// The `visibility` of a request body.
 ///
 /// # Errors
 ///
 /// `422` for a value outside `public`, `private` and `internal`.
+pub(crate) fn named_visibility(named: Option<&str>) -> Result<Option<Visibility>, ApiError> {
+    named
+        .map(|v| {
+            Visibility::from_rest(v).ok_or_else(|| {
+                ApiError::unprocessable(format!(
+                    "Invalid request.\n\nInvalid property /visibility: `{v}` is not a possible value."
+                ))
+            })
+        })
+        .transpose()
+}
+
+/// The visibility that `visibility` and `private` ask for, `visibility` first.
 pub(crate) fn asked_visibility(
-    named: Option<&str>,
+    named: Option<Visibility>,
     private: Option<bool>,
-) -> Result<Option<Visibility>, ApiError> {
-    Ok(match (named, private) {
-        (Some(v), _) => Some(Visibility::from_rest(v).ok_or_else(|| {
-            ApiError::unprocessable(format!(
-                "Invalid request.\n\nInvalid property /visibility: `{v}` is not a possible value."
-            ))
-        })?),
+) -> Option<Visibility> {
+    match (named, private) {
+        (Some(v), _) => Some(v),
         (None, Some(true)) => Some(Visibility::Private),
         (None, Some(false)) => Some(Visibility::Public),
         (None, None) => None,
-    })
+    }
 }
 
 fn visibility(
-    named: Option<&str>,
+    named: Option<Visibility>,
     private: Option<bool>,
     old: &Repo,
 ) -> Result<Option<Visibility>, ApiError> {
-    let visibility = match asked_visibility(named, private)? {
+    let visibility = match asked_visibility(named, private) {
         Some(Visibility::Private) if named.is_none() && old.is_private() => None,
         other => other,
     };
@@ -241,7 +250,7 @@ pub(crate) fn change(
     {
         return Err(invalid("name", "custom", Some(NAME_TAKEN)));
     }
-    if let Some(v) = visibility(e.visibility.as_deref(), e.private, old)? {
+    if let Some(v) = visibility(e.visibility, e.private, old)? {
         new.visibility = v;
     }
     if let Some(a) = e.archived {

@@ -218,7 +218,7 @@ fn edit_repo(
         default_branch: e.default_branch,
         topics: e.topics,
         archived: e.archived,
-        visibility: e.visibility,
+        visibility: crate::edit::named_visibility(e.visibility.as_deref())?,
         private: e.private,
         settings: SettingsBody::default(),
     };

@@ -452,11 +452,17 @@ async fn the_authenticated_users_repositories_filter_by_affiliation_visibility_a
 
 #[tokio::test]
 async fn a_member_who_is_also_a_collaborator_matches_both_affiliations() {
-    // Given a member of the org who is a direct collaborator on one of its private repositories
+    // Given a member of the org who is a direct collaborator on two of its private
+    // repositories, and on a team that holds one of them
     let server = start(vec![
         notes(),
         json!({"kind": "repository", "owner": "acme", "name": "extra", "visibility": "private",
                "collaborators": [{"login": "bob"}]}),
+        json!({"kind": "repository", "owner": "acme", "name": "direct", "visibility": "private",
+               "collaborators": [{"login": "bob"}]}),
+        json!({"kind": "team", "org": "acme", "name": "Builders",
+               "members": [{"login": "bob"}],
+               "repositories": [{"repository": "acme/extra", "permission": "read"}]}),
     ])
     .await;
     let bob = GoGithub::new(&server).with_token(BOB_TOKEN);
@@ -466,10 +472,11 @@ async fn a_member_who_is_also_a_collaborator_matches_both_affiliations() {
     let member = bob.get("user/repos?affiliation=organization_member").await;
     let owner = bob.get("user/repos?affiliation=owner").await;
 
-    // Then the repository is listed under both, and under neither as an owner
+    // Then the one that the team holds is listed under both, the other only as a
+    // collaboration, and neither as owned
     assert_eq!(
         names(&collaborator, "full_name"),
-        ["acme/extra", "alice/notes"]
+        ["acme/direct", "acme/extra", "alice/notes"]
     );
     assert_eq!(names(&member, "full_name"), ["acme/extra"]);
     assert_eq!(owner.json(), json!([]));

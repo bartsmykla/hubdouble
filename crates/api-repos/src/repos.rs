@@ -8,12 +8,12 @@ use hubdouble_auth::{
     Actor, can_see, installation_covers, installation_selects, repo_role, require_sso,
 };
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Grant, IssueState, MembershipState, Repo, RepoRole,
-    Requirement, Scope, TokenKind,
+    Account, AccountKind, ApiError, Grant, IssueState, Repo, RepoRole, Requirement, Scope,
+    TokenKind,
 };
 use hubdouble_render::{RepoPermissions, Repository, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Accounts, Installations, Issues, Memberships, Repos, Tx};
+use hubdouble_store::{Accounts, Installations, Issues, Repos, Tx};
 use serde::Serialize;
 
 use crate::METADATA;
@@ -426,16 +426,9 @@ fn affiliated(tx: &Tx, user: &Account, r: &Repo, affiliation: &str) -> bool {
         "owner" => owned,
         "collaborator" => !owned && r.collaborators.iter().any(|c| c.user_id == user.id),
         "organization_member" => {
-            let member = tx
-                .table::<Memberships>()
-                .of(r.owner_id, user.id)
-                .is_some_and(|m| m.state == MembershipState::Active);
-            let through_team = || {
-                let mut without_collaborators = Repo::clone(r);
-                without_collaborators.collaborators.clear();
-                repo_role(tx, user.id, &without_collaborators).is_some()
-            };
-            !owned && (member || through_team())
+            let mut without_collaborators = Repo::clone(r);
+            without_collaborators.collaborators.clear();
+            !owned && repo_role(tx, user.id, &without_collaborators).is_some()
         }
         _ => false,
     }
