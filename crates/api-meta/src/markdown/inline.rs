@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use super::{Referenced, Settings, html};
 
 const IMAGES: &str = "https://github.githubassets.com/images/icons/emoji/";
+const MAX_DOMAIN_BYTES: usize = 255;
 const TRAILING: [char; 10] = ['?', '!', '.', ',', ':', '*', '_', '~', '\'', '"'];
 
 static CHARACTERS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
@@ -45,9 +46,17 @@ struct Found {
 }
 
 fn domain_end(text: &str, dotted: bool) -> Option<usize> {
-    let end = text
-        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.')))
-        .unwrap_or(text.len());
+    let named = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let mut end = text.len();
+    for (at, c) in text.char_indices() {
+        if !named(c) {
+            end = at;
+            break;
+        }
+        if at >= MAX_DOMAIN_BYTES {
+            return None;
+        }
+    }
     let domain = text[..end].trim_end_matches('.');
     let valid = !domain.is_empty()
         && domain.split('.').all(|part| !part.is_empty())
