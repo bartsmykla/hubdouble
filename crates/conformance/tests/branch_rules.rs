@@ -1526,6 +1526,25 @@ async fn a_push_of_the_same_tree_onto_a_newer_base_that_takes_out_its_change_dis
 }
 
 #[tokio::test]
+async fn a_base_push_onto_a_base_that_shares_no_history_dismisses_approvals() {
+    // Given a rule that dismisses stale approvals, a pull request from topic, main force-pushed
+    // to a commit with no parent, so the diff starts from the tip of main, and bob's approval
+    let server = server_with_pull(&dismissing_rules_everywhere()).await;
+    let alice = client(&server, ALICE_TOKEN);
+    topic_pull(&server).await;
+    let root = commit_changes(&server, ALICE_ID, "root", &[write("root.txt", "root\n")]);
+    force_branch(&server, "main", root);
+    approve(&server, 2).await;
+
+    // When alice pushes a commit onto main that adds later.txt, which topic does not hold
+    commit(&server, ALICE_ID, "main", Some("later.txt"));
+
+    // Then the diff now removes later.txt, a change that bob did not see, and the approval is
+    // dismissed
+    assert_eq!(review_states(&alice, 2).await, [json!("DISMISSED")]);
+}
+
+#[tokio::test]
 async fn a_base_that_takes_a_change_which_the_head_reverts_dismisses_approvals() {
     // Given a rule that dismisses stale approvals, and bob's approval of a pull request from
     // topic, whose later commits add gone.txt and remove it again

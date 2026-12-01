@@ -15,12 +15,14 @@ use hubdouble_git::{
     Commit, EntryMode, FileChange, Git, GitBuilder, ObjectData, ObjectId, ReadJobs, Signature,
 };
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Issue, IssueState, ManualClock, Pull, PullRef, Repo, Review,
-    ReviewState, Timestamp, Token, TokenKind, Visibility, node_id,
+    Account, AccountKind, ApiError, Enforcement, Issue, IssueState, ManualClock, Pull, PullRef,
+    Repo, Review, ReviewState, Rule, Ruleset, RulesetSource, RulesetTarget, Timestamp, Token,
+    TokenKind, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, Issues, Repos, Reviews, Store, StoreBuilder, TxMut};
+use hubdouble_store::{Accounts, Issues, Repos, Reviews, Rulesets, Store, StoreBuilder, TxMut};
+use serde_json::json;
 
 const NOW: Timestamp = Timestamp::SEED;
 const FILE_LINES: usize = 3000;
@@ -373,6 +375,7 @@ fn bench(c: &mut Criterion) {
     });
     head_push(c);
     base_push(c);
+    stale_base_push(c);
 }
 
 fn head_push(c: &mut Criterion) {
@@ -491,6 +494,127 @@ fn base_push(c: &mut Criterion) {
             });
         },
     );
+}
+
+fn stale_base_push(c: &mut Criterion) {
+    const PULLS: i64 = 100;
+    let (store, git, _) = world();
+    let sig = Signature::seed();
+    let step = |tree: ObjectId, parent: ObjectId, message: String| Commit {
+        tree,
+        parents: vec![parent],
+        author: sig.clone(),
+        committer: sig.clone(),
+        message,
+        gpg_signature: None,
+    };
+    let (tree, mut tip) = store
+        .update_quiet(|tx| {
+            owner_and_repo(tx)?;
+            let (head, tips) = history(tx, &git)?;
+            let ObjectData::Commit(top) = git.object(tx, 2, tips[0])?.data else {
+                panic!("{} is not a commit", tips[0]);
+            };
+            let mut tip = tips[0];
+            for n in 0..5000 {
+                tip = git.write_commit(tx, 2, &step(top.tree, tip, format!("step {n}\n")))?;
+            }
+            git.update_ref(tx, 2, 1, "refs/heads/main", Some(tips[0]), Some(tip), false)?;
+            tx.table_mut::<Rulesets>().insert(stale_review_rule())?;
+            for n in 0..PULLS {
+                let base = PullRef {
+                    repo_id: Some(2),
+                    ref_name: "main".to_owned(),
+                    sha: tip.to_string(),
+                };
+                let topic = PullRef {
+                    ref_name: "feature".to_owned(),
+                    sha: head.to_string(),
+                    ..base.clone()
+                };
+                let mut issue = pull_issue(base, topic);
+                issue.id = 100 + n;
+                issue.number = 1 + n;
+                issue.node_id = node_id::entity(node_id::ISSUE, issue.id);
+                if let Some(pull) = &mut issue.pull {
+                    pull.id = 1000 + n;
+                    pull.node_id = node_id::entity(node_id::PULL_REQUEST, pull.id);
+                }
+                tx.table_mut::<Issues>().insert(issue)?;
+                tx.table_mut::<Reviews>().insert(Review {
+                    id: 5000 + n,
+                    node_id: node_id::entity(node_id::REVIEW, 5000 + n),
+                    repo_id: 2,
+                    issue_id: 100 + n,
+                    user_id: 1,
+                    body: String::new(),
+                    state: ReviewState::Approved,
+                    commit_id: Some(head.to_string()),
+                    submitted_at: Some(NOW),
+                    created_at: NOW,
+                    last_edited_at: None,
+                })?;
+            }
+            Ok((top.tree, tip))
+        })
+        .unwrap();
+    c.bench_function(
+        "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_approved_pulls_under_a_stale_review_rule",
+        |b| {
+            b.iter_custom(|iters| {
+                let mut spent = Duration::ZERO;
+                for _ in 0..iters {
+                    let next = store
+                        .update_quiet(|tx| {
+                            Ok(git.write_commit(tx, 2, &step(tree, tip, "step\n".to_owned()))?)
+                        })
+                        .unwrap();
+                    let started = Instant::now();
+                    store
+                        .update_quiet(|tx| {
+                            Ok(git.update_ref(
+                                tx,
+                                2,
+                                1,
+                                "refs/heads/main",
+                                Some(tip),
+                                Some(next),
+                                false,
+                            )?)
+                        })
+                        .unwrap();
+                    spent += started.elapsed();
+                    tip = next;
+                }
+                spent
+            });
+        },
+    );
+}
+
+fn stale_review_rule() -> Ruleset {
+    Ruleset {
+        id: 7,
+        node_id: node_id::entity(node_id::RULESET, 7),
+        source_type: RulesetSource::Repository,
+        source_id: 2,
+        repo_id: Some(2),
+        name: "reviews".to_owned(),
+        target: RulesetTarget::Branch,
+        enforcement: Enforcement::Active,
+        bypass_actors: Vec::new(),
+        conditions: Some(json!({"ref_name": {"include": ["~ALL"], "exclude": []}})),
+        rules: vec![Rule {
+            rule_type: "pull_request".to_owned(),
+            parameters: Some(json!({"dismiss_stale_reviews_on_push": true,
+                                    "require_code_owner_review": false,
+                                    "require_last_push_approval": false,
+                                    "required_approving_review_count": 1,
+                                    "required_review_thread_resolution": false})),
+        }],
+        created_at: NOW,
+        updated_at: NOW,
+    }
 }
 
 criterion_group!(benches, bench);

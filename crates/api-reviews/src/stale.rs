@@ -1,10 +1,12 @@
+use std::collections::HashSet;
+
 use hubdouble_api_gitdata::branch_rules::{self, diff_state, flag};
 use hubdouble_api_pulls::{StateKind, diff_base, merge_base_changed, review_dismissed};
 use hubdouble_git::{Git, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, Pull, Review, ReviewState, Rule};
 use hubdouble_store::{Deleted, Entity, Issues, Repos, Reviews, Rows, TxMut};
 
-use crate::anchors::pull_head;
+use crate::anchors::{keeps_merge_base, lowest_pushed, pull_head};
 use crate::events;
 
 pub(crate) type Baselines = Rows<Baseline>;
@@ -93,9 +95,21 @@ pub(crate) fn ref_changed(
             })
             .cloned()
             .collect();
+        let mut lowest = None;
         for issue in on_base {
             let head = pull(&issue)?.head.sha.parse()?;
-            dismiss_stale(tx, git, &issue, change.sender, (new, head), true)?;
+            let same = match change.old.filter(|_| !change.forced) {
+                Some(old) => {
+                    let lowest: &HashSet<ObjectId> = match &mut lowest {
+                        Some(lowest) => lowest,
+                        None => lowest.insert(lowest_pushed(tx, git, change.repo_id, (old, new))?),
+                    };
+                    keeps_merge_base(tx, git, change.repo_id, lowest, (old, head))?
+                        .then_some((old, head))
+                }
+                None => None,
+            };
+            dismiss_stale(tx, git, &issue, change.sender, (new, head), true, same)?;
         }
         return Ok(());
     }
@@ -107,7 +121,7 @@ pub(crate) fn ref_changed(
     };
     let now = (diff_base(git, tx, &issue)?, new);
     let base_moved = change.old == Some(new);
-    dismiss_stale(tx, git, &issue, change.sender, now, base_moved)
+    dismiss_stale(tx, git, &issue, change.sender, now, base_moved, None)
 }
 
 fn pull(issue: &Issue) -> Result<&Pull, ApiError> {
@@ -144,6 +158,7 @@ fn dismiss_stale(
     sender: i64,
     now: (ObjectId, ObjectId),
     base_moved: bool,
+    same: Option<(ObjectId, ObjectId)>,
 ) -> Result<(), ApiError> {
     let Some(p) = issue.pull.as_ref() else {
         return Ok(());
@@ -186,7 +201,9 @@ fn dismiss_stale(
             None => (p.base.sha.parse()?, reviewed(p, &review)?),
         };
         let moved = base_moved || before.0 != now.0;
-        let kept = if let Some(&(_, kept)) = decided.iter().find(|(state, _)| *state == before) {
+        let kept = if same == Some(before) {
+            true
+        } else if let Some(&(_, kept)) = decided.iter().find(|(state, _)| *state == before) {
             kept
         } else if applies || (asks && moved) {
             let current = if let Some(current) = live {
