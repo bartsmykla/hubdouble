@@ -364,15 +364,21 @@ async fn the_two_factor_filters_are_for_owners() {
     let bob = as_user(&server, fixture::BOB_TOKEN);
     let anonymous = GoGithub::new(&server);
 
-    for filter in ["2fa_disabled", "2fa_insecure"] {
+    let disabled = expect(bob.get("user").await, 200).json();
+    assert_eq!(disabled["two_factor_authentication"], false);
+    for (filter, listed) in [
+        ("2fa_disabled", vec!["alice", "bob"]),
+        ("2fa_insecure", Vec::new()),
+    ] {
         // When each lists the members with a two-factor filter
         let path = format!("orgs/acme/members?filter={filter}");
         let for_owner = alice.get(&path).await;
         let for_member = bob.get(&path).await;
         let for_anyone = anonymous.get(&path).await;
 
-        // Then the owner gets a list and the others GitHub's 422
-        assert_eq!(logins(&for_owner), Vec::<String>::new());
+        // Then the owner gets the members that the user read reports without two-factor
+        // authentication, none of them with an insecure method, and the others GitHub's 422
+        assert_eq!(logins(&for_owner), listed);
         assert_eq!(for_member.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(for_anyone.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
@@ -1200,8 +1206,16 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
             "fork_of": "acme/private",
         }))
         .entry(json!({
-            "kind": "repository", "owner": "bob", "name": "work", "visibility": "private",
+            "kind": "repository", "owner": "bob", "name": "side", "visibility": "private",
             "fork_of": "carol/mirror",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "acme-sso", "name": "mirror", "visibility": "private",
+            "fork_of": "acme/private",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "work", "visibility": "private",
+            "fork_of": "acme-sso/mirror",
         }))
         .start()
         .await;
@@ -1227,7 +1241,10 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
     assert_eq!(onward["parent"]["full_name"], "acme/private");
     assert_eq!(onward["source"]["full_name"], "acme/private");
 
-    // And bob keeps his fork of another account's fork, which that account controls
+    // And bob loses his fork of another user's fork, and keeps his fork of the fork of
+    // another organization, which that organization controls
+    expect(bob.get("repos/bob/side").await, 404);
+    expect(carol.get("repos/carol/mirror").await, 200);
     expect(bob.get("repos/bob/work").await, 200);
 }
 
