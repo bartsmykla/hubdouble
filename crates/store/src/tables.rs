@@ -713,4 +713,9 @@ impl Entity for ActivityEvent {
     fn parent_id(&self) -> Option<i64> {
         Some(self.actor_id)
     }
+    /// The organization of the event's repository, so that [`Rows::referring`] lists the
+    /// events of an organization.
+    fn references(&self) -> Vec<i64> {
+        self.org_id.into_iter().collect()
+    }
 }

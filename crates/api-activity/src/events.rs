@@ -277,10 +277,8 @@ pub(crate) fn network(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 pub(crate) fn org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let org = organization(tx, ctx.param("org")?)?.id;
-    let events = tx.table::<ActivityEvents>().iter().rev();
-    reply(ctx, PER_PAGE, [events], |e| {
-        e.org_id == Some(org) && shown(ctx, e, false)
-    })
+    let events = tx.table::<ActivityEvents>().referring(org).rev();
+    reply(ctx, PER_PAGE, [events], |e| shown(ctx, e, false))
 }
 
 pub(crate) fn repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -313,10 +311,8 @@ pub(crate) fn user_org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::not_found());
     }
     let org = organization(tx, ctx.param("org")?)?.id;
-    let events = tx.table::<ActivityEvents>().iter().rev();
-    reply(ctx, PER_PAGE, [events], |e| {
-        e.org_id == Some(org) && shown(ctx, e, true)
-    })
+    let events = tx.table::<ActivityEvents>().referring(org).rev();
+    reply(ctx, PER_PAGE, [events], |e| shown(ctx, e, true))
 }
 
 fn received_by(ctx: &Ctx<'_>, only_public: bool) -> Result<Reply, ApiError> {

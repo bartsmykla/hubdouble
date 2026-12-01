@@ -84,6 +84,12 @@ fn prepare(
     store.update(|tx| {
         tx.table_mut::<Accounts>().insert(user(1, "octocat"))?;
         tx.table_mut::<Accounts>().insert(user(2, "hubot"))?;
+        for (id, login) in [(3, "acme"), (4, "empty")] {
+            tx.table_mut::<Accounts>().insert(Account {
+                kind: AccountKind::Organization,
+                ..user(id, login)
+            })?;
+        }
         for repo in 0..repos {
             tx.table_mut::<Repos>().insert(repository(1_000 + repo))?;
         }
@@ -101,7 +107,7 @@ fn prepare(
                 actor_id: 1,
                 repo_id,
                 repo_name: format!("hubot/repo-{repo_id}"),
-                org_id: None,
+                org_id: Some(3),
                 payload: json!({"action": "opened", "issue": {"number": id}}),
                 public: public && id % 4 != 0,
                 created_at,
@@ -116,6 +122,14 @@ fn bench(c: &mut Criterion) {
     let own = ["/events", "/users/octocat/events/public"];
     feeds(c, 1, 1_000, 1_000, true, &own);
     feeds(c, 1, 100_000, 100_000, true, &own);
+    feeds(
+        c,
+        1,
+        100_000,
+        100_000,
+        true,
+        &["/orgs/acme/events", "/orgs/empty/events"],
+    );
     feeds(c, 1, 100_000, 400, true, &["/events"]);
     feeds(c, 1, 100_000, 100, true, &["/events"]);
     feeds(c, 1, 100_000, 0, false, &["/events"]);
