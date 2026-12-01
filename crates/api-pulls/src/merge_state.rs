@@ -6,9 +6,9 @@ use std::sync::Arc;
 use foldhash::fast::FixedState;
 
 use hubdouble_api_gitdata::branch_rules::{self, CheckResults, MergeMethod, RequiredChecks, Via};
-use hubdouble_api_gitdata::codeowners::{self, Reach};
+use hubdouble_api_gitdata::codeowners::{self, Shape};
 use hubdouble_git::{Ancestry, Git, GitError, ObjectId, RefChange};
-use hubdouble_model::{ApiError, Issue, IssueState, Pull};
+use hubdouble_model::{ApiError, Issue, IssueState, Pull, codeowners_glob};
 use hubdouble_store::{Entity, Repos, Rows, Tx, TxMut};
 use sha2::{Digest as _, Sha256};
 
@@ -159,17 +159,17 @@ impl Partition {
         id
     }
 
-    fn refine(&mut self, covering: &[usize], out: &mut Vec<u32>) {
+    fn refine(&mut self, covering: &[u32], out: &mut Vec<u32>) {
         out.clear();
         let fresh = narrow(self.heads.len());
         for &head in covering {
-            let Some(spot) = self.place.get_mut(head) else {
+            let Some(spot) = self.place.get_mut(head as usize) else {
                 continue;
             };
             let at = *spot;
             if at == UNSEEN {
                 *spot = narrow(self.heads.len());
-                self.heads.push(narrow(head));
+                self.heads.push(head);
                 continue;
             }
             let Some(&class) = self.class.get(at as usize) else {
@@ -192,7 +192,7 @@ impl Partition {
             {
                 *spot = at;
             }
-            if let Some(spot) = self.place.get_mut(head) {
+            if let Some(spot) = self.place.get_mut(head as usize) {
                 *spot = to;
             }
         }
@@ -256,6 +256,25 @@ impl Partition {
         (kids, ends)
     }
 
+    fn expand(&self, records: (&[u32], &[u32]), times: &[u32]) -> (Vec<u32>, Vec<u32>) {
+        let (kids, kid_ends) = self.children();
+        let (mut finals, mut final_ends, mut stack) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, &time) in times.iter().enumerate() {
+            for &class in run(records.0, records.1, i) {
+                finals.push(class);
+                let all = run(&kids, &kid_ends, class as usize);
+                let later = all.partition_point(|&kid| kid < time);
+                stack.extend_from_slice(all.get(later..).unwrap_or_default());
+            }
+            while let Some(class) = stack.pop() {
+                finals.push(class);
+                stack.extend_from_slice(run(&kids, &kid_ends, class as usize));
+            }
+            final_ends.push(narrow(finals.len()));
+        }
+        (finals, final_ends)
+    }
+
     fn classes(&self) -> impl Iterator<Item = &[u32]> {
         self.runs.iter().map(|&(start, end)| {
             self.heads
@@ -285,15 +304,20 @@ fn run<'i, T>(items: &'i [T], ends: &[u32], i: usize) -> &'i [T] {
 
 impl Classes {
     fn of(rules: &Rules, paths: &[String], limit: usize) -> Option<Self> {
+        let walk = rules.matcher.walk(&rules.text, paths);
         let mut parts = Partition::new(rules.all.len());
         let (mut records, mut record_ends, mut times, mut list) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut bytes = 0;
-        for path in paths {
-            parts.refine(&rules.covering(path), &mut list);
-            if list.is_empty() {
+        let mut slot = vec![NONE; walk.groups.len()];
+        let mut sets = HashMap::default();
+        let (mut bytes, mut spare) = (0, limit);
+        for &group in &walk.hits {
+            let Some(at) = slot.get_mut(group as usize).filter(|at| **at == NONE) else {
                 continue;
-            }
+            };
+            *at = narrow(times.len());
+            walk.fill(group, &mut sets, &mut spare)?;
+            parts.refine(walk.members(group, &sets), &mut list);
             records.extend_from_slice(&list);
             record_ends.push(narrow(records.len()));
             times.push(narrow(parts.runs.len()));
@@ -302,34 +326,31 @@ impl Classes {
                 return None;
             }
         }
-        let (kids, kid_ends) = parts.children();
-        let (mut lists, mut list_ends, mut stack) = (Vec::new(), Vec::new(), Vec::new());
-        let mut known: HashSet<Box<[u32]>, FixedState> = HashSet::default();
-        for (i, &time) in times.iter().enumerate() {
-            list.clear();
-            for &class in run(&records, &record_ends, i) {
-                list.push(class);
-                let all = run(&kids, &kid_ends, class as usize);
-                let later = all.partition_point(|&kid| kid < time);
-                stack.extend_from_slice(all.get(later..).unwrap_or_default());
-            }
-            while let Some(class) = stack.pop() {
-                list.push(class);
-                stack.extend_from_slice(run(&kids, &kid_ends, class as usize));
-            }
-            list.sort_unstable();
-            if known.contains(list.as_slice()) {
+        drop(sets);
+        let (finals, final_ends) = parts.expand((&records, &record_ends), &times);
+        drop((records, record_ends, times));
+        let (items, item_ends, of_files) = walk.lists(
+            |group| {
+                slot.get(group as usize)
+                    .map_or(&[][..], |&i| run(&finals, &final_ends, i as usize))
+            },
+            &mut spare,
+        )?;
+        let (mut lists, mut list_ends) = (Vec::new(), Vec::new());
+        let mut known: HashSet<u32, FixedState> = HashSet::default();
+        for list in of_files {
+            if list == NONE || !known.insert(list) {
                 continue;
             }
-            bytes += (list.len() + 1) * size_of::<u32>();
+            let classes = run(&items, &item_ends, list as usize);
+            bytes += (classes.len() + 1) * size_of::<u32>();
             if bytes > limit {
                 return None;
             }
-            known.insert(list.as_slice().into());
-            lists.extend_from_slice(&list);
+            lists.extend_from_slice(classes);
             list_ends.push(narrow(lists.len()));
         }
-        drop((known, records, record_ends, times, kids, kid_ends));
+        drop((known, finals, final_ends, items, item_ends, slot, walk));
         let mut interned: HashMap<Vec<&str>, u32, FixedState> = HashMap::default();
         let mut owners: Vec<Box<[Box<str>]>> = Vec::new();
         let (mut chains, mut chain_ends, mut stamps, mut copies) =
@@ -490,24 +511,14 @@ struct Rule {
     number: u32,
     raw: Range<u32>,
     pattern: Range<u32>,
-    next: Option<u32>,
     before: Option<u32>,
     last: u32,
 }
 
-const ROOT: u8 = 0;
-const NAME: u8 = 1;
-const ENDS: u8 = 2;
-const HOLDS: u8 = 3;
-const FRAGMENT: usize = 8;
-
 struct Rules {
     text: String,
     all: Vec<Rule>,
-    first: HashMap<u64, u32, FixedState>,
-    ends: Vec<usize>,
-    holds: Vec<usize>,
-    any: Vec<usize>,
+    matcher: Matcher,
 }
 
 impl PartialEq for Rules {
@@ -523,101 +534,38 @@ impl Rules {
         let kept = newest_copies(&text);
         let rules = kept.iter().filter(|&&keep| keep).count();
         let mut all: Vec<Rule> = Vec::with_capacity(rules);
-        let mut first: HashMap<u64, u32, FixedState> =
-            HashMap::with_capacity_and_hasher(rules, FixedState::default());
-        let (mut ends, mut holds, mut any, mut wild) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut heads = Vec::new();
         let mut head_of: HashMap<&str, u32, FixedState> =
             HashMap::with_capacity_and_hasher(rules, FixedState::default());
         let spans = codeowners::spans(&text)
             .zip(kept)
             .filter_map(|(span, keep)| keep.then_some(span));
-        for (number, raw, pattern, reach) in spans {
+        for (number, raw, pattern) in spans {
             let i = narrow(all.len());
-            let (number, raw_at) = (narrow(number), narrow(raw.start)..narrow(raw.end));
-            let pattern_at = narrow(pattern.start)..narrow(pattern.end);
-            let same = text.get(pattern.clone()).unwrap_or_default();
+            let rule = Rule {
+                number: narrow(number),
+                raw: narrow(raw.start)..narrow(raw.end),
+                pattern: narrow(pattern.start)..narrow(pattern.end),
+                before: None,
+                last: i,
+            };
+            let same = text.get(pattern).unwrap_or_default();
             if let Some(head) = head_of
                 .get(same)
                 .and_then(|&head| all.get_mut(head as usize))
             {
                 let before = Some(head.last);
                 head.last = i;
-                all.push(Rule {
-                    number,
-                    raw: raw_at,
-                    pattern: pattern_at,
-                    next: None,
-                    before,
-                    last: i,
-                });
+                all.push(Rule { before, ..rule });
                 continue;
             }
             head_of.insert(same, i);
-            let next = match reach {
-                Reach::Root(prefix) => first.insert(key_of(ROOT, prefix.as_bytes()), i),
-                Reach::Name(name) => first.insert(key_of(NAME, name.as_bytes()), i),
-                Reach::Ends(_) | Reach::Holds(_) => {
-                    wild.push((i, pattern, reach));
-                    None
-                }
-                Reach::Any => {
-                    any.push(i as usize);
-                    None
-                }
-            };
-            all.push(Rule {
-                number,
-                raw: raw_at,
-                pattern: pattern_at,
-                next,
-                before: None,
-                last: i,
-            });
+            heads.push(i);
+            all.push(rule);
         }
-        let mut counts: HashMap<u64, u32, FixedState> = HashMap::with_hasher(FixedState::default());
-        let (mut keys, mut options, mut chosen) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, pattern, reach) in wild {
-            candidates(text.get(pattern).unwrap_or_default(), reach, &mut keys);
-            let from = options.len();
-            for &(kind, bytes) in &keys {
-                let key = key_of(kind, bytes);
-                *counts.entry(key).or_default() += 1;
-                options.push((key, kind, bytes.len()));
-            }
-            chosen.push((i, from..options.len()));
-        }
-        for (i, range) in chosen {
-            let Some(&(key, kind, len)) = options
-                .get(range)
-                .unwrap_or_default()
-                .iter()
-                .min_by_key(|&&(key, kind, _)| (counts.get(&key), kind, key))
-            else {
-                any.push(i as usize);
-                continue;
-            };
-            match kind {
-                ENDS => ends.push(len),
-                HOLDS => holds.push(len),
-                _ => {}
-            }
-            if let Some(rule) = all.get_mut(i as usize) {
-                rule.next = first.insert(key, i);
-            }
-        }
-        for lengths in [&mut ends, &mut holds] {
-            lengths.sort_unstable();
-            lengths.dedup();
-        }
-        Self {
-            text,
-            all,
-            first,
-            ends,
-            holds,
-            any,
-        }
+        drop(head_of);
+        let matcher = Matcher::of(&text, &all, &heads);
+        Self { text, all, matcher }
     }
 
     fn line(&self, i: usize) -> Option<codeowners::Line<'_>> {
@@ -648,20 +596,37 @@ impl Rules {
     }
 
     fn groups(&self, paths: &[Box<str>], who: &impl codeowners::Owners) -> Vec<Vec<String>> {
-        let mut last_valid: HashMap<usize, Option<usize>, FixedState> = HashMap::default();
+        let walk = self.matcher.walk(&self.text, paths);
+        let mut valid: HashMap<u32, Option<usize>, FixedState> = HashMap::default();
+        let mut head = |head: u32| {
+            *valid
+                .entry(head)
+                .or_insert_with(|| self.last_valid(head as usize, who))
+        };
+        let mut memo: HashMap<u32, Option<usize>, FixedState> = HashMap::default();
+        let mut best: Vec<Option<usize>> = vec![None; walk.parent.len()];
+        for node in 1..walk.parent.len() {
+            let mut line = walk
+                .parent
+                .get(node)
+                .and_then(|&parent| best.get(parent as usize))
+                .copied()
+                .flatten();
+            for &group in walk.hits_of(node) {
+                line = line.max(walk.best(group, &mut memo, &mut head));
+            }
+            if let Some(at) = best.get_mut(node) {
+                *at = line;
+            }
+        }
         let mut chosen: HashSet<usize, FixedState> = HashSet::default();
         let mut seen: HashSet<Vec<String>, FixedState> = HashSet::default();
         let mut groups: Vec<Vec<String>> = Vec::new();
-        for path in paths {
-            let Some(line) = self
-                .covering(path)
-                .into_iter()
-                .filter_map(|head| {
-                    *last_valid
-                        .entry(head)
-                        .or_insert_with(|| self.last_valid(head, who))
-                })
-                .max()
+        for &file in &walk.files {
+            let Some(line) = best
+                .get(file as usize)
+                .copied()
+                .flatten()
                 .filter(|&i| chosen.insert(i))
                 .and_then(|i| self.line(i))
             else {
@@ -674,58 +639,931 @@ impl Rules {
         }
         groups
     }
+}
 
-    fn covering(&self, path: &str) -> Vec<usize> {
-        let bytes = path.as_bytes();
-        let mut keys = Vec::new();
-        let mut end = 0;
-        for segment in path.split('/') {
-            end += segment.len();
-            keys.push(key_of(ROOT, bytes.get(..end).unwrap_or_default()));
-            keys.push(key_of(NAME, segment.as_bytes()));
-            for &len in self.ends.iter().take_while(|&&len| len <= end) {
-                keys.push(key_of(ENDS, bytes.get(end - len..end).unwrap_or_default()));
-            }
-            end += 1;
+const LAST: u8 = 0;
+const ENDS: u8 = 1;
+const HOLDS: u8 = 2;
+const FRAGMENT: usize = 8;
+const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Takes {
+    file: bool,
+    dir: bool,
+}
+
+impl Takes {
+    fn of(shape: &Shape<'_>) -> Self {
+        Self {
+            file: shape.takes(true),
+            dir: shape.takes(false),
         }
-        for &len in self.holds.iter().take_while(|&&len| len <= bytes.len()) {
-            keys.extend(
-                (0..=bytes.len() - len)
-                    .filter_map(|from| bytes.get(from..from + len))
-                    .map(|run| key_of(HOLDS, run)),
-            );
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        let mut found = self.any.clone();
-        for key in keys {
-            self.chain(key, &mut found);
-        }
-        found.sort_unstable();
-        found.dedup();
-        let longest = path.split('/').map(str::len).max().unwrap_or_default();
-        found.retain(|&i| {
-            self.all.get(i).is_some_and(|rule| {
-                let pattern = self.text.get(wide(&rule.pattern)).unwrap_or_default();
-                let room = if pattern.trim_end_matches('/').contains('/') {
-                    path.len()
-                } else {
-                    longest
-                };
-                literal_runs(pattern).map(str::len).sum::<usize>() <= room
-                    && literal_runs(pattern).all(|run| path.contains(run))
-                    && codeowners::covers(pattern, path)
-            })
-        });
-        found
     }
 
-    fn chain(&self, key: u64, out: &mut Vec<usize>) {
-        let mut at = self.first.get(&key).copied();
-        while let Some(i) = at {
-            out.push(i as usize);
-            at = self.all.get(i as usize).and_then(|rule| rule.next);
+    fn at(self, is_file: bool) -> bool {
+        if is_file { self.file } else { self.dir }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Glob,
+    Segments,
+    Done,
+}
+
+#[derive(Clone, Copy)]
+enum Key {
+    Keyed(u64),
+    Loose(u32, bool),
+    None,
+}
+
+struct State {
+    step: Step,
+    glob: Range<u32>,
+    next: u32,
+    takes: Takes,
+    key: Key,
+}
+
+struct Spanning {
+    head: u32,
+    core: Range<u32>,
+    takes: Takes,
+}
+
+enum Group {
+    Head(u32),
+    Heads(Box<[u32]>),
+    Union(Box<[u32]>),
+}
+
+struct Groups<'g> {
+    fixed: &'g [Group],
+    added: Vec<Group>,
+    unions: HashMap<Box<[u32]>, u32, FixedState>,
+}
+
+impl<'g> Groups<'g> {
+    fn new(fixed: &'g [Group]) -> Self {
+        Self {
+            fixed,
+            added: Vec::new(),
+            unions: HashMap::default(),
         }
+    }
+
+    fn len(&self) -> usize {
+        self.fixed.len() + self.added.len()
+    }
+
+    fn get(&self, id: u32) -> Option<&Group> {
+        let id = id as usize;
+        self.fixed
+            .get(id)
+            .or_else(|| self.added.get(id.checked_sub(self.fixed.len())?))
+    }
+
+    fn push(&mut self, group: Group) -> u32 {
+        self.added.push(group);
+        narrow(self.fixed.len() + self.added.len() - 1)
+    }
+
+    fn union(&mut self, parts: &mut Vec<u32>) -> u32 {
+        parts.sort_unstable();
+        parts.dedup();
+        if let [one] = *parts.as_slice() {
+            return one;
+        }
+        if let Some(&id) = self.unions.get(parts.as_slice()) {
+            return id;
+        }
+        let parts: Box<[u32]> = parts.as_slice().into();
+        let id = self.push(Group::Union(parts.clone()));
+        self.unions.insert(parts, id);
+        id
+    }
+
+    fn union_of(&mut self, same: &[(u32, u32)], scratch: &mut Vec<u32>) -> u32 {
+        if let [(_, one)] = *same {
+            return one;
+        }
+        scratch.clear();
+        scratch.extend(same.iter().map(|&(_, group)| group));
+        self.union(scratch)
+    }
+}
+
+fn grouped(mut entries: Vec<(u32, u32)>, groups: &mut Groups<'_>) -> Vec<(u32, u32)> {
+    entries.sort_unstable();
+    entries
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter_map(|same| {
+            let group = match same {
+                [(_, head)] => Group::Head(*head),
+                _ => Group::Heads(same.iter().map(|&(_, head)| head).collect()),
+            };
+            Some((same.first()?.0, groups.push(group)))
+        })
+        .collect()
+}
+
+struct Segment<'s> {
+    text: &'s str,
+    chars: u32,
+    keys: &'s [u64],
+}
+
+type Steps = Vec<(u32, u32)>;
+
+#[derive(Default)]
+struct Index {
+    keyed: HashMap<u64, (u32, u32), FixedState>,
+    entries: Steps,
+    loose: Vec<(u32, bool, Steps)>,
+}
+
+impl Index {
+    fn of(entries: Vec<(u32, u32)>, states: &[State], groups: &mut Groups<'_>) -> Self {
+        let mut keyed: Vec<(u64, u32, u32)> = Vec::with_capacity(entries.len());
+        let mut loose: Vec<(u32, bool, u32, u32)> = Vec::new();
+        for (state, group) in entries {
+            let Some(at) = states.get(state as usize) else {
+                continue;
+            };
+            match at.key {
+                Key::Keyed(key) => keyed.push((key, state, group)),
+                Key::Loose(count, star) => loose.push((count, star, at.next, group)),
+                Key::None => {}
+            }
+        }
+        keyed.sort_unstable();
+        let mut index = Self {
+            keyed: HashMap::with_capacity_and_hasher(keyed.len(), FixedState::default()),
+            entries: keyed
+                .iter()
+                .map(|&(_, state, group)| (state, group))
+                .collect(),
+            loose: Vec::new(),
+        };
+        let mut start = 0;
+        for same in keyed.chunk_by(|a, b| a.0 == b.0) {
+            let end = start + narrow(same.len());
+            if let Some(&(key, ..)) = same.first() {
+                index.keyed.insert(key, (start, end));
+            }
+            start = end;
+        }
+        let mut scratch = Vec::new();
+        loose.sort_unstable();
+        for kind in loose.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let Some(&(count, star, ..)) = kind.first() else {
+                continue;
+            };
+            let merged = kind
+                .chunk_by(|a, b| a.2 == b.2)
+                .filter_map(|same| {
+                    scratch.clear();
+                    scratch.extend(same.iter().map(|e| e.3));
+                    Some((same.first()?.2, groups.union(&mut scratch)))
+                })
+                .collect();
+            index.loose.push((count, star, merged));
+        }
+        index
+    }
+
+    fn find(
+        &self,
+        (text, states): (&str, &[State]),
+        segment: &Segment<'_>,
+        out: &mut Vec<(u32, u32)>,
+    ) -> usize {
+        let mut work = 0;
+        for key in segment.keys {
+            let range = self
+                .keyed
+                .get(key)
+                .map_or(0..0, |&(start, end)| start as usize..end as usize);
+            work += range.len();
+            for &(state, group) in self.entries.get(range).unwrap_or_default() {
+                if let Some(at) = states.get(state as usize)
+                    && codeowners_glob(text.get(wide(&at.glob)).unwrap_or_default(), segment.text)
+                {
+                    out.push((at.next, group));
+                }
+            }
+        }
+        for (count, star, list) in &self.loose {
+            if (*star && *count <= segment.chars) || *count == segment.chars {
+                work += list.len();
+                out.extend_from_slice(list);
+            }
+        }
+        work
+    }
+}
+
+struct Matcher {
+    states: Vec<State>,
+    groups: Vec<Group>,
+    start: Index,
+    anywhere: Index,
+    spanning: Vec<Spanning>,
+    spanning_keyed: HashMap<u64, Vec<u32>, FixedState>,
+    spanning_loose: Vec<u32>,
+    ends: Vec<usize>,
+    holds: Vec<usize>,
+}
+
+struct Node {
+    parent: u32,
+    path: u32,
+    end: u32,
+    file: bool,
+}
+
+struct Walk<'m> {
+    groups: Groups<'m>,
+    parent: Vec<u32>,
+    hit_ends: Vec<u32>,
+    hits: Vec<u32>,
+    files: Vec<u32>,
+}
+
+impl Matcher {
+    fn of(text: &str, all: &[Rule], heads: &[u32]) -> Self {
+        let mut states = Vec::with_capacity(heads.len() + 1);
+        let mut ids: HashMap<(&str, Takes), u32, FixedState> =
+            HashMap::with_capacity_and_hasher(heads.len() + 1, FixedState::default());
+        let (mut start, mut anywhere, mut spanning) = (Vec::new(), Vec::new(), Vec::new());
+        for &head in heads {
+            let Some(rule) = all.get(head as usize) else {
+                continue;
+            };
+            let pattern = text.get(wide(&rule.pattern)).unwrap_or_default();
+            let Some(shape) = Shape::of(pattern) else {
+                continue;
+            };
+            let takes = Takes::of(&shape);
+            let from =
+                rule.pattern.start as usize + pattern.len() - pattern.trim_start_matches('/').len();
+            let core = from..from + shape.core.len();
+            if shape.anchored
+                && shape
+                    .core
+                    .split('/')
+                    .any(|segment| segment != "**" && segment.contains("**"))
+            {
+                spanning.push(Spanning {
+                    head,
+                    core: narrow(core.start)..narrow(core.end),
+                    takes,
+                });
+                continue;
+            }
+            let state = chain(text, core, takes, &mut states, &mut ids);
+            match states.get(state as usize) {
+                Some(at) if at.step == Step::Segments => anywhere.push((at.next, head)),
+                Some(_) if shape.anchored => start.push((state, head)),
+                Some(_) => anywhere.push((state, head)),
+                None => {}
+            }
+        }
+        drop(ids);
+        let (spanning_keyed, spanning_loose, ends, holds) =
+            choose_keys(text, &mut states, &spanning);
+        let mut groups = Groups::new(&[]);
+        let start = grouped(start, &mut groups);
+        let start = Index::of(start, &states, &mut groups);
+        let anywhere = grouped(anywhere, &mut groups);
+        let anywhere = Index::of(anywhere, &states, &mut groups);
+        Self {
+            states,
+            groups: groups.added,
+            start,
+            anywhere,
+            spanning,
+            spanning_keyed,
+            spanning_loose,
+            ends,
+            holds,
+        }
+    }
+
+    fn keys(&self, segment: &str, chars: u32, out: &mut Vec<u64>) {
+        out.clear();
+        let bytes = segment.as_bytes();
+        let mut add = |kind: u8, part: &[u8]| {
+            out.push(key_of(kind, part, 0));
+            out.push(key_of(kind, part, chars));
+        };
+        add(LAST, bytes);
+        for &len in self.ends.iter().take_while(|&&len| len <= bytes.len()) {
+            add(ENDS, bytes.get(bytes.len() - len..).unwrap_or_default());
+        }
+        for &len in self.holds.iter().take_while(|&&len| len <= bytes.len()) {
+            for part in bytes.windows(len) {
+                add(HOLDS, part);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+
+    fn walk<'p>(&self, text: &str, paths: &'p [impl AsRef<str>]) -> Walk<'_> {
+        let (nodes, children, files) = trie(paths);
+        let mut groups = Groups::new(&self.groups);
+        let mut built: Vec<Index> = Vec::new();
+        let mut frames: Vec<Vec<u32>> = vec![Vec::new(); nodes.len()];
+        if let Some(root) = frames.first_mut() {
+            root.push(START);
+        }
+        let mut chains: Vec<(u32, u32)> = vec![(ANYWHERE, NONE)];
+        let mut link = vec![0_u32; nodes.len()];
+        let mut hits: Vec<(u32, u32)> = Vec::new();
+        let mut memo: HashMap<(u32, &'p str), Stepped, FixedState> =
+            HashMap::with_capacity_and_hasher(nodes.len(), FixedState::default());
+        let (mut keys, mut sources, mut found) = (Vec::new(), Vec::new(), Vec::new());
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        for (n, kids) in children.iter().enumerate() {
+            if kids.is_empty() {
+                continue;
+            }
+            sources.clear();
+            sources.extend(frames.get_mut(n).map_or_else(Vec::new, std::mem::take));
+            let outer = link.get(n).copied().unwrap_or(NONE);
+            let mut chain = outer;
+            while let Some(&(index, up)) = chains.get(chain as usize) {
+                sources.push(index);
+                chain = up;
+            }
+            for &c in kids {
+                let Some(node) = nodes.get(c as usize) else {
+                    continue;
+                };
+                let path = paths.get(node.path as usize).map_or("", AsRef::as_ref);
+                let prefix = path.get(..node.end as usize).unwrap_or_default();
+                let name = prefix.rsplit('/').next().unwrap_or(prefix);
+                let chars = narrow(name.chars().count());
+                self.keys(name, chars, &mut keys);
+                let segment = Segment {
+                    text: name,
+                    chars,
+                    keys: &keys,
+                };
+                if let Some(group) =
+                    self.spanning_hit((text, prefix, node.file), &keys, &mut groups)
+                {
+                    hits.push((c, group));
+                }
+                let (mut frame, mut inner) = (Vec::new(), outer);
+                for &source in &sources {
+                    let stepped = if let Some(&stepped) = memo.get(&(source, name)) {
+                        stepped
+                    } else {
+                        found.clear();
+                        let index = match source {
+                            START => Some(&self.start),
+                            ANYWHERE => Some(&self.anywhere),
+                            _ => built.get(source as usize - 2),
+                        };
+                        let work = index.map_or(0, |index| {
+                            index.find((text, &self.states), &segment, &mut found)
+                        });
+                        let stepped =
+                            self.stepped(&mut found, (&mut groups, &mut built), &mut scratch);
+                        let shared = stepped.frame.is_some() || stepped.scope.is_some();
+                        if source != START && (shared || work > CHEAP) {
+                            memo.insert((source, name), stepped);
+                        }
+                        stepped
+                    };
+                    let hit = if node.file { stepped.file } else { stepped.dir };
+                    hits.extend(hit.map(|group| (c, group)));
+                    if node.file {
+                        continue;
+                    }
+                    frame.extend(stepped.frame);
+                    if let Some(scope) = stepped.scope.filter(|scope| !sources.contains(scope)) {
+                        chains.push((scope, inner));
+                        inner = narrow(chains.len() - 1);
+                    }
+                }
+                frame.sort_unstable();
+                frame.dedup();
+                if let Some(at) = frames.get_mut(c as usize) {
+                    *at = frame;
+                }
+                if let Some(at) = link.get_mut(c as usize) {
+                    *at = inner;
+                }
+            }
+        }
+        hits.sort_unstable();
+        hits.dedup();
+        Walk {
+            groups,
+            parent: nodes.iter().map(|node| node.parent).collect(),
+            hit_ends: ends_of(&hits, nodes.len()),
+            hits: hits.into_iter().map(|(_, group)| group).collect(),
+            files,
+        }
+    }
+}
+
+fn ends_of(sorted: &[(u32, u32)], nodes: usize) -> Vec<u32> {
+    let mut ends = vec![0; nodes];
+    for &(node, _) in sorted {
+        if let Some(end) = ends.get_mut(node as usize) {
+            *end += 1;
+        }
+    }
+    let mut total = 0;
+    for end in &mut ends {
+        total += *end;
+        *end = total;
+    }
+    ends
+}
+
+impl Matcher {
+    fn spanning_hit(
+        &self,
+        (text, prefix, file): (&str, &str, bool),
+        keys: &[u64],
+        groups: &mut Groups<'_>,
+    ) -> Option<u32> {
+        if self.spanning.is_empty() {
+            return None;
+        }
+        let keyed = keys
+            .iter()
+            .filter_map(|key| self.spanning_keyed.get(key))
+            .flatten();
+        let mut heads: Vec<u32> = keyed
+            .chain(&self.spanning_loose)
+            .filter_map(|&i| self.spanning.get(i as usize))
+            .filter(|item| {
+                item.takes.at(file)
+                    && codeowners_glob(text.get(wide(&item.core)).unwrap_or_default(), prefix)
+            })
+            .map(|item| item.head)
+            .collect();
+        if heads.is_empty() {
+            return None;
+        }
+        heads.sort_unstable();
+        heads.dedup();
+        Some(groups.push(Group::Heads(heads.into())))
+    }
+
+    fn stepped(
+        &self,
+        found: &mut [(u32, u32)],
+        (groups, built): (&mut Groups<'_>, &mut Vec<Index>),
+        scratch: &mut [Vec<u32>; 3],
+    ) -> Stepped {
+        let mut stepped = Stepped::default();
+        if found.is_empty() {
+            return stepped;
+        }
+        found.sort_unstable();
+        let [file, dir, parts] = scratch;
+        file.clear();
+        dir.clear();
+        let (mut plain, mut enclosed) = (Vec::new(), Vec::new());
+        for same in found.chunk_by(|a, b| a.0 == b.0) {
+            let Some(&(state, _)) = same.first() else {
+                continue;
+            };
+            let Some(at) = self.states.get(state as usize) else {
+                continue;
+            };
+            let group = groups.union_of(same, parts);
+            match at.step {
+                Step::Done => {
+                    if at.takes.file {
+                        file.push(group);
+                    }
+                    if at.takes.dir {
+                        dir.push(group);
+                    }
+                }
+                Step::Segments => enclosed.push((at.next, group)),
+                Step::Glob => plain.push((state, group)),
+            }
+        }
+        let mut index = |entries: Steps, groups: &mut Groups<'_>| {
+            (!entries.is_empty()).then(|| {
+                built.push(Index::of(entries, &self.states, groups));
+                narrow(built.len() + 1)
+            })
+        };
+        stepped.file = (!file.is_empty()).then(|| groups.union(file));
+        stepped.dir = (!dir.is_empty()).then(|| groups.union(dir));
+        stepped.frame = index(plain, groups);
+        stepped.scope = index(enclosed, groups);
+        stepped
+    }
+}
+
+const START: u32 = 0;
+const ANYWHERE: u32 = 1;
+const CHEAP: usize = 8;
+
+#[derive(Clone, Copy, Default)]
+struct Stepped {
+    file: Option<u32>,
+    dir: Option<u32>,
+    frame: Option<u32>,
+    scope: Option<u32>,
+}
+
+fn trie<'p>(paths: &'p [impl AsRef<str>]) -> (Vec<Node>, Vec<Vec<u32>>, Vec<u32>) {
+    let mut nodes = vec![Node {
+        parent: NONE,
+        path: 0,
+        end: 0,
+        file: false,
+    }];
+    let mut children: Vec<Vec<u32>> = vec![Vec::new()];
+    let mut ids: HashMap<(u32, &'p str, bool), u32, FixedState> =
+        HashMap::with_capacity_and_hasher(paths.len(), FixedState::default());
+    let mut files = Vec::with_capacity(paths.len());
+    for (i, path) in paths.iter().enumerate() {
+        let (mut at, mut end) = (0_u32, 0);
+        let mut rest = Some(path.as_ref());
+        while let Some(part) = rest {
+            let (name, more) = part
+                .split_once('/')
+                .map_or((part, None), |(name, more)| (name, Some(more)));
+            end += name.len();
+            let (parent, file) = (at, more.is_none());
+            at = *ids.entry((parent, name, file)).or_insert_with(|| {
+                let id = narrow(nodes.len());
+                nodes.push(Node {
+                    parent,
+                    path: narrow(i),
+                    end: narrow(end),
+                    file,
+                });
+                children.push(Vec::new());
+                if let Some(kids) = children.get_mut(parent as usize) {
+                    kids.push(id);
+                }
+                id
+            });
+            end += 1;
+            rest = more;
+        }
+        files.push(at);
+    }
+    (nodes, children, files)
+}
+
+fn chain<'t>(
+    text: &'t str,
+    core: Range<usize>,
+    takes: Takes,
+    states: &mut Vec<State>,
+    ids: &mut HashMap<(&'t str, Takes), u32, FixedState>,
+) -> u32 {
+    let mut next = *ids.entry(("", takes)).or_insert_with(|| {
+        states.push(State {
+            step: Step::Done,
+            glob: 0..0,
+            next: NONE,
+            takes,
+            key: Key::None,
+        });
+        narrow(states.len() - 1)
+    });
+    let pattern = text.get(core.clone()).unwrap_or_default();
+    let mut to = pattern.len();
+    loop {
+        let before = pattern.get(..to).unwrap_or_default();
+        let from = before.rfind('/').map_or(0, |at| at + 1);
+        let more = to < pattern.len();
+        let suffix = pattern.get(from..).unwrap_or_default();
+        if let Some(&id) = ids.get(&(suffix, takes)) {
+            next = id;
+        } else {
+            next = step(core.start, (pattern, from..to, more), takes, next, states);
+            ids.insert((suffix, takes), next);
+        }
+        let Some(end) = from.checked_sub(1) else {
+            return next;
+        };
+        to = end;
+    }
+}
+
+fn step(
+    at: usize,
+    (pattern, segment, more): (&str, Range<usize>, bool),
+    takes: Takes,
+    next: u32,
+    states: &mut Vec<State>,
+) -> u32 {
+    let state = if more && pattern.get(segment.clone()) == Some("**") {
+        let after = states
+            .get(next as usize)
+            .filter(|state| state.step == Step::Segments)
+            .map_or(next, |state| state.next);
+        State {
+            step: Step::Segments,
+            glob: 0..0,
+            next: after,
+            takes,
+            key: Key::None,
+        }
+    } else {
+        State {
+            step: Step::Glob,
+            glob: narrow(at + segment.start)..narrow(at + segment.end),
+            next,
+            takes,
+            key: Key::None,
+        }
+    };
+    states.push(state);
+    narrow(states.len() - 1)
+}
+
+type Chosen = (
+    HashMap<u64, Vec<u32>, FixedState>,
+    Vec<u32>,
+    Vec<usize>,
+    Vec<usize>,
+);
+
+fn choose_keys(text: &str, states: &mut [State], spanning: &[Spanning]) -> Chosen {
+    let mut counts: HashMap<u64, u32, FixedState> =
+        HashMap::with_capacity_and_hasher(states.len() + spanning.len(), FixedState::default());
+    let (mut options, mut owners, mut found) = (Vec::new(), Vec::new(), Vec::new());
+    let globs = states
+        .iter()
+        .enumerate()
+        .filter(|(_, at)| at.step == Step::Glob)
+        .map(|(i, at)| (i, text.get(wide(&at.glob)).unwrap_or_default(), true));
+    let tails = spanning.iter().enumerate().map(|(i, item)| {
+        let (tail, whole) = spanning_tail(text.get(wide(&item.core)).unwrap_or_default());
+        (states.len() + i, tail, whole)
+    });
+    for (item, glob, whole) in globs.chain(tails).collect::<Vec<_>>() {
+        options_of(glob, whole, &mut found);
+        let tag = if whole && !glob.contains('*') {
+            narrow(glob.chars().count())
+        } else {
+            0
+        };
+        let from = options.len();
+        for &(kind, part) in &found {
+            let key = key_of(kind, part, tag);
+            if found.len() > 1 {
+                *counts.entry(key).or_default() += 1;
+            }
+            options.push((key, kind, part.len()));
+        }
+        owners.push((item, glob, from..options.len()));
+    }
+    let (mut keyed, mut loose): (HashMap<u64, Vec<u32>, FixedState>, Vec<u32>) =
+        (HashMap::default(), Vec::new());
+    let (mut ends, mut holds) = (Vec::new(), Vec::new());
+    for (item, glob, range) in owners {
+        let best = match options.get(range).unwrap_or_default() {
+            [one] => Some(one),
+            some => some
+                .iter()
+                .min_by_key(|&&(key, kind, _)| (counts.get(&key), kind, key)),
+        };
+        match best {
+            Some(&(_, ENDS, len)) => ends.push(len),
+            Some(&(_, HOLDS, len)) => holds.push(len),
+            _ => {}
+        }
+        match (item.checked_sub(states.len()), best) {
+            (None, best) => {
+                if let Some(at) = states.get_mut(item) {
+                    at.key = best.map_or_else(
+                        || Key::Loose(narrow(glob.matches('?').count()), glob.contains('*')),
+                        |&(key, ..)| Key::Keyed(key),
+                    );
+                }
+            }
+            (Some(i), Some(&(key, ..))) => keyed.entry(key).or_default().push(narrow(i)),
+            (Some(i), None) => loose.push(narrow(i)),
+        }
+    }
+    for lengths in [&mut ends, &mut holds] {
+        lengths.sort_unstable();
+        lengths.dedup();
+    }
+    (keyed, loose, ends, holds)
+}
+
+fn spanning_tail(core: &str) -> (&str, bool) {
+    let slash = core.rfind('/').map_or(0, |at| at + 1);
+    let stars = core.rfind("**").map_or(0, |at| at + 2);
+    (
+        core.get(slash.max(stars)..).unwrap_or_default(),
+        slash > stars + 1,
+    )
+}
+
+fn options_of<'g>(glob: &'g str, whole: bool, out: &mut Vec<(u8, &'g [u8])>) {
+    out.clear();
+    let bytes = glob.as_bytes();
+    let tail = glob
+        .rsplit(['*', '?'])
+        .next()
+        .unwrap_or_default()
+        .as_bytes();
+    if whole && tail.len() == bytes.len() {
+        out.push((LAST, bytes));
+        return;
+    }
+    if !tail.is_empty() {
+        out.push((
+            ENDS,
+            tail.get(tail.len().saturating_sub(FRAGMENT)..)
+                .unwrap_or_default(),
+        ));
+    }
+    for run in glob
+        .split(['*', '?'])
+        .map(str::as_bytes)
+        .filter(|run| !run.is_empty())
+    {
+        let len = run.len().min(FRAGMENT);
+        let last = run.get(run.len() - len..);
+        out.extend(
+            run.windows(len)
+                .step_by(FRAGMENT)
+                .chain(last)
+                .map(|window| (HOLDS, window)),
+        );
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
+impl Walk<'_> {
+    fn hits_of(&self, node: usize) -> &[u32] {
+        run(&self.hits, &self.hit_ends, node)
+    }
+
+    fn members<'s>(
+        &'s self,
+        group: u32,
+        sets: &'s HashMap<u32, Box<[u32]>, FixedState>,
+    ) -> &'s [u32] {
+        match self.groups.get(group) {
+            Some(Group::Head(head)) => std::slice::from_ref(head),
+            Some(Group::Heads(heads)) => heads,
+            Some(Group::Union(_)) => sets.get(&group).map_or(&[], |set| set),
+            None => &[],
+        }
+    }
+
+    fn fill(
+        &self,
+        group: u32,
+        sets: &mut HashMap<u32, Box<[u32]>, FixedState>,
+        spare: &mut usize,
+    ) -> Option<()> {
+        let mut stack = vec![(group, false)];
+        while let Some((at, ready)) = stack.pop() {
+            if sets.contains_key(&at) {
+                continue;
+            }
+            let Group::Union(parts) = self.groups.get(at)? else {
+                continue;
+            };
+            if !ready {
+                stack.push((at, true));
+                stack.extend(
+                    parts
+                        .iter()
+                        .filter(|part| !sets.contains_key(part))
+                        .map(|&part| (part, false)),
+                );
+                continue;
+            }
+            let mut all = Vec::new();
+            for &part in parts {
+                all.extend_from_slice(self.members(part, sets));
+            }
+            all.sort_unstable();
+            all.dedup();
+            *spare = spare.checked_sub(all.len() * size_of::<u32>())?;
+            sets.insert(at, all.into());
+        }
+        Some(())
+    }
+
+    fn best(
+        &self,
+        group: u32,
+        memo: &mut HashMap<u32, Option<usize>, FixedState>,
+        head: &mut impl FnMut(u32) -> Option<usize>,
+    ) -> Option<usize> {
+        let mut stack = vec![(group, false)];
+        while let Some((at, ready)) = stack.pop() {
+            if memo.contains_key(&at) {
+                continue;
+            }
+            let value = match self.groups.get(at) {
+                None => None,
+                Some(Group::Head(one)) => head(*one),
+                Some(Group::Heads(heads)) => heads.iter().filter_map(|&h| head(h)).max(),
+                Some(Group::Union(parts)) if ready => parts
+                    .iter()
+                    .filter_map(|part| memo.get(part).copied().flatten())
+                    .max(),
+                Some(Group::Union(parts)) => {
+                    stack.push((at, true));
+                    stack.extend(
+                        parts
+                            .iter()
+                            .filter(|part| !memo.contains_key(part))
+                            .map(|&part| (part, false)),
+                    );
+                    continue;
+                }
+            };
+            memo.insert(at, value);
+        }
+        memo.get(&group).copied().flatten()
+    }
+
+    fn lists<'c>(
+        &self,
+        classes_of: impl Fn(u32) -> &'c [u32],
+        spare: &mut usize,
+    ) -> Option<(Vec<u32>, Vec<u32>, Vec<u32>)> {
+        let (mut items, mut ends) = (Vec::new(), Vec::new());
+        let mut interned: HashMap<Box<[u32]>, u32, FixedState> = HashMap::default();
+        let mut memo: HashMap<Box<[u32]>, u32, FixedState> = HashMap::default();
+        let mut acc = vec![NONE; self.parent.len()];
+        let (mut key, mut list) = (Vec::new(), Vec::new());
+        for node in 1..self.parent.len() {
+            let before = self
+                .parent
+                .get(node)
+                .and_then(|&parent| acc.get(parent as usize))
+                .copied()
+                .unwrap_or(NONE);
+            let hits = self.hits_of(node);
+            let id = if hits.is_empty() {
+                before
+            } else {
+                key.clear();
+                key.push(before);
+                key.extend_from_slice(hits);
+                if let Some(&id) = memo.get(key.as_slice()) {
+                    id
+                } else {
+                    list.clear();
+                    if before != NONE {
+                        list.extend_from_slice(run(&items, &ends, before as usize));
+                    }
+                    for &group in hits {
+                        list.extend_from_slice(classes_of(group));
+                    }
+                    list.sort_unstable();
+                    list.dedup();
+                    let id = if list.is_empty() {
+                        NONE
+                    } else if let Some(&id) = interned.get(list.as_slice()) {
+                        id
+                    } else {
+                        *spare = spare.checked_sub((2 * list.len() + 1) * size_of::<u32>())?;
+                        items.extend_from_slice(&list);
+                        ends.push(narrow(items.len()));
+                        let id = narrow(ends.len() - 1);
+                        interned.insert(list.as_slice().into(), id);
+                        id
+                    };
+                    if list.len() > CHEAP {
+                        memo.insert(key.as_slice().into(), id);
+                    }
+                    id
+                }
+            };
+            if let Some(at) = acc.get_mut(node) {
+                *at = id;
+            }
+        }
+        let of_files = self
+            .files
+            .iter()
+            .map(|&file| acc.get(file as usize).copied().unwrap_or(NONE))
+            .collect();
+        Some((items, ends, of_files))
     }
 }
 
@@ -753,49 +1591,8 @@ fn wide(range: &Range<u32>) -> Range<usize> {
     range.start as usize..range.end as usize
 }
 
-fn candidates<'t>(pattern: &'t str, reach: Reach<'t>, out: &mut Vec<(u8, &'t [u8])>) {
-    out.clear();
-    match reach {
-        Reach::Ends(tail) => {
-            let tail = tail.as_bytes();
-            let fragment = tail.get(tail.len().saturating_sub(FRAGMENT)..);
-            out.push((ENDS, fragment.unwrap_or_default()));
-        }
-        Reach::Holds(_) => {}
-        Reach::Root(_) | Reach::Name(_) | Reach::Any => return,
-    }
-    let mut bounded = true;
-    for segment in pattern.split('/').filter(|&segment| segment != "**") {
-        if bounded && !segment.is_empty() && !segment.contains(['*', '?']) {
-            out.push((NAME, segment.as_bytes()));
-        }
-        bounded = !segment.ends_with("**");
-    }
-    for run in literal_runs(pattern).map(str::as_bytes) {
-        let len = run.len().min(FRAGMENT);
-        let last = run.get(run.len() - len..);
-        out.extend(
-            run.windows(len)
-                .step_by(FRAGMENT)
-                .chain(last)
-                .map(|window| (HOLDS, window)),
-        );
-    }
-    out.sort_unstable();
-    out.dedup();
-}
-
-fn literal_runs(pattern: &str) -> impl Iterator<Item = &str> {
-    pattern
-        .trim_end_matches('/')
-        .trim_start_matches('/')
-        .split(['*', '?'])
-        .map(|run| run.strip_prefix('/').unwrap_or(run))
-        .filter(|run| !run.is_empty())
-}
-
-fn key_of(kind: u8, name: &[u8]) -> u64 {
-    FixedState::default().hash_one((kind, name))
+fn key_of(kind: u8, part: &[u8], chars: u32) -> u64 {
+    FixedState::default().hash_one((kind, part, chars))
 }
 
 impl PushMemo {
@@ -1020,14 +1817,82 @@ fn open_state(
 mod tests {
     use super::*;
 
+    fn covering(rules: &Rules, paths: &[&str]) -> Vec<Vec<usize>> {
+        let walk = rules.matcher.walk(&rules.text, paths);
+        let mut sets = HashMap::default();
+        let mut spare = usize::MAX;
+        let mut found = Vec::new();
+        for &file in &walk.files {
+            let mut lines = Vec::new();
+            let mut node = file;
+            while node != NONE {
+                for &group in walk.hits_of(node as usize) {
+                    walk.fill(group, &mut sets, &mut spare)
+                        .expect("a test index has no limit");
+                    let heads = walk.members(group, &sets);
+                    lines.extend(heads.iter().flat_map(|&h| rules.newest_first(h as usize)));
+                }
+                node = walk.parent[node as usize];
+            }
+            lines.sort_unstable();
+            lines.dedup();
+            found.push(lines);
+        }
+        found
+    }
+
+    fn joined(parts: &[&str], depth: usize) -> Vec<String> {
+        let mut layer: Vec<String> = parts.iter().map(|&part| part.to_owned()).collect();
+        let mut all = layer.clone();
+        for _ in 1..depth {
+            layer = layer
+                .iter()
+                .flat_map(|before| parts.iter().map(move |part| format!("{before}/{part}")))
+                .collect();
+            all.extend_from_slice(&layer);
+        }
+        all
+    }
+
+    fn assert_covering(patterns: &[String], paths: &[&str]) {
+        let text = patterns
+            .iter()
+            .enumerate()
+            .fold(String::new(), |text, (i, p)| text + &format!("{p} @o{i}\n"));
+        let rules = Rules::of(text.clone());
+        let want: Vec<Vec<usize>> = paths
+            .iter()
+            .map(|path| {
+                (0..patterns.len())
+                    .filter(|&i| codeowners::covers(&patterns[i], path))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(covering(&rules, paths), want);
+        for (path, want) in paths.iter().zip(&want) {
+            assert_eq!(&covering(&rules, &[path])[0], want, "{path}");
+        }
+        let paths: Vec<String> = paths.iter().map(|&path| path.to_owned()).collect();
+        let even: Vec<String> = (0..patterns.len())
+            .step_by(2)
+            .map(|i| format!("o{i}"))
+            .collect();
+        let even: Vec<&str> = even.iter().map(String::as_str).collect();
+        for who in [Writers(&["*"]), Writers(&even)] {
+            let want = last_valid_owners(&text, &paths, &who);
+            assert_eq!(index_groups(&rules, &paths, &who), [want.clone(), want]);
+        }
+    }
+
     #[test]
     fn the_rule_index_finds_every_rule_whose_pattern_covers_a_path() {
         // Given rules of each reach, also with wildcards first, a `**/` that can match no
         // directory, names of more than one byte and literal parts longer than the fragment
         // that the index keys them by, one of them cut inside a character, and wildcard rules
         // that share the end of their text or a literal segment, also after a `**/` that joins
-        // its segment to the text before it, alone or followed by more `**/`, and patterns
-        // that repeat with other owners
+        // its segment to the text before it, alone or followed by more `**/`, rules whose
+        // `**` inside a segment spans directories, rules that share the rest of their pattern
+        // after a directory, and patterns that repeat with other owners
         let patterns = [
             "**/pay-service/",
             "**/bill-service/",
@@ -1065,12 +1930,41 @@ mod tests {
             "*test*",
             "src/apps/",
             "*",
-        ];
-        let text = patterns
-            .iter()
-            .enumerate()
-            .fold(String::new(), |text, (i, p)| text + &format!("{p} @o{i}\n"));
-        let rules = Rules::of(text);
+            "/build/logs/",
+            "docs/*",
+            "apps/",
+            "/docs/",
+            "/scripts/ci.sh",
+            "src/apps/main.go",
+            "logs",
+            "docs/*/",
+            "a*/",
+            "*.d/",
+            "***/y",
+            "?",
+            "**/*",
+            "ab**/c",
+            "/a**",
+            "x/**b/c",
+            "**x/c",
+            "a****/c",
+            "***/c",
+            "a/**/b",
+            "a/**/**/b",
+            "/**",
+            "**",
+            "a/**",
+            "a/**/",
+            "a/**/*",
+            "**/x/**/y",
+            "/g1/*",
+            "/g2/*",
+            "/g1/*/",
+            "src/*/f.txt",
+            "/src/area-1*/f.txt",
+            "/x/docs/**",
+        ]
+        .map(str::to_owned);
         let paths = [
             "src/apps/main.js",
             "docs/a.md",
@@ -1110,22 +2004,61 @@ mod tests {
             "xa/c/b2",
             "foobar",
             "foo/x/bar",
+            "abc",
+            "ab/c",
+            "ab/x/c",
+            "a",
+            "ab",
+            "a/b/c",
+            "a/x/y/b",
+            "a/b",
+            "x/b/c",
+            "x/ab/c",
+            "xx/c",
+            "q/x/r/y",
+            "x/y",
+            "g1/f",
+            "g1/d/f",
+            "g2/f",
+            "g3/f",
+            "x/docs/a/b",
+            "build/logs/x",
+            "scripts/ci.sh",
+            "src/apps/main.go",
+            "docs",
+            "b.d/x",
+            "z/y",
         ];
-        for path in paths {
-            // When the index finds the rules of a path
-            let mut found: Vec<usize> = rules
-                .covering(path)
-                .into_iter()
-                .flat_map(|head| rules.newest_first(head))
-                .collect();
-            found.sort_unstable();
 
-            // Then they are the rules whose pattern covers it
-            let covered: Vec<usize> = (0..patterns.len())
-                .filter(|&i| codeowners::covers(patterns[i], path))
-                .collect();
-            assert_eq!(found, covered, "{path}");
-        }
+        // When the index finds the rules of the paths, all together and one at a time, and
+        // the owners of each path
+        // Then they are the rules whose pattern covers each path, and the owners of the last
+        // valid one
+        assert_covering(&patterns, &paths);
+    }
+
+    #[test]
+    fn the_rule_index_agrees_with_each_pattern_of_short_segments() {
+        // Given every pattern of up to three segments made from literals, wildcards and `**`,
+        // with and without a leading and a trailing slash
+        let parts = ["a", "b", "*", "?", "**", "a*", "*b", "?a", "a**", "**b"];
+        let patterns: Vec<String> = joined(&parts, 3)
+            .iter()
+            .flat_map(|core| {
+                [
+                    core.clone(),
+                    format!("/{core}"),
+                    format!("{core}/"),
+                    format!("/{core}/"),
+                ]
+            })
+            .collect();
+        let paths = joined(&["a", "b", "ab", "ba", "aab"], 3);
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+
+        // When the index finds the rules of each path
+        // Then they are the rules whose pattern covers it
+        assert_covering(&patterns, &paths);
     }
 
     #[test]
@@ -1135,13 +2068,10 @@ mod tests {
         let rules = Rules::of("* @a\n* @b\n* @a\ndocs/ @c\n* @a\n".to_owned());
 
         // When the index finds the rules of a path that every pattern covers
-        let mut lines: Vec<usize> = rules
-            .covering("docs/x.md")
-            .into_iter()
-            .flat_map(|head| rules.newest_first(head))
-            .filter_map(|i| rules.line(i).map(|line| line.number))
+        let lines: Vec<usize> = covering(&rules, &["docs/x.md"])[0]
+            .iter()
+            .filter_map(|&i| rules.line(i).map(|line| line.number))
             .collect();
-        lines.sort_unstable();
 
         // Then it holds the last copy of the line and the other lines
         assert_eq!(lines, [2, 4, 5]);

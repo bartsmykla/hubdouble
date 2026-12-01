@@ -570,6 +570,29 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    let masks = (0..1_u32 << 16).fold(String::new(), |text, bits| {
+        let mask: String = (0..16)
+            .map(|bit| if bits >> bit & 1 == 1 { '?' } else { 'a' })
+            .collect();
+        text + &mask + " @owner\n"
+    });
+    let dir = "a".repeat(16);
+    let files: Vec<String> = (1..=2000).map(|n| format!("{dir}/f{n}.txt")).collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_2000_files_in_a_directory_that_65536_rules_match",
+        &masks,
+        &files,
+        1,
+    );
+    let files: Vec<String> = (1..=2000).map(|n| format!("d{n}/{dir}/f.txt")).collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_2000_directories_of_a_name_that_65536_rules_match",
+        &masks,
+        &files,
+        1,
+    );
     codeowners_change_beside_closed_pulls(c);
 }
 
