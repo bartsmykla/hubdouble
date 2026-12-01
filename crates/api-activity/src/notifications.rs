@@ -419,7 +419,19 @@ fn real_day(text: &str) -> bool {
         4 | 6 | 9 | 11 => 30,
         _ => 31,
     };
-    (1..=days).contains(&day)
+    let zone = text
+        .get(19..)
+        .map(|rest| rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit()));
+    let offset = match zone {
+        Some("Z" | "z") => true,
+        Some(zone) => {
+            let hours = zone.get(1..3).and_then(|n| n.parse::<u32>().ok());
+            let minutes = zone.get(4..6).and_then(|n| n.parse::<u32>().ok());
+            zone.len() == 6 && hours.is_some_and(|h| h <= 23) && minutes.is_some_and(|m| m <= 59)
+        }
+        None => false,
+    };
+    offset && (1..=days).contains(&day)
 }
 
 fn typed<T: for<'de> Deserialize<'de>>(ctx: &Ctx<'_>, docs: &str) -> Result<T, ApiError> {

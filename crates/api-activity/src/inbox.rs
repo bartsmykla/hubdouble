@@ -370,7 +370,8 @@ pub(crate) fn sync(tx: &mut TxMut<'_>) -> Result<(), ApiError> {
         return Ok(());
     };
     let mut index = Followers::new();
-    for event in &pending {
+    let oldest = tx.now().plus_seconds(-ActivityEvent::RETENTION_SECONDS);
+    for event in pending.iter().filter(|e| e.created_at >= oldest) {
         take(tx, &mut index, event)?;
     }
     tx.table_mut::<Cursors>().replace(Cursor {

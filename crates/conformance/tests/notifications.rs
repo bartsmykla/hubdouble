@@ -505,6 +505,8 @@ async fn marking_all_as_read_keeps_what_was_updated_after_last_read_at() {
         json!({"last_read_at": "Nov 31 2025"}),
         json!({"last_read_at": "2026-01-01"}),
         json!({"last_read_at": "2026-02-30T00:00:00Z"}),
+        json!({"last_read_at": "2026-01-02T00:00:00+00:60"}),
+        json!({"last_read_at": "2026-01-02T00:00:00"}),
         json!({"read": "no"}),
         json!({"read": null}),
     ] {
@@ -1284,4 +1286,25 @@ async fn an_assignment_takes_priority_over_an_earlier_comment_and_a_later_mentio
         "subscription",
     );
     assert_eq!(subscription["reason"], "assign");
+}
+
+#[tokio::test]
+async fn an_event_older_than_thirty_days_makes_no_thread() {
+    // Given bob, who watches the repository, and alice's issue that no notification request
+    // has read
+    let server = start().await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    watch(&bob, "acme/public").await;
+    open_issue(&alice, "acme/public", "Long ago", "").await;
+
+    // When 30 days and a second pass before bob reads his notifications
+    server.clock.advance(30 * 24 * 60 * 60 + 1);
+
+    // Then the issue notifies nobody, as the activity log keeps an event for 30 days
+    assert_eq!(list(&bob, "notifications?all=true").await, NOTHING);
+
+    // And a new issue notifies him
+    open_issue(&alice, "acme/public", "Today", "").await;
+    assert_eq!(titles(&list(&bob, "notifications").await), ["Today"]);
 }
