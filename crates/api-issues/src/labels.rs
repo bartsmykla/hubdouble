@@ -201,7 +201,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if input.contains_key("description") && description != old.description {
         changes.extend(changed_from(
             "description",
-            old.description.clone().map_or(Value::Null, Value::from),
+            Value::from(old.description.clone().unwrap_or_default()),
         ));
         label.description = description;
     }
