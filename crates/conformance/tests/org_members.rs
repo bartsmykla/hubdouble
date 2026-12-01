@@ -453,6 +453,10 @@ async fn a_member_publicizes_and_conceals_only_their_own_membership() {
         Vec::<String>::new()
     );
     expect(anonymous.get("users/nobody-here/orgs").await, 404);
+    assert_eq!(
+        logins(&anonymous.get("users/ghost/orgs").await),
+        Vec::<String>::new()
+    );
 }
 
 #[tokio::test]
@@ -1291,12 +1295,17 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
             "collaborators": [{"login": "bob", "permission": "read"}],
         }))
         .entry(json!({
-            "kind": "repository", "owner": "acme-sso", "name": "mirror", "visibility": "private",
+            "kind": "org", "login": "partner",
+            "members": [{"login": "alice", "role": "admin"}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "partner", "name": "mirror", "visibility": "private",
             "fork_of": "acme/private",
+            "collaborators": [{"login": "bob", "permission": "read"}],
         }))
         .entry(json!({
             "kind": "repository", "owner": "bob", "name": "work", "visibility": "private",
-            "fork_of": "acme-sso/mirror",
+            "fork_of": "partner/mirror",
         }))
         .start()
         .await;
@@ -1323,14 +1332,16 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
     assert_eq!(onward["parent"]["full_name"], "acme/private");
     assert_eq!(onward["source"]["full_name"], "acme/private");
 
-    // And bob loses his fork of another user's fork, and keeps his fork of the fork of
-    // another organization, which that organization controls
+    // And bob loses his fork of another user's fork
     expect(bob.get("repos/bob/side").await, 404);
     expect(carol.get("repos/carol/mirror").await, 200);
 
     // And bob loses his grant on another user's private fork of the organization's repository
     expect(bob.get("repos/carol/lent").await, 404);
     expect(carol.get("repos/carol/lent").await, 200);
+
+    // And he keeps his grant on another organization's fork and his own fork of it
+    expect(bob.get("repos/partner/mirror").await, 200);
     expect(bob.get("repos/bob/work").await, 200);
 }
 
