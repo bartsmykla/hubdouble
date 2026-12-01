@@ -11,8 +11,9 @@ use serde_json::{Map, Value, json};
 use hubdouble_auth::Actor;
 
 use crate::access::{
-    AppGrant, STAR_SCOPES, absent, account_id, app_grant, app_grant_on, classic_scope,
-    collaborators_only, repository, scoped, sees, signed_in, stargazers, visible_repo,
+    AppGrant, PRIVATE_STAR_SCOPES, STAR_SCOPES, absent, account_id, app_grant, app_grant_on,
+    classic_scope, collaborators_only, repository, scoped, sees, signed_in, stargazers,
+    visible_repo,
 };
 use crate::tables::{Star, Stars, pair};
 use crate::{REPO_METADATA, SIGNED_IN};
@@ -279,11 +280,19 @@ pub(crate) fn starred_by_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     starred(ctx, user, private)
 }
 
+fn star_scopes(repo: &Repo) -> &'static [&'static str] {
+    if repo.is_private() {
+        &PRIVATE_STAR_SCOPES
+    } else {
+        &STAR_SCOPES
+    }
+}
+
 fn own_star<'c>(ctx: &'c Ctx<'_>, grant: &AppGrant) -> Result<(i64, &'c Arc<Repo>), ApiError> {
     let user = signed_in(ctx)?.id;
     let repo = visible_repo(ctx)?;
     app_grant_on(ctx, grant, Some(repo))?;
-    classic_scope(ctx, &STAR_SCOPES)?;
+    classic_scope(ctx, star_scopes(repo))?;
     Ok((user, repo))
 }
 
@@ -295,9 +304,9 @@ pub(crate) fn check(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .by_key(&pair(repo.id, user))
         .is_none()
     {
-        return Err(absent(ctx, CHECK_DOCS, &STAR_SCOPES));
+        return Err(absent(ctx, CHECK_DOCS, star_scopes(repo)));
     }
-    scoped(ctx, Reply::empty(), &STAR_SCOPES)
+    scoped(ctx, Reply::empty(), star_scopes(repo))
 }
 
 fn announce(
@@ -342,7 +351,7 @@ pub(crate) fn star(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .by_key(&pair(repo.id, user_id))
         .is_some()
     {
-        return scoped(ctx, Reply::empty(), &STAR_SCOPES);
+        return scoped(ctx, Reply::empty(), star_scopes(&repo));
     }
     let starred_at = ctx.now();
     let tx = ctx.tx_mut()?;
@@ -361,7 +370,7 @@ pub(crate) fn star(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         Some(json!(starred_at)),
     )?;
     announce(tx, &repo, user_id, ("watch", "started"), None)?;
-    scoped(ctx, Reply::empty(), &STAR_SCOPES)
+    scoped(ctx, Reply::empty(), star_scopes(&repo))
 }
 
 pub(crate) fn unstar(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -373,12 +382,12 @@ pub(crate) fn unstar(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .by_key(&pair(repo.id, user_id))
         .map(|s| s.id)
     else {
-        return scoped(ctx, Reply::empty(), &STAR_SCOPES);
+        return scoped(ctx, Reply::empty(), star_scopes(&repo));
     };
     let tx = ctx.tx_mut()?;
     tx.table_mut::<Stars>().remove(star);
     announce(tx, &repo, user_id, ("star", "deleted"), Some(Value::Null))?;
-    scoped(ctx, Reply::empty(), &STAR_SCOPES)
+    scoped(ctx, Reply::empty(), star_scopes(&repo))
 }
 
 #[cfg(test)]

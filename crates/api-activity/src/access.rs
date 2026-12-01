@@ -98,6 +98,7 @@ pub(crate) fn app_grant_on(
 }
 
 pub(crate) const STAR_SCOPES: [&str; 2] = ["public_repo", "repo"];
+pub(crate) const PRIVATE_STAR_SCOPES: [&str; 1] = ["repo"];
 pub(crate) const WATCH_SCOPES: [&str; 2] = ["notifications", "repo"];
 
 pub(crate) fn classic_scope(ctx: &Ctx<'_>, accepted: &[&str]) -> Result<(), ApiError> {

@@ -17,6 +17,7 @@ const PLAIN_INSTALLATION_ID: i64 = 5011;
 const ALICE_PLAIN_APP_TOKEN: &str = "ghu_alice_of_an_app_on_every_repository";
 const ALICE_SCOPELESS_TOKEN: &str = "ghp_alice_without_scopes";
 const ALICE_OAUTH_APP_TOKEN: &str = "gho_alice_without_scopes";
+const ALICE_OAUTH_PUBLIC_REPO_TOKEN: &str = "gho_alice_with_only_public_repo";
 const ALICE_NOTIFICATIONS_TOKEN: &str = "ghp_alice_with_only_notifications";
 const ALICE_PUBLIC_REPO_TOKEN: &str = "ghp_alice_with_only_public_repo";
 const PUBLIC_INSTALLATION_TOKEN: &str = "ghs_fixture_installation";
@@ -100,6 +101,12 @@ async fn start_with(entries: Vec<Value>) -> TestServer {
         ),
         token(TokenKind::Personal, ALICE_SCOPELESS_TOKEN, None, &[]),
         token(TokenKind::User, ALICE_OAUTH_APP_TOKEN, None, &[]),
+        token(
+            TokenKind::User,
+            ALICE_OAUTH_PUBLIC_REPO_TOKEN,
+            None,
+            &["public_repo"],
+        ),
         token(
             TokenKind::Personal,
             ALICE_NOTIFICATIONS_TOKEN,
@@ -719,6 +726,14 @@ async fn a_repository_the_caller_cannot_see_takes_no_star_and_no_subscription() 
         assert_eq!(status(&anonymous, Method::GET, path).await, 404, "{path}");
     }
 
+    // And the count and the history of the private repository answer 404 to him
+    for path in [
+        "repos/acme/private/stargazers/count",
+        "repos/acme/private/stargazers/history",
+    ] {
+        assert_eq!(status(&bob, Method::GET, path).await, 404, "{path}");
+    }
+
     // And an anonymous caller is asked to sign in
     for (method, path) in [
         (Method::GET, "user/starred"),
@@ -911,6 +926,14 @@ async fn a_subscription_needs_the_notifications_or_the_repo_scope() {
     let star = oauth.call(Method::PUT, "user/starred/acme/public").await;
     assert_eq!(star.status.as_u16(), 403, "{:?}", star.body);
     assert_eq!(star.header("x-accepted-oauth-scopes"), "public_repo, repo");
+
+    // And a star on the private repository needs the repo scope, which public_repo does not
+    // hold
+    let private = as_user(&server, ALICE_OAUTH_PUBLIC_REPO_TOKEN)
+        .call(Method::PUT, "user/starred/acme/private")
+        .await;
+    assert_eq!(private.status.as_u16(), 403, "{:?}", private.body);
+    assert_eq!(private.header("x-accepted-oauth-scopes"), "repo");
 
     // Then GitHub answers 403 and names the scopes that live GitHub accepts
     for answer in refused {
