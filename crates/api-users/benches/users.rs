@@ -79,7 +79,13 @@ fn bench(c: &mut Criterion) {
         .view(|tx| Ok(Urls::new(tx.config(), "")))
         .unwrap_or_else(|e| panic!("{e}"));
 
-    for path in ["/user", "/users/octocat", "/user/1"] {
+    for path in [
+        "/user",
+        "/users/octocat",
+        "/user/1",
+        "/users",
+        "/users/octocat/followers",
+    ] {
         let route = rest
             .route(&Method::GET, path)
             .unwrap_or_else(|| panic!("{path}"));

@@ -4,7 +4,8 @@ use crate::error::AuthError;
 
 /// Every GitHub App permission name: the properties of the `app-permissions` schema in the pinned
 /// `OpenAPI` bundle, plus `actions_variables`, which GitHub grants and names in
-/// `X-Accepted-GitHub-Permissions` but leaves out of that schema.
+/// `X-Accepted-GitHub-Permissions` but leaves out of that schema, and `emails`, the name that
+/// GitHub's REST reference gives the schema's `email_addresses`.
 pub const APP_PERMISSIONS: &[&str] = &[
     "actions",
     "actions_variables",
@@ -20,6 +21,7 @@ pub const APP_PERMISSIONS: &[&str] = &[
     "deployments",
     "discussions",
     "email_addresses",
+    "emails",
     "enterprise_custom_properties_for_organizations",
     "environments",
     "followers",

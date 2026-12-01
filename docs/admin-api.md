@@ -12,6 +12,7 @@ Use `POST /_hubdouble/{kind}` with one JSON object. Use the fields for that kind
 | --- | --- |
 | `user`, `org`, `repository` | [User](seed.md#user), [organization](seed.md#org), or [repository](seed.md#repository) fields |
 | `app`, `installation`, `token`, `oauth` | [App](seed.md#app), [installation](seed.md#installation), [token](seed.md#token), or [OAuth](seed.md#oauth) fields |
+| `user_email` | [User email](seed.md#user_email) fields. A second request for the same address updates it |
 | `org_membership`, `team` | [Membership](seed.md#org_membership) or [team](seed.md#team) fields |
 | `pull_request`, `review`, `review_thread` | [Pull request](seed.md#pull_request), [review](seed.md#review), or [thread](seed.md#review_thread) fields |
 | `mergeability` | [Mergeability](seed.md#mergeability) fields. A second request for the same repository replaces its `reads` |

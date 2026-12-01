@@ -1,10 +1,10 @@
 use std::fmt::Write as _;
 
 use hubdouble_model::{
-    Access, Account, AccountKind, ApiError, Grant, Installation, MembershipState, OrgRole, Repo,
-    RepoRole, Requirement, Scope, Token, TokenKind, Visibility,
+    Access, Account, AccountKind, ApiError, App, Grant, Installation, MembershipState, OrgRole,
+    Repo, RepoRole, Requirement, Scope, Token, TokenKind, Visibility,
 };
-use hubdouble_store::{Accounts, Installations, Memberships, Repos, Teams, Tx};
+use hubdouble_store::{Accounts, Apps, Installations, Memberships, Repos, Teams, Tx};
 
 use crate::contract::{Actor, Target, installation_selects};
 use crate::requirement::PUBLIC_READ_PERMISSIONS;
@@ -44,7 +44,10 @@ pub(crate) fn authorize(
             Actor::App { .. } | Actor::User { .. } => Err(integration_denied(req)),
         },
         Scope::User => match actor {
-            Actor::User { token, .. } => classic_scopes(token, req),
+            Actor::User { token, .. } => match token.app_id {
+                Some(app) if token.kind == TokenKind::User => account_permissions(tx, app, req),
+                _ => account_scopes(token, req),
+            },
             Actor::Anonymous => Err(requires_authentication()),
             Actor::App { .. } | Actor::Installation { .. } => Err(integration_denied(req)),
         },
@@ -361,6 +364,42 @@ fn user_to_server<'t>(
         Err(ApiError::not_found())
     } else {
         Err(integration_denied(req))
+    }
+}
+
+fn account_permissions(tx: &Tx, app_id: i64, req: &Requirement) -> Result<(), ApiError> {
+    let held = |app: &App, permission: &str| {
+        let level = |name| app.permissions.get(name).copied();
+        level(permission).max(level(other_name(permission)))
+    };
+    let app = tx.table::<Apps>().get(app_id);
+    if satisfies(req, |p| app.and_then(|app| held(app, p))) {
+        Ok(())
+    } else {
+        Err(integration_denied(req))
+    }
+}
+
+fn account_scopes(token: &Token, req: &Requirement) -> Result<(), ApiError> {
+    if req.scopes.is_empty() || req.scopes.iter().any(|w| holds_scope(&token.scopes, w)) {
+        return Ok(());
+    }
+    let reads_emails = req
+        .any_of
+        .iter()
+        .any(|g| other_name(g.permission) != g.permission && g.access == Access::Read);
+    if reads_emails {
+        Err(ApiError::not_found().with_header("X-Accepted-OAuth-Scopes", req.scopes.join(", ")))
+    } else {
+        Err(scope_denied(req.scopes))
+    }
+}
+
+fn other_name(permission: &str) -> &str {
+    match permission {
+        "emails" => "email_addresses",
+        "email_addresses" => "emails",
+        other => other,
     }
 }
 

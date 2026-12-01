@@ -501,7 +501,17 @@ fn link_errors(x: &Exchange<'_>, id: &str) -> Vec<String> {
             .split_once("://")
             .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
             .unwrap_or("");
-        let target = api_path(target.split('?').next().unwrap_or(""));
+        let variables = |v: &str| {
+            v.split(',').all(|name| {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+        };
+        let first = part.ends_with(r#"; rel="first""#);
+        let path = match target.split_once("{?") {
+            Some((path, rest)) if first && rest.strip_suffix('}').is_some_and(variables) => path,
+            _ => target.split('?').next().unwrap_or(""),
+        };
+        let target = api_path(path);
         let github_form = match by_id_form(request) {
             Some((alias, tail)) => target
                 .strip_prefix(alias)
@@ -1526,6 +1536,57 @@ mod tests {
             .is_err()
         );
         assert!(check(&exchange("GET", "/orgs/o/repos", 200, &by_id, b"[]"), &yes).is_err());
+    }
+
+    #[test]
+    fn a_link_may_be_a_uri_template_of_the_request_path() {
+        // Given the Link of live `GET /users?since=49699332&per_page=2` (2026-12-01)
+        let mut headers = github_headers();
+        headers.insert(
+            "link",
+            http::HeaderValue::from_static(
+                r#"<https://api.github.com/users?since=49699334&per_page=2>; rel="next", <https://api.github.com/users{?since}>; rel="first""#,
+            ),
+        );
+
+        // When the list answers with it, and when another list does
+        let users = check(&exchange("GET", "/users", 200, &headers, b"[]"), &|_| true);
+        let other = check(
+            &exchange("GET", "/repos/o/r/labels", 200, &headers, b"[]"),
+            &|_| true,
+        );
+
+        // Then the template counts as its path
+        assert!(users.is_ok(), "{users:?}");
+        assert!(other.is_err());
+
+        // When the template is not closed, or is no query template
+        for broken in [
+            "/users{broken",
+            "/users{?since",
+            "/users{?}",
+            "/users{?since,}",
+            "/users{since}",
+        ] {
+            let mut headers = github_headers();
+            let link = format!(r#"<https://api.github.com{broken}>; rel="first""#);
+            headers.insert("link", http::HeaderValue::from_str(&link).unwrap());
+            let answer = check(&exchange("GET", "/users", 200, &headers, b"[]"), &|_| true);
+
+            // Then it is not the request path
+            assert!(answer.is_err(), "{broken}");
+        }
+
+        // When the template is the next link, which a client could not follow
+        let mut headers = github_headers();
+        headers.insert(
+            "link",
+            http::HeaderValue::from_static(r#"<https://api.github.com/users{?since}>; rel="next""#),
+        );
+        let next = check(&exchange("GET", "/users", 200, &headers, b"[]"), &|_| true);
+
+        // Then it is refused
+        assert!(next.is_err());
     }
 
     #[test]

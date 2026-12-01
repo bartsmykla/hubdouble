@@ -1,5 +1,7 @@
 mod admin;
 mod device;
+mod emails;
+mod followers;
 mod graphql;
 mod oauth;
 mod params;
@@ -14,6 +16,8 @@ use hubdouble_admin::Registrar;
 pub fn register(r: &mut Registrar<'_>) {
     state::register_tables(r.store);
     users::register(r.rest);
+    emails::register(r.rest);
+    followers::register(r.rest);
     oauth::register(r.rest);
     device::register(r.rest);
     sso::register(r.rest);
