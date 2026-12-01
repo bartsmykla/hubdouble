@@ -35,12 +35,10 @@ pub(crate) fn register(registry: &mut Registry) {
     registry.handle("users/list", Requirement::public(), list);
 }
 
-/// What the profile of a user holds beside the account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Profile {
     pub(crate) user_id: i64,
     pub(crate) hireable: Option<bool>,
-    /// The user's addresses are rows now, and the account's `email` no longer stands for one.
     pub(crate) holds_addresses: bool,
 }
 
@@ -154,7 +152,6 @@ fn own(ctx: &Ctx<'_>, a: &Account) -> bool {
     matches!(ctx.actor(), Actor::User { user, .. } if user.id == a.id)
 }
 
-/// The signed-in user as the store holds them now.
 pub(crate) fn me(ctx: &Ctx<'_>) -> Result<Arc<Account>, ApiError> {
     let Actor::User { user, .. } = ctx.actor() else {
         return Err(ApiError::unauthorized());
@@ -166,9 +163,16 @@ pub(crate) fn me(ctx: &Ctx<'_>) -> Result<Arc<Account>, ApiError> {
         .ok_or_else(ApiError::unauthorized)
 }
 
+fn modified(tx: &Tx, a: &Account) -> Timestamp {
+    tx.table::<Follows>()
+        .changed(a.id)
+        .map_or(a.updated_at, |changed| changed.max(a.updated_at))
+}
+
 fn authenticated(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
-    Ok(Reply::json(&render(ctx.tx(), ctx.urls(), &user, true))?.modified(user.updated_at))
+    let tx = ctx.tx();
+    Ok(Reply::json(&render(tx, ctx.urls(), &user, true))?.modified(modified(tx, &user)))
 }
 
 #[derive(Default)]
@@ -259,8 +263,8 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let since = ctx
         .query()
         .get("since")
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .map_or(0, |n| n.max(0));
+        .and_then(|s| s.trim().parse::<i128>().ok())
+        .map_or(0, |n| i64::try_from(n.max(0)).unwrap_or(i64::MAX));
     let per_page = ctx.per_page();
     let tx = ctx.tx();
     let mut rows: Vec<Arc<Account>> = since
@@ -288,8 +292,6 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Reply::json(&rendered)?.header(LINK, &link)
 }
 
-/// The accounts GitHub always has and no row holds: the owner of GitHub Actions, while no
-/// account took its login or ID, and the ghost user.
 fn builtins(tx: &Tx) -> impl Iterator<Item = Account> {
     let owner = actions::owner();
     let accounts = tx.table::<Accounts>();
@@ -303,7 +305,6 @@ pub(crate) fn builtin(tx: &Tx, matches: impl Fn(&Account) -> bool) -> Option<Acc
     builtins(tx).find(|a| matches(a))
 }
 
-/// The profile row of a user, or a new one.
 pub(crate) fn profile(tx: &Tx, user_id: i64) -> Profile {
     tx.table::<Profiles>()
         .get(user_id)
@@ -318,7 +319,7 @@ fn reply(
     if let Some(account) = found {
         return Ok(
             Reply::json(&render(ctx.tx(), ctx.urls(), account, own(ctx, account)))?
-                .modified(account.updated_at),
+                .modified(modified(ctx.tx(), account)),
         );
     }
     let account = builtin().ok_or_else(ApiError::not_found)?;

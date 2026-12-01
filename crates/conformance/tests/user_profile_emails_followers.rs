@@ -369,6 +369,157 @@ async fn two_seeded_users_with_one_email_do_not_both_hold_it() {
 }
 
 #[tokio::test]
+async fn the_older_of_two_untouched_users_with_one_email_holds_it_whoever_writes_first() {
+    // Given erin and then dana are created with one email, and neither changed an address
+    let server = start().await;
+    for (login, email) in [
+        ("erin", "shared@example.com"),
+        ("dana", "SHARED@example.com"),
+    ] {
+        let created = server
+            .admin(
+                Method::POST,
+                "user",
+                Some(&json!({"login": login, "email": email,
+                             "tokens": [{"token": format!("ghp_{login}")}]})),
+            )
+            .await;
+        assert_eq!(created.status.as_u16(), 201, "{:?}", created.body);
+    }
+    let erin = GoGithub::new(&server).with_token("ghp_erin");
+    let dana = GoGithub::new(&server).with_token("ghp_dana");
+    let list =
+        |client: GoGithub| async move { body(&client.get("user/emails").await, 200, "list") };
+
+    // When both read their addresses
+    let erins = list(erin.clone()).await;
+    let danas = list(dana.clone()).await;
+
+    // Then only erin, the older account, holds the address
+    assert_eq!(addresses(&erins), ["shared@example.com"]);
+    assert_eq!(danas, json!([]));
+
+    // When dana, the younger account, writes first
+    let added = dana
+        .post("user/emails", &json!({"emails": ["dana@example.com"]}))
+        .await;
+    let taken = dana
+        .post("user/emails", &json!({"emails": ["shared@example.com"]}))
+        .await;
+
+    // Then erin still holds it as her primary address, and dana cannot add it
+    assert_eq!(added.status.as_u16(), 201);
+    assert_eq!(taken.status.as_u16(), 422);
+    assert_eq!(addresses(&list(dana).await), ["dana@example.com"]);
+    let erins = list(erin.clone()).await;
+    assert_eq!(addresses(&erins), ["shared@example.com"]);
+    assert_eq!(erins[0]["primary"], true);
+    let hidden = erin
+        .call_json(
+            Method::PATCH,
+            "user/email/visibility",
+            &json!({"visibility": "private"}),
+        )
+        .await;
+    assert_eq!(hidden.status.as_u16(), 200);
+}
+
+#[tokio::test]
+async fn an_unverified_primary_email_is_not_shown_on_the_profile() {
+    // Given bob's primary address, which GitHub has not verified
+    let server = start().await;
+    let bob = bob(&server);
+    let seeded = server
+        .admin(
+            Method::POST,
+            "user_email",
+            Some(
+                &json!({"user": "bob", "email": "bob@example.com", "primary": true,
+                         "verified": false}),
+            ),
+        )
+        .await;
+    assert_eq!(seeded.status.as_u16(), 201, "{:?}", seeded.body);
+
+    // When he makes it public
+    let shown = bob
+        .call_json(
+            Method::PATCH,
+            "user/email/visibility",
+            &json!({"visibility": "public"}),
+        )
+        .await;
+
+    // Then the profile and the public list show no address
+    assert_eq!(shown.status.as_u16(), 200);
+    assert_eq!(
+        body(&bob.get("user").await, 200, "user")["email"],
+        Value::Null
+    );
+    assert_eq!(
+        body(&bob.get("user/public_emails").await, 200, "public"),
+        json!([])
+    );
+    assert_eq!(
+        body(&bob.get("user/emails").await, 200, "list"),
+        json!([{"email": "bob@example.com", "primary": true, "verified": false,
+                "visibility": null}])
+    );
+}
+
+#[tokio::test]
+async fn a_follow_changes_the_last_modified_time_of_both_profiles() {
+    // Given the Last-Modified times of alice's and bob's profiles
+    let server = start().await;
+    let anonymous = GoGithub::new(&server);
+    let read = |login: &'static str, since: Option<String>| {
+        let anonymous = anonymous.clone();
+        async move {
+            let mut headers = http::HeaderMap::new();
+            if let Some(since) = since {
+                headers.insert(
+                    http::header::IF_MODIFIED_SINCE,
+                    since.parse().unwrap_or_else(|e| panic!("{since}: {e}")),
+                );
+            }
+            anonymous
+                .call_headers(Method::GET, &format!("users/{login}"), headers)
+                .await
+        }
+    };
+    let alice_before = read("alice", None).await.header("last-modified").to_owned();
+    let bob_before = read("bob", None).await.header("last-modified").to_owned();
+    assert_eq!(
+        read("alice", Some(alice_before.clone()))
+            .await
+            .status
+            .as_u16(),
+        304
+    );
+
+    // When bob follows alice a minute later
+    server.clock.advance(60);
+    follow(&bob(&server), "alice").await;
+
+    // Then a read conditional on the old time answers each new profile
+    let alice_after = read("alice", Some(alice_before.clone())).await;
+    let bob_after = read("bob", Some(bob_before)).await;
+    assert_eq!(body(&alice_after, 200, "alice")["followers"], 1);
+    assert_eq!(body(&bob_after, 200, "bob")["following"], 1);
+    assert_ne!(alice_after.header("last-modified"), alice_before);
+
+    // When bob unfollows her another minute later
+    let followed_at = alice_after.header("last-modified").to_owned();
+    server.clock.advance(60);
+    let unfollowed = status(&bob(&server), Method::DELETE, "user/following/alice").await;
+    assert_eq!(unfollowed, 204);
+
+    // Then the profile changes again
+    let again = read("alice", Some(followed_at)).await;
+    assert_eq!(body(&again, 200, "alice")["followers"], 0);
+}
+
+#[tokio::test]
 async fn a_profile_field_of_the_wrong_type_is_refused_with_422_and_changes_nothing() {
     // Given alice
     let server = start().await;
@@ -640,6 +791,10 @@ async fn an_email_that_is_malformed_taken_or_missing_is_refused_with_422() {
     let malformed = alice
         .post("user/emails", &json!({"emails": ["not-an-address"]}))
         .await;
+    let bad_domain = alice
+        .post("user/emails", &json!({"emails": ["alice@example?.com"]}))
+        .await;
+    assert_eq!(bad_domain.status.as_u16(), 422);
     let taken = alice
         .post(
             "user/emails",
@@ -1022,10 +1177,13 @@ async fn the_user_list_pages_every_account_by_id_with_since() {
     // When the list is read after the last account and after the largest ID
     let past = anonymous.get("users?since=9000000000").await;
     let largest = anonymous.get("users?since=9223372036854775807").await;
+    let beyond = anonymous.get("users?since=9223372036854775808").await;
 
-    // Then it is empty and links only to the first page
+    // Then it is empty and links only to the first page, also past the largest ID, as live
+    // `gh api -i 'users?since=9223372036854775808&per_page=1'` answers (2026-12-01)
     assert_eq!(body(&past, 200, "past"), json!([]));
     assert_eq!(body(&largest, 200, "largest"), json!([]));
+    assert_eq!(body(&beyond, 200, "beyond"), json!([]));
     assert!(!past.header("link").contains("rel=\"next\""));
     assert!(past.header("link").contains("rel=\"first\""));
 }

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use hubdouble_model::{Account, ApiError, FieldError, Grant, Requirement, Scope};
+use hubdouble_model::{Account, ApiError, FieldError, Grant, Requirement, Scope, Timestamp};
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Table, Tx, TxMut};
@@ -48,12 +48,11 @@ pub(crate) fn register(registry: &mut Registry) {
     registry.handle("users/unfollow", WRITE, unfollow);
 }
 
-/// Who follows whom, by account ID in both directions. GitHub lists followers and followed
-/// accounts in account ID order, which a set of IDs keeps.
 #[derive(Clone, Default)]
 pub(crate) struct Follows {
     following: BTreeMap<i64, BTreeSet<i64>>,
     followers: BTreeMap<i64, BTreeSet<i64>>,
+    changed: BTreeMap<i64, Timestamp>,
 }
 
 impl Table for Follows {}
@@ -81,23 +80,34 @@ impl Follows {
             .is_some_and(|set| set.contains(&target))
     }
 
-    fn add(&mut self, follower: i64, target: i64) {
+    pub(crate) fn changed(&self, id: i64) -> Option<Timestamp> {
+        self.changed.get(&id).copied()
+    }
+
+    fn add(&mut self, follower: i64, target: i64, now: Timestamp) {
         self.following.entry(follower).or_default().insert(target);
         self.followers.entry(target).or_default().insert(follower);
+        self.changed.insert(follower, now);
+        self.changed.insert(target, now);
     }
 
-    fn remove(&mut self, follower: i64, target: i64) {
+    fn remove(&mut self, follower: i64, target: i64, now: Timestamp) {
         drop_from(&mut self.following, follower, target);
         drop_from(&mut self.followers, target, follower);
+        self.changed.insert(follower, now);
+        self.changed.insert(target, now);
     }
 
-    fn forget(&mut self, id: i64) {
+    fn forget(&mut self, id: i64, now: Timestamp) {
         for target in self.following.remove(&id).unwrap_or_default() {
             drop_from(&mut self.followers, target, id);
+            self.changed.insert(target, now);
         }
         for follower in self.followers.remove(&id).unwrap_or_default() {
             drop_from(&mut self.following, follower, id);
+            self.changed.insert(follower, now);
         }
+        self.changed.remove(&id);
     }
 }
 
@@ -112,8 +122,12 @@ fn drop_from(map: &mut BTreeMap<i64, BTreeSet<i64>>, key: i64, member: i64) {
 
 pub(crate) fn forget(tx: &mut TxMut<'_>, id: i64) {
     let follows = tx.table::<Follows>();
-    if follows.following_count(id) > 0 || follows.followers_count(id) > 0 {
-        tx.table_mut::<Follows>().get_mut().forget(id);
+    if follows.following_count(id) > 0
+        || follows.followers_count(id) > 0
+        || follows.changed(id).is_some()
+    {
+        let now = tx.now();
+        tx.table_mut::<Follows>().get_mut().forget(id, now);
     }
 }
 
@@ -129,8 +143,6 @@ fn page(ctx: &Ctx<'_>, ids: impl Iterator<Item = i64>) -> Result<Reply, ApiError
     ctx.page(&listed, |a| SimpleUser::new(ctx.urls(), a))
 }
 
-/// The ID of the account whose list is read: a row, or an account GitHub always has, which
-/// follows nobody and has no follower here.
 fn listed(tx: &Tx, login: &str) -> Result<i64, ApiError> {
     if let Some(account) = tx.table::<Accounts>().by_login(login) {
         return Ok(account.id);
@@ -195,9 +207,12 @@ fn follow(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             }),
         );
     }
+    let now = ctx.now();
     let tx = ctx.tx_mut()?;
     if !tx.table::<Follows>().follows(follower, target) {
-        tx.table_mut::<Follows>().get_mut().add(follower, target);
+        tx.table_mut::<Follows>()
+            .get_mut()
+            .add(follower, target, now);
     }
     Ok(Reply::empty())
 }
@@ -205,9 +220,12 @@ fn follow(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn unfollow(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let follower = me(ctx)?.id;
     let target = named(ctx.tx(), ctx.param("username")?)?.id;
+    let now = ctx.now();
     let tx = ctx.tx_mut()?;
     if tx.table::<Follows>().follows(follower, target) {
-        tx.table_mut::<Follows>().get_mut().remove(follower, target);
+        tx.table_mut::<Follows>()
+            .get_mut()
+            .remove(follower, target, now);
     }
     Ok(Reply::empty())
 }

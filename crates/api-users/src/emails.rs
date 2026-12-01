@@ -24,8 +24,6 @@ const WRITE: Requirement = Requirement {
     scopes: &["user"],
 };
 
-const MAX_LENGTH: usize = 100;
-
 pub(crate) fn register(registry: &mut Registry) {
     registry.handle("users/list-emails-for-authenticated-user", READ, list);
     registry.handle(
@@ -42,8 +40,6 @@ pub(crate) fn register(registry: &mut Registry) {
     );
 }
 
-/// One address of a user. Before the first write to a user's addresses, the account's own
-/// `email` stands for a verified, public primary address without a row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Address {
     pub(crate) id: i64,
@@ -77,11 +73,11 @@ struct Rendered {
 }
 
 fn same(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
 }
 
-/// `public` for the address that the profile shows, `private` for a primary address that the
-/// user hides, and none for every other address.
 fn render(e: &Address, profile_email: Option<&str>) -> Rendered {
     let shown = profile_email.is_some_and(|p| same(p, &e.email));
     Rendered {
@@ -104,16 +100,25 @@ fn holds_addresses(tx: &Tx, user_id: i64) -> bool {
         .is_some_and(|p| p.holds_addresses)
 }
 
-/// The address that the account's `email` stands for until the user's addresses are rows: none
-/// once they are, and none when another user holds that address.
-fn implied(tx: &Tx, account: &Account) -> Option<Address> {
-    if holds_addresses(tx, account.id) {
+fn implied_holder(tx: &Tx, email: &str) -> Option<i64> {
+    if tx.table::<Emails>().by_key(&email.to_lowercase()).is_some() {
         return None;
     }
+    tx.table::<Accounts>()
+        .iter()
+        .find(|a| {
+            a.kind == AccountKind::User
+                && !holds_addresses(tx, a.id)
+                && a.email.as_deref().is_some_and(|held| same(held, email))
+        })
+        .map(|a| a.id)
+}
+
+fn implied(tx: &Tx, account: &Account) -> Option<Address> {
     account
         .email
         .as_ref()
-        .filter(|email| tx.table::<Emails>().by_key(&email.to_lowercase()).is_none())
+        .filter(|email| implied_holder(tx, email) == Some(account.id))
         .map(|email| Address {
             id: 0,
             user_id: account.id,
@@ -132,9 +137,6 @@ fn held(tx: &Tx, account: &Account) -> Vec<Arc<Address>> {
     }
 }
 
-/// Writes the row of the address that the account's `email` stands for, once, and marks the
-/// user's addresses as rows, so that no later change of the profile or of the rows makes the
-/// account's `email` an address again.
 pub(crate) fn adopt(tx: &mut TxMut<'_>, account: &Account) -> Result<(), ApiError> {
     if holds_addresses(tx, account.id) {
         return Ok(());
@@ -151,8 +153,6 @@ pub(crate) fn adopt(tx: &mut TxMut<'_>, account: &Account) -> Result<(), ApiErro
     Ok(())
 }
 
-/// The spelling of `email` that the profile may show: an address of the user that GitHub
-/// verified, unless the user hides the primary address. Call it after [`adopt`].
 pub(crate) fn shown_on_profile(tx: &Tx, user_id: i64, email: &str) -> Option<String> {
     let emails = tx.table::<Emails>();
     if emails.children(user_id).any(|e| e.primary && e.private) {
@@ -210,22 +210,21 @@ fn well_formed(email: &str) -> bool {
     let Some((local, domain)) = email.split_once('@') else {
         return false;
     };
-    email.len() <= MAX_LENGTH
-        && !local.is_empty()
-        && !domain.contains('@')
+    let label = |label: &str| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+    };
+    !local.is_empty()
+        && !local.chars().any(|c| c.is_whitespace() || c.is_control())
         && domain.split('.').count() >= 2
-        && domain.split('.').all(|label| !label.is_empty())
-        && !email.chars().any(|c| c.is_whitespace() || c.is_control())
+        && domain.split('.').all(label)
 }
 
 fn taken(tx: &Tx, user_id: i64, email: &str) -> bool {
     tx.table::<Emails>().by_key(&email.to_lowercase()).is_some()
-        || tx.table::<Accounts>().iter().any(|a| {
-            a.id != user_id
-                && a.kind == AccountKind::User
-                && !holds_addresses(tx, a.id)
-                && a.email.as_deref().is_some_and(|held| same(held, email))
-        })
+        || implied_holder(tx, email).is_some_and(|holder| holder != user_id)
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -337,20 +336,19 @@ fn set_visibility(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         ..(*primary).clone()
     };
     publish(tx, &user, &updated, now)?;
-    let shown = (!private).then_some(updated.email.as_str());
+    let shown = (!private && updated.verified).then_some(updated.email.as_str());
     let reply = Reply::json(&[render(&updated, shown)])?;
     tx.table_mut::<Emails>().replace(updated)?;
     Ok(reply)
 }
 
-/// Makes the profile show a public primary address and hide a private one.
 fn publish(
     tx: &mut TxMut<'_>,
     account: &Account,
     primary: &Address,
     now: Timestamp,
 ) -> Result<(), ApiError> {
-    let email = (!primary.private).then(|| primary.email.clone());
+    let email = (!primary.private && primary.verified).then(|| primary.email.clone());
     if account.email == email && account.verified_email == primary.verified {
         return Ok(());
     }
@@ -370,8 +368,6 @@ pub(crate) struct Seeded {
     pub(crate) private: Option<bool>,
 }
 
-/// Sets what only GitHub decides for an address: whether it is verified and whether it is the
-/// primary one.
 pub(crate) fn seed(
     tx: &mut TxMut<'_>,
     account: &Account,
