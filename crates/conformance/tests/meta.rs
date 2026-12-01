@@ -21,6 +21,13 @@ fn text(answer: &Answer) -> &str {
 
 const LIVE_ROOT: &str = r#"{"current_user_url":"https://api.github.com/user","current_user_authorizations_html_url":"https://github.com/settings/connections/applications{/client_id}","authorizations_url":"https://api.github.com/authorizations","code_search_url":"https://api.github.com/search/code?q={query}{&page,per_page,sort,order}","commit_search_url":"https://api.github.com/search/commits?q={query}{&page,per_page,sort,order}","emails_url":"https://api.github.com/user/emails","emojis_url":"https://api.github.com/emojis","events_url":"https://api.github.com/events","feeds_url":"https://api.github.com/feeds","followers_url":"https://api.github.com/user/followers","following_url":"https://api.github.com/user/following{/target}","gists_url":"https://api.github.com/gists{/gist_id}","hub_url":"https://api.github.com/hub","issue_search_url":"https://api.github.com/search/issues?q={query}{&page,per_page,sort,order}","issues_url":"https://api.github.com/issues","keys_url":"https://api.github.com/user/keys","label_search_url":"https://api.github.com/search/labels?q={query}&repository_id={repository_id}{&page,per_page}","notifications_url":"https://api.github.com/notifications","organization_url":"https://api.github.com/orgs/{org}","organization_repositories_url":"https://api.github.com/orgs/{org}/repos{?type,page,per_page,sort}","organization_teams_url":"https://api.github.com/orgs/{org}/teams","public_gists_url":"https://api.github.com/gists/public","rate_limit_url":"https://api.github.com/rate_limit","repository_url":"https://api.github.com/repos/{owner}/{repo}","repository_search_url":"https://api.github.com/search/repositories?q={query}{&page,per_page,sort,order}","current_user_repositories_url":"https://api.github.com/user/repos{?type,page,per_page,sort}","starred_url":"https://api.github.com/user/starred{/owner}{/repo}","starred_gists_url":"https://api.github.com/gists/starred","topic_search_url":"https://api.github.com/search/topics?q={query}{&page,per_page}","user_url":"https://api.github.com/users/{user}","user_organizations_url":"https://api.github.com/user/orgs","user_repositories_url":"https://api.github.com/users/{user}/repos{?type,page,per_page,sort}","user_search_url":"https://api.github.com/search/users?q={query}{&page,per_page,sort,order}"}"#;
 
+fn live_root_on(api: &str, web: &str) -> Value {
+    let moved = LIVE_ROOT
+        .replace("https://api.github.com", api)
+        .replace("https://github.com", web);
+    serde_json::from_str(&moved).unwrap_or_else(|e| panic!("the live root is not JSON: {e}"))
+}
+
 #[tokio::test]
 async fn the_root_links_to_the_api_on_the_base_the_request_came_in_on() {
     // Given an anonymous client on the plain base and one on the enterprise base
@@ -34,15 +41,9 @@ async fn the_root_links_to_the_api_on_the_base_the_request_came_in_on() {
 
     // Then the links are GitHub's templates on that base, and the first of them answers
     let base = plain.base().trim_end_matches('/');
-    let live_on = |api: &str| -> Value {
-        let moved = LIVE_ROOT
-            .replace("https://api.github.com", api)
-            .replace("https://github.com", base);
-        serde_json::from_str(&moved).unwrap()
-    };
-    assert_eq!(root, live_on(base));
+    assert_eq!(root, live_root_on(base, base));
     assert_eq!(root.as_object().unwrap().len(), 33);
-    assert_eq!(prefixed, live_on(&format!("{base}/api/v3")));
+    assert_eq!(prefixed, live_root_on(&format!("{base}/api/v3"), base));
     let emojis = root["emojis_url"].as_str().unwrap();
     let path = emojis.strip_prefix(plain.base()).unwrap();
     assert_eq!(plain.get(path).await.status, StatusCode::OK);
@@ -59,18 +60,19 @@ async fn the_root_of_the_newer_api_version_has_no_authorizations_or_hub_link() {
         HeaderValue::from_static("2026-03-10"),
     );
 
-    // When it reads the API root with the default version and with the newer one
-    let older = ok(&client.get("").await, "root");
+    // When it reads the API root with the newer version
     let root = ok(
         &client.call_headers(Method::GET, "", newer).await,
         "root of the newer version",
     );
 
-    // Then the newer root lacks the two links that the version removes, and only those
-    let mut expected = older.clone();
+    // Then it is the live root of that version on this base: the 33 links without the two that
+    // the version removes
+    let base = client.base().trim_end_matches('/');
+    let mut expected = live_root_on(base, base);
     for removed in ["authorizations_url", "hub_url"] {
-        assert!(older[removed].is_string(), "{removed}");
-        expected.as_object_mut().unwrap().remove(removed);
+        let link = expected.as_object_mut().unwrap().remove(removed);
+        assert!(link.is_some(), "{removed}");
     }
     assert_eq!(root.as_object().unwrap().len(), 31);
     assert_eq!(root, expected);
