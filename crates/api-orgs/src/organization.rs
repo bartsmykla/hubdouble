@@ -333,7 +333,7 @@ fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if !sso_passed(ctx, org) && viewer(ctx, org) != Viewer::Outside {
         auth::authorize_operation(tx, ctx.actor(), &MEMBER_LIST, Target::Org(org), true)?;
     }
-    Reply::json(&render(tx, ctx.urls(), org, view(ctx, org)))
+    Ok(Reply::json(&render(tx, ctx.urls(), org, view(ctx, org)))?.modified(org.updated_at))
 }
 
 fn invalid(field: &str) -> ApiError {
