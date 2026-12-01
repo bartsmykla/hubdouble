@@ -3,7 +3,10 @@ The five alert icons that hubdouble-api-meta writes for a Markdown alert
 in the test data crates/api-meta/src/markdown/testdata/live.json) are the
 info, light-bulb, report, alert and stop icons of GitHub's Octicons
 (https://github.com/primer/octicons), as POST https://api.github.com/markdown
-answered them on 2026-12-01, under the licence below.
+answered them on 2026-12-01. The link icon beside a heading of a rendered
+license file is the link icon of the same set, as
+GET https://api.github.com/repos/oven-sh/bun/license answered it in its
+HTML form on that day. All are under the licence below.
 
 MIT License
 

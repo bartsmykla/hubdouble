@@ -118,8 +118,10 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let commit = git
         .expression(tx, repo.id, asked.unwrap_or(&branch))
         .and_then(|object| git.peel_to_commit(tx, repo.id, object.id))
-        .and_then(|id| git.object(tx, repo.id, id))
-        .map_err(|_| missing())?;
+        .ok()
+        .or_else(|| git.abbreviated_commit(tx, repo.id, reference))
+        .and_then(|id| git.object(tx, repo.id, id).ok())
+        .ok_or_else(missing)?;
     let ObjectData::Commit(commit) = commit.data else {
         return Err(missing());
     };

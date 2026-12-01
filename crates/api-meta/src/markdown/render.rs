@@ -66,6 +66,7 @@ const SCOPES: [(&str, &str); 50] = [
 ];
 
 const MAX_TABLE_CELLS: usize = 200_000;
+const LINK_ICON: &str = "<svg data-component=\"Octicon\" class=\"octicon octicon-link\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"m7.775 3.275 1.25-1.25a3.5 3.5 0 1 1 4.95 4.95l-2.5 2.5a3.5 3.5 0 0 1-4.95 0 .751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018 1.998 1.998 0 0 0 2.83 0l2.5-2.5a2.002 2.002 0 0 0-2.83-2.83l-1.25 1.25a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042Zm-4.69 9.64a1.998 1.998 0 0 0 2.83 0l1.25-1.25a.751.751 0 0 1 1.042.018.751.751 0 0 1 .018 1.042l-1.25 1.25a3.5 3.5 0 1 1-4.95-4.95l2.5-2.5a3.5 3.5 0 0 1 4.95 0 .751.751 0 0 1-.018 1.042.751.751 0 0 1-1.042.018 1.998 1.998 0 0 0-2.83 0l-2.5 2.5a1.998 1.998 0 0 0 0 2.83Z\"></path></svg>";
 
 /// What GitHub drops from the text of a heading for its anchor: all but Ruby's word characters
 /// (letters, marks, decimal digits, connectors and the two join controls U+200C and U+200D),
@@ -310,7 +311,7 @@ impl<'a> Writer<'_, 'a> {
     }
 
     fn open_children(&mut self) {
-        if !self.settings.gfm {
+        if !self.settings.gfm && !self.settings.page {
             self.children.push(Children {
                 start: self.out.len(),
                 count: 0,
@@ -322,7 +323,7 @@ impl<'a> Writer<'_, 'a> {
     }
 
     fn close_children(&mut self, block_follows: bool, in_place: bool) {
-        if self.settings.gfm {
+        if self.settings.gfm || self.settings.page {
             return;
         }
         let Some(children) = self.children.pop() else {
@@ -396,16 +397,22 @@ impl<'a> Writer<'_, 'a> {
             return;
         }
         let slug = self.slug(&heading.slug);
+        let (directed, icon) = if self.settings.page {
+            (" dir=\"auto\"", LINK_ICON)
+        } else {
+            (
+                "",
+                "<span aria-hidden=\"true\" class=\"octicon octicon-link\"></span>",
+            )
+        };
         let _ = write!(
             self.out,
-            "<div class=\"markdown-heading\"><h{level} class=\"heading-element\">{content}</h{level}>\
+            "<div class=\"markdown-heading\"{directed}>\
+             <h{level} class=\"heading-element\"{directed}>{content}</h{level}>\
              <a id=\"user-content-{slug}\" class=\"anchor\" aria-label=\"Permalink: "
         );
         html::attribute(&mut self.out, &heading.label);
-        let _ = writeln!(
-            self.out,
-            "\" href=\"#{slug}\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>"
-        );
+        let _ = writeln!(self.out, "\" href=\"#{slug}\">{icon}</a></div>");
     }
 
     fn text(&mut self, text: &str) {
@@ -804,6 +811,8 @@ impl<'a> Writer<'_, 'a> {
                 if self.settings.gfm {
                     self.out
                         .push_str("<markdown-accessiblity-table><table role=\"table\">\n");
+                } else if self.settings.page {
+                    self.out.push_str("<markdown-accessiblity-table><table>\n");
                 } else {
                     self.out.push_str("<table>\n");
                 }
@@ -889,7 +898,7 @@ impl<'a> Writer<'_, 'a> {
                 }
                 self.part = Part::Outside;
                 self.out.push_str("</table>");
-                if self.settings.gfm {
+                if self.settings.gfm || self.settings.page {
                     self.out.push_str("</markdown-accessiblity-table>");
                 }
                 self.out.push('\n');

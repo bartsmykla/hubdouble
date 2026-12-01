@@ -395,6 +395,69 @@ async fn the_links_escape_the_name_of_the_license_file() {
 }
 
 #[tokio::test]
+async fn a_markdown_license_file_has_the_markup_of_a_repository_page() {
+    // Given a repository whose `LICENSE.md` has a heading, a table and a list
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(
+            json!({"kind": "repository", "owner": fixture::ORG, "name": "documented",
+                   "visibility": "public",
+                   "files": {"LICENSE.md":
+                       "## Linked code\n\n| Library | License |\n|---|---|\n| `a` | MIT |\n\n- `b` is ours\n"}}),
+        )
+        .start()
+        .await;
+    let client = GoGithub::new(&server);
+
+    // When its license is read as HTML, at its branch and at the first 8 digits of its commit
+    let branch = ok(
+        &client.get("repos/acme/documented/branches/main").await,
+        "branch",
+    );
+    let short = &branch["commit"]["sha"].as_str().unwrap_or_default()[..8];
+    let path = "repos/acme/documented/license";
+    let html = client
+        .call_headers(
+            Method::GET,
+            path,
+            accept("application/vnd.github.html+json"),
+        )
+        .await;
+    let at_commit = ok(
+        &client.get(&format!("{path}?ref={short}")).await,
+        "short SHA",
+    );
+
+    // Then the heading and its frame are `dir="auto"` with the link icon, the table is in
+    // GitHub's frame and the list item has no line of its own, as live
+    // `gh api repos/oven-sh/bun/license` answered its `LICENSE.md` on 2026-12-01; and the short
+    // SHA reads the same file with the SHA in its links, as live
+    // `repos/cli/cli/license?ref=ca8061f0` did
+    let page = String::from_utf8_lossy(&html.body).into_owned();
+    assert!(
+        page.contains(
+            "<div class=\"markdown-heading\" dir=\"auto\"><h2 class=\"heading-element\" dir=\"auto\">Linked code</h2><a id=\"user-content-linked-code\" class=\"anchor\" aria-label=\"Permalink: Linked code\" href=\"#linked-code\"><svg data-component=\"Octicon\" class=\"octicon octicon-link\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"m7.775 3.275"
+        ),
+        "{page}"
+    );
+    assert!(
+        page.contains(
+            "</svg></a></div>\n<markdown-accessiblity-table><table>\n<thead>\n<tr>\n<th>Library</th>\n<th>License</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><code>a</code></td>\n<td>MIT</td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>\n<ul dir=\"auto\">\n<li><code>b</code> is ours</li>\n</ul>\n</article></div>"
+        ),
+        "{page}"
+    );
+    assert_eq!(at_commit["name"], "LICENSE.md");
+    assert!(
+        at_commit["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with(&format!("/contents/LICENSE.md?ref={short}"))),
+        "{}",
+        at_commit["url"]
+    );
+}
+
+#[tokio::test]
 async fn the_license_answer_carries_the_time_of_its_commit() {
     // Given a repository whose seeded commit has the fixed seed time
     let server = start().await;

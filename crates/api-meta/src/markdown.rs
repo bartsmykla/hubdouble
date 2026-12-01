@@ -76,6 +76,9 @@ pub(crate) struct Settings<'a> {
     pub(crate) gfm: bool,
     /// Whether the request names a repository that the caller may read as its context.
     pub(crate) context: bool,
+    /// The form of a file on a repository page, which the HTML form of a file answers: the
+    /// default mode with GitHub's page markup around headings and tables.
+    pub(crate) page: bool,
     /// The web origin, without a trailing slash.
     pub(crate) web: &'a str,
     pub(crate) lookup: &'a dyn Lookup,
@@ -156,6 +159,7 @@ pub(crate) fn file(text: &str, web: &str) -> String {
         &Settings {
             gfm: false,
             context: true,
+            page: true,
             web: web.trim_end_matches('/'),
             lookup: &Nothing,
         },
@@ -196,6 +200,7 @@ fn answer(ctx: &Ctx<'_>, text: &str, gfm: bool, context: Option<&str>) -> Result
     let settings = Settings {
         gfm,
         context: stored.context.is_some(),
+        page: false,
         web: ctx.urls().web.trim_end_matches('/'),
         lookup: &stored,
     };

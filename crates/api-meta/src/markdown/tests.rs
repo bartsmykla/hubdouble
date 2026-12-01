@@ -74,6 +74,7 @@ fn rendered(text: &str, mode: Mode) -> String {
         &Settings {
             gfm: mode != Mode::Markdown,
             context,
+            page: false,
             web: "https://github.com",
             lookup: &Github { context },
         },
