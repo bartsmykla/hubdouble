@@ -21,7 +21,14 @@ const APP_ONLY_422: &str =
 
 const HOOK_DELIVERY_422: &str = "the pinned description lists 422 for a delivery read or redelivery, and the docs name no cause";
 
+const OWN_MEMBERSHIPS_422: &str = "the pinned description lists 422, the docs name no cause, and an unknown role on the member list, the nearest filter an anonymous read reaches, is ignored (GET /orgs/cli/members?role=bogus, 2026-12-01)";
+
 const DESCRIBED_NOT_SENT: &[(&str, Case, &str)] = &[
+    (
+        "GET /user/memberships/orgs",
+        Case::Invalid,
+        OWN_MEMBERSHIPS_422,
+    ),
     (
         "GET /orgs/{org}/hooks/{hook_id}/deliveries/{delivery_id}",
         Case::Invalid,

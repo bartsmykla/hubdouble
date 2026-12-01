@@ -225,6 +225,9 @@ fn bench(c: &mut Criterion) {
     let (actor, repo) = prepare(&store).unwrap_or_else(|e| panic!("{e}"));
     let paths = [
         ("/orgs/acme/members/bob", ""),
+        ("/orgs/acme", ""),
+        ("/orgs/acme/members", "per_page=100"),
+        ("/orgs/acme/memberships/bob", ""),
         ("/orgs/acme/teams", "per_page=100"),
         ("/orgs/acme/teams/team-5", ""),
         ("/orgs/acme/teams/team-5/memberships/bob", ""),
