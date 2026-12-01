@@ -279,12 +279,7 @@ fn drop_repo(tx: &mut TxMut<'_>, repo_id: i64) {
 fn drop_account(tx: &mut TxMut<'_>, account_id: i64) {
     tx.table_mut::<Memberships>()
         .remove_where(|m| m.org_id == account_id || m.user_id == account_id);
-    let teams: Vec<_> = tx
-        .table::<Teams>()
-        .iter()
-        .filter(|t| t.members.iter().any(|m| m.user_id == account_id))
-        .cloned()
-        .collect();
+    let teams: Vec<_> = tx.table::<Teams>().teams_of(account_id).cloned().collect();
     replace_each(tx, teams, |team| {
         team.members.retain(|m| m.user_id != account_id);
     });

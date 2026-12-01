@@ -145,11 +145,9 @@ pub fn repo_role(tx: &Tx, user_id: i64, repo: &Repo) -> Option<RepoRole> {
         .map(|parent| parent.owner_id)
         .filter(|&org| org != repo.owner_id && is_org(org));
     let teams = tx.table::<Teams>();
-    for team in [owner_org, parent_org]
-        .into_iter()
-        .flatten()
-        .flat_map(|org| teams.children(org))
-        .filter(|t| t.members.iter().any(|m| m.user_id == user_id))
+    for team in teams
+        .teams_of(user_id)
+        .filter(|t| owner_org == Some(t.org_id) || parent_org == Some(t.org_id))
     {
         let mut current = Some(team);
         for _ in 0..MAX_TEAM_DEPTH {

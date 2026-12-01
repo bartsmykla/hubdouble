@@ -516,11 +516,9 @@ fn team_id(env: &Env<'_>, name: &str) -> Option<i64> {
 }
 
 fn on_requested_team(tx: &Tx, p: &Pull, user: i64) -> bool {
-    let teams = tx.table::<Teams>();
-    p.requested_teams
-        .iter()
-        .filter_map(|id| teams.get(*id))
-        .any(|t| t.members.iter().any(|m| m.user_id == user))
+    tx.table::<Teams>()
+        .teams_of(user)
+        .any(|t| p.requested_teams.contains(&t.id))
 }
 
 fn has_reviewed(tx: &Tx, i: &Issue, user: i64) -> bool {

@@ -10,11 +10,11 @@ use hubdouble_git::{EntryMode, FileChange, GitBuilder, ReadJobs, Signature};
 use hubdouble_gql::{Registry, Request, execute};
 use hubdouble_model::{
     Account, AccountKind, Issue, IssueComment, IssueState, ManualClock, Pull, PullRef, Repo,
-    Timestamp, Visibility, node_id,
+    Review, ReviewState, Team, TeamMember, TeamPrivacy, TeamRole, Timestamp, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query};
-use hubdouble_store::{Accounts, IssueComments, Issues, Repos, StoreBuilder};
+use hubdouble_store::{Accounts, IssueComments, Issues, Repos, Reviews, StoreBuilder, Teams};
 use serde_json::json;
 
 const QUERY: &str = "query($query: String!, $first: Int!) {
@@ -499,6 +499,62 @@ fn bench(c: &mut Criterion) {
     base_sha_search(c, 250);
 }
 
+fn review_search(c: &mut Criterion) {
+    let items = world(None, 1000);
+    items
+        .store
+        .update_quiet(|tx| {
+            for t in 1..=5_000_i64 {
+                tx.table_mut::<Teams>().insert(Team {
+                    id: 1_000_000 + t,
+                    node_id: node_id::entity(node_id::TEAM, 1_000_000 + t),
+                    org_id: 1,
+                    name: format!("team-{t}"),
+                    slug: format!("team-{t}"),
+                    description: None,
+                    privacy: TeamPrivacy::Closed,
+                    notifications_enabled: true,
+                    parent_id: None,
+                    members: (0..10)
+                        .map(|m| TeamMember {
+                            user_id: 2_000_000 + t * 10 + m,
+                            role: TeamRole::Member,
+                        })
+                        .collect(),
+                    repos: Vec::new(),
+                    created_at: Timestamp::SEED,
+                    updated_at: Timestamp::SEED,
+                })?;
+            }
+            for number in (2..=1_000_i64).step_by(2) {
+                for k in 0..3 {
+                    let id = 3_000_000 + number * 3 + k;
+                    tx.table_mut::<Reviews>().insert(Review {
+                        id,
+                        node_id: node_id::entity(node_id::REVIEW, id),
+                        repo_id: 2,
+                        issue_id: 100 + number,
+                        user_id: 4_000_000 + k,
+                        body: String::new(),
+                        state: ReviewState::Approved,
+                        commit_id: None,
+                        submitted_at: Some(Timestamp::SEED),
+                        created_at: Timestamp::SEED,
+                        last_edited_at: None,
+                    })?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the teams and reviews: {e:?}"));
+    graphql_search(
+        c,
+        "search pulls of no review among 500 pulls of 3 reviews in an organization of 5000 teams",
+        "repo:acme/repo is:pr review:none",
+        &items,
+    );
+}
+
 fn comment_search(c: &mut Criterion, text_match: &HeaderMap) {
     let world = world(None, 1);
     let other = markdown_body().replace("grammar", "wording");
@@ -771,5 +827,5 @@ fn base_sha_search(c: &mut Criterion, pull_commits: i64) {
     );
 }
 
-criterion_group!(benches, bench);
+criterion_group!(benches, bench, review_search);
 criterion_main!(benches);
