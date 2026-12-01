@@ -342,8 +342,11 @@ async fn a_users_repositories_list_only_the_public_ones_by_full_name() {
     let signed = client.get(&format!("user/%2B{ALICE_ID}/repos")).await;
     let org = client.get("users/acme/repos").await;
     let nobody = client.get("users/nobody/repos").await;
+    let ghost = client.get("users/ghost/repos").await;
+    let ghost_by_id = client.get("user/10137/repos").await;
 
-    // Then private repositories stay out, even for their owner
+    // Then private repositories stay out, even for their owner, and GitHub's ghost user has
+    // an empty list
     assert_eq!(owned.status, StatusCode::OK);
     assert_eq!(names(&owned, "full_name"), ["alice/Atlas", "alice/notes"]);
     assert_eq!(
@@ -366,6 +369,10 @@ async fn a_users_repositories_list_only_the_public_ones_by_full_name() {
     assert_eq!(signed.status, StatusCode::NOT_FOUND);
     assert_eq!(names(&org, "full_name"), ["acme/public"]);
     assert_eq!(nobody.status, StatusCode::NOT_FOUND);
+    assert_eq!(ghost.status, StatusCode::OK);
+    assert_eq!(ghost.json(), json!([]));
+    assert_eq!(ghost_by_id.status, StatusCode::OK);
+    assert_eq!(ghost_by_id.json(), json!([]));
 }
 
 #[tokio::test]
@@ -637,19 +644,28 @@ async fn access_through_a_team_of_the_upstream_org_counts_for_a_fork() {
 #[tokio::test]
 async fn a_pre_release_tag_named_without_a_hyphen_comes_after_its_releases() {
     // Given tags as Go names them: releases, and candidates and a beta without a hyphen
-    let server = start(vec![json!({
-        "kind": "repository", "owner": "alice", "name": "lang", "visibility": "public",
-        "files": {"README.md": "# lang\n"},
-        "tags": [{"name": "go1.20rc3"}, {"name": "go1.20"}, {"name": "go1.19beta1"},
-                 {"name": "go1.20.14"}, {"name": "go1.20rc1"}, {"name": "go1.19rc2"},
-                 {"name": "go1.21rc4"}, {"name": "go1.19"}]
-    })])
+    let server = start(vec![
+        json!({
+            "kind": "repository", "owner": "alice", "name": "lang", "visibility": "public",
+            "files": {"README.md": "# lang\n"},
+            "tags": [{"name": "go1.20rc3"}, {"name": "go1.20"}, {"name": "go1.19beta1"},
+                     {"name": "go1.20.14"}, {"name": "go1.20rc1"}, {"name": "go1.19rc2"},
+                     {"name": "go1.21rc4"}, {"name": "go1.19"}]
+        }),
+        json!({
+            "kind": "repository", "owner": "alice", "name": "mixed", "visibility": "public",
+            "files": {"README.md": "# mixed\n"},
+            "tags": [{"name": "nightly"}, {"name": "+build"}, {"name": "1.0.0"}]
+        }),
+    ])
     .await;
 
     // When
     let tags = GoGithub::new(&server).get("repos/alice/lang/tags").await;
+    let mixed = GoGithub::new(&server).get("repos/alice/mixed/tags").await;
 
-    // Then the order is the one that live golang/go lists
+    // Then the order is the one that live golang/go lists, and a number comes before other
+    // text and a word last
     assert_eq!(
         names(&tags, "name"),
         [
@@ -663,6 +679,7 @@ async fn a_pre_release_tag_named_without_a_hyphen_comes_after_its_releases() {
             "go1.19beta1"
         ]
     );
+    assert_eq!(names(&mixed, "name"), ["1.0.0", "+build", "nightly"]);
 }
 
 #[tokio::test]

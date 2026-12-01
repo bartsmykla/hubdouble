@@ -298,14 +298,20 @@ fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let actor = ctx.actor();
     let accounts = tx.table::<Accounts>();
-    let account = match ctx.params().get("account_id") {
-        Some(id) if id.bytes().all(|b| b.is_ascii_digit()) => {
-            id.parse().ok().and_then(|id| accounts.get(id))
-        }
-        Some(_) => None,
-        None => accounts.by_login(ctx.param("username")?),
-    }
-    .ok_or_else(ApiError::not_found)?;
+    let (id, login) = match ctx.params().get("account_id") {
+        Some(id) if id.bytes().all(|b| b.is_ascii_digit()) => (id.parse().ok(), ""),
+        Some(_) => (None, ""),
+        None => (None, ctx.param("username")?),
+    };
+    let found = match id {
+        Some(id) => accounts.get(id),
+        None => accounts.by_login(login),
+    };
+    let account = match found {
+        Some(account) => Arc::clone(account),
+        None if Account::is_ghost(id.unwrap_or_default(), login) => Arc::new(Account::ghost()),
+        None => return Err(ApiError::not_found()),
+    };
     let kind = ctx.query().get("type").unwrap_or("owner");
     let table = tx.table::<Repos>();
     let shared = || {
@@ -410,16 +416,17 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .with_docs(TYPE_DOCS));
     }
     let visibility = query.get("visibility").unwrap_or("all");
-    let affiliations = query
+    let asked: Vec<&str> = query
         .get("affiliation")
-        .unwrap_or("owner,collaborator,organization_member");
+        .unwrap_or("owner,collaborator,organization_member")
+        .split(',')
+        .map(str::trim)
+        .collect();
     let mut blocked: Vec<i64> = Vec::new();
     let table = tx.table::<Repos>();
     let direct = match kind {
         Some(kind) => matches!(kind, "owner" | "member"),
-        None => !affiliations
-            .split(',')
-            .any(|a| a.trim() == "organization_member"),
+        None => !asked.contains(&"organization_member"),
     };
     let mut reached: Vec<&Arc<Repo>> = if direct {
         table
@@ -449,9 +456,7 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             Some("public") => !r.is_private(),
             Some("private") => r.is_private(),
             Some(_) => true,
-            None => affiliations
-                .split(',')
-                .any(|a| affiliated(tx, user, r, a.trim())),
+            None => asked.iter().any(|a| affiliated(tx, user, r, a)),
         })
         .filter(|r| {
             let allowed = require_sso(tx, actor, r).is_ok();
