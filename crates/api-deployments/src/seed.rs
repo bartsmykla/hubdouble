@@ -88,7 +88,7 @@ fn deployment(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
         sha,
         reference: seed.reference,
         task: seed.task,
-        payload: seed.payload,
+        payload: deployments::stored_payload(seed.payload)?,
         environment: seed.environment,
         description: seed.description,
         transient_environment: seed.transient_environment,
@@ -97,9 +97,13 @@ fn deployment(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
     let deployment = deployments::insert(&mut ctx.tx, creator, new, seed.id, now)?;
     for status in seed.statuses {
         let state = statuses::state(Some(&status.state))?;
-        let by = match &status.creator {
-            Some(login) => author(&ctx.tx, login, status.app.as_deref())?,
-            None => creator,
+        let by = match (&status.creator, &status.app) {
+            (None, None) => creator,
+            (login, app) => author(
+                &ctx.tx,
+                login.as_deref().unwrap_or(&seed.creator),
+                app.as_deref(),
+            )?,
         };
         let new = NewStatus {
             target_url: None,

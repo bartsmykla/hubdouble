@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use http::header::LINK;
 use hubdouble_auth::repo_role;
-use hubdouble_model::{AccountKind, ApiError, Environment, Repo, Visibility};
+use hubdouble_model::{AccountKind, ApiError, Environment, Repo, Team, Visibility};
 use hubdouble_rest::{Ctx, Page, Reply};
 use hubdouble_store::{Accounts, Deleted, Environments, Teams, Tx};
 use serde::Deserialize;
@@ -70,6 +70,21 @@ struct Body {
     deployment_branch_policy: Option<PolicyBody>,
 }
 
+const MAX_TEAM_DEPTH: usize = 64;
+
+fn team_reads(tx: &Tx, team: &Team, repo: &Repo) -> bool {
+    let teams = tx.table::<Teams>();
+    let mut current = Some(team);
+    for _ in 0..MAX_TEAM_DEPTH {
+        let Some(team) = current else { break };
+        if team.repos.iter().any(|r| r.repo_id == repo.id) {
+            return true;
+        }
+        current = team.parent_id.and_then(|p| teams.get(p)).map(|p| &**p);
+    }
+    false
+}
+
 fn reviewer(tx: &Tx, repo: &Repo, body: &ReviewerBody) -> Result<Reviewer, ApiError> {
     let unknown = || ApiError::unprocessable("Invalid reviewer");
     let id = body.id.ok_or_else(unknown)?;
@@ -87,6 +102,7 @@ fn reviewer(tx: &Tx, repo: &Repo, body: &ReviewerBody) -> Result<Reviewer, ApiEr
             .table::<Teams>()
             .get(id)
             .filter(|t| t.org_id == repo.owner_id)
+            .filter(|t| repo.visibility == Visibility::Public || team_reads(tx, t, repo))
             .map(|t| Reviewer::Team(t.id))
             .ok_or_else(unknown),
         _ => Err(unknown()),

@@ -75,9 +75,6 @@ fn store(
     })?;
     Ok(status)
 }
-
-/// The earlier deployments to the same environment that a new `success` there replaces: those
-/// that are neither transient nor production and whose newest status is `success`.
 fn replaced(tx: &TxMut<'_>, by: &Deployment, environment: &str) -> Vec<Arc<Deployment>> {
     let statuses = tx.table::<DeploymentStatuses>();
     tx.table::<Deployments>()
@@ -92,10 +89,22 @@ fn replaced(tx: &TxMut<'_>, by: &Deployment, environment: &str) -> Vec<Arc<Deplo
         .cloned()
         .collect()
 }
+fn invalid(field: &str, message: &str) -> ApiError {
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: "DeploymentStatus".to_owned(),
+        field: field.to_owned(),
+        code: "custom".to_owned(),
+        message: Some(message.to_owned()),
+        value: None,
+    })
+}
 
-/// Stores a status of `deployment`, moves the deployment to the status's environment, marks the
-/// deployments that a `success` replaces `inactive`, and emits `deployment_status` `created`
-/// for every state but `inactive`.
+fn web_url(url: &str) -> bool {
+    url.parse::<http::Uri>().is_ok_and(|u| {
+        matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some_and(|h| !h.is_empty())
+    })
+}
+
 pub(crate) fn insert(
     tx: &mut TxMut<'_>,
     author: Author,
@@ -109,15 +118,19 @@ pub(crate) fn insert(
         .as_ref()
         .is_some_and(|d| d.chars().count() > MAX_DESCRIPTION)
     {
-        return Err(
-            ApiError::unprocessable("Validation Failed").with_error(FieldError {
-                resource: "DeploymentStatus".to_owned(),
-                field: "description".to_owned(),
-                code: "custom".to_owned(),
-                message: Some("description is too long (maximum is 140 characters)".to_owned()),
-                value: None,
-            }),
-        );
+        return Err(invalid(
+            "description",
+            "description is too long (maximum is 140 characters)",
+        ));
+    }
+    for (field, url) in [
+        ("target_url", &new.target_url),
+        ("log_url", &new.log_url),
+        ("environment_url", &new.environment_url),
+    ] {
+        if url.as_deref().is_some_and(|u| !u.is_empty() && !web_url(u)) {
+            return Err(invalid(field, &format!("{field} must use http(s) scheme")));
+        }
     }
     let auto_inactive = new.auto_inactive.unwrap_or(true);
     let status = store(tx, author, deployment, state, new, (id, now))?;

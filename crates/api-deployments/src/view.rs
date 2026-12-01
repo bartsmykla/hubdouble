@@ -233,9 +233,6 @@ impl<'a> View<'a> {
         }
     }
 }
-
-/// A rendered object in its webhook form: an App there has no `client_id`, and a status
-/// without a log has no `log_url`.
 pub(crate) fn webhook_form(value: &impl Serialize) -> Result<Value, ApiError> {
     let mut value = serde_json::to_value(value).map_err(|e| ApiError::internal(e.to_string()))?;
     if let Some(app) = value

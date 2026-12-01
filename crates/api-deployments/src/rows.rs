@@ -140,8 +140,6 @@ pub(crate) struct BranchPolicy {
     pub(crate) protected_branches: bool,
     pub(crate) custom_branch_policies: bool,
 }
-
-/// The protection of one environment, keyed by the environment's ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Protection {
     pub(crate) environment_id: i64,
@@ -160,8 +158,6 @@ impl Entity for Protection {
         Some(self.repo_id)
     }
 }
-
-/// The newest status of a deployment.
 pub(crate) fn latest(
     statuses: &DeploymentStatuses,
     deployment: i64,

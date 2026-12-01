@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use http::StatusCode;
+use hubdouble_admin::ruleset_repository;
 use hubdouble_auth::Actor;
 use hubdouble_git::{Git, GitError, ObjectId};
 use hubdouble_hooks::emit;
@@ -11,7 +12,7 @@ use hubdouble_model::{
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{CheckRuns, Environments, Statuses, Tx, TxMut};
+use hubdouble_store::{CheckRuns, Environments, Repos, Rulesets, Statuses, Tx, TxMut};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -21,8 +22,6 @@ use crate::view::{View, webhook_form};
 const CREATE_DOCS: &str =
     "https://docs.github.com/rest/deployments/deployments#create-a-deployment";
 const MAX_ENVIRONMENT_NAME: usize = 255;
-
-/// Who writes: the account that the answer names, and the App it acts through.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Author {
     pub(crate) account: i64,
@@ -48,9 +47,6 @@ pub(crate) fn same_name(a: &str, b: &str) -> bool {
         .flat_map(char::to_lowercase)
         .eq(b.chars().flat_map(char::to_lowercase))
 }
-
-/// Creates the environment `name` of the repository unless it has one, as GitHub does for a
-/// deployment or a status that names a new environment.
 pub(crate) fn ensure_environment(
     tx: &mut TxMut<'_>,
     repo_id: i64,
@@ -79,27 +75,37 @@ pub(crate) struct NewDeployment {
     pub(crate) sha: String,
     pub(crate) reference: String,
     pub(crate) task: Option<String>,
-    pub(crate) payload: Option<Value>,
+    pub(crate) payload: Value,
     pub(crate) environment: Option<String>,
     pub(crate) description: Option<String>,
     pub(crate) transient_environment: Option<bool>,
     pub(crate) production_environment: Option<bool>,
 }
 
-fn stored_payload(payload: Option<Value>) -> Value {
+pub(crate) fn stored_payload(payload: Option<Value>) -> Result<Value, ApiError> {
     match payload {
-        None | Some(Value::Null) => json!({}),
-        Some(Value::String(text)) => match serde_json::from_str::<Value>(&text) {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(Value::String(text)) => Ok(match serde_json::from_str::<Value>(&text) {
             Ok(parsed @ Value::Object(_)) => parsed,
             _ if text.is_empty() => json!({}),
             _ => Value::String(text),
-        },
-        Some(other) => other,
+        }),
+        Some(object @ Value::Object(_)) => Ok(object),
+        Some(_) => Err(ApiError::unprocessable(
+            "Invalid request.\n\nFor 'properties/payload', the value is neither an object nor a string.",
+        )),
     }
 }
 
-/// Stores a deployment, creates its environment when the repository has none of that name, and
-/// emits `deployment` `created`.
+fn governed(tx: &Tx, repo: &Repo, branch: &str) -> bool {
+    let repos = tx.table::<Repos>();
+    let root = repos.get(repos.root(repo.id)).map_or(repo, |r| &**r);
+    let target = ruleset_repository(tx, repo);
+    let root_target = ruleset_repository(tx, root);
+    tx.table::<Rulesets>()
+        .iter()
+        .any(|r| r.applies_to_branch(target, branch) || r.applies_to_push(target, root_target))
+}
 pub(crate) fn insert(
     tx: &mut TxMut<'_>,
     author: Author,
@@ -120,7 +126,7 @@ pub(crate) fn insert(
         sha: new.sha,
         reference: new.reference,
         task: new.task.unwrap_or_else(|| "deploy".to_owned()),
-        payload: stored_payload(new.payload),
+        payload: new.payload,
         production_environment: new
             .production_environment
             .unwrap_or(environment == "production"),
@@ -163,8 +169,6 @@ pub(crate) fn commit(tx: &Tx, git: &Git, repo: i64, reference: &str) -> Option<O
 pub(crate) fn no_ref(reference: &str) -> ApiError {
     ApiError::unprocessable(format!("No ref found for: {reference}"))
 }
-
-/// The branch that `reference` names when the default branch holds commits it lacks.
 fn branch_behind_default<'r>(
     tx: &Tx,
     git: &Git,
@@ -196,8 +200,6 @@ fn check_state(status: RunStatus, conclusion: Option<Conclusion>) -> &'static st
         _ => "pending",
     }
 }
-
-/// The newest state of each commit status context and of each check run name on `sha`.
 fn contexts(tx: &Tx, repo: i64, sha: &str) -> Vec<(String, &'static str)> {
     let mut statuses: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
     for status in tx
@@ -292,6 +294,7 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .reference
         .filter(|r| !r.is_empty())
         .ok_or_else(|| ApiError::unprocessable("Invalid request.\n\n\"ref\" wasn't supplied."))?;
+    let payload = stored_payload(body.payload)?;
     let repo = ctx.repo()?.clone();
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;
@@ -300,8 +303,12 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         && let Some(branch) = branch_behind_default(tx, git, &repo, &reference, head)
     {
         let default = &repo.default_branch;
+        if governed(tx, &repo, branch) {
+            return Err(ApiError::conflict("Repository rule violations found"));
+        }
         let message = format!("Merge {default} into {branch}");
-        return match git.merge(tx, repo.id, author.account, branch, default, &message) {
+        let source = format!("refs/heads/{default}");
+        return match git.merge(tx, repo.id, author.account, branch, &source, &message) {
             Ok(_) => Ok(Reply::json(&json!({
                 "message": format!("Auto-merged {default} into {branch} on deployment."),
             }))?
@@ -331,7 +338,7 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         sha,
         reference,
         task: body.task,
-        payload: body.payload,
+        payload,
         environment: body.environment,
         description: body.description,
         transient_environment: body.transient_environment,

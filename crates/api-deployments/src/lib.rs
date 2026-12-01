@@ -25,8 +25,8 @@ const DEPLOYMENTS_WRITE: Requirement =
 const ENVIRONMENTS_READ: Requirement = repo(&[Grant::read("actions")], &[]);
 const ENVIRONMENTS_WRITE: Requirement = repo(&[Grant::write("administration")], &["repo"]);
 
-/// Registers what this crate owns: deployments, their statuses, environments, branch policies
-/// and protection rules.
+/// Registers what this crate owns: the tables, REST operations, deletion subscriber and seed
+/// kind of deployments, their statuses and environments.
 pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<rows::Deployments>()

@@ -11,6 +11,9 @@ const TOKEN: &str = "ghs_deployments_conformance_installation";
 const DEPLOYMENTS: &str = "repos/acme/public/deployments";
 const ENVIRONMENTS: &str = "repos/acme/public/environments";
 const TEAM_ID: i64 = 6001;
+const READERS_TEAM_ID: i64 = 6002;
+const OTHER_APP_ID: i64 = 4002;
+const STATUS_TOKEN: &str = "ghp_deployments_conformance_status_only";
 
 fn entries() -> Vec<Value> {
     let permissions = json!({"deployments": "write", "actions": "read", "administration": "write",
@@ -109,6 +112,34 @@ fn push_to_main(server: &TestServer, path: &str, content: &str) {
             Ok::<_, ApiError>(())
         })
         .unwrap_or_else(|e| panic!("push to main: {e}"));
+}
+
+fn other_app() -> Value {
+    json!({"kind": "app", "id": OTHER_APP_ID, "slug": "other-deployer", "name": "Other Deployer",
+        "owner": fixture::ORG, "public_key": fixture::APP_PUBLIC_KEY,
+        "permissions": {"deployments": "write", "metadata": "read"}, "events": []})
+}
+
+fn tag(server: &TestServer, name: &str, branch: &str) {
+    let services = server.server.services();
+    services
+        .store
+        .update(|tx| {
+            let git = &services.git;
+            let repo = fixture::PUBLIC_REPO_ID;
+            let at = git.resolve_ref(tx, repo, &format!("refs/heads/{branch}"))?;
+            git.update_ref(
+                tx,
+                repo,
+                fixture::ALICE_ID,
+                &format!("refs/tags/{name}"),
+                None,
+                Some(at),
+                false,
+            )?;
+            Ok::<_, ApiError>(())
+        })
+        .unwrap_or_else(|e| panic!("tag {branch} as {name}: {e}"));
 }
 
 fn checked(answer: &Answer, status: u16) -> Value {
@@ -238,22 +269,27 @@ async fn a_deployment_needs_a_ref_that_the_repository_has() {
     let server = start(vec![]).await;
     let client = app_client(&server);
 
-    // When a deployment names no ref, and a ref the repository lacks
+    // When a deployment names no ref, a ref the repository lacks, or a payload that is neither an object nor a string
     let missing = client.post(DEPLOYMENTS, &json!({"task": "deploy"})).await;
     let unknown = client.post(DEPLOYMENTS, &json!({"ref": "no-such"})).await;
+    let array_payload = client
+        .post(DEPLOYMENTS, &json!({"ref": "main", "payload": [1]}))
+        .await;
     let listed = checked(&client.get(DEPLOYMENTS).await, 200);
 
-    // Then both are refused and nothing is stored
+    // Then each is refused and nothing is stored
     assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(array_payload.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(listed, json!([]));
 }
 
 #[tokio::test]
 async fn a_branch_behind_the_default_branch_is_merged_before_it_deploys() {
-    // Given the feature branch, which lacks a commit that main got since
+    // Given the feature branch, which lacks a commit that main got since, and a tag named as the default branch at the older commit
     let server = start(vec![]).await;
     let client = app_client(&server);
+    tag(&server, "main", "main");
     push_to_main(&server, "README.md", "# changed\n");
     let behind = sha(&server, "feature");
 
@@ -437,13 +473,19 @@ async fn a_deployment_status_needs_a_known_state_and_a_short_description() {
     let deployment = deploy(&client, &json!({"ref": "main"})).await;
     let statuses = format!("{DEPLOYMENTS}/{}/statuses", deployment["id"]);
 
-    // When a status has no state, an unknown state, or a description of 141 characters, or names a deployment that does not exist
+    // When a status has no state, an unknown state, a description of 141 characters or a URL that is none, or names a deployment that does not exist
     let stateless = client.post(&statuses, &json!({"description": "x"})).await;
     let unknown = client.post(&statuses, &json!({"state": "done"})).await;
     let long = client
         .post(
             &statuses,
             &json!({"state": "success", "description": "d".repeat(141)}),
+        )
+        .await;
+    let no_url = client
+        .post(
+            &statuses,
+            &json!({"state": "success", "environment_url": "not a url"}),
         )
         .await;
     let absent = client
@@ -457,6 +499,7 @@ async fn a_deployment_status_needs_a_known_state_and_a_short_description() {
     assert_eq!(stateless.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(long.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(no_url.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(absent.status, StatusCode::NOT_FOUND);
     assert_eq!(checked(&client.get(&statuses).await, 200), json!([]));
 }
@@ -656,13 +699,17 @@ async fn an_environment_refuses_protection_that_github_refuses() {
 
 #[tokio::test]
 async fn a_seeded_deployment_has_its_statuses_and_sends_nothing() {
-    // Given a seed with a deployment by alice through the App, and its statuses
-    let server = start(vec![json!({"kind": "deployment", "id": 7001,
-        "repository": "acme/public", "ref": "feature", "creator": fixture::ALICE,
-        "app": fixture::APP_SLUG, "environment": "preview", "description": "Preview build",
-        "statuses": [{"state": "queued"},
-                     {"state": "success", "log_url": "https://ci.example/7001",
-                      "environment_url": "https://preview.example"}]})])
+    // Given a seed with a deployment by alice through the App, and its statuses, one of them through another App
+    let server = start(vec![
+        other_app(),
+        json!({"kind": "deployment", "id": 7001,
+            "repository": "acme/public", "ref": "feature", "creator": fixture::ALICE,
+            "app": fixture::APP_SLUG, "environment": "preview", "description": "Preview build",
+            "statuses": [{"state": "queued"},
+                         {"state": "in_progress", "app": "other-deployer"},
+                         {"state": "success", "log_url": "https://ci.example/7001",
+                          "environment_url": "https://preview.example"}]}),
+    ])
     .await;
     let client = app_client(&server);
 
@@ -686,7 +733,165 @@ async fn a_seeded_deployment_has_its_statuses_and_sends_nothing() {
     assert_eq!(statuses[0]["log_url"], "https://ci.example/7001");
     assert_eq!(statuses[0]["state"], "success");
     assert_eq!(statuses[0]["environment_url"], "https://preview.example");
-    assert_eq!(statuses[1]["state"], "queued");
+    assert_eq!(statuses[1]["state"], "in_progress");
+    assert_eq!(statuses[1]["creator"]["login"], fixture::ALICE);
+    assert_eq!(statuses[1]["performed_via_github_app"]["id"], OTHER_APP_ID);
+    assert_eq!(statuses[2]["state"], "queued");
+    assert_eq!(
+        statuses[2]["performed_via_github_app"]["id"],
+        fixture::APP_ID
+    );
     assert_eq!(environment.status, StatusCode::OK);
     assert!(sent.is_empty());
+}
+
+#[tokio::test]
+async fn a_branch_under_a_ruleset_is_not_merged_for_a_deployment() {
+    // Given an active ruleset on the feature branch, which lacks a commit of main
+    let server = start(vec![
+        json!({"kind": "ruleset", "repository": "acme/public", "name": "guard",
+            "target": "branch", "enforcement": "active", "bypass_actors": [],
+            "conditions": {"ref_name": {"include": ["refs/heads/feature"], "exclude": []}},
+            "rules": [{"type": "pull_request"}]}),
+    ])
+    .await;
+    let client = app_client(&server);
+    push_to_main(&server, "README.md", "# changed\n");
+    let before = sha(&server, "feature");
+
+    // When the branch is deployed with the default merge, and without it
+    let merged = client.post(DEPLOYMENTS, &json!({"ref": "feature"})).await;
+    let after = sha(&server, "feature");
+    let unmerged = client
+        .post(DEPLOYMENTS, &json!({"ref": "feature", "auto_merge": false}))
+        .await;
+
+    // Then the merge is refused and the branch stays, and the deployment without a merge is made
+    assert_eq!(merged.status, StatusCode::CONFLICT);
+    assert_eq!(after, before);
+    assert_eq!(checked(&unmerged, 201)["sha"], before);
+}
+
+#[tokio::test]
+async fn a_classic_token_with_the_deployment_scope_alone_writes_statuses() {
+    // Given alice, an owner of the org, with a classic token that holds only repo_deployment, and one without scopes
+    let server = start(vec![]).await;
+    let mut scoped = Token {
+        id: 0,
+        token: STATUS_TOKEN.to_owned(),
+        kind: TokenKind::Personal,
+        app_id: None,
+        installation_id: None,
+        user_id: Some(fixture::ALICE_ID),
+        repo_ids: None,
+        permissions: BTreeMap::new(),
+        scopes: vec!["repo_deployment".to_owned()],
+        expires_at: None,
+        revoked: false,
+        owner_seeded: false,
+        created_at: Timestamp::SEED,
+    };
+    let unscoped = "ghp_deployments_conformance_no_scope";
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            scoped.id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(scoped.clone())?;
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: unscoped.to_owned(),
+                scopes: Vec::new(),
+                ..scoped.clone()
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the classic tokens: {e}"));
+    let narrow = GoGithub::new(&server).with_token(STATUS_TOKEN);
+    let none = GoGithub::new(&server).with_token(unscoped);
+
+    // When each creates a deployment and a status on the public repository
+    let deployment = deploy(&narrow, &json!({"ref": "main"})).await;
+    let path = format!("{DEPLOYMENTS}/{}/statuses", deployment["id"]);
+    let status = narrow.post(&path, &json!({"state": "success"})).await;
+    let refused = none.post(&path, &json!({"state": "success"})).await;
+
+    // Then the deployment scope is enough, and a token without it is refused
+    assert_eq!(status.status, StatusCode::CREATED);
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_team_reviewer_needs_access_to_a_private_repository() {
+    // Given a private repository, a team without access to it and a team that reads it
+    let server = start(vec![
+        json!({"kind": "team", "id": READERS_TEAM_ID, "org": fixture::ORG, "name": "Readers",
+            "repositories": [{"repository": fixture::PRIVATE_REPO}]}),
+    ])
+    .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let path = "repos/acme/private/environments/staging";
+    let reviewer = |team: i64| json!({"reviewers": [{"type": "Team", "id": team}]});
+
+    // When each team is made a reviewer
+    let outsider = alice.call_json(Method::PUT, path, &reviewer(TEAM_ID)).await;
+    let reader = alice
+        .call_json(Method::PUT, path, &reviewer(READERS_TEAM_ID))
+        .await;
+
+    // Then only the team that reads the repository is accepted
+    assert_eq!(outsider.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        checked(&reader, 200)["protection_rules"][0]["reviewers"][0]["reviewer"]["id"],
+        READERS_TEAM_ID
+    );
+}
+
+#[tokio::test]
+async fn an_admin_deployment_sends_its_events_and_reserves_its_id() {
+    // Given a running server
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let entry = |id: i64| {
+        json!({"id": id, "repository": "acme/public", "ref": "main",
+            "creator": fixture::ALICE, "environment": "staging",
+            "statuses": [{"state": "success"}]})
+    };
+
+    // When the admin API creates a deployment with an ID above the sequence, and with IDs that are not
+    let created = server
+        .admin(Method::POST, "deployment", Some(&entry(900_000)))
+        .await;
+    let zero = server
+        .admin(Method::POST, "deployment", Some(&entry(0)))
+        .await;
+    let taken = server
+        .admin(
+            Method::POST,
+            "deployment",
+            Some(&entry(fixture::PUBLIC_REPO_ID)),
+        )
+        .await;
+    let next = deploy(&client, &json!({"ref": "main", "environment": "staging"})).await;
+    let all = server.deliveries_in_queue_order().await;
+
+    // Then the first is made, sends both events, and later IDs are above it
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert_eq!(zero.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(taken.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(next["id"].as_i64() > Some(900_000));
+    let event = |name: &str| {
+        all.iter()
+            .filter(|d| d.header("x-github-event") == name)
+            .map(Delivery::json)
+            .find(|p| p["deployment"]["id"] == 900_000)
+            .unwrap_or_else(|| panic!("no {name} delivery"))
+    };
+    assert_eq!(event("deployment")["sender"]["login"], fixture::ALICE);
+    assert_eq!(
+        event("deployment_status")["deployment_status"]["state"],
+        "success"
+    );
 }
