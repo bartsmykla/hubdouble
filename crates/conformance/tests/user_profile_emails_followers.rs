@@ -1498,6 +1498,38 @@ async fn deleting_a_user_drops_their_follows_and_frees_their_email_addresses() {
 }
 
 #[tokio::test]
+async fn a_private_setting_on_a_second_address_does_not_follow_it_to_primary() {
+    // Given the admin API adds bob a second address and names it private
+    let server = start().await;
+    let bob = bob(&server);
+    let seed = |entry: Value| {
+        let server = &server;
+        async move {
+            let answer = server.admin(Method::POST, "user_email", Some(&entry)).await;
+            assert_eq!(answer.status.as_u16(), 201, "{:?}", answer.body);
+        }
+    };
+    seed(json!({"user": "bob", "email": "bob@example.com", "primary": true})).await;
+    seed(json!({"user": "bob", "email": "bob@work.example", "visibility": "private"})).await;
+
+    // When it becomes the primary address without a visibility
+    seed(json!({"user": "bob", "email": "bob@work.example", "primary": true})).await;
+
+    // Then it is public, as a new primary address is, and the profile shows it
+    assert_eq!(
+        body(&bob.get("user/emails").await, 200, "list"),
+        json!([{"email": "bob@example.com", "primary": false, "verified": true,
+                "visibility": null},
+               {"email": "bob@work.example", "primary": true, "verified": true,
+                "visibility": "public"}])
+    );
+    assert_eq!(
+        body(&bob.get("user").await, 200, "user")["email"],
+        "bob@work.example"
+    );
+}
+
+#[tokio::test]
 async fn a_first_address_write_that_changes_the_profile_email_moves_its_last_modified_time() {
     // Given erin and then dana are created with one verified email, which only erin holds,
     // and the Last-Modified time of dana's profile, which still shows it

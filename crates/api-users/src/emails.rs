@@ -432,10 +432,10 @@ pub(crate) fn seed(
         email: s.email,
         primary,
         verified: s.verified,
-        private: s
-            .private
-            .or(existing.as_ref().map(|e| e.private))
-            .unwrap_or(false),
+        private: primary
+            && s.private
+                .or(existing.as_ref().map(|e| e.primary && e.private))
+                .unwrap_or(false),
     };
     if primary {
         let others: Vec<Arc<Address>> = tx
