@@ -806,6 +806,13 @@ async fn the_organization_list_pages_by_the_last_id() {
         ))
         .await;
     assert_eq!(logins(&lenient), ["acme-sso"]);
+    let signed = anonymous
+        .get(&format!(
+            "organizations?per_page=1&since=%2B{}",
+            fixture::ORG_ID
+        ))
+        .await;
+    assert_eq!(logins(&signed), ["acme-sso"]);
     let past = anonymous
         .get("organizations?since=9223372036854775808&per_page=1")
         .await;
@@ -905,9 +912,15 @@ async fn an_sso_org_refuses_a_token_without_sso_for_it() {
         bob.call(Method::DELETE, public).await,
         carol.call_json(Method::PATCH, own, &active).await,
         carol.get(own).await,
+        bob.get("orgs/acme-sso/members").await,
     ];
     let listed = bob.get("user/memberships/orgs").await;
     let organization = expect(owner.get("orgs/acme-sso").await, 200).json();
+    let outsider = as_user(&server, GIST_TOKEN);
+    assert_eq!(
+        logins(&carol.get("orgs/acme-sso/members").await),
+        logins(&outsider.get("orgs/acme-sso/public_members").await)
+    );
 
     // Then each write is refused with the SSO link, the list leaves the org out and names it,
     // and the owner sees only the public part
@@ -1150,9 +1163,10 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
     expect(bob.get("repos/bob/copy").await, 404);
     expect(bob.get("repos/bob/own").await, 200);
 
-    // And a fork that another account forked stays, so that the removal deletes nobody else's repository
-    expect(bob.get("repos/bob/shared").await, 200);
-    expect(carol.get("repos/carol/onward").await, 200);
+    // And a fork that another account forked is gone too, while that account keeps its repository
+    expect(bob.get("repos/bob/shared").await, 404);
+    let onward = expect(carol.get("repos/carol/onward").await, 200).json();
+    assert_eq!(onward["fork"], true);
 }
 
 #[tokio::test]
@@ -1240,4 +1254,5 @@ async fn a_write_refuses_a_body_that_is_not_an_object_and_a_long_description() {
         public_only["members_allowed_repository_creation_type"],
         "public"
     );
+    assert_eq!(public_only["members_can_create_repositories"], true);
 }
