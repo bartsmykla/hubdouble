@@ -1442,8 +1442,14 @@ struct Slots {
     not_archived: Option<bool>,
     reason: Option<Reason>,
     not_reason: Option<Reason>,
-    review: Option<Review>,
+    review: Option<Reviewed>,
     not_reviews: Vec<Review>,
+}
+
+#[derive(Clone, Copy)]
+enum Reviewed {
+    Known(Review),
+    Unknown,
 }
 
 #[derive(Clone, Copy)]
@@ -1470,7 +1476,7 @@ impl Slots {
             }
             Parsed::Filter(Filter::Reason(v)) => self.reason_of(Reason::Known(v), negated),
             Parsed::Filter(Filter::Review(v)) if negated => self.not_reviews.push(v),
-            Parsed::Filter(Filter::Review(v)) => self.review = Some(v),
+            Parsed::Filter(Filter::Review(v)) => self.review = Some(Reviewed::Known(v)),
             Parsed::Filter(Filter::Is(v @ (Is::Open | Is::Closed | Is::Pull | Is::Issue))) => {
                 let by_is = key.eq_ignore_ascii_case("is");
                 let state = matches!(v, Is::Open | Is::Closed);
@@ -1508,7 +1514,8 @@ impl Slots {
             (None, _) => {}
         }
         match self.review {
-            Some(v) => q.add(false, Filter::Review(v)),
+            Some(Reviewed::Known(v)) => q.add(false, Filter::Review(v)),
+            Some(Reviewed::Unknown) => q.groups.push(Node::Any(Vec::new())),
             None => {
                 for v in self.not_reviews {
                     q.add(true, Filter::Review(v));
@@ -1827,7 +1834,13 @@ impl<'q> Parser<'q> {
                     self.slots.reason_of(Reason::Unknown, negated);
                     return true;
                 }
-                "is" | "type" | "state" | "review" => {
+                "review" => {
+                    if !negated {
+                        self.slots.review.get_or_insert(Reviewed::Unknown);
+                    }
+                    return true;
+                }
+                "is" | "type" | "state" => {
                     if !negated {
                         self.q.groups.push(Node::Any(Vec::new()));
                     }
@@ -1956,8 +1969,9 @@ impl<'q> Query<'q> {
     /// `draft:` or `archived:` value reads as `false`. The first negated `archived:` decides,
     /// else the first `archived:`, and either one replaces `is:archived`. The first `reason:`
     /// decides, also when its value is unknown, which finds nothing, else the first negated
-    /// `reason:` with a known value. The last `review:` with a known value decides, else each
-    /// negated one applies.
+    /// `reason:` with a known value. The last `review:` with a known value decides, else a
+    /// `review:` with an unknown value, which finds nothing, else each negated one with a known
+    /// value applies.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         let (mut left, mut spans) = (Vec::new(), Vec::new());

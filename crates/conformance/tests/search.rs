@@ -3106,8 +3106,8 @@ async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_rev
     );
     // When the pull requests are searched by review state
     // Then an approval or a change request counts only from a reviewer with write access, a
-    // comment counts for neither, the last review: qualifier wins, a -review: counts only
-    // without one, and nothing needs a review
+    // comment counts for neither, the last known review: qualifier wins, else an unknown one
+    // finds nothing, a -review: counts only without either, and nothing needs a review
     for (query, expected) in [
         ("review:approved", vec![alpha]),
         ("review:changes_requested", vec![fix]),
@@ -3121,6 +3121,11 @@ async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_rev
             "-review:approved -review:changes_requested",
             vec![old, beta],
         ),
+        ("review:zzz", vec![]),
+        ("review:zzz review:approved", vec![alpha]),
+        ("review:approved review:zzz", vec![alpha]),
+        ("review:zzz -review:approved", vec![]),
+        ("-review:zzz", vec![fix, old, alpha, beta]),
     ] {
         assert_eq!(found(query).await, expected, "{query}");
     }
