@@ -131,6 +131,24 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, id: i64) {
     }
 }
 
+pub(crate) fn end(tx: &mut TxMut<'_>, follower: i64, target: i64, now: Timestamp) {
+    if tx.table::<Follows>().follows(follower, target) {
+        tx.table_mut::<Follows>()
+            .get_mut()
+            .remove(follower, target, now);
+    }
+}
+
+fn refused() -> ApiError {
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: "Follow".to_owned(),
+        field: "username".to_owned(),
+        code: "invalid".to_owned(),
+        message: None,
+        value: None,
+    })
+}
+
 fn named<'t>(tx: &'t Tx, login: &str) -> Result<&'t Arc<Account>, ApiError> {
     tx.table::<Accounts>()
         .by_login(login)
@@ -145,7 +163,7 @@ fn page(ctx: &Ctx<'_>, ids: impl Iterator<Item = i64>) -> Result<Reply, ApiError
     })
 }
 
-fn listed(tx: &Tx, login: &str) -> Result<i64, ApiError> {
+pub(crate) fn listed(tx: &Tx, login: &str) -> Result<i64, ApiError> {
     if let Some(account) = tx.table::<Accounts>().by_login(login) {
         return Ok(account.id);
     }
@@ -199,15 +217,7 @@ fn follow(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let follower = me(ctx)?.id;
     let target = named(ctx.tx(), ctx.param("username")?)?.id;
     if target == follower {
-        return Err(
-            ApiError::unprocessable("Validation Failed").with_error(FieldError {
-                resource: "Follow".to_owned(),
-                field: "username".to_owned(),
-                code: "invalid".to_owned(),
-                message: None,
-                value: None,
-            }),
-        );
+        return Err(refused());
     }
     let now = ctx.now();
     let tx = ctx.tx_mut()?;
@@ -223,11 +233,6 @@ fn unfollow(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let follower = me(ctx)?.id;
     let target = named(ctx.tx(), ctx.param("username")?)?.id;
     let now = ctx.now();
-    let tx = ctx.tx_mut()?;
-    if tx.table::<Follows>().follows(follower, target) {
-        tx.table_mut::<Follows>()
-            .get_mut()
-            .remove(follower, target, now);
-    }
+    end(ctx.tx_mut()?, follower, target, now);
     Ok(Reply::empty())
 }
