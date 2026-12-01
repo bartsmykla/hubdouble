@@ -64,10 +64,15 @@ struct Activity {
     latest: Option<Latest>,
 }
 
-fn mentioned(tx: &Tx, text: Option<&str>, causes: &mut Vec<(i64, &'static str, How)>) {
+fn mentioned(
+    tx: &Tx,
+    text: Option<&str>,
+    at: Timestamp,
+    causes: &mut Vec<(i64, &'static str, How)>,
+) {
     let accounts = tx.table::<Accounts>();
     for login in mentions(text.unwrap_or_default()) {
-        if let Some(account) = accounts.by_login(login) {
+        if let Some(account) = accounts.by_login(login).filter(|a| a.created_at <= at) {
             causes.push((account.id, MENTION, How::Named));
         }
     }
@@ -87,11 +92,16 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
         .table::<Issues>()
         .by_number(event.repo_id, subject["number"].as_i64()?)?
         .clone();
+    let at = event.created_at;
     let mut causes = Vec::new();
     let mut latest = None;
     let own = match (event.kind, action) {
-        ("IssuesEvent" | "PullRequestEvent", "opened") => {
-            mentioned(tx, issue.body.as_deref(), &mut causes);
+        ("IssuesEvent", "opened") => {
+            mentioned(tx, subject["body"].as_str(), at, &mut causes);
+            Some(AUTHOR)
+        }
+        ("PullRequestEvent", "opened") => {
+            mentioned(tx, issue.body.as_deref(), at, &mut causes);
             Some(AUTHOR)
         }
         ("IssuesEvent" | "PullRequestEvent", "closed" | "merged" | "reopened") => {
@@ -107,17 +117,17 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
         }
         ("IssueCommentEvent", "created") => {
             let comment = &payload["comment"];
-            mentioned(tx, comment["body"].as_str(), &mut causes);
+            mentioned(tx, comment["body"].as_str(), at, &mut causes);
             latest = comment["id"].as_i64().map(Latest::IssueComment);
             Some(COMMENT)
         }
         ("PullRequestReviewEvent", "created") => {
-            mentioned(tx, payload["review"]["body"].as_str(), &mut causes);
+            mentioned(tx, payload["review"]["body"].as_str(), at, &mut causes);
             Some(COMMENT)
         }
         ("PullRequestReviewCommentEvent", "created") => {
             let comment = &payload["comment"];
-            mentioned(tx, comment["body"].as_str(), &mut causes);
+            mentioned(tx, comment["body"].as_str(), at, &mut causes);
             latest = comment["id"].as_i64().map(Latest::ReviewComment);
             Some(COMMENT)
         }

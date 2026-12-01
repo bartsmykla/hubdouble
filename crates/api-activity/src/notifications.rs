@@ -337,10 +337,10 @@ fn listed(
     let mut threads: Vec<Listed<'_>> = shown(ctx, user_id, repo_id)
         .into_iter()
         .filter(|(_, n, _)| {
-            (all || n.unread)
+            (all || (n.unread && is_done != Some(true)))
                 && (!participating || n.reason != SUBSCRIBED)
                 && is_done.is_none_or(|done| n.done == done)
-                && since.is_none_or(|since| since.admits(n.updated_at))
+                && since.is_none_or(|since| n.updated_at > since.at)
                 && before.is_none_or(|before| !before.admits(n.updated_at))
         })
         .collect();
@@ -358,7 +358,7 @@ fn listed(
         .map(|listed| view(tx, urls, *listed))
         .collect();
     let mut reply = Reply::json(&views)?;
-    if let Some((_, newest, _)) = threads.first() {
+    if let Some((_, newest, _)) = threads.get(start) {
         reply = reply.modified(newest.updated_at);
     }
     let last = threads.len().div_ceil(page.per_page).max(1);
@@ -483,7 +483,11 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .table::<Repos>()
         .get(thread.repo_id)
         .ok_or_else(|| absent(ctx, THREAD_DOCS, &WATCH_SCOPES))?;
-    let reply = Reply::json(&view(tx, ctx.urls(), (&thread, notice, repo)))?;
+    let shown = Notice {
+        last_read_at: None,
+        ..notice
+    };
+    let reply = Reply::json(&view(tx, ctx.urls(), (&thread, shown, repo)))?;
     polled(ctx, reply)
 }
 

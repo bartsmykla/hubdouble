@@ -363,6 +363,11 @@ async fn a_thread_is_read_then_unread_again_and_done() {
     assert_eq!(all[0]["unread"], false);
     assert_eq!(all[0]["last_read_at"], read_at);
 
+    // And the thread by its ID is read too, without the time, as live GitHub answers
+    let one = ok(&bob.get(&path).await, "the read thread");
+    assert_eq!(one["unread"], false);
+    assert_eq!(one["last_read_at"], Value::Null);
+
     // When alice comments
     server.clock.advance(60);
     comment(&alice, "acme/public", number, "Any news?").await;
@@ -390,6 +395,14 @@ async fn a_thread_is_read_then_unread_again_and_done() {
         list(&bob, "notifications?all=true&is_done=false").await,
         NOTHING
     );
+
+    // And a done thread that is marked unread still needs all for the done filter
+    let unread = bob
+        .call_json(Method::PUT, "notifications", &json!({"read": false}))
+        .await;
+    assert_eq!(unread.status.as_u16(), 205, "{:?}", unread.body);
+    assert_eq!(list(&bob, "notifications?is_done=true").await, NOTHING);
+    assert_eq!(status(&bob, Method::PATCH, &path).await, 205);
 
     // When alice comments once more
     comment(&alice, "acme/public", number, "Ping").await;
@@ -677,9 +690,11 @@ async fn the_filters_read_participation_times_and_booleans_as_github_does() {
         assert_eq!(threads.len(), 2, "{query}");
     }
 
-    // And since keeps what was updated at or after it, and before what was updated earlier
-    let since = list(&bob, &format!("notifications?since={second}")).await;
+    // And since keeps what was updated after it, and before what was updated earlier
+    let since = list(&bob, &format!("notifications?since={first}")).await;
     assert_eq!(titles(&since), ["Watched"]);
+    let since = list(&bob, &format!("notifications?since={second}")).await;
+    assert_eq!(since, NOTHING);
     let before = list(&bob, &format!("notifications?before={second}")).await;
     assert_eq!(titles(&before), ["Mentioned"]);
     let none = list(&bob, &format!("notifications?before={first}")).await;
@@ -734,6 +749,9 @@ async fn a_list_holds_at_most_fifty_threads_a_page_and_answers_304_when_nothing_
         assert!(page.header("link").contains("rel=\"next\""), "{path}");
         let rest = list(&bob, &format!("{path}?per_page=100&page=2")).await;
         assert_eq!(rest.len(), 1, "{path}");
+        let past = bob.get(&format!("{path}?per_page=100&page=3")).await;
+        assert_eq!(ok(&past, path), json!([]), "{path}");
+        assert_eq!(past.header("last-modified"), "", "{path}");
         let default = list(&bob, path).await;
         assert_eq!(default.len(), 50, "{path}");
     }
@@ -983,4 +1001,67 @@ async fn an_archived_repository_still_lists_and_marks_its_notifications() {
     assert_eq!(titles(&listed), ["Last words"]);
     assert_eq!(marked.status.as_u16(), 205, "{:?}", marked.body);
     assert_eq!(list(&bob, path).await, NOTHING);
+}
+
+#[tokio::test]
+async fn a_page_names_the_time_of_its_own_first_thread() {
+    // Given bob with an older and a newer thread
+    let server = start_with(vec![
+        json!({"kind": "notification", "user": "bob", "repository": "acme/public",
+               "subject": release("older"), "updated_at": "2025-12-01T00:00:00Z"}),
+        json!({"kind": "notification", "user": "bob", "repository": "acme/public",
+               "subject": release("newer"), "updated_at": "2025-12-02T00:00:00Z"}),
+    ])
+    .await;
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+
+    // When bob reads each page of one thread
+    let first = bob.get("notifications?per_page=1").await;
+    let second = bob.get("notifications?per_page=1&page=2").await;
+
+    // Then each page sends the update time of its own thread
+    assert_eq!(
+        first.header("last-modified"),
+        "Tue, 02 Dec 2025 00:00:00 GMT"
+    );
+    assert_eq!(
+        second.header("last-modified"),
+        "Mon, 01 Dec 2025 00:00:00 GMT"
+    );
+    assert_eq!(
+        titles(
+            &ok(&second, "second")
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        ),
+        ["older"]
+    );
+}
+
+#[tokio::test]
+async fn a_mention_is_read_from_the_issue_as_it_was_opened() {
+    // Given alice's issue, opened without a mention in a repository that bob can write to
+    let server = start_with(vec![json!({"kind": "repository", "owner": "acme",
+        "name": "tools", "visibility": "public",
+        "collaborators": [{"login": "bob", "permission": "write"}]})])
+    .await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    let number = open_issue(&alice, "acme/tools", "Fix the build", "No one named").await;
+
+    // When alice edits the body to mention bob before anyone reads notifications
+    ok(
+        &alice
+            .call_json(
+                Method::PATCH,
+                &format!("repos/acme/tools/issues/{number}"),
+                &json!({"body": "cc @bob"}),
+            )
+            .await,
+        "edit",
+    );
+
+    // Then bob has no notification, as the edit of a body makes none
+    assert_eq!(list(&bob, "notifications?all=true").await, NOTHING);
 }
