@@ -787,6 +787,62 @@ fn deleting_an_account_deletes_deep_chains_of_private_forks_and_nested_teams_dee
     .unwrap();
 }
 
+#[test]
+fn deleting_an_account_whose_forks_teams_and_app_bots_form_cycles_deletes_each_once() {
+    // Given two private repositories that are forks of each other, two teams that are parents
+    // of each other, and an app of the account whose bot owns an app whose bot is the account
+    let s = deleting(note_deletion);
+    s.update(|tx| {
+        let mut x = repo(20, 1, "x");
+        x.fork_of = Some(21);
+        let mut y = repo(21, 1, "y");
+        y.fork_of = Some(20);
+        tx.table_mut::<Repos>().insert(x)?;
+        tx.table_mut::<Repos>().insert(y)?;
+        tx.table_mut::<Teams>().insert(team(30, 1, Some(31)))?;
+        tx.table_mut::<Teams>().insert(team(31, 1, Some(30)))?;
+        tx.table_mut::<Accounts>().insert(account(3, "bot"))?;
+        tx.table_mut::<Apps>().insert(app(40, 1, 3))?;
+        tx.table_mut::<Apps>().insert(app(41, 3, 1))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // When the account is deleted
+    s.update(|tx| {
+        let octo = tx.table::<Accounts>().get(1).cloned().unwrap();
+        tx.delete(&Deleted::Account(octo))
+    })
+    .unwrap();
+
+    // Then the deletion ends, each entity went once, and only the other account stays
+    s.view(|tx| {
+        let mut notes = tx.table::<Notes>().0.clone();
+        notes.sort();
+        assert_eq!(
+            notes,
+            [
+                "account 1 true",
+                "account 3 true",
+                "repo 10 true",
+                "repo 11 true",
+                "repo 20 true",
+                "repo 21 true",
+                "team 30 true",
+                "team 31 true",
+            ]
+        );
+        let accounts: Vec<i64> = tx.table::<Accounts>().iter().map(|a| a.id).collect();
+        assert_eq!(accounts, [2]);
+        let repos: Vec<i64> = tx.table::<Repos>().iter().map(|r| r.id).collect();
+        assert_eq!(repos, [12]);
+        assert_eq!(tx.table::<Teams>().iter().count(), 0);
+        assert_eq!(tx.table::<Apps>().iter().count(), 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
 fn app(id: i64, owner_id: i64, bot_id: i64) -> App {
     App {
         id,

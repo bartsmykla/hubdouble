@@ -71,6 +71,15 @@ fn drop_issue_references(tx: &mut TxMut<'_>, gone: &Gone) {
 }
 
 fn delete_with(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result<(), ApiError> {
+    let started = match deleted {
+        Deleted::Repo(repo) => gone.repos.insert(repo.id),
+        Deleted::Team(team) => gone.teams.insert(team.id),
+        Deleted::Account(account) => gone.accounts.insert(account.id),
+        Deleted::Environment(_) => true,
+    };
+    if !started {
+        return Ok(());
+    }
     if let Deleted::Account(account) = deleted {
         let repos: Vec<i64> = tx
             .table::<Repos>()
@@ -83,13 +92,14 @@ fn delete_with(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result
             }
         }
         let table = tx.table::<Teams>();
-        let roots: Vec<_> = table
+        let (roots, nested): (Vec<_>, Vec<_>) = table
             .children(account.id)
-            .filter(|t| t.parent_id.is_none_or(|p| table.get(p).is_none()))
-            .cloned()
-            .collect();
-        for team in roots {
-            delete_with(tx, &Deleted::Team(team), gone)?;
+            .partition(|t| t.parent_id.is_none_or(|p| table.get(p).is_none()));
+        let teams: Vec<i64> = roots.into_iter().chain(nested).map(|t| t.id).collect();
+        for id in teams {
+            if let Some(team) = tx.table::<Teams>().get(id).cloned() {
+                delete_with(tx, &Deleted::Team(team), gone)?;
+            }
         }
         let bots: Vec<_> = tx
             .table::<Apps>()
@@ -118,15 +128,11 @@ fn delete_with(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result
         Deleted::Repo(repo) => {
             adopt_forks(tx, repo);
             drop_repo(tx, repo.id);
-            gone.repos.insert(repo.id);
         }
         Deleted::Team(team) => {
-            gone.teams.insert(team.id);
             tx.table_mut::<Teams>().remove(team.id);
         }
-        Deleted::Account(account) => {
-            gone.accounts.insert(account.id);
-        }
+        Deleted::Account(_) => {}
         Deleted::Environment(environment) => {
             tx.table_mut::<Environments>().remove(environment.id);
         }
@@ -170,10 +176,11 @@ fn descendants(
     children: impl Fn(&TxMut<'_>, i64) -> Vec<i64>,
 ) -> Vec<i64> {
     let mut stack = vec![root];
+    let mut seen = HashSet::from([root]);
     let mut order = Vec::new();
     while let Some(id) = stack.pop() {
         order.push(id);
-        stack.extend(children(tx, id));
+        stack.extend(children(tx, id).into_iter().filter(|&c| seen.insert(c)));
     }
     order.reverse();
     order.pop();

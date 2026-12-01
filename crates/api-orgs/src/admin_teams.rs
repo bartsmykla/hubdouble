@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use http::Method;
@@ -273,13 +274,14 @@ fn delete(tx: &mut TxMut<'_>, params: &Params, _: Timestamp, body: Value) -> Res
         org: &org,
         sender: sender(tx, &org, input.sender.as_deref())?,
     };
+    let mut seen = HashSet::from([team.id]);
     let mut gone = vec![team];
     let mut next = 0;
     while let Some(parent) = gone.get(next).map(|t| t.id) {
         gone.extend(
             tx.table::<Teams>()
                 .child_teams(parent)
-                .filter(|t| t.org_id == org.id)
+                .filter(|t| t.org_id == org.id && seen.insert(t.id))
                 .cloned(),
         );
         next += 1;
