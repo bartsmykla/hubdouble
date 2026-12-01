@@ -9,7 +9,7 @@ use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd,
 };
 
-use super::html::{self, Raw};
+use super::html::{self, Frame, Raw};
 use super::{Settings, inline};
 
 const SCOPES: [(&str, &str); 50] = [
@@ -420,7 +420,7 @@ impl<'a> Writer<'_, 'a> {
             picture.alt.push_str(text);
             return;
         }
-        if self.code.is_some() {
+        if self.code.is_some() || self.raw.in_code() {
             html::text(&mut self.out, text);
             return;
         }
@@ -517,10 +517,10 @@ impl<'a> Writer<'_, 'a> {
         html::image(
             &mut self.out,
             self.settings,
-            &picture.target,
+            Some(&picture.target),
             ("", &attributes),
             None,
-            linked,
+            if linked { Frame::Linked } else { Frame::Own },
         );
     }
 
@@ -562,32 +562,30 @@ impl<'a> Writer<'_, 'a> {
         );
     }
 
-    fn back_links(&self, place: usize) -> String {
-        let Cited { label, count } = &self.cited[place];
+    fn back_links(&mut self, place: usize) {
+        let count = self.cited[place].count;
         let (prefix, class) = if self.settings.gfm {
             ("user-content-", " class=\"data-footnote-backref\"")
         } else {
             ("", "")
         };
         let number = place + 1;
-        let mut back = String::new();
-        for again in 1..=*count {
-            let target = self.note_name(label, true, again);
+        for again in 1..=count {
+            let target = self.note_name(&self.cited[place].label, true, again);
             if again > 1 {
                 let _ = write!(
-                    back,
+                    self.out,
                     " <a href=\"#{prefix}{target}\" data-footnote-backref=\"\" \
                      aria-label=\"Back to reference {number}-{again}\"{class}>↩<sup>{again}</sup></a>"
                 );
             } else {
                 let _ = write!(
-                    back,
+                    self.out,
                     "<a href=\"#{prefix}{target}\" data-footnote-backref=\"\" \
                      aria-label=\"Back to reference {number}\"{class}>↩</a>"
                 );
             }
         }
-        back
     }
 
     fn write_notes(&mut self) {
@@ -611,15 +609,14 @@ impl<'a> Writer<'_, 'a> {
             }
             let _ = writeln!(self.out, "<li id=\"user-content-{own}\">");
             self.events(events.into_iter());
-            let back = self.back_links(place);
             if self.out.ends_with("</p>\n") {
                 self.out.truncate(self.out.len() - "</p>\n".len());
                 self.out.push(' ');
-                self.out.push_str(&back);
+                self.back_links(place);
                 self.out.push_str("</p>\n");
             } else {
                 self.line();
-                self.out.push_str(&back);
+                self.back_links(place);
                 self.out.push('\n');
             }
             self.out.push_str("</li>\n");

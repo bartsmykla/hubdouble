@@ -96,10 +96,8 @@ struct Stored<'a> {
 }
 
 impl Stored<'_> {
-    /// The repository `owner/name` when the caller may read its contents, decided once for
-    /// each name in a request.
     fn readable(&self, owner: &str, name: &str) -> Option<Arc<Repo>> {
-        let key = format!("{owner}/{name}").to_lowercase();
+        let key = format!("{owner}/{name}").to_ascii_lowercase();
         if let Some(known) = self.read_repos.borrow().get(&key) {
             return known.clone();
         }
@@ -115,8 +113,6 @@ impl Stored<'_> {
         Some(repo.clone())
     }
 
-    /// Whether the caller holds the grant of an issue read, or of a pull request read, in
-    /// `repo`, decided once for each in a request.
     fn may_read(&self, repo: &Arc<Repo>, pull: bool) -> bool {
         *self
             .read_grants

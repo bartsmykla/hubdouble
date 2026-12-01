@@ -302,12 +302,14 @@ fn short_reference(text: &str, at: usize, settings: &Settings<'_>) -> Option<Fou
     })
 }
 
-fn next(text: &str, from: usize, settings: &Settings<'_>) -> Option<Found> {
+fn next(text: &str, from: usize, settings: &Settings<'_>, addresses: bool) -> Option<Found> {
     let mut at = from;
     while let Some(offset) = text[at..].find(['h', 'H', 'w', 'W', '@', '#', 'g', 'G']) {
         at += offset;
         let found = match text.as_bytes()[at] {
-            b'@' => email(text, at, from)
+            b'@' => addresses
+                .then(|| email(text, at, from))
+                .flatten()
                 .or_else(|| settings.gfm.then(|| mention(text, at, settings)).flatten()),
             b'#' if settings.gfm => reference(text, at, from, settings),
             b'g' | b'G'
@@ -318,7 +320,7 @@ fn next(text: &str, from: usize, settings: &Settings<'_>) -> Option<Found> {
             {
                 short_reference(text, at, settings)
             }
-            b'h' | b'H' | b'w' | b'W' => web_link(text, at, settings),
+            b'h' | b'H' | b'w' | b'W' if addresses => web_link(text, at, settings),
             _ => None,
         };
         if let Some(found) = found.filter(|f| f.start >= from) {
@@ -383,8 +385,18 @@ pub(crate) fn text(out: &mut String, text: &str, settings: &Settings<'_>, linked
         emoji(out, text);
         return;
     }
+    filtered(out, text, settings, true);
+}
+
+/// Appends the text between the raw tags of an HTML block, where live GitHub links a bare
+/// address only in the default mode.
+pub(crate) fn between_tags(out: &mut String, text: &str, settings: &Settings<'_>) {
+    filtered(out, text, settings, !settings.gfm);
+}
+
+fn filtered(out: &mut String, text: &str, settings: &Settings<'_>, addresses: bool) {
     let mut written = 0;
-    while let Some(found) = next(text, written, settings) {
+    while let Some(found) = next(text, written, settings, addresses) {
         emoji(out, &text[written..found.start]);
         out.push_str(&found.html);
         written = found.end;

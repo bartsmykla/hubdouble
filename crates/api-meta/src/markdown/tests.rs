@@ -576,6 +576,89 @@ fn a_cite_with_a_script_address_is_dropped() {
 }
 
 #[test]
+fn a_numeric_character_reference_in_a_raw_address_is_read() {
+    // Given raw links whose address writes `&` as a decimal and as a hexadecimal reference,
+    // whose live answer of 2026-12-01 is below
+    let text = "<a href=\"https://example.com/search?a=1&#38;b=2\">q</a> <a href=\"/x?a=1&#x26;b=2\">r</a>";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then each address has its `&`, escaped once, so that no part of it becomes a fragment
+    assert_eq!(
+        html,
+        "<p><a href=\"https://example.com/search?a=1&amp;b=2\" rel=\"nofollow\">q</a> <a href=\"/x?a=1&amp;b=2\">r</a></p>\n"
+    );
+}
+
+#[test]
+fn raw_code_is_literal_and_the_text_of_a_raw_block_is_filtered() {
+    // Given a reference, a mention and an emoji name inside raw inline `code`, and inside a raw
+    // `details` block, whose live answers of 2026-12-01 are below
+    let comment = "x <code>#2 @octocat :smile:</code> y\n\n<details>\n<summary>:smile: sum @octocat</summary>\n#2 @octocat https://example.com :+1:\n</details>";
+    let file = "<details>\n<summary>:smile: sum @octocat</summary>\n#2 https://example.com :+1: a &amp; b\n</details>";
+
+    // When the first is rendered in gfm mode with a context and the second in the default mode
+    let in_context = rendered(comment, Mode::GfmInContext);
+    let default = rendered(file, Mode::Markdown);
+
+    // Then the code is literal; the block has its emoji in both modes, its mention and its
+    // reference in gfm mode, and its bare address as a link only in the default mode
+    assert_eq!(
+        in_context,
+        "<p dir=\"auto\">x <code class=\"notranslate\">#2 @octocat :smile:</code> y</p>\n<details>\n<summary>😄 sum <a class=\"user-mention notranslate\" data-hovercard-type=\"user\" data-hovercard-url=\"/users/octocat/hovercard\" data-octo-click=\"hovercard-link-click\" data-octo-dimensions=\"link_type:self\" href=\"https://github.com/octocat\">@octocat</a></summary>\n<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"503598192\" data-permission-text=\"Title is private\" data-url=\"https://github.com/cli/cli/issues/2\" data-hovercard-type=\"issue\" data-hovercard-url=\"/cli/cli/issues/2/hovercard\" href=\"https://github.com/cli/cli/issues/2\">#2</a> <a class=\"user-mention notranslate\" data-hovercard-type=\"user\" data-hovercard-url=\"/users/octocat/hovercard\" data-octo-click=\"hovercard-link-click\" data-octo-dimensions=\"link_type:self\" href=\"https://github.com/octocat\">@octocat</a> https://example.com 👍\n</details>"
+    );
+    assert_eq!(
+        default,
+        "<details>\n<summary>😄 sum @octocat</summary>\n#2 <a href=\"https://example.com\" rel=\"nofollow\">https://example.com</a> 👍 a &amp; b\n</details>\n"
+    );
+}
+
+#[test]
+fn a_picture_of_gfm_mode_and_a_source_set_follow_live_github() {
+    // Given a themed picture in gfm mode, and a picture whose sources name two files, an FTP
+    // address and an image without an address, whose live answers of 2026-12-01 are below
+    let themed = "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\"><img alt=\"logo\" src=\"light.png\"></picture>";
+    let sources = "<picture><source srcset=\"wide.png 1x, wide-hd.png 2x\"><source srcset=\"ftp://x/a.png\"><img alt=\"x\"></picture>";
+
+    // When the first is rendered in gfm mode and the second in the default mode
+    let comment = rendered(themed, Mode::Gfm);
+    let file = rendered(sources, Mode::Markdown);
+
+    // Then the image of the comment has no link and no style, a source set keeps its first
+    // web or relative address, and an image without an address has no `src`
+    assert_eq!(
+        comment,
+        "<p><themed-picture data-catalyst-inline=\"true\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\"><img alt=\"logo\" src=\"light.png\"></picture></themed-picture></p>"
+    );
+    assert_eq!(
+        file,
+        "<p><themed-picture data-catalyst-inline=\"true\"><picture><source srcset=\"wide.png\"><source><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"\"><img alt=\"x\" style=\"max-width: 100%;\"></a></picture></themed-picture></p>\n"
+    );
+}
+
+#[test]
+fn a_raw_table_left_open_is_closed_with_its_frame() {
+    // Given a raw table that nothing closes, in gfm mode and as a file of a repository page
+    let text = "a <table> b";
+    let page = super::file("<table><tr><td>c</td></tr></table>", "https://github.com");
+
+    // When the first is rendered in gfm mode
+    let comment = rendered(text, Mode::Gfm);
+
+    // Then the frame of the table ends with the table, and the page frames a raw table as it
+    // frames a Markdown one, without a role
+    assert_eq!(
+        comment,
+        "<p>a <markdown-accessiblity-table><table role=\"table\"> b</table></markdown-accessiblity-table></p>"
+    );
+    assert_eq!(
+        page,
+        "<markdown-accessiblity-table><table><tr><td>c</td></tr></table></markdown-accessiblity-table>\n"
+    );
+}
+
+#[test]
 fn images_link_to_themselves() {
     // Given live samples of an image with a relative address, one on GitHub's own host and
     // one with a data address

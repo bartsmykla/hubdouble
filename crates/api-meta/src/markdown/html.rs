@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use super::Settings;
+use super::{Settings, inline};
 
 const FILTERED: [&str; 9] = [
     "title",
@@ -256,19 +256,20 @@ pub(crate) fn foreign(url: &str, settings: &Settings<'_>) -> bool {
 pub(crate) fn image(
     out: &mut String,
     settings: &Settings<'_>,
-    source: &str,
+    source: Option<&str>,
     attributes: (&str, &str),
     height: Option<&str>,
-    linked: bool,
+    frame: Frame,
 ) {
-    let shown = allowed_source(source);
+    let source = source.filter(|address| allowed_source(address));
+    let shown = source.is_some();
     let mut address = String::new();
-    if shown {
+    if let Some(source) = source {
         href(&mut address, source);
     }
-    if !linked {
+    if frame == Frame::Own {
         out.push_str("<a target=\"_blank\" rel=\"noopener noreferrer");
-        if shown && foreign(source, settings) {
+        if source.is_some_and(|source| foreign(source, settings)) {
             out.push_str(" nofollow");
         }
         let _ = write!(out, "\" href=\"{address}\">");
@@ -282,15 +283,30 @@ pub(crate) fn image(
     out.push_str(attributes.0);
     out.push_str(&written);
     out.push_str(attributes.1);
+    if frame == Frame::Bare {
+        out.push('>');
+        return;
+    }
     out.push_str(" style=\"max-width: 100%;");
     if let Some(height) = height.filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_digit()))
     {
         let _ = write!(out, " height: auto; max-height: {height}px;");
     }
     out.push_str("\">");
-    if !linked {
+    if frame == Frame::Own {
         out.push_str("</a>");
     }
+}
+
+/// What stands around an image.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Frame {
+    /// A link to the image itself, where no link holds it.
+    Own,
+    /// The link that already holds it.
+    Linked,
+    /// Nothing, and no style: an image of a `picture` in `gfm` mode.
+    Bare,
 }
 
 /// The value of a raw attribute with the five entities that an escaped value holds read back.
@@ -303,18 +319,18 @@ fn unescaped(value: &str) -> Cow<'_, str> {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let entity = [
+        let named = [
             ("&amp;", '&'),
             ("&lt;", '<'),
             ("&gt;", '>'),
             ("&quot;", '"'),
-            ("&#39;", '\''),
         ]
         .into_iter()
-        .find(|(name, _)| rest.starts_with(name));
-        if let Some((name, character)) = entity {
+        .find(|(name, _)| rest.starts_with(name))
+        .map(|(name, character)| (name.len(), character));
+        if let Some((length, character)) = named.or_else(|| numbered(rest)) {
             out.push(character);
-            rest = &rest[name.len()..];
+            rest = &rest[length..];
         } else {
             out.push('&');
             rest = &rest[1..];
@@ -322,6 +338,25 @@ fn unescaped(value: &str) -> Cow<'_, str> {
     }
     out.push_str(rest);
     Cow::Owned(out)
+}
+
+/// The length and the character of the numeric character reference that starts `text`, such as
+/// `&#38;` or `&#x26;`, with U+FFFD for a number that is no character.
+fn numbered(text: &str) -> Option<(usize, char)> {
+    let digits = text.strip_prefix("&#")?;
+    let (radix, digits) = match digits.strip_prefix(['x', 'X']) {
+        Some(hex) => (16, hex),
+        None => (10, digits),
+    };
+    let end = digits.find(';')?;
+    if end == 0 || end > 8 {
+        return None;
+    }
+    let code = u32::from_str_radix(&digits[..end], radix).ok()?;
+    let character = char::from_u32(code)
+        .filter(|c| *c != '\0')
+        .unwrap_or(char::REPLACEMENT_CHARACTER);
+    Some((text.len() - digits.len() + end + 1, character))
 }
 
 /// Whether `source` is one `<img>` tag and nothing else, which GitHub puts in a paragraph.
@@ -333,14 +368,23 @@ pub(crate) fn lone_image(source: &str) -> bool {
 /// What the raw HTML of one document has left open.
 #[derive(Default)]
 pub(crate) struct Raw {
-    open: Vec<String>,
+    open: Vec<(String, &'static str)>,
     counts: HashMap<String, usize>,
 }
 
 impl Raw {
     /// Whether the text at this place is inside a raw `<a>` that was kept.
     pub(crate) fn in_anchor(&self) -> bool {
-        self.counts.get("a").is_some_and(|open| *open > 0)
+        self.holds("a")
+    }
+
+    /// Whether the text at this place is inside raw `code` or `pre`, which no filter reads.
+    pub(crate) fn in_code(&self) -> bool {
+        self.holds("code") || self.holds("pre")
+    }
+
+    fn holds(&self, name: &str) -> bool {
+        self.counts.get(name).is_some_and(|open| *open > 0)
     }
 
     /// How many raw elements are open, a mark for [`Raw::close_to`].
@@ -352,30 +396,30 @@ impl Raw {
     /// that holds them.
     pub(crate) fn close_to(&mut self, out: &mut String, mark: usize) {
         while self.open.len() > mark {
-            if let Some(name) = self.pop() {
-                let _ = write!(out, "</{name}>");
+            if let Some((name, frame)) = self.pop() {
+                let _ = write!(out, "</{name}>{frame}");
             }
         }
     }
 
-    fn push(&mut self, name: &str) {
-        self.open.push(name.to_owned());
+    fn push(&mut self, name: &str, frame: &'static str) {
+        self.open.push((name.to_owned(), frame));
         *self.counts.entry(name.to_owned()).or_insert(0) += 1;
     }
 
-    fn pop(&mut self) -> Option<String> {
-        let name = self.open.pop()?;
+    fn pop(&mut self) -> Option<(String, &'static str)> {
+        let (name, frame) = self.open.pop()?;
         if let Some(count) = self.counts.get_mut(&name) {
             *count = count.saturating_sub(1);
         }
-        Some(name)
+        Some((name, frame))
     }
 
     fn innermost(&self, name: &str) -> Option<usize> {
         if self.counts.get(name).is_none_or(|open| *open == 0) {
             return None;
         }
-        self.open.iter().rposition(|open| open == name)
+        self.open.iter().rposition(|(open, _)| open == name)
     }
 }
 
@@ -510,27 +554,46 @@ fn skipped(source: &str) -> Option<usize> {
     None
 }
 
-fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut Raw, linked: bool) {
+struct Kept {
+    attributes: String,
+    directed: bool,
+    named: bool,
+    source_at: Option<usize>,
+}
+
+/// The attributes of `tag` that the allow list keeps, written again with escaped values.
+fn kept(tag: &Tag<'_>) -> Kept {
     let name = tag.name.as_str();
-    let value = |key: &str| {
-        tag.attributes
-            .iter()
-            .find(|(k, _)| k == key)
-            .and_then(|(_, v)| *v)
+    let mut kept = Kept {
+        attributes: String::new(),
+        directed: false,
+        named: false,
+        source_at: None,
     };
-    let mut kept = String::new();
-    let mut directed = false;
-    let mut named = false;
-    let mut source_at = None;
+    let out = &mut kept.attributes;
     for (key, value) in &tag.attributes {
         let own = match name {
             "a" => key == "href",
-            "img" => key == "src",
-            "source" => key == "srcset",
             "div" => key == "itemscope" || key == "itemtype",
             "blockquote" | "del" | "ins" | "q" => key == "cite",
             _ => false,
         };
+        if name == "source" && key == "srcset" {
+            let first = value
+                .map(unescaped)
+                .and_then(|all| all.split([',', ' ']).next().map(str::to_owned))
+                .filter(|address| !address.is_empty() && allowed_source(address));
+            if let Some(first) = first {
+                out.push_str(" srcset=\"");
+                attribute(out, &first);
+                out.push('"');
+            }
+            continue;
+        }
+        if name == "img" && key == "src" {
+            kept.source_at.get_or_insert(out.len());
+            continue;
+        }
         let refused = match key.as_str() {
             "href" => !value.is_some_and(|url| allowed_url(&unescaped(url))),
             "cite" => !value.is_some_and(|url| allowed_source(&unescaped(url))),
@@ -539,34 +602,47 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
             }
             _ => false,
         };
-        if name == "img" && key == "src" {
-            source_at.get_or_insert(kept.len());
-            continue;
-        }
         if !own && !ATTRIBUTES.contains(&key.as_str()) || refused {
             continue;
         }
-        directed |= key == "dir";
-        let _ = write!(kept, " {key}=\"");
+        kept.directed |= key == "dir";
+        let _ = write!(out, " {key}=\"");
         match (key.as_str(), value) {
-            ("href", Some(v)) => href(&mut kept, &unescaped(v)),
+            ("href", Some(v)) => href(out, &unescaped(v)),
             ("id" | "name", Some(v)) => {
-                named = true;
-                kept.push_str("user-content-");
-                attribute(&mut kept, &unescaped(v));
+                kept.named = true;
+                out.push_str("user-content-");
+                attribute(out, &unescaped(v));
             }
-            (_, Some(v)) => attribute(&mut kept, &unescaped(v)),
+            (_, Some(v)) => attribute(out, &unescaped(v)),
             (_, None) => {}
         }
-        kept.push('"');
+        out.push('"');
     }
+    kept
+}
+
+fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut Raw, linked: bool) {
+    let name = tag.name.as_str();
+    let value = |key: &str| {
+        tag.attributes
+            .iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| *v)
+    };
+    let Kept {
+        attributes: mut kept,
+        directed,
+        named,
+        source_at,
+    } = kept(tag);
     match name {
         "a" => {
             let target = value("href").map(unescaped).filter(|url| allowed_url(url));
             if target.is_none() && !named {
                 return;
             }
-            raw.push(name);
+            raw.push(name, "");
             out.push_str("<a");
             out.push_str(&kept);
             if target.is_some_and(|url| foreign(&url, settings)) {
@@ -577,14 +653,22 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
         "img" => image(
             out,
             settings,
-            &unescaped(value("src").unwrap_or("")),
+            value("src").map(unescaped).as_deref(),
             kept.split_at(source_at.unwrap_or(0)),
             value("height"),
-            linked || raw.in_anchor(),
+            if settings.gfm && raw.holds("picture") {
+                Frame::Bare
+            } else if linked || raw.in_anchor() {
+                Frame::Linked
+            } else {
+                Frame::Own
+            },
         ),
         _ => {
+            let mut frame = "";
             if name == "table" && (settings.gfm || settings.page) {
                 out.push_str("<markdown-accessiblity-table>");
+                frame = "</markdown-accessiblity-table>";
             }
             if name == "table" && settings.gfm {
                 kept.push_str(" role=\"table\"");
@@ -597,10 +681,11 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
             }
             if name == "picture" {
                 out.push_str("<themed-picture data-catalyst-inline=\"true\">");
+                frame = "</themed-picture>";
             }
             let _ = write!(out, "<{name}{kept}>");
             if !VOID.contains(&name) {
-                raw.push(name);
+                raw.push(name, frame);
             }
         }
     }
@@ -618,7 +703,7 @@ pub(crate) fn sanitize(
 ) {
     let mut rest = source;
     while let Some(at) = rest.find('<') {
-        out.push_str(&rest[..at]);
+        between(out, &rest[..at], settings, raw, linked);
         rest = &rest[at..];
         if let Some(length) = skipped(rest) {
             rest = &rest[length..];
@@ -643,16 +728,29 @@ pub(crate) fn sanitize(
         } else if ELEMENTS.contains(&name) && !tag.closing {
             opening(out, &tag, settings, raw, linked);
         } else if let Some(at) = raw.innermost(name) {
-            raw.close_to(out, at + 1);
-            raw.pop();
-            let _ = write!(out, "</{name}>");
-            if name == "table" && (settings.gfm || settings.page) {
-                out.push_str("</markdown-accessiblity-table>");
-            }
-            if name == "picture" {
-                out.push_str("</themed-picture>");
-            }
+            raw.close_to(out, at);
         }
     }
-    out.push_str(rest);
+    between(out, rest, settings, raw, linked);
+}
+
+/// Appends the text between two raw tags of a block. GitHub's filters read it as they read any
+/// text outside code and links: bare addresses in the default mode, mentions and references in
+/// `gfm` mode, and emoji names in both. Character references stay as they are written.
+fn between(out: &mut String, source: &str, settings: &Settings<'_>, raw: &Raw, linked: bool) {
+    if linked || raw.in_anchor() || raw.in_code() {
+        out.push_str(source);
+        return;
+    }
+    let mut rest = source;
+    while let Some(at) = rest.find('&') {
+        inline::between_tags(out, &rest[..at], settings);
+        let reference = rest[at + 1..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '#'))
+            .filter(|end| rest.as_bytes()[at + 1 + *end] == b';')
+            .map_or(1, |end| end + 2);
+        out.push_str(&rest[at..at + reference]);
+        rest = &rest[at + reference..];
+    }
+    inline::between_tags(out, rest, settings);
 }
