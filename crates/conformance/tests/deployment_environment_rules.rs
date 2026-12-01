@@ -37,6 +37,9 @@ async fn start(extra: Vec<Value>) -> TestServer {
         if fixture_app || fixture_installation {
             entry["permissions"] = permissions.clone();
         }
+        if entry["kind"] == "repository" && entry["id"] == fixture::PUBLIC_REPO_ID {
+            entry["collaborators"] = json!([{"login": fixture::BOB, "permission": "write"}]);
+        }
         builder = builder.entry(entry);
     }
     let server = builder.start().await;
@@ -503,4 +506,84 @@ async fn a_rule_goes_with_the_installation_of_its_app() {
     assert_eq!(client.get(&path).await.status, StatusCode::NOT_FOUND);
     let disabled = client.call(Method::DELETE, &path).await;
     assert_eq!(disabled.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_apps_that_can_protect_an_environment_are_listed_to_an_administrator_only() {
+    // Given an organization owner, and a collaborator who can write to the repository
+    let server = start(gate(0, &[GATE_EVENT]).into()).await;
+    let client = GoGithub::new(&server).with_token(TOKEN);
+    environment(&client, STAGING, &Value::Null).await;
+    let owner = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let writer = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+
+    // When each lists the Apps
+    let listed = owner.get(&format!("{RULES}/apps")).await;
+    let refused = writer.get(&format!("{RULES}/apps")).await;
+
+    // Then only the owner gets them, as GitHub asks for admin rights
+    assert_eq!(checked(&listed, 200)["total_count"], 1);
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+
+    // And the collaborator still reads the enabled rules
+    assert_eq!(checked(&writer.get(RULES).await, 200)["total_count"], 0);
+}
+
+#[tokio::test]
+async fn an_empty_list_has_no_links_and_the_rule_list_takes_any_page() {
+    // Given an environment without patterns and rules, and an installed App
+    let server = start(gate(0, &[GATE_EVENT]).into()).await;
+    let client = GoGithub::new(&server).with_token(TOKEN);
+    environment(&client, STAGING, &custom()).await;
+
+    // When a second page of each empty list is read
+    let policies = client.get(&format!("{POLICIES}?per_page=1&page=2")).await;
+    let rules = client.get(&format!("{RULES}?per_page=1&page=2")).await;
+
+    // Then live GitHub sends no Link header
+    assert_eq!(checked(&policies, 200)["total_count"], 0);
+    assert_eq!(checked(&rules, 200)["total_count"], 0);
+    assert_eq!(policies.header("link"), "");
+    assert_eq!(rules.header("link"), "");
+
+    // When the rule list is asked for a page that every paged list refuses
+    let body = json!({"integration_id": GATE_APP_ID});
+    checked(&client.post(RULES, &body).await, 201);
+    let far = format!("{RULES}?per_page=2&page=9223372036854775807");
+    let page = client.get(&far).await;
+
+    // Then it still answers its rules, as live GitHub does
+    assert_eq!(checked(&page, 200)["total_count"], 1);
+    assert!(page.header("link").contains("rel=\"first\""));
+}
+
+#[tokio::test]
+async fn a_refused_rule_or_rename_names_the_member_that_is_wrong() {
+    // Given an environment with two patterns and one enabled rule
+    let server = start(gate(0, &[GATE_EVENT]).into()).await;
+    let client = GoGithub::new(&server).with_token(TOKEN);
+    environment(&client, STAGING, &custom()).await;
+    let main = checked(&client.post(POLICIES, &json!({"name": "main"})).await, 200);
+    checked(&client.post(POLICIES, &json!({"name": "next"})).await, 200);
+    let body = json!({"integration_id": GATE_APP_ID});
+    checked(&client.post(RULES, &body).await, 201);
+
+    // When a pattern takes the name of the other, and the App is enabled again
+    let path = format!("{POLICIES}/{}", main["id"]);
+    let renamed = client
+        .call_json(Method::PUT, &path, &json!({"name": "next"}))
+        .await;
+    let twice = client.post(RULES, &body).await;
+
+    // Then each 422 has an error for the member, as GitHub's validation errors do
+    let renamed = checked(&renamed, 422);
+    let twice = checked(&twice, 422);
+    assert_eq!(renamed["errors"][0]["field"], "name");
+    assert_eq!(twice["errors"][0]["field"], "integration_id");
+
+    // And a rename to the name it has is no conflict
+    let same = client
+        .call_json(Method::PUT, &path, &json!({"name": "main"}))
+        .await;
+    assert_eq!(checked(&same, 200)["id"], main["id"]);
 }

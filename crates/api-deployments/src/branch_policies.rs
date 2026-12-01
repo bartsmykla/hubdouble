@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use http::header::{LINK, LOCATION};
-use hubdouble_model::{ApiError, Environment, node_id};
+use hubdouble_model::{ApiError, Environment, FieldError, node_id};
 use hubdouble_render::escape;
 use hubdouble_rest::{Ctx, Page, Reply};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::deployments::{object_body, present};
 use crate::environments::found;
 use crate::rows::{BRANCH_POLICY, BranchPattern, BranchPatterns, Protections, RefKind};
+
+const RESOURCE: &str = "GateBranchPolicy";
 
 #[derive(Serialize)]
 struct PolicyView<'a> {
@@ -36,18 +38,35 @@ struct Listed<'a> {
     branch_policies: Vec<PolicyView<'a>>,
 }
 
-pub(crate) fn window(ctx: &Ctx<'_>, len: usize) -> Result<Range<usize>, ApiError> {
+pub(crate) fn window(ctx: &Ctx<'_>, len: usize) -> Result<(usize, Range<usize>), ApiError> {
     let Page { page, per_page } = ctx.page_params()?;
     let start = (page - 1).saturating_mul(per_page).min(len);
-    Ok(start..start.saturating_add(per_page).min(len))
+    Ok((page, start..start.saturating_add(per_page).min(len)))
 }
 
-pub(crate) fn linked(ctx: &Ctx<'_>, len: usize, reply: Reply) -> Result<Reply, ApiError> {
-    let Page { page, per_page } = ctx.page_params()?;
-    match ctx.link_header(page, len.div_ceil(per_page).max(1)) {
+pub(crate) fn linked(
+    ctx: &Ctx<'_>,
+    page: usize,
+    len: usize,
+    reply: Reply,
+) -> Result<Reply, ApiError> {
+    if len == 0 {
+        return Ok(reply);
+    }
+    match ctx.link_header(page, len.div_ceil(ctx.per_page())) {
         Some(link) => reply.header(LINK, &link),
         None => Ok(reply),
     }
+}
+
+pub(crate) fn invalid(resource: &str, field: &str, code: &str) -> ApiError {
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: resource.to_owned(),
+        field: field.to_owned(),
+        code: code.to_owned(),
+        message: None,
+        value: None,
+    })
 }
 
 fn selected(ctx: &Ctx<'_>) -> Result<Arc<Environment>, ApiError> {
@@ -78,12 +97,12 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .children(environment.id)
         .collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-    let shown = window(ctx, rows.len())?;
+    let (page, shown) = window(ctx, rows.len())?;
     let reply = Reply::json(&Listed {
         total_count: rows.len(),
         branch_policies: rows[shown].iter().map(|p| view(p)).collect(),
     })?;
-    linked(ctx, rows.len(), reply)
+    linked(ctx, page, rows.len(), reply)
 }
 
 pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -104,7 +123,7 @@ fn pattern(name: Option<String>) -> Result<String, ApiError> {
     let name = name
         .ok_or_else(|| ApiError::unprocessable("Invalid request.\n\n\"name\" wasn't supplied."))?;
     if name.trim().is_empty() {
-        return Err(ApiError::unprocessable("Validation Failed"));
+        return Err(invalid(RESOURCE, "name", "missing_field"));
     }
     Ok(name)
 }
@@ -159,7 +178,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let body: Body = ctx.body()?;
     let name = pattern(body.name)?;
     if taken(ctx, environment.id, &name, held.kind, Some(held.id)) {
-        return Err(ApiError::unprocessable("Validation Failed"));
+        return Err(invalid(RESOURCE, "name", "already_exists"));
     }
     let renamed = BranchPattern {
         name,

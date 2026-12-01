@@ -1,20 +1,21 @@
 use std::sync::Arc;
 
 use http::StatusCode;
-use hubdouble_auth::installation_selects;
-use hubdouble_model::{ApiError, App, Environment, Installation, Repo, node_id};
+use hubdouble_auth::{Actor, installation_selects, repo_role};
+use hubdouble_model::{ApiError, App, Environment, Installation, Repo, RepoRole, node_id};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Apps, Installations, Tx};
 use serde::{Deserialize, Serialize};
 
-use crate::branch_policies::{linked, window};
+use crate::branch_policies::{invalid, linked, window};
 use crate::deployments::{object_body, present};
 use crate::environments::found;
 use crate::rows::{CustomRule, CustomRules, PROTECTION_RULE};
 
 const EVENT: &str = "deployment_protection_rule";
 const MAX_RULES: usize = 6;
+const RESOURCE: &str = "Gate";
 
 #[derive(Serialize)]
 struct AppView<'a> {
@@ -107,13 +108,26 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             .map(|(rule, app)| rule_view(ctx.urls(), rule, app))
             .collect(),
     })?;
-    linked(ctx, rules.len(), reply)
+    let page = ctx.page_params().map_or(usize::MAX, |p| p.page);
+    linked(ctx, page, rules.len(), reply)
+}
+
+fn administers(ctx: &Ctx<'_>) -> Result<(), ApiError> {
+    let Actor::User { user, .. } = ctx.actor() else {
+        return Ok(());
+    };
+    if repo_role(ctx.tx(), user.id, ctx.repo()?) == Some(RepoRole::Admin) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("Must have admin rights to Repository."))
+    }
 }
 
 pub(crate) fn integrations(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    administers(ctx)?;
     found(ctx)?;
     let apps = available(ctx.tx(), ctx.repo()?);
-    let shown = window(ctx, apps.len())?;
+    let (page, shown) = window(ctx, apps.len())?;
     let reply = Reply::json(&Integrations {
         total_count: apps.len(),
         available_custom_deployment_protection_rule_integrations: apps[shown]
@@ -121,7 +135,7 @@ pub(crate) fn integrations(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             .map(|app| app_view(ctx.urls(), app))
             .collect(),
     })?;
-    linked(ctx, apps.len(), reply)
+    linked(ctx, page, apps.len(), reply)
 }
 
 fn rule(ctx: &Ctx<'_>, environment: &Environment) -> Result<(CustomRule, Arc<App>), ApiError> {
@@ -157,7 +171,7 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .into_iter()
         .find(|a| a.id == integration)
         .cloned()
-        .ok_or_else(|| ApiError::unprocessable("Validation Failed"))?;
+        .ok_or_else(|| invalid(RESOURCE, "integration_id", "invalid"))?;
     let kept: Vec<i64> = enabled(ctx.tx(), &repo, &environment)
         .iter()
         .map(|(rule, _)| rule.id)
@@ -166,12 +180,14 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     tx.table_mut::<CustomRules>()
         .remove_where(|r| r.environment_id == environment.id && !kept.contains(&r.id));
     let held = tx.table::<CustomRules>();
-    if kept.len() >= MAX_RULES
-        || held
-            .children(environment.id)
-            .any(|r| r.app_id == integration)
+    if held
+        .children(environment.id)
+        .any(|r| r.app_id == integration)
     {
-        return Err(ApiError::unprocessable("Validation Failed"));
+        return Err(invalid(RESOURCE, "integration_id", "already_exists"));
+    }
+    if kept.len() >= MAX_RULES {
+        return Err(invalid(RESOURCE, "base", "custom"));
     }
     let id = tx.next_id();
     let created = tx.table_mut::<CustomRules>().insert(CustomRule {
