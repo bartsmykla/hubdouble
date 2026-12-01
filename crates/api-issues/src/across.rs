@@ -21,6 +21,13 @@ pub(crate) const SIGNED_IN: Requirement = Requirement {
     scopes: &[],
 };
 
+const ORGANIZATION: Requirement = Requirement {
+    any_of: &[],
+    all_of: &[],
+    scope: Scope::Org,
+    scopes: &[],
+};
+
 const FILTER_DOCS: &str = "https://docs.github.com/v3/issues/";
 const ALL_DOCS: &str =
     "https://docs.github.com/rest/issues/issues#list-issues-assigned-to-the-authenticated-user";
@@ -171,9 +178,19 @@ fn listed(
     }
     let urls = ctx.urls();
     let accounts = tx.table::<Accounts>();
-    ctx.page(&rows, |(_, repo, issue)| Listed {
-        issue: issue_view(tx, urls, repo, &full_name(tx, repo), issue),
-        repository: r::Repository::new(urls, repo, accounts.author(repo.owner_id)),
+    ctx.page(&rows, |(_, repo, issue)| {
+        let mut repository = r::Repository::new(urls, repo, accounts.author(repo.owner_id));
+        let open = tx
+            .table::<Issues>()
+            .in_repo(repo.id)
+            .filter(|i| i.state == IssueState::Open)
+            .count();
+        repository.open_issues_count = i64::try_from(open).unwrap_or(i64::MAX);
+        repository.open_issues = repository.open_issues_count;
+        Listed {
+            issue: issue_view(tx, urls, repo, &full_name(tx, repo), issue),
+            repository,
+        }
     })
 }
 
@@ -182,14 +199,7 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let actor = ctx.actor();
     let (collab, orgs, owned) = (flag(ctx, "collab"), flag(ctx, "orgs"), flag(ctx, "owned"));
-    let narrowed = [collab, orgs, owned].contains(&Some(true));
-    let kept = |flag: Option<bool>| {
-        if narrowed {
-            flag == Some(true)
-        } else {
-            flag != Some(false)
-        }
-    };
+    let kept = |flag: Option<bool>| flag != Some(false);
     let repos: Vec<Arc<Repo>> = tx
         .table::<Repos>()
         .iter()
@@ -242,6 +252,7 @@ pub(crate) fn list_for_org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
                 .is_some_and(|m| m.state == MembershipState::Active)
         })
         .ok_or_else(ApiError::not_found)?;
+    authorize(tx, actor, &ORGANIZATION, Target::Org(org))?;
     let typed = match ctx.query().get("type") {
         None | Some("none") => false,
         Some(t) if t == "*" || DEFAULT_TYPES.iter().any(|d| d.eq_ignore_ascii_case(t)) => true,

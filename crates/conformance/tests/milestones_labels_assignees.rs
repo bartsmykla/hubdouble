@@ -6,7 +6,7 @@ use hubdouble_model::{Clock, Token, TokenKind};
 use hubdouble_store::Tokens;
 use hubdouble_testkit::fixture::{
     ALICE, ALICE_TOKEN, APP_PUBLIC_KEY, BOB, BOB_TOKEN, CAROL, CAROL_TOKEN, ORG, PUBLIC_REPO_ID,
-    WEBHOOK_SECRET, WEBHOOK_URL_ENV,
+    SSO_ORG, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
 };
 use hubdouble_testkit::validate::webhook_payload;
 use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer};
@@ -823,7 +823,7 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     };
     let everywhere = titles(&alice, "issues").await;
     let no_pulls = titles(&alice, "issues?pulls=false&direction=asc").await;
-    let all_states = titles(&alice, "issues?state=all&owned=true").await;
+    let all_states = titles(&alice, "issues?state=all&orgs=false").await;
     let created = titles(&alice, "issues?filter=created&orgs=true").await;
     let mentioned = titles(&alice, "issues?filter=mentioned").await;
     let everything = titles(&alice, "issues?filter=all&labels=bug").await;
@@ -832,7 +832,12 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     let org_all = titles(&alice, "orgs/acme/issues?filter=repos&state=bogus").await;
     let collaborator = titles(&carol, "user/issues?filter=all&state=all").await;
     let outside_orgs = titles(&alice, "issues?filter=all&orgs=false").await;
-    let nowhere = titles(&alice, "issues?filter=all&orgs=false&owned=false").await;
+    let nowhere = titles(
+        &alice,
+        "issues?filter=all&collab=true&orgs=false&owned=false",
+    )
+    .await;
+    let counted = read(&alice, "issues?per_page=1").await;
     let typed = titles(&alice, "orgs/acme/issues?filter=all&type=Bug").await;
 
     // Then each list holds the issues of its repositories that the filter keeps, newest first
@@ -854,6 +859,7 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     assert_eq!(collaborator, "alice/own#2 alice/own#1 acme/private#1");
     assert_eq!(outside_orgs, "alice/own#2");
     assert_eq!(nowhere, "");
+    assert_eq!(counted[0]["repository"]["open_issues_count"], json!(3));
     assert_eq!(typed, "");
 }
 
@@ -870,6 +876,7 @@ async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outs
     let bad_since = alice.get("user/issues?since=garbage").await;
     let outsider = carol.get("orgs/acme/issues").await;
     let no_org = alice.get("orgs/nobody/issues").await;
+    let without_sso = alice.get(&format!("orgs/{SSO_ORG}/issues")).await;
     let installation = client(&server, EVENTS_APP_TOKEN).get("issues").await;
 
     // Then the value is a validation error, the organization is hidden, and the
@@ -887,6 +894,8 @@ async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outs
     assert_eq!(bad_since.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(outsider.status, StatusCode::NOT_FOUND);
     assert_eq!(no_org.status, StatusCode::NOT_FOUND);
+    assert_eq!(without_sso.status, StatusCode::FORBIDDEN);
+    assert!(without_sso.header("x-github-sso").starts_with("required"));
     assert_eq!(installation.status, StatusCode::FORBIDDEN);
 }
 
