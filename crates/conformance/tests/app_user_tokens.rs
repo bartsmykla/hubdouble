@@ -266,15 +266,21 @@ async fn the_token_routes_need_the_client_credentials_of_the_named_app_and_a_tok
         // Then there is nothing to find
         assert_eq!(answer.status, StatusCode::NOT_FOUND, "{method} {suffix}");
 
-        // When the body has no token
-        let answer = as_app(&server, method.clone(), suffix, &json!({})).await;
+        // When the body has no token, is an array that holds one, or sets a field to null
+        for malformed in [
+            json!({}),
+            json!([ALICE_ACCESS]),
+            json!({"access_token": ALICE_ACCESS, "target": fixture::ORG, "repository_ids": null}),
+        ] {
+            let answer = as_app(&server, method.clone(), suffix, &malformed).await;
 
-        // Then the body is invalid
-        assert_eq!(
-            answer.status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{method} {suffix}"
-        );
+            // Then the body is invalid
+            assert_eq!(
+                answer.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{method} {suffix} {malformed}"
+            );
+        }
     }
 
     // Then no refused request changed the token

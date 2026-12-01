@@ -11,7 +11,9 @@ use hubdouble_model::{
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Handler, Registry, Reply};
 use hubdouble_store::{Accounts, Apps, Counters, Installations, Tokens, Tx, TxMut};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::admin::revoke_tokens;
@@ -76,6 +78,19 @@ struct TokenBody {
     access_token: Option<String>,
 }
 
+/// The JSON object of the request, decoded: a body of another shape, such as an array, and a
+/// field that is `null` are refused as the request schema refuses them.
+fn object<T: DeserializeOwned>(ctx: &Ctx<'_>) -> Result<T, ApiError> {
+    let value: Value = ctx.body()?;
+    let invalid =
+        || ApiError::unprocessable("Invalid request.\n\nThe body does not match the schema.");
+    let fields = value.as_object().ok_or_else(invalid)?;
+    if fields.values().any(Value::is_null) {
+        return Err(invalid());
+    }
+    serde_json::from_value(value).map_err(|_| invalid())
+}
+
 fn supplied(access_token: Option<String>) -> Result<String, ApiError> {
     access_token.ok_or_else(|| {
         ApiError::unprocessable("Invalid request.\n\n\"access_token\" wasn't supplied.")
@@ -102,7 +117,7 @@ fn held(tx: &Tx, app: &App, value: &str, now: Timestamp) -> Result<(Token, Accou
 
 fn subject(ctx: &Ctx<'_>) -> Result<(Arc<App>, Token, Account), ApiError> {
     let app = client(ctx)?;
-    let body: TokenBody = ctx.body()?;
+    let body: TokenBody = object(ctx)?;
     let value = supplied(body.access_token)?;
     let (token, user) = held(ctx.tx(), &app, &value, ctx.now())?;
     Ok((app, token, user))
@@ -292,7 +307,7 @@ fn target<'t>(tx: &'t Tx, body: &ScopeBody) -> Result<&'t Arc<Account>, ApiError
 
 fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let app = client(ctx)?;
-    let mut body: ScopeBody = ctx.body()?;
+    let mut body: ScopeBody = object(ctx)?;
     let value = supplied(body.access_token.take())?;
     if body.target.is_none() && body.target_id.is_none() {
         return Err(ApiError::unprocessable(
