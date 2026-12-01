@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_auth::{Actor, installation_selects, repo_role};
-use hubdouble_model::{ApiError, App, Environment, Installation, Repo, RepoRole, node_id};
+use hubdouble_model::{ApiError, App, Environment, Installation, Repo, RepoRole};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Apps, Installations, Tx};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::branch_policies::{invalid, linked, window};
 use crate::deployments::{object_body, present};
 use crate::environments::found;
-use crate::rows::{CustomRule, CustomRules, PROTECTION_RULE};
+use crate::rows::{CustomRule, CustomRules, rule_node_id};
 
 const EVENT: &str = "deployment_protection_rule";
 const MAX_RULES: usize = 6;
@@ -92,7 +92,7 @@ fn enabled<'a>(
 fn rule_view<'a>(urls: &Urls, rule: &CustomRule, app: &'a App) -> RuleView<'a> {
     RuleView {
         id: rule.id,
-        node_id: node_id::entity(PROTECTION_RULE, rule.id),
+        node_id: rule_node_id(rule.repo_id, rule.id),
         app: app_view(urls, app),
         enabled: true,
     }

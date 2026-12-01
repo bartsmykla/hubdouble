@@ -1,13 +1,21 @@
 use std::sync::Arc;
 
+use hubdouble_model::node_id::{self, Part};
 use hubdouble_model::{ApiError, Timestamp};
 use hubdouble_store::{Apps, Deleted, Entity, Rows, TxMut};
 use serde_json::Value;
 
 pub(crate) const DEPLOYMENT: &str = "DE";
 pub(crate) const DEPLOYMENT_STATUS: &str = "DES";
-pub(crate) const PROTECTION_RULE: &str = "GA";
+const PROTECTION_RULE: &str = "GA";
 pub(crate) const BRANCH_POLICY: &str = "GateBranchPolicy";
+
+pub(crate) fn rule_node_id(repo_id: i64, id: i64) -> String {
+    node_id::encode(
+        PROTECTION_RULE,
+        &[Part::Int(0), Part::Int(repo_id), Part::Int(id)],
+    )
+}
 
 pub(crate) type Deployments = Rows<Deployment>;
 pub(crate) type DeploymentStatuses = Rows<DeploymentStatus>;

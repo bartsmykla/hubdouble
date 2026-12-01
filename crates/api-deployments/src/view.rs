@@ -4,9 +4,7 @@ use hubdouble_store::{Accounts, Apps, Repos, Teams, Tx};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::rows::{
-    Deployment, DeploymentStatus, PROTECTION_RULE, Protection, Protections, Reviewer,
-};
+use crate::rows::{Deployment, DeploymentStatus, Protection, Protections, Reviewer, rule_node_id};
 
 #[derive(Serialize)]
 pub(crate) struct DeploymentView<'a> {
@@ -77,10 +75,10 @@ pub(crate) struct View<'a> {
     web: String,
 }
 
-fn rule(id: i64, kind: &str) -> Value {
+fn rule(repo_id: i64, id: i64, kind: &str) -> Value {
     json!({
         "id": id,
-        "node_id": hubdouble_model::node_id::entity(PROTECTION_RULE, id),
+        "node_id": rule_node_id(repo_id, id),
         "type": kind,
     })
 }
@@ -186,6 +184,7 @@ impl<'a> View<'a> {
 
     fn rules(&self, protection: &Protection) -> Vec<Value> {
         let mut rules = Vec::new();
+        let rule = |id: i64, kind: &str| rule(protection.repo_id, id, kind);
         if let Some(timer) = protection.wait_timer {
             let mut value = rule(timer.rule_id, "wait_timer");
             value["wait_timer"] = json!(timer.minutes);

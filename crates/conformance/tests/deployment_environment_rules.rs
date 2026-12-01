@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use http::{Method, StatusCode};
-use hubdouble_model::{Timestamp, Token, TokenKind, node_id};
+use hubdouble_model::node_id::{self, Part};
+use hubdouble_model::{Timestamp, Token, TokenKind};
 use hubdouble_store::Tokens;
 use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
@@ -362,6 +363,17 @@ async fn custom_protection_rules_are_enabled_listed_read_and_disabled() {
             .as_str()
             .is_some_and(|n| n.starts_with("GA_"))
     );
+    for rule in [&created, &staging["protection_rules"][0]] {
+        let node = node_id::decode(rule["node_id"].as_str().unwrap_or_default());
+        assert_eq!(
+            node.map(|n| n.parts),
+            rule["id"].as_i64().map(|id| vec![
+                Part::Int(0),
+                Part::Int(fixture::PUBLIC_REPO_ID),
+                Part::Int(id)
+            ])
+        );
+    }
     assert_eq!(read, created);
     assert_eq!(listed["total_count"], 1);
     assert_eq!(
