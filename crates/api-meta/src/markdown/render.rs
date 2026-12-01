@@ -148,6 +148,7 @@ struct Writer<'s, 'a> {
     plain_alerts: Vec<bool>,
     join_next: bool,
     framed: bool,
+    list_with_tasks: bool,
     marks: Vec<usize>,
     notes: &'s [Note<'a>],
     note_places: &'s HashMap<String, usize>,
@@ -230,18 +231,21 @@ fn merged(parser: Parser<'_>) -> Vec<Event<'_>> {
     events
 }
 
-fn list_has_tasks(events: &[Event<'_>]) -> bool {
-    let mut depth = 0usize;
-    for event in events {
+/// The places in `events` of the lists that hold a task item of their own.
+fn task_lists(events: &[Event<'_>]) -> HashSet<usize> {
+    let mut with_tasks = HashSet::new();
+    let mut open: Vec<usize> = Vec::new();
+    for (at, event) in events.iter().enumerate() {
         match event {
-            Event::Start(Tag::List(_)) => depth += 1,
-            Event::End(TagEnd::List(_)) if depth == 0 => return false,
-            Event::End(TagEnd::List(_)) => depth -= 1,
-            Event::TaskListMarker(_) if depth == 0 => return true,
+            Event::Start(Tag::List(_)) => open.push(at),
+            Event::End(TagEnd::List(_)) => {
+                open.pop();
+            }
+            Event::TaskListMarker(_) => with_tasks.extend(open.last()),
             _ => {}
         }
     }
-    false
+    with_tasks
 }
 
 fn starts_with_task(events: &[Event<'_>]) -> bool {
@@ -680,7 +684,7 @@ impl<'a> Writer<'_, 'a> {
                     self.framed = true;
                 }
             }
-            Tag::List(first) => self.start_list(*first, rest),
+            Tag::List(first) => self.start_list(*first),
             Tag::Item => {
                 self.line();
                 if self.lists.last() == Some(&true) && starts_with_task(rest) {
@@ -715,10 +719,10 @@ impl<'a> Writer<'_, 'a> {
         }
     }
 
-    fn start_list(&mut self, first: Option<u64>, rest: &[Event<'a>]) {
+    fn start_list(&mut self, first: Option<u64>) {
         self.block_in_item();
         self.line();
-        let tasks = self.settings.gfm && list_has_tasks(rest);
+        let tasks = std::mem::take(&mut self.list_with_tasks);
         self.lists.push(tasks);
         let name = if first.is_some() { "ol" } else { "ul" };
         let _ = write!(self.out, "<{name}");
@@ -862,8 +866,14 @@ impl<'a> Writer<'_, 'a> {
 
     fn events(&mut self, events: &[Event<'a>]) {
         let mut pictures = 0usize;
+        let with_tasks = if self.settings.gfm {
+            task_lists(events)
+        } else {
+            HashSet::new()
+        };
         for (at, event) in events.iter().enumerate() {
             let rest = &events[at + 1..];
+            self.list_with_tasks = with_tasks.contains(&at);
             match event {
                 Event::Start(tag @ Tag::Image { .. }) => {
                     pictures += 1;
@@ -988,6 +998,7 @@ pub(crate) fn render(text: &str, settings: &Settings<'_>) -> String {
         plain_alerts: Vec::new(),
         join_next: false,
         framed: false,
+        list_with_tasks: false,
         marks: Vec::new(),
         notes: &notes,
         note_places: &note_places,
@@ -996,6 +1007,11 @@ pub(crate) fn render(text: &str, settings: &Settings<'_>) -> String {
         run: run_of(text),
     };
     writer.events(&main);
+    if writer.raw.mark() > 0 {
+        writer.line();
+        writer.raw.close_to(&mut writer.out, 0);
+        writer.out.push('\n');
+    }
     writer.write_notes();
     let mut out = writer.out;
     if settings.gfm {

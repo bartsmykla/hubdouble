@@ -352,6 +352,19 @@ fn a_raw_link_keeps_its_escaped_address_and_an_anchor_its_name() {
 }
 
 #[test]
+fn a_raw_element_left_open_ends_with_the_document() {
+    // Given a `div` that is never closed, which live GitHub answered on 2026-12-01 with
+    // `<div>\n<p>text</p>\n</div>` in the default mode
+    let text = "<div>\n\ntext";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then the element is closed after the last block
+    assert_eq!(html, "<div>\n<p>text</p>\n</div>\n");
+}
+
+#[test]
 fn images_link_to_themselves() {
     // Given live samples of an image with a relative address, one on GitHub's own host and
     // one with a data address
@@ -541,6 +554,8 @@ fn broken_and_hostile_markup_renders_in_every_mode() {
     ] {
         texts.push(unit.repeat(size / unit.len()));
     }
+    texts.push(format!("{}x", "- ".repeat(size / 2 - 1)));
+    texts.push(format!("{}[ ] x", "- ".repeat(size / 2 - 4)));
     texts.push(format!("http://a.b/{}", ")".repeat(size - 16)));
     texts.push(format!("{}@b.co", "a".repeat(size - 16)));
     texts.push(format!("{}\n\n{}", "[^1]".repeat(40_000), "[^1]: n"));
