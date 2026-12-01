@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::members::{Viewer, app_holds, sso_passed, viewer};
 use crate::rest::organization;
-use crate::{ORGANIZATION, ORGANIZATION_WRITE, PublicMemberships};
+use crate::{MEMBERSHIP_SCOPES, ORGANIZATION, ORGANIZATION_WRITE, PublicMemberships};
 
 pub fn register(rest: &mut Registry) {
     rest.handle("orgs/list", Requirement::public(), list);
@@ -32,7 +32,27 @@ enum Kind {
     Choice(&'static [&'static str], &'static str),
 }
 
-const PUBLIC_SETTINGS: usize = 2;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Public,
+    Member,
+    Owner,
+}
+
+fn shown(name: &str, tier: Tier, value: Value) -> Option<Value> {
+    let owners = name.ends_with("_for_new_repositories") || name.starts_with("secret_scanning");
+    let hidden_from_members = matches!(
+        name,
+        "billing_email" | "default_repository_permission" | "two_factor_requirement_enabled"
+    );
+    match tier {
+        _ if name.starts_with("has_") => Some(value),
+        Tier::Public => None,
+        Tier::Member if owners => None,
+        Tier::Member if hidden_from_members => Some(Value::Null),
+        Tier::Member | Tier::Owner => Some(value),
+    }
+}
 
 const SETTINGS: [(&str, Kind); 23] = [
     ("has_organization_projects", Kind::Flag(true)),
@@ -140,12 +160,12 @@ struct Plan {
 }
 
 #[derive(Serialize)]
-struct OwnerView {
+struct MemberView {
     total_private_repos: usize,
     owned_private_repos: usize,
-    private_gists: usize,
-    disk_usage: usize,
-    collaborators: usize,
+    private_gists: Option<usize>,
+    disk_usage: Option<usize>,
+    collaborators: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<Plan>,
     default_repository_branch: &'static str,
@@ -190,10 +210,11 @@ struct Organization<'a> {
     #[serde(flatten)]
     settings: BTreeMap<&'static str, Value>,
     #[serde(flatten)]
-    private: Option<OwnerView>,
+    private: Option<MemberView>,
 }
 
-fn private(tx: &Tx, org: &Account, plan: bool) -> OwnerView {
+fn private(tx: &Tx, org: &Account, view: View) -> MemberView {
+    let owner = view.tier == Tier::Owner;
     let repos = tx.table::<Repos>();
     let private_repos = repos.children(org.id).filter(|r| r.is_private()).count();
     let members: BTreeSet<i64> = tx
@@ -208,13 +229,13 @@ fn private(tx: &Tx, org: &Account, plan: bool) -> OwnerView {
         .flat_map(|r| r.collaborators.iter().map(|c| c.user_id))
         .filter(|id| !members.contains(id))
         .collect();
-    OwnerView {
+    MemberView {
         total_private_repos: private_repos,
         owned_private_repos: private_repos,
-        private_gists: 0,
-        disk_usage: 0,
-        collaborators: outside.len(),
-        plan: plan.then_some(Plan {
+        private_gists: owner.then_some(0),
+        disk_usage: owner.then_some(0),
+        collaborators: owner.then_some(outside.len()),
+        plan: view.plan.then_some(Plan {
             name: "free",
             space: 976_562_499,
             private_repos: 10_000,
@@ -227,21 +248,15 @@ fn private(tx: &Tx, org: &Account, plan: bool) -> OwnerView {
 
 #[derive(Clone, Copy)]
 struct View {
-    full: bool,
+    tier: Tier,
     plan: bool,
 }
 
 fn render<'a>(tx: &Tx, urls: &Urls, org: &'a Account, view: View) -> Organization<'a> {
     let stored = tx.table::<OrgSettings>();
-    let full = view.full;
-    let shown = if full {
-        SETTINGS.len()
-    } else {
-        PUBLIC_SETTINGS
-    };
+    let tier = view.tier;
     let unchangeable = UNCHANGEABLE
         .iter()
-        .filter(|_| full)
         .map(|(name, flag)| (*name, Value::Bool(*flag)));
     Organization {
         org: OrganizationSimple::new(urls, org),
@@ -265,29 +280,35 @@ fn render<'a>(tx: &Tx, urls: &Urls, org: &'a Account, view: View) -> Organizatio
         updated_at: org.updated_at,
         archived_at: None,
         kind: "Organization",
-        settings: SETTINGS[..shown]
+        settings: SETTINGS
             .iter()
             .map(|(name, kind)| (*name, stored.value(org.id, name, *kind)))
             .chain(unchangeable)
+            .filter_map(|(name, value)| Some((name, shown(name, tier, value)?)))
             .collect(),
-        private: full.then(|| private(tx, org, view.plan)),
+        private: (tier != Tier::Public).then(|| private(tx, org, view)),
     }
 }
 
 fn view(ctx: &Ctx<'_>, org: &Account) -> View {
     let scoped = match ctx.actor() {
-        Actor::User { token, .. } if token.kind == TokenKind::Personal => {
-            token.scopes.iter().any(|scope| scope == "admin:org")
-        }
+        Actor::User { token, .. } if token.kind == TokenKind::Personal => token
+            .scopes
+            .iter()
+            .any(|scope| MEMBERSHIP_SCOPES.contains(&scope.as_str())),
         _ => true,
     };
-    let full = scoped
-        && viewer(ctx, org) == Viewer::Owner
-        && sso_passed(ctx, org)
-        && app_holds(ctx, org, "organization_administration", Access::Read);
+    let administers = app_holds(ctx, org, "organization_administration", Access::Read);
+    let reads_members = app_holds(ctx, org, "members", Access::Read);
+    let tier = match viewer(ctx, org) {
+        _ if !scoped || !sso_passed(ctx, org) => Tier::Public,
+        Viewer::Owner if administers => Tier::Owner,
+        Viewer::Owner | Viewer::Member if administers || reads_members => Tier::Member,
+        _ => Tier::Public,
+    };
     View {
-        full,
-        plan: full && app_holds(ctx, org, "organization_plan", Access::Read),
+        tier,
+        plan: tier != Tier::Public && app_holds(ctx, org, "organization_plan", Access::Read),
     }
 }
 
@@ -373,10 +394,7 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         );
     }
     updated.updated_at = ctx.now();
-    let shown = View {
-        full: true,
-        plan: app_holds(ctx, &org, "organization_plan", Access::Read),
-    };
+    let shown = view(ctx, &org);
     let urls = ctx.urls().clone();
     let tx = ctx.tx_mut()?;
     if !changed.is_empty() {
