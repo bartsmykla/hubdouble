@@ -8,7 +8,7 @@ use hubdouble_auth::{
     Actor, can_see, installation_covers, installation_selects, repo_role, require_sso,
 };
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Grant, IssueState, MembershipState, Repo, RepoRole,
+    Account, AccountKind, ApiError, Grant, IssueState, MembershipState, QueryTime, Repo, RepoRole,
     Requirement, Scope, Timestamp, TokenKind,
 };
 use hubdouble_render::{RepoPermissions, Repository, SimpleUser, Urls};
@@ -441,19 +441,17 @@ fn affiliated(tx: &Tx, user: &Account, r: &Repo, affiliation: &str) -> bool {
     }
 }
 
-fn time(ctx: &Ctx<'_>, name: &str) -> Result<Option<Timestamp>, ApiError> {
+fn time(ctx: &Ctx<'_>, name: &str) -> Result<Option<QueryTime>, ApiError> {
     ctx.query()
         .get(name)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            Timestamp::parse_query(s, ctx.now())
-                .map(|t| t.at)
-                .map_err(|_| {
-                    ApiError::unprocessable(format!(
-                        "The {name} parameter needs to be in ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ"
-                    ))
-                    .with_docs(OWN_DOCS)
-                })
+            Timestamp::parse_query(s, ctx.now()).map_err(|_| {
+                ApiError::unprocessable(format!(
+                    "The {name} parameter needs to be in ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ"
+                ))
+                .with_docs(OWN_DOCS)
+            })
         })
         .transpose()
 }
@@ -499,8 +497,8 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
                 .split(',')
                 .any(|a| affiliated(tx, user, r, a.trim())),
         })
-        .filter(|r| since.is_none_or(|t| r.updated_at >= t))
-        .filter(|r| before.is_none_or(|t| r.updated_at <= t))
+        .filter(|r| since.is_none_or(|t| t.admits(r.updated_at)))
+        .filter(|r| before.is_none_or(|t| r.updated_at <= t.at))
         .filter(|r| {
             let allowed = require_sso(tx, actor, r).is_ok();
             if !allowed && !blocked.contains(&r.owner_id) {

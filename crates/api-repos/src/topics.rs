@@ -2,7 +2,8 @@ use http::header::LINK;
 use hubdouble_admin::Registrar;
 use hubdouble_model::{ApiError, Grant, Requirement, Scope};
 use hubdouble_rest::{Ctx, Reply};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::METADATA;
 use crate::edit::{self, Edit};
@@ -45,9 +46,18 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
 }
 
-#[derive(Deserialize)]
-struct Replacement {
-    names: Option<Vec<String>>,
+fn names(body: Value) -> Result<Vec<String>, ApiError> {
+    let invalid = |reason: &str| {
+        ApiError::unprocessable(format!("Invalid request.\n\n{reason}")).with_docs(REPLACE_DOCS)
+    };
+    let Value::Object(mut body) = body else {
+        return Err(invalid("The request body must be an object."));
+    };
+    match body.remove("names") {
+        None | Some(Value::Null) => Err(invalid("\"names\" wasn't supplied.")),
+        Some(names) => serde_json::from_value(names)
+            .map_err(|_| invalid("\"names\" must be an array of strings.")),
+    }
 }
 
 fn valid(topic: &str) -> bool {
@@ -87,12 +97,7 @@ fn cleaned(names: Vec<String>) -> Result<Vec<String>, ApiError> {
 fn replace(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     crate::require_org_sso(ctx.tx(), ctx.actor(), &repo)?;
-    let body: Replacement = ctx.body()?;
-    let names = body.names.ok_or_else(|| {
-        ApiError::unprocessable("Invalid request.\n\n\"names\" wasn't supplied.")
-            .with_docs(REPLACE_DOCS)
-    })?;
-    let topics = cleaned(names)?;
+    let topics = cleaned(names(ctx.body()?)?)?;
     let sender = ctx.actor().account().map_or(repo.owner_id, |a| a.id);
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;

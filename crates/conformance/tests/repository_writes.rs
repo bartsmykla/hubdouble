@@ -616,6 +616,23 @@ async fn replacing_topics_refuses_a_bad_topic_too_many_topics_and_a_body_without
     let unnamed = client
         .call_json(Method::PUT, "repos/acme/public/topics", &json!({}))
         .await;
+    let kept = client
+        .call_json(
+            Method::PUT,
+            "repos/acme/public/topics",
+            &json!({"names": ["kept"]}),
+        )
+        .await;
+    let array = client
+        .call_json(Method::PUT, "repos/acme/public/topics", &json!([[]]))
+        .await;
+    let not_strings = client
+        .call_json(
+            Method::PUT,
+            "repos/acme/public/topics",
+            &json!({"names": "rust"}),
+        )
+        .await;
     let read = client.get("repos/acme/public/topics").await;
 
     // Then
@@ -623,7 +640,10 @@ async fn replacing_topics_refuses_a_bad_topic_too_many_topics_and_a_body_without
     assert_eq!(long.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(crowded.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(unnamed.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(read.json(), json!({"names": []}));
+    assert_eq!(kept.status, StatusCode::OK);
+    assert_eq!(array.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(not_strings.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(read.json(), json!({"names": ["kept"]}));
 }
 
 fn doomed_rows() -> Vec<Value> {

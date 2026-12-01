@@ -481,6 +481,9 @@ async fn the_authenticated_users_repositories_filter_by_update_time() {
     let at_both = client
         .get("user/repos?since=2026-01-01T00:00:00Z&before=2026-01-01T00:00:00Z")
         .await;
+    let since_later_in_the_second = client
+        .get("user/repos?since=2026-01-01T00:00:00.500Z")
+        .await;
     let unreadable = client.get("user/repos?since=not-a-time").await;
 
     // Then since keeps the repositories updated at or after it, and before those updated at or
@@ -490,6 +493,7 @@ async fn the_authenticated_users_repositories_filter_by_update_time() {
     assert_eq!(names(&before_after, "full_name").len(), 3);
     assert_eq!(before_before.json(), json!([]));
     assert_eq!(names(&at_both, "full_name").len(), 3);
+    assert_eq!(since_later_in_the_second.json(), json!([]));
     assert_eq!(unreadable.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
