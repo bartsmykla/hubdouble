@@ -60,6 +60,8 @@ enum How {
 
 struct Activity {
     issue: Arc<Issue>,
+    title: String,
+    only: Option<BTreeSet<i64>>,
     causes: Vec<(i64, &'static str, How)>,
     latest: Option<Latest>,
 }
@@ -95,6 +97,7 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
     let at = event.created_at;
     let mut causes = Vec::new();
     let mut latest = None;
+    let mut only = None;
     let own = match (event.kind, action) {
         ("IssuesEvent", "opened") => {
             mentioned(tx, subject["body"].as_str(), at, &mut causes);
@@ -108,11 +111,7 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
             Some(STATE_CHANGE)
         }
         ("IssuesEvent" | "PullRequestEvent", "assigned") => {
-            causes.extend(
-                payload["assignee"]["id"]
-                    .as_i64()
-                    .map(|id| (id, ASSIGN, How::Named)),
-            );
+            only = Some(issue.assignee_ids.iter().copied().collect());
             None
         }
         ("IssueCommentEvent", "created") => {
@@ -148,8 +147,11 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
                 .map(|id| (*id, REVIEW_REQUESTED, How::Standing)),
         );
     }
+    let title = subject["title"].as_str().unwrap_or(&issue.title).to_owned();
     Some(Activity {
         issue,
+        title,
+        only,
         causes,
         latest,
     })
@@ -199,12 +201,12 @@ fn followers<'f>(tx: &Tx, index: &'f mut Followers, issue: &Issue) -> &'f mut BT
         .or_default()
 }
 
-fn thread(tx: &mut TxMut<'_>, user_id: i64, issue: &Issue) -> Thread {
+fn thread(tx: &mut TxMut<'_>, user_id: i64, issue: &Issue, title: &str) -> Thread {
     let subject = Subject::Issue {
         issue_id: issue.id,
         number: issue.number,
         pull: issue.pull.is_some(),
-        title: issue.title.clone(),
+        title: title.to_owned(),
     };
     let held = tx
         .table::<Threads>()
@@ -241,7 +243,7 @@ fn take(tx: &mut TxMut<'_>, index: &mut Followers, event: &ActivityEvent) -> Res
         if !sees(tx, user_id, &repo) {
             continue;
         }
-        let mut thread = thread(tx, user_id, issue);
+        let mut thread = thread(tx, user_id, issue, &activity.title);
         if let Some(following) = followed(&thread, reason, how, at) {
             thread.following = Some(following);
             thread.muted = false;
@@ -257,10 +259,18 @@ fn take(tx: &mut TxMut<'_>, index: &mut Followers, event: &ActivityEvent) -> Res
     let recipients: BTreeSet<i64> = known.iter().chain(watching.keys()).copied().collect();
     for user_id in recipients {
         let ignores_repo = watching.get(&user_id).copied();
-        if user_id == event.actor_id || ignores_repo == Some(true) || !sees(tx, user_id, &repo) {
+        let left_out = activity
+            .only
+            .as_ref()
+            .is_some_and(|only| !only.contains(&user_id));
+        if user_id == event.actor_id
+            || left_out
+            || ignores_repo == Some(true)
+            || !sees(tx, user_id, &repo)
+        {
             continue;
         }
-        let mut thread = thread(tx, user_id, issue);
+        let mut thread = thread(tx, user_id, issue, &activity.title);
         let reason = match thread.following {
             Some(following) if following.ignored => continue,
             Some(following) => following.reason,

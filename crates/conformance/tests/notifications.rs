@@ -284,6 +284,9 @@ async fn an_assignment_and_a_state_change_give_their_reasons() {
     let number = open_issue(&alice, "acme/tools", "Fix the build", "").await;
     let issue = format!("repos/acme/tools/issues/{number}");
 
+    let carol = as_user(&server, fixture::CAROL_TOKEN);
+    watch(&carol, "acme/tools").await;
+
     // When alice assigns bob
     ok(
         &alice
@@ -292,9 +295,10 @@ async fn an_assignment_and_a_state_change_give_their_reasons() {
         "assign",
     );
 
-    // Then bob has a thread because he was assigned
+    // Then bob has a thread because he was assigned, and carol, who only watches, has none
     let his = list(&bob, "notifications").await;
     assert_eq!(his[0]["reason"], "assign");
+    assert_eq!(list(&carol, "notifications").await, NOTHING);
 
     // When bob closes the issue
     ok(
@@ -307,6 +311,8 @@ async fn an_assignment_and_a_state_change_give_their_reasons() {
     let hers = list(&alice, "notifications").await;
     assert_eq!(hers[0]["reason"], "author");
     assert_eq!(list(&bob, "notifications").await.len(), 1);
+    let watched = list(&carol, "notifications").await;
+    assert_eq!(watched[0]["reason"], "subscribed");
 }
 
 #[tokio::test]
@@ -1048,15 +1054,18 @@ async fn a_mention_is_read_from_the_issue_as_it_was_opened() {
     .await;
     let alice = as_user(&server, fixture::ALICE_TOKEN);
     let bob = as_user(&server, fixture::BOB_TOKEN);
+    let carol = as_user(&server, fixture::CAROL_TOKEN);
+    watch(&carol, "acme/tools").await;
     let number = open_issue(&alice, "acme/tools", "Fix the build", "No one named").await;
 
-    // When alice edits the body to mention bob before anyone reads notifications
+    // When alice edits the title and the body, to mention bob, before anyone reads
+    // notifications
     ok(
         &alice
             .call_json(
                 Method::PATCH,
                 &format!("repos/acme/tools/issues/{number}"),
-                &json!({"body": "cc @bob"}),
+                &json!({"title": "Fix it all", "body": "cc @bob"}),
             )
             .await,
         "edit",
@@ -1064,4 +1073,10 @@ async fn a_mention_is_read_from_the_issue_as_it_was_opened() {
 
     // Then bob has no notification, as the edit of a body makes none
     assert_eq!(list(&bob, "notifications?all=true").await, NOTHING);
+
+    // And carol's thread has the title that the issue was opened with
+    assert_eq!(
+        titles(&list(&carol, "notifications").await),
+        ["Fix the build"]
+    );
 }

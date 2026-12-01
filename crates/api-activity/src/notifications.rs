@@ -427,7 +427,7 @@ fn marked(
     let read = !takes_read || body.read.unwrap_or(true);
     let changed: Vec<Thread> = shown(ctx, user_id, repo_id)
         .into_iter()
-        .filter(|(_, n, _)| n.updated_at <= until && n.unread == read)
+        .filter(|(_, n, _)| n.updated_at <= until && n.unread == read && (read || !n.done))
         .map(|(thread, notice, _)| Thread {
             notice: Some(Notice {
                 unread: !read,

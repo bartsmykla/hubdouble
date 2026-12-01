@@ -212,8 +212,8 @@ mod tests {
         // When the first user is deleted
         store.update(|tx| forget(tx, &Deleted::Account(Arc::new(user(100)))))?;
 
-        // Then only the threads of the second user are left, and the issue takes a new thread
-        // of a user with the ID of the first
+        // Then only the threads of the second user are left, and the issue holds no thread
+        // of the first
         store.update(|tx| {
             let left: Vec<i64> = tx.table::<Threads>().iter().map(|t| t.id).collect();
             assert_eq!(left, [2, 4]);
