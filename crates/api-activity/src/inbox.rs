@@ -302,8 +302,17 @@ fn take(tx: &mut TxMut<'_>, index: &mut Followers, event: &ActivityEvent) -> Res
             continue;
         }
         let mut thread = thread(tx, user_id, issue, &activity.title);
+        let assigned = thread.following.is_some_and(|f| f.reason == ASSIGN)
+            && issue.assignee_ids.contains(&user_id);
         if let Some(following) = followed(&thread, reason, how, at) {
-            thread.following = Some(following);
+            thread.following = Some(Following {
+                reason: if assigned && reason == MENTION {
+                    ASSIGN
+                } else {
+                    following.reason
+                },
+                ..following
+            });
             thread.muted = false;
             tx.table_mut::<Threads>().replace(thread)?;
             known.insert(user_id);

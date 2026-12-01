@@ -21,6 +21,7 @@ use crate::threads::{Following, Latest, MANUAL, Notice, SUBSCRIBED, Subject, Thr
 const POLL_INTERVAL: HeaderName = HeaderName::from_static("x-poll-interval");
 const POLL_SECONDS: &str = "60";
 const PER_PAGE: usize = 50;
+const RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
 const LIST_DOCS: &str = "https://docs.github.com/rest/activity/notifications#list-notifications-for-the-authenticated-user";
 const REPO_LIST_DOCS: &str = "https://docs.github.com/rest/activity/notifications#list-repository-notifications-for-the-authenticated-user";
 const MARK_DOCS: &str =
@@ -304,10 +305,15 @@ fn before(ctx: &Ctx<'_>, docs: &str) -> Result<Option<QueryTime>, ApiError> {
         .transpose()
 }
 
+fn kept(notice: &Notice, now: Timestamp) -> bool {
+    notice.updated_at >= now.plus_seconds(-RETENTION_SECONDS)
+}
+
 fn shown<'t>(ctx: &'t Ctx<'_>, user_id: i64, repo_id: Option<i64>) -> Vec<Listed<'t>> {
     let tx = ctx.tx();
     let actor = ctx.actor();
     let repos = tx.table::<Repos>();
+    let now = ctx.now();
     let mut seen: HashMap<i64, Option<&Repo>> = HashMap::new();
     tx.table::<Threads>()
         .children(user_id)
@@ -319,7 +325,7 @@ fn shown<'t>(ctx: &'t Ctx<'_>, user_id: i64, repo_id: Option<i64>) -> Vec<Listed
                     .map(AsRef::as_ref)
                     .filter(|repo| sees(tx, actor, repo))
             });
-            Some((t.as_ref(), t.notice?, repo?))
+            Some((t.as_ref(), t.notice.filter(|n| kept(n, now))?, repo?))
         })
         .collect()
 }
@@ -476,7 +482,7 @@ fn own_thread(ctx: &mut Ctx<'_>, docs: &'static str) -> Result<(Thread, Notice),
                 .get(t.repo_id)
                 .is_some_and(|repo| sees(tx, ctx.actor(), repo))
         })
-        .and_then(|t| Some((Thread::clone(t), t.notice?)))
+        .and_then(|t| Some((Thread::clone(t), t.notice.filter(|n| kept(n, ctx.now()))?)))
         .ok_or_else(|| absent(ctx, docs, &WATCH_SCOPES))
 }
 

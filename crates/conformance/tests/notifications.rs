@@ -300,6 +300,14 @@ async fn an_assignment_and_a_state_change_give_their_reasons() {
     assert_eq!(his[0]["reason"], "assign");
     assert_eq!(list(&carol, "notifications").await, NOTHING);
 
+    // And a mention of bob keeps that reason, as an assignment takes priority on GitHub
+    server.clock.advance(60);
+    comment(&alice, "acme/tools", number, "@bob please look").await;
+    let his = list(&bob, "notifications").await;
+    assert_eq!(his[0]["reason"], "assign");
+    assert_eq!(his[0]["updated_at"], json!(server.clock.now()));
+    assert_eq!(status(&carol, Method::PUT, "notifications").await, 205);
+
     // When bob closes the issue
     ok(
         &bob.call_json(Method::PATCH, &issue, &json!({"state": "closed"}))
@@ -412,7 +420,7 @@ async fn a_thread_is_read_then_unread_again_and_done() {
         NOTHING
     );
 
-    // And a done thread that is marked unread still needs all for the done filter
+    // And marking all as unread leaves the done thread read
     let unread = bob
         .call_json(Method::PUT, "notifications", &json!({"read": false}))
         .await;
@@ -1151,4 +1159,32 @@ async fn an_own_close_keeps_the_title_of_the_notification_before_it() {
 
     // Then her notification keeps the title of the event that notified her
     assert_eq!(titles(&list(&alice, "notifications").await), ["Old"]);
+}
+
+#[tokio::test]
+async fn a_notification_leaves_after_three_months_and_comes_back_with_a_new_event() {
+    // Given bob's read thread for alice's issue
+    let server = start().await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    watch(&bob, "acme/public").await;
+    let number = open_issue(&alice, "acme/public", "Fix the build", "").await;
+    let thread = thread_path(&list(&bob, "notifications").await[0]);
+    assert_eq!(status(&bob, Method::PATCH, &thread).await, 205);
+
+    // When 90 days pass
+    server.clock.advance(90 * 24 * 60 * 60);
+
+    // Then the thread is still listed, and a second later it is gone
+    assert_eq!(list(&bob, "notifications?all=true").await.len(), 1);
+    server.clock.advance(1);
+    assert_eq!(list(&bob, "notifications?all=true").await, NOTHING);
+    assert_eq!(status(&bob, Method::GET, &thread).await, 404);
+
+    // When alice comments
+    comment(&alice, "acme/public", number, "Still broken").await;
+
+    // Then the same thread is back
+    let back = list(&bob, "notifications").await;
+    assert_eq!(thread_path(&back[0]), thread);
 }
