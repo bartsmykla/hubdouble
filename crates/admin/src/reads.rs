@@ -24,7 +24,7 @@ fn user(req: &AdminRequest) -> Result<serde_json::Value, ApiError> {
             .ok_or_else(ApiError::not_found)?;
         let tokens: Vec<_> = tx
             .table::<Tokens>()
-            .children(a.id)
+            .iter()
             .filter(|t| t.user_id == Some(a.id))
             .map(|t| {
                 json!({

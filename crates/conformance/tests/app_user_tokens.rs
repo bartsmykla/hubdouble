@@ -529,6 +529,14 @@ async fn a_scoped_token_reaches_one_installation_its_repositories_and_permission
     // Then the first token still works, as the scoped one is a new token
     assert_eq!(check(&server, ALICE_ACCESS).await.status, StatusCode::OK);
 
+    // Then the admin read of the user lists both tokens
+    let listed = server.admin(Method::GET, "user/alice", None).await.json();
+    let values: Vec<&str> = listed["tokens"]
+        .as_array()
+        .map_or_default(|tokens| tokens.iter().filter_map(|t| t["token"].as_str()).collect());
+    assert!(values.contains(&ALICE_ACCESS), "{values:?}");
+    assert!(values.contains(&scoped.as_str()), "{values:?}");
+
     // When the App scopes by the ID of the account, with repository IDs
     let by_id = scope(
         &server,
