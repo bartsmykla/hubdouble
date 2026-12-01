@@ -754,3 +754,48 @@ async fn a_scope_names_a_private_repository_of_an_sso_organization_only_after_ss
     assert_eq!(before.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(after.status, StatusCode::OK, "{:?}", after.body);
 }
+
+#[tokio::test]
+async fn a_scope_takes_an_account_permission_from_the_app() {
+    // Given an App that may read the emails of its users, installed on acme with repository
+    // permissions only
+    let server = started().await;
+    let granted = server
+        .admin(
+            Method::PATCH,
+            "app/fixture-app",
+            Some(&json!({"permissions": {
+                "contents": "write", "issues": "write", "pull_requests": "write",
+                "checks": "write", "metadata": "read", "members": "read",
+                "email_addresses": "read"
+            }})),
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
+
+    // When the App scopes alice's token with that account permission, and with one that
+    // neither the App nor the installation holds
+    let emails = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+                "permissions": {"email_addresses": "read"}}),
+    )
+    .await;
+    let beyond = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+                "permissions": {"followers": "read"}}),
+    )
+    .await;
+
+    // Then the first gives a token that reads her emails and nothing of the repositories, and
+    // the second is refused
+    let scoped = ok(&emails)["token"].as_str().unwrap_or_default().to_owned();
+    let narrow = GoGithub::new(&server).with_token(&scoped);
+    assert_eq!(narrow.get("user/emails").await.status, StatusCode::OK);
+    assert_eq!(
+        narrow.get("repos/acme/public/issues").await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(beyond.status, StatusCode::UNPROCESSABLE_ENTITY);
+}

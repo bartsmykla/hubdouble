@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use hubdouble_model::{
@@ -467,7 +467,7 @@ fn account_permissions(
     app_id: i64,
     req: &Requirement,
 ) -> Result<(), ApiError> {
-    let level = |held: &std::collections::BTreeMap<String, Access>, permission: &str| {
+    let level = |held: &BTreeMap<String, Access>, permission: &str| {
         let named = |name| held.get(name).copied();
         implicit_metadata(
             permission,

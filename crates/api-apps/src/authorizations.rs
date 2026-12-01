@@ -350,9 +350,13 @@ fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if installation.suspended_at.is_some() {
         return Err(ApiError::forbidden("This installation has been suspended"));
     }
+    let mut grant = Installation::clone(installation);
+    for (name, level) in &app.permissions {
+        grant.permissions.entry(name.clone()).or_insert(*level);
+    }
     let mut narrowed = narrow(
         tx,
-        installation,
+        &grant,
         &NarrowRequest {
             repositories: body.repositories.as_deref().unwrap_or_default(),
             repository_ids: body.repository_ids.as_deref().unwrap_or_default(),
