@@ -1862,6 +1862,49 @@ async fn a_text_match_cut_waits_for_a_phrase_only_after_the_last_single_term_of_
     assert_eq!(alone.as_deref(), Some("tail"));
     assert_eq!(before.as_deref(), Some("practices"));
     assert_eq!(after.as_deref(), Some("tail"));
+
+    let (short, long) = (["best", "practices", "tail"], ["practices", "tail", "tail"]);
+    for (query, expected) in [
+        (
+            "%22best+practices%22+practices+%22best+practices+tail%22+%22best+practices%22",
+            long,
+        ),
+        (
+            "%22best+practices%22+%22best+practices+tail%22+%22best+practices%22",
+            short,
+        ),
+        ("%22best+practices%22+%22best+practices+tail%22", short),
+        ("%22best+practices+tail%22+%22best+practices%22", long),
+        (
+            "%22best+practices%22+practices+%22best+practices+tail%22",
+            long,
+        ),
+        (
+            "practices+%22best+practices+tail%22+%22best+practices%22",
+            long,
+        ),
+    ] {
+        // When two phrases start at best, with a word practices before or between them
+        let found = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}+repo:acme/public"),
+            TEXT_MATCH,
+        )
+        .await
+        .json();
+        let fragment = found["items"][0]["text_matches"][0]["fragment"]
+            .as_str()
+            .unwrap_or_default();
+        let words: Vec<&str> = fragment.split_whitespace().collect();
+
+        // Then the first phrase clause after the last word practices holds the cut, as live
+        // cli/cli 14780 ended at gh issue for "lines none" none "lines none gh" "lines none",
+        // "lines none gh" "lines none", "lines none" none "lines none gh" and
+        // none "lines none gh" "lines none", but at gh for "lines none" "lines none gh" and
+        // "lines none" "lines none gh" "lines none"
+        assert_eq!(words[words.len().saturating_sub(3)..], expected, "{query}");
+    }
 }
 
 fn comment_on(tx: &mut TxMut<'_>, number: i64, body: &str, at: Timestamp) -> Result<i64, ApiError> {

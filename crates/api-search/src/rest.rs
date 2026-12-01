@@ -324,7 +324,7 @@ fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch
 
 struct Wanted {
     phrases: Vec<Vec<String>>,
-    spans_after: Vec<Option<usize>>,
+    quoted_at: Vec<Vec<usize>>,
     plain_at: HashMap<String, usize>,
 }
 
@@ -335,7 +335,7 @@ impl Wanted {
     fn of<'w>(clauses: impl IntoIterator<Item = &'w Word>) -> Wanted {
         let mut wanted = Wanted {
             phrases: Vec::new(),
-            spans_after: Vec::new(),
+            quoted_at: Vec::new(),
             plain_at: HashMap::new(),
         };
         for (at, word) in clauses.into_iter().enumerate() {
@@ -352,13 +352,17 @@ impl Wanted {
         wanted
     }
 
-    fn add(&mut self, phrase: Vec<String>, span: Option<usize>) {
-        if let Some(known) = self.phrases.iter().position(|known| *known == phrase) {
-            self.spans_after[known] = span.or(self.spans_after[known]);
-        } else {
-            self.phrases.push(phrase);
-            self.spans_after.push(span);
-        }
+    fn add(&mut self, phrase: Vec<String>, quoted_at: Option<usize>) {
+        let known = self
+            .phrases
+            .iter()
+            .position(|known| *known == phrase)
+            .unwrap_or_else(|| {
+                self.phrases.push(phrase);
+                self.quoted_at.push(Vec::new());
+                self.phrases.len() - 1
+            });
+        self.quoted_at[known].extend(quoted_at);
     }
 }
 
@@ -518,9 +522,10 @@ impl<'t> PhraseStarts<'t> {
     }
 
     fn add(&mut self, phrase: usize, from: usize, to: usize) {
-        let Some(&Some(after)) = self.wanted.spans_after.get(phrase) else {
+        let quoted_at = &self.wanted.quoted_at[phrase];
+        if quoted_at.is_empty() {
             return;
-        };
+        }
         if self.first.len() < self.tokens.len() {
             self.fill();
         }
@@ -529,30 +534,36 @@ impl<'t> PhraseStarts<'t> {
         else {
             return;
         };
-        let Some(first) = self.first.get_mut(start) else {
+        let (text, next) = (self.text, self.tokens.get(start + 1));
+        let (Some(first), Some(term), Some(&(from, to, _))) =
+            (self.first.get_mut(start), self.terms.get_mut(start), next)
+        else {
+            return;
+        };
+        let (term, stemmed) = term.get_or_insert_with(|| {
+            let term = folded(&text[from..to]);
+            let stemmed = kstem(&term).into_owned();
+            (term, stemmed)
+        });
+        let (words, plain_at) = (&self.wanted.phrases[phrase], &self.wanted.plain_at);
+        let Some(clause) = [&*term, &*stemmed]
+            .into_iter()
+            .filter(|form| words.contains(form))
+            .filter_map(|form| {
+                let cleared = plain_at.get(form);
+                quoted_at
+                    .iter()
+                    .copied()
+                    .find(|&at| cleared.is_none_or(|&cleared| cleared < at))
+            })
+            .min()
+        else {
             return;
         };
         match first {
-            Some((p, end)) if *p == phrase => *end = (*end).min(last),
-            Some(_) => {}
-            None => {
-                let (text, next) = (self.text, self.tokens.get(start + 1));
-                let (Some(term), Some(&(from, to, _))) = (self.terms.get_mut(start), next) else {
-                    return;
-                };
-                let (term, stemmed) = term.get_or_insert_with(|| {
-                    let term = folded(&text[from..to]);
-                    let stemmed = kstem(&term).into_owned();
-                    (term, stemmed)
-                });
-                let (words, plain_at) = (&self.wanted.phrases[phrase], &self.wanted.plain_at);
-                let holds = |form: &String| {
-                    words.contains(form) && plain_at.get(form).is_none_or(|&at| at < after)
-                };
-                if holds(term) || holds(stemmed) {
-                    *first = Some((phrase, last));
-                }
-            }
+            Some((known, end)) if *known == clause => *end = (*end).min(last),
+            Some((known, _)) if *known < clause => {}
+            _ => *first = Some((clause, last)),
         }
     }
 }
