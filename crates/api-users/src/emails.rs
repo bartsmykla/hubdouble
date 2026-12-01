@@ -264,6 +264,7 @@ fn well_formed(email: &str) -> bool {
     let label = |label: &str| {
         !label.is_empty()
             && label.len() <= MAX_LABEL
+            && label.as_bytes().get(2..4) != Some(b"--")
             && !label.starts_with('-')
             && !label.ends_with('-')
             && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')

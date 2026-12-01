@@ -949,6 +949,39 @@ async fn an_email_that_is_malformed_taken_or_missing_is_refused_with_422() {
         .post("user/emails", &json!({"emails": [long_domain]}))
         .await;
     assert_eq!(wide.status.as_u16(), 422);
+    for domain in [
+        "ab--cd.example",
+        "xn--bcher-kva.example",
+        "-x.example",
+        "x-.example",
+        "x_y.example",
+        "example",
+        ".example.com",
+        "example.com.",
+        "[127.0.0.1]",
+    ] {
+        let address = format!("probe@{domain}");
+        let bad_label = alice
+            .post("user/emails", &json!({"emails": [address]}))
+            .await;
+        assert_eq!(bad_label.status.as_u16(), 422, "{domain}");
+    }
+    for address in [
+        "a.b+c@example.co",
+        "a@1.2",
+        "a@x.y-z.example",
+        "a_b@a-b.c-d.example",
+        "!#$%&'*+/=?^_`{|}~-@example.com",
+    ] {
+        let accepted = alice
+            .post("user/emails", &json!({"emails": [address]}))
+            .await;
+        assert_eq!(accepted.status.as_u16(), 201, "{address}");
+        let removed = alice
+            .call_json(Method::DELETE, "user/emails", &json!({"emails": [address]}))
+            .await;
+        assert_eq!(removed.status.as_u16(), 204, "{address}");
+    }
     let taken = alice
         .post(
             "user/emails",
