@@ -71,23 +71,7 @@ impl Git {
         tip: ObjectId,
         others: &[ObjectId],
     ) -> Result<Vec<(ObjectId, Arc<Commit>)>, GitError> {
-        exclusive(&self.odb(tx, repo), tip, others, usize::MAX)
-    }
-
-    /// The first `limit` commits of [`Git::exclusive_commits`]. The walk stops once no commit
-    /// left to read can change them.
-    ///
-    /// # Errors
-    ///
-    /// [`GitError::NotFound`] when a commit is missing.
-    pub fn newest_exclusive_commits(
-        &self,
-        tx: &Tx,
-        repo: i64,
-        (tip, others): (ObjectId, &[ObjectId]),
-        limit: usize,
-    ) -> Result<Vec<(ObjectId, Arc<Commit>)>, GitError> {
-        exclusive(&self.odb(tx, repo), tip, others, limit)
+        exclusive(&self.odb(tx, repo), tip, others)
     }
 
     /// The files a commit writes against its first parent, or every file of a root commit,
@@ -198,7 +182,6 @@ fn exclusive(
     odb: &Odb,
     tip: ObjectId,
     others: &[ObjectId],
-    limit: usize,
 ) -> Result<Vec<(ObjectId, Arc<Commit>)>, GitError> {
     let mut painter = Painter {
         odb,
@@ -215,21 +198,7 @@ fn exclusive(
         return Ok(Vec::new());
     };
     painter.paint(tip, FROM_TIP)?;
-    let (mut settled, mut floor) = (0, u64::MAX);
     while !painter.done() {
-        let Some(&(top, _)) = painter.queue.peek() else {
-            break;
-        };
-        if top < floor {
-            settled += painter
-                .only_tip
-                .range((top + 1, ObjectId::NULL)..=(floor, ObjectId([u8::MAX; 20])))
-                .count();
-            floor = top;
-            if settled >= limit {
-                break;
-            }
-        }
         let Some((_, id)) = painter.queue.pop() else {
             break;
         };
@@ -242,7 +211,6 @@ fn exclusive(
         .only_tip
         .iter()
         .rev()
-        .take(limit)
         .map(|(_, id)| (*id, painter.seen[id].2.clone()))
         .collect())
 }
@@ -330,7 +298,11 @@ impl Ancestry {
         Ok(self.reached.contains(&commit))
     }
 
-    /// Whether `commit` has a common ancestor with the tip, as [`Git::shares_history`] answers.
+    /// Whether `commit` has a common ancestor with the tip, so that [`Git::merge_base`] finds
+    /// one. Two commits that each reach at most 64 root commits answer without a walk, from
+    /// those root commits. Otherwise the walk from `commit` goes back by generation and stops
+    /// at its first commit that the history of the tip holds, so both read only the commits
+    /// newer than it.
     ///
     /// # Errors
     ///
@@ -363,7 +335,7 @@ impl Ancestry {
     }
 
     /// The newest `limit` commits of `head`'s history that the tip does not reach, newest
-    /// first, as [`Git::newest_exclusive_commits`] gives them for `head` and the tip. The walk
+    /// first, the first `limit` of [`Git::exclusive_commits`] for `head` and the tip. The walk
     /// from `head` stops at each commit that the tip reaches.
     ///
     /// # Errors

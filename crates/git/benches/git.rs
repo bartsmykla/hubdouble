@@ -4,7 +4,8 @@ use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use hubdouble_git::{
-    Commit, EntryMode, FileChange, Git, GitBuilder, ObjectData, ObjectId, RefChange, Signature,
+    Ancestry, Commit, EntryMode, FileChange, Git, GitBuilder, ObjectData, ObjectId, RefChange,
+    Signature,
 };
 use hubdouble_model::{Account, AccountKind, Repo, Timestamp, Visibility, node_id};
 use hubdouble_store::{Accounts, Repos, Store, StoreBuilder};
@@ -203,7 +204,9 @@ fn roots(
         |b| {
             b.iter(|| {
                 store
-                    .view(|tx| Ok(git.shares_history(tx, REPO, black_box(topic), merged)?))
+                    .view(|tx| {
+                        Ok(Ancestry::new(REPO, merged).shares_history(tx, git, black_box(topic))?)
+                    })
                     .unwrap()
             });
         },
@@ -219,7 +222,9 @@ fn roots(
         |b| {
             b.iter(|| {
                 store
-                    .view(|tx| Ok(git.shares_history(tx, REPO, black_box(left), right)?))
+                    .view(|tx| {
+                        Ok(Ancestry::new(REPO, right).shares_history(tx, git, black_box(left))?)
+                    })
                     .unwrap()
             });
         },

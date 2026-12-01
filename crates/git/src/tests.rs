@@ -1035,7 +1035,7 @@ fn exclusive_commits_are_the_commits_only_the_tip_reaches() {
 }
 
 #[test]
-fn the_newest_exclusive_commits_are_the_first_of_the_whole_walk() {
+fn the_newest_commits_outside_a_history_are_the_first_of_the_whole_walk() {
     // Given topic two commits past feature, a merge of base into topic that reaches base sooner
     // than main does, one more commit, and side five commits past main
     let fx = fixture();
@@ -1065,66 +1065,31 @@ fn the_newest_exclusive_commits_are_the_first_of_the_whole_walk() {
     for n in 1..=5 {
         side = fx.commit("side", &[write("s.txt", &n.to_string())], "side");
     }
-    let walks: [(ObjectId, &[ObjectId]); 5] = [
-        (top, &[main]),
-        (top, &[side]),
-        (side, &[top]),
-        (top, &[]),
-        (feature, &[top]),
-    ];
+    let walks = [(top, main), (top, side), (side, top), (feature, top)];
     let mut histories = std::collections::HashMap::new();
-    for (tip, others) in walks {
+    for (tip, other) in walks {
         // When
-        let (whole, firsts, outside) = fx
+        let (whole, outside) = fx
             .store
             .view(|tx| {
-                let whole = fx.git.exclusive_commits(tx, REPO, tip, others)?;
-                let limits = 0..=whole.len() + 1;
-                let firsts: Vec<_> = limits
-                    .clone()
-                    .map(|limit| {
-                        fx.git
-                            .newest_exclusive_commits(tx, REPO, (tip, others), limit)
-                    })
+                let whole = fx.git.exclusive_commits(tx, REPO, tip, &[other])?;
+                let history = histories
+                    .entry(other)
+                    .or_insert_with(|| Ancestry::new(REPO, other));
+                let outside: Vec<Vec<ObjectId>> = (0..=whole.len() + 1)
+                    .map(|limit| history.newest_outside(tx, &fx.git, tip, limit))
                     .collect::<Result<_, _>>()?;
-                let outside: Vec<Vec<ObjectId>> = match others {
-                    [other] => {
-                        let history = histories
-                            .entry(*other)
-                            .or_insert_with(|| Ancestry::new(REPO, *other));
-                        limits
-                            .map(|limit| history.newest_outside(tx, &fx.git, tip, limit))
-                            .collect::<Result<_, _>>()?
-                    }
-                    _ => Vec::new(),
-                };
-                Ok((whole, firsts, outside))
+                Ok((whole, outside))
             })
             .unwrap();
         // Then each limit gives the first commits of the whole walk, also from a history of
         // the other commit that earlier walks read
         let whole: Vec<ObjectId> = whole.into_iter().map(|(id, _)| id).collect();
-        for (limit, first) in firsts.into_iter().enumerate() {
-            let first: Vec<ObjectId> = first.into_iter().map(|(id, _)| id).collect();
-            assert_eq!(
-                first,
-                whole[..limit.min(whole.len())],
-                "{tip} {others:?} {limit}"
-            );
-        }
-        assert_eq!(
-            outside.len(),
-            if others.len() == 1 {
-                whole.len() + 2
-            } else {
-                0
-            }
-        );
         for (limit, first) in outside.into_iter().enumerate() {
             assert_eq!(
                 first,
                 whole[..limit.min(whole.len())],
-                "{tip} {others:?} {limit}"
+                "{tip} {other} {limit}"
             );
         }
     }
@@ -1188,7 +1153,7 @@ fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_targ
                 history.shares_history(tx, &fx.git, apart)?,
                 history.shares_history(tx, &fx.git, orphan)?,
             ];
-            let shares = |a, b| fx.git.shares_history(tx, REPO, a, b);
+            let shares = |a, b| Ancestry::new(REPO, b).shares_history(tx, &fx.git, a);
             let reaches = |from, targets: &[ObjectId]| {
                 fx.git
                     .reaches_any(tx, REPO, from, &targets.iter().copied().collect())
