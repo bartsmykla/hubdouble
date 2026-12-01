@@ -595,3 +595,54 @@ async fn a_linked_qualifier_counts_only_links_to_a_repository_the_searcher_can_r
         ]
     );
 }
+
+#[tokio::test]
+async fn a_sha_finds_a_pull_request_by_an_older_commit_of_its_own_but_not_by_a_base_commit() {
+    // Given a pull request of feature, two commits past the commit where it left main, on main
+    // one commit past that commit
+    let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for mut entry in fixture::seed() {
+        if entry["id"].as_i64() == Some(fixture::PUBLIC_REPO_ID)
+            && let Some(commits) = entry["commits"].as_array_mut()
+        {
+            commits.push(json!({"branch": "feature", "message": "extend the feature",
+                                "files": {"src/more.txt": "more\n"}}));
+            commits.push(json!({"branch": "main", "message": "move main",
+                                "files": {"main.txt": "main\n"}}));
+        }
+        builder = builder.entry(entry);
+    }
+    let server = builder.start().await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let number = created(
+        &alice
+            .post(
+                "repos/acme/public/pulls",
+                &json!({"title": "Feature", "head": "feature", "base": "main"}),
+            )
+            .await,
+    )["number"]
+        .as_i64()
+        .unwrap_or_default();
+    let commits = alice
+        .get(&format!("repos/acme/public/pulls/{number}/commits"))
+        .await
+        .json();
+    let sha = |at: &Value| at.as_str().unwrap_or_default()[..7].to_owned();
+    let (first, head) = (sha(&commits[0]["sha"]), sha(&commits[1]["sha"]));
+    let base = sha(&commits[0]["parents"][0]["sha"]);
+    let none = Vec::<i64>::new();
+    for (text, expected) in [
+        (first.clone(), vec![number]),
+        (head, vec![number]),
+        (base, none.clone()),
+        (format!("{first} in:xyz"), none),
+    ] {
+        // When the SHA is searched in acme/public
+        let found = numbers(&alice, &text).await;
+
+        // Then each commit of the pull request finds it, a commit of its base does not, and
+        // neither does a search with in:, as live cli/cli searches of pull request commits show
+        assert_eq!(found, expected, "{text}");
+    }
+}

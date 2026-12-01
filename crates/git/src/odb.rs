@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use foldhash::fast::FixedState;
@@ -83,22 +84,14 @@ impl Odb {
     }
 
     pub(crate) fn unique_commit(&self, prefix: &str) -> Option<ObjectId> {
-        let (mut low, mut high) = ([0; 20], [0; 20]);
-        for at in 0..40 {
-            let nibble = match prefix.as_bytes().get(at) {
-                Some(c @ b'0'..=b'9') => (c - b'0', c - b'0'),
-                Some(c @ b'a'..=b'f') => (c - b'a' + 10, c - b'a' + 10),
-                Some(_) => return None,
-                None => (0, 0xf),
-            };
-            let shift = if at % 2 == 0 { 4 } else { 0 };
-            low[at / 2] |= nibble.0 << shift;
-            high[at / 2] |= nibble.1 << shift;
-        }
         let commits = self.commits.read();
-        let mut found = commits.range(ObjectId(low)..=ObjectId(high));
+        let mut found = commits.range(prefixed(prefix)?);
         let id = *found.next()?;
         found.next().is_none().then_some(id)
+    }
+
+    pub(crate) fn has_commit_prefix(&self, prefix: &str) -> bool {
+        prefixed(prefix).is_some_and(|ids| self.commits.read().range(ids).next().is_some())
     }
 
     pub(crate) fn put(&self, data: ObjectData) -> Result<ObjectId, GitError> {
@@ -238,4 +231,20 @@ impl Odb {
         }
         Err(GitError::WrongKind)
     }
+}
+
+fn prefixed(prefix: &str) -> Option<RangeInclusive<ObjectId>> {
+    let (mut low, mut high) = ([0; 20], [0; 20]);
+    for at in 0..40 {
+        let nibble = match prefix.as_bytes().get(at) {
+            Some(c @ b'0'..=b'9') => (c - b'0', c - b'0'),
+            Some(c @ b'a'..=b'f') => (c - b'a' + 10, c - b'a' + 10),
+            Some(_) => return None,
+            None => (0, 0xf),
+        };
+        let shift = if at % 2 == 0 { 4 } else { 0 };
+        low[at / 2] |= nibble.0 << shift;
+        high[at / 2] |= nibble.1 << shift;
+    }
+    Some(ObjectId(low)..=ObjectId(high))
 }

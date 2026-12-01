@@ -819,6 +819,13 @@ impl Git {
         self.odb(tx, repo).unique_commit(prefix)
     }
 
+    /// Whether a commit of `repo`'s network has an ID that starts with the lowercase hex digits
+    /// of `prefix`, of which at most 40 count.
+    #[must_use]
+    pub fn has_commit_prefix(&self, tx: &Tx, repo: i64, prefix: &str) -> bool {
+        self.odb(tx, repo).has_commit_prefix(prefix)
+    }
+
     /// Whether commit `ancestor` is in the history of commit `of`, itself included.
     ///
     /// # Errors

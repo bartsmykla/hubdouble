@@ -1,9 +1,10 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use hubdouble_api_orgs::TeamViewer;
 use hubdouble_auth::{Actor, Target, authorize};
-use hubdouble_git::{Git, ObjectId};
+use hubdouble_git::{Ancestry, Git, ObjectId};
 use hubdouble_gql::{Args, Conn, Ctx, ErrorType, GqlError, Obj, Resolved, connection};
 use hubdouble_model::{
     Account, Grant, Issue, IssueState, Pull, ReactionContent, ReactionSubjectKind, Repo,
@@ -83,7 +84,10 @@ struct Env<'a> {
     actor: &'a Actor,
     linked: Option<Linked>,
     phrases: Phrases,
+    histories: RefCell<Histories>,
 }
+
+type Histories = HashMap<(i64, ObjectId), Ancestry>;
 
 #[derive(Default)]
 struct Linked {
@@ -169,6 +173,7 @@ pub(crate) fn run<'t>(
         actor,
         linked: None,
         phrases: Phrases::new(q.every_term()),
+        histories: RefCell::default(),
     };
     let repos = repos(tx, actor, q);
     if uses_links(q) {
@@ -293,6 +298,7 @@ fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> bool {
         scope: q.scope,
         issue: i,
         phrases: &env.phrases,
+        histories: &env.histories,
         unread: None,
         commits: None,
         found: Vec::new(),
@@ -804,25 +810,28 @@ pub(crate) fn is_sha(term: &str) -> bool {
     (7..=40).contains(&term.len()) && term.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn pull_commits(git: &Git, tx: &Tx, i: &Issue, p: &Pull) -> Vec<String> {
-    let mut shas: Vec<String> = p
-        .merge_commit_sha
-        .iter()
-        .filter(|_| p.merged_at.is_some())
-        .chain([&p.head.sha])
-        .cloned()
-        .collect();
+fn pull_commits(
+    git: &Git,
+    tx: &Tx,
+    histories: &RefCell<Histories>,
+    i: &Issue,
+    p: &Pull,
+) -> Vec<String> {
     let (Ok(head), Ok(base)) = (
         p.head.sha.parse::<ObjectId>(),
         hubdouble_api_pulls::diff_base(git, tx, i),
     ) else {
-        return shas;
+        return Vec::new();
     };
-    if let Ok(commits) = git.newest_exclusive_commits(tx, i.repo_id, (head, &[base]), PULL_COMMITS)
-    {
-        shas.extend(commits.into_iter().map(|(id, _)| id.to_string()));
-    }
-    shas
+    histories
+        .borrow_mut()
+        .entry((i.repo_id, base))
+        .or_insert_with(|| Ancestry::new(i.repo_id, base))
+        .newest_outside(tx, git, head, PULL_COMMITS)
+        .map_or_else(
+            |_| Vec::new(),
+            |commits| commits.iter().map(ObjectId::to_string).collect(),
+        )
 }
 
 fn sources<'t>(tx: &'t Tx, i: &'t Issue, scope: QueryScope) -> Vec<(&'t str, bool)> {
@@ -861,6 +870,7 @@ struct Text<'a> {
     scope: QueryScope,
     issue: &'a Issue,
     phrases: &'a Phrases,
+    histories: &'a RefCell<Histories>,
     unread: Option<std::vec::IntoIter<(&'a str, bool)>>,
     commits: Option<Vec<String>>,
     found: Vec<bool>,
@@ -897,18 +907,26 @@ impl Text<'_> {
     }
 
     fn in_commits(&mut self, term: &str) -> bool {
-        let (git, tx, i) = (self.git, self.tx, self.issue);
-        self.scope.commits
-            && is_sha(term)
-            && self
-                .commits
-                .get_or_insert_with(|| {
-                    i.pull
-                        .as_ref()
-                        .map_or_else(Vec::new, |p| pull_commits(git, tx, i, p))
-                })
-                .iter()
-                .any(|sha| sha.starts_with(term))
+        let (git, tx, i, histories) = (self.git, self.tx, self.issue, self.histories);
+        let Some(p) = i
+            .pull
+            .as_ref()
+            .filter(|_| self.scope.commits && is_sha(term))
+        else {
+            return false;
+        };
+        let merged = p
+            .merge_commit_sha
+            .as_deref()
+            .filter(|_| p.merged_at.is_some());
+        p.head.sha.starts_with(term)
+            || merged.is_some_and(|sha| sha.starts_with(term))
+            || (git.has_commit_prefix(tx, i.repo_id, term)
+                && self
+                    .commits
+                    .get_or_insert_with(|| pull_commits(git, tx, histories, i, p))
+                    .iter()
+                    .any(|sha| sha.starts_with(term)))
     }
 }
 

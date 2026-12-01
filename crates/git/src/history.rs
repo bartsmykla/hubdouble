@@ -362,6 +362,42 @@ impl Ancestry {
         Ok(false)
     }
 
+    /// The newest `limit` commits of `head`'s history that the tip does not reach, newest
+    /// first, as [`Git::newest_exclusive_commits`] gives them for `head` and the tip. The walk
+    /// from `head` stops at each commit that the tip reaches.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] for a missing commit on the walk.
+    pub fn newest_outside(
+        &mut self,
+        tx: &Tx,
+        git: &Git,
+        head: ObjectId,
+        limit: usize,
+    ) -> Result<Vec<ObjectId>, GitError> {
+        let odb = git.odb(tx, self.repo);
+        let odb = odb.as_ref();
+        let mut found = Vec::new();
+        let mut seen = HashSet::from([head]);
+        let mut queue = BinaryHeap::from([(odb.generation(head), head)]);
+        while found.len() < limit
+            && let Some((generation, id)) = queue.pop()
+        {
+            self.read_down_to(odb, generation)?;
+            if self.reached.contains(&id) {
+                continue;
+            }
+            found.push(id);
+            for &parent in &odb.commit(id)?.parents {
+                if seen.insert(parent) {
+                    queue.push((odb.generation(parent), parent));
+                }
+            }
+        }
+        Ok(found)
+    }
+
     fn read_down_to(&mut self, odb: &Odb, floor: u64) -> Result<(), GitError> {
         if self.reached.insert(self.tip) {
             self.queue.push((odb.generation(self.tip), self.tip));

@@ -346,6 +346,7 @@ fn bench(c: &mut Criterion) {
     comment_search(c, &text_match);
     sha_search(c, 250);
     sha_search(c, 10_000);
+    base_sha_search(c);
 }
 
 fn comment_search(c: &mut Criterion, text_match: &HeaderMap) {
@@ -483,6 +484,93 @@ fn sha_search(c: &mut Criterion, pull_commits: usize) {
              2000 base commits has"
         ),
         "repo:acme/repo deadbeef is:pr",
+        &world,
+    );
+}
+
+fn base_sha_search(c: &mut Criterion) {
+    let world = world(None, 200);
+    let sig = Signature::seed();
+    let middle = world
+        .store
+        .update_quiet(|tx| {
+            let note = |n: i64| FileChange::Write {
+                path: "note.txt".to_owned(),
+                data: n.to_string().into_bytes().into(),
+                mode: EntryMode::File,
+            };
+            let first = world.git.commit(
+                tx,
+                2,
+                1,
+                "main",
+                None,
+                &[note(0)],
+                "base",
+                &sig,
+                &sig,
+                false,
+            )?;
+            let mut tip = first;
+            let mut middle = first;
+            for n in 1..2_000 {
+                tip = world.git.commit(
+                    tx,
+                    2,
+                    1,
+                    "main",
+                    Some(tip),
+                    &[note(n)],
+                    "base",
+                    &sig,
+                    &sig,
+                    false,
+                )?;
+                if n == 1_000 {
+                    middle = tip;
+                }
+            }
+            for number in (2..=200_i64).step_by(2) {
+                let branch = format!("topic-{number}");
+                world.git.update_ref(
+                    tx,
+                    2,
+                    1,
+                    &format!("refs/heads/{branch}"),
+                    None,
+                    Some(first),
+                    false,
+                )?;
+                let head = world.git.commit(
+                    tx,
+                    2,
+                    1,
+                    &branch,
+                    Some(first),
+                    &[note(10_000 + number)],
+                    "topic",
+                    &sig,
+                    &sig,
+                    false,
+                )?;
+                let mut issue = Issue::clone(
+                    tx.table::<Issues>()
+                        .by_number(2, number)
+                        .unwrap_or_else(|| panic!("the pull request {number}")),
+                );
+                if let Some(pull) = issue.pull.as_mut() {
+                    pull.head.sha = head.to_string();
+                }
+                tx.table_mut::<Issues>().replace(issue)?;
+            }
+            Ok(middle)
+        })
+        .unwrap_or_else(|e| panic!("seed the pull request histories: {e:?}"));
+    graphql_search(
+        c,
+        "search the sha of a base commit across 100 pull requests that left a base of 2000 \
+         commits at its first",
+        &format!("repo:acme/repo {} is:pr", &middle.to_string()[..7]),
         &world,
     );
 }

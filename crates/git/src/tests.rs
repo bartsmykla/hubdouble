@@ -1072,25 +1072,55 @@ fn the_newest_exclusive_commits_are_the_first_of_the_whole_walk() {
         (top, &[]),
         (feature, &[top]),
     ];
+    let mut histories = std::collections::HashMap::new();
     for (tip, others) in walks {
         // When
-        let (whole, firsts) = fx
+        let (whole, firsts, outside) = fx
             .store
             .view(|tx| {
                 let whole = fx.git.exclusive_commits(tx, REPO, tip, others)?;
-                let firsts: Vec<_> = (0..=whole.len() + 1)
+                let limits = 0..=whole.len() + 1;
+                let firsts: Vec<_> = limits
+                    .clone()
                     .map(|limit| {
                         fx.git
                             .newest_exclusive_commits(tx, REPO, (tip, others), limit)
                     })
                     .collect::<Result<_, _>>()?;
-                Ok((whole, firsts))
+                let outside: Vec<Vec<ObjectId>> = match others {
+                    [other] => {
+                        let history = histories
+                            .entry(*other)
+                            .or_insert_with(|| Ancestry::new(REPO, *other));
+                        limits
+                            .map(|limit| history.newest_outside(tx, &fx.git, tip, limit))
+                            .collect::<Result<_, _>>()?
+                    }
+                    _ => Vec::new(),
+                };
+                Ok((whole, firsts, outside))
             })
             .unwrap();
-        // Then each limit gives the first commits of the whole walk
+        // Then each limit gives the first commits of the whole walk, also from a history of
+        // the other commit that earlier walks read
         let whole: Vec<ObjectId> = whole.into_iter().map(|(id, _)| id).collect();
         for (limit, first) in firsts.into_iter().enumerate() {
             let first: Vec<ObjectId> = first.into_iter().map(|(id, _)| id).collect();
+            assert_eq!(
+                first,
+                whole[..limit.min(whole.len())],
+                "{tip} {others:?} {limit}"
+            );
+        }
+        assert_eq!(
+            outside.len(),
+            if others.len() == 1 {
+                whole.len() + 2
+            } else {
+                0
+            }
+        );
+        for (limit, first) in outside.into_iter().enumerate() {
             assert_eq!(
                 first,
                 whole[..limit.min(whole.len())],
