@@ -482,7 +482,7 @@ fn patch_operation(target: &mut Value, operation: &Value) {
         (Some("replace" | "add"), Some(Value::Object(object))) => {
             object.insert(last, value);
         }
-        _ => {}
+        _ => panic!("a version change that the test kit cannot apply: {operation}"),
     }
 }
 
