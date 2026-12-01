@@ -223,6 +223,72 @@ A public, verified primary address becomes the `email` of the user's profile, an
   primary: true
 ```
 
+## `user_key` and `user_ssh_signing_key`
+
+A public SSH key of a user: `user_key` for access to Git, `user_ssh_signing_key` for signed commits. One key can be both. A user adds keys through the API too. The seed adds them without a request, and sets the time that only GitHub records.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `user` | User login string | Yes | None |
+| `key` | One line in the OpenSSH public key format | Yes | None |
+| `title` | String | No | The comment of the key, or an empty title. For a key that the user holds, the current title. |
+| `last_used` | RFC 3339 timestamp | No | `null`. `user_key` only. |
+
+An entry for a key that the user already holds for that use updates its `title` and `last_used` and keeps its ID. A text that is no key, and a key that another user holds for that use, fail with `422`.
+
+```yaml
+- kind: user_key
+  user: sam
+  title: laptop
+  key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINWPivR3v4/VnGq7wcJwBo6H+QTNJB9Ko5d1bHZtrQCH
+  last_used: "2026-01-01T00:00:00Z"
+```
+
+## `user_gpg_key`
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `user` | User login string | Yes | None |
+| `armored_public_key` | One ASCII-armored OpenPGP public key | Yes | None |
+| `name` | String | No | `null`. For a key that the user holds, the current name. |
+
+An entry for a key that the user already holds updates its `name` and keeps its ID. A text that is not one public key, and a key or subkey that another key on the server holds, fail with `422`.
+
+```yaml
+- kind: user_gpg_key
+  user: sam
+  name: laptop
+  armored_public_key: |
+    -----BEGIN PGP PUBLIC KEY BLOCK-----
+
+    mDMEaVW5ABYJKwYBBAHaRw8BAQdAWZcCU2jfLGHDIw9Zi3pU3crE9/dB1JTfqnsm
+    Nq44BYq0FUJvYiA8Ym9iQGV4YW1wbGUuY29tPoiWBBMWCgA+FiEEkwzDk3TiyAGq
+    Jc4N2XWs+oX0Us0FAmlVuQACGwMFCQPCZwAFCwkIBwIGFQoJCAsCBBYCAwECHgEC
+    F4AACgkQ2XWs+oX0Us29kAEAlbansjlrtWWXI9QvbonsAvEOsomHDQScMcQ0toJQ
+    BBkA/2ijN8fndKMvPuvO+X+dq7eYyP2La6+TJvNI9NGorawJuDgEaVW5ABIKKwYB
+    BAGXVQEFAQEHQEsiW2HadUzSQWpjKLZFrDV6WocNN82kqSZtmebu2NgNAwEIB4h+
+    BBgWCgAmFiEEkwzDk3TiyAGqJc4N2XWs+oX0Us0FAmlVuQACGwwFCQPCZwAACgkQ
+    2XWs+oX0Us30SQD7By3ZHkNcGxMEf6Y94BNFAMgKxKLsTAoy3W+6plPpWxAA/3Hh
+    dvpB9gPmNDgjD86AJKY9NCs/cSPwM7k0O/BQR04A
+    =+Lw0
+    -----END PGP PUBLIC KEY BLOCK-----
+```
+
+## `user_block`
+
+A block of one account by a user. It ends the follow that the blocked account has of the user, as a block through the API does.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `user` | User login string | Yes | None |
+| `blocked` | Login string of any other account | Yes | None |
+
+```yaml
+- kind: user_block
+  user: sam
+  blocked: alice
+```
+
 ## `org_membership`
 
 | Field | Type | Required | Default |
