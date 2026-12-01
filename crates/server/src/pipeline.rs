@@ -21,7 +21,10 @@ use hubdouble_auth::{Actor, Target};
 use hubdouble_git::ReadJobs;
 use hubdouble_model::{Account, AccountKind, ApiError, FieldError, Repo, Scope, Timestamp};
 use hubdouble_render::Urls;
-use hubdouble_rest::{Access, Ctx, Entry, GithubMedia, Params, Parts, Query, Reply};
+use hubdouble_rest::{
+    Access, Ctx, Entry, GithubMedia, MediaRange, Params, Parts, Query, Reply, by_quality,
+    media_ranges,
+};
 use hubdouble_store::{Accounts, RepoRedirects, Repos, Tx};
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
@@ -1419,68 +1422,36 @@ fn api_version(headers: &HeaderMap) -> Result<&'static str, ApiError> {
         })
 }
 
-#[derive(Clone, Copy)]
-struct Range<'a> {
-    text: &'a str,
-    media: &'a str,
-    q: f32,
-}
-
 #[derive(PartialEq)]
-enum Kind<'a> {
-    Vendor(GithubMedia<'a>),
+enum Kind {
+    Vendor,
     Json,
     Any,
     Unsupported,
 }
 
-impl<'a> Range<'a> {
-    fn kind(self) -> Kind<'a> {
-        let media = self.media;
-        if let Some(github) = GithubMedia::parse(media) {
-            Kind::Vendor(github)
-        } else if ["application/json", "text/*", "application/*"]
-            .iter()
-            .any(|m| media.eq_ignore_ascii_case(m))
-        {
-            Kind::Json
-        } else if media == "*/*" {
-            Kind::Any
-        } else {
-            Kind::Unsupported
-        }
+fn kind(range: MediaRange<'_>) -> Kind {
+    if range.is_github() {
+        Kind::Vendor
+    } else if range.is_json() {
+        Kind::Json
+    } else if range.media == "*/*" {
+        Kind::Any
+    } else {
+        Kind::Unsupported
     }
-}
-
-fn ranges(accept: &str) -> impl Iterator<Item = Range<'_>> + Clone {
-    accept
-        .split(',')
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(|text| {
-            let mut params = text.split(';');
-            let media = params.next().unwrap_or_default().trim();
-            let q = params
-                .filter_map(|p| p.split_once('='))
-                .find(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
-                .and_then(|(_, value)| value.trim().parse().ok())
-                .unwrap_or(1.0);
-            Range { text, media, q }
-        })
 }
 
 fn unsupported_accept(headers: &HeaderMap, served: &[&str]) -> Option<ApiError> {
     let accept = headers.get(header::ACCEPT)?.to_str().ok()?;
-    if ranges(accept).next().is_none()
-        || ranges(accept).any(|r| {
-            r.kind() != Kind::Unsupported || served.iter().any(|m| r.media.eq_ignore_ascii_case(m))
+    if media_ranges(accept).next().is_none()
+        || media_ranges(accept).any(|r| {
+            kind(r) != Kind::Unsupported || served.iter().any(|m| r.media.eq_ignore_ascii_case(m))
         })
     {
         return None;
     }
-    let mut sorted: Vec<Range<'_>> = ranges(accept).collect();
-    sorted.sort_by(|a, b| b.q.total_cmp(&a.q));
-    let names: Vec<&str> = sorted.iter().map(|r| r.text).collect();
+    let names: Vec<&str> = by_quality(accept).map(|r| r.text).collect();
     Some(
         ApiError::new(
             415,
@@ -1495,22 +1466,16 @@ fn unsupported_accept(headers: &HeaderMap, served: &[&str]) -> Option<ApiError> 
 
 pub(crate) fn media_type(accept: Option<&str>, default: &str) -> String {
     let accept = accept.unwrap_or("");
-    let first = ranges(accept).fold(None, |best: Option<Range<'_>>, r| match best {
-        Some(b) if b.q >= r.q => Some(b),
-        _ => Some(r),
-    });
-    let Some(first) = first else {
+    let Some(first) = by_quality(accept).next() else {
         return format!("github.{default}; format=json");
     };
-    let vendor = ranges(accept).find_map(|r| match r.kind() {
-        Kind::Vendor(github) => Some(github),
-        _ => None,
-    });
-    let media = match vendor {
+    let media = match GithubMedia::of(accept) {
         Some(github) => vendor_media(github, default),
-        None if ranges(accept).any(|r| r.kind() == Kind::Json) => format!("github.{default}"),
-        None if ranges(accept).any(|r| r.kind() == Kind::Any) => {
-            if ranges(accept).nth(1).is_some() {
+        None if media_ranges(accept).any(|r| kind(r) == Kind::Json) => {
+            format!("github.{default}")
+        }
+        None if media_ranges(accept).any(|r| kind(r) == Kind::Any) => {
+            if media_ranges(accept).nth(1).is_some() {
                 format!("github.{default}")
             } else {
                 format!("github.{default}; format=json")
@@ -1518,7 +1483,7 @@ pub(crate) fn media_type(accept: Option<&str>, default: &str) -> String {
         }
         None => return "unknown".to_owned(),
     };
-    if first.kind() == Kind::Unsupported {
+    if kind(first) == Kind::Unsupported {
         format!("unknown, {media}")
     } else {
         media
@@ -1526,11 +1491,22 @@ pub(crate) fn media_type(accept: Option<&str>, default: &str) -> String {
 }
 
 fn vendor_media(github: GithubMedia<'_>, default: &str) -> String {
-    let mut out = format!("github.{}", github.version.unwrap_or(default));
-    if let Some(p) = github.param {
-        let _ = write!(out, "; param={p}");
+    const PARAM: &str = "; param=";
+    let mut out = format!("github.{}{PARAM}", github.version().unwrap_or(default));
+    let start = out.len();
+    for name in github.params() {
+        let named = out.get(start..).unwrap_or_default();
+        if !named.split('.').any(|n| n == name) {
+            if !named.is_empty() {
+                out.push('.');
+            }
+            out.push_str(name);
+        }
     }
-    if let Some(f) = github.format {
+    if out.len() == start {
+        out.truncate(start - PARAM.len());
+    }
+    if let Some(f) = github.format() {
         let _ = write!(out, "; format={f}");
     }
     out

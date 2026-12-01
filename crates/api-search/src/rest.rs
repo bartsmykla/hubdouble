@@ -226,10 +226,7 @@ fn fallback(text: &str, q: &Query<'_>, reaches_a_repo: bool) -> Vec<&'static str
 }
 
 fn wants_text_matches(accept: &str) -> bool {
-    accept
-        .split(',')
-        .find_map(|range| GithubMedia::parse(range.split(';').next().unwrap_or_default().trim()))
-        .is_some_and(|github| github.param == Some("text-match"))
+    GithubMedia::of(accept).is_some_and(|github| github.params().any(|p| p == "text-match"))
 }
 
 fn item(

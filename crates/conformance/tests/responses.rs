@@ -256,6 +256,100 @@ async fn a_github_media_type_needs_vnd_in_lower_case_but_takes_application_and_g
 }
 
 #[tokio::test]
+async fn a_media_type_header_joins_the_names_of_every_github_range_in_quality_order() {
+    // Given an anonymous caller
+    let server = whole_server(&[]).await;
+    let anonymous = GoGithub::new(&server);
+    for (accept, media) in [
+        (
+            "application/vnd.github.foo+json, application/vnd.github.bar+json",
+            "github.v3; param=foo.bar; format=json",
+        ),
+        (
+            "application/vnd.github.foo.bar+json",
+            "github.v3; param=foo.bar; format=json",
+        ),
+        (
+            "application/vnd.github.foo+json;q=0.5, application/vnd.github.bar+json",
+            "github.v3; param=bar.foo; format=json",
+        ),
+        (
+            "application/vnd.github.foo+json;q=0, application/vnd.github.bar+json",
+            "github.v3; param=bar.foo; format=json",
+        ),
+        (
+            "application/vnd.github.v1+json",
+            "github.v3; param=v1; format=json",
+        ),
+        ("application/vnd.github.v4+json", "github.v4; format=json"),
+        (
+            "application/vnd.github.v3.v4+json",
+            "github.v3; param=v4; format=json",
+        ),
+        (
+            "application/vnd.github.v4+json, application/vnd.github.v3+json",
+            "github.v4; format=json",
+        ),
+        (
+            "application/vnd.github.foo+json, application/vnd.github.v4+json",
+            "github.v3; param=foo; format=json",
+        ),
+        (
+            "application/vnd.github.foo+json, application/vnd.github.v3.bar+json",
+            "github.v3; param=foo.bar; format=json",
+        ),
+        (
+            "application/vnd.github.foo+json, application/vnd.github.v1+json",
+            "github.v3; param=foo.v1; format=json",
+        ),
+        (
+            "application/vnd.github.foo.foo+json",
+            "github.v3; param=foo; format=json",
+        ),
+        (
+            "application/vnd.github.foo.bar+json, application/vnd.github.bar+json",
+            "github.v3; param=foo.bar; format=json",
+        ),
+        (
+            "application/json, application/vnd.github.foo+json",
+            "github.v3; param=foo",
+        ),
+        (
+            "*/*, application/vnd.github.foo+json",
+            "github.v3; param=foo; format=json",
+        ),
+        (
+            "application/vnd.github.foo, application/vnd.github.bar+json",
+            "github.v3; param=foo.bar",
+        ),
+        (
+            "application/vnd.github.foo+raw, application/vnd.github.bar+json",
+            "github.v3; param=foo.bar; format=raw",
+        ),
+        (
+            "text/html, application/vnd.github.foo+json",
+            "unknown, github.v3; param=foo; format=json",
+        ),
+        ("application/vnd.github..text-match+json", "github.v3"),
+        (
+            "application/vnd.github.text-match.+json",
+            "github.v3; param=text-match",
+        ),
+    ] {
+        // When it reads a repository with more than one GitHub range, or names past the first
+        let answer = anonymous
+            .call_headers(Method::GET, REPO, accepting(accept))
+            .await;
+
+        // Then the version is the first range's, the names of all ranges join once each, the
+        // format is the first GitHub or JSON range's, and an empty name ends a range, as
+        // GitHub answered on 2026-12-01
+        assert_eq!(answer.status, StatusCode::OK, "{accept}");
+        assert_eq!(answer.header("x-github-media-type"), media, "{accept}");
+    }
+}
+
+#[tokio::test]
 async fn anonymous_graphql_answers_github_rate_limit_403() {
     // Given an anonymous caller of the GraphQL endpoint
     let server = whole_server(&[]).await;
