@@ -463,25 +463,31 @@ fn merge_patch(target: &mut Value, patch: &Value) {
 
 fn patch_operation(target: &mut Value, operation: &Value) {
     let text = |name| operation.get(name).and_then(Value::as_str);
-    let (parent, last) = text("path")
+    let place = text("path")
         .and_then(|path| path.rsplit_once('/'))
-        .unwrap_or_default();
-    let last = last.replace("~1", "/").replace("~0", "~");
-    let value = operation.get("value").cloned().unwrap_or(Value::Null);
-    let applied = match (text("op"), target.pointer_mut(parent)) {
-        (Some("remove"), Some(Value::Object(object))) => object.remove(&last).is_some(),
-        (Some("remove"), Some(Value::Array(items))) => last
+        .and_then(|(parent, last)| {
+            let last = last.replace("~1", "/").replace("~0", "~");
+            Some((target.pointer_mut(parent)?, last))
+        });
+    let value = operation.get("value").cloned();
+    let applied = match (text("op"), place, value) {
+        (Some("remove"), Some((Value::Object(object), last)), _) => object.remove(&last).is_some(),
+        (Some("remove"), Some((Value::Array(items), last)), _) => last
             .parse::<usize>()
             .ok()
             .filter(|&at| at < items.len())
             .map(|at| items.remove(at))
             .is_some(),
-        (Some("replace"), Some(Value::Object(object))) => object
+        (Some("replace"), Some((Value::Object(object), last)), Some(value)) => object
             .get_mut(&last)
             .map(|target| *target = value)
             .is_some(),
-        (Some("add"), Some(Value::Object(object))) => {
+        (Some("add"), Some((Value::Object(object), last)), Some(value)) => {
             object.insert(last, value);
+            true
+        }
+        (Some("add"), Some((Value::Array(items), last)), Some(value)) if last == "-" => {
+            items.push(value);
             true
         }
         _ => false,
@@ -906,15 +912,19 @@ mod tests {
             json!({"op": "remove", "path": "/required/0"}),
             json!({"op": "replace", "path": "/properties/b", "value": {"type": "string"}}),
             json!({"op": "add", "path": "/properties/d", "value": {}}),
+            json!({"op": "add", "path": "/required/-", "value": "d"}),
         ];
         let unfit = [
             json!({"op": "remove", "path": "/properties/c"}),
             json!({"op": "replace", "path": "/properties/c", "value": {}}),
+            json!({"op": "replace", "path": "/properties/a"}),
             json!({"op": "remove", "path": "/required/2"}),
             json!({"op": "remove", "path": "/absent/a"}),
             json!({"op": "remove", "path": "a"}),
+            json!({"op": "add", "path": "a", "value": {}}),
+            json!({"op": "add", "path": "/properties/c"}),
+            json!({"op": "add", "path": "/required/0", "value": "c"}),
             json!({"op": "move", "path": "/properties/a", "from": "/properties/b"}),
-            json!({"op": "add", "path": "/required/-", "value": "c"}),
         ];
 
         // When the fitting ones are applied in turn, and each unfit one alone
@@ -930,9 +940,9 @@ mod tests {
         // Then the schema has every fitting change, and no unfit change passes in silence
         assert_eq!(
             changed,
-            json!({"properties": {"b": {"type": "string"}, "d": {}}, "required": ["b"]})
+            json!({"properties": {"b": {"type": "string"}, "d": {}}, "required": ["b", "d"]})
         );
-        assert_eq!(refused, [true; 7]);
+        assert_eq!(refused, [true; 10]);
     }
 
     #[test]
