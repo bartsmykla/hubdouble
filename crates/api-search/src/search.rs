@@ -86,6 +86,7 @@ struct Env<'a> {
     actor: &'a Actor,
     linked: Option<Linked>,
     phrases: Phrases,
+    numbers: Vec<i64>,
     shas: Vec<&'a str>,
     histories: RefCell<Histories>,
 }
@@ -179,6 +180,7 @@ pub(crate) fn run<'t>(
         actor,
         linked: None,
         phrases: Phrases::new(q.every_term()),
+        numbers: query_numbers(q),
         shas: query_shas(q),
         histories: RefCell::default(),
     };
@@ -219,7 +221,9 @@ pub(crate) fn run<'t>(
     }
     let terms = q.wanted_terms();
     match q.sort {
-        SortKey::BestMatch if !terms.is_empty() || !env.shas.is_empty() => {
+        SortKey::BestMatch
+            if !terms.is_empty() || !env.shas.is_empty() || !env.numbers.is_empty() =>
+        {
             let terms = Phrases::new(terms);
             found.sort_by_cached_key(|&(i, hit)| {
                 (hit, title_matches(i, &terms), i.created_at, i.id)
@@ -243,8 +247,32 @@ pub(crate) fn run<'t>(
     found.into_iter().map(|(i, _)| i).collect()
 }
 
+fn query_numbers(q: &Query<'_>) -> Vec<i64> {
+    if !q.scope.ids {
+        return Vec::new();
+    }
+    let mut numbers: Vec<i64> = q
+        .every_term()
+        .into_iter()
+        .chain(&q.optional)
+        .flat_map(|term| term.text.split_whitespace())
+        .filter_map(issue_number)
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
+fn issue_number(word: &str) -> Option<i64> {
+    let digits = word.strip_prefix('#').unwrap_or(word);
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 fn query_shas<'q>(q: &'q Query<'_>) -> Vec<&'q str> {
-    if !q.scope.commits {
+    if !q.scope.ids {
         return Vec::new();
     }
     let mut shas: Vec<&str> = q
@@ -319,7 +347,7 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Hit {
     Text,
-    Commit,
+    Id,
 }
 
 fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> Option<Hit> {
@@ -338,8 +366,8 @@ fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> Option<Hit> 
         found: Default::default(),
         places: Vec::new(),
     };
-    if text.in_commits(&env.shas) {
-        return Some(Hit::Commit);
+    if env.numbers.binary_search(&i.number).is_ok() || text.in_commits(&env.shas) {
+        return Some(Hit::Id);
     }
     (q.terms.iter().all(|t| text.has(t))
         && !q.excluded.iter().any(|t| text.has(t))

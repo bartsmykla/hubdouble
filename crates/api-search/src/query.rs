@@ -148,9 +148,10 @@ pub(crate) struct Scope {
     pub(crate) title: bool,
     pub(crate) body: bool,
     pub(crate) comments: bool,
-    /// Whether a SHA finds the pull requests that hold its commit, which only a search
-    /// without a positive `in:` value does, also when the value names no known field.
-    pub(crate) commits: bool,
+    /// Whether a SHA finds the pull requests that hold its commit and an issue number finds
+    /// its issue, which only a search without a positive `in:` value does, also when the
+    /// value names no known field.
+    pub(crate) ids: bool,
 }
 
 /// A word of the search text without its quotes. The tokens of a quoted word are a phrase,
@@ -1570,7 +1571,7 @@ impl<'q> Parser<'q> {
                 title: true,
                 body: true,
                 comments: true,
-                commits: !q.in_named,
+                ids: !q.in_named,
             };
         }
         q
@@ -2148,7 +2149,7 @@ mod tests {
                 title: true,
                 body: true,
                 comments: true,
-                commits: true
+                ids: true
             }
         );
     }

@@ -2451,6 +2451,88 @@ async fn a_curly_apostrophe_reads_as_a_straight_one_that_joins_a_title_word_but_
 }
 
 #[tokio::test]
+async fn an_issue_number_in_the_text_finds_its_issue_whatever_the_other_words_are() {
+    // Given the closed issue 14780 and the open issues 14781 and 14782, whose texts hold no
+    // number
+    let server = server().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let item = |number, title, closed| Item {
+                repo: PUBLIC,
+                number,
+                title,
+                body: "",
+                author: fixture::ALICE_ID,
+                closed,
+                labels: &[],
+                branches: None,
+                draft: false,
+                merged: false,
+            };
+            insert(tx, 7, &item(14780, "Release notes", true))?;
+            insert(tx, 8, &item(14781, "Empty pane", false))?;
+            insert(tx, 9, &item(14782, "Pane resize", false))
+        })
+        .unwrap_or_else(|e| panic!("seed the issues: {e:?}"));
+    let found = async |text: &str| {
+        let text = format!("repo:acme/public {text}");
+        let query = text
+            .replace('#', "%23")
+            .replace(' ', "+")
+            .replace('"', "%22");
+        let rest = rest_json(&server, &format!("q={query}")).await;
+        let rest: Vec<String> = item_titles(&rest).into_iter().map(str::to_owned).collect();
+        let graphql = titles(&server, fixture::ALICE_TOKEN, &text).await;
+        (rest, graphql)
+    };
+    let (closed, open) = ("Release notes", "Empty pane");
+    for (text, expected) in [
+        ("14780", &[closed][..]),
+        ("#14780", &[closed]),
+        ("\"14780\"", &[closed]),
+        ("14780 zzzzqqq", &[closed]),
+        ("NOT 14780 zzzzqqq", &[closed]),
+        ("\"zzzzqqq 14780\"", &[closed]),
+        ("14780 -in:title", &[closed]),
+        ("14780 14781", &[open, closed]),
+        ("14780 OR 14781", &[open, closed]),
+        ("14781 OR 14780", &[open, closed]),
+        ("14780 in:title", &[]),
+        ("14780 in:body", &[]),
+        ("14780 in:xyz", &[]),
+        ("14780 is:open", &[]),
+        ("x.14780", &[]),
+        ("x_14780", &[]),
+        ("014780", &[]),
+        ("14780-14781", &[]),
+    ] {
+        // When the text is searched through REST and GraphQL
+        let (mut rest, mut graphql) = found(text).await;
+        rest.sort();
+        graphql.sort();
+
+        // Then each whole word of digits, also after # or inside quotes, finds the issue of
+        // that number beside what the words find, unless an in: value or a qualifier leaves it
+        // out, as live cli/cli searches on 2026-12-01 show: 14780, #14780, "14780",
+        // 14780 zzzzqqq, NOT 14780 zzzzqqq, "zzzzqqq 14780" and 14780 -in:title found 14780,
+        // 14780 14781 and 14780 OR 14781 found both, and 14780 in:title, in:body, in:xyz,
+        // 14780 is:open, x.14780, x_14780, 014780 and 14780-14781 found nothing
+        assert_eq!(rest, expected, "{text}");
+        assert_eq!(graphql, expected, "{text}");
+    }
+
+    // When the number and a word of other titles are searched
+    let (rest, graphql) = found("14780 OR pane").await;
+
+    // Then the issue of the number ranks first, as 14780 OR codeql gave 14780 first of 110
+    assert_eq!((rest.len(), rest.first()), (3, Some(&closed.to_owned())));
+    assert_eq!(graphql.len(), 3);
+}
+
+#[tokio::test]
 async fn a_word_that_only_sets_the_search_or_an_unpaired_parenthesis_leaves_or_and_not_to_the_words()
  {
     // Given the search records, and the issues that parser and parser OR proposal find through
