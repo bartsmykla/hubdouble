@@ -14,6 +14,7 @@ const DOCS: &str =
     "https://docs.github.com/rest/licenses/licenses#get-the-license-for-a-repository";
 const BASE64_LINE: usize = 60;
 const MAX_INLINE_BYTES: usize = 1024 * 1024;
+const MAX_RENDERED_BYTES: usize = 400 * 1024;
 
 #[derive(Serialize)]
 struct Links<'a> {
@@ -142,7 +143,7 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     if let Some(content_type) = HTML.asked(ctx) {
         let text = String::from_utf8_lossy(&data);
-        let page = if is_markdown(name) {
+        let page = if is_markdown(name) && data.len() <= MAX_RENDERED_BYTES {
             markdown_html(name, &crate::markdown::file(&text, &ctx.urls().web))
         } else {
             plain_html(name, &text)
