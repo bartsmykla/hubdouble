@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 const OWNER_TOKEN: &str = "ghp_a11ce_with_admin_org_conformance";
 const READ_ORG_TOKEN: &str = "ghp_a11ce_with_read_org_conformance";
 const GIST_TOKEN: &str = "ghp_a11ce_with_gist_conformance";
+const DAVE_TOKEN: &str = "ghp_da7e_org_writer_conformance";
 const INSTALLATION_TOKEN: &str = "ghs_member_writer_conformance";
 const BOB_APP_TOKEN: &str = "ghu_bob_of_the_fixture_app";
 const ALICE_APP_TOKEN: &str = "ghu_a11ce_of_the_fixture_app";
@@ -858,6 +859,8 @@ async fn the_organization_list_pages_by_the_last_id() {
         ))
         .await;
     assert_eq!(logins(&signed), ["acme-sso"]);
+    let grouped = anonymous.get("organizations?per_page=1&since=2_001").await;
+    assert_eq!(logins(&grouped), ["acme-sso"]);
     let past = anonymous
         .get("organizations?since=9223372036854775808&per_page=1")
         .await;
@@ -1005,6 +1008,39 @@ async fn an_sso_org_refuses_a_token_without_sso_for_it() {
         organization.get("billing_email").is_some(),
         "{organization}"
     );
+}
+
+#[tokio::test]
+async fn a_user_without_a_membership_gets_no_sso_challenge_on_their_own_membership() {
+    // Given acme-sso, which enforces SSO, and dave, who has no membership or invitation there and no SSO for it
+    let server = setup()
+        .entry(json!({
+            "kind": "user", "login": "dave",
+            "tokens": [{"token": DAVE_TOKEN, "scopes": ORG_WRITER}],
+        }))
+        .start()
+        .await;
+    let dave = as_user(&server, DAVE_TOKEN);
+    let own = "user/memberships/orgs/acme-sso";
+    let public = "orgs/acme-sso/public_members/dave";
+
+    // When he reads and writes his own membership
+    let read = dave.get(own).await;
+    let accepted = dave
+        .call_json(Method::PATCH, own, &json!({"state": "active"}))
+        .await;
+    let publicized = dave.call(Method::PUT, public).await;
+    let concealed = dave.call(Method::DELETE, public).await;
+
+    // Then he gets the answers of a user without a membership, as the description says for a
+    // user who is not affiliated with the organization, and no SSO link that he could not use
+    assert_eq!(read.status, StatusCode::NOT_FOUND);
+    assert_eq!(accepted.status, StatusCode::NOT_FOUND);
+    assert_eq!(publicized.status, StatusCode::FORBIDDEN);
+    assert_eq!(concealed.status, StatusCode::NO_CONTENT);
+    for answer in [read, accepted, publicized, concealed] {
+        assert_eq!(answer.header("x-github-sso"), "");
+    }
 }
 
 #[tokio::test]
