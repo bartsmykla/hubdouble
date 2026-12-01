@@ -31,9 +31,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 const VERSIONS: [&str; 2] = ["2022-11-28", "2026-03-10"];
-const ARCHIVED_WRITES: [&str; 7] = [
+const ARCHIVED_WRITES: [&str; 9] = [
     "repos/update",
     "repos/delete",
+    "repos/update-by-id",
+    "repos/delete-by-id",
     "repos/create-fork",
     "activity/set-repo-subscription",
     "activity/delete-repo-subscription",

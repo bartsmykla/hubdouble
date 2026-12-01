@@ -9,12 +9,12 @@ use hubdouble_admin::Registrar;
 use hubdouble_api_gitdata::account_by_email;
 use hubdouble_auth::Actor;
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Grant, MembershipState, OrgRole, RepoRole, Requirement, Scope,
-    Team, TeamPrivacy,
+    Account, AccountKind, ApiError, Grant, MembershipState, OrgRole, Repo, RepoRole, Requirement,
+    Scope, Team, TeamPrivacy,
 };
 use hubdouble_render::{SimpleUser, Urls, escape};
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Memberships, Teams, Tx};
+use hubdouble_store::{Accounts, Memberships, Repos, Teams, Tx};
 use serde::Serialize;
 
 use crate::METADATA;
@@ -180,31 +180,43 @@ impl Viewer {
     }
 }
 
+fn organizations<'t>(tx: &'t Tx, repo: &Repo) -> Vec<&'t Arc<Account>> {
+    let accounts = tx.table::<Accounts>();
+    let parent = repo
+        .fork_of
+        .and_then(|id| tx.table::<Repos>().get(id))
+        .map(|p| p.owner_id)
+        .filter(|id| *id != repo.owner_id);
+    [Some(repo.owner_id), parent]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| accounts.get(id))
+        .filter(|a| a.kind == AccountKind::Organization)
+        .collect()
+}
+
 fn teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let tx = ctx.tx();
     let urls = ctx.urls();
-    let owner = crate::owner(tx, repo)?;
     let table = tx.table::<Teams>();
-    let viewer = Viewer::of(tx, ctx.actor(), owner.id);
-    let with_access: Vec<(&Arc<Team>, RepoRole)> = if owner.kind == AccountKind::Organization {
-        table
-            .children(owner.id)
-            .filter(|t| viewer.sees(t))
-            .filter_map(|t| Some((t, team_role(table, t, repo.id, repo.is_private())?)))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    ctx.page(&with_access, |(team, role)| {
-        let parent = team
-            .parent_id
-            .and_then(|p| table.get(p))
-            .filter(|p| viewer.sees(p));
-        let mut out = hubdouble_render::Team::new(urls, team, owner, parent.map(AsRef::as_ref));
-        out.team.permission = permission(*role);
-        out
-    })
+    let mut with_access: Vec<hubdouble_render::Team> = Vec::new();
+    for org in organizations(tx, repo) {
+        let viewer = Viewer::of(tx, ctx.actor(), org.id);
+        for team in table.children(org.id).filter(|t| viewer.sees(t)) {
+            let Some(role) = team_role(table, team, repo.id, repo.is_private()) else {
+                continue;
+            };
+            let parent = team
+                .parent_id
+                .and_then(|p| table.get(p))
+                .filter(|p| viewer.sees(p));
+            let mut out = hubdouble_render::Team::new(urls, team, org, parent.map(AsRef::as_ref));
+            out.team.permission = permission(role);
+            with_access.push(out);
+        }
+    }
+    ctx.page(&with_access, Clone::clone)
 }
 
 #[derive(Serialize)]

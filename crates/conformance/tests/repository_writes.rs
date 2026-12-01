@@ -904,6 +904,7 @@ async fn a_repository_that_an_installation_creates_joins_its_selected_repositori
 
     // Then the installation covers the new repository, which has no collaborator
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    assert_eq!(created.json()["merge_commit_title"], json!("MERGE_MESSAGE"));
     assert_eq!(read.status, StatusCode::OK);
     let id = created.json()["id"].as_i64().unwrap_or_default();
     let (selected, collaborators) = server
@@ -953,23 +954,21 @@ async fn an_internal_repository_is_seen_by_members_of_the_org_only() {
     let bob = GoGithub::new(&server).with_token(BOB_TOKEN);
     let carol = GoGithub::new(&server).with_token(CAROL_TOKEN);
 
-    // When a member names the secret team, and then creates an internal repository
+    // When a member names the secret team, and then an owner creates an internal repository
     let secret_team = bob
         .post(
             "orgs/acme/repos",
             &json!({"name": "inside", "team_id": TEAM_ID}),
         )
         .await;
-    let created = bob
+    let created = alice(&server)
         .post(
             "orgs/acme/repos",
             &json!({"name": "inside", "visibility": "internal"}),
         )
         .await;
-    let member = alice(&server).get("repos/acme/inside").await;
-    let listed = alice(&server)
-        .get("user/repos?affiliation=organization_member")
-        .await;
+    let member = bob.get("repos/acme/inside").await;
+    let listed = bob.get("user/repos?affiliation=organization_member").await;
     let outsider = carol.get("repos/acme/inside").await;
 
     // Then the team is refused as an unknown one, and only members of the org see the repository
@@ -988,4 +987,35 @@ async fn an_internal_repository_is_seen_by_members_of_the_org_only() {
             .any(|r| r["full_name"] == "acme/inside")
     );
     assert_eq!(outsider.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_write_to_an_old_name_redirects_to_the_repository_by_id() {
+    // Given a renamed repository and a token with delete_repo
+    let server = start(Vec::new()).await;
+    personal_token(&server, DELETER_TOKEN, ALICE_ID, &["repo", "delete_repo"]);
+    let client = GoGithub::new(&server).with_token(DELETER_TOKEN);
+    let renamed = patch(&client, "repos/acme/public", json!({"name": "prompts"})).await;
+    assert_eq!(renamed.status, StatusCode::OK);
+    let by_id = format!("repositories/{PUBLIC_REPO_ID}");
+
+    // When an update goes to the old name, and the update and a delete follow its redirect
+    let moved = patch(
+        &client,
+        "repos/acme/public",
+        json!({"description": "moved"}),
+    )
+    .await;
+    let updated = patch(&client, &by_id, json!({"description": "moved"})).await;
+    let deleted = client.call(Method::DELETE, &by_id).await;
+    let gone = client.get("repos/acme/prompts").await;
+
+    // Then the redirect names the by-ID route, which takes both writes
+    assert_eq!(moved.status, StatusCode::TEMPORARY_REDIRECT);
+    assert!(moved.header("location").ends_with(&format!("/{by_id}")));
+    assert_eq!(updated.status, StatusCode::OK, "{:?}", updated.body);
+    assert_eq!(updated.json()["description"], json!("moved"));
+    assert_eq!(updated.json()["full_name"], json!("acme/prompts"));
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
 }

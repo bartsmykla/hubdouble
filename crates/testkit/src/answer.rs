@@ -471,8 +471,10 @@ fn refused_id(route: &str, path: &str) -> bool {
             .is_none()
 }
 
-const ALIASED_ROUTES: [(&str, &str, &str); 4] = [
+const ALIASED_ROUTES: [(&str, &str, &str); 6] = [
     ("GET", "/repositories/{repository_id}", "/repos/o/r"),
+    ("PATCH", "/repositories/{repository_id}", "/repos/o/r"),
+    ("DELETE", "/repositories/{repository_id}", "/repos/o/r"),
     ("GET", "/user/{account_id}/repos", "/users/u/repos"),
     (
         "GET",

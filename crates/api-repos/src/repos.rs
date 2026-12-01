@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use http::Method;
-use http::header::LINK;
+use http::header::{HeaderName, LINK};
 use hubdouble_admin::Registrar;
 use hubdouble_auth::{Actor, can_see, installation_covers, repo_role, require_sso};
 use hubdouble_model::{
@@ -302,7 +302,6 @@ fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         Some(id) => id.parse().ok().and_then(|id| accounts.get(id)),
         None => accounts.by_login(ctx.param("username")?),
     }
-    .filter(|a| a.kind != AccountKind::Bot)
     .ok_or_else(ApiError::not_found)?;
     let kind = ctx.query().get("type").unwrap_or("owner");
     let mut repos: Vec<&Arc<Repo>> = tx
@@ -377,11 +376,15 @@ fn affiliated(tx: &Tx, user: &Account, r: &Repo, affiliation: &str) -> bool {
         "owner" => owned,
         "collaborator" => !owned && r.collaborators.iter().any(|c| c.user_id == user.id),
         "organization_member" => {
-            !owned
-                && tx
-                    .table::<Memberships>()
-                    .of(r.owner_id, user.id)
-                    .is_some_and(|m| m.state == MembershipState::Active)
+            let member = tx
+                .table::<Memberships>()
+                .of(r.owner_id, user.id)
+                .is_some_and(|m| m.state == MembershipState::Active);
+            let through_team = || {
+                r.collaborators.iter().all(|c| c.user_id != user.id)
+                    && repo_role(tx, user.id, r).is_some()
+            };
+            !owned && (member || through_team())
         }
         _ => false,
     }
@@ -424,11 +427,18 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .unwrap_or("owner,collaborator,organization_member");
     let since = time(ctx, "since")?;
     let before = time(ctx, "before")?;
+    let mut blocked: Vec<i64> = Vec::new();
     let mut repos: Vec<&Arc<Repo>> = tx
         .table::<Repos>()
         .iter()
         .filter(|r| repo_role(tx, user.id, r).is_some() && can_see(tx, actor, r))
-        .filter(|r| require_sso(tx, actor, r).is_ok())
+        .filter(|r| {
+            let allowed = require_sso(tx, actor, r).is_ok();
+            if !allowed && !blocked.contains(&r.owner_id) {
+                blocked.push(r.owner_id);
+            }
+            allowed
+        })
         .filter(|r| match visibility {
             "public" => !r.is_private(),
             "private" => r.is_private(),
@@ -449,5 +459,13 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .collect();
     sort(tx, &mut repos, ctx, "full_name");
     let urls = ctx.urls();
-    ctx.page(&repos, |r| rendered(tx, urls, actor, r))
+    let reply = ctx.page(&repos, |r| rendered(tx, urls, actor, r))?;
+    if blocked.is_empty() {
+        return Ok(reply);
+    }
+    let organizations: Vec<String> = blocked.iter().map(i64::to_string).collect();
+    reply.header(
+        HeaderName::from_static("x-github-sso"),
+        &format!("partial-results; organizations={}", organizations.join(",")),
+    )
 }

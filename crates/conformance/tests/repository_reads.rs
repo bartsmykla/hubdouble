@@ -1,6 +1,6 @@
 use http::StatusCode;
 use hubdouble_testkit::fixture::{
-    ALICE_ID, ALICE_TOKEN, BOB_TOKEN, CAROL_TOKEN, PRIVATE_REPO_ID, PUBLIC_REPO_ID,
+    ALICE_ID, ALICE_TOKEN, BOB_TOKEN, CAROL_TOKEN, PRIVATE_REPO_ID, PUBLIC_REPO_ID, SSO_ORG_ID,
 };
 use hubdouble_testkit::{Answer, GoGithub, TestServer};
 use serde_json::{Value, json};
@@ -445,4 +445,48 @@ async fn the_authenticated_users_repositories_filter_by_update_time() {
     assert_eq!(names(&before_after, "full_name").len(), 3);
     assert_eq!(before_before.json(), json!([]));
     assert_eq!(unreadable.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn repositories_behind_sso_are_left_out_and_named_in_the_sso_header() {
+    // Given a private repository of an org that enforces SSO, and a token without it
+    let server = start(vec![json!({
+        "kind": "repository", "owner": "acme-sso", "name": "vault", "visibility": "private"
+    })])
+    .await;
+
+    // When
+    let listed = alice(&server).get("user/repos").await;
+
+    // Then the list is partial and the header names the org
+    assert_eq!(names(&listed, "full_name"), ["acme/private", "acme/public"]);
+    assert_eq!(
+        listed.header("x-github-sso"),
+        format!("partial-results; organizations={SSO_ORG_ID}")
+    );
+}
+
+#[tokio::test]
+async fn access_through_a_team_of_the_upstream_org_counts_for_a_fork() {
+    // Given a user's private fork of an org repository that a team of that org may read
+    let server = start(vec![
+        json!({"kind": "repository", "owner": "alice", "name": "fork", "visibility": "private",
+               "fork_of": "acme/private"}),
+        json!({"kind": "team", "org": "acme", "name": "Builders",
+               "members": [{"login": "bob"}],
+               "repositories": [{"repository": "alice/fork", "permission": "read"}]}),
+    ])
+    .await;
+    let bob = GoGithub::new(&server).with_token(BOB_TOKEN);
+
+    // When a member of the team lists their repositories and the teams of the fork
+    let member = bob.get("user/repos?affiliation=organization_member").await;
+    let teams = bob.get("repos/alice/fork/teams").await;
+    let bot = bob.get("users/fixture-app%5Bbot%5D/repos").await;
+
+    // Then the fork is theirs through the org, the team is listed, and a bot owns nothing
+    assert_eq!(names(&member, "full_name"), ["alice/fork"]);
+    assert_eq!(names(&teams, "slug"), ["builders"]);
+    assert_eq!(bot.status, StatusCode::OK);
+    assert_eq!(bot.json(), json!([]));
 }

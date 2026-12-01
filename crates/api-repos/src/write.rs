@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use http::StatusCode;
 use http::header::LOCATION;
+use http::{Method, StatusCode};
 use hubdouble_admin::Registrar;
 use hubdouble_auth::{ARCHIVED_REST, Actor};
 use hubdouble_git::{EntryMode, FileChange, Git, Signature};
@@ -65,12 +65,27 @@ pub(crate) fn register(r: &mut Registrar<'_>) {
         create_for_user,
     );
     rest.handle("repos/create-in-org", CREATE_IN_ORG, create_in_org);
-    if refresh_workflows {
-        rest.handle("repos/update", UPDATE, update_with_workflows);
+    let update: hubdouble_rest::Handler = if refresh_workflows {
+        update_with_workflows
     } else {
-        rest.handle("repos/update", UPDATE, update);
-    }
+        update
+    };
+    rest.handle("repos/update", UPDATE, update);
     rest.handle("repos/delete", DELETE, delete);
+    rest.extra(
+        Method::PATCH,
+        "/repositories/{repository_id}",
+        "repos/update-by-id",
+        UPDATE,
+        update,
+    );
+    rest.extra(
+        Method::DELETE,
+        "/repositories/{repository_id}",
+        "repos/delete-by-id",
+        DELETE,
+        delete,
+    );
 }
 
 #[derive(Deserialize)]
@@ -271,13 +286,14 @@ fn owns_org(tx: &Tx, org: &Account, user: &Account) -> bool {
         .is_some_and(|m| m.state == MembershipState::Active && m.role == OrgRole::Admin)
 }
 
-fn select(tx: &mut TxMut<'_>, actor: &Actor, repo_id: i64) -> Result<(), ApiError> {
+fn select(tx: &mut TxMut<'_>, actor: &mut Actor, repo_id: i64) -> Result<(), ApiError> {
     if let Actor::Installation { installation, .. } = actor
         && installation.repository_selection == RepositorySelection::Selected
         && let Some(current) = tx.table::<Installations>().get(installation.id).cloned()
     {
         let mut selecting = Installation::clone(&current);
         selecting.repo_ids.push(repo_id);
+        *installation = Arc::new(selecting.clone());
         tx.table_mut::<Installations>().replace(selecting)?;
     }
     Ok(())
@@ -286,7 +302,7 @@ fn select(tx: &mut TxMut<'_>, actor: &Actor, repo_id: i64) -> Result<(), ApiErro
 fn create(ctx: &mut Ctx<'_>, owner: &Arc<Account>) -> Result<Reply, ApiError> {
     let mut body: CreateBody = ctx.body()?;
     body.settings.for_create();
-    let actor = ctx.actor().clone();
+    let mut actor = ctx.actor().clone();
     let sender = actor
         .account()
         .cloned()
@@ -328,7 +344,7 @@ fn create(ctx: &mut Ctx<'_>, owner: &Arc<Account>) -> Result<Reply, ApiError> {
     let id = repo.id;
     tx.table_mut::<Repos>().insert(repo.clone())?;
     settings::store(tx, id, kept);
-    select(tx, &actor, id)?;
+    select(tx, &mut actor, id)?;
     tx.table_mut::<RepoRedirects>()
         .get_mut()
         .claim(&owner.login, &repo.name);
