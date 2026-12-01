@@ -53,6 +53,7 @@ pub(crate) enum State {
     Queued,
     Pending,
     Success,
+    Waiting,
 }
 
 impl State {
@@ -75,6 +76,7 @@ impl State {
             State::Queued => "queued",
             State::Pending => "pending",
             State::Success => "success",
+            State::Waiting => "waiting",
         }
     }
 

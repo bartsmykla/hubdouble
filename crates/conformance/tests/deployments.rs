@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use http::{Method, StatusCode};
 use hubdouble_git::{EntryMode, FileChange, Signature};
-use hubdouble_model::{ApiError, Timestamp, Token, TokenKind};
+use hubdouble_model::{ApiError, Clock as _, Timestamp, Token, TokenKind};
 use hubdouble_store::Tokens;
 use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer, fixture, validate};
 use serde_json::{Value, json};
@@ -195,6 +195,16 @@ async fn a_deployment_is_created_listed_read_and_deleted() {
             .await,
         200,
     );
+    let other_case = checked(
+        &client
+            .get(&format!(
+                "{DEPLOYMENTS}?environment=STAGING&task=DEPLOY:MIGRATIONS&sha={}",
+                main.to_uppercase()
+            ))
+            .await,
+        200,
+    );
+    let other_ref = checked(&client.get(&format!("{DEPLOYMENTS}?ref=V1.0.0")).await, 200);
     let other_task = checked(&client.get(&format!("{DEPLOYMENTS}?task=other")).await, 200);
     let paged = client.get(&format!("{DEPLOYMENTS}?per_page=1")).await;
     let one = format!("{DEPLOYMENTS}/{}", first["id"]);
@@ -233,7 +243,7 @@ async fn a_deployment_is_created_listed_read_and_deleted() {
     assert_eq!(second["creator"]["login"], fixture::ALICE);
     assert_eq!(second["performed_via_github_app"], Value::Null);
 
-    // And the list is newest first, filters by each query parameter and pages
+    // And the list is newest first, filters by each query parameter, without case except for the ref, and pages
     let ids = |list: &Value| -> Vec<Value> {
         list.as_array()
             .into_iter()
@@ -243,6 +253,8 @@ async fn a_deployment_is_created_listed_read_and_deleted() {
     };
     assert_eq!(ids(&listed), [second["id"].clone(), first["id"].clone()]);
     assert_eq!(ids(&staging), [second["id"].clone()]);
+    assert_eq!(ids(&other_case), [second["id"].clone()]);
+    assert_eq!(other_ref, json!([]));
     assert_eq!(other_task, json!([]));
     assert_eq!(ids(&checked(&paged, 200)), [second["id"].clone()]);
     assert!(paged.header("link").contains("rel=\"next\""));
@@ -275,12 +287,16 @@ async fn a_deployment_needs_a_ref_that_the_repository_has() {
     let array_payload = client
         .post(DEPLOYMENTS, &json!({"ref": "main", "payload": [1]}))
         .await;
+    let null_payload = client
+        .post(DEPLOYMENTS, &json!({"ref": "main", "payload": null}))
+        .await;
     let listed = checked(&client.get(DEPLOYMENTS).await, 200);
 
     // Then each is refused and nothing is stored
     assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(array_payload.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(null_payload.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(listed, json!([]));
 }
 
@@ -705,7 +721,8 @@ async fn a_seeded_deployment_has_its_statuses_and_sends_nothing() {
         json!({"kind": "deployment", "id": 7001,
             "repository": "acme/public", "ref": "feature", "creator": fixture::ALICE,
             "app": fixture::APP_SLUG, "environment": "preview", "description": "Preview build",
-            "statuses": [{"state": "queued"},
+            "statuses": [{"state": "waiting"},
+                         {"state": "queued"},
                          {"state": "in_progress", "app": "other-deployer"},
                          {"state": "success", "log_url": "https://ci.example/7001",
                           "environment_url": "https://preview.example"}]}),
@@ -741,6 +758,7 @@ async fn a_seeded_deployment_has_its_statuses_and_sends_nothing() {
         statuses[2]["performed_via_github_app"]["id"],
         fixture::APP_ID
     );
+    assert_eq!(statuses[3]["state"], "waiting");
     assert_eq!(environment.status, StatusCode::OK);
     assert!(sent.is_empty());
 }
@@ -774,7 +792,7 @@ async fn a_branch_under_a_ruleset_is_not_merged_for_a_deployment() {
 
 #[tokio::test]
 async fn a_classic_token_with_the_deployment_scope_alone_writes_statuses() {
-    // Given alice, an owner of the org, with a classic token that holds only repo_deployment, and one without scopes
+    // Given alice, an owner of the org, with a classic token that holds only repo_deployment, one with only public_repo, and one without scopes
     let server = start(vec![]).await;
     let mut scoped = Token {
         id: 0,
@@ -792,6 +810,7 @@ async fn a_classic_token_with_the_deployment_scope_alone_writes_statuses() {
         created_at: Timestamp::SEED,
     };
     let unscoped = "ghp_deployments_conformance_no_scope";
+    let public = "ghp_deployments_conformance_public_repo";
     server
         .server
         .services()
@@ -806,6 +825,13 @@ async fn a_classic_token_with_the_deployment_scope_alone_writes_statuses() {
                 scopes: Vec::new(),
                 ..scoped.clone()
             })?;
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: public.to_owned(),
+                scopes: vec!["public_repo".to_owned()],
+                ..scoped.clone()
+            })?;
             Ok(())
         })
         .unwrap_or_else(|e| panic!("insert the classic tokens: {e}"));
@@ -817,9 +843,14 @@ async fn a_classic_token_with_the_deployment_scope_alone_writes_statuses() {
     let path = format!("{DEPLOYMENTS}/{}/statuses", deployment["id"]);
     let status = narrow.post(&path, &json!({"state": "success"})).await;
     let refused = none.post(&path, &json!({"state": "success"})).await;
+    let by_public = GoGithub::new(&server)
+        .with_token(public)
+        .post(&path, &json!({"state": "pending"}))
+        .await;
 
-    // Then the deployment scope is enough, and a token without it is refused
+    // Then the deployment scope or public_repo is enough, and a token without either is refused
     assert_eq!(status.status, StatusCode::CREATED);
+    assert_eq!(by_public.status, StatusCode::CREATED);
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
 }
 
@@ -894,4 +925,98 @@ async fn an_admin_deployment_sends_its_events_and_reserves_its_id() {
         event("deployment_status")["deployment_status"]["state"],
         "success"
     );
+}
+
+#[tokio::test]
+async fn a_branch_named_as_a_full_ref_is_merged_in_place_of_no_other_branch() {
+    // Given the branches release and refs/heads/release, both behind main, and a ruleset on release only
+    let server = start(vec![
+        json!({"kind": "ruleset", "repository": "acme/public", "name": "guard",
+            "target": "branch", "enforcement": "active", "bypass_actors": [],
+            "conditions": {"ref_name": {"include": ["refs/heads/release"], "exclude": []}},
+            "rules": [{"type": "update"}]}),
+    ])
+    .await;
+    let client = app_client(&server);
+    let services = server.server.services();
+    services
+        .store
+        .update(|tx| {
+            let git = &services.git;
+            let repo = fixture::PUBLIC_REPO_ID;
+            let at = git.resolve_ref(tx, repo, "refs/heads/main")?;
+            for name in ["refs/heads/release", "refs/heads/refs/heads/release"] {
+                git.update_ref(tx, repo, fixture::ALICE_ID, name, None, Some(at), false)?;
+            }
+            Ok::<_, ApiError>(())
+        })
+        .unwrap_or_else(|e| panic!("create the branches: {e}"));
+    push_to_main(&server, "README.md", "# changed\n");
+    let before = sha(&server, "release");
+
+    // When the branch with the nested name is deployed by its full ref
+    let merged = client
+        .post(
+            DEPLOYMENTS,
+            &json!({"ref": "refs/heads/refs/heads/release"}),
+        )
+        .await;
+
+    // Then that branch gets the merge, and the branch under the ruleset stays
+    assert_eq!(merged.status, StatusCode::ACCEPTED);
+    assert_eq!(sha(&server, "release"), before);
+    assert_ne!(sha(&server, "refs/heads/release"), before);
+}
+
+#[tokio::test]
+async fn statuses_older_than_90_days_leave_the_answers_except_the_newest() {
+    // Given a deployment with two statuses
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let deployment = deploy(&client, &json!({"ref": "main"})).await;
+    let queued = set_status(&client, &deployment, &json!({"state": "queued"})).await;
+    let success = set_status(&client, &deployment, &json!({"state": "success"})).await;
+    let statuses = format!("{DEPLOYMENTS}/{}/statuses", deployment["id"]);
+    let one = |status: &Value| format!("{statuses}/{}", status["id"]);
+
+    // When they are read 89 days and 91 days later
+    let now = server.clock.now();
+    server.clock.set(now.plus_seconds(89 * 86_400));
+    let recent = checked(&client.get(&statuses).await, 200);
+    server.clock.set(now.plus_seconds(91 * 86_400));
+    let aged = checked(&client.get(&statuses).await, 200);
+    let old = client.get(&one(&queued)).await;
+    let current = client.get(&one(&success)).await;
+
+    // Then GitHub keeps both for 90 days and only the current one after
+    assert_eq!(recent.as_array().map(Vec::len), Some(2));
+    assert_eq!(aged, json!([success]));
+    assert_eq!(old.status, StatusCode::NOT_FOUND);
+    assert_eq!(current.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_environment_url_holds_the_name_as_it_is() {
+    // Given an environment whose name has spaces and a dash outside ASCII
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let path = format!("{ENVIRONMENTS}/Preview%20%E2%80%93%20docs");
+
+    // When it is created and read
+    let created = checked(&client.call_json(Method::PUT, &path, &json!({})).await, 200);
+    let read = checked(&client.get(&path).await, 200);
+
+    // Then GitHub writes the name into `url` as it is and escapes it in `html_url`
+    assert_eq!(created["name"], "Preview \u{2013} docs");
+    assert!(
+        created["url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/environments/Preview \u{2013} docs"))
+    );
+    assert!(
+        created["html_url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("environments_filter=Preview+%E2%80%93+docs"))
+    );
+    assert_eq!(read, created);
 }

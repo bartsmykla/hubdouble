@@ -572,7 +572,7 @@ For a release with `draft: false`, the loader creates the tag at `target_commiti
 | `transient_environment` | Boolean | No | `false` |
 | `production_environment` | Boolean | No | `true` for the `production` environment, else `false` |
 | `statuses` | List of status objects, oldest first | No | `[]` |
-| `statuses[].state` | `error`, `failure`, `inactive`, `in_progress`, `queued`, `pending`, or `success` | Yes | None |
+| `statuses[].state` | `error`, `failure`, `inactive`, `in_progress`, `queued`, `pending`, `success`, or `waiting` | Yes | None |
 | `statuses[].creator` | User or bot login string | No | The deployment's `creator` |
 | `statuses[].app` | App slug string | No | The deployment's `app` when the status has no `creator`, else no App |
 | `statuses[].description` | String of at most 140 characters | No | Empty |

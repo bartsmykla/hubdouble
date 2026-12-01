@@ -214,7 +214,7 @@ impl<'a> View<'a> {
             id: e.id,
             node_id: &e.node_id,
             name: &e.name,
-            url: format!("{}/environments/{}", self.api, escape(&e.name)),
+            url: format!("{}/environments/{}", self.api, e.name),
             html_url: format!(
                 "{}/deployments/activity_log?environments_filter={}",
                 self.web,

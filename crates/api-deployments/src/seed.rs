@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::deployments::{self, Author, NewDeployment, commit, no_ref};
+use crate::rows::State;
 use crate::statuses::{self, NewStatus};
 
 pub(crate) fn register(admin: &mut Admin) {
@@ -96,7 +97,10 @@ fn deployment(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
     };
     let deployment = deployments::insert(&mut ctx.tx, creator, new, seed.id, now)?;
     for status in seed.statuses {
-        let state = statuses::state(Some(&status.state))?;
+        let state = match status.state.as_str() {
+            "waiting" => State::Waiting,
+            other => statuses::state(Some(other))?,
+        };
         let by = match (&status.creator, &status.app) {
             (None, None) => creator,
             (login, app) => author(

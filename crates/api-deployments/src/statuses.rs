@@ -17,6 +17,7 @@ use crate::rows::{
 use crate::view::{View, webhook_form};
 
 const MAX_DESCRIPTION: usize = 140;
+const RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
 
 #[derive(Default)]
 pub(crate) struct NewStatus {
@@ -236,14 +237,28 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .header(LOCATION, &rendered.url)
 }
 
+fn retained(
+    statuses: &DeploymentStatuses,
+    deployment: i64,
+    now: Timestamp,
+) -> Vec<&Arc<DeploymentStatus>> {
+    let oldest = now.0 - RETENTION_SECONDS;
+    statuses
+        .children(deployment)
+        .rev()
+        .enumerate()
+        .filter(|(i, s)| *i == 0 || s.created_at.0 >= oldest)
+        .map(|(_, s)| s)
+        .collect()
+}
+
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let deployment = found(ctx)?;
-    let rows: Vec<&Arc<DeploymentStatus>> = ctx
-        .tx()
-        .table::<DeploymentStatuses>()
-        .children(deployment.id)
-        .rev()
-        .collect();
+    let rows = retained(
+        ctx.tx().table::<DeploymentStatuses>(),
+        deployment.id,
+        ctx.now(),
+    );
     let view = View::new(ctx.tx(), ctx.urls(), ctx.repo()?)?;
     ctx.page(&rows, |s| view.status(s))
 }
@@ -255,6 +270,15 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .table::<DeploymentStatuses>()
         .get(ctx.param_i64("status_id")?)
         .filter(|s| s.deployment_id == deployment.id)
+        .filter(|s| {
+            retained(
+                ctx.tx().table::<DeploymentStatuses>(),
+                deployment.id,
+                ctx.now(),
+            )
+            .iter()
+            .any(|kept| kept.id == s.id)
+        })
         .cloned()
         .ok_or_else(ApiError::not_found)?;
     let view = View::new(ctx.tx(), ctx.urls(), ctx.repo()?)?;

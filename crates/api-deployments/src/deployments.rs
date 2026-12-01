@@ -13,7 +13,7 @@ use hubdouble_model::{
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{CheckRuns, Environments, Repos, Rulesets, Statuses, Tx, TxMut};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 use crate::rows::{DEPLOYMENT, Deployment, DeploymentStatuses, Deployments, State, latest};
@@ -84,7 +84,7 @@ pub(crate) struct NewDeployment {
 
 pub(crate) fn stored_payload(payload: Option<Value>) -> Result<Value, ApiError> {
     match payload {
-        None | Some(Value::Null) => Ok(json!({})),
+        None => Ok(json!({})),
         Some(Value::String(text)) => Ok(match serde_json::from_str::<Value>(&text) {
             Ok(parsed @ Value::Object(_)) => parsed,
             _ if text.is_empty() => json!({}),
@@ -169,25 +169,26 @@ pub(crate) fn commit(tx: &Tx, git: &Git, repo: i64, reference: &str) -> Option<O
 pub(crate) fn no_ref(reference: &str) -> ApiError {
     ApiError::unprocessable(format!("No ref found for: {reference}"))
 }
-fn branch_behind_default<'r>(
+fn branch_behind_default(
     tx: &Tx,
     git: &Git,
     repo: &Repo,
-    reference: &'r str,
+    reference: &str,
     head: ObjectId,
-) -> Option<&'r str> {
-    let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference);
-    if branch == repo.default_branch {
+) -> Option<String> {
+    let full = if reference.starts_with("refs/") {
+        reference.to_owned()
+    } else {
+        format!("refs/heads/{reference}")
+    };
+    let default = format!("refs/heads/{}", repo.default_branch);
+    if full == default || !full.starts_with("refs/heads/") {
         return None;
     }
-    let tip = git
-        .resolve_ref(tx, repo.id, &format!("refs/heads/{branch}"))
-        .ok()?;
-    let default = git
-        .resolve_ref(tx, repo.id, &format!("refs/heads/{}", repo.default_branch))
-        .ok()?;
+    let tip = git.resolve_ref(tx, repo.id, &full).ok()?;
+    let default = git.resolve_ref(tx, repo.id, &default).ok()?;
     let behind = tip == head && !git.is_ancestor(tx, repo.id, default, tip).ok()?;
-    behind.then_some(branch)
+    behind.then_some(full)
 }
 
 fn check_state(status: RunStatus, conclusion: Option<Conclusion>) -> &'static str {
@@ -280,11 +281,16 @@ struct Body {
     task: Option<String>,
     auto_merge: Option<bool>,
     required_contexts: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
     payload: Option<Value>,
     environment: Option<String>,
     description: Option<String>,
     transient_environment: Option<bool>,
     production_environment: Option<bool>,
+}
+
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -300,15 +306,16 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (tx, git) = ctx.tx_mut_and_git()?;
     let head = commit(tx, git, repo.id, &reference).ok_or_else(|| no_ref(&reference))?;
     if body.auto_merge.unwrap_or(true)
-        && let Some(branch) = branch_behind_default(tx, git, &repo, &reference, head)
+        && let Some(full) = branch_behind_default(tx, git, &repo, &reference, head)
     {
         let default = &repo.default_branch;
+        let branch = full.strip_prefix("refs/heads/").unwrap_or(&full);
         if governed(tx, &repo, branch) {
             return Err(ApiError::conflict("Repository rule violations found"));
         }
         let message = format!("Merge {default} into {branch}");
         let source = format!("refs/heads/{default}");
-        return match git.merge(tx, repo.id, author.account, branch, &source, &message) {
+        return match git.merge(tx, repo.id, author.account, &full, &source, &message) {
             Ok(_) => Ok(Reply::json(&json!({
                 "message": format!("Auto-merged {default} into {branch} on deployment."),
             }))?
@@ -374,10 +381,10 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .in_repo(repo.id)
         .rev()
         .filter(|d| {
-            sha.is_none_or(|v| v == d.sha)
+            sha.is_none_or(|v| v.eq_ignore_ascii_case(&d.sha))
                 && reference.is_none_or(|v| v == d.reference)
-                && task.is_none_or(|v| v == d.task)
-                && environment.is_none_or(|v| v == d.environment)
+                && task.is_none_or(|v| same_name(v, &d.task))
+                && environment.is_none_or(|v| same_name(v, &d.environment))
         })
         .collect();
     let view = View::new(ctx.tx(), ctx.urls(), repo)?;
