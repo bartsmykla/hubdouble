@@ -654,6 +654,49 @@ async fn a_milestone_answers_304_until_it_or_one_of_its_issues_changes() {
 }
 
 #[tokio::test]
+async fn an_issue_answers_304_until_its_milestone_changes() {
+    // Given an issue in a milestone
+    let server = start().await;
+    let alice = as_alice(&server);
+    made(
+        &alice,
+        &format!("{REPO}/milestones"),
+        &json!({"title": "v1"}),
+    )
+    .await;
+    made(
+        &alice,
+        &format!("{REPO}/issues"),
+        &json!({"title": "a", "milestone": 1}),
+    )
+    .await;
+    let path = format!("{REPO}/issues/1");
+
+    // When the issue is read again with the time of its `Last-Modified`, before and after
+    // the milestone gets a new title
+    let first = alice.get(&path).await;
+    let mut since = HeaderMap::new();
+    since.insert(
+        IF_MODIFIED_SINCE,
+        HeaderValue::from_str(first.header("last-modified")).unwrap(),
+    );
+    let unchanged = alice.call_headers(Method::GET, &path, since.clone()).await;
+    server.clock.advance(60);
+    patch(
+        &alice,
+        &format!("{REPO}/milestones/1"),
+        &json!({"title": "v2"}),
+    )
+    .await;
+    let changed = alice.call_headers(Method::GET, &path, since).await;
+
+    // Then the read answers 304 only while the milestone is as it was
+    assert_eq!(unchanged.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(changed.status, StatusCode::OK);
+    assert_eq!(changed.json()["milestone"]["title"], json!("v2"));
+}
+
+#[tokio::test]
 async fn a_reset_drops_the_milestones_and_keeps_their_numbers_counting() {
     // Given a milestone made after the seed
     let server = start().await;
@@ -1051,19 +1094,32 @@ async fn deleting_a_repository_drops_its_milestones() {
                     tx.table::<IssueMilestones>()
                         .in_repo(PUBLIC_REPO_ID)
                         .count(),
-                    tx.table::<MilestoneNumbers>().get(PUBLIC_REPO_ID).is_some(),
+                    tx.table::<MilestoneNumbers>()
+                        .get(PUBLIC_REPO_ID)
+                        .map(|n| n.last),
                 ))
             })
             .unwrap_or_else(|e| panic!("{e}"))
     };
-    assert_eq!(rows(), (1, 1, true));
+    assert_eq!(rows(), (1, 1, Some(1)));
 
     // When the repository is deleted
     let deleted = server
         .admin(Method::DELETE, "repos/acme/public", None)
         .await;
 
-    // Then no row of it is left
+    // Then no milestone of it is left, and only its last number stays
     assert!(deleted.status.is_success(), "{}", deleted.status);
-    assert_eq!(rows(), (0, 0, false));
+    assert_eq!(rows(), (0, 0, Some(1)));
+
+    // And a reset that brings the repository back does not give that number out again
+    let reset = server.admin(Method::POST, "reset", None).await;
+    let next = made(
+        &alice,
+        &format!("{REPO}/milestones"),
+        &json!({"title": "v1"}),
+    )
+    .await;
+    assert!(reset.status.is_success(), "{}", reset.status);
+    assert_eq!(next["number"], json!(2));
 }

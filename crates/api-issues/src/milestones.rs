@@ -72,6 +72,8 @@ impl Entity for IssueMilestone {
 pub type IssueMilestones = Rows<IssueMilestone>;
 
 /// The last milestone number that a repository gave out, so a deleted number is not used again.
+/// The row stays across a reset and when its repository is deleted, because a reset can bring
+/// the repository back with its ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MilestoneNumber {
     pub repo_id: i64,
@@ -159,6 +161,13 @@ pub(crate) fn view(tx: &Tx, urls: &Urls, full: &str, m: &Milestone) -> View {
 pub fn of_issue(tx: &Tx, issue_id: i64) -> Option<&Arc<Milestone>> {
     let row = tx.try_table::<IssueMilestones>()?.get(issue_id)?;
     tx.try_table::<Milestones>()?.get(row.milestone_id)
+}
+
+/// The last change of the milestone of the issue `issue_id`, as the milestone shows it.
+pub(crate) fn changed(tx: &Tx, issue_id: i64) -> Option<Timestamp> {
+    let milestone = of_issue(tx, issue_id)?;
+    let (_, _, changed) = counts(tx, milestone.id);
+    Some(changed.map_or(milestone.updated_at, |at| at.max(milestone.updated_at)))
 }
 
 pub(crate) fn value_of(tx: &Tx, urls: &Urls, full: &str, issue_id: i64) -> Option<Value> {
@@ -578,7 +587,6 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
     };
     tx.table_mut::<IssueMilestones>().remove_in_repo(repo.id);
     tx.table_mut::<Milestones>().remove_in_repo(repo.id);
-    tx.table_mut::<MilestoneNumbers>().remove(repo.id);
     Ok(())
 }
 
