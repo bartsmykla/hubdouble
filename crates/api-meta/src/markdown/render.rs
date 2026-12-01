@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -124,9 +124,20 @@ struct Picture {
     alt: String,
 }
 
-struct Note<'a> {
+struct Cited {
     label: String,
-    events: Vec<Event<'a>>,
+    count: usize,
+}
+
+/// Text that the finished document gets at a place of the output as it stands now.
+struct Addition {
+    at: usize,
+    text: &'static str,
+}
+
+struct List {
+    attributes: usize,
+    tasks: bool,
 }
 
 struct Writer<'s, 'a> {
@@ -144,116 +155,94 @@ struct Writer<'s, 'a> {
     cell: usize,
     part: Part,
     code: Option<bool>,
-    lists: Vec<bool>,
+    lists: Vec<List>,
+    additions: Vec<Addition>,
     plain_alerts: Vec<bool>,
     join_next: bool,
     framed: bool,
-    list_with_tasks: bool,
     marks: Vec<usize>,
-    notes: &'s [Note<'a>],
-    note_places: &'s HashMap<String, usize>,
-    cited: Vec<(usize, usize)>,
-    cited_places: HashMap<usize, usize>,
+    notes: HashMap<String, Vec<Event<'a>>>,
+    cited: Vec<Cited>,
+    cited_places: HashMap<String, usize>,
     run: String,
 }
 
-type Notes<'a> = (Vec<Note<'a>>, HashMap<String, usize>);
-
-fn notes_of<'a>(events: Vec<Event<'a>>) -> (Vec<Event<'a>>, Notes<'a>) {
-    let mut main = Vec::with_capacity(events.len());
-    let mut notes: Vec<Note<'a>> = Vec::new();
-    let mut places: HashMap<String, usize> = HashMap::new();
-    let mut open: Option<(Note<'a>, usize)> = None;
-    for event in events {
-        match (&mut open, event) {
-            (None, Event::Start(Tag::FootnoteDefinition(label))) => {
-                open = Some((
-                    Note {
-                        label: label.to_string(),
-                        events: Vec::new(),
-                    },
-                    0,
-                ));
-            }
-            (None, event) => main.push(event),
-            (Some((_, 0)), Event::End(TagEnd::FootnoteDefinition)) => {
-                if let Some((note, _)) = open.take()
-                    && !places.contains_key(&note.label)
-                {
-                    places.insert(note.label.clone(), notes.len());
-                    notes.push(note);
-                }
-            }
-            (Some((note, depth)), event) => {
-                match &event {
-                    Event::Start(_) => *depth += 1,
-                    Event::End(_) => *depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-                note.events.push(event);
-            }
-        }
-    }
-    (main, (notes, places))
+/// The events of a parser with each run of text events as one, and a task marker without a
+/// text after it as the text that GitHub leaves it.
+struct Merged<'a, I: Iterator<Item = Event<'a>>> {
+    events: I,
+    held: Option<Event<'a>>,
 }
 
-fn merged(parser: Parser<'_>) -> Vec<Event<'_>> {
-    let mut events: Vec<Event<'_>> = Vec::new();
-    let mut run: Option<String> = None;
-    for event in parser {
-        match (event, &mut run, events.last()) {
-            (Event::Text(more), Some(run), _) => run.push_str(&more),
-            (Event::Text(more), None, Some(Event::Text(last))) => {
-                let mut joined = String::with_capacity(2 * (last.len() + more.len()));
-                joined.push_str(last);
-                joined.push_str(&more);
-                events.pop();
-                run = Some(joined);
-            }
-            (event, _, _) => {
-                if let Some(run) = run.take() {
-                    events.push(Event::Text(run.into()));
+impl<'a, I: Iterator<Item = Event<'a>>> Iterator for Merged<'a, I> {
+    type Item = Event<'a>;
+
+    fn next(&mut self) -> Option<Event<'a>> {
+        match self.held.take().or_else(|| self.events.next())? {
+            Event::Text(first) => {
+                let mut run: Option<String> = None;
+                loop {
+                    match self.events.next() {
+                        Some(Event::Text(more)) => {
+                            let run = run.get_or_insert_with(|| {
+                                let mut run = String::with_capacity(2 * (first.len() + more.len()));
+                                run.push_str(&first);
+                                run
+                            });
+                            run.push_str(&more);
+                        }
+                        other => {
+                            self.held = other;
+                            break;
+                        }
+                    }
                 }
-                events.push(event);
+                Some(Event::Text(run.map_or(first, Into::into)))
             }
+            Event::TaskListMarker(done) => {
+                self.held = self.events.next();
+                if matches!(
+                    self.held,
+                    Some(Event::End(TagEnd::Item | TagEnd::Paragraph))
+                ) {
+                    Some(Event::Text(if done { "[x]" } else { "[ ]" }.into()))
+                } else {
+                    Some(Event::TaskListMarker(done))
+                }
+            }
+            event => Some(event),
         }
     }
-    if let Some(run) = run {
-        events.push(Event::Text(run.into()));
-    }
-    for at in 1..events.len() {
-        if let (Event::TaskListMarker(done), Event::End(TagEnd::Item | TagEnd::Paragraph)) =
-            (&events[at - 1], &events[at])
-        {
-            events[at - 1] = Event::Text(if *done { "[x]" } else { "[ ]" }.into());
-        }
-    }
-    events
 }
 
-/// The places in `events` of the lists that hold a task item of their own.
-fn task_lists(events: &[Event<'_>]) -> HashSet<usize> {
-    let mut with_tasks = HashSet::new();
-    let mut open: Vec<usize> = Vec::new();
-    for (at, event) in events.iter().enumerate() {
-        match event {
-            Event::Start(Tag::List(_)) => open.push(at),
-            Event::End(TagEnd::List(_)) => {
-                open.pop();
-            }
-            Event::TaskListMarker(_) => with_tasks.extend(open.last()),
-            _ => {}
-        }
-    }
-    with_tasks
+/// Events with the two after the current one in view.
+struct Ahead<'a, I: Iterator<Item = Event<'a>>> {
+    events: I,
+    next: VecDeque<Event<'a>>,
 }
 
-fn starts_with_task(events: &[Event<'_>]) -> bool {
-    matches!(
-        events,
-        [Event::TaskListMarker(_), ..]
-            | [Event::Start(Tag::Paragraph), Event::TaskListMarker(_), ..]
-    )
+impl<'a, I: Iterator<Item = Event<'a>>> Ahead<'a, I> {
+    fn take(&mut self) -> Option<Event<'a>> {
+        let event = self.next.pop_front().or_else(|| self.events.next())?;
+        while self.next.len() < 2 {
+            match self.events.next() {
+                Some(event) => self.next.push_back(event),
+                None => break,
+            }
+        }
+        Some(event)
+    }
+
+    fn starts_with_task(&self) -> bool {
+        matches!(
+            (self.next.front(), self.next.get(1)),
+            (Some(Event::TaskListMarker(_)), _)
+                | (
+                    Some(Event::Start(Tag::Paragraph)),
+                    Some(Event::TaskListMarker(_))
+                )
+        )
+    }
 }
 
 impl<'a> Writer<'_, 'a> {
@@ -314,7 +303,7 @@ impl<'a> Writer<'_, 'a> {
         }
     }
 
-    fn close_children(&mut self, block_follows: bool) {
+    fn close_children(&mut self, block_follows: bool, in_place: bool) {
         if self.settings.gfm {
             return;
         }
@@ -328,7 +317,14 @@ impl<'a> Writer<'_, 'a> {
             self.out.push('\n');
         }
         if children.first_element && !self.out[children.start..].starts_with('\n') {
-            self.out.insert(children.start, '\n');
+            if in_place {
+                self.out.insert(children.start, '\n');
+            } else {
+                self.additions.push(Addition {
+                    at: children.start,
+                    text: "\n",
+                });
+            }
         }
     }
 
@@ -371,7 +367,7 @@ impl<'a> Writer<'_, 'a> {
             let _ = writeln!(self.out, "</h{level}>");
             return;
         }
-        self.close_children(false);
+        self.close_children(false, true);
         let content = self.out.split_off(heading.start);
         if content.is_empty() {
             let _ = writeln!(self.out, "<h{level}></h{level}>");
@@ -512,20 +508,18 @@ impl<'a> Writer<'_, 'a> {
     }
 
     fn cite(&mut self, label: &str) {
-        let Some(&note) = self.note_places.get(label) else {
-            self.text(&format!("[^{label}]"));
-            return;
-        };
         self.child(true);
+        let label = label.to_lowercase();
         let cited = &mut self.cited;
-        let place = *self.cited_places.entry(note).or_insert_with(|| {
-            cited.push((note, 0));
+        let place = *self.cited_places.entry(label.clone()).or_insert_with(|| {
+            cited.push(Cited { label, count: 0 });
             cited.len() - 1
         });
-        self.cited[place].1 += 1;
-        let again = self.cited[place].1;
-        let target = self.note_name(label, false, 1);
-        let own = self.note_name(label, true, again);
+        self.cited[place].count += 1;
+        let again = self.cited[place].count;
+        let label = self.cited[place].label.clone();
+        let target = self.note_name(&label, false, 1);
+        let own = self.note_name(&label, true, again);
         let (prefix, described) = if self.settings.gfm {
             ("user-content-", " aria-describedby=\"footnote-label\"")
         } else {
@@ -539,11 +533,39 @@ impl<'a> Writer<'_, 'a> {
         );
     }
 
+    fn back_links(&self, place: usize) -> String {
+        let Cited { label, count } = &self.cited[place];
+        let (prefix, class) = if self.settings.gfm {
+            ("user-content-", " class=\"data-footnote-backref\"")
+        } else {
+            ("", "")
+        };
+        let number = place + 1;
+        let mut back = String::new();
+        for again in 1..=*count {
+            let target = self.note_name(label, true, again);
+            if again > 1 {
+                let _ = write!(
+                    back,
+                    " <a href=\"#{prefix}{target}\" data-footnote-backref=\"\" \
+                     aria-label=\"Back to reference {number}-{again}\"{class}>↩<sup>{again}</sup></a>"
+                );
+            } else {
+                let _ = write!(
+                    back,
+                    "<a href=\"#{prefix}{target}\" data-footnote-backref=\"\" \
+                     aria-label=\"Back to reference {number}\"{class}>↩</a>"
+                );
+            }
+        }
+        back
+    }
+
     fn write_notes(&mut self) {
         let mut place = 0;
-        while let Some(&(note, _)) = self.cited.get(place) {
-            let notes = self.notes;
-            let Note { label, events } = &notes[note];
+        while let Some(cited) = self.cited.get(place) {
+            let events = self.notes.remove(&cited.label).unwrap_or_default();
+            let own = self.note_name(&cited.label, false, 1);
             if place == 0 {
                 self.line();
                 let directed = self.directed();
@@ -558,33 +580,9 @@ impl<'a> Writer<'_, 'a> {
                     self.out.push_str("<section data-footnotes=\"\">\n<ol>\n");
                 }
             }
-            let own = self.note_name(label, false, 1);
             let _ = writeln!(self.out, "<li id=\"user-content-{own}\">");
-            self.events(events);
-            let count = self.cited[place].1;
-            let (prefix, class) = if self.settings.gfm {
-                ("user-content-", " class=\"data-footnote-backref\"")
-            } else {
-                ("", "")
-            };
-            let mut back = String::new();
-            for again in 1..=count {
-                let target = self.note_name(label, true, again);
-                let number = place + 1;
-                if again > 1 {
-                    let _ = write!(
-                        back,
-                        " <a href=\"#{prefix}{target}\" data-footnote-backref=\"\" \
-                         aria-label=\"Back to reference {number}-{again}\"{class}>↩<sup>{again}</sup></a>"
-                    );
-                } else {
-                    let _ = write!(
-                        back,
-                        "<a href=\"#{prefix}{target}\" data-footnote-backref=\"\" \
-                         aria-label=\"Back to reference {number}\"{class}>↩</a>"
-                    );
-                }
-            }
+            self.events(events.into_iter());
+            let back = self.back_links(place);
             if self.out.ends_with("</p>\n") {
                 let at = self.out.len() - "</p>\n".len();
                 self.out.insert_str(at, &format!(" {back}"));
@@ -599,6 +597,21 @@ impl<'a> Writer<'_, 'a> {
         if place > 0 {
             self.out.push_str("</ol>\n</section>\n");
         }
+    }
+
+    fn keep_note<I: Iterator<Item = Event<'a>>>(&mut self, label: &str, events: &mut Ahead<'a, I>) {
+        let mut note = Vec::new();
+        let mut depth = 0usize;
+        while let Some(event) = events.take() {
+            match &event {
+                Event::Start(_) => depth += 1,
+                Event::End(_) if depth == 0 => break,
+                Event::End(_) => depth -= 1,
+                _ => {}
+            }
+            note.push(event);
+        }
+        self.notes.entry(label.to_lowercase()).or_insert(note);
     }
 
     fn start_alert(&mut self, kind: BlockQuoteKind, empty: bool) {
@@ -634,7 +647,7 @@ impl<'a> Writer<'_, 'a> {
         self.join_next = true;
     }
 
-    fn start(&mut self, tag: &Tag<'a>, rest: &[Event<'a>]) {
+    fn start(&mut self, tag: &Tag<'a>, next: [Option<&Event<'a>>; 2], task: bool) {
         match tag {
             Tag::Paragraph => {
                 self.block_in_item();
@@ -662,7 +675,7 @@ impl<'a> Writer<'_, 'a> {
                 self.block_in_item();
                 self.line();
                 if let Some(kind) = kind {
-                    let empty = matches!(rest.first(), Some(Event::End(TagEnd::BlockQuote(_))));
+                    let empty = matches!(next[0], Some(Event::End(TagEnd::BlockQuote(_))));
                     self.start_alert(*kind, empty);
                 } else {
                     self.plain_alerts.push(true);
@@ -676,7 +689,10 @@ impl<'a> Writer<'_, 'a> {
             Tag::HtmlBlock => {
                 self.block_in_item();
                 self.line();
-                if let [Event::Html(source), Event::End(TagEnd::HtmlBlock), ..] = rest
+                if let [
+                    Some(Event::Html(source)),
+                    Some(Event::End(TagEnd::HtmlBlock)),
+                ] = next
                     && html::lone_image(source)
                 {
                     let directed = self.directed();
@@ -687,7 +703,10 @@ impl<'a> Writer<'_, 'a> {
             Tag::List(first) => self.start_list(*first),
             Tag::Item => {
                 self.line();
-                if self.lists.last() == Some(&true) && starts_with_task(rest) {
+                if task {
+                    if let Some(list) = self.lists.last_mut() {
+                        list.tasks = true;
+                    }
                     self.out.push_str("<li class=\"task-list-item\">");
                 } else {
                     self.out.push_str("<li>");
@@ -722,19 +741,34 @@ impl<'a> Writer<'_, 'a> {
     fn start_list(&mut self, first: Option<u64>) {
         self.block_in_item();
         self.line();
-        let tasks = std::mem::take(&mut self.list_with_tasks);
-        self.lists.push(tasks);
         let name = if first.is_some() { "ol" } else { "ul" };
         let _ = write!(self.out, "<{name}");
         if let Some(first) = first.filter(|first| *first != 1) {
             let _ = write!(self.out, " start=\"{first}\"");
         }
-        if tasks {
-            self.out.push_str(" class=\"contains-task-list\"");
-        } else {
-            self.out.push_str(self.directed());
-        }
+        self.lists.push(List {
+            attributes: self.out.len(),
+            tasks: false,
+        });
         self.out.push_str(">\n");
+    }
+
+    fn end_list(&mut self, ordered: bool) {
+        if let Some(list) = self.lists.pop() {
+            let text = if list.tasks {
+                " class=\"contains-task-list\""
+            } else {
+                self.directed()
+            };
+            if !text.is_empty() {
+                self.additions.push(Addition {
+                    at: list.attributes,
+                    text,
+                });
+            }
+        }
+        self.out
+            .push_str(if ordered { "</ol>\n" } else { "</ul>\n" });
     }
 
     fn start_table(&mut self, tag: &Tag<'a>) {
@@ -819,14 +853,10 @@ impl<'a> Writer<'_, 'a> {
                 }
                 self.line();
             }
-            TagEnd::List(ordered) => {
-                self.lists.pop();
-                self.out
-                    .push_str(if ordered { "</ol>\n" } else { "</ul>\n" });
-            }
+            TagEnd::List(ordered) => self.end_list(ordered),
             TagEnd::Item => {
                 let block_follows = self.out.ends_with('\n');
-                self.close_children(block_follows);
+                self.close_children(block_follows, false);
                 self.out.push_str("</li>\n");
             }
             TagEnd::Table => {
@@ -846,7 +876,7 @@ impl<'a> Writer<'_, 'a> {
             }
             TagEnd::TableRow => self.out.push_str("</tr>\n"),
             TagEnd::TableCell => {
-                self.close_children(false);
+                self.close_children(false, false);
                 self.out.push_str(if self.part == Part::Head {
                     "</th>\n"
                 } else {
@@ -864,20 +894,21 @@ impl<'a> Writer<'_, 'a> {
         }
     }
 
-    fn events(&mut self, events: &[Event<'a>]) {
-        let mut pictures = 0usize;
-        let with_tasks = if self.settings.gfm {
-            task_lists(events)
-        } else {
-            HashSet::new()
+    fn events<I: Iterator<Item = Event<'a>>>(&mut self, events: I) {
+        let mut events = Ahead {
+            events,
+            next: VecDeque::with_capacity(2),
         };
-        for (at, event) in events.iter().enumerate() {
-            let rest = &events[at + 1..];
-            self.list_with_tasks = with_tasks.contains(&at);
-            match event {
+        let mut pictures = 0usize;
+        while let Some(event) = events.take() {
+            let next = [events.next.front(), events.next.get(1)];
+            match &event {
+                Event::Start(Tag::FootnoteDefinition(label)) => {
+                    self.keep_note(label, &mut events);
+                }
                 Event::Start(tag @ Tag::Image { .. }) => {
                     pictures += 1;
-                    self.start(tag, rest);
+                    self.start(tag, next, false);
                 }
                 Event::End(TagEnd::Image) => {
                     pictures = pictures.saturating_sub(1);
@@ -885,39 +916,58 @@ impl<'a> Writer<'_, 'a> {
                         self.end_picture();
                     }
                 }
-                Event::Start(tag) => self.start(tag, rest),
+                Event::Start(tag) => self.start(tag, next, events.starts_with_task()),
                 Event::End(tag) => self.end(*tag),
                 Event::Text(text) => self.text(text),
                 Event::Code(code) => self.inline_code(code),
                 Event::Html(source) | Event::InlineHtml(source) => self.raw_html(source),
                 Event::SoftBreak => self.soft_break(),
-                Event::HardBreak => {
-                    if self.picture.is_none() {
-                        self.child(true);
-                        self.out.push_str("<br>\n");
-                    }
+                Event::HardBreak if self.picture.is_none() => {
+                    self.child(true);
+                    self.out.push_str("<br>\n");
                 }
+                Event::HardBreak => {}
                 Event::Rule => {
                     self.block_in_item();
                     self.line();
                     self.out.push_str("<hr>\n");
                 }
                 Event::FootnoteReference(label) => self.cite(label),
-                Event::TaskListMarker(done) => {
-                    let (label, checked) = if *done {
-                        ("Completed", " checked=\"\"")
-                    } else {
-                        ("Incomplete", "")
-                    };
-                    let _ = write!(
-                        self.out,
-                        "<input type=\"checkbox\" id=\"\" disabled=\"\" \
-                         class=\"task-list-item-checkbox\" aria-label=\"{label} task\"{checked}> "
-                    );
-                }
+                Event::TaskListMarker(done) => self.task_marker(*done),
                 Event::InlineMath(math) | Event::DisplayMath(math) => self.text(math),
             }
         }
+    }
+
+    fn task_marker(&mut self, done: bool) {
+        let (label, checked) = if done {
+            ("Completed", " checked=\"\"")
+        } else {
+            ("Incomplete", "")
+        };
+        let _ = write!(
+            self.out,
+            "<input type=\"checkbox\" id=\"\" disabled=\"\" \
+             class=\"task-list-item-checkbox\" aria-label=\"{label} task\"{checked}> "
+        );
+    }
+
+    /// The output with every addition at its place.
+    fn finished(mut self) -> String {
+        if self.additions.is_empty() {
+            return self.out;
+        }
+        self.additions.sort_by_key(|addition| addition.at);
+        let more: usize = self.additions.iter().map(|a| a.text.len()).sum();
+        let mut out = String::with_capacity(self.out.len() + more);
+        let mut written = 0;
+        for addition in &self.additions {
+            out.push_str(&self.out[written..addition.at]);
+            out.push_str(addition.text);
+            written = addition.at;
+        }
+        out.push_str(&self.out[written..]);
+        out
     }
 
     fn inline_code(&mut self, code: &str) {
@@ -978,7 +1028,10 @@ pub(crate) fn render(text: &str, settings: &Settings<'_>) -> String {
     if settings.gfm {
         options |= Options::ENABLE_TASKLISTS | Options::ENABLE_GFM;
     }
-    let (main, (notes, note_places)) = notes_of(merged(Parser::new_ext(text, options)));
+    let events = Merged {
+        events: Parser::new_ext(text, options),
+        held: None,
+    };
     let mut writer = Writer {
         settings,
         out: String::with_capacity(text.len() + text.len() / 2),
@@ -995,25 +1048,24 @@ pub(crate) fn render(text: &str, settings: &Settings<'_>) -> String {
         part: Part::Outside,
         code: None,
         lists: Vec::new(),
+        additions: Vec::new(),
         plain_alerts: Vec::new(),
         join_next: false,
         framed: false,
-        list_with_tasks: false,
         marks: Vec::new(),
-        notes: &notes,
-        note_places: &note_places,
+        notes: HashMap::new(),
         cited: Vec::new(),
         cited_places: HashMap::new(),
         run: run_of(text),
     };
-    writer.events(&main);
+    writer.events(events);
     if writer.raw.mark() > 0 {
         writer.line();
         writer.raw.close_to(&mut writer.out, 0);
         writer.out.push('\n');
     }
     writer.write_notes();
-    let mut out = writer.out;
+    let mut out = writer.finished();
     if settings.gfm {
         let kept = out.trim_end_matches('\n').len();
         out.truncate(kept);

@@ -245,6 +245,22 @@ fn footnotes_are_numbered_by_their_first_reference() {
 }
 
 #[test]
+fn a_footnote_label_matches_in_any_case() {
+    // Given references `NOTE` and `Note` to the note `note`, whose live answer of 2026-12-01
+    // is below
+    let text = "Case [^NOTE] and [^Note].\n\n[^note]: The text.";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then both are references to the one note, under its name in lower case
+    assert_eq!(
+        html,
+        "<p>Case <sup><a href=\"#fn-note\" id=\"user-content-fnref-note\" data-footnote-ref=\"\">1</a></sup> and <sup><a href=\"#fn-note\" id=\"user-content-fnref-note-2\" data-footnote-ref=\"\">1</a></sup>.</p>\n<section data-footnotes=\"\">\n<ol>\n<li id=\"user-content-fn-note\">\n<p>The text. <a href=\"#fnref-note\" data-footnote-backref=\"\" aria-label=\"Back to reference 1\">↩</a> <a href=\"#fnref-note-2\" data-footnote-backref=\"\" aria-label=\"Back to reference 1-2\">↩<sup>2</sup></a></p>\n</li>\n</ol>\n</section>\n"
+    );
+}
+
+#[test]
 fn links_keep_only_the_schemes_that_github_keeps() {
     // Given live samples of links: to GitHub, relative, to an anchor, to a mail address, with
     // a script, FTP, IRC and data scheme, with characters to escape and with a title
