@@ -11,6 +11,7 @@ use crate::tree::check_tree_depth;
 
 const SHARDS: usize = 16;
 const MAX_PEEL: usize = 16;
+pub(crate) const MAX_ROOTS: usize = 64;
 
 #[derive(Clone)]
 struct StoredObject {
@@ -167,21 +168,29 @@ impl Odb {
     }
 
     fn commit_roots(&self, id: ObjectId, parents: &[ObjectId]) -> Option<Arc<[ObjectId]>> {
-        let mut parents = parents.iter().map(|p| self.roots(*p));
-        let Some(first) = parents.next() else {
+        let Some((first, rest)) = parents.split_first() else {
             return Some(Arc::from([id]));
         };
-        let mut roots = first?;
-        for other in parents {
-            let other = other?;
-            if other.iter().any(|root| roots.binary_search(root).is_err()) {
-                let mut union: Vec<ObjectId> = roots.iter().chain(other.iter()).copied().collect();
-                union.sort_unstable();
-                union.dedup();
-                roots = union.into();
+        let first = self.roots(*first)?;
+        let rest = rest
+            .iter()
+            .map(|p| self.roots(*p))
+            .collect::<Option<Vec<_>>>()?;
+        let mut union: BTreeSet<ObjectId> = first.iter().copied().collect();
+        let mut added = false;
+        for root in rest.iter().flat_map(|roots| roots.iter()) {
+            if union.insert(*root) {
+                added = true;
+                if union.len() > MAX_ROOTS {
+                    return None;
+                }
             }
         }
-        Some(roots)
+        Some(if added {
+            union.into_iter().collect()
+        } else {
+            first
+        })
     }
 
     fn tree_depth(&self, id: ObjectId) -> Result<usize, GitError> {

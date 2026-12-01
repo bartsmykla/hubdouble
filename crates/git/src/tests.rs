@@ -1103,7 +1103,8 @@ fn the_newest_exclusive_commits_are_the_first_of_the_whole_walk() {
 #[test]
 fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_target() {
     // Given divergent branches, two orphan commits with no parent, a merge of the first orphan
-    // and feature, and a merge of the two orphans
+    // and feature, a merge of the two orphans, and a commit after a merge of feature with more
+    // orphans than the roots that a commit keeps
     let fx = fixture();
     let (base, main, feature) = divergent(&fx);
     let one = fx.commit_object(REPO, feature).parents[0];
@@ -1127,6 +1128,12 @@ fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_targ
     let other = write(vec![], "other orphan\n");
     let joined = write(vec![orphan, feature], "join\n");
     let orphans = write(vec![other, orphan], "join the orphans\n");
+    let mut crowd: Vec<ObjectId> = (0..crate::odb::MAX_ROOTS)
+        .map(|n| write(vec![], &format!("crowd {n}\n")))
+        .collect();
+    let member = crowd[0];
+    crowd.push(feature);
+    let after = write(vec![write(crowd, "join the crowd\n")], "after the crowd\n");
     // When
     let (shared, reached) = fx
         .store
@@ -1145,6 +1152,9 @@ fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_targ
                     shares(orphans, main)?,
                     shares(orphans, joined)?,
                     shares(other, joined)?,
+                    shares(after, main)?,
+                    shares(member, after)?,
+                    shares(after, orphan)?,
                 ],
                 [
                     reaches(feature, &[main, one])?,
@@ -1158,7 +1168,12 @@ fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_targ
         .unwrap();
     // Then two commits share history when git merge-base finds a common ancestor, and a walk
     // reaches a target when one is in the history, as git merge-base --is-ancestor answers
-    assert_eq!(shared, [true, false, true, true, false, true, false]);
+    assert_eq!(
+        shared,
+        [
+            true, false, true, true, false, true, false, true, true, false
+        ]
+    );
     assert_eq!(reached, [true, false, true, true, false]);
 }
 

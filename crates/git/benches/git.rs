@@ -175,7 +175,29 @@ fn bench(c: &mut Criterion) {
             });
         },
     );
-    let merged = merge_second_root(&store, &git, base, main);
+    roots(c, (&store, &git), base, (main, topic));
+}
+
+fn roots(
+    c: &mut Criterion,
+    (store, git): (&Store, &Git),
+    base: ObjectId,
+    (main, topic): (ObjectId, ObjectId),
+) {
+    let tree = match store
+        .view(|tx| Ok(git.object(tx, REPO, main)?))
+        .unwrap()
+        .data
+    {
+        ObjectData::Commit(commit) => commit.tree,
+        _ => panic!("{main} is not a commit"),
+    };
+    let root = |message: String| write(store, git, &commit_of(tree, Vec::new(), message));
+    let second = (0..u32::MAX)
+        .map(|n| root(format!("root {n}\n")))
+        .find(|id| *id < base)
+        .unwrap();
+    let merged = write(store, git, &commit_of(tree, vec![main, second], "merge\n"));
     c.bench_function(
         "git_shares_history_of_a_branch_and_a_base_that_merged_a_smaller_second_root_over_5000_commits",
         |b| {
@@ -186,41 +208,28 @@ fn bench(c: &mut Criterion) {
             });
         },
     );
+    let orphans = (0..2000).map(|n| root(format!("orphan {n}\n"))).collect();
+    let octopus = commit_of(tree, orphans, "octopus\n");
+    c.bench_function("git_write_a_merge_of_2000_root_commits", |b| {
+        b.iter(|| write(store, git, black_box(&octopus)));
+    });
 }
 
-fn merge_second_root(store: &Store, git: &Git, root: ObjectId, main: ObjectId) -> ObjectId {
-    let tree = match store
-        .view(|tx| Ok(git.object(tx, REPO, main)?))
+fn commit_of(tree: ObjectId, parents: Vec<ObjectId>, message: impl Into<String>) -> Commit {
+    Commit {
+        tree,
+        parents,
+        author: Signature::seed(),
+        committer: Signature::seed(),
+        message: message.into(),
+        gpg_signature: None,
+    }
+}
+
+fn write(store: &Store, git: &Git, commit: &Commit) -> ObjectId {
+    store
+        .update(|tx| Ok(git.write_commit(tx, REPO, commit)?))
         .unwrap()
-        .data
-    {
-        ObjectData::Commit(commit) => commit.tree,
-        _ => panic!("{main} is not a commit"),
-    };
-    let me = Signature::seed();
-    let write = |parents: Vec<ObjectId>, message: String| {
-        store
-            .update(|tx| {
-                Ok(git.write_commit(
-                    tx,
-                    REPO,
-                    &Commit {
-                        tree,
-                        parents,
-                        author: me.clone(),
-                        committer: me.clone(),
-                        message,
-                        gpg_signature: None,
-                    },
-                )?)
-            })
-            .unwrap()
-    };
-    let second = (0..u32::MAX)
-        .map(|n| write(Vec::new(), format!("root {n}\n")))
-        .find(|id| *id < root)
-        .unwrap();
-    write(vec![main, second], "merge\n".to_owned())
 }
 
 fn branches(c: &mut Criterion, store: &Store, git: &Git, base: ObjectId) -> (ObjectId, ObjectId) {
