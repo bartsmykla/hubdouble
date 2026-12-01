@@ -562,6 +562,10 @@ fn broken_and_hostile_markup_renders_in_every_mode() {
     }
     texts.push(format!("{}x", "- ".repeat(size / 2 - 1)));
     texts.push(format!("{}[ ] x", "- ".repeat(size / 2 - 4)));
+    for unit in ["<a ", "<a =", "<a x=\"y\" ", "<a x='", "<a>", "</a "] {
+        texts.push(format!("<div {}", unit.repeat(size / unit.len() - 2)));
+        texts.push(format!("<div {}>", unit.repeat(size / unit.len() - 2)));
+    }
     texts.push(format!("http://a.b/{}", ")".repeat(size - 16)));
     texts.push(format!("{}@b.co", "a".repeat(size - 16)));
     texts.push(format!("{}\n\n{}", "[^1]".repeat(40_000), "[^1]: n"));

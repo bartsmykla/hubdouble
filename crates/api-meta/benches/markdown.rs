@@ -44,12 +44,16 @@ fn bench(c: &mut Criterion) {
         .unwrap_or_else(|| panic!("{path}"));
     let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
 
-    for (name, mode, sections) in [
-        ("a_file_of_20_sections", "markdown", 20),
-        ("a_comment_of_20_sections", "gfm", 20),
-        ("a_comment_of_one_section", "gfm", 1),
+    let unfinished = format!("<div {}", "<a ".repeat(130_000));
+    let mentions = "@octocat acme/public#1 ".repeat(17_000);
+    for (name, mode, text) in [
+        ("a_file_of_20_sections", "markdown", SECTION.repeat(20)),
+        ("a_comment_of_20_sections", "gfm", SECTION.repeat(20)),
+        ("a_comment_of_one_section", "gfm", SECTION.to_owned()),
+        ("390_kib_of_unfinished_tags", "markdown", unfinished),
+        ("390_kib_of_mentions_and_references", "gfm", mentions),
     ] {
-        let request = serde_json::json!({"text": SECTION.repeat(sections), "mode": mode});
+        let request = serde_json::json!({"text": text, "mode": mode});
         let body = Bytes::from(request.to_string());
         c.bench_function(&format!("render_{name}"), |b| {
             b.iter(|| {

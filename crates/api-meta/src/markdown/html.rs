@@ -151,7 +151,6 @@ const ATTRIBUTES: [&str; 68] = [
     "longdesc",
 ];
 const DIRECTED: [&str; 10] = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol"];
-const MAX_TAG_BYTES: usize = 4096;
 const SCHEMES: [&str; 4] = ["http", "https", "mailto", "xmpp"];
 
 /// Appends `text` with `&`, `<` and `>` escaped, as GitHub writes text.
@@ -311,7 +310,7 @@ fn unescaped(value: &str) -> Cow<'_, str> {
 /// Whether `source` is one `<img>` tag and nothing else, which GitHub puts in a paragraph.
 pub(crate) fn lone_image(source: &str) -> bool {
     let source = source.trim();
-    tag(source).is_some_and(|(tag, length)| tag.name == "img" && length == source.len())
+    matches!(tag(source), Read::Tag(tag, length) if tag.name == "img" && length == source.len())
 }
 
 /// What the raw HTML of one document has left open.
@@ -370,44 +369,75 @@ struct Tag<'a> {
     source: &'a str,
 }
 
-fn tag(source: &str) -> Option<(Tag<'_>, usize)> {
-    let mut limit = source.len().min(MAX_TAG_BYTES);
-    while !source.is_char_boundary(limit) {
-        limit -= 1;
+/// The place of the `>` that ends the tag whose attributes start `rest`, as an HTML tokenizer
+/// finds it: the first one outside a quoted attribute value.
+fn tag_end(rest: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut assigned = false;
+    for (at, byte) in rest.bytes().enumerate() {
+        match (quote, byte) {
+            (Some(open), _) if byte == open => quote = None,
+            (None, b'>') => return Some(at),
+            (None, b'"' | b'\'') if assigned => quote = Some(byte),
+            _ => {}
+        }
+        if quote.is_none() && !byte.is_ascii_whitespace() {
+            assigned = byte == b'=';
+        }
     }
-    let source = &source[..limit];
-    let rest = source.strip_prefix('<')?;
+    None
+}
+
+enum Read<'a> {
+    /// A whole tag and its length.
+    Tag(Tag<'a>, usize),
+    /// A `<` that starts no tag.
+    Text,
+    /// A tag that the source never ends.
+    Unfinished,
+}
+
+fn tag(source: &str) -> Read<'_> {
+    let Some(rest) = source.strip_prefix('<') else {
+        return Read::Text;
+    };
     let (closing, rest) = rest.strip_prefix('/').map_or((false, rest), |r| (true, r));
     let name_end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
         .unwrap_or(rest.len());
     if name_end == 0 || !rest.as_bytes()[0].is_ascii_alphabetic() {
-        return None;
+        return Read::Text;
     }
+    let Some(end) = tag_end(&rest[name_end..]).map(|end| end + name_end) else {
+        return Read::Unfinished;
+    };
     let name = rest[..name_end].to_ascii_lowercase();
+    let inside = &rest[..end];
+    let bytes = inside.as_bytes();
     let mut at = name_end;
     let mut attributes = Vec::new();
-    let bytes = rest.as_bytes();
     loop {
-        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) || bytes.get(at) == Some(&b'/') {
-            at += 1;
-        }
-        match bytes.get(at) {
-            None => return None,
-            Some(b'>') => break,
-            Some(_) => {}
-        }
-        let start = at;
         while bytes
             .get(at)
-            .is_some_and(|b| !b.is_ascii_whitespace() && !matches!(b, b'=' | b'>' | b'/'))
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/')
         {
             at += 1;
         }
-        if at == start {
-            return None;
+        if at >= bytes.len() {
+            break;
         }
-        let key = rest[start..at].to_ascii_lowercase();
+        let start = at;
+        at += 1;
+        while bytes
+            .get(at)
+            .is_some_and(|b| !b.is_ascii_whitespace() && !matches!(b, b'=' | b'/'))
+        {
+            at += 1;
+        }
+        while !inside.is_char_boundary(at) {
+            at += 1;
+        }
+        let key = inside[start..at].to_ascii_lowercase();
         let mut after = at;
         while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
             after += 1;
@@ -420,27 +450,24 @@ fn tag(source: &str) -> Option<(Tag<'_>, usize)> {
         while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
             at += 1;
         }
-        let value = match bytes.get(at) {
-            Some(quote @ (b'"' | b'\'')) => {
-                let end = rest[at + 1..].find(char::from(*quote))? + at + 1;
-                let value = &rest[at + 1..end];
-                at = end + 1;
-                value
-            }
-            Some(_) => {
-                let end = rest[at..]
-                    .find(|c: char| c.is_ascii_whitespace() || c == '>')
-                    .map_or(rest.len(), |e| e + at);
-                let value = &rest[at..end];
-                at = end;
-                value
-            }
-            None => return None,
-        };
+        let quoted = bytes
+            .get(at)
+            .filter(|b| matches!(b, b'"' | b'\''))
+            .and_then(|quote| {
+                let close = inside[at + 1..].find(char::from(*quote))? + at + 1;
+                Some((&inside[at + 1..close], close + 1))
+            });
+        let (value, next) = quoted.unwrap_or_else(|| {
+            let close = inside[at..]
+                .find(|c: char| c.is_ascii_whitespace())
+                .map_or(inside.len(), |e| e + at);
+            (&inside[at..close], close)
+        });
+        at = next;
         attributes.push((key, Some(value)));
     }
-    let length = source.len() - rest.len() + at + 1;
-    Some((
+    let length = source.len() - rest.len() + end + 1;
+    Read::Tag(
         Tag {
             name,
             closing,
@@ -448,7 +475,7 @@ fn tag(source: &str) -> Option<(Tag<'_>, usize)> {
             source: &source[..length],
         },
         length,
-    ))
+    )
 }
 
 fn skipped(source: &str) -> Option<usize> {
@@ -557,10 +584,17 @@ pub(crate) fn sanitize(
             rest = &rest[length..];
             continue;
         }
-        let Some((tag, length)) = tag(rest) else {
-            out.push_str("&lt;");
-            rest = &rest[1..];
-            continue;
+        let (tag, length) = match tag(rest) {
+            Read::Tag(tag, length) => (tag, length),
+            Read::Text => {
+                out.push_str("&lt;");
+                rest = &rest[1..];
+                continue;
+            }
+            Read::Unfinished => {
+                text(out, rest);
+                return;
+            }
         };
         rest = &rest[length..];
         let name = tag.name.as_str();
