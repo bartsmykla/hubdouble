@@ -311,7 +311,7 @@ fn run<'i, T>(items: &'i [T], ends: &[u32], i: usize) -> &'i [T] {
 
 impl Classes {
     fn of(rules: &Rules, paths: &[String], (limit, budget): (usize, usize)) -> Option<Self> {
-        let walk = rules.matcher.walk(&rules.text, paths, budget)?;
+        let walk = rules.matcher.walk(&rules.text, paths, budget).ok()?;
         let mut parts = Partition::new(rules.all.len());
         let (mut records, mut record_ends, mut times, mut list) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -613,7 +613,7 @@ impl Rules {
         let mut parts = vec![paths];
         while let Some(part) = parts.pop() {
             let budget = if part.len() > 1 { budget } else { usize::MAX };
-            if let Some(walk) = self.matcher.walk(&self.text, part, budget) {
+            if let Ok(walk) = self.matcher.walk(&self.text, part, budget) {
                 self.best_lines(&walk, who, &mut valid, &mut lines);
             } else {
                 let (left, right) = part.split_at(part.len() / 2);
@@ -848,15 +848,18 @@ struct Stepper<'m, 'p> {
 }
 
 impl Stepper<'_, '_> {
-    fn room(&self) -> Option<usize> {
-        let held = self.memo.len() * size_of::<((u32, &str), (u32, u32))>()
+    fn held(&self) -> usize {
+        self.memo.len() * size_of::<((u32, &str), (u32, u32))>()
             + self.parts.len() * size_of::<Stepped>()
             + self.known_bytes
             + self.wide.len() * size_of::<((u32, u32), Stepped)>()
             + self.built.bytes
             + self.groups.bytes
-            + self.outside;
-        self.budget.checked_sub(held)
+            + self.outside
+    }
+
+    fn room(&self) -> Option<usize> {
+        self.budget.checked_sub(self.held())
     }
 }
 
@@ -876,6 +879,7 @@ struct Index {
     span_keyed: HashMap<u64, (u32, u32), FixedState>,
     spans: Steps,
     checked: Vec<(u32, u32, u32)>,
+    wide: bool,
 }
 
 impl Index {
@@ -939,6 +943,7 @@ impl Index {
                     .insert(key, (from, narrow(index.spans.len())));
             }
         }
+        index.wide = index.fans.iter().any(|fan| fan.steps.len() >= WIDE);
         index
     }
 
@@ -1172,6 +1177,11 @@ impl Matcher {
         let mut work = 0;
         if let Some(index) = self.index(&at.built.indexes, source) {
             work = index.find((text, self), segment, (&mut at.sig, &mut at.found));
+        }
+        if let Some(index) = self
+            .index(&at.built.indexes, source)
+            .filter(|index| index.wide)
+        {
             at.sig.retain(|&fan| {
                 let wide = index
                     .fans
@@ -1247,7 +1257,12 @@ impl Matcher {
         Some(stepped)
     }
 
-    fn walk(&self, text: &str, paths: &[impl AsRef<str>], budget: usize) -> Option<Walk<'_>> {
+    fn walk(
+        &self,
+        text: &str,
+        paths: &[impl AsRef<str>],
+        budget: usize,
+    ) -> Result<Walk<'_>, usize> {
         let (nodes, children, files) = trie(paths);
         let mut at = Stepper {
             groups: Groups::new(&self.groups),
@@ -1302,7 +1317,12 @@ impl Matcher {
                 };
                 let (mut frame, mut inner) = (Vec::new(), outer);
                 for &source in &sources {
-                    self.step(text, &mut at, source, &segment, &mut parts)?;
+                    if self
+                        .step(text, &mut at, source, &segment, &mut parts)
+                        .is_none()
+                    {
+                        return Err(at.held());
+                    }
                     for stepped in &parts {
                         let hit = if node.file { stepped.file } else { stepped.dir };
                         hits.extend(hit.map(|group| (c, group)));
@@ -1327,12 +1347,14 @@ impl Matcher {
                     *at = inner;
                 }
                 at.outside = spent + (hits.len() + chains.len()) * size_of::<(u32, u32)>();
-                at.room()?;
+                if at.room().is_none() {
+                    return Err(at.held());
+                }
             }
         }
         hits.sort_unstable();
         hits.dedup();
-        Some(Walk {
+        Ok(Walk {
             groups: at.groups,
             parent: nodes.iter().map(|node| node.parent).collect(),
             hit_ends: ends_of(&hits, nodes.len()),
@@ -2818,5 +2840,44 @@ mod tests {
         };
         let who = Writers(&["*"]);
         assert_eq!(classes.groups(&who), last_valid_owners(&text, &paths, &who));
+    }
+
+    #[test]
+    fn a_walk_over_one_directory_stops_once_it_holds_its_room() {
+        // Given 64 rules `?{k}{c}*` that each take the letter c at place k of a name, and 2000
+        // files in one directory whose names each match their own set of 16 rules
+        let text = (0..16)
+            .rev()
+            .flat_map(|k| ['a', 'b', 'c', 'd'].map(|c| (k, c)))
+            .fold(String::new(), |text, (k, c)| {
+                text + &format!("{}{c}* @o{k}{c}\n", "?".repeat(k))
+            });
+        let rules = Rules::of(text.clone());
+        let paths: Vec<String> = (0..2000_u32)
+            .map(|n| {
+                let name: String = (0..16)
+                    .map(|k| char::from(b"abcd"[(n >> (2 * k) & 3) as usize]))
+                    .collect();
+                format!("x/{name}")
+            })
+            .collect();
+
+        // When the walk runs in 32 KiB of room
+        let room = 32 << 10;
+        let walked = rules.matcher.walk(&rules.text, &paths, room);
+
+        // Then it stops while it holds at most a few files more than its room
+        let Err(held) = walked else {
+            panic!("the walk fitted in its room");
+        };
+        assert!(held <= room + 4096, "held {held} bytes");
+
+        // And a read that splits the files gives each file the owners of its last rule
+        let who = Writers(&["*"]);
+        let split: Box<[Box<str>]> = paths.iter().map(|path| path.as_str().into()).collect();
+        assert_eq!(
+            rules.groups(&split, &who, room),
+            last_valid_owners(&text, &paths, &who)
+        );
     }
 }
