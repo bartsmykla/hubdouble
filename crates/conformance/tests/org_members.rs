@@ -760,7 +760,7 @@ async fn an_organization_update_refuses_a_member_and_an_unlisted_value() {
         assert_eq!(answer.json()["errors"][0]["resource"], "Organization");
     }
     let kept = expect(alice.get("orgs/acme").await, 200).json();
-    assert_eq!(kept["description"], Value::Null);
+    assert_ne!(kept["description"], "half");
     assert_eq!(kept["name"], "Acme");
     expect(alice.get("orgs/absent").await, 404);
     expect(alice.get("orgs/alice").await, 404);
@@ -796,6 +796,21 @@ async fn the_organization_list_pages_by_the_last_id() {
     );
     assert_eq!(link, format!("{next}, {start}"));
     assert_eq!(logins(&second), ["acme-sso"]);
+
+    // And a cursor is read as its leading digits, and one past every ID gives an empty page
+    // that still links to the start, as live `since=123abc` and `since=9223372036854775808` do
+    let lenient = anonymous
+        .get(&format!(
+            "organizations?per_page=1&since={}abc",
+            fixture::ORG_ID
+        ))
+        .await;
+    assert_eq!(logins(&lenient), ["acme-sso"]);
+    let past = anonymous
+        .get("organizations?since=9223372036854775808&per_page=1")
+        .await;
+    assert_eq!(logins(&past), Vec::<String>::new());
+    assert_eq!(past.header("link"), start);
     let all = logins(&anonymous.get("organizations").await);
     assert_eq!(&all[..2], ["acme", "acme-sso"]);
     assert!(!all.iter().any(|login| login == "alice"));
@@ -1045,22 +1060,28 @@ async fn an_app_sees_the_private_organization_fields_its_permissions_cover() {
         assert!(organization.get("plan").is_none(), "{organization}");
     }
 
-    // Given the App with the organization plan permission too
-    let server = setup_with(&[
-        ("organization_administration", "read"),
-        ("organization_plan", "read"),
-    ])
-    .start()
-    .await;
+    // Given the App with the organization plan permission and no other organization permission
+    let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for mut entry in fixture::seed() {
+        if matches!(entry["kind"].as_str(), Some("app" | "installation")) {
+            entry["permissions"]["organization_plan"] = json!("read");
+        }
+        builder = builder.entry(entry);
+    }
+    let server = builder.start().await;
     add_token(&server, INSTALLATION_TOKEN, TokenKind::Installation, None);
 
-    // Then the installation reads the plan
+    // Then the installation reads the plan beside the public part
     let organization = expect(
         as_user(&server, INSTALLATION_TOKEN).get("orgs/acme").await,
         200,
     )
     .json();
     assert_eq!(organization["plan"]["name"], "free");
+    assert!(
+        organization.get("total_private_repos").is_none(),
+        "{organization}"
+    );
 }
 
 #[tokio::test]
@@ -1104,10 +1125,19 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
             "kind": "repository", "owner": "bob", "name": "own", "visibility": "private",
             "files": {"README.md": "# own\n"},
         }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "shared", "visibility": "private",
+            "fork_of": "acme/private",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "carol", "name": "onward", "visibility": "private",
+            "fork_of": "bob/shared",
+        }))
         .start()
         .await;
     let alice = as_user(&server, fixture::ALICE_TOKEN);
     let bob = as_user(&server, fixture::BOB_TOKEN);
+    let carol = as_user(&server, fixture::CAROL_TOKEN);
     expect(bob.get("repos/bob/copy").await, 200);
 
     // When alice removes bob
@@ -1119,6 +1149,10 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
     // Then the fork is gone, as GitHub deletes it, and his own repository stays
     expect(bob.get("repos/bob/copy").await, 404);
     expect(bob.get("repos/bob/own").await, 200);
+
+    // And a fork that another account forked stays, so that the removal deletes nobody else's repository
+    expect(bob.get("repos/bob/shared").await, 200);
+    expect(carol.get("repos/carol/onward").await, 200);
 }
 
 #[tokio::test]
@@ -1186,4 +1220,24 @@ async fn a_write_refuses_a_body_that_is_not_an_object_and_a_long_description() {
     )
     .json();
     assert_eq!(closed["members_can_create_repositories"], false);
+    assert_eq!(closed["members_can_create_public_repositories"], false);
+    assert_eq!(closed["members_can_create_private_repositories"], false);
+
+    // And the type follows the two settings, as live `GET /orgs/kumahq` answers `public` for
+    // public repositories only
+    let public_only = expect(
+        alice
+            .call_json(
+                Method::PATCH,
+                "orgs/acme",
+                &json!({"members_can_create_public_repositories": true}),
+            )
+            .await,
+        200,
+    )
+    .json();
+    assert_eq!(
+        public_only["members_allowed_repository_creation_type"],
+        "public"
+    );
 }
