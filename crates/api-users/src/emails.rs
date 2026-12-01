@@ -129,7 +129,7 @@ fn implied(tx: &Tx, account: &Account) -> Option<Address> {
     account
         .email
         .as_ref()
-        .filter(|email| well_formed(email) && implied_holder(tx, email) == Some(account.id))
+        .filter(|email| seeded_form(email) && implied_holder(tx, email) == Some(account.id))
         .map(|email| Address {
             id: 0,
             user_id: account.id,
@@ -258,14 +258,28 @@ fn named(ctx: &Ctx<'_>) -> Result<Vec<String>, ApiError> {
     Ok(texts)
 }
 
-pub(crate) fn well_formed(email: &str) -> bool {
+fn well_formed(email: &str) -> bool {
+    address(email, false)
+}
+
+pub(crate) fn seeded_form(email: &str) -> bool {
+    address(email, true)
+}
+
+fn address(email: &str, seeded: bool) -> bool {
     let Some((local, domain)) = email.rsplit_once('@') else {
         return false;
+    };
+    let a_label = |label: &str| {
+        seeded
+            && label
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("xn--"))
     };
     let label = |label: &str| {
         !label.is_empty()
             && label.len() <= MAX_LABEL
-            && label.as_bytes().get(2..4) != Some(b"--")
+            && (label.as_bytes().get(2..4) != Some(b"--") || a_label(label))
             && !label.starts_with('-')
             && !label.ends_with('-')
             && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -280,7 +294,7 @@ pub(crate) fn well_formed(email: &str) -> bool {
         && local.len() <= MAX_LOCAL
         && domain.len() <= MAX_DOMAIN
         && local.split('.').all(atom)
-        && domain.split('.').count() >= 2
+        && (seeded || domain.split('.').count() >= 2)
         && domain.split('.').all(label)
 }
 
@@ -431,7 +445,7 @@ pub(crate) fn seed(
     s: Seeded,
     now: Timestamp,
 ) -> Result<(), ApiError> {
-    if !well_formed(&s.email) {
+    if !seeded_form(&s.email) {
         return Err(refused("invalid", &s.email));
     }
     adopt(tx, account)?;

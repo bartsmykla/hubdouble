@@ -60,7 +60,7 @@ pub(crate) fn profile_email(tx: &Tx, a: &Account) -> Option<String> {
     match tx.table::<Profiles>().get(a.id) {
         Some(profile) if profile.holds_addresses => profile.email.clone(),
         _ if a.kind != AccountKind::Organization && !a.verified_email => None,
-        _ => a.email.clone().filter(|email| emails::well_formed(email)),
+        _ => a.email.clone().filter(|email| emails::seeded_form(email)),
     }
 }
 

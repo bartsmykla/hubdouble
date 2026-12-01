@@ -1672,6 +1672,46 @@ async fn a_bot_created_with_an_email_holds_it_and_a_malformed_email_is_no_addres
 }
 
 #[tokio::test]
+async fn a_user_created_with_an_internationalized_domain_holds_that_address() {
+    // Given ada is created with an email whose domain is an A-label
+    let server = start().await;
+    let created = server
+        .admin(
+            Method::POST,
+            "user",
+            Some(&json!({"login": "ada", "email": "ada@xn--bcher-kva.de",
+                         "tokens": [{"token": "ghp_ada"}]})),
+        )
+        .await;
+    assert_eq!(created.status.as_u16(), 201, "{:?}", created.body);
+    let ada = GoGithub::new(&server).with_token("ghp_ada");
+
+    // When her profile and addresses are read, and she hides the address
+    let profile = body(
+        &GoGithub::new(&server).get("users/ada").await,
+        200,
+        "profile",
+    );
+    let list = body(&ada.get("user/emails").await, 200, "list");
+    let hidden = ada
+        .call_json(
+            Method::PATCH,
+            "user/email/visibility",
+            &json!({"visibility": "private"}),
+        )
+        .await;
+
+    // Then it is her public primary address, as for any other email
+    assert_eq!(profile["email"], "ada@xn--bcher-kva.de");
+    assert_eq!(
+        list,
+        json!([{"email": "ada@xn--bcher-kva.de", "primary": true, "verified": true,
+                "visibility": "public"}])
+    );
+    assert_eq!(body(&hidden, 200, "hidden")[0]["visibility"], "private");
+}
+
+#[tokio::test]
 async fn a_profile_update_that_changes_nothing_keeps_the_last_modified_time() {
     // Given the Last-Modified time of alice's profile
     let server = start().await;
