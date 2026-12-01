@@ -304,7 +304,7 @@ fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> bool {
         histories: &env.histories,
         unread: None,
         commits: None,
-        found: Vec::new(),
+        found: Default::default(),
         places: Vec::new(),
     };
     q.terms.iter().all(|t| text.has(t))
@@ -871,30 +871,19 @@ struct Text<'a> {
     histories: &'a RefCell<Histories>,
     unread: Option<Sources<'a>>,
     commits: Option<Vec<String>>,
-    found: Vec<bool>,
+    found: [Vec<bool>; 3],
     places: Vec<Vec<usize>>,
 }
 
 impl Text<'_> {
     fn has(&mut self, term: &str) -> bool {
-        let (tx, i, scope, phrases) = (self.tx, self.issue, self.scope, self.phrases);
-        let Some(&id) = phrases.ids.get(term) else {
+        let Some(&id) = self.phrases.ids.get(term) else {
             return false;
         };
-        if self.found.get(id) == Some(&true) || self.in_commits(term) {
-            return true;
-        }
-        if self.found.is_empty() {
-            self.found = vec![false; phrases.list.len()];
-        }
-        let unread = self.unread.get_or_insert_with(|| sources(tx, i, scope));
-        for (field, text) in unread.by_ref() {
-            phrases.find_in(&field_words(field, text), &mut self.found, &mut self.places);
-            if self.found[id] {
-                return true;
-            }
-        }
-        false
+        let holds = |found: &[bool]| found.get(id) == Some(&true);
+        self.found.iter().any(|found| holds(found))
+            || self.in_commits(term)
+            || self.read_until(holds)
     }
 
     fn in_one_field(&mut self, words: &[String]) -> bool {
@@ -906,14 +895,18 @@ impl Text<'_> {
         if ids.len() < words.len() {
             return false;
         }
-        let mut found = [Field::Title, Field::Body, Field::Comments]
-            .map(|field| (field, vec![false; phrases.list.len()]));
-        for (field, text) in sources(self.tx, self.issue, self.scope) {
-            let Some((_, found)) = found.iter_mut().find(|(f, _)| *f == field) else {
-                continue;
-            };
+        let holds = |found: &[bool]| ids.iter().all(|&id| found.get(id) == Some(&true));
+        self.found.iter().any(|found| holds(found)) || self.read_until(holds)
+    }
+
+    fn read_until(&mut self, holds: impl Fn(&[bool]) -> bool) -> bool {
+        let (tx, i, scope, phrases) = (self.tx, self.issue, self.scope, self.phrases);
+        let unread = self.unread.get_or_insert_with(|| sources(tx, i, scope));
+        for (field, text) in unread.by_ref() {
+            let found = &mut self.found[field as usize];
+            found.resize(phrases.list.len(), false);
             phrases.find_in(&field_words(field, text), found, &mut self.places);
-            if ids.iter().all(|&id| found[id]) {
+            if holds(found) {
                 return true;
             }
         }

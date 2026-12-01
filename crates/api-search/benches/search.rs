@@ -315,6 +315,12 @@ fn bench(c: &mut Criterion) {
         "repo:acme/repo zz OR",
         &bodies,
     );
+    graphql_search(
+        c,
+        "search 3 runs of words between NOT words in 1000 Markdown bodies",
+        "repo:acme/repo parser fails NOT zz table cell NOT yy spec test",
+        &bodies,
+    );
     let mut text_match = HeaderMap::new();
     text_match.insert(
         ACCEPT,
