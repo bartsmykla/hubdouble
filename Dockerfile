@@ -56,7 +56,11 @@ RUN --network=none --mount=type=cache,target=/src/target \
     && printf '\n%s\nCodes of conduct (CC-BY-4.0 AND CC-BY-3.0 AND CC-BY-SA-3.0)\n\nUsed by:\n    hubdouble-api-meta\n\n' \
     ================================================================================ \
     >> /licenses/THIRD-PARTY-NOTICES \
-    && cat notices/codes-of-conduct >> /licenses/THIRD-PARTY-NOTICES
+    && cat notices/codes-of-conduct >> /licenses/THIRD-PARTY-NOTICES \
+    && printf '\n%s\nGitHub octocat drawing and sayings (MIT)\n\nUsed by:\n    hubdouble-api-meta\n\n' \
+    ================================================================================ \
+    >> /licenses/THIRD-PARTY-NOTICES \
+    && cat notices/octocat >> /licenses/THIRD-PARTY-NOTICES
 
 FROM scratch
 COPY --from=build /hubdouble /hubdouble
