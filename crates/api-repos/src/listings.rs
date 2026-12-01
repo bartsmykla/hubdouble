@@ -71,10 +71,15 @@ fn number(run: &str) -> Option<&str> {
         .then(|| run.trim_start_matches('0'))
 }
 
+fn early(run: &str) -> bool {
+    run.starts_with(|c: char| c == '-' || c.is_ascii_alphabetic())
+}
+
 /// Orders tag names as versions: runs of digits compare as numbers, the rest as text, so
-/// `v1.9.0` comes before `v1.10.0`. A part that starts with `-` comes before the end of a name
-/// and before any other part in its place, so `v1.10.0-rc1` and `v1.10.0-rc1+b1` come before
-/// `v1.10.0` and `v1.10.0+b1`, which come before `v1.10.0.1`.
+/// `v1.9.0` comes before `v1.10.0`. A part that starts with `-` or with a letter comes before
+/// the end of a name and before any other part in its place, so `v1.10.0-rc1`,
+/// `v1.10.0-rc1+b1` and `v1.10.0rc1` come before `v1.10.0` and `v1.10.0+b1`, which come
+/// before `v1.10.0.1`.
 /// Names that differ only in leading zeros order as text.
 #[must_use]
 pub fn version_order(a: &str, b: &str) -> Ordering {
@@ -83,17 +88,18 @@ pub fn version_order(a: &str, b: &str) -> Ordering {
     loop {
         let order = match (left.next(), right.next()) {
             (None, None) => return a.cmp(b),
-            (None, Some(rest)) if rest.starts_with('-') => Ordering::Greater,
-            (Some(rest), None) if rest.starts_with('-') => Ordering::Less,
+            (None, Some(rest)) if early(rest) => Ordering::Greater,
+            (Some(rest), None) if early(rest) => Ordering::Less,
             (None, Some(_)) => Ordering::Less,
             (Some(_), None) => Ordering::Greater,
             (Some(x), Some(y)) => match (number(x), number(y)) {
                 (Some(x), Some(y)) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
-                _ => match (x.starts_with('-'), y.starts_with('-')) {
+                (None, None) => match (early(x), early(y)) {
                     (true, false) => Ordering::Less,
                     (false, true) => Ordering::Greater,
                     _ => x.cmp(y),
                 },
+                _ => x.cmp(y),
             },
         };
         if order != Ordering::Equal {

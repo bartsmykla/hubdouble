@@ -617,6 +617,37 @@ async fn access_through_a_team_of_the_upstream_org_counts_for_a_fork() {
 }
 
 #[tokio::test]
+async fn a_pre_release_tag_named_without_a_hyphen_comes_after_its_releases() {
+    // Given tags as Go names them: releases, and candidates and a beta without a hyphen
+    let server = start(vec![json!({
+        "kind": "repository", "owner": "alice", "name": "lang", "visibility": "public",
+        "files": {"README.md": "# lang\n"},
+        "tags": [{"name": "go1.20rc3"}, {"name": "go1.20"}, {"name": "go1.19beta1"},
+                 {"name": "go1.20.14"}, {"name": "go1.20rc1"}, {"name": "go1.19rc2"},
+                 {"name": "go1.21rc4"}, {"name": "go1.19"}]
+    })])
+    .await;
+
+    // When
+    let tags = GoGithub::new(&server).get("repos/alice/lang/tags").await;
+
+    // Then the order is the one that live golang/go lists
+    assert_eq!(
+        names(&tags, "name"),
+        [
+            "go1.21rc4",
+            "go1.20.14",
+            "go1.20",
+            "go1.20rc3",
+            "go1.20rc1",
+            "go1.19",
+            "go1.19rc2",
+            "go1.19beta1"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_pre_release_tag_comes_after_its_release_also_with_build_metadata() {
     // Given tags as k3s names them: a release and release candidates, each with build metadata
     let server = start(vec![json!({

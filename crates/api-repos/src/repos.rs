@@ -308,16 +308,14 @@ fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     .ok_or_else(ApiError::not_found)?;
     let kind = ctx.query().get("type").unwrap_or("owner");
     let table = tx.table::<Repos>();
-    let collaborates = |r: &Repo| r.collaborators.iter().any(|c| c.user_id == account.id);
+    let shared = || {
+        table
+            .collaborating(account.id)
+            .filter(|r| r.owner_id != account.id)
+    };
     let mut repos: Vec<&Arc<Repo>> = match kind {
-        "all" => table
-            .iter()
-            .filter(|r| r.owner_id == account.id || collaborates(r))
-            .collect(),
-        "member" => table
-            .iter()
-            .filter(|r| r.owner_id != account.id && collaborates(r))
-            .collect(),
+        "all" => table.children(account.id).chain(shared()).collect(),
+        "member" => shared().collect(),
         _ => table.children(account.id).collect(),
     };
     repos.retain(|r| !r.is_private());
@@ -416,9 +414,28 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .get("affiliation")
         .unwrap_or("owner,collaborator,organization_member");
     let mut blocked: Vec<i64> = Vec::new();
-    let mut repos: Vec<&Arc<Repo>> = tx
-        .table::<Repos>()
-        .iter()
+    let table = tx.table::<Repos>();
+    let direct = match kind {
+        Some(kind) => matches!(kind, "owner" | "member"),
+        None => !affiliations
+            .split(',')
+            .any(|a| a.trim() == "organization_member"),
+    };
+    let mut reached: Vec<&Arc<Repo>> = if direct {
+        table
+            .children(user.id)
+            .chain(
+                table
+                    .collaborating(user.id)
+                    .filter(|r| r.owner_id != user.id),
+            )
+            .collect()
+    } else {
+        table.iter().collect()
+    };
+    reached.sort_unstable_by_key(|r| r.id);
+    let mut repos: Vec<&Arc<Repo>> = reached
+        .into_iter()
         .filter(|r| repo_role(tx, user.id, r).is_some() && can_see(tx, actor, r))
         .filter(|r| app_covers(tx, actor, r))
         .filter(|r| match visibility {
