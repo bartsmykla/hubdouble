@@ -13,10 +13,15 @@ use crate::shared::who;
 
 const UNASSIGNABLE: &str = "User cannot be assigned to this issue.";
 
-/// The ID of the account `login` when it has a role in the repository, which lets it be
-/// assigned.
+const MOST_ASSIGNEES: usize = 10;
+
+/// The ID of the account `login` when it is no organization and has a role in the
+/// repository, which lets it be assigned.
 pub(crate) fn assignable(tx: &Tx, repo: &Repo, login: &str) -> Option<i64> {
-    let account = tx.table::<Accounts>().by_login(login)?;
+    let account = tx
+        .table::<Accounts>()
+        .by_login(login)
+        .filter(|a| a.kind != AccountKind::Organization)?;
     repo_role(tx, account.id, repo).map(|_| account.id)
 }
 
@@ -108,6 +113,9 @@ fn change(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
         }
     }
     named.retain(|id| old.assignee_ids.contains(id) != add);
+    if add {
+        named.truncate(MOST_ASSIGNEES.saturating_sub(old.assignee_ids.len()));
+    }
     if named.is_empty() {
         return view_reply(tx, &urls, &repo, &old);
     }
