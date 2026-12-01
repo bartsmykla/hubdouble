@@ -1,3 +1,4 @@
+mod assignees;
 mod comments;
 mod cursor;
 mod events;
@@ -48,6 +49,15 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("issues/set-labels", WRITE, issue_labels::set);
     rest.handle("issues/remove-label", WRITE, issue_labels::remove);
     rest.handle("issues/remove-all-labels", WRITE, issue_labels::remove_all);
+    rest.handle("issues/list-assignees", READ, assignees::list);
+    rest.handle("issues/check-user-can-be-assigned", READ, assignees::check);
+    rest.handle(
+        "issues/check-user-can-be-assigned-to-issue",
+        READ,
+        assignees::check_on_issue,
+    );
+    rest.handle("issues/add-assignees", WRITE, assignees::add);
+    rest.handle("issues/remove-assignees", WRITE, assignees::remove);
     rest.handle("issues/list-comments", READ, comments::list);
     rest.handle(
         "issues/list-comments-for-repo",

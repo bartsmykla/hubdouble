@@ -107,11 +107,7 @@ fn set_lock(ctx: &mut Ctx<'_>, reason: Option<String>, locked: bool) -> Result<R
 fn assignee_ids(tx: &Tx, repo: &Repo, logins: &[String]) -> Result<Vec<i64>, ApiError> {
     let mut ids = Vec::with_capacity(logins.len());
     for login in logins {
-        let id = tx
-            .table::<Accounts>()
-            .by_login(login)
-            .filter(|a| hubdouble_auth::repo_role(tx, a.id, repo).is_some())
-            .map(|a| a.id)
+        let id = crate::assignees::assignable(tx, repo, login)
             .ok_or_else(|| invalid("Issue", "assignees", "invalid"))?;
         if !ids.contains(&id) {
             ids.push(id);
@@ -224,7 +220,7 @@ impl<'a> Change<'a> {
         Ok(())
     }
 
-    fn assignees(
+    pub(crate) fn assignees(
         &mut self,
         tx: &mut TxMut<'_>,
         issue: &Issue,
@@ -253,7 +249,7 @@ impl<'a> Change<'a> {
     }
 }
 
-fn view_reply(
+pub(crate) fn view_reply(
     tx: &Tx,
     ctx_urls: &hubdouble_render::Urls,
     repo: &Repo,
