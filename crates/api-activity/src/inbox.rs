@@ -111,6 +111,7 @@ pub(crate) fn mentions(text: &str) -> Vec<&str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum How {
     Own,
+    Silent,
     Named,
     Standing,
 }
@@ -158,6 +159,7 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
     let mut causes = Vec::new();
     let mut latest = None;
     let mut only = None;
+    let mut own_how = How::Own;
     let mut assignees: Vec<i64> = issue.assignee_ids.clone();
     let own = match (event.kind, action) {
         ("IssuesEvent", "opened") => {
@@ -187,7 +189,11 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
             Some(COMMENT)
         }
         ("PullRequestReviewEvent", "created") => {
-            mentioned(tx, payload["review"]["body"].as_str(), by, &mut causes);
+            let body = payload["review"]["body"].as_str();
+            mentioned(tx, body, by, &mut causes);
+            if body.is_none_or(|text| text.trim().is_empty()) {
+                own_how = How::Silent;
+            }
             Some(COMMENT)
         }
         ("PullRequestReviewCommentEvent", "created") => {
@@ -208,7 +214,7 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
         );
     }
     standing.append(&mut causes);
-    standing.extend(own.map(|reason| (event.actor_id, reason, How::Own)));
+    standing.extend(own.map(|reason| (event.actor_id, reason, own_how)));
     let causes = standing;
     let title = subject["title"].as_str().unwrap_or(&issue.title).to_owned();
     Some(Activity {
@@ -228,7 +234,8 @@ fn sees(tx: &Tx, user_id: i64, repo: &Repo, event: &ActivityEvent) -> bool {
 }
 
 fn followed(thread: &Thread, reason: &'static str, how: How, at: Timestamp) -> Option<Following> {
-    let wakes = reason == MENTION || reason == COMMENT;
+    let wakes = how != How::Silent && (reason == MENTION || reason == COMMENT);
+    let own = matches!(how, How::Own | How::Silent);
     match thread.following {
         None if thread.muted && !wakes => None,
         None => Some(Following {
@@ -239,7 +246,7 @@ fn followed(thread: &Thread, reason: &'static str, how: How, at: Timestamp) -> O
         Some(_) if how == How::Standing => None,
         Some(held) if held.ignored && !wakes => None,
         Some(held) => Some(Following {
-            reason: if how == How::Own && reason != STATE_CHANGE {
+            reason: if own && reason != STATE_CHANGE {
                 held.reason
             } else {
                 reason
@@ -455,6 +462,11 @@ mod tests {
             assert_eq!(followed(thread, ASSIGN, How::Named, later), None);
             assert_eq!(followed(thread, STATE_CHANGE, How::Own, later), None);
             assert_eq!(followed(thread, AUTHOR, How::Standing, later), None);
+        }
+
+        // And a review without a body leaves both as they are, as it is no comment
+        for thread in [&ignored, &left] {
+            assert_eq!(followed(thread, COMMENT, How::Silent, later), None);
         }
 
         // And a mention or an own comment wakes them

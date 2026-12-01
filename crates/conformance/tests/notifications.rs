@@ -1385,3 +1385,72 @@ async fn an_event_of_a_private_repository_stays_private_after_the_repository_is_
         ["Internal incident"]
     );
 }
+
+#[tokio::test]
+async fn a_review_notifies_the_author_and_a_bare_approval_keeps_an_ignored_thread_quiet() {
+    // Given alice's seeded pull request in a repository that bob can write to
+    let server = start_with(vec![
+        json!({"kind": "repository", "owner": "acme", "name": "tools", "visibility": "public",
+               "files": {"README.md": "# tools\n"},
+               "commits": [{"branch": "feature", "message": "add the feature",
+                            "files": {"src/feature.txt": "feature\n"}}],
+               "collaborators": [{"login": "bob", "permission": "write"}]}),
+        json!({"kind": "pull_request", "repository": "acme/tools", "user": "alice",
+               "title": "Add the feature", "head": "feature", "base": "main"}),
+    ])
+    .await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    let carol = as_user(&server, fixture::CAROL_TOKEN);
+    let reviews = "repos/acme/tools/pulls/1/reviews";
+
+    // When bob submits a review with a body that mentions carol and with a comment on a line
+    let review = ok(
+        &bob.post(
+            reviews,
+            &json!({"event": "COMMENT", "body": "cc @carol",
+                    "comments": [{"path": "src/feature.txt", "line": 1, "body": "A nit"}]}),
+        )
+        .await,
+        "review",
+    );
+    assert_eq!(review["state"], "COMMENTED");
+
+    // Then alice is notified as the author, with the review comment as the latest, and carol
+    // for the mention
+    let hers = list(&alice, "notifications").await;
+    assert_eq!(hers[0]["reason"], "author");
+    assert_eq!(hers[0]["subject"]["type"], "PullRequest");
+    let latest = hers[0]["subject"]["latest_comment_url"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        latest.contains("/repos/acme/tools/pulls/comments/"),
+        "{latest}"
+    );
+    assert_eq!(list(&carol, "notifications").await[0]["reason"], "mention");
+
+    // When bob ignores his thread, approves without a body, and alice comments
+    comment(&alice, "acme/tools", 1, "Thanks").await;
+    let his = list(&bob, "notifications").await;
+    assert_eq!(his[0]["reason"], "comment");
+    let thread = thread_path(&his[0]);
+    ok(
+        &bob.call_json(
+            Method::PUT,
+            &format!("{thread}/subscription"),
+            &json!({"ignored": true}),
+        )
+        .await,
+        "ignore",
+    );
+    assert_eq!(status(&bob, Method::PATCH, &thread).await, 205);
+    ok(
+        &bob.post(reviews, &json!({"event": "APPROVE"})).await,
+        "approve",
+    );
+    comment(&alice, "acme/tools", 1, "Merging soon").await;
+
+    // Then the bare approval was no comment, so the thread stays ignored
+    assert_eq!(list(&bob, "notifications").await, NOTHING);
+}
