@@ -103,7 +103,7 @@ pub(crate) const WATCH_SCOPES: [&str; 2] = ["notifications", "repo"];
 pub(crate) fn classic_scope(ctx: &Ctx<'_>, accepted: &[&str]) -> Result<(), ApiError> {
     match ctx.actor() {
         Actor::User { token, .. }
-            if token.kind == TokenKind::Personal
+            if is_classic(token)
                 && !token.scopes.iter().any(|s| accepted.contains(&s.as_str())) =>
         {
             Err(
@@ -115,8 +115,12 @@ pub(crate) fn classic_scope(ctx: &Ctx<'_>, accepted: &[&str]) -> Result<(), ApiE
     }
 }
 
+fn is_classic(token: &Token) -> bool {
+    !(token.kind == TokenKind::User && token.app_id.is_some())
+}
+
 fn classic(ctx: &Ctx<'_>) -> bool {
-    matches!(ctx.actor(), Actor::User { token, .. } if token.kind == TokenKind::Personal)
+    matches!(ctx.actor(), Actor::User { token, .. } if is_classic(token))
 }
 
 pub(crate) fn absent(ctx: &Ctx<'_>, docs: &'static str, accepted: &[&str]) -> ApiError {

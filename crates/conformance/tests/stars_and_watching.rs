@@ -16,6 +16,7 @@ const PLAIN_APP_ID: i64 = 4011;
 const PLAIN_INSTALLATION_ID: i64 = 5011;
 const ALICE_PLAIN_APP_TOKEN: &str = "ghu_alice_of_an_app_on_every_repository";
 const ALICE_SCOPELESS_TOKEN: &str = "ghp_alice_without_scopes";
+const ALICE_OAUTH_APP_TOKEN: &str = "gho_alice_without_scopes";
 const ALICE_NOTIFICATIONS_TOKEN: &str = "ghp_alice_with_only_notifications";
 const ALICE_PUBLIC_REPO_TOKEN: &str = "ghp_alice_with_only_public_repo";
 const PUBLIC_INSTALLATION_TOKEN: &str = "ghs_fixture_installation";
@@ -98,6 +99,7 @@ async fn start_with(entries: Vec<Value>) -> TestServer {
             &[],
         ),
         token(TokenKind::Personal, ALICE_SCOPELESS_TOKEN, None, &[]),
+        token(TokenKind::User, ALICE_OAUTH_APP_TOKEN, None, &[]),
         token(
             TokenKind::Personal,
             ALICE_NOTIFICATIONS_TOKEN,
@@ -887,19 +889,28 @@ async fn the_own_lists_show_private_repositories_only_with_the_user_permission()
 
 #[tokio::test]
 async fn a_subscription_needs_the_notifications_or_the_repo_scope() {
-    // Given alice's personal tokens without scopes and with only the notifications scope
+    // Given alice's personal token and her OAuth App token without scopes, and her personal
+    // token with only the notifications scope
     let server = start().await;
     let scopeless = as_user(&server, ALICE_SCOPELESS_TOKEN);
+    let oauth = as_user(&server, ALICE_OAUTH_APP_TOKEN);
     let notifications = as_user(&server, ALICE_NOTIFICATIONS_TOKEN);
     let path = "repos/acme/public/subscription";
     let body = json!({"subscribed": true});
 
-    // When the token without scopes reads, sets and deletes a subscription
+    // When the tokens without scopes read, set and delete a subscription, and the OAuth App
+    // token stars the repository
     let refused = [
         scopeless.call(Method::GET, path).await,
         scopeless.call_json(Method::PUT, path, &body).await,
         scopeless.call(Method::DELETE, path).await,
+        oauth.call(Method::GET, path).await,
+        oauth.call_json(Method::PUT, path, &body).await,
+        oauth.call(Method::DELETE, path).await,
     ];
+    let star = oauth.call(Method::PUT, "user/starred/acme/public").await;
+    assert_eq!(star.status.as_u16(), 403, "{:?}", star.body);
+    assert_eq!(star.header("x-accepted-oauth-scopes"), "public_repo, repo");
 
     // Then GitHub answers 403 and names the scopes that live GitHub accepts
     for answer in refused {
