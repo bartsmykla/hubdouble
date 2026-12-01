@@ -463,27 +463,29 @@ fn merge_patch(target: &mut Value, patch: &Value) {
 
 fn patch_operation(target: &mut Value, operation: &Value) {
     let text = |name| operation.get(name).and_then(Value::as_str);
-    let Some((parent, last)) = text("path").and_then(|path| path.rsplit_once('/')) else {
-        return;
-    };
+    let (parent, last) = text("path")
+        .and_then(|path| path.rsplit_once('/'))
+        .unwrap_or_default();
     let last = last.replace("~1", "/").replace("~0", "~");
     let value = operation.get("value").cloned().unwrap_or(Value::Null);
-    match (text("op"), target.pointer_mut(parent)) {
-        (Some("remove"), Some(Value::Object(object))) => {
-            object.remove(&last);
-        }
-        (Some("remove"), Some(Value::Array(items))) => {
-            if let Ok(at) = last.parse::<usize>()
-                && at < items.len()
-            {
-                items.remove(at);
-            }
-        }
+    let applied = match (text("op"), target.pointer_mut(parent)) {
+        (Some("remove"), Some(Value::Object(object))) => object.remove(&last).is_some(),
+        (Some("remove"), Some(Value::Array(items))) => last
+            .parse::<usize>()
+            .ok()
+            .filter(|&at| at < items.len())
+            .map(|at| items.remove(at))
+            .is_some(),
         (Some("replace" | "add"), Some(Value::Object(object))) => {
             object.insert(last, value);
+            true
         }
-        _ => panic!("a version change that the test kit cannot apply: {operation}"),
-    }
+        _ => false,
+    };
+    assert!(
+        applied,
+        "a version change that the test kit cannot apply: {operation}"
+    );
 }
 
 /// The schema of an answer of `operation_id` as the description changes it for API `version`
@@ -889,6 +891,42 @@ mod tests {
         assert!(signed_in_with.is_err());
         assert_eq!(anonymous_with, Ok(()));
         assert!(anonymous_without.is_err());
+    }
+
+    #[test]
+    fn a_version_change_is_applied_or_the_check_fails() {
+        // Given a schema, changes that fit it, and changes that do not
+        let schema = json!({"properties": {"a": {}, "b": {}}, "required": ["a", "b"]});
+        let fitting = [
+            json!({"op": "remove", "path": "/properties/a"}),
+            json!({"op": "remove", "path": "/required/0"}),
+            json!({"op": "replace", "path": "/properties/b", "value": {"type": "string"}}),
+        ];
+        let unfit = [
+            json!({"op": "remove", "path": "/properties/c"}),
+            json!({"op": "remove", "path": "/required/2"}),
+            json!({"op": "remove", "path": "/absent/a"}),
+            json!({"op": "remove", "path": "a"}),
+            json!({"op": "move", "path": "/properties/a", "from": "/properties/b"}),
+            json!({"op": "add", "path": "/required/-", "value": "c"}),
+        ];
+
+        // When the fitting ones are applied in turn, and each unfit one alone
+        let mut changed = schema.clone();
+        for operation in &fitting {
+            patch_operation(&mut changed, operation);
+        }
+        let refused = unfit.map(|operation| {
+            let mut target = schema.clone();
+            std::panic::catch_unwind(move || patch_operation(&mut target, &operation)).is_err()
+        });
+
+        // Then the schema has every fitting change, and no unfit change passes in silence
+        assert_eq!(
+            changed,
+            json!({"properties": {"b": {"type": "string"}}, "required": ["b"]})
+        );
+        assert_eq!(refused, [true; 6]);
     }
 
     #[test]
