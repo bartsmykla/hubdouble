@@ -2257,6 +2257,13 @@ async fn a_sha_finds_the_pull_request_of_its_commit_only_without_an_in_scope() {
         (format!("{short}+is:issue"), none),
         (format!("{short}+NOT+NOT+zzz"), none),
         (format!("{short}+OR"), none),
+        (format!("x.{short}"), &["Proposal alpha"][..]),
+        (format!("{short}.x"), &["Proposal alpha"][..]),
+        (format!("x-{short}"), &["Proposal alpha"][..]),
+        (format!("{short}/x"), &["Proposal alpha"][..]),
+        (format!("x_{short}"), none),
+        (format!("{short}_x"), none),
+        (format!("%C3%A9{short}"), none),
     ] {
         // When the SHA stands among words that no item holds
         let titles = found(&text).await;
@@ -2266,7 +2273,9 @@ async fn a_sha_finds_the_pull_request_of_its_commit_only_without_an_in_scope() {
         // 2026-12-01 found 15134 for d0d4c8b0 zzzzqqq, d0d4c8b0 zzzzqqq NOT yyyyxxx,
         // zzzzqqq NOT d0d4c8b0, zzzzqqq -d0d4c8b0, zzzzqqq "d0d4c8b0", "d0d4c8b0 zzzzqqq" and
         // zzzzqqq (d0d4c8b0), but nothing for d0d4c8b0 is:issue, d0d4c8b0 NOT NOT zzzzqqq and
-        // d0d4c8b0 OR
+        // d0d4c8b0 OR. A dot, dash or slash ends the SHA, but an underscore or a letter joins
+        // it to the word, as x.d0d4c8b0, d0d4c8b0.x, x-d0d4c8b0 and d0d4c8b0/x found 15134,
+        // and x_d0d4c8b0, d0d4c8b0_x and éd0d4c8b0 found nothing
         assert_eq!(titles, expected, "{text}");
     }
 

@@ -249,7 +249,7 @@ fn query_shas<'q>(q: &'q Query<'_>) -> Vec<&'q str> {
         .every_term()
         .into_iter()
         .chain(q.optional.iter().map(String::as_str))
-        .flat_map(|term| term.split(|c: char| !c.is_ascii_alphanumeric()))
+        .flat_map(|term| term.split(|c: char| !c.is_alphanumeric() && c != '_'))
         .filter(|word| is_sha(word))
         .collect();
     shas.sort_unstable();
