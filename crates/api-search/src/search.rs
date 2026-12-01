@@ -88,9 +88,24 @@ struct Env<'a> {
     numbers: Vec<i64>,
     shas: Vec<&'a str>,
     histories: RefCell<Histories>,
+    closed_by_pull: RefCell<HashMap<i64, Vec<i64>>>,
 }
 
 type Histories = HashMap<(i64, ObjectId), Ancestry>;
+
+impl Env<'_> {
+    fn closes(&self, pull: &Issue, issue_id: i64) -> bool {
+        self.closed_by_pull
+            .borrow_mut()
+            .entry(pull.id)
+            .or_insert_with(|| {
+                hubdouble_api_issues::closing_issues(self.tx, pull)
+                    .map(|closed| closed.id)
+                    .collect()
+            })
+            .contains(&issue_id)
+    }
+}
 
 fn readable(env: &Env<'_>, issue: &Issue, requirement: &Requirement) -> bool {
     env.tx
@@ -176,6 +191,7 @@ pub(crate) fn run<'t>(
         numbers: query_numbers(q),
         shas: query_shas(q),
         histories: RefCell::default(),
+        closed_by_pull: RefCell::default(),
     };
     let repos = repos(tx, actor, q);
     let mut found = Vec::new();
@@ -430,7 +446,8 @@ fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, issue: Option<&Issue>) -> 
         },
         (Filter::LinkedPull, Some(i)) => {
             pull.is_none()
-                && hubdouble_api_issues::closing_pulls(tx, i).any(|p| readable(env, p, &PULLS))
+                && hubdouble_api_issues::closing_pull_candidates(tx, i)
+                    .any(|p| env.closes(p, i.id) && readable(env, p, &PULLS))
         }
         (Filter::LinkedIssue, Some(i)) => {
             pull.is_some()

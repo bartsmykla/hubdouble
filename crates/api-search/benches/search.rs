@@ -333,6 +333,65 @@ fn linked_search(c: &mut Criterion) {
         "repo:acme/other linked:pr",
         &linked,
     );
+
+    let named = world(None, 2_000);
+    named
+        .store
+        .update_quiet(|tx| {
+            let body: Vec<String> = (1..2_000)
+                .step_by(2)
+                .map(|n| format!("fixes #{n}"))
+                .collect();
+            tx.table_mut::<Issues>().replace(Issue {
+                body: Some(body.join(" ")),
+                ..issue(2)
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the benchmark links: {e:?}"));
+    graphql_search(
+        c,
+        "search linked:pr over 1000 issues that one pull request body names",
+        "repo:acme/repo is:issue linked:pr",
+        &named,
+    );
+
+    let elsewhere = world(None, 10);
+    elsewhere
+        .store
+        .update_quiet(|tx| {
+            for n in 0..10_000 {
+                let repo_id = 1_000 + n;
+                tx.table_mut::<Repos>().insert(Repo {
+                    id: repo_id,
+                    node_id: node_id::entity(node_id::REPOSITORY, repo_id),
+                    name: format!("fork-{n}"),
+                    ..repo()
+                })?;
+                let id = 3_000_000 + n;
+                let mut pull = issue(2);
+                if let Some(p) = pull.pull.as_mut() {
+                    p.id = 4_000_000 + n;
+                    p.node_id = node_id::entity(node_id::PULL_REQUEST, p.id);
+                }
+                tx.table_mut::<Issues>().insert(Issue {
+                    id,
+                    node_id: node_id::entity(node_id::ISSUE, id),
+                    repo_id,
+                    number: 1,
+                    body: Some("Fixes #1".into()),
+                    ..pull
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the benchmark links: {e:?}"));
+    graphql_search(
+        c,
+        "search linked:pr in a repository of 10 items beside 10000 repositories that close their #1",
+        "repo:acme/repo linked:pr",
+        &elsewhere,
+    );
 }
 
 fn bench(c: &mut Criterion) {

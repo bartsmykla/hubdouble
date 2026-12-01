@@ -18,8 +18,8 @@ use crate::events::{self, What};
 use crate::issues::apply_state;
 use crate::shared::emit_issue;
 
-pub(crate) use targets::pull_closing_issues;
-pub use targets::{closing_issues, closing_pulls};
+pub use targets::{closing_issues, closing_pull_candidates};
+pub(crate) use targets::{keyword_candidates, pull_closing_issues};
 
 pub(crate) fn closing_references<'t>(
     text: &'t str,
@@ -477,7 +477,7 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
 #[cfg(test)]
 mod tests {
     use hubdouble_model::{Issue, IssueState, Pull, PullRef, Timestamp};
-    use hubdouble_store::Entity;
+    use hubdouble_store::{Entity, local_reference, named_reference};
 
     use super::{closing_references, references};
 
@@ -527,21 +527,36 @@ mod tests {
     }
 
     #[test]
-    fn the_store_finds_a_pull_request_by_each_number_that_its_body_closes() {
+    fn the_store_finds_a_pull_request_by_each_issue_that_its_body_closes() {
         for text in [
             "See #2. (Fixes #12), resolves: Acme/other#13!\nClosed #bad; close #15.\n\
              Fixes GH-25284 fixes: https://github.com/H3rmt/hyprshell/issues/533 closes see#16",
             "FIXES\u{2003}#0042 Resolved https://github.com/a/b/pull/7#issuecomment-1",
             "closes <https://github.com/a/b/issues/18> fix a/b#19,a/b#20 (resolve: gh-21)",
+            "fixes gh-org/repo#3 fixes (((#4",
         ] {
-            // Given a pull request body with closing references
-            let closed: Vec<i64> = closing_references(text, WEB).map(|(_, n)| n).collect();
+            // Given a pull request of repository 1 with closing references in its body
+            let pull = pull_with(text);
+            let closed: Vec<(&str, i64)> = closing_references(text, WEB).collect();
             assert!(!closed.is_empty(), "{text}");
+
             // When the store indexes the pull request
-            let indexed = pull_with(text).references();
-            // Then each closed number is among the numbers the store finds it by
-            for number in closed {
-                assert!(indexed.contains(&number), "{number} of {text}");
+            let indexed = pull.references();
+
+            // Then it finds the pull request by the repository and number of each closed issue,
+            // and not by the same number in another repository
+            for (qualifier, number) in closed {
+                let key = match qualifier.split_once('/') {
+                    Some((owner, name)) => {
+                        named_reference(&owner.to_uppercase(), &name.to_lowercase(), number)
+                    }
+                    None => local_reference(pull.repo_id, number),
+                };
+                assert!(indexed.contains(&key), "{qualifier}#{number} of {text}");
+                assert!(
+                    !indexed.contains(&local_reference(pull.repo_id + 1, number)),
+                    "{number} of {text}"
+                );
             }
         }
     }

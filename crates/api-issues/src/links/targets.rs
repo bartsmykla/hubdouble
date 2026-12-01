@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, btree_map::IntoValues};
 use std::sync::Arc;
 
 use hubdouble_model::{Issue, Repo};
-use hubdouble_store::{Issues, Repos, Tx};
+use hubdouble_store::{Accounts, Issues, Repos, Tx, local_reference, named_reference};
 
 use super::{IssueLinks, closing_references, referenced_issue};
 
@@ -41,18 +41,33 @@ pub fn closing_issues<'a>(tx: &'a Tx, pull: &Issue) -> impl Iterator<Item = &'a 
         .map(|link| link.issue)
 }
 
-/// The pull requests that close the issue, by a closing keyword or a manual link. A pull
-/// request may occur twice.
-pub fn closing_pulls<'a>(tx: &'a Tx, issue: &'a Issue) -> impl Iterator<Item = &'a Arc<Issue>> {
+/// The pull requests that may close the issue: those whose body may name it after a closing
+/// keyword, and those linked to it by hand. A superset of the pull requests whose
+/// [`closing_issues`] hold the issue, in which a pull request may occur more than once.
+pub fn closing_pull_candidates<'a>(
+    tx: &'a Tx,
+    issue: &Issue,
+) -> impl Iterator<Item = &'a Arc<Issue>> {
     let issues = tx.table::<Issues>();
     let manual = tx
         .table::<IssueLinks>()
         .children(issue.id)
         .filter_map(|link| issues.get(link.pull_issue_id));
+    keyword_candidates(tx, issue).chain(manual)
+}
+
+pub(crate) fn keyword_candidates<'a>(
+    tx: &'a Tx,
+    issue: &Issue,
+) -> impl Iterator<Item = &'a Arc<Issue>> {
+    let issues = tx.table::<Issues>();
+    let named = tx.table::<Repos>().get(issue.repo_id).and_then(|repo| {
+        let owner = tx.table::<Accounts>().get(repo.owner_id)?;
+        Some(named_reference(&owner.login, &repo.name, issue.number))
+    });
     issues
-        .referring(issue.number)
-        .chain(manual)
-        .filter(move |pull| closing_issues(tx, pull).any(|closed| closed.id == issue.id))
+        .referring(local_reference(issue.repo_id, issue.number))
+        .chain(named.into_iter().flat_map(|key| issues.referring(key)))
 }
 
 fn select<'a>(

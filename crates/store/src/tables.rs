@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, LazyLock};
+
+use foldhash::fast::FixedState;
 
 use hubdouble_model::{
     Account, App, CLOSING_KEYWORDS, CheckRun, CheckSuite, Delivery, Environment, Installation,
@@ -375,18 +378,19 @@ impl Entity for Issue {
     fn parent_id(&self) -> Option<i64> {
         self.pull.as_ref()?.head.repo_id
     }
-    /// For a pull request, each number in a word that follows a closing keyword of its body: a
-    /// superset of the numbers of the issues that the body closes, whatever repository or URL
-    /// names them.
+    /// For a pull request, the [`local_reference`] or [`named_reference`] key of each issue
+    /// that a word after a closing keyword of its body may name: a superset of the issues that
+    /// the body closes.
     fn references(&self) -> Vec<i64> {
         let Some(body) = self.body.as_deref().filter(|_| self.pull.is_some()) else {
             return Vec::new();
         };
-        let mut numbers = Vec::new();
+        let mut local = Vec::new();
+        let mut keys = Vec::new();
         let mut after_keyword = false;
         let mut read = |word: &[u8]| {
             if after_keyword {
-                numbers.extend(word.split(|b| !b.is_ascii_digit()).filter_map(digits));
+                reference_keys(word, &mut local, &mut keys);
             }
             let mut keyword = word;
             while let [b'(', rest @ ..] = keyword {
@@ -410,16 +414,91 @@ impl Entity for Issue {
                 part.split_whitespace().for_each(|w| read(w.as_bytes()));
             }
         }
-        numbers.sort_unstable();
-        numbers.dedup();
-        numbers
+        local.sort_unstable();
+        local.dedup();
+        keys.extend(local.into_iter().map(|n| local_reference(self.repo_id, n)));
+        keys.sort_unstable();
+        keys.dedup();
+        keys
     }
     fn same_references(&self, old: &Issue) -> bool {
-        self.pull.is_some() == old.pull.is_some() && self.body == old.body
+        self.pull.is_some() == old.pull.is_some()
+            && self.repo_id == old.repo_id
+            && self.body == old.body
     }
 }
 
-fn digits(run: &[u8]) -> Option<i64> {
+/// The key under which [`Rows::referring`] finds a pull request of repository `repo_id` whose
+/// body may close its issue `number` without naming a repository, as `#5` or `GH-5` do.
+#[must_use]
+pub fn local_reference(repo_id: i64, number: i64) -> i64 {
+    let mut hasher = FixedState::default().build_hasher();
+    hasher.write_u8(b'#');
+    hasher.write_i64(repo_id);
+    hasher.write_i64(number);
+    hasher.finish().cast_signed()
+}
+
+/// The key under which [`Rows::referring`] finds a pull request whose body may close issue
+/// `number` of the repository `owner/name`, in any case, as `owner/name#5` or an issue URL do.
+#[must_use]
+pub fn named_reference(owner: &str, name: &str, number: i64) -> i64 {
+    named_key(owner.as_bytes(), name.as_bytes(), number)
+}
+
+fn named_key(owner: &[u8], name: &[u8], number: i64) -> i64 {
+    let mut hasher = FixedState::default().build_hasher();
+    for part in [owner, name] {
+        hasher.write_u8(b'/');
+        for byte in part {
+            hasher.write_u8(byte.to_ascii_lowercase());
+        }
+    }
+    hasher.write_i64(number);
+    hasher.finish().cast_signed()
+}
+
+#[inline(never)]
+fn reference_keys(word: &[u8], local: &mut Vec<i64>, keys: &mut Vec<i64>) {
+    let mut word = word;
+    while let [b'(', rest @ ..] = word {
+        word = rest;
+    }
+    if let [b'#', rest @ ..] = word {
+        local.extend(leading_number(rest));
+        return;
+    }
+    if word
+        .get(..3)
+        .is_some_and(|gh| gh.eq_ignore_ascii_case(b"gh-"))
+    {
+        local.extend(leading_number(&word[3..]));
+    }
+    if let Some(at) = word.iter().position(|&b| b == b'#')
+        && let Some((owner, name)) = split_once(&word[..at], b'/')
+    {
+        keys.extend(leading_number(&word[at + 1..]).map(|n| named_key(owner, name, n)));
+    }
+    let mut before: [&[u8]; 3] = [b"", b"", b""];
+    for (at, segment) in word.split(|&b| b == b'/').enumerate() {
+        let [owner, name, kind] = before;
+        if at >= 3
+            && matches!(kind, b"issues" | b"pull")
+            && let Some(number) = leading_number(segment)
+        {
+            keys.push(named_key(owner, name, number));
+        }
+        before = [name, kind, segment];
+    }
+}
+
+fn split_once(bytes: &[u8], at: u8) -> Option<(&[u8], &[u8])> {
+    let i = bytes.iter().position(|&b| b == at)?;
+    Some((&bytes[..i], &bytes[i + 1..]))
+}
+
+fn leading_number(text: &[u8]) -> Option<i64> {
+    let run = &text[..text.iter().take_while(|b| b.is_ascii_digit()).count()];
     if run.is_empty() {
         return None;
     }

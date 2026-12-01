@@ -10,7 +10,7 @@ mod shared;
 
 use hubdouble_admin::Registrar;
 
-pub use links::{closing_issues, closing_pulls};
+pub use links::{closing_issues, closing_pull_candidates};
 pub use shared::{comment_view, issue_view};
 
 use crate::shared::{ISSUES_READ, ISSUES_WRITE, READ, WRITE};

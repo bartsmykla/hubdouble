@@ -10,7 +10,7 @@ use hubdouble_model::{
 use hubdouble_store::{Accounts, IssueComments, Issues, Repos};
 use serde::{Deserialize, Serialize};
 
-use crate::links::{IssueLinks, pull_closing_issues};
+use crate::links::{IssueLinks, keyword_candidates, pull_closing_issues};
 use crate::shared::{ISSUES_READ, READ};
 
 const PULLS_READ: Requirement = Requirement {
@@ -116,8 +116,7 @@ fn closed_by(ctx: &Ctx<'_>, obj: &Obj, args: &Args) -> Result<Resolved, GqlError
     let mut pulls: Vec<&Arc<Issue>> = if user_linked_only {
         Vec::new()
     } else {
-        issues
-            .referring(issue.number)
+        keyword_candidates(ctx.tx, issue)
             .filter(|p| p.repo_id == repo.id || read_repo(ctx, p.repo_id, &PULLS_READ).is_ok())
             .collect()
     };
