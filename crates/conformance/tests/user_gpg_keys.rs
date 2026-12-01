@@ -25,6 +25,13 @@ const TWO_KEYS: &str = include_str!("../../api-users/testdata/gpg/two-keys.asc")
 const REVOKED_SUBKEY: &str =
     include_str!("../../api-users/testdata/gpg/revoked-encryption-subkey.asc");
 
+/// gpg lists these two keys as 01155828DBFEA3CB and EFEFFF3A954EA32B, each with the subkey
+/// FD9F66DB8DE98DAE.
+const SHARED_SUBKEY_FIRST: &str =
+    include_str!("../../api-users/testdata/gpg/shared-subkey-first.asc");
+const SHARED_SUBKEY_SECOND: &str =
+    include_str!("../../api-users/testdata/gpg/shared-subkey-second.asc");
+
 const ALICE_ADMIN: &str = "ghp_alice_with_the_gpg_admin_scope";
 const ALICE_WRITE: &str = "ghp_alice_with_the_gpg_write_scope";
 const ALICE_READ: &str = "ghp_alice_with_the_gpg_read_scope";
@@ -678,4 +685,52 @@ async fn the_web_flow_user_lists_the_key_that_signs_the_commits_of_the_server() 
     // Then the list is that account's, which holds no key
     let seeded = anonymous.get("users/web-flow/gpg_keys").await;
     assert_eq!(body(&seeded, 200, "seeded"), json!([]));
+}
+
+#[tokio::test]
+async fn a_key_with_a_subkey_that_another_key_holds_is_refused_with_422() {
+    // Given alice holds a key with a subkey
+    let server = start().await;
+    let alice = with(&server, ALICE_ADMIN);
+    let bob = with(&server, BOB_ADMIN);
+    let first = add(&alice, SHARED_SUBKEY_FIRST).await;
+    assert_eq!(first["subkeys"][0]["key_id"], "FD9F66DB8DE98DAE");
+
+    for client in [&alice, &bob] {
+        // When a second key with another primary key and the same subkey is added
+        let answer = client
+            .post(KEYS, &json!({"armored_public_key": SHARED_SUBKEY_SECOND}))
+            .await;
+
+        // Then GitHub names the subkey in one error without a key ID field, the answer that
+        // integrations/terraform-provider-github issue 2743 records and clients match
+        assert_eq!(answer.status.as_u16(), 422);
+        let errors = answer.json()["errors"].clone();
+        assert_eq!(errors.as_array().map(Vec::len), Some(1), "{errors}");
+        assert_eq!(errors[0]["resource"], "GpgKey");
+        assert_eq!(errors[0]["code"], "custom");
+        assert_eq!(
+            errors[0]["message"],
+            "The key was not added because one or more subkeys already exist: FD9F66DB8DE98DAE"
+        );
+    }
+
+    // And only the first key is stored
+    assert_eq!(
+        key_ids(&body(&alice.get(KEYS).await, 200, "list")),
+        ["01155828DBFEA3CB"]
+    );
+    assert_eq!(body(&bob.get(KEYS).await, 200, "list"), json!([]));
+
+    // When the admin API sends the second key for alice
+    let seeded = server
+        .admin(
+            Method::POST,
+            "user_gpg_key",
+            Some(&json!({"user": "alice", "armored_public_key": SHARED_SUBKEY_SECOND})),
+        )
+        .await;
+
+    // Then it is refused too
+    assert_eq!(seeded.status.as_u16(), 422);
 }

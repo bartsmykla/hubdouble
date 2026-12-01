@@ -519,7 +519,20 @@ pub(crate) fn add(
             && existing.primary.key_id == read.primary.key_id
             && holders.all(|holder| holder.primary.id == existing.primary.id);
         if !(update && same) {
-            return Err(duplicate());
+            let held: Vec<&str> = read
+                .subkeys
+                .iter()
+                .filter(|m| table.by_key(&m.key_id).is_some())
+                .map(|m| m.key_id.as_str())
+                .collect();
+            if table.by_key(&read.primary.key_id).is_some() || held.is_empty() {
+                return Err(duplicate());
+            }
+            let message = format!(
+                "The key was not added because one or more subkeys already exist: {}",
+                held.join(", ")
+            );
+            return Err(refused(&[(None, &message)]));
         }
         let row = GpgKey {
             name: added.name.or_else(|| existing.name.clone()),
