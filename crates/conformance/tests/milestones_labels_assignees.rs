@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use http::{Method, StatusCode};
+use http::header::IF_MODIFIED_SINCE;
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use hubdouble_api_issues::{IssueMilestones, MilestoneNumbers, Milestones};
 use hubdouble_model::{Clock, Token, TokenKind};
 use hubdouble_store::Tokens;
@@ -605,6 +606,43 @@ async fn the_labels_of_an_issue_are_listed_replaced_and_removed() {
         [json!("one"), json!("two"), json!("three"), json!("four")]
     );
     assert_eq!(unlabeled[3]["issue"]["labels"], json!([]));
+}
+
+#[tokio::test]
+async fn a_milestone_and_the_labels_of_an_issue_answer_304_while_unchanged() {
+    // Given a milestone and an issue with a label
+    let server = start().await;
+    let alice = as_alice(&server);
+    made(
+        &alice,
+        &format!("{REPO}/milestones"),
+        &json!({"title": "v1"}),
+    )
+    .await;
+    made(
+        &alice,
+        &format!("{REPO}/issues"),
+        &json!({"title": "a", "labels": ["one"]}),
+    )
+    .await;
+
+    for path in [
+        format!("{REPO}/milestones/1"),
+        format!("{REPO}/issues/1/labels"),
+    ] {
+        // When a read is repeated with the time of its `Last-Modified`
+        let first = alice.get(&path).await;
+        let mut since = HeaderMap::new();
+        since.insert(
+            IF_MODIFIED_SINCE,
+            HeaderValue::from_str(first.header("last-modified")).unwrap(),
+        );
+        let again = alice.call_headers(Method::GET, &path, since).await;
+
+        // Then the unchanged resource answers 304
+        assert_eq!(first.status, StatusCode::OK, "{path}");
+        assert_eq!(again.status, StatusCode::NOT_MODIFIED, "{path}");
+    }
 }
 
 #[tokio::test]

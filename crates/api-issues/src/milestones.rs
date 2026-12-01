@@ -396,7 +396,7 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let m = found(ctx, &repo)?;
     let tx = ctx.tx();
-    Reply::json(&view(tx, ctx.urls(), &full_name(tx, &repo), &m))
+    Ok(Reply::json(&view(tx, ctx.urls(), &full_name(tx, &repo), &m))?.modified(m.updated_at))
 }
 
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
