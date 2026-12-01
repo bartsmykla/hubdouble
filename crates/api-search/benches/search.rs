@@ -455,6 +455,16 @@ fn phrases(c: &mut Criterion, text_match: &HeaderMap) {
         text_match,
         &world(Some(&"a ".repeat(32_768)), 1),
     );
+    let quoted: Vec<String> = (2..=14)
+        .map(|n| format!("%22{}%22", vec!["x"; n].join("+")))
+        .collect();
+    rest_search(
+        c,
+        "GET /search/issues 13 phrases of 2 to 14 times one word in a body of 32768 words with text matches",
+        &format!("q=repo:acme/repo+{}", quoted.join("+")),
+        text_match,
+        &world(Some(&"x ".repeat(32_768)), 1),
+    );
     rest_search(
         c,
         "GET /search/issues a phrase of 54 words that each body word holds in a body of 13107 words with text matches",

@@ -336,10 +336,11 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
         })
         .collect();
     let places = WordPlaces::of(&words, phrases);
+    let tokens = lucene_tokens(text, indents);
+    let mut starts = PhraseStarts::new(text, &tokens, phrases, &words);
     let mut lit = vec![(false, false); words.len()];
-    let mut runs = Vec::new();
     for (index, phrase) in phrases.iter().enumerate() {
-        light(&words, &places, (index, phrase), &mut lit, &mut runs);
+        light(&words, &places, (index, phrase), &mut lit, &mut starts);
     }
     let terms: Vec<(usize, &str)> = words
         .iter()
@@ -351,8 +352,7 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
                 .map(|(_, key)| (*start, key.as_str()))
         })
         .collect();
-    let tokens = lucene_tokens(text, indents);
-    let (from, to) = best_fragment(&fragments(text, indents, &tokens, &runs, phrases), &terms)?;
+    let (from, to) = best_fragment(&fragments(text, indents, &tokens, &starts.first), &terms)?;
     let token_of = |byte: usize| {
         let at = tokens.partition_point(|&(start, _, _)| start <= byte);
         at.checked_sub(1).filter(|&i| byte < tokens[i].1)
@@ -430,12 +430,95 @@ impl<'p> WordPlaces<'p> {
     }
 }
 
+struct PhraseStarts<'t> {
+    text: &'t str,
+    tokens: &'t [(usize, usize, usize)],
+    phrases: &'t [Vec<String>],
+    words: &'t [(usize, usize, String, String)],
+    word_tokens: Vec<(usize, usize)>,
+    terms: Vec<Option<(String, String)>>,
+    first: Vec<Option<(usize, usize)>>,
+}
+
+impl<'t> PhraseStarts<'t> {
+    fn new(
+        text: &'t str,
+        tokens: &'t [(usize, usize, usize)],
+        phrases: &'t [Vec<String>],
+        words: &'t [(usize, usize, String, String)],
+    ) -> Self {
+        PhraseStarts {
+            text,
+            tokens,
+            phrases,
+            words,
+            word_tokens: Vec::new(),
+            terms: Vec::new(),
+            first: Vec::new(),
+        }
+    }
+
+    fn fill(&mut self) {
+        let tokens = self.tokens;
+        let mut at = 0;
+        let mut token_at = |byte: usize| {
+            while tokens
+                .get(at + 1)
+                .is_some_and(|&(start, _, _)| start <= byte)
+            {
+                at += 1;
+            }
+            at
+        };
+        self.word_tokens = self
+            .words
+            .iter()
+            .map(|&(start, end, ..)| (token_at(start), token_at(end - 1)))
+            .collect();
+        self.terms = vec![None; tokens.len()];
+        self.first = vec![None; tokens.len()];
+    }
+
+    fn add(&mut self, phrase: usize, from: usize, to: usize) {
+        if self.first.len() < self.tokens.len() {
+            self.fill();
+        }
+        let (Some(&(start, _)), Some(&(_, last))) =
+            (self.word_tokens.get(from), self.word_tokens.get(to))
+        else {
+            return;
+        };
+        let Some(first) = self.first.get_mut(start) else {
+            return;
+        };
+        match first {
+            Some((p, end)) if *p == phrase => *end = (*end).min(last),
+            Some(_) => {}
+            None => {
+                let (text, next) = (self.text, self.tokens.get(start + 1));
+                let (Some(term), Some(&(from, to, _))) = (self.terms.get_mut(start), next) else {
+                    return;
+                };
+                let (term, stemmed) = term.get_or_insert_with(|| {
+                    let term = text[from..to].to_lowercase();
+                    let stemmed = kstem(&term);
+                    (term, stemmed)
+                });
+                let words = &self.phrases[phrase];
+                if words.contains(term) || words.contains(stemmed) {
+                    *first = Some((phrase, last));
+                }
+            }
+        }
+    }
+}
+
 fn light(
     words: &[(usize, usize, String, String)],
     word_places: &WordPlaces<'_>,
     (index, phrase): (usize, &[String]),
     lit: &mut [(bool, bool)],
-    runs: &mut Vec<(usize, usize, usize)>,
+    starts: &mut PhraseStarts<'_>,
 ) {
     let mut distinct: Vec<(&str, usize)> = Vec::new();
     let mut group: HashMap<usize, usize> = HashMap::new();
@@ -467,7 +550,7 @@ fn light(
     let mut covered: Vec<(usize, usize)> = Vec::new();
     for (from, to) in spans {
         if phrase.len() > 1 {
-            runs.push((words[from].0, words[to].1, index));
+            starts.add(index, from, to);
         }
         match covered.last_mut() {
             Some(last) if from <= last.1 => last.1 = last.1.max(to),
@@ -619,40 +702,20 @@ fn fragments(
     text: &str,
     indents: &Indents,
     tokens: &[(usize, usize, usize)],
-    runs: &[(usize, usize, usize)],
-    phrases: &[Vec<String>],
+    starts: &[Option<(usize, usize)>],
 ) -> Vec<(usize, usize)> {
-    let token_at = |byte: usize| {
-        tokens
-            .partition_point(|&(start, _, _)| start <= byte)
-            .saturating_sub(1)
-    };
-    let mut spans: Vec<(usize, usize, usize)> = runs
-        .iter()
-        .map(|&(start, end, phrase)| (token_at(start), phrase, token_at(end - 1)))
-        .collect();
-    spans.sort_unstable();
     let size = text.chars().map(char::len_utf16).sum::<usize>() + indents.added_before(text.len());
     let mut cuts = vec![0];
     let mut wait = None;
-    for (i, &(start, end, units)) in tokens.iter().enumerate().skip(1) {
+    for (i, &(_, _, units)) in tokens.iter().enumerate().skip(1) {
         let position = i - 1;
         match wait {
             Some(until) if until <= position => wait = None,
             Some(_) => continue,
             None => {}
         }
-        let first = spans.partition_point(|&(at, _, _)| at < position);
-        let starting = &spans[first..spans.partition_point(|&(at, _, _)| at <= position)];
-        if !starting.is_empty() {
-            let term = text[start..end].to_lowercase();
-            let stemmed = kstem(&term);
-            wait = starting
-                .iter()
-                .find(|&&(_, phrase, _)| {
-                    phrases[phrase].contains(&term) || phrases[phrase].contains(&stemmed)
-                })
-                .map(|&(_, _, last)| last + 1);
+        if let Some(&Some((_, last))) = starts.get(position) {
+            wait = Some(last + 1);
         }
         if units >= FRAGMENT_UNITS * cuts.len() && size - units >= FRAGMENT_UNITS / 2 {
             cuts.push(tokens[i - 1].1);
@@ -929,6 +992,18 @@ mod tests {
         assert_eq!(found, [hit("best practices", [185, 199])]);
         assert_eq!(stemmed, text[..204]);
         assert_eq!(stem_found, found);
+
+        // When the phrase matches with a word between its words
+        let apart = format!(
+            "{}best of practices {}",
+            "word ".repeat(37),
+            "tail ".repeat(40)
+        );
+        let (cut, apart_found) = hits(&apart, &["best practices"]);
+
+        // Then the cut does not wait, as the token after the first phrase word is no phrase word
+        assert_eq!(cut, apart[..192]);
+        assert_eq!(apart_found, [hit("best", [185, 189])]);
     }
 
     fn body_hits(markdown: &str, query: &[&str]) -> (String, Vec<(String, [usize; 2])>) {
