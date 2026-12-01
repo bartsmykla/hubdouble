@@ -3131,7 +3131,7 @@ async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_rev
     }
 
     // When a rule on main asks for one approval, as on cli/cli
-    store
+    let rule = store
         .update_quiet(|tx| {
             let id = tx.next_id();
             tx.table_mut::<Rulesets>().insert(Ruleset {
@@ -3157,7 +3157,7 @@ async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_rev
                 created_at: Timestamp::SEED,
                 updated_at: Timestamp::SEED,
             })?;
-            Ok(())
+            Ok(id)
         })
         .unwrap_or_else(|e| panic!("seed the rule: {e:?}"));
 
@@ -3165,6 +3165,35 @@ async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_rev
     for (query, expected) in [
         ("review:approved", vec![alpha]),
         ("review:required", vec![old, beta]),
+        ("review:none", vec![old, beta]),
+        ("review:changes_requested", vec![fix]),
+    ] {
+        assert_eq!(found(query).await, expected, "{query}");
+    }
+
+    // When the rule asks for two approvals
+    store
+        .update_quiet(|tx| {
+            let mut two = Ruleset::clone(
+                tx.table::<Rulesets>()
+                    .get(rule)
+                    .unwrap_or_else(|| panic!("the rule {rule}")),
+            );
+            two.rules[0].parameters = Some(json!({"dismiss_stale_reviews_on_push": false,
+                                                  "require_code_owner_review": false,
+                                                  "require_last_push_approval": false,
+                                                  "required_approving_review_count": 2,
+                                                  "required_review_thread_resolution": false}));
+            tx.table_mut::<Rulesets>().replace(two)?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("change the rule: {e:?}"));
+
+    // Then the pull request with one approval still needs a review but has one, as cli/cli
+    // #9541 was found by review:required and not by review:none on 2026-12-02
+    for (query, expected) in [
+        ("review:approved", vec![]),
+        ("review:required", vec![old, alpha, beta]),
         ("review:none", vec![old, beta]),
         ("review:changes_requested", vec![fix]),
     ] {

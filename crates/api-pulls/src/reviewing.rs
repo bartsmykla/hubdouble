@@ -347,7 +347,19 @@ pub fn review_decision(tx: &Tx, issue: &Issue, p: &Pull) -> Option<&'static str>
     asks.any().then(|| decided(tx, issue, repo, &asks))
 }
 
-/// The review state that search's `review:` qualifier reads: the [`review_decision`] when a
+/// Whether the latest review of a reviewer with write access, other than the author, approves
+/// or asks for changes. Search's `review:none` finds the pull requests without one, whatever
+/// the rules of the base branch ask.
+#[must_use]
+pub fn has_counted_review(tx: &Tx, issue: &Issue, p: &Pull) -> bool {
+    base_repo(tx, p).is_some_and(|repo| {
+        let tally = tally(tx, issue, repo);
+        tally.approvals > 0 || tally.changes > 0
+    })
+}
+
+/// The review state that search's `review:required`, `review:approved` and
+/// `review:changes_requested` read: the [`review_decision`] when a
 /// rule on the base branch asks for reviews, and otherwise `CHANGES_REQUESTED` or `APPROVED`
 /// from the latest review of each reviewer with write access, or `None` without either.
 #[must_use]
