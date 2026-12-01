@@ -354,9 +354,9 @@ fn event_with_typed_payload() -> Value {
 
 const DEPLOYMENT_STATUS: &str = "#/components/schemas/deployment-status";
 
-/// The description's `deployment-status` without the `uri` format of `target_url`, `log_url`
-/// and `environment_url`: GitHub answers `""` for a status without them, which is the
-/// `default` the description itself gives each.
+/// The description's `deployment-status` whose `target_url`, `log_url` and `environment_url`
+/// are a URI or `""`: GitHub answers `""` for a status without them, which is the `default`
+/// the description itself gives each.
 fn deployment_status_with_empty_urls() -> Value {
     let mut status = OPENAPI
         .doc
@@ -364,11 +364,8 @@ fn deployment_status_with_empty_urls() -> Value {
         .cloned()
         .unwrap_or_else(|| panic!("the description has no deployment-status"));
     for name in ["target_url", "log_url", "environment_url"] {
-        if let Some(url) = status
-            .pointer_mut(&format!("/properties/{name}"))
-            .and_then(Value::as_object_mut)
-        {
-            url.remove("format");
+        if let Some(url) = status.pointer_mut(&format!("/properties/{name}")) {
+            *url = json!({"anyOf": [url.take(), {"type": "string", "enum": [""]}]});
         }
     }
     status
