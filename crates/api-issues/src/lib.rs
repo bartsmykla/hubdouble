@@ -1,3 +1,4 @@
+mod across;
 mod assignees;
 mod comments;
 mod cursor;
@@ -58,6 +59,17 @@ pub fn register(r: &mut Registrar<'_>) {
     );
     rest.handle("issues/add-assignees", WRITE, assignees::add);
     rest.handle("issues/remove-assignees", WRITE, assignees::remove);
+    rest.handle("issues/list", across::SIGNED_IN, across::list);
+    rest.handle(
+        "issues/list-for-authenticated-user",
+        across::SIGNED_IN,
+        across::list_for_user,
+    );
+    rest.handle(
+        "issues/list-for-org",
+        across::SIGNED_IN,
+        across::list_for_org,
+    );
     rest.handle("issues/list-comments", READ, comments::list);
     rest.handle(
         "issues/list-comments-for-repo",
