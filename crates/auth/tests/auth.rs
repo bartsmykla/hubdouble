@@ -791,6 +791,37 @@ fn a_scoped_user_token_reaches_only_its_installation_repositories_and_permission
     // Then the scoped token, which was not given that permission, is refused
     assert_eq!(on_account(&whole), 200);
     assert_eq!(on_account(&scoped), 403);
+
+    // When a scoped token was given the permission, and its installation is then suspended
+    store
+        .update(|tx| {
+            tx.table_mut::<Tokens>().insert(Token {
+                installation_id: Some(INSTALLATION),
+                permissions: perms(&[("emails", Access::Read)]),
+                ..user_token(233, "ghu_alice_emails", ALICE)
+            })?;
+            Ok(())
+        })
+        .expect("add the token");
+    let given = actor(&store, "ghu_alice_emails");
+    let active = on_account(&given);
+    store
+        .update(|tx| {
+            let i = tx.table::<Installations>().get(INSTALLATION).cloned();
+            let i = i.expect("the installation");
+            tx.table_mut::<Installations>()
+                .replace(hubdouble_model::Installation {
+                    suspended_at: Some(NOW),
+                    ..(*i).clone()
+                })?;
+            Ok(())
+        })
+        .expect("suspend the installation");
+
+    // Then the suspension closes the account to the scoped token, and not to the whole one
+    assert_eq!(active, 200);
+    assert_eq!(on_account(&given), 403);
+    assert_eq!(on_account(&whole), 200);
 }
 
 #[test]

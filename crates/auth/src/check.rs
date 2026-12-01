@@ -476,8 +476,13 @@ fn account_permissions(
     };
     let app = tx.table::<Apps>().get(app_id);
     let app_holds = satisfies(req, |p| app.and_then(|app| level(&app.permissions, p)));
-    let token_holds =
-        token.installation_id.is_none() || satisfies(req, |p| level(&token.permissions, p));
+    let token_holds = token.installation_id.is_none_or(|id| {
+        let active = tx
+            .table::<Installations>()
+            .get(id)
+            .is_some_and(|i| i.suspended_at.is_none());
+        active && satisfies(req, |p| level(&token.permissions, p))
+    });
     if app_holds && token_holds {
         Ok(())
     } else {
