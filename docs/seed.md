@@ -644,6 +644,24 @@ GitHub computes the languages of a repository from its files. hubdouble stores w
     - type: pull_request
 ```
 
+## `meta`
+
+Sets fields of `GET /meta`. An entry sets the fields that it gives and keeps the others. A `null` value puts a field back to its default.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `verifiable_password_authentication` | Boolean | No | `false` |
+| `ssh_key_fingerprints` | Mapping of `SHA256_RSA`, `SHA256_DSA`, `SHA256_ECDSA`, and `SHA256_ED25519` to strings | No | `{}` |
+| `ssh_keys`, `hooks`, `web`, `api`, `git`, `github_enterprise_importer`, `packages`, `pages`, `importer`, `actions`, `actions_macos`, `codespaces`, `copilot` | List of strings | No | `[]` |
+| `shared_ingress`, `dependabot` | List of strings | No | The field is absent |
+| `commit_signing_keys` | List of strings | No | The public key that signs the commits hubdouble writes |
+| `domains` | Mapping. `website`, `codespaces`, `copilot`, `packages`, `storage`, and `actions` are lists of strings. `actions_inbound` holds the lists `full_domains` and `wildcard_domains`. `artifact_attestations` holds the string `trust_domain` and the list `services`. The mapping replaces the whole default | No | Empty lists, without `storage`, and an empty `trust_domain` |
+
+```yaml
+- kind: meta
+  hooks: ["192.0.2.0/24"]
+```
+
 ## Kubernetes example
 
 Make a copy of the [Secret template](../deploy/kubernetes/secret.yaml). Set the PEM public key for App `1000001`. Set the webhook secret to the value that the client uses. Set the user token to `ghp_` followed by 36 hex digits. Set the admin token to a random value.
