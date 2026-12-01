@@ -1,0 +1,534 @@
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use serde::Deserialize;
+
+use super::render::render;
+use super::{Lookup, Mentioned, Referenced, Settings};
+
+/// What `POST https://api.github.com/markdown` answered on 2026-12-01 for each text: in the
+/// default mode, in `gfm` mode, and in `gfm` mode with the context `cli/cli`.
+#[derive(Deserialize)]
+struct Sample {
+    text: String,
+    markdown: Option<String>,
+    gfm: Option<String>,
+    gfm_ctx: Option<String>,
+}
+
+static LIVE: LazyLock<BTreeMap<String, Sample>> =
+    LazyLock::new(|| serde_json::from_str(include_str!("testdata/live.json")).unwrap());
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    Markdown,
+    Gfm,
+    GfmInContext,
+}
+
+/// The accounts and the issues of `cli/cli` that the samples name, as live GitHub knew them.
+struct Github {
+    context: bool,
+}
+
+impl Lookup for Github {
+    fn account(&self, login: &str) -> Option<Mentioned> {
+        let (login, organization) = match login.to_ascii_lowercase().as_str() {
+            "octocat" => ("octocat", false),
+            "cli" => ("cli", true),
+            _ => return None,
+        };
+        Some(Mentioned {
+            login: login.to_owned(),
+            organization,
+        })
+    }
+
+    fn issue(&self, repo: Option<(&str, &str)>, number: i64) -> Option<Referenced> {
+        let named = match repo {
+            Some((owner, name)) => {
+                owner.eq_ignore_ascii_case("cli") && name.eq_ignore_ascii_case("cli")
+            }
+            None => self.context,
+        };
+        let (id, pull) = match number {
+            1 if named => (502_407_912, true),
+            2 if named => (503_598_192, false),
+            _ => return None,
+        };
+        Some(Referenced {
+            id,
+            pull,
+            owner: "cli".to_owned(),
+            repo: "cli".to_owned(),
+            number,
+            in_context: self.context,
+        })
+    }
+}
+
+fn rendered(text: &str, mode: Mode) -> String {
+    let context = mode == Mode::GfmInContext;
+    render(
+        text,
+        &Settings {
+            gfm: mode != Mode::Markdown,
+            context,
+            web: "https://github.com",
+            lookup: &Github { context },
+        },
+    )
+}
+
+fn differing(names: &[&str], modes: &[Mode]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for name in names {
+        let sample = &LIVE[*name];
+        for mode in modes {
+            let live = match mode {
+                Mode::Markdown => &sample.markdown,
+                Mode::Gfm => &sample.gfm,
+                Mode::GfmInContext => &sample.gfm_ctx,
+            };
+            let live = live
+                .as_ref()
+                .unwrap_or_else(|| panic!("no {mode:?} sample of {name}"));
+            let ours = rendered(&sample.text, *mode);
+            if ours != *live {
+                wrong.push(format!("{name} {mode:?}\n live {live:?}\n ours {ours:?}"));
+            }
+        }
+    }
+    wrong
+}
+
+fn assert_as_live(names: &[&str], modes: &[Mode]) {
+    let wrong = differing(names, modes);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const EVERY_MODE: [Mode; 3] = [Mode::Markdown, Mode::Gfm, Mode::GfmInContext];
+
+#[test]
+fn blocks_and_inlines_are_written_as_github_writes_them_in_every_mode() {
+    // Given live samples of paragraphs, breaks, lists, quotes, rules, tables, code and emphasis
+
+    // When each is rendered in the default mode, in gfm mode and in gfm mode with a context
+    // Then each is the live answer: a soft break is a line break only in gfm mode, code is
+    // marked `notranslate` there, and blocks are `dir="auto"` with a context
+    assert_as_live(
+        &[
+            "strong",
+            "softbreak",
+            "hardbreak",
+            "br1",
+            "br_trail",
+            "nl",
+            "list",
+            "loose",
+            "li1",
+            "o_start",
+            "b_list",
+            "q_nested",
+            "hr",
+            "table",
+            "tb1",
+            "strike",
+            "k_del",
+            "strong_nest",
+            "code_html",
+            "fence_unknown",
+            "f_empty",
+            "tab",
+            "escape",
+            "entity",
+            "ent",
+            "lt",
+            "linkref",
+        ],
+        &EVERY_MODE,
+    );
+}
+
+#[test]
+fn a_heading_of_the_default_mode_has_an_anchor_from_its_text() {
+    // Given live samples of headings: with emphasis, a link, code, letters outside ASCII, an
+    // emoji name, no text, and the same text three times
+
+    // When each is rendered
+    // Then the default mode frames each with an anchor whose id is the text in lower case
+    // without punctuation, numbered when it repeats, and gfm mode writes the heading alone
+    assert_as_live(
+        &[
+            "heading",
+            "setext",
+            "h_em",
+            "h_link",
+            "h_code",
+            "h_unicode",
+            "h_levels",
+            "h_empty",
+            "h_emoji",
+            "h_dup",
+            "longheading",
+        ],
+        &EVERY_MODE,
+    );
+}
+
+#[test]
+fn an_element_of_the_default_mode_with_mixed_children_gets_lines_of_its_own() {
+    // Given a live sample of list items, a quote and table cells that start or end with an
+    // element beside text
+
+    // When it is rendered in each mode
+    // Then the default mode breaks the line after the start tag and before the end tag of
+    // such an item or cell, as the live answer does, and gfm mode does not
+    assert_as_live(&["li_rule", "tb_inline"], &[Mode::Markdown]);
+    assert_as_live(&["li_rule_gfm", "tb_inline"], &[Mode::Gfm]);
+}
+
+#[test]
+fn task_lists_are_read_only_in_gfm_mode() {
+    // Given live samples of task items: nested, in an ordered list, in a loose list, with a
+    // capital X, without text and without a space
+
+    // When each is rendered
+    // Then gfm mode writes a disabled checkbox for each item that is a task, and the default
+    // mode keeps the brackets as text
+    assert_as_live(&["tasks", "tk1", "t_para", "t_nested"], &EVERY_MODE);
+}
+
+#[test]
+fn alerts_are_read_only_in_gfm_mode_and_only_alone_on_the_first_line() {
+    // Given live samples of the five alerts, one in lower case, one with text after the
+    // marker, one with two paragraphs, one without content and one with an unknown name
+
+    // When each is rendered
+    // Then gfm mode writes an alert with its icon and title for a marker that stands alone
+    // above some content, and a quote otherwise, as the default mode always does
+    assert_as_live(
+        &[
+            "alert",
+            "a_note",
+            "a_tip",
+            "a_important",
+            "a_warning",
+            "a_caution",
+            "a_lower",
+            "a_title",
+            "a_multi",
+            "a_empty",
+            "al1",
+            "al2",
+            "al3",
+            "al4",
+        ],
+        &EVERY_MODE,
+    );
+}
+
+#[test]
+fn footnotes_are_numbered_by_their_first_reference() {
+    // Given live samples of footnotes: one, two with a repeated reference and an unused
+    // definition, one of two paragraphs, one that ends in a list, a reference without a
+    // definition and a definition without a reference
+
+    // When each is rendered in the default mode
+    // Then the notes follow the text in the order of their first reference, each with a link
+    // back for every reference, and an unused or unknown one leaves nothing or its text
+    assert_as_live(
+        &["quote", "fn1", "fn_multi", "fn_para", "fn4"],
+        &[Mode::Markdown],
+    );
+    assert_as_live(&["fn2", "fn3"], &EVERY_MODE);
+}
+
+#[test]
+fn links_keep_only_the_schemes_that_github_keeps() {
+    // Given live samples of links: to GitHub, relative, to an anchor, to a mail address, with
+    // a script, FTP, IRC and data scheme, with characters to escape and with a title
+
+    // When each is rendered
+    // Then a link outside the web host is `nofollow`, a link with another scheme than http,
+    // https, mailto or xmpp loses its tag and keeps its text, and the address is escaped
+    assert_as_live(
+        &[
+            "l_github", "l_rel", "l_anchor", "l_mailto", "l_js", "l_ftp", "l_esc", "ln1",
+        ],
+        &EVERY_MODE,
+    );
+    assert_as_live(&["ln2"], &[Mode::Markdown]);
+}
+
+#[test]
+fn bare_addresses_become_links() {
+    // Given live samples of bare web and mail addresses, with punctuation after them, in
+    // brackets, with other schemes and in angle brackets
+
+    // When each is rendered
+    // Then http, https and www addresses and mail addresses are links without their trailing
+    // punctuation, and an FTP address stays text
+    assert_as_live(
+        &[
+            "autolink",
+            "al_punct",
+            "al_scheme",
+            "al_email",
+            "au1",
+            "au2",
+        ],
+        &EVERY_MODE,
+    );
+}
+
+#[test]
+fn emoji_names_are_replaced_where_live_github_replaces_them() {
+    // Given live samples of emoji names: alone, in a row, in emphasis and links, in code,
+    // unknown, after a letter, after a bracket, and in a text that holds such a name
+
+    // When each is rendered
+    // Then a name becomes its character, or the image of one of GitHub's own, unless a name
+    // of the same text follows a letter or a bracket, which leaves the whole text as it is
+    assert_as_live(
+        &[
+            "emoji", "e_code", "e_word", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e10",
+            "e11", "e12", "e13", "e14",
+        ],
+        &EVERY_MODE,
+    );
+}
+
+#[test]
+fn raw_html_keeps_the_elements_and_attributes_of_the_allow_list() {
+    // Given live samples of raw HTML: allowed and unknown elements, the filtered ones such as
+    // `iframe` and `style`, event handlers, `id`, `name`, `class` and `style` attributes, a
+    // comment, an unclosed element and Markdown inside a block element
+
+    // When each is rendered
+    // Then unknown tags and attributes are gone with their text kept, a filtered tag is text,
+    // `id` and `name` get the `user-content-` prefix, an unclosed element ends with its
+    // paragraph, and gfm mode marks raw code `notranslate`
+    assert_as_live(
+        &[
+            "s_details",
+            "s_span",
+            "s_a",
+            "s_iframe",
+            "s_unknown",
+            "s_align",
+            "s_kbd",
+            "s_unbalanced",
+            "s_style",
+            "s_block",
+            "html1",
+            "html2",
+            "html4",
+            "html5",
+            "html6",
+            "cm",
+            "p_html_inline",
+        ],
+        &EVERY_MODE,
+    );
+    assert_as_live(&["pre_html"], &[Mode::Gfm]);
+}
+
+#[test]
+fn images_link_to_themselves() {
+    // Given live samples of an image with a relative address, one on GitHub's own host and
+    // one with a data address
+
+    // When each is rendered
+    // Then each is inside a link to itself that opens a new tab, and the data address is
+    // dropped
+    assert_as_live(&["i_rel", "i_github", "i_data"], &EVERY_MODE);
+}
+
+#[test]
+fn mentions_and_issue_references_are_links_only_in_gfm_mode() {
+    // Given live samples that name the user octocat, the organization cli, a team, an unknown
+    // user, and issues of cli/cli by number, by `GH-` and by `owner/repo#number`, in text, in
+    // code and in a link
+
+    // When each is rendered
+    // Then gfm mode links an account and an `owner/repo#number` that exist, a bare number
+    // only with the context of its repository, and the default mode links none
+    assert_as_live(
+        &[
+            "refs",
+            "r_missing_user",
+            "r_org",
+            "r_missing_issue",
+            "r_gh",
+            "r_code",
+            "r_word",
+            "r_email",
+        ],
+        &EVERY_MODE,
+    );
+    assert_as_live(&["user_case"], &[Mode::Gfm]);
+    assert_as_live(&["team"], &[Mode::GfmInContext]);
+}
+
+#[test]
+fn an_image_of_another_host_is_not_proxied() {
+    // Given the live sample `[a](http://x.com "t") ![img](http://x.com/i.png "alt t")`, whose
+    // image GitHub serves through its image proxy
+    let text = "[a](http://x.com \"t\") ![img](http://x.com/i.png \"alt t\")";
+
+    // When it is rendered
+    let html = rendered(text, Mode::Markdown);
+
+    // Then it is the live answer with the address of the image in place of the proxy's, and
+    // without `data-canonical-src`, as `docs/fidelity.md` records
+    assert_eq!(
+        html,
+        "<p><a href=\"http://x.com\" title=\"t\" rel=\"nofollow\">a</a> <a target=\"_blank\" rel=\"noopener noreferrer nofollow\" href=\"http://x.com/i.png\"><img src=\"http://x.com/i.png\" alt=\"img\" title=\"alt t\" style=\"max-width: 100%;\"></a></p>\n"
+    );
+}
+
+#[test]
+fn a_raw_image_alone_on_a_line_stands_in_a_paragraph() {
+    // Given the live sample of an `img` tag with a height, an event handler and a class
+    let text =
+        "<img src=\"https://example.com/a.png\" alt=\"a\" height=\"5\" onerror=\"x\" class=\"c\">";
+
+    // When it is rendered in gfm mode with a context
+    let html = rendered(text, Mode::GfmInContext);
+
+    // Then it is the live answer but for the proxy: in a paragraph, linked to itself, without
+    // the handler and the class, and no taller than its height
+    assert_eq!(
+        html,
+        "<p dir=\"auto\"><a target=\"_blank\" rel=\"noopener noreferrer nofollow\" href=\"https://example.com/a.png\"><img src=\"https://example.com/a.png\" alt=\"a\" height=\"5\" style=\"max-width: 100%; height: auto; max-height: 5px;\"></a></p>"
+    );
+}
+
+#[test]
+fn a_fence_of_a_known_language_is_framed_without_colors() {
+    // Given the live sample of a Rust fence, a fence without a language and an indented block
+    let text = "```rust\nfn main() {}\n```\n\n```\nplain <b>\n```\n\n    indented\n";
+
+    // When it is rendered in the default mode and in gfm mode with a context
+    let file = rendered(text, Mode::Markdown);
+    let comment = rendered(text, Mode::GfmInContext);
+
+    // Then each is the live answer without the `pl-` spans of GitHub's highlighter, as
+    // `docs/fidelity.md` records
+    assert_eq!(
+        file,
+        "<div class=\"highlight highlight-source-rust\"><pre>fn main() {}</pre></div>\n<pre><code>plain &lt;b&gt;\n</code></pre>\n<pre><code>indented\n</code></pre>\n"
+    );
+    assert_eq!(
+        comment,
+        "<div class=\"highlight highlight-source-rust\" dir=\"auto\"><pre class=\"notranslate\">fn main() {}</pre></div>\n<pre class=\"notranslate\"><code class=\"notranslate\">plain &lt;b&gt;\n</code></pre>\n<pre class=\"notranslate\"><code class=\"notranslate\">indented\n</code></pre>"
+    );
+}
+
+#[test]
+fn the_notes_of_gfm_mode_carry_one_run_identifier() {
+    // Given the live sample `a[^1]`, whose ids GitHub ends with 32 hex digits that change
+    // with each request
+    let text = "a[^1]\n\n[^1]: note\n\nafter";
+
+    // When it is rendered in gfm mode
+    let html = rendered(text, Mode::Gfm);
+
+    // Then it has the frame of the live answer, and one identifier in every id and link
+    let run = html
+        .split_once("#user-content-fn-1-")
+        .and_then(|(_, rest)| rest.get(..32))
+        .unwrap_or_else(|| panic!("no note link in {html}"));
+    assert!(run.bytes().all(|b| b.is_ascii_hexdigit()), "{run}");
+    assert_eq!(
+        html.replace(run, "RUN"),
+        "<p>a<sup><a href=\"#user-content-fn-1-RUN\" id=\"user-content-fnref-1-RUN\" data-footnote-ref=\"\" aria-describedby=\"footnote-label\">1</a></sup></p>\n<p>after</p>\n<section data-footnotes=\"\" class=\"footnotes\"><h2 id=\"footnote-label\" class=\"sr-only\">Footnotes</h2>\n<ol>\n<li id=\"user-content-fn-1-RUN\">\n<p>note <a href=\"#user-content-fnref-1-RUN\" data-footnote-backref=\"\" aria-label=\"Back to reference 1\" class=\"data-footnote-backref\">↩</a></p>\n</li>\n</ol>\n</section>"
+    );
+}
+
+#[test]
+fn a_text_without_content_renders_nothing() {
+    // Given an empty text and one of spaces, which live GitHub answered with an empty body
+
+    // When each is rendered in each mode
+    let rendered: Vec<String> = ["", "   "]
+        .into_iter()
+        .flat_map(|text| EVERY_MODE.map(|mode| rendered(text, mode)))
+        .collect();
+
+    // Then each is empty
+    assert!(rendered.iter().all(String::is_empty), "{rendered:?}");
+}
+
+#[test]
+fn broken_and_hostile_markup_renders_in_every_mode() {
+    // Given texts with unfinished tags, attributes, links, names and references, letters of
+    // more than one byte beside each marker, and texts of the largest size that repeat one
+    // marker
+    let size = 400 * 1024;
+    let mut texts: Vec<String> = [
+        "<",
+        "<a",
+        "<a href=",
+        "<a href=\"x",
+        "<a href='é",
+        "<é>",
+        "</",
+        "</é",
+        "<!--",
+        "<!é",
+        "<?é",
+        "<img src=é height=é>",
+        "<b é=\"é\" é>é",
+        "é:é:é :é: :+1:é é:+1:",
+        "é@é.é é@ @é #é é#1 é/é#1 gh-é GH-1é",
+        "https://é www.é http://é.é/é).,;&é; https://x.com/&amp;",
+        "wwwé hé Hé gé",
+        "[é](<é) ![é](é \"é\") [^é] [^é]: é",
+        "| é |\n|-|\n| é | é |",
+        "- [ ] é\n- [x]\n> [!NOTE]\n> é",
+        "# é\n\n# é\n\n#\n\n# :é:",
+        "```é\né\n```\n\n```rust é\n```",
+        "\u{0} \u{feff} \u{202e}",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    for unit in [
+        ")",
+        "(",
+        "<b>",
+        "</i>",
+        "<a href=x>",
+        ":",
+        ":+1:",
+        "@a ",
+        "#1 ",
+        "a@b.co ",
+        "www.a.b ",
+        "http://a.b)",
+        "[^1]",
+        "[^a]: b\n\n",
+        "* ",
+        "> ",
+        "_a ",
+        "&a;",
+        "<!--",
+        "| a ",
+        "<div>\n\n",
+    ] {
+        texts.push(unit.repeat(size / unit.len()));
+    }
+    texts.push(format!("http://a.b/{}", ")".repeat(size - 16)));
+    texts.push(format!("{}@b.co", "a".repeat(size - 16)));
+    texts.push(format!("{}\n\n{}", "[^1]".repeat(40_000), "[^1]: n"));
+
+    // When each is rendered in each mode
+    let lengths: Vec<usize> = texts
+        .iter()
+        .flat_map(|text| EVERY_MODE.map(|mode| rendered(text, mode).len()))
+        .collect();
+
+    // Then each gives an answer
+    assert_eq!(lengths.len(), 3 * texts.len());
+}

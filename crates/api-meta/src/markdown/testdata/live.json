@@ -1,0 +1,748 @@
+{
+ "a_caution": {
+  "text": "> [!CAUTION]\n> n",
+  "markdown": "<blockquote>\n<p>[!CAUTION]\nn</p>\n</blockquote>\n",
+  "gfm": "<div class=\"markdown-alert markdown-alert-caution\"><p class=\"markdown-alert-title\"><svg data-component=\"Octicon\" class=\"octicon octicon-stop mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M4.47.22A.749.749 0 0 1 5 0h6c.199 0 .389.079.53.22l4.25 4.25c.141.14.22.331.22.53v6a.749.749 0 0 1-.22.53l-4.25 4.25A.749.749 0 0 1 11 16H5a.749.749 0 0 1-.53-.22L.22 11.53A.749.749 0 0 1 0 11V5c0-.199.079-.389.22-.53Zm.84 1.28L1.5 5.31v5.38l3.81 3.81h5.38l3.81-3.81V5.31L10.69 1.5ZM8 4a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 8 4Zm0 8a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>Caution</p><p>n</p>\n</div>",
+  "gfm_ctx": "<div class=\"markdown-alert markdown-alert-caution\" dir=\"auto\"><p class=\"markdown-alert-title\" dir=\"auto\"><svg data-component=\"Octicon\" class=\"octicon octicon-stop mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M4.47.22A.749.749 0 0 1 5 0h6c.199 0 .389.079.53.22l4.25 4.25c.141.14.22.331.22.53v6a.749.749 0 0 1-.22.53l-4.25 4.25A.749.749 0 0 1 11 16H5a.749.749 0 0 1-.53-.22L.22 11.53A.749.749 0 0 1 0 11V5c0-.199.079-.389.22-.53Zm.84 1.28L1.5 5.31v5.38l3.81 3.81h5.38l3.81-3.81V5.31L10.69 1.5ZM8 4a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 8 4Zm0 8a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>Caution</p><p dir=\"auto\">n</p>\n</div>"
+ },
+ "a_empty": {
+  "text": "> [!NOTE]",
+  "markdown": "<blockquote>\n<p>[!NOTE]</p>\n</blockquote>\n",
+  "gfm": "<blockquote>\n<p>[!NOTE]</p>\n</blockquote>",
+  "gfm_ctx": "<blockquote>\n<p dir=\"auto\">[!NOTE]</p>\n</blockquote>"
+ },
+ "a_important": {
+  "text": "> [!IMPORTANT]\n> n",
+  "markdown": "<blockquote>\n<p>[!IMPORTANT]\nn</p>\n</blockquote>\n",
+  "gfm": "<div class=\"markdown-alert markdown-alert-important\"><p class=\"markdown-alert-title\"><svg data-component=\"Octicon\" class=\"octicon octicon-report mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0 1 14.25 13H8.06l-2.573 2.573A1.458 1.458 0 0 1 3 14.543V13H1.75A1.75 1.75 0 0 1 0 11.25Zm1.75-.25a.25.25 0 0 0-.25.25v9.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h6.5a.25.25 0 0 0 .25-.25v-9.5a.25.25 0 0 0-.25-.25Zm7 2.25v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 9a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z\"></path></svg>Important</p><p>n</p>\n</div>",
+  "gfm_ctx": "<div class=\"markdown-alert markdown-alert-important\" dir=\"auto\"><p class=\"markdown-alert-title\" dir=\"auto\"><svg data-component=\"Octicon\" class=\"octicon octicon-report mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0 1 14.25 13H8.06l-2.573 2.573A1.458 1.458 0 0 1 3 14.543V13H1.75A1.75 1.75 0 0 1 0 11.25Zm1.75-.25a.25.25 0 0 0-.25.25v9.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h6.5a.25.25 0 0 0 .25-.25v-9.5a.25.25 0 0 0-.25-.25Zm7 2.25v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 9a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z\"></path></svg>Important</p><p dir=\"auto\">n</p>\n</div>"
+ },
+ "a_lower": {
+  "text": "> [!note]\n> n",
+  "markdown": "<blockquote>\n<p>[!note]\nn</p>\n</blockquote>\n",
+  "gfm": "<div class=\"markdown-alert markdown-alert-note\"><p class=\"markdown-alert-title\"><svg data-component=\"Octicon\" class=\"octicon octicon-info mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>Note</p><p>n</p>\n</div>",
+  "gfm_ctx": "<div class=\"markdown-alert markdown-alert-note\" dir=\"auto\"><p class=\"markdown-alert-title\" dir=\"auto\"><svg data-component=\"Octicon\" class=\"octicon octicon-info mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>Note</p><p dir=\"auto\">n</p>\n</div>"
+ },
+ "a_multi": {
+  "text": "> [!NOTE]\n> one\n>\n> two **b**",
+  "markdown": "<blockquote>\n<p>[!NOTE]\none</p>\n<p>two <strong>b</strong></p>\n</blockquote>\n",
+  "gfm": "<div class=\"markdown-alert markdown-alert-note\"><p class=\"markdown-alert-title\"><svg data-component=\"Octicon\" class=\"octicon octicon-info mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>Note</p><p>one</p>\n<p>two <strong>b</strong></p>\n</div>",
+  "gfm_ctx": "<div class=\"markdown-alert markdown-alert-note\" dir=\"auto\"><p class=\"markdown-alert-title\" dir=\"auto\"><svg data-component=\"Octicon\" class=\"octicon octicon-info mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>Note</p><p dir=\"auto\">one</p>\n<p dir=\"auto\">two <strong>b</strong></p>\n</div>"
+ },
+ "a_note": {
+  "text": "> [!NOTE]\n> n",
+  "markdown": "<blockquote>\n<p>[!NOTE]\nn</p>\n</blockquote>\n",
+  "gfm": "<div class=\"markdown-alert markdown-alert-note\"><p class=\"markdown-alert-title\"><svg data-component=\"Octicon\" class=\"octicon octicon-info mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>Note</p><p>n</p>\n</div>",
+  "gfm_ctx": "<div class=\"markdown-alert markdown-alert-note\" dir=\"auto\"><p class=\"markdown-alert-title\" dir=\"auto\"><svg data-component=\"Octicon\" class=\"octicon octicon-info mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>Note</p><p dir=\"auto\">n</p>\n</div>"
+ },
+ "a_tip": {
+  "text": "> [!TIP]\n> n",
+  "markdown": "<blockquote>\n<p>[!TIP]\nn</p>\n</blockquote>\n",
+  "gfm": "<div class=\"markdown-alert markdown-alert-tip\"><p class=\"markdown-alert-title\"><svg data-component=\"Octicon\" class=\"octicon octicon-light-bulb mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M8 1.5c-2.363 0-4 1.69-4 3.75 0 .984.424 1.625.984 2.304l.214.253c.223.264.47.556.673.848.284.411.537.896.621 1.49a.75.75 0 0 1-1.484.211c-.04-.282-.163-.547-.37-.847a8.456 8.456 0 0 0-.542-.68c-.084-.1-.173-.205-.268-.32C3.201 7.75 2.5 6.766 2.5 5.25 2.5 2.31 4.863 0 8 0s5.5 2.31 5.5 5.25c0 1.516-.701 2.5-1.328 3.259-.095.115-.184.22-.268.319-.207.245-.383.453-.541.681-.208.3-.33.565-.37.847a.751.751 0 0 1-1.485-.212c.084-.593.337-1.078.621-1.489.203-.292.45-.584.673-.848.075-.088.147-.173.213-.253.561-.679.985-1.32.985-2.304 0-2.06-1.637-3.75-4-3.75ZM5.75 12h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1 0-1.5ZM6 15.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1-.75-.75Z\"></path></svg>Tip</p><p>n</p>\n</div>",
+  "gfm_ctx": "<div class=\"markdown-alert markdown-alert-tip\" dir=\"auto\"><p class=\"markdown-alert-title\" dir=\"auto\"><svg data-component=\"Octicon\" class=\"octicon octicon-light-bulb mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M8 1.5c-2.363 0-4 1.69-4 3.75 0 .984.424 1.625.984 2.304l.214.253c.223.264.47.556.673.848.284.411.537.896.621 1.49a.75.75 0 0 1-1.484.211c-.04-.282-.163-.547-.37-.847a8.456 8.456 0 0 0-.542-.68c-.084-.1-.173-.205-.268-.32C3.201 7.75 2.5 6.766 2.5 5.25 2.5 2.31 4.863 0 8 0s5.5 2.31 5.5 5.25c0 1.516-.701 2.5-1.328 3.259-.095.115-.184.22-.268.319-.207.245-.383.453-.541.681-.208.3-.33.565-.37.847a.751.751 0 0 1-1.485-.212c.084-.593.337-1.078.621-1.489.203-.292.45-.584.673-.848.075-.088.147-.173.213-.253.561-.679.985-1.32.985-2.304 0-2.06-1.637-3.75-4-3.75ZM5.75 12h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1 0-1.5ZM6 15.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1-.75-.75Z\"></path></svg>Tip</p><p dir=\"auto\">n</p>\n</div>"
+ },
+ "a_title": {
+  "text": "> [!NOTE] title\n> n",
+  "markdown": "<blockquote>\n<p>[!NOTE] title\nn</p>\n</blockquote>\n",
+  "gfm": "<blockquote>\n<p>[!NOTE] title<br>\nn</p>\n</blockquote>",
+  "gfm_ctx": "<blockquote>\n<p dir=\"auto\">[!NOTE] title<br>\nn</p>\n</blockquote>"
+ },
+ "a_warning": {
+  "text": "> [!WARNING]\n> n",
+  "markdown": "<blockquote>\n<p>[!WARNING]\nn</p>\n</blockquote>\n",
+  "gfm": "<div class=\"markdown-alert markdown-alert-warning\"><p class=\"markdown-alert-title\"><svg data-component=\"Octicon\" class=\"octicon octicon-alert mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575Zm1.763.707a.25.25 0 0 0-.44 0L1.698 13.132a.25.25 0 0 0 .22.368h12.164a.25.25 0 0 0 .22-.368Zm.53 3.996v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 11a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z\"></path></svg>Warning</p><p>n</p>\n</div>",
+  "gfm_ctx": "<div class=\"markdown-alert markdown-alert-warning\" dir=\"auto\"><p class=\"markdown-alert-title\" dir=\"auto\"><svg data-component=\"Octicon\" class=\"octicon octicon-alert mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575Zm1.763.707a.25.25 0 0 0-.44 0L1.698 13.132a.25.25 0 0 0 .22.368h12.164a.25.25 0 0 0 .22-.368Zm.53 3.996v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 11a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z\"></path></svg>Warning</p><p dir=\"auto\">n</p>\n</div>"
+ },
+ "al1": {
+  "text": "> [!NOTE]\n\n> [!WARNING]\n> ",
+  "markdown": "<blockquote>\n<p>[!NOTE]</p>\n</blockquote>\n<blockquote>\n<p>[!WARNING]</p>\n</blockquote>\n",
+  "gfm": "<blockquote>\n<p>[!NOTE]</p>\n</blockquote>\n<blockquote>\n<p>[!WARNING]</p>\n</blockquote>",
+  "gfm_ctx": "<blockquote>\n<p dir=\"auto\">[!NOTE]</p>\n</blockquote>\n<blockquote>\n<p dir=\"auto\">[!WARNING]</p>\n</blockquote>"
+ },
+ "al2": {
+  "text": "> [!NOTE]  \n> text",
+  "markdown": "<blockquote>\n<p>[!NOTE]<br>\ntext</p>\n</blockquote>\n",
+  "gfm": "<div class=\"markdown-alert markdown-alert-note\"><p class=\"markdown-alert-title\"><svg data-component=\"Octicon\" class=\"octicon octicon-info mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>Note</p><p>text</p>\n</div>",
+  "gfm_ctx": "<div class=\"markdown-alert markdown-alert-note\" dir=\"auto\"><p class=\"markdown-alert-title\" dir=\"auto\"><svg data-component=\"Octicon\" class=\"octicon octicon-info mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>Note</p><p dir=\"auto\">text</p>\n</div>"
+ },
+ "al3": {
+  "text": "> text\n> [!NOTE]\n> more",
+  "markdown": "<blockquote>\n<p>text\n[!NOTE]\nmore</p>\n</blockquote>\n",
+  "gfm": "<blockquote>\n<p>text<br>\n[!NOTE]<br>\nmore</p>\n</blockquote>",
+  "gfm_ctx": "<blockquote>\n<p dir=\"auto\">text<br>\n[!NOTE]<br>\nmore</p>\n</blockquote>"
+ },
+ "al4": {
+  "text": "> [!UNKNOWN]\n> text",
+  "markdown": "<blockquote>\n<p>[!UNKNOWN]\ntext</p>\n</blockquote>\n",
+  "gfm": "<blockquote>\n<p>[!UNKNOWN]<br>\ntext</p>\n</blockquote>",
+  "gfm_ctx": "<blockquote>\n<p dir=\"auto\">[!UNKNOWN]<br>\ntext</p>\n</blockquote>"
+ },
+ "al_email": {
+  "text": "a.b+c@d-e.co. x@y",
+  "markdown": "<p><a href=\"mailto:a.b+c@d-e.co\">a.b+c@d-e.co</a>. x@y</p>\n",
+  "gfm": "<p><a href=\"mailto:a.b+c@d-e.co\">a.b+c@d-e.co</a>. x@y</p>",
+  "gfm_ctx": "<p dir=\"auto\"><a href=\"mailto:a.b+c@d-e.co\">a.b+c@d-e.co</a>. x@y</p>"
+ },
+ "al_punct": {
+  "text": "https://x.com/a. (https://x.com/b) http://x.com/a_b_c, https://x.com/~q?x=1&y=2!",
+  "markdown": "<p><a href=\"https://x.com/a\" rel=\"nofollow\">https://x.com/a</a>. (<a href=\"https://x.com/b\" rel=\"nofollow\">https://x.com/b</a>) <a href=\"http://x.com/a_b_c\" rel=\"nofollow\">http://x.com/a_b_c</a>, <a href=\"https://x.com/~q?x=1&amp;y=2\" rel=\"nofollow\">https://x.com/~q?x=1&amp;y=2</a>!</p>\n",
+  "gfm": "<p><a href=\"https://x.com/a\" rel=\"nofollow\">https://x.com/a</a>. (<a href=\"https://x.com/b\" rel=\"nofollow\">https://x.com/b</a>) <a href=\"http://x.com/a_b_c\" rel=\"nofollow\">http://x.com/a_b_c</a>, <a href=\"https://x.com/~q?x=1&amp;y=2\" rel=\"nofollow\">https://x.com/~q?x=1&amp;y=2</a>!</p>",
+  "gfm_ctx": "<p dir=\"auto\"><a href=\"https://x.com/a\" rel=\"nofollow\">https://x.com/a</a>. (<a href=\"https://x.com/b\" rel=\"nofollow\">https://x.com/b</a>) <a href=\"http://x.com/a_b_c\" rel=\"nofollow\">http://x.com/a_b_c</a>, <a href=\"https://x.com/~q?x=1&amp;y=2\" rel=\"nofollow\">https://x.com/~q?x=1&amp;y=2</a>!</p>"
+ },
+ "al_scheme": {
+  "text": "ftp://x.com/a mailto:a@b.co xmpp:a@b.co HTTP://X.COM",
+  "markdown": "<p>ftp://x.com/a <a href=\"mailto:a@b.co\">mailto:a@b.co</a> <a href=\"xmpp:a@b.co\">xmpp:a@b.co</a> <a href=\"HTTP://X.COM\" rel=\"nofollow\">HTTP://X.COM</a></p>\n",
+  "gfm": "<p>ftp://x.com/a <a href=\"mailto:a@b.co\">mailto:a@b.co</a> <a href=\"xmpp:a@b.co\">xmpp:a@b.co</a> <a href=\"HTTP://X.COM\" rel=\"nofollow\">HTTP://X.COM</a></p>",
+  "gfm_ctx": "<p dir=\"auto\">ftp://x.com/a <a href=\"mailto:a@b.co\">mailto:a@b.co</a> <a href=\"xmpp:a@b.co\">xmpp:a@b.co</a> <a href=\"HTTP://X.COM\" rel=\"nofollow\">HTTP://X.COM</a></p>"
+ },
+ "alert": {
+  "text": "> [!NOTE]\n> hi",
+  "markdown": "<blockquote>\n<p>[!NOTE]\nhi</p>\n</blockquote>\n",
+  "gfm": "<div class=\"markdown-alert markdown-alert-note\"><p class=\"markdown-alert-title\"><svg data-component=\"Octicon\" class=\"octicon octicon-info mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>Note</p><p>hi</p>\n</div>",
+  "gfm_ctx": "<div class=\"markdown-alert markdown-alert-note\" dir=\"auto\"><p class=\"markdown-alert-title\" dir=\"auto\"><svg data-component=\"Octicon\" class=\"octicon octicon-info mr-2\" viewBox=\"0 0 16 16\" version=\"1.1\" width=\"16\" height=\"16\" aria-hidden=\"true\"><path d=\"M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z\"></path></svg>Note</p><p dir=\"auto\">hi</p>\n</div>"
+ },
+ "au1": {
+  "text": "www.x.com/a_b) (www.x.com) http://x.com/<b> https://a",
+  "markdown": "<p><a href=\"http://www.x.com/a_b\" rel=\"nofollow\">www.x.com/a_b</a>) (<a href=\"http://www.x.com\" rel=\"nofollow\">www.x.com</a>) <a href=\"http://x.com/\" rel=\"nofollow\">http://x.com/</a><b> <a href=\"https://a\" rel=\"nofollow\">https://a</a></b></p>\n",
+  "gfm": "<p><a href=\"http://www.x.com/a_b\" rel=\"nofollow\">www.x.com/a_b</a>) (<a href=\"http://www.x.com\" rel=\"nofollow\">www.x.com</a>) <a href=\"http://x.com/\" rel=\"nofollow\">http://x.com/</a><b> <a href=\"https://a\" rel=\"nofollow\">https://a</a></b></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a href=\"http://www.x.com/a_b\" rel=\"nofollow\">www.x.com/a_b</a>) (<a href=\"http://www.x.com\" rel=\"nofollow\">www.x.com</a>) <a href=\"http://x.com/\" rel=\"nofollow\">http://x.com/</a><b> <a href=\"https://a\" rel=\"nofollow\">https://a</a></b></p>"
+ },
+ "au2": {
+  "text": "<http://x.com/a b> <a@b.co> <ftp://x.com>",
+  "markdown": "<p>&lt;<a href=\"http://x.com/a\" rel=\"nofollow\">http://x.com/a</a> b&gt; <a href=\"mailto:a@b.co\">a@b.co</a> ftp://x.com</p>\n",
+  "gfm": "<p>&lt;<a href=\"http://x.com/a\" rel=\"nofollow\">http://x.com/a</a> b&gt; <a href=\"mailto:a@b.co\">a@b.co</a> ftp://x.com</p>",
+  "gfm_ctx": "<p dir=\"auto\">&lt;<a href=\"http://x.com/a\" rel=\"nofollow\">http://x.com/a</a> b&gt; <a href=\"mailto:a@b.co\">a@b.co</a> ftp://x.com</p>"
+ },
+ "autolink": {
+  "text": "see https://example.com/a?b=c and www.example.com and <https://example.org> and a@b.co",
+  "markdown": "<p>see <a href=\"https://example.com/a?b=c\" rel=\"nofollow\">https://example.com/a?b=c</a> and <a href=\"http://www.example.com\" rel=\"nofollow\">www.example.com</a> and <a href=\"https://example.org\" rel=\"nofollow\">https://example.org</a> and <a href=\"mailto:a@b.co\">a@b.co</a></p>\n",
+  "gfm": "<p>see <a href=\"https://example.com/a?b=c\" rel=\"nofollow\">https://example.com/a?b=c</a> and <a href=\"http://www.example.com\" rel=\"nofollow\">www.example.com</a> and <a href=\"https://example.org\" rel=\"nofollow\">https://example.org</a> and <a href=\"mailto:a@b.co\">a@b.co</a></p>",
+  "gfm_ctx": "<p dir=\"auto\">see <a href=\"https://example.com/a?b=c\" rel=\"nofollow\">https://example.com/a?b=c</a> and <a href=\"http://www.example.com\" rel=\"nofollow\">www.example.com</a> and <a href=\"https://example.org\" rel=\"nofollow\">https://example.org</a> and <a href=\"mailto:a@b.co\">a@b.co</a></p>"
+ },
+ "b_list": {
+  "text": "- a\n  b\n- c",
+  "markdown": "<ul>\n<li>a\nb</li>\n<li>c</li>\n</ul>\n",
+  "gfm": "<ul>\n<li>a<br>\nb</li>\n<li>c</li>\n</ul>",
+  "gfm_ctx": "<ul dir=\"auto\">\n<li>a<br>\nb</li>\n<li>c</li>\n</ul>"
+ },
+ "br1": {
+  "text": "a\\\nb  \nc",
+  "markdown": "<p>a<br>\nb<br>\nc</p>\n",
+  "gfm": "<p>a<br>\nb<br>\nc</p>",
+  "gfm_ctx": "<p dir=\"auto\">a<br>\nb<br>\nc</p>"
+ },
+ "br_trail": {
+  "text": "a\n\n\n\nb\n\n",
+  "markdown": "<p>a</p>\n<p>b</p>\n",
+  "gfm": "<p>a</p>\n<p>b</p>",
+  "gfm_ctx": "<p dir=\"auto\">a</p>\n<p dir=\"auto\">b</p>"
+ },
+ "cm": {
+  "text": "a <!-- c --> b",
+  "markdown": "<p>a  b</p>\n",
+  "gfm": "<p>a  b</p>",
+  "gfm_ctx": "<p dir=\"auto\">a  b</p>"
+ },
+ "code_html": {
+  "text": "`<b>` and ``a`b``",
+  "markdown": "<p><code>&lt;b&gt;</code> and <code>a`b</code></p>\n",
+  "gfm": "<p><code class=\"notranslate\">&lt;b&gt;</code> and <code class=\"notranslate\">a`b</code></p>",
+  "gfm_ctx": "<p dir=\"auto\"><code class=\"notranslate\">&lt;b&gt;</code> and <code class=\"notranslate\">a`b</code></p>"
+ },
+ "e1": {
+  "text": ":+1:,",
+  "markdown": "<p>👍,</p>\n",
+  "gfm": "<p>👍,</p>",
+  "gfm_ctx": "<p dir=\"auto\">👍,</p>"
+ },
+ "e10": {
+  "text": ":tada::tada: :octocat::+1:",
+  "markdown": "<p>🎉🎉 <img class=\"emoji\" title=\":octocat:\" alt=\":octocat:\" src=\"https://github.githubassets.com/images/icons/emoji/octocat.png\" height=\"20\" width=\"20\" align=\"absmiddle\">👍</p>\n",
+  "gfm": "<p>🎉🎉 <img class=\"emoji\" title=\":octocat:\" alt=\":octocat:\" src=\"https://github.githubassets.com/images/icons/emoji/octocat.png\" height=\"20\" width=\"20\" align=\"absmiddle\">👍</p>",
+  "gfm_ctx": "<p dir=\"auto\">🎉🎉 <img class=\"emoji\" title=\":octocat:\" alt=\":octocat:\" src=\"https://github.githubassets.com/images/icons/emoji/octocat.png\" height=\"20\" width=\"20\" align=\"absmiddle\">👍</p>"
+ },
+ "e11": {
+  "text": "**:tada:** [:tada:](http://x.com) :tada:!",
+  "markdown": "<p><strong>🎉</strong> <a href=\"http://x.com\" rel=\"nofollow\">🎉</a> 🎉!</p>\n",
+  "gfm": "<p><strong>🎉</strong> <a href=\"http://x.com\" rel=\"nofollow\">🎉</a> 🎉!</p>",
+  "gfm_ctx": "<p dir=\"auto\"><strong>🎉</strong> <a href=\"http://x.com\" rel=\"nofollow\">🎉</a> 🎉!</p>"
+ },
+ "e12": {
+  "text": "(:+1:) :+1:) (:+1:",
+  "markdown": "<p>(:+1:) :+1:) (:+1:</p>\n",
+  "gfm": "<p>(:+1:) :+1:) (:+1:</p>",
+  "gfm_ctx": "<p dir=\"auto\">(:+1:) :+1:) (:+1:</p>"
+ },
+ "e13": {
+  "text": "a :-1:, b",
+  "markdown": "<p>a 👎, b</p>\n",
+  "gfm": "<p>a 👎, b</p>",
+  "gfm_ctx": "<p dir=\"auto\">a 👎, b</p>"
+ },
+ "e14": {
+  "text": "- :tada: item\n\n# :octocat: h",
+  "markdown": "<ul>\n<li>🎉 item</li>\n</ul>\n<div class=\"markdown-heading\"><h1 class=\"heading-element\"><img class=\"emoji\" title=\":octocat:\" alt=\":octocat:\" src=\"https://github.githubassets.com/images/icons/emoji/octocat.png\" height=\"20\" width=\"20\" align=\"absmiddle\"> h</h1><a id=\"user-content-octocat-h\" class=\"anchor\" aria-label=\"Permalink: :octocat: h\" href=\"#octocat-h\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n",
+  "gfm": "<ul>\n<li>🎉 item</li>\n</ul>\n<h1><img class=\"emoji\" title=\":octocat:\" alt=\":octocat:\" src=\"https://github.githubassets.com/images/icons/emoji/octocat.png\" height=\"20\" width=\"20\" align=\"absmiddle\"> h</h1>",
+  "gfm_ctx": "<ul dir=\"auto\">\n<li>🎉 item</li>\n</ul>\n<h1 dir=\"auto\"><img class=\"emoji\" title=\":octocat:\" alt=\":octocat:\" src=\"https://github.githubassets.com/images/icons/emoji/octocat.png\" height=\"20\" width=\"20\" align=\"absmiddle\"> h</h1>"
+ },
+ "e2": {
+  "text": "(:tada:)",
+  "markdown": "<p>(:tada:)</p>\n",
+  "gfm": "<p>(:tada:)</p>",
+  "gfm_ctx": "<p dir=\"auto\">(:tada:)</p>"
+ },
+ "e3": {
+  "text": "a:+1:b",
+  "markdown": "<p>a:+1:b</p>\n",
+  "gfm": "<p>a:+1:b</p>",
+  "gfm_ctx": "<p dir=\"auto\">a:+1:b</p>"
+ },
+ "e4": {
+  "text": "x :+1: y",
+  "markdown": "<p>x 👍 y</p>\n",
+  "gfm": "<p>x 👍 y</p>",
+  "gfm_ctx": "<p dir=\"auto\">x 👍 y</p>"
+ },
+ "e5": {
+  "text": ":+1:b",
+  "markdown": "<p>👍b</p>\n",
+  "gfm": "<p>👍b</p>",
+  "gfm_ctx": "<p dir=\"auto\">👍b</p>"
+ },
+ "e6": {
+  "text": "a :+1:",
+  "markdown": "<p>a 👍</p>\n",
+  "gfm": "<p>a 👍</p>",
+  "gfm_ctx": "<p dir=\"auto\">a 👍</p>"
+ },
+ "e7": {
+  "text": ":tada:.",
+  "markdown": "<p>🎉.</p>\n",
+  "gfm": "<p>🎉.</p>",
+  "gfm_ctx": "<p dir=\"auto\">🎉.</p>"
+ },
+ "e8": {
+  "text": "a:tada:",
+  "markdown": "<p>a:tada:</p>\n",
+  "gfm": "<p>a:tada:</p>",
+  "gfm_ctx": "<p dir=\"auto\">a:tada:</p>"
+ },
+ "e_code": {
+  "text": "`:+1:` :smile: :us: :shipit: :+1::-1:",
+  "markdown": "<p><code>:+1:</code> 😄 🇺🇸 <img class=\"emoji\" title=\":shipit:\" alt=\":shipit:\" src=\"https://github.githubassets.com/images/icons/emoji/shipit.png\" height=\"20\" width=\"20\" align=\"absmiddle\"> 👍👎</p>\n",
+  "gfm": "<p><code class=\"notranslate\">:+1:</code> 😄 🇺🇸 <img class=\"emoji\" title=\":shipit:\" alt=\":shipit:\" src=\"https://github.githubassets.com/images/icons/emoji/shipit.png\" height=\"20\" width=\"20\" align=\"absmiddle\"> 👍👎</p>",
+  "gfm_ctx": "<p dir=\"auto\"><code class=\"notranslate\">:+1:</code> 😄 🇺🇸 <img class=\"emoji\" title=\":shipit:\" alt=\":shipit:\" src=\"https://github.githubassets.com/images/icons/emoji/shipit.png\" height=\"20\" width=\"20\" align=\"absmiddle\"> 👍👎</p>"
+ },
+ "e_word": {
+  "text": "a:+1:b :+1:, (:tada:)",
+  "markdown": "<p>a:+1:b :+1:, (:tada:)</p>\n",
+  "gfm": "<p>a:+1:b :+1:, (:tada:)</p>",
+  "gfm_ctx": "<p dir=\"auto\">a:+1:b :+1:, (:tada:)</p>"
+ },
+ "emoji": {
+  "text": ":+1: :octocat: :nope:",
+  "markdown": "<p>👍 <img class=\"emoji\" title=\":octocat:\" alt=\":octocat:\" src=\"https://github.githubassets.com/images/icons/emoji/octocat.png\" height=\"20\" width=\"20\" align=\"absmiddle\"> :nope:</p>\n",
+  "gfm": "<p>👍 <img class=\"emoji\" title=\":octocat:\" alt=\":octocat:\" src=\"https://github.githubassets.com/images/icons/emoji/octocat.png\" height=\"20\" width=\"20\" align=\"absmiddle\"> :nope:</p>",
+  "gfm_ctx": "<p dir=\"auto\">👍 <img class=\"emoji\" title=\":octocat:\" alt=\":octocat:\" src=\"https://github.githubassets.com/images/icons/emoji/octocat.png\" height=\"20\" width=\"20\" align=\"absmiddle\"> :nope:</p>"
+ },
+ "ent": {
+  "text": "&nbsp;&lt;&#x27;&quot;&unknown;",
+  "markdown": "<p> &lt;'\"&amp;unknown;</p>\n",
+  "gfm": "<p> &lt;'\"&amp;unknown;</p>",
+  "gfm_ctx": "<p dir=\"auto\"> &lt;'\"&amp;unknown;</p>"
+ },
+ "entity": {
+  "text": "&copy; &amp; &#35; \\* \\#",
+  "markdown": "<p>© &amp; # * #</p>\n",
+  "gfm": "<p>© &amp; # * #</p>",
+  "gfm_ctx": "<p dir=\"auto\">© &amp; # * #</p>"
+ },
+ "escape": {
+  "text": "a < b & c > d \"q\" 'q'",
+  "markdown": "<p>a &lt; b &amp; c &gt; d \"q\" 'q'</p>\n",
+  "gfm": "<p>a &lt; b &amp; c &gt; d \"q\" 'q'</p>",
+  "gfm_ctx": "<p dir=\"auto\">a &lt; b &amp; c &gt; d \"q\" 'q'</p>"
+ },
+ "f_empty": {
+  "text": "```\n```",
+  "markdown": "<pre><code></code></pre>\n",
+  "gfm": "<pre class=\"notranslate\"><code class=\"notranslate\"></code></pre>",
+  "gfm_ctx": "<pre class=\"notranslate\"><code class=\"notranslate\"></code></pre>"
+ },
+ "fence_unknown": {
+  "text": "```nolang\nx < y\n```",
+  "markdown": "<pre lang=\"nolang\"><code>x &lt; y\n</code></pre>\n",
+  "gfm": "<pre lang=\"nolang\" class=\"notranslate\"><code class=\"notranslate\">x &lt; y\n</code></pre>",
+  "gfm_ctx": "<pre lang=\"nolang\" class=\"notranslate\"><code class=\"notranslate\">x &lt; y\n</code></pre>"
+ },
+ "fn1": {
+  "text": "a[^1]\n\n[^1]: note\n\nafter",
+  "markdown": "<p>a<sup><a href=\"#fn-1\" id=\"user-content-fnref-1\" data-footnote-ref=\"\">1</a></sup></p>\n<p>after</p>\n<section data-footnotes=\"\">\n<ol>\n<li id=\"user-content-fn-1\">\n<p>note <a href=\"#fnref-1\" data-footnote-backref=\"\" aria-label=\"Back to reference 1\">↩</a></p>\n</li>\n</ol>\n</section>\n"
+ },
+ "fn2": {
+  "text": "a[^missing] b",
+  "markdown": "<p>a[^missing] b</p>\n",
+  "gfm": "<p>a[^missing] b</p>",
+  "gfm_ctx": "<p dir=\"auto\">a[^missing] b</p>"
+ },
+ "fn3": {
+  "text": "[^1]: only definition",
+  "markdown": "",
+  "gfm": "",
+  "gfm_ctx": ""
+ },
+ "fn4": {
+  "text": "a[^1]\n\n[^1]: - item\n",
+  "markdown": "<p>a<sup><a href=\"#fn-1\" id=\"user-content-fnref-1\" data-footnote-ref=\"\">1</a></sup></p>\n<section data-footnotes=\"\">\n<ol>\n<li id=\"user-content-fn-1\">\n<ul>\n<li>item</li>\n</ul>\n<a href=\"#fnref-1\" data-footnote-backref=\"\" aria-label=\"Back to reference 1\">↩</a>\n</li>\n</ol>\n</section>\n"
+ },
+ "fn_multi": {
+  "text": "a[^x] b[^x] c[^y]\n\n[^y]: why\n[^x]: ex\n[^z]: unused",
+  "markdown": "<p>a<sup><a href=\"#fn-x\" id=\"user-content-fnref-x\" data-footnote-ref=\"\">1</a></sup> b<sup><a href=\"#fn-x\" id=\"user-content-fnref-x-2\" data-footnote-ref=\"\">1</a></sup> c<sup><a href=\"#fn-y\" id=\"user-content-fnref-y\" data-footnote-ref=\"\">2</a></sup></p>\n<section data-footnotes=\"\">\n<ol>\n<li id=\"user-content-fn-x\">\n<p>ex <a href=\"#fnref-x\" data-footnote-backref=\"\" aria-label=\"Back to reference 1\">↩</a> <a href=\"#fnref-x-2\" data-footnote-backref=\"\" aria-label=\"Back to reference 1-2\">↩<sup>2</sup></a></p>\n</li>\n<li id=\"user-content-fn-y\">\n<p>why <a href=\"#fnref-y\" data-footnote-backref=\"\" aria-label=\"Back to reference 2\">↩</a></p>\n</li>\n</ol>\n</section>\n"
+ },
+ "fn_para": {
+  "text": "a[^1]\n\n[^1]: one\n\n    two",
+  "markdown": "<p>a<sup><a href=\"#fn-1\" id=\"user-content-fnref-1\" data-footnote-ref=\"\">1</a></sup></p>\n<section data-footnotes=\"\">\n<ol>\n<li id=\"user-content-fn-1\">\n<p>one</p>\n<p>two <a href=\"#fnref-1\" data-footnote-backref=\"\" aria-label=\"Back to reference 1\">↩</a></p>\n</li>\n</ol>\n</section>\n"
+ },
+ "h_code": {
+  "text": "# only `code`",
+  "markdown": "<div class=\"markdown-heading\"><h1 class=\"heading-element\">only <code>code</code>\n</h1><a id=\"user-content-only-code\" class=\"anchor\" aria-label=\"Permalink: only code\" href=\"#only-code\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n",
+  "gfm": "<h1>only <code class=\"notranslate\">code</code></h1>",
+  "gfm_ctx": "<h1 dir=\"auto\">only <code class=\"notranslate\">code</code></h1>"
+ },
+ "h_dup": {
+  "text": "# a\n\n# a\n\n# a-1",
+  "markdown": "<div class=\"markdown-heading\"><h1 class=\"heading-element\">a</h1><a id=\"user-content-a\" class=\"anchor\" aria-label=\"Permalink: a\" href=\"#a\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n<div class=\"markdown-heading\"><h1 class=\"heading-element\">a</h1><a id=\"user-content-a-1\" class=\"anchor\" aria-label=\"Permalink: a\" href=\"#a-1\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n<div class=\"markdown-heading\"><h1 class=\"heading-element\">a-1</h1><a id=\"user-content-a-1-1\" class=\"anchor\" aria-label=\"Permalink: a-1\" href=\"#a-1-1\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n",
+  "gfm": "<h1>a</h1>\n<h1>a</h1>\n<h1>a-1</h1>",
+  "gfm_ctx": "<h1 dir=\"auto\">a</h1>\n<h1 dir=\"auto\">a</h1>\n<h1 dir=\"auto\">a-1</h1>"
+ },
+ "h_em": {
+  "text": "# a *b* c",
+  "markdown": "<div class=\"markdown-heading\"><h1 class=\"heading-element\">a <em>b</em> c</h1><a id=\"user-content-a-b-c\" class=\"anchor\" aria-label=\"Permalink: a b c\" href=\"#a-b-c\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n",
+  "gfm": "<h1>a <em>b</em> c</h1>",
+  "gfm_ctx": "<h1 dir=\"auto\">a <em>b</em> c</h1>"
+ },
+ "h_emoji": {
+  "text": "# :+1: emoji",
+  "markdown": "<div class=\"markdown-heading\"><h1 class=\"heading-element\">👍 emoji</h1><a id=\"user-content-1-emoji\" class=\"anchor\" aria-label=\"Permalink: :+1: emoji\" href=\"#1-emoji\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n",
+  "gfm": "<h1>👍 emoji</h1>",
+  "gfm_ctx": "<h1 dir=\"auto\">👍 emoji</h1>"
+ },
+ "h_empty": {
+  "text": "#",
+  "markdown": "<h1></h1>\n",
+  "gfm": "<h1></h1>",
+  "gfm_ctx": "<h1 dir=\"auto\"></h1>"
+ },
+ "h_levels": {
+  "text": "### h3\n\n###### h6",
+  "markdown": "<div class=\"markdown-heading\"><h3 class=\"heading-element\">h3</h3><a id=\"user-content-h3\" class=\"anchor\" aria-label=\"Permalink: h3\" href=\"#h3\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n<div class=\"markdown-heading\"><h6 class=\"heading-element\">h6</h6><a id=\"user-content-h6\" class=\"anchor\" aria-label=\"Permalink: h6\" href=\"#h6\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n",
+  "gfm": "<h3>h3</h3>\n<h6>h6</h6>",
+  "gfm_ctx": "<h3 dir=\"auto\">h3</h3>\n<h6 dir=\"auto\">h6</h6>"
+ },
+ "h_link": {
+  "text": "# [link](http://x.com) t",
+  "markdown": "<div class=\"markdown-heading\"><h1 class=\"heading-element\">\n<a href=\"http://x.com\" rel=\"nofollow\">link</a> t</h1><a id=\"user-content-link-t\" class=\"anchor\" aria-label=\"Permalink: link t\" href=\"#link-t\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n",
+  "gfm": "<h1><a href=\"http://x.com\" rel=\"nofollow\">link</a> t</h1>",
+  "gfm_ctx": "<h1 dir=\"auto\"><a href=\"http://x.com\" rel=\"nofollow\">link</a> t</h1>"
+ },
+ "h_unicode": {
+  "text": "# Ünïcode Ça_b-c 1.2 (x) / y",
+  "markdown": "<div class=\"markdown-heading\"><h1 class=\"heading-element\">Ünïcode Ça_b-c 1.2 (x) / y</h1><a id=\"user-content-ünïcode-ça_b-c-12-x--y\" class=\"anchor\" aria-label=\"Permalink: Ünïcode Ça_b-c 1.2 (x) / y\" href=\"#ünïcode-ça_b-c-12-x--y\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n",
+  "gfm": "<h1>Ünïcode Ça_b-c 1.2 (x) / y</h1>",
+  "gfm_ctx": "<h1 dir=\"auto\">Ünïcode Ça_b-c 1.2 (x) / y</h1>"
+ },
+ "hardbreak": {
+  "text": "line one  \nline two\\\nline three",
+  "markdown": "<p>line one<br>\nline two<br>\nline three</p>\n",
+  "gfm": "<p>line one<br>\nline two<br>\nline three</p>",
+  "gfm_ctx": "<p dir=\"auto\">line one<br>\nline two<br>\nline three</p>"
+ },
+ "heading": {
+  "text": "# Title\n\n## Sub title here\n\ntext",
+  "markdown": "<div class=\"markdown-heading\"><h1 class=\"heading-element\">Title</h1><a id=\"user-content-title\" class=\"anchor\" aria-label=\"Permalink: Title\" href=\"#title\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n<div class=\"markdown-heading\"><h2 class=\"heading-element\">Sub title here</h2><a id=\"user-content-sub-title-here\" class=\"anchor\" aria-label=\"Permalink: Sub title here\" href=\"#sub-title-here\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n<p>text</p>\n",
+  "gfm": "<h1>Title</h1>\n<h2>Sub title here</h2>\n<p>text</p>",
+  "gfm_ctx": "<h1 dir=\"auto\">Title</h1>\n<h2 dir=\"auto\">Sub title here</h2>\n<p dir=\"auto\">text</p>"
+ },
+ "hr": {
+  "text": "***\n\n___\n\n- - -",
+  "markdown": "<hr>\n<hr>\n<hr>\n",
+  "gfm": "<hr>\n<hr>\n<hr>",
+  "gfm_ctx": "<hr>\n<hr>\n<hr>"
+ },
+ "html1": {
+  "text": "<a href='x' title=\"t\">a</a> <A HREF=y>b</A> <img src=z> <br /> <em class=x data-x=y>e</em>",
+  "markdown": "<p><a href=\"x\" title=\"t\">a</a> <a href=\"y\">b</a> <a target=\"_blank\" rel=\"noopener noreferrer\" href=\"z\"><img src=\"z\" style=\"max-width: 100%;\"></a> <br> <em>e</em></p>\n",
+  "gfm": "<p><a href=\"x\" title=\"t\">a</a> <a href=\"y\">b</a> <a target=\"_blank\" rel=\"noopener noreferrer\" href=\"z\"><img src=\"z\" style=\"max-width: 100%;\"></a> <br> <em>e</em></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a href=\"x\" title=\"t\">a</a> <a href=\"y\">b</a> <a target=\"_blank\" rel=\"noopener noreferrer\" href=\"z\"><img src=\"z\" style=\"max-width: 100%;\"></a> <br> <em>e</em></p>"
+ },
+ "html2": {
+  "text": "<div>\n<span>x</span>\n</div>\n\n<details open>\n<summary>S</summary>\n\ntext\n\n</details>",
+  "markdown": "<div>\n<span>x</span>\n</div>\n<details open=\"\">\n<summary>S</summary>\n<p>text</p>\n</details>\n",
+  "gfm": "<div>\n<span>x</span>\n</div>\n<details open=\"\">\n<summary>S</summary>\n<p>text</p>\n</details>",
+  "gfm_ctx": "<div dir=\"auto\">\n<span>x</span>\n</div>\n<details open=\"\">\n<summary>S</summary>\n<p dir=\"auto\">text</p>\n</details>"
+ },
+ "html4": {
+  "text": "<p id=\"a\" lang=\"en\" dir=\"rtl\" role=\"note\" aria-label=\"l\" data-x=\"y\" itemprop=\"p\" hidden>x</p>",
+  "markdown": "<p id=\"user-content-a\" lang=\"en\" dir=\"rtl\" itemprop=\"p\">x</p>\n",
+  "gfm": "<p id=\"user-content-a\" lang=\"en\" dir=\"rtl\" itemprop=\"p\">x</p>",
+  "gfm_ctx": "<p id=\"user-content-a\" lang=\"en\" dir=\"rtl\" itemprop=\"p\">x</p>"
+ },
+ "html5": {
+  "text": "<ol start=\"3\" type=\"a\" reversed><li value=\"2\">x</li></ol><ul class=\"c\"><li>y</li></ul>",
+  "markdown": "<ol start=\"3\" type=\"a\"><li value=\"2\">x</li></ol><ul><li>y</li></ul>\n",
+  "gfm": "<ol start=\"3\" type=\"a\"><li value=\"2\">x</li></ol><ul><li>y</li></ul>",
+  "gfm_ctx": "<ol start=\"3\" type=\"a\" dir=\"auto\"><li value=\"2\">x</li></ol><ul dir=\"auto\"><li>y</li></ul>"
+ },
+ "html6": {
+  "text": "<a>no href</a> <a href=\"#frag\" id=\"x\">f</a> <a href=\"mailto:a@b.co\">m</a> <a href=\"/rel\">r</a>",
+  "markdown": "<p>no href <a href=\"#frag\" id=\"user-content-x\">f</a> <a href=\"mailto:a@b.co\">m</a> <a href=\"/rel\">r</a></p>\n",
+  "gfm": "<p>no href <a href=\"#frag\" id=\"user-content-x\">f</a> <a href=\"mailto:a@b.co\">m</a> <a href=\"/rel\">r</a></p>",
+  "gfm_ctx": "<p dir=\"auto\">no href <a href=\"#frag\" id=\"user-content-x\">f</a> <a href=\"mailto:a@b.co\">m</a> <a href=\"/rel\">r</a></p>"
+ },
+ "i_data": {
+  "text": "![i](data:image/png;base64,AAAA)",
+  "markdown": "<p><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"\"><img alt=\"i\" style=\"max-width: 100%;\"></a></p>\n",
+  "gfm": "<p><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"\"><img alt=\"i\" style=\"max-width: 100%;\"></a></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"\"><img alt=\"i\" style=\"max-width: 100%;\"></a></p>"
+ },
+ "i_github": {
+  "text": "![i](https://github.com/a.png)",
+  "markdown": "<p><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://github.com/a.png\"><img src=\"https://github.com/a.png\" alt=\"i\" style=\"max-width: 100%;\"></a></p>\n",
+  "gfm": "<p><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://github.com/a.png\"><img src=\"https://github.com/a.png\" alt=\"i\" style=\"max-width: 100%;\"></a></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"https://github.com/a.png\"><img src=\"https://github.com/a.png\" alt=\"i\" style=\"max-width: 100%;\"></a></p>"
+ },
+ "i_rel": {
+  "text": "![i](a.png)",
+  "markdown": "<p><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"a.png\"><img src=\"a.png\" alt=\"i\" style=\"max-width: 100%;\"></a></p>\n",
+  "gfm": "<p><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"a.png\"><img src=\"a.png\" alt=\"i\" style=\"max-width: 100%;\"></a></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"a.png\"><img src=\"a.png\" alt=\"i\" style=\"max-width: 100%;\"></a></p>"
+ },
+ "k_del": {
+  "text": "<del>d</del> ~~a~~b~~",
+  "markdown": "<p><del>d</del> <del>a</del>b~~</p>\n",
+  "gfm": "<p><del>d</del> <del>a</del>b~~</p>",
+  "gfm_ctx": "<p dir=\"auto\"><del>d</del> <del>a</del>b~~</p>"
+ },
+ "l_anchor": {
+  "text": "[anchor](#x)",
+  "markdown": "<p><a href=\"#x\">anchor</a></p>\n",
+  "gfm": "<p><a href=\"#x\">anchor</a></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a href=\"#x\">anchor</a></p>"
+ },
+ "l_esc": {
+  "text": "[q](http://x.com/a?b=1&c=2 \"T & <t>\") [u](http://x.com/ü)",
+  "markdown": "<p><a href=\"http://x.com/a?b=1&amp;c=2\" title=\"T &amp; &lt;t&gt;\" rel=\"nofollow\">q</a> <a href=\"http://x.com/%C3%BC\" rel=\"nofollow\">u</a></p>\n",
+  "gfm": "<p><a href=\"http://x.com/a?b=1&amp;c=2\" title=\"T &amp; &lt;t&gt;\" rel=\"nofollow\">q</a> <a href=\"http://x.com/%C3%BC\" rel=\"nofollow\">u</a></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a href=\"http://x.com/a?b=1&amp;c=2\" title=\"T &amp; &lt;t&gt;\" rel=\"nofollow\">q</a> <a href=\"http://x.com/%C3%BC\" rel=\"nofollow\">u</a></p>"
+ },
+ "l_ftp": {
+  "text": "[ftp](ftp://x.com/a) [irc](irc://x.com/a) [data](data:text/plain,hi)",
+  "markdown": "<p>ftp irc data</p>\n",
+  "gfm": "<p>ftp irc data</p>",
+  "gfm_ctx": "<p dir=\"auto\">ftp irc data</p>"
+ },
+ "l_github": {
+  "text": "[gh](https://github.com/cli/cli)",
+  "markdown": "<p><a href=\"https://github.com/cli/cli\">gh</a></p>\n",
+  "gfm": "<p><a href=\"https://github.com/cli/cli\">gh</a></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a href=\"https://github.com/cli/cli\">gh</a></p>"
+ },
+ "l_js": {
+  "text": "[js](javascript:alert(1))",
+  "markdown": "<p>js</p>\n",
+  "gfm": "<p>js</p>",
+  "gfm_ctx": "<p dir=\"auto\">js</p>"
+ },
+ "l_mailto": {
+  "text": "[m](mailto:a@b.co)",
+  "markdown": "<p><a href=\"mailto:a@b.co\">m</a></p>\n",
+  "gfm": "<p><a href=\"mailto:a@b.co\">m</a></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a href=\"mailto:a@b.co\">m</a></p>"
+ },
+ "l_rel": {
+  "text": "[rel](docs/a.md) [abs](/docs/a.md)",
+  "markdown": "<p><a href=\"docs/a.md\">rel</a> <a href=\"/docs/a.md\">abs</a></p>\n",
+  "gfm": "<p><a href=\"docs/a.md\">rel</a> <a href=\"/docs/a.md\">abs</a></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a href=\"docs/a.md\">rel</a> <a href=\"/docs/a.md\">abs</a></p>"
+ },
+ "li1": {
+  "text": "1. a\n\n   b\n2. c",
+  "markdown": "<ol>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n<li>\n<p>c</p>\n</li>\n</ol>\n",
+  "gfm": "<ol>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n<li>\n<p>c</p>\n</li>\n</ol>",
+  "gfm_ctx": "<ol dir=\"auto\">\n<li>\n<p dir=\"auto\">a</p>\n<p dir=\"auto\">b</p>\n</li>\n<li>\n<p dir=\"auto\">c</p>\n</li>\n</ol>"
+ },
+ "li_rule": {
+  "text": "- **b** text\n- [l](http://x.com)\n- a **b**\n- **b** *c*\n- `c`\n  - n\n\n> **q** x\n\n| **a** b |\n|---|\n| c `d` |",
+  "markdown": "<ul>\n<li>\n<strong>b</strong> text</li>\n<li><a href=\"http://x.com\" rel=\"nofollow\">l</a></li>\n<li>a <strong>b</strong>\n</li>\n<li>\n<strong>b</strong> <em>c</em>\n</li>\n<li>\n<code>c</code>\n<ul>\n<li>n</li>\n</ul>\n</li>\n</ul>\n<blockquote>\n<p><strong>q</strong> x</p>\n</blockquote>\n<table>\n<thead>\n<tr>\n<th>\n<strong>a</strong> b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c <code>d</code>\n</td>\n</tr>\n</tbody>\n</table>\n"
+ },
+ "li_rule_gfm": {
+  "text": "- **b** text\n- **b** *c*",
+  "gfm": "<ul>\n<li><strong>b</strong> text</li>\n<li><strong>b</strong> <em>c</em></li>\n</ul>"
+ },
+ "linkref": {
+  "text": "[x][y]\n\n[y]: http://y.com",
+  "markdown": "<p><a href=\"http://y.com\" rel=\"nofollow\">x</a></p>\n",
+  "gfm": "<p><a href=\"http://y.com\" rel=\"nofollow\">x</a></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a href=\"http://y.com\" rel=\"nofollow\">x</a></p>"
+ },
+ "list": {
+  "text": "- a\n- b\n  - c\n\n1. one\n2. two",
+  "markdown": "<ul>\n<li>a</li>\n<li>b\n<ul>\n<li>c</li>\n</ul>\n</li>\n</ul>\n<ol>\n<li>one</li>\n<li>two</li>\n</ol>\n",
+  "gfm": "<ul>\n<li>a</li>\n<li>b\n<ul>\n<li>c</li>\n</ul>\n</li>\n</ul>\n<ol>\n<li>one</li>\n<li>two</li>\n</ol>",
+  "gfm_ctx": "<ul dir=\"auto\">\n<li>a</li>\n<li>b\n<ul dir=\"auto\">\n<li>c</li>\n</ul>\n</li>\n</ul>\n<ol dir=\"auto\">\n<li>one</li>\n<li>two</li>\n</ol>"
+ },
+ "ln1": {
+  "text": "[a](<http://x.com/a b>) [b](http://x.com/a%20b) [c](HTTP://X.com) [d](//x.com/a) [e](?q=1)",
+  "markdown": "<p><a href=\"http://x.com/a%20b\" rel=\"nofollow\">a</a> <a href=\"http://x.com/a%20b\" rel=\"nofollow\">b</a> <a href=\"HTTP://X.com\" rel=\"nofollow\">c</a> <a href=\"//x.com/a\" rel=\"nofollow\">d</a> <a href=\"?q=1\">e</a></p>\n",
+  "gfm": "<p><a href=\"http://x.com/a%20b\" rel=\"nofollow\">a</a> <a href=\"http://x.com/a%20b\" rel=\"nofollow\">b</a> <a href=\"HTTP://X.com\" rel=\"nofollow\">c</a> <a href=\"//x.com/a\" rel=\"nofollow\">d</a> <a href=\"?q=1\">e</a></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a href=\"http://x.com/a%20b\" rel=\"nofollow\">a</a> <a href=\"http://x.com/a%20b\" rel=\"nofollow\">b</a> <a href=\"HTTP://X.com\" rel=\"nofollow\">c</a> <a href=\"//x.com/a\" rel=\"nofollow\">d</a> <a href=\"?q=1\">e</a></p>"
+ },
+ "ln2": {
+  "text": "[t](https://github.com/x 'T') [u](https://api.github.com/x) [v](https://github.community/x) [w](http://github.com:8080/x)",
+  "markdown": "<p><a href=\"https://github.com/x\" title=\"T\">t</a> <a href=\"https://api.github.com/x\">u</a> <a href=\"https://github.community/x\" rel=\"nofollow\">v</a> <a href=\"http://github.com:8080/x\">w</a></p>\n"
+ },
+ "longheading": {
+  "text": "# Hello, World! & <b>x</b> `c`\n\n# Hello, World! & <b>x</b> `c`",
+  "markdown": "<div class=\"markdown-heading\"><h1 class=\"heading-element\">Hello, World! &amp; <b>x</b> <code>c</code>\n</h1><a id=\"user-content-hello-world--x-c\" class=\"anchor\" aria-label=\"Permalink: Hello, World! &amp; xc\" href=\"#hello-world--x-c\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n<div class=\"markdown-heading\"><h1 class=\"heading-element\">Hello, World! &amp; <b>x</b> <code>c</code>\n</h1><a id=\"user-content-hello-world--x-c-1\" class=\"anchor\" aria-label=\"Permalink: Hello, World! &amp; xc\" href=\"#hello-world--x-c-1\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n",
+  "gfm": "<h1>Hello, World! &amp; <b>x</b> <code class=\"notranslate\">c</code></h1>\n<h1>Hello, World! &amp; <b>x</b> <code class=\"notranslate\">c</code></h1>",
+  "gfm_ctx": "<h1 dir=\"auto\">Hello, World! &amp; <b>x</b> <code class=\"notranslate\">c</code></h1>\n<h1 dir=\"auto\">Hello, World! &amp; <b>x</b> <code class=\"notranslate\">c</code></h1>"
+ },
+ "loose": {
+  "text": "- a\n\n- b",
+  "markdown": "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>\n",
+  "gfm": "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>",
+  "gfm_ctx": "<ul dir=\"auto\">\n<li>\n<p dir=\"auto\">a</p>\n</li>\n<li>\n<p dir=\"auto\">b</p>\n</li>\n</ul>"
+ },
+ "lt": {
+  "text": "1 < 2 <3 <notatag",
+  "markdown": "<p>1 &lt; 2 &lt;3 &lt;notatag</p>\n",
+  "gfm": "<p>1 &lt; 2 &lt;3 &lt;notatag</p>",
+  "gfm_ctx": "<p dir=\"auto\">1 &lt; 2 &lt;3 &lt;notatag</p>"
+ },
+ "nl": {
+  "text": "a\r\nb",
+  "markdown": "<p>a\nb</p>\n",
+  "gfm": "<p>a<br>\nb</p>",
+  "gfm_ctx": "<p dir=\"auto\">a<br>\nb</p>"
+ },
+ "o_start": {
+  "text": "3. x\n4. y\n\n* s\n+ p",
+  "markdown": "<ol start=\"3\">\n<li>x</li>\n<li>y</li>\n</ol>\n<ul>\n<li>s</li>\n</ul>\n<ul>\n<li>p</li>\n</ul>\n",
+  "gfm": "<ol start=\"3\">\n<li>x</li>\n<li>y</li>\n</ol>\n<ul>\n<li>s</li>\n</ul>\n<ul>\n<li>p</li>\n</ul>",
+  "gfm_ctx": "<ol start=\"3\" dir=\"auto\">\n<li>x</li>\n<li>y</li>\n</ol>\n<ul dir=\"auto\">\n<li>s</li>\n</ul>\n<ul dir=\"auto\">\n<li>p</li>\n</ul>"
+ },
+ "p_html_inline": {
+  "text": "a <em>b</em> *c*",
+  "markdown": "<p>a <em>b</em> <em>c</em></p>\n",
+  "gfm": "<p>a <em>b</em> <em>c</em></p>",
+  "gfm_ctx": "<p dir=\"auto\">a <em>b</em> <em>c</em></p>"
+ },
+ "pre_html": {
+  "text": "<pre lang=\"x\" class=\"y\"><code class=\"z\">a\n</code></pre>\n\n<code class=\"q\">i</code>",
+  "gfm": "<pre lang=\"x\" class=\"notranslate\"><code class=\"notranslate\">a\n</code></pre>\n<p><code class=\"notranslate\">i</code></p>"
+ },
+ "q_nested": {
+  "text": "> a\n> > b\n>\n> ```\n> c\n> ```",
+  "markdown": "<blockquote>\n<p>a</p>\n<blockquote>\n<p>b</p>\n</blockquote>\n<pre><code>c\n</code></pre>\n</blockquote>\n",
+  "gfm": "<blockquote>\n<p>a</p>\n<blockquote>\n<p>b</p>\n</blockquote>\n<pre class=\"notranslate\"><code class=\"notranslate\">c\n</code></pre>\n</blockquote>",
+  "gfm_ctx": "<blockquote>\n<p dir=\"auto\">a</p>\n<blockquote>\n<p dir=\"auto\">b</p>\n</blockquote>\n<pre class=\"notranslate\"><code class=\"notranslate\">c\n</code></pre>\n</blockquote>"
+ },
+ "quote": {
+  "text": "> quoted\n> more\n\n---\n\ntext[^1]\n\n[^1]: note",
+  "markdown": "<blockquote>\n<p>quoted\nmore</p>\n</blockquote>\n<hr>\n<p>text<sup><a href=\"#fn-1\" id=\"user-content-fnref-1\" data-footnote-ref=\"\">1</a></sup></p>\n<section data-footnotes=\"\">\n<ol>\n<li id=\"user-content-fn-1\">\n<p>note <a href=\"#fnref-1\" data-footnote-backref=\"\" aria-label=\"Back to reference 1\">↩</a></p>\n</li>\n</ol>\n</section>\n"
+ },
+ "r_code": {
+  "text": "`#1 @octocat` and [#1](http://x.com)",
+  "markdown": "<p><code>#1 @octocat</code> and <a href=\"http://x.com\" rel=\"nofollow\">#1</a></p>\n",
+  "gfm": "<p><code class=\"notranslate\">#1 @octocat</code> and <a href=\"http://x.com\" rel=\"nofollow\">#1</a></p>",
+  "gfm_ctx": "<p dir=\"auto\"><code class=\"notranslate\">#1 @octocat</code> and <a href=\"http://x.com\" rel=\"nofollow\">#1</a></p>"
+ },
+ "r_email": {
+  "text": "mail a@b.co and @octocat's",
+  "markdown": "<p>mail <a href=\"mailto:a@b.co\">a@b.co</a> and @octocat's</p>\n",
+  "gfm": "<p>mail <a href=\"mailto:a@b.co\">a@b.co</a> and <a class=\"user-mention notranslate\" data-hovercard-type=\"user\" data-hovercard-url=\"/users/octocat/hovercard\" data-octo-click=\"hovercard-link-click\" data-octo-dimensions=\"link_type:self\" href=\"https://github.com/octocat\">@octocat</a>'s</p>",
+  "gfm_ctx": "<p dir=\"auto\">mail <a href=\"mailto:a@b.co\">a@b.co</a> and <a class=\"user-mention notranslate\" data-hovercard-type=\"user\" data-hovercard-url=\"/users/octocat/hovercard\" data-octo-click=\"hovercard-link-click\" data-octo-dimensions=\"link_type:self\" href=\"https://github.com/octocat\">@octocat</a>'s</p>"
+ },
+ "r_gh": {
+  "text": "GH-1 and gh-1",
+  "markdown": "<p>GH-1 and gh-1</p>\n",
+  "gfm": "<p>GH-1 and gh-1</p>",
+  "gfm_ctx": "<p dir=\"auto\"><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"502407912\" data-permission-text=\"Title is private\" data-url=\"https://github.com/cli/cli/issues/1\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/cli/cli/pull/1/hovercard\" href=\"https://github.com/cli/cli/pull/1\">GH-1</a> and <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"502407912\" data-permission-text=\"Title is private\" data-url=\"https://github.com/cli/cli/issues/1\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/cli/cli/pull/1/hovercard\" href=\"https://github.com/cli/cli/pull/1\">gh-1</a></p>"
+ },
+ "r_missing_issue": {
+  "text": "#999999999",
+  "markdown": "<p>#999999999</p>\n",
+  "gfm": "<p>#999999999</p>",
+  "gfm_ctx": "<p dir=\"auto\">#999999999</p>"
+ },
+ "r_missing_user": {
+  "text": "@nonexistent-user-zzz9-qq",
+  "markdown": "<p>@nonexistent-user-zzz9-qq</p>\n",
+  "gfm": "<p>@nonexistent-user-zzz9-qq</p>",
+  "gfm_ctx": "<p dir=\"auto\">@nonexistent-user-zzz9-qq</p>"
+ },
+ "r_org": {
+  "text": "@cli and @cli/code-reviewers",
+  "markdown": "<p>@cli and @cli/code-reviewers</p>\n",
+  "gfm": "<p><a class=\"user-mention notranslate\" data-hovercard-type=\"organization\" data-hovercard-url=\"/orgs/cli/hovercard\" data-octo-click=\"hovercard-link-click\" data-octo-dimensions=\"link_type:self\" href=\"https://github.com/cli\">@cli</a> and @cli/code-reviewers</p>",
+  "gfm_ctx": "<p dir=\"auto\"><a class=\"user-mention notranslate\" data-hovercard-type=\"organization\" data-hovercard-url=\"/orgs/cli/hovercard\" data-octo-click=\"hovercard-link-click\" data-octo-dimensions=\"link_type:self\" href=\"https://github.com/cli\">@cli</a> and @cli/code-reviewers</p>"
+ },
+ "r_word": {
+  "text": "a#1 and x@octocat and (#1) and #1.",
+  "markdown": "<p>a#1 and x@octocat and (#1) and #1.</p>\n",
+  "gfm": "<p>a#1 and x@octocat and (#1) and #1.</p>",
+  "gfm_ctx": "<p dir=\"auto\">a#1 and x@octocat and (<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"502407912\" data-permission-text=\"Title is private\" data-url=\"https://github.com/cli/cli/issues/1\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/cli/cli/pull/1/hovercard\" href=\"https://github.com/cli/cli/pull/1\">#1</a>) and <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"502407912\" data-permission-text=\"Title is private\" data-url=\"https://github.com/cli/cli/issues/1\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/cli/cli/pull/1/hovercard\" href=\"https://github.com/cli/cli/pull/1\">#1</a>.</p>"
+ },
+ "refs": {
+  "text": "fixes #1 and @octocat and cli/cli#2 and abcdef0123456789abcdef0123456789abcdef01",
+  "markdown": "<p>fixes #1 and @octocat and cli/cli#2 and abcdef0123456789abcdef0123456789abcdef01</p>\n",
+  "gfm": "<p>fixes #1 and <a class=\"user-mention notranslate\" data-hovercard-type=\"user\" data-hovercard-url=\"/users/octocat/hovercard\" data-octo-click=\"hovercard-link-click\" data-octo-dimensions=\"link_type:self\" href=\"https://github.com/octocat\">@octocat</a> and <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"503598192\" data-permission-text=\"Title is private\" data-url=\"https://github.com/cli/cli/issues/2\" data-hovercard-type=\"issue\" data-hovercard-url=\"/cli/cli/issues/2/hovercard\" href=\"https://github.com/cli/cli/issues/2\">cli/cli#2</a> and abcdef0123456789abcdef0123456789abcdef01</p>",
+  "gfm_ctx": "<p dir=\"auto\">fixes <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"502407912\" data-permission-text=\"Title is private\" data-url=\"https://github.com/cli/cli/issues/1\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/cli/cli/pull/1/hovercard\" href=\"https://github.com/cli/cli/pull/1\">#1</a> and <a class=\"user-mention notranslate\" data-hovercard-type=\"user\" data-hovercard-url=\"/users/octocat/hovercard\" data-octo-click=\"hovercard-link-click\" data-octo-dimensions=\"link_type:self\" href=\"https://github.com/octocat\">@octocat</a> and <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"503598192\" data-permission-text=\"Title is private\" data-url=\"https://github.com/cli/cli/issues/2\" data-hovercard-type=\"issue\" data-hovercard-url=\"/cli/cli/issues/2/hovercard\" href=\"https://github.com/cli/cli/issues/2\">#2</a> and abcdef0123456789abcdef0123456789abcdef01</p>"
+ },
+ "s_a": {
+  "text": "<a href=\"http://x.com\" target=\"_blank\" onclick=\"x\" name=\"n\">a</a>",
+  "markdown": "<p><a href=\"http://x.com\" name=\"user-content-n\" rel=\"nofollow\">a</a></p>\n",
+  "gfm": "<p><a href=\"http://x.com\" name=\"user-content-n\" rel=\"nofollow\">a</a></p>",
+  "gfm_ctx": "<p dir=\"auto\"><a href=\"http://x.com\" name=\"user-content-n\" rel=\"nofollow\">a</a></p>"
+ },
+ "s_align": {
+  "text": "<p align=\"center\">c</p>",
+  "markdown": "<p align=\"center\">c</p>\n",
+  "gfm": "<p align=\"center\">c</p>",
+  "gfm_ctx": "<p align=\"center\" dir=\"auto\">c</p>"
+ },
+ "s_block": {
+  "text": "<div align=\"center\">\n\n**md**\n\n</div>",
+  "markdown": "<div align=\"center\">\n<p><strong>md</strong></p>\n</div>\n",
+  "gfm": "<div align=\"center\">\n<p><strong>md</strong></p>\n</div>",
+  "gfm_ctx": "<div align=\"center\" dir=\"auto\">\n<p dir=\"auto\"><strong>md</strong></p>\n</div>"
+ },
+ "s_details": {
+  "text": "<details><summary>s</summary>b</details>",
+  "markdown": "<details><summary>s</summary>b</details>\n",
+  "gfm": "<details><summary>s</summary>b</details>",
+  "gfm_ctx": "<details><summary>s</summary>b</details>"
+ },
+ "s_iframe": {
+  "text": "<iframe src=\"x\"></iframe> after",
+  "markdown": "&lt;iframe src=\"x\"&gt;&lt;/iframe&gt; after\n",
+  "gfm": "&lt;iframe src=\"x\"&gt;&lt;/iframe&gt; after",
+  "gfm_ctx": "&lt;iframe src=\"x\"&gt;&lt;/iframe&gt; after"
+ },
+ "s_kbd": {
+  "text": "<kbd>k</kbd><sub>s</sub><sup>p</sup><ins>i</ins><samp>s</samp><var>v</var>",
+  "markdown": "<p><kbd>k</kbd><sub>s</sub><sup>p</sup><ins>i</ins><samp>s</samp><var>v</var></p>\n",
+  "gfm": "<p><kbd>k</kbd><sub>s</sub><sup>p</sup><ins>i</ins><samp>s</samp><var>v</var></p>",
+  "gfm_ctx": "<p dir=\"auto\"><kbd>k</kbd><sub>s</sub><sup>p</sup><ins>i</ins><samp>s</samp><var>v</var></p>"
+ },
+ "s_span": {
+  "text": "<span style=\"color:red\" class=\"x\" id=\"i\" title=\"t\">x</span>",
+  "markdown": "<p><span id=\"user-content-i\" title=\"t\">x</span></p>\n",
+  "gfm": "<p><span id=\"user-content-i\" title=\"t\">x</span></p>",
+  "gfm_ctx": "<p dir=\"auto\"><span id=\"user-content-i\" title=\"t\">x</span></p>"
+ },
+ "s_style": {
+  "text": "<style>a{}</style> <title>t</title> <textarea>t</textarea>",
+  "markdown": "&lt;style&gt;a{}&lt;/style&gt; &lt;title&gt;t&lt;/title&gt; &lt;textarea&gt;t&lt;/textarea&gt;\n",
+  "gfm": "&lt;style&gt;a{}&lt;/style&gt; &lt;title&gt;t&lt;/title&gt; &lt;textarea&gt;t&lt;/textarea&gt;",
+  "gfm_ctx": "&lt;style&gt;a{}&lt;/style&gt; &lt;title&gt;t&lt;/title&gt; &lt;textarea&gt;t&lt;/textarea&gt;"
+ },
+ "s_unbalanced": {
+  "text": "<b>x",
+  "markdown": "<p><b>x</b></p>\n",
+  "gfm": "<p><b>x</b></p>",
+  "gfm_ctx": "<p dir=\"auto\"><b>x</b></p>"
+ },
+ "s_unknown": {
+  "text": "<unknown>u</unknown> <custom-el a=\"b\">c</custom-el>",
+  "markdown": "<p>u c</p>\n",
+  "gfm": "<p>u c</p>",
+  "gfm_ctx": "<p dir=\"auto\">u c</p>"
+ },
+ "setext": {
+  "text": "Title\n=====\n\nSub\n---",
+  "markdown": "<div class=\"markdown-heading\"><h1 class=\"heading-element\">Title</h1><a id=\"user-content-title\" class=\"anchor\" aria-label=\"Permalink: Title\" href=\"#title\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n<div class=\"markdown-heading\"><h2 class=\"heading-element\">Sub</h2><a id=\"user-content-sub\" class=\"anchor\" aria-label=\"Permalink: Sub\" href=\"#sub\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n",
+  "gfm": "<h1>Title</h1>\n<h2>Sub</h2>",
+  "gfm_ctx": "<h1 dir=\"auto\">Title</h1>\n<h2 dir=\"auto\">Sub</h2>"
+ },
+ "softbreak": {
+  "text": "line one\nline two",
+  "markdown": "<p>line one\nline two</p>\n",
+  "gfm": "<p>line one<br>\nline two</p>",
+  "gfm_ctx": "<p dir=\"auto\">line one<br>\nline two</p>"
+ },
+ "strike": {
+  "text": "~~gone~~ and ~one~",
+  "markdown": "<p><del>gone</del> and <del>one</del></p>\n",
+  "gfm": "<p><del>gone</del> and <del>one</del></p>",
+  "gfm_ctx": "<p dir=\"auto\"><del>gone</del> and <del>one</del></p>"
+ },
+ "strong": {
+  "text": "Hello **world** and *em* and `code`",
+  "markdown": "<p>Hello <strong>world</strong> and <em>em</em> and <code>code</code></p>\n",
+  "gfm": "<p>Hello <strong>world</strong> and <em>em</em> and <code class=\"notranslate\">code</code></p>",
+  "gfm_ctx": "<p dir=\"auto\">Hello <strong>world</strong> and <em>em</em> and <code class=\"notranslate\">code</code></p>"
+ },
+ "strong_nest": {
+  "text": "***both*** __under__ _e_",
+  "markdown": "<p><em><strong>both</strong></em> <strong>under</strong> <em>e</em></p>\n",
+  "gfm": "<p><em><strong>both</strong></em> <strong>under</strong> <em>e</em></p>",
+  "gfm_ctx": "<p dir=\"auto\"><em><strong>both</strong></em> <strong>under</strong> <em>e</em></p>"
+ },
+ "t_nested": {
+  "text": "- [ ] a\n  - [x] b\n\n1. [ ] c\n\n- [X] caps\n- [ ]\n- [x]no space",
+  "markdown": "<ul>\n<li>[ ] a\n<ul>\n<li>[x] b</li>\n</ul>\n</li>\n</ul>\n<ol>\n<li>[ ] c</li>\n</ol>\n<ul>\n<li>[X] caps</li>\n<li>[ ]</li>\n<li>[x]no space</li>\n</ul>\n",
+  "gfm": "<ul class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Incomplete task\"> a\n<ul class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Completed task\" checked=\"\"> b</li>\n</ul>\n</li>\n</ul>\n<ol class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Incomplete task\"> c</li>\n</ol>\n<ul class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Completed task\" checked=\"\"> caps</li>\n<li>[ ]</li>\n<li>[x]no space</li>\n</ul>",
+  "gfm_ctx": "<ul class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Incomplete task\"> a\n<ul class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Completed task\" checked=\"\"> b</li>\n</ul>\n</li>\n</ul>\n<ol class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Incomplete task\"> c</li>\n</ol>\n<ul class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Completed task\" checked=\"\"> caps</li>\n<li>[ ]</li>\n<li>[x]no space</li>\n</ul>"
+ },
+ "t_para": {
+  "text": "- [ ] a\n\n- [x] b",
+  "markdown": "<ul>\n<li>\n<p>[ ] a</p>\n</li>\n<li>\n<p>[x] b</p>\n</li>\n</ul>\n",
+  "gfm": "<ul class=\"contains-task-list\">\n<li class=\"task-list-item\">\n<p><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Incomplete task\"> a</p>\n</li>\n<li class=\"task-list-item\">\n<p><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Completed task\" checked=\"\"> b</p>\n</li>\n</ul>",
+  "gfm_ctx": "<ul class=\"contains-task-list\">\n<li class=\"task-list-item\">\n<p dir=\"auto\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Incomplete task\"> a</p>\n</li>\n<li class=\"task-list-item\">\n<p dir=\"auto\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Completed task\" checked=\"\"> b</p>\n</li>\n</ul>"
+ },
+ "tab": {
+  "text": "\tcode\n\n- a\n\n\tb",
+  "markdown": "<pre><code>code\n</code></pre>\n<ul>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n</ul>\n",
+  "gfm": "<pre class=\"notranslate\"><code class=\"notranslate\">code\n</code></pre>\n<ul>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n</ul>",
+  "gfm_ctx": "<pre class=\"notranslate\"><code class=\"notranslate\">code\n</code></pre>\n<ul dir=\"auto\">\n<li>\n<p dir=\"auto\">a</p>\n<p dir=\"auto\">b</p>\n</li>\n</ul>"
+ },
+ "table": {
+  "text": "| a | b |\n|---|:-:|\n| 1 | 2 |",
+  "markdown": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th align=\"center\">b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td align=\"center\">2</td>\n</tr>\n</tbody>\n</table>\n",
+  "gfm": "<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th>a</th>\n<th align=\"center\">b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td align=\"center\">2</td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>",
+  "gfm_ctx": "<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th>a</th>\n<th align=\"center\">b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td align=\"center\">2</td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>"
+ },
+ "tasks": {
+  "text": "- [ ] todo\n- [x] done",
+  "markdown": "<ul>\n<li>[ ] todo</li>\n<li>[x] done</li>\n</ul>\n",
+  "gfm": "<ul class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Incomplete task\"> todo</li>\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Completed task\" checked=\"\"> done</li>\n</ul>",
+  "gfm_ctx": "<ul class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Incomplete task\"> todo</li>\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Completed task\" checked=\"\"> done</li>\n</ul>"
+ },
+ "tb1": {
+  "text": "a | b\n--|--\n1 | 2\n\npara",
+  "markdown": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table>\n<p>para</p>\n",
+  "gfm": "<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>\n<p>para</p>",
+  "gfm_ctx": "<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>\n<p dir=\"auto\">para</p>"
+ },
+ "tb_inline": {
+  "text": "| a `c` | **b** |\n|:--|--:|\n| x \\| y | [l](http://x.com) |\n| only one |",
+  "markdown": "<table>\n<thead>\n<tr>\n<th align=\"left\">a <code>c</code>\n</th>\n<th align=\"right\"><strong>b</strong></th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"left\">x | y</td>\n<td align=\"right\"><a href=\"http://x.com\" rel=\"nofollow\">l</a></td>\n</tr>\n<tr>\n<td align=\"left\">only one</td>\n<td align=\"right\"></td>\n</tr>\n</tbody>\n</table>\n",
+  "gfm": "<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th align=\"left\">a <code class=\"notranslate\">c</code></th>\n<th align=\"right\"><strong>b</strong></th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"left\">x | y</td>\n<td align=\"right\"><a href=\"http://x.com\" rel=\"nofollow\">l</a></td>\n</tr>\n<tr>\n<td align=\"left\">only one</td>\n<td align=\"right\"></td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>",
+  "gfm_ctx": "<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th align=\"left\">a <code class=\"notranslate\">c</code></th>\n<th align=\"right\"><strong>b</strong></th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"left\">x | y</td>\n<td align=\"right\"><a href=\"http://x.com\" rel=\"nofollow\">l</a></td>\n</tr>\n<tr>\n<td align=\"left\">only one</td>\n<td align=\"right\"></td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>"
+ },
+ "team": {
+  "text": "@github/docs",
+  "gfm_ctx": "<p dir=\"auto\">@github/docs</p>"
+ },
+ "tk1": {
+  "text": "- [ ] a\n- b",
+  "markdown": "<ul>\n<li>[ ] a</li>\n<li>b</li>\n</ul>\n",
+  "gfm": "<ul class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Incomplete task\"> a</li>\n<li>b</li>\n</ul>",
+  "gfm_ctx": "<ul class=\"contains-task-list\">\n<li class=\"task-list-item\"><input type=\"checkbox\" id=\"\" disabled=\"\" class=\"task-list-item-checkbox\" aria-label=\"Incomplete task\"> a</li>\n<li>b</li>\n</ul>"
+ },
+ "user_case": {
+  "text": "@OctoCat @octocat-",
+  "gfm": "<p><a class=\"user-mention notranslate\" data-hovercard-type=\"user\" data-hovercard-url=\"/users/octocat/hovercard\" data-octo-click=\"hovercard-link-click\" data-octo-dimensions=\"link_type:self\" href=\"https://github.com/octocat\">@octocat</a> @octocat-</p>"
+ }
+}

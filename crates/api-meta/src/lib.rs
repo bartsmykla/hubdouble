@@ -5,6 +5,7 @@ mod conduct;
 mod emojis;
 mod gitignore;
 mod licenses;
+mod markdown;
 mod media;
 mod octocat;
 mod overview;
@@ -45,4 +46,6 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("licenses/get-all-commonly-used", public, licenses::list);
     rest.handle("licenses/get", public, licenses::get);
     rest.handle("licenses/get-for-repo", READ_METADATA, licenses::for_repo);
+    rest.handle("markdown/render", public, markdown::render);
+    rest.handle("markdown/render-raw", public, markdown::render_raw);
 }

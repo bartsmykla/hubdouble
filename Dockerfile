@@ -68,7 +68,11 @@ RUN --network=none --mount=type=cache,target=/src/target \
     && printf '\n%s\nLicense data of github/choosealicense.com (CC-BY-3.0) and license texts\n\nUsed by:\n    hubdouble-api-meta\n\n' \
     ================================================================================ \
     >> /licenses/THIRD-PARTY-NOTICES \
-    && cat notices/licenses >> /licenses/THIRD-PARTY-NOTICES
+    && cat notices/licenses >> /licenses/THIRD-PARTY-NOTICES \
+    && printf '\n%s\nAlert icons of GitHub Octicons (MIT)\n\nUsed by:\n    hubdouble-api-meta\n\n' \
+    ================================================================================ \
+    >> /licenses/THIRD-PARTY-NOTICES \
+    && cat notices/octicons >> /licenses/THIRD-PARTY-NOTICES
 
 FROM scratch
 COPY --from=build /hubdouble /hubdouble

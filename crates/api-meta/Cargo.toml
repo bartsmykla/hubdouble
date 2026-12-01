@@ -12,18 +12,24 @@ publish.workspace = true
 base64.workspace = true
 http.workspace = true
 hubdouble-admin.workspace = true
+hubdouble-auth.workspace = true
 hubdouble-git.workspace = true
 hubdouble-model.workspace = true
 hubdouble-rest.workspace = true
 hubdouble-store.workspace = true
+pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
-hubdouble-auth.workspace = true
+criterion.workspace = true
 hubdouble-gql.workspace = true
 hubdouble-render.workspace = true
+
+[[bench]]
+name = "markdown"
+harness = false
 
 [lints]
 workspace = true
