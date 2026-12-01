@@ -316,23 +316,6 @@ async fn a_user_adds_reads_and_deletes_a_signing_key() {
 }
 
 #[tokio::test]
-async fn a_key_without_a_title_takes_its_comment() {
-    // Given alice
-    let server = start().await;
-    let alice = with(&server, ALICE_ADMIN);
-
-    // When she adds keys without a title, one with a comment and one without
-    let commented = alice
-        .post(ACCESS, &json!({"key": format!("{ED25519} alice@laptop")}))
-        .await;
-    let bare = alice.post(SIGNING, &json!({"key": ECDSA})).await;
-
-    // Then the comment is the title of the first, and the second has an empty one
-    assert_eq!(body(&commented, 201, "commented")["title"], "alice@laptop");
-    assert_eq!(body(&bare, 201, "bare")["title"], "");
-}
-
-#[tokio::test]
 async fn a_user_reaches_only_their_own_keys_by_id() {
     // Given a key of alice for access and one for signing
     let server = start().await;

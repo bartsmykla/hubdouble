@@ -20,6 +20,10 @@ const EXPIRING: &str = include_str!("../../api-users/testdata/gpg/ed25519-expiri
 const CERTIFY_ONLY: &str =
     include_str!("../../api-users/testdata/gpg/certify-only-with-signing-subkey.asc");
 const TWO_KEYS: &str = include_str!("../../api-users/testdata/gpg/two-keys.asc");
+/// gpg lists this key as E221AC436BDA583C with the revoked encryption subkey 1EA463CD6EA37C86
+/// and the signing subkey DC12173E403E0973.
+const REVOKED_SUBKEY: &str =
+    include_str!("../../api-users/testdata/gpg/revoked-encryption-subkey.asc");
 
 const ALICE_ADMIN: &str = "ghp_alice_with_the_gpg_admin_scope";
 const ALICE_WRITE: &str = "ghp_alice_with_the_gpg_write_scope";
@@ -295,6 +299,17 @@ async fn a_key_shows_its_expiry_and_which_of_its_keys_signs() {
         email(&split, "1003+carol@users.noreply.github.com")["verified"],
         true
     );
+
+    // When bob adds a key that revoked one of its two subkeys
+    let partly = add(&bob, REVOKED_SUBKEY).await;
+
+    // Then only that subkey is revoked, as live `users/jwiegley/gpg_keys` shows revoked
+    // subkeys of a key that is not revoked (2026-12-01)
+    assert_eq!(partly["revoked"], false);
+    assert_eq!(partly["subkeys"][0]["key_id"], "1EA463CD6EA37C86");
+    assert_eq!(partly["subkeys"][0]["revoked"], true);
+    assert_eq!(partly["subkeys"][1]["key_id"], "DC12173E403E0973");
+    assert_eq!(partly["subkeys"][1]["revoked"], false);
 }
 
 #[tokio::test]

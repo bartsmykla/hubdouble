@@ -70,6 +70,7 @@ pub(crate) struct Material {
     pub(crate) can_encrypt_storage: bool,
     pub(crate) can_certify: bool,
     pub(crate) expires_at: Option<Timestamp>,
+    pub(crate) revoked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,7 +135,6 @@ fn newest<'s>(
         .max_by_key(|s| s.created().map(pgp::types::Timestamp::as_secs))
 }
 
-/// Whether a key is of an algorithm that GitHub takes, with parameters that the reader knows.
 fn supported(params: &PublicParams) -> bool {
     match params {
         PublicParams::RSA(_)
@@ -153,6 +153,7 @@ fn material(
     tag: Tag,
     key: &(impl KeyDetails + pgp::ser::Serialize),
     binding: Option<&Signature>,
+    revoked: bool,
     primary: bool,
 ) -> Option<Material> {
     if !supported(key.public_params()) {
@@ -182,6 +183,7 @@ fn material(
         can_encrypt_storage: flag(pgp::packet::KeyFlags::encrypt_storage),
         can_certify: unstated || flag(pgp::packet::KeyFlags::certify),
         expires_at,
+        revoked,
     })
 }
 
@@ -212,9 +214,6 @@ fn one_block(armored: &str) -> bool {
         && text.matches("-----END ").count() == 1
 }
 
-/// The one key of an upload. The key written back must be the upload byte for byte, so a
-/// packet that the reader leaves out of the key (a packet of another kind, a subkey or a user
-/// ID without its signature) refuses the upload, and `raw_key` holds the key alone.
 fn one_key(armored: &str) -> Option<SignedPublicKey> {
     if !one_block(armored) {
         return None;
@@ -263,12 +262,18 @@ fn read(armored: &str) -> Option<Read> {
         }
     }
     emails.sort_by_key(|email| email.to_ascii_lowercase());
-    let binding = newest(
-        users.iter().flat_map(|u| &u.signatures).filter(own),
-        CERTIFICATIONS,
-    )
-    .or_else(|| newest(&key.details.direct_signatures, &[SignatureType::Key]));
-    let primary = material(Tag::PublicKey, &key.primary_key, binding, true)?;
+    let certifications: Vec<&Signature> = users
+        .iter()
+        .filter_map(|u| newest(u.signatures.iter().filter(own), CERTIFICATIONS))
+        .collect();
+    let binding = certifications
+        .iter()
+        .filter(|s| s.is_primary())
+        .max_by_key(|s| s.created().map(pgp::types::Timestamp::as_secs))
+        .or(certifications.first())
+        .copied()
+        .or_else(|| newest(&key.details.direct_signatures, &[SignatureType::Key]));
+    let primary = material(Tag::PublicKey, &key.primary_key, binding, false, true)?;
     let subkeys = key
         .public_subkeys
         .iter()
@@ -277,6 +282,11 @@ fn read(armored: &str) -> Option<Read> {
                 Tag::PublicSubkey,
                 &sub.key,
                 newest(&sub.signatures, &[SignatureType::SubkeyBinding]),
+                newest(
+                    sub.signatures.iter().filter(own),
+                    &[SignatureType::SubkeyRevocation],
+                )
+                .is_some(),
                 false,
             )
         })
@@ -359,7 +369,7 @@ fn part<'k>(key: &'k GpgKey, m: &'k Material) -> Rendered<'k> {
         can_certify: m.can_certify,
         created_at: Millis(key.created_at),
         expires_at: m.expires_at.map(Millis),
-        revoked: false,
+        revoked: m.revoked,
     }
 }
 
@@ -400,8 +410,6 @@ const WEB_FLOW: &str = "web-flow";
 const WEB_FLOW_KEY_ID: i64 = 3_040_729;
 const WEB_FLOW_KEY_ADDED: Timestamp = Timestamp(1_705_428_837);
 
-/// The key that signs the commits hubdouble writes itself, as the one GPG key of the
-/// `web-flow` user, unless a stored account holds that login.
 fn web_flow(ctx: &Ctx<'_>) -> Result<Reply, ApiError> {
     let raw_key = ctx
         .git()
@@ -591,6 +599,7 @@ mod tests {
     const EXPIRING: &str = include_str!("../testdata/gpg/ed25519-expiring.asc");
     const CERTIFY_ONLY: &str = include_str!("../testdata/gpg/certify-only-with-signing-subkey.asc");
     const TWO_KEYS: &str = include_str!("../testdata/gpg/two-keys.asc");
+    const REVOKED_SUBKEY: &str = include_str!("../testdata/gpg/revoked-encryption-subkey.asc");
 
     fn capabilities(m: &Material) -> [bool; 4] {
         [
@@ -662,6 +671,27 @@ mod tests {
         assert_eq!(key.subkeys[0].key_id, "F757692A8DBABE93");
         assert_eq!(capabilities(&key.subkeys[0]), [true, false, false, false]);
         assert_eq!(key.emails, ["1003+carol@users.noreply.github.com"]);
+    }
+
+    #[test]
+    fn a_subkey_that_the_key_revoked_is_revoked() {
+        // Given a key that gpg lists as E221AC436BDA583C with the revoked encryption subkey
+        // 1EA463CD6EA37C86 (`sub:r`) and the signing subkey DC12173E403E0973 (`sub:u`)
+        // When it is read
+        let key = read(REVOKED_SUBKEY).expect("a key");
+
+        // Then only the revoked subkey is revoked
+        assert_eq!(key.primary.key_id, "E221AC436BDA583C");
+        assert!(!key.primary.revoked);
+        let subkeys: Vec<(&str, bool)> = key
+            .subkeys
+            .iter()
+            .map(|m| (m.key_id.as_str(), m.revoked))
+            .collect();
+        assert_eq!(
+            subkeys,
+            [("1EA463CD6EA37C86", true), ("DC12173E403E0973", false)]
+        );
     }
 
     #[test]
