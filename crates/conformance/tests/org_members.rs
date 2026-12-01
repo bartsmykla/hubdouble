@@ -154,6 +154,11 @@ async fn an_owner_invites_a_user_who_accepts_and_an_owner_removes() {
     assert_eq!(invited["role"], "member");
     assert_eq!(invited["user"]["id"], fixture::CAROL_ID);
     assert_eq!(invited["organization"]["id"], fixture::ORG_ID);
+    assert_eq!(invited["direct_membership"], true);
+    assert_eq!(
+        invited["enterprise_teams_providing_indirect_membership"],
+        json!([])
+    );
     let pending = expect(carol.get("user/memberships/orgs?state=pending").await, 200).json();
     assert_eq!(pending.as_array().map(Vec::len), Some(1));
     assert_eq!(pending[0]["organization"]["login"], "acme");
@@ -657,8 +662,42 @@ async fn an_owner_updates_the_organization_and_sees_its_settings() {
         assert_eq!(body["plan"]["filled_seats"], 2);
     }
 
-    // And every other caller, an owner's token without admin:org included, sees the public part
-    for client in [&anonymous, &bob, &alice] {
+    // And the owner sees them with any organization scope, as live `GET /orgs/kumahq` shows
+    // an owner with `read:org` and `repo`
+    let scoped = expect(alice.get("orgs/acme").await, 200).json();
+    assert_eq!(scoped["billing_email"], "billing@acme.example.com");
+    assert_eq!(
+        scoped["secret_scanning_enabled_for_new_repositories"],
+        false
+    );
+
+    // And a member sees the settings and the plan without the owner's fields, as live
+    // `GET /orgs/Kong` shows a member
+    let member = expect(bob.get("orgs/acme").await, 200).json();
+    assert_eq!(member["members_can_create_repositories"], false);
+    assert_eq!(member["total_private_repos"], 1);
+    assert_eq!(member["plan"]["name"], "free");
+    for null in [
+        "billing_email",
+        "collaborators",
+        "disk_usage",
+        "private_gists",
+        "default_repository_permission",
+        "two_factor_requirement_enabled",
+    ] {
+        assert_eq!(member.get(null), Some(&Value::Null), "{null}: {member}");
+    }
+    assert!(
+        member
+            .get("secret_scanning_enabled_for_new_repositories")
+            .is_none(),
+        "{member}"
+    );
+
+    // And a caller outside the organization, or a token without an organization scope, sees the public part
+    let carol = as_user(&server, fixture::CAROL_TOKEN);
+    let unscoped = as_user(&server, GIST_TOKEN);
+    for client in [&anonymous, &carol, &unscoped] {
         let public = expect(client.get("orgs/acme").await, 200).json();
         assert_eq!(public["name"], "Acme Corp");
         assert_eq!(public["has_organization_projects"], false);
@@ -970,14 +1009,11 @@ async fn an_app_sees_the_private_organization_fields_its_permissions_cover() {
     for token in [INSTALLATION_TOKEN, ALICE_APP_TOKEN] {
         let organization = expect(as_user(&server, token).get("orgs/acme").await, 200).json();
 
-        // Then it gets the public part
+        // Then it gets what a member sees, without the plan
         assert_eq!(organization["login"], "acme");
-        for hidden in ["billing_email", "plan", "total_private_repos"] {
-            assert!(
-                organization.get(hidden).is_none(),
-                "{hidden}: {organization}"
-            );
-        }
+        assert_eq!(organization["total_private_repos"], 1);
+        assert_eq!(organization.get("billing_email"), Some(&Value::Null));
+        assert!(organization.get("plan").is_none(), "{organization}");
     }
 
     // Given the App with organization administration, and without the organization plan permission
@@ -1040,13 +1076,49 @@ async fn an_installation_without_the_members_permission_lists_public_members() {
         .await;
     add_token(&server, INSTALLATION_TOKEN, TokenKind::Installation, None);
 
-    // When it lists the public members
-    let listed = as_user(&server, INSTALLATION_TOKEN)
-        .get("orgs/acme/public_members")
-        .await;
+    let installation = as_user(&server, INSTALLATION_TOKEN);
 
-    // Then it gets them, as the docs allow without the permission for public resources
-    assert_eq!(logins(&listed), ["alice"]);
+    // When it lists the public members, the members, and reads the organization
+    let public = installation.get("orgs/acme/public_members").await;
+    let members = installation.get("orgs/acme/members").await;
+    let organization = expect(installation.get("orgs/acme").await, 200).json();
+
+    // Then it gets the public resources, as the docs allow without the permission, and not the concealed bob
+    assert_eq!(logins(&public), ["alice"]);
+    assert_eq!(logins(&members), ["alice"]);
+    assert!(
+        organization.get("total_private_repos").is_none(),
+        "{organization}"
+    );
+}
+
+#[tokio::test]
+async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
+    // Given bob, a member of acme, with a private fork of acme/private and a repository of his own
+    let server = setup()
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "copy", "visibility": "private",
+            "fork_of": "acme/private",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "own", "visibility": "private",
+            "files": {"README.md": "# own\n"},
+        }))
+        .start()
+        .await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    expect(bob.get("repos/bob/copy").await, 200);
+
+    // When alice removes bob
+    expect(
+        alice.call(Method::DELETE, "orgs/acme/members/bob").await,
+        204,
+    );
+
+    // Then the fork is gone, as GitHub deletes it, and his own repository stays
+    expect(bob.get("repos/bob/copy").await, 404);
+    expect(bob.get("repos/bob/own").await, 200);
 }
 
 #[tokio::test]
