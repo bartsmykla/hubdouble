@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use http::header::LINK;
+use hubdouble_auth::{self as auth, Target};
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, FieldError, MembershipState, Requirement, Timestamp,
 };
@@ -14,7 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::members::{Viewer, app_holds, scoped, sso_passed, viewer};
 use crate::rest::organization;
-use crate::{ORGANIZATION, ORGANIZATION_WRITE, PublicMemberships};
+use crate::{MEMBER_LIST, ORGANIZATION, ORGANIZATION_WRITE, PublicMemberships};
 
 pub fn register(rest: &mut Registry) {
     rest.handle("orgs/list", Requirement::public(), list);
@@ -325,6 +326,9 @@ fn view(ctx: &Ctx<'_>, org: &Account) -> View {
 fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let org = organization(tx, ctx.param("org")?)?;
+    if !sso_passed(ctx, org) && viewer(ctx, org) != Viewer::Outside {
+        auth::authorize_operation(tx, ctx.actor(), &MEMBER_LIST, Target::Org(org), true)?;
+    }
     Reply::json(&render(tx, ctx.urls(), org, view(ctx, org)))
 }
 
