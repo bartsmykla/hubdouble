@@ -255,7 +255,8 @@ fn starred(ctx: &Ctx<'_>, user_id: i64, private: bool) -> Result<Reply, ApiError
     let ascending = query.get("direction") == Some("asc");
     rows.sort_unstable_by(|(a, pushed_a), (b, pushed_b)| {
         let order = if by_push {
-            pushed_a.pushed_at.cmp(&pushed_b.pushed_at)
+            let pushed = |r: &Repo| r.pushed_at.unwrap_or(r.created_at);
+            pushed(pushed_a).cmp(&pushed(pushed_b))
         } else {
             a.starred_at.cmp(&b.starred_at)
         }
