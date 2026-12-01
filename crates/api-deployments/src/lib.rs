@@ -3,6 +3,7 @@ use hubdouble_model::{Grant, Requirement, Scope};
 
 mod deployments;
 mod rows;
+mod statuses;
 mod view;
 
 const fn repo(grants: &'static [Grant], scopes: &'static [&'static str]) -> Requirement {
@@ -42,5 +43,20 @@ pub fn register(r: &mut Registrar<'_>) {
         "repos/delete-deployment",
         DEPLOYMENTS_WRITE,
         deployments::delete,
+    );
+    rest.handle(
+        "repos/list-deployment-statuses",
+        DEPLOYMENTS_READ,
+        statuses::list,
+    );
+    rest.handle(
+        "repos/create-deployment-status",
+        DEPLOYMENTS_WRITE,
+        statuses::create,
+    );
+    rest.handle(
+        "repos/get-deployment-status",
+        DEPLOYMENTS_READ,
+        statuses::get,
     );
 }
