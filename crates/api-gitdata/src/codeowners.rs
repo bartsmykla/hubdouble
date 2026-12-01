@@ -389,9 +389,21 @@ fn owner_kind(owner: &str, owners: &impl Owners) -> Option<&'static str> {
     Some("Invalid owner")
 }
 
+fn bad_pattern(pattern: &str) -> bool {
+    pattern.starts_with('!') || pattern.contains('[') || pattern.contains(']')
+}
+
+/// Whether [`check`] accepts each owner in `names`, that is whether each can write now.
+#[must_use]
+pub fn can_all_write<'n>(names: impl IntoIterator<Item = &'n str>, owners: &impl Owners) -> bool {
+    names
+        .into_iter()
+        .all(|name| owner_kind(name, owners).is_none())
+}
+
 fn problems(line: &Line<'_>, owners: &impl Owners) -> Vec<(usize, &'static str)> {
     let (column, pattern) = line.pattern;
-    if pattern.starts_with('!') || pattern.contains('[') || pattern.contains(']') {
+    if bad_pattern(pattern) {
         return vec![(column, "Invalid pattern")];
     }
     line.owners
@@ -424,6 +436,12 @@ impl Line<'_> {
     #[must_use]
     pub fn is_valid(&self, owners: &impl Owners) -> bool {
         problems(self, owners).is_empty()
+    }
+
+    /// Whether [`check`] accepts the pattern of this rule, whoever its owners are.
+    #[must_use]
+    pub fn has_valid_pattern(&self) -> bool {
+        !bad_pattern(self.pattern.1)
     }
 }
 

@@ -28,16 +28,48 @@ pub(crate) struct MergeFacts {
     owners: Owners,
 }
 
+const OWNER_INDEX_BYTES: usize = 4 << 20;
+
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Owners {
     at: Option<(ObjectId, ObjectId)>,
     read: Option<(ObjectId, [u8; 32])>,
-    covering: Arc<[Vec<usize>]>,
     rules: Option<Arc<Rules>>,
+    index: Arc<OwnerIndex>,
+}
+
+#[derive(PartialEq, Eq)]
+enum OwnerIndex {
+    Fixed(Box<[Vec<String>]>),
+    Classes(Classes),
+    Paths(Box<[Box<str>]>),
+}
+
+impl Default for OwnerIndex {
+    fn default() -> Self {
+        Self::Fixed(Box::default())
+    }
+}
+
+impl Owners {
+    fn closed(self, tx: &Tx, repo: i64) -> Self {
+        match *self.index {
+            OwnerIndex::Fixed(_) => self,
+            OwnerIndex::Classes(_) => Owners {
+                rules: None,
+                ..self
+            },
+            OwnerIndex::Paths(_) => Owners {
+                index: Arc::new(OwnerIndex::Fixed(groups_of(tx, repo, &self).into())),
+                ..Owners::default()
+            },
+        }
+    }
 }
 
 /// The owners of each changed file, from the last rule that covers it and that names only
-/// owners who can write now, as GitHub skips a rule with an error.
+/// owners who can write now, as GitHub skips a rule with an error. A closed pull request
+/// whose index of rules passed 4 MiB keeps the owners it had when it closed.
 pub(crate) fn owner_groups(tx: &Tx, issue: &Issue) -> Vec<Vec<String>> {
     tx.table::<MergeStates>()
         .get(issue.id)
@@ -64,34 +96,328 @@ pub(crate) fn current_owner_groups(
 }
 
 fn groups_of(tx: &Tx, repo: i64, owners: &Owners) -> Vec<Vec<String>> {
-    let (Some(repo), Some(rules)) = (tx.table::<Repos>().get(repo), owners.rules.as_deref()) else {
+    let Some(repo) = tx.table::<Repos>().get(repo) else {
         return Vec::new();
     };
-    let who = codeowners::RepoOwners { tx, repo };
-    let mut last_valid: HashMap<usize, Option<usize>, FixedState> = HashMap::default();
-    let mut chosen: HashSet<usize, FixedState> = HashSet::default();
-    let mut seen: HashSet<Vec<String>, FixedState> = HashSet::default();
-    let mut groups: Vec<Vec<String>> = Vec::new();
-    for heads in owners.covering.iter() {
-        let Some(line) = heads
-            .iter()
-            .filter_map(|&head| {
-                *last_valid
-                    .entry(head)
-                    .or_insert_with(|| rules.last_valid(head, &who))
-            })
-            .max()
-            .filter(|&i| chosen.insert(i))
-            .and_then(|i| rules.line(i))
-        else {
-            continue;
-        };
-        let group: Vec<String> = line.owners.iter().map(|(_, o)| (*o).to_owned()).collect();
-        if !group.is_empty() && seen.insert(group.clone()) {
-            groups.push(group);
+    owners.index.groups(
+        owners.rules.as_deref(),
+        &codeowners::RepoOwners { tx, repo },
+    )
+}
+
+impl OwnerIndex {
+    fn groups(&self, rules: Option<&Rules>, who: &impl codeowners::Owners) -> Vec<Vec<String>> {
+        match (self, rules) {
+            (Self::Fixed(groups), _) => groups.to_vec(),
+            (Self::Classes(classes), _) => classes.groups(who),
+            (Self::Paths(paths), Some(rules)) => rules.groups(paths, who),
+            (Self::Paths(_), None) => Vec::new(),
         }
     }
-    groups
+}
+
+const UNSEEN: u32 = u32::MAX;
+
+struct Partition {
+    heads: Vec<u32>,
+    place: Vec<u32>,
+    class: Vec<u32>,
+    runs: Vec<(u32, u32)>,
+    parent: Vec<u32>,
+    marks: Vec<u32>,
+    touched: Vec<u32>,
+}
+
+impl Partition {
+    fn new(heads: usize) -> Self {
+        Self {
+            heads: Vec::new(),
+            place: vec![UNSEEN; heads],
+            class: Vec::new(),
+            runs: Vec::new(),
+            parent: Vec::new(),
+            marks: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+
+    fn open(&mut self, run: (u32, u32), parent: u32) -> u32 {
+        let id = narrow(self.runs.len());
+        self.runs.push(run);
+        self.parent.push(parent);
+        self.marks.push(0);
+        id
+    }
+
+    fn refine(&mut self, covering: &[usize], out: &mut Vec<u32>) {
+        out.clear();
+        let fresh = narrow(self.heads.len());
+        for &head in covering {
+            let Some(spot) = self.place.get_mut(head) else {
+                continue;
+            };
+            let at = *spot;
+            if at == UNSEEN {
+                *spot = narrow(self.heads.len());
+                self.heads.push(narrow(head));
+                continue;
+            }
+            let Some(&class) = self.class.get(at as usize) else {
+                continue;
+            };
+            let (Some(&(start, _)), Some(mark)) = (
+                self.runs.get(class as usize),
+                self.marks.get_mut(class as usize),
+            ) else {
+                continue;
+            };
+            if *mark == 0 {
+                self.touched.push(class);
+            }
+            let to = start + *mark;
+            *mark += 1;
+            self.heads.swap(at as usize, to as usize);
+            if let Some(&moved) = self.heads.get(at as usize)
+                && let Some(spot) = self.place.get_mut(moved as usize)
+            {
+                *spot = at;
+            }
+            if let Some(spot) = self.place.get_mut(head) {
+                *spot = to;
+            }
+        }
+        let end = narrow(self.heads.len());
+        if end > fresh {
+            let id = self.open((fresh, end), UNSEEN);
+            self.class.resize(end as usize, id);
+            out.push(id);
+        }
+        let mut touched = std::mem::take(&mut self.touched);
+        for &class in &touched {
+            let (Some(mark), Some(run)) = (
+                self.marks.get_mut(class as usize).map(std::mem::take),
+                self.runs.get_mut(class as usize),
+            ) else {
+                continue;
+            };
+            if run.0 + mark == run.1 {
+                out.push(class);
+                continue;
+            }
+            let split = (run.0, run.0 + mark);
+            run.0 += mark;
+            let id = self.open(split, class);
+            for at in self
+                .class
+                .get_mut(split.0 as usize..split.1 as usize)
+                .unwrap_or_default()
+            {
+                *at = id;
+            }
+            out.push(id);
+        }
+        touched.clear();
+        self.touched = touched;
+    }
+
+    fn children(&self) -> (Vec<u32>, Vec<u32>) {
+        let mut ends = vec![0_u32; self.runs.len()];
+        for &parent in &self.parent {
+            if let Some(count) = ends.get_mut(parent as usize) {
+                *count += 1;
+            }
+        }
+        let mut next = Vec::with_capacity(ends.len());
+        let mut total = 0;
+        for end in &mut ends {
+            next.push(total);
+            total += *end;
+            *end = total;
+        }
+        let mut kids = vec![0_u32; total as usize];
+        for (id, &parent) in (0_u32..).zip(&self.parent) {
+            if let Some(at) = next.get_mut(parent as usize)
+                && let Some(kid) = kids.get_mut(*at as usize)
+            {
+                *kid = id;
+                *at += 1;
+            }
+        }
+        (kids, ends)
+    }
+
+    fn classes(&self) -> impl Iterator<Item = &[u32]> {
+        self.runs.iter().map(|&(start, end)| {
+            self.heads
+                .get(start as usize..end as usize)
+                .unwrap_or_default()
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Classes {
+    owners: Box<[Box<[Box<str>]>]>,
+    chains: Box<[(u32, u32)]>,
+    chain_ends: Box<[u32]>,
+    lists: Box<[u32]>,
+    list_ends: Box<[u32]>,
+}
+
+fn run<'i, T>(items: &'i [T], ends: &[u32], i: usize) -> &'i [T] {
+    let start = i
+        .checked_sub(1)
+        .and_then(|before| ends.get(before))
+        .map_or(0, |&end| end as usize);
+    let end = ends.get(i).map_or(start, |&end| end as usize);
+    items.get(start..end).unwrap_or_default()
+}
+
+impl Classes {
+    fn of(rules: &Rules, paths: &[String], limit: usize) -> Option<Self> {
+        let mut parts = Partition::new(rules.all.len());
+        let (mut records, mut record_ends, mut times, mut list) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut bytes = 0;
+        for path in paths {
+            parts.refine(&rules.covering(path), &mut list);
+            if list.is_empty() {
+                continue;
+            }
+            records.extend_from_slice(&list);
+            record_ends.push(narrow(records.len()));
+            times.push(narrow(parts.runs.len()));
+            bytes += (list.len() + 2) * size_of::<u32>();
+            if bytes > limit {
+                return None;
+            }
+        }
+        let (kids, kid_ends) = parts.children();
+        let (mut lists, mut list_ends, mut stack) = (Vec::new(), Vec::new(), Vec::new());
+        let mut known: HashSet<Box<[u32]>, FixedState> = HashSet::default();
+        for (i, &time) in times.iter().enumerate() {
+            list.clear();
+            for &class in run(&records, &record_ends, i) {
+                list.push(class);
+                let all = run(&kids, &kid_ends, class as usize);
+                let later = all.partition_point(|&kid| kid < time);
+                stack.extend_from_slice(all.get(later..).unwrap_or_default());
+            }
+            while let Some(class) = stack.pop() {
+                list.push(class);
+                stack.extend_from_slice(run(&kids, &kid_ends, class as usize));
+            }
+            list.sort_unstable();
+            if known.contains(list.as_slice()) {
+                continue;
+            }
+            bytes += (list.len() + 1) * size_of::<u32>();
+            if bytes > limit {
+                return None;
+            }
+            known.insert(list.as_slice().into());
+            lists.extend_from_slice(&list);
+            list_ends.push(narrow(lists.len()));
+        }
+        drop((known, records, record_ends, times, kids, kid_ends));
+        let mut interned: HashMap<Vec<&str>, u32, FixedState> = HashMap::default();
+        let mut owners: Vec<Box<[Box<str>]>> = Vec::new();
+        let (mut chains, mut chain_ends, mut stamps, mut copies) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (class, heads) in (1_u32..).zip(parts.classes()) {
+            copies.clear();
+            copies.extend(
+                heads
+                    .iter()
+                    .flat_map(|&head| rules.newest_first(head as usize)),
+            );
+            copies.sort_unstable_by(|a, b| b.cmp(a));
+            for &i in &copies {
+                let Some(line) = rules.line(i).filter(codeowners::Line::has_valid_pattern) else {
+                    continue;
+                };
+                let names: Vec<&str> = line.owners.iter().map(|&(_, name)| name).collect();
+                let always = names.is_empty();
+                let id = *interned.entry(names).or_insert_with_key(|names| {
+                    bytes += size_of::<Box<[Box<str>]>>()
+                        + names
+                            .iter()
+                            .map(|name| name.len() + size_of::<Box<str>>())
+                            .sum::<usize>();
+                    owners.push(names.iter().map(|&name| name.into()).collect());
+                    narrow(owners.len() - 1)
+                });
+                stamps.resize(owners.len(), 0);
+                if stamps.get(id as usize) == Some(&class) {
+                    continue;
+                }
+                if let Some(stamp) = stamps.get_mut(id as usize) {
+                    *stamp = class;
+                }
+                chains.push((narrow(i), id));
+                bytes += size_of::<(u32, u32)>();
+                if always {
+                    break;
+                }
+            }
+            chain_ends.push(narrow(chains.len()));
+            bytes += size_of::<u32>();
+            if bytes > limit {
+                return None;
+            }
+        }
+        Some(Self {
+            owners: owners.into(),
+            chains: chains.into(),
+            chain_ends: chain_ends.into(),
+            lists: lists.into(),
+            list_ends: list_ends.into(),
+        })
+    }
+
+    fn groups(&self, who: &impl codeowners::Owners) -> Vec<Vec<String>> {
+        let mut valid: Vec<Option<bool>> = vec![None; self.owners.len()];
+        let mut answers: Vec<Option<Option<(u32, u32)>>> = vec![None; self.chain_ends.len()];
+        let mut seen = vec![false; self.owners.len()];
+        let mut groups = Vec::new();
+        for i in 0..self.list_ends.len() {
+            let best = run(&self.lists, &self.list_ends, i)
+                .iter()
+                .filter_map(|&class| {
+                    *answers.get_mut(class as usize)?.get_or_insert_with(|| {
+                        run(&self.chains, &self.chain_ends, class as usize)
+                            .iter()
+                            .copied()
+                            .find(|&(_, id)| {
+                                valid.get_mut(id as usize).is_some_and(|known| {
+                                    *known.get_or_insert_with(|| {
+                                        self.owners.get(id as usize).is_some_and(|names| {
+                                            codeowners::can_all_write(
+                                                names.iter().map(|name| &**name),
+                                                who,
+                                            )
+                                        })
+                                    })
+                                })
+                            })
+                    })
+                })
+                .max();
+            let Some((_, id)) = best else {
+                continue;
+            };
+            let (Some(shown), Some(names)) =
+                (seen.get_mut(id as usize), self.owners.get(id as usize))
+            else {
+                continue;
+            };
+            if !*shown && !names.is_empty() {
+                *shown = true;
+                groups.push(names.iter().map(ToString::to_string).collect());
+            }
+        }
+        groups
+    }
 }
 
 impl Entity for MergeFacts {
@@ -300,9 +626,37 @@ impl Rules {
         })
     }
 
-    fn last_valid(&self, head: usize, who: &codeowners::RepoOwners<'_>) -> Option<usize> {
+    fn last_valid(&self, head: usize, who: &impl codeowners::Owners) -> Option<usize> {
         self.newest_first(head)
             .find(|&i| self.line(i).is_some_and(|line| line.is_valid(who)))
+    }
+
+    fn groups(&self, paths: &[Box<str>], who: &impl codeowners::Owners) -> Vec<Vec<String>> {
+        let mut last_valid: HashMap<usize, Option<usize>, FixedState> = HashMap::default();
+        let mut chosen: HashSet<usize, FixedState> = HashSet::default();
+        let mut seen: HashSet<Vec<String>, FixedState> = HashSet::default();
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        for path in paths {
+            let Some(line) = self
+                .covering(path)
+                .into_iter()
+                .filter_map(|head| {
+                    *last_valid
+                        .entry(head)
+                        .or_insert_with(|| self.last_valid(head, who))
+                })
+                .max()
+                .filter(|&i| chosen.insert(i))
+                .and_then(|i| self.line(i))
+            else {
+                continue;
+            };
+            let group: Vec<String> = line.owners.iter().map(|(_, o)| (*o).to_owned()).collect();
+            if !group.is_empty() && seen.insert(group.clone()) {
+                groups.push(group);
+            }
+        }
+        groups
     }
 
     fn covering(&self, path: &str) -> Vec<usize> {
@@ -537,7 +891,7 @@ pub(crate) fn record_with(
                         .and_then(|f| f.closed)
                         .unwrap_or_else(|| open_state(tx, issue, p, (behind, test_merge))),
                 ),
-                owners: kept,
+                owners: kept.closed(tx, issue.repo_id),
             }
         }
     };
@@ -596,20 +950,15 @@ fn owners(
         });
     }
     let rules = memo.rules(tx, git, repo, blob)?;
-    let mut covering: Vec<Vec<usize>> = Vec::new();
-    let mut seen: HashSet<Vec<usize>, FixedState> = HashSet::default();
-    for path in &paths {
-        let found = rules.covering(path);
-        if !found.is_empty() && !seen.contains(&found) {
-            covering.push(found.clone());
-            seen.insert(found);
-        }
-    }
+    let index = match Classes::of(&rules, &paths, OWNER_INDEX_BYTES) {
+        Some(classes) => OwnerIndex::Classes(classes),
+        None => OwnerIndex::Paths(paths.into_iter().map(String::into_boxed_str).collect()),
+    };
     Ok(Owners {
         at: Some(at),
         read,
-        covering: covering.into(),
         rules: Some(rules),
+        index: Arc::new(index),
     })
 }
 
@@ -780,5 +1129,138 @@ mod tests {
 
         // Then it holds the last copy of the line and the other lines
         assert_eq!(lines, [2, 4, 5]);
+    }
+
+    struct Writers<'w>(&'w [&'w str]);
+
+    impl Writers<'_> {
+        fn have(&self, name: &str) -> bool {
+            self.0.iter().any(|&writer| writer == "*" || writer == name)
+        }
+    }
+
+    impl codeowners::Owners for Writers<'_> {
+        fn user_can_write(&self, login: &str) -> bool {
+            self.have(login)
+        }
+        fn team_can_write(&self, org: &str, slug: &str) -> bool {
+            self.have(&format!("{org}/{slug}"))
+        }
+        fn email_can_write(&self, email: &str) -> bool {
+            self.have(email)
+        }
+    }
+
+    fn last_valid_owners(text: &str, paths: &[String], who: &Writers<'_>) -> Vec<Vec<String>> {
+        let valid = codeowners::valid_lines(text, who);
+        let mut groups: Vec<Vec<String>> = Vec::new();
+        for path in paths {
+            let Some(line) = valid
+                .iter()
+                .rev()
+                .find(|line| codeowners::covers(line.pattern.1, path))
+            else {
+                continue;
+            };
+            let group: Vec<String> = line.owners.iter().map(|&(_, o)| o.to_owned()).collect();
+            if !group.is_empty() && !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+        groups
+    }
+
+    fn index_groups(rules: &Rules, paths: &[String], who: &Writers<'_>) -> [Vec<Vec<String>>; 2] {
+        let Some(classes) = Classes::of(rules, paths, OWNER_INDEX_BYTES) else {
+            panic!("the index passed its limit");
+        };
+        assert!(Classes::of(rules, paths, 0).is_none());
+        let paths = OwnerIndex::Paths(paths.iter().map(|path| path.as_str().into()).collect());
+        [classes.groups(who), paths.groups(Some(rules), who)]
+    }
+
+    #[test]
+    fn each_file_takes_the_owners_of_the_last_rule_that_is_valid_when_it_is_read() {
+        // Given rules with a line of no owners, a bad pattern, a copy of a line, a pattern
+        // whose last line names an unknown owner and lines that name owners who may lose
+        // write access, or rules where the only valid rule of the first file also covers
+        // later files that each have a valid rule of their own, or where one later file
+        // shares one rule of the first file and the next file shares the other
+        let mixed = (
+            "* @carol\n/src/ @acme/owners\ndocs/ @bob\ndocs/ @nobody\n*.md @dave\n[ab]/ @carol\n\
+             /src/legacy/\nsrc/api/ @erin @bob\nsrc/api/ @erin @bob\nlib/ @bob\n",
+            &[
+                "README.md",
+                "a/b.txt",
+                "docs/guide.md",
+                "docs/x.txt",
+                "lib/y.rs",
+                "src/a.rs",
+                "src/api/x.rs",
+                "src/legacy/old.rs",
+            ][..],
+        );
+        let shared_later = (
+            "* @carol\n/x/ @nobody\n/x/1 @nobody\n/x/2 @bob\n/y @dave\n",
+            &["x/1", "x/2", "y"][..],
+        );
+        let split_before = ("b @dave\n/a/ @bob\n", &["a/b", "a/c", "d/b"][..]);
+        for (text, paths) in [mixed, shared_later, split_before] {
+            let rules = Rules::of(text.to_owned());
+            let paths: Vec<String> = paths.iter().map(|&path| path.to_owned()).collect();
+            for writers in [
+                &["carol", "acme/owners", "bob", "dave", "erin"][..],
+                &["carol", "bob"],
+                &["dave"],
+                &[],
+            ] {
+                // When the owners are read while these owners can write, from the index of
+                // rule classes and from the paths beyond its limit
+                let who = Writers(writers);
+                let read = index_groups(&rules, &paths, &who);
+
+                // Then each file has the owners of its last covering line without an error
+                let want = last_valid_owners(text, &paths, &who);
+                assert_eq!(read, [want.clone(), want], "{text}: {writers:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rules_that_every_changed_file_shares_are_held_once_before_or_after_their_own() {
+        // Given 256 patterns that each cover every file and name an owner of their own, and
+        // 200 files that each have a rule of their own, after or before the shared rules
+        let masks = (0..256_u32).map(|bits| {
+            let mask: String = (0..8)
+                .map(|bit| if bits >> bit & 1 == 1 { '?' } else { 'x' })
+                .collect();
+            mask + "*"
+        });
+        let shared = masks.enumerate().fold(String::new(), |text, (k, mask)| {
+            text + &format!("{mask} @s{k}\n")
+        });
+        let paths: Vec<String> = (0..200)
+            .map(|n| format!("{}{n}.txt", "x".repeat(8)))
+            .collect();
+        let own = paths
+            .iter()
+            .enumerate()
+            .fold(String::new(), |text, (n, path)| {
+                text + &format!("/{path} @o{n}\n")
+            });
+        for text in [format!("{shared}{own}"), format!("{own}{shared}")] {
+            // When the index of the changed files is built
+            let rules = Rules::of(text.clone());
+            let Some(classes) = Classes::of(&rules, &paths, OWNER_INDEX_BYTES) else {
+                panic!("the index passed its limit");
+            };
+
+            // Then it holds each shared rule once rather than once for each file, and reads
+            // the owners of the last rule of each file
+            assert!(classes.chains.len() <= 256 + paths.len());
+            assert!(classes.lists.len() <= 2 * paths.len());
+            let who = Writers(&["*"]);
+            assert_eq!(classes.groups(&who), last_valid_owners(&text, &paths, &who));
+        }
     }
 }

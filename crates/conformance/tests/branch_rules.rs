@@ -2621,6 +2621,42 @@ async fn a_code_owner_team_that_loses_write_access_hands_its_files_to_the_rule_b
 }
 
 #[tokio::test]
+async fn a_closed_pull_request_reads_its_code_owners_as_they_can_write_now() {
+    // Given a CODEOWNERS file that gives src/ to a team of bob with write access and every
+    // other file to carol, and pull request 1 that changes src/feature.txt, which bob approves
+    let extra = [
+        on_main(&json!([owners_rule()])),
+        computed_at_once(),
+        pull_request(),
+        owner_team("Owners", "closed", "bob"),
+    ];
+    let server = server_where(&extra, |repo| {
+        repo["files"][".github/CODEOWNERS"] = json!("* @carol\n/src/ @acme/owners\n");
+        repo["collaborators"] = json!([{"login": "bob", "permission": "write"},
+                                       {"login": "carol", "permission": "write"}]);
+    })
+    .await;
+    let alice = client(&server, ALICE_TOKEN);
+    approve_as(&server, BOB_TOKEN).await;
+    assert_eq!(decision(&alice).await.1, "APPROVED");
+    // When alice closes it and the team keeps only read access
+    let closed = alice
+        .call_json(Method::PATCH, PULL, &json!({"state": "closed"}))
+        .await;
+    assert_eq!(closed.status, StatusCode::OK, "{}", closed.json());
+    let lowered = server
+        .admin(
+            Method::PUT,
+            "team/acme/owners/repos/acme/public",
+            Some(&json!({"permission": "read"})),
+        )
+        .await;
+    assert_eq!(lowered.status, StatusCode::NO_CONTENT);
+    // Then the file falls to the * rule, so the closed pull request waits for carol
+    assert_eq!(decision(&alice).await.1, "REVIEW_REQUIRED");
+}
+
+#[tokio::test]
 async fn a_codeowners_file_loads_only_while_it_is_under_three_megabytes() {
     for (size, status) in [
         (3 * 1024 * 1024 - 1, StatusCode::METHOD_NOT_ALLOWED),

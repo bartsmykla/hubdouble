@@ -13,12 +13,13 @@ use hubdouble_git::{
     Commit, EntryMode, FileChange, Git, GitBuilder, ObjectData, ObjectId, ReadJobs, Signature,
 };
 use hubdouble_model::{
-    Account, AccountKind, Issue, IssueState, ManualClock, Pull, PullRef, Repo, Timestamp,
-    Visibility, node_id,
+    Account, AccountKind, Enforcement, Issue, IssueState, ManualClock, Pull, PullRef, Repo, Review,
+    ReviewState, Rule, Ruleset, RulesetSource, RulesetTarget, Timestamp, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, Issues, Repos, Store, StoreBuilder};
+use hubdouble_store::{Accounts, Issues, Repos, Reviews, Rulesets, Store, StoreBuilder};
+use serde_json::json;
 
 fn account() -> Account {
     Account {
@@ -247,7 +248,142 @@ fn bench(c: &mut Criterion) {
         &"* @owner\n".repeat(20_000),
     );
     codeowners_changes(c);
+    codeowners_reads(c);
     one_more_pull(c);
+}
+
+fn shared_rules_and_own_rules(shared: u32, files: usize) -> (String, Vec<String>) {
+    let width = shared.ilog2();
+    let prefix = "x".repeat(width as usize);
+    let paths: Vec<String> = (1..=files).map(|n| format!("{prefix}{n}.txt")).collect();
+    let masks = (0..shared).fold(String::new(), |text, bits| {
+        let mask: String = (0..width)
+            .map(|bit| if bits >> bit & 1 == 1 { '?' } else { 'x' })
+            .collect();
+        text + &format!("{mask}* @shared-{bits}\n")
+    });
+    let owners = paths.iter().enumerate().fold(masks, |text, (n, path)| {
+        text + &format!("/{path} @own-{n}\n")
+    });
+    (owners, paths)
+}
+
+fn codeowners_reads(c: &mut Criterion) {
+    let areas: String = (1..=1000).fold("* @acme\n".to_owned(), |text, n| {
+        text + &format!("**/area-{n}/ @acme\n")
+    });
+    let files: Vec<String> = (1..=50)
+        .map(|n| format!("src/area-{}/file.txt", n * 20))
+        .collect();
+    codeowners_read(
+        c,
+        "read_the_review_decision_of_an_approved_pull_of_50_files_with_1000_rules_that_start_with_a_wildcard",
+        &areas,
+        &files,
+    );
+    let (owners, files) = shared_rules_and_own_rules(1024, 2000);
+    codeowners_read(
+        c,
+        "read_the_review_decision_of_an_approved_pull_of_2000_files_under_1024_shared_rules_of_unknown_owners_and_a_rule_each",
+        &owners,
+        &files,
+    );
+}
+
+fn codeowners_read(c: &mut Criterion, name: &str, owners: &str, paths: &[String]) {
+    let (store, git, _) = world();
+    seed_git(&store, &git);
+    let tip = seed_codeowners(&store, &git, owners, paths, 1);
+    let sig = Signature::seed();
+    store
+        .update_quiet(|tx| {
+            tx.table_mut::<Rulesets>().insert(code_owner_rule())?;
+            let next = git.commit(
+                tx,
+                2,
+                1,
+                "owners",
+                Some(tip),
+                &[owners_file(owners, 1)],
+                "owners",
+                &sig,
+                &sig,
+                false,
+            )?;
+            Ok(git.update_ref(tx, 2, 1, "refs/heads/main", Some(tip), Some(next), false)?)
+        })
+        .unwrap_or_else(|e| panic!("push the owners: {e:?}"));
+    let issue = store
+        .update_quiet(|tx| {
+            let Some(opened) = tx
+                .table::<Issues>()
+                .iter()
+                .find(|issue| issue.number == 1)
+                .cloned()
+            else {
+                panic!("no pull 1");
+            };
+            let issue = Issue {
+                user_id: 3,
+                ..(*opened).clone()
+            };
+            tx.table_mut::<Issues>().replace(issue.clone())?;
+            let id = tx.next_id();
+            tx.table_mut::<Reviews>().insert(Review {
+                id,
+                node_id: node_id::entity(node_id::REVIEW, id),
+                repo_id: 2,
+                issue_id: issue.id,
+                user_id: 1,
+                body: String::new(),
+                state: ReviewState::Approved,
+                commit_id: issue.pull.as_ref().map(|p| p.head.sha.clone()),
+                submitted_at: Some(Timestamp::SEED),
+                created_at: Timestamp::SEED,
+                last_edited_at: None,
+            })?;
+            Ok(issue)
+        })
+        .unwrap_or_else(|e| panic!("approve the pull: {e:?}"));
+    let Some(pull) = issue.pull.as_ref() else {
+        panic!("issue 1 is not a pull request");
+    };
+    let decision = store
+        .view(|tx| Ok(hubdouble_api_pulls::review_decision(tx, &issue, pull)))
+        .unwrap_or_else(|e| panic!("read the decision: {e:?}"));
+    assert_eq!(decision, Some("APPROVED"), "{name}");
+    c.bench_function(name, |b| {
+        b.iter(|| {
+            store
+                .view(|tx| Ok(hubdouble_api_pulls::review_decision(tx, &issue, pull)))
+                .unwrap_or_else(|e| panic!("read the decision: {e:?}"))
+        });
+    });
+}
+
+fn code_owner_rule() -> Ruleset {
+    Ruleset {
+        id: 7,
+        node_id: node_id::entity(node_id::RULESET, 7),
+        source_type: RulesetSource::Repository,
+        source_id: 2,
+        repo_id: Some(2),
+        name: "code owners".to_owned(),
+        target: RulesetTarget::Branch,
+        enforcement: Enforcement::Active,
+        bypass_actors: Vec::new(),
+        conditions: Some(json!({"ref_name": {"include": ["~ALL"], "exclude": []}})),
+        rules: vec![Rule {
+            rule_type: "pull_request".to_owned(),
+            parameters: Some(json!({"dismiss_stale_reviews_on_push": false,
+                                    "require_code_owner_review": true,
+                                    "require_last_push_approval": false,
+                                    "required_approving_review_count": 0,
+                                    "required_review_thread_resolution": false})),
+        }],
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
 }
 
 fn one_more_pull(c: &mut Criterion) {
@@ -396,6 +532,22 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         10,
     );
+    let (owners, files) = shared_rules_and_own_rules(1024, 2000);
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_2000_files_under_1024_shared_rules_and_a_rule_each",
+        &owners,
+        &files,
+        1,
+    );
+}
+
+fn owners_file(owners: &str, n: u64) -> FileChange {
+    FileChange::Write {
+        path: ".github/CODEOWNERS".into(),
+        mode: EntryMode::File,
+        data: format!("{owners}# {n}\n").into_bytes().into(),
+    }
 }
 
 fn codeowners_change_push(
@@ -408,12 +560,60 @@ fn codeowners_change_push(
     let (store, git, _) = world();
     seed_git(&store, &git);
     let sig = Signature::seed();
-    let owners_file = |n: u64| FileChange::Write {
-        path: ".github/CODEOWNERS".into(),
-        mode: EntryMode::File,
-        data: format!("{owners}# {n}\n").into_bytes().into(),
-    };
-    let mut tip = store
+    let mut tip = seed_codeowners(&store, &git, owners, paths, pulls);
+    let mut n = 0;
+    c.bench_function(name, |b| {
+        b.iter_custom(|iters| {
+            let mut spent = Duration::ZERO;
+            for _ in 0..iters {
+                n += 1;
+                let next = store
+                    .update_quiet(|tx| {
+                        Ok(git.commit(
+                            tx,
+                            2,
+                            1,
+                            "owners",
+                            Some(tip),
+                            &[owners_file(owners, n)],
+                            "owners",
+                            &sig,
+                            &sig,
+                            false,
+                        )?)
+                    })
+                    .unwrap_or_else(|e| panic!("write the owners: {e:?}"));
+                let started = Instant::now();
+                store
+                    .update_quiet(|tx| {
+                        Ok(git.update_ref(
+                            tx,
+                            2,
+                            1,
+                            "refs/heads/main",
+                            Some(tip),
+                            Some(next),
+                            false,
+                        )?)
+                    })
+                    .unwrap_or_else(|e| panic!("push the owners: {e:?}"));
+                spent += started.elapsed();
+                tip = next;
+            }
+            spent
+        });
+    });
+}
+
+fn seed_codeowners(
+    store: &Store,
+    git: &Git,
+    owners: &str,
+    paths: &[String],
+    pulls: i64,
+) -> ObjectId {
+    let sig = Signature::seed();
+    store
         .update_quiet(|tx| {
             let main = git.resolve_ref(tx, 2, "refs/heads/main")?;
             let owned = git.commit(
@@ -422,7 +622,7 @@ fn codeowners_change_push(
                 1,
                 "main",
                 Some(main),
-                &[owners_file(0)],
+                &[owners_file(owners, 0)],
                 "owners",
                 &sig,
                 &sig,
@@ -455,49 +655,7 @@ fn codeowners_change_push(
             }
             Ok(owned)
         })
-        .unwrap_or_else(|e| panic!("seed the code owners: {e:?}"));
-    let mut n = 0;
-    c.bench_function(name, |b| {
-        b.iter_custom(|iters| {
-            let mut spent = Duration::ZERO;
-            for _ in 0..iters {
-                n += 1;
-                let next = store
-                    .update_quiet(|tx| {
-                        Ok(git.commit(
-                            tx,
-                            2,
-                            1,
-                            "owners",
-                            Some(tip),
-                            &[owners_file(n)],
-                            "owners",
-                            &sig,
-                            &sig,
-                            false,
-                        )?)
-                    })
-                    .unwrap_or_else(|e| panic!("write the owners: {e:?}"));
-                let started = Instant::now();
-                store
-                    .update_quiet(|tx| {
-                        Ok(git.update_ref(
-                            tx,
-                            2,
-                            1,
-                            "refs/heads/main",
-                            Some(tip),
-                            Some(next),
-                            false,
-                        )?)
-                    })
-                    .unwrap_or_else(|e| panic!("push the owners: {e:?}"));
-                spent += started.elapsed();
-                tip = next;
-            }
-            spent
-        });
-    });
+        .unwrap_or_else(|e| panic!("seed the code owners: {e:?}"))
 }
 
 fn open_pull(tx: &mut hubdouble_store::TxMut<'_>, number: i64, (base, head): (ObjectId, ObjectId)) {
