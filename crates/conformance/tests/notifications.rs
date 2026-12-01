@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 const DAVE_TOKEN: &str = "ghp_da7e000000000000000000000000000000000";
 const ALICE_SCOPELESS_TOKEN: &str = "ghp_alice_without_scopes";
 const CAROL_NOTIFICATIONS_TOKEN: &str = "ghp_carol_with_only_notifications";
+const CAROL_OAUTH_SCOPELESS_TOKEN: &str = "gho_carol_without_scopes";
+const CAROL_OAUTH_NOTIFICATIONS_TOKEN: &str = "gho_carol_with_only_notifications";
 const ALICE_APP_TOKEN: &str = "ghu_alice_of_the_fixture_app";
 const INSTALLATION_TOKEN: &str = "ghs_fixture_installation";
 const NOTHING: [Value; 0] = [];
@@ -56,6 +58,18 @@ async fn start_with(entries: Vec<Value>) -> TestServer {
         token(
             TokenKind::Personal,
             CAROL_NOTIFICATIONS_TOKEN,
+            fixture::CAROL_ID,
+            &["notifications"],
+        ),
+        token(
+            TokenKind::User,
+            CAROL_OAUTH_SCOPELESS_TOKEN,
+            fixture::CAROL_ID,
+            &[],
+        ),
+        token(
+            TokenKind::User,
+            CAROL_OAUTH_NOTIFICATIONS_TOKEN,
             fixture::CAROL_ID,
             &["notifications"],
         ),
@@ -1453,4 +1467,48 @@ async fn a_review_notifies_the_author_and_a_bare_approval_keeps_an_ignored_threa
 
     // Then the bare approval was no comment, so the thread stays ignored
     assert_eq!(list(&bob, "notifications").await, NOTHING);
+}
+
+#[tokio::test]
+async fn an_oauth_app_token_needs_the_same_scopes_as_a_personal_token() {
+    // Given carol's unread threads in the public and the private repository
+    let server = start().await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    open_issue(&alice, "acme/public", "In public", "@carol").await;
+    open_issue(&alice, "acme/private", "In private", "@carol").await;
+    let carol = as_user(&server, fixture::CAROL_TOKEN);
+    let thread = thread_path(&list(&carol, "notifications").await[0]);
+
+    // When an OAuth App token of hers without a scope uses the notification routes
+    let scopeless = as_user(&server, CAROL_OAUTH_SCOPELESS_TOKEN);
+    for (method, path) in [
+        (Method::GET, "notifications"),
+        (Method::PUT, "notifications"),
+        (Method::GET, "repos/acme/public/notifications"),
+        (Method::PUT, "repos/acme/public/notifications"),
+        (Method::GET, thread.as_str()),
+        (Method::PATCH, thread.as_str()),
+    ] {
+        let refused = scopeless.call(method.clone(), path).await;
+
+        // Then each refuses it and names the scopes, and nothing is marked
+        assert_eq!(refused.status.as_u16(), 403, "{method} {path}");
+        assert_eq!(
+            refused.header("x-accepted-oauth-scopes"),
+            "notifications, repo",
+            "{method} {path}"
+        );
+    }
+    assert_eq!(list(&carol, "notifications").await.len(), 2);
+
+    // When an OAuth App token with only the notifications scope lists and marks all
+    let scoped = as_user(&server, CAROL_OAUTH_NOTIFICATIONS_TOKEN);
+    let listed = list(&scoped, "notifications").await;
+    assert_eq!(status(&scoped, Method::PUT, "notifications").await, 205);
+    let hidden = status(&scoped, Method::GET, "repos/acme/private/notifications").await;
+
+    // Then it reaches only the public repository, as a personal token with that scope
+    assert_eq!(titles(&listed), ["In public"]);
+    assert_eq!(hidden, 404);
+    assert_eq!(titles(&list(&carol, "notifications").await), ["In private"]);
 }

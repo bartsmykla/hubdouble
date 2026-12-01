@@ -24,7 +24,7 @@ Use `POST /_hubdouble/{kind}` with one JSON object. Use the fields for that kind
 | `release`, `ruleset` | [Release](seed.md#release) or [ruleset](seed.md#ruleset) fields |
 | `environment` | [Environment](seed.md#environment) fields |
 | `deployment` | [Deployment](seed.md#deployment) fields. Emits `deployment` `created`, and `deployment_status` `created` for each status that is not `inactive` |
-| `notification` | [Notification thread](seed.md#notification) fields. The response does not hold the thread ID: list the user's notifications to read it |
+| `notification` | [Notification thread](seed.md#notification) fields. The response does not hold the thread ID: list the user's notifications with `all=true` to read it |
 | `repository_languages` | [Repository languages](seed.md#repository_languages) fields. A second request for the same repository replaces its languages |
 | `meta` | [Meta information](seed.md#meta) fields. A request sets the fields that it gives, and a `null` value puts a field back to its default |
 

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use http::{HeaderName, StatusCode};
+use hubdouble_auth::Actor;
 use hubdouble_model::{ApiError, QueryTime, Repo, Requirement, Scope, Timestamp};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Registry, Reply};
@@ -13,7 +14,8 @@ use serde_json::{Map, Value, json};
 
 use crate::SIGNED_IN;
 use crate::access::{
-    WATCH_SCOPES, absent, classic_scope, naming_scopes, scoped, sees, signed_in, visible_repo,
+    WATCH_SCOPES, absent, classic_scope, naming_scopes, oauth_reaches, scoped, sees, signed_in,
+    visible_repo,
 };
 use crate::inbox::sync;
 use crate::threads::{
@@ -335,6 +337,9 @@ fn inbox(ctx: &mut Ctx<'_>) -> Result<i64, ApiError> {
 fn repo_inbox(ctx: &mut Ctx<'_>) -> Result<(i64, Arc<Repo>), ApiError> {
     let user = signed_in(ctx)?.id;
     let repo = visible_repo(ctx)?.clone();
+    if !oauth_reaches(ctx.actor(), &repo) {
+        return Err(ApiError::not_found());
+    }
     classic_scope(ctx, &WATCH_SCOPES)?;
     sync(ctx.tx_mut()?)?;
     Ok((user, repo))
@@ -365,6 +370,10 @@ fn before(ctx: &Ctx<'_>, docs: &str) -> Result<Option<QueryTime>, ApiError> {
         .transpose()
 }
 
+fn reaches(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
+    sees(tx, actor, repo) && oauth_reaches(actor, repo)
+}
+
 fn kept(notice: &Notice, now: Timestamp) -> bool {
     notice.updated_at >= now.plus_seconds(-RETENTION_SECONDS)
 }
@@ -383,7 +392,7 @@ fn shown<'t>(ctx: &'t Ctx<'_>, user_id: i64, repo_id: Option<i64>) -> Vec<Listed
                 repos
                     .get(t.repo_id)
                     .map(AsRef::as_ref)
-                    .filter(|repo| sees(tx, actor, repo))
+                    .filter(|repo| reaches(tx, actor, repo))
             });
             Some((t.as_ref(), t.notice.filter(|n| kept(n, now))?, repo?))
         })
@@ -584,7 +593,7 @@ fn own_thread(ctx: &mut Ctx<'_>, docs: &'static str) -> Result<(Thread, Notice),
         .filter(|t| {
             tx.table::<Repos>()
                 .get(t.repo_id)
-                .is_some_and(|repo| sees(tx, ctx.actor(), repo))
+                .is_some_and(|repo| reaches(tx, ctx.actor(), repo))
         })
         .and_then(|t| Some((Thread::clone(t), t.notice.filter(|n| kept(n, ctx.now()))?)))
         .ok_or_else(|| absent(ctx, docs, &WATCH_SCOPES))

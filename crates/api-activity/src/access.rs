@@ -22,6 +22,15 @@ pub(crate) fn signed_in<'c>(ctx: &'c Ctx<'_>) -> Result<&'c Arc<Account>, ApiErr
     }
 }
 
+pub(crate) fn oauth_reaches(actor: &Actor, repo: &Repo) -> bool {
+    match actor {
+        Actor::User { token, .. } if token.kind == TokenKind::User && token.app_id.is_none() => {
+            !repo.is_private() || token.scopes.iter().any(|s| s == "repo")
+        }
+        _ => true,
+    }
+}
+
 pub(crate) fn sees(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
     can_see(tx, actor, repo) && require_sso(tx, actor, repo).is_ok()
 }
