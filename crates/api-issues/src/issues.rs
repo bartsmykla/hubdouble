@@ -105,11 +105,19 @@ fn set_lock(ctx: &mut Ctx<'_>, reason: Option<String>, locked: bool) -> Result<R
     Ok(Reply::empty())
 }
 
-fn assignee_ids(tx: &Tx, repo: &Repo, logins: &[String]) -> Result<Vec<i64>, ApiError> {
+fn assignee_ids(
+    tx: &Tx,
+    repo: &Repo,
+    issue: Option<&Issue>,
+    logins: &[String],
+) -> Result<Vec<i64>, ApiError> {
     let mut ids = Vec::with_capacity(logins.len());
     for login in logins {
-        let id = crate::assignees::assignable(tx, repo, login)
-            .ok_or_else(|| invalid("Issue", "assignees", "invalid"))?;
+        let id = match issue {
+            Some(issue) => crate::assignees::assignable_to(tx, repo, issue, login),
+            None => crate::assignees::assignable(tx, repo, login),
+        }
+        .ok_or_else(|| invalid("Issue", "assignees", "invalid"))?;
         if !ids.contains(&id) {
             ids.push(id);
         }
@@ -492,7 +500,7 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;
     let (assignees, labels, milestone) = if who.can(RepoRole::Write) {
-        let assignees = assignee_ids(tx, &repo, &logins)?;
+        let assignees = assignee_ids(tx, &repo, None, &logins)?;
         let milestone = match &input.milestone {
             Some(value) => milestones::named(tx, &repo, value)?,
             None => None,
@@ -703,7 +711,7 @@ fn sort_out(
         issue.label_ids = ids;
     }
     if let Some(logins) = logins {
-        let ids = assignee_ids(tx, repo, &logins)?;
+        let ids = assignee_ids(tx, repo, Some(issue), &logins)?;
         out.assignees = diff(&issue.assignee_ids, &ids);
         issue.assignee_ids = ids;
     }

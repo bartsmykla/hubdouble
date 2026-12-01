@@ -5,7 +5,7 @@ use hubdouble_auth::repo_role;
 use hubdouble_model::{Account, AccountKind, ApiError, Issue, Repo, RepoRole};
 use hubdouble_render as r;
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Accounts, Issues, Tx};
+use hubdouble_store::{Accounts, IssueComments, Issues, Tx};
 use serde::Deserialize;
 
 use crate::issues::{Change, issue_by_number, view_reply};
@@ -23,6 +23,21 @@ pub(crate) fn assignable(tx: &Tx, repo: &Repo, login: &str) -> Option<i64> {
         .by_login(login)
         .filter(|a| a.kind != AccountKind::Organization)?;
     repo_role(tx, account.id, repo).map(|_| account.id)
+}
+
+/// The ID of the account `login` when it can be assigned to `issue`: an account that
+/// [`assignable`] accepts, or one that commented on the issue.
+pub(crate) fn assignable_to(tx: &Tx, repo: &Repo, issue: &Issue, login: &str) -> Option<i64> {
+    assignable(tx, repo, login).or_else(|| {
+        let account = tx
+            .table::<Accounts>()
+            .by_login(login)
+            .filter(|a| a.kind != AccountKind::Organization)?;
+        tx.table::<IssueComments>()
+            .children(issue.id)
+            .any(|c| c.user_id == account.id)
+            .then_some(account.id)
+    })
 }
 
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -48,8 +63,8 @@ pub(crate) fn check(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 pub(crate) fn check_on_issue(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let tx = ctx.tx();
-    issue_by_number(tx, &repo, ctx.param_i64("issue_number")?)?;
-    assignable(tx, &repo, ctx.param("assignee")?)
+    let issue = issue_by_number(tx, &repo, ctx.param_i64("issue_number")?)?;
+    assignable_to(tx, &repo, &issue, ctx.param("assignee")?)
         .map(|_| Reply::empty())
         .ok_or_else(|| ApiError::new(404, UNASSIGNABLE))
 }
@@ -103,7 +118,7 @@ fn change(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
     if who.can(RepoRole::Triage) {
         for login in &logins {
             let id = if add {
-                assignable(tx, &repo, login)
+                assignable_to(tx, &repo, &old, login)
             } else {
                 tx.table::<Accounts>().by_login(login).map(|a| a.id)
             };
