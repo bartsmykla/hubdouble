@@ -1,0 +1,11 @@
+The gitignore templates of hubdouble-api-meta
+(crates/api-meta/data/gitignore) are the unchanged sources that
+GET https://api.github.com/gitignore/templates/{name} answered on
+2026-12-01. They are the 164 files in the root of github/gitignore
+(https://github.com/github/gitignore): 159 are the files of its commit
+5e329a286aeb62cf9f7ffa6cf8721c4c3caae5b4, and CMake, Firebase, Python, R
+and TouchDesigner are the earlier revisions that GitHub still served.
+
+github/gitignore is dedicated to the public domain under CC0 1.0
+Universal, https://creativecommons.org/publicdomain/zero/1.0/, whose
+text is in crates/api-meta/data/licenses/cc0-1.0.txt.

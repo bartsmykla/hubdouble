@@ -60,7 +60,11 @@ RUN --network=none --mount=type=cache,target=/src/target \
     && printf '\n%s\nGitHub octocat drawing (MIT) and zen sayings\n\nUsed by:\n    hubdouble-api-meta\n\n' \
     ================================================================================ \
     >> /licenses/THIRD-PARTY-NOTICES \
-    && cat notices/octocat >> /licenses/THIRD-PARTY-NOTICES
+    && cat notices/octocat >> /licenses/THIRD-PARTY-NOTICES \
+    && printf '\n%s\nGitignore templates of github/gitignore (CC0-1.0)\n\nUsed by:\n    hubdouble-api-meta\n\n' \
+    ================================================================================ \
+    >> /licenses/THIRD-PARTY-NOTICES \
+    && cat notices/gitignore >> /licenses/THIRD-PARTY-NOTICES
 
 FROM scratch
 COPY --from=build /hubdouble /hubdouble

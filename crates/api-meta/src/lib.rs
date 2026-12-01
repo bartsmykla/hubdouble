@@ -3,6 +3,8 @@ use hubdouble_model::Requirement;
 
 mod conduct;
 mod emojis;
+mod gitignore;
+mod media;
 mod octocat;
 mod overview;
 mod rate;
@@ -30,4 +32,6 @@ pub fn register(r: &mut Registrar<'_>) {
         conduct::list,
     );
     rest.handle("codes-of-conduct/get-conduct-code", public, conduct::get);
+    rest.handle("gitignore/get-all-templates", public, gitignore::list);
+    rest.handle("gitignore/get-template", public, gitignore::get);
 }
