@@ -76,6 +76,19 @@ fn repository(id: i64, fork_of: Option<i64>) -> Repo {
 }
 
 fn repository_reads(c: &mut Criterion) {
+    repository_read(
+        c,
+        "repository read of a fork in a network of 11 among 100000 repositories",
+        |id| (1_001..=1_010).contains(&id).then_some(id - 1),
+    );
+    repository_read(
+        c,
+        "repository read of a fork in a network of 10001 among 100000 repositories",
+        |id| (1_001..=11_000).contains(&id).then_some(1_000),
+    );
+}
+
+fn repository_read(c: &mut Criterion, name: &str, fork_of: impl Fn(i64) -> Option<i64>) {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
     let mut rest = Registry::new();
@@ -95,8 +108,7 @@ fn repository_reads(c: &mut Criterion) {
             tx.table_mut::<Accounts>().insert(owner())?;
             let mut repos = tx.table_mut::<Repos>();
             for id in 1_000..101_000 {
-                let fork_of = (1_001..=1_010).contains(&id).then_some(id - 1);
-                repos.insert(repository(id, fork_of))?;
+                repos.insert(repository(id, fork_of(id)))?;
             }
             Ok(())
         })
@@ -115,34 +127,31 @@ fn repository_reads(c: &mut Criterion) {
         .route(&Method::GET, path)
         .unwrap_or_else(|| panic!("{path}"));
     let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
-    c.bench_function(
-        "repository read of a fork in a network of 11 among 100000 repositories",
-        |b| {
-            b.iter(|| {
-                store
-                    .view(|tx| {
-                        let read_jobs = ReadJobs::default();
-                        let mut ctx = Ctx::new(Parts {
-                            operation_id: entry.operation_id,
-                            path,
-                            params: &route.params,
-                            query: &query,
-                            headers: &headers,
-                            body: &body,
-                            actor: black_box(&actor),
-                            repo: Some(&repo),
-                            git: &git,
-                            read_jobs: &read_jobs,
-                            access: Access::Read(tx),
-                            clock: clock.as_ref(),
-                            urls: &urls,
-                        });
-                        (entry.handler)(&mut ctx)
-                    })
-                    .unwrap_or_else(|e| panic!("{e}"))
-            });
-        },
-    );
+    c.bench_function(name, |b| {
+        b.iter(|| {
+            store
+                .view(|tx| {
+                    let read_jobs = ReadJobs::default();
+                    let mut ctx = Ctx::new(Parts {
+                        operation_id: entry.operation_id,
+                        path,
+                        params: &route.params,
+                        query: &query,
+                        headers: &headers,
+                        body: &body,
+                        actor: black_box(&actor),
+                        repo: Some(&repo),
+                        git: &git,
+                        read_jobs: &read_jobs,
+                        access: Access::Read(tx),
+                        clock: clock.as_ref(),
+                        urls: &urls,
+                    });
+                    (entry.handler)(&mut ctx)
+                })
+                .unwrap_or_else(|e| panic!("{e}"))
+        });
+    });
 }
 
 fn branch_rule_matching(c: &mut Criterion) {

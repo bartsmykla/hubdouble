@@ -179,6 +179,10 @@ impl<E: Entity> Rows<E> {
         self.ids_in(&self.by_repo, repo_id)
     }
 
+    pub(crate) fn ids_in_repo(&self, repo_id: i64) -> impl Iterator<Item = i64> {
+        self.by_repo.get(&repo_id).into_iter().flatten().copied()
+    }
+
     /// The number of rows of one repository, without walking them.
     #[must_use]
     pub fn count_in_repo(&self, repo_id: i64) -> usize {

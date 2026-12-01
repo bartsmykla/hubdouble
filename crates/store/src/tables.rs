@@ -234,12 +234,29 @@ impl Rows<Repo> {
         while let Some(&id) = found.get(at)
             && found.len() <= self.len()
         {
-            found.extend(self.forks(id).map(|fork| fork.id));
+            found.extend(self.ids_in_repo(id));
             at += 1;
         }
         found.sort_unstable();
         found.dedup();
         found
+    }
+
+    /// The number of forks below `repo_id` at any depth, as [`Rows::network_below`] lists them
+    /// without `repo_id`, from the fork index without listing or sorting them.
+    #[must_use]
+    pub fn fork_count_below(&self, repo_id: i64) -> usize {
+        let mut below = vec![repo_id];
+        let mut count = 0;
+        while let Some(id) = below.pop()
+            && count < self.len()
+        {
+            for fork in self.ids_in_repo(id) {
+                count += 1;
+                below.push(fork);
+            }
+        }
+        count.min(self.len().saturating_sub(1))
     }
 
     /// The fork of `repo_id` that becomes the network's new upstream when `repo_id` is a
