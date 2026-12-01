@@ -435,10 +435,7 @@ async fn the_authenticated_users_repositories_filter_by_affiliation_visibility_a
     assert_eq!(names(&collaborator, "full_name"), ["bob/shared"]);
     assert_eq!(names(&org, "full_name"), ["acme/public", "acme/private"]);
     assert_eq!(names(&private, "full_name"), ["acme/private", "bob/shared"]);
-    assert_eq!(
-        names(&member, "full_name"),
-        ["acme/private", "acme/public", "bob/shared"]
-    );
+    assert_eq!(names(&member, "full_name"), ["bob/shared"]);
     assert_eq!(both.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(names(&bob, "full_name"), ["alice/notes", "bob/shared"]);
     assert_eq!(names(&carol, "full_name"), ["acme/private"]);

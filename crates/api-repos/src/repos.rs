@@ -491,7 +491,7 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         })
         .filter(|r| match kind {
             Some("owner") => r.owner_id == user.id,
-            Some("member") => r.owner_id != user.id,
+            Some("member") => affiliated(tx, user, r, "collaborator"),
             Some("public") => !r.is_private(),
             Some("private") => r.is_private(),
             Some(_) => true,

@@ -85,14 +85,14 @@ fn cleaned(names: Vec<String>) -> Result<Vec<String>, ApiError> {
 }
 
 fn replace(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?.clone();
+    crate::require_org_sso(ctx.tx(), ctx.actor(), &repo)?;
     let body: Replacement = ctx.body()?;
     let names = body.names.ok_or_else(|| {
         ApiError::unprocessable("Invalid request.\n\n\"names\" wasn't supplied.")
             .with_docs(REPLACE_DOCS)
     })?;
     let topics = cleaned(names)?;
-    let repo = ctx.repo()?.clone();
-    crate::require_org_sso(ctx.tx(), ctx.actor(), &repo)?;
     let sender = ctx.actor().account().map_or(repo.owner_id, |a| a.id);
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;

@@ -412,8 +412,8 @@ async fn an_update_delivers_edited_renamed_privatized_archived_unarchived_and_pu
         ]
     );
     let changes = &delivered(&got, "edited")["changes"];
-    assert_eq!(changes["description"]["from"], Value::Null);
-    assert_eq!(changes["homepage"]["from"], Value::Null);
+    assert_eq!(changes.get("description"), Some(&json!({"from": null})));
+    assert_eq!(changes.get("homepage"), Some(&json!({"from": null})));
     assert_eq!(changes["default_branch"]["from"], json!("main"));
     let renamed = delivered(&got, "renamed");
     assert_eq!(
@@ -901,7 +901,8 @@ async fn an_app_creates_and_lists_repositories_of_a_user_only_within_its_install
 
 #[tokio::test]
 async fn a_repository_that_an_installation_creates_joins_its_selected_repositories() {
-    // Given an App with administration on selected repositories of the org
+    // Given an App with administration on selected repositories of the org, and its token
+    // limited to one of them
     let entries = app_on(
         4103,
         "builder",
@@ -918,6 +919,22 @@ async fn a_repository_that_an_installation_creates_joins_its_selected_repositori
         4103,
         5103,
     );
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let token = tx
+                .table::<Tokens>()
+                .by_value("ghs_b011de40000000000000000000000000000000")
+                .cloned()
+                .ok_or_else(hubdouble_model::ApiError::not_found)?;
+            let mut limited = Token::clone(&token);
+            limited.repo_ids = Some(vec![PUBLIC_REPO_ID]);
+            tx.table_mut::<Tokens>().replace(limited)?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("limit the token: {e:?}"));
     let app = GoGithub::new(&server).with_token("ghs_b011de40000000000000000000000000000000");
 
     // When it creates a private repository and reads it
@@ -1061,18 +1078,15 @@ async fn a_public_repository_of_an_sso_org_takes_no_administration_without_sso()
 
     // When the owner reads it, and then administers it
     let read = client.get("repos/acme-sso/open").await;
-    let update = patch(&client, "repos/acme-sso/open", json!({"description": "x"})).await;
+    let update = patch(&client, "repos/acme-sso/open", json!({"archived": "no"})).await;
     let topics = client
-        .call_json(
-            Method::PUT,
-            "repos/acme-sso/open/topics",
-            &json!({"names": ["rust"]}),
-        )
+        .call_json(Method::PUT, "repos/acme-sso/open/topics", &json!({}))
         .await;
     let teams = client.get("repos/acme-sso/open/teams").await;
     let delete = client.call(Method::DELETE, "repos/acme-sso/open").await;
 
-    // Then the read passes and each administration call asks for SSO
+    // Then the read passes and each administration call asks for SSO, before it reads a body
+    // that it would refuse
     assert_eq!(read.status, StatusCode::OK);
     for refused in [&update, &topics, &teams, &delete] {
         assert_eq!(refused.status, StatusCode::FORBIDDEN);
