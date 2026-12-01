@@ -5,6 +5,7 @@ use foldhash::fast::FixedState;
 use hubdouble_model::{Account, ApiError, Environment, Repo, RulesetSource, Team};
 
 use crate::blobs::Blobs;
+use crate::counters::Counters;
 use crate::rows::{Entity, Rows};
 use crate::store::TxMut;
 use crate::tables::{
@@ -256,6 +257,7 @@ fn adopt_forks(tx: &mut TxMut<'_>, repo: &Repo) {
 }
 
 fn drop_repo(tx: &mut TxMut<'_>, repo_id: i64) {
+    tx.table_mut::<Counters>().forget_number(repo_id);
     tx.table_mut::<IssueComments>().remove_in_repo(repo_id);
     tx.table_mut::<Reviews>().remove_in_repo(repo_id);
     tx.table_mut::<ReviewComments>().remove_in_repo(repo_id);
