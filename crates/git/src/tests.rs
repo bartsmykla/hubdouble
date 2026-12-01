@@ -1282,6 +1282,29 @@ fn an_ancestry_of_a_tip_that_names_no_commit_answers_no_question() {
     }
 }
 
+#[test]
+fn a_walk_from_a_head_that_names_no_commit_fails_at_any_limit() {
+    // Given the tree of main and an object ID that names no object
+    let fx = fixture();
+    let (_, main, _) = divergent(&fx);
+    let tree = fx.commit_object(REPO, main).tree;
+    let missing = ObjectId([7; 20]);
+    for (head, error) in [(tree, GitError::WrongKind), (missing, GitError::NotFound)] {
+        // When the commits of each that main does not reach are asked for, also none of them
+        let answers = fx
+            .store
+            .view(|tx| {
+                Ok([0, 1].map(|limit| {
+                    Ancestry::new(REPO, main).newest_outside(tx, &fx.git, head, limit)
+                }))
+            })
+            .unwrap();
+
+        // Then each limit fails the same way, as the walk has no commit to start from
+        assert_eq!(answers, [Err(error.clone()), Err(error.clone())], "{head}");
+    }
+}
+
 type FileRow<'a> = (
     &'a str,
     FileStatus,

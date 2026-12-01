@@ -342,7 +342,8 @@ impl Ancestry {
     ///
     /// # Errors
     ///
-    /// [`GitError::NotFound`] for a missing commit on the walk.
+    /// [`GitError::NotFound`] for a missing `head` at any limit, also 0, or for a missing commit
+    /// on the walk.
     pub fn newest_outside(
         &mut self,
         tx: &Tx,
@@ -353,6 +354,7 @@ impl Ancestry {
         let odb = git.odb(tx, self.repo);
         let odb = odb.as_ref();
         self.read_tip(odb)?;
+        odb.commit(head)?;
         let mut found = Vec::new();
         let mut seen = HashSet::from([head]);
         let mut queue = BinaryHeap::from([(odb.generation(head), head)]);
