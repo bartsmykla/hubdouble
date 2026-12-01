@@ -144,21 +144,23 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
         }
         _ => return None,
     };
-    causes.extend(own.map(|reason| (event.actor_id, reason, How::Own)));
-    causes.push((issue.user_id, AUTHOR, How::Standing));
-    causes.extend(
+    let mut standing = vec![(issue.user_id, AUTHOR, How::Standing)];
+    standing.extend(
         issue
             .assignee_ids
             .iter()
             .map(|id| (*id, ASSIGN, How::Standing)),
     );
     if let Some(pull) = &issue.pull {
-        causes.extend(
+        standing.extend(
             pull.requested_reviewers
                 .iter()
                 .map(|id| (*id, REVIEW_REQUESTED, How::Standing)),
         );
     }
+    standing.append(&mut causes);
+    standing.extend(own.map(|reason| (event.actor_id, reason, How::Own)));
+    let causes = standing;
     let title = subject["title"].as_str().unwrap_or(&issue.title).to_owned();
     Some(Activity {
         issue,
@@ -188,7 +190,11 @@ fn followed(thread: &Thread, reason: &'static str, how: How, at: Timestamp) -> O
         Some(_) if how == How::Standing => None,
         Some(held) if held.ignored && !wakes => None,
         Some(held) => Some(Following {
-            reason: if how == How::Own { held.reason } else { reason },
+            reason: if how == How::Own && reason != STATE_CHANGE {
+                held.reason
+            } else {
+                reason
+            },
             ignored: false,
             created_at: held.created_at,
         }),
@@ -396,6 +402,25 @@ mod tests {
             back.map(|f| (f.reason, f.created_at)),
             Some((COMMENT, later))
         );
+    }
+
+    #[test]
+    fn an_own_state_change_sets_the_reason_and_an_own_comment_keeps_it() {
+        // Given the thread of an author, as live GitHub showed `state_change` on the
+        // subscription of a pull request that its author closed
+        let held = Following {
+            reason: AUTHOR,
+            ignored: false,
+            created_at: Timestamp::SEED,
+        };
+        let authored = thread(Some(held), false);
+        let later = Timestamp::SEED.plus_seconds(60);
+
+        // Then the author's own close gives state_change, and an own comment keeps author
+        let closed = followed(&authored, STATE_CHANGE, How::Own, later);
+        assert_eq!(closed.map(|f| f.reason), Some(STATE_CHANGE));
+        let commented = followed(&authored, COMMENT, How::Own, later);
+        assert_eq!(commented.map(|f| f.reason), Some(AUTHOR));
     }
 
     #[test]

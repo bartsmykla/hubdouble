@@ -310,6 +310,16 @@ async fn an_assignment_and_a_state_change_give_their_reasons() {
     // Then alice, the author, has a thread, and bob has no new one for his own change
     let hers = list(&alice, "notifications").await;
     assert_eq!(hers[0]["reason"], "author");
+    let his = list(&bob, "notifications").await;
+    assert_eq!(his[0]["reason"], "assign");
+
+    // And bob's subscription has the reason of his own state change, as live GitHub shows
+    let subscription = ok(
+        &bob.get(&format!("{}/subscription", thread_path(&his[0])))
+            .await,
+        "subscription",
+    );
+    assert_eq!(subscription["reason"], "state_change");
     assert_eq!(list(&bob, "notifications").await.len(), 1);
     let watched = list(&carol, "notifications").await;
     assert_eq!(watched[0]["reason"], "subscribed");
@@ -1093,7 +1103,7 @@ async fn a_mention_is_read_from_the_issue_as_it_was_opened() {
         "edit",
     );
 
-    // Then bob has no notification, as the edit of a body makes none
+    // Then bob has no notification, as hubdouble makes none for the edit of a body
     assert_eq!(list(&bob, "notifications?all=true").await, NOTHING);
 
     // And carol's thread has the title that the issue was opened with

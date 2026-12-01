@@ -415,8 +415,10 @@ fn marked(
         .last_read_at
         .map(|text| {
             Timestamp::parse_query(&text, now)
+                .ok()
                 .map(|t| t.at)
-                .map_err(|_| {
+                .filter(|at| at.is_datetime())
+                .ok_or_else(|| {
                     ApiError::unprocessable(
                         "Invalid request.\n\nlast_read_at is not a valid timestamp.",
                     )
