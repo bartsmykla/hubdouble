@@ -556,6 +556,44 @@ For a release with `draft: false`, the loader creates the tag at `target_commiti
   name: production
 ```
 
+## `deployment`
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `id` | Integer | No | Allocated ID |
+| `repository` | `owner/repo` string | Yes | None |
+| `ref` | Branch, tag, or commit SHA string | Yes | None |
+| `creator` | User or bot login string | Yes | None |
+| `app` | App slug string | No | No App |
+| `task` | String | No | `deploy` |
+| `environment` | String | No | `production` |
+| `description` | String | No | None |
+| `payload` | Object or string | No | `{}` |
+| `transient_environment` | Boolean | No | `false` |
+| `production_environment` | Boolean | No | `true` for the `production` environment, else `false` |
+| `statuses` | List of status objects, oldest first | No | `[]` |
+| `statuses[].state` | `error`, `failure`, `inactive`, `in_progress`, `queued`, `pending`, or `success` | Yes | None |
+| `statuses[].creator` | User or bot login string | No | The deployment's `creator` |
+| `statuses[].app` | App slug string | No | The deployment's `app` when the status has no `creator`, else no App |
+| `statuses[].description` | String of at most 140 characters | No | Empty |
+| `statuses[].log_url` | URL string | No | Empty |
+| `statuses[].environment` | String | No | The environment of the status before it, or of the deployment |
+| `statuses[].environment_url` | URL string | No | Empty |
+| `statuses[].auto_inactive` | Boolean | No | `true` |
+
+The loader creates the environment if the repository has none with that name. It does not merge the default branch into `ref` and does not check commit statuses.
+
+```yaml
+- kind: deployment
+  repository: workshop/demo
+  ref: main
+  creator: alice
+  environment: staging
+  statuses:
+    - state: success
+      environment_url: https://staging.example.com
+```
+
 ## `ruleset`
 
 | Field | Type | Required | Default |

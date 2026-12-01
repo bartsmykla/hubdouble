@@ -4,7 +4,10 @@ use hubdouble_model::{Grant, Requirement, Scope};
 mod deployments;
 mod environments;
 mod rows;
+mod seed;
 mod statuses;
+#[cfg(test)]
+mod tests;
 mod view;
 
 const fn repo(grants: &'static [Grant], scopes: &'static [&'static str]) -> Requirement {
@@ -82,4 +85,5 @@ pub fn register(r: &mut Registrar<'_>) {
         ENVIRONMENTS_WRITE,
         environments::delete,
     );
+    seed::register(r.admin);
 }
