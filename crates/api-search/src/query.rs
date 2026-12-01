@@ -140,15 +140,21 @@ pub(crate) struct Clause<'q> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag names one field that a search reads"
+)]
 pub(crate) struct Scope {
     pub(crate) title: bool,
     pub(crate) body: bool,
     pub(crate) comments: bool,
+    /// Whether a SHA finds the pull requests that hold its commit, which only a search
+    /// without an `in:` scope does.
+    pub(crate) commits: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Node<'q> {
-    Always,
     Term { negated: bool, term: String },
     Filter { negated: bool, filter: Filter<'q> },
     All(Vec<Node<'q>>),
@@ -159,7 +165,7 @@ pub(crate) enum Node<'q> {
 impl<'q> Node<'q> {
     fn filters<'n>(&'n self, flip: bool, out: &mut Vec<(bool, &'n Filter<'q>)>) {
         match self {
-            Node::Always | Node::Term { .. } => {}
+            Node::Term { .. } => {}
             Node::Filter { negated, filter } => out.push((*negated != flip, filter)),
             Node::All(nodes) | Node::Any(nodes) => {
                 for node in nodes {
@@ -194,7 +200,7 @@ impl<'q> Node<'q> {
                 }
             }
             Node::Not(node) => node.every_term(out),
-            Node::Always | Node::Filter { .. } => {}
+            Node::Filter { .. } => {}
         }
     }
 }
@@ -282,7 +288,7 @@ fn push_toks<'q>(token: &'q str, word: fn(&'q str, usize) -> Tok<'q>, out: &mut 
 
 const DEPTH: usize = 256;
 
-fn nested_at_most(toks: Vec<Tok<'_>>, depth: usize) -> Vec<Tok<'_>> {
+fn paired_within(toks: Vec<Tok<'_>>, depth: usize) -> Vec<Tok<'_>> {
     let (mut open, mut dropped) = (0, 0);
     toks.into_iter()
         .filter(|tok| match tok {
@@ -298,8 +304,9 @@ fn nested_at_most(toks: Vec<Tok<'_>>, depth: usize) -> Vec<Tok<'_>> {
                 dropped -= 1;
                 false
             }
+            Tok::Close if open == 0 => false,
             Tok::Close => {
-                open = open.saturating_sub(1);
+                open -= 1;
                 true
             }
             _ => true,
@@ -1399,7 +1406,7 @@ impl<'q> Parser<'q> {
     }
 
     fn finish(mut self) -> Query<'q> {
-        self.toks = nested_at_most(std::mem::take(&mut self.toks), DEPTH);
+        self.toks = paired_within(std::mem::take(&mut self.toks), DEPTH);
         for unit in self.units(0) {
             self.flatten(unit);
         }
@@ -1413,6 +1420,7 @@ impl<'q> Parser<'q> {
                 title: true,
                 body: true,
                 comments: true,
+                commits: true,
             };
         }
         q
@@ -1424,9 +1432,7 @@ impl<'q> Parser<'q> {
             match tok {
                 Tok::Close => {
                     self.at += 1;
-                    if depth > 0 {
-                        break;
-                    }
+                    break;
                 }
                 Tok::Word("AND" | "OR", parens) => {
                     self.at += 1;
@@ -1474,9 +1480,7 @@ impl<'q> Parser<'q> {
 
     fn atom(&mut self, depth: usize, mut not: bool) -> Option<Node<'q>> {
         loop {
-            let Some(&tok) = self.toks.get(self.at).filter(|&&t| t != Tok::Close) else {
-                return Some(Node::Always);
-            };
+            let &tok = self.toks.get(self.at).filter(|&&t| t != Tok::Close)?;
             self.at += 1;
             let follows = matches!(
                 self.toks.get(self.at),
@@ -1490,9 +1494,9 @@ impl<'q> Parser<'q> {
                 }
                 Tok::Word("AND" | "OR" | "NOT", parens) => {
                     self.parens(parens);
-                    Some(Node::Always)
+                    None
                 }
-                Tok::Close => Some(Node::Always),
+                Tok::Close => None,
                 Tok::Open => {
                     let units = self.units(depth + 1);
                     if units.is_empty() {
@@ -1506,13 +1510,13 @@ impl<'q> Parser<'q> {
                         group
                     })
                 }
-                Tok::Word(word, parens) => Some(self.leaf(word, parens, not)),
-                Tok::Text(word, parens) => Some(self.text_term(word, parens, not)),
+                Tok::Word(word, parens) => self.leaf(word, parens, not),
+                Tok::Text(word, parens) => self.text_term(word, parens, not),
             };
         }
     }
 
-    fn leaf(&mut self, token: &'q str, parens: usize, not: bool) -> Node<'q> {
+    fn leaf(&mut self, token: &'q str, parens: usize, not: bool) -> Option<Node<'q>> {
         let (dash, bare) = negation(token);
         let negated = dash != not;
         let parsed = bare
@@ -1527,7 +1531,7 @@ impl<'q> Parser<'q> {
         }
     }
 
-    fn text_term(&mut self, token: &str, parens: usize, not: bool) -> Node<'q> {
+    fn text_term(&mut self, token: &str, parens: usize, not: bool) -> Option<Node<'q>> {
         self.text.0 += token.chars().count() + parens;
         self.text.1 += 1;
         term(token, not)
@@ -1540,22 +1544,22 @@ impl<'q> Parser<'q> {
         }
     }
 
-    fn qualifier_node(&mut self, parsed: Parsed<'q>, negated: bool) -> Node<'q> {
+    fn qualifier_node(&mut self, parsed: Parsed<'q>, negated: bool) -> Option<Node<'q>> {
         match parsed {
-            Parsed::Filter(filter) => Node::Filter { negated, filter },
-            Parsed::Positive(filter) => Node::Filter {
+            Parsed::Filter(filter) => Some(Node::Filter { negated, filter }),
+            Parsed::Positive(filter) => Some(Node::Filter {
                 negated: false,
                 filter,
-            },
+            }),
             Parsed::Scope => {
                 self.scoped = true;
-                Node::Always
+                None
             }
             Parsed::Sort(key, ascending) => {
                 (self.q.sort, self.q.ascending) = (key, ascending);
-                Node::Always
+                None
             }
-            Parsed::Ignored => Node::Always,
+            Parsed::Ignored => None,
         }
     }
 
@@ -1596,8 +1600,11 @@ impl<'q> Parser<'q> {
                 _ => return false,
             },
         };
-        if let Some(parsed) = self.slots.take(parsed, key, negated) {
-            let node = self.qualifier_node(parsed, negated);
+        if let Some(node) = self
+            .slots
+            .take(parsed, key, negated)
+            .and_then(|parsed| self.qualifier_node(parsed, negated))
+        {
             self.flatten(node);
         }
         true
@@ -1610,7 +1617,6 @@ impl<'q> Parser<'q> {
 
     fn flatten(&mut self, node: Node<'q>) {
         match node {
-            Node::Always => {}
             Node::Term {
                 negated: false,
                 term,
@@ -1637,20 +1643,35 @@ fn negation(token: &str) -> (bool, &str) {
     }
 }
 
-fn term<'q>(token: &str, not: bool) -> Node<'q> {
+fn term<'q>(token: &str, not: bool) -> Option<Node<'q>> {
     let term = unquote(token).to_lowercase();
-    if term.is_empty() {
-        Node::Always
-    } else {
-        Node::Term { negated: not, term }
-    }
+    (!term.is_empty()).then_some(Node::Term { negated: not, term })
 }
 
 impl<'q> Query<'q> {
+    /// The query as GraphQL `search` reads it. A qualifier joins the operators and groups
+    /// where it stands, unless it only sets the scope or the order or is ignored. Such a
+    /// qualifier, an empty group and an empty quoted text are no operand. The search finds
+    /// nothing when an operator lacks a word on a side, as REST `search/issues` does.
     pub(crate) fn parse(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         (parser.toks, parser.text) = toks(text);
+        let words: Vec<&str> = tokens(text)
+            .filter(|token| !parser.q.only_sets(token))
+            .collect();
+        if !operators_join_words(&words) {
+            parser.q.groups.push(Node::Any(Vec::new()));
+        }
         parser.finish()
+    }
+
+    fn only_sets(&mut self, token: &'q str) -> bool {
+        let (negated, bare) = negation(token);
+        bare.split_once(':')
+            .and_then(|(key, value)| self.qualifier(key, unquote(value), negated))
+            .is_some_and(|parsed| {
+                matches!(parsed, Parsed::Scope | Parsed::Sort(..) | Parsed::Ignored)
+            })
     }
 
     /// The query as REST `search/issues` reads it. A word that is a known qualifier, and does
@@ -1899,7 +1920,8 @@ mod tests {
             Scope {
                 title: true,
                 body: true,
-                comments: true
+                comments: true,
+                commits: true
             }
         );
     }

@@ -329,7 +329,6 @@ fn holds_for_repo(env: &Env<'_>, clause: &Clause<'_>, repo: &Repo) -> bool {
 
 fn evaluate(env: &Env<'_>, node: &Node<'_>, repo: &Repo, i: &Issue, text: &mut Text<'_>) -> bool {
     match node {
-        Node::Always => true,
         Node::Term { negated, term } => text.has(term) != *negated,
         Node::Filter { negated, filter: f } => {
             (filter(env, f, repo, Some(i)) == Some(true)) != *negated
@@ -740,6 +739,7 @@ fn pull_commits(git: &Git, tx: &Tx, i: &Issue, p: &Pull) -> Vec<String> {
     let mut shas: Vec<String> = p
         .merge_commit_sha
         .iter()
+        .filter(|_| p.merged_at.is_some())
         .chain([&p.head.sha])
         .cloned()
         .collect();
@@ -832,7 +832,8 @@ impl Text<'_> {
 
     fn in_commits(&mut self, term: &str) -> bool {
         let (git, tx, i) = (self.git, self.tx, self.issue);
-        is_sha(term)
+        self.scope.commits
+            && is_sha(term)
             && self
                 .commits
                 .get_or_insert_with(|| {

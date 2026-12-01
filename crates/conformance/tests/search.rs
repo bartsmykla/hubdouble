@@ -1847,6 +1847,116 @@ async fn rest_search_leaves_out_empty_groups_and_finds_nothing_for_only_empty_gr
 }
 
 #[tokio::test]
+async fn a_word_that_only_sets_the_search_or_an_unpaired_parenthesis_leaves_an_or_to_the_words() {
+    // Given the search records, and the issues that parser and parser OR proposal find through
+    // GraphQL and REST
+    let server = server().await;
+    let graphql = async |text: &str| {
+        let mut found = titles(&server, fixture::ALICE_TOKEN, text).await;
+        found.sort();
+        found
+    };
+    let rest = async |text: &str| -> Vec<String> {
+        let query = text.replace(' ', "+").replace('"', "%22");
+        let found = rest_json(&server, &format!("q={query}")).await;
+        let mut found: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        found.sort();
+        found
+    };
+    let public = |text: &str| format!("repo:acme/public {text}");
+    let parser = graphql(&public("parser")).await;
+    let either = graphql(&public("parser OR proposal")).await;
+    assert!(!parser.is_empty() && either.len() > parser.len());
+    let either_rest = rest(&public("parser OR proposal")).await;
+    for text in [
+        "parser sort:created-desc OR proposal",
+        "parser sort:bogus OR proposal",
+        "parser in:xyz OR proposal",
+        "parser -no:label OR proposal",
+        r#"parser "" OR proposal"#,
+        "parser) OR proposal",
+    ] {
+        // When the text is searched in acme/public
+        let text = public(text);
+        let (found, found_rest) = (graphql(&text).await, rest(&text).await);
+
+        // Then the OR joins parser and proposal, as live searches of these texts with must and
+        // readme found the 925 results of must OR readme
+        assert_eq!(found, either, "{text}");
+        assert_eq!(found_rest, either_rest, "{text}");
+    }
+    for text in [
+        "in:title OR parser",
+        "parser OR sort:created-desc",
+        "OR parser",
+        "parser OR",
+    ] {
+        // When an OR lacks a word on a side once such words are left out
+        let (found, found_rest) = (graphql(text).await, rest(text).await);
+
+        // Then the search finds nothing, as live REST searches of in:title OR readme did
+        assert_eq!(found, Vec::<String>::new(), "{text}");
+        assert_eq!(found_rest, Vec::<String>::new(), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_sha_finds_the_pull_request_of_its_commit_only_without_an_in_scope() {
+    // Given the open pull request Proposal alpha with head 1111111 and test merge 2222222, and
+    // the merged pull request Fix the parser, merged as 3333333
+    let server = server().await;
+    let (head, test_merge, merge) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            for (number, head_sha, merge_sha) in [(1, Some(&head), &test_merge), (3, None, &merge)]
+            {
+                let mut issue = tx
+                    .table::<Issues>()
+                    .by_number(PUBLIC, number)
+                    .map(|i| (**i).clone())
+                    .ok_or_else(ApiError::not_found)?;
+                let pull = issue.pull.as_mut().ok_or_else(ApiError::not_found)?;
+                if let Some(sha) = head_sha {
+                    pull.head.sha.clone_from(sha);
+                }
+                pull.merge_commit_sha = Some(merge_sha.clone());
+                tx.table_mut::<Issues>()
+                    .replace(issue)
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("set the pull request commits: {e:?}"));
+    let found = async |text: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{text}")).await;
+        item_titles(&found)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let none: &[&str] = &[];
+    for (text, expected) in [
+        (&head[..7], &["Proposal alpha"][..]),
+        (&merge[..], &["Fix the parser"][..]),
+        (&test_merge[..], none),
+        (&format!("{head}+in:title")[..], none),
+        (&format!("{head}+in:body")[..], none),
+        (&format!("{head}+in:comments")[..], none),
+    ] {
+        // When the SHA is searched
+        let titles = found(text).await;
+
+        // Then a head or merge commit finds its pull request, but not a test merge or a search
+        // with in:, as live cli/cli searches of the head d0d4c8b0 of 15134, the merge aec38089
+        // of 15175 and the test merge dd965928 of the open 15196 showed
+        assert_eq!(titles, expected, "{text}");
+    }
+}
+
+#[tokio::test]
 async fn a_search_in_comments_finds_a_review_comment() {
     // Given a review comment on the pull request Fix the parser that thanks for a grammar fix
     let server = server().await;
