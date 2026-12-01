@@ -189,7 +189,8 @@ fn sorted<'a>(
     let mut members: Vec<_> = memberships
         .filter_map(|m| accounts.get(m.user_id))
         .collect();
-    members.sort_by_cached_key(|a| a.login.to_ascii_lowercase());
+    let folded = |account: &'a Account| account.login.bytes().map(|b| b.to_ascii_lowercase());
+    members.sort_by(|a, b| folded(a).cmp(folded(b)));
     members
 }
 
@@ -219,6 +220,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         );
     }
     let role = match ctx.query().get("role") {
+        _ if viewer == Viewer::Outside => None,
         Some("admin") => Some(OrgRole::Admin),
         Some("member") => Some(OrgRole::Member),
         _ => None,
