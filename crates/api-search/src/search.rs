@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -13,12 +14,13 @@ use hubdouble_model::{
 use hubdouble_store::{
     Accounts, IssueComments, Issues, Labels, Reactions, Repos, ReviewComments, Reviews, Teams, Tx,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::kstem::kstem;
 use crate::plain::plain_text;
 use crate::query::{
     Clause, Count, Filter, Is, Missing, Node, Person, Query, Review, Scope as QueryScope, SortKey,
-    Status, When,
+    Status, When, Word,
 };
 
 const fn read(grants: &'static [Grant]) -> Requirement {
@@ -248,8 +250,8 @@ fn query_shas<'q>(q: &'q Query<'_>) -> Vec<&'q str> {
     let mut shas: Vec<&str> = q
         .every_term()
         .into_iter()
-        .chain(q.optional.iter().map(String::as_str))
-        .flat_map(|term| term.split(|c: char| !c.is_alphanumeric() && c != '_'))
+        .chain(&q.optional)
+        .flat_map(|term| term.text.split(|c: char| !c.is_alphanumeric() && c != '_'))
         .filter(|word| is_sha(word))
         .collect();
     shas.sort_unstable();
@@ -649,31 +651,113 @@ fn mentions(text: &str, handle: &str) -> bool {
     })
 }
 
+/// The tokens of a word of the search text: its Unicode words in lower case, each whole.
 pub(crate) fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+    text.unicode_words().map(str::to_lowercase).collect()
+}
+
+/// A token of a field, with its byte offsets, its lower case and `KStem` forms and its
+/// position.
+pub(crate) struct Token<W = String> {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) word: W,
+    pub(crate) stemmed: W,
+    pub(crate) at: usize,
+    pub(crate) whole: bool,
+}
+
+fn each_token(text: &str, mut each: impl FnMut(Token<&str>)) {
+    let mut lower = String::new();
+    let mut emit = |(start, end): (usize, usize), at: usize, whole: bool| {
+        let written = &text[start..end];
+        lower.clear();
+        if written.is_ascii() {
+            lower.push_str(written);
+            lower.make_ascii_lowercase();
+        } else {
+            lower.push_str(&written.to_lowercase());
+        }
+        let stemmed = kstem(&lower);
+        each(Token {
+            start,
+            end,
+            word: &lower,
+            stemmed: &stemmed,
+            at,
+            whole,
+        });
+    };
+    let mut at = 0;
+    for (start, word) in text.unicode_word_indices() {
+        if !word.chars().all(char::is_alphanumeric) {
+            emit((start, start + word.len()), at, true);
+        }
+        for (from, to) in runs(word) {
+            emit((start + from, start + to), at, false);
+            at += 1;
+        }
+    }
+}
+
+/// The tokens of a field in order. Each run of letters and digits of a Unicode word is a
+/// token with its own position. A Unicode word that holds more than letters and digits, such
+/// as `GH_TOKEN` or `can't`, is also a whole token at the position of its first run.
+pub(crate) fn analyzed(text: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    each_token(text, |token| {
+        out.push(Token {
+            start: token.start,
+            end: token.end,
+            word: token.word.to_owned(),
+            stemmed: token.stemmed.to_owned(),
+            at: token.at,
+            whole: token.whole,
+        });
+    });
+    out
+}
+
+fn runs(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut start = None;
+    text.char_indices()
+        .map(Some)
+        .chain([None])
+        .filter_map(move |next| match (next, start) {
+            (Some((i, c)), None) if c.is_alphanumeric() => {
+                start = Some(i);
+                None
+            }
+            (Some((_, c)), Some(_)) if c.is_alphanumeric() => None,
+            (Some((i, _)), Some(s)) => {
+                start = None;
+                Some((s, i))
+            }
+            (None, Some(s)) => Some((s, text.len())),
+            _ => None,
+        })
 }
 
 fn title_matches(i: &Issue, terms: &Phrases) -> bool {
     let mut found = vec![false; terms.list.len()];
-    terms.find_in(&analyzed(&i.title), &mut found, &mut Vec::new());
+    terms.find_in(&i.title, &mut found, &mut Vec::new());
     found.contains(&true)
 }
 
-/// One phrase of a query. Its distinct words are its groups, and `words` holds for each
-/// group the index of its word among the distinct words of all phrases of the query.
+/// One word of a query. Its distinct tokens are its groups, and `words` holds for each group
+/// the index of its token among the distinct tokens of all words of the query. The tokens of
+/// a quoted word are a phrase, and those of a word without quotes stand in any order.
 struct Phrase {
     len: usize,
     words: Vec<usize>,
     runs: Vec<Vec<(usize, usize)>>,
     slots: Vec<usize>,
+    any_order: bool,
 }
 
 impl Phrase {
-    fn new(text: &str, distinct: &mut HashMap<String, usize>) -> Phrase {
-        let words = words(text);
+    fn new(word: &Word, distinct: &mut HashMap<String, usize>) -> Phrase {
+        let words = words(&word.text);
         let len = words.len();
         let mut group: HashMap<usize, usize> = HashMap::new();
         let mut ids: Vec<usize> = Vec::new();
@@ -699,6 +783,7 @@ impl Phrase {
             words: ids,
             runs,
             slots,
+            any_order: !word.quoted,
         }
     }
 
@@ -740,6 +825,9 @@ impl Phrase {
     /// `KStem` form is that word. A repeated phrase word takes a new position each time, and
     /// the positions less their place in the phrase are at most 10 apart, in any order.
     fn placed(&self, at: &[Vec<usize>]) -> bool {
+        if self.any_order {
+            return !self.words.is_empty() && self.words.iter().all(|&w| !at[w].is_empty());
+        }
         if self
             .words
             .iter()
@@ -769,15 +857,15 @@ impl Phrase {
     }
 }
 
-/// The distinct phrases of a query and the distinct words of those phrases.
+/// The distinct words of a query and the distinct tokens of those words.
 struct Phrases {
-    ids: HashMap<String, usize>,
+    ids: HashMap<Word, usize>,
     list: Vec<Phrase>,
     words: HashMap<String, usize>,
 }
 
 impl Phrases {
-    fn new<'t>(terms: impl IntoIterator<Item = &'t str>) -> Phrases {
+    fn new<'t>(terms: impl IntoIterator<Item = &'t Word>) -> Phrases {
         let mut phrases = Phrases {
             ids: HashMap::new(),
             list: Vec::new(),
@@ -787,29 +875,29 @@ impl Phrases {
             if phrases.ids.contains_key(term) {
                 continue;
             }
-            phrases.ids.insert(term.to_owned(), phrases.list.len());
+            phrases.ids.insert(term.clone(), phrases.list.len());
             let phrase = Phrase::new(term, &mut phrases.words);
             phrases.list.push(phrase);
         }
         phrases
     }
 
-    /// Marks in `found` each phrase that `field` holds, from one pass over its words that
-    /// keeps the positions of each distinct query word once. `at` is room for the positions
+    /// Marks in `found` each word that `field` holds, from one pass over its tokens that
+    /// keeps the positions of each distinct query token once. `at` is room for the positions
     /// that the call clears and reuses.
-    fn find_in(&self, field: &[(String, String)], found: &mut [bool], at: &mut Vec<Vec<usize>>) {
+    fn find_in(&self, field: &str, found: &mut [bool], at: &mut Vec<Vec<usize>>) {
         at.resize_with(self.words.len(), Vec::new);
         at.iter_mut().for_each(Vec::clear);
-        for (p, (word, stemmed)) in field.iter().enumerate() {
-            if let Some(&w) = self.words.get(word) {
-                at[w].push(p);
+        each_token(field, |token| {
+            if let Some(&w) = self.words.get(token.word) {
+                at[w].push(token.at);
             }
-            if stemmed != word
-                && let Some(&w) = self.words.get(stemmed)
+            if token.stemmed != token.word
+                && let Some(&w) = self.words.get(token.stemmed)
             {
-                at[w].push(p);
+                at[w].push(token.at);
             }
-        }
+        });
         for (found, phrase) in found.iter_mut().zip(&self.list) {
             *found = *found || phrase.placed(at);
         }
@@ -882,22 +970,12 @@ enum Field {
     Comments,
 }
 
-fn field_words(field: Field, text: &str) -> Vec<(String, String)> {
+fn field_text(field: Field, text: &str) -> Cow<'_, str> {
     if field == Field::Title {
-        analyzed(text)
+        Cow::Borrowed(text)
     } else {
-        analyzed(&plain_text(text).text)
+        Cow::Owned(plain_text(text).text)
     }
-}
-
-fn analyzed(text: &str) -> Vec<(String, String)> {
-    words(text)
-        .into_iter()
-        .map(|w| {
-            let stemmed = kstem(&w);
-            (w, stemmed)
-        })
-        .collect()
 }
 
 struct Text<'a> {
@@ -914,7 +992,7 @@ struct Text<'a> {
 }
 
 impl Text<'_> {
-    fn has(&mut self, term: &str) -> bool {
+    fn has(&mut self, term: &Word) -> bool {
         let Some(&id) = self.phrases.ids.get(term) else {
             return false;
         };
@@ -922,11 +1000,11 @@ impl Text<'_> {
         self.found.iter().any(|found| holds(found)) || self.read_until(holds)
     }
 
-    fn in_one_field(&mut self, words: &[String]) -> bool {
+    fn in_one_field(&mut self, words: &[Word]) -> bool {
         let phrases = self.phrases;
         let ids: Vec<usize> = words
             .iter()
-            .filter_map(|w| phrases.ids.get(w.as_str()).copied())
+            .filter_map(|w| phrases.ids.get(w).copied())
             .collect();
         if ids.len() < words.len() {
             return false;
@@ -941,7 +1019,7 @@ impl Text<'_> {
         for (field, text) in unread.by_ref() {
             let found = &mut self.found[field as usize];
             found.resize(phrases.list.len(), false);
-            phrases.find_in(&field_words(field, text), found, &mut self.places);
+            phrases.find_in(&field_text(field, text), found, &mut self.places);
             if holds(found) {
                 return true;
             }
@@ -975,21 +1053,29 @@ impl Text<'_> {
 mod tests {
     use super::*;
 
+    fn quoted(text: &str) -> Word {
+        Word {
+            text: text.to_owned(),
+            quoted: true,
+        }
+    }
+
     fn found(haystack: &str, query: &str) -> bool {
         let mut found = [false];
-        Phrases::new([query]).find_in(&analyzed(haystack), &mut found, &mut Vec::new());
+        Phrases::new([&quoted(query)]).find_in(haystack, &mut found, &mut Vec::new());
         found[0]
     }
 
     #[test]
     fn one_pass_over_each_field_finds_every_phrase_only_inside_one_field() {
         // Given five query phrases, and two fields that hold a and b only apart
-        let phrases = Phrases::new(["spec", "best practices", "a b", "specific", "practice best"]);
-        let fields = [analyzed("The specs of a"), analyzed("b and best practice")];
+        let words = ["spec", "best practices", "a b", "specific", "practice best"].map(quoted);
+        let phrases = Phrases::new(&words);
+        let fields = ["The specs of a", "b and best practice"];
 
         // When the fields are read in turn
         let (mut found, mut places) = (vec![false; 5], Vec::new());
-        for field in &fields {
+        for field in fields {
             phrases.find_in(field, &mut found, &mut places);
         }
 

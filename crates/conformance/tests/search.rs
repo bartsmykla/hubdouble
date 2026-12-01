@@ -2229,6 +2229,114 @@ async fn a_word_of_only_punctuation_drops_out_without_taking_an_operator_from_th
 }
 
 #[tokio::test]
+async fn a_word_split_by_a_hyphen_needs_its_parts_in_one_field_and_an_underscore_joins_one_token() {
+    // Given an issue with mux and empty far apart in its body, one with empty in its title and
+    // mux in its body, one titled with GH_TOKEN, and one with gh and token apart in its title
+    let server = server().await;
+    let far = format!("mux {}empty", "word ".repeat(20)).leak();
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let item = |number, title, body| Item {
+                repo: PUBLIC,
+                number,
+                title,
+                body,
+                author: fixture::ALICE_ID,
+                closed: false,
+                labels: &[],
+                branches: None,
+                draft: false,
+                merged: false,
+            };
+            insert(tx, 7, &item(7, "Release notes", far))?;
+            insert(tx, 8, &item(8, "Empty pane", "The mux"))?;
+            insert(tx, 9, &item(9, "Read GH_TOKEN first", ""))?;
+            insert(tx, 10, &item(10, "gh needs a token", ""))
+        })
+        .unwrap_or_else(|e| panic!("seed the issues: {e:?}"));
+    let both = async |text: &str| {
+        let text = format!("repo:acme/public {text}");
+        let query = text.replace(' ', "+").replace('"', "%22");
+        let found = rest_json(&server, &format!("q={query}")).await;
+        let mut rest: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        let mut graphql = titles(&server, fixture::ALICE_TOKEN, &text).await;
+        rest.sort();
+        graphql.sort();
+        (rest, graphql)
+    };
+    let (far, apart, joined, spaced) = (
+        "Release notes",
+        "Empty pane",
+        "Read GH_TOKEN first",
+        "gh needs a token",
+    );
+    for (text, expected) in [
+        ("empty-mux", &[far][..]),
+        ("mux-empty", &[far]),
+        ("empty/mux", &[far]),
+        ("empty,mux", &[far]),
+        ("empty mux", &[apart, far]),
+        ("\"empty mux\"", &[]),
+        ("gh_token", &[joined]),
+        ("\"gh_token\"", &[joined]),
+        ("token", &[joined, spaced]),
+        ("\"gh token\"", &[joined, spaced]),
+        ("gh_token NOT token", &[]),
+        ("token NOT gh_token", &[spaced]),
+        ("token_first", &[]),
+    ] {
+        // When the text is searched through REST and GraphQL
+        let (rest, graphql) = both(text).await;
+
+        // Then a word split by a hyphen, a slash or a comma needs all its parts in one field
+        // in any order, and a word joined by an underscore finds only the whole token, beside
+        // its parts, as live cli/cli searches on 2026-12-01 show: empty-mux, mux-empty,
+        // empty/mux and empty,mux found 5 without 14780, which holds empty in its title and
+        // mux in its body, where empty mux found 6 and "empty mux" 3, gh_token and "gh_token"
+        // found 248, and gh_token NOT token, gh_token NOT "gh token" and lines_none nothing,
+        // where lines and none are common
+        assert_eq!(rest, expected, "{text}");
+        assert_eq!(graphql, expected, "{text}");
+    }
+
+    let matches = async |text: &str, title: &str| {
+        let found = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q=repo:acme/public+{text}"),
+            TEXT_MATCH,
+        )
+        .await
+        .json();
+        found["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|i| i["title"] == title))
+            .map(|item| item["text_matches"][0]["matches"].clone())
+    };
+
+    // When the words are searched with the text-match media type
+    let whole = matches("gh_token", joined).await;
+    let part = matches("token", joined).await;
+    let parts = matches("empty-mux", far).await;
+
+    // Then a whole token lights whole, a part lights alone, and each part of a split word
+    // lights wherever it stands, as live cli/cli matches lit GH_TOKEN for gh_token, TOKEN of
+    // GITHUB_TOKEN for token, and mux and empty far apart for empty-mux
+    assert_eq!(
+        whole,
+        Some(json!([{"text": "GH_TOKEN", "indices": [5, 13]}]))
+    );
+    assert_eq!(part, Some(json!([{"text": "TOKEN", "indices": [8, 13]}])));
+    assert_eq!(
+        parts,
+        Some(json!([{"text": "mux", "indices": [0, 3]}, {"text": "empty", "indices": [104, 109]}]))
+    );
+}
+
+#[tokio::test]
 async fn a_word_that_only_sets_the_search_or_an_unpaired_parenthesis_leaves_or_and_not_to_the_words()
  {
     // Given the search records, and the issues that parser and parser OR proposal find through

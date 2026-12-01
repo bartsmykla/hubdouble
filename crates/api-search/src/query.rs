@@ -153,11 +153,19 @@ pub(crate) struct Scope {
     pub(crate) commits: bool,
 }
 
+/// A word of the search text without its quotes. The tokens of a quoted word are a phrase,
+/// and one field must hold all the tokens of a word without quotes, in any order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Word {
+    pub(crate) text: String,
+    pub(crate) quoted: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Node<'q> {
     Term {
         negated: bool,
-        term: String,
+        term: Word,
     },
     Filter {
         negated: bool,
@@ -165,7 +173,7 @@ pub(crate) enum Node<'q> {
     },
     Any(Vec<Node<'q>>),
     /// Words that one field must hold all of: the title, the body, or the comments.
-    OneField(Vec<String>),
+    OneField(Vec<Word>),
 }
 
 impl<'q> Node<'q> {
@@ -181,10 +189,10 @@ impl<'q> Node<'q> {
         }
     }
 
-    fn every_term<'n>(&'n self, out: &mut Vec<&'n str>) {
+    fn every_term<'n>(&'n self, out: &mut Vec<&'n Word>) {
         match self {
             Node::Term { term, .. } => out.push(term),
-            Node::OneField(words) => out.extend(words.iter().map(String::as_str)),
+            Node::OneField(words) => out.extend(words),
             Node::Any(nodes) => {
                 for node in nodes {
                     node.every_term(out);
@@ -209,15 +217,15 @@ pub(crate) struct Query<'q> {
     joined: [Option<usize>; 4],
     pub(crate) scope: Scope,
     in_named: bool,
-    pub(crate) terms: Vec<String>,
-    pub(crate) excluded: Vec<String>,
+    pub(crate) terms: Vec<Word>,
+    pub(crate) excluded: Vec<Word>,
     /// Words joined by `OR` beside a required word: they find nothing more, as GitHub reads
     /// them, but rank and light the items that hold them.
-    pub(crate) optional: Vec<String>,
+    pub(crate) optional: Vec<Word>,
     pub(crate) groups: Vec<Node<'q>>,
-    /// Each word of the text that `NOT` does not negate, in query order, with whether it is
-    /// quoted, as Lucene's highlighter reads the clauses of a query.
-    pub(crate) lit: Vec<(String, bool)>,
+    /// Each word of the text that `NOT` does not negate, in query order, as Lucene's
+    /// highlighter reads the clauses of a query.
+    pub(crate) lit: Vec<Word>,
     pub(crate) sort: SortKey,
     pub(crate) ascending: bool,
     pub(crate) refusal: Option<Refusal<'q>>,
@@ -1705,7 +1713,7 @@ impl<'q> Parser<'q> {
             term,
         }) = &node
         {
-            self.q.lit.push((term.clone(), !plain(token)));
+            self.q.lit.push(term.clone());
         }
         Leaf::Node(node)
     }
@@ -1827,10 +1835,14 @@ fn negation(token: &str) -> (bool, &str) {
 }
 
 fn term<'q>(token: &str, not: bool) -> Option<Node<'q>> {
-    let term = unquote(token).to_owned();
-    term.chars()
-        .any(char::is_alphanumeric)
-        .then_some(Node::Term { negated: not, term })
+    let text = unquote(token).to_owned();
+    text.chars().any(char::is_alphanumeric).then(|| Node::Term {
+        negated: not,
+        term: Word {
+            text,
+            quoted: !plain(token),
+        },
+    })
 }
 
 impl<'q> Query<'q> {
@@ -1930,26 +1942,16 @@ impl<'q> Query<'q> {
             .any(|group| matches!(group, Node::Any(nodes) if nodes.is_empty()))
     }
 
-    pub(crate) fn wanted_terms(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = self
-            .terms
-            .iter()
-            .chain(&self.optional)
-            .map(String::as_str)
-            .collect();
+    pub(crate) fn wanted_terms(&self) -> Vec<&Word> {
+        let mut out: Vec<&Word> = self.terms.iter().chain(&self.optional).collect();
         for group in &self.groups {
             group.every_term(&mut out);
         }
         out
     }
 
-    pub(crate) fn every_term(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = self
-            .terms
-            .iter()
-            .chain(&self.excluded)
-            .map(String::as_str)
-            .collect();
+    pub(crate) fn every_term(&self) -> Vec<&Word> {
+        let mut out: Vec<&Word> = self.terms.iter().chain(&self.excluded).collect();
         for group in &self.groups {
             group.every_term(&mut out);
         }
@@ -2108,6 +2110,13 @@ impl<'q> Query<'q> {
 mod tests {
     use super::*;
 
+    fn word(text: &str, quoted: bool) -> Word {
+        Word {
+            text: text.to_owned(),
+            quoted,
+        }
+    }
+
     #[test]
     fn parses_the_proposals_query_the_client_sends() {
         // Given the query internal/proposals/proposals.go:385 builds
@@ -2132,7 +2141,7 @@ mod tests {
             ]
         );
         assert_eq!((q.sort, q.ascending), (SortKey::Updated, false));
-        assert_eq!(q.terms, Vec::<String>::new());
+        assert_eq!(q.terms, []);
         assert_eq!(
             q.scope,
             Scope {
@@ -2607,7 +2616,10 @@ mod tests {
                 vec![Filter::Label(vec!["Docs"])]
             ]
         );
-        assert_eq!(q.terms, ["Exact Phrase", "color:v1"]);
+        assert_eq!(
+            q.terms,
+            [word("Exact Phrase", true), word("color:v1", false)]
+        );
         assert!(q.scope.title && !q.scope.body);
         assert_eq!((q.sort, q.ascending), (SortKey::Created, true));
     }
@@ -2620,8 +2632,8 @@ mod tests {
         // Then both parts stay whole, AND is no word and makes the label before it required,
         // and f(x) beside OR only ranks, as live must OR readme AND created found the 31 of
         // readme created
-        assert_eq!(q.terms, ["plain"]);
-        assert_eq!(q.optional, ["f(x)"]);
+        assert_eq!(q.terms, [word("plain", false)]);
+        assert_eq!(q.optional, [word("f(x)", false)]);
         assert_eq!(
             q.filters(),
             [(false, &Filter::Label(vec!["needs (triage)"]))]
@@ -2642,7 +2654,7 @@ mod tests {
 
         // Then the parse ends with the word and the label filter, and NOT before NOT finds
         // nothing, as live NOT NOT readme did
-        assert_eq!(grouped.terms, ["x"]);
+        assert_eq!(grouped.terms, [word("x", false)]);
         assert_eq!(grouped.filters(), [(false, &Filter::Label(vec!["x"]))]);
         assert!(negated.finds_nothing());
     }
@@ -2701,8 +2713,8 @@ mod tests {
         let q = Query::parse("parser NOT in:title proposal");
 
         // Then it leaves out proposal and the search reads only titles
-        assert_eq!(q.terms, ["parser"]);
-        assert_eq!(q.excluded, ["proposal"]);
+        assert_eq!(q.terms, [word("parser", false)]);
+        assert_eq!(q.excluded, [word("proposal", false)]);
         assert!(q.scope.title && !q.scope.body && !q.scope.comments);
     }
 
@@ -2785,8 +2797,8 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(q.excluded, ["spec"]);
-        assert_eq!(q.terms, Vec::<String>::new());
+        assert_eq!(q.excluded, [word("spec", false)]);
+        assert_eq!(q.terms, []);
         assert_eq!(
             (q.sort, q.ascending),
             (SortKey::Reactions(Some(ReactionContent::ThumbsDown)), false)
