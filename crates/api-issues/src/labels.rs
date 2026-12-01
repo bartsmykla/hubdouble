@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use hubdouble_model::{ApiError, Label, Repo, RepoRole, node_id};
+use hubdouble_model::{ApiError, Issue, Label, Repo, RepoRole, node_id};
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Labels, TxMut};
+use hubdouble_store::{Issues, Labels, TxMut};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -116,6 +116,45 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let urls = ctx.urls();
     let full = full_name(tx, &repo);
     ctx.page(&labels, |l| label_view(urls, &full, l))
+}
+
+pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?.clone();
+    let tx = ctx.tx();
+    let label = tx
+        .table::<Labels>()
+        .by_name(repo.id, ctx.param("name")?)
+        .ok_or_else(ApiError::not_found)?;
+    Reply::json(&label_view(ctx.urls(), &full_name(tx, &repo), label))
+}
+
+pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?.clone();
+    let name = ctx.param("name")?.to_owned();
+    let who = who(ctx, &repo)?;
+    if !who.can(RepoRole::Write) {
+        return Err(ApiError::forbidden("Must have push access to repository"));
+    }
+    let tx = ctx.tx_mut()?;
+    let label = tx
+        .table::<Labels>()
+        .by_name(repo.id, &name)
+        .cloned()
+        .ok_or_else(ApiError::not_found)?;
+    let labeled: Vec<Arc<Issue>> = tx
+        .table::<Issues>()
+        .in_repo(repo.id)
+        .filter(|i| i.label_ids.contains(&label.id))
+        .cloned()
+        .collect();
+    for old in labeled {
+        let mut issue = Issue::clone(&old);
+        issue.label_ids.retain(|id| *id != label.id);
+        tx.table_mut::<Issues>().replace(issue)?;
+    }
+    label_event(tx, &repo, &label, "deleted", who.account.id, None)?;
+    tx.table_mut::<Labels>().remove(label.id);
+    Ok(Reply::empty())
 }
 
 #[derive(Deserialize)]

@@ -38,13 +38,13 @@ impl LabelName {
     }
 }
 
-fn label_names(v: Value) -> Result<Vec<String>, ApiError> {
+pub(crate) fn label_names(v: Value) -> Result<Vec<String>, ApiError> {
     serde_json::from_value::<Vec<LabelName>>(v)
         .map(|names| names.into_iter().map(LabelName::into_name).collect())
         .map_err(|_| invalid("Issue", "labels", "invalid"))
 }
 
-fn issue_by_number(tx: &Tx, repo: &Repo, number: i64) -> Result<Arc<Issue>, ApiError> {
+pub(crate) fn issue_by_number(tx: &Tx, repo: &Repo, number: i64) -> Result<Arc<Issue>, ApiError> {
     tx.table::<Issues>()
         .by_number(repo.id, number)
         .cloned()
@@ -148,7 +148,7 @@ fn what_label(l: &Label, added: bool) -> What {
     }
 }
 
-struct Change<'a> {
+pub(crate) struct Change<'a> {
     repo: &'a Repo,
     who: &'a Who,
     git: &'a Git,
@@ -157,7 +157,7 @@ struct Change<'a> {
 }
 
 impl<'a> Change<'a> {
-    fn new(repo: &'a Repo, who: &'a Who, git: &'a Git, now: Timestamp) -> Self {
+    pub(crate) fn new(repo: &'a Repo, who: &'a Who, git: &'a Git, now: Timestamp) -> Self {
         Self {
             repo,
             who,
@@ -197,7 +197,7 @@ impl<'a> Change<'a> {
         self.emit(tx, issue, action, Vec::new())
     }
 
-    fn labels(
+    pub(crate) fn labels(
         &mut self,
         tx: &mut TxMut<'_>,
         issue: &Issue,

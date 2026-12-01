@@ -2,6 +2,7 @@ mod comments;
 mod cursor;
 mod events;
 mod graphql;
+mod issue_labels;
 mod issues;
 mod labels;
 mod links;
@@ -41,6 +42,12 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("issues/list-labels-for-repo", READ, labels::list);
     rest.handle("issues/create-label", WRITE, labels::create);
     rest.handle("issues/update-label", WRITE, labels::update);
+    rest.handle("issues/get-label", READ, labels::get);
+    rest.handle("issues/delete-label", WRITE, labels::delete);
+    rest.handle("issues/list-labels-on-issue", READ, issue_labels::list);
+    rest.handle("issues/set-labels", WRITE, issue_labels::set);
+    rest.handle("issues/remove-label", WRITE, issue_labels::remove);
+    rest.handle("issues/remove-all-labels", WRITE, issue_labels::remove_all);
     rest.handle("issues/list-comments", READ, comments::list);
     rest.handle(
         "issues/list-comments-for-repo",
