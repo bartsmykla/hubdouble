@@ -166,8 +166,6 @@ struct MemberView {
     private_gists: Option<usize>,
     disk_usage: Option<usize>,
     collaborators: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    plan: Option<Plan>,
     default_repository_branch: &'static str,
 }
 
@@ -184,6 +182,9 @@ const UNCHANGEABLE: [(&str, bool); 9] = [
 ];
 
 const DESCRIPTION_LIMIT: usize = 160;
+const PUBLIC: &str = "members_can_create_public_repositories";
+const PRIVATE: &str = "members_can_create_private_repositories";
+const ALLOWED: &str = "members_allowed_repository_creation_type";
 
 #[derive(Serialize)]
 struct Organization<'a> {
@@ -211,18 +212,34 @@ struct Organization<'a> {
     settings: BTreeMap<&'static str, Value>,
     #[serde(flatten)]
     private: Option<MemberView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<Plan>,
+}
+
+fn active_members(tx: &Tx, org: &Account) -> BTreeSet<i64> {
+    tx.table::<Memberships>()
+        .children(org.id)
+        .filter(|m| m.state == MembershipState::Active)
+        .map(|m| m.user_id)
+        .collect()
+}
+
+fn plan(tx: &Tx, org: &Account) -> Plan {
+    let seats = active_members(tx, org).len();
+    Plan {
+        name: "free",
+        space: 976_562_499,
+        private_repos: 10_000,
+        filled_seats: seats,
+        seats,
+    }
 }
 
 fn private(tx: &Tx, org: &Account, view: View) -> MemberView {
     let owner = view.tier == Tier::Owner;
     let repos = tx.table::<Repos>();
     let private_repos = repos.children(org.id).filter(|r| r.is_private()).count();
-    let members: BTreeSet<i64> = tx
-        .table::<Memberships>()
-        .children(org.id)
-        .filter(|m| m.state == MembershipState::Active)
-        .map(|m| m.user_id)
-        .collect();
+    let members = active_members(tx, org);
     let outside: BTreeSet<i64> = repos
         .children(org.id)
         .filter(|r| r.is_private())
@@ -235,13 +252,6 @@ fn private(tx: &Tx, org: &Account, view: View) -> MemberView {
         private_gists: owner.then_some(0),
         disk_usage: owner.then_some(0),
         collaborators: owner.then_some(outside.len()),
-        plan: view.plan.then_some(Plan {
-            name: "free",
-            space: 976_562_499,
-            private_repos: 10_000,
-            filled_seats: members.len(),
-            seats: members.len(),
-        }),
         default_repository_branch: "main",
     }
 }
@@ -287,6 +297,7 @@ fn render<'a>(tx: &Tx, urls: &Urls, org: &'a Account, view: View) -> Organizatio
             .filter_map(|(name, value)| Some((name, shown(name, tier, value)?)))
             .collect(),
         private: (tier != Tier::Public).then(|| private(tx, org, view)),
+        plan: view.plan.then(|| plan(tx, org)),
     }
 }
 
@@ -300,15 +311,19 @@ fn view(ctx: &Ctx<'_>, org: &Account) -> View {
     };
     let administers = app_holds(ctx, org, "organization_administration", Access::Read);
     let reads_members = app_holds(ctx, org, "members", Access::Read);
-    let tier = match viewer(ctx, org) {
-        _ if !scoped || !sso_passed(ctx, org) => Tier::Public,
+    let role = if scoped && sso_passed(ctx, org) {
+        viewer(ctx, org)
+    } else {
+        Viewer::Outside
+    };
+    let tier = match role {
         Viewer::Owner if administers => Tier::Owner,
         Viewer::Owner | Viewer::Member if administers || reads_members => Tier::Member,
         _ => Tier::Public,
     };
     View {
         tier,
-        plan: tier != Tier::Public && app_holds(ctx, org, "organization_plan", Access::Read),
+        plan: role != Viewer::Outside && app_holds(ctx, org, "organization_plan", Access::Read),
     }
 }
 
@@ -384,14 +399,20 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             changed.insert(name, value.clone());
         }
     }
-    if let Some(allowed) = body
-        .get("members_allowed_repository_creation_type")
-        .and_then(Value::as_str)
-    {
-        changed.insert(
-            "members_can_create_repositories",
-            Value::Bool(allowed != "none"),
-        );
+    if let Some(allowed) = body.get(ALLOWED).and_then(Value::as_str) {
+        let private = allowed != "none";
+        changed.insert(PUBLIC, Value::Bool(allowed == "all"));
+        changed.insert(PRIVATE, Value::Bool(private));
+        changed.insert("members_can_create_repositories", Value::Bool(private));
+    } else if body.contains_key(PUBLIC) || body.contains_key(PRIVATE) {
+        let allows = |name| changed.get(name).and_then(Value::as_bool).unwrap_or(true);
+        let allowed = match (allows(PUBLIC), allows(PRIVATE)) {
+            (true, true) => "all",
+            (true, false) => "public",
+            (false, true) => "private",
+            (false, false) => "none",
+        };
+        changed.insert(ALLOWED, Value::String(allowed.to_owned()));
     }
     updated.updated_at = ctx.now();
     let shown = view(ctx, &org);
@@ -409,8 +430,13 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let since = ctx
         .query()
         .get("since")
-        .and_then(|since| since.parse::<i64>().ok())
-        .unwrap_or(0);
+        .unwrap_or_default()
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0_i64, |id, digit| {
+            id.saturating_mul(10)
+                .saturating_add(i64::from(digit - b'0'))
+        });
     let per_page = ctx.per_page();
     let mut orgs = ctx
         .tx()
