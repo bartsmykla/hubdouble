@@ -214,7 +214,7 @@ An email address of a user, with what only GitHub decides for it: whether it is 
 | `verified` | Boolean | No | `true` |
 | `visibility` | `public` or `private` | No | Current visibility, or `public` for a new address. It counts for the primary address only. |
 
-A public, verified primary address becomes the `email` of the user's profile, and a private or unverified one clears it. A new primary address is public unless `visibility` says `private`, also when the old one was private. An address that loses its verification leaves the profile. An address that another user holds fails with `422`.
+A public, verified primary address becomes the `email` of the user's profile, and a private or unverified one clears it, on every entry for the primary address, also one that does not move it. A new primary address is public unless `visibility` says `private`, also when the old one was private. An address that loses its verification leaves the profile. An address that another user holds fails with `422`.
 
 ```yaml
 - kind: user_email

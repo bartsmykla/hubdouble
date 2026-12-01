@@ -1367,7 +1367,11 @@ async fn a_profile_email_that_does_not_apply_changes_nothing() {
         assert_eq!(created.status.as_u16(), 201, "{:?}", created.body);
     }
     let dana = GoGithub::new(&server).with_token("ghp_dana");
-    let before = body(&dana.get("user").await, 200, "before")["email"].clone();
+    let before = "shared@example.com";
+    assert_eq!(
+        body(&dana.get("user").await, 200, "before")["email"],
+        before
+    );
 
     // When dana sends a profile email that she does not hold
     let updated = dana
@@ -1495,6 +1499,51 @@ async fn deleting_a_user_drops_their_follows_and_frees_their_email_addresses() {
     assert_eq!(profile["followers"], 0);
     assert_eq!(profile["following"], 0);
     assert_eq!(profile["hireable"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_address_that_its_holder_deletes_does_not_pass_to_a_younger_account() {
+    // Given erin and then dana are created with one email, and erin, who holds it, has
+    // another primary address
+    let server = start().await;
+    for login in ["erin", "dana"] {
+        let created = server
+            .admin(
+                Method::POST,
+                "user",
+                Some(&json!({"login": login, "email": "shared@example.com",
+                             "tokens": [{"token": format!("ghp_{login}")}]})),
+            )
+            .await;
+        assert_eq!(created.status.as_u16(), 201, "{:?}", created.body);
+    }
+    let erin = GoGithub::new(&server).with_token("ghp_erin");
+    let dana = GoGithub::new(&server).with_token("ghp_dana");
+    let moved = server
+        .admin(
+            Method::POST,
+            "user_email",
+            Some(&json!({"user": "erin", "email": "erin@example.com", "primary": true})),
+        )
+        .await;
+    assert_eq!(moved.status.as_u16(), 201, "{:?}", moved.body);
+
+    // When erin deletes the shared address
+    let deleted = erin
+        .call_json(
+            Method::DELETE,
+            "user/emails",
+            &json!({"emails": ["shared@example.com"]}),
+        )
+        .await;
+
+    // Then dana gains no address, and erin can add it again
+    assert_eq!(deleted.status.as_u16(), 204);
+    assert_eq!(body(&dana.get("user/emails").await, 200, "list"), json!([]));
+    let again = erin
+        .post("user/emails", &json!({"emails": ["shared@example.com"]}))
+        .await;
+    assert_eq!(again.status.as_u16(), 201);
 }
 
 #[tokio::test]

@@ -113,10 +113,9 @@ fn implied_holder(tx: &Tx, email: &str) -> Option<i64> {
     tx.table::<Accounts>()
         .iter()
         .find(|a| {
-            a.kind == AccountKind::User
-                && !holds_addresses(tx, a.id)
-                && a.email.as_deref().is_some_and(|held| same(held, email))
+            a.kind == AccountKind::User && a.email.as_deref().is_some_and(|held| same(held, email))
         })
+        .filter(|a| !holds_addresses(tx, a.id))
         .map(|a| a.id)
 }
 
