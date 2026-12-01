@@ -879,6 +879,99 @@ async fn the_commit_list_and_compare_order_their_links_as_github_does() {
 }
 
 #[tokio::test]
+async fn a_raw_diff_sha_or_object_answer_follows_the_ranked_github_ranges() {
+    // Given a file, a directory, a blob and a commit, and Accept headers whose answers GitHub
+    // gave for octocat/Hello-World and octocat/Spoon-Knife on 2026-12-01: the form that a
+    // GitHub range names unless a first ranked `*/*` asks for JSON, a diff over a patch, and
+    // the media types of every range in ranked order as the type of a raw, diff or sha answer
+    let s = server().await;
+    let client = alice(&s);
+    let blob = client
+        .post(
+            "repos/acme/public/git/blobs",
+            &json!({"content": "aGVsbG8K", "encoding": "base64"}),
+        )
+        .await;
+    let blob = format!(
+        "repos/acme/public/git/blobs/{}",
+        blob.json()["sha"].as_str().unwrap()
+    );
+    let feature = head(&s, "refs/heads/feature").to_string();
+    let (file, dir, commit) = (
+        "repos/acme/public/contents/README.md",
+        "repos/acme/public/contents/src?ref=feature",
+        "repos/acme/public/commits/feature",
+    );
+    let json = "application/json; charset=utf-8";
+    let cases = [
+        (
+            file,
+            "Application/vnd.github.raw",
+            "Application/vnd.github.raw",
+            "# public",
+        ),
+        (file, "*/*, application/vnd.github.raw;q=0.4", json, "{"),
+        (
+            file,
+            "application/json, application/vnd.github.raw",
+            "application/json,application/vnd.github.raw",
+            "# public",
+        ),
+        (
+            file,
+            "text/html, application/vnd.github.raw",
+            "text/html,application/vnd.github.raw",
+            "# public",
+        ),
+        (
+            file,
+            "application/vnd.github.raw;x=1, */*",
+            "application/vnd.github.raw,*/*",
+            "# public",
+        ),
+        (
+            dir,
+            "application/vnd.github.object;q=0.5, application/json",
+            json,
+            "{",
+        ),
+        (&blob, "Application/vnd.github.raw", "text/plain", "hello"),
+        (&blob, "*/*, application/vnd.github.raw;q=0.4", json, "{"),
+        (
+            commit,
+            "application/vnd.github.patch, application/vnd.github.diff;q=0.5",
+            "application/vnd.github.patch,application/vnd.github.diff",
+            "diff --git",
+        ),
+        (
+            commit,
+            "application/vnd.github.patch;q=0.5, application/vnd.github.diff",
+            "application/vnd.github.diff,application/vnd.github.patch",
+            "diff --git",
+        ),
+        (
+            commit,
+            "application/json, application/vnd.github.sha",
+            "application/json,application/vnd.github.sha",
+            &feature,
+        ),
+    ];
+    for (path, accept, types, start) in cases {
+        // When
+        let answer = get_with(&client, path, &[("accept", accept)]).await;
+        // Then
+        assert_eq!(answer.status, StatusCode::OK, "{accept}");
+        let content_type = if types == json {
+            json.to_owned()
+        } else {
+            format!("{types}; charset=utf-8")
+        };
+        assert_eq!(answer.header("content-type"), content_type, "{accept}");
+        assert!(answer.body.starts_with(start.as_bytes()), "{accept}");
+    }
+}
+
+#[tokio::test]
 async fn a_commit_reads_with_its_files_and_as_a_sha_with_a_conditional_answer() {
     // Given
     let s = server().await;

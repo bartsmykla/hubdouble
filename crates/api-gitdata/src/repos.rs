@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::branch_rules::{Before, Guard, Via, protected, refusal};
 use crate::common::{
-    GitPerson, Links, ObjectLink, ParentLink, Verification, accepted_media, account_by_email,
-    commit_at, object_node_id, sender, unprocessable, user_of,
+    GitPerson, Links, ObjectLink, ParentLink, Verification, accepted_type, account_by_email,
+    commit_at, object_node_id, sender, typed_reply, unprocessable, user_of,
 };
 use crate::refs::{denied_workflow, workflow_refusal};
 
@@ -23,8 +23,6 @@ pub(crate) use compare::compare;
 
 const COMMIT_FILES: usize = 300;
 const MAX_COMMIT_FILES: usize = 3_000;
-const SHA_MEDIA: &str = "application/vnd.github.sha; charset=utf-8";
-const V3_SHA_MEDIA: &str = "application/vnd.github.v3.sha; charset=utf-8";
 const MERGE_DOCS: &str = "https://docs.github.com/rest/branches/branches#merge-a-branch";
 
 #[derive(Serialize)]
@@ -233,13 +231,8 @@ pub(crate) fn get_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let view = View::of(ctx)?;
     let (id, commit) = commit_at(view.git, view.tx, view.repo.id, &reference)
         .ok_or_else(|| no_commit(&reference))?;
-    if let Some(media) = accepted_media(ctx, "sha") {
-        let content_type = if media == "application/vnd.github.v3.sha" {
-            V3_SHA_MEDIA
-        } else {
-            SHA_MEDIA
-        };
-        return Reply::raw(content_type, id.to_string()).header(ETAG, &format!("\"{id}\""));
+    if let Some(content_type) = accepted_type(ctx, "sha") {
+        return typed_reply(&content_type, id.to_string())?.header(ETAG, &format!("\"{id}\""));
     }
     let base = commit.parents.first().copied();
     if let Some(reply) = crate::text_reply(ctx, view.repo.id, || Ok((base, id, vec![id]))) {

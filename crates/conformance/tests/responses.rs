@@ -1753,7 +1753,8 @@ async fn diff_and_patch_media_answer_the_bytes_github_writes() {
     )
     .await;
 
-    // Then each body is live GitHub's, with the seed's SHAs, UTC dates and 7-character IDs
+    // Then each body is live GitHub's, with the seed's SHAs, UTC dates and 7-character IDs,
+    // and each type is the asked media type, a v3 one as well, as GitHub answered on 2026-12-01
     let diff_type = "application/vnd.github.diff; charset=utf-8".to_owned();
     let patch_type = "application/vnd.github.patch; charset=utf-8".to_owned();
     assert_eq!(
@@ -1767,12 +1768,22 @@ async fn diff_and_patch_media_answer_the_bytes_github_writes() {
     assert_eq!(commit_patch.0, first_mail.replace("[PATCH 1/2]", "[PATCH]"));
     assert_eq!(
         (commit_patch.1, commit_patch.2),
-        (patch_type.clone(), "github.v3; param=patch".to_owned())
+        (patch_type, "github.v3; param=patch".to_owned())
     );
     assert_eq!(compare_diff.0, abbreviated(SPOON_DIFF));
     assert_eq!(compare_patch.0, live);
     assert_eq!((pull_diff.0, pull_diff.1), (compare_diff.0, diff_type));
-    assert_eq!((pull_patch.0, pull_patch.1), (live, patch_type));
+    assert_eq!(
+        compare_diff.1,
+        "application/vnd.github.v3.diff; charset=utf-8"
+    );
+    assert_eq!(
+        (pull_patch.0, pull_patch.1),
+        (
+            live,
+            "application/vnd.github.v3.patch; charset=utf-8".to_owned()
+        )
+    );
 }
 
 async fn blob(client: &GoGithub, sha: &str) -> String {

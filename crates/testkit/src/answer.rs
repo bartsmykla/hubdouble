@@ -243,7 +243,10 @@ pub(crate) fn is_json(media: &str) -> bool {
 }
 
 fn github_media_variant(media: &str) -> Option<&str> {
-    let media = media.strip_prefix("application/vnd.github.")?;
+    const PREFIX: &str = "application/vnd.github.";
+    let media = media
+        .get(PREFIX.len()..)
+        .filter(|_| media[..PREFIX.len()].eq_ignore_ascii_case(PREFIX))?;
     Some(media.strip_prefix("v3.").unwrap_or(media))
 }
 
@@ -761,13 +764,13 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
         errors.extend(not_modified(x, id));
         return errors;
     }
+    let asked = joined_header(x.request_headers, "accept");
+    let asked = asked.as_str();
     let answered = header(x.headers, "content-type");
-    let media = media_type(answered);
+    let media = listed_media(x, id, asked, &mut errors);
     if x.body.is_empty() && is_json(media) && live_empty_body(id, x.status).is_some() {
         return errors;
     }
-    let asked = joined_header(x.request_headers, "accept");
-    let asked = asked.as_str();
     let accepts = |variant| {
         asked
             .split(',')
@@ -850,6 +853,38 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
         }
     }
     errors
+}
+
+fn listed_media<'a>(x: &Exchange<'a>, id: &str, asked: &str, errors: &mut Vec<String>) -> &'a str {
+    let answered = header(x.headers, "content-type");
+    let media = media_type(answered);
+    if !media.contains(',') {
+        return media;
+    }
+    let mut listed: Vec<_> = media.split(',').map(str::trim).collect();
+    let mut ranges: Vec<_> = asked
+        .split(',')
+        .map(media_type)
+        .filter(|r| !r.is_empty())
+        .collect();
+    listed.sort_unstable();
+    ranges.sort_unstable();
+    if listed != ranges {
+        errors.push(format!(
+            "{id} {}: {answered:?} does not list the ranges of Accept {asked:?}",
+            x.status
+        ));
+    }
+    media
+        .split(',')
+        .map(str::trim)
+        .find(|m| {
+            matches!(
+                github_media_variant(m),
+                Some("raw" | "diff" | "patch" | "sha")
+            )
+        })
+        .unwrap_or(media)
 }
 
 fn accepts_object(asked: &str) -> bool {
