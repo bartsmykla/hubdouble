@@ -129,8 +129,9 @@ pub fn remove(
         }
         let repos: Vec<_> = tx
             .table::<Repos>()
-            .children(org.id)
+            .iter()
             .filter(|r| r.collaborators.iter().any(|c| c.user_id == user.id))
+            .filter(|r| r.owner_id == org.id || r.is_private() && forked_from(tx, r, org.id))
             .cloned()
             .collect();
         for repo in repos {
@@ -143,7 +144,9 @@ pub fn remove(
             updated.collaborators.retain(|c| c.user_id != user.id);
             updated.updated_at = now;
             tx.table_mut::<Repos>().replace(updated)?;
-            events::collaborator(tx, source, repo.id, user, old, None);
+            if repo.owner_id == org.id {
+                events::collaborator(tx, source, repo.id, user, old, None);
+            }
         }
         delete_private_forks(tx, user, org.id)?;
         if tx.try_table::<SsoSessions>().is_some() && has_sso(tx, user.id, org.id) {

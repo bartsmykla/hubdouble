@@ -158,13 +158,18 @@ pub fn sso_passed(ctx: &Ctx<'_>, org: &Account) -> bool {
     }
 }
 
-fn writes_own_membership(ctx: &Ctx<'_>, org: &Arc<Account>) -> Result<(), ApiError> {
-    if !app_holds(ctx, org, "members", Access::Write) {
-        return Err(
+fn app_writes_members(ctx: &Ctx<'_>, org: &Account) -> Result<(), ApiError> {
+    if app_holds(ctx, org, "members", Access::Write) {
+        Ok(())
+    } else {
+        Err(
             ApiError::forbidden("Resource not accessible by integration")
                 .with_header("X-Accepted-GitHub-Permissions", "members=write"),
-        );
+        )
     }
+}
+
+fn reaches_own_membership(ctx: &Ctx<'_>, org: &Arc<Account>) -> Result<(), ApiError> {
     auth::authorize_operation(ctx.tx(), ctx.actor(), &MEMBER_LIST, Target::Org(org), false)
 }
 
@@ -339,9 +344,10 @@ fn own_public(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Option<i64>), ApiError> {
             "You can change only your own public membership.",
         ));
     }
+    app_writes_members(ctx, org)?;
     let membership = tx.table::<Memberships>().of(org.id, me.id);
     if membership.is_some() {
-        writes_own_membership(ctx, org)?;
+        reaches_own_membership(ctx, org)?;
     }
     let active = membership
         .filter(|m| m.state == MembershipState::Active)
@@ -422,13 +428,14 @@ fn own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn accept(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let org = organization(ctx.tx(), ctx.param("org")?)?.clone();
     let me = me(ctx)?;
+    app_writes_members(ctx, &org)?;
     let role = ctx
         .tx()
         .table::<Memberships>()
         .of(org.id, me.id)
         .ok_or_else(ApiError::not_found)?
         .role;
-    writes_own_membership(ctx, &org)?;
+    reaches_own_membership(ctx, &org)?;
     if object(ctx)?.get("state").and_then(Value::as_str) != Some("active") {
         return Err(invalid("state"));
     }
