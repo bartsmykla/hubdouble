@@ -1,0 +1,576 @@
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use http::StatusCode;
+use hubdouble_model::{Account, ApiError, FieldError, Grant, Requirement, Scope, Timestamp};
+use hubdouble_rest::{Ctx, Registry, Reply};
+use hubdouble_store::{Accounts, Entity, Rows, Tx, TxMut};
+use pgp::composed::{Deserializable, SignedPublicKey};
+use pgp::packet::{Signature, SignatureType};
+use pgp::types::{KeyDetails, PacketHeaderVersion, Tag};
+use serde::Serialize;
+
+use crate::emails;
+use crate::followers::listed;
+use crate::keys::{Millis, object, required, text};
+use crate::users::me;
+
+const READ: Requirement = Requirement {
+    any_of: &[Grant::read("gpg_keys")],
+    all_of: &[],
+    scope: Scope::User,
+    scopes: &["admin:gpg_key", "read:gpg_key", "write:gpg_key"],
+};
+const WRITE: Requirement = Requirement {
+    any_of: &[Grant::write("gpg_keys")],
+    all_of: &[],
+    scope: Scope::User,
+    scopes: &["admin:gpg_key", "write:gpg_key"],
+};
+const DELETE: Requirement = Requirement {
+    any_of: &[Grant::write("gpg_keys")],
+    all_of: &[],
+    scope: Scope::User,
+    scopes: &["admin:gpg_key"],
+};
+
+pub(crate) fn register(registry: &mut Registry) {
+    registry.handle(
+        "users/list-gpg-keys-for-user",
+        Requirement::public(),
+        of_user,
+    );
+    registry.handle("users/list-gpg-keys-for-authenticated-user", READ, list);
+    registry.handle("users/create-gpg-key-for-authenticated-user", WRITE, create);
+    registry.handle("users/get-gpg-key-for-authenticated-user", READ, get);
+    registry.handle(
+        "users/delete-gpg-key-for-authenticated-user",
+        DELETE,
+        delete,
+    );
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the capabilities and the revocation of a key are separate facts of GitHub's schema"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Material {
+    pub(crate) id: i64,
+    pub(crate) key_id: String,
+    pub(crate) public_key: String,
+    pub(crate) can_sign: bool,
+    pub(crate) can_encrypt_comms: bool,
+    pub(crate) can_encrypt_storage: bool,
+    pub(crate) can_certify: bool,
+    pub(crate) expires_at: Option<Timestamp>,
+    pub(crate) revoked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GpgKey {
+    pub(crate) user_id: i64,
+    pub(crate) name: Option<String>,
+    pub(crate) raw_key: String,
+    pub(crate) emails: Vec<String>,
+    pub(crate) created_at: Timestamp,
+    pub(crate) primary: Material,
+    pub(crate) subkeys: Vec<Material>,
+}
+
+impl Entity for GpgKey {
+    fn id(&self) -> i64 {
+        self.primary.id
+    }
+    fn parent_id(&self) -> Option<i64> {
+        Some(self.user_id)
+    }
+    fn keys(&self) -> Vec<String> {
+        std::iter::once(&self.primary)
+            .chain(&self.subkeys)
+            .map(|m| m.key_id.clone())
+            .collect()
+    }
+}
+
+pub(crate) type GpgKeys = Rows<GpgKey>;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Read {
+    emails: Vec<String>,
+    primary: Material,
+    subkeys: Vec<Material>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02X}");
+    }
+    out
+}
+
+fn packet(tag: Tag, key: &impl pgp::ser::Serialize) -> Option<String> {
+    let mut out = Vec::with_capacity(key.write_len() + 6);
+    PacketHeaderVersion::New
+        .write_header(&mut out, tag, key.write_len())
+        .ok()?;
+    key.to_writer(&mut out).ok()?;
+    Some(STANDARD.encode(out))
+}
+
+fn newest<'s>(
+    signatures: impl IntoIterator<Item = &'s Signature>,
+    kinds: &[SignatureType],
+) -> Option<&'s Signature> {
+    signatures
+        .into_iter()
+        .filter(|s| s.typ().is_some_and(|t| kinds.contains(&t)))
+        .max_by_key(|s| s.created().map(pgp::types::Timestamp::as_secs))
+}
+
+fn material(
+    tag: Tag,
+    key: &(impl KeyDetails + pgp::ser::Serialize),
+    binding: Option<&Signature>,
+    revoked: bool,
+    primary: bool,
+) -> Option<Material> {
+    let flags = binding.map(Signature::key_flags);
+    let flag = |read: fn(&pgp::packet::KeyFlags) -> bool| flags.as_ref().is_some_and(read);
+    let unstated = primary
+        && !flag(pgp::packet::KeyFlags::sign)
+        && !flag(pgp::packet::KeyFlags::certify)
+        && !flag(pgp::packet::KeyFlags::encrypt_comms)
+        && !flag(pgp::packet::KeyFlags::encrypt_storage);
+    let created = i64::from(key.created_at().as_secs());
+    let expires_at = binding
+        .and_then(Signature::key_expiration_time)
+        .map(|d| i64::from(d.as_secs()))
+        .filter(|secs| *secs > 0)
+        .map(|secs| Timestamp(created + secs));
+    Some(Material {
+        id: 0,
+        key_id: hex(key.legacy_key_id().as_ref()),
+        public_key: packet(tag, key)?,
+        can_sign: unstated || flag(pgp::packet::KeyFlags::sign),
+        can_encrypt_comms: flag(pgp::packet::KeyFlags::encrypt_comms),
+        can_encrypt_storage: flag(pgp::packet::KeyFlags::encrypt_storage),
+        can_certify: unstated || flag(pgp::packet::KeyFlags::certify),
+        expires_at,
+        revoked,
+    })
+}
+
+fn address(user_id: &str) -> Option<&str> {
+    let text = user_id.trim();
+    let address = match text.rsplit_once('<') {
+        Some((_, rest)) => rest.split_once('>')?.0.trim(),
+        None => text,
+    };
+    (address.contains('@') && !address.contains(char::is_whitespace)).then_some(address)
+}
+
+const CERTIFICATIONS: &[SignatureType] = &[
+    SignatureType::CertGeneric,
+    SignatureType::CertPersona,
+    SignatureType::CertCasual,
+    SignatureType::CertPositive,
+];
+
+fn read(armored: &str) -> Option<Read> {
+    let (mut keys, _) = SignedPublicKey::from_string_many(armored).ok()?;
+    let key = keys.next()?.ok()?;
+    if keys.next().is_some() {
+        return None;
+    }
+    let own_key_id = key.primary_key.legacy_key_id();
+    let own = |s: &&Signature| {
+        let named = s.issuer_key_id();
+        named.is_empty() || named.contains(&&own_key_id)
+    };
+    let users = &key.details.users;
+    let revoked_user = |signatures: &[Signature]| {
+        newest(
+            signatures.iter().filter(own),
+            &[SignatureType::CertRevocation],
+        )
+        .is_some()
+    };
+    let mut emails: Vec<String> = Vec::new();
+    for user in users.iter().filter(|u| !revoked_user(&u.signatures)) {
+        let Some(email) = user.id.as_str().and_then(address) else {
+            continue;
+        };
+        if !emails.iter().any(|e| e.eq_ignore_ascii_case(email)) {
+            emails.push(email.to_owned());
+        }
+    }
+    let binding = users
+        .iter()
+        .filter(|u| u.is_primary())
+        .chain(users)
+        .find_map(|u| newest(u.signatures.iter().filter(own), CERTIFICATIONS))
+        .or_else(|| newest(&key.details.direct_signatures, &[SignatureType::Key]));
+    let primary = material(
+        Tag::PublicKey,
+        &key.primary_key,
+        binding,
+        !key.details.revocation_signatures.is_empty(),
+        true,
+    )?;
+    let subkeys = key
+        .public_subkeys
+        .iter()
+        .map(|sub| {
+            material(
+                Tag::PublicSubkey,
+                &sub.key,
+                newest(&sub.signatures, &[SignatureType::SubkeyBinding]),
+                newest(&sub.signatures, &[SignatureType::SubkeyRevocation]).is_some(),
+                false,
+            )
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Read {
+        emails,
+        primary,
+        subkeys,
+    })
+}
+
+#[derive(Serialize)]
+struct Email<'k> {
+    email: &'k str,
+    verified: bool,
+}
+
+enum Name<'k> {
+    Omitted,
+    Shown(Option<&'k str>),
+}
+
+impl Name<'_> {
+    fn is_omitted(&self) -> bool {
+        matches!(self, Name::Omitted)
+    }
+}
+
+impl Serialize for Name<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Name::Omitted | Name::Shown(None) => s.serialize_none(),
+            Name::Shown(Some(name)) => s.serialize_str(name),
+        }
+    }
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the fields of GitHub's GPG key schema"
+)]
+#[derive(Serialize)]
+struct Rendered<'k> {
+    id: i64,
+    #[serde(skip_serializing_if = "Name::is_omitted")]
+    name: Name<'k>,
+    primary_key_id: Option<i64>,
+    key_id: &'k str,
+    raw_key: Option<&'k str>,
+    public_key: &'k str,
+    emails: Vec<Email<'k>>,
+    subkeys: Vec<Rendered<'k>>,
+    can_sign: bool,
+    can_encrypt_comms: bool,
+    can_encrypt_storage: bool,
+    can_certify: bool,
+    created_at: Millis,
+    expires_at: Option<Millis>,
+    revoked: bool,
+}
+
+fn part<'k>(key: &'k GpgKey, m: &'k Material) -> Rendered<'k> {
+    Rendered {
+        id: m.id,
+        name: Name::Omitted,
+        primary_key_id: Some(key.primary.id),
+        key_id: &m.key_id,
+        raw_key: None,
+        public_key: &m.public_key,
+        emails: Vec::new(),
+        subkeys: Vec::new(),
+        can_sign: m.can_sign,
+        can_encrypt_comms: m.can_encrypt_comms,
+        can_encrypt_storage: m.can_encrypt_storage,
+        can_certify: m.can_certify,
+        created_at: Millis(key.created_at),
+        expires_at: m.expires_at.map(Millis),
+        revoked: m.revoked,
+    }
+}
+
+fn render<'k>(tx: &Tx, owner: Option<&Account>, key: &'k GpgKey, named: bool) -> Rendered<'k> {
+    Rendered {
+        name: if named {
+            Name::Shown(key.name.as_deref())
+        } else {
+            Name::Omitted
+        },
+        primary_key_id: None,
+        raw_key: Some(&key.raw_key),
+        emails: key
+            .emails
+            .iter()
+            .map(|email| Email {
+                email,
+                verified: owner.is_some_and(|a| emails::verified(tx, a, email)),
+            })
+            .collect(),
+        subkeys: key.subkeys.iter().map(|m| part(key, m)).collect(),
+        ..part(key, &key.primary)
+    }
+}
+
+fn page(ctx: &Ctx<'_>, user_id: i64, named: bool) -> Result<Reply, ApiError> {
+    let tx = ctx.tx();
+    let owner = tx.table::<Accounts>().get(user_id);
+    let keys: Vec<&Arc<GpgKey>> = tx.table::<GpgKeys>().children(user_id).collect();
+    ctx.page(&keys, |key| {
+        render(tx, owner.map(AsRef::as_ref), key, named)
+    })
+}
+
+fn of_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let id = listed(ctx.tx(), ctx.param("username")?)?;
+    page(ctx, id, false)
+}
+
+fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let id = me(ctx)?.id;
+    page(ctx, id, true)
+}
+
+fn refused(errors: &[(Option<&str>, &str)]) -> ApiError {
+    errors.iter().fold(
+        ApiError::unprocessable("Validation Failed"),
+        |error, (field, message)| {
+            error.with_error(FieldError {
+                resource: "GpgKey".to_owned(),
+                field: field.unwrap_or_default().to_owned(),
+                code: "custom".to_owned(),
+                message: Some((*message).to_owned()),
+                value: None,
+            })
+        },
+    )
+}
+
+pub(crate) struct Added {
+    pub(crate) name: Option<String>,
+    pub(crate) armored_public_key: String,
+}
+
+/// Stores a GPG key for a user. A key that the same user already holds is returned as it is
+/// when `update` is set, with the new name.
+pub(crate) fn add(
+    tx: &mut TxMut<'_>,
+    user_id: i64,
+    added: Added,
+    update: bool,
+    now: Timestamp,
+) -> Result<Arc<GpgKey>, ApiError> {
+    let Some(read) = read(&added.armored_public_key) else {
+        return Err(refused(&[(None, "We got an error doing that.")]));
+    };
+    let table = tx.table::<GpgKeys>();
+    let mut holders = std::iter::once(&read.primary)
+        .chain(&read.subkeys)
+        .filter_map(|m| table.by_key(&m.key_id));
+    if let Some(existing) = holders.next().cloned() {
+        let same = existing.user_id == user_id && existing.primary.key_id == read.primary.key_id;
+        if !(update && same) {
+            return Err(refused(&[
+                (Some("key_id"), "key_id already exists"),
+                (Some("public_key"), "public_key already exists"),
+            ]));
+        }
+        let row = GpgKey {
+            name: added.name.or_else(|| existing.name.clone()),
+            ..(*existing).clone()
+        };
+        tx.table_mut::<GpgKeys>().replace(row.clone())?;
+        return Ok(Arc::new(row));
+    }
+    let primary = Material {
+        id: tx.next_id(),
+        ..read.primary
+    };
+    let subkeys = read
+        .subkeys
+        .into_iter()
+        .map(|m| Material {
+            id: tx.next_id(),
+            ..m
+        })
+        .collect();
+    let row = GpgKey {
+        user_id,
+        name: added.name,
+        raw_key: added.armored_public_key,
+        emails: read.emails,
+        created_at: now,
+        primary,
+        subkeys,
+    };
+    Ok(tx.table_mut::<GpgKeys>().insert(row)?)
+}
+
+fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let user = me(ctx)?;
+    let body = object(ctx)?;
+    let added = Added {
+        armored_public_key: required(&body, "armored_public_key")?,
+        name: text(&body, "name")?,
+    };
+    let now = ctx.now();
+    let row = add(ctx.tx_mut()?, user.id, added, false, now)?;
+    Ok(Reply::json(&render(ctx.tx(), Some(&user), &row, true))?.status(StatusCode::CREATED))
+}
+
+fn mine(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<GpgKey>), ApiError> {
+    let user = me(ctx)?;
+    let id = ctx.param_i64("gpg_key_id")?;
+    let key = ctx
+        .tx()
+        .table::<GpgKeys>()
+        .get(id)
+        .filter(|k| k.user_id == user.id)
+        .cloned()
+        .ok_or_else(ApiError::not_found)?;
+    Ok((user, key))
+}
+
+fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (user, key) = mine(ctx)?;
+    Reply::json(&render(ctx.tx(), Some(&user), &key, true))
+}
+
+fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (_, key) = mine(ctx)?;
+    ctx.tx_mut()?.table_mut::<GpgKeys>().remove(key.primary.id);
+    Ok(Reply::empty())
+}
+
+pub(crate) fn forget(tx: &mut TxMut<'_>, user_id: i64) {
+    tx.table_mut::<GpgKeys>().remove_children(user_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RSA: &str = include_str!("../testdata/gpg/rsa-with-encryption-subkey.asc");
+    const EXPIRING: &str = include_str!("../testdata/gpg/ed25519-expiring.asc");
+    const CERTIFY_ONLY: &str = include_str!("../testdata/gpg/certify-only-with-signing-subkey.asc");
+    const TWO_KEYS: &str = include_str!("../testdata/gpg/two-keys.asc");
+
+    fn capabilities(m: &Material) -> [bool; 4] {
+        [
+            m.can_sign,
+            m.can_certify,
+            m.can_encrypt_comms,
+            m.can_encrypt_storage,
+        ]
+    }
+
+    fn first_byte(m: &Material) -> u8 {
+        STANDARD.decode(&m.public_key).expect("base64")[0]
+    }
+
+    #[test]
+    fn a_key_gives_the_ids_capabilities_and_addresses_that_gpg_lists_for_it() {
+        // Given a key that `gpg --list-keys --with-colons` lists as 89CE0ADABFBCCDD3 with usage
+        // `sc`, two user IDs and the encryption subkey 579B79C0963BA359
+        // When it is read
+        let key = read(RSA).expect("a key");
+
+        // Then the primary key and the subkey have those IDs and capabilities, no expiry, and
+        // each is one packet in the new format
+        assert_eq!(key.primary.key_id, "89CE0ADABFBCCDD3");
+        assert_eq!(capabilities(&key.primary), [true, true, false, false]);
+        assert_eq!(key.primary.expires_at, None);
+        assert!(!key.primary.revoked);
+        assert_eq!(first_byte(&key.primary), 0xC6);
+        assert_eq!(key.subkeys.len(), 1);
+        assert_eq!(key.subkeys[0].key_id, "579B79C0963BA359");
+        assert_eq!(capabilities(&key.subkeys[0]), [false, false, true, true]);
+        assert_eq!(first_byte(&key.subkeys[0]), 0xCE);
+        let mut emails = key.emails.clone();
+        emails.sort();
+        assert_eq!(emails, ["alice@example.com", "alice@work.example"]);
+    }
+
+    #[test]
+    fn an_expiring_key_ends_when_gpg_says_it_expires() {
+        // Given a key that gpg lists as D975ACFA85F452CD, created 1767225600 and expiring
+        // 1830297600, with the subkey 02C97689D7B7445E of the same expiry
+        // When it is read
+        let key = read(EXPIRING).expect("a key");
+
+        // Then both expire at that time
+        assert_eq!(key.primary.key_id, "D975ACFA85F452CD");
+        assert_eq!(key.primary.expires_at, Some(Timestamp(1_830_297_600)));
+        assert_eq!(key.subkeys[0].key_id, "02C97689D7B7445E");
+        assert_eq!(key.subkeys[0].expires_at, Some(Timestamp(1_830_297_600)));
+        assert_eq!(key.emails, ["bob@example.com"]);
+    }
+
+    #[test]
+    fn a_primary_key_that_only_certifies_leaves_signing_to_its_subkey() {
+        // Given a key that gpg lists as A1AE74AD153D6256 with usage `c` and the signing subkey
+        // F757692A8DBABE93
+        // When it is read
+        let key = read(CERTIFY_ONLY).expect("a key");
+
+        // Then the primary key certifies and the subkey signs
+        assert_eq!(key.primary.key_id, "A1AE74AD153D6256");
+        assert_eq!(capabilities(&key.primary), [false, true, false, false]);
+        assert_eq!(key.subkeys[0].key_id, "F757692A8DBABE93");
+        assert_eq!(capabilities(&key.subkeys[0]), [true, false, false, false]);
+        assert_eq!(key.emails, ["1003+carol@users.noreply.github.com"]);
+    }
+
+    #[test]
+    fn a_text_that_is_not_one_armored_public_key_is_refused() {
+        // Given two keys in one block, a cut key, an SSH key and texts that are no key
+        let cut = &RSA[..RSA.len() / 2];
+        let refused = [
+            TWO_KEYS,
+            cut,
+            "",
+            "not a key",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINWPivR3v4/VnGq7wcJwBo6H+QTNJB9Ko5d1bHZtrQCH",
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n-----END PGP PUBLIC KEY BLOCK-----\n",
+        ];
+
+        for text in refused {
+            // When it is read
+            // Then it is no key
+            assert_eq!(read(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_user_id_gives_its_address() {
+        assert_eq!(address("Sam <sam@example.com>"), Some("sam@example.com"));
+        assert_eq!(
+            address("Sam (work) <sam@work.example> "),
+            Some("sam@work.example")
+        );
+        assert_eq!(address("sam@example.com"), Some("sam@example.com"));
+        assert_eq!(address("Sam"), None);
+        assert_eq!(address("Sam <not an address>"), None);
+    }
+}

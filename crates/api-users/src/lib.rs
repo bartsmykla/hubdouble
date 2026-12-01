@@ -2,6 +2,7 @@ mod admin;
 mod device;
 mod emails;
 mod followers;
+mod gpg;
 mod graphql;
 mod keys;
 mod oauth;
@@ -21,6 +22,7 @@ pub fn register(r: &mut Registrar<'_>) {
     emails::register(r.rest);
     followers::register(r.rest);
     keys::register(r.rest);
+    gpg::register(r.rest);
     oauth::register(r.rest);
     device::register(r.rest);
     sso::register(r.rest);

@@ -6,6 +6,7 @@ use hubdouble_model::{ApiError, Timestamp};
 use serde::Deserialize;
 
 use crate::emails::{self, Seeded};
+use crate::gpg;
 use crate::keys::{self, Use};
 use crate::state::{self, Decision};
 
@@ -16,6 +17,7 @@ pub(crate) fn register(admin: &mut Admin) {
     admin.kind("user_ssh_signing_key", |ctx, v| {
         key_kind(ctx, v, Use::Signing)
     });
+    admin.kind("user_gpg_key", gpg_key_kind);
     admin.route(
         Method::POST,
         "/oauth/device/{user_code}",
@@ -98,6 +100,27 @@ fn key_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value, used_for: Use) -> Resul
         last_used: s.last_used,
     };
     keys::add(&mut ctx.tx, user, used_for, added, true, now)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GpgKeySeed {
+    user: String,
+    armored_public_key: String,
+    name: Option<String>,
+}
+
+fn gpg_key_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(), ApiError> {
+    let s: GpgKeySeed =
+        serde_json::from_value(v).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let user = state::person(&ctx.tx, &s.user)?.id;
+    let now = ctx.clock.now();
+    let added = gpg::Added {
+        name: s.name,
+        armored_public_key: s.armored_public_key,
+    };
+    gpg::add(&mut ctx.tx, user, added, true, now)?;
     Ok(())
 }
 

@@ -2773,6 +2773,7 @@ dependencies = [
  "hubdouble-render",
  "hubdouble-rest",
  "hubdouble-store",
+ "pgp",
  "rand 0.8.8",
  "serde",
  "serde_json",

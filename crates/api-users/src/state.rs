@@ -8,6 +8,7 @@ use rand::{RngCore, rngs::OsRng};
 
 use crate::emails::{self, Emails};
 use crate::followers::{self, Follows};
+use crate::gpg::{self, GpgKeys};
 use crate::keys::{self, SshKeys};
 use crate::users::Profiles;
 
@@ -100,6 +101,7 @@ pub(crate) fn register_tables(b: &mut StoreBuilder) {
         .register_table::<Profiles>()
         .register_table::<Follows>()
         .register_table::<SshKeys>()
+        .register_table::<GpgKeys>()
         .on_delete(forget);
 }
 
@@ -118,6 +120,7 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
         emails::forget(tx, id);
         followers::forget(tx, id);
         keys::forget(tx, id);
+        gpg::forget(tx, id);
         tx.table_mut::<Profiles>().remove(id);
     }
     Ok(())
