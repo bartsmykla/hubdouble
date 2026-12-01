@@ -1011,6 +1011,48 @@ async fn an_sso_org_refuses_a_token_without_sso_for_it() {
 }
 
 #[tokio::test]
+async fn a_removal_revokes_the_members_sso_for_the_organization() {
+    // Given acme-sso, which enforces SSO, with its owner alice and its member bob, both with SSO for it
+    let server = setup()
+        .entry(json!({"kind": "org_membership", "org": "acme-sso", "login": "bob"}))
+        .start()
+        .await;
+    for user in [fixture::ALICE_ID, fixture::BOB_ID] {
+        record_sso(&server, user);
+    }
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    let own = "user/memberships/orgs/acme-sso";
+    expect(bob.get(own).await, 200);
+
+    // When alice removes bob and invites him again
+    expect(
+        alice
+            .call(Method::DELETE, "orgs/acme-sso/members/bob")
+            .await,
+        204,
+    );
+    expect(
+        alice
+            .call_json(Method::PUT, "orgs/acme-sso/memberships/bob", &json!({}))
+            .await,
+        200,
+    );
+
+    // Then his token needs SSO for the organization again, as GitHub revokes it with the removal
+    let refused = bob.get(own).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert!(
+        refused.header("x-github-sso").starts_with("required; url="),
+        "{}",
+        refused.header("x-github-sso")
+    );
+    record_sso(&server, fixture::BOB_ID);
+    let invited = expect(bob.get(own).await, 200).json();
+    assert_eq!(invited["state"], "pending");
+}
+
+#[tokio::test]
 async fn a_user_without_a_membership_gets_no_sso_challenge_on_their_own_membership() {
     // Given acme-sso, which enforces SSO, and dave, who has no membership or invitation there and no SSO for it
     let server = setup()
@@ -1368,4 +1410,22 @@ async fn a_write_refuses_a_body_that_is_not_an_object_and_a_long_description() {
         "public"
     );
     assert_eq!(public_only["members_can_create_repositories"], true);
+
+    // And a value for the create setting in the same body is kept
+    let named = expect(
+        alice
+            .call_json(
+                Method::PATCH,
+                "orgs/acme",
+                &json!({
+                    "members_can_create_repositories": false,
+                    "members_can_create_private_repositories": true,
+                }),
+            )
+            .await,
+        200,
+    )
+    .json();
+    assert_eq!(named["members_can_create_repositories"], false);
+    assert_eq!(named["members_allowed_repository_creation_type"], "all");
 }
