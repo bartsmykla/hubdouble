@@ -506,8 +506,9 @@ fn link_errors(x: &Exchange<'_>, id: &str) -> Vec<String> {
                 !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             })
         };
+        let first = part.ends_with(r#"; rel="first""#);
         let path = match target.split_once("{?") {
-            Some((path, rest)) if rest.strip_suffix('}').is_some_and(variables) => path,
+            Some((path, rest)) if first && rest.strip_suffix('}').is_some_and(variables) => path,
             _ => target.split('?').next().unwrap_or(""),
         };
         let target = api_path(path);
@@ -1575,6 +1576,17 @@ mod tests {
             // Then it is not the request path
             assert!(answer.is_err(), "{broken}");
         }
+
+        // When the template is the next link, which a client could not follow
+        let mut headers = github_headers();
+        headers.insert(
+            "link",
+            http::HeaderValue::from_static(r#"<https://api.github.com/users{?since}>; rel="next""#),
+        );
+        let next = check(&exchange("GET", "/users", 200, &headers, b"[]"), &|_| true);
+
+        // Then it is refused
+        assert!(next.is_err());
     }
 
     #[test]
