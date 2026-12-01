@@ -45,8 +45,9 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), Box<dyn Error>> {
 
 fn missing(report: &str) -> BTreeSet<&str> {
     report
-        .split_once("\nmissing:\n")
-        .map_or("", |(_, list)| list)
+        .strip_prefix("missing:\n")
+        .or_else(|| report.split_once("\nmissing:\n").map(|(_, list)| list))
+        .unwrap_or_default()
         .lines()
         .filter_map(|line| line.strip_prefix("    "))
         .collect()
@@ -75,6 +76,31 @@ mod tests {
         let lost = lost(BASE, head);
 
         // Then only the dropped operation fails the ratchet, though the count stayed the same
+        assert_eq!(lost, ["emojis/get"]);
+    }
+
+    #[test]
+    fn a_report_that_starts_with_the_missing_list_is_read() {
+        // Given a base and a head that hold only the missing list
+        let base = "missing:\n  meta:\n    meta/get\n    meta/root\n";
+        let head = "missing:\n  emojis:\n    emojis/get\n  meta:\n    meta/root\n";
+
+        // When the two reports are compared
+        let lost = lost(base, head);
+
+        // Then the operation that only the head misses fails the ratchet
+        assert_eq!(lost, ["emojis/get"]);
+    }
+
+    #[test]
+    fn a_head_without_counts_is_compared_with_a_base_that_has_them() {
+        // Given a base with the count lines and a head that holds only the missing list
+        let head = "missing:\n  emojis:\n    emojis/get\n  meta:\n    meta/get\n    meta/root\n";
+
+        // When the two reports are compared
+        let lost = lost(BASE, head);
+
+        // Then the operation that went missing fails the ratchet
         assert_eq!(lost, ["emojis/get"]);
     }
 

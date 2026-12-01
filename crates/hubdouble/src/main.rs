@@ -225,9 +225,9 @@ mod tests {
 
     #[test]
     fn the_committed_coverage_report_is_current() {
-        // Given the report that `hubdouble coverage --missing` prints for this build
+        // Given the missing list that `hubdouble coverage --missing` prints for this build
         let rest = Registries::new(hubdouble_api::register_all).rest;
-        let report = table_report(&rest) + &missing_report(&rest);
+        let report = missing_report(&rest);
 
         // When it is compared with docs/coverage.txt, which CI's ratchet reads from both sides
         let committed = include_str!("../../../docs/coverage.txt");
