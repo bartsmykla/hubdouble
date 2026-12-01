@@ -100,7 +100,10 @@ async fn an_anonymous_rate_limit_reports_the_counters_of_the_answers() {
         json!({"limit": 10, "remaining": 9, "reset": now + MINUTE, "used": 1})
     );
     assert_eq!(resources["graphql"], counters(&graphql));
-    assert_eq!(resources["graphql"]["limit"], 0);
+    assert_eq!(
+        resources["graphql"],
+        json!({"limit": 0, "remaining": 0, "reset": now + HOUR, "used": 0})
+    );
     assert_eq!(
         resources["integration_manifest"],
         json!({"limit": 5000, "remaining": 5000, "reset": now + HOUR, "used": 0})
@@ -172,7 +175,10 @@ async fn a_signed_in_rate_limit_reports_the_higher_counters_of_the_answers() {
         json!({"limit": 30, "remaining": 29, "reset": now + MINUTE, "used": 1})
     );
     assert_eq!(resources["graphql"], counters(&graphql));
-    assert_eq!(resources["graphql"]["limit"], 5000);
+    assert_eq!(
+        resources["graphql"],
+        json!({"limit": 5000, "remaining": 4999, "reset": now + HOUR, "used": 1})
+    );
     assert_eq!(
         resources["code_search"],
         json!({"limit": 10, "remaining": 10, "reset": now + MINUTE, "used": 0})

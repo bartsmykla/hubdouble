@@ -56,6 +56,8 @@ async fn the_meta_information_has_the_signing_key_and_the_seeded_and_admin_set_f
             .unwrap()
             .starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----")
     );
+    let signing_key = server.server.services().git.web_flow_public_key().unwrap();
+    assert_eq!(keys[0], signing_key);
     assert_eq!(set.status, StatusCode::CREATED);
     assert_eq!(changed["verifiable_password_authentication"], true);
     assert_eq!(changed["hooks"], json!([]));
