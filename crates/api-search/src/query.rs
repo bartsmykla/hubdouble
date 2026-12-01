@@ -1251,6 +1251,7 @@ enum Parsed<'q> {
 enum Leaf<'q> {
     Node(Option<Node<'q>>),
     NoOperand,
+    NoWord,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1366,7 +1367,7 @@ struct Parser<'q> {
     scoped: bool,
     slots: Slots,
     text: (usize, usize),
-    empty_group: bool,
+    wordless: bool,
 }
 
 #[derive(Default)]
@@ -1543,7 +1544,7 @@ impl<'q> Parser<'q> {
             scoped: false,
             slots: Slots::default(),
             text: (0, 0),
-            empty_group: false,
+            wordless: false,
         }
     }
 
@@ -1551,7 +1552,7 @@ impl<'q> Parser<'q> {
         let toks = paired_within(std::mem::take(&mut self.toks), DEPTH);
         let clauses = self.clauses(&toks);
         self.emit(clauses);
-        if self.empty_group && self.q.every_term().is_empty() {
+        if self.wordless && self.q.every_term().is_empty() {
             self.q.groups.push(Node::Any(Vec::new()));
         }
         let mut q = self.q;
@@ -1606,8 +1607,7 @@ impl<'q> Parser<'q> {
                         }
                         continue;
                     }
-                    self.empty_group = true;
-                    Piece::EmptyGroup
+                    self.no_word()
                 }
                 Tok::Word(op @ ("AND" | "OR" | "NOT"), parens, _) => {
                     self.parens(parens);
@@ -1624,10 +1624,13 @@ impl<'q> Parser<'q> {
                 Tok::Word(word, parens, at) => match self.leaf(word, parens, at, not) {
                     Leaf::Node(node) => Piece::Clause(node, plain(word)),
                     Leaf::NoOperand => continue,
+                    Leaf::NoWord => self.no_word(),
                 },
-                Tok::Text(word, parens) => {
-                    Piece::Clause(self.text_term(word, parens, not), plain(word))
-                }
+                Tok::Text(word, parens) => match self.text_term(word, parens, not) {
+                    Leaf::Node(node) => Piece::Clause(node, plain(word)),
+                    Leaf::NoOperand => continue,
+                    Leaf::NoWord => self.no_word(),
+                },
             };
             if let Some(last) = opened.last_mut() {
                 *last = true;
@@ -1678,18 +1681,24 @@ impl<'q> Parser<'q> {
                 .and_then(|(key, value)| Query::qualifier(key, unquote(value), negated)),
             None => None,
         };
-        Leaf::Node(match parsed {
+        match parsed {
             Some(parsed) => {
                 self.parens(parens);
-                self.qualifier_node(parsed, negated)
+                Leaf::Node(self.qualifier_node(parsed, negated))
             }
             None => self.text_term(token, parens, not),
-        })
+        }
     }
 
-    fn text_term(&mut self, token: &str, parens: usize, not: bool) -> Option<Node<'q>> {
+    fn text_term(&mut self, token: &str, parens: usize, not: bool) -> Leaf<'q> {
         self.text.0 += token.chars().count() + parens;
         self.text.1 += 1;
+        if !token.chars().any(char::is_alphanumeric) {
+            if plain(token) {
+                return Leaf::NoWord;
+            }
+            self.wordless |= !unquote(token).is_empty();
+        }
         let node = term(token, not);
         if let Some(Node::Term {
             negated: false,
@@ -1698,7 +1707,12 @@ impl<'q> Parser<'q> {
         {
             self.q.lit.push((term.clone(), !plain(token)));
         }
-        node
+        Leaf::Node(node)
+    }
+
+    fn no_word(&mut self) -> Piece<'q> {
+        self.wordless = true;
+        Piece::EmptyGroup
     }
 
     fn parens(&mut self, parens: usize) {
@@ -1814,7 +1828,9 @@ fn negation(token: &str) -> (bool, &str) {
 
 fn term<'q>(token: &str, not: bool) -> Option<Node<'q>> {
     let term = unquote(token).to_owned();
-    (!term.is_empty()).then_some(Node::Term { negated: not, term })
+    term.chars()
+        .any(char::is_alphanumeric)
+        .then_some(Node::Term { negated: not, term })
 }
 
 impl<'q> Query<'q> {
@@ -1826,7 +1842,9 @@ impl<'q> Query<'q> {
     /// group inside a run does not end it, but an empty quoted text does. A word that starts
     /// with a parenthesis is text, also when it holds a qualifier. A scope, order or ignored
     /// qualifier is no operand, and an empty group or empty quoted text is one that drops
-    /// out. The search finds nothing when an operator lacks a word on a side, also for `NOT`
+    /// out. A word of only punctuation reads as an empty group, and quoted as an empty quoted
+    /// text that is no first word, but a text with no other word then finds nothing. The search
+    /// finds nothing when an operator lacks a word on a side, also for `NOT`
     /// before `NOT`, or when the first word that is no qualifier starts with an empty quoted
     /// text and another such word follows, as REST `search/issues` does.
     pub(crate) fn parse(text: &'q str) -> Query<'q> {

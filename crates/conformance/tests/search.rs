@@ -990,6 +990,8 @@ async fn words_without_an_operator_between_them_share_one_field_once_the_text_ho
         ("crashes+fails+OR+zzz", crashes),
         ("crashes+()+fails+NOT+zzz", &[]),
         ("crashes+%22%22+fails+NOT+zzz", crashes),
+        ("crashes+---+fails+NOT+zzz", &[]),
+        ("crashes+%22---%22+fails+NOT+zzz", crashes),
     ] {
         // When the words run through REST and GraphQL
         let rest = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
@@ -1008,7 +1010,9 @@ async fn words_without_an_operator_between_them_share_one_field_once_the_text_ho
         // readme created hello found 10, and readme created OR zzzzqqq found the 919 of
         // readme and zzzzqqq OR readme created the 3072 of created. An empty group inside a run
         // does not end it, but an empty quoted text does, as readme () created NOT zzzzqqq
-        // found 19 and readme "" created NOT zzzzqqq found 31
+        // found 19 and readme "" created NOT zzzzqqq found 31. A word of only punctuation
+        // reads as an empty group, and quoted as an empty quoted text, as
+        // readme --- created NOT zzzzqqq found 19 and readme "---" created NOT zzzzqqq 31
         assert_eq!(item_titles(&rest), expected, "{query}");
         assert_eq!(graphql, expected, "{query}");
     }
@@ -2171,6 +2175,56 @@ async fn rest_search_leaves_out_empty_groups_and_finds_nothing_for_only_empty_gr
         // readme, and must OR () OR readme, must OR () readme OR () and
         // must OR (readme OR ()) the 927 of must OR readme
         assert_eq!(found, expected, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_word_of_only_punctuation_drops_out_without_taking_an_operator_from_the_words() {
+    // Given the search records, and what parser and parser crashes find through REST and
+    // GraphQL in every repository that the actor can read, where a qualifier of GraphQL would
+    // join the operators
+    let server = server().await;
+    let both = async |text: &str| {
+        let query = text.replace(' ', "+").replace('"', "%22");
+        let found = rest_json(&server, &format!("q={query}")).await;
+        let rest: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        (rest, titles(&server, fixture::ALICE_TOKEN, text).await)
+    };
+    let parser = both("parser").await;
+    let crashes = both("parser crashes").await;
+    assert_ne!(parser.0.len(), 0);
+    assert_ne!(crashes, both("parser NOT crashes").await);
+    let public = both("repo:acme/public").await;
+    assert_ne!(public.0.len(), 0);
+    let none = (Vec::new(), Vec::new());
+    for (text, expected) in [
+        ("repo:acme/public ---", &none),
+        ("repo:acme/public \"---\"", &none),
+        ("repo:acme/public NOT \"---\"", &none),
+        ("repo:acme/public \"\"", &public),
+        ("parser ---", &parser),
+        ("--- parser", &parser),
+        ("parser OR ---", &parser),
+        ("--- OR parser", &parser),
+        ("parser NOT ---", &parser),
+        ("NOT --- parser", &parser),
+        ("parser \"---\"", &parser),
+        ("\"---\" parser", &parser),
+        ("\"---\" OR parser", &parser),
+        ("parser NOT --- crashes", &crashes),
+        ("parser NOT \"---\" crashes", &crashes),
+    ] {
+        // When the text is searched through REST and GraphQL
+        let found = both(text).await;
+
+        // Then the word of only punctuation drops out, and a NOT before it does not reach the
+        // next word, but a text left with no other word finds nothing, unlike an empty quoted
+        // text, as live octocat/Hello-World searches on 2026-12-01 show: must ---, --- must,
+        // must OR ---, --- OR must, must NOT ---, NOT --- must, must "---", "---" must and
+        // "---" OR must found the 20 of must, must NOT --- readme and must NOT "---" readme
+        // the 12 of must readme where must NOT readme found 8, ---, "---" and NOT "---" found
+        // nothing, and "" the 10916 of the repository
+        assert_eq!(&found, expected, "{text}");
     }
 }
 
