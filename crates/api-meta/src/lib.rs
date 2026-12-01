@@ -1,6 +1,7 @@
 use hubdouble_admin::Registrar;
 use hubdouble_model::Requirement;
 
+mod conduct;
 mod emojis;
 mod octocat;
 mod overview;
@@ -23,4 +24,10 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("meta/get-all-versions", public, root::versions);
     rest.handle("rate-limit/get", public, rate::get);
     rest.handle("emojis/get", public, emojis::get);
+    rest.handle(
+        "codes-of-conduct/get-all-codes-of-conduct",
+        public,
+        conduct::list,
+    );
+    rest.handle("codes-of-conduct/get-conduct-code", public, conduct::get);
 }

@@ -1,0 +1,26 @@
+The codes of conduct of hubdouble-api-meta
+(crates/api-meta/data/codes_of_conduct) are the unchanged bodies that
+GET https://api.github.com/codes_of_conduct/{key} answered on 2026-12-01.
+hubdouble serves them as data and does not adopt them.
+
+contributor_covenant.md
+    Contributor Covenant, version 2.0,
+    https://www.contributor-covenant.org/version/2/0/code_of_conduct.html
+    Copyright the Contributor Covenant authors. Licensed under the Creative
+    Commons Attribution 4.0 International license,
+    https://creativecommons.org/licenses/by/4.0/
+
+django.md
+    Django Code of Conduct, https://www.djangoproject.com/conduct/
+    Copyright the Django Software Foundation and individual contributors.
+    Licensed under the Creative Commons Attribution 3.0 Unported license,
+    https://creativecommons.org/licenses/by/3.0/
+    Original text courtesy of the Speak Up! project.
+
+citizen_code_of_conduct.md
+    Citizen Code of Conduct, revision 2.3, http://citizencodeofconduct.org/
+    Distributed by Stumptown Syndicate under the Creative Commons
+    Attribution-ShareAlike 3.0 Unported license,
+    http://creativecommons.org/licenses/by-sa/3.0/
+    Portions of text derived from the Django Code of Conduct and the Geek
+    Feminism Anti-Harassment Policy.
