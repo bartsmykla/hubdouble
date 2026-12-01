@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
 use http::HeaderName;
@@ -183,17 +183,26 @@ where
     let oldest = ctx.now().plus_seconds(-ActivityEvent::RETENTION_SECONDS);
     let tx = ctx.tx();
     let accounts = tx.table::<Accounts>();
-    let mut kept: Vec<(&ActivityEvent, &Account)> = newest_first
+    let mut streams: Vec<_> = newest_first
         .into_iter()
-        .flat_map(|events| {
-            events
-                .filter(|e| e.created_at >= oldest)
-                .take(EVENTS.results)
-        })
-        .map(|e| (e.as_ref(), accounts.author(e.actor_id).as_ref()))
+        .map(|events| events.filter(move |e| e.created_at >= oldest).peekable())
         .collect();
-    kept.sort_unstable_by_key(|(e, _)| std::cmp::Reverse(e.id));
-    kept.truncate(EVENTS.results);
+    let mut heads: BinaryHeap<(i64, usize)> = streams
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(at, events)| Some((events.peek()?.id, at)))
+        .collect();
+    let mut kept: Vec<(&ActivityEvent, &Account)> = Vec::new();
+    while kept.len() < EVENTS.results
+        && let Some((_, at)) = heads.pop()
+        && let Some(events) = streams.get_mut(at)
+        && let Some(e) = events.next()
+    {
+        kept.push((e.as_ref(), accounts.author(e.actor_id).as_ref()));
+        if let Some(next) = events.peek() {
+            heads.push((next.id, at));
+        }
+    }
     let shown_to = (ctx.actor(), ctx.urls());
     ctx.page_within_sized(&EVENTS, per_page, MOST_PER_PAGE, &kept, |e| {
         view(tx, shown_to, e)
@@ -255,12 +264,7 @@ pub(crate) fn network(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         authorize(tx, ctx.actor(), &REPO_METADATA, Target::Repo(repo))?;
     }
     let repos = tx.table::<Repos>();
-    let root = repos.root(repo.id);
-    let members: Vec<i64> = repos
-        .iter()
-        .filter(|r| repos.root(r.id) == root)
-        .map(|r| r.id)
-        .collect();
+    let members = repos.network_below(repos.root(repo.id));
     let rows = tx.table::<ActivityEvents>();
     let events = members
         .iter()

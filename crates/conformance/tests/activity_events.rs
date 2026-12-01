@@ -1039,6 +1039,55 @@ async fn a_new_event_drops_the_events_past_30_days_from_the_store() {
 }
 
 #[tokio::test]
+async fn a_network_feed_lists_the_events_of_all_its_repositories_newest_first() {
+    // Given bob's public fork of acme/public, and issues opened in turn in each of them
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(
+            json!({"kind": "repository", "id": 9001, "owner": "bob", "name": "public",
+                      "visibility": "public", "fork_of": "acme/public"}),
+        )
+        .start()
+        .await;
+    for n in 0..3 {
+        for (token, repo) in [
+            (fixture::ALICE_TOKEN, "acme/public"),
+            (fixture::BOB_TOKEN, "bob/public"),
+        ] {
+            let client = GoGithub::new(&server).with_token(token);
+            let title = format!("{repo} {n}");
+            ok(
+                &client
+                    .post(&format!("repos/{repo}/issues"), &json!({"title": title}))
+                    .await,
+                "issue",
+            );
+        }
+    }
+
+    // When the network feed is read
+    let network = feed(&GoGithub::new(&server), "networks/acme/public/events").await;
+
+    // Then it lists the issues of both repositories, the newest first
+    let titles: Vec<&str> = network
+        .iter()
+        .filter_map(|e| e["payload"]["issue"]["title"].as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "bob/public 2",
+            "acme/public 2",
+            "bob/public 1",
+            "acme/public 1",
+            "bob/public 0",
+            "acme/public 0"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_busy_repository_keeps_only_the_events_that_a_feed_can_still_list() {
     // Given one issue of carol in acme/public, then 700 issues of alice there
     let server = start().await;

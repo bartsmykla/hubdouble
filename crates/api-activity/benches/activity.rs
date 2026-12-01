@@ -7,47 +7,92 @@ use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
 use hubdouble_auth::Actor;
 use hubdouble_git::{GitBuilder, ReadJobs};
-use hubdouble_model::{Account, AccountKind, ApiError, ManualClock, Timestamp, node_id};
+use hubdouble_model::{
+    Account, AccountKind, ApiError, ManualClock, Repo, SquashMergeCommitMessage,
+    SquashMergeCommitTitle, Timestamp, Visibility, node_id,
+};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, Store, StoreBuilder};
+use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, Repos, Store, StoreBuilder};
 use serde_json::json;
 
-fn prepare(store: &Store, count: i64) -> Result<(), ApiError> {
-    let now = Timestamp::SEED;
+fn user(id: i64, login: &str) -> Account {
+    Account {
+        id,
+        node_id: node_id::entity(node_id::USER, id),
+        login: login.into(),
+        kind: AccountKind::User,
+        name: None,
+        email: None,
+        company: None,
+        blog: None,
+        location: None,
+        bio: None,
+        twitter_username: None,
+        description: None,
+        site_admin: false,
+        verified_email: true,
+        sso_enforced: false,
+        app_id: None,
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
+}
+
+fn repository(id: i64) -> Repo {
+    Repo {
+        id,
+        node_id: node_id::entity(node_id::REPOSITORY, id),
+        owner_id: 2,
+        name: format!("repo-{id}"),
+        description: None,
+        homepage: None,
+        language: None,
+        topics: Vec::new(),
+        visibility: Visibility::Public,
+        fork_of: None,
+        default_branch: "main".into(),
+        archived: false,
+        disabled: false,
+        is_template: false,
+        has_issues: true,
+        has_projects: false,
+        has_wiki: false,
+        has_discussions: false,
+        allow_merge_commit: true,
+        allow_squash_merge: true,
+        allow_rebase_merge: true,
+        squash_merge_commit_title: SquashMergeCommitTitle::CommitOrPrTitle,
+        squash_merge_commit_message: SquashMergeCommitMessage::CommitMessages,
+        allow_auto_merge: false,
+        delete_branch_on_merge: false,
+        collaborators: Vec::new(),
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+        pushed_at: None,
+    }
+}
+
+fn prepare(store: &Store, repos: i64, count: i64) -> Result<(), ApiError> {
     store.update(|tx| {
-        tx.table_mut::<Accounts>().insert(Account {
-            id: 1,
-            node_id: node_id::entity(node_id::USER, 1),
-            login: "octocat".into(),
-            kind: AccountKind::User,
-            name: None,
-            email: None,
-            company: None,
-            blog: None,
-            location: None,
-            bio: None,
-            twitter_username: None,
-            description: None,
-            site_admin: false,
-            verified_email: true,
-            sso_enforced: false,
-            app_id: None,
-            created_at: now,
-            updated_at: now,
-        })?;
+        tx.table_mut::<Accounts>().insert(user(1, "octocat"))?;
+        tx.table_mut::<Accounts>().insert(user(2, "hubot"))?;
+        for repo in 0..repos {
+            tx.table_mut::<Repos>().insert(repository(1_000 + repo))?;
+        }
         let mut events = tx.table_mut::<ActivityEvents>();
         for id in 0..count {
+            let repo_id = 1_000 + id % repos;
             events.insert(ActivityEvent {
                 id: 100 + id,
                 kind: "IssuesEvent",
                 actor_id: 1,
-                repo_id: 2,
-                repo_name: "octocat/hello".into(),
+                repo_id,
+                repo_name: format!("hubot/repo-{repo_id}"),
                 org_id: None,
                 payload: json!({"action": "opened", "issue": {"number": id}}),
                 public: id % 4 != 0,
-                created_at: now,
+                created_at: Timestamp::SEED,
             })?;
         }
         Ok(())
@@ -55,11 +100,13 @@ fn prepare(store: &Store, count: i64) -> Result<(), ApiError> {
 }
 
 fn bench(c: &mut Criterion) {
-    feeds(c, 1_000);
-    feeds(c, 100_000);
+    let own = ["/events", "/users/octocat/events/public"];
+    feeds(c, 1, 1_000, &own);
+    feeds(c, 1, 100_000, &own);
+    feeds(c, 1_000, 100_000, &["/users/hubot/received_events/public"]);
 }
 
-fn feeds(c: &mut Criterion, count: i64) {
+fn feeds(c: &mut Criterion, repos: i64, count: i64, paths: &[&str]) {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
     let mut rest = Registry::new();
@@ -74,7 +121,7 @@ fn feeds(c: &mut Criterion, count: i64) {
     git.clock(clock.clone());
     let git = git.build();
     let store = builder.build();
-    prepare(&store, count).unwrap_or_else(|e| panic!("{e}"));
+    prepare(&store, repos, count).unwrap_or_else(|e| panic!("{e}"));
     let headers = HeaderMap::new();
     let body = Bytes::new();
     let query = Query::parse("per_page=100");
@@ -83,7 +130,7 @@ fn feeds(c: &mut Criterion, count: i64) {
         .unwrap_or_else(|e| panic!("{e}"));
     let actor = Actor::Anonymous;
 
-    for path in ["/events", "/users/octocat/events/public"] {
+    for &path in paths {
         let route = rest
             .route(&Method::GET, path)
             .unwrap_or_else(|| panic!("{path}"));
