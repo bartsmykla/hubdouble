@@ -41,10 +41,10 @@ fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Resu
         .cloned()
         .collect();
     let gone = |id: i64| doomed.iter().any(|fork| fork.id == id);
-    let adopted: Vec<Repo> = tx
-        .table::<Repos>()
+    let adopted: Vec<Repo> = doomed
         .iter()
-        .filter(|r| r.owner_id != user.id && r.fork_of.is_some_and(gone))
+        .flat_map(|fork| tx.table::<Repos>().forks(fork.id))
+        .filter(|r| r.owner_id != user.id)
         .map(|r| {
             let repos = tx.table::<Repos>();
             let parent = std::iter::successors(r.fork_of, |id| repos.get(*id)?.fork_of)
@@ -122,8 +122,8 @@ pub fn remove(
         events::organization(tx, source, "member_removed", &membership, user);
         let teams: Vec<_> = tx
             .table::<Teams>()
-            .children(org.id)
-            .filter(|t| t.members.iter().any(|m| m.user_id == user.id))
+            .teams_of(user.id)
+            .filter(|t| t.org_id == org.id)
             .cloned()
             .collect();
         for team in teams {
@@ -131,8 +131,7 @@ pub fn remove(
         }
         let repos: Vec<_> = tx
             .table::<Repos>()
-            .iter()
-            .filter(|r| r.collaborators.iter().any(|c| c.user_id == user.id))
+            .collaborating(user.id)
             .filter(|r| {
                 r.owner_id == org.id
                     || r.is_private() && !owned_by_organization(tx, r) && forked_from(tx, r, org.id)
