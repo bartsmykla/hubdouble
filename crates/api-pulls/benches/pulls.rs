@@ -593,6 +593,26 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    let crossing = masks
+        .lines()
+        .fold(String::new(), |text, line| text + "/p**/" + line + "\n");
+    let files: Vec<String> = (1..=2000).map(|n| format!("p{n}/{dir}")).collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_2000_files_that_65536_rules_across_directories_match",
+        &crossing,
+        &files,
+        1,
+    );
+    let long = format!("/{}a @owner\n", "a/".repeat(999_999));
+    let files: Vec<String> = (1..=10).map(|n| format!("a/f{n}.txt")).collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_10_files_with_a_rule_of_1000000_segments",
+        &long,
+        &files,
+        1,
+    );
     codeowners_change_beside_closed_pulls(c);
 }
 
