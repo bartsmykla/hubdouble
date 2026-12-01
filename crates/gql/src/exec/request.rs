@@ -10,7 +10,7 @@ use hubdouble_store::Store;
 use serde_json::{Map, Value};
 
 use super::{Exec, QUERY};
-use crate::contract::{Ctx, ErrorType, Obj, Registry, Request, Response, ResponseError};
+use crate::contract::{Ctx, ErrorType, Memo, Obj, Registry, Request, Response, ResponseError};
 use crate::data::Data;
 use crate::request_errors::locations;
 
@@ -63,6 +63,7 @@ pub(crate) fn execute(
         failed_internally: false,
     };
     let read_jobs = ReadJobs::default();
+    let memo = Memo::default();
     let data = match op.operation_type {
         OperationType::Query => store.view(|tx| {
             let cx = Ctx {
@@ -73,6 +74,7 @@ pub(crate) fn execute(
                 clock: request.clock,
                 urls: request.urls,
                 registry,
+                memo: Some(&memo),
             };
             let root = Obj {
                 type_name: QUERY,

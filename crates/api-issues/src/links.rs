@@ -18,8 +18,8 @@ use crate::events::{self, What};
 use crate::issues::apply_state;
 use crate::shared::emit_issue;
 
+pub(crate) use targets::{ClosedIssues, keyword_candidates, pull_closing_issues};
 pub use targets::{closing_issues, closing_pull_candidates};
-pub(crate) use targets::{keyword_candidates, pull_closing_issues};
 
 pub(crate) fn closing_references<'t>(
     text: &'t str,

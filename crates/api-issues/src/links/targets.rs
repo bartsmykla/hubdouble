@@ -20,6 +20,31 @@ impl ClosingIssue<'_> {
     }
 }
 
+/// The issues that a pull request closes, by ID, as a query keeps them for each issue it reads.
+pub(crate) struct ClosedIssues(Vec<(i64, bool, bool)>);
+
+impl ClosedIssues {
+    pub(crate) fn of(tx: &Tx, pull: &Issue) -> Self {
+        let closed = tx.table::<Repos>().get(pull.repo_id).map(|repo| {
+            pull_closing_issues(tx, pull, repo)
+                .map(|link| (link.issue.id, link.keyword, link.manual))
+                .collect()
+        });
+        Self(closed.unwrap_or_default())
+    }
+
+    pub(crate) fn closes(
+        &self,
+        issue: i64,
+        user_linked_only: bool,
+        exclude_user_linked: bool,
+    ) -> bool {
+        self.0.iter().any(|&(id, keyword, manual)| {
+            id == issue && (!user_linked_only && keyword || !exclude_user_linked && manual)
+        })
+    }
+}
+
 type ClosingIssues<'a> = IntoValues<i64, ClosingIssue<'a>>;
 
 pub(crate) fn pull_closing_issues<'a>(tx: &'a Tx, pull: &Issue, repo: &Repo) -> ClosingIssues<'a> {

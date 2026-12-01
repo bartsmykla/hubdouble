@@ -1,6 +1,6 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hubdouble_auth::{Actor, Target as AuthTarget};
 use hubdouble_git::{Git, ReadJobs};
@@ -203,9 +203,36 @@ pub struct Ctx<'a> {
     pub clock: &'a dyn Clock,
     pub urls: &'a Urls,
     pub registry: &'a Registry,
+    /// The query's own [`Memo`]. A mutation's view has none, so each of its reads sees the
+    /// mutation's writes.
+    pub memo: Option<&'a Memo>,
+}
+
+/// Values that one query works out once for every resolver that asks, by their type and an ID,
+/// so that the objects of a document share what one of them read.
+#[derive(Default)]
+pub struct Memo {
+    values: Mutex<HashMap<(TypeId, i64), Arc<dyn Any + Send + Sync>>>,
 }
 
 impl Ctx<'_> {
+    /// The value of type `T` for `id`: what `make` gave on the query's first ask, or, in a
+    /// mutation, what it gives now.
+    pub fn memoized<T: Any + Send + Sync>(&self, id: i64, make: impl FnOnce() -> T) -> Arc<T> {
+        let Some(memo) = self.memo else {
+            return Arc::new(make());
+        };
+        let key = (TypeId::of::<T>(), id);
+        let values = || memo.values.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = values().get(&key).cloned();
+        if let Some(value) = known.and_then(|value| value.downcast::<T>().ok()) {
+            return value;
+        }
+        let value = Arc::new(make());
+        values().insert(key, value.clone());
+        value
+    }
+
     /// The repository, org or node behind `t`, after the actor's grant check.
     /// A node ID resolves through the loader [`Registry::node`] registered for its prefix; a
     /// legacy ID through the loader of its type name.
@@ -243,6 +270,7 @@ impl MutCtx<'_> {
             clock: self.clock,
             urls: self.urls,
             registry: self.registry,
+            memo: None,
         }
     }
 

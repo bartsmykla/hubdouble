@@ -10,7 +10,7 @@ use hubdouble_model::{
 use hubdouble_store::{Accounts, IssueComments, Issues, Repos};
 use serde::{Deserialize, Serialize};
 
-use crate::links::{IssueLinks, keyword_candidates, pull_closing_issues};
+use crate::links::{ClosedIssues, IssueLinks, keyword_candidates, pull_closing_issues};
 use crate::shared::{ISSUES_READ, READ};
 
 const PULLS_READ: Requirement = Requirement {
@@ -132,13 +132,9 @@ fn closed_by(ctx: &Ctx<'_>, obj: &Obj, args: &Args) -> Result<Resolved, GqlError
     pulls.retain(|p| include_closed || p.state == IssueState::Open);
     pulls.sort_by_key(|p| p.id);
     pulls.dedup_by_key(|p| p.id);
-    let repos = ctx.tx.table::<Repos>();
     pulls.retain(|pull| {
-        repos.get(pull.repo_id).is_some_and(|source| {
-            pull_closing_issues(ctx.tx, pull, source).any(|link| {
-                link.issue.id == issue.id && link.matches(user_linked_only, exclude_user_linked)
-            })
-        })
+        ctx.memoized(pull.id, || ClosedIssues::of(ctx.tx, pull))
+            .closes(issue.id, user_linked_only, exclude_user_linked)
     });
     connection(
         "PullRequestConnection",

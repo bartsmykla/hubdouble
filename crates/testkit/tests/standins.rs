@@ -103,6 +103,7 @@ async fn issue_and_pull_request_resolve_only_their_own_kind_of_number() {
                 clock: &*services.clock,
                 urls: &urls,
                 registry: &registry,
+                memo: None,
             };
             let parent = Obj {
                 type_name: "Repository",
