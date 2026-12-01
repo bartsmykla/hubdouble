@@ -9,6 +9,7 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::followers::listed;
+use crate::gpg;
 use crate::ssh;
 use crate::users::me;
 
@@ -245,7 +246,11 @@ fn held(tx: &Tx, user_id: i64, used_for: Use) -> Vec<&Arc<SshKey>> {
 }
 
 fn of_user(ctx: &mut Ctx<'_>, used_for: Use) -> Result<Reply, ApiError> {
-    let id = listed(ctx.tx(), ctx.param("username")?)?;
+    let login = ctx.param("username")?;
+    if gpg::is_web_flow(ctx.tx(), login) {
+        return ctx.page(&[] as &[&Arc<SshKey>], |k| render_public(k));
+    }
+    let id = listed(ctx.tx(), login)?;
     ctx.page(&held(ctx.tx(), id, used_for), |k| render_public(k))
 }
 
@@ -330,7 +335,7 @@ pub(crate) fn add(
             used_for,
             title: added
                 .title
-                .filter(|t| !t.trim().is_empty())
+                .filter(|t| update || !t.trim().is_empty())
                 .or(parsed.comment)
                 .unwrap_or_default(),
             key: parsed.key,

@@ -638,6 +638,22 @@ async fn the_web_flow_user_lists_the_key_that_signs_the_commits_of_the_server() 
     );
     assert_eq!(key["key_id"].as_str().map(str::len), Some(16));
 
+    // And web-flow has no SSH keys, as live `users/web-flow/keys` and `ssh_signing_keys` are
+    // empty (2026-12-01)
+    for list in ["keys", "ssh_signing_keys"] {
+        let answer = anonymous.get(&format!("users/web-flow/{list}")).await;
+        assert_eq!(body(&answer, 200, list), json!([]), "{list}");
+    }
+
+    // When alice uploads that key as her own
+    let taken = with(&server, ALICE_ADMIN)
+        .post(KEYS, &json!({"armored_public_key": raw}))
+        .await;
+
+    // Then it is a key that the server already holds
+    assert_eq!(taken.status.as_u16(), 422);
+    assert_eq!(taken.json()["errors"][0]["field"], "key_id");
+
     // When an account takes the login
     let created = server
         .admin(Method::POST, "user", Some(&json!({"login": "web-flow"})))

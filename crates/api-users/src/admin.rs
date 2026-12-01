@@ -122,6 +122,7 @@ fn gpg_key_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(), ApiEr
     let added = gpg::Added {
         name: s.name,
         armored_public_key: s.armored_public_key,
+        web_flow: ctx.git.web_flow_public_key().ok(),
     };
     gpg::add(&mut ctx.tx, user, added, true, now)?;
     Ok(())

@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
 use hubdouble_model::{Account, ApiError, FieldError, Grant, Requirement, Scope, Timestamp};
 use hubdouble_rest::{Ctx, Registry, Reply};
-use hubdouble_store::{Accounts, Entity, Rows, TxMut};
+use hubdouble_store::{Accounts, Entity, Rows, Tx, TxMut};
 use pgp::armor::Dearmor;
 use pgp::composed::{Deserializable, SignedPublicKey};
 use pgp::packet::{Signature, SignatureType, SubpacketData};
@@ -410,10 +410,14 @@ fn web_flow(ctx: &Ctx<'_>) -> Result<Reply, ApiError> {
     ctx.page(&keys, |key| render(&verified, key, false))
 }
 
+/// Whether a login names the `web-flow` user that hubdouble answers without a stored account.
+pub(crate) fn is_web_flow(tx: &Tx, login: &str) -> bool {
+    login.eq_ignore_ascii_case(WEB_FLOW) && tx.table::<Accounts>().by_login(login).is_none()
+}
+
 fn of_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let login = ctx.param("username")?;
-    let stored = ctx.tx().table::<Accounts>().by_login(login).is_some();
-    if !stored && login.eq_ignore_ascii_case(WEB_FLOW) {
+    if is_web_flow(ctx.tx(), login) {
         return web_flow(ctx);
     }
     let id = listed(ctx.tx(), login)?;
@@ -443,6 +447,8 @@ fn refused(errors: &[(Option<&str>, &str)]) -> ApiError {
 pub(crate) struct Added {
     pub(crate) name: Option<String>,
     pub(crate) armored_public_key: String,
+    /// The armored key that signs the commits of the server, which no account may hold.
+    pub(crate) web_flow: Option<String>,
 }
 
 /// Stores a GPG key for a user. A key that the same user already holds is returned as it is
@@ -457,6 +463,25 @@ pub(crate) fn add(
     let Some(read) = read(&added.armored_public_key) else {
         return Err(refused(&[(None, "We got an error doing that.")]));
     };
+    let duplicate = || {
+        refused(&[
+            (Some("key_id"), "key_id already exists"),
+            (Some("public_key"), "public_key already exists"),
+        ])
+    };
+    let signs_for_the_server =
+        added
+            .web_flow
+            .as_deref()
+            .and_then(self::read)
+            .is_some_and(|server| {
+                std::iter::once(&read.primary)
+                    .chain(&read.subkeys)
+                    .any(|m| m.key_id == server.primary.key_id)
+            });
+    if signs_for_the_server {
+        return Err(duplicate());
+    }
     let table = tx.table::<GpgKeys>();
     let mut holders = std::iter::once(&read.primary)
         .chain(&read.subkeys)
@@ -467,10 +492,7 @@ pub(crate) fn add(
             && existing.primary.key_id == read.primary.key_id
             && holders.all(|holder| holder.primary.id == existing.primary.id);
         if !(update && same) {
-            return Err(refused(&[
-                (Some("key_id"), "key_id already exists"),
-                (Some("public_key"), "public_key already exists"),
-            ]));
+            return Err(duplicate());
         }
         let row = GpgKey {
             name: added.name.or_else(|| existing.name.clone()),
@@ -509,6 +531,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let added = Added {
         armored_public_key: required(&body, "armored_public_key")?,
         name: text(&body, "name")?,
+        web_flow: ctx.git().web_flow_public_key().ok(),
     };
     let now = ctx.now();
     let row = add(ctx.tx_mut()?, user.id, added, false, now)?;
