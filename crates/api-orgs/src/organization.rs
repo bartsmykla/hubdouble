@@ -412,10 +412,12 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             (false, false) => "none",
         };
         changed.insert(ALLOWED, Value::String(allowed.to_owned()));
-        changed.insert(
-            "members_can_create_repositories",
-            Value::Bool(allowed != "none"),
-        );
+        if !body.contains_key("members_can_create_repositories") {
+            changed.insert(
+                "members_can_create_repositories",
+                Value::Bool(allowed != "none"),
+            );
+        }
     }
     updated.updated_at = ctx.now();
     let shown = view(ctx, &org);

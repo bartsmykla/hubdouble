@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use hubdouble_auth::{SsoSessions, has_sso};
 use hubdouble_model::{
     Account, AccountKind, ApiError, Membership, MembershipState, OrgRole, Repo, Timestamp,
 };
@@ -145,6 +146,10 @@ pub fn remove(
             events::collaborator(tx, source, repo.id, user, old, None);
         }
         delete_private_forks(tx, user, org.id)?;
+        if tx.try_table::<SsoSessions>().is_some() && has_sso(tx, user.id, org.id) {
+            tx.table_mut::<SsoSessions>()
+                .remove_where(|s| s.user_id == user.id && s.org_id == org.id);
+        }
     }
     Ok(())
 }
