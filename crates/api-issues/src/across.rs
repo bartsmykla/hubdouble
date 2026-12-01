@@ -3,8 +3,8 @@ use std::sync::Arc;
 use hubdouble_api_pulls::{StateEvents, StateKind};
 use hubdouble_auth::{Actor, Target, authorize, repo_role};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Issue, IssueState, MembershipState, Repo, Requirement, Scope,
-    Timestamp,
+    Account, AccountKind, ApiError, Issue, IssueState, MembershipState, Repo, RepoRole,
+    Requirement, Scope, Timestamp,
 };
 use hubdouble_render as r;
 use hubdouble_rest::{Ctx, Reply};
@@ -180,13 +180,24 @@ fn listed(
     let accounts = tx.table::<Accounts>();
     ctx.page(&rows, |(_, repo, issue)| {
         let mut repository = r::Repository::new(urls, repo, accounts.author(repo.owner_id));
+        let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
         let open = tx
             .table::<Issues>()
             .in_repo(repo.id)
             .filter(|i| i.state == IssueState::Open)
             .count();
-        repository.open_issues_count = i64::try_from(open).unwrap_or(i64::MAX);
-        repository.open_issues = repository.open_issues_count;
+        let forks = tx
+            .table::<Repos>()
+            .iter()
+            .filter(|f| f.fork_of == Some(repo.id))
+            .count();
+        repository.open_issues_count = count(open);
+        repository.open_issues = count(open);
+        repository.forks_count = count(forks);
+        repository.forks = count(forks);
+        repository.permissions = Some(r::RepoPermissions::of(
+            repo_role(tx, user.id, repo).unwrap_or(RepoRole::Read),
+        ));
         Listed {
             issue: issue_view(tx, urls, repo, &full_name(tx, repo), issue),
             repository,
@@ -205,17 +216,12 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .iter()
         .filter(|repo| {
             let owns = repo.owner_id == user.id;
-            let in_org = is_org(tx, repo.owner_id);
-            if !owns && repo_role(tx, user.id, repo).is_none() {
+            let Some(role) = repo_role(tx, user.id, repo) else {
                 return false;
-            }
-            if owns {
-                kept(owned)
-            } else if in_org {
-                kept(orgs)
-            } else {
-                kept(collab)
-            }
+            };
+            (kept(owned) || role < RepoRole::Admin)
+                && (kept(orgs) || !is_org(tx, repo.owner_id))
+                && (kept(collab) || owns)
         })
         .filter(|repo| readable(tx, actor, repo))
         .cloned()
