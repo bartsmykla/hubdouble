@@ -307,6 +307,17 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    let own: String = (1..=20000).fold("* @owner\n".to_owned(), |text, n| {
+        text + &format!("/f{n}.txt @owner\n")
+    });
+    let files: Vec<String> = (1..=20000).map(|n| format!("f{n}.txt")).collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_20000_files_that_each_have_their_own_rule",
+        &own,
+        &files,
+        1,
+    );
 }
 
 fn codeowners_change_push(

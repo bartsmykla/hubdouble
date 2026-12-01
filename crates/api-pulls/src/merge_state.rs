@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher as _;
 use std::ops::Range;
 use std::sync::Arc;
@@ -498,6 +498,7 @@ fn owners(
     }
     let rules = memo.rules(tx, git, repo, blob)?;
     let mut covering: Vec<Vec<usize>> = Vec::new();
+    let mut seen: HashSet<Vec<usize>> = HashSet::new();
     let mut used: Vec<usize> = Vec::new();
     for path in &paths {
         let found = rules.covering(path);
@@ -506,7 +507,7 @@ fn owners(
             .filter_map(|&i| rules.all.get(i))
             .map(|rule| rule.number)
             .collect();
-        if !lines.is_empty() && !covering.contains(&lines) {
+        if !lines.is_empty() && seen.insert(lines.clone()) {
             covering.push(lines);
             used.extend(found);
         }
