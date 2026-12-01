@@ -8,8 +8,8 @@ use hubdouble_auth::{
     Actor, can_see, installation_covers, installation_selects, repo_role, require_sso,
 };
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Grant, IssueState, MembershipState, QueryTime, Repo, RepoRole,
-    Requirement, Scope, Timestamp, TokenKind,
+    Account, AccountKind, ApiError, Grant, IssueState, MembershipState, Repo, RepoRole,
+    Requirement, Scope, TokenKind,
 };
 use hubdouble_render::{RepoPermissions, Repository, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Reply};
@@ -341,9 +341,10 @@ fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter(|r| !r.is_private())
         .filter(|r| {
             let owned = r.owner_id == account.id;
+            let collaborates = r.collaborators.iter().any(|c| c.user_id == account.id);
             match kind {
-                "all" => owned || repo_role(tx, account.id, r).is_some(),
-                "member" => !owned && repo_role(tx, account.id, r).is_some(),
+                "all" => owned || collaborates,
+                "member" => !owned && collaborates,
                 _ => owned,
             }
         })
@@ -440,16 +441,6 @@ fn affiliated(tx: &Tx, user: &Account, r: &Repo, affiliation: &str) -> bool {
     }
 }
 
-struct Unreadable;
-
-fn time(ctx: &Ctx<'_>, name: &str) -> Result<Option<QueryTime>, Unreadable> {
-    ctx.query()
-        .get(name)
-        .filter(|s| !s.is_empty())
-        .map(|s| Timestamp::parse_query(s, ctx.now()).map_err(|_| Unreadable))
-        .transpose()
-}
-
 fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let actor = ctx.actor();
@@ -468,10 +459,6 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let affiliations = query
         .get("affiliation")
         .unwrap_or("owner,collaborator,organization_member");
-    let (Ok(before), Ok(since)) = (time(ctx, "before"), time(ctx, "since")) else {
-        return Reply::json(&[(); 0]);
-    };
-    let since = since.filter(|_| before.is_none());
     let mut blocked: Vec<i64> = Vec::new();
     let mut repos: Vec<&Arc<Repo>> = tx
         .table::<Repos>()
@@ -493,8 +480,6 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
                 .split(',')
                 .any(|a| affiliated(tx, user, r, a.trim())),
         })
-        .filter(|r| since.is_none_or(|t| t.admits(r.updated_at)))
-        .filter(|r| before.is_none_or(|t| r.updated_at <= t.at))
         .filter(|r| {
             let allowed = require_sso(tx, actor, r).is_ok();
             if !allowed && !blocked.contains(&r.owner_id) {

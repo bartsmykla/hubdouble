@@ -320,9 +320,9 @@ async fn a_users_repositories_list_only_the_public_ones_by_full_name() {
     );
     assert_eq!(
         names(&all, "full_name"),
-        ["bob/shared", "alice/notes", "alice/Atlas", "acme/public"]
+        ["bob/shared", "alice/notes", "alice/Atlas"]
     );
-    assert_eq!(names(&member, "full_name"), ["acme/public", "bob/shared"]);
+    assert_eq!(names(&member, "full_name"), ["bob/shared"]);
     assert_eq!(names(&page, "full_name"), ["alice/notes"]);
     assert!(
         page.header("link")
@@ -476,38 +476,24 @@ async fn a_member_who_is_also_a_collaborator_matches_both_affiliations() {
 }
 
 #[tokio::test]
-async fn the_authenticated_users_repositories_filter_by_update_time() {
+async fn the_authenticated_users_repositories_ignore_since_and_before() {
     // Given repositories last updated at the seed time, 2026-01-01
     let server = start(vec![notes()]).await;
     let client = alice(&server);
 
-    // When
-    let since_before = client.get("user/repos?since=2025-12-31T00:00:00Z").await;
-    let since_after = client.get("user/repos?since=2027-01-01T00:00:00Z").await;
-    let before_after = client.get("user/repos?before=2027-01-01T00:00:00Z").await;
-    let before_before = client.get("user/repos?before=2025-12-31T00:00:00Z").await;
-    let at_both = client
-        .get("user/repos?since=2026-01-01T00:00:00Z&before=2026-01-01T00:00:00Z")
-        .await;
-    let since_later_in_the_second = client
-        .get("user/repos?since=2026-01-01T00:00:00.500Z")
-        .await;
-    let before_wins = client
-        .get("user/repos?since=2099-01-01T00:00:00Z&before=2027-01-01T00:00:00Z")
+    // When the list is asked for times that hold no repository, and for an unreadable time
+    let since = client.get("user/repos?since=2099-01-01T00:00:00Z").await;
+    let before = client.get("user/repos?before=2000-01-01T00:00:00Z").await;
+    let both = client
+        .get("user/repos?since=2026-06-01T00:00:00Z&before=2000-01-01T00:00:00Z&sort=updated&direction=desc")
         .await;
     let unreadable = client.get("user/repos?since=not-a-time").await;
 
-    // Then since keeps the repositories updated at or after it, and before those updated at or
-    // before it
-    assert_eq!(names(&since_before, "full_name").len(), 3);
-    assert_eq!(since_after.json(), json!([]));
-    assert_eq!(names(&before_after, "full_name").len(), 3);
-    assert_eq!(before_before.json(), json!([]));
-    assert_eq!(names(&at_both, "full_name").len(), 3);
-    assert_eq!(since_later_in_the_second.json(), json!([]));
-    assert_eq!(names(&before_wins, "full_name").len(), 3);
-    assert_eq!(unreadable.status, StatusCode::OK);
-    assert_eq!(unreadable.json(), json!([]));
+    // Then every request lists every repository, as live GitHub does
+    for answer in [&since, &before, &both, &unreadable] {
+        assert_eq!(answer.status, StatusCode::OK);
+        assert_eq!(names(answer, "full_name").len(), 3);
+    }
 }
 
 #[tokio::test]
