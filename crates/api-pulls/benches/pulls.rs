@@ -318,6 +318,15 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    let same = "* @owner\n".repeat(2000);
+    let files: Vec<String> = (1..=2000).map(|n| format!("f{n}.txt")).collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_2000_files_under_2000_rules_of_one_pattern",
+        &same,
+        &files,
+        1,
+    );
 }
 
 fn codeowners_change_push(

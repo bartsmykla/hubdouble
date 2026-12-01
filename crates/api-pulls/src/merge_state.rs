@@ -149,6 +149,7 @@ struct Rule {
     raw: Range<usize>,
     pattern: Range<usize>,
     next: Option<usize>,
+    twin: Option<usize>,
 }
 
 const ROOT: u8 = 0;
@@ -169,12 +170,28 @@ struct Rules {
 impl Rules {
     fn of(text: String) -> Self {
         let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
-        let mut all = Vec::with_capacity(lines);
+        let mut all: Vec<Rule> = Vec::with_capacity(lines);
         let mut first: HashMap<u64, usize, FixedState> =
             HashMap::with_capacity_and_hasher(lines, FixedState::default());
         let (mut ends, mut holds, mut any, mut wild) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut last_of: HashMap<&str, usize, FixedState> =
+            HashMap::with_capacity_and_hasher(lines, FixedState::default());
         for (i, (number, raw, pattern, reach)) in codeowners::spans(&text).enumerate() {
+            let same = text.get(pattern.clone()).unwrap_or_default();
+            if let Some(last) = last_of.insert(same, i) {
+                if let Some(rule) = all.get_mut(last) {
+                    rule.twin = Some(i);
+                }
+                all.push(Rule {
+                    number,
+                    raw,
+                    pattern,
+                    next: None,
+                    twin: None,
+                });
+                continue;
+            }
             let next = match reach {
                 Reach::Root(prefix) => first.insert(key_of(ROOT, prefix.as_bytes()), i),
                 Reach::Name(name) => first.insert(key_of(NAME, name.as_bytes()), i),
@@ -192,6 +209,7 @@ impl Rules {
                 raw,
                 pattern,
                 next,
+                twin: None,
             });
         }
         let mut counts: HashMap<u64, u32, FixedState> = HashMap::with_hasher(FixedState::default());
@@ -241,6 +259,19 @@ impl Rules {
 
     fn raw(&self, rule: &Rule) -> &str {
         self.text.get(rule.raw.clone()).unwrap_or_default()
+    }
+
+    fn with_twins(&self, covering: &[usize]) -> Vec<usize> {
+        let mut out = Vec::new();
+        for &first in covering {
+            let mut at = Some(first);
+            while let Some(i) = at {
+                out.push(i);
+                at = self.all.get(i).and_then(|rule| rule.twin);
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     fn covering(&self, path: &str) -> Vec<usize> {
@@ -498,19 +529,22 @@ fn owners(
     }
     let rules = memo.rules(tx, git, repo, blob)?;
     let mut covering: Vec<Vec<usize>> = Vec::new();
-    let mut seen: HashSet<Vec<usize>> = HashSet::new();
+    let mut seen: HashSet<Vec<usize>, FixedState> = HashSet::default();
     let mut used: Vec<usize> = Vec::new();
     for path in &paths {
         let found = rules.covering(path);
-        let lines: Vec<usize> = found
-            .iter()
-            .filter_map(|&i| rules.all.get(i))
-            .map(|rule| rule.number)
-            .collect();
-        if !lines.is_empty() && seen.insert(lines.clone()) {
-            covering.push(lines);
-            used.extend(found);
+        if found.is_empty() || seen.contains(&found) {
+            continue;
         }
+        let all = rules.with_twins(&found);
+        covering.push(
+            all.iter()
+                .filter_map(|&i| rules.all.get(i))
+                .map(|rule| rule.number)
+                .collect(),
+        );
+        used.extend(all);
+        seen.insert(found);
     }
     used.sort_unstable();
     used.dedup();
@@ -574,7 +608,8 @@ mod tests {
         // directory, names of more than one byte and literal parts longer than the fragment
         // that the index keys them by, one of them cut inside a character, and wildcard rules
         // that share the end of their text or a literal segment, also after a `**/` that joins
-        // its segment to the text before it, alone or followed by more `**/`
+        // its segment to the text before it, alone or followed by more `**/`, and patterns
+        // that repeat
         let patterns = [
             "**/pay-service/",
             "**/bill-service/",
@@ -606,6 +641,12 @@ mod tests {
             "a*b",
             "**/area-1/",
             "/",
+            "*",
+            "*.js",
+            "**/docs/*",
+            "*test*",
+            "src/apps/",
+            "*",
         ];
         let text = patterns
             .iter()
@@ -653,7 +694,7 @@ mod tests {
         ];
         for path in paths {
             // When the index finds the rules of a path
-            let found = rules.covering(path);
+            let found = rules.with_twins(&rules.covering(path));
 
             // Then they are the rules whose pattern covers it
             let covered: Vec<usize> = (0..patterns.len())
