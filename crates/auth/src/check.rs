@@ -369,12 +369,8 @@ fn user_to_server<'t>(
 
 fn account_permissions(tx: &Tx, app_id: i64, req: &Requirement) -> Result<(), ApiError> {
     let held = |app: &App, permission: &str| {
-        let schema_name = match permission {
-            "emails" => "email_addresses",
-            other => other,
-        };
         let level = |name| app.permissions.get(name).copied();
-        level(permission).max(level(schema_name))
+        level(permission).max(level(other_name(permission)))
     };
     let app = tx.table::<Apps>().get(app_id);
     if satisfies(req, |p| app.and_then(|app| held(app, p))) {
@@ -391,11 +387,19 @@ fn account_scopes(token: &Token, req: &Requirement) -> Result<(), ApiError> {
     let reads_emails = req
         .any_of
         .iter()
-        .any(|g| g.permission == "emails" && g.access == Access::Read);
+        .any(|g| other_name(g.permission) != g.permission && g.access == Access::Read);
     if reads_emails {
         Err(ApiError::not_found().with_header("X-Accepted-OAuth-Scopes", req.scopes.join(", ")))
     } else {
         Err(scope_denied(req.scopes))
+    }
+}
+
+fn other_name(permission: &str) -> &str {
+    match permission {
+        "emails" => "email_addresses",
+        "email_addresses" => "emails",
+        other => other,
     }
 }
 

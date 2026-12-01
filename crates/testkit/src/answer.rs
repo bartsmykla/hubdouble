@@ -501,7 +501,16 @@ fn link_errors(x: &Exchange<'_>, id: &str) -> Vec<String> {
             .split_once("://")
             .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
             .unwrap_or("");
-        let target = api_path(target.split(['?', '{']).next().unwrap_or(""));
+        let variables = |v: &str| {
+            !v.is_empty()
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ',')
+        };
+        let path = match target.split_once("{?") {
+            Some((path, rest)) if rest.strip_suffix('}').is_some_and(variables) => path,
+            _ => target.split('?').next().unwrap_or(""),
+        };
+        let target = api_path(path);
         let github_form = match by_id_form(request) {
             Some((alias, tail)) => target
                 .strip_prefix(alias)
@@ -1549,6 +1558,22 @@ mod tests {
         // Then the template counts as its path
         assert!(users.is_ok(), "{users:?}");
         assert!(other.is_err());
+
+        // When the template is not closed, or is no query template
+        for broken in [
+            "/users{broken",
+            "/users{?since",
+            "/users{?}",
+            "/users{since}",
+        ] {
+            let mut headers = github_headers();
+            let link = format!(r#"<https://api.github.com{broken}>; rel="first""#);
+            headers.insert("link", http::HeaderValue::from_str(&link).unwrap());
+            let answer = check(&exchange("GET", "/users", 200, &headers, b"[]"), &|_| true);
+
+            // Then it is not the request path
+            assert!(answer.is_err(), "{broken}");
+        }
     }
 
     #[test]

@@ -713,7 +713,7 @@ fn app_installation_and_user_scopes_admit_only_their_actor() {
     assert_eq!(check(&user, &INSTALLATION_ONLY), 403);
     assert_eq!(check(&Actor::Anonymous, &INSTALLATION_ONLY), 401);
     assert_eq!(check(&user, &USER_EMAILS), 200);
-    assert_eq!(check(&actor(&store, "ghp_bob"), &USER_EMAILS), 403);
+    assert_eq!(check(&actor(&store, "ghp_bob"), &USER_EMAILS), 404);
     assert_eq!(check(&inst, &USER_EMAILS), 403);
 }
 
@@ -734,12 +734,12 @@ fn an_app_user_token_needs_the_account_permission_of_its_app() {
         Some("email_addresses=read")
     );
 
-    // When the App holds the permission
+    // When the App holds the permission under the name of GitHub's REST reference
     store
         .update(|tx| {
             let app = tx.table::<Apps>().get(APP).cloned().expect("the App");
             tx.table_mut::<Apps>().replace(App {
-                permissions: perms(&[("email_addresses", Access::Read)]),
+                permissions: perms(&[("emails", Access::Read)]),
                 ..(*app).clone()
             })?;
             Ok(())
