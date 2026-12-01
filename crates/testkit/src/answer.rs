@@ -932,15 +932,15 @@ fn asked_json_variant<'c>(
     asked: &str,
     content: &'c serde_json::Map<String, Value>,
 ) -> Option<&'c str> {
-    let parameter = |media| {
-        github_media_variant(id, media)
-            .and_then(|variant| variant.split('+').next())
-            .and_then(|name| name.rsplit('.').next())
+    let vnd = hubdouble_rest::Vnd::of(id);
+    let params = |accept| {
+        hubdouble_rest::GithubMedia::of(accept, vnd).map(hubdouble_rest::GithubMedia::params)
     };
+    let asked_for: Vec<&str> = params(asked)?.collect();
     content.keys().map(String::as_str).find(|documented| {
         is_json(documented)
-            && parameter(documented)
-                .is_some_and(|p| accept_ranges(asked).any(|r| parameter(media_type(r)) == Some(p)))
+            && params(documented)
+                .is_some_and(|mut wanted| wanted.any(|name| asked_for.contains(&name)))
     })
 }
 
