@@ -196,7 +196,7 @@ async fn a_ref_reads_the_license_at_that_commit() {
 #[tokio::test]
 async fn the_best_named_file_in_the_root_is_the_license_file() {
     // Given a repository with `LICENSE-APACHE`, `LICENSE-MIT` and `PATENTS` in its root, as
-    // rust-lang/rust has the first two, and one with a license only below the root
+    // rust-lang/rust has the first two, and one with another license below the root
     let server = start().await;
     let client = GoGithub::new(&server);
 
