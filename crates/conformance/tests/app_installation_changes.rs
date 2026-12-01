@@ -1071,6 +1071,35 @@ async fn an_installation_never_holds_the_permission_of_user_access_tokens() {
         json!({"contents": "read", "emails": "read"})
     );
 
+    // When an admin request sends back the permissions that the read answered, and another
+    // installation of the App is made
+    let same = server
+        .admin(
+            Method::PATCH,
+            "installation/5010",
+            Some(&json!({"permissions": read.json()["permissions"]})),
+        )
+        .await;
+    events(&server).await;
+    let made = server
+        .admin(
+            Method::POST,
+            "installation",
+            Some(&json!({"app": "changer", "account": fixture::CAROL,
+                         "permissions": {"email_addresses": "read"}})),
+        )
+        .await;
+
+    // Then the answered name is taken as the App's grant, and the new installation's event
+    // names the permission as the other installation events do
+    assert_eq!(same.status, StatusCode::OK, "{:?}", same.body);
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+    let created = event(&server, "installation", "created").await;
+    assert_eq!(
+        created["installation"]["permissions"],
+        json!({"emails": "read"})
+    );
+
     // When an admin request names the permission for the installation
     let named = server
         .admin(

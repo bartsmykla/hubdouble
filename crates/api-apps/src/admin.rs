@@ -229,9 +229,17 @@ fn update_installation(
                 "Not a permission of an installation",
             ));
         }
+        let granted = |name: &str| {
+            let other = match name {
+                "emails" => "email_addresses",
+                "email_addresses" => "emails",
+                same => same,
+            };
+            app.permissions.get(name).max(app.permissions.get(other))
+        };
         if permissions
             .iter()
-            .any(|(p, v)| app.permissions.get(p).is_none_or(|g| g < v))
+            .any(|(p, v)| granted(p).is_none_or(|g| g < v))
         {
             return Err(ApiError::unprocessable(
                 "Permission is beyond the App's grant",
