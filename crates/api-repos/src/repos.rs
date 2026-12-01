@@ -93,12 +93,7 @@ fn full(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo) -> Result<FullRepository,
     let owner = crate::owner(tx, r)?;
     let repos = tx.table::<Repos>();
     let root = repos.root(r.id);
-    let network = count(
-        repos
-            .iter()
-            .filter(|f| f.fork_of.is_some() && repos.root(f.id) == root)
-            .count(),
-    );
+    let network = count(repos.network_below(root).len() - 1);
     Ok(FullRepository {
         repo: render(tx, urls, actor, r, owner),
         network_count: network,

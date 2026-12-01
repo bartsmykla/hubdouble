@@ -73,6 +73,36 @@ async fn lineage(client: &GoGithub, full_name: &str) -> (Value, Value) {
 }
 
 #[tokio::test]
+async fn each_repository_of_a_network_counts_every_fork_at_any_depth() {
+    // Given acme/public with two forks and a fork of the older one, and a root without forks
+    let server = start(vec![
+        fork(3201, "alice", "older", "acme/public", "public"),
+        fork(3202, "bob", "newer", "acme/public", "public"),
+        fork(3203, "bob", "deep", "alice/older", "public"),
+        json!({"kind": "repository", "id": 3205, "owner": "bob", "name": "alone",
+               "visibility": "public", "files": {"README.md": "# alone\n"}}),
+    ])
+    .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+
+    for (name, expected) in [
+        ("acme/public", 3),
+        ("alice/older", 3),
+        ("bob/newer", 3),
+        ("bob/deep", 3),
+        ("bob/alone", 0),
+    ] {
+        // When each repository is read
+        let answer = alice.get(&format!("repos/{name}")).await;
+
+        // Then it counts the forks of its whole network, as octocat/Spoon-Knife answered a
+        // network_count of 161820 on 2026-12-01, equal to its forks_count
+        assert_eq!(answer.status, StatusCode::OK, "{name}");
+        assert_eq!(answer.json()["network_count"], json!(expected), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn a_public_root_made_private_leaves_its_public_forks_in_a_network_of_their_own() {
     // Given acme/public with two public forks, a fork of the older one, a private fork, and a
     // blob written before the change
