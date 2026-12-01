@@ -694,7 +694,11 @@ impl Inner {
         if !out.contains_key("x-ratelimit-reset") {
             set(out, "x-ratelimit-reset", &rate.reset.to_string());
         }
-        set(out, "x-ratelimit-used", &rate.used.to_string());
+        set(
+            out,
+            "x-ratelimit-used",
+            if rate.used == 0 { "0" } else { "1" },
+        );
         set(out, "x-ratelimit-resource", resource);
         if let Some(v) = selected {
             set(out, "x-github-api-version-selected", v);
