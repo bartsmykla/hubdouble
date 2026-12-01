@@ -1,5 +1,5 @@
 use hubdouble_model::{Account, ApiError, Membership, MembershipState, OrgRole, Timestamp};
-use hubdouble_store::{Memberships, Teams, Tx, TxMut};
+use hubdouble_store::{Memberships, Repos, Teams, Tx, TxMut};
 
 use crate::{PublicMemberships, admin_teams, events};
 
@@ -73,6 +73,24 @@ pub fn remove(
             .collect();
         for team in teams {
             admin_teams::change_member(tx, source, &team, user, now, None)?;
+        }
+        let repos: Vec<_> = tx
+            .table::<Repos>()
+            .children(org.id)
+            .filter(|r| r.collaborators.iter().any(|c| c.user_id == user.id))
+            .cloned()
+            .collect();
+        for repo in repos {
+            let mut updated = (*repo).clone();
+            let old = repo
+                .collaborators
+                .iter()
+                .find(|c| c.user_id == user.id)
+                .map(|c| c.role);
+            updated.collaborators.retain(|c| c.user_id != user.id);
+            updated.updated_at = now;
+            tx.table_mut::<Repos>().replace(updated)?;
+            events::collaborator(tx, source, repo.id, user, old, None);
         }
     }
     Ok(())
