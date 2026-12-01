@@ -150,7 +150,7 @@ const ATTRIBUTES: [&str; 68] = [
 ];
 const DIRECTED: [&str; 10] = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol"];
 const MAX_REFERENCE_BYTES: usize = 34;
-const SCHEMES: [&str; 4] = ["http", "https", "mailto", "xmpp"];
+const SCHEMES: [&str; 5] = ["http", "https", "mailto", "xmpp", "github-mac"];
 
 /// Appends `text` with `&`, `<` and `>` escaped, as GitHub writes text.
 pub(crate) fn text(out: &mut String, text: &str) {
@@ -365,6 +365,9 @@ fn numbered(text: &str) -> Option<(usize, char)> {
     if end == 0 {
         return None;
     }
+    if !digits[..end].bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let code = u32::from_str_radix(&digits[..end], radix).ok()?;
     let character = char::from_u32(code)
         .filter(|c| *c != '\0')
@@ -381,15 +384,14 @@ pub(crate) fn lone_image(source: &str) -> bool {
 /// What the raw HTML of one document has left open.
 #[derive(Default)]
 pub(crate) struct Raw {
-    open: Vec<(String, &'static str)>,
+    open: Vec<(String, Option<&'static str>)>,
     counts: HashMap<String, usize>,
-    refused_anchors: usize,
 }
 
 impl Raw {
-    /// Whether the text at this place is inside a raw `<a>` that was kept.
+    /// Whether the text at this place is inside a raw `<a>`, kept or refused.
     pub(crate) fn in_anchor(&self) -> bool {
-        self.holds("a") || self.refused_anchors > 0
+        self.holds("a")
     }
 
     /// Whether the text at this place is inside raw `code` or `pre`, which no filter reads.
@@ -410,18 +412,20 @@ impl Raw {
     /// that holds them.
     pub(crate) fn close_to(&mut self, out: &mut String, mark: usize) {
         while self.open.len() > mark {
-            if let Some((name, frame)) = self.pop() {
+            if let Some((name, Some(frame))) = self.pop() {
                 let _ = write!(out, "</{name}>{frame}");
             }
         }
     }
 
-    fn push(&mut self, name: &str, frame: &'static str) {
+    /// Opens `name`, whose end tag is followed by `frame`, or which was refused and has no
+    /// tag at all without one.
+    fn push(&mut self, name: &str, frame: Option<&'static str>) {
         self.open.push((name.to_owned(), frame));
         *self.counts.entry(name.to_owned()).or_insert(0) += 1;
     }
 
-    fn pop(&mut self) -> Option<(String, &'static str)> {
+    fn pop(&mut self) -> Option<(String, Option<&'static str>)> {
         let (name, frame) = self.open.pop()?;
         if let Some(count) = self.counts.get_mut(&name) {
             *count = count.saturating_sub(1);
@@ -659,10 +663,10 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
         "a" => {
             let target = value("href").map(unescaped).filter(|url| allowed_url(url));
             if target.is_none() && !named {
-                raw.refused_anchors += 1;
+                raw.push(name, None);
                 return;
             }
-            raw.push(name, "");
+            raw.push(name, Some(""));
             out.push_str("<a");
             out.push_str(&kept);
             if target.is_some_and(|url| foreign(&url, settings)) {
@@ -705,7 +709,7 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
             }
             let _ = write!(out, "<{name}{kept}>");
             if !VOID.contains(&name) {
-                raw.push(name, frame);
+                raw.push(name, Some(frame));
             }
         }
     }
@@ -749,8 +753,6 @@ pub(crate) fn sanitize(
             opening(out, &tag, settings, raw, linked);
         } else if let Some(at) = raw.innermost(name) {
             raw.close_to(out, at);
-        } else if name == "a" && tag.closing {
-            raw.refused_anchors = raw.refused_anchors.saturating_sub(1);
         }
     }
     between(out, rest, settings, raw, linked);
@@ -762,8 +764,10 @@ pub(crate) fn sanitize(
 /// in both.
 fn between(out: &mut String, source: &str, settings: &Settings<'_>, raw: &Raw, linked: bool) {
     let read = unescaped(source);
-    if linked || raw.in_anchor() || raw.in_code() {
+    if raw.in_code() {
         text(out, &read);
+    } else if linked || raw.in_anchor() {
+        inline::text(out, &read, settings, true);
     } else {
         inline::between_tags(out, &read, settings);
     }

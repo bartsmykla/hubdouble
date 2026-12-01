@@ -721,6 +721,27 @@ fn the_text_of_a_refused_raw_link_and_of_raw_code_is_escaped_and_not_linked() {
 }
 
 #[test]
+fn a_refused_raw_link_ends_with_its_paragraph_and_keeps_emoji() {
+    // Given a raw link with a script address that nothing closes, before a paragraph with a
+    // bare address, an emoji name and an image, and raw links in a block with emoji names,
+    // whose live answers of 2026-12-01 are below
+    let open = "<a href=\"javascript:x\">click\n\nhttps://example.com :smile: ![i](/i.png)";
+    let block = "<div><a href=\"/y\">:smile: &amp;</a> <a href=\"tel:1\">:tada:</a></div>";
+
+    // When each is rendered in the default mode
+    let after = rendered(open, Mode::Markdown);
+    let named = rendered(block, Mode::Markdown);
+
+    // Then the refused link ends with its paragraph, so the next one has its link and its
+    // image frame, and an emoji name inside a kept or a refused raw link is its character
+    assert_eq!(
+        after,
+        "<p>click</p>\n<p><a href=\"https://example.com\" rel=\"nofollow\">https://example.com</a> 😄 <a target=\"_blank\" rel=\"noopener noreferrer\" href=\"/i.png\"><img src=\"/i.png\" alt=\"i\" style=\"max-width: 100%;\"></a></p>\n"
+    );
+    assert!(named.contains("<a href=\"/y\">😄 &amp;</a> 🎉"), "{named}");
+}
+
+#[test]
 fn images_link_to_themselves() {
     // Given live samples of an image with a relative address, one on GitHub's own host and
     // one with a data address
