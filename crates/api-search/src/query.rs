@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use hubdouble_model::{ReactionContent, Timestamp, civil_from_days};
+use hubdouble_model::{ReactionContent, StateReason, Timestamp, civil_from_days};
 use num_bigint::{BigInt, BigUint, Sign};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +118,7 @@ pub(crate) enum Filter<'q> {
     Missing(Missing),
     LinkedPull,
     LinkedIssue,
-    NotPlanned(bool),
+    Reason(StateReason),
 }
 
 impl Filter<'_> {
@@ -1886,11 +1886,13 @@ impl<'q> Query<'q> {
                 "issue" => Filter::LinkedIssue,
                 _ => return None,
             },
-            "reason" => match value.to_ascii_lowercase().as_str() {
-                "completed" => Filter::NotPlanned(false),
-                "not planned" | "not_planned" => Filter::NotPlanned(true),
+            "reason" => Filter::Reason(match value.to_ascii_lowercase().as_str() {
+                "completed" => StateReason::Completed,
+                "not planned" | "not_planned" => StateReason::NotPlanned,
+                "duplicate" => StateReason::Duplicate,
+                "reopened" => StateReason::Reopened,
                 _ => return None,
-            },
+            }),
             "is" => match (is_state(value)?, negated) {
                 (v, false) | (v @ (Is::Merged | Is::Unmerged), true) => Filter::Is(v),
                 (Is::Draft, true) => return Some(Parsed::Positive(Filter::Draft(false))),

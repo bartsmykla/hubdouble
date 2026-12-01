@@ -2,7 +2,8 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use hubdouble_admin::Registrar;
 use hubdouble_model::{
     Access, ApiError, Issue, IssueComment, IssueState, Label, Pull, PullRef, Repo, Review,
-    ReviewComment, ReviewState, Side, SubjectType, Timestamp, Token, TokenKind, node_id,
+    ReviewComment, ReviewState, Side, StateReason, SubjectType, Timestamp, Token, TokenKind,
+    node_id,
 };
 use hubdouble_store::{
     IssueComments, Issues, Labels, Repos, ReviewComments, Reviews, Tokens, TxMut,
@@ -1275,6 +1276,72 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
 
     // Then it is no unknown user, as live GitHub answered 200
     assert!(assigned["total_count"].is_u64(), "{assigned}");
+}
+
+#[tokio::test]
+async fn a_close_reason_finds_the_issues_closed_for_it() {
+    // Given Write docs closed with no reason, an open issue, and issues closed as not planned,
+    // closed as a duplicate, and reopened
+    let server = server().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            for (number, title, closed, reason) in [
+                (7, "Not planned", true, StateReason::NotPlanned),
+                (8, "Duplicate", true, StateReason::Duplicate),
+                (9, "Reopened", false, StateReason::Reopened),
+            ] {
+                let item = Item {
+                    repo: PUBLIC,
+                    number,
+                    title,
+                    body: "",
+                    author: fixture::ALICE_ID,
+                    closed,
+                    labels: &[],
+                    branches: None,
+                    draft: false,
+                    merged: false,
+                };
+                insert(tx, number, &item)?;
+                let issue = tx
+                    .table::<Issues>()
+                    .by_number(PUBLIC, number)
+                    .map(|i| Issue {
+                        state_reason: Some(reason),
+                        ..(**i).clone()
+                    })
+                    .ok_or_else(ApiError::not_found)?;
+                tx.table_mut::<Issues>().replace(issue)?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the issues: {e:?}"));
+
+    for (reason, expected) in [
+        ("completed", "Write docs"),
+        ("not_planned", "Not planned"),
+        ("%22not+planned%22", "Not planned"),
+        ("duplicate", "Duplicate"),
+        ("DUPLICATE", "Duplicate"),
+        ("reopened", "Reopened"),
+    ] {
+        // When the issues are searched by each reason through REST and GraphQL
+        let rest = rest_json(&server, &format!("q=repo:acme/public+is:issue+reason:{reason}")).await;
+        let text = format!("repo:acme/public is:issue reason:{reason}")
+            .replace("%22", "\"")
+            .replace('+', " ");
+        let graphql = titles(&server, fixture::ALICE_TOKEN, &text).await;
+
+        // Then each finds only the issues of that reason, and completed also those closed with
+        // no reason, as live octocat/Hello-World searches found 17 duplicate, 68 not_planned
+        // and 3 reopened issues, each of only that reason, and a sample with 20 issues closed
+        // with no reason and 10 completed found 30 for reason:completed
+        assert_eq!(item_titles(&rest), [expected], "{reason}");
+        assert_eq!(graphql, [expected], "{reason}");
+    }
 }
 
 #[tokio::test]

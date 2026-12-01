@@ -415,12 +415,18 @@ fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, issue: Option<&Issue>) -> 
         (Filter::LinkedIssue, Some(i)) => {
             pull.is_some() && env.linked.as_ref().is_some_and(|l| l.pulls.contains(&i.id))
         }
-        (Filter::NotPlanned(not_planned), Some(i)) => {
+        (Filter::Reason(StateReason::Completed), Some(i)) => {
             i.state == IssueState::Closed
-                && matches!(
+                && !matches!(
                     i.state_reason,
                     Some(StateReason::NotPlanned | StateReason::Duplicate)
-                ) == *not_planned
+                )
+        }
+        (Filter::Reason(StateReason::Reopened), Some(i)) => {
+            i.state_reason == Some(StateReason::Reopened)
+        }
+        (Filter::Reason(reason), Some(i)) => {
+            i.state == IssueState::Closed && i.state_reason == Some(*reason)
         }
     })
 }
