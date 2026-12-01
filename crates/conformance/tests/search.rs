@@ -1349,6 +1349,42 @@ async fn a_close_reason_finds_the_issues_closed_for_it() {
         assert_eq!(item_titles(&rest), [expected], "{reason}");
         assert_eq!(graphql, [expected], "{reason}");
     }
+
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+is:issue+{query}")).await;
+        item_titles(&found)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let issues = titles("").await;
+    let duplicate = titles("reason:duplicate").await;
+    let completed = titles("reason:completed").await;
+    let not_duplicate = titles("-reason:duplicate").await;
+    let cases: &[(&str, &[String])] = &[
+        ("reason:duplicate+reason:completed", &duplicate),
+        ("reason:completed+reason:duplicate", &completed),
+        ("reason:duplicate+-reason:duplicate", &duplicate),
+        ("reason:duplicate+-reason:completed", &duplicate),
+        ("reason:duplicate+reason:foo", &duplicate),
+        ("reason:foo+reason:duplicate", &[]),
+        ("-reason:duplicate+reason:foo", &[]),
+        ("-reason:duplicate+-reason:not_planned", &not_duplicate),
+        ("-reason:foo+-reason:duplicate", &issues),
+    ];
+    assert!(duplicate != completed && ![&duplicate, &not_duplicate].contains(&&issues));
+    for (query, expected) in cases {
+        // When repeated reasons run through REST
+        let found = titles(query).await;
+
+        // Then the first reason decides, also an unknown one, which finds nothing, and else the
+        // first negated reason unless its value is unknown, as live octocat/Hello-World searches
+        // found the 17 issues of reason:duplicate for reason:duplicate reason:completed,
+        // reason:duplicate -reason:duplicate and reason:duplicate reason:foo, none for
+        // reason:foo reason:duplicate, the 8772 of -reason:duplicate for -reason:duplicate
+        // -reason:not_planned, and all 8789 issues for -reason:foo -reason:duplicate
+        assert_eq!(found, *expected, "{query}");
+    }
 }
 
 #[tokio::test]

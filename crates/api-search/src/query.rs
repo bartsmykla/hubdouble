@@ -1286,6 +1286,14 @@ struct Slots {
     is_archived: bool,
     archived: Option<bool>,
     not_archived: Option<bool>,
+    reason: Option<Reason>,
+    not_reason: Option<Reason>,
+}
+
+#[derive(Clone, Copy)]
+enum Reason {
+    Known(StateReason),
+    Unknown,
 }
 
 impl Slots {
@@ -1304,6 +1312,7 @@ impl Slots {
             Parsed::Filter(Filter::Archived(v)) => {
                 self.archived.get_or_insert(v);
             }
+            Parsed::Filter(Filter::Reason(v)) => self.reason_of(Reason::Known(v), negated),
             Parsed::Filter(Filter::Is(v @ (Is::Open | Is::Closed | Is::Pull | Is::Issue))) => {
                 let by_is = key.eq_ignore_ascii_case("is");
                 let state = matches!(v, Is::Open | Is::Closed);
@@ -1325,7 +1334,21 @@ impl Slots {
         None
     }
 
+    fn reason_of(&mut self, reason: Reason, negated: bool) {
+        if negated {
+            self.not_reason.get_or_insert(reason);
+        } else {
+            self.reason.get_or_insert(reason);
+        }
+    }
+
     fn apply(self, q: &mut Query<'_>) {
+        match (self.reason, self.not_reason) {
+            (Some(Reason::Known(v)), _) => q.add(false, Filter::Reason(v)),
+            (Some(Reason::Unknown), _) => q.groups.push(Node::Any(Vec::new())),
+            (None, Some(Reason::Known(v))) => q.add(true, Filter::Reason(v)),
+            (None, _) => {}
+        }
         if let Some(v) = self.not_archived {
             q.add(true, Filter::Archived(v));
         } else if let Some(v) = self.archived {
@@ -1620,7 +1643,11 @@ impl<'q> Parser<'q> {
             None => match key.to_ascii_lowercase().as_str() {
                 "draft" => Parsed::Filter(Filter::Draft(false)),
                 "archived" => Parsed::Filter(Filter::Archived(false)),
-                "is" | "type" | "state" | "review" | "reason" => {
+                "reason" => {
+                    self.slots.reason_of(Reason::Unknown, negated);
+                    return true;
+                }
+                "is" | "type" | "state" | "review" => {
                     if !negated {
                         self.q.groups.push(Node::Any(Vec::new()));
                     }
@@ -1736,7 +1763,8 @@ impl<'q> Query<'q> {
     /// a word on a side, when the first word left starts with an empty quoted text and another
     /// word follows, or when an `is:` value is unknown. An unknown `draft:` or `archived:` value
     /// reads as `false`. The first negated `archived:` decides, else the first `archived:`, and
-    /// either one replaces `is:archived`.
+    /// either one replaces `is:archived`. The first `reason:` decides, also when its value is
+    /// unknown, which finds nothing, else the first negated `reason:` with a known value.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         let mut left = Vec::new();
