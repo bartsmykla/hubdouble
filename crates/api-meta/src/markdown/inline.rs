@@ -98,12 +98,12 @@ fn anchor(target: &str, shown: &str, settings: &Settings<'_>) -> String {
 
 fn web_link(text: &str, at: usize, settings: &Settings<'_>) -> Option<Found> {
     let rest = &text[at..];
-    let lower = rest.get(..8).unwrap_or(rest).to_ascii_lowercase();
-    let (scheme, prefix) = if lower.starts_with("https://") {
+    let starts = |prefix: &str| html::after_prefix(rest, prefix).is_some();
+    let (scheme, prefix) = if starts("https://") {
         (8, "")
-    } else if lower.starts_with("http://") {
+    } else if starts("http://") {
         (7, "")
-    } else if lower.starts_with("www.") {
+    } else if starts("www.") {
         (0, "http://")
     } else {
         return None;

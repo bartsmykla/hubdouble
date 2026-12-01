@@ -335,6 +335,23 @@ fn raw_html_keeps_the_elements_and_attributes_of_the_allow_list() {
 }
 
 #[test]
+fn a_raw_link_keeps_its_escaped_address_and_an_anchor_its_name() {
+    // Given raw links whose live answer of 2026-12-01 is below: one with an escaped `&` in its
+    // address, two anchors with only an `id` or a `name`, and one with a script address
+    let text = "<a href=\"http://x.com/?a=1&amp;b=2\">q</a> <a id=\"top\"></a> <a name=\"n\">t</a> <a href=\"javascript:x\" id=\"j\">j</a>";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then the address is escaped once, the anchors stay with a prefixed name, and the script
+    // address is gone while its anchor stays
+    assert_eq!(
+        html,
+        "<p><a href=\"http://x.com/?a=1&amp;b=2\" rel=\"nofollow\">q</a> <a id=\"user-content-top\"></a> <a name=\"user-content-n\">t</a> <a id=\"user-content-j\">j</a></p>\n"
+    );
+}
+
+#[test]
 fn images_link_to_themselves() {
     // Given live samples of an image with a relative address, one on GitHub's own host and
     // one with a data address
@@ -516,6 +533,11 @@ fn broken_and_hostile_markup_renders_in_every_mode() {
         "<!--",
         "| a ",
         "<div>\n\n",
+        "hé",
+        "wé",
+        "<a b ",
+        "<a x=\"",
+        "<a x='\" ",
     ] {
         texts.push(unit.repeat(size / unit.len()));
     }

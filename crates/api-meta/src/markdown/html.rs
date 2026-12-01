@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -150,6 +151,7 @@ const ATTRIBUTES: [&str; 68] = [
     "longdesc",
 ];
 const DIRECTED: [&str; 10] = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol"];
+const MAX_TAG_BYTES: usize = 4096;
 const SCHEMES: [&str; 4] = ["http", "https", "mailto", "xmpp"];
 
 /// Appends `text` with `&`, `<` and `>` escaped, as GitHub writes text.
@@ -207,15 +209,17 @@ pub(crate) fn allowed_url(url: &str) -> bool {
     }
 }
 
+/// The rest of `text` after `prefix` in any case.
+pub(crate) fn after_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.as_bytes().get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix.as_bytes())
+        .then(|| &text[prefix.len()..])
+}
+
 fn host(url: &str) -> Option<&str> {
-    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
-    let after = if lower.starts_with("https://") {
-        &url[8..]
-    } else if lower.starts_with("http://") {
-        &url[7..]
-    } else {
-        url.strip_prefix("//")?
-    };
+    let after = after_prefix(url, "https://")
+        .or_else(|| after_prefix(url, "http://"))
+        .or_else(|| url.strip_prefix("//"))?;
     let authority = after.split(['/', '?', '#']).next().unwrap_or("");
     let host = authority.rsplit('@').next().unwrap_or(authority);
     Some(host.split(':').next().unwrap_or(host))
@@ -271,6 +275,37 @@ pub(crate) fn image(
     if !linked {
         out.push_str("</a>");
     }
+}
+
+/// The value of a raw attribute with the five entities that an escaped value holds read back.
+fn unescaped(value: &str) -> Cow<'_, str> {
+    if !value.contains('&') {
+        return Cow::Borrowed(value);
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let entity = [
+            ("&amp;", '&'),
+            ("&lt;", '<'),
+            ("&gt;", '>'),
+            ("&quot;", '"'),
+            ("&#39;", '\''),
+        ]
+        .into_iter()
+        .find(|(name, _)| rest.starts_with(name));
+        if let Some((name, character)) = entity {
+            out.push(character);
+            rest = &rest[name.len()..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 /// Whether `source` is one `<img>` tag and nothing else, which GitHub puts in a paragraph.
@@ -336,6 +371,11 @@ struct Tag<'a> {
 }
 
 fn tag(source: &str) -> Option<(Tag<'_>, usize)> {
+    let mut limit = source.len().min(MAX_TAG_BYTES);
+    while !source.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let source = &source[..limit];
     let rest = source.strip_prefix('<')?;
     let (closing, rest) = rest.strip_prefix('/').map_or((false, rest), |r| (true, r));
     let name_end = rest
@@ -431,6 +471,7 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
     };
     let mut kept = String::new();
     let mut directed = false;
+    let mut named = false;
     for (key, value) in &tag.attributes {
         let own = match name {
             "a" => key == "href",
@@ -439,31 +480,34 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
             "blockquote" | "del" | "ins" | "q" => key == "cite",
             _ => false,
         };
-        if !own && !ATTRIBUTES.contains(&key.as_str()) || name == "img" && key == "src" {
+        let refused = key == "href" && !value.is_some_and(|url| allowed_url(&unescaped(url)));
+        if !own && !ATTRIBUTES.contains(&key.as_str()) || name == "img" && key == "src" || refused {
             continue;
         }
         directed |= key == "dir";
         let _ = write!(kept, " {key}=\"");
         match (key.as_str(), value) {
-            ("href", Some(v)) => href(&mut kept, v),
+            ("href", Some(v)) => href(&mut kept, &unescaped(v)),
             ("id" | "name", Some(v)) => {
+                named = true;
                 kept.push_str("user-content-");
-                attribute(&mut kept, v);
+                attribute(&mut kept, &unescaped(v));
             }
-            (_, Some(v)) => attribute(&mut kept, v),
+            (_, Some(v)) => attribute(&mut kept, &unescaped(v)),
             (_, None) => {}
         }
         kept.push('"');
     }
     match name {
         "a" => {
-            let Some(target) = value("href").filter(|url| allowed_url(url)) else {
+            let target = value("href").map(unescaped).filter(|url| allowed_url(url));
+            if target.is_none() && !named {
                 return;
-            };
+            }
             raw.push(name);
             out.push_str("<a");
             out.push_str(&kept);
-            if foreign(target, settings) {
+            if target.is_some_and(|url| foreign(&url, settings)) {
                 out.push_str(" rel=\"nofollow\"");
             }
             out.push('>');
@@ -471,7 +515,7 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
         "img" => image(
             out,
             settings,
-            value("src").unwrap_or(""),
+            &unescaped(value("src").unwrap_or("")),
             &kept,
             value("height"),
             linked || raw.in_anchor(),
