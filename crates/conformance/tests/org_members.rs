@@ -1402,6 +1402,68 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
 }
 
 #[tokio::test]
+async fn a_removal_keeps_a_private_fork_of_a_public_organization_repository() {
+    // Given bob, a member of acme, with a private fork of the public acme/public and a grant
+    // on carol's private fork of it
+    let server = setup()
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "hidden", "visibility": "private",
+            "fork_of": "acme/public",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "carol", "name": "shown", "visibility": "private",
+            "fork_of": "acme/public",
+            "collaborators": [{"login": "bob", "permission": "read"}],
+        }))
+        .start()
+        .await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+
+    // When alice removes bob
+    expect(
+        alice.call(Method::DELETE, "orgs/acme/members/bob").await,
+        204,
+    );
+
+    // Then both stay, as a removal takes only the access to the organization's private repositories
+    expect(bob.get("repos/bob/hidden").await, 200);
+    expect(bob.get("repos/carol/shown").await, 200);
+}
+
+#[tokio::test]
+async fn an_installation_that_only_reads_members_cannot_write_memberships() {
+    // Given an installation on acme with members read
+    let server = setup_with(&[("members", "read")]).start().await;
+    add_token(&server, INSTALLATION_TOKEN, TokenKind::Installation, None);
+    let installation = as_user(&server, INSTALLATION_TOKEN);
+
+    // When it invites a user and removes a member through both routes
+    let refused = [
+        installation
+            .call_json(Method::PUT, "orgs/acme/memberships/carol", &json!({}))
+            .await,
+        installation
+            .call(Method::DELETE, "orgs/acme/members/bob")
+            .await,
+        installation
+            .call(Method::DELETE, "orgs/acme/memberships/bob")
+            .await,
+    ];
+
+    // Then GitHub answers 403 and names the write permission, and the memberships stay as they were
+    for answer in refused {
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{:?}", answer.body);
+        assert_eq!(
+            answer.header("x-accepted-github-permissions"),
+            "members=write"
+        );
+    }
+    expect(installation.get("orgs/acme/memberships/bob").await, 200);
+    expect(installation.get("orgs/acme/memberships/carol").await, 404);
+}
+
+#[tokio::test]
 async fn a_removal_sends_member_removed_for_a_grant_on_another_users_fork() {
     // Given bob, a member of acme, with a direct grant on carol's private fork of acme/private,
     // and a webhook of that fork for the member event
