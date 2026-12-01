@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 
 use crate::rest::{organization, user};
 use crate::{
-    MEMBER_LIST, MEMBER_WRITE, MEMBERSHIP_READ, OWN_MEMBERSHIP, OWN_MEMBERSHIPS, PublicMemberships,
-    changes, events, hierarchy,
+    MEMBER_LIST, MEMBER_WRITE, MEMBERSHIP_READ, MEMBERSHIP_SCOPES, OWN_MEMBERSHIP, OWN_MEMBERSHIPS,
+    PublicMemberships, changes, events, hierarchy,
 };
 
 const TWO_FACTOR_AUDIT: &str = "https://docs.github.com/v3/orgs/members/#audit-two-factor-auth";
@@ -141,6 +141,16 @@ pub fn app_holds(ctx: &Ctx<'_>, org: &Account, permission: &str, access: Access)
     level.is_some_and(|level| *level >= access)
 }
 
+pub fn scoped(ctx: &Ctx<'_>) -> bool {
+    match ctx.actor() {
+        Actor::User { token, .. } if token.kind == TokenKind::Personal => token
+            .scopes
+            .iter()
+            .any(|scope| MEMBERSHIP_SCOPES.contains(&scope.as_str())),
+        _ => true,
+    }
+}
+
 pub fn sso_passed(ctx: &Ctx<'_>, org: &Account) -> bool {
     match ctx.actor() {
         Actor::User { user, .. } => !org.sso_enforced || auth::has_sso(ctx.tx(), user.id, org.id),
@@ -190,7 +200,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if !sso_passed(ctx, org) && viewer(ctx, org) != Viewer::Outside {
         auth::authorize_operation(tx, ctx.actor(), &MEMBER_LIST, Target::Org(org), true)?;
     }
-    let viewer = if app_holds(ctx, org, "members", Access::Read) {
+    let viewer = if scoped(ctx) && app_holds(ctx, org, "members", Access::Read) {
         viewer(ctx, org)
     } else {
         Viewer::Outside
@@ -298,7 +308,7 @@ fn set(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .cloned()
         .ok_or_else(ApiError::not_found)?;
     let role = match object(ctx)?.get("role") {
-        None | Some(Value::Null) => OrgRole::Member,
+        None => OrgRole::Member,
         Some(Value::String(role)) if role == "member" => OrgRole::Member,
         Some(Value::String(role)) if role == "admin" => OrgRole::Admin,
         Some(_) => return Err(invalid("role")),
@@ -363,7 +373,7 @@ fn own_list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let state = match ctx.query().get("state") {
         Some("active") => Some(MembershipState::Active),
         Some("pending") => Some(MembershipState::Pending),
-        None => None,
+        None | Some("") => None,
         Some(_) => {
             return Err(ApiError::unprocessable(
                 "If you pass a state to this endpoint, it must be either 'pending' or 'active'.",

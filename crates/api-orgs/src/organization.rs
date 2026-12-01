@@ -3,10 +3,8 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use http::header::LINK;
-use hubdouble_auth::Actor;
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, FieldError, MembershipState, Requirement, Timestamp,
-    TokenKind,
 };
 use hubdouble_render::{OrganizationSimple, Urls};
 use hubdouble_rest::{Ctx, Registry, Reply};
@@ -14,9 +12,9 @@ use hubdouble_store::{Accounts, Memberships, Repos, Table, Tx};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::members::{Viewer, app_holds, sso_passed, viewer};
+use crate::members::{Viewer, app_holds, scoped, sso_passed, viewer};
 use crate::rest::organization;
-use crate::{MEMBERSHIP_SCOPES, ORGANIZATION, ORGANIZATION_WRITE, PublicMemberships};
+use crate::{ORGANIZATION, ORGANIZATION_WRITE, PublicMemberships};
 
 pub fn register(rest: &mut Registry) {
     rest.handle("orgs/list", Requirement::public(), list);
@@ -302,16 +300,9 @@ fn render<'a>(tx: &Tx, urls: &Urls, org: &'a Account, view: View) -> Organizatio
 }
 
 fn view(ctx: &Ctx<'_>, org: &Account) -> View {
-    let scoped = match ctx.actor() {
-        Actor::User { token, .. } if token.kind == TokenKind::Personal => token
-            .scopes
-            .iter()
-            .any(|scope| MEMBERSHIP_SCOPES.contains(&scope.as_str())),
-        _ => true,
-    };
     let administers = app_holds(ctx, org, "organization_administration", Access::Read);
     let reads_members = app_holds(ctx, org, "members", Access::Read);
-    let role = if scoped && sso_passed(ctx, org) {
+    let role = if scoped(ctx) && sso_passed(ctx, org) {
         viewer(ctx, org)
     } else {
         Viewer::Outside
