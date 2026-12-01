@@ -465,7 +465,9 @@ fn account_permissions(tx: &Tx, app_id: i64, req: &Requirement) -> Result<(), Ap
         level(permission).max(level(other_name(permission)))
     };
     let app = tx.table::<Apps>().get(app_id);
-    if satisfies(req, |p| app.and_then(|app| held(app, p))) {
+    if satisfies(req, |p| {
+        implicit_metadata(p, app.and_then(|app| held(app, p)))
+    }) {
         Ok(())
     } else {
         Err(integration_denied(req))

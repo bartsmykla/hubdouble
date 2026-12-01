@@ -50,7 +50,7 @@ fn setup() -> Builder {
         }))
         .entry(json!({
             "kind": "app", "id": OTHER_APP_ID, "slug": "other-app", "owner": fixture::ALICE,
-            "public_key": fixture::APP_PUBLIC_KEY, "permissions": {"metadata": "read"}
+            "public_key": fixture::APP_PUBLIC_KEY
         }))
         .entry(json!({
             "kind": "installation", "id": SSO_INSTALLATION_ID, "app": fixture::APP_SLUG,
@@ -857,7 +857,25 @@ async fn a_user_access_token_of_the_app_changes_the_repositories_of_its_installa
     );
     assert_eq!(payload["sender"]["login"], fixture::ALICE);
 
-    // When the token of the other App names the installation
+    // When the token of the other App, which lacks the permission, asks for the change
+    let refused = outsider.call(Method::PUT, &private).await;
+
+    // Then GitHub names the permission that the route accepts
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        refused.header("x-accepted-github-permissions"),
+        "installation_repositories=write"
+    );
+
+    // When the other App holds the permission and its token names this App's installation
+    let granted = server
+        .admin(
+            Method::PATCH,
+            "app/other-app",
+            Some(&json!({"permissions": {"installation_repositories": "write"}})),
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
     for method in [Method::PUT, Method::DELETE] {
         let answer = outsider.call(method.clone(), &private).await;
 
