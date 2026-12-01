@@ -632,6 +632,12 @@ async fn an_id_is_read_as_its_leading_digits() {
     assert_eq!(checked(&gate, 200), rule);
     assert_eq!(text_first.status, StatusCode::NOT_FOUND);
 
+    // And an ID with a NUL names nothing, so no write reaches the row
+    let with_nul = client
+        .call(Method::DELETE, &format!("{RULES}/{id}%00"))
+        .await;
+    assert_eq!(with_nul.status, StatusCode::NOT_FOUND);
+
     // And an underscore between digits is skipped, so no shorter ID is read
     assert_eq!(checked(&underscored, 200), rule);
     assert_eq!(removed.status, StatusCode::NO_CONTENT);

@@ -70,6 +70,9 @@ pub(crate) fn invalid(resource: &str, field: &str, code: &str) -> ApiError {
 }
 
 pub(crate) fn leading_id(segment: &str) -> Result<i64, ApiError> {
+    if segment.contains('\0') {
+        return Err(ApiError::not_found());
+    }
     let text = segment.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
     let text = text.strip_prefix('+').unwrap_or(text);
     let bytes = text.as_bytes();
