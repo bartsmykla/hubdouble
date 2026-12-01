@@ -2456,6 +2456,7 @@ dependencies = [
  "hubdouble-auth",
  "hubdouble-git",
  "hubdouble-gql",
+ "hubdouble-hooks",
  "hubdouble-model",
  "hubdouble-render",
  "hubdouble-rest",
