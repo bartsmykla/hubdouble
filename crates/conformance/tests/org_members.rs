@@ -8,25 +8,51 @@ use hubdouble_testkit::{Answer, Builder, GoGithub, TestServer, fixture, validate
 use serde_json::{Value, json};
 
 const OWNER_TOKEN: &str = "ghp_a11ce_with_admin_org_conformance";
+const READ_ORG_TOKEN: &str = "ghp_a11ce_with_read_org_conformance";
+const GIST_TOKEN: &str = "ghp_a11ce_with_gist_conformance";
 const INSTALLATION_TOKEN: &str = "ghs_member_writer_conformance";
 const BOB_APP_TOKEN: &str = "ghu_bob_of_the_fixture_app";
+const ALICE_APP_TOKEN: &str = "ghu_a11ce_of_the_fixture_app";
 const DOOMED_ORG_ID: i64 = 2101;
 const TEAM_ID: i64 = 6001;
+const ORG_WRITER: [&str; 3] = ["repo", "read:org", "write:org"];
 
 fn setup() -> Builder {
+    setup_with(&[])
+}
+
+fn setup_with(app_permissions: &[(&str, &str)]) -> Builder {
     let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
     for mut entry in fixture::seed() {
         match entry["kind"].as_str() {
             Some("app") => {
-                entry["events"] = json!(["organization", "membership"]);
+                entry["events"] = json!(["organization", "membership", "member"]);
                 entry["permissions"]["members"] = json!("write");
+                for (permission, access) in app_permissions {
+                    entry["permissions"][permission] = json!(access);
+                }
             }
-            Some("installation") => entry["permissions"]["members"] = json!("write"),
+            Some("installation") => {
+                entry["repository_selection"] = json!("all");
+                if let Some(fields) = entry.as_object_mut() {
+                    fields.remove("repositories");
+                }
+                entry["permissions"]["members"] = json!("write");
+                for (permission, access) in app_permissions {
+                    entry["permissions"][permission] = json!(access);
+                }
+            }
             Some("user") if entry["login"] == "alice" => {
                 entry["tokens"] = json!([
-                    {"token": fixture::ALICE_TOKEN},
+                    {"token": fixture::ALICE_TOKEN, "scopes": ORG_WRITER},
                     {"token": OWNER_TOKEN, "scopes": ["admin:org"]},
+                    {"token": READ_ORG_TOKEN, "scopes": ["read:org"]},
+                    {"token": GIST_TOKEN, "scopes": ["gist"]},
                 ]);
+            }
+            Some("user") => {
+                let token = entry["tokens"][0]["token"].clone();
+                entry["tokens"] = json!([{"token": token, "scopes": ORG_WRITER}]);
             }
             _ => {}
         }
@@ -107,11 +133,12 @@ async fn deliveries(server: &TestServer) -> Vec<(String, Value)> {
 
 #[tokio::test]
 async fn an_owner_invites_a_user_who_accepts_and_an_owner_removes() {
-    // Given acme, its owner alice, and carol outside it
+    // Given acme, its owner alice, and carol outside it with a direct grant on acme/private
     let server = setup().start().await;
     let alice = as_user(&server, fixture::ALICE_TOKEN);
     let carol = as_user(&server, fixture::CAROL_TOKEN);
     let membership = "orgs/acme/memberships/carol";
+    expect(carol.get("repos/acme/private").await, 200);
 
     // When alice sets carol's membership
     let invited = expect(
@@ -171,6 +198,7 @@ async fn an_owner_invites_a_user_who_accepts_and_an_owner_removes() {
     // Then the membership is gone, and each change of state sent one signed delivery by its actor
     expect(alice.get(membership).await, 404);
     expect(carol.get("user/memberships/orgs/acme").await, 404);
+    expect(carol.get("repos/acme/private").await, 404);
     let sent = deliveries(&server).await;
     let names: Vec<&str> = sent.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
@@ -178,9 +206,12 @@ async fn an_owner_invites_a_user_who_accepts_and_an_owner_removes() {
         [
             "organization.member_invited",
             "organization.member_added",
-            "organization.member_removed"
+            "organization.member_removed",
+            "member.removed"
         ]
     );
+    assert_eq!(sent[3].1["member"]["id"], fixture::CAROL_ID);
+    assert_eq!(sent[3].1["repository"]["id"], fixture::PRIVATE_REPO_ID);
     assert_eq!(sent[0].1["invitation"]["login"], "carol");
     assert_eq!(sent[0].1["invitation"]["inviter"]["id"], fixture::ALICE_ID);
     assert_eq!(sent[0].1["sender"]["id"], fixture::ALICE_ID);
@@ -194,11 +225,20 @@ async fn an_owner_invites_a_user_who_accepts_and_an_owner_removes() {
 #[tokio::test]
 async fn an_installation_that_removes_a_membership_takes_the_member_out_of_teams() {
     // Given bob, a member of acme and of its team crew, and an installation that writes members
-    let server = setup().start().await;
+    let server = setup()
+        .entry(json!({
+            "kind": "org_membership", "org": "acme", "login": "bob", "public": true,
+        }))
+        .start()
+        .await;
     add_token(&server, INSTALLATION_TOKEN, TokenKind::Installation, None);
     let installation = as_user(&server, INSTALLATION_TOKEN);
     let team_membership = "orgs/acme/teams/crew/memberships/bob";
     expect(installation.get(team_membership).await, 200);
+    assert_eq!(
+        logins(&installation.get("orgs/acme/public_members").await),
+        ["bob"]
+    );
 
     // When the installation removes bob's membership
     expect(
@@ -211,6 +251,10 @@ async fn an_installation_that_removes_a_membership_takes_the_member_out_of_teams
     // Then bob is out of the org and the team, and the App's bot is the sender of both events
     expect(installation.get("orgs/acme/members/bob").await, 404);
     expect(installation.get(team_membership).await, 404);
+    assert_eq!(
+        logins(&installation.get("orgs/acme/public_members").await),
+        Vec::<String>::new()
+    );
     let sent = deliveries(&server).await;
     let names: Vec<&str> = sent.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["organization.member_removed", "membership.removed"]);
@@ -422,6 +466,15 @@ async fn a_membership_is_read_only_by_members_of_the_org() {
     assert_eq!(outside.status, StatusCode::FORBIDDEN);
     assert_eq!(signed_out.status, StatusCode::UNAUTHORIZED);
     expect(anonymous.get("user/memberships/orgs").await, 401);
+
+    // And an unknown state of the caller's own memberships is refused, as live
+    // `GET /user/memberships/orgs?state=bogus` is
+    let unknown = bob.get("user/memberships/orgs?state=bogus").await;
+    assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        unknown.json()["documentation_url"],
+        "https://docs.github.com/v3/orgs/#list-your-organization-memberships"
+    );
 }
 
 #[tokio::test]
@@ -764,4 +817,301 @@ async fn deleting_an_organization_drops_its_settings() {
             .is_some_and(|list| list.iter().all(|m| m["organization"]["login"] != "doomed")),
         "{memberships}"
     );
+}
+
+fn record_sso(server: &TestServer, user_id: i64) {
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| hubdouble_auth::record_sso(tx, user_id, fixture::SSO_ORG_ID))
+        .unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[tokio::test]
+async fn an_sso_org_refuses_a_token_without_sso_for_it() {
+    // Given acme-sso, which enforces SSO, with its owner alice, its member bob and the invited carol, none with SSO for it
+    let server = setup()
+        .entry(json!({"kind": "org_membership", "org": "acme-sso", "login": "bob"}))
+        .entry(json!({
+            "kind": "org_membership", "org": "acme-sso", "login": "carol", "state": "pending",
+        }))
+        .start()
+        .await;
+    let owner = as_user(&server, OWNER_TOKEN);
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    let carol = as_user(&server, fixture::CAROL_TOKEN);
+    let public = "orgs/acme-sso/public_members/bob";
+    let own = "user/memberships/orgs/acme-sso";
+    let active = json!({"state": "active"});
+
+    // When each writes their own membership, and the owner reads the organization
+    let refused = [
+        bob.call(Method::PUT, public).await,
+        bob.call(Method::DELETE, public).await,
+        carol.call_json(Method::PATCH, own, &active).await,
+        carol.get(own).await,
+    ];
+    let listed = bob.get("user/memberships/orgs").await;
+    let organization = expect(owner.get("orgs/acme-sso").await, 200).json();
+
+    // Then each write is refused with the SSO link, the list leaves the org out and names it,
+    // and the owner sees only the public part
+    for answer in refused {
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{:?}", answer.body);
+        assert!(
+            answer.header("x-github-sso").starts_with("required; url="),
+            "{}",
+            answer.header("x-github-sso")
+        );
+    }
+    assert_eq!(listed.status, StatusCode::OK);
+    let memberships = listed.json();
+    assert_eq!(memberships.as_array().map(Vec::len), Some(1));
+    assert_eq!(memberships[0]["organization"]["login"], "acme");
+    assert_eq!(
+        listed.header("x-github-sso"),
+        format!("partial-results; organizations={}", fixture::SSO_ORG_ID)
+    );
+    assert!(
+        organization.get("billing_email").is_none(),
+        "{organization}"
+    );
+
+    // When each records SSO for the org
+    for user in [fixture::ALICE_ID, fixture::BOB_ID, fixture::CAROL_ID] {
+        record_sso(&server, user);
+    }
+
+    // Then the same requests pass
+    expect(bob.call(Method::PUT, public).await, 204);
+    let accepted = expect(carol.call_json(Method::PATCH, own, &active).await, 200).json();
+    assert_eq!(accepted["state"], "active");
+    let listed = bob.get("user/memberships/orgs").await;
+    assert_eq!(listed.json().as_array().map(Vec::len), Some(2));
+    assert_eq!(listed.header("x-github-sso"), "");
+    let organization = expect(owner.get("orgs/acme-sso").await, 200).json();
+    assert!(
+        organization.get("billing_email").is_some(),
+        "{organization}"
+    );
+}
+
+#[tokio::test]
+async fn membership_routes_need_an_organization_scope_of_a_classic_token() {
+    // Given acme's owner alice with a token that only reads organizations, and one without an organization scope
+    let server = setup().start().await;
+    let reader = as_user(&server, READ_ORG_TOKEN);
+    let unscoped = as_user(&server, GIST_TOKEN);
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+
+    // When the reading token reads and writes memberships
+    let read = reader.get("orgs/acme/memberships/bob").await;
+    let writes = [
+        reader
+            .call_json(Method::PUT, "orgs/acme/memberships/carol", &json!({}))
+            .await,
+        reader.call(Method::DELETE, "orgs/acme/members/bob").await,
+        reader
+            .call(Method::PUT, "orgs/acme/public_members/alice")
+            .await,
+        reader
+            .call_json(
+                Method::PATCH,
+                "user/memberships/orgs/acme",
+                &json!({"state": "active"}),
+            )
+            .await,
+    ];
+
+    // Then it reads, and each write is refused with the scopes that write memberships
+    assert_eq!(read.status, StatusCode::OK);
+    for answer in writes {
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{:?}", answer.body);
+        assert_eq!(
+            answer.header("x-accepted-oauth-scopes"),
+            "admin:org, write:org"
+        );
+    }
+    expect(alice.get("orgs/acme/memberships/carol").await, 404);
+    expect(alice.get("orgs/acme/members/bob").await, 204);
+
+    // And the token without an organization scope reads only the lists that live GitHub serves to any token
+    for path in [
+        "orgs/acme/memberships/bob",
+        "user/memberships/orgs",
+        "user/memberships/orgs/acme",
+    ] {
+        let answer = unscoped.get(path).await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(
+            answer.header("x-accepted-oauth-scopes"),
+            "admin:org, read:org, repo, user, write:org"
+        );
+    }
+    for path in ["orgs/acme/members", "orgs/acme/public_members", "orgs/acme"] {
+        expect(unscoped.get(path).await, 200);
+    }
+}
+
+#[tokio::test]
+async fn an_app_sees_the_private_organization_fields_its_permissions_cover() {
+    // Given an installation on acme and alice's user token of the App, without the organization administration permission
+    let server = setup().start().await;
+    add_token(&server, INSTALLATION_TOKEN, TokenKind::Installation, None);
+    add_token(
+        &server,
+        ALICE_APP_TOKEN,
+        TokenKind::User,
+        Some(fixture::ALICE_ID),
+    );
+
+    // When each reads the organization
+    for token in [INSTALLATION_TOKEN, ALICE_APP_TOKEN] {
+        let organization = expect(as_user(&server, token).get("orgs/acme").await, 200).json();
+
+        // Then it gets the public part
+        assert_eq!(organization["login"], "acme");
+        for hidden in ["billing_email", "plan", "total_private_repos"] {
+            assert!(
+                organization.get(hidden).is_none(),
+                "{hidden}: {organization}"
+            );
+        }
+    }
+
+    // Given the App with organization administration, and without the organization plan permission
+    let server = setup_with(&[("organization_administration", "write")])
+        .start()
+        .await;
+    add_token(&server, INSTALLATION_TOKEN, TokenKind::Installation, None);
+    let installation = as_user(&server, INSTALLATION_TOKEN);
+
+    // When the installation updates and reads the organization
+    let updated = expect(
+        installation
+            .call_json(Method::PATCH, "orgs/acme", &json!({"location": "Mesa"}))
+            .await,
+        200,
+    )
+    .json();
+    let read = expect(installation.get("orgs/acme").await, 200).json();
+
+    // Then both answers hold the private fields without the plan
+    for organization in [&updated, &read] {
+        assert_eq!(organization["location"], "Mesa");
+        assert_eq!(organization["total_private_repos"], 1);
+        assert_eq!(organization["members_can_create_teams"], true);
+        assert!(
+            organization.get("billing_email").is_some(),
+            "{organization}"
+        );
+        assert!(organization.get("plan").is_none(), "{organization}");
+    }
+
+    // Given the App with the organization plan permission too
+    let server = setup_with(&[
+        ("organization_administration", "read"),
+        ("organization_plan", "read"),
+    ])
+    .start()
+    .await;
+    add_token(&server, INSTALLATION_TOKEN, TokenKind::Installation, None);
+
+    // Then the installation reads the plan
+    let organization = expect(
+        as_user(&server, INSTALLATION_TOKEN).get("orgs/acme").await,
+        200,
+    )
+    .json();
+    assert_eq!(organization["plan"]["name"], "free");
+}
+
+#[tokio::test]
+async fn an_installation_without_the_members_permission_lists_public_members() {
+    // Given the fixture installation on acme, which has no members permission, and alice as a public member
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(json!({
+            "kind": "org_membership", "org": "acme", "login": "alice", "public": true,
+        }))
+        .start()
+        .await;
+    add_token(&server, INSTALLATION_TOKEN, TokenKind::Installation, None);
+
+    // When it lists the public members
+    let listed = as_user(&server, INSTALLATION_TOKEN)
+        .get("orgs/acme/public_members")
+        .await;
+
+    // Then it gets them, as the docs allow without the permission for public resources
+    assert_eq!(logins(&listed), ["alice"]);
+}
+
+#[tokio::test]
+async fn a_write_refuses_a_body_that_is_not_an_object_and_a_long_description() {
+    // Given acme's owner alice, its member bob, and the invited carol
+    let server = setup()
+        .entry(json!({
+            "kind": "org_membership", "org": "acme", "login": "carol", "state": "pending",
+        }))
+        .start()
+        .await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let carol = as_user(&server, fixture::CAROL_TOKEN);
+
+    // When a membership write sends an array where the description has an object
+    let role = alice
+        .call_json(Method::PUT, "orgs/acme/memberships/bob", &json!(["admin"]))
+        .await;
+    let state = carol
+        .call_json(
+            Method::PATCH,
+            "user/memberships/orgs/acme",
+            &json!(["active"]),
+        )
+        .await;
+
+    // Then each is refused and no membership changed
+    for answer in [role, state] {
+        assert!(answer.status.is_client_error(), "{:?}", answer.body);
+    }
+    let bob = expect(alice.get("orgs/acme/memberships/bob").await, 200).json();
+    assert_eq!(bob["role"], "member");
+    let invited = expect(alice.get("orgs/acme/memberships/carol").await, 200).json();
+    assert_eq!(invited["state"], "pending");
+
+    // When the description of the organization is at and past the 160 characters of its description
+    let longest = "a".repeat(160);
+    let kept = alice
+        .call_json(Method::PATCH, "orgs/acme", &json!({"description": longest}))
+        .await;
+    let too_long = alice
+        .call_json(
+            Method::PATCH,
+            "orgs/acme",
+            &json!({"description": "a".repeat(161)}),
+        )
+        .await;
+
+    // Then only the first is written
+    assert_eq!(kept.status, StatusCode::OK);
+    assert_eq!(too_long.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let organization = expect(alice.get("orgs/acme").await, 200).json();
+    assert_eq!(organization["description"], longest);
+
+    // And a repository creation type of none overrides the setting that lets members create repositories
+    let closed = expect(
+        alice
+            .call_json(
+                Method::PATCH,
+                "orgs/acme",
+                &json!({"members_allowed_repository_creation_type": "none"}),
+            )
+            .await,
+        200,
+    )
+    .json();
+    assert_eq!(closed["members_can_create_repositories"], false);
 }
