@@ -473,6 +473,41 @@ async fn a_markdown_license_file_has_the_markup_of_a_repository_page() {
 }
 
 #[tokio::test]
+async fn a_lesser_gpl_file_beside_the_gpl_names_the_lesser_license() {
+    // Given a repository with the GPL 3.0 text as `COPYING` and the LGPL 3.0 text as
+    // `COPYING.LESSER`, GNU's layout for an LGPL project, and one with the GPL alone
+    let gpl = include_str!("../../api-meta/data/licenses/gpl-3.0.txt");
+    let lgpl = include_str!("../../api-meta/data/licenses/lgpl-3.0.txt");
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(
+            json!({"kind": "repository", "owner": fixture::ORG, "name": "lesser",
+                   "visibility": "public",
+                   "files": {"COPYING": gpl, "COPYING.LESSER": lgpl}}),
+        )
+        .entry(
+            json!({"kind": "repository", "owner": fixture::ORG, "name": "general",
+                   "visibility": "public", "files": {"COPYING": gpl}}),
+        )
+        .start()
+        .await;
+    let client = GoGithub::new(&server);
+
+    // When the license of each is read
+    let lesser = ok(&client.get("repos/acme/lesser/license").await, "lesser");
+    let general = ok(&client.get("repos/acme/general/license").await, "general");
+
+    // Then the first answers the `COPYING` file with the LGPL as its license, as live
+    // `gh api repos/PyGithub/PyGithub/license` did on 2026-12-01, and the second the GPL
+    assert_eq!(lesser["name"], "COPYING");
+    assert_eq!(decoded(&lesser), gpl);
+    assert_eq!(lesser["license"]["key"], "lgpl-3.0");
+    assert_eq!(lesser["license"]["spdx_id"], "LGPL-3.0");
+    assert_eq!(general["license"]["key"], "gpl-3.0");
+}
+
+#[tokio::test]
 async fn the_license_answer_carries_the_time_of_its_commit() {
     // Given a repository whose seeded commit has the fixed seed time
     let server = start().await;

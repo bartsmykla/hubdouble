@@ -1,15 +1,15 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use hubdouble_git::{EntryMode, ObjectData, ObjectId};
+use hubdouble_git::{EntryMode, Git, ObjectData, ObjectId, TreeEntry};
 use hubdouble_model::ApiError;
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::Accounts;
+use hubdouble_store::{Accounts, Tx};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
 
-use super::Simple;
 use super::detect::{MAX_LICENSE_BYTES, file_score, license_of};
+use super::{License, Simple};
 use crate::media;
 
 const DOCS: &str =
@@ -21,6 +21,7 @@ const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 const MAX_INLINE_BYTES: usize = 1024 * 1024;
+const LESSER_FILE: &str = "copying.lesser";
 const MAX_RENDERED_BYTES: usize = 64 * 1024;
 
 #[derive(Serialize)]
@@ -109,6 +110,37 @@ fn escape(out: &mut String, text: &str, attribute: bool) {
     }
 }
 
+fn is_file(entry: &TreeEntry) -> bool {
+    matches!(entry.mode, EntryMode::File | EntryMode::Executable)
+}
+
+fn chosen(entries: &[TreeEntry]) -> Option<(&str, ObjectId)> {
+    let mut best: Option<(u32, &str, ObjectId)> = None;
+    for entry in entries.iter().filter(|entry| is_file(entry)) {
+        let score = file_score(&entry.name);
+        if score > best.map_or(0, |(most, _, _)| most) {
+            best = Some((score, &entry.name, entry.id));
+        }
+    }
+    best.map(|(_, name, id)| (name, id))
+}
+
+fn known(data: &[u8]) -> Option<&'static License> {
+    (data.len() <= MAX_LICENSE_BYTES)
+        .then(|| license_of(&String::from_utf8_lossy(data)))
+        .flatten()
+}
+
+fn lesser(git: &Git, tx: &Tx, repo: i64, entries: &[TreeEntry]) -> Option<&'static License> {
+    let entry = entries
+        .iter()
+        .find(|entry| is_file(entry) && entry.name.eq_ignore_ascii_case(LESSER_FILE))?;
+    let ObjectData::Blob(text) = git.object(tx, repo, entry.id).ok()?.data else {
+        return None;
+    };
+    known(&text).filter(|license| license.key.starts_with("lgpl-"))
+}
+
 pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let asked = ctx.query().get("ref");
@@ -132,17 +164,7 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     else {
         return Err(missing());
     };
-    let mut best: Option<(u32, &str, ObjectId)> = None;
-    for entry in entries
-        .iter()
-        .filter(|e| matches!(e.mode, EntryMode::File | EntryMode::Executable))
-    {
-        let score = file_score(&entry.name);
-        if score > best.map_or(0, |(most, _, _)| most) {
-            best = Some((score, &entry.name, entry.id));
-        }
-    }
-    let (_, name, sha) = best.ok_or_else(missing)?;
+    let (name, sha) = chosen(&entries).ok_or_else(missing)?;
     let ObjectData::Blob(data) = git.object(tx, repo.id, sha).map_err(|_| missing())?.data else {
         return Err(missing());
     };
@@ -165,9 +187,13 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         };
         return Ok(media::typed(&content_type, page)?.modified(modified));
     }
-    let license = (data.len() <= MAX_LICENSE_BYTES)
-        .then(|| license_of(&String::from_utf8_lossy(&data)))
-        .flatten();
+    let license = known(&data).map(|license| {
+        if license.key.starts_with("gpl-") {
+            lesser(git, tx, repo.id, &entries).unwrap_or(license)
+        } else {
+            license
+        }
+    });
     let owner = tx
         .table::<Accounts>()
         .get(repo.owner_id)
