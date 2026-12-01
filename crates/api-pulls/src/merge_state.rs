@@ -31,8 +31,8 @@ pub(crate) struct MergeFacts {
 struct Owners {
     at: Option<(ObjectId, ObjectId)>,
     read: Option<(ObjectId, [u8; 32])>,
-    rules: Arc<[(usize, Box<str>)]>,
     covering: Arc<[Vec<usize>]>,
+    rules: Option<Arc<Rules>>,
 }
 
 /// The owners of each changed file, from the last rule that covers it and that names only
@@ -63,34 +63,28 @@ pub(crate) fn current_owner_groups(
 }
 
 fn groups_of(tx: &Tx, repo: i64, owners: &Owners) -> Vec<Vec<String>> {
-    let Some(repo) = tx.table::<Repos>().get(repo) else {
+    let (Some(repo), Some(rules)) = (tx.table::<Repos>().get(repo), owners.rules.as_deref()) else {
         return Vec::new();
     };
     let who = codeowners::RepoOwners { tx, repo };
-    let valid: Vec<codeowners::Line<'_>> = owners
-        .rules
-        .iter()
-        .filter_map(|(number, raw)| {
-            let line = codeowners::lines(raw).next()?;
-            Some(codeowners::Line {
-                number: *number,
-                ..line
-            })
-        })
-        .filter(|line| line.is_valid(&who))
-        .collect();
+    let mut last_valid: HashMap<usize, Option<usize>, FixedState> = HashMap::default();
+    let mut seen: HashSet<Vec<String>, FixedState> = HashSet::default();
     let mut groups: Vec<Vec<String>> = Vec::new();
-    for lines in owners.covering.iter() {
-        let Some(rule) = lines.iter().rev().find_map(|n| {
-            valid
-                .binary_search_by_key(n, |l| l.number)
-                .ok()
-                .map(|i| &valid[i])
-        }) else {
+    for heads in owners.covering.iter() {
+        let Some(line) = heads
+            .iter()
+            .filter_map(|&head| {
+                *last_valid
+                    .entry(head)
+                    .or_insert_with(|| rules.last_valid(head, &who))
+            })
+            .max()
+            .and_then(|i| rules.line(i))
+        else {
             continue;
         };
-        let group: Vec<String> = rule.owners.iter().map(|(_, o)| (*o).to_owned()).collect();
-        if !group.is_empty() && !groups.contains(&group) {
+        let group: Vec<String> = line.owners.iter().map(|(_, o)| (*o).to_owned()).collect();
+        if !group.is_empty() && seen.insert(group.clone()) {
             groups.push(group);
         }
     }
@@ -149,7 +143,8 @@ struct Rule {
     raw: Range<usize>,
     pattern: Range<usize>,
     next: Option<usize>,
-    twin: Option<usize>,
+    before: Option<usize>,
+    last: usize,
 }
 
 const ROOT: u8 = 0;
@@ -167,6 +162,14 @@ struct Rules {
     any: Vec<usize>,
 }
 
+impl PartialEq for Rules {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for Rules {}
+
 impl Rules {
     fn of(text: String) -> Self {
         let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
@@ -175,23 +178,24 @@ impl Rules {
             HashMap::with_capacity_and_hasher(lines, FixedState::default());
         let (mut ends, mut holds, mut any, mut wild) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut last_of: HashMap<&str, usize, FixedState> =
+        let mut head_of: HashMap<&str, usize, FixedState> =
             HashMap::with_capacity_and_hasher(lines, FixedState::default());
         for (i, (number, raw, pattern, reach)) in codeowners::spans(&text).enumerate() {
             let same = text.get(pattern.clone()).unwrap_or_default();
-            if let Some(last) = last_of.insert(same, i) {
-                if let Some(rule) = all.get_mut(last) {
-                    rule.twin = Some(i);
-                }
+            if let Some(head) = head_of.get(same).and_then(|&head| all.get_mut(head)) {
+                let before = Some(head.last);
+                head.last = i;
                 all.push(Rule {
                     number,
                     raw,
                     pattern,
                     next: None,
-                    twin: None,
+                    before,
+                    last: i,
                 });
                 continue;
             }
+            head_of.insert(same, i);
             let next = match reach {
                 Reach::Root(prefix) => first.insert(key_of(ROOT, prefix.as_bytes()), i),
                 Reach::Name(name) => first.insert(key_of(NAME, name.as_bytes()), i),
@@ -209,7 +213,8 @@ impl Rules {
                 raw,
                 pattern,
                 next,
-                twin: None,
+                before: None,
+                last: i,
             });
         }
         let mut counts: HashMap<u64, u32, FixedState> = HashMap::with_hasher(FixedState::default());
@@ -257,21 +262,27 @@ impl Rules {
         }
     }
 
-    fn raw(&self, rule: &Rule) -> &str {
-        self.text.get(rule.raw.clone()).unwrap_or_default()
+    fn line(&self, i: usize) -> Option<codeowners::Line<'_>> {
+        let rule = self.all.get(i)?;
+        let line = codeowners::lines(self.text.get(rule.raw.clone())?).next()?;
+        Some(codeowners::Line {
+            number: rule.number,
+            ..line
+        })
     }
 
-    fn with_twins(&self, covering: &[usize]) -> Vec<usize> {
-        let mut out = Vec::new();
-        for &first in covering {
-            let mut at = Some(first);
-            while let Some(i) = at {
-                out.push(i);
-                at = self.all.get(i).and_then(|rule| rule.twin);
-            }
-        }
-        out.sort_unstable();
-        out
+    fn newest_first(&self, head: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut at = self.all.get(head).map(|rule| rule.last);
+        std::iter::from_fn(move || {
+            let i = at?;
+            at = self.all.get(i).and_then(|rule| rule.before);
+            Some(i)
+        })
+    }
+
+    fn last_valid(&self, head: usize, who: &codeowners::RepoOwners<'_>) -> Option<usize> {
+        self.newest_first(head)
+            .find(|&i| self.line(i).is_some_and(|line| line.is_valid(who)))
     }
 
     fn covering(&self, path: &str) -> Vec<usize> {
@@ -530,33 +541,18 @@ fn owners(
     let rules = memo.rules(tx, git, repo, blob)?;
     let mut covering: Vec<Vec<usize>> = Vec::new();
     let mut seen: HashSet<Vec<usize>, FixedState> = HashSet::default();
-    let mut used: Vec<usize> = Vec::new();
     for path in &paths {
         let found = rules.covering(path);
-        if found.is_empty() || seen.contains(&found) {
-            continue;
+        if !found.is_empty() && !seen.contains(&found) {
+            covering.push(found.clone());
+            seen.insert(found);
         }
-        let all = rules.with_twins(&found);
-        covering.push(
-            all.iter()
-                .filter_map(|&i| rules.all.get(i))
-                .map(|rule| rule.number)
-                .collect(),
-        );
-        used.extend(all);
-        seen.insert(found);
     }
-    used.sort_unstable();
-    used.dedup();
     Ok(Owners {
         at: Some(at),
         read,
-        rules: used
-            .iter()
-            .filter_map(|&i| rules.all.get(i))
-            .map(|rule| (rule.number, rules.raw(rule).into()))
-            .collect(),
         covering: covering.into(),
+        rules: Some(rules),
     })
 }
 
@@ -694,7 +690,12 @@ mod tests {
         ];
         for path in paths {
             // When the index finds the rules of a path
-            let found = rules.with_twins(&rules.covering(path));
+            let mut found: Vec<usize> = rules
+                .covering(path)
+                .into_iter()
+                .flat_map(|head| rules.newest_first(head))
+                .collect();
+            found.sort_unstable();
 
             // Then they are the rules whose pattern covers it
             let covered: Vec<usize> = (0..patterns.len())

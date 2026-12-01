@@ -2462,6 +2462,48 @@ async fn a_code_owner_line_that_the_errors_endpoint_reports_owns_nothing() {
 }
 
 #[tokio::test]
+async fn a_skipped_code_owner_line_falls_to_the_last_valid_line_of_any_pattern() {
+    for (case, file, other, owner) in [
+        (
+            "a later pattern",
+            "/src/ @carol\n* @bob\n/src/ @nobody\n",
+            fixture::CAROL_TOKEN,
+            BOB_TOKEN,
+        ),
+        (
+            "an earlier line of the same pattern",
+            "* @bob\n/src/ @bob\n/src/ @carol\n/src/ @nobody\n",
+            BOB_TOKEN,
+            fixture::CAROL_TOKEN,
+        ),
+    ] {
+        // Given a CODEOWNERS file whose last src/ line names an unknown user after a valid
+        // line of the same pattern, and pull request 1 that changes src/feature.txt
+        let extra = [
+            on_main(&json!([owners_rule()])),
+            computed_at_once(),
+            pull_request(),
+        ];
+        let server = server_where(&extra, |repo| {
+            repo["files"][".github/CODEOWNERS"] = json!(file);
+            repo["collaborators"] = json!([{"login": "bob", "permission": "write"},
+                                           {"login": "carol", "permission": "write"}]);
+        })
+        .await;
+        let alice = client(&server, ALICE_TOKEN);
+        let main = tip(&alice, "main").await;
+        // When the writer who owns no valid last line approves
+        approve_as(&server, other).await;
+        // Then the merge waits for the owner of the last valid line that covers the file
+        assert_refused(&merge_pull(&alice).await, 405, Some(PULL_MERGE_DOCS), case);
+        assert_eq!(tip(&alice, "main").await, main, "{case}");
+        approve_as(&server, owner).await;
+        let merged = merge_pull(&alice).await;
+        assert_eq!(merged.status, StatusCode::OK, "{case}: {}", merged.json());
+    }
+}
+
+#[tokio::test]
 async fn a_ready_pull_request_requests_its_code_owners_and_a_draft_waits_until_it_is_ready() {
     for draft in [false, true] {
         // Given a CODEOWNERS file that gives src/ to alice, carol and a team of bob

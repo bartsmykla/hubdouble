@@ -327,6 +327,17 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    let shared = (1..=100).fold("* @owner\n".repeat(20000), |text, n| {
+        text + &format!("/d{n}/ @owner\n")
+    });
+    let files: Vec<String> = (1..=100).map(|n| format!("d{n}/f.txt")).collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_10_pulls_of_100_directories_under_20000_rules_of_one_pattern",
+        &shared,
+        &files,
+        10,
+    );
 }
 
 fn codeowners_change_push(
