@@ -472,9 +472,9 @@ pub(crate) fn mark_in_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn own_thread(ctx: &mut Ctx<'_>, docs: &'static str) -> Result<(Thread, Notice), ApiError> {
     let user = inbox(ctx)?;
     let tx = ctx.tx();
-    ctx.param("thread_id")?
-        .parse::<i64>()
-        .ok()
+    Some(ctx.param("thread_id")?)
+        .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|id| id.parse::<i64>().ok())
         .and_then(|id| tx.table::<Threads>().get(id))
         .filter(|t| t.user_id == user)
         .filter(|t| {

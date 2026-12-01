@@ -166,7 +166,10 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
             Some(STATE_CHANGE)
         }
         ("IssuesEvent" | "PullRequestEvent", "assigned") => {
-            only = Some(issue.assignee_ids.iter().copied().collect());
+            only = Some(match subject["assignees"].as_array() {
+                Some(assignees) => assignees.iter().filter_map(|a| a["id"].as_i64()).collect(),
+                None => issue.assignee_ids.iter().copied().collect(),
+            });
             None
         }
         ("IssueCommentEvent", "created") => {

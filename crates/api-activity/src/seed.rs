@@ -115,7 +115,7 @@ pub(crate) fn notification(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), Api
         repo_id,
         subject,
         following,
-        muted: false,
+        muted: following.is_none() && held.as_ref().is_some_and(|t| t.muted),
         notice: Some(Notice {
             reason,
             updated_at,

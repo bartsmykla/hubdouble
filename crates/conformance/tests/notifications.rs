@@ -923,12 +923,14 @@ async fn a_thread_is_found_only_by_its_user() {
     let alice = as_user(&server, fixture::ALICE_TOKEN);
     let thread = thread_path(&list(&bob, "notifications").await[0]);
     let subscription = format!("{thread}/subscription");
+    let plus = thread.replace("threads/", "threads/+");
 
     // When alice uses its ID, and bob an ID that is no thread or no number
     for path in [
         thread.as_str(),
         "notifications/threads/1",
         "notifications/threads/abc",
+        plus.as_str(),
         "notifications/threads/99999999999999999999",
     ] {
         let client = if path == thread { &alice } else { &bob };
@@ -983,6 +985,25 @@ async fn notifications_need_a_user_token_with_the_notifications_or_repo_scope() 
         }
         let anonymous = GoGithub::new(&server).get(path).await;
         assert_eq!(anonymous.status.as_u16(), 401, "{path}");
+    }
+
+    // And every other notification route refuses the same three tokens
+    let thread = thread_path(&threads[0]);
+    let subscription = format!("{thread}/subscription");
+    for (method, path) in [
+        (Method::PUT, "notifications"),
+        (Method::PUT, "repos/acme/public/notifications"),
+        (Method::GET, thread.as_str()),
+        (Method::PATCH, thread.as_str()),
+        (Method::DELETE, thread.as_str()),
+        (Method::GET, subscription.as_str()),
+        (Method::PUT, subscription.as_str()),
+        (Method::DELETE, subscription.as_str()),
+    ] {
+        for token in [ALICE_SCOPELESS_TOKEN, ALICE_APP_TOKEN, INSTALLATION_TOKEN] {
+            let refused = status(&as_user(&server, token), method.clone(), path).await;
+            assert_eq!(refused, 403, "{method} {path} {token}");
+        }
     }
 
     // And a private repository is not found by a token without a scope, as an absent one
