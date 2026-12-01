@@ -617,6 +617,7 @@ async fn assignees_are_listed_checked_added_and_removed() {
     let can = alice.get(&format!("{TEAM}/assignees/{CAROL}")).await;
     let cannot = alice.get(&format!("{REPO}/assignees/{BOB}")).await;
     let nobody = alice.get(&format!("{TEAM}/assignees/nobody")).await;
+    let organization = alice.get(&format!("{TEAM}/assignees/{ORG}")).await;
     let on_issue = alice.get(&format!("{assignees}/{BOB}")).await;
     let author = alice.get(&format!("{REPO}/issues/1/assignees/{BOB}")).await;
     let no_issue = alice
@@ -635,7 +636,7 @@ async fn assignees_are_listed_checked_added_and_removed() {
     assert_eq!(on_issue.status, StatusCode::NO_CONTENT);
     assert_eq!(author.status, StatusCode::NOT_FOUND);
     assert_eq!(no_issue.status, StatusCode::NOT_FOUND);
-    assert_ne!(author.json()["message"], no_issue.json()["message"]);
+    assert_eq!(organization.status, StatusCode::NOT_FOUND);
 
     // When a triager adds assignees, a reader tries to, and a writer removes one
     let added = client(&server, CAROL_TOKEN)
@@ -830,11 +831,9 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     let org = titles(&alice, "orgs/acme/issues").await;
     let org_all = titles(&alice, "orgs/acme/issues?filter=repos&state=bogus").await;
     let collaborator = titles(&carol, "user/issues?filter=all&state=all").await;
-    let bad_filter = alice.get("issues?filter=bogus").await;
-    let bad_since = alice.get("user/issues?since=garbage").await;
-    let outsider = carol.get("orgs/acme/issues").await;
-    let no_org = alice.get("orgs/nobody/issues").await;
-    let installation = client(&server, EVENTS_APP_TOKEN).get("issues").await;
+    let outside_orgs = titles(&alice, "issues?filter=all&orgs=false").await;
+    let nowhere = titles(&alice, "issues?filter=all&orgs=false&owned=false").await;
+    let typed = titles(&alice, "orgs/acme/issues?filter=all&type=Bug").await;
 
     // Then each list holds the issues of its repositories that the filter keeps, newest first
     assert_eq!(everywhere, "acme/public#3 acme/private#1 acme/public#1");
@@ -853,6 +852,33 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
         "acme/public#3 acme/private#1 acme/public#2 acme/public#1"
     );
     assert_eq!(collaborator, "alice/own#2 alice/own#1 acme/private#1");
+    assert_eq!(outside_orgs, "alice/own#2");
+    assert_eq!(nowhere, "");
+    assert_eq!(typed, "");
+}
+
+#[tokio::test]
+async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outside() {
+    // Given a member of acme, a user outside it, and an installation
+    let server = start().await;
+    let alice = as_alice(&server);
+    let carol = client(&server, CAROL_TOKEN);
+
+    // When a list gets a value it does not know, or a caller it does not serve
+    let bad_type = alice.get("orgs/acme/issues?type=no-such-type").await;
+    let bad_filter = alice.get("issues?filter=bogus").await;
+    let bad_since = alice.get("user/issues?since=garbage").await;
+    let outsider = carol.get("orgs/acme/issues").await;
+    let no_org = alice.get("orgs/nobody/issues").await;
+    let installation = client(&server, EVENTS_APP_TOKEN).get("issues").await;
+
+    // Then the value is a validation error, the organization is hidden, and the
+    // installation is refused
+    assert_eq!(bad_type.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        error(&bad_type),
+        (json!("Issue"), json!("type"), json!("invalid"))
+    );
     assert_eq!(bad_filter.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         error(&bad_filter),

@@ -21,7 +21,7 @@ use crate::shared::{
 const LIST_DOCS: &str = "https://docs.github.com/v3/issues/#list-issues";
 const REPOSITORY_ISSUES_DOCS: &str =
     "https://docs.github.com/rest/issues/issues#list-repository-issues";
-const DEFAULT_TYPES: [&str; 3] = ["Task", "Bug", "Feature"];
+pub(crate) const DEFAULT_TYPES: [&str; 3] = ["Task", "Bug", "Feature"];
 const LOCAL_EPOCH: Timestamp = Timestamp(8 * 3600);
 
 #[derive(Deserialize)]

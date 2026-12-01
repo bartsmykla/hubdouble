@@ -11,6 +11,7 @@ use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, IssueComments, Issues, Labels, Memberships, Repos, Tx};
 use serde::Serialize;
 
+use crate::issues::DEFAULT_TYPES;
 use crate::shared::{ISSUES_READ, full_name, invalid_value, issue_view};
 
 pub(crate) const SIGNED_IN: Requirement = Requirement {
@@ -50,11 +51,13 @@ impl Filter {
     fn keeps(self, tx: &Tx, user: i64, issue: &Issue) -> bool {
         let assigned = || issue.assignee_ids.contains(&user);
         let created = || issue.user_id == user;
-        let mentioned = || {
+        let recorded = |kind: StateKind| {
             tx.table::<StateEvents>()
                 .children(issue.id)
-                .any(|e| e.actor_id == user && matches!(e.kind, StateKind::Mentioned))
+                .any(|e| e.actor_id == user && e.kind == kind)
         };
+        let mentioned = || recorded(StateKind::Mentioned);
+        let subscribed = || recorded(StateKind::Subscribed);
         let commented = || {
             tx.table::<IssueComments>()
                 .children(issue.id)
@@ -64,7 +67,7 @@ impl Filter {
             Filter::Assigned => assigned(),
             Filter::Created => created(),
             Filter::Mentioned => mentioned(),
-            Filter::Subscribed => assigned() || created() || mentioned() || commented(),
+            Filter::Subscribed => assigned() || created() || subscribed() || commented(),
             Filter::Everything => true,
         }
     }
@@ -180,6 +183,13 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let actor = ctx.actor();
     let (collab, orgs, owned) = (flag(ctx, "collab"), flag(ctx, "orgs"), flag(ctx, "owned"));
     let narrowed = [collab, orgs, owned].contains(&Some(true));
+    let kept = |flag: Option<bool>| {
+        if narrowed {
+            flag == Some(true)
+        } else {
+            flag != Some(false)
+        }
+    };
     let repos: Vec<Arc<Repo>> = tx
         .table::<Repos>()
         .iter()
@@ -189,10 +199,13 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             if !owns && repo_role(tx, user.id, repo).is_none() {
                 return false;
             }
-            !narrowed
-                || (owned == Some(true) && owns)
-                || (orgs == Some(true) && in_org)
-                || (collab == Some(true) && !owns && !in_org)
+            if owns {
+                kept(owned)
+            } else if in_org {
+                kept(orgs)
+            } else {
+                kept(collab)
+            }
         })
         .filter(|repo| readable(tx, actor, repo))
         .cloned()
@@ -229,9 +242,15 @@ pub(crate) fn list_for_org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
                 .is_some_and(|m| m.state == MembershipState::Active)
         })
         .ok_or_else(ApiError::not_found)?;
+    let typed = match ctx.query().get("type") {
+        None | Some("none") => false,
+        Some(t) if t == "*" || DEFAULT_TYPES.iter().any(|d| d.eq_ignore_ascii_case(t)) => true,
+        Some(other) => return Err(invalid_value("Issue", "type", other).with_docs(FILTER_DOCS)),
+    };
     let repos: Vec<Arc<Repo>> = tx
         .table::<Repos>()
         .children(org.id)
+        .filter(|_| !typed)
         .filter(|repo| readable(tx, actor, repo))
         .cloned()
         .collect();
