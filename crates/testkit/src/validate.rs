@@ -356,7 +356,8 @@ const DEPLOYMENT_STATUS: &str = "#/components/schemas/deployment-status";
 
 /// The description's `deployment-status` whose `target_url`, `log_url` and `environment_url`
 /// are a URI or `""`: GitHub answers `""` for a status without them, which is the `default`
-/// the description itself gives each.
+/// the description itself gives each. Its `state` may also be `waiting`, which GitHub answers
+/// for a status of a job that waits for a review and the description leaves out.
 fn deployment_status_with_empty_urls() -> Value {
     let mut status = OPENAPI
         .doc
@@ -367,6 +368,12 @@ fn deployment_status_with_empty_urls() -> Value {
         if let Some(url) = status.pointer_mut(&format!("/properties/{name}")) {
             *url = json!({"anyOf": [url.take(), {"type": "string", "enum": [""]}]});
         }
+    }
+    if let Some(states) = status
+        .pointer_mut("/properties/state/enum")
+        .and_then(Value::as_array_mut)
+    {
+        states.push(json!("waiting"));
     }
     status
 }
