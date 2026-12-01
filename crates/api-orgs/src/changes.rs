@@ -24,7 +24,7 @@ fn forked_from(tx: &Tx, fork: &Repo, owner_id: i64) -> bool {
     })
     .take(repos.len())
     .find(|parent| owned_by_organization(tx, parent))
-    .is_some_and(|parent| parent.owner_id == owner_id)
+    .is_some_and(|parent| parent.owner_id == owner_id && parent.is_private())
 }
 
 fn owned_by_organization(tx: &Tx, repo: &Repo) -> bool {
