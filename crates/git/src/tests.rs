@@ -1262,14 +1262,21 @@ fn an_ancestry_of_a_tip_that_names_no_commit_answers_no_question() {
                     Ancestry::new(REPO, tip).contains(tx, &fx.git, tip),
                     Ancestry::new(REPO, tip).shares_history(tx, &fx.git, tip),
                     Ancestry::new(REPO, tip).newest_outside(tx, &fx.git, tip, 1),
+                    Ancestry::new(REPO, tip).newest_outside(tx, &fx.git, main, 0),
                 ))
             })
             .unwrap();
 
-        // Then each question fails, as no commit has that history
+        // Then each question fails, as no commit has that history, also one that asks for no
+        // commits
         assert_eq!(
             answers,
-            (Err(error.clone()), Err(error.clone()), Err(error.clone())),
+            (
+                Err(error.clone()),
+                Err(error.clone()),
+                Err(error.clone()),
+                Err(error.clone())
+            ),
             "{tip}"
         );
     }

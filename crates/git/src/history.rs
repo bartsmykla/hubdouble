@@ -352,6 +352,7 @@ impl Ancestry {
     ) -> Result<Vec<ObjectId>, GitError> {
         let odb = git.odb(tx, self.repo);
         let odb = odb.as_ref();
+        self.read_tip(odb)?;
         let mut found = Vec::new();
         let mut seen = HashSet::from([head]);
         let mut queue = BinaryHeap::from([(odb.generation(head), head)]);
@@ -372,12 +373,17 @@ impl Ancestry {
         Ok(found)
     }
 
-    fn read_down_to(&mut self, odb: &Odb, floor: u64) -> Result<(), GitError> {
+    fn read_tip(&mut self, odb: &Odb) -> Result<(), GitError> {
         if !self.reached.contains(&self.tip) {
             odb.commit(self.tip)?;
             self.reached.insert(self.tip);
             self.queue.push((odb.generation(self.tip), self.tip));
         }
+        Ok(())
+    }
+
+    fn read_down_to(&mut self, odb: &Odb, floor: u64) -> Result<(), GitError> {
+        self.read_tip(odb)?;
         while let Some(&(generation, id)) = self.queue.peek()
             && generation > floor
         {
