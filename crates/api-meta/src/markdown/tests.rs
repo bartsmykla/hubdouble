@@ -545,6 +545,22 @@ fn a_delimiter_row_counts_each_of_its_columns_for_the_table_bound() {
 }
 
 #[test]
+fn a_cite_with_a_script_address_is_dropped() {
+    // Given a quote whose `cite` is a script address and one whose `cite` is a web address,
+    // which live GitHub answered on 2026-12-01 without the first and with the second
+    let text = "<blockquote cite=\"javascript:alert(1)\">x</blockquote>\n\n<q cite=\"https://example.com/a\">y</q>";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then only the web address stays
+    assert_eq!(
+        html,
+        "<blockquote>x</blockquote>\n<p><q cite=\"https://example.com/a\">y</q></p>\n"
+    );
+}
+
+#[test]
 fn images_link_to_themselves() {
     // Given live samples of an image with a relative address, one on GitHub's own host and
     // one with a data address

@@ -970,22 +970,28 @@ impl<'a> Writer<'_, 'a> {
         );
     }
 
-    /// The output with every addition at its place.
+    /// The output with every addition at its place, moved apart in the one buffer from its
+    /// end to its start.
     fn finished(mut self) -> String {
         if self.additions.is_empty() {
             return self.out;
         }
         self.additions.sort_by_key(|addition| addition.at);
         let more: usize = self.additions.iter().map(|a| a.text.len()).sum();
-        let mut out = String::with_capacity(self.out.len() + more);
-        let mut written = 0;
-        for addition in &self.additions {
-            out.push_str(&self.out[written..addition.at]);
-            out.push_str(addition.text);
-            written = addition.at;
+        let mut bytes = self.out.into_bytes();
+        let mut read = bytes.len();
+        let mut write = read + more;
+        bytes.resize(write, 0);
+        for addition in self.additions.iter().rev() {
+            let kept = read - addition.at;
+            bytes.copy_within(addition.at..read, write - kept);
+            write -= kept;
+            read = addition.at;
+            write -= addition.text.len();
+            bytes[write..write + addition.text.len()].copy_from_slice(addition.text.as_bytes());
         }
-        out.push_str(&self.out[written..]);
-        out
+        String::from_utf8(bytes)
+            .unwrap_or_else(|broken| String::from_utf8_lossy(broken.as_bytes()).into_owned())
     }
 
     fn inline_code(&mut self, code: &str) {

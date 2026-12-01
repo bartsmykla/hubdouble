@@ -519,7 +519,8 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
             "blockquote" | "del" | "ins" | "q" => key == "cite",
             _ => false,
         };
-        let refused = key == "href" && !value.is_some_and(|url| allowed_url(&unescaped(url)));
+        let refused = matches!(key.as_str(), "href" | "cite" | "longdesc")
+            && !value.is_some_and(|url| allowed_url(&unescaped(url)));
         if name == "img" && key == "src" {
             source_at.get_or_insert(kept.len());
             continue;
