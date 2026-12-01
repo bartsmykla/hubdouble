@@ -9,14 +9,16 @@ use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Repos, Tx};
 use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::SIGNED_IN;
 use crate::access::{
     WATCH_SCOPES, absent, classic_scope, naming_scopes, scoped, sees, signed_in, visible_repo,
 };
 use crate::inbox::sync;
-use crate::threads::{Following, Latest, MANUAL, Notice, SUBSCRIBED, Subject, Thread, Threads};
+use crate::threads::{
+    Cursors, Following, Latest, MANUAL, Notice, SUBSCRIBED, Subject, Thread, Threads,
+};
 
 const POLL_INTERVAL: HeaderName = HeaderName::from_static("x-poll-interval");
 const POLL_SECONDS: &str = "60";
@@ -90,29 +92,67 @@ pub(crate) fn register(rest: &mut Registry) {
     rest.handle_writing(
         "activity/list-notifications-for-authenticated-user",
         INBOX,
-        list,
+        |ctx| settled(ctx, list),
     );
     rest.handle_writing(
         "activity/list-repo-notifications-for-authenticated-user",
         SIGNED_IN,
-        list_in_repo,
+        |ctx| settled(ctx, list_in_repo),
     );
-    rest.handle("activity/mark-notifications-as-read", INBOX, mark);
+    rest.handle("activity/mark-notifications-as-read", INBOX, |ctx| {
+        settled(ctx, mark)
+    });
     rest.handle(
         "activity/mark-repo-notifications-as-read",
         SIGNED_IN,
-        mark_in_repo,
+        |ctx| settled(ctx, mark_in_repo),
     );
-    rest.handle_writing("activity/get-thread", INBOX, get);
-    rest.handle("activity/mark-thread-as-read", INBOX, read);
-    rest.handle("activity/mark-thread-as-done", INBOX, done);
+    rest.handle_writing("activity/get-thread", INBOX, |ctx| settled(ctx, get));
+    rest.handle("activity/mark-thread-as-read", INBOX, |ctx| {
+        settled(ctx, read)
+    });
+    rest.handle("activity/mark-thread-as-done", INBOX, |ctx| {
+        settled(ctx, done)
+    });
     rest.handle_writing(
         "activity/get-thread-subscription-for-authenticated-user",
         INBOX,
-        subscription,
+        |ctx| settled(ctx, subscription),
     );
-    rest.handle("activity/set-thread-subscription", INBOX, subscribe);
-    rest.handle("activity/delete-thread-subscription", INBOX, unsubscribe);
+    rest.handle("activity/set-thread-subscription", INBOX, |ctx| {
+        settled(ctx, subscribe)
+    });
+    rest.handle("activity/delete-thread-subscription", INBOX, |ctx| {
+        settled(ctx, unsubscribe)
+    });
+}
+
+fn taken(ctx: &Ctx<'_>) -> Option<i64> {
+    ctx.tx().table::<Cursors>().get(0).map(|c| c.next)
+}
+
+fn settled(
+    ctx: &mut Ctx<'_>,
+    serve: fn(&mut Ctx<'_>) -> Result<Reply, ApiError>,
+) -> Result<Reply, ApiError> {
+    let before = taken(ctx);
+    let refusal = match serve(ctx) {
+        Err(e) if (400..500).contains(&e.status) && taken(ctx) != before => e,
+        answer => return answer,
+    };
+    let status = StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::BAD_REQUEST);
+    let mut reply = Reply::json(&json!({
+        "message": refusal.message,
+        "documentation_url": refusal.documentation_url,
+        "status": refusal.status.to_string(),
+    }))?
+    .status(status);
+    for (name, value) in &refusal.headers {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        reply = reply.header(name, value)?;
+    }
+    Ok(reply)
 }
 
 struct RepositoryView<'t> {
@@ -376,12 +416,12 @@ fn listed(
     polled(ctx, reply)
 }
 
-pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = inbox(ctx)?;
     listed(ctx, user, None, LIST_DOCS).map_err(|e| naming_scopes(ctx, e, &WATCH_SCOPES))
 }
 
-pub(crate) fn list_in_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+fn list_in_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (user, repo) = repo_inbox(ctx)?;
     listed(ctx, user, Some(repo.id), REPO_LIST_DOCS)
         .map_err(|e| naming_scopes(ctx, e, &WATCH_SCOPES))
@@ -431,7 +471,8 @@ fn real_day(text: &str) -> bool {
         }
         None => false,
     };
-    offset && (1..=days).contains(&day)
+    let second = part(17, 19).is_some_and(|s| s <= 59);
+    offset && second && (1..=days).contains(&day)
 }
 
 fn typed<T: for<'de> Deserialize<'de>>(ctx: &Ctx<'_>, docs: &str) -> Result<T, ApiError> {
@@ -497,12 +538,12 @@ fn marked(
     )
 }
 
-pub(crate) fn mark(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+fn mark(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = inbox(ctx)?;
     marked(ctx, user, None, MARK_DOCS, true).map_err(|e| naming_scopes(ctx, e, &WATCH_SCOPES))
 }
 
-pub(crate) fn mark_in_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+fn mark_in_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (user, repo) = repo_inbox(ctx)?;
     marked(ctx, user, Some(repo.id), REPO_MARK_DOCS, false)
         .map_err(|e| naming_scopes(ctx, e, &WATCH_SCOPES))
@@ -525,7 +566,7 @@ fn own_thread(ctx: &mut Ctx<'_>, docs: &'static str) -> Result<(Thread, Notice),
         .ok_or_else(|| absent(ctx, docs, &WATCH_SCOPES))
 }
 
-pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (thread, notice) = own_thread(ctx, THREAD_DOCS)?;
     let tx = ctx.tx();
     let repo = tx
@@ -561,7 +602,7 @@ fn read_at(notice: Notice, now: Timestamp) -> Option<Timestamp> {
     }
 }
 
-pub(crate) fn read(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+fn read(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (thread, notice) = own_thread(ctx, READ_DOCS)?;
     let notice = Notice {
         unread: false,
@@ -571,7 +612,7 @@ pub(crate) fn read(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     change(ctx, thread, notice, StatusCode::RESET_CONTENT)
 }
 
-pub(crate) fn done(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+fn done(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (thread, notice) = own_thread(ctx, DONE_DOCS)?;
     let notice = Notice {
         unread: false,
@@ -582,7 +623,7 @@ pub(crate) fn done(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     change(ctx, thread, notice, StatusCode::NO_CONTENT)
 }
 
-pub(crate) fn subscription(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+fn subscription(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (thread, _) = own_thread(ctx, SUBSCRIPTION_DOCS)?;
     let following = thread
         .following
@@ -597,7 +638,7 @@ struct SubscribeBody {
     ignored: Option<bool>,
 }
 
-pub(crate) fn subscribe(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+fn subscribe(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (thread, _) = own_thread(ctx, SUBSCRIBE_DOCS)?;
     let body: SubscribeBody =
         typed(ctx, SUBSCRIBE_DOCS).map_err(|e| naming_scopes(ctx, e, &WATCH_SCOPES))?;
@@ -615,7 +656,7 @@ pub(crate) fn subscribe(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     scoped(ctx, reply, &WATCH_SCOPES)
 }
 
-pub(crate) fn unsubscribe(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+fn unsubscribe(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (thread, _) = own_thread(ctx, UNSUBSCRIBE_DOCS)?;
     ctx.tx_mut()?.table_mut::<Threads>().replace(Thread {
         following: None,

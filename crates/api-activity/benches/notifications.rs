@@ -134,7 +134,9 @@ fn prepare(store: &Store) -> Result<Arc<Account>, ApiError> {
 }
 
 fn bench(c: &mut Criterion) {
+    let clock = Arc::new(ManualClock::new(Timestamp::SEED.plus_seconds(THREADS)));
     let mut builder = StoreBuilder::new();
+    builder.clock(clock.clone());
     let mut git = GitBuilder::new(&mut builder);
     let mut rest = Registry::new();
     hubdouble_api_activity::register(&mut Registrar {
@@ -144,7 +146,6 @@ fn bench(c: &mut Criterion) {
         git: &mut git,
         admin: &mut Admin::new(),
     });
-    let clock = Arc::new(ManualClock::new(Timestamp::SEED));
     git.clock(clock.clone());
     let git = git.build();
     let store = builder.build();

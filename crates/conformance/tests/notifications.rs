@@ -507,6 +507,7 @@ async fn marking_all_as_read_keeps_what_was_updated_after_last_read_at() {
         json!({"last_read_at": "2026-02-30T00:00:00Z"}),
         json!({"last_read_at": "2026-01-02T00:00:00+00:60"}),
         json!({"last_read_at": "2026-01-02T00:00:00"}),
+        json!({"last_read_at": "2026-01-02T12:34:60Z"}),
         json!({"read": "no"}),
         json!({"read": null}),
     ] {
@@ -1307,4 +1308,34 @@ async fn an_event_older_than_thirty_days_makes_no_thread() {
     // And a new issue notifies him
     open_issue(&alice, "acme/public", "Today", "").await;
     assert_eq!(titles(&list(&bob, "notifications").await), ["Today"]);
+}
+
+#[tokio::test]
+async fn a_request_that_answers_not_found_still_keeps_the_threads_it_made() {
+    // Given bob, who watches the repository and has read the thread of alice's issue
+    let server = start().await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    watch(&bob, "acme/public").await;
+    let number = open_issue(&alice, "acme/public", "Fix the build", "").await;
+    let thread = thread_path(&list(&bob, "notifications").await[0]);
+    assert_eq!(status(&bob, Method::PATCH, &thread).await, 205);
+
+    // When alice comments, and bob's next request reads the subscription that a watcher
+    // does not have
+    comment(&alice, "acme/public", number, "Any news?").await;
+    let absent = bob.get(&format!("{thread}/subscription")).await;
+    assert_eq!(absent.status.as_u16(), 404, "{:?}", absent.body);
+    assert_eq!(absent.json()["status"], "404");
+    assert_eq!(
+        absent.header("x-accepted-oauth-scopes"),
+        "notifications, repo"
+    );
+
+    // Then the comment is not lost when its event has left the activity log
+    server.clock.advance(31 * 24 * 60 * 60);
+    assert_eq!(
+        titles(&list(&bob, "notifications").await),
+        ["Fix the build"]
+    );
 }
