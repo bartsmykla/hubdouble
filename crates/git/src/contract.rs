@@ -852,7 +852,8 @@ impl Git {
 
     /// Whether commits `a` and `b` have a common ancestor, so that [`Git::merge_base`] finds
     /// one. Two commits that each reach at most 64 root commits answer without a walk, from those
-    /// root commits.
+    /// root commits. Otherwise both walks go back by generation and stop at the first commit of
+    /// `a` that `b` reaches, so they read only the commits newer than it.
     ///
     /// # Errors
     ///
@@ -864,7 +865,7 @@ impl Git {
         a: ObjectId,
         b: ObjectId,
     ) -> Result<bool, GitError> {
-        history::shares_history(&self.odb(tx, repo), a, b)
+        history::Ancestry::new(repo, b).shares_history(tx, self, a)
     }
 
     /// The merge base that [`Git::compare`] reports for `a` and `b`, without the commits and

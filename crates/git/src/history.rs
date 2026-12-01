@@ -298,10 +298,86 @@ pub(crate) fn reaches_any(
     Ok(false)
 }
 
-pub(crate) fn shares_history(odb: &Odb, a: ObjectId, b: ObjectId) -> Result<bool, GitError> {
-    match (odb.roots(a), odb.roots(b)) {
-        (Some(left), Some(right)) => Ok(left.iter().any(|root| right.binary_search(root).is_ok())),
-        _ => Ok(merge_base(odb, a, b)?.is_some()),
+/// The history of one commit, read back by generation only as far as the questions about it
+/// need, so that many questions read each of its commits at most once.
+pub struct Ancestry {
+    repo: i64,
+    tip: ObjectId,
+    reached: HashSet<ObjectId>,
+    queue: BinaryHeap<(u64, ObjectId)>,
+}
+
+impl Ancestry {
+    /// The history of commit `tip` in `repo`. Nothing is read before the first question.
+    #[must_use]
+    pub fn new(repo: i64, tip: ObjectId) -> Ancestry {
+        Ancestry {
+            repo,
+            tip,
+            reached: HashSet::new(),
+            queue: BinaryHeap::new(),
+        }
+    }
+
+    /// Whether `commit` is the tip or in its history, as [`Git::is_ancestor`] answers.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] for a missing commit on the walk.
+    pub fn contains(&mut self, tx: &Tx, git: &Git, commit: ObjectId) -> Result<bool, GitError> {
+        let odb = git.odb(tx, self.repo);
+        self.read_down_to(&odb, odb.generation(commit))?;
+        Ok(self.reached.contains(&commit))
+    }
+
+    /// Whether `commit` has a common ancestor with the tip, as [`Git::shares_history`] answers.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::NotFound`] for a missing commit on the walk.
+    pub fn shares_history(
+        &mut self,
+        tx: &Tx,
+        git: &Git,
+        commit: ObjectId,
+    ) -> Result<bool, GitError> {
+        let odb = git.odb(tx, self.repo);
+        let odb = odb.as_ref();
+        if let (Some(left), Some(right)) = (odb.roots(commit), odb.roots(self.tip)) {
+            return Ok(left.iter().any(|root| right.binary_search(root).is_ok()));
+        }
+        let mut seen = HashSet::from([commit]);
+        let mut queue = BinaryHeap::from([(odb.generation(commit), commit)]);
+        while let Some((generation, id)) = queue.pop() {
+            self.read_down_to(odb, generation)?;
+            if self.reached.contains(&id) {
+                return Ok(true);
+            }
+            for &parent in &odb.commit(id)?.parents {
+                if seen.insert(parent) {
+                    queue.push((odb.generation(parent), parent));
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn read_down_to(&mut self, odb: &Odb, floor: u64) -> Result<(), GitError> {
+        if self.reached.insert(self.tip) {
+            self.queue.push((odb.generation(self.tip), self.tip));
+        }
+        while let Some(&(generation, id)) = self.queue.peek()
+            && generation > floor
+        {
+            let commit = odb.commit(id)?;
+            self.queue.pop();
+            for &parent in &commit.parents {
+                if self.reached.insert(parent) {
+                    self.queue.push((odb.generation(parent), parent));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

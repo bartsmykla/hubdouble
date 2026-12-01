@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use crate::odb::Networks;
 use crate::{
-    Archive, ArchiveFormat, Commit, EntryMode, FileChange, FileStatus, Git, GitBuilder, GitError,
-    ObjectData, ObjectId, ObjectKind, ReadJobs, RefChange, RefSubscriber, Signature,
+    Ancestry, Archive, ArchiveFormat, Commit, EntryMode, FileChange, FileStatus, Git, GitBuilder,
+    GitError, ObjectData, ObjectId, ObjectKind, ReadJobs, RefChange, RefSubscriber, Signature,
     SignatureState, Tag, TreeEntry, archive_commit,
 };
 
@@ -1103,8 +1103,9 @@ fn the_newest_exclusive_commits_are_the_first_of_the_whole_walk() {
 #[test]
 fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_target() {
     // Given divergent branches, two orphan commits with no parent, a merge of the first orphan
-    // and feature, a merge of the two orphans, and a commit after a merge of feature with more
-    // orphans than the roots that a commit keeps
+    // and feature, a merge of the two orphans, a commit after a merge of feature with more
+    // orphans than the roots that a commit keeps, two branches from that commit, and a commit
+    // after a merge of as many other orphans
     let fx = fixture();
     let (base, main, feature) = divergent(&fx);
     let one = fx.commit_object(REPO, feature).parents[0];
@@ -1134,10 +1135,29 @@ fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_targ
     let member = crowd[0];
     crowd.push(feature);
     let after = write(vec![write(crowd, "join the crowd\n")], "after the crowd\n");
+    let left = write(vec![after], "left of the crowd\n");
+    let right = write(vec![after], "right of the crowd\n");
+    let apart = (0..=crate::odb::MAX_ROOTS)
+        .map(|n| write(vec![], &format!("apart {n}\n")))
+        .collect();
+    let apart = write(vec![write(apart, "join apart\n")], "after apart\n");
     // When
-    let (shared, reached) = fx
+    let (shared, reached, history) = fx
         .store
         .view(|tx| {
+            let mut history = Ancestry::new(REPO, after);
+            let history = [
+                history.contains(tx, &fx.git, after)?,
+                history.contains(tx, &fx.git, feature)?,
+                history.contains(tx, &fx.git, main)?,
+                history.contains(tx, &fx.git, base)?,
+                history.contains(tx, &fx.git, member)?,
+                history.contains(tx, &fx.git, orphan)?,
+                history.shares_history(tx, &fx.git, right)?,
+                history.shares_history(tx, &fx.git, main)?,
+                history.shares_history(tx, &fx.git, apart)?,
+                history.shares_history(tx, &fx.git, orphan)?,
+            ];
             let shares = |a, b| fx.git.shares_history(tx, REPO, a, b);
             let reaches = |from, targets: &[ObjectId]| {
                 fx.git
@@ -1155,6 +1175,8 @@ fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_targ
                     shares(after, main)?,
                     shares(member, after)?,
                     shares(after, orphan)?,
+                    shares(left, right)?,
+                    shares(apart, left)?,
                 ],
                 [
                     reaches(feature, &[main, one])?,
@@ -1163,18 +1185,26 @@ fn histories_are_shared_through_any_common_ancestor_and_reached_through_any_targ
                     reaches(joined, &[main, base])?,
                     reaches(main, &[])?,
                 ],
+                history,
             ))
         })
         .unwrap();
     // Then two commits share history when git merge-base finds a common ancestor, and a walk
-    // reaches a target when one is in the history, as git merge-base --is-ancestor answers
+    // reaches a target when one is in the history, as git merge-base --is-ancestor answers,
+    // also when one history answers questions out of generation order
     assert_eq!(
         shared,
         [
-            true, false, true, true, false, true, false, true, true, false
+            true, false, true, true, false, true, false, true, true, false, true, false
         ]
     );
     assert_eq!(reached, [true, false, true, true, false]);
+    assert_eq!(
+        history,
+        [
+            true, true, false, true, true, false, true, true, false, false
+        ]
+    );
 }
 
 #[test]

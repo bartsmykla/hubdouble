@@ -208,6 +208,22 @@ fn roots(
             });
         },
     );
+    let crowd = std::iter::once(main)
+        .chain((0..64).map(|n| root(format!("crowd {n}\n"))))
+        .collect();
+    let crowded = write(store, git, &commit_of(tree, crowd, "crowd\n"));
+    let left = write(store, git, &commit_of(tree, vec![crowded], "left\n"));
+    let right = write(store, git, &commit_of(tree, vec![crowded], "right\n"));
+    c.bench_function(
+        "git_shares_history_of_two_branches_after_a_merge_of_65_root_commits_over_5000_commits",
+        |b| {
+            b.iter(|| {
+                store
+                    .view(|tx| Ok(git.shares_history(tx, REPO, black_box(left), right)?))
+                    .unwrap()
+            });
+        },
+    );
     let orphans = (0..2000).map(|n| root(format!("orphan {n}\n"))).collect();
     let octopus = commit_of(tree, orphans, "octopus\n");
     c.bench_function("git_write_a_merge_of_2000_root_commits", |b| {
