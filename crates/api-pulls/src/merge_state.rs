@@ -271,12 +271,18 @@ impl Rules {
         }
         found.sort_unstable();
         found.dedup();
+        let longest = path.split('/').map(str::len).max().unwrap_or_default();
         found.retain(|&i| {
             self.all.get(i).is_some_and(|rule| {
-                codeowners::covers(
-                    self.text.get(rule.pattern.clone()).unwrap_or_default(),
-                    path,
-                )
+                let pattern = self.text.get(rule.pattern.clone()).unwrap_or_default();
+                let room = if pattern.trim_end_matches('/').contains('/') {
+                    path.len()
+                } else {
+                    longest
+                };
+                literal_runs(pattern).map(str::len).sum::<usize>() <= room
+                    && literal_runs(pattern).all(|run| path.contains(run))
+                    && codeowners::covers(pattern, path)
             })
         });
         found
@@ -293,27 +299,41 @@ impl Rules {
 
 fn candidates<'t>(pattern: &'t str, reach: Reach<'t>, out: &mut Vec<(u8, &'t [u8])>) {
     out.clear();
-    let (text, ends) = match reach {
-        Reach::Ends(tail) => (tail.as_bytes(), true),
-        Reach::Holds(run) => (run.as_bytes(), false),
+    match reach {
+        Reach::Ends(tail) => {
+            let tail = tail.as_bytes();
+            let fragment = tail.get(tail.len().saturating_sub(FRAGMENT)..);
+            out.push((ENDS, fragment.unwrap_or_default()));
+        }
+        Reach::Holds(_) => {}
         Reach::Root(_) | Reach::Name(_) | Reach::Any => return,
-    };
+    }
     out.extend(
         pattern
             .split('/')
             .filter(|segment| !segment.is_empty() && !segment.contains(['*', '?']))
             .map(|segment| (NAME, segment.as_bytes())),
     );
-    if ends {
-        let fragment = text.get(text.len().saturating_sub(FRAGMENT)..);
-        out.push((ENDS, fragment.unwrap_or_default()));
+    for run in literal_runs(pattern).map(str::as_bytes) {
+        let len = run.len().min(FRAGMENT);
+        let last = run.get(run.len() - len..);
+        out.extend(
+            run.windows(len)
+                .step_by(FRAGMENT)
+                .chain(last)
+                .map(|window| (HOLDS, window)),
+        );
     }
-    out.extend(
-        text.windows(text.len().clamp(1, FRAGMENT))
-            .step_by(FRAGMENT)
-            .map(|window| (HOLDS, window)),
-    );
     out.dedup();
+}
+
+fn literal_runs(pattern: &str) -> impl Iterator<Item = &str> {
+    pattern
+        .trim_end_matches('/')
+        .trim_start_matches('/')
+        .split(['*', '?'])
+        .map(|run| run.strip_prefix('/').unwrap_or(run))
+        .filter(|run| !run.is_empty())
 }
 
 fn key_of(kind: u8, name: &[u8]) -> u64 {
@@ -558,6 +578,9 @@ mod tests {
             "*/components/card/**",
             "*payments-service",
             "*billings-service",
+            "*xxxxxxxxxxxx*t1*",
+            "*xxxxxxxxxxxx*t2*",
+            "*a/**/b?",
             "*migrations*",
             "**/migrations",
             "*ééééé",
@@ -614,6 +637,11 @@ mod tests {
             "x/my-payments-service",
             "x/billings-service/y",
             "payments/x-service",
+            "dir/axxxxxxxxxxxxt1z",
+            "dir/xxxxxxxxxxxxxt2",
+            "dir/xxxxxxxxxxxxxt3",
+            "xa/b1",
+            "xa/c/b2",
         ];
         for path in paths {
             // When the index finds the rules of a path

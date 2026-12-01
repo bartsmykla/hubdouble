@@ -286,6 +286,19 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         10,
     );
+    let long = "x".repeat(100);
+    let rules: String = (1..=1000).fold("* @owner\n".to_owned(), |text, n| {
+        text + &format!("*{long}t{n}* @owner\n")
+    });
+    let name = "x".repeat(255);
+    let files: Vec<String> = (1..=10).map(|n| format!("src/d{n}/{name}")).collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_10_files_with_1000_rules_that_share_a_long_literal",
+        &rules,
+        &files,
+        1,
+    );
 }
 
 fn codeowners_change_push(
