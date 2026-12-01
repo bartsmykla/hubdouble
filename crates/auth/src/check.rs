@@ -475,15 +475,21 @@ fn account_permissions(
         )
     };
     let app = tx.table::<Apps>().get(app_id);
-    let app_holds = satisfies(req, |p| app.and_then(|app| level(&app.permissions, p)));
-    let token_holds = token.installation_id.is_none_or(|id| {
-        let active = tx
-            .table::<Installations>()
+    let scoped = token.installation_id.is_some();
+    let active = token.installation_id.is_none_or(|id| {
+        tx.table::<Installations>()
             .get(id)
-            .is_some_and(|i| i.suspended_at.is_none());
-        active && satisfies(req, |p| level(&token.permissions, p))
+            .is_some_and(|i| i.suspended_at.is_none())
     });
-    if app_holds && token_holds {
+    let held = |p: &str| {
+        let of_app = app.and_then(|app| level(&app.permissions, p));
+        if scoped {
+            of_app.min(level(&token.permissions, p))
+        } else {
+            of_app
+        }
+    };
+    if active && satisfies(req, held) {
         Ok(())
     } else {
         Err(integration_denied(req))

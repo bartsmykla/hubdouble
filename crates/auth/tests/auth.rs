@@ -708,6 +708,13 @@ fn a_user_token_reaches_a_private_repository_only_where_its_app_is_installed() {
     );
 }
 
+const EMAILS_OR_PROFILE: Requirement = Requirement {
+    any_of: &[Grant::read("email_addresses"), Grant::write("profile")],
+    all_of: &[],
+    scope: Scope::User,
+    scopes: &[],
+};
+
 const ORG_ISSUES_WRITE: Requirement = Requirement {
     any_of: &[Grant::write("issues")],
     all_of: &[],
@@ -792,7 +799,7 @@ fn a_scoped_user_token_reaches_only_its_installation_repositories_and_permission
     assert_eq!(on_account(&whole), 200);
     assert_eq!(on_account(&scoped), 403);
 
-    // When a scoped token was given the permission, and its installation is then suspended
+    // When a scoped token was given the permission
     store
         .update(|tx| {
             tx.table_mut::<Tokens>().insert(Token {
@@ -805,6 +812,30 @@ fn a_scoped_user_token_reaches_only_its_installation_repositories_and_permission
         .expect("add the token");
     let given = actor(&store, "ghu_alice_emails");
     let active = on_account(&given);
+
+    // When an operation takes either of two permissions, the App holds one and the scoped
+    // token the other
+    let either = |app_holds: &[(&str, Access)]| {
+        store
+            .update(|tx| {
+                let app = tx.table::<Apps>().get(APP).cloned().expect("the App");
+                tx.table_mut::<Apps>().replace(App {
+                    permissions: perms(app_holds),
+                    ..(*app).clone()
+                })?;
+                Ok(())
+            })
+            .expect("update the App");
+        status(store.view(|tx| authorize(tx, &given, &EMAILS_OR_PROFILE, Target::None)))
+    };
+    let split = either(&[("profile", Access::Write)]);
+    let shared = either(&[("emails", Access::Read)]);
+
+    // Then one permission must be held by both
+    assert_eq!(split, 403);
+    assert_eq!(shared, 200);
+
+    // When the installation of that token is suspended
     store
         .update(|tx| {
             let i = tx.table::<Installations>().get(INSTALLATION).cloned();
