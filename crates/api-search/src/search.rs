@@ -167,6 +167,9 @@ pub(crate) fn run<'t>(
     q: &Query<'_>,
     repo_limit: usize,
 ) -> Vec<&'t Arc<Issue>> {
+    if q.finds_nothing() {
+        return Vec::new();
+    }
     let mut env = Env {
         tx,
         git,

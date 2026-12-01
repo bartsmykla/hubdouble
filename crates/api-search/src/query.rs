@@ -1752,6 +1752,12 @@ impl<'q> Query<'q> {
         q
     }
 
+    pub(crate) fn finds_nothing(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| matches!(group, Node::Any(nodes) if nodes.is_empty()))
+    }
+
     pub(crate) fn wanted_terms(&self) -> Vec<&str> {
         let mut out: Vec<&str> = self.terms.iter().map(String::as_str).collect();
         for group in &self.groups {

@@ -309,6 +309,12 @@ fn bench(c: &mut Criterion) {
         &format!("repo:acme/repo zz {}", words.join(" ")),
         &bodies,
     );
+    graphql_search(
+        c,
+        "search a word and an OR without its second word in 1000 Markdown bodies",
+        "repo:acme/repo zz OR",
+        &bodies,
+    );
     let mut text_match = HeaderMap::new();
     text_match.insert(
         ACCEPT,
