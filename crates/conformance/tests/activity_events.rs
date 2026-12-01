@@ -1075,9 +1075,15 @@ async fn a_busy_repository_keeps_only_the_events_that_a_feed_can_still_list() {
     let anonymous = GoGithub::new(&server);
     let carol = feed(&anonymous, "users/carol/events").await;
     let last_page = feed(&anonymous, "repos/acme/public/events?per_page=100&page=3").await;
+    let network_last_page = feed(
+        &anonymous,
+        "networks/acme/public/events?per_page=100&page=3",
+    )
+    .await;
 
     // Then alice's oldest issue, past the 300 newest of every feed it is in, is gone, and
-    // carol's issue stays in her feed, while the repository feed still pages to 300 events
+    // carol's issue stays in her feed, while the repository and network feeds still page to
+    // 300 events
     assert!(!titles.iter().any(|t| t == "alice 0"));
     assert!(titles.iter().any(|t| t == "carol"));
     assert_eq!(
@@ -1087,13 +1093,13 @@ async fn a_busy_repository_keeps_only_the_events_that_a_feed_can_still_list() {
             .collect::<Vec<_>>(),
         [json!("carol")]
     );
-    assert_eq!(last_page.len(), 100);
-    assert_eq!(
-        last_page
-            .last()
-            .map(|e| e["payload"]["issue"]["title"].clone()),
-        Some(json!("alice 400"))
-    );
+    for page in [&last_page, &network_last_page] {
+        assert_eq!(page.len(), 100);
+        assert_eq!(
+            page.last().map(|e| e["payload"]["issue"]["title"].clone()),
+            Some(json!("alice 400"))
+        );
+    }
 }
 
 #[tokio::test]

@@ -172,19 +172,28 @@ fn ghost_user(urls: &Urls) -> Value {
     serde_json::to_value(SimpleUser::new(urls, &Account::ghost())).unwrap_or_default()
 }
 
-fn reply<'e>(
+fn reply<'e, S>(
     ctx: &Ctx<'_>,
     per_page: usize,
-    events: impl Iterator<Item = &'e Arc<ActivityEvent>>,
-) -> Result<Reply, ApiError> {
+    newest_first: impl IntoIterator<Item = S>,
+) -> Result<Reply, ApiError>
+where
+    S: Iterator<Item = &'e Arc<ActivityEvent>>,
+{
     let oldest = ctx.now().plus_seconds(-ActivityEvent::RETENTION_SECONDS);
     let tx = ctx.tx();
     let accounts = tx.table::<Accounts>();
-    let mut kept: Vec<(&ActivityEvent, &Account)> = events
-        .filter(|e| e.created_at >= oldest)
+    let mut kept: Vec<(&ActivityEvent, &Account)> = newest_first
+        .into_iter()
+        .flat_map(|events| {
+            events
+                .filter(|e| e.created_at >= oldest)
+                .take(EVENTS.results)
+        })
         .map(|e| (e.as_ref(), accounts.author(e.actor_id).as_ref()))
         .collect();
     kept.sort_unstable_by_key(|(e, _)| std::cmp::Reverse(e.id));
+    kept.truncate(EVENTS.results);
     let shown_to = (ctx.actor(), ctx.urls());
     ctx.page_within_sized(&EVENTS, per_page, MOST_PER_PAGE, &kept, |e| {
         view(tx, shown_to, e)
@@ -234,8 +243,9 @@ pub(crate) fn public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .tx()
         .table::<ActivityEvents>()
         .iter()
+        .rev()
         .filter(|e| shown(ctx, e, false));
-    reply(ctx, PUBLIC_PER_PAGE, events)
+    reply(ctx, PUBLIC_PER_PAGE, [events])
 }
 
 pub(crate) fn network(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -254,8 +264,7 @@ pub(crate) fn network(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let rows = tx.table::<ActivityEvents>();
     let events = members
         .iter()
-        .flat_map(|id| rows.in_repo(*id))
-        .filter(|e| shown(ctx, e, false));
+        .map(|id| rows.in_repo(*id).rev().filter(|e| shown(ctx, e, false)));
     reply(ctx, PER_PAGE, events)
 }
 
@@ -265,8 +274,9 @@ pub(crate) fn org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let events = tx
         .table::<ActivityEvents>()
         .iter()
+        .rev()
         .filter(|e| e.org_id == Some(org) && shown(ctx, e, false));
-    reply(ctx, PER_PAGE, events)
+    reply(ctx, PER_PAGE, [events])
 }
 
 pub(crate) fn repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -276,8 +286,9 @@ pub(crate) fn repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .tx()
         .table::<ActivityEvents>()
         .in_repo(repo.id)
+        .rev()
         .filter(|e| all || e.public);
-    reply(ctx, PER_PAGE, events)
+    reply(ctx, PER_PAGE, [events])
 }
 
 fn by_user(ctx: &Ctx<'_>, only_public: bool) -> Result<Reply, ApiError> {
@@ -287,8 +298,9 @@ fn by_user(ctx: &Ctx<'_>, only_public: bool) -> Result<Reply, ApiError> {
     let events = tx
         .table::<ActivityEvents>()
         .children(user.id)
+        .rev()
         .filter(|e| shown(ctx, e, own));
-    reply(ctx, PER_PAGE, events)
+    reply(ctx, PER_PAGE, [events])
 }
 
 pub(crate) fn user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -309,8 +321,9 @@ pub(crate) fn user_org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let events = tx
         .table::<ActivityEvents>()
         .iter()
+        .rev()
         .filter(|e| e.org_id == Some(org) && shown(ctx, e, true));
-    reply(ctx, PER_PAGE, events)
+    reply(ctx, PER_PAGE, [events])
 }
 
 fn received_by(ctx: &Ctx<'_>, only_public: bool) -> Result<Reply, ApiError> {
@@ -324,10 +337,11 @@ fn received_by(ctx: &Ctx<'_>, only_public: bool) -> Result<Reply, ApiError> {
         .map(|r| r.id)
         .collect();
     let rows = tx.table::<ActivityEvents>();
-    let events = watched
-        .iter()
-        .flat_map(|id| rows.in_repo(*id))
-        .filter(|e| e.actor_id != user.id && shown(ctx, e, own));
+    let events = watched.iter().map(|id| {
+        rows.in_repo(*id)
+            .rev()
+            .filter(|e| e.actor_id != user.id && shown(ctx, e, own))
+    });
     reply(ctx, PER_PAGE, events)
 }
 

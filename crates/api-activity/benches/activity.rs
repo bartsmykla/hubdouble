@@ -13,9 +13,7 @@ use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
 use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, Store, StoreBuilder};
 use serde_json::json;
 
-const EVENTS: i64 = 1_000;
-
-fn prepare(store: &Store) -> Result<(), ApiError> {
+fn prepare(store: &Store, count: i64) -> Result<(), ApiError> {
     let now = Timestamp::SEED;
     store.update(|tx| {
         tx.table_mut::<Accounts>().insert(Account {
@@ -39,7 +37,7 @@ fn prepare(store: &Store) -> Result<(), ApiError> {
             updated_at: now,
         })?;
         let mut events = tx.table_mut::<ActivityEvents>();
-        for id in 0..EVENTS {
+        for id in 0..count {
             events.insert(ActivityEvent {
                 id: 100 + id,
                 kind: "IssuesEvent",
@@ -57,6 +55,11 @@ fn prepare(store: &Store) -> Result<(), ApiError> {
 }
 
 fn bench(c: &mut Criterion) {
+    feeds(c, 1_000);
+    feeds(c, 100_000);
+}
+
+fn feeds(c: &mut Criterion, count: i64) {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
     let mut rest = Registry::new();
@@ -71,7 +74,7 @@ fn bench(c: &mut Criterion) {
     git.clock(clock.clone());
     let git = git.build();
     let store = builder.build();
-    prepare(&store).unwrap_or_else(|e| panic!("{e}"));
+    prepare(&store, count).unwrap_or_else(|e| panic!("{e}"));
     let headers = HeaderMap::new();
     let body = Bytes::new();
     let query = Query::parse("per_page=100");
@@ -85,7 +88,7 @@ fn bench(c: &mut Criterion) {
             .route(&Method::GET, path)
             .unwrap_or_else(|| panic!("{path}"));
         let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
-        c.bench_function(path, |b| {
+        c.bench_function(&format!("{path} of {count} events"), |b| {
             b.iter(|| {
                 store
                     .view(|tx| {
