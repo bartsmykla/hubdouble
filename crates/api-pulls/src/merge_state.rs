@@ -330,6 +330,7 @@ fn candidates<'t>(pattern: &'t str, reach: Reach<'t>, out: &mut Vec<(u8, &'t [u8
                 .map(|window| (HOLDS, window)),
         );
     }
+    out.sort_unstable();
     out.dedup();
 }
 
