@@ -40,6 +40,7 @@ fn subscribes(app: &App, event: &str) -> bool {
 enum Need {
     Nothing,
     Permission(&'static str, Access),
+    AnyPermission(&'static [&'static str], Access),
 }
 
 fn needs(event: &str, action: Option<&str>) -> Option<Need> {
@@ -57,6 +58,7 @@ fn needs(event: &str, action: Option<&str>) -> Option<Need> {
             Need::Permission("contents", Access::Read)
         }
         "issues" | "issue_comment" => Need::Permission("issues", Access::Read),
+        "milestone" => Need::AnyPermission(&["issues", "pull_requests"], Access::Read),
         "pull_request"
         | "pull_request_review"
         | "pull_request_review_comment"
@@ -79,6 +81,9 @@ fn granted(i: &Installation, e: &Event) -> bool {
         Some(Need::Permission(permission, at_least)) => {
             i.permissions.get(permission) >= Some(&at_least)
         }
+        Some(Need::AnyPermission(permissions, at_least)) => permissions
+            .iter()
+            .any(|permission| i.permissions.get(*permission) >= Some(&at_least)),
         None => false,
     }
 }
