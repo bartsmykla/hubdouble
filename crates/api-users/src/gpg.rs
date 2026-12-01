@@ -11,7 +11,8 @@ use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Entity, Rows, TxMut};
 use pgp::armor::Dearmor;
 use pgp::composed::{Deserializable, SignedPublicKey};
-use pgp::packet::{PacketParser, PacketTrait, Signature, SignatureType};
+use pgp::packet::{Signature, SignatureType, SubpacketData};
+use pgp::ser::Serialize as _;
 use pgp::types::{KeyDetails, PacketHeaderVersion, Tag};
 use serde::Serialize;
 
@@ -141,13 +142,15 @@ fn material(
     revoked: bool,
     primary: bool,
 ) -> Option<Material> {
+    let stated = binding.is_some_and(|s| {
+        s.config().is_some_and(|c| {
+            c.hashed_subpackets()
+                .any(|p| matches!(p.data, SubpacketData::KeyFlags(_)))
+        })
+    });
     let flags = binding.map(Signature::key_flags);
     let flag = |read: fn(&pgp::packet::KeyFlags) -> bool| flags.as_ref().is_some_and(read);
-    let unstated = primary
-        && !flag(pgp::packet::KeyFlags::sign)
-        && !flag(pgp::packet::KeyFlags::certify)
-        && !flag(pgp::packet::KeyFlags::encrypt_comms)
-        && !flag(pgp::packet::KeyFlags::encrypt_storage);
+    let unstated = primary && !stated;
     let created = i64::from(key.created_at().as_secs());
     let expires_at = binding
         .and_then(Signature::key_expiration_time)
@@ -194,39 +197,28 @@ fn one_block(armored: &str) -> bool {
         && text.matches("-----END ").count() == 1
 }
 
-fn only_public_packets(armored: &str) -> bool {
-    let mut bytes = Vec::new();
-    if Dearmor::new(armored.as_bytes())
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return false;
-    }
-    PacketParser::new(bytes.as_slice()).all(|packet| {
-        packet.is_ok_and(|p| {
-            matches!(
-                p.tag(),
-                Tag::PublicKey
-                    | Tag::PublicSubkey
-                    | Tag::UserId
-                    | Tag::UserAttribute
-                    | Tag::Signature
-                    | Tag::Trust
-                    | Tag::Marker
-            )
-        })
-    })
-}
-
-fn read(armored: &str) -> Option<Read> {
-    if !one_block(armored) || !only_public_packets(armored) {
+/// The one key of an upload. The key written back must be the upload byte for byte, so a
+/// packet that the reader leaves out of the key (a packet of another kind, a subkey or a user
+/// ID without its signature) refuses the upload, and `raw_key` holds the key alone.
+fn one_key(armored: &str) -> Option<SignedPublicKey> {
+    if !one_block(armored) {
         return None;
     }
-    let (mut keys, _) = SignedPublicKey::from_string_many(armored).ok()?;
+    let mut bytes = Vec::new();
+    Dearmor::new(armored.as_bytes())
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let mut keys = SignedPublicKey::from_bytes_many(bytes.as_slice()).ok()?;
     let key = keys.next()?.ok()?;
     if keys.next().is_some() {
         return None;
     }
+    drop(keys);
+    (key.to_bytes().ok()? == bytes).then_some(key)
+}
+
+fn read(armored: &str) -> Option<Read> {
+    let key = one_key(armored)?;
     let own_key_id = key.primary_key.legacy_key_id();
     let own = |s: &&Signature| {
         let named = s.issuer_key_id();
@@ -603,7 +595,7 @@ mod tests {
     #[test]
     fn a_text_that_is_not_one_armored_public_key_is_refused() {
         // Given two keys in one block, a cut key, a key with a second block or other text
-        // around it, a key followed by a data packet or a secret key packet in its block, an
+        // around it, a key followed by a data, a secret key or a trust packet in its block, an
         // SSH key and texts that are no key
         let cut = &RSA[..RSA.len() / 2];
         let two_blocks = format!("{RSA}{EXPIRING}");
@@ -611,6 +603,7 @@ mod tests {
         let leading = format!("more text\n{RSA}");
         let with_data = with_packet(EXPIRING, &[0xCB, 8, b'b', 0, 0, 0, 0, 0, b'h', b'i']);
         let with_secret = with_packet(EXPIRING, &[0xC5, 1, 4]);
+        let with_trust = with_packet(EXPIRING, &[0xCC, 1, 0]);
         let refused = [
             TWO_KEYS,
             cut,
@@ -619,6 +612,7 @@ mod tests {
             &leading,
             &with_data,
             &with_secret,
+            &with_trust,
             "",
             "not a key",
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINWPivR3v4/VnGq7wcJwBo6H+QTNJB9Ko5d1bHZtrQCH",
