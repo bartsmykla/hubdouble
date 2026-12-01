@@ -2245,6 +2245,44 @@ async fn a_sha_finds_the_pull_request_of_its_commit_only_without_an_in_scope() {
         assert_eq!(titles, expected, "{text}");
     }
 
+    let short = &head[..7];
+    for (text, expected) in [
+        (format!("{short}+zzz"), &["Proposal alpha"][..]),
+        (format!("{short}+zzz+NOT+yyy"), &["Proposal alpha"][..]),
+        (format!("zzz+NOT+{short}"), &["Proposal alpha"][..]),
+        (format!("zzz+-{short}"), &["Proposal alpha"][..]),
+        (format!("zzz+%22{short}%22"), &["Proposal alpha"][..]),
+        (format!("%22{short}+zzz%22"), &["Proposal alpha"][..]),
+        (format!("zzz+({short})"), &["Proposal alpha"][..]),
+        (format!("{short}+is:issue"), none),
+        (format!("{short}+NOT+NOT+zzz"), none),
+        (format!("{short}+OR"), none),
+    ] {
+        // When the SHA stands among words that no item holds
+        let titles = found(&text).await;
+
+        // Then it still finds its pull request, also negated, quoted or in a phrase, unless a
+        // qualifier leaves it out or the text finds nothing, as live cli/cli searches on
+        // 2026-12-01 found 15134 for d0d4c8b0 zzzzqqq, d0d4c8b0 zzzzqqq NOT yyyyxxx,
+        // zzzzqqq NOT d0d4c8b0, zzzzqqq -d0d4c8b0, zzzzqqq "d0d4c8b0", "d0d4c8b0 zzzzqqq" and
+        // zzzzqqq (d0d4c8b0), but nothing for d0d4c8b0 is:issue, d0d4c8b0 NOT NOT zzzzqqq and
+        // d0d4c8b0 OR
+        assert_eq!(titles, expected, "{text}");
+    }
+
+    // When two SHAs and a SHA OR a word are searched
+    let mut both = found(&format!("{short}+{}", &merge[..7])).await;
+    both.sort();
+    let either = found(&format!("{short}+OR+parser")).await;
+
+    // Then the search finds each pull request of a SHA beside what the words find, first, as
+    // live d0d4c8b0 ab92c21a found 15134 and 14837, and d0d4c8b0 OR codeql found the 109
+    // results of codeql with 15134 first
+    assert_eq!(both, ["Fix the parser", "Proposal alpha"]);
+    let mut expected = vec!["Proposal alpha".to_owned()];
+    expected.extend(found("parser").await);
+    assert_eq!(either, expected);
+
     // When parser is searched with a negated in: value
     let negated = found("parser+-in:title").await;
 

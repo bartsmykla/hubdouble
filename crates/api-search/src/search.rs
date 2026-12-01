@@ -84,6 +84,7 @@ struct Env<'a> {
     actor: &'a Actor,
     linked: Option<Linked>,
     phrases: Phrases,
+    shas: Vec<&'a str>,
     histories: RefCell<Histories>,
 }
 
@@ -176,6 +177,7 @@ pub(crate) fn run<'t>(
         actor,
         linked: None,
         phrases: Phrases::new(q.every_term()),
+        shas: query_shas(q),
         histories: RefCell::default(),
     };
     let repos = repos(tx, actor, q);
@@ -206,32 +208,53 @@ pub(crate) fn run<'t>(
         (pulls || issues).then_some((repo, pulls, issues))
     });
     for (repo, pulls, issues) in searchable.take(repo_limit) {
-        found.extend(tx.table::<Issues>().in_repo(repo.id).filter(|i| {
-            (if i.pull.is_some() { pulls } else { issues }) && matches(&env, q, repo, i)
-        }));
+        found.extend(
+            tx.table::<Issues>()
+                .in_repo(repo.id)
+                .filter(|i| if i.pull.is_some() { pulls } else { issues })
+                .filter_map(|i| Some((i, matches(&env, q, repo, i)?))),
+        );
     }
     let terms = q.wanted_terms();
     match q.sort {
-        SortKey::BestMatch if !terms.is_empty() => {
+        SortKey::BestMatch if !terms.is_empty() || !env.shas.is_empty() => {
             let terms = Phrases::new(terms);
-            found.sort_by_cached_key(|i| (title_matches(i, &terms), i.created_at, i.id));
+            found.sort_by_cached_key(|&(i, hit)| {
+                (hit, title_matches(i, &terms), i.created_at, i.id)
+            });
         }
         SortKey::BestMatch | SortKey::Created => {
-            found.sort_unstable_by_key(|i| (i.created_at, i.id));
+            found.sort_unstable_by_key(|(i, _)| (i.created_at, i.id));
         }
-        SortKey::Updated => found.sort_unstable_by_key(|i| (i.updated_at, i.id)),
-        SortKey::Comments => found.sort_by_cached_key(|i| (comments(tx, i), i.id)),
+        SortKey::Updated => found.sort_unstable_by_key(|(i, _)| (i.updated_at, i.id)),
+        SortKey::Comments => found.sort_by_cached_key(|(i, _)| (comments(tx, i), i.id)),
         SortKey::Reactions(content) => {
-            found.sort_by_cached_key(|i| (reactions(tx, i, content), i.id));
+            found.sort_by_cached_key(|(i, _)| (reactions(tx, i, content), i.id));
         }
         SortKey::Interactions => {
-            found.sort_by_cached_key(|i| (comments(tx, i) + reactions(tx, i, None), i.id));
+            found.sort_by_cached_key(|(i, _)| (comments(tx, i) + reactions(tx, i, None), i.id));
         }
     }
     if !q.ascending {
         found.reverse();
     }
-    found
+    found.into_iter().map(|(i, _)| i).collect()
+}
+
+fn query_shas<'q>(q: &'q Query<'_>) -> Vec<&'q str> {
+    if !q.scope.commits {
+        return Vec::new();
+    }
+    let mut shas: Vec<&str> = q
+        .every_term()
+        .into_iter()
+        .chain(q.optional.iter().map(String::as_str))
+        .flat_map(|term| term.split(|c: char| !c.is_ascii_alphanumeric()))
+        .filter(|word| is_sha(word))
+        .collect();
+    shas.sort_unstable();
+    shas.dedup();
+    shas
 }
 
 fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
@@ -291,9 +314,15 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
         && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Hit {
+    Text,
+    Commit,
+}
+
+fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> Option<Hit> {
     if !q.clauses.iter().all(|c| holds(env, c, repo, i)) {
-        return false;
+        return None;
     }
     let mut text = Text {
         tx: env.tx,
@@ -307,11 +336,15 @@ fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> bool {
         found: Default::default(),
         places: Vec::new(),
     };
-    q.terms.iter().all(|t| text.has(t))
+    if text.in_commits(&env.shas) {
+        return Some(Hit::Commit);
+    }
+    (q.terms.iter().all(|t| text.has(t))
         && !q.excluded.iter().any(|t| text.has(t))
         && q.groups
             .iter()
-            .all(|g| evaluate(env, g, repo, i, &mut text))
+            .all(|g| evaluate(env, g, repo, i, &mut text)))
+    .then_some(Hit::Text)
 }
 
 fn holds(env: &Env<'_>, clause: &Clause<'_>, repo: &Repo, i: &Issue) -> bool {
@@ -881,9 +914,7 @@ impl Text<'_> {
             return false;
         };
         let holds = |found: &[bool]| found.get(id) == Some(&true);
-        self.found.iter().any(|found| holds(found))
-            || self.in_commits(term)
-            || self.read_until(holds)
+        self.found.iter().any(|found| holds(found)) || self.read_until(holds)
     }
 
     fn in_one_field(&mut self, words: &[String]) -> bool {
@@ -913,27 +944,25 @@ impl Text<'_> {
         false
     }
 
-    fn in_commits(&mut self, term: &str) -> bool {
+    fn in_commits(&mut self, shas: &[&str]) -> bool {
         let (git, tx, i, histories) = (self.git, self.tx, self.issue, self.histories);
-        let Some(p) = i
-            .pull
-            .as_ref()
-            .filter(|_| self.scope.commits && is_sha(term))
-        else {
+        let Some(p) = i.pull.as_ref() else {
             return false;
         };
         let merged = p
             .merge_commit_sha
             .as_deref()
             .filter(|_| p.merged_at.is_some());
-        p.head.sha.starts_with(term)
-            || merged.is_some_and(|sha| sha.starts_with(term))
-            || (git.has_commit_prefix(tx, i.repo_id, term)
-                && self
-                    .commits
-                    .get_or_insert_with(|| pull_commits(git, tx, histories, i, p))
-                    .iter()
-                    .any(|sha| sha.starts_with(term)))
+        shas.iter().any(|&sha| {
+            p.head.sha.starts_with(sha)
+                || merged.is_some_and(|merge| merge.starts_with(sha))
+                || (git.has_commit_prefix(tx, i.repo_id, sha)
+                    && self
+                        .commits
+                        .get_or_insert_with(|| pull_commits(git, tx, histories, i, p))
+                        .iter()
+                        .any(|commit| commit.starts_with(sha)))
+        })
     }
 }
 
