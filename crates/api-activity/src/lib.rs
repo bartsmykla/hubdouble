@@ -3,6 +3,7 @@ use hubdouble_model::{Grant, Requirement, Scope};
 
 mod access;
 mod events;
+mod feeds;
 mod stars;
 mod tables;
 mod watching;
@@ -39,6 +40,7 @@ pub fn register(r: &mut Registrar<'_>) {
     let public = Requirement::public();
     stars::register(rest);
     watching::register(rest);
+    rest.handle("activity/get-feeds", public, feeds::get);
     rest.handle("activity/list-public-events", public, events::public);
     rest.handle(
         "activity/list-public-events-for-repo-network",
