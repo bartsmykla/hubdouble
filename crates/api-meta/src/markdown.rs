@@ -29,6 +29,20 @@ const READ_CONTENTS: Requirement = Requirement {
     scopes: &[],
 };
 
+const READ_ISSUES: Requirement = Requirement {
+    any_of: &[Grant::read("issues")],
+    all_of: &[],
+    scope: Scope::Repo,
+    scopes: &[],
+};
+
+const READ_PULLS: Requirement = Requirement {
+    any_of: &[Grant::read("pull_requests"), Grant::read("issues")],
+    all_of: &[],
+    scope: Scope::Repo,
+    scopes: &[],
+};
+
 /// An account that a mention names.
 pub(crate) struct Mentioned {
     pub(crate) login: String,
@@ -94,6 +108,12 @@ impl Lookup for Stored<'_> {
             None => self.context.clone()?,
         };
         let issue = self.tx.table::<Issues>().by_number(repo.id, number)?;
+        let needed = if issue.pull.is_some() {
+            &READ_PULLS
+        } else {
+            &READ_ISSUES
+        };
+        authorize(self.tx, self.actor, needed, Target::Repo(&repo)).ok()?;
         let owner = self.tx.table::<Accounts>().get(repo.owner_id)?;
         Some(Referenced {
             id: issue.id,

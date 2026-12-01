@@ -1,4 +1,8 @@
+use std::collections::BTreeMap;
+
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use hubdouble_model::{Clock, Token, TokenKind};
+use hubdouble_store::Tokens;
 use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 
@@ -182,6 +186,103 @@ async fn a_private_repository_is_a_context_only_for_those_who_can_read_it() {
     assert_eq!(
         html(&outsider, "outsider"),
         format!("<p>#{number} and acme/private#{number}</p>")
+    );
+}
+
+fn installation_token(server: &TestServer, token: &str, app_id: i64, installation_id: i64) {
+    let now = server.clock.now();
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: token.to_owned(),
+                kind: TokenKind::Installation,
+                app_id: Some(app_id),
+                installation_id: Some(installation_id),
+                user_id: None,
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: now,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("add the token {token}: {e:?}"));
+}
+
+#[tokio::test]
+async fn an_installation_that_reads_contents_but_no_issues_gets_no_issue_links() {
+    // Given an issue in the private repository, an installation with only `contents` read on
+    // it, and one that also reads issues
+    let mut builder = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture();
+    for (app, installation, slug, permissions) in [
+        (
+            4011,
+            5011,
+            "contents-only",
+            json!({"contents": "read", "metadata": "read"}),
+        ),
+        (
+            4012,
+            5012,
+            "contents-and-issues",
+            json!({"contents": "read", "issues": "read", "metadata": "read"}),
+        ),
+    ] {
+        builder = builder
+            .entry(
+                json!({"kind": "app", "id": app, "slug": slug, "owner": fixture::ORG,
+                          "public_key": fixture::APP_PUBLIC_KEY,
+                          "permissions": permissions, "events": []}),
+            )
+            .entry(
+                json!({"kind": "installation", "id": installation, "app": slug,
+                          "account": fixture::ORG, "repository_selection": "all",
+                          "permissions": permissions}),
+            );
+    }
+    let server = builder.start().await;
+    installation_token(&server, "ghs_contents_only", 4011, 5011);
+    installation_token(&server, "ghs_contents_and_issues", 4012, 5012);
+    let issue = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .post("repos/acme/private/issues", &json!({"title": "Secret"}))
+        .await;
+    assert_eq!(issue.status, StatusCode::CREATED, "{:?}", issue.body);
+    let number = issue.json()["number"].as_i64().unwrap_or_default();
+    let body = json!({"text": format!("#{number} and acme/private#{number}"),
+                      "mode": "gfm", "context": "acme/private"});
+
+    // When each installation renders a reference to the issue with the repository as context
+    let without = GoGithub::new(&server)
+        .with_token("ghs_contents_only")
+        .post("markdown", &body)
+        .await;
+    let with = GoGithub::new(&server)
+        .with_token("ghs_contents_and_issues")
+        .post("markdown", &body)
+        .await;
+
+    // Then the first has the context, which needs `contents` read as GitHub documents, but no
+    // link and no id of an issue that it may not read, and the second has both links
+    assert_eq!(
+        html(&without, "contents only"),
+        format!("<p dir=\"auto\">#{number} and acme/private#{number}</p>")
+    );
+    assert_eq!(
+        html(&with, "contents and issues")
+            .matches("class=\"issue-link js-issue-link\"")
+            .count(),
+        2
     );
 }
 
