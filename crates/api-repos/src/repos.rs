@@ -425,11 +425,7 @@ fn affiliated(tx: &Tx, user: &Account, r: &Repo, affiliation: &str) -> bool {
     match affiliation {
         "owner" => owned,
         "collaborator" => !owned && r.collaborators.iter().any(|c| c.user_id == user.id),
-        "organization_member" => {
-            let mut without_collaborators = Repo::clone(r);
-            without_collaborators.collaborators.clear();
-            !owned && repo_role(tx, user.id, &without_collaborators).is_some()
-        }
+        "organization_member" => !owned && crate::listings::through_organization(tx, user.id, r),
         _ => false,
     }
 }

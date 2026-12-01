@@ -10,7 +10,7 @@ use hubdouble_api_gitdata::account_by_email;
 use hubdouble_auth::Actor;
 use hubdouble_model::{
     Account, AccountKind, ApiError, Grant, MembershipState, OrgRole, Repo, RepoRole, Requirement,
-    Scope, Team, TeamPrivacy, Token, TokenKind,
+    Scope, Team, TeamPrivacy, Token, TokenKind, Visibility,
 };
 use hubdouble_render::{SimpleUser, Urls, escape};
 use hubdouble_rest::{Ctx, Reply};
@@ -217,6 +217,25 @@ fn organizations<'t>(tx: &'t Tx, repo: &Repo) -> Vec<&'t Arc<Account>> {
         .collect()
 }
 
+/// Whether `user_id` has a role on `repo` that does not come from a direct collaborator grant:
+/// as an owner of the organization, through its internal visibility, or through a team of
+/// the organization or of the organization of the fork's parent.
+pub(crate) fn through_organization(tx: &Tx, user_id: i64, repo: &Repo) -> bool {
+    let table = tx.table::<Teams>();
+    organizations(tx, repo).into_iter().any(|org| {
+        let membership = tx
+            .table::<Memberships>()
+            .of(org.id, user_id)
+            .filter(|m| m.state == MembershipState::Active && org.id == repo.owner_id);
+        membership
+            .is_some_and(|m| m.role == OrgRole::Admin || repo.visibility == Visibility::Internal)
+            || table.children(org.id).any(|team| {
+                team.members.iter().any(|m| m.user_id == user_id)
+                    && team_role(table, team, repo.id, true).is_some()
+            })
+    })
+}
+
 fn teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let tx = ctx.tx();
@@ -275,7 +294,8 @@ fn linked_account<'t>(tx: &'t Tx, email: &str) -> Option<&'t Arc<Account>> {
         Some((id, _)) => id
             .parse()
             .ok()
-            .and_then(|id| tx.table::<Accounts>().get(id)),
+            .and_then(|id| tx.table::<Accounts>().get(id))
+            .filter(|a| a.kind != AccountKind::Organization),
         None => account_by_email(tx, email),
     }
 }
