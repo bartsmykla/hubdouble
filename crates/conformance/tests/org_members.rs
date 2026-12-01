@@ -1329,7 +1329,7 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
         204,
     );
 
-    // Then the fork is gone, as GitHub deletes it, and his own repository stays
+    // Then the fork is gone, as hubdouble models the lost access, and his own repository stays
     expect(bob.get("repos/bob/copy").await, 404);
     expect(bob.get("repos/bob/own").await, 200);
 
@@ -1351,6 +1351,57 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
     // And he keeps his grant on another organization's fork and his own fork of it
     expect(bob.get("repos/partner/mirror").await, 200);
     expect(bob.get("repos/bob/work").await, 200);
+}
+
+#[tokio::test]
+async fn a_removal_sends_member_removed_for_a_grant_on_another_users_fork() {
+    // Given bob, a member of acme, with a direct grant on carol's private fork of acme/private,
+    // and a webhook of that fork for the member event
+    let server = setup()
+        .entry(json!({
+            "kind": "repository", "owner": "carol", "name": "lent", "visibility": "private",
+            "fork_of": "acme/private",
+            "collaborators": [{"login": "bob", "permission": "read"}],
+        }))
+        .start()
+        .await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let carol = as_user(&server, fixture::CAROL_TOKEN);
+    let hook = carol
+        .post(
+            "repos/carol/lent/hooks",
+            &json!({
+                "name": "web", "events": ["member"],
+                "config": {
+                    "url": server.receiver.url(), "content_type": "json",
+                    "secret": fixture::WEBHOOK_SECRET,
+                },
+            }),
+        )
+        .await;
+    assert_eq!(hook.status, StatusCode::CREATED, "{:?}", hook.body);
+    let drained = server.admin(Method::POST, "hooks/drain", None).await;
+    assert_eq!(drained.status, StatusCode::NO_CONTENT);
+    server.receiver.received().await;
+
+    // When alice removes bob from acme
+    expect(
+        alice.call(Method::DELETE, "orgs/acme/members/bob").await,
+        204,
+    );
+
+    // Then the fork's webhook gets a signed member removed delivery for bob
+    let sent = deliveries(&server).await;
+    let removed: Vec<&Value> = sent
+        .iter()
+        .filter(|(name, payload)| {
+            name == "member.removed" && payload["repository"]["full_name"] == "carol/lent"
+        })
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(removed.len(), 1, "{sent:?}");
+    assert_eq!(removed[0]["member"]["id"], fixture::BOB_ID);
+    assert_eq!(removed[0]["sender"]["id"], fixture::ALICE_ID);
 }
 
 #[tokio::test]
