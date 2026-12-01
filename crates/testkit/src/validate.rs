@@ -218,6 +218,18 @@ fn allow_github_conclusions(mut schema: Value) -> Value {
     schema
 }
 
+/// Octokit's `deployment` takes only an object as `payload`. GitHub's description of the
+/// `deployment` and `deployment_status` webhooks takes an object or a string, as the REST
+/// answer does, so a string passes here too.
+fn allow_string_deployment_payload(mut schema: Value) -> Value {
+    let payload = "/definitions/deployment/properties/payload";
+    let object = schema
+        .pointer_mut(payload)
+        .unwrap_or_else(|| panic!("octokit has no {payload}"));
+    *object = json!({"anyOf": [object.take(), {"type": "string"}]});
+    schema
+}
+
 fn allow_deleted_head_forks(mut schema: Value) -> Value {
     let names: Vec<String> = schema["definitions"]
         .as_object()
@@ -255,9 +267,12 @@ fn allow_deleted_head_forks(mut schema: Value) -> Value {
 }
 
 static OCTOKIT_REGISTRY: LazyLock<(Value, Registry<'static>)> = LazyLock::new(|| {
-    let schema: Value = allow_deleted_head_forks(allow_github_conclusions(allow_newer_fields(
-        serde_json::from_str(OCTOKIT).unwrap_or_else(|e| panic!("parse the octokit schema: {e}")),
-    )));
+    let schema: Value = allow_string_deployment_payload(allow_deleted_head_forks(
+        allow_github_conclusions(allow_newer_fields(
+            serde_json::from_str(OCTOKIT)
+                .unwrap_or_else(|e| panic!("parse the octokit schema: {e}")),
+        )),
+    ));
     let registry = Registry::new()
         .draft(Draft::Draft7)
         .retrieve_known_draft_meta_schemas(false)
