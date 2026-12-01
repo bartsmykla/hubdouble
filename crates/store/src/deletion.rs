@@ -323,20 +323,18 @@ fn drop_accounts(tx: &mut TxMut<'_>, accounts: &BTreeSet<i64>) {
     replace_each(tx, teams, |team| {
         team.members.retain(|m| !gone(&m.user_id));
     });
-    let repos: Vec<_> = tx
-        .table::<Repos>()
+    let mut repos: Vec<_> = accounts
         .iter()
-        .filter(|r| r.collaborators.iter().any(|c| gone(&c.user_id)))
-        .cloned()
+        .flat_map(|&id| tx.table::<Repos>().collaborating(id).cloned())
         .collect();
+    repos.sort_unstable_by_key(|r| r.id);
+    repos.dedup_by_key(|r| r.id);
     replace_each(tx, repos, |repo| {
         repo.collaborators.retain(|c| !gone(&c.user_id));
     });
-    let apps: HashSet<i64> = tx
-        .table::<Apps>()
+    let apps: HashSet<i64> = accounts
         .iter()
-        .filter(|a| gone(&a.owner_id))
-        .map(|a| a.id)
+        .flat_map(|&id| tx.table::<Apps>().children(id).map(|a| a.id))
         .collect();
     let installations: HashSet<i64> = tx
         .table::<Installations>()
