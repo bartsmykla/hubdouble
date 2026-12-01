@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 
 use crate::rest::{organization, user};
 use crate::{
-    MEMBER_LIST, MEMBER_WRITE, MEMBERSHIP_READ, MEMBERSHIP_SCOPES, OWN_MEMBERSHIP, OWN_MEMBERSHIPS,
-    PublicMemberships, changes, events, hierarchy,
+    MEMBER_LIST, MEMBER_WRITE, MEMBERSHIP_READ, MEMBERSHIP_SCOPES, OWN_MEMBERSHIP,
+    OWN_MEMBERSHIP_READ, OWN_MEMBERSHIPS, PublicMemberships, changes, events, hierarchy,
 };
 
 const TWO_FACTOR_AUDIT: &str = "https://docs.github.com/v3/orgs/members/#audit-two-factor-auth";
@@ -50,7 +50,7 @@ pub fn register(rest: &mut Registry) {
     );
     rest.handle(
         "orgs/get-membership-for-authenticated-user",
-        MEMBERSHIP_READ,
+        OWN_MEMBERSHIP_READ,
         own,
     );
     rest.handle(
@@ -339,11 +339,14 @@ fn own_public(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Option<i64>), ApiError> {
             "You can change only your own public membership.",
         ));
     }
-    writes_own_membership(ctx, org)?;
-    let membership = active(tx, org.id)
-        .find(|m| m.user_id == me.id)
+    let membership = tx.table::<Memberships>().of(org.id, me.id);
+    if membership.is_some() {
+        writes_own_membership(ctx, org)?;
+    }
+    let active = membership
+        .filter(|m| m.state == MembershipState::Active)
         .map(|m| m.id);
-    Ok((org.clone(), membership))
+    Ok((org.clone(), active))
 }
 
 fn publicize(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -412,22 +415,23 @@ fn own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .table::<Memberships>()
         .of(org.id, me.id)
         .ok_or_else(ApiError::not_found)?;
+    auth::authorize_operation(tx, ctx.actor(), &MEMBERSHIP_READ, Target::Org(org), false)?;
     Reply::json(&direct(ctx.urls(), membership, org, &me))
 }
 
 fn accept(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let org = organization(ctx.tx(), ctx.param("org")?)?.clone();
     let me = me(ctx)?;
-    writes_own_membership(ctx, &org)?;
-    if object(ctx)?.get("state").and_then(Value::as_str) != Some("active") {
-        return Err(invalid("state"));
-    }
     let role = ctx
         .tx()
         .table::<Memberships>()
         .of(org.id, me.id)
         .ok_or_else(ApiError::not_found)?
         .role;
+    writes_own_membership(ctx, &org)?;
+    if object(ctx)?.get("state").and_then(Value::as_str) != Some("active") {
+        return Err(invalid("state"));
+    }
     let source = events::Source {
         org: &org,
         sender: me.id,

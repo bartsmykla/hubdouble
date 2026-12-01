@@ -54,6 +54,11 @@ const MEMBERSHIP_READ: Requirement = Requirement {
     ..MEMBERS
 };
 
+const OWN_MEMBERSHIP_READ: Requirement = Requirement {
+    scope: Scope::User,
+    ..MEMBERSHIP_READ
+};
+
 const MEMBER_WRITE: Requirement = Requirement {
     any_of: &[Grant::write("members")],
     all_of: &[],

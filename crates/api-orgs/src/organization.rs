@@ -429,17 +429,25 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Reply::json(&render(tx, &urls, &updated, shown))
 }
 
+fn cursor(text: &str) -> i64 {
+    let text = text.trim_start();
+    let text = text.strip_prefix('+').unwrap_or(text).as_bytes();
+    let digit = |at: usize| text.get(at).is_some_and(u8::is_ascii_digit);
+    let mut id = 0_i64;
+    for (at, byte) in text.iter().enumerate() {
+        match byte {
+            b'0'..=b'9' => {
+                id = id.saturating_mul(10).saturating_add(i64::from(byte - b'0'));
+            }
+            b'_' if at > 0 && digit(at - 1) && digit(at + 1) => {}
+            _ => break,
+        }
+    }
+    id
+}
+
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let since = ctx.query().get("since").unwrap_or_default().trim_start();
-    let since = since
-        .strip_prefix('+')
-        .unwrap_or(since)
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .fold(0_i64, |id, digit| {
-            id.saturating_mul(10)
-                .saturating_add(i64::from(digit - b'0'))
-        });
+    let since = cursor(ctx.query().get("since").unwrap_or_default());
     let per_page = ctx.per_page();
     let mut orgs = ctx
         .tx()
