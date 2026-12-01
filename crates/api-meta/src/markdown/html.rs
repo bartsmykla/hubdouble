@@ -583,8 +583,10 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
             linked || raw.in_anchor(),
         ),
         _ => {
-            if name == "table" && settings.gfm {
+            if name == "table" && (settings.gfm || settings.page) {
                 out.push_str("<markdown-accessiblity-table>");
+            }
+            if name == "table" && settings.gfm {
                 kept.push_str(" role=\"table\"");
             }
             if matches!(name, "code" | "pre") && settings.gfm {
@@ -644,7 +646,7 @@ pub(crate) fn sanitize(
             raw.close_to(out, at + 1);
             raw.pop();
             let _ = write!(out, "</{name}>");
-            if name == "table" && settings.gfm {
+            if name == "table" && (settings.gfm || settings.page) {
                 out.push_str("</markdown-accessiblity-table>");
             }
             if name == "picture" {

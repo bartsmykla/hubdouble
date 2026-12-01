@@ -4,7 +4,8 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use hubdouble_auth::{Actor, Target, authorize};
@@ -90,14 +91,41 @@ struct Stored<'a> {
     context: Option<Arc<Repo>>,
     mentions_left: Cell<usize>,
     references_left: Cell<usize>,
+    read_repos: RefCell<HashMap<String, Option<Arc<Repo>>>>,
+    read_grants: RefCell<HashMap<(i64, bool), bool>>,
 }
 
 impl Stored<'_> {
+    /// The repository `owner/name` when the caller may read its contents, decided once for
+    /// each name in a request.
     fn readable(&self, owner: &str, name: &str) -> Option<Arc<Repo>> {
+        let key = format!("{owner}/{name}").to_lowercase();
+        if let Some(known) = self.read_repos.borrow().get(&key) {
+            return known.clone();
+        }
+        let found = self.checked(owner, name);
+        self.read_repos.borrow_mut().insert(key, found.clone());
+        found
+    }
+
+    fn checked(&self, owner: &str, name: &str) -> Option<Arc<Repo>> {
         let owner = self.tx.table::<Accounts>().by_login(owner)?;
         let repo = self.tx.table::<Repos>().by_name(owner.id, name)?;
         authorize(self.tx, self.actor, &READ_CONTENTS, Target::Repo(repo)).ok()?;
         Some(repo.clone())
+    }
+
+    /// Whether the caller holds the grant of an issue read, or of a pull request read, in
+    /// `repo`, decided once for each in a request.
+    fn may_read(&self, repo: &Arc<Repo>, pull: bool) -> bool {
+        *self
+            .read_grants
+            .borrow_mut()
+            .entry((repo.id, pull))
+            .or_insert_with(|| {
+                let needed = if pull { &READ_PULLS } else { &READ_ISSUES };
+                authorize(self.tx, self.actor, needed, Target::Repo(repo)).is_ok()
+            })
     }
 }
 
@@ -121,12 +149,9 @@ impl Lookup for Stored<'_> {
             None => self.context.clone()?,
         };
         let issue = self.tx.table::<Issues>().by_number(repo.id, number)?;
-        let needed = if issue.pull.is_some() {
-            &READ_PULLS
-        } else {
-            &READ_ISSUES
-        };
-        authorize(self.tx, self.actor, needed, Target::Repo(&repo)).ok()?;
+        if !self.may_read(&repo, issue.pull.is_some()) {
+            return None;
+        }
         self.references_left.set(left);
         let owner = self.tx.table::<Accounts>().get(repo.owner_id)?;
         Some(Referenced {
@@ -191,6 +216,8 @@ fn answer(ctx: &Ctx<'_>, text: &str, gfm: bool, context: Option<&str>) -> Result
         context: None,
         mentions_left: Cell::new(MAX_MENTIONS),
         references_left: Cell::new(MAX_REFERENCES),
+        read_repos: RefCell::new(HashMap::new()),
+        read_grants: RefCell::new(HashMap::new()),
     };
     stored.context = context
         .filter(|_| gfm)

@@ -21,7 +21,7 @@ const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 const MAX_INLINE_BYTES: usize = 1024 * 1024;
-const MAX_RENDERED_BYTES: usize = 400 * 1024;
+const MAX_RENDERED_BYTES: usize = 64 * 1024;
 
 #[derive(Serialize)]
 struct Links<'a> {
@@ -85,16 +85,16 @@ fn is_markdown(name: &str) -> bool {
     })
 }
 
-fn markdown_html(name: &str, rendered: &str) -> String {
-    let mut out = String::with_capacity(rendered.len() + 160);
-    out.push_str("<div id=\"readme\" class=\"md\" data-path=\"");
-    escape(&mut out, name, true);
-    out.push_str(
+fn markdown_html(name: &str, mut rendered: String) -> String {
+    let mut frame = String::from("<div id=\"readme\" class=\"md\" data-path=\"");
+    escape(&mut frame, name, true);
+    frame.push_str(
         "\"><article class=\"markdown-body entry-content container-lg\" itemprop=\"text\">",
     );
-    out.push_str(rendered);
-    out.push_str("</article></div>");
-    out
+    rendered.reserve(frame.len() + 16);
+    rendered.insert_str(0, &frame);
+    rendered.push_str("</article></div>");
+    rendered
 }
 
 fn escape(out: &mut String, text: &str, attribute: bool) {
@@ -119,7 +119,7 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .expression(tx, repo.id, asked.unwrap_or(&branch))
         .and_then(|object| git.peel_to_commit(tx, repo.id, object.id))
         .ok()
-        .or_else(|| git.abbreviated_commit(tx, repo.id, reference))
+        .or_else(|| git.abbreviated_commit(tx, repo.id, &reference.to_ascii_lowercase()))
         .and_then(|id| git.object(tx, repo.id, id).ok())
         .ok_or_else(missing)?;
     let ObjectData::Commit(commit) = commit.data else {
@@ -158,7 +158,7 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         };
         let text = String::from_utf8_lossy(shown);
         let page = if is_markdown(name) && data.len() <= MAX_RENDERED_BYTES {
-            markdown_html(name, &crate::markdown::file(&text, &ctx.urls().web))
+            markdown_html(name, crate::markdown::file(&text, &ctx.urls().web))
         } else {
             plain_html(name, &text)
         };

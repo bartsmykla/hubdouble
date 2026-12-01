@@ -428,12 +428,17 @@ async fn a_markdown_license_file_has_the_markup_of_a_repository_page() {
         &client.get(&format!("{path}?ref={short}")).await,
         "short SHA",
     );
+    let upper = short.to_ascii_uppercase();
+    let at_upper = ok(
+        &client.get(&format!("{path}?ref={upper}")).await,
+        "upper SHA",
+    );
 
     // Then the heading and its frame are `dir="auto"` with the link icon, the table is in
     // GitHub's frame and the list item has no line of its own, as live
     // `gh api repos/oven-sh/bun/license` answered its `LICENSE.md` on 2026-12-01; and the short
-    // SHA reads the same file with the SHA in its links, as live
-    // `repos/cli/cli/license?ref=ca8061f0` did
+    // SHA, in lower or upper case, reads the same file with the SHA in its links, as live
+    // `repos/cli/cli/license?ref=ca8061f0` and `?ref=CA8061F0` did
     let page = String::from_utf8_lossy(&html.body).into_owned();
     assert!(
         page.contains(
@@ -448,6 +453,14 @@ async fn a_markdown_license_file_has_the_markup_of_a_repository_page() {
         "{page}"
     );
     assert_eq!(at_commit["name"], "LICENSE.md");
+    assert_eq!(at_upper["sha"], at_commit["sha"]);
+    assert!(
+        at_upper["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with(&format!("?ref={upper}"))),
+        "{}",
+        at_upper["url"]
+    );
     assert!(
         at_commit["url"]
             .as_str()
