@@ -2603,7 +2603,13 @@ dependencies = [
 name = "hubdouble-api-meta"
 version = "0.1.0"
 dependencies = [
+ "http",
  "hubdouble-admin",
+ "hubdouble-model",
+ "hubdouble-rest",
+ "hubdouble-store",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
