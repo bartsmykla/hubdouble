@@ -127,7 +127,10 @@ fn classic(ctx: &Ctx<'_>) -> bool {
 }
 
 pub(crate) fn absent(ctx: &Ctx<'_>, docs: &'static str, accepted: &[&str]) -> ApiError {
-    let e = ApiError::not_found().with_docs(docs);
+    naming_scopes(ctx, ApiError::not_found().with_docs(docs), accepted)
+}
+
+pub(crate) fn naming_scopes(ctx: &Ctx<'_>, e: ApiError, accepted: &[&str]) -> ApiError {
     if classic(ctx) {
         e.with_header("X-Accepted-OAuth-Scopes", accepted.join(", "))
     } else {

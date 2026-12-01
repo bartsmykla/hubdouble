@@ -1,0 +1,573 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use http::{HeaderName, StatusCode};
+use hubdouble_model::{ApiError, QueryTime, Repo, Timestamp};
+use hubdouble_render::{SimpleUser, Urls};
+use hubdouble_rest::{Ctx, Registry, Reply};
+use hubdouble_store::{Accounts, Repos, Tx};
+use serde::ser::SerializeStruct as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
+
+use crate::SIGNED_IN;
+use crate::access::{
+    WATCH_SCOPES, absent, classic_scope, naming_scopes, scoped, sees, signed_in, visible_repo,
+};
+use crate::inbox::sync;
+use crate::threads::{Following, Latest, MANUAL, Notice, SUBSCRIBED, Subject, Thread, Threads};
+
+const POLL_INTERVAL: HeaderName = HeaderName::from_static("x-poll-interval");
+const POLL_SECONDS: &str = "60";
+const PER_PAGE: usize = 50;
+const LIST_DOCS: &str = "https://docs.github.com/rest/activity/notifications#list-notifications-for-the-authenticated-user";
+const REPO_LIST_DOCS: &str = "https://docs.github.com/rest/activity/notifications#list-repository-notifications-for-the-authenticated-user";
+const MARK_DOCS: &str =
+    "https://docs.github.com/rest/activity/notifications#mark-notifications-as-read";
+const REPO_MARK_DOCS: &str =
+    "https://docs.github.com/rest/activity/notifications#mark-repository-notifications-as-read";
+const THREAD_DOCS: &str = "https://docs.github.com/rest/activity/notifications#get-a-thread";
+const READ_DOCS: &str = "https://docs.github.com/rest/activity/notifications#mark-a-thread-as-read";
+const DONE_DOCS: &str = "https://docs.github.com/rest/activity/notifications#mark-a-thread-as-done";
+const SUBSCRIPTION_DOCS: &str = "https://docs.github.com/rest/activity/notifications#get-a-thread-subscription-for-the-authenticated-user";
+const SUBSCRIBE_DOCS: &str =
+    "https://docs.github.com/rest/activity/notifications#set-a-thread-subscription";
+const UNSUBSCRIBE_DOCS: &str =
+    "https://docs.github.com/rest/activity/notifications#delete-a-thread-subscription";
+const FALSE_VALUES: [&str; 7] = ["0", "f", "F", "false", "FALSE", "off", "OFF"];
+
+const REPOSITORY_LINKS: [(&str, &str); 36] = [
+    ("forks_url", "/forks"),
+    ("keys_url", "/keys{/key_id}"),
+    ("collaborators_url", "/collaborators{/collaborator}"),
+    ("teams_url", "/teams"),
+    ("hooks_url", "/hooks"),
+    ("issue_events_url", "/issues/events{/number}"),
+    ("events_url", "/events"),
+    ("assignees_url", "/assignees{/user}"),
+    ("branches_url", "/branches{/branch}"),
+    ("tags_url", "/tags"),
+    ("blobs_url", "/git/blobs{/sha}"),
+    ("git_tags_url", "/git/tags{/sha}"),
+    ("git_refs_url", "/git/refs{/sha}"),
+    ("trees_url", "/git/trees{/sha}"),
+    ("statuses_url", "/statuses/{sha}"),
+    ("languages_url", "/languages"),
+    ("stargazers_url", "/stargazers"),
+    ("contributors_url", "/contributors"),
+    ("subscribers_url", "/subscribers"),
+    ("subscription_url", "/subscription"),
+    ("commits_url", "/commits{/sha}"),
+    ("git_commits_url", "/git/commits{/sha}"),
+    ("comments_url", "/comments{/number}"),
+    ("issue_comment_url", "/issues/comments{/number}"),
+    ("contents_url", "/contents/{+path}"),
+    ("compare_url", "/compare/{base}...{head}"),
+    ("merges_url", "/merges"),
+    ("archive_url", "/{archive_format}{/ref}"),
+    ("downloads_url", "/downloads"),
+    ("issues_url", "/issues{/number}"),
+    ("pulls_url", "/pulls{/number}"),
+    ("milestones_url", "/milestones{/number}"),
+    (
+        "notifications_url",
+        "/notifications{?since,all,participating}",
+    ),
+    ("labels_url", "/labels{/name}"),
+    ("releases_url", "/releases{/id}"),
+    ("deployments_url", "/deployments"),
+];
+
+pub(crate) fn register(rest: &mut Registry) {
+    rest.handle_writing(
+        "activity/list-notifications-for-authenticated-user",
+        SIGNED_IN,
+        list,
+    );
+    rest.handle_writing(
+        "activity/list-repo-notifications-for-authenticated-user",
+        SIGNED_IN,
+        list_in_repo,
+    );
+    rest.handle("activity/mark-notifications-as-read", SIGNED_IN, mark);
+    rest.handle(
+        "activity/mark-repo-notifications-as-read",
+        SIGNED_IN,
+        mark_in_repo,
+    );
+    rest.handle_writing("activity/get-thread", SIGNED_IN, get);
+    rest.handle("activity/mark-thread-as-read", SIGNED_IN, read);
+    rest.handle("activity/mark-thread-as-done", SIGNED_IN, done);
+    rest.handle_writing(
+        "activity/get-thread-subscription-for-authenticated-user",
+        SIGNED_IN,
+        subscription,
+    );
+    rest.handle("activity/set-thread-subscription", SIGNED_IN, subscribe);
+    rest.handle(
+        "activity/delete-thread-subscription",
+        SIGNED_IN,
+        unsubscribe,
+    );
+}
+
+struct RepositoryView<'t> {
+    repo: &'t Repo,
+    owner: SimpleUser,
+    full_name: String,
+    url: String,
+    html_url: String,
+}
+
+impl Serialize for RepositoryView<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut out = s.serialize_struct("Repository", 10 + REPOSITORY_LINKS.len())?;
+        out.serialize_field("id", &self.repo.id)?;
+        out.serialize_field("node_id", &self.repo.node_id)?;
+        out.serialize_field("name", &self.repo.name)?;
+        out.serialize_field("full_name", &self.full_name)?;
+        out.serialize_field("private", &self.repo.is_private())?;
+        out.serialize_field("owner", &self.owner)?;
+        out.serialize_field("html_url", &self.html_url)?;
+        out.serialize_field("description", &self.repo.description)?;
+        out.serialize_field("fork", &self.repo.fork_of.is_some())?;
+        out.serialize_field("url", &self.url)?;
+        for (key, tail) in &REPOSITORY_LINKS {
+            out.serialize_field(key, &[self.url.as_str(), tail].concat())?;
+        }
+        out.end()
+    }
+}
+
+#[derive(Serialize)]
+struct SubjectView<'t> {
+    title: &'t str,
+    url: Cow<'t, str>,
+    latest_comment_url: Cow<'t, str>,
+    #[serde(rename = "type")]
+    kind: &'t str,
+}
+
+#[derive(Serialize)]
+struct ThreadView<'t> {
+    id: String,
+    unread: bool,
+    reason: &'static str,
+    updated_at: Timestamp,
+    last_read_at: Option<Timestamp>,
+    subject: SubjectView<'t>,
+    repository: RepositoryView<'t>,
+    url: String,
+    subscription_url: String,
+}
+
+#[derive(Serialize)]
+struct SubscriptionView {
+    subscribed: bool,
+    ignored: bool,
+    reason: &'static str,
+    created_at: Timestamp,
+    url: String,
+    thread_url: String,
+}
+
+type Listed<'t> = (&'t Thread, Notice, &'t Repo);
+
+fn subject<'t>(subject: &'t Subject, latest: Option<Latest>, repo_url: &str) -> SubjectView<'t> {
+    match subject {
+        Subject::Issue {
+            number,
+            pull,
+            title,
+            ..
+        } => {
+            let (kind, path) = if *pull {
+                ("PullRequest", "pulls")
+            } else {
+                ("Issue", "issues")
+            };
+            let url = format!("{repo_url}/{path}/{number}");
+            let latest_comment_url = match latest {
+                Some(Latest::IssueComment(id)) => format!("{repo_url}/issues/comments/{id}"),
+                Some(Latest::ReviewComment(id)) => format!("{repo_url}/pulls/comments/{id}"),
+                None => url.clone(),
+            };
+            SubjectView {
+                title,
+                url: Cow::Owned(url),
+                latest_comment_url: Cow::Owned(latest_comment_url),
+                kind,
+            }
+        }
+        Subject::Other {
+            kind,
+            title,
+            url,
+            latest_comment_url,
+        } => SubjectView {
+            title,
+            url: Cow::Borrowed(url),
+            latest_comment_url: Cow::Borrowed(latest_comment_url),
+            kind,
+        },
+    }
+}
+
+fn thread_url(urls: &Urls, id: i64) -> String {
+    format!("{}/notifications/threads/{id}", urls.api)
+}
+
+fn view<'t>(tx: &Tx, urls: &Urls, (thread, notice, repo): Listed<'t>) -> ThreadView<'t> {
+    let owner = tx.table::<Accounts>().author(repo.owner_id);
+    let full_name = format!("{}/{}", owner.login, repo.name);
+    let repo_url = format!("{}/repos/{full_name}", urls.api);
+    let url = thread_url(urls, thread.id);
+    ThreadView {
+        id: thread.id.to_string(),
+        unread: notice.unread,
+        reason: notice.reason,
+        updated_at: notice.updated_at,
+        last_read_at: notice.last_read_at,
+        subject: subject(&thread.subject, notice.latest, &repo_url),
+        repository: RepositoryView {
+            repo,
+            owner: SimpleUser::new(urls, owner),
+            html_url: format!("{}/{full_name}", urls.web),
+            full_name,
+            url: repo_url,
+        },
+        subscription_url: format!("{url}/subscription"),
+        url,
+    }
+}
+
+fn subscription_view(urls: &Urls, id: i64, following: Following) -> SubscriptionView {
+    let thread_url = thread_url(urls, id);
+    SubscriptionView {
+        subscribed: !following.ignored,
+        ignored: following.ignored,
+        reason: following.reason,
+        created_at: following.created_at,
+        url: format!("{thread_url}/subscription"),
+        thread_url,
+    }
+}
+
+fn polled(ctx: &Ctx<'_>, reply: Reply) -> Result<Reply, ApiError> {
+    scoped(
+        ctx,
+        reply.header(POLL_INTERVAL, POLL_SECONDS)?,
+        &WATCH_SCOPES,
+    )
+}
+
+fn inbox(ctx: &mut Ctx<'_>) -> Result<i64, ApiError> {
+    let user = signed_in(ctx)?.id;
+    classic_scope(ctx, &WATCH_SCOPES)?;
+    sync(ctx.tx_mut()?)?;
+    Ok(user)
+}
+
+fn repo_inbox(ctx: &mut Ctx<'_>) -> Result<(i64, Arc<Repo>), ApiError> {
+    let user = signed_in(ctx)?.id;
+    let repo = visible_repo(ctx)?.clone();
+    classic_scope(ctx, &WATCH_SCOPES)?;
+    sync(ctx.tx_mut()?)?;
+    Ok((user, repo))
+}
+
+fn flag(ctx: &Ctx<'_>, name: &str) -> Option<bool> {
+    ctx.query()
+        .get(name)
+        .filter(|value| !value.is_empty())
+        .map(|value| !FALSE_VALUES.contains(&value))
+}
+
+fn before(ctx: &Ctx<'_>, docs: &str) -> Result<Option<QueryTime>, ApiError> {
+    ctx.query()
+        .get("before")
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            Timestamp::parse_query(s, ctx.now())
+                .ok()
+                .filter(|t| t.at.is_datetime())
+                .ok_or_else(|| {
+                    ApiError::unprocessable(
+                        "The before parameter needs to be in ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ",
+                    )
+                    .with_docs(docs)
+                })
+        })
+        .transpose()
+}
+
+fn shown<'t>(ctx: &'t Ctx<'_>, user_id: i64, repo_id: Option<i64>) -> Vec<Listed<'t>> {
+    let tx = ctx.tx();
+    let actor = ctx.actor();
+    let repos = tx.table::<Repos>();
+    let mut seen: HashMap<i64, Option<&Repo>> = HashMap::new();
+    tx.table::<Threads>()
+        .children(user_id)
+        .filter(|t| repo_id.is_none_or(|id| t.repo_id == id))
+        .filter_map(|t| {
+            let repo = *seen.entry(t.repo_id).or_insert_with(|| {
+                repos
+                    .get(t.repo_id)
+                    .map(AsRef::as_ref)
+                    .filter(|repo| sees(tx, actor, repo))
+            });
+            Some((t.as_ref(), t.notice?, repo?))
+        })
+        .collect()
+}
+
+fn listed(
+    ctx: &Ctx<'_>,
+    user_id: i64,
+    repo_id: Option<i64>,
+    docs: &'static str,
+) -> Result<Reply, ApiError> {
+    let since = ctx.since(docs)?;
+    let before = before(ctx, docs)?;
+    let all = flag(ctx, "all").unwrap_or(false);
+    let participating = flag(ctx, "participating").unwrap_or(false);
+    let is_done = flag(ctx, "is_done");
+    let page = ctx.page_params_sized(PER_PAGE, PER_PAGE)?;
+    let mut threads: Vec<Listed<'_>> = shown(ctx, user_id, repo_id)
+        .into_iter()
+        .filter(|(_, n, _)| {
+            (all || n.unread)
+                && (!participating || n.reason != SUBSCRIBED)
+                && is_done.is_none_or(|done| n.done == done)
+                && since.is_none_or(|since| since.admits(n.updated_at))
+                && before.is_none_or(|before| !before.admits(n.updated_at))
+        })
+        .collect();
+    threads.sort_unstable_by_key(|(t, n, _)| std::cmp::Reverse((n.updated_at, t.id)));
+    let start = (page.page - 1)
+        .saturating_mul(page.per_page)
+        .min(threads.len());
+    let end = start.saturating_add(page.per_page).min(threads.len());
+    let tx = ctx.tx();
+    let urls = ctx.urls();
+    let views: Vec<ThreadView<'_>> = threads
+        .get(start..end)
+        .unwrap_or_default()
+        .iter()
+        .map(|listed| view(tx, urls, *listed))
+        .collect();
+    let mut reply = Reply::json(&views)?;
+    if let Some((_, newest, _)) = threads.first() {
+        reply = reply.modified(newest.updated_at);
+    }
+    let last = threads.len().div_ceil(page.per_page).max(1);
+    if let Some(link) = ctx.link_header(page.page, last) {
+        reply = reply.header(http::header::LINK, &link)?;
+    }
+    polled(ctx, reply)
+}
+
+pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let user = inbox(ctx)?;
+    listed(ctx, user, None, LIST_DOCS).map_err(|e| naming_scopes(ctx, e, &WATCH_SCOPES))
+}
+
+pub(crate) fn list_in_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (user, repo) = repo_inbox(ctx)?;
+    listed(ctx, user, Some(repo.id), REPO_LIST_DOCS)
+        .map_err(|e| naming_scopes(ctx, e, &WATCH_SCOPES))
+}
+
+fn timestamp<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+fn boolean<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize, Default)]
+struct MarkBody {
+    #[serde(default, deserialize_with = "timestamp")]
+    last_read_at: Option<String>,
+    #[serde(default, deserialize_with = "boolean")]
+    read: Option<bool>,
+}
+
+fn typed<T: for<'de> Deserialize<'de>>(ctx: &Ctx<'_>, docs: &str) -> Result<T, ApiError> {
+    let fields: Map<String, Value> = ctx.body()?;
+    serde_json::from_value(Value::Object(fields))
+        .map_err(|e| ApiError::unprocessable(format!("Invalid request.\n\n{e}")).with_docs(docs))
+}
+
+fn marked(
+    ctx: &mut Ctx<'_>,
+    user_id: i64,
+    repo_id: Option<i64>,
+    docs: &'static str,
+    takes_read: bool,
+) -> Result<Reply, ApiError> {
+    let body: MarkBody = typed(ctx, docs)?;
+    let now = ctx.now();
+    let until = body
+        .last_read_at
+        .map(|text| {
+            Timestamp::parse_query(&text, now)
+                .map(|t| t.at)
+                .map_err(|_| {
+                    ApiError::unprocessable(
+                        "Invalid request.\n\nlast_read_at is not a valid timestamp.",
+                    )
+                    .with_docs(docs)
+                })
+        })
+        .transpose()?
+        .unwrap_or(now);
+    let read = !takes_read || body.read.unwrap_or(true);
+    let changed: Vec<Thread> = shown(ctx, user_id, repo_id)
+        .into_iter()
+        .filter(|(_, n, _)| n.updated_at <= until && n.unread == read)
+        .map(|(thread, notice, _)| Thread {
+            notice: Some(Notice {
+                unread: !read,
+                last_read_at: if read { Some(now) } else { notice.last_read_at },
+                ..notice
+            }),
+            ..thread.clone()
+        })
+        .collect();
+    let tx = ctx.tx_mut()?;
+    for thread in changed {
+        tx.table_mut::<Threads>().replace(thread)?;
+    }
+    scoped(
+        ctx,
+        Reply::empty().status(StatusCode::RESET_CONTENT),
+        &WATCH_SCOPES,
+    )
+}
+
+pub(crate) fn mark(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let user = inbox(ctx)?;
+    marked(ctx, user, None, MARK_DOCS, true).map_err(|e| naming_scopes(ctx, e, &WATCH_SCOPES))
+}
+
+pub(crate) fn mark_in_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (user, repo) = repo_inbox(ctx)?;
+    marked(ctx, user, Some(repo.id), REPO_MARK_DOCS, false)
+        .map_err(|e| naming_scopes(ctx, e, &WATCH_SCOPES))
+}
+
+fn own_thread(ctx: &mut Ctx<'_>, docs: &'static str) -> Result<(Thread, Notice), ApiError> {
+    let user = inbox(ctx)?;
+    let tx = ctx.tx();
+    ctx.param("thread_id")?
+        .parse::<i64>()
+        .ok()
+        .and_then(|id| tx.table::<Threads>().get(id))
+        .filter(|t| t.user_id == user)
+        .filter(|t| {
+            tx.table::<Repos>()
+                .get(t.repo_id)
+                .is_some_and(|repo| sees(tx, ctx.actor(), repo))
+        })
+        .and_then(|t| Some((Thread::clone(t), t.notice?)))
+        .ok_or_else(|| absent(ctx, docs, &WATCH_SCOPES))
+}
+
+pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (thread, notice) = own_thread(ctx, THREAD_DOCS)?;
+    let tx = ctx.tx();
+    let repo = tx
+        .table::<Repos>()
+        .get(thread.repo_id)
+        .ok_or_else(|| absent(ctx, THREAD_DOCS, &WATCH_SCOPES))?;
+    let reply = Reply::json(&view(tx, ctx.urls(), (&thread, notice, repo)))?;
+    polled(ctx, reply)
+}
+
+fn change(
+    ctx: &mut Ctx<'_>,
+    thread: Thread,
+    notice: Notice,
+    status: StatusCode,
+) -> Result<Reply, ApiError> {
+    ctx.tx_mut()?.table_mut::<Threads>().replace(Thread {
+        notice: Some(notice),
+        ..thread
+    })?;
+    scoped(ctx, Reply::empty().status(status), &WATCH_SCOPES)
+}
+
+fn read_at(notice: Notice, now: Timestamp) -> Option<Timestamp> {
+    if notice.unread {
+        Some(now)
+    } else {
+        notice.last_read_at
+    }
+}
+
+pub(crate) fn read(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (thread, notice) = own_thread(ctx, READ_DOCS)?;
+    let notice = Notice {
+        unread: false,
+        last_read_at: read_at(notice, ctx.now()),
+        ..notice
+    };
+    change(ctx, thread, notice, StatusCode::RESET_CONTENT)
+}
+
+pub(crate) fn done(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (thread, notice) = own_thread(ctx, DONE_DOCS)?;
+    let notice = Notice {
+        unread: false,
+        done: true,
+        last_read_at: read_at(notice, ctx.now()),
+        ..notice
+    };
+    change(ctx, thread, notice, StatusCode::NO_CONTENT)
+}
+
+pub(crate) fn subscription(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (thread, _) = own_thread(ctx, SUBSCRIPTION_DOCS)?;
+    let following = thread
+        .following
+        .ok_or_else(|| absent(ctx, SUBSCRIPTION_DOCS, &WATCH_SCOPES))?;
+    let reply = Reply::json(&subscription_view(ctx.urls(), thread.id, following))?;
+    scoped(ctx, reply, &WATCH_SCOPES)
+}
+
+#[derive(Deserialize, Default)]
+struct SubscribeBody {
+    #[serde(default, deserialize_with = "boolean")]
+    ignored: Option<bool>,
+}
+
+pub(crate) fn subscribe(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (thread, _) = own_thread(ctx, SUBSCRIBE_DOCS)?;
+    let body: SubscribeBody =
+        typed(ctx, SUBSCRIBE_DOCS).map_err(|e| naming_scopes(ctx, e, &WATCH_SCOPES))?;
+    let following = Following {
+        reason: thread.following.map_or(MANUAL, |f| f.reason),
+        ignored: body.ignored.unwrap_or(false),
+        created_at: thread.following.map_or_else(|| ctx.now(), |f| f.created_at),
+    };
+    let reply = Reply::json(&subscription_view(ctx.urls(), thread.id, following))?;
+    ctx.tx_mut()?.table_mut::<Threads>().replace(Thread {
+        following: Some(following),
+        muted: false,
+        ..thread
+    })?;
+    scoped(ctx, reply, &WATCH_SCOPES)
+}
+
+pub(crate) fn unsubscribe(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (thread, _) = own_thread(ctx, UNSUBSCRIBE_DOCS)?;
+    ctx.tx_mut()?.table_mut::<Threads>().replace(Thread {
+        following: None,
+        muted: true,
+        ..thread
+    })?;
+    scoped(ctx, Reply::empty(), &WATCH_SCOPES)
+}
