@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use hubdouble_model::{Account, ApiError, Membership, MembershipState, OrgRole, Repo, Timestamp};
 use hubdouble_store::{Deleted, Memberships, Repos, Teams, Tx, TxMut};
 
@@ -21,20 +23,38 @@ fn forked_from(tx: &Tx, fork: &Repo, owner_id: i64) -> bool {
     .any(|parent| parent.owner_id == owner_id)
 }
 
-fn forked_by_another(tx: &Tx, repo_id: i64, owner_id: i64) -> bool {
-    let repos = tx.table::<Repos>();
-    let mut open = vec![repo_id];
-    let mut visited = 0;
-    while let Some(id) = open.pop().filter(|_| visited <= repos.len()) {
-        visited += 1;
-        for fork in repos.iter().filter(|r| r.fork_of == Some(id)) {
-            if fork.owner_id != owner_id {
-                return true;
+fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Result<(), ApiError> {
+    let doomed: Vec<Arc<Repo>> = tx
+        .table::<Repos>()
+        .children(user.id)
+        .filter(|fork| fork.is_private() && forked_from(tx, fork, org_id))
+        .cloned()
+        .collect();
+    let gone = |id: i64| doomed.iter().any(|fork| fork.id == id);
+    let adopted: Vec<Repo> = tx
+        .table::<Repos>()
+        .iter()
+        .filter(|r| r.owner_id != user.id && r.fork_of.is_some_and(gone))
+        .map(|r| {
+            let repos = tx.table::<Repos>();
+            let parent = std::iter::successors(r.fork_of, |id| repos.get(*id)?.fork_of)
+                .take(repos.len())
+                .find(|id| !gone(*id));
+            Repo {
+                fork_of: parent,
+                ..Repo::clone(r)
             }
-            open.push(fork.id);
+        })
+        .collect();
+    for repo in adopted {
+        tx.table_mut::<Repos>().replace(repo)?;
+    }
+    for fork in &doomed {
+        if tx.table::<Repos>().get(fork.id).is_some() {
+            tx.delete(&Deleted::Repo(fork.clone()))?;
         }
     }
-    false
+    Ok(())
 }
 
 pub fn put(
@@ -117,18 +137,7 @@ pub fn remove(
             tx.table_mut::<Repos>().replace(updated)?;
             events::collaborator(tx, source, repo.id, user, old, None);
         }
-        let forks: Vec<_> = tx
-            .table::<Repos>()
-            .children(user.id)
-            .filter(|fork| fork.is_private() && forked_from(tx, fork, org.id))
-            .filter(|fork| !forked_by_another(tx, fork.id, user.id))
-            .cloned()
-            .collect();
-        for fork in forks {
-            if tx.table::<Repos>().get(fork.id).is_some() {
-                tx.delete(&Deleted::Repo(fork))?;
-            }
-        }
+        delete_private_forks(tx, user, org.id)?;
     }
     Ok(())
 }
