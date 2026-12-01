@@ -633,9 +633,10 @@ fn check_operation(
     let signed = x.request_headers.contains_key("authorization");
     let sign_in_first = !signed && needs_sign_in(x.method, &op);
     let refused_before = x.status == 401 && (signed || sign_in_first);
-    if x.status == 415 && !unsupported {
+    let refused_body = x.status == 415 && refused_content_type(op.id, x.request_headers);
+    if x.status == 415 && !unsupported && !refused_body {
         errors.push(format!("{}: 415 to an Accept that GitHub serves", op.id));
-    } else if x.status == 415 && sign_in_first {
+    } else if x.status == 415 && sign_in_first && !refused_body {
         errors.push(format!(
             "{}: 415 where GitHub first asks an anonymous caller to sign in",
             op.id
@@ -916,6 +917,17 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
         }
     }
     errors
+}
+
+/// Whether the operation refuses the `Content-Type` of the request with `415`: live
+/// `POST /markdown/raw` answered `415` to `application/json`, `text/html` and
+/// `application/octet-stream`, and rendered `text/plain` and `text/x-markdown` (2026-12-01).
+fn refused_content_type(id: &str, request: &HeaderMap) -> bool {
+    let sent = media_type(header(request, "content-type"));
+    id == "markdown/render-raw"
+        && !["text/plain", "text/x-markdown"]
+            .iter()
+            .any(|served| sent.eq_ignore_ascii_case(served))
 }
 
 fn listed_media<'a>(
