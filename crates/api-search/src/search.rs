@@ -210,7 +210,7 @@ pub(crate) fn run<'t>(
     let terms = q.wanted_terms();
     match q.sort {
         SortKey::BestMatch if !terms.is_empty() => {
-            let terms: Vec<Phrase> = terms.into_iter().map(Phrase::new).collect();
+            let terms = Phrases::new(terms);
             found.sort_by_cached_key(|i| (title_matches(i, &terms), i.created_at, i.id));
         }
         SortKey::BestMatch | SortKey::Created => {
@@ -615,33 +615,34 @@ pub(crate) fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn title_matches(i: &Issue, terms: &[Phrase]) -> bool {
-    let title: Vec<(String, String)> = words(&i.title)
-        .into_iter()
-        .map(|w| {
-            let stemmed = kstem(&w);
-            (w, stemmed)
-        })
-        .collect();
-    terms.iter().any(|phrase| contains_phrase(&title, phrase))
+fn title_matches(i: &Issue, terms: &Phrases) -> bool {
+    let mut found = vec![false; terms.list.len()];
+    terms.find_in(&analyzed(&i.title), &mut found, &mut Vec::new());
+    found.contains(&true)
 }
 
+/// One phrase of a query. Its distinct words are its groups, and `words` holds for each
+/// group the index of its word among the distinct words of all phrases of the query.
 struct Phrase {
     len: usize,
-    group: HashMap<String, usize>,
+    words: Vec<usize>,
     runs: Vec<Vec<(usize, usize)>>,
     slots: Vec<usize>,
 }
 
 impl Phrase {
-    fn new(text: &str) -> Phrase {
+    fn new(text: &str, distinct: &mut HashMap<String, usize>) -> Phrase {
         let words = words(text);
         let len = words.len();
-        let mut group: HashMap<String, usize> = HashMap::new();
+        let mut group: HashMap<usize, usize> = HashMap::new();
+        let mut ids: Vec<usize> = Vec::new();
         let mut runs: Vec<Vec<(usize, usize)>> = Vec::new();
         let mut slots: Vec<usize> = Vec::new();
         for (i, word) in words.into_iter().enumerate() {
-            let g = *group.entry(word).or_insert_with(|| {
+            let next = distinct.len();
+            let w = *distinct.entry(word).or_insert(next);
+            let g = *group.entry(w).or_insert_with(|| {
+                ids.push(w);
                 runs.push(Vec::new());
                 slots.push(0);
                 runs.len() - 1
@@ -654,7 +655,7 @@ impl Phrase {
         }
         Phrase {
             len,
-            group,
+            words: ids,
             runs,
             slots,
         }
@@ -673,17 +674,18 @@ impl Phrase {
         cursors: &mut [Vec<usize>],
     ) -> bool {
         order.iter().all(|&g| {
+            let at = &at[self.words[g]];
             let mut free = 0;
             self.runs[g]
                 .iter()
                 .zip(&mut cursors[g])
                 .all(|(&(first, run), cursor)| {
                     let low = (start + first).saturating_sub(self.len);
-                    while at[g].get(*cursor).is_some_and(|&p| p < low) {
+                    while at.get(*cursor).is_some_and(|&p| p < low) {
                         *cursor += 1;
                     }
                     let from = (*cursor).max(free);
-                    let Some(&last) = at[g].get(from + run - 1) else {
+                    let Some(&last) = at.get(from + run - 1) else {
                         return false;
                     };
                     free = from + run;
@@ -691,42 +693,29 @@ impl Phrase {
                 })
         })
     }
-}
 
-/// Whether a Lucene phrase query with GitHub's slop of 10 finds the phrase in the words. Each
-/// phrase word takes a position whose word or `KStem` form is that word, a repeated phrase
-/// word takes a new position each time, and the positions less their place in the phrase are
-/// at most 10 apart, in any order.
-fn contains_phrase(haystack: &[(String, String)], phrase: &Phrase) -> bool {
-    let mut at: Vec<Vec<usize>> = vec![Vec::new(); phrase.slots.len()];
-    for (p, (word, stemmed)) in haystack.iter().enumerate() {
-        let found = phrase.group.get(word);
-        if let Some(&g) = found {
-            at[g].push(p);
-        }
-        if let Some(&g) = phrase.group.get(stemmed).filter(|&g| Some(g) != found) {
-            at[g].push(p);
-        }
-    }
-    phrase.placed(&at)
-}
-
-impl Phrase {
-    /// Whether the phrase fits the positions `at` of the words, which hold for each phrase
-    /// word the positions whose word or `KStem` form is that word.
+    /// Whether a Lucene phrase query with GitHub's slop of 10 finds the phrase at the
+    /// positions `at`, which hold for each distinct query word the positions whose word or
+    /// `KStem` form is that word. A repeated phrase word takes a new position each time, and
+    /// the positions less their place in the phrase are at most 10 apart, in any order.
     fn placed(&self, at: &[Vec<usize>]) -> bool {
-        if at.iter().zip(&self.slots).any(|(at, &n)| at.len() < n) {
+        if self
+            .words
+            .iter()
+            .zip(&self.slots)
+            .any(|(&w, &n)| at[w].len() < n)
+        {
             return false;
         }
-        let mut order: Vec<usize> = (0..at.len()).collect();
-        order.sort_by_key(|&g| at[g].len());
+        let mut order: Vec<usize> = (0..self.words.len()).collect();
+        order.sort_by_key(|&g| at[self.words[g]].len());
         let Some(&rarest) = order.first() else {
             return false;
         };
         let first = self.runs[rarest][0].0;
         let mut cursors: Vec<Vec<usize>> = self.runs.iter().map(|r| vec![0; r.len()]).collect();
         let mut next = 0;
-        for &p in &at[rarest] {
+        for &p in &at[self.words[rarest]] {
             let top = p + self.len - first;
             for start in next.max(top.saturating_sub(PHRASE_SLOP))..=top {
                 if self.fits(at, &order, start, &mut cursors) {
@@ -739,11 +728,11 @@ impl Phrase {
     }
 }
 
-/// The distinct phrases of a query, and for each word the phrase words that it fills.
+/// The distinct phrases of a query and the distinct words of those phrases.
 struct Phrases {
     ids: HashMap<String, usize>,
     list: Vec<Phrase>,
-    places: HashMap<String, Vec<(usize, usize)>>,
+    words: HashMap<String, usize>,
 }
 
 impl Phrases {
@@ -751,57 +740,37 @@ impl Phrases {
         let mut phrases = Phrases {
             ids: HashMap::new(),
             list: Vec::new(),
-            places: HashMap::new(),
+            words: HashMap::new(),
         };
         for term in terms {
             if phrases.ids.contains_key(term) {
                 continue;
             }
-            let id = phrases.list.len();
-            phrases.ids.insert(term.to_owned(), id);
-            let phrase = Phrase::new(term);
-            for (word, &g) in &phrase.group {
-                phrases
-                    .places
-                    .entry(word.clone())
-                    .or_default()
-                    .push((id, g));
-            }
+            phrases.ids.insert(term.to_owned(), phrases.list.len());
+            let phrase = Phrase::new(term, &mut phrases.words);
             phrases.list.push(phrase);
         }
         phrases
     }
 
-    /// Marks in `found` each phrase that `field` holds, from one pass over its words. `at`
-    /// is room for the positions that the call clears and reuses.
-    fn find_in(
-        &self,
-        field: &[(String, String)],
-        found: &mut [bool],
-        at: &mut Vec<Vec<Vec<usize>>>,
-    ) {
-        at.resize_with(self.list.len(), Vec::new);
-        for (places, phrase) in at.iter_mut().zip(&self.list) {
-            places.resize_with(phrase.slots.len(), Vec::new);
-            places.iter_mut().for_each(Vec::clear);
-        }
-        let none: &[(usize, usize)] = &[];
+    /// Marks in `found` each phrase that `field` holds, from one pass over its words that
+    /// keeps the positions of each distinct query word once. `at` is room for the positions
+    /// that the call clears and reuses.
+    fn find_in(&self, field: &[(String, String)], found: &mut [bool], at: &mut Vec<Vec<usize>>) {
+        at.resize_with(self.words.len(), Vec::new);
+        at.iter_mut().for_each(Vec::clear);
         for (p, (word, stemmed)) in field.iter().enumerate() {
-            let own = self.places.get(word).map_or(none, Vec::as_slice);
-            for &(id, g) in own.iter().filter(|(id, _)| !found[*id]) {
-                at[id][g].push(p);
+            if let Some(&w) = self.words.get(word) {
+                at[w].push(p);
             }
-            if stemmed == word {
-                continue;
-            }
-            for &(id, g) in self.places.get(stemmed).map_or(none, Vec::as_slice) {
-                if !found[id] && !own.contains(&(id, g)) {
-                    at[id][g].push(p);
-                }
+            if stemmed != word
+                && let Some(&w) = self.words.get(stemmed)
+            {
+                at[w].push(p);
             }
         }
-        for ((found, phrase), places) in found.iter_mut().zip(&self.list).zip(at.iter()) {
-            *found = *found || phrase.placed(places);
+        for (found, phrase) in found.iter_mut().zip(&self.list) {
+            *found = *found || phrase.placed(at);
         }
     }
 }
@@ -874,7 +843,7 @@ struct Text<'a> {
     unread: Option<std::vec::IntoIter<(&'a str, bool)>>,
     commits: Option<Vec<String>>,
     found: Vec<bool>,
-    places: Vec<Vec<Vec<usize>>>,
+    places: Vec<Vec<usize>>,
 }
 
 impl Text<'_> {
@@ -935,14 +904,9 @@ mod tests {
     use super::*;
 
     fn found(haystack: &str, query: &str) -> bool {
-        let text: Vec<(String, String)> = words(haystack)
-            .into_iter()
-            .map(|w| {
-                let stemmed = kstem(&w);
-                (w, stemmed)
-            })
-            .collect();
-        contains_phrase(&text, &Phrase::new(query))
+        let mut found = [false];
+        Phrases::new([query]).find_in(&analyzed(haystack), &mut found, &mut Vec::new());
+        found[0]
     }
 
     #[test]

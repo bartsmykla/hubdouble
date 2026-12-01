@@ -431,6 +431,15 @@ fn phrases(c: &mut Criterion, text_match: &HeaderMap) {
         text_match,
         &world(Some(&"lots ".repeat(13_107)), 1),
     );
+    let query: Vec<String> = ('a'..='m')
+        .map(|letter| format!("\"specs {letter}\" \"spec {letter}\""))
+        .collect();
+    graphql_search(
+        c,
+        "search 13 phrases with specs and 13 with spec in a body of 10833 specs",
+        &format!("repo:acme/repo {}", query.join(" ")),
+        &world(Some(&"specs ".repeat(10_833)), 1),
+    );
 }
 
 fn sha_search(c: &mut Criterion, pull_commits: usize) {
