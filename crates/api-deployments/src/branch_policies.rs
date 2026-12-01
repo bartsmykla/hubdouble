@@ -69,6 +69,15 @@ pub(crate) fn invalid(resource: &str, field: &str, code: &str) -> ApiError {
     })
 }
 
+pub(crate) fn leading_id(segment: &str) -> Result<i64, ApiError> {
+    let text = segment.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let digits = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    text[..digits].parse().map_err(|_| ApiError::not_found())
+}
+
 fn selected(ctx: &Ctx<'_>) -> Result<Arc<Environment>, ApiError> {
     let environment = found(ctx)?;
     ctx.tx()
@@ -83,7 +92,7 @@ fn selected(ctx: &Ctx<'_>) -> Result<Arc<Environment>, ApiError> {
 fn policy(ctx: &Ctx<'_>, environment: &Environment) -> Result<Arc<BranchPattern>, ApiError> {
     ctx.tx()
         .table::<BranchPatterns>()
-        .get(ctx.param_i64("branch_policy_id")?)
+        .get(leading_id(ctx.param("branch_policy_id")?)?)
         .filter(|p| p.environment_id == environment.id)
         .cloned()
         .ok_or_else(ApiError::not_found)
@@ -109,6 +118,12 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let environment = selected(ctx)?;
     let held = policy(ctx, &environment)?;
     Reply::json(&view(&held))
+}
+
+#[derive(Deserialize)]
+struct Rename {
+    #[serde(default, deserialize_with = "present")]
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -175,7 +190,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let environment = selected(ctx)?;
     let held = policy(ctx, &environment)?;
     object_body(ctx)?;
-    let body: Body = ctx.body()?;
+    let body: Rename = ctx.body()?;
     let name = pattern(body.name)?;
     if taken(ctx, environment.id, &name, held.kind, Some(held.id)) {
         return Err(invalid(RESOURCE, "name", "already_exists"));

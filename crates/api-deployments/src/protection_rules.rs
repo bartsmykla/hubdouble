@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_auth::{Actor, installation_selects, repo_role};
-use hubdouble_model::{ApiError, App, Environment, Installation, Repo, RepoRole};
+use hubdouble_model::{Access, ApiError, App, Environment, Installation, Repo, RepoRole};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Apps, Installations, Tx};
 use serde::{Deserialize, Serialize};
 
-use crate::branch_policies::{invalid, linked, window};
+use crate::branch_policies::{invalid, leading_id, linked, window};
 use crate::deployments::{object_body, present};
 use crate::environments::found;
 use crate::rows::{CustomRule, CustomRules, rule_node_id};
@@ -67,7 +67,11 @@ fn installed<'a>(
 
 fn available<'a>(tx: &'a Tx, repo: &'a Repo) -> Vec<&'a Arc<App>> {
     let mut apps: Vec<&Arc<App>> = installed(tx, repo)
-        .filter(|(i, app)| i.suspended_at.is_none() && app.events.iter().any(|e| e == EVENT))
+        .filter(|(i, app)| {
+            i.suspended_at.is_none()
+                && i.permissions.get("deployments") >= Some(&Access::Read)
+                && app.events.iter().any(|e| e == EVENT)
+        })
         .map(|(_, app)| app)
         .collect();
     apps.sort_unstable_by_key(|a| a.id);
@@ -139,7 +143,7 @@ pub(crate) fn integrations(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 fn rule(ctx: &Ctx<'_>, environment: &Environment) -> Result<(CustomRule, Arc<App>), ApiError> {
-    let id = ctx.param_i64("protection_rule_id")?;
+    let id = leading_id(ctx.param("protection_rule_id")?)?;
     enabled(ctx.tx(), ctx.repo()?, environment)
         .into_iter()
         .find(|(rule, _)| rule.id == id)

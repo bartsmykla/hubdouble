@@ -598,4 +598,52 @@ async fn a_refused_rule_or_rename_names_the_member_that_is_wrong() {
         .call_json(Method::PUT, &path, &json!({"name": "main"}))
         .await;
     assert_eq!(checked(&same, 200)["id"], main["id"]);
+
+    // And a rename reads only the name, as its description has no type
+    let with_type = client
+        .call_json(Method::PUT, &path, &json!({"name": "trunk", "type": null}))
+        .await;
+    assert_eq!(checked(&with_type, 200)["type"], "branch");
+}
+
+#[tokio::test]
+async fn an_id_is_read_as_its_leading_digits() {
+    // Given an environment with a pattern and an enabled rule
+    let server = start(gate(0, &[GATE_EVENT]).into()).await;
+    let client = GoGithub::new(&server).with_token(TOKEN);
+    environment(&client, STAGING, &custom()).await;
+    let main = checked(&client.post(POLICIES, &json!({"name": "main"})).await, 200);
+    let body = json!({"integration_id": GATE_APP_ID});
+    let rule = checked(&client.post(RULES, &body).await, 201);
+
+    // When each is read with text after its ID, as live GitHub reads `40249748xyz`
+    let policy = client.get(&format!("{POLICIES}/{}xyz", main["id"])).await;
+    let padded = client.get(&format!("{POLICIES}/0{}.5", main["id"])).await;
+    let gate = client.get(&format!("{RULES}/{}xyz", rule["id"])).await;
+    let text_first = client.get(&format!("{RULES}/x{}", rule["id"])).await;
+
+    // Then the digits before the text name it, and text before the digits names nothing
+    assert_eq!(checked(&policy, 200), main);
+    assert_eq!(checked(&padded, 200), main);
+    assert_eq!(checked(&gate, 200), rule);
+    assert_eq!(text_first.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_app_without_the_deployments_permission_cannot_protect_an_environment() {
+    // Given an installed App that subscribes to the event and cannot read deployments
+    let [mut app, installation] = gate(0, &[GATE_EVENT]);
+    app["permissions"] = json!({"actions": "read", "metadata": "read"});
+    let server = start(vec![app, installation]).await;
+    let client = GoGithub::new(&server).with_token(TOKEN);
+    environment(&client, STAGING, &Value::Null).await;
+
+    // When the Apps are listed and a rule is asked for it
+    let apps = checked(&client.get(&format!("{RULES}/apps")).await, 200);
+    let body = json!({"integration_id": GATE_APP_ID});
+    let created = client.post(RULES, &body).await;
+
+    // Then it is not offered and not enabled, as the event needs the deployments permission
+    assert_eq!(apps["total_count"], 0);
+    assert_eq!(created.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
