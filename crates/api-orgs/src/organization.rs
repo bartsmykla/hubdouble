@@ -216,16 +216,27 @@ struct Organization<'a> {
     plan: Option<Plan>,
 }
 
-fn active_members(tx: &Tx, org: &Account) -> BTreeSet<i64> {
+fn active_members(tx: &Tx, org: &Account) -> impl Iterator<Item = i64> {
     tx.table::<Memberships>()
         .children(org.id)
         .filter(|m| m.state == MembershipState::Active)
         .map(|m| m.user_id)
-        .collect()
+}
+
+fn outside_collaborators(tx: &Tx, org: &Account) -> usize {
+    let members: BTreeSet<i64> = active_members(tx, org).collect();
+    let outside: BTreeSet<i64> = tx
+        .table::<Repos>()
+        .children(org.id)
+        .filter(|r| r.is_private())
+        .flat_map(|r| r.collaborators.iter().map(|c| c.user_id))
+        .filter(|id| !members.contains(id))
+        .collect();
+    outside.len()
 }
 
 fn plan(tx: &Tx, org: &Account) -> Plan {
-    let seats = active_members(tx, org).len();
+    let seats = active_members(tx, org).count();
     Plan {
         name: "free",
         space: 976_562_499,
@@ -239,19 +250,12 @@ fn private(tx: &Tx, org: &Account, view: View) -> MemberView {
     let owner = view.tier == Tier::Owner;
     let repos = tx.table::<Repos>();
     let private_repos = repos.children(org.id).filter(|r| r.is_private()).count();
-    let members = active_members(tx, org);
-    let outside: BTreeSet<i64> = repos
-        .children(org.id)
-        .filter(|r| r.is_private())
-        .flat_map(|r| r.collaborators.iter().map(|c| c.user_id))
-        .filter(|id| !members.contains(id))
-        .collect();
     MemberView {
         total_private_repos: private_repos,
         owned_private_repos: private_repos,
         private_gists: owner.then_some(0),
         disk_usage: owner.then_some(0),
-        collaborators: owner.then_some(outside.len()),
+        collaborators: owner.then(|| outside_collaborators(tx, org)),
         default_repository_branch: "main",
     }
 }

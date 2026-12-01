@@ -149,9 +149,14 @@ pub fn remove(
             updated.collaborators.retain(|c| c.user_id != user.id);
             updated.updated_at = now;
             tx.table_mut::<Repos>().replace(updated)?;
-            if repo.owner_id == org.id {
-                events::collaborator(tx, source, repo.id, user, old, None);
-            }
+            let Some(owner) = tx.table::<Accounts>().get(repo.owner_id).cloned() else {
+                continue;
+            };
+            let at_owner = events::Source {
+                org: &owner,
+                sender: source.sender,
+            };
+            events::collaborator(tx, &at_owner, repo.id, user, old, None);
         }
         delete_private_forks(tx, user, org.id)?;
         if tx.try_table::<SsoSessions>().is_some() && has_sso(tx, user.id, org.id) {
