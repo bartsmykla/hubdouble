@@ -31,8 +31,8 @@ pub(crate) struct MergeFacts {
 struct Owners {
     at: Option<(ObjectId, ObjectId)>,
     read: Option<(ObjectId, [u8; 32])>,
-    rules: Vec<(usize, Box<str>)>,
-    covering: Vec<Vec<usize>>,
+    rules: Arc<[(usize, Box<str>)]>,
+    covering: Arc<[Vec<usize>]>,
 }
 
 /// The owners of each changed file, from the last rule that covers it and that names only
@@ -80,7 +80,7 @@ fn groups_of(tx: &Tx, repo: i64, owners: &Owners) -> Vec<Vec<String>> {
         .filter(|line| line.is_valid(&who))
         .collect();
     let mut groups: Vec<Vec<String>> = Vec::new();
-    for lines in &owners.covering {
+    for lines in owners.covering.iter() {
         let Some(rule) = lines.iter().rev().find_map(|n| {
             valid
                 .binary_search_by_key(n, |l| l.number)
@@ -521,7 +521,7 @@ fn owners(
             .filter_map(|&i| rules.all.get(i))
             .map(|rule| (rule.number, rules.raw(rule).into()))
             .collect(),
-        covering,
+        covering: covering.into(),
     })
 }
 

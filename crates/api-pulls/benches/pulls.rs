@@ -232,11 +232,19 @@ fn bench(c: &mut Criterion) {
         c,
         "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_pulls_with_codeowners",
         0,
+        "* @owner\n",
     );
     codeowners_base_push(
         c,
         "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_pulls_with_codeowners_after_a_merge_of_65_root_commits",
         64,
+        "* @owner\n",
+    );
+    codeowners_base_push(
+        c,
+        "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_pulls_with_20000_codeowners_rules_that_cover_each_file",
+        0,
+        &"* @owner\n".repeat(20_000),
     );
     codeowners_changes(c);
 }
@@ -449,7 +457,7 @@ fn open_pull(tx: &mut hubdouble_store::TxMut<'_>, number: i64, (base, head): (Ob
         .unwrap_or_else(|e| panic!("open pull {number}: {e:?}"));
 }
 
-fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize) {
+fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize, owners: &str) {
     let (store, git, _) = world();
     seed_git(&store, &git);
     let sig = Signature::seed();
@@ -467,7 +475,7 @@ fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize) {
             let owners = FileChange::Write {
                 path: ".github/CODEOWNERS".into(),
                 mode: EntryMode::File,
-                data: b"* @owner\n".to_vec().into(),
+                data: owners.as_bytes().to_vec().into(),
             };
             let main = git.resolve_ref(tx, 2, "refs/heads/main")?;
             let owned = git.commit(
