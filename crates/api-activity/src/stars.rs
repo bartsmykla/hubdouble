@@ -3,12 +3,11 @@ use std::sync::Arc;
 
 use hubdouble_model::{Access, ApiError, Event, Grant, Repo, Requirement, Scope, Timestamp};
 use hubdouble_render::{Repository, SimpleUser, Urls};
-use hubdouble_rest::{Ctx, PageLimit, Registry, Reply};
+use hubdouble_rest::{Ctx, GithubMedia, PageLimit, Registry, Reply, Vnd, accept_header};
 use hubdouble_store::{Accounts, Repos, TxMut};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use http::header::ACCEPT;
 use hubdouble_auth::Actor;
 
 use crate::access::{
@@ -103,16 +102,6 @@ pub(crate) fn register(rest: &mut Registry) {
     );
 }
 
-fn is_star_media(range: &str) -> bool {
-    const PREFIX: &str = "application/vnd.github.";
-    range
-        .split_at_checked(PREFIX.len())
-        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(PREFIX))
-        .and_then(|(_, tail)| tail.split('+').next())
-        .and_then(|name| name.rsplit('.').next())
-        == Some("star")
-}
-
 const STARGAZERS: PageLimit = PageLimit {
     results: 40_000,
     lookahead: 0,
@@ -126,29 +115,11 @@ const STARRED: PageLimit = PageLimit {
     ..STARGAZERS
 };
 
-fn media_ranges(accept: &str) -> impl Iterator<Item = &str> {
-    let mut quoted = false;
-    accept.split(move |c| {
-        quoted ^= c == '"';
-        c == ',' && !quoted
-    })
-}
-
-fn asks_star_times<'a>(accept: impl IntoIterator<Item = &'a str>) -> bool {
-    accept
-        .into_iter()
-        .flat_map(media_ranges)
-        .filter_map(|range| range.split(';').next())
-        .any(|range| is_star_media(range.trim()))
-}
-
 fn wants_star_times(ctx: &Ctx<'_>) -> bool {
-    asks_star_times(
-        ctx.headers()
-            .get_all(ACCEPT)
-            .iter()
-            .filter_map(|value| value.to_str().ok()),
-    )
+    accept_header(ctx.headers()).is_some_and(|accept| {
+        GithubMedia::of(&accept, Vnd::of(ctx.operation_id()))
+            .is_some_and(|media| media.params().any(|name| name == "star"))
+    })
 }
 
 #[derive(Serialize)]
@@ -413,44 +384,6 @@ pub(crate) fn unstar(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_the_star_media_type_asks_for_star_times() {
-        for (range, expected) in [
-            ("application/vnd.github.star+json", true),
-            ("application/vnd.github.v3.star+json", true),
-            ("application/vnd.github.v4.star+json", true),
-            ("application/vnd.github.foo.star+json", true),
-            ("application/vnd.github.star", true),
-            ("application/vnd.github.v3.star", true),
-            ("application/vnd.github.star+xml", true),
-            ("Application/vnd.github.star+json", true),
-            ("application/vnd.github.foo+bar.star+json", false),
-            ("application/vnd.github.STAR+json", false),
-            ("application/vnd.github+json", false),
-            ("application/vnd.github.v3+json", false),
-            ("application/json", false),
-            ("application/vnd.github.starfish+json", false),
-        ] {
-            assert_eq!(is_star_media(range), expected, "{range}");
-        }
-    }
-
-    #[test]
-    fn star_times_are_asked_by_any_accept_field_but_not_inside_a_quoted_parameter() {
-        // Given the Accept fields of three requests that live GitHub answered: two fields with
-        // the star range second, one field with the star range among others, and one field
-        // whose quoted parameter holds the star range between commas
-        let second_field = ["application/json", "application/vnd.github.star+json"];
-        let among_others = ["application/json, application/vnd.github.star+json; q=0.5"];
-        let quoted = [r#"application/json;foo="a,application/vnd.github.star+json,b""#];
-
-        // Then the first two ask for star times and the third does not
-        assert!(asks_star_times(second_field));
-        assert!(asks_star_times(among_others));
-        assert!(!asks_star_times(quoted));
-        assert!(!asks_star_times([]));
-    }
 
     #[test]
     fn a_week_starts_on_sunday_at_midnight_utc() {

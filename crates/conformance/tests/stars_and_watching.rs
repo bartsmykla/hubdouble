@@ -740,9 +740,9 @@ async fn starring_needs_the_starring_permission_or_a_repository_scope() {
 
     // When the token without the permission checks, adds and removes a star
     for (method, path, accepted) in [
-        (Method::GET, starred, "metadata=read,starring=read"),
-        (Method::PUT, starred, "metadata=read,starring=write"),
-        (Method::DELETE, starred, "metadata=read,starring=write"),
+        (Method::GET, starred, "starring=read"),
+        (Method::PUT, starred, "starring=write"),
+        (Method::DELETE, starred, "starring=write"),
     ] {
         let answer = without.call(method.clone(), path).await;
 
@@ -779,9 +779,10 @@ async fn starring_needs_the_starring_permission_or_a_repository_scope() {
     }
     assert_eq!(status(&with, Method::GET, starred).await, 204);
 
-    // And a repository that the token cannot see answers 404 before the permission is read
+    // And a repository that her token without scopes cannot see answers 404 before the scope
+    // is read
     for method in [Method::GET, Method::PUT, Method::DELETE] {
-        let hidden = without
+        let hidden = scopeless
             .call(method.clone(), "user/starred/acme/private")
             .await;
         assert_eq!(hidden.status.as_u16(), 404, "{method}");

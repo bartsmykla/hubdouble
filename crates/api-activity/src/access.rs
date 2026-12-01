@@ -175,12 +175,7 @@ pub(crate) fn repository(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo) -> Repos
     out.stargazers_count = stars;
     out.watchers_count = stars;
     out.watchers = stars;
-    let forks = count(
-        tx.table::<Repos>()
-            .iter()
-            .filter(|f| f.fork_of == Some(r.id))
-            .count(),
-    );
+    let forks = count(tx.table::<Repos>().fork_count(r.id));
     let open = count(
         tx.table::<Issues>()
             .in_repo(r.id)
