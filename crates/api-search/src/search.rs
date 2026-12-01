@@ -270,7 +270,7 @@ fn query_shas<'q>(q: &'q Query<'_>) -> Vec<&'q str> {
     shas
 }
 
-fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
+fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> impl Iterator<Item = &'t Arc<Repo>> {
     let table = tx.table::<Repos>();
     let sorted = |mut ids: Vec<i64>| {
         ids.sort_unstable();
@@ -303,17 +303,18 @@ fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
     let listed = !q.repos.is_empty() || !q.owners.is_empty();
     let dropped_any = !q.dropped_repos.is_empty() || !q.dropped_owners.is_empty();
     let widened = named.is_empty() && owners.is_empty() && dropped_any;
-    let mut repos: Vec<&Arc<Repo>> = if !listed || widened {
-        table.iter().collect()
+    let (every, mut chosen) = if !listed || widened {
+        (Some(table.iter()), Vec::new())
     } else {
-        named
+        let chosen: Vec<&Arc<Repo>> = named
             .into_iter()
             .chain(owners.iter().flat_map(|id| table.children(*id)))
-            .collect()
+            .collect();
+        (None, chosen)
     };
-    repos.sort_unstable_by_key(|r| r.id);
-    repos.dedup_by_key(|r| r.id);
-    repos
+    chosen.sort_unstable_by_key(|r| r.id);
+    chosen.dedup_by_key(|r| r.id);
+    every.into_iter().flatten().chain(chosen)
 }
 
 fn named_repo<'t>(tx: &'t Tx, full: &str) -> Option<&'t Arc<Repo>> {

@@ -272,6 +272,31 @@ fn qualifier_searches(c: &mut Criterion, items: &World) {
     );
 }
 
+fn unscoped_search(c: &mut Criterion) {
+    let spread = world(None, 1);
+    spread
+        .store
+        .update_quiet(|tx| {
+            for id in 1_000_000..1_100_000 {
+                tx.table_mut::<Repos>().insert(Repo {
+                    id,
+                    node_id: node_id::entity(node_id::REPOSITORY, id),
+                    name: format!("repo{id}"),
+                    ..repo()
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the benchmark repositories: {e:?}"));
+    rest_search(
+        c,
+        "GET /search/issues a word without a repository qualifier beside 100000 repositories",
+        "q=grammar&per_page=50",
+        &HeaderMap::new(),
+        &spread,
+    );
+}
+
 fn bench(c: &mut Criterion) {
     let items = world(None, 1000);
     graphql_search(
@@ -367,6 +392,7 @@ fn bench(c: &mut Criterion) {
             1,
         ),
     );
+    unscoped_search(c);
     phrases(c, &text_match);
     comment_search(c, &text_match);
     sha_search(c, 250);
