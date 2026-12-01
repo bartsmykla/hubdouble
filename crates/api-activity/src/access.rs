@@ -79,6 +79,16 @@ pub(crate) fn classic_scope(ctx: &Ctx<'_>, accepted: &[&str]) -> Result<(), ApiE
     }
 }
 
+pub(crate) fn absent(ctx: &Ctx<'_>, docs: &'static str, accepted: &[&str]) -> ApiError {
+    let e = ApiError::not_found().with_docs(docs);
+    match ctx.actor() {
+        Actor::User { token, .. } if token.kind == TokenKind::Personal => {
+            e.with_header("X-Accepted-OAuth-Scopes", accepted.join(", "))
+        }
+        _ => e,
+    }
+}
+
 pub(crate) fn collaborators_only<'c>(
     ctx: &'c Ctx<'_>,
     docs: &'static str,

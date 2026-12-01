@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use hubdouble_model::{Access, ApiError, Event, Grant, Repo, Requirement, Scope, Timestamp};
 use hubdouble_render::{Repository, SimpleUser, Urls};
-use hubdouble_rest::{Ctx, Registry, Reply};
+use hubdouble_rest::{Ctx, PageLimit, Registry, Reply};
 use hubdouble_store::{Accounts, Repos, TxMut};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -12,7 +12,7 @@ use hubdouble_auth::Actor;
 
 use crate::REPO_METADATA;
 use crate::access::{
-    AppGrant, STAR_SCOPES, app_grant, classic_scope, collaborators_only, repository, sees,
+    AppGrant, STAR_SCOPES, absent, app_grant, classic_scope, collaborators_only, repository, sees,
     signed_in, stargazers, visible_repo,
 };
 use crate::tables::{Star, Stars, pair};
@@ -39,6 +39,7 @@ const THURSDAY: i64 = 4;
 const HISTORY_PER_PAGE: usize = 30;
 const HISTORY_PAGES: usize = 100;
 const STARGAZERS_DOCS: &str = "https://docs.github.com/rest/activity/starring#list-stargazers";
+const CHECK_DOCS: &str = "https://docs.github.com/rest/activity/starring#check-if-a-repository-is-starred-by-the-authenticated-user";
 const HISTORY_DOCS: &str =
     "https://docs.github.com/rest/activity/starring#get-repository-star-history";
 
@@ -100,19 +101,20 @@ pub(crate) fn register(rest: &mut Registry) {
 }
 
 fn is_star_media(range: &str) -> bool {
-    const PREFIX: &str = "application/vnd.github.";
-    let Some((head, tail)) = range.split_at_checked(PREFIX.len()) else {
-        return false;
-    };
-    if !head.eq_ignore_ascii_case(PREFIX) {
-        return false;
-    }
-    let tail = match tail.split_at_checked(3) {
-        Some((version, rest)) if version.eq_ignore_ascii_case("v3.") => rest,
-        _ => tail,
-    };
-    tail.eq_ignore_ascii_case("star+json") || tail.eq_ignore_ascii_case("star")
+    range
+        .strip_prefix("application/vnd.github.")
+        .map(|tail| tail.strip_suffix("+json").unwrap_or(tail))
+        .and_then(|tail| tail.rsplit('.').next())
+        == Some("star")
 }
+
+const STAR_LISTS: PageLimit = PageLimit {
+    results: 40_000,
+    lookahead: 0,
+    message: "In order to keep the API fast for everyone, pagination is limited for this resource.",
+    documentation_url: "https://docs.github.com/v3/#pagination",
+    before_overflow: true,
+};
 
 fn wants_star_times(ctx: &Ctx<'_>) -> bool {
     ctx.header("accept").is_some_and(|accept| {
@@ -151,7 +153,7 @@ pub(crate) fn list_stargazers(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     stars.sort_unstable_by_key(|s| (s.starred_at, s.id));
     let timed = wants_star_times(ctx);
     let urls = ctx.urls();
-    ctx.page(&stars, |s| {
+    ctx.page_within(&STAR_LISTS, &stars, |s| {
         let user = SimpleUser::new(urls, accounts.author(s.user_id));
         if timed {
             StargazerView::Timed {
@@ -253,7 +255,7 @@ fn starred(ctx: &Ctx<'_>, user_id: i64, private: bool) -> Result<Reply, ApiError
     });
     let timed = wants_star_times(ctx);
     let urls = ctx.urls();
-    ctx.page(&rows, |(s, r)| {
+    ctx.page_within(&STAR_LISTS, &rows, |(s, r)| {
         let repo = Box::new(repository(tx, urls, actor, r));
         if timed {
             StarredView::Timed {
@@ -274,7 +276,8 @@ pub(crate) fn starred_by_me(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 pub(crate) fn starred_by_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = crate::events::account(ctx.tx(), ctx.param("username")?)?.id;
-    let private = app_grant(ctx, &LIST_GRANT).is_ok();
+    let own = matches!(ctx.actor(), Actor::User { user: caller, .. } if caller.id == user);
+    let private = own && app_grant(ctx, &LIST_GRANT).is_ok();
     starred(ctx, user, private)
 }
 
@@ -292,7 +295,7 @@ pub(crate) fn check(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .table::<Stars>()
         .by_key(&pair(repo.id, user))
         .map(|_| Reply::empty())
-        .ok_or_else(ApiError::not_found)
+        .ok_or_else(|| absent(ctx, CHECK_DOCS, &STAR_SCOPES))
 }
 
 fn announce(
@@ -382,10 +385,16 @@ mod tests {
 
     #[test]
     fn only_the_star_media_type_asks_for_star_times() {
+        // The ranges that live GitHub answered with and without star times for
+        // `gh api 'user/starred?per_page=1' -H 'Accept: <range>'` on 2026-12-01
         for (range, expected) in [
             ("application/vnd.github.star+json", true),
             ("application/vnd.github.v3.star+json", true),
-            ("Application/Vnd.GitHub.Star+JSON", true),
+            ("application/vnd.github.v4.star+json", true),
+            ("application/vnd.github.foo.star+json", true),
+            ("application/vnd.github.star", true),
+            ("application/vnd.github.v3.star", true),
+            ("application/vnd.github.STAR+json", false),
             ("application/vnd.github+json", false),
             ("application/vnd.github.v3+json", false),
             ("application/json", false),

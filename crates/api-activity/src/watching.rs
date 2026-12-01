@@ -4,15 +4,17 @@ use hubdouble_model::{Access, ApiError, Grant, Repo, Requirement, Scope, Timesta
 use hubdouble_render::{Repository, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Repos};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::access::{
-    AppGrant, WATCH_SCOPES, app_grant, classic_scope, collaborators_only, repository, sees,
+    AppGrant, WATCH_SCOPES, absent, app_grant, classic_scope, collaborators_only, repository, sees,
     signed_in, visible_repo,
 };
 use crate::tables::{Subscription, Subscriptions, pair};
 
 const WATCHERS_DOCS: &str = "https://docs.github.com/rest/activity/watching#list-watchers";
+const SUBSCRIPTION_DOCS: &str =
+    "https://docs.github.com/rest/activity/watching#get-a-repository-subscription";
 const WATCHING: &str = "watching";
 const WATCHING_GRANT: AppGrant = AppGrant {
     permission: WATCHING,
@@ -108,14 +110,19 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .tx()
         .table::<Subscriptions>()
         .by_key(&pair(repo.id, user))
-        .ok_or_else(ApiError::not_found)?;
+        .ok_or_else(|| absent(ctx, SUBSCRIPTION_DOCS, &WATCH_SCOPES))?;
     Reply::json(&view(ctx, repo, subscription))
+}
+
+fn boolean<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize, Default)]
 struct SubscriptionBody {
-    #[serde(rename = "subscribed")]
+    #[serde(default, rename = "subscribed", deserialize_with = "boolean")]
     _subscribed: Option<bool>,
+    #[serde(default, deserialize_with = "boolean")]
     ignored: Option<bool>,
 }
 

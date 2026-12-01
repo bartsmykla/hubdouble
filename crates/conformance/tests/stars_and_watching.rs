@@ -45,9 +45,16 @@ fn token(kind: TokenKind, text: &str, app_id: Option<i64>, scopes: &[&str]) -> T
 }
 
 async fn start() -> TestServer {
-    let server = TestServer::builder()
+    start_with(Vec::new()).await
+}
+
+async fn start_with(entries: Vec<Value>) -> TestServer {
+    let builder = TestServer::builder()
         .frame(hubdouble_api::register_all)
-        .fixture()
+        .fixture();
+    let server = entries
+        .into_iter()
+        .fold(builder, hubdouble_testkit::Builder::entry)
         .entry(
             json!({"kind": "app", "id": STAR_APP_ID, "slug": "star-app", "owner": fixture::ORG,
                    "public_key": fixture::APP_PUBLIC_KEY,
@@ -244,16 +251,13 @@ async fn a_star_shows_in_every_star_read_and_an_unstar_removes_it() {
 #[tokio::test]
 async fn a_star_sends_star_created_and_watch_started_and_an_unstar_sends_star_deleted() {
     // Given an App installed on the org that subscribes to star and watch, and a repository
-    // with one open issue, whose own deliveries are read away
-    let server = start().await;
+    // with one seeded open pull request, which GitHub counts as an open issue
+    let server = start_with(vec![json!({"kind": "pull_request",
+        "repository": "acme/public", "user": "alice", "title": "Ship the feature",
+        "head": "feature", "base": "main"})])
+    .await;
     let bob = as_user(&server, fixture::BOB_TOKEN);
     let starred = "user/starred/acme/public";
-    ok(
-        &bob.post("repos/acme/public/issues", &json!({"title": "Track it"}))
-            .await,
-        "issue",
-    );
-    server.deliveries_in_queue_order().await;
 
     // When bob stars the repository twice and unstars it twice
     server.clock.advance(90);
@@ -413,10 +417,15 @@ async fn starred_repositories_sort_by_star_time_and_hide_what_the_caller_cannot_
     .await;
     assert_eq!(full_names(&anonymous), ["acme/public"]);
     assert_eq!(full_names(&without_repo_scope), ["acme/public"]);
-    assert_eq!(full_names(&carol), ["acme/private", "acme/public"]);
+    // And another user gets only the public star, also a collaborator of the private
+    // repository, as a live read of a user who starred a private repository showed
+    assert_eq!(full_names(&carol), ["acme/public"]);
 
-    // And a user token of an App that covers the private repository lists it for a user only
-    // with the starring permission, which GitHub waives for public resources
+    // And alice's own list by login holds the private star, for a user token of an App that
+    // covers the repository only with the starring permission, which GitHub waives for
+    // public resources
+    let own = list(&alice, "users/alice/starred").await;
+    assert_eq!(full_names(&own), ["acme/private", "acme/public"]);
     let with = list(
         &as_user(&server, ALICE_STAR_APP_TOKEN),
         "users/alice/starred",
@@ -429,6 +438,77 @@ async fn starred_repositories_sort_by_star_time_and_hide_what_the_caller_cannot_
     .await;
     assert_eq!(full_names(&with), ["acme/private", "acme/public"]);
     assert_eq!(full_names(&without), ["acme/public"]);
+}
+
+#[tokio::test]
+async fn the_star_lists_stop_at_40_000_results() {
+    // Given a collaborator of the public repository
+    let server = start().await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+
+    for path in [
+        "repos/acme/public/stargazers",
+        "user/starred",
+        "users/alice/starred",
+    ] {
+        // When page 400 and page 401 of 100 results are asked for
+        let last = alice.get(&format!("{path}?per_page=100&page=400")).await;
+        let past = alice.get(&format!("{path}?per_page=100&page=401")).await;
+
+        // Then the first is an empty page and the second is refused, as live GitHub answers
+        assert_eq!(ok(&last, path), json!([]), "{path}");
+        assert_eq!(past.status.as_u16(), 422, "{path}: {:?}", past.body);
+    }
+}
+
+#[tokio::test]
+async fn a_star_media_range_without_the_json_suffix_gets_star_times() {
+    // Given bob starred the public repository
+    let server = start().await;
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    assert_eq!(
+        status(&bob, Method::PUT, "user/starred/acme/public").await,
+        204
+    );
+
+    // When he lists his stars with the older spelling of the star media type
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("application/vnd.github.v3.star"),
+    );
+    let answer = bob.call_headers(Method::GET, "user/starred", headers).await;
+
+    // Then the items carry the star time, as live GitHub answers that range
+    let starred = ok(&answer, "starred");
+    assert_eq!(starred[0]["repo"]["full_name"], "acme/public");
+    assert_eq!(starred[0]["starred_at"], json!(server.clock.now()));
+}
+
+#[tokio::test]
+async fn a_star_check_by_an_old_repository_name_redirects() {
+    // Given the public repository was renamed
+    let server = start().await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let renamed = server
+        .admin(
+            Method::PATCH,
+            "repos/acme/public",
+            Some(&json!({"name": "renamed"})),
+        )
+        .await;
+    assert!(renamed.status.is_success(), "{:?}", renamed.body);
+
+    // When alice checks her star by the old name
+    let answer = alice.get("user/starred/acme/public").await;
+
+    // Then GitHub answers 301 to the same route with the new name, as live
+    // `user/starred/docker/docker` redirects to `user/starred/moby/moby`
+    assert_eq!(answer.status.as_u16(), 301, "{:?}", answer.body);
+    assert_eq!(
+        answer.header("location"),
+        format!("{}/user/starred/acme/renamed", server.base)
+    );
 }
 
 #[tokio::test]
@@ -727,14 +807,21 @@ async fn a_subscription_value_that_is_not_a_boolean_is_refused() {
     let bob = as_user(&server, fixture::BOB_TOKEN);
     let path = "repos/acme/public/subscription";
 
-    // When he sets one with a string where the description has a boolean
-    let answer = bob
-        .call_json(Method::PUT, path, &json!({"subscribed": "false"}))
-        .await;
+    for body in [json!({"subscribed": "false"}), json!({"ignored": null})] {
+        // When he sets one with a string or a null where the description has a boolean
+        let answer = bob.call_json(Method::PUT, path, &body).await;
 
-    // Then the request is refused and nothing is stored
-    assert_eq!(answer.status.as_u16(), 422, "{:?}", answer.body);
-    assert_eq!(status(&bob, Method::GET, path).await, 404);
+        // Then the request is refused and nothing is stored
+        assert_eq!(answer.status.as_u16(), 422, "{body}: {:?}", answer.body);
+    }
+    let absent = bob.get(path).await;
+    assert_eq!(absent.status.as_u16(), 404);
+
+    // And the answer for no subscription names the scopes of the operation, as live GitHub does
+    assert_eq!(
+        absent.header("x-accepted-oauth-scopes"),
+        "notifications, repo"
+    );
 }
 
 #[tokio::test]
