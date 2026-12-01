@@ -1945,14 +1945,78 @@ async fn a_sha_finds_the_pull_request_of_its_commit_only_without_an_in_scope() {
         (&format!("{head}+in:title")[..], none),
         (&format!("{head}+in:body")[..], none),
         (&format!("{head}+in:comments")[..], none),
+        (&format!("{head}+in:xyz")[..], none),
+        (&format!("{head}+in:title,xyz")[..], none),
+        (&format!("{head}+-in:title")[..], &["Proposal alpha"][..]),
+        (&format!("{head}+in:")[..], &["Proposal alpha"][..]),
     ] {
         // When the SHA is searched
         let titles = found(text).await;
 
         // Then a head or merge commit finds its pull request, but not a test merge or a search
-        // with in:, as live cli/cli searches of the head d0d4c8b0 of 15134, the merge aec38089
-        // of 15175 and the test merge dd965928 of the open 15196 showed
+        // with a positive in: value, also an unknown one, as live cli/cli searches of the head
+        // d0d4c8b0 of 15134, the merge aec38089 of 15175 and the test merge dd965928 of the
+        // open 15196 showed
         assert_eq!(titles, expected, "{text}");
+    }
+
+    // When parser is searched with a negated in: value
+    let negated = found("parser+-in:title").await;
+
+    // Then the value is ignored, as live searches of readme -in:title found what readme found
+    assert_eq!(negated, found("parser").await);
+}
+
+#[tokio::test]
+async fn a_first_empty_quoted_text_before_another_word_finds_nothing() {
+    // Given the search records, and the issues that parser finds through GraphQL and REST
+    let server = server().await;
+    let graphql = async |text: &str| {
+        let mut found = titles(
+            &server,
+            fixture::ALICE_TOKEN,
+            &format!("repo:acme/public {text}"),
+        )
+        .await;
+        found.sort();
+        found
+    };
+    let rest = async |text: &str| -> Vec<String> {
+        let query = format!("repo:acme/public {text}")
+            .replace(' ', "+")
+            .replace('"', "%22");
+        let found = rest_json(&server, &format!("q={query}")).await;
+        let mut found: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        found.sort();
+        found
+    };
+    let parser = graphql("parser").await;
+    assert!(!parser.is_empty() && graphql("").await.len() > parser.len());
+    for (text, same_as) in [
+        (r#""" parser"#, None),
+        (r#""" OR parser"#, None),
+        (r#""" NOT parser"#, None),
+        (r#""" "" parser"#, None),
+        (r#"""parser"#, None),
+        (r#"sort:created-desc "" parser"#, None),
+        (r#"parser """#, Some("parser")),
+        (r#"parser OR """#, Some("parser")),
+        (r#"("") parser"#, Some("parser")),
+        (r#"NOT "" parser"#, Some("parser")),
+        (r#"""#, Some("")),
+        (r#""" """#, Some("")),
+    ] {
+        // When the text is searched in acme/public
+        let (found, found_rest) = (graphql(text).await, rest(text).await);
+
+        // Then a first empty quoted text finds nothing when another word follows, as live
+        // octocat/Hello-World searches of these texts with readme showed
+        let (expected, expected_rest) = match same_as {
+            Some(other) => (graphql(other).await, rest(other).await),
+            None => (Vec::new(), Vec::new()),
+        };
+        assert_eq!(found, expected, "{text}");
+        assert_eq!(found_rest, expected_rest, "{text}");
     }
 }
 

@@ -149,7 +149,7 @@ pub(crate) struct Scope {
     pub(crate) body: bool,
     pub(crate) comments: bool,
     /// Whether a SHA finds the pull requests that hold its commit, which only a search
-    /// without an `in:` scope does.
+    /// without a positive `in:` value does, also when the value names no known field.
     pub(crate) commits: bool,
 }
 
@@ -218,6 +218,7 @@ pub(crate) struct Query<'q> {
     pub(crate) clauses: Vec<Clause<'q>>,
     joined: [Option<usize>; 4],
     pub(crate) scope: Scope,
+    in_named: bool,
     pub(crate) terms: Vec<String>,
     pub(crate) excluded: Vec<String>,
     pub(crate) groups: Vec<Node<'q>>,
@@ -326,6 +327,10 @@ fn operators_join_words(words: &[&str]) -> bool {
         "NOT" => word(i + 1) || negation(i + 1),
         _ => true,
     })
+}
+
+fn empty_quote_leads(words: &[&str]) -> bool {
+    words.first().is_some_and(|w| w.starts_with("\"\"")) && words.iter().any(|w| *w != "\"\"")
 }
 
 fn without_operator(value: &str) -> &str {
@@ -1388,6 +1393,7 @@ impl<'q> Parser<'q> {
                 clauses: Vec::new(),
                 joined: [None; 4],
                 scope: Scope::default(),
+                in_named: false,
                 terms: Vec::new(),
                 excluded: Vec::new(),
                 groups: Vec::new(),
@@ -1420,7 +1426,7 @@ impl<'q> Parser<'q> {
                 title: true,
                 body: true,
                 comments: true,
-                commits: true,
+                commits: !q.in_named,
             };
         }
         q
@@ -1652,32 +1658,42 @@ impl<'q> Query<'q> {
     /// The query as GraphQL `search` reads it. A qualifier joins the operators and groups
     /// where it stands, unless it only sets the scope or the order or is ignored. Such a
     /// qualifier, an empty group and an empty quoted text are no operand. The search finds
-    /// nothing when an operator lacks a word on a side, as REST `search/issues` does.
+    /// nothing when an operator lacks a word on a side, or when the first word that is no
+    /// qualifier starts with an empty quoted text and another such word follows, as REST
+    /// `search/issues` does.
     pub(crate) fn parse(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         (parser.toks, parser.text) = toks(text);
         let words: Vec<&str> = tokens(text)
-            .filter(|token| !parser.q.only_sets(token))
+            .filter(|token| {
+                !matches!(
+                    parser.q.read_qualifier(token),
+                    Some(Parsed::Scope | Parsed::Sort(..) | Parsed::Ignored)
+                )
+            })
             .collect();
-        if !operators_join_words(&words) {
+        let texts: Vec<&str> = words
+            .iter()
+            .copied()
+            .filter(|token| parser.q.read_qualifier(token).is_none())
+            .collect();
+        if !operators_join_words(&words) || empty_quote_leads(&texts) {
             parser.q.groups.push(Node::Any(Vec::new()));
         }
         parser.finish()
     }
 
-    fn only_sets(&mut self, token: &'q str) -> bool {
+    fn read_qualifier(&mut self, token: &'q str) -> Option<Parsed<'q>> {
         let (negated, bare) = negation(token);
         bare.split_once(':')
             .and_then(|(key, value)| self.qualifier(key, unquote(value), negated))
-            .is_some_and(|parsed| {
-                matches!(parsed, Parsed::Scope | Parsed::Sort(..) | Parsed::Ignored)
-            })
     }
 
     /// The query as REST `search/issues` reads it. A word that is a known qualifier, and does
     /// not start with a parenthesis, applies to the whole search wherever it stands, and `AND`,
     /// `OR` and `NOT` join only the words left. The search finds nothing when an operator lacks
-    /// a word on a side or an `is:` value is unknown. An unknown `draft:` or `archived:` value
+    /// a word on a side, when the first word left starts with an empty quoted text and another
+    /// word follows, or when an `is:` value is unknown. An unknown `draft:` or `archived:` value
     /// reads as `false`. The first negated `archived:` decides, else the first `archived:`, and
     /// either one replaces `is:archived`.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
@@ -1691,7 +1707,7 @@ impl<'q> Query<'q> {
         if !left.is_empty() && left.iter().all(|w| is_operator(w)) {
             parser.q.refusal.get_or_insert(Refusal::OnlyOperators);
         }
-        if !operators_join_words(&left) {
+        if !operators_join_words(&left) || empty_quote_leads(&left) {
             parser.q.groups.push(Node::Any(Vec::new()));
         }
         let words: Vec<usize> = left
@@ -1780,6 +1796,7 @@ impl<'q> Query<'q> {
     }
 
     fn scope_in(&mut self, value: &str) -> Parsed<'q> {
+        self.in_named |= list(value).next().is_some();
         let mut named = false;
         for field in list(value) {
             let flag = match field.to_ascii_lowercase().as_str() {
@@ -1873,6 +1890,7 @@ impl<'q> Query<'q> {
                 v @ (Is::Open | Is::Closed) => Filter::Is(v),
                 _ => return None,
             },
+            "in" if negated => return Some(Parsed::Ignored),
             "in" => return Some(self.scope_in(value)),
             "sort" => {
                 return Some(match sort_key(value) {
