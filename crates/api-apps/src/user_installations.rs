@@ -191,11 +191,11 @@ fn change(ctx: &mut Ctx<'_>, add: bool, docs: &'static str) -> Result<Reply, Api
         return Err(missing());
     }
     require_sso(tx, ctx.actor(), repo).map_err(|e| e.with_docs(docs))?;
-    if repo_role(tx, user.id, repo) < Some(RepoRole::Admin) {
-        return Err(ApiError::forbidden("Must have admin rights to Repository.").with_docs(docs));
-    }
     if repo.owner_id != before.account_id {
         return Err(missing());
+    }
+    if repo_role(tx, user.id, repo) < Some(RepoRole::Admin) {
+        return Err(ApiError::forbidden("Must have admin rights to Repository.").with_docs(docs));
     }
     let (repo_id, sender, now) = (repo.id, user.id, ctx.now());
     let all = before.repository_selection == RepositorySelection::All;
@@ -208,7 +208,7 @@ fn change(ctx: &mut Ctx<'_>, add: bool, docs: &'static str) -> Result<Reply, Api
     if all || before.repo_ids.contains(&repo_id) == add {
         return Ok(Reply::empty());
     }
-    if !add && before.repo_ids.len() == 1 {
+    if !add && repos(tx, &before, None).all(|held| held.id == repo_id) {
         return Err(
             ApiError::unprocessable("The installation would be left without a repository")
                 .with_docs(docs),

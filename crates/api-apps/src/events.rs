@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use hubdouble_model::{Account, ApiError, Event, Installation, Repo};
+use hubdouble_model::{Account, ApiError, Event, Installation, Repo, RepositorySelection};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_store::{Accounts, Apps, Tx, TxMut};
 use serde_json::{Map, Value, json};
@@ -42,7 +42,9 @@ pub(crate) fn repository_change(
     let after = repos(tx, current, None)
         .map(|repo| repo.id)
         .collect::<BTreeSet<_>>();
-    for (installation, action, field, other, excluded) in [
+    let narrowed = prior.repository_selection == RepositorySelection::All
+        && current.repository_selection == RepositorySelection::Selected;
+    for (holder, action, field, other, excluded) in [
         (
             prior,
             "removed",
@@ -58,20 +60,23 @@ pub(crate) fn repository_change(
             &before,
         ),
     ] {
-        let account = owner(tx, installation)?;
-        let changed = repos(tx, installation, None)
+        if narrowed && action == "removed" {
+            continue;
+        }
+        let account = owner(tx, holder)?;
+        let changed = repos(tx, holder, None)
             .filter(|repo| !excluded.contains(&repo.id))
             .map(|repo| minimal_repo(repo, account))
             .collect::<Vec<_>>();
         if changed.is_empty() {
             continue;
         }
-        let rendered = installation_value(tx, installation)?;
+        let rendered = installation_value(tx, current)?;
         let payload = Map::from_iter([
             ("installation".into(), rendered),
             (
                 "repository_selection".into(),
-                json!(installation.repository_selection.as_str()),
+                json!(current.repository_selection.as_str()),
             ),
             ("requester".into(), Value::Null),
             (field.into(), json!(changed)),
@@ -79,7 +84,7 @@ pub(crate) fn repository_change(
         ]);
         emit(
             tx,
-            installation,
+            current,
             sender,
             "installation_repositories",
             action,

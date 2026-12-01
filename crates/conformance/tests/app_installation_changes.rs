@@ -27,6 +27,7 @@ const OTHER_INSTALLATION_ID: i64 = 5003;
 const ALICE_INSTALLATION_ID: i64 = 5004;
 const VAULT_REPO_ID: i64 = 3003;
 const ATTIC_REPO_ID: i64 = 3004;
+const ALICE_REPO_ID: i64 = 3005;
 const ALICE_USER_TOKEN: &str = "ghu_a11ce000000000000000000000000000000";
 const CAROL_USER_TOKEN: &str = "ghu_ca401000000000000000000000000000000";
 const OTHER_APP_USER_TOKEN: &str = "ghu_07he4000000000000000000000000000000";
@@ -38,6 +39,10 @@ fn setup() -> Builder {
         .entry(json!({
             "kind": "repository", "id": VAULT_REPO_ID, "owner": fixture::SSO_ORG, "name": "vault",
             "visibility": "private"
+        }))
+        .entry(json!({
+            "kind": "repository", "id": ALICE_REPO_ID, "owner": fixture::ALICE, "name": "notes",
+            "visibility": "public"
         }))
         .entry(json!({
             "kind": "repository", "id": ATTIC_REPO_ID, "owner": fixture::ORG, "name": "attic",
@@ -695,6 +700,13 @@ async fn a_repository_change_follows_sso_and_takes_an_archived_repository() {
     let payload = event(&server, "installation_repositories", "added").await;
     assert_eq!(payload["repositories_added"][0]["full_name"], "acme/attic");
 
+    // When bob names a public repository of another account, on which he holds no role
+    let foreign = format!("{listed}/{ALICE_REPO_ID}");
+    let answer = bob.call(Method::PUT, &foreign).await;
+
+    // Then the installation has no such repository to take, whatever his role
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+
     // When the installation holds every repository of its account
     let added = alice.call(Method::PUT, &all).await;
     let removed = alice.call(Method::DELETE, &all).await;
@@ -721,9 +733,9 @@ async fn an_admin_change_of_repositories_and_suspension_sends_events_of_the_fina
 
     // Then the repository event already shows the suspension, and the suspension event follows
     assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
-    let events = events(&server).await;
-    let [added, suspend] = &events[..] else {
-        panic!("expected two events, got {events:?}");
+    let first = events(&server).await;
+    let [added, suspend] = &first[..] else {
+        panic!("expected two events, got {first:?}");
     };
     assert_eq!(added["event"], "installation_repositories");
     assert_eq!(added["payload"]["action"], "added");
@@ -733,4 +745,61 @@ async fn an_admin_change_of_repositories_and_suspension_sends_events_of_the_fina
     );
     assert_eq!(suspend["event"], "installation");
     assert_eq!(suspend["payload"]["action"], "suspend");
+
+    // When one admin request removes a repository and lifts the suspension
+    let answer = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{}", fixture::INSTALLATION_ID),
+            Some(&json!({"suspended": false, "repositories": ["private"]})),
+        )
+        .await;
+
+    // Then the repository event shows the installation without the suspension
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    let second = events(&server).await;
+    let [removed, unsuspend] = &second[..] else {
+        panic!("expected two events, got {second:?}");
+    };
+    assert_eq!(removed["payload"]["action"], "removed");
+    assert_eq!(
+        removed["payload"]["repositories_removed"][0]["full_name"],
+        "acme/public"
+    );
+    assert_eq!(
+        removed["payload"]["installation"]["suspended_at"],
+        Value::Null
+    );
+    assert_eq!(unsuspend["payload"]["action"], "unsuspend");
+}
+
+#[tokio::test]
+async fn narrowing_an_installation_of_all_repositories_lists_no_removed_repository() {
+    // Given an installation that an admin request widens to all repositories of its account
+    let server = setup().start().await;
+    let path = format!("installation/{}", fixture::INSTALLATION_ID);
+    let widened = server
+        .admin(
+            Method::PATCH,
+            &path,
+            Some(&json!({"repository_selection": "all"})),
+        )
+        .await;
+    assert_eq!(widened.status, StatusCode::OK, "{:?}", widened.body);
+    let added = event(&server, "installation_repositories", "added").await;
+    assert_eq!(added["repository_selection"], "all");
+
+    // When it is narrowed to one selected repository
+    let narrowed = server
+        .admin(
+            Method::PATCH,
+            &path,
+            Some(&json!({"repositories": ["public"]})),
+        )
+        .await;
+
+    // Then no event lists the repositories it lost, as GitHub's payload description says of a
+    // change from `all` to `selected`
+    assert_eq!(narrowed.status, StatusCode::OK, "{:?}", narrowed.body);
+    assert_eq!(events(&server).await, Vec::<Value>::new());
 }
