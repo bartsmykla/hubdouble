@@ -44,10 +44,10 @@ pub(crate) fn authorize(
             Actor::App { .. } | Actor::User { .. } => Err(integration_denied(req)),
         },
         Scope::User => match actor {
-            Actor::User { token, .. } => {
-                account_permissions(tx, token, req)?;
-                classic_scopes(token, req)
-            }
+            Actor::User { token, .. } => match token.app_id {
+                Some(app) if token.kind == TokenKind::User => account_permissions(tx, app, req),
+                _ => account_scopes(token, req),
+            },
             Actor::Anonymous => Err(requires_authentication()),
             Actor::App { .. } | Actor::Installation { .. } => Err(integration_denied(req)),
         },
@@ -367,11 +367,7 @@ fn user_to_server<'t>(
     }
 }
 
-fn account_permissions(tx: &Tx, token: &Token, req: &Requirement) -> Result<(), ApiError> {
-    let app = token
-        .app_id
-        .filter(|_| token.kind == TokenKind::User)
-        .and_then(|id| tx.table::<Apps>().get(id));
+fn account_permissions(tx: &Tx, app_id: i64, req: &Requirement) -> Result<(), ApiError> {
     let held = |app: &App, permission: &str| {
         let schema_name = match permission {
             "emails" => "email_addresses",
@@ -380,9 +376,26 @@ fn account_permissions(tx: &Tx, token: &Token, req: &Requirement) -> Result<(), 
         let level = |name| app.permissions.get(name).copied();
         level(permission).max(level(schema_name))
     };
-    match app {
-        Some(app) if !satisfies(req, |p| held(app, p)) => Err(integration_denied(req)),
-        _ => Ok(()),
+    let app = tx.table::<Apps>().get(app_id);
+    if satisfies(req, |p| app.and_then(|app| held(app, p))) {
+        Ok(())
+    } else {
+        Err(integration_denied(req))
+    }
+}
+
+fn account_scopes(token: &Token, req: &Requirement) -> Result<(), ApiError> {
+    if req.scopes.is_empty() || req.scopes.iter().any(|w| holds_scope(&token.scopes, w)) {
+        return Ok(());
+    }
+    let reads_emails = req
+        .any_of
+        .iter()
+        .any(|g| g.permission == "emails" && g.access == Access::Read);
+    if reads_emails {
+        Err(ApiError::not_found().with_header("X-Accepted-OAuth-Scopes", req.scopes.join(", ")))
+    } else {
+        Err(scope_denied(req.scopes))
     }
 }
 
