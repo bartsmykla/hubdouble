@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use hubdouble_auth::Actor;
 use hubdouble_git::{GitBuilder, ReadJobs};
 use hubdouble_model::{
     Account, AccountKind, ApiError, ManualClock, Repo, SquashMergeCommitMessage,
-    SquashMergeCommitTitle, Timestamp, Visibility, node_id,
+    SquashMergeCommitTitle, Timestamp, Token, TokenKind, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
@@ -118,32 +119,77 @@ fn prepare(
     })
 }
 
+fn octocat() -> Actor {
+    Actor::User {
+        user: Arc::new(user(1, "octocat")),
+        token: Arc::new(Token {
+            id: 5,
+            token: String::new(),
+            kind: TokenKind::Personal,
+            app_id: None,
+            installation_id: None,
+            user_id: Some(1),
+            repo_ids: None,
+            permissions: BTreeMap::new(),
+            scopes: vec!["repo".into(), "read:org".into()],
+            expires_at: None,
+            revoked: false,
+            owner_seeded: false,
+            created_at: Timestamp::SEED,
+        }),
+    }
+}
+
 fn bench(c: &mut Criterion) {
+    let anonymous = Actor::Anonymous;
     let own = ["/events", "/users/octocat/events/public"];
-    feeds(c, 1, 1_000, 1_000, true, &own);
-    feeds(c, 1, 100_000, 100_000, true, &own);
+    feeds(c, (1, 1_000, 1_000, true), &anonymous, &own);
+    feeds(c, (1, 100_000, 100_000, true), &anonymous, &own);
     feeds(
         c,
-        1,
-        100_000,
-        100_000,
-        true,
+        (1, 100_000, 100_000, true),
+        &anonymous,
         &["/orgs/acme/events", "/orgs/empty/events"],
     );
-    feeds(c, 1, 100_000, 400, true, &["/events"]);
-    feeds(c, 1, 100_000, 100, true, &["/events"]);
-    feeds(c, 1, 100_000, 0, false, &["/events"]);
+    feeds(c, (1, 100_000, 400, true), &anonymous, &["/events"]);
+    feeds(c, (1, 100_000, 100, true), &anonymous, &["/events"]);
+    feeds(c, (1, 100_000, 0, false), &anonymous, &["/events"]);
     feeds(
         c,
-        1_000,
-        100_000,
-        100_000,
-        true,
+        (1, 100_000, 100_000, false),
+        &anonymous,
+        &[
+            "/events",
+            "/orgs/acme/events",
+            "/users/octocat/events/public",
+        ],
+    );
+    feeds(
+        c,
+        (1, 100_000, 100_000, false),
+        &octocat(),
+        &["/users/octocat/events", "/users/octocat/events/orgs/acme"],
+    );
+    feeds(
+        c,
+        (1_000, 100_000, 100_000, true),
+        &anonymous,
         &["/users/hubot/received_events/public"],
+    );
+    feeds(
+        c,
+        (100_000, 100_000, 100_000, true),
+        &anonymous,
+        &["/users/octocat/received_events/public"],
     );
 }
 
-fn feeds(c: &mut Criterion, repos: i64, count: i64, recent: i64, public: bool, paths: &[&str]) {
+fn feeds(
+    c: &mut Criterion,
+    (repos, count, recent, public): (i64, i64, i64, bool),
+    actor: &Actor,
+    paths: &[&str],
+) {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
     let mut rest = Registry::new();
@@ -165,8 +211,6 @@ fn feeds(c: &mut Criterion, repos: i64, count: i64, recent: i64, public: bool, p
     let urls = store
         .view(|tx| Ok(Urls::new(tx.config(), "")))
         .unwrap_or_else(|e| panic!("{e}"));
-    let actor = Actor::Anonymous;
-
     for &path in paths {
         let route = rest
             .route(&Method::GET, path)
@@ -180,6 +224,11 @@ fn feeds(c: &mut Criterion, repos: i64, count: i64, recent: i64, public: bool, p
         } else {
             format!("{path} of {count} {events}")
         };
+        let name = if repos > 1 {
+            format!("{name} in {repos} repositories")
+        } else {
+            name
+        };
         c.bench_function(&name, |b| {
             b.iter(|| {
                 store
@@ -192,7 +241,7 @@ fn feeds(c: &mut Criterion, repos: i64, count: i64, recent: i64, public: bool, p
                             query: &query,
                             headers: &headers,
                             body: &body,
-                            actor: black_box(&actor),
+                            actor: black_box(actor),
                             repo: None,
                             git: &git,
                             read_jobs: &read_jobs,

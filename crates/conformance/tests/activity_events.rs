@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 
 use http::Method;
-use hubdouble_model::{ApiError, Clock, Timestamp, Token, TokenKind, Visibility};
-use hubdouble_store::{Accounts, ActivityEvents, Repos, Tokens};
+use hubdouble_model::{
+    ApiError, Clock, RepoRole, Team, TeamMember, TeamPrivacy, TeamRepo, TeamRole, Timestamp, Token,
+    TokenKind, Visibility, node_id,
+};
+use hubdouble_store::{Accounts, ActivityEvents, Repos, Teams, Tokens};
 use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 
@@ -559,6 +562,96 @@ async fn events_from_before_a_repository_became_public_stay_hidden_from_callers_
             "{who} {path}: {events:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_child_team_member_and_an_org_admin_receive_the_events_of_repositories_they_can_push_to()
+{
+    // Given bob is in a child team whose parent team can push to the public repository, alice
+    // administers acme, carol opens an issue in the private repository, which she can read,
+    // and alice acts in both repositories
+    let server = start().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let team = |id: i64, slug: &str| Team {
+                id,
+                node_id: node_id::entity(node_id::TEAM, id),
+                org_id: fixture::ORG_ID,
+                name: slug.to_owned(),
+                slug: slug.to_owned(),
+                description: None,
+                privacy: TeamPrivacy::Closed,
+                notifications_enabled: true,
+                parent_id: None,
+                members: Vec::new(),
+                repos: Vec::new(),
+                created_at: Timestamp::SEED,
+                updated_at: Timestamp::SEED,
+            };
+            let (parent, child) = (tx.next_id(), tx.next_id());
+            tx.table_mut::<Teams>().insert(Team {
+                repos: vec![TeamRepo {
+                    repo_id: fixture::PUBLIC_REPO_ID,
+                    role: RepoRole::Write,
+                }],
+                ..team(parent, "parent")
+            })?;
+            tx.table_mut::<Teams>().insert(Team {
+                parent_id: Some(parent),
+                members: vec![TeamMember {
+                    user_id: fixture::BOB_ID,
+                    role: TeamRole::Member,
+                }],
+                ..team(child, "child")
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    let carol = GoGithub::new(&server).with_token(fixture::CAROL_TOKEN);
+    ok(
+        &carol
+            .post("repos/acme/private/issues", &json!({"title": "From carol"}))
+            .await,
+        "carol's issue",
+    );
+    act(&server).await;
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+
+    // When bob and alice read their received events
+    let by_bob = feed(&bob, "users/bob/received_events").await;
+    let by_alice = feed(&alice, "users/alice/received_events").await;
+
+    // Then bob receives alice's events in the public repository, and alice receives carol's
+    // issue in the private repository
+    assert_eq!(
+        types(&by_bob)[..4],
+        [
+            "PullRequestEvent",
+            "IssuesEvent",
+            "CreateEvent",
+            "PushEvent"
+        ]
+    );
+    assert!(
+        by_bob.iter().all(|e| e["repo"]["name"] == "acme/public"),
+        "{by_bob:?}"
+    );
+    let from_others: Vec<_> = by_alice
+        .iter()
+        .map(|e| (&e["type"], &e["repo"]["name"], &e["actor"]["login"]))
+        .collect();
+    assert_eq!(
+        from_others,
+        [(
+            &json!("IssuesEvent"),
+            &json!("acme/private"),
+            &json!("carol")
+        )]
+    );
 }
 
 #[tokio::test]

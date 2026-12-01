@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use hubdouble_model::{
@@ -164,6 +165,41 @@ pub fn repo_role(tx: &Tx, user_id: i64, repo: &Repo) -> Option<RepoRole> {
         }
     }
     best
+}
+
+/// The IDs of the repositories where [`repo_role`] may give `user_id` a role, found from the
+/// user's side: those it owns or collaborates on, those of an organization it administers, and
+/// those of its teams and their parent teams. A superset, in which [`repo_role`] decides.
+#[must_use]
+pub fn role_candidates(tx: &Tx, user_id: i64) -> BTreeSet<i64> {
+    let repos = tx.table::<Repos>();
+    let mut ids: BTreeSet<i64> = repos.children(user_id).map(|r| r.id).collect();
+    ids.extend(repos.collaborating(user_id).map(|r| r.id));
+    for m in tx
+        .table::<Memberships>()
+        .memberships_of(user_id)
+        .filter(|m| m.state == MembershipState::Active && m.role == OrgRole::Admin)
+    {
+        ids.extend(repos.children(m.org_id).map(|r| r.id));
+    }
+    let teams = tx.table::<Teams>();
+    let mut steps_left: HashMap<i64, usize> = HashMap::new();
+    for team in teams.teams_of(user_id) {
+        let mut current = Some(team);
+        for left in (0..MAX_TEAM_DEPTH).rev() {
+            let Some(t) = current else { break };
+            match steps_left.insert(t.id, left) {
+                Some(before) if before >= left => {
+                    steps_left.insert(t.id, before);
+                    break;
+                }
+                Some(_) => {}
+                None => ids.extend(t.repos.iter().map(|r| r.repo_id)),
+            }
+            current = t.parent_id.and_then(|p| teams.get(p));
+        }
+    }
+    ids
 }
 
 fn repo_access(

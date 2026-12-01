@@ -149,12 +149,27 @@ impl Entity for Membership {
     fn keys(&self) -> Vec<String> {
         vec![format!("{}/{}", self.org_id, self.user_id)]
     }
+    /// The member, so that [`Rows::memberships_of`] lists a user's memberships.
+    fn references(&self) -> Vec<i64> {
+        vec![self.user_id]
+    }
+    fn same_references(&self, old: &Self) -> bool {
+        self.user_id == old.user_id
+    }
 }
 
 impl Rows<Membership> {
     #[must_use]
     pub fn of(&self, org_id: i64, user_id: i64) -> Option<&Arc<Membership>> {
         self.by_key(&format!("{org_id}/{user_id}"))
+    }
+
+    /// The organization memberships of `user_id`, in ID order.
+    pub fn memberships_of(
+        &self,
+        user_id: i64,
+    ) -> impl DoubleEndedIterator<Item = &Arc<Membership>> {
+        self.referring(user_id)
     }
 }
 
@@ -176,6 +191,16 @@ impl Entity for Team {
     fn keys(&self) -> Vec<String> {
         vec![pair(self.org_id, &self.slug)]
     }
+    /// The members, so that [`Rows::teams_of`] lists the teams of a user.
+    fn references(&self) -> Vec<i64> {
+        self.members.iter().map(|m| m.user_id).collect()
+    }
+    fn same_references(&self, old: &Self) -> bool {
+        self.members
+            .iter()
+            .map(|m| m.user_id)
+            .eq(old.members.iter().map(|m| m.user_id))
+    }
 }
 
 impl Rows<Team> {
@@ -187,6 +212,11 @@ impl Rows<Team> {
     /// The teams whose parent is `team_id`, in ID order.
     pub fn child_teams(&self, team_id: i64) -> impl DoubleEndedIterator<Item = &Arc<Team>> {
         self.in_repo(team_id)
+    }
+
+    /// The teams that `user_id` is a direct member of, in ID order.
+    pub fn teams_of(&self, user_id: i64) -> impl DoubleEndedIterator<Item = &Arc<Team>> {
+        self.referring(user_id)
     }
 }
 
@@ -208,6 +238,17 @@ impl Entity for Repo {
     fn keys(&self) -> Vec<String> {
         vec![pair(self.owner_id, &self.name)]
     }
+    /// The collaborators, so that [`Rows::collaborating`] lists the repositories of a
+    /// collaborator.
+    fn references(&self) -> Vec<i64> {
+        self.collaborators.iter().map(|c| c.user_id).collect()
+    }
+    fn same_references(&self, old: &Self) -> bool {
+        self.collaborators
+            .iter()
+            .map(|c| c.user_id)
+            .eq(old.collaborators.iter().map(|c| c.user_id))
+    }
 }
 
 impl Rows<Repo> {
@@ -220,6 +261,11 @@ impl Rows<Repo> {
     /// The direct forks of `repo_id`, in ID order, from an index.
     pub fn forks(&self, repo_id: i64) -> impl DoubleEndedIterator<Item = &Arc<Repo>> {
         self.in_repo(repo_id)
+    }
+
+    /// The repositories that list `user_id` as a collaborator, in ID order, from an index.
+    pub fn collaborating(&self, user_id: i64) -> impl DoubleEndedIterator<Item = &Arc<Repo>> {
+        self.referring(user_id)
     }
 
     /// The number of direct forks of `repo_id`, without walking them.
@@ -703,6 +749,32 @@ impl ActivityEvent {
     pub const RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
 }
 
+/// A list of [`ActivityEvents`] that [`Rows::events_in`] reads from an index. A public list
+/// holds the events whose repository was public when they happened; a feed still checks the
+/// repository's visibility now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventList {
+    /// Every event of a repository of the organization.
+    Org(i64),
+    Public,
+    PublicOrg(i64),
+    PublicActor(i64),
+    PublicRepo(i64),
+}
+
+impl EventList {
+    fn key(self) -> i64 {
+        let (id, list) = match self {
+            EventList::Org(id) => (id, 0),
+            EventList::Public => (0, 1),
+            EventList::PublicOrg(id) => (id, 2),
+            EventList::PublicActor(id) => (id, 3),
+            EventList::PublicRepo(id) => (id, 4),
+        };
+        id.wrapping_mul(8).wrapping_add(list)
+    }
+}
+
 impl Entity for ActivityEvent {
     fn id(&self) -> i64 {
         self.id
@@ -713,9 +785,27 @@ impl Entity for ActivityEvent {
     fn parent_id(&self) -> Option<i64> {
         Some(self.actor_id)
     }
-    /// The organization of the event's repository, so that [`Rows::referring`] lists the
-    /// events of an organization.
+    /// The [`EventList`]s of the event, so that [`Rows::events_in`] lists them.
     fn references(&self) -> Vec<i64> {
-        self.org_id.into_iter().collect()
+        let mut lists: Vec<EventList> = self.org_id.map(EventList::Org).into_iter().collect();
+        if self.public {
+            lists.extend([
+                EventList::Public,
+                EventList::PublicActor(self.actor_id),
+                EventList::PublicRepo(self.repo_id),
+            ]);
+            lists.extend(self.org_id.map(EventList::PublicOrg));
+        }
+        lists.into_iter().map(EventList::key).collect()
+    }
+}
+
+impl Rows<ActivityEvent> {
+    /// The events of `list`, in ID order, from an index.
+    pub fn events_in(
+        &self,
+        list: EventList,
+    ) -> impl DoubleEndedIterator<Item = &Arc<ActivityEvent>> {
+        self.referring(list.key())
     }
 }
