@@ -22,8 +22,6 @@ const PUBLIC_INSTALLATION_TOKEN: &str = "ghs_fixture_installation";
 const DAY: i64 = 24 * 60 * 60;
 const NOTHING: [Value; 0] = [];
 
-/// go-github v93 asks for star times with `mediaTypeStarring` (`github/github.go:64`), set by
-/// `ListStargazers` and `ListStarred` (`github/activity_star.go:39`, `:89`).
 const STAR_MEDIA: &str = "application/vnd.github.star+json";
 
 fn token(kind: TokenKind, text: &str, app_id: Option<i64>, scopes: &[&str]) -> Token {
@@ -785,6 +783,44 @@ async fn starring_needs_the_starring_permission_or_a_repository_scope() {
             .await;
         assert_eq!(hidden.status.as_u16(), 404, "{method}");
     }
+}
+
+#[tokio::test]
+async fn a_user_token_of_an_app_stars_only_where_the_app_is_installed() {
+    // Given a public repository of carol, where the App with the starring permission is not
+    // installed
+    let server = start_with(vec![json!({"kind": "repository", "owner": "carol",
+        "name": "notes", "visibility": "public", "files": {"README.md": "# notes\n"}})])
+    .await;
+    let app_token = as_user(&server, ALICE_STAR_APP_TOKEN);
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let starred = "user/starred/carol/notes";
+
+    // When alice's user token of that App checks, adds and removes a star there
+    for (method, accepted) in [
+        (Method::GET, "metadata=read,starring=read"),
+        (Method::PUT, "metadata=read,starring=write"),
+        (Method::DELETE, "metadata=read,starring=write"),
+    ] {
+        let answer = app_token.call(method.clone(), starred).await;
+
+        // Then it is refused, as the App holds the repository permission only where it is
+        // installed
+        assert_eq!(answer.status.as_u16(), 403, "{method}: {:?}", answer.body);
+        assert_eq!(
+            answer.header("x-accepted-github-permissions"),
+            accepted,
+            "{method}"
+        );
+    }
+
+    // And her personal token stars it, and the App token stars a repository of the org that
+    // the App is installed on
+    assert_eq!(status(&alice, Method::PUT, starred).await, 204);
+    assert_eq!(
+        status(&app_token, Method::PUT, "user/starred/acme/public").await,
+        204
+    );
 }
 
 #[tokio::test]

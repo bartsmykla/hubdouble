@@ -11,8 +11,8 @@ use serde_json::{Map, Value, json};
 use hubdouble_auth::Actor;
 
 use crate::access::{
-    AppGrant, STAR_SCOPES, absent, app_grant, classic_scope, collaborators_only, repository,
-    scoped, sees, signed_in, stargazers, visible_repo,
+    AppGrant, STAR_SCOPES, absent, app_grant, app_grant_on, classic_scope, collaborators_only,
+    repository, scoped, sees, signed_in, stargazers, visible_repo,
 };
 use crate::tables::{Star, Stars, pair};
 use crate::{REPO_METADATA, SIGNED_IN};
@@ -103,9 +103,11 @@ pub(crate) fn register(rest: &mut Registry) {
 }
 
 fn is_star_media(range: &str) -> bool {
+    const PREFIX: &str = "application/vnd.github.";
     range
-        .strip_prefix("application/vnd.github.")
-        .and_then(|tail| tail.split('+').next())
+        .split_at_checked(PREFIX.len())
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(PREFIX))
+        .and_then(|(_, tail)| tail.split('+').next())
         .and_then(|name| name.rsplit('.').next())
         == Some("star")
 }
@@ -291,7 +293,7 @@ pub(crate) fn starred_by_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn own_star<'c>(ctx: &'c Ctx<'_>, grant: &AppGrant) -> Result<(i64, &'c Arc<Repo>), ApiError> {
     let user = signed_in(ctx)?.id;
     let repo = visible_repo(ctx)?;
-    app_grant(ctx, grant)?;
+    app_grant_on(ctx, grant, Some(repo))?;
     classic_scope(ctx, &STAR_SCOPES)?;
     Ok((user, repo))
 }
@@ -404,6 +406,7 @@ mod tests {
             ("application/vnd.github.star", true),
             ("application/vnd.github.v3.star", true),
             ("application/vnd.github.star+xml", true),
+            ("Application/vnd.github.star+json", true),
             ("application/vnd.github.foo+bar.star+json", false),
             ("application/vnd.github.STAR+json", false),
             ("application/vnd.github+json", false),

@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use http::HeaderName;
-use hubdouble_auth::{Actor, can_see, installation_covers, repo_role, require_sso};
+use hubdouble_auth::{
+    Actor, can_see, installation_covers, installation_selects, repo_role, require_sso,
+};
 use hubdouble_model::{Access, Account, ApiError, IssueState, Repo, RepoRole, TokenKind};
 use hubdouble_render::{RepoPermissions, Repository, Urls};
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Accounts, Apps, Issues, Repos, Tx};
+use hubdouble_store::{Accounts, Apps, Installations, Issues, Repos, Tx};
 
 use crate::tables::Stars;
 
@@ -38,6 +40,14 @@ pub(crate) struct AppGrant {
 }
 
 pub(crate) fn app_grant(ctx: &Ctx<'_>, grant: &AppGrant) -> Result<(), ApiError> {
+    app_grant_on(ctx, grant, None)
+}
+
+pub(crate) fn app_grant_on(
+    ctx: &Ctx<'_>,
+    grant: &AppGrant,
+    repo: Option<&Repo>,
+) -> Result<(), ApiError> {
     let AppGrant {
         permission,
         access,
@@ -49,12 +59,17 @@ pub(crate) fn app_grant(ctx: &Ctx<'_>, grant: &AppGrant) -> Result<(), ApiError>
     let Some(app_id) = token.app_id.filter(|_| token.kind == TokenKind::User) else {
         return Ok(());
     };
-    let held = ctx
-        .tx()
+    let tx = ctx.tx();
+    let held = tx
         .table::<Apps>()
         .get(app_id)
         .and_then(|app| app.permissions.get(permission).copied());
-    if held >= Some(access) {
+    let installed = repo.is_none_or(|repo| {
+        tx.table::<Installations>()
+            .of(app_id, repo.owner_id)
+            .is_some_and(|i| i.suspended_at.is_none() && installation_selects(i, repo))
+    });
+    if installed && held >= Some(access) {
         Ok(())
     } else {
         Err(
