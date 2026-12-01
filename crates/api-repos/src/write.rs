@@ -414,6 +414,7 @@ fn update_with_workflows(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn change(ctx: &mut Ctx<'_>, refresh_workflows: bool) -> Result<Reply, ApiError> {
     let body: UpdateBody = ctx.body()?;
     let repo = ctx.repo()?.clone();
+    crate::require_org_sso(ctx.tx(), ctx.actor(), &repo)?;
     if repo.archived && body.archived != Some(false) {
         return Err(ApiError::forbidden(ARCHIVED_REST).with_docs(UPDATE_DOCS));
     }
@@ -446,6 +447,7 @@ fn change(ctx: &mut Ctx<'_>, refresh_workflows: bool) -> Result<Reply, ApiError>
 
 fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
+    crate::require_org_sso(ctx.tx(), ctx.actor(), &repo)?;
     let sender = ctx.actor().account().map_or(repo.owner_id, |a| a.id);
     let tx = ctx.tx_mut()?;
     crate::emit(tx, "repository", "deleted", repo.id, sender, Map::new());

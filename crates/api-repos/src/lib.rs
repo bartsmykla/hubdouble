@@ -17,7 +17,8 @@ mod write;
 use std::sync::Arc;
 
 use hubdouble_admin::Registrar;
-use hubdouble_model::{Account, ApiError, Event, Grant, Repo, Requirement, Scope};
+use hubdouble_auth::Actor;
+use hubdouble_model::{Account, AccountKind, ApiError, Event, Grant, Repo, Requirement, Scope};
 use hubdouble_store::{Accounts, Tx, TxMut};
 
 pub use admin::DeletedRepos;
@@ -92,6 +93,26 @@ fn owner<'t>(tx: &'t Tx, repo: &Repo) -> Result<&'t Arc<Account>, ApiError> {
     tx.table::<Accounts>()
         .get(repo.owner_id)
         .ok_or_else(|| ApiError::internal("the repository has no owner"))
+}
+
+fn require_org_sso(tx: &Tx, actor: &Actor, repo: &Repo) -> Result<(), ApiError> {
+    let Actor::User { user, .. } = actor else {
+        return Ok(());
+    };
+    let enforcing = tx
+        .table::<Accounts>()
+        .get(repo.owner_id)
+        .filter(|a| a.kind == AccountKind::Organization && a.sso_enforced);
+    match enforcing {
+        Some(org) if !hubdouble_auth::has_sso(tx, user.id, org.id) => Err(ApiError::forbidden(
+            "Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization.",
+        )
+        .with_header(
+            "X-GitHub-SSO",
+            format!("required; url={}/orgs/{}/sso", tx.config().base_url, org.login),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn full_name(tx: &Tx, repo: &Repo) -> Result<String, ApiError> {

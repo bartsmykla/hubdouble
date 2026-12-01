@@ -92,6 +92,7 @@ fn replace(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     })?;
     let topics = cleaned(names)?;
     let repo = ctx.repo()?.clone();
+    crate::require_org_sso(ctx.tx(), ctx.actor(), &repo)?;
     let sender = ctx.actor().account().map_or(repo.owner_id, |a| a.id);
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;

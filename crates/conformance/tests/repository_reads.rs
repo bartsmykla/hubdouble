@@ -75,7 +75,7 @@ fn notes() -> Value {
            "visibility": "public", "files": {"README.md": "# notes\n"},
            "collaborators": [{"login": "bob", "permission": "write"}],
            "tags": [{"name": "v1.2.0"}, {"name": "v1.10.0"}, {"name": "v1.9.0"},
-                    {"name": "nightly"}]})
+                    {"name": "nightly"}, {"name": "service/s3/v0.1.0"}]})
 }
 
 #[tokio::test]
@@ -121,9 +121,20 @@ async fn tags_list_newest_version_first_with_the_commit_each_peels_to() {
     assert_eq!(tags.status, StatusCode::OK);
     assert_eq!(
         names(&tags, "name"),
-        ["v1.10.0", "v1.9.0", "v1.2.0", "nightly"]
+        [
+            "v1.10.0",
+            "v1.9.0",
+            "v1.2.0",
+            "service/s3/v0.1.0",
+            "nightly"
+        ]
     );
-    assert_eq!(names(&page, "name"), ["v1.2.0", "nightly"]);
+    assert_eq!(names(&page, "name"), ["v1.2.0", "service/s3/v0.1.0"]);
+    assert!(
+        page.json()[1]["zipball_url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/zipball/refs/tags/service/s3/v0.1.0"))
+    );
     assert!(
         page.header("link").contains(&format!(
             "/repositories/{NOTES_REPO_ID}/tags?per_page=2&page=1"

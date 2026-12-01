@@ -7,7 +7,7 @@ use hubdouble_store::{
 };
 use hubdouble_testkit::fixture::{
     ALICE_ID, ALICE_TOKEN, APP_PUBLIC_KEY, BOB_ID, BOB_TOKEN, CAROL_TOKEN, ORG_ID, PUBLIC_REPO_ID,
-    WEBHOOK_SECRET, WEBHOOK_URL_ENV,
+    SSO_ORG_ID, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
 };
 use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer, validate};
 use serde_json::{Value, json};
@@ -104,7 +104,15 @@ fn organization_hook(server: &TestServer, events: &[&str]) {
 async fn deliveries(server: &TestServer) -> Vec<Delivery> {
     let drained = server.admin(Method::POST, "hooks/drain", None).await;
     assert_eq!(drained.status, StatusCode::NO_CONTENT);
-    server.receiver.received().await
+    let received = server.receiver.received().await;
+    for delivery in &received {
+        assert!(
+            delivery.signed_with(WEBHOOK_SECRET),
+            "{} is not signed with the webhook secret",
+            delivery.header("x-github-event")
+        );
+    }
+    received
 }
 
 fn actions(deliveries: &[Delivery]) -> Vec<String> {
@@ -1038,4 +1046,48 @@ async fn a_write_to_an_old_name_redirects_to_the_repository_by_id() {
     assert_eq!(updated.json()["full_name"], json!("acme/prompts"));
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_public_repository_of_an_sso_org_takes_no_administration_without_sso() {
+    // Given a public repository of an org that enforces SSO, and an owner's tokens without it
+    let server = start(vec![json!({
+        "kind": "repository", "owner": "acme-sso", "name": "open", "visibility": "public"
+    })])
+    .await;
+    personal_token(&server, DELETER_TOKEN, ALICE_ID, &["repo", "delete_repo"]);
+    let client = GoGithub::new(&server).with_token(DELETER_TOKEN);
+    let required = format!("required; url={}/orgs/acme-sso/sso", server.base);
+
+    // When the owner reads it, and then administers it
+    let read = client.get("repos/acme-sso/open").await;
+    let update = patch(&client, "repos/acme-sso/open", json!({"description": "x"})).await;
+    let topics = client
+        .call_json(
+            Method::PUT,
+            "repos/acme-sso/open/topics",
+            &json!({"names": ["rust"]}),
+        )
+        .await;
+    let teams = client.get("repos/acme-sso/open/teams").await;
+    let delete = client.call(Method::DELETE, "repos/acme-sso/open").await;
+
+    // Then the read passes and each administration call asks for SSO
+    assert_eq!(read.status, StatusCode::OK);
+    for refused in [&update, &topics, &teams, &delete] {
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert_eq!(refused.header("x-github-sso"), required);
+    }
+
+    // When SSO is recorded for the owner and the org
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| hubdouble_auth::record_sso(tx, ALICE_ID, SSO_ORG_ID))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+
+    // Then
+    let deleted = client.call(Method::DELETE, "repos/acme-sso/open").await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
 }

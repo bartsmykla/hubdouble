@@ -93,6 +93,10 @@ pub fn version_order(a: &str, b: &str) -> Ordering {
     }
 }
 
+fn escaped_ref(name: &str) -> String {
+    name.split('/').map(escape).collect::<Vec<_>>().join("/")
+}
+
 fn tags(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let tx = ctx.tx();
@@ -108,8 +112,8 @@ fn tags(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     found.sort_by(|a, b| version_order(&b.0, &a.0));
     let api = format!("{}/repos/{}", ctx.urls().api, crate::full_name(tx, repo)?);
     ctx.page(&found, |(name, sha)| Tag {
-        zipball_url: format!("{api}/zipball/refs/tags/{}", escape(name)),
-        tarball_url: format!("{api}/tarball/refs/tags/{}", escape(name)),
+        zipball_url: format!("{api}/zipball/refs/tags/{}", escaped_ref(name)),
+        tarball_url: format!("{api}/tarball/refs/tags/{}", escaped_ref(name)),
         commit: TagCommit {
             url: format!("{api}/commits/{sha}"),
             sha: sha.clone(),
@@ -216,6 +220,7 @@ fn organizations<'t>(tx: &'t Tx, repo: &Repo) -> Vec<&'t Arc<Account>> {
 fn teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let tx = ctx.tx();
+    crate::require_org_sso(tx, ctx.actor(), repo)?;
     let urls = ctx.urls();
     let table = tx.table::<Teams>();
     let mut with_access: Vec<hubdouble_render::Team> = Vec::new();
