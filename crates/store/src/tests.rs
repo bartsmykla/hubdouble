@@ -9,8 +9,8 @@ use hubdouble_model::{
 };
 
 use crate::{
-    Accounts, Apps, Blob, Blobs, Committed, Counters, Deleted, DeletionSubscriber, Deliveries,
-    Environments, Issues, Memberships, OutboxEntry, OutboxUse, Repos, Sequence, Store,
+    Accounts, ActivityEvent, ActivityEvents, Apps, Blob, Blobs, Committed, Counters, Deleted, DeletionSubscriber, Deliveries,
+    Environments, EventList, Issues, Memberships, OutboxEntry, OutboxUse, Repos, Sequence, Store,
     StoreBuilder, Table, Teams, TxMut,
 };
 
@@ -601,6 +601,50 @@ fn an_index_key_held_by_another_row_is_refused() {
 
     assert_eq!(taken.unwrap_err().status, 422);
     assert_eq!(seen(&s).logins, ["Octo"]);
+}
+
+fn public_event(id: i64, actor_id: i64, repo_id: i64, org_id: i64) -> ActivityEvent {
+    ActivityEvent {
+        id,
+        kind: "PushEvent",
+        actor_id,
+        repo_id,
+        repo_name: "octo/hello".to_owned(),
+        org_id: Some(org_id),
+        payload: serde_json::Value::Null,
+        public: true,
+        created_at: Timestamp::SEED,
+        newest_so_far: Timestamp::SEED,
+    }
+}
+
+#[test]
+fn an_event_list_holds_only_the_events_of_its_own_id() {
+    // Given two events whose actors, repositories and organizations differ only in high bits
+    let far = 1_i64 << 61;
+    let s = store();
+    s.update(|tx| {
+        let mut events = tx.table_mut::<ActivityEvents>();
+        events.insert(public_event(1, 7, 8, 9))?;
+        events.insert(public_event(2, 7 + far, 8 + far, 9 + far))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // When each list of the first IDs is read
+    s.view(|tx| {
+        let events = tx.table::<ActivityEvents>();
+        let ids = |list| events.events_in(list).map(|e| e.id).collect::<Vec<_>>();
+
+        // Then it lists only the first event
+        assert_eq!(ids(EventList::PublicActor(7)), [1]);
+        assert_eq!(ids(EventList::PublicRepo(8)), [1]);
+        assert_eq!(ids(EventList::PublicOrg(9)), [1]);
+        assert_eq!(ids(EventList::Org(9)), [1]);
+        assert_eq!(ids(EventList::PublicActor(7 + far)), [2]);
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[expect(

@@ -781,6 +781,16 @@ impl EventList {
         };
         id.wrapping_mul(8).wrapping_add(list)
     }
+
+    fn holds(self, event: &ActivityEvent) -> bool {
+        match self {
+            EventList::Org(id) => event.org_id == Some(id),
+            EventList::Public => event.public,
+            EventList::PublicOrg(id) => event.public && event.org_id == Some(id),
+            EventList::PublicActor(id) => event.public && event.actor_id == id,
+            EventList::PublicRepo(id) => event.public && event.repo_id == id,
+        }
+    }
 }
 
 impl Entity for ActivityEvent {
@@ -815,5 +825,6 @@ impl Rows<ActivityEvent> {
         list: EventList,
     ) -> impl DoubleEndedIterator<Item = &Arc<ActivityEvent>> {
         self.referring(list.key())
+            .filter(move |event| list.holds(event))
     }
 }
