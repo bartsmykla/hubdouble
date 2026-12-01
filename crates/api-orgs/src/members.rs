@@ -6,9 +6,10 @@ use hubdouble_model::{
     Access, Account, AccountKind, ApiError, FieldError, Membership, MembershipState, OrgRole,
     Requirement, TokenKind,
 };
-use hubdouble_render::{OrgMembership, SimpleUser};
+use hubdouble_render::{OrgMembership, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Installations, Memberships, Tx};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::rest::{organization, user};
@@ -22,7 +23,7 @@ const OWN_MEMBERSHIPS_DOCS: &str =
     "https://docs.github.com/v3/orgs/#list-your-organization-memberships";
 
 pub fn register(rest: &mut Registry) {
-    rest.handle("orgs/list-members", MEMBER_LIST, list);
+    rest.handle("orgs/list-members", Requirement::public(), list);
     rest.handle(
         "orgs/list-public-members",
         Requirement::public(),
@@ -57,6 +58,22 @@ pub fn register(rest: &mut Registry) {
         OWN_MEMBERSHIP,
         accept,
     );
+}
+
+#[derive(Serialize)]
+struct MembershipAnswer {
+    #[serde(flatten)]
+    membership: OrgMembership,
+    direct_membership: bool,
+    enterprise_teams_providing_indirect_membership: [&'static str; 0],
+}
+
+fn direct(urls: &Urls, membership: &Membership, org: &Account, user: &Account) -> MembershipAnswer {
+    MembershipAnswer {
+        membership: OrgMembership::new(urls, membership, org, user),
+        direct_membership: true,
+        enterprise_teams_providing_indirect_membership: [],
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,7 +187,14 @@ fn active(tx: &Tx, org_id: i64) -> impl Iterator<Item = &Arc<Membership>> {
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let org = organization(tx, ctx.param("org")?)?;
-    let viewer = viewer(ctx, org);
+    if !sso_passed(ctx, org) {
+        auth::authorize_operation(tx, ctx.actor(), &MEMBER_LIST, Target::Org(org), true)?;
+    }
+    let viewer = if app_holds(ctx, org, "members", Access::Read) {
+        viewer(ctx, org)
+    } else {
+        Viewer::Outside
+    };
     let audit = matches!(
         ctx.query().get("filter"),
         Some("2fa_disabled" | "2fa_insecure")
@@ -252,7 +276,7 @@ fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .table::<Memberships>()
         .of(org.id, user.id)
         .ok_or_else(ApiError::not_found)?;
-    Reply::json(&OrgMembership::new(ctx.urls(), membership, org, user))
+    Reply::json(&direct(ctx.urls(), membership, org, user))
 }
 
 fn invalid(field: &str) -> ApiError {
@@ -293,7 +317,7 @@ fn set(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     let now = ctx.now();
     let membership = changes::put(ctx.tx_mut()?, &source, &account, role, state, now)?;
-    Reply::json(&OrgMembership::new(ctx.urls(), &membership, &org, &account))
+    Reply::json(&direct(ctx.urls(), &membership, &org, &account))
 }
 
 fn own_public(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Option<i64>), ApiError> {
@@ -355,7 +379,7 @@ fn own_list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter_map(|m| Some((m, accounts.get(m.org_id)?)))
         .partition(|(_, org)| sso_passed(ctx, org));
     let reply = ctx.page(&memberships, |(membership, org)| {
-        OrgMembership::new(ctx.urls(), membership, org, &me)
+        direct(ctx.urls(), membership, org, &me)
     })?;
     if behind_sso.is_empty() {
         return Ok(reply);
@@ -378,7 +402,7 @@ fn own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .table::<Memberships>()
         .of(org.id, me.id)
         .ok_or_else(ApiError::not_found)?;
-    Reply::json(&OrgMembership::new(ctx.urls(), membership, org, &me))
+    Reply::json(&direct(ctx.urls(), membership, org, &me))
 }
 
 fn accept(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -407,5 +431,5 @@ fn accept(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         MembershipState::Active,
         now,
     )?;
-    Reply::json(&OrgMembership::new(ctx.urls(), &membership, &org, &me))
+    Reply::json(&direct(ctx.urls(), &membership, &org, &me))
 }
