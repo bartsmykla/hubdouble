@@ -4,7 +4,7 @@ use std::sync::Arc;
 use http::StatusCode;
 use hubdouble_admin::ruleset_repository;
 use hubdouble_auth::{Actor, Target, authorize};
-use hubdouble_git::{Git, GitError, ObjectData, ObjectId, TreeEntry};
+use hubdouble_git::{EntryMode, Git, GitError, ObjectData, ObjectId, TreeEntry};
 use hubdouble_hooks::emit;
 use hubdouble_model::{
     ApiError, Conclusion, Environment, Event, FieldError, Grant, Repo, Requirement, RunStatus,
@@ -181,17 +181,22 @@ fn branch(tx: &Tx, git: &Git, repo: &Repo, reference: &str, head: ObjectId) -> O
     let full = if reference.starts_with("refs/") {
         reference.to_owned()
     } else {
-        let shadowed = ["refs/", "refs/tags/"].iter().any(|prefix| {
-            git.resolve_ref(tx, repo.id, &format!("{prefix}{reference}"))
-                .is_ok()
-        });
-        if shadowed {
-            return None;
-        }
-        format!("refs/heads/{reference}")
+        ["refs/", "refs/tags/", "refs/heads/"]
+            .iter()
+            .map(|prefix| format!("{prefix}{reference}"))
+            .find(|name| git.resolve_ref(tx, repo.id, name).is_ok())?
     };
     let tip = git.resolve_ref(tx, repo.id, &full).ok()?;
     (full.starts_with("refs/heads/") && tip == head).then_some(full)
+}
+
+pub(crate) fn object_body(ctx: &Ctx<'_>) -> Result<(), ApiError> {
+    match ctx.raw_body().iter().find(|b| !b.is_ascii_whitespace()) {
+        None | Some(b'{' | b'n') => Ok(()),
+        Some(_) => Err(ApiError::unprocessable(
+            "Invalid request.\n\nThe request body is not an object.",
+        )),
+    }
 }
 
 struct Trees<'a> {
@@ -233,8 +238,9 @@ impl Trees<'_> {
             tree.iter()
                 .flat_map(|entries| entries.iter())
                 .find(|e| e.name == name)
-                .map(|e| e.id)
+                .map(|e| (e.mode, e.id))
         };
+        let id = |entry: Option<(EntryMode, ObjectId)>| entry.map(|(_, id)| id);
         let names: BTreeSet<&str> = [&old, &new]
             .into_iter()
             .flatten()
@@ -246,7 +252,9 @@ impl Trees<'_> {
             match is {
                 _ if was == is => false,
                 Some(_) if is == kept => false,
-                Some(_) if self.entries(is).is_some() => self.changed_outside(was, is, kept),
+                Some(_) if self.entries(id(is)).is_some() => {
+                    self.changed_outside(id(was), id(is), id(kept))
+                }
                 None | Some(_) => true,
             }
         })
@@ -322,16 +330,29 @@ fn auto_merge(tx: &mut TxMut<'_>, git: &Git, merge: &Merge<'_>) -> Result<Option
 }
 
 fn check_state(status: RunStatus, conclusion: Option<Conclusion>) -> &'static str {
-    match (status, conclusion) {
-        (
-            RunStatus::Completed,
-            Some(Conclusion::Success | Conclusion::Neutral | Conclusion::Skipped),
-        ) => "success",
-        (RunStatus::Completed, _) => "failure",
-        _ => "pending",
+    match conclusion {
+        Some(conclusion) if status == RunStatus::Completed => conclusion.as_str(),
+        _ => status.as_str(),
     }
 }
+
+fn same_context(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 fn contexts(tx: &Tx, repo: i64, sha: &str) -> Vec<(String, &'static str)> {
+    let mut newest: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
+    for run in tx
+        .table::<CheckRuns>()
+        .in_repo(repo)
+        .filter(|r| r.head_sha == sha)
+    {
+        newest.insert(
+            run.name.to_lowercase(),
+            (run.name.clone(), check_state(run.status, run.conclusion)),
+        );
+    }
+    let passed = StatusState::Success.as_str();
     let mut statuses: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
     for status in tx
         .table::<Statuses>()
@@ -343,64 +364,43 @@ fn contexts(tx: &Tx, repo: i64, sha: &str) -> Vec<(String, &'static str)> {
             (status.context.clone(), status.state.as_str()),
         );
     }
-    let mut checks: BTreeMap<String, (&str, &'static str)> = BTreeMap::new();
-    for run in tx
-        .table::<CheckRuns>()
-        .in_repo(repo)
-        .filter(|r| r.head_sha == sha)
-    {
-        checks.insert(
-            run.name.to_lowercase(),
-            (&run.name, check_state(run.status, run.conclusion)),
-        );
+    for (key, status) in statuses {
+        let failed_check = newest.get(&key).is_some_and(|(_, state)| *state != passed);
+        if !failed_check {
+            newest.insert(key, status);
+        }
     }
-    statuses
-        .into_values()
-        .chain(
-            checks
-                .into_values()
-                .map(|(name, state)| (name.to_owned(), state)),
-        )
-        .collect()
+    newest.into_values().collect()
 }
 
-fn failed_contexts(
-    known: Vec<(String, &'static str)>,
-    required: Option<&[String]>,
-) -> Vec<(String, &'static str)> {
+struct Checked {
+    passed: bool,
+    contexts: Vec<(String, &'static str)>,
+}
+
+fn checked(known: Vec<(String, &'static str)>, required: Option<&[String]>) -> Checked {
     let passed = StatusState::Success.as_str();
-    let Some(required) = required else {
-        return unique(known.into_iter().filter(|(_, s)| *s != passed).collect());
+    let (contexts, complete) = match required {
+        None => (known, true),
+        Some(required) => {
+            let complete = required
+                .iter()
+                .all(|name| known.iter().any(|(context, _)| same_context(context, name)));
+            let wanted = known
+                .into_iter()
+                .filter(|(context, _)| required.iter().any(|name| same_context(context, name)))
+                .collect();
+            (wanted, complete)
+        }
     };
-    let mut failed = Vec::new();
-    for name in required {
-        let mut found = false;
-        for (context, state) in known.iter().filter(|(c, _)| same_name(c, name)) {
-            found = true;
-            if *state != passed {
-                failed.push((context.clone(), *state));
-            }
-        }
-        if !found {
-            failed.push((name.clone(), StatusState::Pending.as_str()));
-        }
+    Checked {
+        passed: complete && contexts.iter().all(|(_, state)| *state == passed),
+        contexts,
     }
-    unique(failed)
 }
 
-fn unique(mut contexts: Vec<(String, &'static str)>) -> Vec<(String, &'static str)> {
-    let mut seen: Vec<String> = Vec::new();
-    contexts.retain(|(context, _)| {
-        let key = context.to_lowercase();
-        let new = !seen.contains(&key);
-        seen.push(key);
-        new
-    });
-    contexts
-}
-
-fn checks_failed(reference: &str, failed: &[(String, &'static str)]) -> Result<Reply, ApiError> {
-    let contexts: Vec<Value> = failed
+fn checks_failed(reference: &str, listed: &[(String, &'static str)]) -> Result<Reply, ApiError> {
+    let contexts: Vec<Value> = listed
         .iter()
         .map(|(context, state)| json!({"context": context, "state": state}))
         .collect();
@@ -439,6 +439,7 @@ fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
 
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let author = author(ctx)?;
+    object_body(ctx)?;
     let body: Body = ctx.body()?;
     let reference = body
         .reference
@@ -475,12 +476,12 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .as_ref()
         .is_none_or(|c| !c.is_empty())
     {
-        let failed = failed_contexts(
+        let checked = checked(
             contexts(tx, repo.id, &sha),
             body.required_contexts.as_deref(),
         );
-        if !failed.is_empty() {
-            return checks_failed(&reference, &failed);
+        if !checked.passed {
+            return checks_failed(&reference, &checked.contexts);
         }
     }
     let new = NewDeployment {

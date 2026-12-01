@@ -8,7 +8,7 @@ use hubdouble_store::{Accounts, Deleted, Environments, Teams, Tx};
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 
-use crate::deployments::ensure_environment;
+use crate::deployments::{ensure_environment, object_body};
 use crate::rows::{BranchPolicy, Protection, Protections, RequiredReviewers, Reviewer, WaitTimer};
 use crate::view::View;
 
@@ -144,6 +144,7 @@ fn reviewers(tx: &Tx, repo: &Repo, listed: &[ReviewerBody]) -> Result<Vec<Review
 }
 
 pub(crate) fn put(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    object_body(ctx)?;
     let body = ctx.body::<Option<Body>>()?.unwrap_or_default();
     let repo = ctx.repo()?.clone();
     let name = ctx.param("environment_name")?.to_owned();

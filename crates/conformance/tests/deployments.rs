@@ -405,17 +405,19 @@ async fn a_failed_commit_status_refuses_a_deployment_unless_the_contexts_are_wai
         )
         .await;
 
-    // Then GitHub answers 409 with the failed contexts, and deploys when the required ones passed
+    // Then GitHub answers 409 with every context that the commit has, each once, and none for one it never got, and deploys when the required ones passed
     assert_eq!(every.status, StatusCode::CONFLICT);
     let error = &every.json()["errors"][0];
     assert_eq!(error["resource"], "Deployment");
     assert_eq!(error["field"], "required_contexts");
     assert_eq!(
         error["contexts"],
-        json!([{"context": "ci/build", "state": "failure"}])
+        json!([{"context": "ci/build", "state": "failure"},
+               {"context": "ci/lint", "state": "success"}])
     );
     assert_eq!(passed.status, StatusCode::CREATED);
     assert_eq!(unsent.status, StatusCode::CONFLICT);
+    assert_eq!(unsent.json()["errors"][0]["contexts"], json!([]));
     assert_eq!(none.status, StatusCode::CREATED);
 }
 
@@ -1247,4 +1249,69 @@ async fn a_classic_token_without_the_workflow_scope_merges_no_workflow_deletion(
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     assert_eq!(kept, before);
     assert_eq!(merged.status, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn only_a_success_passes_a_context_and_names_match_without_case() {
+    // Given the feature commit with a passed status whose name has a letter outside ASCII, and a skipped check run
+    let server = start(vec![
+        json!({"kind": "status", "repository": "acme/public", "sha": "feature",
+            "creator": fixture::ALICE, "state": "success", "context": "CI/Pr\u{e9}paration"}),
+        json!({"kind": "check_run", "repository": "acme/public", "app": fixture::APP_SLUG,
+            "name": "lint", "head_sha": "feature", "status": "completed",
+            "conclusion": "skipped"}),
+    ])
+    .await;
+    let client = app_client(&server);
+
+    // When the commit is deployed with every context, and with the status named in another case
+    let every = client.post(DEPLOYMENTS, &json!({"ref": "feature"})).await;
+    let named = client
+        .post(
+            DEPLOYMENTS,
+            &json!({"ref": "feature", "required_contexts": ["ci/PR\u{c9}PARATION"]}),
+        )
+        .await;
+
+    // Then the skipped check run refuses the first, as live GitHub lists `skipped` in such a 409, and the second deploys
+    assert_eq!(every.status, StatusCode::CONFLICT);
+    assert_eq!(
+        every.json()["errors"][0]["contexts"],
+        json!([{"context": "CI/Pr\u{e9}paration", "state": "success"},
+               {"context": "lint", "state": "skipped"}])
+    );
+    assert_eq!(named.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_write_refuses_a_body_that_is_no_object() {
+    // Given a deployment
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let deployment = deploy(&client, &json!({"ref": "main"})).await;
+    let statuses = format!("{DEPLOYMENTS}/{}/statuses", deployment["id"]);
+    let staging = format!("{ENVIRONMENTS}/staging");
+
+    // When each write gets a JSON array in place of the object
+    let created = client.post(DEPLOYMENTS, &json!(["main"])).await;
+    let status = client
+        .post(
+            &statuses,
+            &json!(["success", null, null, null, null, null, false]),
+        )
+        .await;
+    let environment = client
+        .call_json(
+            Method::PUT,
+            &staging,
+            &json!([15, false, null, null, false]),
+        )
+        .await;
+
+    // Then each is refused and writes nothing
+    assert_eq!(created.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(status.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(environment.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(checked(&client.get(&statuses).await, 200), json!([]));
+    assert_eq!(client.get(&staging).await.status, StatusCode::NOT_FOUND);
 }

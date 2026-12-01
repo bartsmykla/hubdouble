@@ -10,7 +10,7 @@ use hubdouble_store::TxMut;
 use serde::Deserialize;
 use serde_json::Map;
 
-use crate::deployments::{Author, author, ensure_environment, found, same_name};
+use crate::deployments::{Author, author, ensure_environment, found, object_body, same_name};
 use crate::rows::{
     DEPLOYMENT_STATUS, Deployment, DeploymentStatus, DeploymentStatuses, Deployments, State, latest,
 };
@@ -218,6 +218,7 @@ struct Body {
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let author = author(ctx)?;
     let deployment = found(ctx)?;
+    object_body(ctx)?;
     let body: Body = ctx.body()?;
     let state = state(body.state.as_deref())?;
     let new = NewStatus {
