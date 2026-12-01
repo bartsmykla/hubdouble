@@ -945,13 +945,15 @@ async fn a_thread_is_found_only_by_its_user() {
     let thread = thread_path(&list(&bob, "notifications").await[0]);
     let subscription = format!("{thread}/subscription");
     let plus = thread.replace("threads/", "threads/+");
+    let padded = thread.replace("threads/", "threads/0");
+    let minus = thread.replace("threads/", "threads/-");
 
     // When alice uses its ID, and bob an ID that is no thread or no number
     for path in [
         thread.as_str(),
         "notifications/threads/1",
         "notifications/threads/abc",
-        plus.as_str(),
+        minus.as_str(),
         "notifications/threads/99999999999999999999",
     ] {
         let client = if path == thread { &alice } else { &bob };
@@ -972,6 +974,11 @@ async fn a_thread_is_found_only_by_its_user() {
         );
     }
     assert_eq!(status(&bob, Method::GET, &subscription).await, 200);
+
+    // And bob finds it by its ID with a plus sign or a leading zero, as live GitHub does
+    for path in [plus.as_str(), padded.as_str()] {
+        assert_eq!(status(&bob, Method::GET, path).await, 200, "{path}");
+    }
 }
 
 #[tokio::test]

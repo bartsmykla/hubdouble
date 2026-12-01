@@ -576,6 +576,7 @@ fn own_thread(ctx: &mut Ctx<'_>, docs: &'static str) -> Result<(Thread, Notice),
     let user = inbox(ctx)?;
     let tx = ctx.tx();
     Some(ctx.param("thread_id")?)
+        .map(|id| id.trim().strip_prefix('+').unwrap_or(id.trim()))
         .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|id| id.parse::<i64>().ok())
         .and_then(|id| tx.table::<Threads>().get(id))
