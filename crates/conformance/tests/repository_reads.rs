@@ -323,6 +323,7 @@ async fn a_users_repositories_list_only_the_public_ones_by_full_name() {
     let linked = client
         .get(&format!("user/{ALICE_ID}/repos?per_page=1&page=1"))
         .await;
+    let signed = client.get(&format!("user/%2B{ALICE_ID}/repos")).await;
     let org = client.get("users/acme/repos").await;
     let nobody = client.get("users/nobody/repos").await;
 
@@ -346,6 +347,7 @@ async fn a_users_repositories_list_only_the_public_ones_by_full_name() {
         page.header("link")
     );
     assert_eq!(names(&linked, "full_name"), ["alice/Atlas"]);
+    assert_eq!(signed.status, StatusCode::NOT_FOUND);
     assert_eq!(names(&org, "full_name"), ["acme/public"]);
     assert_eq!(nobody.status, StatusCode::NOT_FOUND);
 }

@@ -330,7 +330,10 @@ fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let actor = ctx.actor();
     let accounts = tx.table::<Accounts>();
     let account = match ctx.params().get("account_id") {
-        Some(id) => id.parse().ok().and_then(|id| accounts.get(id)),
+        Some(id) if id.bytes().all(|b| b.is_ascii_digit()) => {
+            id.parse().ok().and_then(|id| accounts.get(id))
+        }
+        Some(_) => None,
         None => accounts.by_login(ctx.param("username")?),
     }
     .ok_or_else(ApiError::not_found)?;
