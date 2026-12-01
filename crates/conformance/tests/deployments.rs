@@ -1,0 +1,692 @@
+use std::collections::BTreeMap;
+
+use http::{Method, StatusCode};
+use hubdouble_git::{EntryMode, FileChange, Signature};
+use hubdouble_model::{ApiError, Timestamp, Token, TokenKind};
+use hubdouble_store::Tokens;
+use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer, fixture, validate};
+use serde_json::{Value, json};
+
+const TOKEN: &str = "ghs_deployments_conformance_installation";
+const DEPLOYMENTS: &str = "repos/acme/public/deployments";
+const ENVIRONMENTS: &str = "repos/acme/public/environments";
+const TEAM_ID: i64 = 6001;
+
+fn entries() -> Vec<Value> {
+    let permissions = json!({"deployments": "write", "actions": "read", "administration": "write",
+        "statuses": "write", "contents": "write", "metadata": "read"});
+    let mut entries = fixture::seed();
+    for entry in &mut entries {
+        if entry["kind"] == "app" {
+            entry["events"] = json!(["deployment", "deployment_status"]);
+        }
+        if entry["kind"] == "app" || entry["kind"] == "installation" {
+            entry["permissions"] = permissions.clone();
+        }
+    }
+    entries.push(
+        json!({"kind": "team", "id": TEAM_ID, "org": fixture::ORG, "name": "Deployers",
+        "members": [{"login": fixture::BOB}]}),
+    );
+    entries
+}
+
+async fn start(extra: Vec<Value>) -> TestServer {
+    let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for entry in entries().into_iter().chain(extra) {
+        builder = builder.entry(entry);
+    }
+    let server = builder.start().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: TOKEN.to_owned(),
+                kind: TokenKind::Installation,
+                app_id: Some(fixture::APP_ID),
+                installation_id: Some(fixture::INSTALLATION_ID),
+                user_id: None,
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the installation token: {e}"));
+    server
+}
+
+fn app_client(server: &TestServer) -> GoGithub {
+    GoGithub::new(server).with_token(TOKEN)
+}
+
+fn sha(server: &TestServer, branch: &str) -> String {
+    let services = server.server.services();
+    services
+        .store
+        .view(|tx| {
+            Ok(services
+                .git
+                .resolve_ref(tx, fixture::PUBLIC_REPO_ID, &format!("refs/heads/{branch}"))?
+                .to_string())
+        })
+        .unwrap_or_else(|e| panic!("resolve {branch}: {e}"))
+}
+
+fn push_to_main(server: &TestServer, path: &str, content: &str) {
+    let services = server.server.services();
+    services
+        .store
+        .update(|tx| {
+            let git = &services.git;
+            let repo = fixture::PUBLIC_REPO_ID;
+            let old = git.resolve_ref(tx, repo, "refs/heads/main")?;
+            let signature = Signature::seed();
+            git.commit(
+                tx,
+                repo,
+                fixture::ALICE_ID,
+                "main",
+                Some(old),
+                &[FileChange::Write {
+                    path: path.to_owned(),
+                    data: content.as_bytes().into(),
+                    mode: EntryMode::File,
+                }],
+                "Change the default branch",
+                &signature,
+                &signature,
+                false,
+            )?;
+            Ok::<_, ApiError>(())
+        })
+        .unwrap_or_else(|e| panic!("push to main: {e}"));
+}
+
+fn checked(answer: &Answer, status: u16) -> Value {
+    assert_eq!(answer.status.as_u16(), status, "{:?}", answer.body);
+    answer.json()
+}
+
+async fn deploy(client: &GoGithub, body: &Value) -> Value {
+    checked(&client.post(DEPLOYMENTS, body).await, 201)
+}
+
+async fn set_status(client: &GoGithub, deployment: &Value, body: &Value) -> Value {
+    let path = format!("{DEPLOYMENTS}/{}/statuses", deployment["id"]);
+    checked(&client.post(&path, body).await, 201)
+}
+
+async fn webhooks(server: &TestServer, event: &str) -> Vec<Value> {
+    let all: Vec<Delivery> = server.deliveries_in_queue_order().await;
+    all.iter()
+        .filter(|d| d.header("x-github-event") == event)
+        .map(|d| {
+            assert!(d.signed_with(fixture::WEBHOOK_SECRET));
+            let payload = d.json();
+            validate::webhook_payload(event, Some("created"), &payload)
+                .unwrap_or_else(|e| panic!("{event}: {e:?}"));
+            payload
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_deployment_is_created_listed_read_and_deleted() {
+    // Given an installation with the deployments permission, and alice, an owner of the org
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let main = sha(&server, "main");
+
+    // When the installation deploys main with GitHub's defaults and alice deploys a tag to staging
+    let first = deploy(&client, &json!({"ref": "main"})).await;
+    let second = deploy(
+        &alice,
+        &json!({"ref": "v1.0.0", "environment": "staging", "task": "deploy:migrations",
+            "description": "Ship it", "payload": {"lane": "blue"}, "transient_environment": true}),
+    )
+    .await;
+    let listed = checked(&client.get(DEPLOYMENTS).await, 200);
+    let staging = checked(
+        &client
+            .get(&format!(
+                "{DEPLOYMENTS}?environment=staging&task=deploy:migrations&ref=v1.0.0&sha={main}"
+            ))
+            .await,
+        200,
+    );
+    let other_task = checked(&client.get(&format!("{DEPLOYMENTS}?task=other")).await, 200);
+    let paged = client.get(&format!("{DEPLOYMENTS}?per_page=1")).await;
+    let one = format!("{DEPLOYMENTS}/{}", first["id"]);
+    let read = checked(&client.get(&one).await, 200);
+    let environment = checked(
+        &client.get(&format!("{ENVIRONMENTS}/production")).await,
+        200,
+    );
+    let sent = webhooks(&server, "deployment").await;
+    let deleted = client.call(Method::DELETE, &one).await;
+    let gone = client.get(&one).await;
+
+    // Then the first has the documented defaults and names the App and its bot
+    assert_eq!(first["sha"], main);
+    assert_eq!(first["ref"], "main");
+    assert_eq!(first["task"], "deploy");
+    assert_eq!(first["environment"], "production");
+    assert_eq!(first["original_environment"], "production");
+    assert_eq!(first["production_environment"], true);
+    assert_eq!(first["transient_environment"], false);
+    assert_eq!(first["description"], Value::Null);
+    assert_eq!(first["payload"], json!({}));
+    assert_eq!(first["creator"]["login"], "fixture-app[bot]");
+    assert_eq!(first["performed_via_github_app"]["id"], fixture::APP_ID);
+    assert_eq!(read, first);
+
+    // And the second keeps what alice sent, as a user without an App
+    assert_eq!(second["sha"], main);
+    assert_eq!(second["ref"], "v1.0.0");
+    assert_eq!(second["task"], "deploy:migrations");
+    assert_eq!(second["environment"], "staging");
+    assert_eq!(second["production_environment"], false);
+    assert_eq!(second["transient_environment"], true);
+    assert_eq!(second["description"], "Ship it");
+    assert_eq!(second["payload"], json!({"lane": "blue"}));
+    assert_eq!(second["creator"]["login"], fixture::ALICE);
+    assert_eq!(second["performed_via_github_app"], Value::Null);
+
+    // And the list is newest first, filters by each query parameter and pages
+    let ids = |list: &Value| -> Vec<Value> {
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| d["id"].clone())
+            .collect()
+    };
+    assert_eq!(ids(&listed), [second["id"].clone(), first["id"].clone()]);
+    assert_eq!(ids(&staging), [second["id"].clone()]);
+    assert_eq!(other_task, json!([]));
+    assert_eq!(ids(&checked(&paged, 200)), [second["id"].clone()]);
+    assert!(paged.header("link").contains("rel=\"next\""));
+
+    // And the deployment made its environment and sent `deployment` `created` for each
+    assert_eq!(environment["name"], "production");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["deployment"]["id"], first["id"]);
+    assert_eq!(sent[0]["deployment"]["sha"], main);
+    assert_eq!(sent[0]["deployment"]["environment"], "production");
+    assert_eq!(sent[0]["workflow"], Value::Null);
+    assert_eq!(sent[0]["workflow_run"], Value::Null);
+    assert_eq!(sent[0]["sender"]["login"], "fixture-app[bot]");
+    assert_eq!(sent[1]["deployment"]["payload"], json!({"lane": "blue"}));
+
+    // And a deleted deployment is gone
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_deployment_needs_a_ref_that_the_repository_has() {
+    // Given
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+
+    // When a deployment names no ref, and a ref the repository lacks
+    let missing = client.post(DEPLOYMENTS, &json!({"task": "deploy"})).await;
+    let unknown = client.post(DEPLOYMENTS, &json!({"ref": "no-such"})).await;
+    let listed = checked(&client.get(DEPLOYMENTS).await, 200);
+
+    // Then both are refused and nothing is stored
+    assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(listed, json!([]));
+}
+
+#[tokio::test]
+async fn a_branch_behind_the_default_branch_is_merged_before_it_deploys() {
+    // Given the feature branch, which lacks a commit that main got since
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    push_to_main(&server, "README.md", "# changed\n");
+    let behind = sha(&server, "feature");
+
+    // When it is deployed without the merge, with the default merge, and once more
+    let unmerged = deploy(&client, &json!({"ref": "feature", "auto_merge": false})).await;
+    let merged = client.post(DEPLOYMENTS, &json!({"ref": "feature"})).await;
+    let tip = sha(&server, "feature");
+    let after = deploy(&client, &json!({"ref": "feature"})).await;
+
+    // Then the first deploys the branch as it was, the second merges main and creates no deployment, and the third deploys the merge
+    assert_eq!(unmerged["sha"], behind);
+    assert_eq!(merged.status, StatusCode::ACCEPTED);
+    assert!(merged.json()["message"].is_string());
+    assert_ne!(tip, behind);
+    assert_eq!(after["sha"], tip);
+    assert_eq!(
+        checked(&client.get(DEPLOYMENTS).await, 200)
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+}
+
+#[tokio::test]
+async fn a_branch_that_conflicts_with_the_default_branch_is_not_deployed() {
+    // Given main and feature, which write different content to one path
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    push_to_main(&server, "src/feature.txt", "another feature\n");
+    let before = sha(&server, "feature");
+
+    // When feature is deployed with the default merge
+    let answer = client.post(DEPLOYMENTS, &json!({"ref": "feature"})).await;
+
+    // Then GitHub answers 409, the branch stays and no deployment exists
+    assert_eq!(answer.status, StatusCode::CONFLICT);
+    assert_eq!(sha(&server, "feature"), before);
+    assert_eq!(checked(&client.get(DEPLOYMENTS).await, 200), json!([]));
+}
+
+#[tokio::test]
+async fn a_failed_commit_status_refuses_a_deployment_unless_the_contexts_are_waived() {
+    // Given main with a failed status and a passed one
+    let status = |state: &str, context: &str| {
+        json!({"kind": "status", "repository": "acme/public", "sha": "main",
+            "creator": fixture::ALICE, "state": state, "context": context})
+    };
+    let server = start(vec![
+        status("failure", "ci/build"),
+        status("success", "ci/lint"),
+    ])
+    .await;
+    let client = app_client(&server);
+
+    // When main is deployed with every context, with the passed one, with one never sent, and with none
+    let every = client.post(DEPLOYMENTS, &json!({"ref": "main"})).await;
+    let passed = client
+        .post(
+            DEPLOYMENTS,
+            &json!({"ref": "main", "required_contexts": ["ci/lint"]}),
+        )
+        .await;
+    let unsent = client
+        .post(
+            DEPLOYMENTS,
+            &json!({"ref": "main", "required_contexts": ["ci/deploy"]}),
+        )
+        .await;
+    let none = client
+        .post(
+            DEPLOYMENTS,
+            &json!({"ref": "main", "required_contexts": []}),
+        )
+        .await;
+
+    // Then GitHub answers 409 with the failed contexts, and deploys when the required ones passed
+    assert_eq!(every.status, StatusCode::CONFLICT);
+    let error = &every.json()["errors"][0];
+    assert_eq!(error["resource"], "Deployment");
+    assert_eq!(error["field"], "required_contexts");
+    assert_eq!(
+        error["contexts"],
+        json!([{"context": "ci/build", "state": "failure"}])
+    );
+    assert_eq!(passed.status, StatusCode::CREATED);
+    assert_eq!(unsent.status, StatusCode::CONFLICT);
+    assert_eq!(none.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn deployment_statuses_are_created_listed_and_read() {
+    // Given a deployment to staging
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let deployment = deploy(&client, &json!({"ref": "main", "environment": "staging"})).await;
+    let other = deploy(&client, &json!({"ref": "main", "environment": "other"})).await;
+    let path = format!("{DEPLOYMENTS}/{}", deployment["id"]);
+    let statuses = format!("{path}/statuses");
+
+    // When a status reports progress with a log, and a second one reports success in another environment
+    let started = client
+        .post(
+            &statuses,
+            &json!({"state": "in_progress", "log_url": "https://ci.example/logs/1",
+                "description": "Rolling out"}),
+        )
+        .await;
+    let done = set_status(
+        &client,
+        &deployment,
+        &json!({"state": "success", "environment": "qa",
+            "environment_url": "https://qa.example"}),
+    )
+    .await;
+    let kept = set_status(&client, &deployment, &json!({"state": "pending"})).await;
+    let listed = checked(&client.get(&statuses).await, 200);
+    let paged = client.get(&format!("{statuses}?per_page=1")).await;
+    let first = checked(&started, 201);
+    let read = checked(
+        &client.get(&format!("{statuses}/{}", first["id"])).await,
+        200,
+    );
+    let elsewhere = client
+        .get(&format!(
+            "{DEPLOYMENTS}/{}/statuses/{}",
+            other["id"], first["id"]
+        ))
+        .await;
+    let moved = checked(&client.get(&path).await, 200);
+    let environment = client.get(&format!("{ENVIRONMENTS}/qa")).await;
+    let sent = webhooks(&server, "deployment_status").await;
+
+    // Then the first status has the log as both URLs and answers its own URL as Location
+    assert_eq!(first["state"], "in_progress");
+    assert_eq!(first["log_url"], "https://ci.example/logs/1");
+    assert_eq!(first["target_url"], "https://ci.example/logs/1");
+    assert_eq!(first["description"], "Rolling out");
+    assert_eq!(first["environment"], "staging");
+    assert_eq!(first["environment_url"], "");
+    assert_eq!(first["creator"]["login"], "fixture-app[bot]");
+    assert_eq!(first["performed_via_github_app"]["id"], fixture::APP_ID);
+    assert_eq!(first["deployment_url"], deployment["url"]);
+    assert_eq!(started.header("location"), first["url"]);
+    assert_eq!(read, first);
+
+    // And the second moves the deployment to its environment, which a later status keeps
+    assert_eq!(done["environment"], "qa");
+    assert_eq!(done["environment_url"], "https://qa.example");
+    assert_eq!(done["description"], "");
+    assert_eq!(kept["environment"], "qa");
+    assert_eq!(moved["environment"], "qa");
+    assert_eq!(moved["original_environment"], "staging");
+    assert_eq!(environment.status, StatusCode::OK);
+
+    // And the list is newest first and pages, and a status belongs to its deployment only
+    let states: Vec<&Value> = listed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| &s["state"])
+        .collect();
+    assert_eq!(states, ["pending", "success", "in_progress"]);
+    assert!(paged.header("link").contains("rel=\"next\""));
+    assert_eq!(elsewhere.status, StatusCode::NOT_FOUND);
+
+    // And each status sent `deployment_status` `created` with the status and its deployment
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0]["deployment_status"]["id"], first["id"]);
+    assert_eq!(sent[0]["deployment_status"]["state"], "in_progress");
+    assert_eq!(sent[0]["deployment"]["id"], deployment["id"]);
+    assert_eq!(sent[1]["deployment_status"]["environment"], "qa");
+    assert_eq!(sent[1]["deployment"]["environment"], "qa");
+    assert_eq!(sent[1]["sender"]["login"], "fixture-app[bot]");
+}
+
+#[tokio::test]
+async fn a_deployment_status_needs_a_known_state_and_a_short_description() {
+    // Given a deployment
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let deployment = deploy(&client, &json!({"ref": "main"})).await;
+    let statuses = format!("{DEPLOYMENTS}/{}/statuses", deployment["id"]);
+
+    // When a status has no state, an unknown state, or a description of 141 characters, or names a deployment that does not exist
+    let stateless = client.post(&statuses, &json!({"description": "x"})).await;
+    let unknown = client.post(&statuses, &json!({"state": "done"})).await;
+    let long = client
+        .post(
+            &statuses,
+            &json!({"state": "success", "description": "d".repeat(141)}),
+        )
+        .await;
+    let absent = client
+        .post(
+            &format!("{DEPLOYMENTS}/1/statuses"),
+            &json!({"state": "success"}),
+        )
+        .await;
+
+    // Then each is refused and the deployment has no status
+    assert_eq!(stateless.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(long.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(absent.status, StatusCode::NOT_FOUND);
+    assert_eq!(checked(&client.get(&statuses).await, 200), json!([]));
+}
+
+#[tokio::test]
+async fn a_success_replaces_the_earlier_deployment_of_its_environment() {
+    // Given two successful deployments to staging, the second with the default auto_inactive, and one to qa that opted out
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let staging = json!({"ref": "main", "environment": "staging"});
+    let success = json!({"state": "success"});
+    let first = deploy(&client, &staging).await;
+    set_status(&client, &first, &success).await;
+    let second = deploy(&client, &staging).await;
+    set_status(&client, &second, &success).await;
+    let qa = json!({"ref": "main", "environment": "qa"});
+    let kept = deploy(&client, &qa).await;
+    set_status(&client, &kept, &success).await;
+    let third = deploy(&client, &qa).await;
+    set_status(
+        &client,
+        &third,
+        &json!({"state": "success", "auto_inactive": false}),
+    )
+    .await;
+
+    // When the statuses are read and each staging deployment is deleted, the active one first
+    let latest = |deployment: &Value| {
+        let path = format!("{DEPLOYMENTS}/{}/statuses", deployment["id"]);
+        let client = client.clone();
+        async move { checked(&client.get(&path).await, 200)[0]["state"].clone() }
+    };
+    let (replaced, active, opted_out) = (
+        latest(&first).await,
+        latest(&second).await,
+        latest(&kept).await,
+    );
+    let sent = webhooks(&server, "deployment_status").await;
+    let delete = |deployment: &Value| {
+        let path = format!("{DEPLOYMENTS}/{}", deployment["id"]);
+        let client = client.clone();
+        async move { client.call(Method::DELETE, &path).await }
+    };
+    let refused = delete(&second).await;
+    let inactive = delete(&first).await;
+    let alone = delete(&second).await;
+
+    // Then the earlier staging deployment is inactive, without a webhook for that status, and the qa one stays
+    assert_eq!(replaced, "inactive");
+    assert_eq!(active, "success");
+    assert_eq!(opted_out, "success");
+    assert_eq!(sent.len(), 4);
+    assert!(
+        sent.iter()
+            .all(|p| p["deployment_status"]["state"] == "success")
+    );
+
+    // And GitHub deletes an active deployment only when its environment has no other
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.json()["errors"][0].is_string());
+    assert_eq!(inactive.status, StatusCode::NO_CONTENT);
+    assert_eq!(alone.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn an_environment_is_created_updated_listed_and_deleted() {
+    // Given an installation with the administration permission
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let staging = format!("{ENVIRONMENTS}/staging");
+
+    // When environments are created with and without protection
+    let created = checked(
+        &client
+            .call_json(
+                Method::PUT,
+                &staging,
+                &json!({"wait_timer": 30, "prevent_self_review": true,
+                    "reviewers": [{"type": "User", "id": fixture::BOB_ID},
+                                  {"type": "Team", "id": TEAM_ID}],
+                    "deployment_branch_policy": {"protected_branches": false,
+                                                 "custom_branch_policies": true}}),
+            )
+            .await,
+        200,
+    );
+    let plain = checked(
+        &client
+            .call_json(
+                Method::PUT,
+                &format!("{ENVIRONMENTS}/Production"),
+                &Value::Null,
+            )
+            .await,
+        200,
+    );
+    let read = checked(&client.get(&format!("{ENVIRONMENTS}/STAGING")).await, 200);
+    let listed = checked(&client.get(ENVIRONMENTS).await, 200);
+    let paged = client.get(&format!("{ENVIRONMENTS}?per_page=1")).await;
+
+    // Then the answer has one rule for each protection, with its reviewers
+    assert_eq!(created["name"], "staging");
+    assert_eq!(created["can_admins_bypass"], true);
+    let rules = created["protection_rules"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let rule = |kind: &str| {
+        rules
+            .iter()
+            .find(|r| r["type"] == kind)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {kind} rule in {rules:?}"))
+    };
+    assert_eq!(rules.len(), 3);
+    assert_eq!(rule("wait_timer")["wait_timer"], 30);
+    let required = rule("required_reviewers");
+    assert_eq!(required["prevent_self_review"], true);
+    assert_eq!(required["reviewers"][0]["type"], "User");
+    assert_eq!(required["reviewers"][0]["reviewer"]["login"], fixture::BOB);
+    assert_eq!(required["reviewers"][1]["type"], "Team");
+    assert_eq!(required["reviewers"][1]["reviewer"]["id"], TEAM_ID);
+    assert!(rule("branch_policy")["id"].is_i64());
+    assert_eq!(
+        created["deployment_branch_policy"],
+        json!({"protected_branches": false, "custom_branch_policies": true})
+    );
+    assert_eq!(read, created);
+
+    // And an environment without protection has no rule and no branch policy
+    assert_eq!(plain["name"], "Production");
+    assert_eq!(plain["protection_rules"], json!([]));
+    assert_eq!(plain["deployment_branch_policy"], Value::Null);
+
+    // And the list counts every environment, in name order without case, and pages
+    assert_eq!(listed["total_count"], 2);
+    assert_eq!(listed["environments"][0]["name"], "Production");
+    assert_eq!(listed["environments"][1]["name"], "staging");
+    assert_eq!(checked(&paged, 200)["total_count"], 2);
+    assert_eq!(
+        paged.json()["environments"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert!(paged.header("link").contains("rel=\"next\""));
+
+    // When the environment is updated without protection, and then deleted
+    let updated = checked(
+        &client.call_json(Method::PUT, &staging, &json!({})).await,
+        200,
+    );
+    let deleted = client.call(Method::DELETE, &staging).await;
+    let gone = client.get(&staging).await;
+    let again = client.call(Method::DELETE, &staging).await;
+
+    // Then it keeps its ID and loses its rules, and a deleted environment is gone
+    assert_eq!(updated["id"], created["id"]);
+    assert_eq!(updated["protection_rules"], json!([]));
+    assert_eq!(updated["deployment_branch_policy"], Value::Null);
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_environment_refuses_protection_that_github_refuses() {
+    // Given
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let staging = format!("{ENVIRONMENTS}/staging");
+    let reviewers = |count: i64| -> Vec<Value> {
+        (0..count)
+            .map(|i| json!({"type": "User", "id": fixture::ALICE_ID + i}))
+            .collect()
+    };
+
+    // When the branch policy sets both kinds alike, the timer passes 30 days, a reviewer is unknown, or seven are listed
+    let bodies = [
+        json!({"deployment_branch_policy": {"protected_branches": true,
+                                            "custom_branch_policies": true}}),
+        json!({"deployment_branch_policy": {"protected_branches": false,
+                                            "custom_branch_policies": false}}),
+        json!({"wait_timer": 43201}),
+        json!({"reviewers": [{"type": "User", "id": 999_999}]}),
+        json!({"reviewers": [{"type": "Team", "id": fixture::BOB_ID}]}),
+        json!({"reviewers": reviewers(7)}),
+    ];
+    for body in bodies {
+        let answer = client.call_json(Method::PUT, &staging, &body).await;
+
+        // Then GitHub answers 422
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    // And no environment was made
+    assert_eq!(client.get(&staging).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_seeded_deployment_has_its_statuses_and_sends_nothing() {
+    // Given a seed with a deployment by alice through the App, and its statuses
+    let server = start(vec![json!({"kind": "deployment", "id": 7001,
+        "repository": "acme/public", "ref": "feature", "creator": fixture::ALICE,
+        "app": fixture::APP_SLUG, "environment": "preview", "description": "Preview build",
+        "statuses": [{"state": "queued"},
+                     {"state": "success", "log_url": "https://ci.example/7001",
+                      "environment_url": "https://preview.example"}]})])
+    .await;
+    let client = app_client(&server);
+
+    // When it is read
+    let deployment = checked(&client.get(&format!("{DEPLOYMENTS}/7001")).await, 200);
+    let statuses = checked(
+        &client.get(&format!("{DEPLOYMENTS}/7001/statuses")).await,
+        200,
+    );
+    let environment = client.get(&format!("{ENVIRONMENTS}/preview")).await;
+    let sent = server.deliveries_in_queue_order().await;
+
+    // Then it has the seeded values, and the seed sent no webhook
+    assert_eq!(deployment["sha"], sha(&server, "feature"));
+    assert_eq!(deployment["creator"]["login"], fixture::ALICE);
+    assert_eq!(
+        deployment["performed_via_github_app"]["id"],
+        fixture::APP_ID
+    );
+    assert_eq!(deployment["description"], "Preview build");
+    assert_eq!(statuses[0]["log_url"], "https://ci.example/7001");
+    assert_eq!(statuses[0]["state"], "success");
+    assert_eq!(statuses[0]["environment_url"], "https://preview.example");
+    assert_eq!(statuses[1]["state"], "queued");
+    assert_eq!(environment.status, StatusCode::OK);
+    assert!(sent.is_empty());
+}
