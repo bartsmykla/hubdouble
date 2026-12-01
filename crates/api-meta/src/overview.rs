@@ -1,5 +1,5 @@
 use hubdouble_admin::{Registrar, SeedCtx};
-use hubdouble_model::ApiError;
+use hubdouble_model::{ApiError, FieldError};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::Table;
 use serde_json::{Map, Value, json};
@@ -45,8 +45,18 @@ pub(crate) fn register(r: &mut Registrar<'_>) {
     r.admin.kind("meta", seed);
 }
 
+fn refused(field: &str, code: &str, message: String) -> ApiError {
+    ApiError::unprocessable(message).with_error(FieldError {
+        resource: "Meta".to_owned(),
+        field: field.to_owned(),
+        code: code.to_owned(),
+        message: None,
+        value: None,
+    })
+}
+
 fn invalid(field: &str, expected: &str) -> ApiError {
-    ApiError::unprocessable(format!("{field} must be {expected}"))
+    refused(field, "invalid", format!("{field} must be {expected}"))
 }
 
 fn strings(field: &str, value: &Value) -> Result<(), ApiError> {
@@ -61,7 +71,11 @@ fn object<'a>(field: &str, value: &'a Value) -> Result<&'a Map<String, Value>, A
 }
 
 fn unknown(field: &str) -> ApiError {
-    ApiError::unprocessable(format!("{field} is not a field of the meta information"))
+    refused(
+        field,
+        "unprocessable",
+        format!("{field} is not a field of the meta information"),
+    )
 }
 
 fn check_domains(value: &Value) -> Result<(), ApiError> {

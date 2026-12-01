@@ -130,16 +130,8 @@ async fn the_unset_meta_information_has_the_keys_of_a_live_read_and_answers_a_co
     assert!(again.body.is_empty());
 }
 
-#[tokio::test]
-async fn the_meta_kind_takes_every_described_field_and_refuses_what_the_description_lacks() {
-    // Given a server and the admin API
-    let server = TestServer::builder()
-        .frame(hubdouble_api::register_all)
-        .fixture()
-        .start()
-        .await;
-    let client = GoGithub::new(&server);
-    let described = json!({
+fn every_described_field() -> Value {
+    json!({
         "verifiable_password_authentication": true,
         "ssh_key_fingerprints": {
             "SHA256_RSA": "a",
@@ -173,30 +165,87 @@ async fn the_meta_kind_takes_every_described_field_and_refuses_what_the_descript
             "actions_inbound": {"full_domains": ["g.test"], "wildcard_domains": ["*.h.test"]},
             "artifact_attestations": {"trust_domain": "i", "services": ["j.test"]},
         },
-    });
+    })
+}
+
+#[tokio::test]
+async fn the_meta_kind_takes_every_described_field_and_refuses_what_the_description_lacks() {
+    // Given a server and the admin API
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .start()
+        .await;
+    let client = GoGithub::new(&server);
+    let described = every_described_field();
 
     // When it sets every field of the described schema, and then sends each kind of bad change
     let set = server.admin(Method::POST, "meta", Some(&described)).await;
     let whole = ok(&client.get("meta").await, "every field");
     let mut refused = Vec::new();
-    for bad in [
-        json!({"hook": null}),
-        json!({"hooks": ["198.51.100.1/32"], "web": 1}),
-        json!({"git": null, "gits": []}),
-        json!({"hooks": [1]}),
-        json!({"verifiable_password_authentication": "yes"}),
-        json!({"ssh_key_fingerprints": {"SHA256_RSA": 1}}),
-        json!({"ssh_key_fingerprints": {"MD5_RSA": "a"}}),
-        json!({"ssh_key_fingerprints": []}),
-        json!({"domains": {"websites": []}}),
-        json!({"domains": {"website": "a.test"}}),
-        json!({"domains": {"actions_inbound": {"domains": []}}}),
-        json!({"domains": {"actions_inbound": {"full_domains": [1]}}}),
-        json!({"domains": {"artifact_attestations": {"trust_domain": 1}}}),
-        json!({"domains": {"artifact_attestations": {"service": []}}}),
+    for (bad, field, code) in [
+        (json!({"hook": null}), "hook", "unprocessable"),
+        (
+            json!({"hooks": ["198.51.100.1/32"], "web": 1}),
+            "web",
+            "invalid",
+        ),
+        (json!({"git": null, "gits": []}), "gits", "unprocessable"),
+        (json!({"hooks": [1]}), "hooks", "invalid"),
+        (
+            json!({"verifiable_password_authentication": "yes"}),
+            "verifiable_password_authentication",
+            "invalid",
+        ),
+        (
+            json!({"ssh_key_fingerprints": {"SHA256_RSA": 1}}),
+            "SHA256_RSA",
+            "invalid",
+        ),
+        (
+            json!({"ssh_key_fingerprints": {"MD5_RSA": "a"}}),
+            "MD5_RSA",
+            "unprocessable",
+        ),
+        (
+            json!({"ssh_key_fingerprints": []}),
+            "ssh_key_fingerprints",
+            "invalid",
+        ),
+        (
+            json!({"domains": {"websites": []}}),
+            "websites",
+            "unprocessable",
+        ),
+        (
+            json!({"domains": {"website": "a.test"}}),
+            "website",
+            "invalid",
+        ),
+        (
+            json!({"domains": {"actions_inbound": {"domains": []}}}),
+            "domains",
+            "unprocessable",
+        ),
+        (
+            json!({"domains": {"actions_inbound": {"full_domains": [1]}}}),
+            "full_domains",
+            "invalid",
+        ),
+        (
+            json!({"domains": {"artifact_attestations": {"trust_domain": 1}}}),
+            "trust_domain",
+            "invalid",
+        ),
+        (
+            json!({"domains": {"artifact_attestations": {"service": []}}}),
+            "service",
+            "unprocessable",
+        ),
     ] {
         let answer = server.admin(Method::POST, "meta", Some(&bad)).await;
-        refused.push((bad, answer.status));
+        let expected = json!([{"resource": "Meta", "field": field, "code": code}]);
+        refused.push((bad, answer, expected));
     }
     let after = ok(&client.get("meta").await, "after the refusals");
     let emptied = server
@@ -204,12 +253,14 @@ async fn the_meta_kind_takes_every_described_field_and_refuses_what_the_descript
         .await;
     let without_ranges = ok(&client.get("meta").await, "without ingress ranges");
 
-    // Then the read answers exactly what was set, each bad change is refused and changes nothing,
+    // Then the read answers exactly what was set, each bad change is refused with the field and
+    // the code of its error and changes nothing,
     // and `shared_ingress` without a range is omitted, as the description says
     assert_eq!(set.status, StatusCode::CREATED);
     assert_eq!(whole, described);
-    for (bad, status) in refused {
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    for (bad, answer, errors) in refused {
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert_eq!(answer.json()["errors"], errors, "{bad}");
     }
     assert_eq!(after, described);
     assert_eq!(emptied.status, StatusCode::CREATED);
