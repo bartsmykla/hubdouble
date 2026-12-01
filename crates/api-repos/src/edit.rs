@@ -339,12 +339,9 @@ fn change_visibility(
 }
 
 fn network_forks(tx: &TxMut<'_>, root: &Repo) -> Vec<i64> {
-    let repos = tx.table::<Repos>();
-    repos
-        .iter()
-        .filter(|r| r.id != root.id && repos.root(r.id) == root.id)
-        .map(|r| r.id)
-        .collect()
+    let mut forks = tx.table::<Repos>().network_below(root.id);
+    forks.retain(|&id| id != root.id);
+    forks
 }
 
 fn user_owned(tx: &TxMut<'_>, repo: &Repo) -> bool {
@@ -396,12 +393,7 @@ fn privatize_forks(tx: &mut TxMut<'_>, root: &Repo) -> Result<(), ApiError> {
             continue;
         };
         if user_owned(tx, &fork) && repo_role(tx, fork.owner_id, root).is_none() {
-            let children: Vec<Arc<Repo>> = tx
-                .table::<Repos>()
-                .iter()
-                .filter(|r| r.fork_of == Some(fork.id))
-                .cloned()
-                .collect();
+            let children: Vec<Arc<Repo>> = tx.table::<Repos>().forks(fork.id).cloned().collect();
             for child in children {
                 let mut adopted = Repo::clone(&child);
                 adopted.fork_of = fork.fork_of;
