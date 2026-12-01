@@ -321,7 +321,7 @@ fn operators_join_words(words: &[&str]) -> bool {
     let negation = |i: usize| words.get(i) == Some(&"NOT");
     words.iter().enumerate().all(|(i, w)| match *w {
         "AND" | "OR" => i > 0 && word(i - 1) && (word(i + 1) || negation(i + 1)),
-        "NOT" => word(i + 1) || negation(i + 1),
+        "NOT" => word(i + 1),
         _ => true,
     })
 }
@@ -1559,7 +1559,7 @@ impl<'q> Parser<'q> {
                     continue;
                 }
                 Piece::Not => {
-                    not = !not;
+                    not = true;
                     continue;
                 }
                 Piece::Clause(node, _) => node,
@@ -1593,7 +1593,7 @@ impl<'q> Parser<'q> {
                     self.parens(parens);
                     pieces.push(match op {
                         "NOT" => {
-                            not = !not;
+                            not = true;
                             Piece::Not
                         }
                         "OR" => Piece::Conj(Occur::Should),
@@ -1797,9 +1797,9 @@ impl<'q> Query<'q> {
     /// an operator, a run of words without one between them must stand in one field. A word
     /// that starts with a parenthesis is text, also when it holds a qualifier. A scope, order
     /// or ignored qualifier is no operand, and an empty group or empty quoted text is one
-    /// that drops out. The search finds nothing when an operator lacks a word on a side, or
-    /// when the first word that is no qualifier starts with an empty quoted text and another
-    /// such word follows, as REST `search/issues` does.
+    /// that drops out. The search finds nothing when an operator lacks a word on a side, also
+    /// for `NOT` before `NOT`, or when the first word that is no qualifier starts with an
+    /// empty quoted text and another such word follows, as REST `search/issues` does.
     pub(crate) fn parse(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         (parser.toks, parser.text) = toks(text);
@@ -1831,7 +1831,8 @@ impl<'q> Query<'q> {
     /// The query as REST `search/issues` reads it. A word that is a known qualifier, and does
     /// not start with a parenthesis, applies to the whole search wherever it stands, and `AND`,
     /// `OR` and `NOT` join only the words left. The search finds nothing when an operator lacks
-    /// a word on a side, when the first word left starts with an empty quoted text and another
+    /// a word on a side, also for `NOT` before `NOT`, when the first word left starts with an
+    /// empty quoted text and another
     /// word follows, or when an `is:` value is unknown. An unknown `draft:` or `archived:` value
     /// reads as `false`. The first negated `archived:` decides, else the first `archived:`, and
     /// either one replaces `is:archived`. The first `reason:` decides, also when its value is
@@ -2592,11 +2593,11 @@ mod tests {
         let grouped = Query::parse(&parens);
         let negated = Query::parse(&nots);
 
-        // Then the parse ends with the word and the label filter, and an even count of NOT
-        // keeps the word
+        // Then the parse ends with the word and the label filter, and NOT before NOT finds
+        // nothing, as live NOT NOT readme did
         assert_eq!(grouped.terms, ["x"]);
         assert_eq!(grouped.filters(), [(false, &Filter::Label(vec!["x"]))]);
-        assert_eq!(negated.terms, ["x"]);
+        assert!(negated.finds_nothing());
     }
 
     #[test]
@@ -2669,6 +2670,9 @@ mod tests {
             (&["OR", "must"], false),
             (&["must", "OR"], false),
             (&["must", "NOT"], false),
+            (&["must", "AND", "NOT", "readme"], true),
+            (&["NOT", "NOT", "readme"], false),
+            (&["readme", "NOT", "NOT", "created"], false),
         ];
 
         // Then only the searches that GitHub ran have their operators joined to words

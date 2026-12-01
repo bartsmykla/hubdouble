@@ -1029,15 +1029,22 @@ async fn rest_search_applies_qualifiers_to_the_whole_search_and_joins_only_words
         ("repo:acme/public+parser+AND+is:pr", &[]),
         ("repo:acme/public+is:pr+parser+OR", &[]),
         ("repo:acme/public+is:foo", &[]),
+        (
+            "repo:acme/public+parser+AND+NOT+crashes",
+            &["Fix the parser", "Write docs"],
+        ),
+        ("repo:acme/public+NOT+NOT+parser", &[]),
+        ("repo:acme/public+parser+NOT+NOT+crashes", &[]),
     ];
     for (query, expected) in cases {
         // When the query runs through REST
         let found = rest_json(&server, &format!("q={query}")).await;
 
         // Then a qualifier filters the whole search wherever it stands, unless a parenthesis
-        // starts its word, an operator without a word on each side finds nothing, an unknown
-        // is: value finds nothing and an unknown draft: value reads as false, as live searches
-        // of octocat/Hello-World gave
+        // starts its word, an operator without a word on each side finds nothing, also NOT
+        // before NOT, an unknown is: value finds nothing and an unknown draft: value reads as
+        // false, as live searches of octocat/Hello-World gave, where must AND NOT readme found
+        // 8 but NOT NOT readme and readme NOT NOT created found nothing
         assert_eq!(item_titles(&found), *expected, "{query}");
     }
 
