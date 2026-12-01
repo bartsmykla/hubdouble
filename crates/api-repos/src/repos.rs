@@ -384,9 +384,10 @@ fn list_public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             );
         }
     };
-    let repos: Vec<&Arc<Repo>> = tx
-        .table::<Repos>()
-        .since(since.saturating_add(1))
+    let repos: Vec<&Arc<Repo>> = since
+        .checked_add(1)
+        .into_iter()
+        .flat_map(|first| tx.table::<Repos>().since(first))
         .filter(|r| !r.is_private())
         .take(PUBLIC_PAGE)
         .collect();
@@ -474,8 +475,8 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let affiliations = query
         .get("affiliation")
         .unwrap_or("owner,collaborator,organization_member");
-    let since = time(ctx, "since")?;
     let before = time(ctx, "before")?;
+    let since = time(ctx, "since")?.filter(|_| before.is_none());
     let mut blocked: Vec<i64> = Vec::new();
     let mut repos: Vec<&Arc<Repo>> = tx
         .table::<Repos>()

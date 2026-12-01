@@ -341,6 +341,7 @@ async fn public_repositories_list_by_id_after_since() {
         .get(&format!("repositories?since={PUBLIC_REPO_ID}"))
         .await;
     let bad = client.get("repositories?since=abc").await;
+    let past_the_last = client.get("repositories?since=9223372036854775807").await;
 
     // Then only public repositories are listed, in ID order, and since must be an integer
     assert_eq!(all.status, StatusCode::OK);
@@ -361,6 +362,7 @@ async fn public_repositories_list_by_id_after_since() {
     );
     assert_eq!(names(&later, "full_name"), ["alice/notes"]);
     assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(past_the_last.json(), json!([]));
 }
 
 #[tokio::test]
@@ -484,6 +486,9 @@ async fn the_authenticated_users_repositories_filter_by_update_time() {
     let since_later_in_the_second = client
         .get("user/repos?since=2026-01-01T00:00:00.500Z")
         .await;
+    let before_wins = client
+        .get("user/repos?since=2099-01-01T00:00:00Z&before=2027-01-01T00:00:00Z")
+        .await;
     let unreadable = client.get("user/repos?since=not-a-time").await;
 
     // Then since keeps the repositories updated at or after it, and before those updated at or
@@ -494,6 +499,7 @@ async fn the_authenticated_users_repositories_filter_by_update_time() {
     assert_eq!(before_before.json(), json!([]));
     assert_eq!(names(&at_both, "full_name").len(), 3);
     assert_eq!(since_later_in_the_second.json(), json!([]));
+    assert_eq!(names(&before_wins, "full_name").len(), 3);
     assert_eq!(unreadable.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
