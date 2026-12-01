@@ -13,10 +13,18 @@ use crate::threads::{
 
 const LOGIN_LENGTH: usize = 39;
 
-pub(crate) fn mentions(text: &str) -> Vec<&str> {
+fn fence(line: &str) -> Option<(u8, usize, &str)> {
+    let indent = line.bytes().take_while(|b| *b == b' ').count();
+    let marks = line.get(indent..).filter(|_| indent <= 3)?;
+    let mark = marks.bytes().next().filter(|b| matches!(b, b'`' | b'~'))?;
+    let run = marks.bytes().take_while(|b| *b == mark).count();
+    let rest = marks.get(run..)?;
+    (run >= 3).then_some((mark, run, rest))
+}
+
+fn inline<'t>(text: &'t str, found: &mut Vec<&'t str>) {
     let bytes = text.as_bytes();
-    let mut found = Vec::new();
-    let mut fence = 0;
+    let mut span = 0;
     let mut at = 0;
     while let Some(&byte) = bytes.get(at) {
         if byte == b'`' {
@@ -26,21 +34,20 @@ pub(crate) fn mentions(text: &str) -> Vec<&str> {
                 .iter()
                 .take_while(|b| **b == b'`')
                 .count();
-            if fence == 0 {
-                fence = run;
-            } else if fence == run {
-                fence = 0;
+            if span == 0 {
+                span = run;
+            } else if span == run {
+                span = 0;
             }
             at += run;
             continue;
         }
         at += 1;
-        let code = fence != 0;
         let after_word = at >= 2
             && bytes
                 .get(at - 2)
                 .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'@' | b'/'));
-        if byte != b'@' || code || after_word {
+        if byte != b'@' || span != 0 || after_word {
             continue;
         }
         let length = bytes
@@ -59,6 +66,34 @@ pub(crate) fn mentions(text: &str) -> Vec<&str> {
             found.push(login);
         }
         at = end;
+    }
+}
+
+pub(crate) fn mentions(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut open: Option<(u8, usize)> = None;
+    let mut prose = 0;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        let Some((mark, run, rest)) = fence(line) else {
+            continue;
+        };
+        match open {
+            None if mark != b'`' || !rest.contains('`') => {
+                inline(text.get(prose..start).unwrap_or_default(), &mut found);
+                open = Some((mark, run));
+            }
+            Some((opened, least)) if opened == mark && run >= least && rest.trim().is_empty() => {
+                open = None;
+                prose = at;
+            }
+            _ => {}
+        }
+    }
+    if open.is_none() {
+        inline(text.get(prose..).unwrap_or_default(), &mut found);
     }
     found
 }
@@ -171,10 +206,10 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
     })
 }
 
-fn sees(tx: &Tx, user_id: i64, repo: &Repo) -> bool {
+fn sees(tx: &Tx, user_id: i64, repo: &Repo, at: Timestamp) -> bool {
     tx.table::<Accounts>()
         .get(user_id)
-        .is_some_and(|a| a.kind == AccountKind::User)
+        .is_some_and(|a| a.kind == AccountKind::User && a.created_at <= at)
         && (!repo.is_private() || repo_role(tx, user_id, repo).is_some())
 }
 
@@ -231,10 +266,7 @@ fn thread(tx: &mut TxMut<'_>, user_id: i64, issue: &Issue, title: &str) -> Threa
         .by_key(&subject_key(user_id, issue.id))
         .cloned();
     if let Some(held) = held {
-        return Thread {
-            subject,
-            ..Thread::clone(&held)
-        };
+        return Thread::clone(&held);
     }
     Thread {
         id: tx.next_id(),
@@ -258,7 +290,7 @@ fn take(tx: &mut TxMut<'_>, index: &mut Followers, event: &ActivityEvent) -> Res
     let at = event.created_at;
     let known = followers(tx, index, issue);
     for (user_id, reason, how) in activity.causes.iter().copied() {
-        if !sees(tx, user_id, &repo) {
+        if !sees(tx, user_id, &repo, at) {
             continue;
         }
         let mut thread = thread(tx, user_id, issue, &activity.title);
@@ -284,7 +316,7 @@ fn take(tx: &mut TxMut<'_>, index: &mut Followers, event: &ActivityEvent) -> Res
         if user_id == event.actor_id
             || left_out
             || ignores_repo == Some(true)
-            || !sees(tx, user_id, &repo)
+            || !sees(tx, user_id, &repo, at)
         {
             continue;
         }
@@ -296,6 +328,9 @@ fn take(tx: &mut TxMut<'_>, index: &mut Followers, event: &ActivityEvent) -> Res
             None => continue,
         };
         let before = thread.notice;
+        if let Subject::Issue { title, .. } = &mut thread.subject {
+            title.clone_from(&activity.title);
+        }
         thread.notice = Some(Notice {
             reason,
             updated_at: at,
@@ -339,8 +374,19 @@ mod tests {
             ("(@alice)", vec!["alice"]),
             ("mail alice@example.com", vec![]),
             ("ask @acme/reviewers", vec![]),
-            ("run `@alice` or ```\n@bob\n``` then @carol", vec!["carol"]),
+            (
+                "run `@alice` or\n```\n@bob\n```\nthen @carol",
+                vec!["carol"],
+            ),
             ("``@alice`` and `` a ` @bob `` then @carol", vec!["carol"]),
+            ("~~~\n@alice\n~~~\n@bob", vec!["bob"]),
+            (
+                "@alice\n```rust\n@bob\n````\n@carol",
+                vec!["alice", "carol"],
+            ),
+            ("```\n@alice\n~~~\n@bob\n```\n@carol", vec!["carol"]),
+            ("```\n@alice", vec![]),
+            ("```@alice``` and @bob", vec!["bob"]),
             ("@alice- and @", vec!["alice"]),
             ("@@alice", vec![]),
             ("", vec![]),

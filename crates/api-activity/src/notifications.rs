@@ -11,6 +11,7 @@ use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use crate::SIGNED_IN;
 use crate::access::{
     WATCH_SCOPES, absent, classic_scope, naming_scopes, scoped, sees, signed_in, visible_repo,
 };
@@ -92,13 +93,13 @@ pub(crate) fn register(rest: &mut Registry) {
     );
     rest.handle_writing(
         "activity/list-repo-notifications-for-authenticated-user",
-        INBOX,
+        SIGNED_IN,
         list_in_repo,
     );
     rest.handle("activity/mark-notifications-as-read", INBOX, mark);
     rest.handle(
         "activity/mark-repo-notifications-as-read",
-        INBOX,
+        SIGNED_IN,
         mark_in_repo,
     );
     rest.handle_writing("activity/get-thread", INBOX, get);

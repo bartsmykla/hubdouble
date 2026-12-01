@@ -418,7 +418,8 @@ async fn a_thread_is_read_then_unread_again_and_done() {
         .await;
     assert_eq!(unread.status.as_u16(), 205, "{:?}", unread.body);
     assert_eq!(list(&bob, "notifications?is_done=true").await, NOTHING);
-    assert_eq!(status(&bob, Method::PATCH, &path).await, 205);
+    let kept = list(&bob, "notifications?all=true&is_done=true").await;
+    assert_eq!(kept[0]["unread"], false);
 
     // When alice comments once more
     comment(&alice, "acme/public", number, "Ping").await;
@@ -975,6 +976,19 @@ async fn notifications_need_a_user_token_with_the_notifications_or_repo_scope() 
         let anonymous = GoGithub::new(&server).get(path).await;
         assert_eq!(anonymous.status.as_u16(), 401, "{path}");
     }
+
+    // And a private repository is not found by a token without a scope, as an absent one
+    let scopeless = as_user(&server, ALICE_SCOPELESS_TOKEN);
+    for repository in ["acme/private", "acme/absent"] {
+        let path = format!("repos/{repository}/notifications");
+        for method in [Method::GET, Method::PUT] {
+            assert_eq!(
+                status(&scopeless, method.clone(), &path).await,
+                404,
+                "{method} {path}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1111,4 +1125,30 @@ async fn a_mention_is_read_from_the_issue_as_it_was_opened() {
         titles(&list(&carol, "notifications").await),
         ["Fix the build"]
     );
+}
+
+#[tokio::test]
+async fn an_own_close_keeps_the_title_of_the_notification_before_it() {
+    // Given alice's notification for bob's comment on her issue
+    let server = start().await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    let number = open_issue(&alice, "acme/public", "Old", "").await;
+    comment(&bob, "acme/public", number, "Same here").await;
+    assert_eq!(titles(&list(&alice, "notifications").await), ["Old"]);
+
+    // When alice renames the issue and closes it
+    ok(
+        &alice
+            .call_json(
+                Method::PATCH,
+                &format!("repos/acme/public/issues/{number}"),
+                &json!({"title": "New", "state": "closed"}),
+            )
+            .await,
+        "rename and close",
+    );
+
+    // Then her notification keeps the title of the event that notified her
+    assert_eq!(titles(&list(&alice, "notifications").await), ["Old"]);
 }
