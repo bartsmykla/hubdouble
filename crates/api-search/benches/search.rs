@@ -393,6 +393,12 @@ fn comment_search(c: &mut Criterion, text_match: &HeaderMap) {
             Ok(())
         })
         .unwrap_or_else(|e| panic!("seed the benchmark comments: {e:?}"));
+    graphql_search(
+        c,
+        "search a title word of 1 item with 1000 Markdown comments",
+        "repo:acme/repo item",
+        &world,
+    );
     rest_search(
         c,
         "GET /search/issues a word in the last of 1000 Markdown comments with text matches",

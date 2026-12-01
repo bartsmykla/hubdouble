@@ -815,25 +815,28 @@ fn pull_commits(
         )
 }
 
-fn sources<'t>(tx: &'t Tx, i: &'t Issue, scope: QueryScope) -> Vec<(&'t str, bool)> {
-    let mut out = Vec::new();
-    if scope.title {
-        out.push((i.title.as_str(), false));
-    }
-    if scope.body {
-        out.push((i.body.as_deref().unwrap_or_default(), true));
-    }
-    if scope.comments {
-        out.extend(
-            tx.table::<IssueComments>()
-                .children(i.id)
-                .map(|c| (c.body.as_str(), true)),
-        );
-        out.extend(review_comments(tx, i).map(|(_, body)| (body, true)));
-        out.extend(review_bodies(tx, i).map(|body| (body, true)));
-    }
-    out
+fn sources<'t>(tx: &'t Tx, i: &'t Issue, scope: QueryScope) -> Sources<'t> {
+    let title = scope.title.then_some((i.title.as_str(), false));
+    let body = scope
+        .body
+        .then(|| (i.body.as_deref().unwrap_or_default(), true));
+    let comments = scope.comments.then(|| {
+        tx.table::<IssueComments>()
+            .children(i.id)
+            .map(|c| c.body.as_str())
+            .chain(review_comments(tx, i).map(|(_, body)| body))
+            .chain(review_bodies(tx, i))
+            .map(|body| (body, true))
+    });
+    Box::new(
+        title
+            .into_iter()
+            .chain(body)
+            .chain(comments.into_iter().flatten()),
+    )
 }
+
+type Sources<'t> = Box<dyn Iterator<Item = (&'t str, bool)> + 't>;
 
 fn analyzed(text: &str) -> Vec<(String, String)> {
     words(text)
@@ -852,7 +855,7 @@ struct Text<'a> {
     issue: &'a Issue,
     phrases: &'a Phrases,
     histories: &'a RefCell<Histories>,
-    unread: Option<std::vec::IntoIter<(&'a str, bool)>>,
+    unread: Option<Sources<'a>>,
     commits: Option<Vec<String>>,
     found: Vec<bool>,
     places: Vec<Vec<usize>>,
@@ -870,9 +873,7 @@ impl Text<'_> {
         if self.found.is_empty() {
             self.found = vec![false; phrases.list.len()];
         }
-        let unread = self
-            .unread
-            .get_or_insert_with(|| sources(tx, i, scope).into_iter());
+        let unread = self.unread.get_or_insert_with(|| sources(tx, i, scope));
         for (text, markdown) in unread.by_ref() {
             let field = if markdown {
                 analyzed(&plain_text(text).text)
