@@ -130,6 +130,10 @@ fn license_file_names_score_as_licensee_scores_them() {
     let expected = [
         ("LICENSE", 100),
         ("LICENCE.md", 95),
+        ("LICENSE.TXT", 80),
+        ("COPYING.TXT", 75),
+        ("OFL.MD", 45),
+        ("COPYRIGHT.TXT", 25),
         ("UNLICENSE", 100),
         ("COPYING", 90),
         ("copying.txt", 85),
@@ -165,7 +169,8 @@ fn license_file_names_score_as_licensee_scores_them() {
         .map(|(name, _)| (*name, file_score(name)))
         .collect();
 
-    // Then each has licensee's score, so that `COPYRIGHT` ranks below `LICENSE-APACHE`, the
-    // file that live GitHub serves for rust-lang/rust, which has both
+    // Then each has licensee's score, where a preferred extension counts only in lower case,
+    // so that `COPYRIGHT` ranks below `LICENSE-APACHE`, the file that live GitHub serves for
+    // rust-lang/rust, which has both
     assert_eq!(scores, expected);
 }
