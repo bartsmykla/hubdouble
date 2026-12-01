@@ -72,7 +72,9 @@ fn number(run: &str) -> Option<&str> {
 }
 
 /// Orders tag names as versions: runs of digits compare as numbers, the rest as text, so
-/// `v1.9.0` comes before `v1.10.0`. Names that differ only in leading zeros order as text.
+/// `v1.9.0` comes before `v1.10.0`. A name with a suffix that starts with `-` comes before the
+/// name without it, so `v1.10.0-rc1` comes before `v1.10.0`, which comes before `v1.10.0.1`.
+/// Names that differ only in leading zeros order as text.
 #[must_use]
 pub fn version_order(a: &str, b: &str) -> Ordering {
     let mut left = runs(a);
@@ -80,6 +82,8 @@ pub fn version_order(a: &str, b: &str) -> Ordering {
     loop {
         let order = match (left.next(), right.next()) {
             (None, None) => return a.cmp(b),
+            (None, Some(rest)) if rest.starts_with('-') => Ordering::Greater,
+            (Some(rest), None) if rest.starts_with('-') => Ordering::Less,
             (None, Some(_)) => Ordering::Less,
             (Some(_), None) => Ordering::Greater,
             (Some(x), Some(y)) => match (number(x), number(y)) {
