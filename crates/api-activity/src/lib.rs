@@ -14,6 +14,13 @@ const REPO_METADATA: Requirement = Requirement {
     scopes: &[],
 };
 
+const SIGNED_IN: Requirement = Requirement {
+    scope: Scope::User,
+    any_of: &[],
+    all_of: &[],
+    scopes: &[],
+};
+
 const ORG_EVENTS: Requirement = Requirement {
     scope: Scope::Org,
     any_of: &[Grant::read("organization_events")],

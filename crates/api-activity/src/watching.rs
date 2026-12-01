@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use hubdouble_model::{Access, ApiError, Grant, Repo, Requirement, Scope, Timestamp};
+use hubdouble_model::{Access, ApiError, Repo, Requirement, Timestamp};
 use hubdouble_render::{Repository, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Repos};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+use crate::SIGNED_IN;
 use crate::access::{
     AppGrant, WATCH_SCOPES, absent, app_grant, classic_scope, collaborators_only, repository,
     scoped, sees, signed_in, visible_repo,
@@ -18,25 +19,10 @@ const SUBSCRIPTION_DOCS: &str =
     "https://docs.github.com/rest/activity/watching#get-a-repository-subscription";
 const WATCHED_BY_USER_DOCS: &str =
     "https://docs.github.com/rest/activity/watching#list-repositories-watched-by-a-user";
-const WATCHING: &str = "watching";
 const WATCHING_GRANT: AppGrant = AppGrant {
-    permission: WATCHING,
+    permission: "watching",
     access: Access::Read,
     accepted: "watching=read",
-};
-
-const SIGNED_IN: Requirement = Requirement {
-    scope: Scope::User,
-    any_of: &[],
-    all_of: &[],
-    scopes: &[],
-};
-
-const WATCHING_READ: Requirement = Requirement {
-    scope: Scope::User,
-    any_of: &[],
-    all_of: &[Grant::read(WATCHING)],
-    scopes: &[],
 };
 
 pub(crate) fn register(rest: &mut Registry) {
@@ -50,7 +36,7 @@ pub(crate) fn register(rest: &mut Registry) {
     rest.handle("activity/delete-repo-subscription", SIGNED_IN, delete);
     rest.handle(
         "activity/list-watched-repos-for-authenticated-user",
-        WATCHING_READ,
+        SIGNED_IN,
         watched_by_me,
     );
     rest.handle(
@@ -181,7 +167,7 @@ pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 pub(crate) fn watched_by_me(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = signed_in(ctx)?.id;
-    app_grant(ctx, &WATCHING_GRANT)?;
+    let private = app_grant(ctx, &WATCHING_GRANT).is_ok();
     let tx = ctx.tx();
     let actor = ctx.actor();
     let repos = tx.table::<Repos>();
@@ -190,7 +176,7 @@ pub(crate) fn watched_by_me(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .children(user)
         .filter(|s| !s.ignored)
         .filter_map(|s| repos.get(s.repo_id))
-        .filter(|r| sees(tx, actor, r))
+        .filter(|r| (private || !r.is_private()) && sees(tx, actor, r))
         .collect();
     let urls = ctx.urls();
     ctx.page(&watched, |r| repository(tx, urls, actor, r))

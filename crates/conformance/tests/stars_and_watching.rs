@@ -737,14 +737,11 @@ async fn starring_needs_the_starring_permission_or_a_repository_scope() {
     let scopeless = as_user(&server, ALICE_SCOPELESS_TOKEN);
     let starred = "user/starred/acme/public";
 
-    // When the token without the permission reads and writes stars and lists watched
-    // repositories
+    // When the token without the permission checks, adds and removes a star
     for (method, path, accepted) in [
-        (Method::GET, "user/starred", "starring=read"),
         (Method::GET, starred, "metadata=read,starring=read"),
         (Method::PUT, starred, "metadata=read,starring=write"),
         (Method::DELETE, starred, "metadata=read,starring=write"),
-        (Method::GET, "user/subscriptions", "watching=read"),
     ] {
         let answer = without.call(method.clone(), path).await;
 
@@ -788,6 +785,53 @@ async fn starring_needs_the_starring_permission_or_a_repository_scope() {
             .await;
         assert_eq!(hidden.status.as_u16(), 404, "{method}");
     }
+}
+
+#[tokio::test]
+async fn the_own_lists_show_private_repositories_only_with_the_user_permission() {
+    // Given alice starred and watches the public and the private repository
+    let server = start().await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    for repo in ["acme/public", "acme/private"] {
+        assert_eq!(
+            status(&alice, Method::PUT, &format!("user/starred/{repo}")).await,
+            204
+        );
+        ok(
+            &alice
+                .call_json(
+                    Method::PUT,
+                    &format!("repos/{repo}/subscription"),
+                    &json!({"subscribed": true}),
+                )
+                .await,
+            "subscribe",
+        );
+        server.clock.advance(60);
+    }
+
+    // When she lists them with user tokens of two Apps that cover both repositories: one
+    // without user permissions, and one with starring but without watching
+    let plain = as_user(&server, ALICE_PLAIN_APP_TOKEN);
+    let starring = as_user(&server, ALICE_STAR_APP_TOKEN);
+    let plain_starred = list(&plain, "user/starred").await;
+    let plain_watched = list(&plain, "user/subscriptions").await;
+    let starring_starred = list(&starring, "user/starred").await;
+    let starring_watched = list(&starring, "user/subscriptions").await;
+
+    // Then a list without its permission holds only the public repository, as GitHub serves
+    // these lists "if only public resources are requested"
+    assert_eq!(full_names(&plain_starred), ["acme/public"]);
+    assert_eq!(full_names(&plain_watched), ["acme/public"]);
+    assert_eq!(
+        full_names(&starring_starred),
+        ["acme/private", "acme/public"]
+    );
+    assert_eq!(full_names(&starring_watched), ["acme/public"]);
+
+    // And her personal token lists both
+    let watched = list(&alice, "user/subscriptions").await;
+    assert_eq!(full_names(&watched), ["acme/public", "acme/private"]);
 }
 
 #[tokio::test]

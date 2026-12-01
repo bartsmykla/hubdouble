@@ -10,12 +10,12 @@ use serde_json::{Map, Value, json};
 
 use hubdouble_auth::Actor;
 
-use crate::REPO_METADATA;
 use crate::access::{
     AppGrant, STAR_SCOPES, absent, app_grant, classic_scope, collaborators_only, repository,
     scoped, sees, signed_in, stargazers, visible_repo,
 };
 use crate::tables::{Star, Stars, pair};
+use crate::{REPO_METADATA, SIGNED_IN};
 
 const STARRING: &str = "starring";
 const LIST_GRANT: AppGrant = AppGrant {
@@ -77,7 +77,7 @@ pub(crate) fn register(rest: &mut Registry) {
     );
     rest.handle(
         "activity/list-repos-starred-by-authenticated-user",
-        STARRING_READ,
+        SIGNED_IN,
         starred_by_me,
     );
     rest.handle(
@@ -105,8 +105,8 @@ pub(crate) fn register(rest: &mut Registry) {
 fn is_star_media(range: &str) -> bool {
     range
         .strip_prefix("application/vnd.github.")
-        .map(|tail| tail.strip_suffix("+json").unwrap_or(tail))
-        .and_then(|tail| tail.rsplit('.').next())
+        .and_then(|tail| tail.split('+').next())
+        .and_then(|name| name.rsplit('.').next())
         == Some("star")
 }
 
@@ -277,8 +277,8 @@ fn starred(ctx: &Ctx<'_>, user_id: i64, private: bool) -> Result<Reply, ApiError
 
 pub(crate) fn starred_by_me(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = signed_in(ctx)?.id;
-    app_grant(ctx, &LIST_GRANT)?;
-    starred(ctx, user, true)
+    let private = app_grant(ctx, &LIST_GRANT).is_ok();
+    starred(ctx, user, private)
 }
 
 pub(crate) fn starred_by_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -403,6 +403,8 @@ mod tests {
             ("application/vnd.github.foo.star+json", true),
             ("application/vnd.github.star", true),
             ("application/vnd.github.v3.star", true),
+            ("application/vnd.github.star+xml", true),
+            ("application/vnd.github.foo+bar.star+json", false),
             ("application/vnd.github.STAR+json", false),
             ("application/vnd.github+json", false),
             ("application/vnd.github.v3+json", false),
