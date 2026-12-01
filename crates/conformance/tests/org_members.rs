@@ -1286,6 +1286,11 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
             "fork_of": "carol/mirror",
         }))
         .entry(json!({
+            "kind": "repository", "owner": "carol", "name": "lent", "visibility": "private",
+            "fork_of": "acme/private",
+            "collaborators": [{"login": "bob", "permission": "read"}],
+        }))
+        .entry(json!({
             "kind": "repository", "owner": "acme-sso", "name": "mirror", "visibility": "private",
             "fork_of": "acme/private",
         }))
@@ -1299,6 +1304,7 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
     let bob = as_user(&server, fixture::BOB_TOKEN);
     let carol = as_user(&server, fixture::CAROL_TOKEN);
     expect(bob.get("repos/bob/copy").await, 200);
+    expect(bob.get("repos/carol/lent").await, 200);
 
     // When alice removes bob
     expect(
@@ -1321,6 +1327,10 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
     // another organization, which that organization controls
     expect(bob.get("repos/bob/side").await, 404);
     expect(carol.get("repos/carol/mirror").await, 200);
+
+    // And bob loses his grant on another user's private fork of the organization's repository
+    expect(bob.get("repos/carol/lent").await, 404);
+    expect(carol.get("repos/carol/lent").await, 200);
     expect(bob.get("repos/bob/work").await, 200);
 }
 
