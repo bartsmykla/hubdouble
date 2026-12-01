@@ -951,24 +951,26 @@ async fn an_sso_org_refuses_a_token_without_sso_for_it() {
     let own = "user/memberships/orgs/acme-sso";
     let active = json!({"state": "active"});
 
-    // When each writes their own membership, and the owner reads the organization
+    // When each writes their own membership, and a member reads the members or the organization
     let refused = [
         bob.call(Method::PUT, public).await,
         bob.call(Method::DELETE, public).await,
         carol.call_json(Method::PATCH, own, &active).await,
         carol.get(own).await,
         bob.get("orgs/acme-sso/members").await,
+        owner.get("orgs/acme-sso").await,
     ];
     let listed = bob.get("user/memberships/orgs").await;
-    let organization = expect(owner.get("orgs/acme-sso").await, 200).json();
     let outsider = as_user(&server, GIST_TOKEN);
     assert_eq!(
         logins(&carol.get("orgs/acme-sso/members").await),
         logins(&outsider.get("orgs/acme-sso/public_members").await)
     );
+    let public_view = expect(carol.get("orgs/acme-sso").await, 200).json();
+    assert!(public_view.get("billing_email").is_none(), "{public_view}");
 
-    // Then each write is refused with the SSO link, the list leaves the org out and names it,
-    // and the owner sees only the public part
+    // Then each is refused with the SSO link, a user outside the organization reads its public
+    // part, and the membership list leaves the org out and names it
     for answer in refused {
         assert_eq!(answer.status, StatusCode::FORBIDDEN, "{:?}", answer.body);
         assert!(
@@ -984,10 +986,6 @@ async fn an_sso_org_refuses_a_token_without_sso_for_it() {
     assert_eq!(
         listed.header("x-github-sso"),
         format!("partial-results; organizations={}", fixture::SSO_ORG_ID)
-    );
-    assert!(
-        organization.get("billing_email").is_none(),
-        "{organization}"
     );
 
     // When each records SSO for the org
