@@ -1,5 +1,5 @@
-use hubdouble_model::{Account, ApiError, Membership, MembershipState, OrgRole, Timestamp};
-use hubdouble_store::{Memberships, Repos, Teams, Tx, TxMut};
+use hubdouble_model::{Account, ApiError, Membership, MembershipState, OrgRole, Repo, Timestamp};
+use hubdouble_store::{Deleted, Memberships, Repos, Teams, Tx, TxMut};
 
 use crate::{PublicMemberships, admin_teams, events};
 
@@ -10,6 +10,15 @@ pub fn last_owner(tx: &Tx, membership: &Membership) -> bool {
             .table::<Memberships>()
             .children(membership.org_id)
             .any(|m| m.id != membership.id && owns(m))
+}
+
+fn forked_from(tx: &Tx, fork: &Repo, owner_id: i64) -> bool {
+    let repos = tx.table::<Repos>();
+    std::iter::successors(fork.fork_of.and_then(|id| repos.get(id)), |parent| {
+        parent.fork_of.and_then(|id| repos.get(id))
+    })
+    .take(repos.len())
+    .any(|parent| parent.owner_id == owner_id)
 }
 
 pub fn put(
@@ -91,6 +100,17 @@ pub fn remove(
             updated.updated_at = now;
             tx.table_mut::<Repos>().replace(updated)?;
             events::collaborator(tx, source, repo.id, user, old, None);
+        }
+        let forks: Vec<_> = tx
+            .table::<Repos>()
+            .children(user.id)
+            .filter(|fork| fork.is_private() && forked_from(tx, fork, org.id))
+            .cloned()
+            .collect();
+        for fork in forks {
+            if tx.table::<Repos>().get(fork.id).is_some() {
+                tx.delete(&Deleted::Repo(fork))?;
+            }
         }
     }
     Ok(())
