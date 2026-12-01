@@ -21,7 +21,7 @@ use hubdouble_auth::{Actor, Target};
 use hubdouble_git::ReadJobs;
 use hubdouble_model::{Account, AccountKind, ApiError, FieldError, Repo, Scope, Timestamp};
 use hubdouble_render::Urls;
-use hubdouble_rest::{Access, Ctx, Entry, Params, Parts, Query, Reply};
+use hubdouble_rest::{Access, Ctx, Entry, GithubMedia, Params, Parts, Query, Reply};
 use hubdouble_store::{Accounts, RepoRedirects, Repos, Tx};
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
@@ -1428,7 +1428,7 @@ struct Range<'a> {
 
 #[derive(PartialEq)]
 enum Kind<'a> {
-    Vendor(&'a str),
+    Vendor(GithubMedia<'a>),
     Json,
     Any,
     Unsupported,
@@ -1436,14 +1436,9 @@ enum Kind<'a> {
 
 impl<'a> Range<'a> {
     fn kind(self) -> Kind<'a> {
-        const VENDOR: &str = "application/vnd.github";
         let media = self.media;
-        if let Some(rest) = media
-            .get(..VENDOR.len())
-            .filter(|p| p.eq_ignore_ascii_case(VENDOR))
-            .and_then(|_| media.get(VENDOR.len()..))
-        {
-            Kind::Vendor(rest)
+        if let Some(github) = GithubMedia::parse(media) {
+            Kind::Vendor(github)
         } else if ["application/json", "text/*", "application/*"]
             .iter()
             .any(|m| media.eq_ignore_ascii_case(m))
@@ -1508,11 +1503,11 @@ pub(crate) fn media_type(accept: Option<&str>, default: &str) -> String {
         return format!("github.{default}; format=json");
     };
     let vendor = ranges(accept).find_map(|r| match r.kind() {
-        Kind::Vendor(rest) => Some(rest),
+        Kind::Vendor(github) => Some(github),
         _ => None,
     });
     let media = match vendor {
-        Some(range) => vendor_media(range, default),
+        Some(github) => vendor_media(github, default),
         None if ranges(accept).any(|r| r.kind() == Kind::Json) => format!("github.{default}"),
         None if ranges(accept).any(|r| r.kind() == Kind::Any) => {
             if ranges(accept).nth(1).is_some() {
@@ -1530,23 +1525,12 @@ pub(crate) fn media_type(accept: Option<&str>, default: &str) -> String {
     }
 }
 
-fn vendor_media(range: &str, default: &str) -> String {
-    let (names, format) = match range.split_once('+') {
-        Some((n, f)) => (n, Some(f)),
-        None => (range, None),
-    };
-    let mut names = names.split('.').filter(|s| !s.is_empty()).peekable();
-    let version = names
-        .next_if(|n| {
-            n.strip_prefix('v')
-                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .unwrap_or(default);
-    let mut out = format!("github.{version}");
-    if let Some(p) = names.next() {
+fn vendor_media(github: GithubMedia<'_>, default: &str) -> String {
+    let mut out = format!("github.{}", github.version.unwrap_or(default));
+    if let Some(p) = github.param {
         let _ = write!(out, "; param={p}");
     }
-    if let Some(f) = format {
+    if let Some(f) = github.format {
         let _ = write!(out, "; format={f}");
     }
     out

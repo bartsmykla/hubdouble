@@ -210,6 +210,52 @@ async fn an_accept_header_without_json_answers_github_415() {
 }
 
 #[tokio::test]
+async fn a_github_media_type_needs_vnd_in_lower_case_but_takes_application_and_github_in_any_case()
+{
+    // Given an anonymous caller
+    let server = whole_server(&[]).await;
+    let anonymous = GoGithub::new(&server);
+    for refused in [
+        "APPLICATION/VND.GITHUB+JSON",
+        "application/VND.github+json",
+        "application/Vnd.github+json",
+        "application/VND.GITHUB.v3+json",
+    ] {
+        // When it reads a repository with vnd. in another case
+        let answer = anonymous
+            .call_headers(Method::GET, REPO, accepting(refused))
+            .await;
+
+        // Then GitHub refuses the header, as it did on 2026-12-01
+        unsupported(&answer, refused);
+    }
+    for (accept, media) in [
+        ("application/vnd.GITHUB.v3+json", "github.v3; format=json"),
+        ("APPLICATION/vnd.github+json", "github.v3; format=json"),
+        ("Application/vnd.github+json", "github.v3; format=json"),
+        (
+            "application/vnd.GitHub.text-match+json",
+            "github.v3; param=text-match; format=json",
+        ),
+        ("application/vnd.githubx+json", "github.v3; format=json"),
+        (
+            "application/vnd.github.V3+json",
+            "github.v3; param=V3; format=json",
+        ),
+        ("application/vnd.github+JSON", "github.v3; format=JSON"),
+    ] {
+        // When it reads with application or github in another case, or more after github
+        let answer = anonymous
+            .call_headers(Method::GET, REPO, accepting(accept))
+            .await;
+
+        // Then GitHub serves it with the media type it read, as it did on 2026-12-01
+        assert_eq!(answer.status, StatusCode::OK, "{accept}");
+        assert_eq!(answer.header("x-github-media-type"), media, "{accept}");
+    }
+}
+
+#[tokio::test]
 async fn anonymous_graphql_answers_github_rate_limit_403() {
     // Given an anonymous caller of the GraphQL endpoint
     let server = whole_server(&[]).await;

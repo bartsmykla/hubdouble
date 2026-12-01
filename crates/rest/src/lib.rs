@@ -1,10 +1,12 @@
 mod ctx;
+mod media;
 mod params;
 mod registry;
 mod reply;
 mod selected;
 
 pub use ctx::{Access, Ctx, Page, PageLimit, Parts};
+pub use media::GithubMedia;
 pub use params::{Params, Query};
 pub use registry::{Entry, OperationInfo, Registry, Route};
 pub use reply::{JSON, Reply};

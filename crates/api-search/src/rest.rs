@@ -6,7 +6,7 @@ use hubdouble_api_issues::issue_view;
 use hubdouble_auth::Actor;
 use hubdouble_model::{ApiError, FieldError, Issue, TokenKind};
 use hubdouble_render::Urls;
-use hubdouble_rest::{Ctx, Page, Reply};
+use hubdouble_rest::{Ctx, GithubMedia, Page, Reply};
 use hubdouble_store::{Accounts, IssueComments, Repos, Tx};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -226,23 +226,10 @@ fn fallback(text: &str, q: &Query<'_>, reaches_a_repo: bool) -> Vec<&'static str
 }
 
 fn wants_text_matches(accept: &str) -> bool {
-    const VENDOR: &str = "application/vnd.github";
-    let vendor = accept.split(',').find_map(|range| {
-        let media = range.split(';').next().unwrap_or_default().trim();
-        media
-            .get(..VENDOR.len())
-            .filter(|prefix| prefix.eq_ignore_ascii_case(VENDOR))
-            .and_then(|_| media.get(VENDOR.len()..))
-    });
-    vendor.is_some_and(|rest| {
-        let names = rest.split('+').next().unwrap_or_default();
-        let mut names = names.split('.').filter(|name| !name.is_empty()).peekable();
-        names.next_if(|name| {
-            name.strip_prefix('v')
-                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-        });
-        names.next() == Some("text-match")
-    })
+    accept
+        .split(',')
+        .find_map(|range| GithubMedia::parse(range.split(';').next().unwrap_or_default().trim()))
+        .is_some_and(|github| github.param == Some("text-match"))
 }
 
 fn item(

@@ -666,11 +666,18 @@ fn needs_sign_in(method: &str, op: &Operation) -> bool {
 }
 
 fn unsupported_accept(id: &str, asked: &str) -> bool {
+    let github = |range: &str| {
+        range.split_once('/').is_some_and(|(kind, subtype)| {
+            kind.eq_ignore_ascii_case("application")
+                && subtype
+                    .strip_prefix("vnd.")
+                    .and_then(|vendor| vendor.get(..6))
+                    .is_some_and(|vendor| vendor.eq_ignore_ascii_case("github"))
+        })
+    };
     let served = |range: &str| {
         let is = |media: &str| range.eq_ignore_ascii_case(media);
-        range
-            .get(..22)
-            .is_some_and(|p| p.eq_ignore_ascii_case("application/vnd.github"))
+        github(range)
             || ["application/json", "text/*", "application/*", "*/*"]
                 .into_iter()
                 .any(is)
