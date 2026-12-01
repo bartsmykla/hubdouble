@@ -147,18 +147,27 @@ pub(crate) fn adopt(tx: &mut TxMut<'_>, account: &Account) -> Result<(), ApiErro
     if holds_addresses(tx, account.id) {
         return Ok(());
     }
+    let before = users::profile_email(tx, account);
     let row = implied(tx, account);
     let shown = row.as_ref().filter(|r| r.verified).map(|r| r.email.clone());
     if let Some(row) = row {
         let id = tx.next_id();
         tx.table_mut::<Emails>().insert(Address { id, ..row })?;
     }
+    let changes_profile = before != shown;
     let profile = Profile {
         holds_addresses: true,
         email: shown,
         ..users::profile(tx, account.id)
     };
     tx.table_mut::<Profiles>().replace(profile)?;
+    if changes_profile {
+        let now = tx.now();
+        tx.table_mut::<Accounts>().replace(Account {
+            updated_at: now,
+            ..account.clone()
+        })?;
+    }
     Ok(())
 }
 

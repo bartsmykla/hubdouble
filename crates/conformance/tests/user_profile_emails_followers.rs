@@ -1496,3 +1496,44 @@ async fn deleting_a_user_drops_their_follows_and_frees_their_email_addresses() {
     assert_eq!(profile["following"], 0);
     assert_eq!(profile["hireable"], Value::Null);
 }
+
+#[tokio::test]
+async fn a_first_address_write_that_changes_the_profile_email_moves_its_last_modified_time() {
+    // Given erin and then dana are created with one verified email, which only erin holds,
+    // and the Last-Modified time of dana's profile, which still shows it
+    let server = start().await;
+    for login in ["erin", "dana"] {
+        let created = server
+            .admin(
+                Method::POST,
+                "user",
+                Some(&json!({"login": login, "email": "shared@example.com",
+                             "tokens": [{"token": format!("ghp_{login}")}]})),
+            )
+            .await;
+        assert_eq!(created.status.as_u16(), 201, "{:?}", created.body);
+    }
+    let anonymous = GoGithub::new(&server);
+    let before = anonymous.get("users/dana").await;
+    assert_eq!(body(&before, 200, "before")["email"], "shared@example.com");
+    let read_at = before.header("last-modified").to_owned();
+
+    // When dana adds her first address a minute later
+    server.clock.advance(60);
+    let added = GoGithub::new(&server)
+        .with_token("ghp_dana")
+        .post("user/emails", &json!({"emails": ["dana@example.com"]}))
+        .await;
+    assert_eq!(added.status.as_u16(), 201);
+
+    // Then a read conditional on the old time answers the profile without the email
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::IF_MODIFIED_SINCE,
+        read_at.parse().unwrap_or_else(|e| panic!("{read_at}: {e}")),
+    );
+    let after = anonymous
+        .call_headers(Method::GET, "users/dana", headers)
+        .await;
+    assert_eq!(body(&after, 200, "after")["email"], Value::Null);
+}

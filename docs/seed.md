@@ -204,7 +204,7 @@ Use `selected` to give an installation access to named repositories. The reposit
 
 ## `user_email`
 
-An email address of a user, with what only GitHub decides for it: whether it is verified and whether it is the primary address. Until a user's addresses first change, the user's `email` is their verified, public primary address.
+An email address of a user, with what only GitHub decides for it: whether it is verified and whether it is the primary address. Until a user's addresses first change, the user's `email` is their primary address, verified as `verified_email` says.
 
 | Field | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -212,9 +212,9 @@ An email address of a user, with what only GitHub decides for it: whether it is 
 | `email` | String | Yes | None |
 | `primary` | Boolean | No | `false`. `true` moves the primary address to this one. `false` leaves a primary address as it is. |
 | `verified` | Boolean | No | `true` |
-| `visibility` | `public` or `private` | No | Current visibility, or `public` for a new address |
+| `visibility` | `public` or `private` | No | Current visibility, or `public` for a new address. It counts for the primary address only. |
 
-A public primary address becomes the `email` of the user's profile, and a private one clears it. An address that another user holds fails with `422`.
+A public, verified primary address becomes the `email` of the user's profile, and a private or unverified one clears it. A new primary address is public unless `visibility` says `private`, also when the old one was private. An address that loses its verification leaves the profile. An address that another user holds fails with `422`.
 
 ```yaml
 - kind: user_email
