@@ -208,6 +208,18 @@ pub(crate) fn allowed_url(url: &str) -> bool {
     }
 }
 
+/// Whether an image, a `cite` or a `longdesc` may point to `url`: a relative address or a web
+/// address, the schemes that GitHub keeps there.
+fn allowed_source(url: &str) -> bool {
+    let head = url.split(['/', '?', '#']).next().unwrap_or("");
+    match head.split_once(':') {
+        Some((scheme, _)) => ["http", "https"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s)),
+        None => true,
+    }
+}
+
 /// The rest of `text` after `prefix` in any case.
 pub(crate) fn after_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let head = text.as_bytes().get(..prefix.len())?;
@@ -249,7 +261,7 @@ pub(crate) fn image(
     height: Option<&str>,
     linked: bool,
 ) {
-    let shown = allowed_url(source);
+    let shown = allowed_source(source);
     let mut address = String::new();
     if shown {
         href(&mut address, source);
@@ -519,8 +531,14 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
             "blockquote" | "del" | "ins" | "q" => key == "cite",
             _ => false,
         };
-        let refused = matches!(key.as_str(), "href" | "cite" | "longdesc")
-            && !value.is_some_and(|url| allowed_url(&unescaped(url)));
+        let refused = match key.as_str() {
+            "href" => !value.is_some_and(|url| allowed_url(&unescaped(url))),
+            "cite" => !value.is_some_and(|url| allowed_source(&unescaped(url))),
+            "longdesc" => {
+                name != "img" || !value.is_some_and(|url| allowed_source(&unescaped(url)))
+            }
+            _ => false,
+        };
         if name == "img" && key == "src" {
             source_at.get_or_insert(kept.len());
             continue;

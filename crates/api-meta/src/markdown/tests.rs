@@ -532,6 +532,20 @@ fn a_heading_anchor_keeps_marks_and_drops_other_numbers() {
 }
 
 #[test]
+fn a_heading_anchor_keeps_the_join_controls() {
+    // Given a heading with an emoji that a zero-width joiner holds together, and a Persian
+    // word with a zero-width non-joiner, whose live anchors of 2026-12-01 kept both
+    let text = "## 👨\u{200d}💻 About\n\n## می\u{200c}خواهم\n";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then each anchor has its join control and nothing of the emoji
+    assert!(html.contains("href=\"#\u{200d}-about\""), "{html}");
+    assert!(html.contains("href=\"#می\u{200c}خواهم\""), "{html}");
+}
+
+#[test]
 fn a_delimiter_row_counts_each_of_its_columns_for_the_table_bound() {
     // Given a table of two columns whose second delimiter is a colon alone, which the parser
     // accepts, with 199 000 one-cell rows: 398 000 cells once the rows are filled
@@ -546,9 +560,9 @@ fn a_delimiter_row_counts_each_of_its_columns_for_the_table_bound() {
 
 #[test]
 fn a_cite_with_a_script_address_is_dropped() {
-    // Given a quote whose `cite` is a script address and one whose `cite` is a web address,
-    // which live GitHub answered on 2026-12-01 without the first and with the second
-    let text = "<blockquote cite=\"javascript:alert(1)\">x</blockquote>\n\n<q cite=\"https://example.com/a\">y</q>";
+    // Given quotes whose `cite` is a script address, a web address and a mail address, which
+    // live GitHub answered on 2026-12-01 with the web address alone
+    let text = "<blockquote cite=\"javascript:alert(1)\">x</blockquote>\n\n<q cite=\"https://example.com/a\">y</q><q cite=\"mailto:a@b.co\">z</q>";
 
     // When it is rendered in the default mode
     let html = rendered(text, Mode::Markdown);
@@ -556,7 +570,7 @@ fn a_cite_with_a_script_address_is_dropped() {
     // Then only the web address stays
     assert_eq!(
         html,
-        "<blockquote>x</blockquote>\n<p><q cite=\"https://example.com/a\">y</q></p>\n"
+        "<blockquote>x</blockquote>\n<p><q cite=\"https://example.com/a\">y</q><q>z</q></p>\n"
     );
 }
 

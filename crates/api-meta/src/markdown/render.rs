@@ -68,9 +68,10 @@ const SCOPES: [(&str, &str); 50] = [
 const MAX_TABLE_CELLS: usize = 200_000;
 
 /// What GitHub drops from the text of a heading for its anchor: all but Ruby's word characters
-/// (letters, marks, decimal digits and connectors), `-` and the space.
+/// (letters, marks, decimal digits, connectors and the two join controls U+200C and U+200D),
+/// `-` and the space.
 static OUTSIDE_A_SLUG: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"[^\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\- ]").ok());
+    LazyLock::new(|| Regex::new(r"[^\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\x{200C}\x{200D}\- ]").ok());
 
 const ALERTS: [(&str, &str, &str, &str); 5] = [
     (
@@ -362,7 +363,11 @@ impl<'a> Writer<'_, 'a> {
         let lower = text.to_lowercase();
         let kept = match &*OUTSIDE_A_SLUG {
             Some(outside) => outside.replace_all(&lower, ""),
-            None => lower.as_str().into(),
+            None => lower
+                .chars()
+                .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
+                .collect::<String>()
+                .into(),
         };
         let slug = kept.replace(' ', "-");
         let mut unique = slug.clone();
