@@ -220,9 +220,13 @@ fn one_key(armored: &str) -> Option<SignedPublicKey> {
 fn read(armored: &str) -> Option<Read> {
     let key = one_key(armored)?;
     let own_key_id = key.primary_key.legacy_key_id();
+    let own_fingerprint = key.primary_key.fingerprint();
     let own = |s: &&Signature| {
-        let named = s.issuer_key_id();
-        named.is_empty() || named.contains(&&own_key_id)
+        let ids = s.issuer_key_id();
+        let fingerprints = s.issuer_fingerprint();
+        ids.contains(&&own_key_id)
+            || fingerprints.contains(&&own_fingerprint)
+            || ids.is_empty() && fingerprints.is_empty()
     };
     let users = &key.details.users;
     let revoked_user = |signatures: &[Signature]| {
