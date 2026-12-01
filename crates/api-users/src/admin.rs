@@ -5,10 +5,12 @@ use hubdouble_admin::{Admin, AdminRequest, AdminResponse, SeedCtx, error_respons
 use hubdouble_model::ApiError;
 use serde::Deserialize;
 
+use crate::emails::{self, Seeded};
 use crate::state::{self, Decision};
 
 pub(crate) fn register(admin: &mut Admin) {
     admin.kind("oauth", oauth_kind);
+    admin.kind("user_email", email_kind);
     admin.route(
         Method::POST,
         "/oauth/device/{user_code}",
@@ -27,6 +29,43 @@ fn oauth_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(), ApiErro
         serde_json::from_value(v).map_err(|e| ApiError::unprocessable(e.to_string()))?;
     let user = state::person(&ctx.tx, &s.default_user)?.id;
     state::set_default_user(&mut ctx.tx, user)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Visibility {
+    Public,
+    Private,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmailSeed {
+    user: String,
+    email: String,
+    #[serde(default)]
+    primary: bool,
+    #[serde(default = "yes")]
+    verified: bool,
+    visibility: Option<Visibility>,
+}
+
+fn email_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(), ApiError> {
+    let s: EmailSeed =
+        serde_json::from_value(v).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let user = state::person(&ctx.tx, &s.user)?.clone();
+    let now = ctx.clock.now();
+    emails::seed(
+        &mut ctx.tx,
+        &user,
+        Seeded {
+            email: s.email,
+            primary: s.primary,
+            verified: s.verified,
+            private: s.visibility.map(|v| matches!(v, Visibility::Private)),
+        },
+        now,
+    )
 }
 
 #[derive(Deserialize)]

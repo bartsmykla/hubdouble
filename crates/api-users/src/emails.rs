@@ -1,0 +1,379 @@
+use std::sync::Arc;
+
+use http::StatusCode;
+use hubdouble_model::{
+    Account, AccountKind, ApiError, FieldError, Grant, Requirement, Scope, Timestamp,
+};
+use hubdouble_rest::{Ctx, Registry, Reply};
+use hubdouble_store::{Accounts, Entity, Rows, Tx, TxMut};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::users::me;
+
+const READ: Requirement = Requirement {
+    any_of: &[Grant::read("emails")],
+    all_of: &[],
+    scope: Scope::User,
+    scopes: &["user:email"],
+};
+const WRITE: Requirement = Requirement {
+    any_of: &[Grant::write("emails")],
+    all_of: &[],
+    scope: Scope::User,
+    scopes: &["user"],
+};
+
+const MAX_LENGTH: usize = 100;
+
+pub(crate) fn register(registry: &mut Registry) {
+    registry.handle("users/list-emails-for-authenticated-user", READ, list);
+    registry.handle(
+        "users/list-public-emails-for-authenticated-user",
+        READ,
+        public,
+    );
+    registry.handle("users/add-email-for-authenticated-user", WRITE, add);
+    registry.handle("users/delete-email-for-authenticated-user", WRITE, delete);
+    registry.handle(
+        "users/set-primary-email-visibility-for-authenticated-user",
+        WRITE,
+        set_visibility,
+    );
+}
+
+/// One address of a user. Before the first write to a user's addresses, the account's own
+/// `email` stands for a verified, public primary address without a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Address {
+    pub(crate) id: i64,
+    pub(crate) user_id: i64,
+    pub(crate) email: String,
+    pub(crate) primary: bool,
+    pub(crate) verified: bool,
+    pub(crate) private: bool,
+}
+
+impl Entity for Address {
+    fn id(&self) -> i64 {
+        self.id
+    }
+    fn parent_id(&self) -> Option<i64> {
+        Some(self.user_id)
+    }
+    fn keys(&self) -> Vec<String> {
+        vec![self.email.to_lowercase()]
+    }
+}
+
+pub(crate) type Emails = Rows<Address>;
+
+#[derive(Serialize)]
+struct Rendered {
+    email: String,
+    primary: bool,
+    verified: bool,
+    visibility: Option<&'static str>,
+}
+
+fn render(e: &Address) -> Rendered {
+    Rendered {
+        email: e.email.clone(),
+        primary: e.primary,
+        verified: e.verified,
+        visibility: e
+            .primary
+            .then_some(if e.private { "private" } else { "public" }),
+    }
+}
+
+fn implied(account: &Account) -> Option<Address> {
+    account.email.as_ref().map(|email| Address {
+        id: 0,
+        user_id: account.id,
+        email: email.clone(),
+        primary: true,
+        verified: account.verified_email,
+        private: false,
+    })
+}
+
+fn held(tx: &Tx, account: &Account) -> Vec<Arc<Address>> {
+    let rows: Vec<Arc<Address>> = tx.table::<Emails>().children(account.id).cloned().collect();
+    if rows.is_empty() {
+        implied(account).map(Arc::new).into_iter().collect()
+    } else {
+        rows
+    }
+}
+
+/// Writes the row of the address that the account's `email` stands for, once, so that later
+/// changes of the profile leave the user's addresses as they are.
+pub(crate) fn adopt(tx: &mut TxMut<'_>, account: &Account) -> Result<(), ApiError> {
+    if tx.table::<Emails>().children(account.id).next().is_some() {
+        return Ok(());
+    }
+    let Some(row) = implied(account) else {
+        return Ok(());
+    };
+    if tx
+        .table::<Emails>()
+        .by_key(&row.email.to_lowercase())
+        .is_some()
+    {
+        return Ok(());
+    }
+    let id = tx.next_id();
+    tx.table_mut::<Emails>().insert(Address { id, ..row })?;
+    Ok(())
+}
+
+fn invalid_request(detail: &str) -> ApiError {
+    ApiError::unprocessable(format!("Invalid request.\n\n{detail}"))
+}
+
+fn refused(code: &str, email: &str) -> ApiError {
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: "UserEmail".to_owned(),
+        field: "email".to_owned(),
+        code: code.to_owned(),
+        message: None,
+        value: Some(Value::from(email)),
+    })
+}
+
+fn named(ctx: &Ctx<'_>) -> Result<Vec<String>, ApiError> {
+    let list = match ctx.body::<Value>()? {
+        Value::Object(mut map) => map.remove("emails"),
+        other => Some(other),
+    };
+    let texts = match list {
+        Some(Value::String(one)) => vec![one],
+        Some(Value::Array(items)) => items
+            .into_iter()
+            .map(|item| match item {
+                Value::String(s) => Ok(s),
+                _ => Err(invalid_request("An email address is not a string.")),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(invalid_request("\"emails\" is not an array.")),
+        None => return Err(invalid_request("\"emails\" wasn't supplied.")),
+    };
+    if texts.is_empty() {
+        return Err(invalid_request("No email address was supplied."));
+    }
+    Ok(texts)
+}
+
+fn well_formed(email: &str) -> bool {
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    email.len() <= MAX_LENGTH
+        && !local.is_empty()
+        && !domain.contains('@')
+        && domain.split('.').count() >= 2
+        && domain.split('.').all(|label| !label.is_empty())
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn taken(tx: &Tx, user_id: i64, email: &str) -> bool {
+    tx.table::<Emails>().by_key(&email.to_lowercase()).is_some()
+        || tx.table::<Accounts>().iter().any(|a| {
+            a.id != user_id
+                && a.kind == AccountKind::User
+                && tx.table::<Emails>().children(a.id).next().is_none()
+                && a.email
+                    .as_deref()
+                    .is_some_and(|held| held.eq_ignore_ascii_case(email))
+        })
+}
+
+fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let user = me(ctx)?;
+    let emails = held(ctx.tx(), &user);
+    ctx.page(&emails, |e| render(e))
+}
+
+fn public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let user = me(ctx)?;
+    let emails: Vec<Arc<Address>> = held(ctx.tx(), &user)
+        .into_iter()
+        .filter(|e| e.primary && !e.private)
+        .collect();
+    ctx.page(&emails, |e| render(e))
+}
+
+fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let user = me(ctx)?;
+    let mut wanted: Vec<String> = Vec::new();
+    for email in named(ctx)? {
+        let email = email.trim().to_owned();
+        if !well_formed(&email) {
+            return Err(refused("invalid", &email));
+        }
+        if wanted.iter().any(|w| w.eq_ignore_ascii_case(&email)) {
+            continue;
+        }
+        wanted.push(email);
+    }
+    let tx = ctx.tx_mut()?;
+    adopt(tx, &user)?;
+    let mut added = Vec::with_capacity(wanted.len());
+    for email in wanted {
+        if taken(tx, user.id, &email) {
+            return Err(refused("already_exists", &email));
+        }
+        let id = tx.next_id();
+        added.push(tx.table_mut::<Emails>().insert(Address {
+            id,
+            user_id: user.id,
+            email,
+            primary: false,
+            verified: false,
+            private: false,
+        })?);
+    }
+    let rendered: Vec<Rendered> = added.iter().map(|e| render(e)).collect();
+    Ok(Reply::json(&rendered)?.status(StatusCode::CREATED))
+}
+
+fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let user = me(ctx)?;
+    let names = named(ctx)?;
+    let tx = ctx.tx_mut()?;
+    adopt(tx, &user)?;
+    let mut doomed = Vec::with_capacity(names.len());
+    for name in &names {
+        let row = tx
+            .table::<Emails>()
+            .by_key(&name.trim().to_lowercase())
+            .filter(|e| e.user_id == user.id)
+            .ok_or_else(ApiError::not_found)?;
+        if row.primary {
+            return Err(refused("invalid", &row.email));
+        }
+        doomed.push(row.id);
+    }
+    tx.table_mut::<Emails>().remove_all(doomed);
+    Ok(Reply::empty())
+}
+
+fn set_visibility(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let user = me(ctx)?;
+    let private = match ctx.body::<Value>()?.get("visibility") {
+        Some(Value::String(v)) if v == "public" => false,
+        Some(Value::String(v)) if v == "private" => true,
+        Some(_) => {
+            return Err(invalid_request(
+                "\"visibility\" is not one of public, private.",
+            ));
+        }
+        None => return Err(invalid_request("\"visibility\" wasn't supplied.")),
+    };
+    let now = ctx.now();
+    let tx = ctx.tx_mut()?;
+    adopt(tx, &user)?;
+    let primary = tx
+        .table::<Emails>()
+        .children(user.id)
+        .find(|e| e.primary)
+        .cloned()
+        .ok_or_else(ApiError::not_found)?;
+    let updated = Address {
+        private,
+        ..(*primary).clone()
+    };
+    publish(tx, &user, &updated, now)?;
+    let reply = Reply::json(&[render(&updated)])?;
+    tx.table_mut::<Emails>().replace(updated)?;
+    Ok(reply)
+}
+
+/// Makes the profile show a public primary address and hide a private one.
+fn publish(
+    tx: &mut TxMut<'_>,
+    account: &Account,
+    primary: &Address,
+    now: Timestamp,
+) -> Result<(), ApiError> {
+    let email = (!primary.private).then(|| primary.email.clone());
+    if account.email == email && account.verified_email == primary.verified {
+        return Ok(());
+    }
+    tx.table_mut::<Accounts>().replace(Account {
+        email,
+        verified_email: primary.verified,
+        updated_at: now,
+        ..account.clone()
+    })?;
+    Ok(())
+}
+
+pub(crate) struct Seeded {
+    pub(crate) email: String,
+    pub(crate) primary: bool,
+    pub(crate) verified: bool,
+    pub(crate) private: Option<bool>,
+}
+
+/// Sets what only GitHub decides for an address: whether it is verified and whether it is the
+/// primary one.
+pub(crate) fn seed(
+    tx: &mut TxMut<'_>,
+    account: &Account,
+    s: Seeded,
+    now: Timestamp,
+) -> Result<(), ApiError> {
+    if !well_formed(&s.email) {
+        return Err(refused("invalid", &s.email));
+    }
+    adopt(tx, account)?;
+    let existing = tx
+        .table::<Emails>()
+        .by_key(&s.email.to_lowercase())
+        .cloned();
+    if existing.as_ref().is_some_and(|e| e.user_id != account.id)
+        || existing.is_none() && taken(tx, account.id, &s.email)
+    {
+        return Err(refused("already_exists", &s.email));
+    }
+    let id = match &existing {
+        Some(row) => row.id,
+        None => tx.next_id(),
+    };
+    let primary = s.primary || existing.as_ref().is_some_and(|e| e.primary);
+    let row = Address {
+        id,
+        user_id: account.id,
+        email: s.email,
+        primary,
+        verified: s.verified,
+        private: s
+            .private
+            .or(existing.as_ref().map(|e| e.private))
+            .unwrap_or(false),
+    };
+    if primary {
+        let others: Vec<Arc<Address>> = tx
+            .table::<Emails>()
+            .children(account.id)
+            .filter(|e| e.primary && e.id != id)
+            .cloned()
+            .collect();
+        for other in others {
+            tx.table_mut::<Emails>().replace(Address {
+                primary: false,
+                private: false,
+                ..(*other).clone()
+            })?;
+        }
+        publish(tx, account, &row, now)?;
+    }
+    tx.table_mut::<Emails>().replace(row)?;
+    Ok(())
+}
+
+pub(crate) fn forget(tx: &mut TxMut<'_>, user_id: i64) {
+    tx.table_mut::<Emails>().remove_children(user_id);
+}

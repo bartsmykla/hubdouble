@@ -202,6 +202,27 @@ Use `selected` to give an installation access to named repositories. The reposit
   default_user: alice
 ```
 
+## `user_email`
+
+An email address of a user, with what only GitHub decides for it: whether it is verified and whether it is the primary address. Until a user's addresses first change, the user's `email` is their verified, public primary address.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `user` | User login string | Yes | None |
+| `email` | String | Yes | None |
+| `primary` | Boolean | No | `false`. `true` moves the primary address to this one. `false` leaves a primary address as it is. |
+| `verified` | Boolean | No | `true` |
+| `visibility` | `public` or `private` | No | Current visibility, or `public` for a new address |
+
+A public primary address becomes the `email` of the user's profile, and a private one clears it. An address that another user holds fails with `422`.
+
+```yaml
+- kind: user_email
+  user: sam
+  email: sam@example.com
+  primary: true
+```
+
 ## `org_membership`
 
 | Field | Type | Required | Default |

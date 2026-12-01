@@ -6,6 +6,10 @@ use hubdouble_model::{Account, AccountKind, ApiError, Timestamp, Token, TokenKin
 use hubdouble_store::{Accounts, Counters, Deleted, Entity, Rows, StoreBuilder, Tokens, Tx, TxMut};
 use rand::{RngCore, rngs::OsRng};
 
+use crate::emails::{self, Emails};
+use crate::followers::{self, Follows};
+use crate::users::Profiles;
+
 pub(crate) const DEVICE_CODE_TTL: i64 = 900;
 pub(crate) const DEVICE_INTERVAL: i64 = 5;
 pub(crate) const SLOW_DOWN_STEP: i64 = 5;
@@ -90,7 +94,11 @@ pub(crate) type DefaultUsers = Rows<DefaultUser>;
 pub(crate) fn register_tables(b: &mut StoreBuilder) {
     b.register_table::<DeviceCodes>();
     b.register_table::<SpentCodes>();
-    b.register_table::<DefaultUsers>().on_delete(forget);
+    b.register_table::<DefaultUsers>()
+        .register_table::<Emails>()
+        .register_table::<Profiles>()
+        .register_table::<Follows>()
+        .on_delete(forget);
 }
 
 #[expect(
@@ -105,6 +113,9 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
         let app = account.app_id;
         tx.table_mut::<DeviceCodes>()
             .remove_where(|c| c.decision == Some(Decision::Approved(id)) || Some(c.app_id) == app);
+        emails::forget(tx, id);
+        followers::forget(tx, id);
+        tx.table_mut::<Profiles>().remove(id);
     }
     Ok(())
 }
