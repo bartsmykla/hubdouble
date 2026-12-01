@@ -718,7 +718,7 @@ async fn a_repository_change_follows_sso_and_takes_an_archived_repository() {
 }
 
 #[tokio::test]
-async fn an_admin_change_of_repositories_and_suspension_sends_events_of_the_final_state() {
+async fn an_admin_change_of_repositories_and_suspension_sends_each_event_with_its_state() {
     // Given an active installation with one repository
     let server = setup().start().await;
 
@@ -755,7 +755,8 @@ async fn an_admin_change_of_repositories_and_suspension_sends_events_of_the_fina
         )
         .await;
 
-    // Then the repository event shows the installation without the suspension
+    // Then the removal shows the installation as it was before the change, still suspended,
+    // and the event of the lifted suspension follows
     assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
     let second = events(&server).await;
     let [removed, unsuspend] = &second[..] else {
@@ -768,13 +769,17 @@ async fn an_admin_change_of_repositories_and_suspension_sends_events_of_the_fina
     );
     assert_eq!(
         removed["payload"]["installation"]["suspended_at"],
+        "2026-01-01T00:00:00Z"
+    );
+    assert_eq!(
+        unsuspend["payload"]["installation"]["suspended_at"],
         Value::Null
     );
     assert_eq!(unsuspend["payload"]["action"], "unsuspend");
 }
 
 #[tokio::test]
-async fn narrowing_an_installation_of_all_repositories_lists_no_removed_repository() {
+async fn narrowing_an_installation_of_all_repositories_sends_an_empty_removed_list() {
     // Given an installation that an admin request widens to all repositories of its account
     let server = setup().start().await;
     let path = format!("installation/{}", fixture::INSTALLATION_ID);
@@ -798,8 +803,12 @@ async fn narrowing_an_installation_of_all_repositories_lists_no_removed_reposito
         )
         .await;
 
-    // Then no event lists the repositories it lost, as GitHub's payload description says of a
-    // change from `all` to `selected`
+    // Then the App is told of the removal with an empty list, as GitHub's payload description
+    // says of a change from `all` to `selected`, and with the installation as it was before
     assert_eq!(narrowed.status, StatusCode::OK, "{:?}", narrowed.body);
-    assert_eq!(events(&server).await, Vec::<Value>::new());
+    let removed = event(&server, "installation_repositories", "removed").await;
+    assert_eq!(removed["repository_selection"], "selected");
+    assert_eq!(removed["repositories_removed"], json!([]));
+    assert_eq!(removed["repositories_added"], json!([]));
+    assert_eq!(removed["installation"]["repository_selection"], "all");
 }

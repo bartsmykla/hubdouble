@@ -167,7 +167,7 @@ fn scoped(
         single_file_name: None,
         has_multiple_single_files: false,
         single_file_paths: Vec::new(),
-        repositories_url: format!("{}/repos", account.url),
+        repositories_url: format!("{}/user/repos", ctx.urls().api),
         account,
     })
 }

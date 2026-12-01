@@ -60,18 +60,16 @@ pub(crate) fn repository_change(
             &before,
         ),
     ] {
-        if narrowed && action == "removed" {
-            continue;
-        }
+        let listed = !(narrowed && action == "removed");
         let account = owner(tx, holder)?;
         let changed = repos(tx, holder, None)
-            .filter(|repo| !excluded.contains(&repo.id))
+            .filter(|repo| listed && !excluded.contains(&repo.id))
             .map(|repo| minimal_repo(repo, account))
             .collect::<Vec<_>>();
-        if changed.is_empty() {
+        if listed && changed.is_empty() {
             continue;
         }
-        let rendered = installation_value(tx, current)?;
+        let rendered = installation_value(tx, holder)?;
         let payload = Map::from_iter([
             ("installation".into(), rendered),
             (
@@ -84,7 +82,7 @@ pub(crate) fn repository_change(
         ]);
         emit(
             tx,
-            current,
+            holder,
             sender,
             "installation_repositories",
             action,
