@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use super::{Settings, inline};
 
@@ -307,7 +308,23 @@ pub(crate) enum Frame {
     Bare,
 }
 
-/// The value of a raw attribute with the five entities that an escaped value holds read back.
+static NAMED: LazyLock<HashMap<&str, String>> = LazyLock::new(|| {
+    include_str!("../../data/entities.tsv")
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(name, points)| {
+            let text = points
+                .split(' ')
+                .filter_map(|point| u32::from_str_radix(point, 16).ok())
+                .filter_map(char::from_u32)
+                .collect();
+            (name, text)
+        })
+        .collect()
+});
+
+/// `value` with each character reference that ends in `;` read as the text it stands for,
+/// as an HTML parser reads an attribute value or text. A reference that names nothing stays.
 fn unescaped(value: &str) -> Cow<'_, str> {
     if !value.contains('&') {
         return Cow::Borrowed(value);
@@ -317,18 +334,16 @@ fn unescaped(value: &str) -> Cow<'_, str> {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let named = [
-            ("&amp;", '&'),
-            ("&lt;", '<'),
-            ("&gt;", '>'),
-            ("&quot;", '"'),
-        ]
-        .into_iter()
-        .find(|(name, _)| rest.starts_with(name))
-        .map(|(name, character)| (name.len(), character));
-        if let Some((length, character)) = named.or_else(|| numbered(rest)) {
+        if let Some((length, character)) = numbered(rest) {
             out.push(character);
             rest = &rest[length..];
+            continue;
+        }
+        let named = reference(&rest.as_bytes()[1..])
+            .and_then(|length| Some((length, NAMED.get(&rest[1..=length])?)));
+        if let Some((length, text)) = named {
+            out.push_str(text);
+            rest = &rest[length + 1..];
         } else {
             out.push('&');
             rest = &rest[1..];
@@ -346,7 +361,7 @@ fn numbered(text: &str) -> Option<(usize, char)> {
         Some(hex) => (16, hex),
         None => (10, digits),
     };
-    let end = digits.bytes().take(9).position(|b| b == b';')?;
+    let end = digits.bytes().take(16).position(|b| b == b';')?;
     if end == 0 {
         return None;
     }
@@ -368,12 +383,13 @@ pub(crate) fn lone_image(source: &str) -> bool {
 pub(crate) struct Raw {
     open: Vec<(String, &'static str)>,
     counts: HashMap<String, usize>,
+    refused_anchors: usize,
 }
 
 impl Raw {
     /// Whether the text at this place is inside a raw `<a>` that was kept.
     pub(crate) fn in_anchor(&self) -> bool {
-        self.holds("a")
+        self.holds("a") || self.refused_anchors > 0
     }
 
     /// Whether the text at this place is inside raw `code` or `pre`, which no filter reads.
@@ -577,10 +593,15 @@ fn kept(tag: &Tag<'_>) -> Kept {
             _ => false,
         };
         if name == "source" && key == "srcset" {
-            let first = value
-                .map(unescaped)
-                .and_then(|all| all.split([',', ' ']).next().map(str::to_owned))
-                .filter(|address| !address.is_empty() && allowed_source(address));
+            let first = value.map(unescaped).and_then(|all| {
+                let all = all.trim();
+                let kept = match all.split_once(',') {
+                    Some((before, _)) => before.split_whitespace().next().unwrap_or(""),
+                    None => all,
+                };
+                let address = kept.split_whitespace().next()?;
+                allowed_source(address).then(|| kept.to_owned())
+            });
             if let Some(first) = first {
                 out.push_str(" srcset=\"");
                 attribute(out, &first);
@@ -638,6 +659,7 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
         "a" => {
             let target = value("href").map(unescaped).filter(|url| allowed_url(url));
             if target.is_none() && !named {
+                raw.refused_anchors += 1;
                 return;
             }
             raw.push(name, "");
@@ -727,65 +749,32 @@ pub(crate) fn sanitize(
             opening(out, &tag, settings, raw, linked);
         } else if let Some(at) = raw.innermost(name) {
             raw.close_to(out, at);
+        } else if name == "a" && tag.closing {
+            raw.refused_anchors = raw.refused_anchors.saturating_sub(1);
         }
     }
     between(out, rest, settings, raw, linked);
 }
 
-/// Appends the text between two raw tags of a block. GitHub's filters read it as they read any
-/// text outside code and links: bare addresses in the default mode, mentions and references in
-/// `gfm` mode, and emoji names in both. They read the text that its character references
-/// stand for, and a reference that names no character of [`unescaped`] stays as it is written.
+/// Appends the text between two raw tags of a block, read through its character references
+/// and escaped again, as GitHub writes it. Outside code and links its filters read it too:
+/// bare addresses in the default mode, mentions and references in `gfm` mode, and emoji names
+/// in both.
 fn between(out: &mut String, source: &str, settings: &Settings<'_>, raw: &Raw, linked: bool) {
+    let read = unescaped(source);
     if linked || raw.in_anchor() || raw.in_code() {
-        out.push_str(source);
-        return;
+        text(out, &read);
+    } else {
+        inline::between_tags(out, &read, settings);
     }
-    let mut read = String::new();
-    let mut rest = source;
-    while let Some(at) = rest.find('&') {
-        read.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let escaped_reference = rest
-            .strip_prefix("&amp;")
-            .is_some_and(|after| reference(after.as_bytes()).is_some());
-        let length = if escaped_reference {
-            read.push_str("&amp;");
-            "&amp;".len()
-        } else {
-            let length = reference(&rest.as_bytes()[1..]).map_or(1, |length| length + 1);
-            read.push_str(&unescaped(&rest[..length]));
-            length
-        };
-        rest = &rest[length..];
-    }
-    read.push_str(rest);
-    inline::between_tags(out, &read, settings);
 }
 
 /// The length of the name and the `;` of a character reference whose `&` stands before
 /// `after`, or none when `after` starts no reference.
-pub(crate) fn reference(after: &[u8]) -> Option<usize> {
+fn reference(after: &[u8]) -> Option<usize> {
     let name = after
         .iter()
         .take(MAX_REFERENCE_BYTES)
         .position(|b| !(b.is_ascii_alphanumeric() || *b == b'#'))?;
     (name > 0 && after[name] == b';').then_some(name + 1)
-}
-
-/// Appends `text` as [`text`] does, but with each character reference in it left as it is.
-pub(crate) fn text_with_references(out: &mut String, text: &str) {
-    let mut rest = text;
-    while let Some(at) = rest.find(['&', '<', '>']) {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        match rest.as_bytes()[at] {
-            b'&' if reference(after.as_bytes()).is_some() => out.push('&'),
-            b'&' => out.push_str("&amp;"),
-            b'<' => out.push_str("&lt;"),
-            _ => out.push_str("&gt;"),
-        }
-        rest = after;
-    }
-    out.push_str(rest);
 }

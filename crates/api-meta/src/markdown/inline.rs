@@ -341,12 +341,7 @@ fn shortcode(text: &str, colon: usize) -> Option<(&str, usize)> {
 
 /// Appends `text` with its emoji names replaced, as live GitHub replaces them: only when
 /// every name of the text follows its start, white space or another name.
-fn emoji(out: &mut String, text: &str, references: bool) {
-    let escaped = if references {
-        html::text_with_references
-    } else {
-        html::text
-    };
+fn emoji(out: &mut String, text: &str) {
     let mut found: Vec<(usize, usize, &str)> = Vec::new();
     let mut at = 0;
     while let Some(offset) = text[at..].find(':') {
@@ -356,7 +351,7 @@ fn emoji(out: &mut String, text: &str, references: bool) {
                 let follows = found.last().is_some_and(|(_, last, _)| *last == colon)
                     || before(text, colon).is_none_or(char::is_whitespace);
                 if !follows {
-                    escaped(out, text);
+                    html::text(out, text);
                     return;
                 }
                 found.push((colon, end, name));
@@ -367,7 +362,7 @@ fn emoji(out: &mut String, text: &str, references: bool) {
     }
     let mut written = 0;
     for (start, end, name) in found {
-        escaped(out, &text[written..start]);
+        html::text(out, &text[written..start]);
         if let Some(character) = CHARACTERS.get(name) {
             out.push_str(character);
         } else if let Some(file) = PICTURES.get(name) {
@@ -379,7 +374,7 @@ fn emoji(out: &mut String, text: &str, references: bool) {
         }
         written = end;
     }
-    escaped(out, &text[written..]);
+    html::text(out, &text[written..]);
 }
 
 /// Appends one text node: its bare addresses as links, in `gfm` mode its mentions and issue
@@ -387,30 +382,24 @@ fn emoji(out: &mut String, text: &str, references: bool) {
 /// keeps only the emoji.
 pub(crate) fn text(out: &mut String, text: &str, settings: &Settings<'_>, linked: bool) {
     if linked {
-        emoji(out, text, false);
+        emoji(out, text);
         return;
     }
-    filtered(out, text, settings, true, false);
+    filtered(out, text, settings, true);
 }
 
 /// Appends the text between the raw tags of an HTML block, where live GitHub links a bare
 /// address only in the default mode.
 pub(crate) fn between_tags(out: &mut String, text: &str, settings: &Settings<'_>) {
-    filtered(out, text, settings, !settings.gfm, true);
+    filtered(out, text, settings, !settings.gfm);
 }
 
-fn filtered(
-    out: &mut String,
-    text: &str,
-    settings: &Settings<'_>,
-    addresses: bool,
-    references: bool,
-) {
+fn filtered(out: &mut String, text: &str, settings: &Settings<'_>, addresses: bool) {
     let mut written = 0;
     while let Some(found) = next(text, written, settings, addresses) {
-        emoji(out, &text[written..found.start], references);
+        emoji(out, &text[written..found.start]);
         out.push_str(&found.html);
         written = found.end;
     }
-    emoji(out, &text[written..], references);
+    emoji(out, &text[written..]);
 }

@@ -639,18 +639,25 @@ fn a_picture_of_gfm_mode_and_a_source_set_follow_live_github() {
 
 #[test]
 fn a_raw_table_left_open_is_closed_with_its_frame() {
-    // Given a raw table that nothing closes, in gfm mode and as a file of a repository page
+    // Given a raw table that nothing closes inside a paragraph, in gfm mode, and a raw table
+    // in a file of a repository page
     let text = "a <table> b";
     let page = super::file("<table><tr><td>c</td></tr></table>", "https://github.com");
 
     // When the first is rendered in gfm mode
     let comment = rendered(text, Mode::Gfm);
 
-    // Then the frame of the table ends with the table, and the page frames a raw table as it
-    // frames a Markdown one, without a role
+    // Then the frame of the table ends where the table ends, so that no element stays open
+    // (live GitHub also moves the table out of the paragraph, a recorded difference), and the
+    // page frames a raw table as live GitHub frames a table there, without a role
+    assert!(
+        comment.ends_with("</table></markdown-accessiblity-table></p>"),
+        "{comment}"
+    );
     assert_eq!(
-        comment,
-        "<p>a <markdown-accessiblity-table><table role=\"table\"> b</table></markdown-accessiblity-table></p>"
+        comment.matches("<markdown-accessiblity-table>").count(),
+        1,
+        "{comment}"
     );
     assert_eq!(
         page,
@@ -659,19 +666,57 @@ fn a_raw_table_left_open_is_closed_with_its_frame() {
 }
 
 #[test]
-fn a_bare_address_in_a_raw_block_keeps_its_query() {
-    // Given bare addresses with two query parameters inside a raw block, one with `&` and one
-    // with `&amp;`, which live GitHub linked whole on 2026-12-01, beside a named reference
-    let text =
-        "<div>https://example.com/?a=1&b=2 https://example.com/?c=1&amp;d=2 &copy; &amp;lt;</div>";
+fn the_text_of_a_raw_block_is_read_through_its_character_references() {
+    // Given a raw block with bare addresses that hold `&` and `&amp;`, named and numeric
+    // references, an unknown reference and a lone `&` and `>`, whose live answer of 2026-12-01
+    // is below
+    let text = "<div>https://example.com/?a=1&b=2 https://example.com/?c=1&amp;d=2 &copy; &amp;lt; &nbsp;&#64;&#x41;&bogus; & x > y</div>";
 
     // When it is rendered in the default mode
     let html = rendered(text, Mode::Markdown);
 
-    // Then each link has both parameters, and the references stay as they are written
+    // Then each link has its whole query, each reference is the character it stands for, and
+    // what is left of `&`, `<` and `>` is escaped again
     assert_eq!(
         html,
-        "<div><a href=\"https://example.com/?a=1&amp;b=2\" rel=\"nofollow\">https://example.com/?a=1&amp;b=2</a> <a href=\"https://example.com/?c=1&amp;d=2\" rel=\"nofollow\">https://example.com/?c=1&amp;d=2</a> &copy; &amp;lt;</div>\n"
+        "<div><a href=\"https://example.com/?a=1&amp;b=2\" rel=\"nofollow\">https://example.com/?a=1&amp;b=2</a> <a href=\"https://example.com/?c=1&amp;d=2\" rel=\"nofollow\">https://example.com/?c=1&amp;d=2</a> © &amp;lt; \u{a0}@A&amp;bogus; &amp; x &gt; y</div>\n"
+    );
+}
+
+#[test]
+fn a_source_set_keeps_what_live_github_keeps() {
+    // Given sources with one address and a density, with a leading space, with two addresses
+    // and with a script address, whose live answer of 2026-12-01 is below
+    let text = "<picture><source srcset=\"logo.png 2x\"><source srcset=\" a.png 1x\"><source srcset=\"a.png, b.png 2x\"><source srcset=\"javascript:x 2x\"><img src=\"i.png\"></picture>";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then a value without a comma stays whole, one with a comma keeps its first address, and
+    // a script address is dropped
+    assert_eq!(
+        html,
+        "<p><themed-picture data-catalyst-inline=\"true\"><picture><source srcset=\"logo.png 2x\"><source srcset=\"a.png 1x\"><source srcset=\"a.png\"><source><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"i.png\"><img src=\"i.png\" style=\"max-width: 100%;\"></a></picture></themed-picture></p>\n"
+    );
+}
+
+#[test]
+fn the_text_of_a_refused_raw_link_and_of_raw_code_is_escaped_and_not_linked() {
+    // Given a raw link with a script address around a bare address, and raw inline code and a
+    // raw link with `&` and `>`, whose live answers of 2026-12-01 are below
+    let refused = "<div>\n<a href=\"javascript:alert(1)\">y https://example.com</a> z\n</div>";
+    let escaped = "x <code>a & b > c &copy;</code> <a href=\"/x\">p & q</a>";
+
+    // When each is rendered in the default mode
+    let block = rendered(refused, Mode::Markdown);
+    let inline = rendered(escaped, Mode::Markdown);
+
+    // Then the link is gone and its address stays text, and the code and the link have their
+    // text escaped once
+    assert_eq!(block, "<div>\ny https://example.com z\n</div>\n");
+    assert_eq!(
+        inline,
+        "<p>x <code>a &amp; b &gt; c ©</code> <a href=\"/x\">p &amp; q</a></p>\n"
     );
 }
 
