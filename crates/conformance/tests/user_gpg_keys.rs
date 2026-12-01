@@ -304,8 +304,10 @@ async fn a_text_that_is_not_one_armored_public_key_is_refused_with_422() {
     let cut = &RSA[..RSA.len() / 2];
     let unarmored = "xsBNBGlVugABCADH";
 
-    for text in ["not a key", cut, unarmored, TWO_KEYS, ""] {
-        // When she sends a text that is not one key, or a block with two keys, which GitHub
+    let two_blocks = format!("{RSA}{EXPIRING}");
+
+    for text in ["not a key", cut, unarmored, TWO_KEYS, &two_blocks, ""] {
+        // When she sends a text that is not one key, or two keys in one or two blocks, which GitHub
         // refuses (cli/cli issue 6839)
         let answer = alice.post(KEYS, &json!({"armored_public_key": text})).await;
 

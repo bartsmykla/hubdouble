@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -180,7 +181,21 @@ const CERTIFICATIONS: &[SignatureType] = &[
     SignatureType::CertPositive,
 ];
 
+const ARMOR_START: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
+const ARMOR_END: &str = "-----END PGP PUBLIC KEY BLOCK-----";
+
+fn one_block(armored: &str) -> bool {
+    let text = armored.trim();
+    text.starts_with(ARMOR_START)
+        && text.ends_with(ARMOR_END)
+        && text.matches("-----BEGIN ").count() == 1
+        && text.matches("-----END ").count() == 1
+}
+
 fn read(armored: &str) -> Option<Read> {
+    if !one_block(armored) {
+        return None;
+    }
     let (mut keys, _) = SignedPublicKey::from_string_many(armored).ok()?;
     let key = keys.next()?.ok()?;
     if keys.next().is_some() {
@@ -200,20 +215,20 @@ fn read(armored: &str) -> Option<Read> {
         .is_some()
     };
     let mut emails: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for user in users.iter().filter(|u| !revoked_user(&u.signatures)) {
         let Some(email) = user.id.as_str().and_then(address) else {
             continue;
         };
-        if !emails.iter().any(|e| e.eq_ignore_ascii_case(email)) {
+        if seen.insert(email.to_ascii_lowercase()) {
             emails.push(email.to_owned());
         }
     }
-    let binding = users
-        .iter()
-        .filter(|u| u.is_primary())
-        .chain(users)
-        .find_map(|u| newest(u.signatures.iter().filter(own), CERTIFICATIONS))
-        .or_else(|| newest(&key.details.direct_signatures, &[SignatureType::Key]));
+    let binding = newest(
+        users.iter().flat_map(|u| &u.signatures).filter(own),
+        CERTIFICATIONS,
+    )
+    .or_else(|| newest(&key.details.direct_signatures, &[SignatureType::Key]));
     let primary = material(
         Tag::PublicKey,
         &key.primary_key,
@@ -544,11 +559,18 @@ mod tests {
 
     #[test]
     fn a_text_that_is_not_one_armored_public_key_is_refused() {
-        // Given two keys in one block, a cut key, an SSH key and texts that are no key
+        // Given two keys in one block, a cut key, a key with a second block or other text
+        // around it, an SSH key and texts that are no key
         let cut = &RSA[..RSA.len() / 2];
+        let two_blocks = format!("{RSA}{EXPIRING}");
+        let trailing = format!("{RSA}more text");
+        let leading = format!("more text\n{RSA}");
         let refused = [
             TWO_KEYS,
             cut,
+            &two_blocks,
+            &trailing,
+            &leading,
             "",
             "not a key",
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINWPivR3v4/VnGq7wcJwBo6H+QTNJB9Ko5d1bHZtrQCH",
