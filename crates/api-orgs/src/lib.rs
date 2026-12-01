@@ -42,8 +42,15 @@ const ORG_MEMBER: Requirement = Requirement {
     ..MEMBERS
 };
 
-const MEMBER_READ: Requirement = Requirement {
+const MEMBER_LIST: Requirement = Requirement {
     scopes: &[],
+    ..MEMBERS
+};
+
+const MEMBERSHIP_SCOPES: &[&str] = &["admin:org", "read:org", "repo", "user", "write:org"];
+
+const MEMBERSHIP_READ: Requirement = Requirement {
+    scopes: MEMBERSHIP_SCOPES,
     ..MEMBERS
 };
 
@@ -51,7 +58,7 @@ const MEMBER_WRITE: Requirement = Requirement {
     any_of: &[Grant::write("members")],
     all_of: &[],
     scope: Scope::Org,
-    scopes: &[],
+    scopes: &["admin:org", "write:org"],
 };
 
 const OWN_MEMBERSHIP: Requirement = Requirement {
@@ -59,11 +66,11 @@ const OWN_MEMBERSHIP: Requirement = Requirement {
     ..MEMBER_WRITE
 };
 
-const SIGNED_IN: Requirement = Requirement {
+const OWN_MEMBERSHIPS: Requirement = Requirement {
     any_of: &[],
     all_of: &[],
     scope: Scope::User,
-    scopes: &[],
+    scopes: MEMBERSHIP_SCOPES,
 };
 
 const ORGANIZATION: Requirement = Requirement {

@@ -5,7 +5,8 @@ use std::sync::Arc;
 use http::header::LINK;
 use hubdouble_auth::Actor;
 use hubdouble_model::{
-    Account, AccountKind, ApiError, FieldError, MembershipState, Requirement, Timestamp, TokenKind,
+    Access, Account, AccountKind, ApiError, FieldError, MembershipState, Requirement, Timestamp,
+    TokenKind,
 };
 use hubdouble_render::{OrganizationSimple, Urls};
 use hubdouble_rest::{Ctx, Registry, Reply};
@@ -13,7 +14,7 @@ use hubdouble_store::{Accounts, Memberships, Repos, Table, Tx};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::members::{Viewer, viewer};
+use crate::members::{Viewer, app_holds, sso_passed, viewer};
 use crate::rest::organization;
 use crate::{ORGANIZATION, ORGANIZATION_WRITE, PublicMemberships};
 
@@ -145,9 +146,24 @@ struct OwnerView {
     private_gists: usize,
     disk_usage: usize,
     collaborators: usize,
-    plan: Plan,
-    two_factor_requirement_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<Plan>,
+    default_repository_branch: &'static str,
 }
+
+const UNCHANGEABLE: [(&str, bool); 9] = [
+    ("two_factor_requirement_enabled", false),
+    ("members_can_create_teams", true),
+    ("members_can_delete_repositories", true),
+    ("members_can_delete_issues", false),
+    ("members_can_change_repo_visibility", true),
+    ("members_can_invite_outside_collaborators", true),
+    ("members_can_view_dependency_insights", true),
+    ("readers_can_create_discussions", true),
+    ("display_commenter_full_name_setting_enabled", false),
+];
+
+const DESCRIPTION_LIMIT: usize = 160;
 
 #[derive(Serialize)]
 struct Organization<'a> {
@@ -177,7 +193,7 @@ struct Organization<'a> {
     private: Option<OwnerView>,
 }
 
-fn private(tx: &Tx, org: &Account) -> OwnerView {
+fn private(tx: &Tx, org: &Account, plan: bool) -> OwnerView {
     let repos = tx.table::<Repos>();
     let private_repos = repos.children(org.id).filter(|r| r.is_private()).count();
     let members: BTreeSet<i64> = tx
@@ -188,6 +204,7 @@ fn private(tx: &Tx, org: &Account) -> OwnerView {
         .collect();
     let outside: BTreeSet<i64> = repos
         .children(org.id)
+        .filter(|r| r.is_private())
         .flat_map(|r| r.collaborators.iter().map(|c| c.user_id))
         .filter(|id| !members.contains(id))
         .collect();
@@ -197,24 +214,35 @@ fn private(tx: &Tx, org: &Account) -> OwnerView {
         private_gists: 0,
         disk_usage: 0,
         collaborators: outside.len(),
-        plan: Plan {
+        plan: plan.then_some(Plan {
             name: "free",
             space: 976_562_499,
             private_repos: 10_000,
             filled_seats: members.len(),
             seats: members.len(),
-        },
-        two_factor_requirement_enabled: false,
+        }),
+        default_repository_branch: "main",
     }
 }
 
-fn render<'a>(tx: &Tx, urls: &Urls, org: &'a Account, full: bool) -> Organization<'a> {
+#[derive(Clone, Copy)]
+struct View {
+    full: bool,
+    plan: bool,
+}
+
+fn render<'a>(tx: &Tx, urls: &Urls, org: &'a Account, view: View) -> Organization<'a> {
     let stored = tx.table::<OrgSettings>();
+    let full = view.full;
     let shown = if full {
         SETTINGS.len()
     } else {
         PUBLIC_SETTINGS
     };
+    let unchangeable = UNCHANGEABLE
+        .iter()
+        .filter(|_| full)
+        .map(|(name, flag)| (*name, Value::Bool(*flag)));
     Organization {
         org: OrganizationSimple::new(urls, org),
         name: org.name.as_deref(),
@@ -240,25 +268,33 @@ fn render<'a>(tx: &Tx, urls: &Urls, org: &'a Account, full: bool) -> Organizatio
         settings: SETTINGS[..shown]
             .iter()
             .map(|(name, kind)| (*name, stored.value(org.id, name, *kind)))
+            .chain(unchangeable)
             .collect(),
-        private: full.then(|| private(tx, org)),
+        private: full.then(|| private(tx, org, view.plan)),
     }
 }
 
-fn sees_all(ctx: &Ctx<'_>, org: &Account) -> bool {
+fn view(ctx: &Ctx<'_>, org: &Account) -> View {
     let scoped = match ctx.actor() {
         Actor::User { token, .. } if token.kind == TokenKind::Personal => {
             token.scopes.iter().any(|scope| scope == "admin:org")
         }
         _ => true,
     };
-    scoped && viewer(ctx, org) == Viewer::Owner
+    let full = scoped
+        && viewer(ctx, org) == Viewer::Owner
+        && sso_passed(ctx, org)
+        && app_holds(ctx, org, "organization_administration", Access::Read);
+    View {
+        full,
+        plan: full && app_holds(ctx, org, "organization_plan", Access::Read),
+    }
 }
 
 fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let org = organization(tx, ctx.param("org")?)?;
-    Reply::json(&render(tx, ctx.urls(), org, sees_all(ctx, org)))
+    Reply::json(&render(tx, ctx.urls(), org, view(ctx, org)))
 }
 
 fn invalid(field: &str) -> ApiError {
@@ -304,7 +340,15 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             "location" => updated.location = value,
             "email" => updated.email = value,
             "twitter_username" => updated.twitter_username = value,
-            _ => updated.description = value,
+            _ => {
+                if value
+                    .as_deref()
+                    .is_some_and(|text| text.chars().count() > DESCRIPTION_LIMIT)
+                {
+                    return Err(invalid(name));
+                }
+                updated.description = value;
+            }
         }
     }
     let mut changed = ctx
@@ -319,7 +363,20 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             changed.insert(name, value.clone());
         }
     }
+    if let Some(allowed) = body
+        .get("members_allowed_repository_creation_type")
+        .and_then(Value::as_str)
+    {
+        changed.insert(
+            "members_can_create_repositories",
+            Value::Bool(allowed != "none"),
+        );
+    }
     updated.updated_at = ctx.now();
+    let shown = View {
+        full: true,
+        plan: app_holds(ctx, &org, "organization_plan", Access::Read),
+    };
     let urls = ctx.urls().clone();
     let tx = ctx.tx_mut()?;
     if !changed.is_empty() {
@@ -327,7 +384,7 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         table.get_mut().0.insert(org.id, Arc::new(changed));
     }
     tx.table_mut::<Accounts>().replace(updated.clone())?;
-    Reply::json(&render(tx, &urls, &updated, true))
+    Reply::json(&render(tx, &urls, &updated, shown))
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

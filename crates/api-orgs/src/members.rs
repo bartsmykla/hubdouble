@@ -1,28 +1,35 @@
 use std::sync::Arc;
 
-use hubdouble_auth::Actor;
+use http::HeaderName;
+use hubdouble_auth::{self as auth, Actor, Target};
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, FieldError, Membership, MembershipState, OrgRole,
-    TokenKind,
+    Requirement, TokenKind,
 };
 use hubdouble_render::{OrgMembership, SimpleUser};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Installations, Memberships, Tx};
-use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::rest::{organization, user};
 use crate::{
-    MEMBER_READ, MEMBER_WRITE, OWN_MEMBERSHIP, PublicMemberships, SIGNED_IN, changes, events,
-    hierarchy,
+    MEMBER_LIST, MEMBER_WRITE, MEMBERSHIP_READ, OWN_MEMBERSHIP, OWN_MEMBERSHIPS, PublicMemberships,
+    changes, events, hierarchy,
 };
 
 const TWO_FACTOR_AUDIT: &str = "https://docs.github.com/v3/orgs/members/#audit-two-factor-auth";
+const OWN_MEMBERSHIPS_DOCS: &str =
+    "https://docs.github.com/v3/orgs/#list-your-organization-memberships";
 
 pub fn register(rest: &mut Registry) {
-    rest.handle("orgs/list-members", MEMBER_READ, list);
-    rest.handle("orgs/list-public-members", MEMBER_READ, list_public);
+    rest.handle("orgs/list-members", MEMBER_LIST, list);
+    rest.handle(
+        "orgs/list-public-members",
+        Requirement::public(),
+        list_public,
+    );
     rest.handle("orgs/remove-member", MEMBER_WRITE, remove_member);
-    rest.handle("orgs/get-membership-for-user", MEMBER_READ, get);
+    rest.handle("orgs/get-membership-for-user", MEMBERSHIP_READ, get);
     rest.handle("orgs/set-membership-for-user", MEMBER_WRITE, set);
     rest.handle("orgs/remove-membership-for-user", MEMBER_WRITE, remove);
     rest.handle(
@@ -37,12 +44,12 @@ pub fn register(rest: &mut Registry) {
     );
     rest.handle(
         "orgs/list-memberships-for-authenticated-user",
-        SIGNED_IN,
+        OWN_MEMBERSHIPS,
         own_list,
     );
     rest.handle(
         "orgs/get-membership-for-authenticated-user",
-        MEMBER_READ,
+        MEMBERSHIP_READ,
         own,
     );
     rest.handle(
@@ -92,22 +99,50 @@ fn me(ctx: &Ctx<'_>) -> Result<Arc<Account>, ApiError> {
     }
 }
 
-fn writes_members(ctx: &Ctx<'_>, org: &Account) -> Result<(), ApiError> {
-    let Actor::User { token, .. } = ctx.actor() else {
-        return Ok(());
+pub fn app_holds(ctx: &Ctx<'_>, org: &Account, permission: &str, access: Access) -> bool {
+    let level = match ctx.actor() {
+        Actor::Installation {
+            installation,
+            token,
+            ..
+        } => {
+            let granted = installation.permissions.get(permission);
+            if token.permissions.is_empty() {
+                granted
+            } else {
+                token.permissions.get(permission).min(granted)
+            }
+        }
+        Actor::User { token, .. } => {
+            let Some(app) = token.app_id.filter(|_| token.kind == TokenKind::User) else {
+                return true;
+            };
+            installed(ctx.tx(), app, org.id).and_then(|i| i.permissions.get(permission))
+        }
+        _ => return true,
     };
-    let Some(app) = token.app_id.filter(|_| token.kind == TokenKind::User) else {
-        return Ok(());
-    };
-    let level = installed(ctx.tx(), app, org.id).and_then(|i| i.permissions.get("members"));
-    if level.is_some_and(|level| *level >= Access::Write) {
-        Ok(())
-    } else {
-        Err(
+    level.is_some_and(|level| *level >= access)
+}
+
+pub fn sso_passed(ctx: &Ctx<'_>, org: &Account) -> bool {
+    match ctx.actor() {
+        Actor::User { user, .. } => !org.sso_enforced || auth::has_sso(ctx.tx(), user.id, org.id),
+        _ => true,
+    }
+}
+
+fn writes_own_membership(ctx: &Ctx<'_>, org: &Arc<Account>) -> Result<(), ApiError> {
+    if !app_holds(ctx, org, "members", Access::Write) {
+        return Err(
             ApiError::forbidden("Resource not accessible by integration")
                 .with_header("X-Accepted-GitHub-Permissions", "members=write"),
-        )
+        );
     }
+    auth::authorize_operation(ctx.tx(), ctx.actor(), &MEMBER_LIST, Target::Org(org), false)
+}
+
+fn object(ctx: &Ctx<'_>) -> Result<Map<String, Value>, ApiError> {
+    ctx.body()
 }
 
 fn sender(ctx: &Ctx<'_>, org: &Account) -> i64 {
@@ -207,8 +242,9 @@ fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let org = organization(tx, ctx.param("org")?)?;
     if viewer(ctx, org) == Viewer::Outside {
         return Err(ApiError::forbidden(format!(
-            "You must be a member of {} to see membership information.",
-            org.login
+            "You must be a member of {} to see membership information for {}.",
+            org.login,
+            ctx.param("username")?
         )));
     }
     let user = user(tx, ctx.param("username")?)?;
@@ -217,11 +253,6 @@ fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .of(org.id, user.id)
         .ok_or_else(ApiError::not_found)?;
     Reply::json(&OrgMembership::new(ctx.urls(), membership, org, user))
-}
-
-#[derive(Deserialize)]
-struct RoleBody {
-    role: Option<String>,
 }
 
 fn invalid(field: &str) -> ApiError {
@@ -242,10 +273,10 @@ fn set(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .by_login(ctx.param("username")?)
         .cloned()
         .ok_or_else(ApiError::not_found)?;
-    let body: RoleBody = ctx.body()?;
-    let role = match body.role.as_deref() {
-        None | Some("member") => OrgRole::Member,
-        Some("admin") => OrgRole::Admin,
+    let role = match object(ctx)?.get("role") {
+        None | Some(Value::Null) => OrgRole::Member,
+        Some(Value::String(role)) if role == "member" => OrgRole::Member,
+        Some(Value::String(role)) if role == "admin" => OrgRole::Admin,
         Some(_) => return Err(invalid("role")),
     };
     if account.kind != AccountKind::User {
@@ -275,7 +306,7 @@ fn own_public(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Option<i64>), ApiError> {
             "You can change only your own public membership.",
         ));
     }
-    writes_members(ctx, org)?;
+    writes_own_membership(ctx, org)?;
     let membership = active(tx, org.id)
         .find(|m| m.user_id == me.id)
         .map(|m| m.id);
@@ -308,18 +339,35 @@ fn own_list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let state = match ctx.query().get("state") {
         Some("active") => Some(MembershipState::Active),
         Some("pending") => Some(MembershipState::Pending),
-        _ => None,
+        None => None,
+        Some(_) => {
+            return Err(ApiError::unprocessable(
+                "If you pass a state to this endpoint, it must be either 'pending' or 'active'.",
+            )
+            .with_docs(OWN_MEMBERSHIPS_DOCS));
+        }
     };
     let accounts = tx.table::<Accounts>();
-    let memberships: Vec<_> = tx
+    let (memberships, behind_sso): (Vec<_>, Vec<_>) = tx
         .table::<Memberships>()
         .iter()
         .filter(|m| m.user_id == me.id && state.is_none_or(|state| m.state == state))
         .filter_map(|m| Some((m, accounts.get(m.org_id)?)))
-        .collect();
-    ctx.page(&memberships, |(membership, org)| {
+        .partition(|(_, org)| sso_passed(ctx, org));
+    let reply = ctx.page(&memberships, |(membership, org)| {
         OrgMembership::new(ctx.urls(), membership, org, &me)
-    })
+    })?;
+    if behind_sso.is_empty() {
+        return Ok(reply);
+    }
+    let ids: Vec<String> = behind_sso
+        .iter()
+        .map(|(_, org)| org.id.to_string())
+        .collect();
+    reply.header(
+        HeaderName::from_static("x-github-sso"),
+        &format!("partial-results; organizations={}", ids.join(",")),
+    )
 }
 
 fn own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -333,17 +381,11 @@ fn own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Reply::json(&OrgMembership::new(ctx.urls(), membership, org, &me))
 }
 
-#[derive(Deserialize)]
-struct StateBody {
-    state: Option<String>,
-}
-
 fn accept(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let org = organization(ctx.tx(), ctx.param("org")?)?.clone();
     let me = me(ctx)?;
-    writes_members(ctx, &org)?;
-    let body: StateBody = ctx.body()?;
-    if body.state.as_deref() != Some("active") {
+    writes_own_membership(ctx, &org)?;
+    if object(ctx)?.get("state").and_then(Value::as_str) != Some("active") {
         return Err(invalid("state"));
     }
     let role = ctx
