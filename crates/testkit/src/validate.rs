@@ -461,6 +461,12 @@ fn merge_patch(target: &mut Value, patch: &Value) {
     }
 }
 
+fn array_index(token: &str) -> Option<usize> {
+    let written_as_an_index =
+        token.bytes().all(|b| b.is_ascii_digit()) && (token == "0" || !token.starts_with('0'));
+    written_as_an_index.then(|| token.parse().ok()).flatten()
+}
+
 fn patch_operation(target: &mut Value, operation: &Value) {
     let text = |name| operation.get(name).and_then(Value::as_str);
     let place = text("path")
@@ -472,9 +478,7 @@ fn patch_operation(target: &mut Value, operation: &Value) {
     let value = operation.get("value").cloned();
     let applied = match (text("op"), place, value) {
         (Some("remove"), Some((Value::Object(object), last)), _) => object.remove(&last).is_some(),
-        (Some("remove"), Some((Value::Array(items), last)), _) => last
-            .parse::<usize>()
-            .ok()
+        (Some("remove"), Some((Value::Array(items), last)), _) => array_index(&last)
             .filter(|&at| at < items.len())
             .map(|at| items.remove(at))
             .is_some(),
@@ -482,9 +486,7 @@ fn patch_operation(target: &mut Value, operation: &Value) {
             .get_mut(&last)
             .map(|target| *target = value)
             .is_some(),
-        (Some("replace"), Some((Value::Array(items), last)), Some(value)) => last
-            .parse::<usize>()
-            .ok()
+        (Some("replace"), Some((Value::Array(items), last)), Some(value)) => array_index(&last)
             .and_then(|at| items.get_mut(at))
             .map(|target| *target = value)
             .is_some(),
@@ -497,7 +499,7 @@ fn patch_operation(target: &mut Value, operation: &Value) {
             let at = if last == "-" {
                 Some(end)
             } else {
-                last.parse::<usize>().ok().filter(|&at| at <= end)
+                array_index(&last).filter(|&at| at <= end)
             };
             at.map(|at| items.insert(at, value)).is_some()
         }
@@ -933,6 +935,8 @@ mod tests {
             json!({"op": "replace", "path": "/properties/a"}),
             json!({"op": "replace", "path": "/required/2", "value": "c"}),
             json!({"op": "remove", "path": "/required/2"}),
+            json!({"op": "remove", "path": "/required/01"}),
+            json!({"op": "remove", "path": "/required/+1"}),
             json!({"op": "remove", "path": "/absent/a"}),
             json!({"op": "remove", "path": "a"}),
             json!({"op": "add", "path": "a", "value": {}}),
@@ -956,7 +960,7 @@ mod tests {
             changed,
             json!({"properties": {"b": {"type": "string"}, "d": {}}, "required": ["e", "b", "f"]})
         );
-        assert_eq!(refused, [true; 11]);
+        assert_eq!(refused, [true; 13]);
     }
 
     #[test]
