@@ -853,15 +853,19 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
                 .map(media_type)
                 .any(|a| same_media(id, a, media));
             let ok = x.status == 200;
+            let raw_by_content = ok
+                && names_raw
+                && RAW_BY_CONTENT
+                    .iter()
+                    .any(|(op, m)| *op == id && m.contains(&media));
             let documented = (content.keys().any(|k| same_media(id, k, media))
                 && (content.len() == 1 || named))
-                || (ok
-                    && names_raw
-                    && RAW_BY_CONTENT
-                        .iter()
-                        .any(|(op, m)| *op == id && m.contains(&media)));
+                || raw_by_content;
             let custom = ok && named && undocumented_form(id, media);
-            if form && any_first(asked) && content.contains_key("application/json") {
+            if (form || raw_by_content)
+                && any_first(asked)
+                && content.contains_key("application/json")
+            {
                 errors.push(format!(
                     "{id} {}: {answered:?} answered to Accept {asked:?}, where */* ranks first",
                     x.status
@@ -2058,6 +2062,18 @@ mod tests {
         assert!(answer_with(content, 200, any_first, raw, b"hello").is_err());
         let raw_first = "application/vnd.github.raw, */*;q=0.4";
         assert_eq!(answer_with(content, 200, raw_first, raw, b"hello"), Ok(()));
+        // When a blob answers its text where */* ranks over the raw range, which live GitHub
+        // answered as JSON on 2026-12-01, and where the raw range ranks first, which GitHub
+        // answered as text/plain
+        // Then the checker refuses the first and takes the second
+        let blob = "/repos/o/r/git/blobs/980a0d5f19a64b4b30a87d4206aade58726b60e3";
+        let text = "text/plain; charset=utf-8";
+        assert!(answer_with(blob, 200, any_first, text, b"Hello World!\n").is_err());
+        let raw_before = "application/vnd.github.raw;q=0.5, */*;q=0.4";
+        assert_eq!(
+            answer_with(blob, 200, raw_before, text, b"Hello World!\n"),
+            Ok(())
+        );
         // When the directory answers its list to an object range that */* ranks over, which
         // live GitHub answered with the list on 2026-12-01, and to an object range that ranks
         // first, which GitHub answered with an object
