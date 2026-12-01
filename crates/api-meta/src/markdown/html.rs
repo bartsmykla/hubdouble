@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::Settings;
@@ -416,6 +416,7 @@ fn tag(source: &str) -> Read<'_> {
     let bytes = inside.as_bytes();
     let mut at = name_end;
     let mut attributes = Vec::new();
+    let mut seen = HashSet::new();
     loop {
         while bytes
             .get(at)
@@ -443,7 +444,9 @@ fn tag(source: &str) -> Read<'_> {
             after += 1;
         }
         if bytes.get(after) != Some(&b'=') {
-            attributes.push((key, None));
+            if seen.insert(key.clone()) {
+                attributes.push((key, None));
+            }
             continue;
         }
         at = after + 1;
@@ -464,7 +467,9 @@ fn tag(source: &str) -> Read<'_> {
             (&inside[at..close], close)
         });
         at = next;
-        attributes.push((key, Some(value)));
+        if seen.insert(key.clone()) {
+            attributes.push((key, Some(value)));
+        }
     }
     let length = source.len() - rest.len() + end + 1;
     Read::Tag(

@@ -23,7 +23,7 @@ const OPTIONAL: [(&str, &str); 4] = [
 const TITLE_WORDS: usize = 10;
 const LENGTH_TOLERANCE: usize = 50;
 pub(crate) const MAX_LICENSE_BYTES: usize = 128 * 1024;
-const SIMILAR_PERCENT: usize = 980;
+const SIMILAR_PER_MILLE: usize = 980;
 const PREFERRED_EXTENSIONS: [&str; 4] = ["md", "markdown", "txt", "html"];
 const UNSCORED_EXTENSIONS: [&str; 3] = ["spdx", "header", "gemspec"];
 const LICENSE: [&str; 4] = ["unlicense", "unlicence", "license", "licence"];
@@ -142,7 +142,7 @@ pub(crate) fn license_of(text: &str) -> Option<&'static License> {
         .iter()
         .zip(LICENSES.iter())
         .filter_map(|(known, license)| Some((similarity(&file, known)?, license)))
-        .filter(|(similar, _)| *similar >= SIMILAR_PERCENT)
+        .filter(|(similar, _)| *similar >= SIMILAR_PER_MILLE)
         .max_by_key(|(similar, _)| *similar)
         .map(|(_, license)| license)
 }

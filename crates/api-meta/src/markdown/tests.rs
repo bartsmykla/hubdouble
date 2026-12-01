@@ -365,6 +365,21 @@ fn a_raw_element_left_open_ends_with_the_document() {
 }
 
 #[test]
+fn a_repeated_raw_attribute_keeps_its_first_value() {
+    // Given raw tags that repeat an attribute, whose live answer of 2026-12-01 kept the first
+    let text = "<a href=\"https://a.com\" href=\"https://b.com\">d</a> <span title=\"a\" title=\"b\">t</span>";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then each attribute is written once, with its first value
+    assert_eq!(
+        html,
+        "<p><a href=\"https://a.com\" rel=\"nofollow\">d</a> <span title=\"a\">t</span></p>\n"
+    );
+}
+
+#[test]
 fn images_link_to_themselves() {
     // Given live samples of an image with a relative address, one on GitHub's own host and
     // one with a data address
