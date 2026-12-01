@@ -139,6 +139,11 @@ pub(crate) fn blocks(tx: &Tx, owner: i64, target: i64) -> bool {
 fn block(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let owner = me(ctx)?.id;
     let target = named(ctx)?;
+    if blocks(ctx.tx(), owner, target) {
+        return Err(ApiError::unprocessable(
+            "Blocked user has already been blocked",
+        ));
+    }
     let now = ctx.now();
     add(ctx.tx_mut()?, owner, target, now)?;
     Ok(Reply::empty())

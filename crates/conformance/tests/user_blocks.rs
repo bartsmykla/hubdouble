@@ -124,17 +124,22 @@ async fn a_user_blocks_checks_lists_and_unblocks_another_user() {
 }
 
 #[tokio::test]
-async fn blocking_twice_and_unblocking_twice_answer_204() {
+async fn blocking_twice_is_422_and_unblocking_twice_is_204() {
     // Given alice has blocked bob
     let server = start().await;
     let alice = with(&server, fixture::ALICE_TOKEN);
     assert_eq!(status(&alice, Method::PUT, "user/blocks/bob").await, 204);
 
     // When she blocks him again
-    let again = status(&alice, Method::PUT, "user/blocks/bob").await;
+    let again = alice.call(Method::PUT, "user/blocks/bob").await;
 
-    // Then it is 204 and he is listed once
-    assert_eq!(again, 204);
+    // Then GitHub refuses with the message that clients match (the recorded answer in
+    // pulpogato/pulpogato `testBlockUserFailed.yml`, travisbrown/octocrabby `src/lib.rs`), and
+    // he is listed once
+    assert_eq!(again.status.as_u16(), 422);
+    let refusal = again.json();
+    assert_eq!(refusal["message"], "Blocked user has already been blocked");
+    assert!(refusal.get("errors").is_none(), "{refusal}");
     assert_eq!(logins(&blocked(&alice).await), ["bob"]);
 
     // When she unblocks him twice
