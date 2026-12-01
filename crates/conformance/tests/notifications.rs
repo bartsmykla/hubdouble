@@ -466,6 +466,15 @@ async fn marking_all_as_read_keeps_what_was_updated_after_last_read_at() {
     assert_eq!(list(&carol, "notifications").await, NOTHING);
     assert_eq!(list(&carol, "notifications?all=true").await.len(), 2);
 
+    // When carol marks all as unread
+    let unread = carol
+        .call_json(Method::PUT, "notifications", &json!({"read": false}))
+        .await;
+
+    // Then both threads are unread again
+    assert_eq!(unread.status.as_u16(), 205, "{:?}", unread.body);
+    assert_eq!(list(&carol, "notifications").await.len(), 2);
+
     // And a last_read_at that is no timestamp is refused
     for body in [json!({"last_read_at": "soon"}), json!({"last_read_at": 5})] {
         let refused = carol.call_json(Method::PUT, "notifications", &body).await;
@@ -829,6 +838,19 @@ async fn a_seeded_thread_takes_its_subject_reason_and_times_from_the_seed() {
         "subscription",
     );
     assert_eq!(subscription["reason"], "review_requested");
+
+    // And a second object for the same pull request sets the reason of that subscription
+    seed_thread(
+        &server,
+        &json!({"user": "bob", "repository": "acme/public", "number": 1, "reason": "assign"}),
+    )
+    .await;
+    let subscription = ok(
+        &bob.get(&format!("{}/subscription", thread_path(&threads[0])))
+            .await,
+        "subscription",
+    );
+    assert_eq!(subscription["reason"], "assign");
 
     // And a later comment on the pull request moves the seeded thread
     let alice = as_user(&server, fixture::ALICE_TOKEN);

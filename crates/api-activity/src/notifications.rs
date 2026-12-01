@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use http::{HeaderName, StatusCode};
-use hubdouble_model::{ApiError, QueryTime, Repo, Timestamp};
+use hubdouble_model::{ApiError, QueryTime, Repo, Requirement, Scope, Timestamp};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Repos, Tx};
@@ -11,7 +11,6 @@ use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::SIGNED_IN;
 use crate::access::{
     WATCH_SCOPES, absent, classic_scope, naming_scopes, scoped, sees, signed_in, visible_repo,
 };
@@ -35,6 +34,12 @@ const SUBSCRIBE_DOCS: &str =
     "https://docs.github.com/rest/activity/notifications#set-a-thread-subscription";
 const UNSUBSCRIBE_DOCS: &str =
     "https://docs.github.com/rest/activity/notifications#delete-a-thread-subscription";
+const INBOX: Requirement = Requirement {
+    scope: Scope::User,
+    any_of: &[],
+    all_of: &[],
+    scopes: &WATCH_SCOPES,
+};
 const FALSE_VALUES: [&str; 7] = ["0", "f", "F", "false", "FALSE", "off", "OFF"];
 
 const REPOSITORY_LINKS: [(&str, &str); 36] = [
@@ -82,34 +87,30 @@ const REPOSITORY_LINKS: [(&str, &str); 36] = [
 pub(crate) fn register(rest: &mut Registry) {
     rest.handle_writing(
         "activity/list-notifications-for-authenticated-user",
-        SIGNED_IN,
+        INBOX,
         list,
     );
     rest.handle_writing(
         "activity/list-repo-notifications-for-authenticated-user",
-        SIGNED_IN,
+        INBOX,
         list_in_repo,
     );
-    rest.handle("activity/mark-notifications-as-read", SIGNED_IN, mark);
+    rest.handle("activity/mark-notifications-as-read", INBOX, mark);
     rest.handle(
         "activity/mark-repo-notifications-as-read",
-        SIGNED_IN,
+        INBOX,
         mark_in_repo,
     );
-    rest.handle_writing("activity/get-thread", SIGNED_IN, get);
-    rest.handle("activity/mark-thread-as-read", SIGNED_IN, read);
-    rest.handle("activity/mark-thread-as-done", SIGNED_IN, done);
+    rest.handle_writing("activity/get-thread", INBOX, get);
+    rest.handle("activity/mark-thread-as-read", INBOX, read);
+    rest.handle("activity/mark-thread-as-done", INBOX, done);
     rest.handle_writing(
         "activity/get-thread-subscription-for-authenticated-user",
-        SIGNED_IN,
+        INBOX,
         subscription,
     );
-    rest.handle("activity/set-thread-subscription", SIGNED_IN, subscribe);
-    rest.handle(
-        "activity/delete-thread-subscription",
-        SIGNED_IN,
-        unsubscribe,
-    );
+    rest.handle("activity/set-thread-subscription", INBOX, subscribe);
+    rest.handle("activity/delete-thread-subscription", INBOX, unsubscribe);
 }
 
 struct RepositoryView<'t> {

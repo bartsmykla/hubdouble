@@ -16,14 +16,26 @@ const LOGIN_LENGTH: usize = 39;
 pub(crate) fn mentions(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
-    let mut code = false;
+    let mut fence = 0;
     let mut at = 0;
     while let Some(&byte) = bytes.get(at) {
-        at += 1;
         if byte == b'`' {
-            code = !code;
+            let run = bytes
+                .get(at..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|b| **b == b'`')
+                .count();
+            if fence == 0 {
+                fence = run;
+            } else if fence == run {
+                fence = 0;
+            }
+            at += run;
             continue;
         }
+        at += 1;
+        let code = fence != 0;
         let after_word = at >= 2
             && bytes
                 .get(at - 2)
@@ -322,6 +334,7 @@ mod tests {
             ("mail alice@example.com", vec![]),
             ("ask @acme/reviewers", vec![]),
             ("run `@alice` or ```\n@bob\n``` then @carol", vec!["carol"]),
+            ("``@alice`` and `` a ` @bob `` then @carol", vec!["carol"]),
             ("@alice- and @", vec!["alice"]),
             ("@@alice", vec![]),
             ("", vec![]),

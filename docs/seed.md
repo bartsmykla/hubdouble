@@ -681,7 +681,7 @@ Makes one notification thread of one user, for a subject that only GitHub can ma
 | `updated_at` | RFC 3339 timestamp | No | Server time when the thread is made |
 | `last_read_at` | RFC 3339 timestamp | No | None |
 
-A thread with a `number` is the one thread of that user and that issue or pull request: a second object for the same pair replaces its notification, and later activity on the subject moves it while the user watches the repository or has a subscription to the thread. A `reason` other than `subscribed` also gives the thread a subscription with that reason. The user sees the thread only while that user can see the repository.
+A thread with a `number` is the one thread of that user and that issue or pull request: a second object for the same pair replaces its notification, and later activity on the subject moves it while the user watches the repository or has a subscription to the thread. A `reason` other than `subscribed` also gives the thread a subscription with that reason, or sets the reason of the one it has. The user sees the thread only while that user can see the repository.
 
 ```yaml
 - kind: notification

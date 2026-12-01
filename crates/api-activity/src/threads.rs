@@ -10,7 +10,8 @@ pub(crate) const ASSIGN: &str = "assign";
 pub(crate) const REVIEW_REQUESTED: &str = "review_requested";
 pub(crate) const STATE_CHANGE: &str = "state_change";
 
-pub(crate) const REASONS: [&str; 15] = [
+pub(crate) const REASONS: [&str; 16] = [
+    "agent_session_finished",
     "approval_requested",
     ASSIGN,
     AUTHOR,

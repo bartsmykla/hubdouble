@@ -95,13 +95,16 @@ pub(crate) fn notification(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), Api
     let updated_at = seed.updated_at.unwrap_or(now);
     let unread = seed.unread.unwrap_or(true);
     let before = held.as_ref().and_then(|t| t.notice);
-    let following = held.as_ref().and_then(|t| t.following).or_else(|| {
-        (reason != SUBSCRIBED).then_some(Following {
+    let followed = held.as_ref().and_then(|t| t.following);
+    let following = if reason == SUBSCRIBED {
+        followed
+    } else {
+        Some(Following {
             reason,
-            ignored: false,
-            created_at: updated_at,
+            ignored: followed.is_some_and(|f| f.ignored),
+            created_at: followed.map_or(updated_at, |f| f.created_at),
         })
-    });
+    };
     let id = match &held {
         Some(thread) => thread.id,
         None => tx.next_id(),
