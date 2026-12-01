@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use http::StatusCode;
@@ -257,7 +258,7 @@ fn named(ctx: &Ctx<'_>) -> Result<Vec<String>, ApiError> {
     Ok(texts)
 }
 
-fn well_formed(email: &str) -> bool {
+pub(crate) fn well_formed(email: &str) -> bool {
     let Some((local, domain)) = email.rsplit_once('@') else {
         return false;
     };
@@ -308,15 +309,15 @@ fn public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
     let mut wanted: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for email in named(ctx)? {
         let email = email.trim().to_owned();
         if !well_formed(&email) {
             return Err(refused("invalid", &email));
         }
-        if wanted.iter().any(|w| same(w, &email)) {
-            continue;
+        if seen.insert(folded(&email)) {
+            wanted.push(email);
         }
-        wanted.push(email);
     }
     let tx = ctx.tx_mut()?;
     adopt(tx, &user)?;

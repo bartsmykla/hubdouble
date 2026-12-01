@@ -1657,6 +1657,52 @@ async fn a_bot_created_with_an_email_holds_it_and_a_malformed_email_is_no_addres
     assert_eq!(verified.status.as_u16(), 201, "{:?}", verified.body);
     let list = body(&bot.get("user/emails").await, 200, "list");
     assert_eq!(list[1]["verified"], true);
+
+    // When the user whose account email is no address updates and reads the profile
+    let updated = gus
+        .call_json(Method::PATCH, "user", &json!({"bio": "Updated"}))
+        .await;
+    let read = GoGithub::new(&server).get("users/gus").await;
+
+    // Then the update applies, and no answer shows the text as an email
+    let user = body(&updated, 200, "updated");
+    assert_eq!(user["bio"], "Updated");
+    assert_eq!(user["email"], Value::Null);
+    assert_eq!(body(&read, 200, "read")["email"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_profile_update_that_changes_nothing_keeps_the_last_modified_time() {
+    // Given the Last-Modified time of alice's profile
+    let server = start().await;
+    let alice = alice(&server);
+    let before = alice.get("user").await;
+    let read_at = before.header("last-modified").to_owned();
+    assert_ne!(read_at, "");
+
+    // When she sends, a minute later, an update without a field, one with the name she has,
+    // and one with an email that does not apply
+    server.clock.advance(60);
+    for same in [
+        json!({}),
+        json!({"name": "Alice"}),
+        json!({"email": "nobody@example.com"}),
+    ] {
+        let answer = alice.call_json(Method::PATCH, "user", &same).await;
+
+        // Then the profile keeps its time
+        assert_eq!(answer.status.as_u16(), 200, "{same}");
+        assert_eq!(answer.header("last-modified"), read_at, "{same}");
+    }
+
+    // When she changes her name
+    let renamed = alice
+        .call_json(Method::PATCH, "user", &json!({"name": "Alice L."}))
+        .await;
+
+    // Then the time moves
+    assert_eq!(body(&renamed, 200, "renamed")["name"], "Alice L.");
+    assert_ne!(renamed.header("last-modified"), read_at);
 }
 
 #[tokio::test]

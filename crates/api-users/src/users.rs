@@ -60,7 +60,7 @@ pub(crate) fn profile_email(tx: &Tx, a: &Account) -> Option<String> {
     match tx.table::<Profiles>().get(a.id) {
         Some(profile) if profile.holds_addresses => profile.email.clone(),
         _ if a.kind != AccountKind::Organization && !a.verified_email => None,
-        _ => a.email.clone(),
+        _ => a.email.clone().filter(|email| emails::well_formed(email)),
     }
 }
 
@@ -239,7 +239,8 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let body: Update = serde_json::from_value(sent).map_err(invalid_request)?;
     let now = ctx.now();
     let tx = ctx.tx_mut()?;
-    let mut account = (*user).clone();
+    let shown_before = profile_email(tx, &user);
+    let hireable_before = profile(tx, user.id).hireable;
     if let Sent::Value(email) = body.email {
         let shown = match email.filter(|e| !e.is_empty()) {
             None => Some(None),
@@ -254,6 +255,19 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             })?;
         }
     }
+    if let Sent::Value(hireable) = body.hireable {
+        let profile = Profile {
+            hireable,
+            ..profile(tx, user.id)
+        };
+        tx.table_mut::<Profiles>().replace(profile)?;
+    }
+    let stored = tx
+        .table::<Accounts>()
+        .get(user.id)
+        .cloned()
+        .ok_or_else(ApiError::unauthorized)?;
+    let mut account = (*stored).clone();
     set(&mut account.name, body.name);
     set(&mut account.twitter_username, body.twitter_username);
     set(&mut account.company, body.company);
@@ -262,16 +276,15 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if let Sent::Value(blog) = body.blog {
         account.blog = blog;
     }
-    account.updated_at = now;
-    tx.table_mut::<Accounts>().replace(account.clone())?;
-    if let Sent::Value(hireable) = body.hireable {
-        let profile = Profile {
-            hireable,
-            ..profile(tx, account.id)
-        };
-        tx.table_mut::<Profiles>().replace(profile)?;
+    let changed = account != *stored
+        || profile_email(tx, &account) != shown_before
+        || profile(tx, user.id).hireable != hireable_before;
+    if changed {
+        account.updated_at = now;
+        tx.table_mut::<Accounts>().replace(account.clone())?;
     }
-    Ok(Reply::json(&render(ctx.tx(), ctx.urls(), &account, true))?.modified(now))
+    let tx = ctx.tx();
+    Ok(Reply::json(&render(tx, ctx.urls(), &account, true))?.modified(modified(tx, &account)))
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
