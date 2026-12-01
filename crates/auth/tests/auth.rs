@@ -6,10 +6,11 @@ use hubdouble_auth::{
     Actor, AuthError, NarrowRequest, Target, accepts_token, authenticate, authenticate_admin,
     authorize, can_see, narrow, record_sso, repo_role, verify_app_jwt, write_repos,
 };
+use hubdouble_model::Token;
 use hubdouble_model::{
     Access, ApiError, App, Grant, ManualClock, RepoRole, Requirement, Scope, TeamRepo, Timestamp,
 };
-use hubdouble_store::{Accounts, Apps, Installations, Repos, Store, Teams, Tx};
+use hubdouble_store::{Accounts, Apps, Installations, Repos, Store, Teams, Tokens, Tx};
 use serde_json::json;
 
 const READ_CONTENTS: Requirement = Requirement {
@@ -705,6 +706,72 @@ fn a_user_token_reaches_a_private_repository_only_where_its_app_is_installed() {
         header(&e, "X-Accepted-GitHub-Permissions"),
         Some("administration=write")
     );
+}
+
+const ORG_ISSUES_WRITE: Requirement = Requirement {
+    any_of: &[Grant::write("issues")],
+    all_of: &[],
+    scope: Scope::Org,
+    scopes: &[],
+};
+
+#[test]
+fn a_scoped_user_token_reaches_only_its_installation_repositories_and_permissions() {
+    // Given alice's user token and one scoped to the installation on acme, its private
+    // repository and read access to contents, and the same two for dave, an owner of acme,
+    // scoped to the installation on the other organization
+    let store = store();
+    store
+        .update(|tx| {
+            let mut tokens = tx.table_mut::<Tokens>();
+            tokens.insert(Token {
+                installation_id: Some(INSTALLATION),
+                repo_ids: Some(vec![PRIVATE]),
+                permissions: perms(&[("contents", Access::Read)]),
+                ..user_token(230, "ghu_alice_scoped", ALICE)
+            })?;
+            tokens.insert(user_token(231, "ghu_dave", DAVE))?;
+            tokens.insert(Token {
+                installation_id: Some(SSO_INSTALLATION),
+                ..user_token(232, "ghu_dave_scoped", DAVE)
+            })?;
+            record_sso(tx, ALICE, SSO_ORG)
+        })
+        .expect("add the tokens");
+    let whole = actor(&store, "ghu_alice");
+    let scoped = actor(&store, "ghu_alice_scoped");
+    let check = |actor: &Actor, req: &Requirement, repo| status(on_repo(&store, actor, req, repo));
+
+    // When each reads and writes the repository of the scope
+    // Then the scoped token holds only the permission it was given
+    assert_eq!(check(&whole, &WRITE_CONTENTS, PRIVATE), 200);
+    assert_eq!(check(&scoped, &READ_CONTENTS, PRIVATE), 200);
+    let denied = on_repo(&store, &scoped, &WRITE_CONTENTS, PRIVATE).expect_err("read only");
+    assert_eq!(denied.status, 403);
+    assert_eq!(
+        header(&denied, "X-Accepted-GitHub-Permissions"),
+        Some("contents=write")
+    );
+
+    // When each reaches a repository of the same installation that the scope leaves out
+    // Then the scoped token reads the public one as anyone does, and writes nothing there
+    assert_eq!(check(&whole, &CREATE_COMMENT, PUBLIC), 200);
+    assert_eq!(check(&scoped, &READ_CONTENTS, PUBLIC), 200);
+    assert_eq!(check(&scoped, &CREATE_COMMENT, PUBLIC), 403);
+
+    // When each reads a private repository of another installation of the App
+    // Then the scoped token does not see it
+    assert_eq!(check(&whole, &READ_CONTENTS, SSO_PRIVATE), 200);
+    assert_eq!(check(&scoped, &READ_CONTENTS, SSO_PRIVATE), 404);
+
+    // When an owner's tokens write to an organization outside the scope
+    // Then the scoped token counts as a token of an App that is not installed there
+    let on_acme = |credential| {
+        let dave = actor(&store, credential);
+        status(on_org(&store, &dave, &ORG_ISSUES_WRITE, ACME))
+    };
+    assert_eq!(on_acme("ghu_dave"), 200);
+    assert_eq!(on_acme("ghu_dave_scoped"), 403);
 }
 
 #[test]

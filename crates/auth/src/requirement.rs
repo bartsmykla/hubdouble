@@ -9,7 +9,8 @@ use crate::error::AuthError;
 /// access data of `spec/github-apps/access.json` asks of a user token for the watched
 /// repositories, `repository_creation`, which the access data of the docs names for the two
 /// repository create operations, and the names of GitHub's REST reference that the schema lacks:
-/// `keys` for its `git_ssh_keys`, `git_signing_ssh_public_keys` and `blocking`.
+/// `keys` for its `git_ssh_keys`, `git_signing_ssh_public_keys`, `blocking`, and
+/// `installation_repositories` for a change of an installation's repositories.
 pub const APP_PERMISSIONS: &[&str] = &[
     "actions",
     "actions_variables",
@@ -33,6 +34,7 @@ pub const APP_PERMISSIONS: &[&str] = &[
     "git_signing_ssh_public_keys",
     "git_ssh_keys",
     "gpg_keys",
+    "installation_repositories",
     "interaction_limits",
     "issues",
     "keys",

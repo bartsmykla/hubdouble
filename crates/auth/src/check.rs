@@ -115,7 +115,7 @@ pub(crate) fn can_see(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
                 TokenKind::Personal => holds_scope(&token.scopes, "repo"),
                 _ => token
                     .app_id
-                    .is_none_or(|app| app_installation(tx, app, repo).is_some()),
+                    .is_none_or(|app| app_installation(tx, token, app, repo).is_some()),
             };
             token_reaches && repo_role(tx, user.id, repo).is_some()
         }
@@ -285,7 +285,7 @@ fn repo_access(
         Actor::User { token, user } => {
             repo_sso(tx, actor, repo, base_url)?;
             user_to_server(token, req, public_read, |app| {
-                app_installation(tx, app, repo)
+                app_installation(tx, token, app, repo)
             })?;
             let public_repo = public_repo_hook_scope(token, req)
                 || holds_scope(&token.scopes, "public_repo")
@@ -399,7 +399,7 @@ fn org_access(
             user_to_server(token, req, public_read, |app| {
                 tx.table::<Installations>()
                     .of(app, org.id)
-                    .filter(|i| i.suspended_at.is_none())
+                    .filter(|i| i.suspended_at.is_none() && scoped_to(token, i))
                     .map(AsRef::as_ref)
             })?;
             classic_scopes(token, req)?;
@@ -444,6 +444,9 @@ fn user_to_server<'t>(
         return Ok(());
     };
     let allowed = match installation(app) {
+        Some(i) if token.installation_id.is_some() => {
+            satisfies(req, |p| installation_level(token, i, p))
+        }
         Some(i) => satisfies(req, |p| implicit_metadata(p, i.permissions.get(p).copied())),
         None => allow_uninstalled,
     };
@@ -514,11 +517,23 @@ fn sso(tx: &Tx, user: &Account, org_id: i64, base_url: &str) -> Result<(), ApiEr
     ))
 }
 
-fn app_installation<'t>(tx: &'t Tx, app_id: i64, repo: &Repo) -> Option<&'t Installation> {
+fn app_installation<'t>(
+    tx: &'t Tx,
+    token: &Token,
+    app_id: i64,
+    repo: &Repo,
+) -> Option<&'t Installation> {
     tx.table::<Installations>()
         .of(app_id, repo.owner_id)
         .map(AsRef::as_ref)
-        .filter(|i| covers(i, None, repo))
+        .filter(|i| {
+            let scope = Some(token).filter(|t| t.installation_id.is_some());
+            scoped_to(token, i) && covers(i, scope, repo)
+        })
+}
+
+fn scoped_to(token: &Token, installation: &Installation) -> bool {
+    token.installation_id.is_none_or(|id| id == installation.id)
 }
 
 pub(crate) fn covers(installation: &Installation, token: Option<&Token>, repo: &Repo) -> bool {
