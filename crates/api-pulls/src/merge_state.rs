@@ -155,6 +155,7 @@ const ROOT: u8 = 0;
 const NAME: u8 = 1;
 const ENDS: u8 = 2;
 const HOLDS: u8 = 3;
+const FRAGMENT: usize = 8;
 
 struct Rules {
     text: String,
@@ -174,15 +175,21 @@ impl Rules {
         let (mut ends, mut holds, mut any) = (Vec::new(), Vec::new(), Vec::new());
         for (i, (number, raw, pattern, reach)) in codeowners::spans(&text).enumerate() {
             let key = match reach {
-                Reach::Root(prefix) => Some(key_of(ROOT, prefix)),
-                Reach::Name(name) => Some(key_of(NAME, name)),
+                Reach::Root(prefix) => Some(key_of(ROOT, prefix.as_bytes())),
+                Reach::Name(name) => Some(key_of(NAME, name.as_bytes())),
                 Reach::Ends(tail) => {
-                    ends.push(tail.len());
-                    Some(key_of(ENDS, tail))
+                    let tail = tail.as_bytes();
+                    let fragment = tail
+                        .get(tail.len().saturating_sub(FRAGMENT)..)
+                        .unwrap_or_default();
+                    ends.push(fragment.len());
+                    Some(key_of(ENDS, fragment))
                 }
                 Reach::Holds(run) => {
-                    holds.push(run.len());
-                    Some(key_of(HOLDS, run))
+                    let fragment = run.as_bytes().get(..run.len().min(FRAGMENT));
+                    let fragment = fragment.unwrap_or_default();
+                    holds.push(fragment.len());
+                    Some(key_of(HOLDS, fragment))
                 }
                 Reach::Any => None,
             };
@@ -218,28 +225,30 @@ impl Rules {
     }
 
     fn covering(&self, path: &str) -> Vec<usize> {
-        let mut found = self.any.clone();
+        let bytes = path.as_bytes();
+        let mut keys = Vec::new();
         let mut end = 0;
         for segment in path.split('/') {
             end += segment.len();
-            self.chain(
-                key_of(ROOT, path.get(..end).unwrap_or_default()),
-                &mut found,
-            );
-            self.chain(key_of(NAME, segment), &mut found);
+            keys.push(key_of(ROOT, bytes.get(..end).unwrap_or_default()));
+            keys.push(key_of(NAME, segment.as_bytes()));
             for &len in self.ends.iter().take_while(|&&len| len <= end) {
-                if let Some(tail) = path.get(end - len..end) {
-                    self.chain(key_of(ENDS, tail), &mut found);
-                }
+                keys.push(key_of(ENDS, bytes.get(end - len..end).unwrap_or_default()));
             }
             end += 1;
         }
-        for &len in self.holds.iter().take_while(|&&len| len <= path.len()) {
-            for from in 0..=path.len() - len {
-                if let Some(run) = path.get(from..from + len) {
-                    self.chain(key_of(HOLDS, run), &mut found);
-                }
-            }
+        for &len in self.holds.iter().take_while(|&&len| len <= bytes.len()) {
+            keys.extend(
+                (0..=bytes.len() - len)
+                    .filter_map(|from| bytes.get(from..from + len))
+                    .map(|run| key_of(HOLDS, run)),
+            );
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut found = self.any.clone();
+        for key in keys {
+            self.chain(key, &mut found);
         }
         found.sort_unstable();
         found.dedup();
@@ -263,7 +272,7 @@ impl Rules {
     }
 }
 
-fn key_of(kind: u8, name: &str) -> u64 {
+fn key_of(kind: u8, name: &[u8]) -> u64 {
     FixedState::default().hash_one((kind, name))
 }
 
@@ -495,8 +504,13 @@ mod tests {
     #[test]
     fn the_rule_index_finds_every_rule_whose_pattern_covers_a_path() {
         // Given rules of each reach, also with wildcards first, a `**/` that can match no
-        // directory and a name of more than one byte
+        // directory, names of more than one byte and literal parts longer than the fragment
+        // that the index keys them by, one of them cut inside a character
         let patterns = [
+            "*migrations*",
+            "**/migrations",
+            "*ééééé",
+            "**/ééééé/*",
             "*",
             "*.js",
             "**/docs/*",
@@ -535,6 +549,11 @@ mod tests {
             "area-1/f",
             "src/area-1/f.txt",
             "src/area-10/f.txt",
+            "db/migrations/1.sql",
+            "migrations",
+            "x/aééééé",
+            "ééééé/y",
+            "ééééé",
         ];
         for path in paths {
             // When the index finds the rules of a path
