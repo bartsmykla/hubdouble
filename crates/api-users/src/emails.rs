@@ -25,6 +25,9 @@ const WRITE: Requirement = Requirement {
 };
 
 const LOCAL_MARKS: &str = "!#$%&'*+/=?^_`{|}~-";
+const MAX_LOCAL: usize = 64;
+const MAX_DOMAIN: usize = 254;
+const MAX_LABEL: usize = 63;
 
 pub(crate) fn register(registry: &mut Registry) {
     registry.handle("users/list-emails-for-authenticated-user", READ, list);
@@ -251,6 +254,7 @@ fn well_formed(email: &str) -> bool {
     };
     let label = |label: &str| {
         !label.is_empty()
+            && label.len() <= MAX_LABEL
             && !label.starts_with('-')
             && !label.ends_with('-')
             && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -261,7 +265,11 @@ fn well_formed(email: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || LOCAL_MARKS.contains(c))
     };
-    local.split('.').all(atom) && domain.split('.').count() >= 2 && domain.split('.').all(label)
+    local.len() <= MAX_LOCAL
+        && domain.len() <= MAX_DOMAIN
+        && local.split('.').all(atom)
+        && domain.split('.').count() >= 2
+        && domain.split('.').all(label)
 }
 
 fn taken(tx: &Tx, user_id: i64, email: &str) -> bool {

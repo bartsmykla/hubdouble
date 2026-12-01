@@ -926,13 +926,23 @@ async fn an_email_that_is_malformed_taken_or_missing_is_refused_with_422() {
         .post("user/emails", &json!({"emails": ["alice@example?.com"]}))
         .await;
     assert_eq!(bad_domain.status.as_u16(), 422);
-    for local in ["a..b", ".ab", "ab.", "a,b", "a<b"] {
+    let too_long = "a".repeat(65);
+    for local in ["a..b", ".ab", "ab.", "a,b", "a<b", too_long.as_str()] {
         let address = format!("{local}@example.com");
         let bad_local = alice
             .post("user/emails", &json!({"emails": [address]}))
             .await;
         assert_eq!(bad_local.status.as_u16(), 422, "{local}");
     }
+    let longest = format!("{}@example.com", "a".repeat(64));
+    let fits = alice
+        .post("user/emails", &json!({"emails": [longest]}))
+        .await;
+    assert_eq!(fits.status.as_u16(), 201);
+    let removed = alice
+        .call_json(Method::DELETE, "user/emails", &json!({"emails": [longest]}))
+        .await;
+    assert_eq!(removed.status.as_u16(), 204);
     let taken = alice
         .post(
             "user/emails",
@@ -1350,13 +1360,15 @@ async fn the_user_list_pages_every_account_by_id_with_since() {
     assert_eq!(logins(&body(&grouped, 200, "grouped")), ["bob"]);
     assert_eq!(logins(&body(&doubled, 200, "doubled")), ["alice"]);
 
-    // When a space, and a no-break space, stand before the number
+    // When a space, a vertical tab, and a no-break space stand before the number
     let spaced = anonymous.get("users?since=%201001&per_page=1").await;
+    let tabbed = anonymous.get("users?since=%0B1001&per_page=1").await;
     let unbroken = anonymous.get("users?since=%C2%A01001&per_page=1").await;
 
-    // Then only the space is skipped, as live `gh api 'users?since=%201000&per_page=1'` lists
-    // the account after 1000 and `%C2%A01000` the first account (2026-12-01)
+    // Then only ASCII white space is skipped, as live `gh api 'users?since=%201000&per_page=1'`
+    // and `%0B1000` list the account after 1000 and `%C2%A01000` the first account (2026-12-01)
     assert_eq!(logins(&body(&spaced, 200, "spaced")), ["bob"]);
+    assert_eq!(logins(&body(&tabbed, 200, "tabbed")), ["bob"]);
     assert_eq!(logins(&body(&unbroken, 200, "unbroken")), ["alice"]);
 }
 
