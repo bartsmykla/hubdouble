@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::hash::BuildHasher as _;
-use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -309,17 +308,13 @@ fn candidates<'t>(pattern: &'t str, reach: Reach<'t>, out: &mut Vec<(u8, &'t [u8
         Reach::Holds(_) => {}
         Reach::Root(_) | Reach::Name(_) | Reach::Any => return,
     }
-    out.extend(
-        pattern
-            .split('/')
-            .zip(iter::once("").chain(pattern.split('/')))
-            .filter(|&(segment, before)| {
-                !segment.is_empty()
-                    && !segment.contains(['*', '?'])
-                    && (before == "**" || !before.ends_with("**"))
-            })
-            .map(|(segment, _)| (NAME, segment.as_bytes())),
-    );
+    let mut bounded = true;
+    for segment in pattern.split('/').filter(|&segment| segment != "**") {
+        if bounded && !segment.is_empty() && !segment.contains(['*', '?']) {
+            out.push((NAME, segment.as_bytes()));
+        }
+        bounded = !segment.ends_with("**");
+    }
     for run in literal_runs(pattern).map(str::as_bytes) {
         let len = run.len().min(FRAGMENT);
         let last = run.get(run.len() - len..);
@@ -578,7 +573,7 @@ mod tests {
         // directory, names of more than one byte and literal parts longer than the fragment
         // that the index keys them by, one of them cut inside a character, and wildcard rules
         // that share the end of their text or a literal segment, also after a `**/` that joins
-        // its segment to the text before it
+        // its segment to the text before it, alone or followed by more `**/`
         let patterns = [
             "**/pay-service/",
             "**/bill-service/",
@@ -590,6 +585,7 @@ mod tests {
             "*xxxxxxxxxxxx*t2*",
             "*a/**/b?",
             "foo**/bar",
+            "foo**/**/bar",
             "*migrations*",
             "**/migrations",
             "*ééééé",
