@@ -371,7 +371,8 @@ fn bench(c: &mut Criterion) {
     comment_search(c, &text_match);
     sha_search(c, 250);
     sha_search(c, 10_000);
-    base_sha_search(c);
+    base_sha_search(c, 1);
+    base_sha_search(c, 250);
 }
 
 fn comment_search(c: &mut Criterion, text_match: &HeaderMap) {
@@ -554,7 +555,7 @@ fn sha_search(c: &mut Criterion, pull_commits: usize) {
     );
 }
 
-fn base_sha_search(c: &mut Criterion) {
+fn base_sha_search(c: &mut Criterion, pull_commits: i64) {
     let world = world(None, 200);
     let sig = Signature::seed();
     let middle = world
@@ -607,18 +608,21 @@ fn base_sha_search(c: &mut Criterion) {
                     Some(first),
                     false,
                 )?;
-                let head = world.git.commit(
-                    tx,
-                    2,
-                    1,
-                    &branch,
-                    Some(first),
-                    &[note(10_000 + number)],
-                    "topic",
-                    &sig,
-                    &sig,
-                    false,
-                )?;
+                let mut head = first;
+                for n in 0..pull_commits {
+                    head = world.git.commit(
+                        tx,
+                        2,
+                        1,
+                        &branch,
+                        Some(head),
+                        &[note(10_000 + number * 1_000 + n)],
+                        "topic",
+                        &sig,
+                        &sig,
+                        false,
+                    )?;
+                }
                 let mut issue = Issue::clone(
                     tx.table::<Issues>()
                         .by_number(2, number)
@@ -634,8 +638,10 @@ fn base_sha_search(c: &mut Criterion) {
         .unwrap_or_else(|e| panic!("seed the pull request histories: {e:?}"));
     graphql_search(
         c,
-        "search the sha of a base commit across 100 pull requests that left a base of 2000 \
-         commits at its first",
+        &format!(
+            "search the sha of a base commit across 100 pull requests of {pull_commits} commits \
+             that left a base of 2000 commits at its first"
+        ),
         &format!("repo:acme/repo {} is:pr", &middle.to_string()[..7]),
         &world,
     );

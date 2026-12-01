@@ -829,7 +829,7 @@ fn pull_commits(
     histories: &RefCell<Histories>,
     i: &Issue,
     p: &Pull,
-) -> Vec<String> {
+) -> Vec<ObjectId> {
     let (Ok(head), Ok(base)) = (
         p.head.sha.parse::<ObjectId>(),
         hubdouble_api_pulls::diff_base(git, tx, i),
@@ -841,10 +841,15 @@ fn pull_commits(
         .entry((i.repo_id, base))
         .or_insert_with(|| Ancestry::new(i.repo_id, base))
         .newest_outside(tx, git, head, PULL_COMMITS)
-        .map_or_else(
-            |_| Vec::new(),
-            |commits| commits.iter().map(ObjectId::to_string).collect(),
-        )
+        .unwrap_or_default()
+}
+
+fn has_hex_prefix(id: &ObjectId, prefix: &str) -> bool {
+    let nibbles = id.0.iter().flat_map(|&byte| [byte >> 4, byte & 0xf]);
+    prefix
+        .chars()
+        .zip(nibbles)
+        .all(|(c, nibble)| char::from_digit(u32::from(nibble), 16) == Some(c))
 }
 
 fn sources<'t>(tx: &'t Tx, i: &'t Issue, scope: QueryScope) -> Sources<'t> {
@@ -903,7 +908,7 @@ struct Text<'a> {
     phrases: &'a Phrases,
     histories: &'a RefCell<Histories>,
     unread: Option<Sources<'a>>,
-    commits: Option<Vec<String>>,
+    commits: Option<Vec<ObjectId>>,
     found: [Vec<bool>; 3],
     places: Vec<Vec<usize>>,
 }
@@ -961,7 +966,7 @@ impl Text<'_> {
                         .commits
                         .get_or_insert_with(|| pull_commits(git, tx, histories, i, p))
                         .iter()
-                        .any(|commit| commit.starts_with(sha)))
+                        .any(|commit| has_hex_prefix(commit, sha)))
         })
     }
 }
