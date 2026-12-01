@@ -1,6 +1,7 @@
 use hubdouble_admin::Registrar;
 use hubdouble_model::Requirement;
 
+mod emojis;
 mod octocat;
 mod overview;
 mod rate;
@@ -21,4 +22,5 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("meta/get-zen", public, octocat::zen);
     rest.handle("meta/get-all-versions", public, root::versions);
     rest.handle("rate-limit/get", public, rate::get);
+    rest.handle("emojis/get", public, emojis::get);
 }
