@@ -399,8 +399,7 @@ fn boolean<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
 struct MarkBody {
     #[serde(default, deserialize_with = "timestamp")]
     last_read_at: Option<String>,
-    #[serde(default, deserialize_with = "boolean")]
-    read: Option<bool>,
+    read: Option<Value>,
 }
 
 fn typed<T: for<'de> Deserialize<'de>>(ctx: &Ctx<'_>, docs: &str) -> Result<T, ApiError> {
@@ -433,7 +432,16 @@ fn marked(
         })
         .transpose()?
         .unwrap_or(now);
-    let read = !takes_read || body.read.unwrap_or(true);
+    let read = match body.read.filter(|_| takes_read) {
+        None => true,
+        Some(Value::Bool(read)) => read,
+        Some(_) => {
+            return Err(
+                ApiError::unprocessable("Invalid request.\n\nread is not a boolean.")
+                    .with_docs(docs),
+            );
+        }
+    };
     let changed: Vec<Thread> = shown(ctx, user_id, repo_id)
         .into_iter()
         .filter(|(_, n, _)| n.updated_at <= until && n.unread == read && (read || !n.done))

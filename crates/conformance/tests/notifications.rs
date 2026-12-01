@@ -477,7 +477,11 @@ async fn marking_all_as_read_keeps_what_was_updated_after_last_read_at() {
 
     // When carol marks the private repository as read
     let marked = carol
-        .call_json(Method::PUT, "repos/acme/private/notifications", &json!({}))
+        .call_json(
+            Method::PUT,
+            "repos/acme/private/notifications",
+            &json!({"read": "not a field of this route"}),
+        )
         .await;
 
     // Then no thread is unread
@@ -500,6 +504,7 @@ async fn marking_all_as_read_keeps_what_was_updated_after_last_read_at() {
         json!({"last_read_at": 5}),
         json!({"last_read_at": "Nov 31 2025"}),
         json!({"last_read_at": "2026-01-01"}),
+        json!({"read": "no"}),
     ] {
         let refused = carol.call_json(Method::PUT, "notifications", &body).await;
         assert_eq!(refused.status.as_u16(), 422, "{:?}", refused.body);
