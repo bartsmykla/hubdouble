@@ -825,7 +825,11 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
             ));
             errors.extend(error_body_with(x, id, false));
         }
-        Some(content) if is_json => match content.get(schema_type) {
+        Some(content) if is_json => match content.get(
+            asked_json_variant(id, asked, content)
+                .filter(|_| x.status < 400)
+                .unwrap_or(schema_type),
+        ) {
             Some(_) if json_refused(id, x.status, asked, content, x.body) => {
                 errors.push(format!(
                     "{id} {}: JSON answered to Accept {asked:?}",
@@ -921,6 +925,23 @@ fn any_first(asked: &str) -> bool {
     hubdouble_rest::ranked(asked)
         .next()
         .is_some_and(|r| r.media == "*/*")
+}
+
+fn asked_json_variant<'c>(
+    id: &str,
+    asked: &str,
+    content: &'c serde_json::Map<String, Value>,
+) -> Option<&'c str> {
+    let parameter = |media| {
+        github_media_variant(id, media)
+            .and_then(|variant| variant.split('+').next())
+            .and_then(|name| name.rsplit('.').next())
+    };
+    content.keys().map(String::as_str).find(|documented| {
+        is_json(documented)
+            && parameter(documented)
+                .is_some_and(|p| accept_ranges(asked).any(|r| parameter(media_type(r)) == Some(p)))
+    })
 }
 
 fn accepts_object(id: &str, asked: &str) -> bool {
