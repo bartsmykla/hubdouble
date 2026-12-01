@@ -7,9 +7,9 @@ use hubdouble_auth::{
     authorize, can_see, narrow, record_sso, repo_role, verify_app_jwt,
 };
 use hubdouble_model::{
-    Access, ApiError, Grant, ManualClock, RepoRole, Requirement, Scope, TeamRepo, Timestamp,
+    Access, ApiError, App, Grant, ManualClock, RepoRole, Requirement, Scope, TeamRepo, Timestamp,
 };
-use hubdouble_store::{Accounts, Installations, Repos, Store, Teams, Tx};
+use hubdouble_store::{Accounts, Apps, Installations, Repos, Store, Teams, Tx};
 use serde_json::json;
 
 const READ_CONTENTS: Requirement = Requirement {
@@ -715,6 +715,39 @@ fn app_installation_and_user_scopes_admit_only_their_actor() {
     assert_eq!(check(&user, &USER_EMAILS), 200);
     assert_eq!(check(&actor(&store, "ghp_bob"), &USER_EMAILS), 403);
     assert_eq!(check(&inst, &USER_EMAILS), 403);
+}
+
+#[test]
+fn an_app_user_token_needs_the_account_permission_of_its_app() {
+    // Given alice's user token of an App without account permissions
+    let store = store();
+    let user = actor(&store, "ghu_alice");
+    let check = |req: &Requirement| store.view(|tx| authorize(tx, &user, req, Target::None));
+
+    // When an operation on her own account needs a permission
+    let denied = check(&USER_EMAILS).expect_err("the App holds no account permission");
+
+    // Then GitHub names the permission it accepts
+    assert_eq!(denied.status, 403);
+    assert_eq!(
+        header(&denied, "X-Accepted-GitHub-Permissions"),
+        Some("email_addresses=read")
+    );
+
+    // When the App holds the permission
+    store
+        .update(|tx| {
+            let app = tx.table::<Apps>().get(APP).cloned().expect("the App");
+            tx.table_mut::<Apps>().replace(App {
+                permissions: perms(&[("email_addresses", Access::Read)]),
+                ..(*app).clone()
+            })?;
+            Ok(())
+        })
+        .expect("update the App");
+
+    // Then the token passes
+    assert_eq!(status(check(&USER_EMAILS)), 200);
 }
 
 #[test]

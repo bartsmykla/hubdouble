@@ -1,10 +1,10 @@
 use std::fmt::Write as _;
 
 use hubdouble_model::{
-    Access, Account, AccountKind, ApiError, Grant, Installation, MembershipState, OrgRole, Repo,
-    RepoRole, Requirement, Scope, Token, TokenKind, Visibility,
+    Access, Account, AccountKind, ApiError, App, Grant, Installation, MembershipState, OrgRole,
+    Repo, RepoRole, Requirement, Scope, Token, TokenKind, Visibility,
 };
-use hubdouble_store::{Accounts, Installations, Memberships, Repos, Teams, Tx};
+use hubdouble_store::{Accounts, Apps, Installations, Memberships, Repos, Teams, Tx};
 
 use crate::contract::{Actor, Target, installation_selects};
 use crate::requirement::PUBLIC_READ_PERMISSIONS;
@@ -44,7 +44,10 @@ pub(crate) fn authorize(
             Actor::App { .. } | Actor::User { .. } => Err(integration_denied(req)),
         },
         Scope::User => match actor {
-            Actor::User { token, .. } => classic_scopes(token, req),
+            Actor::User { token, .. } => {
+                account_permissions(tx, token, req)?;
+                classic_scopes(token, req)
+            }
             Actor::Anonymous => Err(requires_authentication()),
             Actor::App { .. } | Actor::Installation { .. } => Err(integration_denied(req)),
         },
@@ -361,6 +364,25 @@ fn user_to_server<'t>(
         Err(ApiError::not_found())
     } else {
         Err(integration_denied(req))
+    }
+}
+
+fn account_permissions(tx: &Tx, token: &Token, req: &Requirement) -> Result<(), ApiError> {
+    let app = token
+        .app_id
+        .filter(|_| token.kind == TokenKind::User)
+        .and_then(|id| tx.table::<Apps>().get(id));
+    let held = |app: &App, permission: &str| {
+        let schema_name = match permission {
+            "emails" => "email_addresses",
+            other => other,
+        };
+        let level = |name| app.permissions.get(name).copied();
+        level(permission).max(level(schema_name))
+    };
+    match app {
+        Some(app) if !satisfies(req, |p| held(app, p)) => Err(integration_denied(req)),
+        _ => Ok(()),
     }
 }
 
