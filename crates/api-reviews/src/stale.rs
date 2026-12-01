@@ -1,12 +1,10 @@
-use std::collections::HashSet;
-
 use hubdouble_api_gitdata::branch_rules::{self, diff_state, flag};
-use hubdouble_api_pulls::{StateKind, diff_base, merge_base_changed, review_dismissed};
+use hubdouble_api_pulls::{BasePush, StateKind, diff_base, merge_base_changed, review_dismissed};
 use hubdouble_git::{Git, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, Pull, Review, ReviewState, Rule};
 use hubdouble_store::{Deleted, Entity, Issues, Repos, Reviews, Rows, Tx, TxMut};
 
-use crate::anchors::{keeps_merge_base, lowest_pushed, pull_head};
+use crate::anchors::pull_head;
 use crate::events;
 
 pub(crate) type Baselines = Rows<Baseline>;
@@ -95,10 +93,7 @@ pub(crate) fn ref_changed(
             })
             .cloned()
             .collect();
-        let mut push = change
-            .old
-            .filter(|_| !change.forced)
-            .map(|old| BasePush { old, lowest: None });
+        let mut push = BasePush::of(change);
         for issue in on_base {
             let head = pull(&issue)?.head.sha.parse()?;
             let now = (new, head);
@@ -117,11 +112,6 @@ pub(crate) fn ref_changed(
     dismiss_stale(tx, git, &issue, change.sender, now, base_moved, None)
 }
 
-struct BasePush {
-    old: ObjectId,
-    lowest: Option<HashSet<ObjectId>>,
-}
-
 fn keeps_diff(
     tx: &Tx,
     git: &Git,
@@ -129,16 +119,10 @@ fn keeps_diff(
     push: Option<&mut BasePush>,
     (before, now): ((ObjectId, ObjectId), (ObjectId, ObjectId)),
 ) -> Result<bool, ApiError> {
-    let Some(push) = push.filter(|push| before == (push.old, now.1)) else {
-        return Ok(false);
-    };
-    let lowest = match &mut push.lowest {
-        Some(lowest) => lowest,
-        None => push
-            .lowest
-            .insert(lowest_pushed(tx, git, repo, (push.old, now.0))?),
-    };
-    keeps_merge_base(tx, git, repo, lowest, before)
+    match push {
+        Some(push) if push.moved(repo, before, now) => push.keeps_merge_base(tx, git, now.1),
+        _ => Ok(false),
+    }
 }
 
 fn pull(issue: &Issue) -> Result<&Pull, ApiError> {

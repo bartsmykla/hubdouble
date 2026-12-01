@@ -347,7 +347,7 @@ fn branch_moved(
         .filter(|issue| issue.state == IssueState::Open && kept(tx, issue, only))
         .cloned()
         .collect();
-    let mut memo = crate::merge_state::PushMemo::default();
+    let mut memo = crate::merge_state::PushMemo::of(change);
     for issue in affected {
         update_refs(tx, git, change, name, &issue, &mut memo)?;
     }

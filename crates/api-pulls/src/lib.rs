@@ -6,6 +6,7 @@ use hubdouble_model::{ApiError, Grant, Repo, Requirement, Scope};
 use hubdouble_store::{Deleted, Issues, Reviews, StoreBuilder, Tx, TxMut};
 
 mod association;
+mod base_push;
 mod change;
 mod events;
 mod graphql;
@@ -22,6 +23,7 @@ mod state;
 mod timeline;
 
 pub use association::association;
+pub use base_push::BasePush;
 pub use change::kept;
 pub use mentions::record_mentions;
 pub use merge_state::mergeable_state;

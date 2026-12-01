@@ -7,11 +7,12 @@ use foldhash::fast::FixedState;
 
 use hubdouble_api_gitdata::branch_rules::{self, CheckResults, MergeMethod, RequiredChecks, Via};
 use hubdouble_api_gitdata::codeowners::{self, Reach};
-use hubdouble_git::{Git, GitError, ObjectId};
+use hubdouble_git::{Git, GitError, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, Pull};
 use hubdouble_store::{Entity, Repos, Rows, Tx, TxMut};
 use sha2::{Digest as _, Sha256};
 
+use crate::BasePush;
 use crate::reviewing;
 
 pub(crate) type MergeStates = Rows<MergeFacts>;
@@ -132,14 +133,15 @@ pub fn mergeable_state(tx: &Tx, issue: &Issue) -> &'static str {
 }
 
 /// What a push that moves the base of many pull requests reads once for all of them: the
-/// CODEOWNERS blob of the last base tip, the rules of the last blob read, and each ancestry
-/// answer.
+/// CODEOWNERS blob of the last base tip, the rules of the last blob read, each ancestry
+/// answer, and the commits that a forward push adds.
 #[derive(Default)]
 pub(crate) struct PushMemo {
     at: Option<(i64, ObjectId)>,
     blob: Option<ObjectId>,
     rules: Option<(ObjectId, Arc<Rules>)>,
     reaches: Vec<((i64, ObjectId, ObjectId), bool)>,
+    push: Option<BasePush>,
 }
 
 struct Rule {
@@ -236,6 +238,13 @@ fn key_of(kind: u8, name: &str) -> u64 {
 }
 
 impl PushMemo {
+    pub(crate) fn of(change: &RefChange) -> PushMemo {
+        PushMemo {
+            push: BasePush::of(change),
+            ..PushMemo::default()
+        }
+    }
+
     pub(crate) fn is_ancestor(
         &mut self,
         tx: &Tx,
@@ -357,6 +366,16 @@ fn owners(
     };
     if kept.at == Some(at) {
         return Ok(kept);
+    }
+    if kept.read.is_some_and(|(read, _)| read == blob)
+        && let Some((before, push)) = kept.at.zip(memo.push.as_mut())
+        && push.moved(repo, before, at)
+        && push.keeps_merge_base(tx, git, at.1)?
+    {
+        return Ok(Owners {
+            at: Some(at),
+            ..kept
+        });
     }
     let paths = match git.changed_paths(tx, repo, at.0, at.1) {
         Ok(paths) => paths,

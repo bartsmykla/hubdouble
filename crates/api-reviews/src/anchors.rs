@@ -2,7 +2,7 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use hubdouble_api_pulls::diff_base;
+use hubdouble_api_pulls::{BasePush, diff_base};
 use hubdouble_git::{FileDiff, FileStatus, Git, ObjectId, RefChange};
 use hubdouble_model::{
     ApiError, FieldError, Issue, IssueState, ReviewComment, ReviewThread, Side, SubjectType,
@@ -309,7 +309,7 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
             })
             .cloned()
             .collect();
-        let mut lowest = None;
+        let mut push = BasePush::of(change);
         for issue in on_base {
             if !open_for_threads(tx, &issue)
                 || !tx
@@ -320,14 +320,10 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
                 continue;
             }
             let head = pull_fields(&issue)?.head.sha.parse()?;
-            if let Some(old) = change.old.filter(|_| !change.forced) {
-                let lowest: &HashSet<ObjectId> = match &mut lowest {
-                    Some(lowest) => lowest,
-                    None => lowest.insert(lowest_pushed(tx, git, change.repo_id, (old, new))?),
-                };
-                if keeps_merge_base(tx, git, change.repo_id, lowest, (old, head))? {
-                    continue;
-                }
+            if let Some(push) = &mut push
+                && push.keeps_merge_base(tx, git, head)?
+            {
+                continue;
             }
             let threads = followed(tx, &issue);
             move_threads(tx, git, &issue, &threads, (head, head), false)?;
@@ -346,31 +342,6 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
     };
     let threads = followed(tx, &issue);
     move_threads(tx, git, &issue, &threads, (old, new), change.forced)
-}
-
-pub(crate) fn lowest_pushed(
-    tx: &Tx,
-    git: &Git,
-    repo: i64,
-    (old, new): (ObjectId, ObjectId),
-) -> Result<HashSet<ObjectId>, ApiError> {
-    let pushed = git.exclusive_commits(tx, repo, new, &[old])?;
-    let ids: HashSet<ObjectId> = pushed.iter().map(|(id, _)| *id).collect();
-    Ok(pushed
-        .iter()
-        .filter(|(_, commit)| !commit.parents.iter().any(|p| ids.contains(p)))
-        .map(|(id, _)| *id)
-        .collect())
-}
-
-pub(crate) fn keeps_merge_base(
-    tx: &Tx,
-    git: &Git,
-    repo: i64,
-    lowest: &HashSet<ObjectId>,
-    (old, head): (ObjectId, ObjectId),
-) -> Result<bool, ApiError> {
-    Ok(!git.reaches_any(tx, repo, head, lowest)? && git.shares_history(tx, repo, head, old)?)
 }
 
 fn open_for_threads(tx: &Tx, issue: &Issue) -> bool {

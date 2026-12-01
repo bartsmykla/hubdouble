@@ -2607,6 +2607,74 @@ async fn a_codeowners_file_loads_only_while_it_is_under_three_megabytes() {
 }
 
 #[tokio::test]
+async fn a_base_push_reads_the_code_owners_again_when_it_moves_the_merge_base_or_the_file() {
+    for (case, merges) in [
+        ("main adds an unrelated file", false),
+        ("main takes in src/feature.txt", true),
+        ("main gives every file to carol", true),
+    ] {
+        // Given a main whose CODEOWNERS gives src/ to bob and every other file to carol and
+        // that needs code owner reviews, and pull request 1 whose head adds docs/notes.md on
+        // the commit of feature that changes src/feature.txt
+        let rules = on_main(&json!([owners_rule()]));
+        let server = server_where(&[rules, computed_at_once(), pull_request()], |repo| {
+            repo["files"][".github/CODEOWNERS"] = json!("* @carol\n/src/ @bob\n");
+            repo["collaborators"] = json!([{"login": "bob", "permission": "write"},
+                                           {"login": "carol", "permission": "write"}]);
+        })
+        .await;
+        let alice = client(&server, ALICE_TOKEN);
+        let first = tip(&alice, "feature").await;
+        let notes = file_commit(&alice, &first, "docs/notes.md", "notes\n").await;
+        let moved = alice
+            .call_json(
+                Method::PATCH,
+                &format!("{REPO}/git/refs/heads/feature"),
+                &json!({"sha": notes}),
+            )
+            .await;
+        assert_eq!(moved.status, StatusCode::OK, "{case}: {}", moved.json());
+        assert_eq!(
+            decision(&alice).await,
+            (json!("blocked"), json!("REVIEW_REQUIRED")),
+            "{case}"
+        );
+
+        // When main moves forward, and carol approves
+        match case {
+            "main adds an unrelated file" => {
+                commit(&server, ALICE_ID, "main", Some("unrelated.txt"));
+            }
+            "main takes in src/feature.txt" => {
+                force_branch(
+                    &server,
+                    "main",
+                    first.parse().unwrap_or_else(|e| panic!("{e}")),
+                );
+            }
+            _ => {
+                commit_changes(
+                    &server,
+                    ALICE_ID,
+                    "main",
+                    &[write(".github/CODEOWNERS", "* @carol\n")],
+                );
+            }
+        }
+        approve_as(&server, fixture::CAROL_TOKEN).await;
+
+        // Then the merge still waits for bob while src/feature.txt is in the diff and bob owns
+        // it, and goes through once main holds src/feature.txt or gives it to carol
+        let merged = merge_pull(&alice).await;
+        if merges {
+            assert_eq!(merged.status, StatusCode::OK, "{case}: {}", merged.json());
+        } else {
+            assert_refused(&merged, 405, Some(PULL_MERGE_DOCS), case);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_merge_waits_for_the_code_owners_of_the_base_before_the_merge() {
     for method in ["merge", "squash", "rebase"] {
         // Given a main whose CODEOWNERS gives src/ to bob and needs code owner reviews, and
