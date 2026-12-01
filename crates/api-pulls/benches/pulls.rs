@@ -268,6 +268,24 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    let shared: String = (1..=500).fold("* @owner\n".to_owned(), |text, n| {
+        text + &format!("**/team-{n}-service/ @owner\n*/components/widget-{n}/** @owner\n")
+    });
+    let files: Vec<String> = (1..=25)
+        .flat_map(|n| {
+            [
+                format!("src/team-{}-service/file.txt", n * 20),
+                format!("ui/components/widget-{}/file.txt", n * 20),
+            ]
+        })
+        .collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_10_pulls_of_50_files_with_1000_wildcard_rules_that_share_a_suffix_or_a_segment",
+        &shared,
+        &files,
+        10,
+    );
 }
 
 fn codeowners_change_push(

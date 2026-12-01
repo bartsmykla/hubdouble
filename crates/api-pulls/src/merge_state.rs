@@ -172,32 +172,20 @@ impl Rules {
         let mut all = Vec::with_capacity(lines);
         let mut first: HashMap<u64, usize, FixedState> =
             HashMap::with_capacity_and_hasher(lines, FixedState::default());
-        let (mut ends, mut holds, mut any) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut ends, mut holds, mut any, mut wild) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (i, (number, raw, pattern, reach)) in codeowners::spans(&text).enumerate() {
-            let key = match reach {
-                Reach::Root(prefix) => Some(key_of(ROOT, prefix.as_bytes())),
-                Reach::Name(name) => Some(key_of(NAME, name.as_bytes())),
-                Reach::Ends(tail) => {
-                    let tail = tail.as_bytes();
-                    let fragment = tail
-                        .get(tail.len().saturating_sub(FRAGMENT)..)
-                        .unwrap_or_default();
-                    ends.push(fragment.len());
-                    Some(key_of(ENDS, fragment))
+            let next = match reach {
+                Reach::Root(prefix) => first.insert(key_of(ROOT, prefix.as_bytes()), i),
+                Reach::Name(name) => first.insert(key_of(NAME, name.as_bytes()), i),
+                Reach::Ends(_) | Reach::Holds(_) => {
+                    wild.push((i, pattern.clone(), reach));
+                    None
                 }
-                Reach::Holds(run) => {
-                    let fragment = run.as_bytes().get(..run.len().min(FRAGMENT));
-                    let fragment = fragment.unwrap_or_default();
-                    holds.push(fragment.len());
-                    Some(key_of(HOLDS, fragment))
+                Reach::Any => {
+                    any.push(i);
+                    None
                 }
-                Reach::Any => None,
-            };
-            let next = if let Some(key) = key {
-                first.insert(key, i)
-            } else {
-                any.push(i);
-                None
             };
             all.push(Rule {
                 number,
@@ -205,6 +193,37 @@ impl Rules {
                 pattern,
                 next,
             });
+        }
+        let mut counts: HashMap<u64, u32, FixedState> = HashMap::with_hasher(FixedState::default());
+        let (mut keys, mut options, mut chosen) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, pattern, reach) in wild {
+            candidates(text.get(pattern).unwrap_or_default(), reach, &mut keys);
+            let from = options.len();
+            for &(kind, bytes) in &keys {
+                let key = key_of(kind, bytes);
+                *counts.entry(key).or_default() += 1;
+                options.push((key, kind, bytes.len()));
+            }
+            chosen.push((i, from..options.len()));
+        }
+        for (i, range) in chosen {
+            let Some(&(key, kind, len)) = options
+                .get(range)
+                .unwrap_or_default()
+                .iter()
+                .min_by_key(|&&(key, kind, _)| (counts.get(&key), kind, key))
+            else {
+                any.push(i);
+                continue;
+            };
+            match kind {
+                ENDS => ends.push(len),
+                HOLDS => holds.push(len),
+                _ => {}
+            }
+            if let Some(rule) = all.get_mut(i) {
+                rule.next = first.insert(key, i);
+            }
         }
         for lengths in [&mut ends, &mut holds] {
             lengths.sort_unstable();
@@ -270,6 +289,31 @@ impl Rules {
             at = self.all.get(i).and_then(|rule| rule.next);
         }
     }
+}
+
+fn candidates<'t>(pattern: &'t str, reach: Reach<'t>, out: &mut Vec<(u8, &'t [u8])>) {
+    out.clear();
+    let (text, ends) = match reach {
+        Reach::Ends(tail) => (tail.as_bytes(), true),
+        Reach::Holds(run) => (run.as_bytes(), false),
+        Reach::Root(_) | Reach::Name(_) | Reach::Any => return,
+    };
+    out.extend(
+        pattern
+            .split('/')
+            .filter(|segment| !segment.is_empty() && !segment.contains(['*', '?']))
+            .map(|segment| (NAME, segment.as_bytes())),
+    );
+    if ends {
+        let fragment = text.get(text.len().saturating_sub(FRAGMENT)..);
+        out.push((ENDS, fragment.unwrap_or_default()));
+    }
+    out.extend(
+        text.windows(text.len().clamp(1, FRAGMENT))
+            .step_by(FRAGMENT)
+            .map(|window| (HOLDS, window)),
+    );
+    out.dedup();
 }
 
 fn key_of(kind: u8, name: &[u8]) -> u64 {
@@ -505,8 +549,15 @@ mod tests {
     fn the_rule_index_finds_every_rule_whose_pattern_covers_a_path() {
         // Given rules of each reach, also with wildcards first, a `**/` that can match no
         // directory, names of more than one byte and literal parts longer than the fragment
-        // that the index keys them by, one of them cut inside a character
+        // that the index keys them by, one of them cut inside a character, and wildcard rules
+        // that share the end of their text or a literal segment
         let patterns = [
+            "**/pay-service/",
+            "**/bill-service/",
+            "*/components/button/**",
+            "*/components/card/**",
+            "*payments-service",
+            "*billings-service",
             "*migrations*",
             "**/migrations",
             "*ééééé",
@@ -554,6 +605,15 @@ mod tests {
             "x/aééééé",
             "ééééé/y",
             "ééééé",
+            "src/pay-service/f.txt",
+            "src/bill-service/f.txt",
+            "src/other-service/f.txt",
+            "ui/components/button/a.js",
+            "ui/components/card",
+            "ui/components/other/a.js",
+            "x/my-payments-service",
+            "x/billings-service/y",
+            "payments/x-service",
         ];
         for path in paths {
             // When the index finds the rules of a path
