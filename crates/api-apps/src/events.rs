@@ -12,22 +12,16 @@ pub(crate) fn installation(
     installation: &Installation,
     action: &'static str,
 ) -> Result<(), ApiError> {
-    let account = owner(tx, installation)?;
-    let repos = repos(tx, installation, None)
-        .map(|repo| minimal_repo(repo, account))
-        .collect::<Vec<_>>();
     let rendered = installation_value(tx, installation)?;
-    emit(
-        tx,
-        installation,
-        None,
-        "installation",
-        action,
-        Map::from_iter([
-            ("installation".into(), rendered),
-            ("repositories".into(), json!(repos)),
-        ]),
-    )
+    let mut payload = Map::from_iter([("installation".into(), rendered)]);
+    if !matches!(action, "suspend" | "unsuspend") {
+        let account = owner(tx, installation)?;
+        let repos = repos(tx, installation, None)
+            .map(|repo| minimal_repo(repo, account))
+            .collect::<Vec<_>>();
+        payload.insert("repositories".into(), json!(repos));
+    }
+    emit(tx, installation, None, "installation", action, payload)
 }
 
 pub(crate) fn repository_change(

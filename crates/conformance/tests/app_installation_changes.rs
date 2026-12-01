@@ -181,6 +181,7 @@ async fn an_app_reads_suspends_and_unsuspends_only_its_own_installation() {
     assert_eq!(answer.status, StatusCode::NO_CONTENT);
     let payload = event(&server, "installation", "suspend").await;
     assert_eq!(payload["installation"]["id"], fixture::INSTALLATION_ID);
+    assert_eq!(payload.get("repositories"), None);
     let read = ok(&app.get(&path).await);
     assert_eq!(read["suspended_at"], "2026-01-01T00:00:00Z");
     assert_eq!(read["suspended_by"]["login"], "fixture-app[bot]");
@@ -203,6 +204,7 @@ async fn an_app_reads_suspends_and_unsuspends_only_its_own_installation() {
     assert_eq!(answer.status, StatusCode::NO_CONTENT);
     let payload = event(&server, "installation", "unsuspend").await;
     assert_eq!(payload["installation"]["suspended_at"], Value::Null);
+    assert_eq!(payload.get("repositories"), None);
     assert_eq!(
         installation.get("installation/repositories").await.status,
         StatusCode::OK
