@@ -206,7 +206,10 @@ fn repo_access(
             user_to_server(token, req, public_read, |app| {
                 app_installation(tx, app, repo)
             })?;
-            if repo.is_private() || !public_repo_hook_scope(token, req) {
+            let public_repo = public_repo_hook_scope(token, req)
+                || holds_scope(&token.scopes, "public_repo")
+                    && req.scopes.iter().any(|w| STATUS_SCOPES.contains(w));
+            if repo.is_private() || !public_repo {
                 classic_scopes(token, req)?;
             }
             if token.kind == TokenKind::Personal
