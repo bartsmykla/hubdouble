@@ -247,6 +247,64 @@ fn bench(c: &mut Criterion) {
         &"* @owner\n".repeat(20_000),
     );
     codeowners_changes(c);
+    one_more_pull(c);
+}
+
+fn one_more_pull(c: &mut Criterion) {
+    let (store, git, _) = world();
+    seed_git(&store, &git);
+    let sig = Signature::seed();
+    let owners: String = (1..=20000).fold("* @owner\n".to_owned(), |text, n| {
+        text + &format!("/f{n}.txt @owner\n")
+    });
+    let (base, head) = store
+        .update_quiet(|tx| {
+            let main = git.resolve_ref(tx, 2, "refs/heads/main")?;
+            let owned = git.commit(
+                tx,
+                2,
+                1,
+                "main",
+                Some(main),
+                &[FileChange::Write {
+                    path: ".github/CODEOWNERS".into(),
+                    mode: EntryMode::File,
+                    data: owners.into_bytes().into(),
+                }],
+                "owners",
+                &sig,
+                &sig,
+                false,
+            )?;
+            Ok((owned, git.resolve_ref(tx, 2, "refs/heads/feature")?))
+        })
+        .unwrap_or_else(|e| panic!("seed the code owners: {e:?}"));
+    let open = |number: i64| {
+        store
+            .update_quiet(|tx| {
+                open_pull(tx, number, (base, head));
+                let issue = tx
+                    .table::<Issues>()
+                    .by_number(2, number)
+                    .cloned()
+                    .unwrap_or_else(|| panic!("pull {number}"));
+                hubdouble_api_pulls::sync_refs(tx, &git, &issue)
+            })
+            .unwrap_or_else(|e| panic!("open pull {number}: {e:?}"));
+    };
+    for number in 1..=100 {
+        open(number);
+    }
+    let mut number = 100;
+    c.bench_function(
+        "open_one_more_pull_beside_100_open_pulls_under_20000_codeowners_rules",
+        |b| {
+            b.iter(|| {
+                number += 1;
+                open(number);
+            });
+        },
+    );
 }
 
 fn codeowners_changes(c: &mut Criterion) {

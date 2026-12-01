@@ -20,6 +20,7 @@ pub(crate) type MergeStates = Rows<MergeFacts>;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct MergeFacts {
     issue_id: i64,
+    repo_id: i64,
     behind: bool,
     test_merge: Option<ObjectId>,
     merge: Option<reviewing::TestMerge>,
@@ -68,6 +69,7 @@ fn groups_of(tx: &Tx, repo: i64, owners: &Owners) -> Vec<Vec<String>> {
     };
     let who = codeowners::RepoOwners { tx, repo };
     let mut last_valid: HashMap<usize, Option<usize>, FixedState> = HashMap::default();
+    let mut chosen: HashSet<usize, FixedState> = HashSet::default();
     let mut seen: HashSet<Vec<String>, FixedState> = HashSet::default();
     let mut groups: Vec<Vec<String>> = Vec::new();
     for heads in owners.covering.iter() {
@@ -79,6 +81,7 @@ fn groups_of(tx: &Tx, repo: i64, owners: &Owners) -> Vec<Vec<String>> {
                     .or_insert_with(|| rules.last_valid(head, &who))
             })
             .max()
+            .filter(|&i| chosen.insert(i))
             .and_then(|i| rules.line(i))
         else {
             continue;
@@ -94,6 +97,9 @@ fn groups_of(tx: &Tx, repo: i64, owners: &Owners) -> Vec<Vec<String>> {
 impl Entity for MergeFacts {
     fn id(&self) -> i64 {
         self.issue_id
+    }
+    fn repo_id(&self) -> Option<i64> {
+        Some(self.repo_id)
     }
 }
 
@@ -431,7 +437,18 @@ impl PushMemo {
         {
             return Ok(rules.clone());
         }
-        let rules = Arc::new(Rules::of(codeowners::text_of(tx, git, repo, blob)?));
+        let kept = tx.table::<MergeStates>().in_repo(repo).find_map(|f| {
+            let owners = &f.owners;
+            owners
+                .read
+                .is_some_and(|(read, _)| read == blob)
+                .then(|| owners.rules.clone())
+                .flatten()
+        });
+        let rules = match kept {
+            Some(rules) => rules,
+            None => Arc::new(Rules::of(codeowners::text_of(tx, git, repo, blob)?)),
+        };
         self.rules = Some((blob, rules.clone()));
         Ok(rules)
     }
@@ -459,6 +476,7 @@ pub(crate) fn record_with(
             let merge = reviewing::test_merge_of(tx, git, p, old.as_ref().and_then(|f| f.merge))?;
             MergeFacts {
                 issue_id: issue.id,
+                repo_id: issue.repo_id,
                 behind: p.mergeable == Some(true)
                     && !git.is_ancestor(tx, issue.repo_id, base, head)?,
                 test_merge: reviewing::current_test_merge(tx, git, (p, base, head), merge, memo)?,
@@ -472,6 +490,7 @@ pub(crate) fn record_with(
             let test_merge = old.as_ref().and_then(|f| f.test_merge);
             MergeFacts {
                 issue_id: issue.id,
+                repo_id: issue.repo_id,
                 behind,
                 test_merge,
                 merge: old.as_ref().and_then(|f| f.merge),
