@@ -1811,14 +1811,18 @@ async fn a_search_in_comments_reads_submitted_review_bodies_after_issue_comments
 
 #[tokio::test]
 async fn rest_search_leaves_out_empty_groups_and_finds_nothing_for_only_empty_groups() {
-    // Given the search records, and the issues that parser finds
+    // Given the search records, the issues that parser finds, and the more issues that parser
+    // OR proposal finds
     let server = server().await;
-    let parser: Vec<String> = item_titles(&rest_json(&server, "q=repo:acme/public+parser").await)
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let titles_of = async |text: &str| -> Vec<String> {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{text}")).await;
+        item_titles(&found).into_iter().map(str::to_owned).collect()
+    };
+    let parser = titles_of("parser").await;
+    let either = titles_of("parser+OR+proposal").await;
     assert_ne!(parser.len(), 0);
-    let (none, parser): (&[String], &[String]) = (&[], &parser);
+    assert!(either.len() > parser.len());
+    let (none, parser, either): (&[String], &[String], &[String]) = (&[], &parser, &either);
     for (text, expected) in [
         ("()", none),
         ("NOT+()", none),
@@ -1828,13 +1832,17 @@ async fn rest_search_leaves_out_empty_groups_and_finds_nothing_for_only_empty_gr
         ("()+OR+parser", parser),
         ("NOT+()+parser", parser),
         ("parser+(()+OR+())", parser),
+        ("parser+()+OR+proposal", either),
+        ("parser+AND+()+OR+proposal", either),
+        ("parser+NOT+()+OR+proposal", either),
     ] {
         // When the text is searched
-        let found = rest_json(&server, &format!("q=repo:acme/public+{text}")).await;
+        let found = titles_of(text).await;
 
-        // Then an empty group drops out, also after NOT, and a text of only empty groups finds
-        // nothing, as live octocat/Hello-World searches of these texts with must show
-        assert_eq!(item_titles(&found), expected, "{text}");
+        // Then an empty group drops out, also after NOT, an OR after it joins the word before
+        // it, and a text of only empty groups finds nothing, as live octocat/Hello-World
+        // searches of these texts with must and readme show
+        assert_eq!(found, expected, "{text}");
     }
 }
 

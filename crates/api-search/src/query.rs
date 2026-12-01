@@ -1432,20 +1432,21 @@ impl<'q> Parser<'q> {
                     self.at += 1;
                     self.parens(parens);
                 }
-                _ => units.extend(self.unit(depth)),
+                _ => {
+                    let first = match self.atom(depth, false) {
+                        None if self.or_next().is_some() => units.pop(),
+                        first => first,
+                    };
+                    units.extend(self.unit(depth, first));
+                }
             }
         }
         units
     }
 
-    fn unit(&mut self, depth: usize) -> Option<Node<'q>> {
-        let mut any: Vec<Node<'q>> = self.atom(depth, false).into_iter().collect();
-        while let Some(&Tok::Word("OR", parens)) = self.toks.get(self.at)
-            && matches!(
-                self.toks.get(self.at + 1),
-                Some(Tok::Open | Tok::Word(..) | Tok::Text(..))
-            )
-        {
+    fn unit(&mut self, depth: usize, first: Option<Node<'q>>) -> Option<Node<'q>> {
+        let mut any: Vec<Node<'q>> = first.into_iter().collect();
+        while let Some(parens) = self.or_next() {
             self.at += 1;
             self.parens(parens);
             any.extend(self.atom(depth, false));
@@ -1454,6 +1455,20 @@ impl<'q> Parser<'q> {
             Some(Node::Any(any))
         } else {
             any.pop()
+        }
+    }
+
+    fn or_next(&self) -> Option<usize> {
+        match self.toks.get(self.at) {
+            Some(&Tok::Word("OR", parens))
+                if matches!(
+                    self.toks.get(self.at + 1),
+                    Some(Tok::Open | Tok::Word(..) | Tok::Text(..))
+                ) =>
+            {
+                Some(parens)
+            }
+            _ => None,
         }
     }
 
