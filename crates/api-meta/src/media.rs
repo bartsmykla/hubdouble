@@ -17,6 +17,16 @@ pub(crate) const RAW: Media = Media {
     ],
 };
 
+pub(crate) const HTML: Media = Media {
+    name: "html",
+    types: [
+        "application/vnd.github.html; charset=utf-8",
+        "application/vnd.github.html+json; charset=utf-8",
+        "application/vnd.github.v3.html; charset=utf-8",
+        "application/vnd.github.v3.html+json; charset=utf-8",
+    ],
+};
+
 impl Media {
     /// The content type of the answer when a range of `Accept` asks for this media type.
     pub(crate) fn asked(&self, ctx: &Ctx<'_>) -> Option<&'static str> {

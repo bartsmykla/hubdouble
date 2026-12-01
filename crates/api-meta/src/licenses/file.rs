@@ -1,0 +1,162 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use hubdouble_git::{EntryMode, ObjectData, ObjectId};
+use hubdouble_model::ApiError;
+use hubdouble_rest::{Ctx, Reply};
+use hubdouble_store::Accounts;
+use serde::Serialize;
+
+use super::Simple;
+use super::detect::{file_score, license_of};
+use crate::media::{HTML, RAW};
+
+const DOCS: &str =
+    "https://docs.github.com/rest/licenses/licenses#get-the-license-for-a-repository";
+const BASE64_LINE: usize = 60;
+const MAX_INLINE_BYTES: usize = 1024 * 1024;
+
+#[derive(Serialize)]
+struct Links<'a> {
+    #[serde(rename = "self")]
+    own: &'a str,
+    git: &'a str,
+    html: &'a str,
+}
+
+#[derive(Serialize)]
+struct LicenseFile<'a> {
+    name: &'a str,
+    path: &'a str,
+    sha: ObjectId,
+    size: usize,
+    url: &'a str,
+    html_url: &'a str,
+    git_url: &'a str,
+    download_url: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    content: String,
+    encoding: &'static str,
+    #[serde(rename = "_links")]
+    links: Links<'a>,
+    license: Simple<'a>,
+}
+
+fn missing() -> ApiError {
+    ApiError::not_found().with_docs(DOCS)
+}
+
+fn wrapped_base64(data: &[u8]) -> String {
+    let encoded = STANDARD.encode(data);
+    let mut out = String::with_capacity(encoded.len() + encoded.len() / BASE64_LINE + 1);
+    let mut rest = encoded.as_str();
+    while !rest.is_empty() {
+        let (line, tail) = rest.split_at(rest.len().min(BASE64_LINE));
+        out.push_str(line);
+        out.push('\n');
+        rest = tail;
+    }
+    out
+}
+
+fn plain_html(name: &str, text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 128);
+    out.push_str("<div id=\"readme\" class=\"\" data-path=\"");
+    escape(&mut out, name, true);
+    out.push_str("\"><div class=\"plain\"><pre style=\"white-space: pre-wrap\">");
+    escape(&mut out, text, false);
+    out.push_str("</pre></div></div>");
+    out
+}
+
+fn escape(out: &mut String, text: &str, attribute: bool) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attribute => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?;
+    let reference = ctx.query().get("ref").unwrap_or(&repo.default_branch);
+    let (git, tx) = (ctx.git(), ctx.tx());
+    let commit = git
+        .expression(tx, repo.id, reference)
+        .and_then(|object| git.peel_to_commit(tx, repo.id, object.id))
+        .and_then(|id| git.object(tx, repo.id, id))
+        .map_err(|_| missing())?;
+    let ObjectData::Commit(commit) = commit.data else {
+        return Err(missing());
+    };
+    let ObjectData::Tree(entries) = git
+        .object(tx, repo.id, commit.tree)
+        .map_err(|_| missing())?
+        .data
+    else {
+        return Err(missing());
+    };
+    let mut best: Option<(u32, &str, ObjectId)> = None;
+    for entry in entries
+        .iter()
+        .filter(|e| matches!(e.mode, EntryMode::File | EntryMode::Executable))
+    {
+        let score = file_score(&entry.name);
+        if score > best.map_or(0, |(most, _, _)| most) {
+            best = Some((score, &entry.name, entry.id));
+        }
+    }
+    let (_, name, sha) = best.ok_or_else(missing)?;
+    let ObjectData::Blob(data) = git.object(tx, repo.id, sha).map_err(|_| missing())?.data else {
+        return Err(missing());
+    };
+    let modified = commit.committer.time;
+    if let Some(content_type) = RAW.asked(ctx) {
+        return Ok(Reply::raw(content_type, data.to_vec()).modified(modified));
+    }
+    let text = String::from_utf8_lossy(&data);
+    if let Some(content_type) = HTML.asked(ctx) {
+        return Ok(Reply::raw(content_type, plain_html(name, &text)).modified(modified));
+    }
+    let owner = tx
+        .table::<Accounts>()
+        .get(repo.owner_id)
+        .ok_or_else(missing)?;
+    let urls = ctx.urls();
+    let full_name = format!("{}/{}", owner.login, repo.name);
+    let own = format!(
+        "{}/repos/{full_name}/contents/{name}?ref={reference}",
+        urls.api
+    );
+    let html = format!("{}/{full_name}/blob/{reference}/{name}", urls.web);
+    let blob = format!("{}/repos/{full_name}/git/blobs/{sha}", urls.api);
+    let (encoding, content) = if data.len() > MAX_INLINE_BYTES {
+        ("none", String::new())
+    } else {
+        ("base64", wrapped_base64(&data))
+    };
+    let reply = Reply::json(&LicenseFile {
+        name,
+        path: name,
+        sha,
+        size: data.len(),
+        url: &own,
+        html_url: &html,
+        git_url: &blob,
+        download_url: format!("{}/{full_name}/raw/{reference}/{name}", urls.web),
+        kind: "file",
+        content,
+        encoding,
+        links: Links {
+            own: &own,
+            git: &blob,
+            html: &html,
+        },
+        license: license_of(&text).map_or(Simple::OTHER, |license| license.simple(ctx)),
+    })?;
+    Ok(reply.modified(modified))
+}

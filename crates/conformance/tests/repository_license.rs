@@ -1,0 +1,319 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
+use serde_json::{Value, json};
+
+const MIT: &str = include_str!("../../api-meta/data/licenses/mit.txt");
+const APACHE: &str = include_str!("../../api-meta/data/licenses/apache-2.0.txt");
+const OWN_TERMS: &str = "You may read this code. Ask before you do anything else with it.\n";
+const DOCS: &str =
+    "https://docs.github.com/rest/licenses/licenses#get-the-license-for-a-repository";
+
+fn filled_mit() -> String {
+    MIT.replace("[year] [fullname]", "2026 Acme")
+}
+
+async fn start() -> TestServer {
+    TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(
+            json!({"kind": "repository", "owner": fixture::ORG, "name": "licensed",
+                   "visibility": "public",
+                   "files": {"LICENSE": filled_mit(), "README.md": "# licensed\n",
+                             "docs/LICENSE": APACHE},
+                   "tags": [{"name": "v1.0.0", "message": "first release"}],
+                   "commits": [{"branch": "own-terms", "message": "write our own terms",
+                                "files": {"LICENSE": OWN_TERMS}}]}),
+        )
+        .entry(
+            json!({"kind": "repository", "owner": fixture::ORG, "name": "dual",
+                   "visibility": "public",
+                   "files": {"LICENSE-MIT": filled_mit(), "LICENSE-APACHE": APACHE,
+                             "PATENTS": "No patents.\n"}}),
+        )
+        .entry(
+            json!({"kind": "repository", "owner": fixture::ORG, "name": "secret-terms",
+                   "visibility": "private",
+                   "files": {"COPYING.md": filled_mit()}}),
+        )
+        .start()
+        .await
+}
+
+fn ok(answer: &Answer, what: &str) -> Value {
+    assert_eq!(answer.status, StatusCode::OK, "{what}: {:?}", answer.body);
+    answer.json()
+}
+
+fn accept(media: &'static str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("accept", HeaderValue::from_static(media));
+    headers
+}
+
+fn decoded(file: &Value) -> String {
+    let wrapped = file["content"].as_str().unwrap_or_default();
+    assert!(!wrapped.is_empty(), "no content in {file}");
+    assert!(wrapped.lines().all(|line| line.len() <= 60), "{wrapped}");
+    let compact: String = wrapped.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = STANDARD
+        .decode(compact)
+        .unwrap_or_else(|e| panic!("the content is not base64: {e}"));
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[tokio::test]
+async fn the_license_of_a_repository_is_its_license_file_and_the_license_it_holds() {
+    // Given a public repository whose LICENSE is the MIT text with its copyright line filled in,
+    // and an anonymous client
+    let server = start().await;
+    let client = GoGithub::new(&server);
+    let base = client.base().to_owned();
+
+    // When it reads the license of the repository, and the same file through the contents route
+    let license = ok(&client.get("repos/acme/licensed/license").await, "license");
+    let content = ok(
+        &client.get("repos/acme/licensed/contents/LICENSE").await,
+        "content",
+    );
+
+    // Then the answer is the file as the contents route gives it, as live
+    // `gh api repos/cli/cli/license` was on 2026-12-01, with the license that GitHub knows
+    assert_eq!(license["name"], "LICENSE");
+    assert_eq!(license["path"], "LICENSE");
+    assert_eq!(license["type"], "file");
+    assert_eq!(license["encoding"], "base64");
+    assert_eq!(license["size"], filled_mit().len());
+    assert_eq!(decoded(&license), filled_mit());
+    assert_eq!(
+        license["url"],
+        format!("{base}repos/acme/licensed/contents/LICENSE?ref=main")
+    );
+    for key in [
+        "sha",
+        "size",
+        "url",
+        "html_url",
+        "git_url",
+        "download_url",
+        "content",
+        "_links",
+    ] {
+        assert_eq!(license[key], content[key], "{key}");
+    }
+    assert_eq!(
+        license["license"],
+        json!({
+            "key": "mit",
+            "name": "MIT License",
+            "spdx_id": "MIT",
+            "url": format!("{base}licenses/mit"),
+            "node_id": "MDc6TGljZW5zZTEz",
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_ref_reads_the_license_at_that_commit() {
+    // Given a repository whose branch `own-terms` replaced the MIT text with its own terms
+    let server = start().await;
+    let client = GoGithub::new(&server);
+    let base = client.base().to_owned();
+    let branch = ok(
+        &client.get("repos/acme/licensed/branches/own-terms").await,
+        "branch",
+    );
+    let tip = branch["commit"]["sha"].as_str().unwrap();
+
+    // When the license is read at the branch, at its full ref name, at its commit and at a tag
+    let at_branch = ok(
+        &client
+            .get("repos/acme/licensed/license?ref=own-terms")
+            .await,
+        "branch",
+    );
+    let at_full = ok(
+        &client
+            .get("repos/acme/licensed/license?ref=refs/heads/own-terms")
+            .await,
+        "full ref",
+    );
+    let at_commit = ok(
+        &client
+            .get(&format!("repos/acme/licensed/license?ref={tip}"))
+            .await,
+        "commit",
+    );
+    let at_tag = ok(
+        &client.get("repos/acme/licensed/license?ref=v1.0.0").await,
+        "tag",
+    );
+
+    // Then the branch holds a text that is no known license, which GitHub names `other` as live
+    // `gh api repos/torvalds/linux/license` did, each link carries the ref as it was written,
+    // and the tag still holds MIT
+    let other = json!({
+        "key": "other",
+        "name": "Other",
+        "spdx_id": "NOASSERTION",
+        "url": null,
+        "node_id": "MDc6TGljZW5zZTA=",
+    });
+    for (answer, reference) in [
+        (&at_branch, "own-terms"),
+        (&at_full, "refs/heads/own-terms"),
+        (&at_commit, tip),
+    ] {
+        assert_eq!(decoded(answer), OWN_TERMS, "{reference}");
+        assert_eq!(answer["license"], other, "{reference}");
+        assert_eq!(
+            answer["url"],
+            format!("{base}repos/acme/licensed/contents/LICENSE?ref={reference}")
+        );
+        assert!(
+            answer["html_url"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("/acme/licensed/blob/{reference}/LICENSE")),
+            "{}",
+            answer["html_url"]
+        );
+    }
+    assert_eq!(at_tag["license"]["key"], "mit");
+    assert_eq!(decoded(&at_tag), filled_mit());
+}
+
+#[tokio::test]
+async fn the_best_named_file_in_the_root_is_the_license_file() {
+    // Given a repository with `LICENSE-APACHE`, `LICENSE-MIT` and `PATENTS` in its root, as
+    // rust-lang/rust has the first two, and one with a license only below the root
+    let server = start().await;
+    let client = GoGithub::new(&server);
+
+    // When the license of each is read
+    let dual = ok(&client.get("repos/acme/dual/license").await, "dual");
+    let licensed = ok(&client.get("repos/acme/licensed/license").await, "licensed");
+
+    // Then the first of the two equally named files is the license file, as live
+    // `gh api repos/rust-lang/rust/license` answered `LICENSE-APACHE` on 2026-12-01, and a file
+    // below the root does not count
+    assert_eq!(dual["name"], "LICENSE-APACHE");
+    assert_eq!(dual["license"]["key"], "apache-2.0");
+    assert_eq!(dual["license"]["spdx_id"], "Apache-2.0");
+    assert_eq!(decoded(&dual), APACHE);
+    assert_eq!(licensed["path"], "LICENSE");
+}
+
+#[tokio::test]
+async fn the_raw_and_html_media_types_answer_the_file_alone() {
+    // Given a repository with an MIT license and an anonymous client
+    let server = start().await;
+    let client = GoGithub::new(&server);
+    let path = "repos/acme/licensed/license";
+
+    // When the license is read as raw text and as HTML
+    let raw = client
+        .call_headers(Method::GET, path, accept("application/vnd.github.raw+json"))
+        .await;
+    let html = client
+        .call_headers(
+            Method::GET,
+            path,
+            accept("application/vnd.github.html+json"),
+        )
+        .await;
+
+    // Then the raw form is the file, and the HTML form is the text in the frame of a file that
+    // is not Markdown, as live `gh api repos/cli/cli/license` answered each on 2026-12-01
+    assert_eq!(raw.status, StatusCode::OK);
+    assert_eq!(
+        raw.header("content-type"),
+        "application/vnd.github.raw+json; charset=utf-8"
+    );
+    assert_eq!(raw.body, filled_mit().as_bytes());
+    assert_eq!(html.status, StatusCode::OK);
+    assert_eq!(
+        html.header("content-type"),
+        "application/vnd.github.html+json; charset=utf-8"
+    );
+    let page = String::from_utf8(html.body.to_vec()).unwrap();
+    assert!(
+        page.starts_with(
+            "<div id=\"readme\" class=\"\" data-path=\"LICENSE\"><div class=\"plain\"><pre style=\"white-space: pre-wrap\">MIT License\n\nCopyright (c) 2026 Acme\n"
+        ),
+        "{page}"
+    );
+    assert!(page.contains("(the \"Software\"), to deal"), "{page}");
+    assert!(page.ends_with("SOFTWARE.\n</pre></div></div>"), "{page}");
+}
+
+#[tokio::test]
+async fn the_license_answer_carries_the_time_of_its_commit() {
+    // Given a repository whose seeded commit has the fixed seed time
+    let server = start().await;
+    let client = GoGithub::new(&server);
+
+    // When its license is read
+    let answer = client.get("repos/acme/licensed/license").await;
+
+    // Then `Last-Modified` is the time of the commit, as live `gh api -i
+    // 'repos/cli/cli/license?ref=v2.0.0'` carried the day of that release
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(
+        answer.header("last-modified"),
+        "Thu, 01 Jan 2026 00:00:00 GMT"
+    );
+}
+
+#[tokio::test]
+async fn a_repository_without_a_license_file_and_a_missing_ref_are_not_found() {
+    // Given a repository without a license file, one with a license, and an anonymous client
+    let server = start().await;
+    let client = GoGithub::new(&server);
+
+    // When the license is read where none is, at an unknown ref, at an empty ref and in a
+    // repository that does not exist
+    let answers = [
+        client.get("repos/acme/public/license").await,
+        client.get("repos/acme/licensed/license?ref=nope").await,
+        client.get("repos/acme/licensed/license?ref=").await,
+        client.get("repos/acme/nope/license").await,
+    ];
+
+    // Then each is GitHub's 404, as live reads of octocat/Hello-World, of
+    // `repos/cli/cli/license?ref=nope-nope` and of `repos/cli/cli/license?ref=` were
+    for answer in &answers[..3] {
+        assert_eq!(answer.status, StatusCode::NOT_FOUND);
+        assert_eq!(answer.json()["documentation_url"], DOCS);
+    }
+    assert_eq!(answers[3].status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_license_of_a_private_repository_is_hidden_from_those_who_cannot_see_it() {
+    // Given a private repository whose license file is `COPYING.md`, a member of its
+    // organization and an outsider
+    let server = start().await;
+    let anonymous = GoGithub::new(&server);
+    let member = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let outsider = GoGithub::new(&server).with_token(fixture::CAROL_TOKEN);
+
+    // When each reads its license
+    let seen = ok(
+        &member.get("repos/acme/secret-terms/license").await,
+        "member",
+    );
+    let hidden = [
+        anonymous.get("repos/acme/secret-terms/license").await,
+        outsider.get("repos/acme/secret-terms/license").await,
+    ];
+
+    // Then the member reads the file and its license, and the others get a 404
+    assert_eq!(seen["name"], "COPYING.md");
+    assert_eq!(seen["license"]["key"], "mit");
+    for answer in hidden {
+        assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    }
+}

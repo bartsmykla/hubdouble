@@ -1,8 +1,15 @@
+mod detect;
+mod file;
+#[cfg(test)]
+mod tests;
+
 use std::sync::LazyLock;
 
 use hubdouble_model::ApiError;
 use hubdouble_rest::{Ctx, Reply};
 use serde::{Deserialize, Serialize};
+
+pub(crate) use file::for_repo;
 
 const DOCS: &str = "https://docs.github.com/rest/licenses/licenses#get-a-license";
 const NOT_FEATURED: [&str; 7] = ["false", "FALSE", "0", "f", "F", "off", "OFF"];
@@ -126,6 +133,17 @@ impl License {
             node_id: &self.node_id,
         }
     }
+}
+
+impl Simple<'static> {
+    /// The license of a file that matches no known license text.
+    pub(crate) const OTHER: Simple<'static> = Simple {
+        key: "other",
+        name: "Other",
+        spdx_id: "NOASSERTION",
+        url: None,
+        node_id: "MDc6TGljZW5zZTA=",
+    };
 }
 
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

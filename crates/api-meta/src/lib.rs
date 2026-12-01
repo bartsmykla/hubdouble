@@ -1,5 +1,5 @@
 use hubdouble_admin::Registrar;
-use hubdouble_model::Requirement;
+use hubdouble_model::{Grant, Requirement, Scope};
 
 mod conduct;
 mod emojis;
@@ -13,6 +13,13 @@ mod root;
 
 #[cfg(test)]
 mod tests;
+
+const READ_METADATA: Requirement = Requirement {
+    any_of: &[Grant::read("metadata")],
+    all_of: &[],
+    scope: Scope::Repo,
+    scopes: &[],
+};
 
 /// Registers what this crate owns: the meta, rate limit, emoji, gitignore, license, markdown and
 /// code of conduct operations.
@@ -37,4 +44,5 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("gitignore/get-template", public, gitignore::get);
     rest.handle("licenses/get-all-commonly-used", public, licenses::list);
     rest.handle("licenses/get", public, licenses::get);
+    rest.handle("licenses/get-for-repo", READ_METADATA, licenses::for_repo);
 }

@@ -2603,6 +2603,7 @@ dependencies = [
 name = "hubdouble-api-meta"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "http",
  "hubdouble-admin",
