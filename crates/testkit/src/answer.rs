@@ -946,7 +946,9 @@ fn json_refused(
     };
     let directory = id == "repos/get-content"
         && !serde_json::from_slice::<Value>(body).is_ok_and(|body| body["type"] == "file");
-    let wildcard = ranges().any(|r| r == "application/*" || r == "*/*");
+    let wildcard = hubdouble_rest::ranked(asked)
+        .next()
+        .is_some_and(|r| r.media == "*/*");
     let form = |r: &str| {
         FORMS.into_iter().any(|form| names_form(id, r, form))
             && serves(id, status, Some(content), r)
@@ -2022,6 +2024,21 @@ mod tests {
             Ok(())
         );
         assert_eq!(answer_with(content, 200, json, json, &file), Ok(()));
+        // When the file answers as JSON an Accept whose raw range ranks over a wildcard or
+        // after application/*, which live GitHub answered raw on 2026-12-01
+        // Then the checker refuses it, and takes the JSON when */* ranks first, as GitHub does
+        for accept in [
+            "*/*, application/vnd.github.raw",
+            "application/*, application/vnd.github.raw",
+            "application/*, application/vnd.github.raw;q=0.5",
+        ] {
+            assert!(
+                answer_with(content, 200, accept, json, &file).is_err(),
+                "{accept}"
+            );
+        }
+        let any_first = "*/*, application/vnd.github.raw;q=0.5";
+        assert_eq!(answer_with(content, 200, any_first, json, &file), Ok(()));
     }
 
     #[test]
