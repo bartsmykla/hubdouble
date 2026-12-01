@@ -191,13 +191,20 @@ fn branch(tx: &Tx, git: &Git, repo: &Repo, reference: &str, head: ObjectId) -> O
 }
 
 pub(crate) fn object_body(ctx: &Ctx<'_>) -> Result<(), ApiError> {
-    match ctx.raw_body().iter().find(|b| !b.is_ascii_whitespace()) {
-        None | Some(b'{' | b'n') => Ok(()),
-        Some(_) => Err(ApiError::unprocessable(
-            "Invalid request.\n\nThe request body is not an object.",
-        )),
+    let body = ctx.raw_body();
+    let object = matches!(
+        body.iter().find(|b| !b.is_ascii_whitespace()),
+        None | Some(b'{' | b'n')
+    );
+    if object || serde_json::from_slice::<Value>(body).is_err() {
+        return Ok(());
     }
+    Err(ApiError::unprocessable(
+        "Invalid request.\n\nThe request body is not an object.",
+    ))
 }
+
+const WORKFLOWS: &str = ".github/workflows";
 
 struct Trees<'a> {
     tx: &'a Tx,
@@ -206,33 +213,40 @@ struct Trees<'a> {
 }
 
 impl Trees<'_> {
-    fn workflows(&self, commit: ObjectId) -> Option<ObjectId> {
-        self.git
-            .expression(self.tx, self.repo, &format!("{commit}:.github/workflows"))
-            .ok()
-            .map(|tree| tree.id)
+    fn workflows(&self, commit: ObjectId) -> Result<Option<ObjectId>, ApiError> {
+        match self
+            .git
+            .expression(self.tx, self.repo, &format!("{commit}:{WORKFLOWS}"))
+        {
+            Ok(object) if matches!(object.data, ObjectData::Tree(_)) => Ok(Some(object.id)),
+            Ok(_) | Err(GitError::NotFound | GitError::WrongKind) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
-    fn entries(&self, tree: Option<ObjectId>) -> Option<Arc<[TreeEntry]>> {
-        match self.git.object(self.tx, self.repo, tree?).ok()?.data {
-            ObjectData::Tree(entries) => Some(entries),
-            _ => None,
+    fn entries(&self, tree: Option<ObjectId>) -> Result<Option<Arc<[TreeEntry]>>, ApiError> {
+        let Some(tree) = tree else {
+            return Ok(None);
+        };
+        match self.git.object(self.tx, self.repo, tree)?.data {
+            ObjectData::Tree(entries) => Ok(Some(entries)),
+            _ => Ok(None),
         }
     }
 
     fn changed_outside(
         &self,
-        before: Option<ObjectId>,
-        after: Option<ObjectId>,
+        prefix: &str,
+        (before, after): (Option<ObjectId>, Option<ObjectId>),
         held: Option<ObjectId>,
-    ) -> bool {
+    ) -> Result<Option<String>, ApiError> {
         if before == after {
-            return false;
+            return Ok(None);
         }
         let (old, new, kept) = (
-            self.entries(before),
-            self.entries(after),
-            self.entries(held),
+            self.entries(before)?,
+            self.entries(after)?,
+            self.entries(held)?,
         );
         let entry = |tree: &Option<Arc<[TreeEntry]>>, name: &str| {
             tree.iter()
@@ -247,17 +261,47 @@ impl Trees<'_> {
             .flat_map(|entries| entries.iter())
             .map(|e| e.name.as_str())
             .collect();
-        names.into_iter().any(|name| {
+        for name in names {
             let (was, is, kept) = (entry(&old, name), entry(&new, name), entry(&kept, name));
-            match is {
-                _ if was == is => false,
-                Some(_) if is == kept => false,
-                Some(_) if self.entries(id(is)).is_some() => {
-                    self.changed_outside(id(was), id(is), id(kept))
-                }
-                None | Some(_) => true,
+            let path = format!("{prefix}/{name}");
+            if was == is || is.is_some() && id(is) == id(kept) {
+                continue;
             }
-        })
+            if self.entries(id(is))?.is_none() {
+                return Ok(Some(path));
+            }
+            let inner = self.changed_outside(&path, (id(was), id(is)), id(kept))?;
+            if inner.is_some() {
+                return Ok(inner);
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn workflow_refusal(actor: &Actor, path: &str) -> ApiError {
+    let (who, right) = match actor {
+        Actor::User { token, .. } if token.kind == TokenKind::Personal => {
+            ("a Personal Access Token", "`workflow` scope")
+        }
+        Actor::User { token, .. } if token.app_id.is_none() => ("an OAuth App", "`workflow` scope"),
+        _ => ("a GitHub App", "`workflows` permission"),
+    };
+    ApiError::forbidden(format!(
+        "refusing to allow {who} to create or update workflow `{path}` without {right}"
+    ))
+}
+
+fn writes_workflows(tx: &Tx, actor: &Actor, repo: &Arc<Repo>) -> Result<bool, ApiError> {
+    if let Actor::User { token, .. } = actor
+        && !acts_for_an_app(actor)
+    {
+        return Ok(token.scopes.iter().any(|scope| scope == "workflow"));
+    }
+    match authorize(tx, actor, &WRITE_WORKFLOWS, Target::Repo(repo)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.status == 403 => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -317,12 +361,16 @@ fn auto_merge(tx: &mut TxMut<'_>, git: &Git, merge: &Merge<'_>) -> Result<Option
         git,
         repo: repo.id,
     };
-    let (before, after) = (trees.workflows(head), trees.workflows(merged));
-    let held = (!acts_for_an_app(actor))
-        .then(|| trees.workflows(tip))
-        .flatten();
-    if trees.changed_outside(before, after, held) {
-        authorize(tx, actor, &WRITE_WORKFLOWS, Target::Repo(repo))?;
+    let change = (trees.workflows(head)?, trees.workflows(merged)?);
+    let held = if acts_for_an_app(actor) {
+        None
+    } else {
+        trees.workflows(tip)?
+    };
+    if let Some(path) = trees.changed_outside(WORKFLOWS, change, held)?
+        && !writes_workflows(tx, actor, repo)?
+    {
+        return Err(workflow_refusal(actor, &path));
     }
     Ok(Some(
         Reply::json(&json!({ "message": message }))?.status(StatusCode::ACCEPTED),

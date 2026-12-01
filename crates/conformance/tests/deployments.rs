@@ -1145,7 +1145,6 @@ async fn an_app_without_the_workflows_permission_merges_no_workflow_change() {
 
     // Then the App is refused and the branch stays, and the user's merge is made
     assert_eq!(by_app.status, StatusCode::FORBIDDEN);
-    assert_ne!(by_app.header("x-accepted-github-permissions"), "");
     assert_eq!(kept, before);
     assert_eq!(by_user.status, StatusCode::ACCEPTED);
     assert_ne!(sha(&server, "feature"), before);
@@ -1233,14 +1232,21 @@ async fn a_classic_token_without_the_workflow_scope_merges_no_workflow_deletion(
                 id,
                 ..scoped.clone()
             })?;
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: "ghp_deployments_conformance_workflow".to_owned(),
+                scopes: vec!["repo_deployment".to_owned(), "workflow".to_owned()],
+                ..scoped.clone()
+            })?;
             Ok(())
         })
         .unwrap_or_else(|e| panic!("insert the classic token: {e}"));
     let without = GoGithub::new(&server).with_token(&scoped.token);
-    let with = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let with = GoGithub::new(&server).with_token("ghp_deployments_conformance_workflow");
     let before = sha(&server, "topic");
 
-    // When the topic branch is deployed with the default merge by that token, and by one with the scope
+    // When the topic branch is deployed with the default merge by that token, and by one with only the deployment and workflow scopes
     let refused = without.post(DEPLOYMENTS, &json!({"ref": "topic"})).await;
     let kept = sha(&server, "topic");
     let merged = with.post(DEPLOYMENTS, &json!({"ref": "topic"})).await;
@@ -1292,7 +1298,7 @@ async fn a_write_refuses_a_body_that_is_no_object() {
     let statuses = format!("{DEPLOYMENTS}/{}/statuses", deployment["id"]);
     let staging = format!("{ENVIRONMENTS}/staging");
 
-    // When each write gets a JSON array in place of the object
+    // When each write gets a JSON array in place of the object, and one a body that is no JSON
     let created = client.post(DEPLOYMENTS, &json!(["main"])).await;
     let status = client
         .post(
@@ -1307,11 +1313,15 @@ async fn a_write_refuses_a_body_that_is_no_object() {
             &json!([15, false, null, null, false]),
         )
         .await;
+    let malformed = client
+        .call_bytes(Method::POST, DEPLOYMENTS, b"[".to_vec())
+        .await;
 
-    // Then each is refused and writes nothing
+    // Then each is refused and writes nothing, and a body that is no JSON keeps its 400
     assert_eq!(created.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(status.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(environment.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(malformed.status, StatusCode::BAD_REQUEST);
     assert_eq!(checked(&client.get(&statuses).await, 200), json!([]));
     assert_eq!(client.get(&staging).await.status, StatusCode::NOT_FOUND);
 }
