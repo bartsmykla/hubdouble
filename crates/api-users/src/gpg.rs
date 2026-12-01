@@ -349,7 +349,7 @@ fn part<'k>(key: &'k GpgKey, m: &'k Material) -> Rendered<'k> {
     }
 }
 
-fn render<'k>(owner: Option<&Verified<'_>>, key: &'k GpgKey, named: bool) -> Rendered<'k> {
+fn render<'k>(verified: &dyn Fn(&str) -> bool, key: &'k GpgKey, named: bool) -> Rendered<'k> {
     Rendered {
         name: if named || key.name.is_some() {
             Name::Shown(key.name.as_deref())
@@ -363,7 +363,7 @@ fn render<'k>(owner: Option<&Verified<'_>>, key: &'k GpgKey, named: bool) -> Ren
             .iter()
             .map(|email| Email {
                 email,
-                verified: owner.is_some_and(|o| o.holds(email)),
+                verified: verified(email),
             })
             .collect(),
         subkeys: key.subkeys.iter().map(|m| part(key, m)).collect(),
@@ -378,11 +378,45 @@ fn page(ctx: &Ctx<'_>, user_id: i64, named: bool) -> Result<Reply, ApiError> {
         .get(user_id)
         .map(|account| Verified::of(tx, account));
     let keys: Vec<&Arc<GpgKey>> = tx.table::<GpgKeys>().children(user_id).collect();
-    ctx.page(&keys, |key| render(owner.as_ref(), key, named))
+    let verified = |email: &str| owner.as_ref().is_some_and(|o| o.holds(email));
+    ctx.page(&keys, |key| render(&verified, key, named))
+}
+
+const WEB_FLOW: &str = "web-flow";
+const WEB_FLOW_KEY_ID: i64 = 3_040_729;
+
+/// The key that signs the commits hubdouble writes itself, as the one GPG key of the
+/// `web-flow` user, unless a stored account holds that login.
+fn web_flow(ctx: &Ctx<'_>) -> Result<Reply, ApiError> {
+    let raw_key = ctx
+        .git()
+        .web_flow_public_key()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let read = read(&raw_key).ok_or_else(|| ApiError::internal("the web-flow key is no key"))?;
+    let key = GpgKey {
+        user_id: 0,
+        name: None,
+        raw_key,
+        emails: read.emails,
+        created_at: Timestamp::SEED,
+        primary: Material {
+            id: WEB_FLOW_KEY_ID,
+            ..read.primary
+        },
+        subkeys: Vec::new(),
+    };
+    let keys = [&key];
+    let verified = |_: &str| true;
+    ctx.page(&keys, |key| render(&verified, key, false))
 }
 
 fn of_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let id = listed(ctx.tx(), ctx.param("username")?)?;
+    let login = ctx.param("username")?;
+    let stored = ctx.tx().table::<Accounts>().by_login(login).is_some();
+    if !stored && login.eq_ignore_ascii_case(WEB_FLOW) {
+        return web_flow(ctx);
+    }
+    let id = listed(ctx.tx(), login)?;
     page(ctx, id, false)
 }
 
@@ -478,10 +512,8 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     let now = ctx.now();
     let row = add(ctx.tx_mut()?, user.id, added, false, now)?;
-    Ok(
-        Reply::json(&render(Some(&Verified::of(ctx.tx(), &user)), &row, true))?
-            .status(StatusCode::CREATED),
-    )
+    let owner = Verified::of(ctx.tx(), &user);
+    Ok(Reply::json(&render(&|email| owner.holds(email), &row, true))?.status(StatusCode::CREATED))
 }
 
 fn mine(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<GpgKey>), ApiError> {
@@ -499,7 +531,8 @@ fn mine(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<GpgKey>), ApiError> {
 
 fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (user, key) = mine(ctx)?;
-    Reply::json(&render(Some(&Verified::of(ctx.tx(), &user)), &key, true))
+    let owner = Verified::of(ctx.tx(), &user);
+    Reply::json(&render(&|email| owner.holds(email), &key, true))
 }
 
 fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

@@ -317,10 +317,9 @@ pub(crate) fn add(
         .table::<SshKeys>()
         .by_key(&used_for.index(&parsed.key))
         .cloned();
-    let title = added.title.filter(|t| !t.trim().is_empty());
     let row = match existing {
         Some(row) if update && row.user_id == user_id => SshKey {
-            title: title.unwrap_or_else(|| row.title.clone()),
+            title: added.title.unwrap_or_else(|| row.title.clone()),
             last_used: added.last_used.or(row.last_used),
             ..(*row).clone()
         },
@@ -329,7 +328,11 @@ pub(crate) fn add(
             id: tx.next_id(),
             user_id,
             used_for,
-            title: title.or(parsed.comment).unwrap_or_default(),
+            title: added
+                .title
+                .filter(|t| !t.trim().is_empty())
+                .or(parsed.comment)
+                .unwrap_or_default(),
             key: parsed.key,
             created_at: now,
             last_used: added.last_used,

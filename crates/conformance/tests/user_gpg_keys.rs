@@ -605,3 +605,46 @@ async fn the_admin_api_adds_a_gpg_key_for_a_user() {
     assert_eq!(send("alice", None, EXPIRING).await, 422);
     assert_eq!(send("bob", None, "not a key").await, 422);
 }
+
+#[tokio::test]
+async fn the_web_flow_user_lists_the_key_that_signs_the_commits_of_the_server() {
+    // Given a server without an account named web-flow
+    let server = start().await;
+    let anonymous = GoGithub::new(&server);
+
+    // When the GPG keys of web-flow are listed, as a client does to check a commit that
+    // GitHub signed (live `users/web-flow/gpg_keys` lists GitHub's keys, 2026-12-01)
+    let listed = body(
+        &anonymous.get("users/web-flow/gpg_keys").await,
+        200,
+        "web-flow",
+    );
+
+    // Then the list holds the one signing key of the server, with GitHub's verified address
+    let keys = listed.as_array().unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(keys.len(), 1, "{listed}");
+    let key = &keys[0];
+    assert_eq!(key["can_sign"], true);
+    assert_eq!(
+        key["emails"],
+        json!([{"email": "noreply@github.com", "verified": true}])
+    );
+    assert_eq!(key["subkeys"], json!([]));
+    assert_eq!(first_packet_byte(key), 0xC6);
+    let raw = key["raw_key"].as_str().unwrap_or_default();
+    assert!(
+        raw.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----"),
+        "{raw}"
+    );
+    assert_eq!(key["key_id"].as_str().map(str::len), Some(16));
+
+    // When an account takes the login
+    let created = server
+        .admin(Method::POST, "user", Some(&json!({"login": "web-flow"})))
+        .await;
+    assert_eq!(created.status.as_u16(), 201, "{:?}", created.body);
+
+    // Then the list is that account's, which holds no key
+    let seeded = anonymous.get("users/web-flow/gpg_keys").await;
+    assert_eq!(body(&seeded, 200, "seeded"), json!([]));
+}

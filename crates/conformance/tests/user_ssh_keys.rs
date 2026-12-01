@@ -596,6 +596,20 @@ async fn the_admin_api_adds_a_key_with_the_time_github_last_saw_it() {
     assert_eq!(renamed[0]["title"], "old desk");
     assert_eq!(renamed[0]["last_used"], "2026-11-26T17:56:24Z");
 
+    // When the admin API sends the key again with an empty title
+    let cleared = server
+        .admin(
+            Method::POST,
+            "user_key",
+            Some(&json!({"user": "bob", "title": "", "key": RSA})),
+        )
+        .await;
+    assert_eq!(cleared.status.as_u16(), 201, "{:?}", cleared.body);
+
+    // Then the title is empty
+    let untitled = body(&bob.get(ACCESS).await, 200, "list");
+    assert_eq!(untitled[0]["title"], "");
+
     // When the admin API gives the key to another user, or sends no key
     let taken = server
         .admin(
