@@ -1,13 +1,18 @@
+use std::collections::BTreeMap;
+
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Environment, Repo, SquashMergeCommitMessage,
+    Account, AccountKind, ApiError, App, Environment, Repo, SquashMergeCommitMessage,
     SquashMergeCommitTitle, Team, TeamPrivacy, Timestamp, Visibility, node_id,
 };
-use hubdouble_store::{Accounts, Deleted, Environments, Repos, Store, StoreBuilder, Teams, Tx};
+use hubdouble_store::{
+    Accounts, Apps, Deleted, Environments, Repos, Store, StoreBuilder, Teams, Tx,
+};
 use serde_json::json;
 
 use crate::rows::{
-    BranchPolicy, DEPLOYMENT, DEPLOYMENT_STATUS, Deployment, DeploymentStatus, DeploymentStatuses,
-    Deployments, Protection, Protections, RequiredReviewers, Reviewer, State, forget,
+    BranchPattern, BranchPatterns, BranchPolicy, CustomRule, CustomRules, DEPLOYMENT,
+    DEPLOYMENT_STATUS, Deployment, DeploymentStatus, DeploymentStatuses, Deployments, Protection,
+    Protections, RefKind, RequiredReviewers, Reviewer, State, forget,
 };
 
 const OWNER: i64 = 1;
@@ -18,6 +23,11 @@ const TEAM: i64 = 20;
 const STAGING: i64 = 30;
 const QA: i64 = 31;
 const OTHER_STAGING: i64 = 32;
+const VENDOR: i64 = 3;
+const GATE_APP: i64 = 50;
+const GATE_BOT: i64 = 51;
+const OWN_APP: i64 = 52;
+const OWN_BOT: i64 = 53;
 
 fn account(id: i64, login: &str, kind: AccountKind) -> Account {
     Account {
@@ -89,6 +99,29 @@ fn team() -> Team {
         parent_id: None,
         members: Vec::new(),
         repos: Vec::new(),
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
+}
+
+fn app(id: i64, bot_id: i64, owner_id: i64, slug: &str) -> App {
+    App {
+        id,
+        node_id: node_id::entity(node_id::APP, id),
+        slug: slug.to_owned(),
+        name: slug.to_owned(),
+        owner_id,
+        bot_id,
+        description: None,
+        external_url: String::new(),
+        client_id: format!("Iv1.{slug}"),
+        client_secret: String::new(),
+        public_key_pem: String::new(),
+        private_key_pem: None,
+        webhook: None,
+        permissions: BTreeMap::new(),
+        events: Vec::new(),
+        device_flow: false,
         created_at: Timestamp::SEED,
         updated_at: Timestamp::SEED,
     }
@@ -169,6 +202,8 @@ fn store() -> Store {
         .register_table::<Deployments>()
         .register_table::<DeploymentStatuses>()
         .register_table::<Protections>()
+        .register_table::<BranchPatterns>()
+        .register_table::<CustomRules>()
         .on_delete(forget);
     let store = builder.build();
     store
@@ -176,6 +211,12 @@ fn store() -> Store {
             let mut accounts = tx.table_mut::<Accounts>();
             accounts.insert(account(OWNER, "acme", AccountKind::Organization))?;
             accounts.insert(account(BOB, "bob", AccountKind::User))?;
+            accounts.insert(account(VENDOR, "vendor", AccountKind::User))?;
+            accounts.insert(account(GATE_BOT, "gate[bot]", AccountKind::Bot))?;
+            accounts.insert(account(OWN_BOT, "own-gate[bot]", AccountKind::Bot))?;
+            let mut apps = tx.table_mut::<Apps>();
+            apps.insert(app(GATE_APP, GATE_BOT, VENDOR, "gate"))?;
+            apps.insert(app(OWN_APP, OWN_BOT, OWNER, "own-gate"))?;
             tx.table_mut::<Teams>().insert(team())?;
             tx.table_mut::<Repos>().insert(repo(REPO, "public"))?;
             tx.table_mut::<Repos>().insert(repo(OTHER_REPO, "other"))?;
@@ -189,6 +230,21 @@ fn store() -> Store {
                     .insert(environment(id, repo_id, name))?;
                 tx.table_mut::<Protections>()
                     .insert(protection(id, repo_id, vec![reviewer]))?;
+                tx.table_mut::<BranchPatterns>().insert(BranchPattern {
+                    id: id + 300,
+                    repo_id,
+                    environment_id: id,
+                    name: "main".to_owned(),
+                    kind: RefKind::Branch,
+                })?;
+                for (rule, app_id) in [(400, GATE_APP), (500, OWN_APP)] {
+                    tx.table_mut::<CustomRules>().insert(CustomRule {
+                        id: id + rule,
+                        repo_id,
+                        environment_id: id,
+                        app_id,
+                    })?;
+                }
             }
             for (id, repo_id, name) in [
                 (40, REPO, "staging"),
@@ -206,11 +262,13 @@ fn store() -> Store {
     store
 }
 
-fn rows(tx: &Tx, repo: i64) -> [usize; 3] {
+fn rows(tx: &Tx, repo: i64) -> [usize; 5] {
     [
         tx.table::<Deployments>().in_repo(repo).count(),
         tx.table::<DeploymentStatuses>().in_repo(repo).count(),
         tx.table::<Protections>().in_repo(repo).count(),
+        tx.table::<BranchPatterns>().in_repo(repo).count(),
+        tx.table::<CustomRules>().in_repo(repo).count(),
     ]
 }
 
@@ -224,7 +282,7 @@ fn with_reviewers(tx: &Tx) -> Vec<i64> {
 
 #[test]
 fn deleting_a_repository_drops_its_deployments_statuses_and_protection() {
-    // Given two repositories with deployments, statuses and protected environments
+    // Given two repositories with deployments, statuses and protected environments that hold branch patterns and custom rules
     let store = store();
 
     // When one repository is deleted
@@ -242,9 +300,9 @@ fn deleting_a_repository_drops_its_deployments_statuses_and_protection() {
         .unwrap_or_else(|e| panic!("delete the repository: {e}"));
 
     // Then none of its rows is left, and the other repository keeps its own
-    assert_eq!(before, [2, 2, 2]);
-    assert_eq!(after, [0, 0, 0]);
-    assert_eq!(other, [1, 1, 1]);
+    assert_eq!(before, [2, 2, 2, 2, 4]);
+    assert_eq!(after, [0, 0, 0, 0, 0]);
+    assert_eq!(other, [1, 1, 1, 1, 2]);
 }
 
 #[test]
@@ -270,10 +328,36 @@ fn deleting_an_environment_drops_its_protection_and_keeps_its_deployments() {
         })
         .unwrap_or_else(|e| panic!("delete the environment: {e}"));
 
-    // Then its protection is gone, and the deployments and the other environment's protection stay
+    // Then its protection, patterns and custom rules are gone, and the deployments and the other environment's rows stay
     assert!(gone);
     assert!(kept);
-    assert_eq!(left, [2, 2, 1]);
+    assert_eq!(left, [2, 2, 1, 1, 2]);
+}
+
+#[test]
+fn deleting_the_owner_of_an_app_drops_the_custom_rules_of_that_app() {
+    // Given three environments, each with the rule of a vendor's App and of the organization's own App
+    let store = store();
+
+    // When the vendor's account is deleted
+    let left = store
+        .update(|tx| {
+            let vendor = tx
+                .table::<Accounts>()
+                .get(VENDOR)
+                .cloned()
+                .ok_or_else(ApiError::not_found)?;
+            tx.delete(&Deleted::Account(vendor))?;
+            Ok(tx
+                .table::<CustomRules>()
+                .iter()
+                .map(|r| r.app_id)
+                .collect::<Vec<_>>())
+        })
+        .unwrap_or_else(|e| panic!("delete the vendor: {e}"));
+
+    // Then only the rules of the other App are left
+    assert_eq!(left, [OWN_APP, OWN_APP, OWN_APP]);
 }
 
 #[test]

@@ -1,6 +1,8 @@
 use hubdouble_admin::Registrar;
 use hubdouble_model::{Grant, Requirement, Scope};
+use hubdouble_rest::Registry;
 
+mod branch_policies;
 mod deployments;
 mod environments;
 mod rows;
@@ -26,12 +28,15 @@ const ENVIRONMENTS_READ: Requirement = repo(&[Grant::read("actions")], &[]);
 const ENVIRONMENTS_WRITE: Requirement = repo(&[Grant::write("administration")], &["repo"]);
 
 /// Registers what this crate owns: the tables, REST operations, deletion subscriber and seed
-/// kind of deployments, their statuses and environments.
+/// kind of deployments, their statuses and environments, and the deployment branch policies of an
+/// environment.
 pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<rows::Deployments>()
         .register_table::<rows::DeploymentStatuses>()
         .register_table::<rows::Protections>()
+        .register_table::<rows::BranchPatterns>()
+        .register_table::<rows::CustomRules>()
         .on_delete(rows::forget);
     let rest = &mut *r.rest;
     rest.handle(
@@ -85,5 +90,34 @@ pub fn register(r: &mut Registrar<'_>) {
         ENVIRONMENTS_WRITE,
         environments::delete,
     );
+    environment_rules(rest);
     seed::register(r.admin);
+}
+
+fn environment_rules(rest: &mut Registry) {
+    rest.handle(
+        "repos/list-deployment-branch-policies",
+        ENVIRONMENTS_READ,
+        branch_policies::list,
+    );
+    rest.handle(
+        "repos/create-deployment-branch-policy",
+        ENVIRONMENTS_WRITE,
+        branch_policies::create,
+    );
+    rest.handle(
+        "repos/get-deployment-branch-policy",
+        ENVIRONMENTS_READ,
+        branch_policies::get,
+    );
+    rest.handle(
+        "repos/update-deployment-branch-policy",
+        ENVIRONMENTS_WRITE,
+        branch_policies::update,
+    );
+    rest.handle(
+        "repos/delete-deployment-branch-policy",
+        ENVIRONMENTS_WRITE,
+        branch_policies::delete,
+    );
 }
