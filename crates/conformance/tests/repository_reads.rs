@@ -231,7 +231,8 @@ async fn teams_of_a_repository_list_each_team_with_its_permission() {
 #[tokio::test]
 async fn contributors_count_the_commits_of_each_author_on_the_default_branch() {
     // Given a repository whose default branch has three commits by an account, two by another
-    // account through its noreply address and one by an unknown address, and an empty one
+    // account through its noreply address, one by an unknown address and one by the noreply
+    // address of an account that is gone, and an empty one
     let by = |name: &str, email: &str| json!({"name": name, "email": email});
     let server = start(vec![
         json!({"kind": "repository", "id": NOTES_REPO_ID, "owner": "alice", "name": "notes",
@@ -249,6 +250,8 @@ async fn contributors_count_the_commits_of_each_author_on_the_default_branch() {
                     "author": by("Bob", "1002+robert@users.noreply.github.com")},
                    {"branch": "main", "message": "four", "files": {"a": "4\n"},
                     "author": by("Stranger", "stranger@example.net")},
+                   {"branch": "main", "message": "gone", "files": {"a": "6\n"},
+                    "author": by("Gone", "999999+bob@users.noreply.github.com")},
                    {"branch": "side", "message": "five", "files": {"b": "5\n"},
                     "author": by("Stranger", "stranger@example.net")}]}),
         json!({"kind": "repository", "id": EMPTY_REPO_ID, "owner": "alice", "name": "empty",
@@ -269,7 +272,10 @@ async fn contributors_count_the_commits_of_each_author_on_the_default_branch() {
     assert_eq!(known.json()[0]["contributions"], json!(3));
     assert_eq!(known.json()[0]["id"], json!(ALICE_ID));
     assert_eq!(known.json()[1]["contributions"], json!(2));
-    let anonymous = &all.json()[2];
+    let gone = &all.json()[2];
+    assert_eq!(gone["type"], json!("Anonymous"));
+    assert_eq!(gone["email"], json!("999999+bob@users.noreply.github.com"));
+    let anonymous = &all.json()[3];
     assert_eq!(anonymous["type"], json!("Anonymous"));
     assert_eq!(anonymous["email"], json!("stranger@example.net"));
     assert_eq!(anonymous["name"], json!("Stranger"));
@@ -500,7 +506,8 @@ async fn the_authenticated_users_repositories_filter_by_update_time() {
     assert_eq!(names(&at_both, "full_name").len(), 3);
     assert_eq!(since_later_in_the_second.json(), json!([]));
     assert_eq!(names(&before_wins, "full_name").len(), 3);
-    assert_eq!(unreadable.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(unreadable.status, StatusCode::OK);
+    assert_eq!(unreadable.json(), json!([]));
 }
 
 #[tokio::test]

@@ -37,8 +37,6 @@ const PUBLIC_PAGE: usize = 100;
 const PUBLIC_DOCS: &str = "https://docs.github.com/rest/repos/repos#list-public-repositories";
 const TYPE_DOCS: &str =
     "https://docs.github.com/rest/reference/repos#list-repositories-for-the-authenticated-user";
-const OWN_DOCS: &str =
-    "https://docs.github.com/rest/repos/repos#list-repositories-for-the-authenticated-user";
 
 pub(crate) fn register(r: &mut Registrar<'_>) {
     r.rest.handle("repos/get", METADATA, get);
@@ -442,18 +440,13 @@ fn affiliated(tx: &Tx, user: &Account, r: &Repo, affiliation: &str) -> bool {
     }
 }
 
-fn time(ctx: &Ctx<'_>, name: &str) -> Result<Option<QueryTime>, ApiError> {
+struct Unreadable;
+
+fn time(ctx: &Ctx<'_>, name: &str) -> Result<Option<QueryTime>, Unreadable> {
     ctx.query()
         .get(name)
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            Timestamp::parse_query(s, ctx.now()).map_err(|_| {
-                ApiError::unprocessable(format!(
-                    "The {name} parameter needs to be in ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ"
-                ))
-                .with_docs(OWN_DOCS)
-            })
-        })
+        .map(|s| Timestamp::parse_query(s, ctx.now()).map_err(|_| Unreadable))
         .transpose()
 }
 
@@ -475,8 +468,10 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let affiliations = query
         .get("affiliation")
         .unwrap_or("owner,collaborator,organization_member");
-    let before = time(ctx, "before")?;
-    let since = time(ctx, "since")?.filter(|_| before.is_none());
+    let (Ok(before), Ok(since)) = (time(ctx, "before"), time(ctx, "since")) else {
+        return Reply::json(&[(); 0]);
+    };
+    let since = since.filter(|_| before.is_none());
     let mut blocked: Vec<i64> = Vec::new();
     let mut repos: Vec<&Arc<Repo>> = tx
         .table::<Repos>()

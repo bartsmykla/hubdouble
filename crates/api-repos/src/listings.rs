@@ -267,11 +267,17 @@ enum Author<'t> {
     Anonymous { email: String, name: String },
 }
 
-fn noreply_account<'t>(tx: &'t Tx, email: &str) -> Option<&'t Arc<Account>> {
-    let (id, _) = email
-        .strip_suffix("@users.noreply.github.com")?
-        .split_once('+')?;
-    tx.table::<Accounts>().get(id.parse().ok()?)
+fn linked_account<'t>(tx: &'t Tx, email: &str) -> Option<&'t Arc<Account>> {
+    let numbered = email
+        .strip_suffix("@users.noreply.github.com")
+        .and_then(|local| local.split_once('+'));
+    match numbered {
+        Some((id, _)) => id
+            .parse()
+            .ok()
+            .and_then(|id| tx.table::<Accounts>().get(id)),
+        None => account_by_email(tx, email),
+    }
 }
 
 fn author<'t>(account: Option<&'t Arc<Account>>, commit: &hubdouble_git::Commit) -> Author<'t> {
@@ -296,7 +302,7 @@ fn authors<'t>(
         let known = by_email.get(&email).copied();
         let at = known.unwrap_or_else(|| {
             let account = (by_email.len() < LINKED_EMAILS)
-                .then(|| noreply_account(tx, &email).or_else(|| account_by_email(tx, &email)))
+                .then(|| linked_account(tx, &email))
                 .flatten();
             let at = account
                 .and_then(|a| by_account.get(&a.id).copied())
