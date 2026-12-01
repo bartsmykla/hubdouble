@@ -17,5 +17,12 @@ hubdouble-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+bytes.workspace = true
+hubdouble-auth.workspace = true
+hubdouble-git.workspace = true
+hubdouble-gql.workspace = true
+hubdouble-render.workspace = true
+
 [lints]
 workspace = true
