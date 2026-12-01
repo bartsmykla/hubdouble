@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hubdouble_auth::{
-    AuthError, NarrowRequest, USER_TOKEN_TTL, equal_in_constant_time, narrow, repo_role,
+    AuthError, NarrowRequest, USER_TOKEN_TTL, equal_in_constant_time, has_sso, narrow, repo_role,
 };
 use hubdouble_model::{
-    Access, Account, AccountKind, ApiError, App, Installation, RepositorySelection, Requirement,
-    Timestamp, Token, TokenKind,
+    Access, Account, AccountKind, ApiError, App, Installation, Repo, Requirement, Timestamp, Token,
+    TokenKind,
 };
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Handler, Registry, Reply};
@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::admin::revoke_tokens;
 use crate::events;
-use crate::installations::secret;
+use crate::installations::{secret, selection};
 use crate::user_installations::accessible;
 
 pub(crate) fn register(registry: &mut Registry) {
@@ -36,8 +36,6 @@ pub(crate) fn register(registry: &mut Registry) {
     }
 }
 
-/// Revokes every user and refresh token that the App holds for the user, and sends
-/// `github_app_authorization` `revoked` in the user's name.
 pub(crate) fn revoke(tx: &mut TxMut<'_>, app_id: i64, user: &Account) -> Result<(), ApiError> {
     revoke_tokens(tx, |token| {
         token.app_id == Some(app_id)
@@ -80,9 +78,6 @@ struct TokenBody {
     access_token: Option<String>,
 }
 
-/// The JSON object of the request, decoded: a body of another shape, such as an array, and one
-/// of `fields` set to `null` are refused as the request schema refuses them. Other properties
-/// are left alone, as the schema leaves them open.
 fn object<T: DeserializeOwned>(ctx: &Ctx<'_>, fields: &[&str]) -> Result<T, ApiError> {
     let value: Value = ctx.body()?;
     let invalid =
@@ -176,11 +171,7 @@ fn scoped(
         .table::<Accounts>()
         .get(installation.account_id)
         .ok_or_else(ApiError::not_found)?;
-    let selection = if token.repo_ids.is_some() {
-        RepositorySelection::Selected
-    } else {
-        installation.repository_selection
-    };
+    let selection = selection(installation, token.repo_ids.as_deref());
     let account = SimpleUser::new(ctx.urls(), account);
     Ok(ScopedInstallation {
         permissions: token.permissions.clone(),
@@ -299,6 +290,14 @@ struct ScopeBody {
     permissions: Option<BTreeMap<String, Access>>,
 }
 
+fn reads(tx: &Tx, user_id: i64, repo: &Repo) -> bool {
+    let enforced = tx
+        .table::<Accounts>()
+        .get(repo.owner_id)
+        .is_some_and(|owner| owner.sso_enforced);
+    repo_role(tx, user_id, repo).is_some() && (!enforced || has_sso(tx, user_id, repo.owner_id))
+}
+
 fn target<'t>(tx: &'t Tx, body: &ScopeBody) -> Result<&'t Arc<Account>, ApiError> {
     let accounts = tx.table::<Accounts>();
     let account = match (body.target_id, body.target.as_deref()) {
@@ -364,7 +363,7 @@ fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let reachable = |id: &i64| {
         repos
             .get(*id)
-            .is_some_and(|repo| !repo.is_private() || repo_role(tx, user.id, repo).is_some())
+            .is_some_and(|repo| !repo.is_private() || reads(tx, user.id, repo))
     };
     if !narrowed.repo_ids.iter().flatten().all(reachable) {
         return Err(AuthError::RepositoryNotAccessible.into());

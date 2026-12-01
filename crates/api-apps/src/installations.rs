@@ -116,16 +116,11 @@ fn unsuspend(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Ok(Reply::empty())
 }
 
-/// Removes an installation through the store's delete, with every token made for it and every
-/// row that another crate keeps for it, after its `installation` `deleted` event, which carries
-/// the installation and its repositories as they were.
 pub(crate) fn remove(tx: &mut TxMut<'_>, installation: &Installation) -> Result<(), ApiError> {
     events::installation(tx, installation, "deleted")?;
     tx.delete(&Deleted::Installation(Arc::new(installation.clone())))
 }
 
-/// Suspends or unsuspends an installation in the name of its App and sends the event. An
-/// installation already in that state stays as it is, without an event.
 pub(crate) fn set_suspended(
     tx: &mut TxMut<'_>,
     mut installation: Installation,
@@ -142,8 +137,6 @@ pub(crate) fn set_suspended(
     Ok(installation)
 }
 
-/// Sets or clears the suspension fields of an installation that is not stored yet, and answers
-/// the action of the `installation` event to send once it is, or `None` when nothing changed.
 pub(crate) fn suspension(
     tx: &Tx,
     installation: &mut Installation,
@@ -363,7 +356,7 @@ pub(crate) fn repos<'a>(
         .filter(move |repo| installation_selects(installation, repo))
 }
 
-fn selection(installation: &Installation, ids: Option<&[i64]>) -> RepositorySelection {
+pub(crate) fn selection(installation: &Installation, ids: Option<&[i64]>) -> RepositorySelection {
     if ids.is_some() {
         RepositorySelection::Selected
     } else {

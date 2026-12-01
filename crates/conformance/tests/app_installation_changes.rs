@@ -1025,3 +1025,53 @@ async fn a_scoped_or_suspended_user_access_token_does_not_change_other_repositor
     // Then the change is taken
     assert_eq!(removed.status, StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn an_installation_never_holds_the_permission_of_user_access_tokens() {
+    // Given an App seeded with the permission that GitHub names for a repository change by a
+    // user access token, and an installation of it seeded without permissions of its own
+    let server = setup()
+        .entry(json!({
+            "kind": "app", "id": 4010, "slug": "changer", "owner": fixture::ALICE,
+            "public_key": fixture::APP_PUBLIC_KEY,
+            "webhook": {"url": format!("{{{{env \"{}\"}}}}", fixture::WEBHOOK_URL_ENV),
+                        "secret": fixture::WEBHOOK_SECRET},
+            "permissions": {"contents": "read", "installation_repositories": "write"}
+        }))
+        .entry(json!({
+            "kind": "installation", "id": 5010, "app": "changer", "account": fixture::BOB
+        }))
+        .start()
+        .await;
+
+    // When the installation is read, and suspended so that its event is sent
+    let read = server.admin(Method::GET, "installation/5010", None).await;
+    let suspended = server
+        .admin(
+            Method::PATCH,
+            "installation/5010",
+            Some(&json!({"suspended": true})),
+        )
+        .await;
+
+    // Then it holds the App's other permissions only, and its payload is one GitHub can send
+    assert_eq!(read.json()["permissions"], json!({"contents": "read"}));
+    assert_eq!(suspended.status, StatusCode::OK, "{:?}", suspended.body);
+    let payload = event(&server, "installation", "suspend").await;
+    assert_eq!(
+        payload["installation"]["permissions"],
+        json!({"contents": "read"})
+    );
+
+    // When an admin request names the permission for the installation
+    let named = server
+        .admin(
+            Method::PATCH,
+            "installation/5010",
+            Some(&json!({"permissions": {"installation_repositories": "write"}})),
+        )
+        .await;
+
+    // Then it is refused
+    assert_eq!(named.status, StatusCode::UNPROCESSABLE_ENTITY);
+}

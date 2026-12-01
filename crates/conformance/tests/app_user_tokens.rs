@@ -707,3 +707,42 @@ async fn a_scope_names_only_repositories_that_the_user_reaches() {
     assert_eq!(absent.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(hidden.json()["message"], absent.json()["message"]);
 }
+
+#[tokio::test]
+async fn a_scope_names_a_private_repository_of_an_sso_organization_only_after_sso() {
+    // Given the App active on a private repository of an organization that enforces SSO, and
+    // alice, an owner there who has not passed its SSO
+    let server = started().await;
+    let created = server
+        .admin(
+            Method::POST,
+            "repository",
+            Some(&json!({"owner": fixture::SSO_ORG, "name": "vault", "visibility": "private"})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let active = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{SSO_INSTALLATION_ID}"),
+            Some(&json!({"suspended": false, "repositories": ["vault"]})),
+        )
+        .await;
+    assert_eq!(active.status, StatusCode::OK, "{:?}", active.body);
+    let body = json!({"access_token": ALICE_ACCESS, "target": fixture::SSO_ORG,
+                      "repositories": ["vault"]});
+
+    // When the App scopes her token to that repository before and after her SSO
+    let before = scope(&server, &body).await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| hubdouble_auth::record_sso(tx, fixture::ALICE_ID, fixture::SSO_ORG_ID))
+        .unwrap_or_else(|e| panic!("record the SSO: {e:?}"));
+    let after = scope(&server, &body).await;
+
+    // Then the repository is out of her reach until the SSO, as an unknown one is
+    assert_eq!(before.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(after.status, StatusCode::OK, "{:?}", after.body);
+}

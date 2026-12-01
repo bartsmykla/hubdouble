@@ -9,7 +9,7 @@ use hubdouble_store::{Accounts, Installations, Memberships, Tx};
 use serde::Serialize;
 
 use crate::events;
-use crate::installations::{page, paged_reply, render as render_installation, repos};
+use crate::installations::{page, paged_reply, render as render_installation, repos, selection};
 
 const LIST_DOCS: &str = "https://docs.github.com/rest/apps/installations#list-app-installations-accessible-to-the-user-access-token";
 const REPOSITORIES_DOCS: &str = "https://docs.github.com/rest/apps/installations#list-repositories-accessible-to-the-user-access-token";
@@ -60,8 +60,6 @@ pub(crate) fn register(registry: &mut Registry) {
     );
 }
 
-/// Whether the user has explicit access to the installation: it is on their own account, on an
-/// organization they own, or selects a repository they hold a role on.
 pub(crate) fn accessible(tx: &Tx, user_id: i64, installation: &Installation) -> bool {
     installation.account_id == user_id
         || tx
@@ -142,11 +140,7 @@ fn repositories(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .get(installation.account_id)
         .ok_or_else(missing)?;
     let ids = token.repo_ids.as_deref();
-    let selection = if ids.is_some() {
-        RepositorySelection::Selected
-    } else {
-        installation.repository_selection
-    };
+    let selection = selection(installation, ids);
     let items = repos(tx, installation, ids)
         .filter(|repo| require_sso(tx, ctx.actor(), repo).is_ok())
         .filter_map(|repo| repo_role(tx, user.id, repo).map(|role| (repo, role)));
