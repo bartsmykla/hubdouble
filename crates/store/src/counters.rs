@@ -87,15 +87,6 @@ impl TableMut<'_, Counters> {
         old + 1
     }
 
-    /// Drops the issue and PR number of a deleted repository.
-    pub fn forget_number(&mut self, repo_id: i64) {
-        if let Some(old) = self.table.numbers.remove(&repo_id) {
-            self.record(move |c| {
-                c.numbers.insert(repo_id, old);
-            });
-        }
-    }
-
     pub fn bump_number(&mut self, repo_id: i64, at_least: i64) {
         let old = self.table.number(repo_id);
         if at_least > old {
