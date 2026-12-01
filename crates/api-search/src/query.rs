@@ -231,6 +231,10 @@ pub(crate) struct Query<'q> {
     pub(crate) ascending: bool,
     pub(crate) refusal: Option<Refusal<'q>>,
     pub(crate) text_chars: usize,
+    /// The issue numbers that the text names, sorted and once each: each whitespace word of
+    /// a text token, without the quotes around it, that is ASCII digits with no leading zero
+    /// after an optional `#`. A word with another character, such as `(14780)`, names none.
+    pub(crate) numbers: Vec<i64>,
 }
 
 /// Why REST search refuses a query with a 422.
@@ -879,6 +883,24 @@ pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
 
 fn unquote(value: &str) -> &str {
     value.trim_matches('"')
+}
+
+fn numbers_in(texts: &[&str]) -> Vec<i64> {
+    let mut numbers: Vec<i64> = texts
+        .iter()
+        .flat_map(|token| token.split_whitespace())
+        .filter_map(|word| {
+            let word = unquote(word);
+            let digits = word.strip_prefix('#').unwrap_or(word);
+            if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse().ok()
+        })
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
 }
 
 fn list(value: &str) -> impl Iterator<Item = &str> {
@@ -1547,6 +1569,7 @@ impl<'q> Parser<'q> {
                 ascending: false,
                 refusal: None,
                 text_chars: 0,
+                numbers: Vec::new(),
             },
             toks: Vec::new(),
             read: Vec::new(),
@@ -1879,7 +1902,9 @@ impl<'q> Query<'q> {
         if !operators_join_words(&words) || empty_quote_leads(&texts) {
             parser.q.groups.push(Node::Any(Vec::new()));
         }
-        parser.finish()
+        let mut q = parser.finish();
+        q.numbers = numbers_in(&texts);
+        q
     }
 
     fn read_qualifier(token: &'q str) -> Option<Parsed<'q>> {
@@ -1917,6 +1942,7 @@ impl<'q> Query<'q> {
             .map(|w| w.chars().count())
             .collect();
         let text_chars = words.iter().sum::<usize>() + words.len().saturating_sub(1);
+        let numbers = numbers_in(&left);
         for (at, token) in left.into_iter().enumerate() {
             if is_operator(token) {
                 parser.toks.push(Tok::Word(token, 0, at));
@@ -1927,6 +1953,7 @@ impl<'q> Query<'q> {
         std::mem::take(&mut parser.slots).apply(&mut parser.q);
         let mut q = parser.finish();
         q.text_chars = text_chars;
+        q.numbers = numbers;
         for clause in q.clauses.iter().filter(|c| c.negated) {
             match clause.any[..] {
                 [Filter::Repo(name)] => q.dropped_repos.push(name),

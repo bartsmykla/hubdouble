@@ -2522,6 +2522,7 @@ async fn an_issue_number_in_the_text_finds_its_issue_whatever_the_other_words_ar
         let text = format!("repo:acme/public {text}");
         let query = text
             .replace('#', "%23")
+            .replace('+', "%2B")
             .replace(' ', "+")
             .replace('"', "%22");
         let rest = rest_json(&server, &format!("q={query}")).await;
@@ -2549,6 +2550,14 @@ async fn an_issue_number_in_the_text_finds_its_issue_whatever_the_other_words_ar
         ("x_14780", &[]),
         ("014780", &[]),
         ("14780-14781", &[]),
+        ("( 14780 )", &[closed]),
+        ("(14780)", &[]),
+        ("14780)", &[]),
+        ("(14780", &[]),
+        ("(#14780)", &[]),
+        ("-14780 zzzzqqq", &[]),
+        ("+14780", &[]),
+        ("14780,", &[]),
     ] {
         // When the text is searched through REST and GraphQL
         let (mut rest, mut graphql) = found(text).await;
@@ -2558,9 +2567,10 @@ async fn an_issue_number_in_the_text_finds_its_issue_whatever_the_other_words_ar
         // Then each whole word of digits, also after # or inside quotes, finds the issue of
         // that number beside what the words find, unless an in: value or a qualifier leaves it
         // out, as live cli/cli searches on 2026-12-01 show: 14780, #14780, "14780",
-        // 14780 zzzzqqq, NOT 14780 zzzzqqq, "zzzzqqq 14780" and 14780 -in:title found 14780,
-        // 14780 14781 and 14780 OR 14781 found both, and 14780 in:title, in:body, in:xyz,
-        // 14780 is:open, x.14780, x_14780, 014780 and 14780-14781 found nothing
+        // 14780 zzzzqqq, NOT 14780 zzzzqqq, "zzzzqqq 14780", 14780 -in:title and ( 14780 )
+        // found 14780, 14780 14781 and 14780 OR 14781 found both, and 14780 in:title,
+        // in:body, in:xyz, 14780 is:open, x.14780, x_14780, 014780, 14780-14781, (14780),
+        // 14780), (14780, (#14780), -14780 zzzzqqq, +14780 and 14780, found nothing
         assert_eq!(rest, expected, "{text}");
         assert_eq!(graphql, expected, "{text}");
     }

@@ -251,24 +251,7 @@ fn query_numbers(q: &Query<'_>) -> Vec<i64> {
     if !q.scope.ids {
         return Vec::new();
     }
-    let mut numbers: Vec<i64> = q
-        .every_term()
-        .into_iter()
-        .chain(&q.optional)
-        .flat_map(|term| term.text.split_whitespace())
-        .filter_map(issue_number)
-        .collect();
-    numbers.sort_unstable();
-    numbers.dedup();
-    numbers
-}
-
-fn issue_number(word: &str) -> Option<i64> {
-    let digits = word.strip_prefix('#').unwrap_or(word);
-    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
+    q.numbers.clone()
 }
 
 fn query_shas<'q>(q: &'q Query<'_>) -> Vec<&'q str> {
