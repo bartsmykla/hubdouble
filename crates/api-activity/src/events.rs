@@ -220,7 +220,13 @@ where
     .header(POLL_INTERVAL, "60")
 }
 
-pub(crate) fn person<'t>(tx: &'t Tx, login: &str) -> Result<&'t Arc<Account>, ApiError> {
+pub(crate) fn account<'t>(tx: &'t Tx, login: &str) -> Result<&'t Arc<Account>, ApiError> {
+    tx.table::<Accounts>()
+        .by_login(login)
+        .ok_or_else(ApiError::not_found)
+}
+
+fn person<'t>(tx: &'t Tx, login: &str) -> Result<&'t Arc<Account>, ApiError> {
     tx.table::<Accounts>()
         .by_login(login)
         .filter(|a| a.kind != AccountKind::Organization)

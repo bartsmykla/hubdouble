@@ -14,13 +14,6 @@ const REPO_METADATA: Requirement = Requirement {
     scopes: &[],
 };
 
-const REPO_LISTING: Requirement = Requirement {
-    scope: Scope::Repo,
-    any_of: &[Grant::read("metadata"), Grant::write("contents")],
-    all_of: &[],
-    scopes: &[],
-};
-
 const ORG_EVENTS: Requirement = Requirement {
     scope: Scope::Org,
     any_of: &[Grant::read("organization_events")],

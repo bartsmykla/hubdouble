@@ -8,15 +8,31 @@ use hubdouble_store::{Accounts, Repos, TxMut};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::{REPO_LISTING, REPO_METADATA};
+use hubdouble_auth::Actor;
 
+use crate::REPO_METADATA;
 use crate::access::{
-    app_grant, collaborators_only, public_repo_scope, repository, sees, signed_in, stargazers,
-    starred_repository, visible_repo,
+    AppGrant, STAR_SCOPES, app_grant, classic_scope, collaborators_only, repository, sees,
+    signed_in, stargazers, visible_repo,
 };
 use crate::tables::{Star, Stars, pair};
 
 const STARRING: &str = "starring";
+const LIST_GRANT: AppGrant = AppGrant {
+    permission: STARRING,
+    access: Access::Read,
+    accepted: "starring=read",
+};
+const CHECK_GRANT: AppGrant = AppGrant {
+    permission: STARRING,
+    access: Access::Read,
+    accepted: "metadata=read,starring=read",
+};
+const WRITE_GRANT: AppGrant = AppGrant {
+    permission: STARRING,
+    access: Access::Write,
+    accepted: "metadata=read,starring=write",
+};
 const DAY: i64 = 24 * 60 * 60;
 const WEEK: i64 = 7 * DAY;
 const THURSDAY: i64 = 4;
@@ -43,7 +59,7 @@ const STARRING_WRITE: Requirement = Requirement {
 pub(crate) fn register(rest: &mut Registry) {
     rest.handle(
         "activity/list-stargazers-for-repo",
-        REPO_LISTING,
+        Requirement::public(),
         list_stargazers,
     );
     rest.handle(
@@ -128,8 +144,7 @@ enum StarredView {
 }
 
 pub(crate) fn list_stargazers(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let repo = ctx.repo()?;
-    collaborators_only(ctx, repo, STARGAZERS_DOCS)?;
+    let repo = collaborators_only(ctx, STARGAZERS_DOCS)?;
     let tx = ctx.tx();
     let accounts = tx.table::<Accounts>();
     let mut stars: Vec<&Arc<Star>> = tx.table::<Stars>().in_repo(repo.id).collect();
@@ -214,7 +229,7 @@ pub(crate) fn history(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
 }
 
-fn starred(ctx: &Ctx<'_>, user_id: i64) -> Result<Reply, ApiError> {
+fn starred(ctx: &Ctx<'_>, user_id: i64, private: bool) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let actor = ctx.actor();
     let repos = tx.table::<Repos>();
@@ -222,7 +237,7 @@ fn starred(ctx: &Ctx<'_>, user_id: i64) -> Result<Reply, ApiError> {
         .table::<Stars>()
         .children(user_id)
         .filter_map(|s| Some((s.as_ref(), repos.get(s.repo_id)?)))
-        .filter(|(_, r)| sees(tx, actor, r))
+        .filter(|(_, r)| (private || !r.is_private()) && sees(tx, actor, r))
         .collect();
     let query = ctx.query();
     let by_push = query.get("sort") == Some("updated");
@@ -253,19 +268,26 @@ fn starred(ctx: &Ctx<'_>, user_id: i64) -> Result<Reply, ApiError> {
 
 pub(crate) fn starred_by_me(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = signed_in(ctx)?.id;
-    app_grant(ctx, STARRING, Access::Read)?;
-    starred(ctx, user)
+    app_grant(ctx, &LIST_GRANT)?;
+    starred(ctx, user, true)
 }
 
 pub(crate) fn starred_by_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let user = crate::events::person(ctx.tx(), ctx.param("username")?)?.id;
-    starred(ctx, user)
+    let user = crate::events::account(ctx.tx(), ctx.param("username")?)?.id;
+    let private = app_grant(ctx, &LIST_GRANT).is_ok();
+    starred(ctx, user, private)
+}
+
+fn own_star<'c>(ctx: &'c Ctx<'_>, grant: &AppGrant) -> Result<(i64, &'c Arc<Repo>), ApiError> {
+    let user = signed_in(ctx)?.id;
+    let repo = visible_repo(ctx)?;
+    app_grant(ctx, grant)?;
+    classic_scope(ctx, &STAR_SCOPES)?;
+    Ok((user, repo))
 }
 
 pub(crate) fn check(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let user = signed_in(ctx)?.id;
-    app_grant(ctx, STARRING, Access::Read)?;
-    let repo = visible_repo(ctx)?;
+    let (user, repo) = own_star(ctx, &CHECK_GRANT)?;
     ctx.tx()
         .table::<Stars>()
         .by_key(&pair(repo.id, user))
@@ -281,8 +303,7 @@ fn announce(
     starred_at: Option<Value>,
 ) -> Result<(), ApiError> {
     let urls = Urls::new(tx.config(), "");
-    let owner = tx.table::<Accounts>().author(repo.owner_id);
-    let repository = starred_repository(&urls, repo, owner, stargazers(tx, repo.id));
+    let repository = repository(tx, &urls, &Actor::Anonymous, repo);
     let mut payload = Map::new();
     payload.insert(
         "repository".to_owned(),
@@ -308,10 +329,8 @@ fn announce(
 }
 
 pub(crate) fn star(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let user_id = signed_in(ctx)?.id;
-    app_grant(ctx, STARRING, Access::Write)?;
-    let repo = visible_repo(ctx)?.clone();
-    public_repo_scope(ctx)?;
+    let (user_id, repo) = own_star(ctx, &WRITE_GRANT)?;
+    let repo = repo.clone();
     if ctx
         .tx()
         .table::<Stars>()
@@ -341,10 +360,8 @@ pub(crate) fn star(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn unstar(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let user_id = signed_in(ctx)?.id;
-    app_grant(ctx, STARRING, Access::Write)?;
-    let repo = visible_repo(ctx)?.clone();
-    public_repo_scope(ctx)?;
+    let (user_id, repo) = own_star(ctx, &WRITE_GRANT)?;
+    let repo = repo.clone();
     let Some(star) = ctx
         .tx()
         .table::<Stars>()

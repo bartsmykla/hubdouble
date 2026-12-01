@@ -1,15 +1,24 @@
 use std::sync::Arc;
 
-use hubdouble_model::{ApiError, Repo, Requirement, Scope, Timestamp};
+use hubdouble_model::{Access, ApiError, Grant, Repo, Requirement, Scope, Timestamp};
 use hubdouble_render::{Repository, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Repos};
 use serde::{Deserialize, Serialize};
 
-use crate::access::{collaborators_only, repository, sees, signed_in, visible_repo};
+use crate::access::{
+    AppGrant, WATCH_SCOPES, app_grant, classic_scope, collaborators_only, repository, sees,
+    signed_in, visible_repo,
+};
 use crate::tables::{Subscription, Subscriptions, pair};
 
 const WATCHERS_DOCS: &str = "https://docs.github.com/rest/activity/watching#list-watchers";
+const WATCHING: &str = "watching";
+const WATCHING_GRANT: AppGrant = AppGrant {
+    permission: WATCHING,
+    access: Access::Read,
+    accepted: "watching=read",
+};
 
 const SIGNED_IN: Requirement = Requirement {
     scope: Scope::User,
@@ -18,10 +27,17 @@ const SIGNED_IN: Requirement = Requirement {
     scopes: &[],
 };
 
+const WATCHING_READ: Requirement = Requirement {
+    scope: Scope::User,
+    any_of: &[],
+    all_of: &[Grant::read(WATCHING)],
+    scopes: &[],
+};
+
 pub(crate) fn register(rest: &mut Registry) {
     rest.handle(
         "activity/list-watchers-for-repo",
-        crate::REPO_LISTING,
+        Requirement::public(),
         list_watchers,
     );
     rest.handle("activity/get-repo-subscription", SIGNED_IN, get);
@@ -29,7 +45,7 @@ pub(crate) fn register(rest: &mut Registry) {
     rest.handle("activity/delete-repo-subscription", SIGNED_IN, delete);
     rest.handle(
         "activity/list-watched-repos-for-authenticated-user",
-        SIGNED_IN,
+        WATCHING_READ,
         watched_by_me,
     );
     rest.handle(
@@ -64,8 +80,7 @@ fn view(ctx: &Ctx<'_>, repo: &Repo, s: &Subscription) -> SubscriptionView {
 }
 
 pub(crate) fn list_watchers(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let repo = ctx.repo()?;
-    collaborators_only(ctx, repo, WATCHERS_DOCS)?;
+    let repo = collaborators_only(ctx, WATCHERS_DOCS)?;
     let tx = ctx.tx();
     let accounts = tx.table::<Accounts>();
     let mut watchers: Vec<&Arc<Subscription>> = tx
@@ -80,9 +95,15 @@ pub(crate) fn list_watchers(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     })
 }
 
-pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+fn own_subscription<'c>(ctx: &'c Ctx<'_>) -> Result<(i64, &'c Arc<Repo>), ApiError> {
     let user = signed_in(ctx)?.id;
     let repo = visible_repo(ctx)?;
+    classic_scope(ctx, &WATCH_SCOPES)?;
+    Ok((user, repo))
+}
+
+pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (user, repo) = own_subscription(ctx)?;
     let subscription = ctx
         .tx()
         .table::<Subscriptions>()
@@ -93,12 +114,14 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 #[derive(Deserialize, Default)]
 struct SubscriptionBody {
+    #[serde(rename = "subscribed")]
+    _subscribed: Option<bool>,
     ignored: Option<bool>,
 }
 
 pub(crate) fn set(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let user_id = signed_in(ctx)?.id;
-    let repo = visible_repo(ctx)?.clone();
+    let (user_id, repo) = own_subscription(ctx)?;
+    let repo = repo.clone();
     let body: SubscriptionBody = if ctx.raw_body().is_empty() {
         SubscriptionBody::default()
     } else {
@@ -127,8 +150,8 @@ pub(crate) fn set(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let user = signed_in(ctx)?.id;
-    let repo = visible_repo(ctx)?.id;
+    let (user, repo) = own_subscription(ctx)?;
+    let repo = repo.id;
     let subscription = ctx
         .tx()
         .table::<Subscriptions>()
@@ -142,6 +165,7 @@ pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 pub(crate) fn watched_by_me(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = signed_in(ctx)?.id;
+    app_grant(ctx, &WATCHING_GRANT)?;
     let tx = ctx.tx();
     let actor = ctx.actor();
     let repos = tx.table::<Repos>();
@@ -157,6 +181,7 @@ pub(crate) fn watched_by_me(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn watched_by_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    crate::events::person(ctx.tx(), ctx.param("username")?)?;
+    crate::events::account(ctx.tx(), ctx.param("username")?)?;
+    ctx.page_params()?;
     Reply::json::<[Repository; 0]>(&[])
 }

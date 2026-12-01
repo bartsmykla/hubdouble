@@ -12,7 +12,11 @@ const STAR_INSTALLATION_ID: i64 = 5010;
 const STAR_APP_SECRET: &str = "star-app-webhook-secret";
 const ALICE_STAR_APP_TOKEN: &str = "ghu_alice_with_starring";
 const ALICE_FIXTURE_APP_TOKEN: &str = "ghu_alice_without_starring";
+const PLAIN_APP_ID: i64 = 4011;
+const PLAIN_INSTALLATION_ID: i64 = 5011;
+const ALICE_PLAIN_APP_TOKEN: &str = "ghu_alice_of_an_app_on_every_repository";
 const ALICE_SCOPELESS_TOKEN: &str = "ghp_alice_without_scopes";
+const ALICE_NOTIFICATIONS_TOKEN: &str = "ghp_alice_with_only_notifications";
 const ALICE_PUBLIC_REPO_TOKEN: &str = "ghp_alice_with_only_public_repo";
 const PUBLIC_INSTALLATION_TOKEN: &str = "ghs_fixture_installation";
 const DAY: i64 = 24 * 60 * 60;
@@ -57,6 +61,16 @@ async fn start() -> TestServer {
                    "account": fixture::ORG, "repository_selection": "all",
                    "permissions": {"metadata": "read"}}),
         )
+        .entry(
+            json!({"kind": "app", "id": PLAIN_APP_ID, "slug": "plain-app", "owner": fixture::ORG,
+                   "public_key": fixture::APP_PUBLIC_KEY,
+                   "permissions": {"metadata": "read"}, "events": []}),
+        )
+        .entry(
+            json!({"kind": "installation", "id": PLAIN_INSTALLATION_ID, "app": "plain-app",
+                   "account": fixture::ORG, "repository_selection": "all",
+                   "permissions": {"metadata": "read"}}),
+        )
         .start()
         .await;
     let tokens = [
@@ -72,7 +86,19 @@ async fn start() -> TestServer {
             Some(fixture::APP_ID),
             &[],
         ),
+        token(
+            TokenKind::User,
+            ALICE_PLAIN_APP_TOKEN,
+            Some(PLAIN_APP_ID),
+            &[],
+        ),
         token(TokenKind::Personal, ALICE_SCOPELESS_TOKEN, None, &[]),
+        token(
+            TokenKind::Personal,
+            ALICE_NOTIFICATIONS_TOKEN,
+            None,
+            &["notifications"],
+        ),
         token(
             TokenKind::Personal,
             ALICE_PUBLIC_REPO_TOKEN,
@@ -217,10 +243,17 @@ async fn a_star_shows_in_every_star_read_and_an_unstar_removes_it() {
 
 #[tokio::test]
 async fn a_star_sends_star_created_and_watch_started_and_an_unstar_sends_star_deleted() {
-    // Given an App installed on the org that subscribes to star and watch
+    // Given an App installed on the org that subscribes to star and watch, and a repository
+    // with one open issue, whose own deliveries are read away
     let server = start().await;
     let bob = as_user(&server, fixture::BOB_TOKEN);
     let starred = "user/starred/acme/public";
+    ok(
+        &bob.post("repos/acme/public/issues", &json!({"title": "Track it"}))
+            .await,
+        "issue",
+    );
+    server.deliveries_in_queue_order().await;
 
     // When bob stars the repository twice and unstars it twice
     server.clock.advance(90);
@@ -252,6 +285,7 @@ async fn a_star_sends_star_created_and_watch_started_and_an_unstar_sends_star_de
         let payload = delivery.json();
         assert_eq!(payload["sender"]["login"], "bob");
         assert_eq!(payload["repository"]["full_name"], "acme/public");
+        assert_eq!(payload["repository"]["open_issues_count"], 1);
         assert_eq!(payload["organization"]["login"], "acme");
         assert_eq!(payload["installation"]["id"], STAR_INSTALLATION_ID);
     }
@@ -311,18 +345,37 @@ async fn the_stargazer_and_watcher_lists_are_for_collaborators_only() {
         "repos/acme/public/stargazers",
         "repos/acme/public/subscribers",
     ] {
-        // When an anonymous caller, a user without a role, an org admin and an installation
-        // that covers the repository list it
+        // When an anonymous caller, a user without a role, an org admin, the admin with a token
+        // without scopes and an installation that covers the repository list it
         let anonymous = status(&GoGithub::new(&server), Method::GET, path).await;
         let outsider = status(&as_user(&server, fixture::CAROL_TOKEN), Method::GET, path).await;
         let admin = list(&as_user(&server, fixture::ALICE_TOKEN), path).await;
+        let scopeless = list(&as_user(&server, ALICE_SCOPELESS_TOKEN), path).await;
         let installation = list(&as_user(&server, PUBLIC_INSTALLATION_TOKEN), path).await;
 
-        // Then only the last two get the list, as GitHub limits it since July 2026
+        // Then only the last three get the list, as GitHub limits it since July 2026: live
+        // GitHub answers 401 to an anonymous caller and 404 to a user without a role
         assert_eq!(anonymous, 401, "{path}");
-        assert_eq!(outsider, 403, "{path}");
+        assert_eq!(outsider, 404, "{path}");
         assert_eq!(logins(&admin), ["bob"], "{path}");
+        assert_eq!(logins(&scopeless), ["bob"], "{path}");
         assert_eq!(logins(&installation), ["bob"], "{path}");
+    }
+
+    // And the lists of a private repository answer 404 to a caller who cannot see it
+    for path in [
+        "repos/acme/private/stargazers",
+        "repos/acme/private/subscribers",
+    ] {
+        for client in [
+            GoGithub::new(&server),
+            as_user(&server, fixture::BOB_TOKEN),
+            as_user(&server, PUBLIC_INSTALLATION_TOKEN),
+        ] {
+            assert_eq!(status(&client, Method::GET, path).await, 404, "{path}");
+        }
+        let collaborator = list(&as_user(&server, fixture::CAROL_TOKEN), path).await;
+        assert_eq!(collaborator, NOTHING, "{path}");
     }
 }
 
@@ -361,6 +414,36 @@ async fn starred_repositories_sort_by_star_time_and_hide_what_the_caller_cannot_
     assert_eq!(full_names(&anonymous), ["acme/public"]);
     assert_eq!(full_names(&without_repo_scope), ["acme/public"]);
     assert_eq!(full_names(&carol), ["acme/private", "acme/public"]);
+
+    // And a user token of an App that covers the private repository lists it for a user only
+    // with the starring permission, which GitHub waives for public resources
+    let with = list(
+        &as_user(&server, ALICE_STAR_APP_TOKEN),
+        "users/alice/starred",
+    )
+    .await;
+    let without = list(
+        &as_user(&server, ALICE_PLAIN_APP_TOKEN),
+        "users/alice/starred",
+    )
+    .await;
+    assert_eq!(full_names(&with), ["acme/private", "acme/public"]);
+    assert_eq!(full_names(&without), ["acme/public"]);
+}
+
+#[tokio::test]
+async fn an_organization_login_has_empty_starred_and_watched_lists() {
+    // Given the organization acme, which cannot star or watch
+    let server = start().await;
+    let anonymous = GoGithub::new(&server);
+
+    // When its starred and watched repositories are listed
+    let starred = list(&anonymous, "users/acme/starred").await;
+    let watched = list(&anonymous, "users/acme/subscriptions").await;
+
+    // Then both are empty lists, as live GitHub answers for the organization github
+    assert_eq!(starred, NOTHING);
+    assert_eq!(watched, NOTHING);
 }
 
 #[tokio::test]
@@ -552,12 +635,14 @@ async fn starring_needs_the_starring_permission_or_a_repository_scope() {
     let scopeless = as_user(&server, ALICE_SCOPELESS_TOKEN);
     let starred = "user/starred/acme/public";
 
-    // When the token without the permission reads and writes stars
+    // When the token without the permission reads and writes stars and lists watched
+    // repositories
     for (method, path, accepted) in [
         (Method::GET, "user/starred", "starring=read"),
-        (Method::GET, starred, "starring=read"),
-        (Method::PUT, starred, "starring=write"),
-        (Method::DELETE, starred, "starring=write"),
+        (Method::GET, starred, "metadata=read,starring=read"),
+        (Method::PUT, starred, "metadata=read,starring=write"),
+        (Method::DELETE, starred, "metadata=read,starring=write"),
+        (Method::GET, "user/subscriptions", "watching=read"),
     ] {
         let answer = without.call(method.clone(), path).await;
 
@@ -573,19 +658,83 @@ async fn starring_needs_the_starring_permission_or_a_repository_scope() {
     // When the token with the permission stars the repository
     assert_eq!(status(&with, Method::PUT, starred).await, 204);
 
-    // Then the star is hers, and her token without scopes reads it but cannot remove it
+    // Then the star is hers, and her token without scopes lists it but can neither check nor
+    // remove it, as live GitHub accepts `public_repo` or `repo` there
     assert_eq!(
         full_names(&list(&with, "user/starred").await),
         ["acme/public"]
     );
-    assert_eq!(status(&scopeless, Method::GET, starred).await, 204);
-    let refused = scopeless.call(Method::DELETE, starred).await;
-    assert_eq!(refused.status.as_u16(), 403, "{:?}", refused.body);
     assert_eq!(
-        refused.header("x-accepted-oauth-scopes"),
-        "public_repo, repo"
+        full_names(&list(&scopeless, "user/starred").await),
+        ["acme/public"]
     );
+    for method in [Method::GET, Method::DELETE] {
+        let refused = scopeless.call(method.clone(), starred).await;
+        assert_eq!(refused.status.as_u16(), 403, "{method}: {:?}", refused.body);
+        assert_eq!(
+            refused.header("x-accepted-oauth-scopes"),
+            "public_repo, repo",
+            "{method}"
+        );
+    }
     assert_eq!(status(&with, Method::GET, starred).await, 204);
+
+    // And a repository that the token cannot see answers 404 before the permission is read
+    for method in [Method::GET, Method::PUT, Method::DELETE] {
+        let hidden = without
+            .call(method.clone(), "user/starred/acme/private")
+            .await;
+        assert_eq!(hidden.status.as_u16(), 404, "{method}");
+    }
+}
+
+#[tokio::test]
+async fn a_subscription_needs_the_notifications_or_the_repo_scope() {
+    // Given alice's personal tokens without scopes and with only the notifications scope
+    let server = start().await;
+    let scopeless = as_user(&server, ALICE_SCOPELESS_TOKEN);
+    let notifications = as_user(&server, ALICE_NOTIFICATIONS_TOKEN);
+    let path = "repos/acme/public/subscription";
+    let body = json!({"subscribed": true});
+
+    // When the token without scopes reads, sets and deletes a subscription
+    let refused = [
+        scopeless.call(Method::GET, path).await,
+        scopeless.call_json(Method::PUT, path, &body).await,
+        scopeless.call(Method::DELETE, path).await,
+    ];
+
+    // Then GitHub answers 403 and names the scopes that live GitHub accepts
+    for answer in refused {
+        assert_eq!(answer.status.as_u16(), 403, "{:?}", answer.body);
+        assert_eq!(
+            answer.header("x-accepted-oauth-scopes"),
+            "notifications, repo"
+        );
+    }
+
+    // And the token with the notifications scope does all three
+    let set = notifications.call_json(Method::PUT, path, &body).await;
+    assert_eq!(set.status.as_u16(), 200, "{:?}", set.body);
+    assert_eq!(status(&notifications, Method::GET, path).await, 200);
+    assert_eq!(status(&notifications, Method::DELETE, path).await, 204);
+}
+
+#[tokio::test]
+async fn a_subscription_value_that_is_not_a_boolean_is_refused() {
+    // Given bob, who has no subscription to the public repository
+    let server = start().await;
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    let path = "repos/acme/public/subscription";
+
+    // When he sets one with a string where the description has a boolean
+    let answer = bob
+        .call_json(Method::PUT, path, &json!({"subscribed": "false"}))
+        .await;
+
+    // Then the request is refused and nothing is stored
+    assert_eq!(answer.status.as_u16(), 422, "{:?}", answer.body);
+    assert_eq!(status(&bob, Method::GET, path).await, 404);
 }
 
 #[tokio::test]
@@ -597,6 +746,7 @@ async fn a_page_past_the_integer_range_is_refused() {
     for path in [
         "repos/acme/public/stargazers",
         "repos/acme/public/stargazers/history",
+        "users/bob/subscriptions",
     ] {
         // When a page past i64::MAX results is asked for
         let answer = alice

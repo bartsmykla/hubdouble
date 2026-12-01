@@ -28,11 +28,18 @@ pub(crate) fn visible_repo<'c>(ctx: &'c Ctx<'_>) -> Result<&'c Arc<Repo>, ApiErr
     Ok(repo)
 }
 
-pub(crate) fn app_grant(
-    ctx: &Ctx<'_>,
-    permission: &'static str,
-    access: Access,
-) -> Result<(), ApiError> {
+pub(crate) struct AppGrant {
+    pub(crate) permission: &'static str,
+    pub(crate) access: Access,
+    pub(crate) accepted: &'static str,
+}
+
+pub(crate) fn app_grant(ctx: &Ctx<'_>, grant: &AppGrant) -> Result<(), ApiError> {
+    let AppGrant {
+        permission,
+        access,
+        accepted,
+    } = *grant;
     let Actor::User { token, .. } = ctx.actor() else {
         return Ok(());
     };
@@ -48,43 +55,47 @@ pub(crate) fn app_grant(
         Ok(())
     } else {
         Err(
-            ApiError::forbidden("Resource not accessible by integration").with_header(
-                "X-Accepted-GitHub-Permissions",
-                format!("{permission}={}", access.as_str()),
-            ),
+            ApiError::forbidden("Resource not accessible by integration")
+                .with_header("X-Accepted-GitHub-Permissions", accepted),
         )
     }
 }
 
-pub(crate) fn public_repo_scope(ctx: &Ctx<'_>) -> Result<(), ApiError> {
-    const WANTED: [&str; 2] = ["public_repo", "repo"];
+pub(crate) const STAR_SCOPES: [&str; 2] = ["public_repo", "repo"];
+pub(crate) const WATCH_SCOPES: [&str; 2] = ["notifications", "repo"];
+
+pub(crate) fn classic_scope(ctx: &Ctx<'_>, accepted: &[&str]) -> Result<(), ApiError> {
     match ctx.actor() {
         Actor::User { token, .. }
             if token.kind == TokenKind::Personal
-                && !token.scopes.iter().any(|s| WANTED.contains(&s.as_str())) =>
+                && !token.scopes.iter().any(|s| accepted.contains(&s.as_str())) =>
         {
             Err(
                 ApiError::forbidden("Resource not accessible by personal access token")
-                    .with_header("X-Accepted-OAuth-Scopes", WANTED.join(", ")),
+                    .with_header("X-Accepted-OAuth-Scopes", accepted.join(", ")),
             )
         }
         _ => Ok(()),
     }
 }
 
-pub(crate) fn collaborators_only(
-    ctx: &Ctx<'_>,
-    repo: &Repo,
+pub(crate) fn collaborators_only<'c>(
+    ctx: &'c Ctx<'_>,
     docs: &'static str,
-) -> Result<(), ApiError> {
-    match ctx.actor() {
+) -> Result<&'c Arc<Repo>, ApiError> {
+    let repo = ctx.repo()?;
+    let tx = ctx.tx();
+    let actor = ctx.actor();
+    let hidden = || ApiError::not_found().with_docs(docs);
+    if !can_see(tx, actor, repo) {
+        return Err(hidden());
+    }
+    require_sso(tx, actor, repo)?;
+    match actor {
         Actor::Anonymous => Err(ApiError::new(401, "Requires authentication").with_docs(docs)),
-        Actor::User { user, .. } if repo_role(ctx.tx(), user.id, repo).is_some() => Ok(()),
-        actor if installation_covers(actor, repo) => Ok(()),
-        _ => Err(
-            ApiError::forbidden("Must be an admin or a collaborator of the repository.")
-                .with_docs(docs),
-        ),
+        Actor::User { user, .. } if repo_role(tx, user.id, repo).is_some() => Ok(repo),
+        actor if installation_covers(actor, repo) => Ok(repo),
+        _ => Err(hidden()),
     }
 }
 
@@ -96,17 +107,13 @@ pub(crate) fn stargazers(tx: &Tx, repo_id: i64) -> i64 {
     count(tx.table::<Stars>().count_in_repo(repo_id))
 }
 
-pub(crate) fn starred_repository(urls: &Urls, r: &Repo, owner: &Account, stars: i64) -> Repository {
+pub(crate) fn repository(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo) -> Repository {
+    let owner = tx.table::<Accounts>().author(r.owner_id);
     let mut out = Repository::new(urls, r, owner);
+    let stars = stargazers(tx, r.id);
     out.stargazers_count = stars;
     out.watchers_count = stars;
     out.watchers = stars;
-    out
-}
-
-pub(crate) fn repository(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo) -> Repository {
-    let owner = tx.table::<Accounts>().author(r.owner_id);
-    let mut out = starred_repository(urls, r, owner, stargazers(tx, r.id));
     let forks = count(
         tx.table::<Repos>()
             .iter()
