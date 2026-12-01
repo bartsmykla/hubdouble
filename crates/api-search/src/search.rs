@@ -300,10 +300,9 @@ fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> bool {
         scope: q.scope,
         issue: i,
         phrases: &env.phrases,
-        fields: Vec::new(),
         unread: None,
         commits: None,
-        known: Vec::new(),
+        found: Vec::new(),
     };
     q.terms.iter().all(|t| text.has(t))
         && !q.excluded.iter().any(|t| text.has(t))
@@ -793,37 +792,22 @@ struct Text<'a> {
     scope: QueryScope,
     issue: &'a Issue,
     phrases: &'a HashMap<String, (usize, Phrase)>,
-    fields: Vec<Vec<(String, String)>>,
     unread: Option<std::vec::IntoIter<(&'a str, bool)>>,
     commits: Option<Vec<String>>,
-    known: Vec<Option<bool>>,
+    found: Vec<bool>,
 }
 
 impl Text<'_> {
     fn has(&mut self, term: &str) -> bool {
-        let phrases = self.phrases;
-        let Some((id, phrase)) = phrases.get(term) else {
-            return self.find(term, &Phrase::new(term));
+        let (tx, i, scope, phrases) = (self.tx, self.issue, self.scope, self.phrases);
+        let Some(&(id, _)) = phrases.get(term) else {
+            return false;
         };
-        if let Some(&Some(found)) = self.known.get(*id) {
-            return found;
-        }
-        let found = self.find(term, phrase);
-        if self.known.len() <= *id {
-            self.known.resize(phrases.len(), None);
-        }
-        self.known[*id] = Some(found);
-        found
-    }
-
-    fn find(&mut self, term: &str, phrase: &Phrase) -> bool {
-        let (tx, i, scope) = (self.tx, self.issue, self.scope);
-        if self
-            .fields
-            .iter()
-            .any(|field| contains_phrase(field, phrase))
-        {
+        if self.found.get(id) == Some(&true) || self.in_commits(term) {
             return true;
+        }
+        if self.found.is_empty() {
+            self.found = vec![false; phrases.len()];
         }
         let unread = self
             .unread
@@ -834,13 +818,20 @@ impl Text<'_> {
             } else {
                 analyzed(text)
             };
-            let found = contains_phrase(&field, phrase);
-            self.fields.push(field);
-            if found {
+            for (other, phrase) in phrases.values() {
+                if !self.found[*other] && contains_phrase(&field, phrase) {
+                    self.found[*other] = true;
+                }
+            }
+            if self.found[id] {
                 return true;
             }
         }
-        let git = self.git;
+        false
+    }
+
+    fn in_commits(&mut self, term: &str) -> bool {
+        let (git, tx, i) = (self.git, self.tx, self.issue);
         is_sha(term)
             && self
                 .commits
