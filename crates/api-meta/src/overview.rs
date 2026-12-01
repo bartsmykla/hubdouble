@@ -92,6 +92,13 @@ fn check_domains(value: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn known(name: &str) -> bool {
+    matches!(
+        name,
+        "verifiable_password_authentication" | "ssh_key_fingerprints" | "domains"
+    ) || LISTS.contains(&name)
+}
+
 fn check(name: &str, value: &Value) -> Result<(), ApiError> {
     match name {
         "verifiable_password_authentication" if value.is_boolean() => Ok(()),
@@ -120,6 +127,8 @@ fn seed(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
     for (name, value) in &fields {
         if !value.is_null() {
             check(name, value)?;
+        } else if !known(name) {
+            return Err(unknown(name));
         }
     }
     let mut table = ctx.tx.table_mut::<Overviews>();

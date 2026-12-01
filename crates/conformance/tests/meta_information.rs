@@ -1,4 +1,4 @@
-use http::{Method, StatusCode};
+use http::{HeaderMap, Method, StatusCode};
 use hubdouble_testkit::{Answer, GoGithub, TestServer};
 use serde_json::{Value, json};
 
@@ -70,4 +70,136 @@ async fn the_meta_information_has_the_signing_key_and_the_seeded_and_admin_set_f
     assert_eq!(after_refusals, changed);
     assert_eq!(reset.status, StatusCode::NO_CONTENT);
     assert_eq!(restored, seeded);
+}
+
+#[tokio::test]
+async fn the_unset_meta_information_has_the_keys_of_a_live_read_and_answers_a_conditional_read() {
+    // Given a server without a `meta` entry, and an anonymous client
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .start()
+        .await;
+    let client = GoGithub::new(&server);
+
+    // When it reads the meta information, and again with the tag of the first answer
+    let first = client.get("meta").await;
+    let mut body = ok(&first, "meta");
+    let mut tagged = HeaderMap::new();
+    tagged.insert("if-none-match", first.headers["etag"].clone());
+    let again = client.call_headers(Method::GET, "meta", tagged).await;
+
+    // Then the body has the keys that live GitHub answered on 2026-12-01, empty but for the
+    // signing key, without the keys that were absent there, and the second read is not modified
+    let keys = body["commit_signing_keys"].take();
+    assert_eq!(keys.as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        body,
+        json!({
+            "verifiable_password_authentication": false,
+            "ssh_key_fingerprints": {},
+            "ssh_keys": [],
+            "hooks": [],
+            "web": [],
+            "api": [],
+            "git": [],
+            "github_enterprise_importer": [],
+            "packages": [],
+            "pages": [],
+            "importer": [],
+            "actions": [],
+            "actions_macos": [],
+            "codespaces": [],
+            "copilot": [],
+            "commit_signing_keys": null,
+            "domains": {
+                "website": [],
+                "codespaces": [],
+                "copilot": [],
+                "packages": [],
+                "actions": [],
+                "actions_inbound": {"full_domains": [], "wildcard_domains": []},
+                "artifact_attestations": {"trust_domain": "", "services": []},
+            },
+        })
+    );
+    assert_eq!(again.status, StatusCode::NOT_MODIFIED);
+    assert!(again.body.is_empty());
+}
+
+#[tokio::test]
+async fn the_meta_kind_takes_every_described_field_and_refuses_what_the_description_lacks() {
+    // Given a server and the admin API
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .start()
+        .await;
+    let client = GoGithub::new(&server);
+    let described = json!({
+        "verifiable_password_authentication": true,
+        "ssh_key_fingerprints": {
+            "SHA256_RSA": "a",
+            "SHA256_DSA": "b",
+            "SHA256_ECDSA": "c",
+            "SHA256_ED25519": "d",
+        },
+        "ssh_keys": ["ssh-ed25519 AAAA"],
+        "hooks": ["192.0.2.1/32"],
+        "github_enterprise_importer": ["192.0.2.2/32"],
+        "web": ["192.0.2.3/32"],
+        "shared_ingress": ["192.0.2.4/32"],
+        "api": ["192.0.2.5/32"],
+        "git": ["192.0.2.6/32"],
+        "packages": ["192.0.2.7/32"],
+        "pages": ["192.0.2.8/32"],
+        "importer": ["192.0.2.9/32"],
+        "actions": ["192.0.2.10/32"],
+        "actions_macos": ["192.0.2.11/32"],
+        "codespaces": ["192.0.2.12/32"],
+        "dependabot": ["192.0.2.13/32"],
+        "copilot": ["192.0.2.14/32"],
+        "commit_signing_keys": ["key"],
+        "domains": {
+            "website": ["a.test"],
+            "codespaces": ["b.test"],
+            "copilot": ["c.test"],
+            "packages": ["d.test"],
+            "storage": ["e.test"],
+            "actions": ["f.test"],
+            "actions_inbound": {"full_domains": ["g.test"], "wildcard_domains": ["*.h.test"]},
+            "artifact_attestations": {"trust_domain": "i", "services": ["j.test"]},
+        },
+    });
+
+    // When it sets every field of the described schema, and then sends each kind of bad change
+    let set = server.admin(Method::POST, "meta", Some(&described)).await;
+    let whole = ok(&client.get("meta").await, "every field");
+    let mut refused = Vec::new();
+    for bad in [
+        json!({"hook": null}),
+        json!({"hooks": [1]}),
+        json!({"verifiable_password_authentication": "yes"}),
+        json!({"ssh_key_fingerprints": {"SHA256_RSA": 1}}),
+        json!({"ssh_key_fingerprints": {"MD5_RSA": "a"}}),
+        json!({"ssh_key_fingerprints": []}),
+        json!({"domains": {"websites": []}}),
+        json!({"domains": {"website": "a.test"}}),
+        json!({"domains": {"actions_inbound": {"domains": []}}}),
+        json!({"domains": {"actions_inbound": {"full_domains": [1]}}}),
+        json!({"domains": {"artifact_attestations": {"trust_domain": 1}}}),
+        json!({"domains": {"artifact_attestations": {"service": []}}}),
+    ] {
+        let answer = server.admin(Method::POST, "meta", Some(&bad)).await;
+        refused.push((bad, answer.status));
+    }
+    let after = ok(&client.get("meta").await, "after the refusals");
+
+    // Then the read answers exactly what was set, and each bad change is refused and changes nothing
+    assert_eq!(set.status, StatusCode::CREATED);
+    assert_eq!(whole, described);
+    for (bad, status) in refused {
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    }
+    assert_eq!(after, described);
 }
