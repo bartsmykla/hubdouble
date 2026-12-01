@@ -153,6 +153,8 @@ fn license_file_names_rank_as_github_prefers_them() {
     assert!(scores.is_sorted_by(|a, b| a > b), "{scores:?}");
     assert_eq!(file_score("UNLICENSE"), file_score("LICENSE"));
     assert_eq!(file_score("LICENSE_1_0.txt"), file_score("LICENSE-MIT"));
+    assert_eq!(file_score("my_project_license"), file_score("MIT-LICENSE"));
+    assert_eq!(file_score("my.project-license"), 0);
     for other in [
         "README.md",
         "LICENSES",

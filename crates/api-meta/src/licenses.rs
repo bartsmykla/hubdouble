@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use file::for_repo;
 
+pub(crate) fn key_of(text: &str) -> Option<&'static str> {
+    detect::license_of(text).map(|license| license.key.as_str())
+}
+
 const DOCS: &str = "https://docs.github.com/rest/licenses/licenses#get-a-license";
 const NOT_FEATURED: [&str; 7] = ["false", "FALSE", "0", "f", "F", "off", "OFF"];
 

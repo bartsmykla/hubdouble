@@ -159,13 +159,15 @@ fn stem_score(stem: &str) -> Option<(u32, bool)> {
             _ => {}
         }
     }
-    let (before, named) = stem.split_once(['-', '_'])?;
-    if before.is_empty() || !before.chars().all(char::is_alphanumeric) {
-        return None;
-    }
-    if after(named, &LICENSE).is_some() {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let words = stem.find(|c: char| !word(c)).unwrap_or(stem.len());
+    let named = |kinds: &[&str]| {
+        stem.match_indices(['-', '_'])
+            .any(|(at, _)| at > 0 && at <= words && after(&stem[at + 1..], kinds).is_some())
+    };
+    if named(&LICENSE) {
         Some((60, false))
-    } else if after(named, &COPYING).is_some() {
+    } else if named(&COPYING) {
         Some((55, false))
     } else {
         None

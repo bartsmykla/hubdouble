@@ -28,6 +28,10 @@ hubdouble-gql.workspace = true
 hubdouble-render.workspace = true
 
 [[bench]]
+name = "licenses"
+harness = false
+
+[[bench]]
 name = "markdown"
 harness = false
 

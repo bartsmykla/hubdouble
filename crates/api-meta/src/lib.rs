@@ -22,6 +22,13 @@ const READ_METADATA: Requirement = Requirement {
     scopes: &[],
 };
 
+/// The key of the license that GitHub knows whose text `text` is, as the license of a repository
+/// names it, or none for any other text.
+#[must_use]
+pub fn license_key(text: &str) -> Option<&'static str> {
+    licenses::key_of(text)
+}
+
 /// Registers what this crate owns: the meta, rate limit, emoji, gitignore, license, markdown and
 /// code of conduct operations.
 pub fn register(r: &mut Registrar<'_>) {
