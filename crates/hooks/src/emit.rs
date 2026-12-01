@@ -64,6 +64,7 @@ fn needs(event: &str, action: Option<&str>) -> Option<Need> {
         "check_run" => Need::Permission("checks", level(&["rerequested", "requested_action"])),
         "check_suite" => Need::Permission("checks", level(&["requested", "rerequested"])),
         "status" => Need::Permission("statuses", Access::Read),
+        "deployment" | "deployment_status" => Need::Permission("deployments", Access::Read),
         "workflow_run" | "workflow_job" => Need::Permission("actions", Access::Read),
         "organization" | "membership" | "member" | "team" => {
             Need::Permission("members", Access::Read)
