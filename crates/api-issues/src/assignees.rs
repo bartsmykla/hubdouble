@@ -31,7 +31,7 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let mut rows: Vec<&Arc<Account>> = tx
         .table::<Accounts>()
         .iter()
-        .filter(|a| a.kind == AccountKind::User && repo_role(tx, a.id, &repo).is_some())
+        .filter(|a| a.kind != AccountKind::Organization && repo_role(tx, a.id, &repo).is_some())
         .collect();
     rows.sort_by_cached_key(|a| a.login.to_lowercase());
     let urls = ctx.urls();

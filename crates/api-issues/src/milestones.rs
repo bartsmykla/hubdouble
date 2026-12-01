@@ -360,18 +360,16 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let by_completeness = q.get("sort") == Some("completeness");
     let descending = q.get("direction").is_some_and(|d| d != "asc");
     let tx = ctx.tx();
-    let mut rows: Vec<(u64, &Arc<Milestone>)> = tx
+    let mut rows: Vec<(Option<i64>, &Arc<Milestone>)> = tx
         .table::<Milestones>()
         .in_repo(repo.id)
         .filter(|m| open.is_none_or(|o| m.open == o))
         .map(|m| {
             let key = if by_completeness {
                 let (open, closed) = counts(tx, m.id);
-                completeness(open, closed)
+                i64::try_from(completeness(open, closed)).ok()
             } else {
-                m.due_on.map_or(0, |t| {
-                    u64::try_from(t.unix()).unwrap_or(0).saturating_add(1)
-                })
+                m.due_on.map(Timestamp::unix)
             };
             (key, m)
         })
