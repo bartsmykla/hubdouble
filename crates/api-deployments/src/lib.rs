@@ -2,6 +2,7 @@ use hubdouble_admin::Registrar;
 use hubdouble_model::{Grant, Requirement, Scope};
 
 mod deployments;
+mod environments;
 mod rows;
 mod statuses;
 mod view;
@@ -18,6 +19,8 @@ const fn repo(grants: &'static [Grant], scopes: &'static [&'static str]) -> Requ
 const DEPLOYMENTS_READ: Requirement = repo(&[Grant::read("deployments")], &[]);
 const DEPLOYMENTS_WRITE: Requirement =
     repo(&[Grant::write("deployments")], &["repo", "repo_deployment"]);
+const ENVIRONMENTS_READ: Requirement = repo(&[Grant::read("actions")], &[]);
+const ENVIRONMENTS_WRITE: Requirement = repo(&[Grant::write("administration")], &["repo"]);
 
 /// Registers what this crate owns: deployments, their statuses, environments, branch policies
 /// and protection rules.
@@ -58,5 +61,25 @@ pub fn register(r: &mut Registrar<'_>) {
         "repos/get-deployment-status",
         DEPLOYMENTS_READ,
         statuses::get,
+    );
+    rest.handle(
+        "repos/get-all-environments",
+        ENVIRONMENTS_READ,
+        environments::list,
+    );
+    rest.handle(
+        "repos/get-environment",
+        ENVIRONMENTS_READ,
+        environments::get,
+    );
+    rest.handle(
+        "repos/create-or-update-environment",
+        ENVIRONMENTS_WRITE,
+        environments::put,
+    );
+    rest.handle(
+        "repos/delete-an-environment",
+        ENVIRONMENTS_WRITE,
+        environments::delete,
     );
 }
