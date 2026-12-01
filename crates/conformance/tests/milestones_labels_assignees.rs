@@ -608,6 +608,37 @@ async fn the_labels_of_an_issue_are_listed_replaced_and_removed() {
 }
 
 #[tokio::test]
+async fn a_triager_applies_the_labels_of_the_repository_and_creates_none() {
+    // Given acme/team with one label and an issue, and carol, who triages there
+    let server = start().await;
+    let alice = as_alice(&server);
+    let carol = client(&server, CAROL_TOKEN);
+    made(&alice, &format!("{TEAM}/labels"), &json!({"name": "known"})).await;
+    made(&alice, &format!("{TEAM}/issues"), &json!({"title": "a"})).await;
+    let labels = format!("{TEAM}/issues/1/labels");
+
+    // When the triager sets and adds a label that exists and labels that do not
+    let set = put(&carol, &labels, &json!({"labels": ["known", "new"]})).await;
+    let added = carol.post(&labels, &json!({"labels": ["other"]})).await;
+    let by_writer = alice.post(&labels, &json!({"labels": ["other"]})).await;
+    let of_repository = read(&alice, &format!("{TEAM}/labels")).await;
+
+    // Then the issue gets the label that exists, and only the writer creates one
+    assert_eq!(set.status, StatusCode::OK);
+    assert_eq!(column(&set.json(), "name"), [json!("known")]);
+    assert_eq!(added.status, StatusCode::OK);
+    assert_eq!(column(&added.json(), "name"), [json!("known")]);
+    assert_eq!(
+        column(&by_writer.json(), "name"),
+        [json!("known"), json!("other")]
+    );
+    assert_eq!(
+        column(&of_repository, "name"),
+        [json!("known"), json!("other")]
+    );
+}
+
+#[tokio::test]
 async fn assignees_are_listed_checked_added_and_removed() {
     // Given acme/team, where bob reads and carol triages, and acme/public, where neither has
     // a role, each with an issue by bob
@@ -893,6 +924,8 @@ async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outs
     let outsider = carol.get("orgs/acme/issues").await;
     let no_org = alice.get("orgs/nobody/issues").await;
     let without_sso = alice.get(&format!("orgs/{SSO_ORG}/issues")).await;
+    let too_deep = alice.get("issues?per_page=100&page=301").await;
+    let deepest = alice.get("issues?per_page=100&page=300").await;
     let partial = alice.get("issues?filter=all").await;
     let whole = carol.get("issues?filter=all").await;
     let installation = client(&server, EVENTS_APP_TOKEN).get("issues").await;
@@ -914,6 +947,8 @@ async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outs
     assert_eq!(no_org.status, StatusCode::NOT_FOUND);
     assert_eq!(without_sso.status, StatusCode::FORBIDDEN);
     assert!(without_sso.header("x-github-sso").starts_with("required"));
+    assert_eq!(too_deep.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(deepest.status, StatusCode::OK);
     assert_eq!(partial.status, StatusCode::OK);
     assert_eq!(
         partial.header("x-github-sso"),

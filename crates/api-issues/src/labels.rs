@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::shared::{
-    DEFAULT_LABEL_COLOR, changed_from, created, emit, full_name, invalid, label_view, payload_urls,
-    to_value, who,
+    DEFAULT_LABEL_COLOR, Who, changed_from, created, emit, full_name, invalid, label_view,
+    payload_urls, to_value, who,
 };
 
 const MAX_DESCRIPTION: usize = 100;
@@ -103,6 +103,29 @@ pub(crate) fn ensure(
         };
         if !out.iter().any(|l| l.id == label.id) {
             out.push(label);
+        }
+    }
+    Ok(out)
+}
+
+/// The labels that `who` may put on an issue by `names`: a writer creates the missing ones, as
+/// [`ensure`] does, and a caller below the write role gets only those that exist.
+pub(crate) fn applied(
+    tx: &mut TxMut<'_>,
+    repo: &Repo,
+    who: &Who,
+    names: &[String],
+) -> Result<Vec<Arc<Label>>, ApiError> {
+    if who.can(RepoRole::Write) {
+        return ensure(tx, repo, who.account.id, names);
+    }
+    let mut out: Vec<Arc<Label>> = Vec::with_capacity(names.len());
+    for name in names {
+        check(Some(name), None, None)?;
+        if let Some(label) = tx.table::<Labels>().by_name(repo.id, name)
+            && !out.iter().any(|l| l.id == label.id)
+        {
+            out.push(label.clone());
         }
     }
     Ok(out)

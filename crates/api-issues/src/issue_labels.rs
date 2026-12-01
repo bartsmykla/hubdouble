@@ -59,7 +59,7 @@ fn replace(ctx: &mut Ctx<'_>, wanted: &Wanted<'_>) -> Result<Arc<Issue>, ApiErro
     let (tx, git) = ctx.tx_mut_and_git()?;
     let old = issue_by_number(tx, &repo, number)?;
     let kept: Vec<i64> = match wanted {
-        Wanted::Exactly(names) => crate::labels::ensure(tx, &repo, who.account.id, names)?
+        Wanted::Exactly(names) => crate::labels::applied(tx, &repo, &who, names)?
             .iter()
             .map(|l| l.id)
             .collect(),

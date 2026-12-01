@@ -12,6 +12,7 @@ use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, IssueComments, Issues, Labels, Memberships, Repos, Tx};
 use serde::Serialize;
 
+use crate::comments::REPOSITORY_COMMENTS;
 use crate::issues::DEFAULT_TYPES;
 use crate::shared::{ISSUES_READ, full_name, invalid_value, issue_view};
 
@@ -241,7 +242,7 @@ fn listed(
     }
     let urls = ctx.urls();
     let mut counted = Vec::new();
-    let reply = ctx.page(&rows, |(_, repo, issue)| Listed {
+    let reply = ctx.page_within(&REPOSITORY_COMMENTS, &rows, |(_, repo, issue)| Listed {
         issue: issue_view(tx, urls, repo, &full_name(tx, repo), issue),
         repository: repository(tx, urls, user, repo, &mut counted),
     })?;

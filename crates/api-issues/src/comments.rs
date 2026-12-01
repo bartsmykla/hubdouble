@@ -124,7 +124,7 @@ pub(crate) fn list_for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     })
 }
 
-const REPOSITORY_COMMENTS: PageLimit = PageLimit {
+pub(crate) const REPOSITORY_COMMENTS: PageLimit = PageLimit {
     results: 30_000,
     lookahead: 0,
     message: "In order to keep the API fast for everyone, pagination is limited for this resource.",

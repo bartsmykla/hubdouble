@@ -836,7 +836,7 @@ pub(crate) fn add_labels(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;
     let old = issue_by_number(tx, &repo, number)?;
-    let labels = crate::labels::ensure(tx, &repo, who.account.id, &names)?;
+    let labels = crate::labels::applied(tx, &repo, &who, &names)?;
     let added: Vec<i64> = labels
         .iter()
         .map(|l| l.id)
