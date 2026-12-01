@@ -82,6 +82,9 @@ impl Entity for MilestoneNumber {
     fn id(&self) -> i64 {
         self.repo_id
     }
+    fn keep_on_reset(&self) -> bool {
+        true
+    }
 }
 
 pub type MilestoneNumbers = Rows<MilestoneNumber>;

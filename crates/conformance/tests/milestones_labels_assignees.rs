@@ -654,6 +654,25 @@ async fn a_milestone_answers_304_until_it_or_one_of_its_issues_changes() {
 }
 
 #[tokio::test]
+async fn a_reset_drops_the_milestones_and_keeps_their_numbers_counting() {
+    // Given a milestone made after the seed
+    let server = start().await;
+    let alice = as_alice(&server);
+    let path = format!("{REPO}/milestones");
+    made(&alice, &path, &json!({"title": "v1"})).await;
+
+    // When the state is reset and a milestone is made again
+    let reset = server.admin(Method::POST, "reset", None).await;
+    let after = read(&alice, &format!("{path}?state=all")).await;
+    let next = made(&alice, &path, &json!({"title": "v1"})).await;
+
+    // Then the old milestone is gone and its number is not given out again
+    assert!(reset.status.is_success(), "{}", reset.status);
+    assert_eq!(after, json!([]));
+    assert_eq!(next["number"], json!(2));
+}
+
+#[tokio::test]
 async fn a_triager_applies_the_labels_of_the_repository_and_creates_none() {
     // Given acme/team with one label and an issue, and carol, who triages there
     let server = start().await;
