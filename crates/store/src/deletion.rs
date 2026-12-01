@@ -142,7 +142,8 @@ fn delete_with(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result
 
 fn delete_nested(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result<(), ApiError> {
     if let Deleted::Team(team) = deleted {
-        let children = descendants(tx, team.id, |tx, id| {
+        let rows = tx.table::<Teams>().len();
+        let children = descendants(tx, (team.id, rows), |tx, id| {
             tx.table::<Teams>().child_teams(id).map(|t| t.id).collect()
         });
         for id in children {
@@ -154,7 +155,8 @@ fn delete_nested(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Resu
     if let Deleted::Repo(repo) = deleted
         && repo.is_private()
     {
-        let forks = descendants(tx, repo.id, |tx, id| {
+        let rows = tx.table::<Repos>().len();
+        let forks = descendants(tx, (repo.id, rows), |tx, id| {
             tx.table::<Repos>()
                 .forks(id)
                 .filter(|r| r.is_private())
@@ -172,15 +174,16 @@ fn delete_nested(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Resu
 
 fn descendants(
     tx: &TxMut<'_>,
-    root: i64,
+    (root, rows): (i64, usize),
     children: impl Fn(&TxMut<'_>, i64) -> Vec<i64>,
 ) -> Vec<i64> {
     let mut stack = vec![root];
-    let mut seen = HashSet::from([root]);
     let mut order = Vec::new();
-    while let Some(id) = stack.pop() {
+    while let Some(id) = stack.pop()
+        && order.len() <= rows
+    {
         order.push(id);
-        stack.extend(children(tx, id).into_iter().filter(|&c| seen.insert(c)));
+        stack.extend(children(tx, id));
     }
     order.reverse();
     order.pop();
