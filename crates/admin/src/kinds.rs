@@ -776,9 +776,15 @@ pub(crate) fn installation_kind(
                 "permission {name} is not a permission of an installation"
             )));
         }
+        let other = match name.as_str() {
+            "emails" => "email_addresses",
+            "email_addresses" => "emails",
+            same => same,
+        };
         if app
             .permissions
             .get(name)
+            .max(app.permissions.get(other))
             .is_none_or(|granted| granted < access)
         {
             return Err(ApiError::unprocessable(format!(

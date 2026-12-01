@@ -24,6 +24,13 @@ pub(crate) fn created(
     if let Some(fields) = rendered.as_object_mut() {
         fields.remove("client_id");
     }
+    if let Some(permissions) = rendered
+        .get_mut("permissions")
+        .and_then(serde_json::Value::as_object_mut)
+        && let Some(level) = permissions.remove("email_addresses")
+    {
+        permissions.entry("emails").or_insert(level);
+    }
     let repositories = tx
         .table::<Repos>()
         .children(account.id)
