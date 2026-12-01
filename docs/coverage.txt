@@ -187,31 +187,17 @@ missing:
     oidc/list-oidc-custom-property-inclusions-for-org
     oidc/update-oidc-custom-sub-template-for-org
   activity:
-    activity/check-repo-is-starred-by-authenticated-user
-    activity/delete-repo-subscription
     activity/delete-thread-subscription
     activity/get-feeds
-    activity/get-repo-subscription
-    activity/get-stargazer-count-for-repo
-    activity/get-stargazer-history-for-repo
     activity/get-thread
     activity/get-thread-subscription-for-authenticated-user
     activity/list-notifications-for-authenticated-user
     activity/list-repo-notifications-for-authenticated-user
-    activity/list-repos-starred-by-authenticated-user
-    activity/list-repos-starred-by-user
-    activity/list-repos-watched-by-user
-    activity/list-stargazers-for-repo
-    activity/list-watched-repos-for-authenticated-user
-    activity/list-watchers-for-repo
     activity/mark-notifications-as-read
     activity/mark-repo-notifications-as-read
     activity/mark-thread-as-done
     activity/mark-thread-as-read
-    activity/set-repo-subscription
     activity/set-thread-subscription
-    activity/star-repo-for-authenticated-user
-    activity/unstar-repo-for-authenticated-user
   agent-automations:
     agent-automations/create-repo-automation
     agent-automations/create-repo-automation-task
