@@ -176,6 +176,7 @@ fn reply<'e, S>(
     ctx: &Ctx<'_>,
     per_page: usize,
     newest_first: impl IntoIterator<Item = S>,
+    keep: impl Fn(&ActivityEvent) -> bool,
 ) -> Result<Reply, ApiError>
 where
     S: Iterator<Item = &'e Arc<ActivityEvent>>,
@@ -183,12 +184,13 @@ where
     let oldest = ctx.now().plus_seconds(-ActivityEvent::RETENTION_SECONDS);
     let tx = ctx.tx();
     let accounts = tx.table::<Accounts>();
+    let keep = &keep;
     let mut streams: Vec<_> = newest_first
         .into_iter()
         .map(|events| {
             events
                 .take_while(move |e| e.newest_so_far >= oldest)
-                .filter(move |e| e.created_at >= oldest)
+                .filter(move |e| e.created_at >= oldest && keep(e))
                 .peekable()
         })
         .collect();
@@ -255,13 +257,8 @@ fn shown(ctx: &Ctx<'_>, e: &ActivityEvent, own: bool) -> bool {
 }
 
 pub(crate) fn public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let events = ctx
-        .tx()
-        .table::<ActivityEvents>()
-        .iter()
-        .rev()
-        .filter(|e| shown(ctx, e, false));
-    reply(ctx, PUBLIC_PER_PAGE, [events])
+    let events = ctx.tx().table::<ActivityEvents>().iter().rev();
+    reply(ctx, PUBLIC_PER_PAGE, [events], |e| shown(ctx, e, false))
 }
 
 pub(crate) fn network(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -273,45 +270,32 @@ pub(crate) fn network(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repos = tx.table::<Repos>();
     let members = repos.network_below(repos.root(repo.id));
     let rows = tx.table::<ActivityEvents>();
-    let events = members
-        .iter()
-        .map(|id| rows.in_repo(*id).rev().filter(|e| shown(ctx, e, false)));
-    reply(ctx, PER_PAGE, events)
+    let events = members.iter().map(|id| rows.in_repo(*id).rev());
+    reply(ctx, PER_PAGE, events, |e| shown(ctx, e, false))
 }
 
 pub(crate) fn org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let org = organization(tx, ctx.param("org")?)?.id;
-    let events = tx
-        .table::<ActivityEvents>()
-        .iter()
-        .rev()
-        .filter(|e| e.org_id == Some(org) && shown(ctx, e, false));
-    reply(ctx, PER_PAGE, [events])
+    let events = tx.table::<ActivityEvents>().iter().rev();
+    reply(ctx, PER_PAGE, [events], |e| {
+        e.org_id == Some(org) && shown(ctx, e, false)
+    })
 }
 
 pub(crate) fn repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let all = reaches_private(ctx, repo);
-    let events = ctx
-        .tx()
-        .table::<ActivityEvents>()
-        .in_repo(repo.id)
-        .rev()
-        .filter(|e| all || e.public);
-    reply(ctx, PER_PAGE, [events])
+    let events = ctx.tx().table::<ActivityEvents>().in_repo(repo.id).rev();
+    reply(ctx, PER_PAGE, [events], |e| all || e.public)
 }
 
 fn by_user(ctx: &Ctx<'_>, only_public: bool) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let user = person(tx, ctx.param("username")?)?;
     let own = !only_public && is_user(ctx.actor(), user);
-    let events = tx
-        .table::<ActivityEvents>()
-        .children(user.id)
-        .rev()
-        .filter(|e| shown(ctx, e, own));
-    reply(ctx, PER_PAGE, [events])
+    let events = tx.table::<ActivityEvents>().children(user.id).rev();
+    reply(ctx, PER_PAGE, [events], |e| shown(ctx, e, own))
 }
 
 pub(crate) fn user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -329,12 +313,10 @@ pub(crate) fn user_org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::not_found());
     }
     let org = organization(tx, ctx.param("org")?)?.id;
-    let events = tx
-        .table::<ActivityEvents>()
-        .iter()
-        .rev()
-        .filter(|e| e.org_id == Some(org) && shown(ctx, e, true));
-    reply(ctx, PER_PAGE, [events])
+    let events = tx.table::<ActivityEvents>().iter().rev();
+    reply(ctx, PER_PAGE, [events], |e| {
+        e.org_id == Some(org) && shown(ctx, e, true)
+    })
 }
 
 fn received_by(ctx: &Ctx<'_>, only_public: bool) -> Result<Reply, ApiError> {
@@ -348,12 +330,10 @@ fn received_by(ctx: &Ctx<'_>, only_public: bool) -> Result<Reply, ApiError> {
         .map(|r| r.id)
         .collect();
     let rows = tx.table::<ActivityEvents>();
-    let events = watched.iter().map(|id| {
-        rows.in_repo(*id)
-            .rev()
-            .filter(|e| e.actor_id != user.id && shown(ctx, e, own))
-    });
-    reply(ctx, PER_PAGE, events)
+    let events = watched.iter().map(|id| rows.in_repo(*id).rev());
+    reply(ctx, PER_PAGE, events, |e| {
+        e.actor_id != user.id && shown(ctx, e, own)
+    })
 }
 
 pub(crate) fn received(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

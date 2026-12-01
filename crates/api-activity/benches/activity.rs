@@ -73,7 +73,13 @@ fn repository(id: i64) -> Repo {
     }
 }
 
-fn prepare(store: &Store, repos: i64, count: i64, recent: i64) -> Result<(), ApiError> {
+fn prepare(
+    store: &Store,
+    repos: i64,
+    count: i64,
+    recent: i64,
+    public: bool,
+) -> Result<(), ApiError> {
     let expired = Timestamp::SEED.plus_seconds(-ActivityEvent::RETENTION_SECONDS - 1);
     store.update(|tx| {
         tx.table_mut::<Accounts>().insert(user(1, "octocat"))?;
@@ -97,7 +103,7 @@ fn prepare(store: &Store, repos: i64, count: i64, recent: i64) -> Result<(), Api
                 repo_name: format!("hubot/repo-{repo_id}"),
                 org_id: None,
                 payload: json!({"action": "opened", "issue": {"number": id}}),
-                public: id % 4 != 0,
+                public: public && id % 4 != 0,
                 created_at,
                 newest_so_far: created_at,
             })?;
@@ -108,20 +114,22 @@ fn prepare(store: &Store, repos: i64, count: i64, recent: i64) -> Result<(), Api
 
 fn bench(c: &mut Criterion) {
     let own = ["/events", "/users/octocat/events/public"];
-    feeds(c, 1, 1_000, 1_000, &own);
-    feeds(c, 1, 100_000, 100_000, &own);
-    feeds(c, 1, 100_000, 400, &["/events"]);
-    feeds(c, 1, 100_000, 100, &["/events"]);
+    feeds(c, 1, 1_000, 1_000, true, &own);
+    feeds(c, 1, 100_000, 100_000, true, &own);
+    feeds(c, 1, 100_000, 400, true, &["/events"]);
+    feeds(c, 1, 100_000, 100, true, &["/events"]);
+    feeds(c, 1, 100_000, 0, false, &["/events"]);
     feeds(
         c,
         1_000,
         100_000,
         100_000,
+        true,
         &["/users/hubot/received_events/public"],
     );
 }
 
-fn feeds(c: &mut Criterion, repos: i64, count: i64, recent: i64, paths: &[&str]) {
+fn feeds(c: &mut Criterion, repos: i64, count: i64, recent: i64, public: bool, paths: &[&str]) {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
     let mut rest = Registry::new();
@@ -136,7 +144,7 @@ fn feeds(c: &mut Criterion, repos: i64, count: i64, recent: i64, paths: &[&str])
     git.clock(clock.clone());
     let git = git.build();
     let store = builder.build();
-    prepare(&store, repos, count, recent).unwrap_or_else(|e| panic!("{e}"));
+    prepare(&store, repos, count, recent, public).unwrap_or_else(|e| panic!("{e}"));
     let headers = HeaderMap::new();
     let body = Bytes::new();
     let query = Query::parse("per_page=100");
@@ -150,10 +158,13 @@ fn feeds(c: &mut Criterion, repos: i64, count: i64, recent: i64, paths: &[&str])
             .route(&Method::GET, path)
             .unwrap_or_else(|| panic!("{path}"));
         let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
-        let name = if recent < count {
-            format!("{path} of {count} events, all but the newest {recent} expired")
+        let events = if public { "events" } else { "private events" };
+        let name = if recent == 0 {
+            format!("{path} of {count} expired {events}")
+        } else if recent < count {
+            format!("{path} of {count} {events}, all but the newest {recent} expired")
         } else {
-            format!("{path} of {count} events")
+            format!("{path} of {count} {events}")
         };
         c.bench_function(&name, |b| {
             b.iter(|| {
