@@ -34,6 +34,14 @@ async fn start() -> TestServer {
                              "PATENTS": "No patents.\n"}}),
         )
         .entry(
+            json!({"kind": "repository", "owner": fixture::ORG, "name": "retagged",
+                   "visibility": "public",
+                   "files": {"LICENSE.md": filled_mit()},
+                   "tags": [{"name": "main", "message": "a tag with the name of the branch"}],
+                   "commits": [{"branch": "main", "message": "change the license",
+                                "files": {"LICENSE.md": APACHE}}]}),
+        )
+        .entry(
             json!({"kind": "repository", "owner": fixture::ORG, "name": "secret-terms",
                    "visibility": "private",
                    "files": {"COPYING.md": filled_mit()}}),
@@ -247,6 +255,65 @@ async fn the_raw_and_html_media_types_answer_the_file_alone() {
     );
     assert!(page.contains("(the \"Software\"), to deal"), "{page}");
     assert!(page.ends_with("SOFTWARE.\n</pre></div></div>"), "{page}");
+}
+
+#[tokio::test]
+async fn a_markdown_license_file_is_rendered_as_a_document() {
+    // Given a repository whose license file at its first commit is `LICENSE.md` with the MIT
+    // text
+    let server = start().await;
+    let client = GoGithub::new(&server);
+
+    // When the license is read as HTML
+    let html = client
+        .call_headers(
+            Method::GET,
+            "repos/acme/retagged/license?ref=refs/tags/main",
+            accept("application/vnd.github.html+json"),
+        )
+        .await;
+
+    // Then the file is rendered as Markdown inside the frame of a document, with paragraphs
+    // marked `dir="auto"` and soft line breaks, as live
+    // `gh api repos/github/choosealicense.com/license` answered its `LICENSE.md` on 2026-12-01
+    assert_eq!(html.status, StatusCode::OK);
+    let page = String::from_utf8_lossy(&html.body).into_owned();
+    assert!(
+        page.starts_with(
+            "<div id=\"readme\" class=\"md\" data-path=\"LICENSE.md\"><article class=\"markdown-body entry-content container-lg\" itemprop=\"text\"><p dir=\"auto\">MIT License</p>\n<p dir=\"auto\">Copyright (c) 2026 Acme</p>\n<p dir=\"auto\">Permission is hereby granted, free of charge, to any person obtaining a copy\nof this software"
+        ),
+        "{page}"
+    );
+    assert!(page.ends_with("SOFTWARE.</p>\n</article></div>"), "{page}");
+}
+
+#[tokio::test]
+async fn the_default_branch_is_read_also_beside_a_tag_of_its_name() {
+    // Given a repository with a tag `main` on its first commit, whose branch `main` has since
+    // changed the license from MIT to Apache 2.0
+    let server = start().await;
+    let client = GoGithub::new(&server);
+
+    // When the license is read without a ref, and at the tag by its full name
+    let default = ok(&client.get("repos/acme/retagged/license").await, "default");
+    let tagged = ok(
+        &client
+            .get("repos/acme/retagged/license?ref=refs/tags/main")
+            .await,
+        "tag",
+    );
+
+    // Then the default is the license of the branch, as GitHub reads the default branch, and
+    // the tag still holds the first one
+    assert_eq!(default["license"]["key"], "apache-2.0");
+    assert!(
+        default["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/contents/LICENSE.md?ref=main")),
+        "{}",
+        default["url"]
+    );
+    assert_eq!(tagged["license"]["key"], "mit");
 }
 
 #[tokio::test]

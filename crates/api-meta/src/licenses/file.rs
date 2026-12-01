@@ -7,7 +7,7 @@ use hubdouble_store::Accounts;
 use serde::Serialize;
 
 use super::Simple;
-use super::detect::{file_score, license_of};
+use super::detect::{MAX_LICENSE_BYTES, file_score, license_of};
 use crate::media::{HTML, RAW};
 
 const DOCS: &str =
@@ -69,6 +69,26 @@ fn plain_html(name: &str, text: &str) -> String {
     out
 }
 
+fn is_markdown(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        ["md", "markdown", "mdown", "mkdn"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
+fn markdown_html(name: &str, rendered: &str) -> String {
+    let mut out = String::with_capacity(rendered.len() + 160);
+    out.push_str("<div id=\"readme\" class=\"md\" data-path=\"");
+    escape(&mut out, name, true);
+    out.push_str(
+        "\"><article class=\"markdown-body entry-content container-lg\" itemprop=\"text\">",
+    );
+    out.push_str(rendered);
+    out.push_str("</article></div>");
+    out
+}
+
 fn escape(out: &mut String, text: &str, attribute: bool) {
     for c in text.chars() {
         match c {
@@ -83,10 +103,12 @@ fn escape(out: &mut String, text: &str, attribute: bool) {
 
 pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
-    let reference = ctx.query().get("ref").unwrap_or(&repo.default_branch);
+    let asked = ctx.query().get("ref");
+    let reference = asked.unwrap_or(&repo.default_branch);
+    let branch = format!("refs/heads/{}", repo.default_branch);
     let (git, tx) = (ctx.git(), ctx.tx());
     let commit = git
-        .expression(tx, repo.id, reference)
+        .expression(tx, repo.id, asked.unwrap_or(&branch))
         .and_then(|object| git.peel_to_commit(tx, repo.id, object.id))
         .and_then(|id| git.object(tx, repo.id, id))
         .map_err(|_| missing())?;
@@ -118,10 +140,18 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if let Some(content_type) = RAW.asked(ctx) {
         return Ok(Reply::raw(content_type, data.to_vec()).modified(modified));
     }
-    let text = String::from_utf8_lossy(&data);
     if let Some(content_type) = HTML.asked(ctx) {
-        return Ok(Reply::raw(content_type, plain_html(name, &text)).modified(modified));
+        let text = String::from_utf8_lossy(&data);
+        let page = if is_markdown(name) {
+            markdown_html(name, &crate::markdown::file(&text, &ctx.urls().web))
+        } else {
+            plain_html(name, &text)
+        };
+        return Ok(Reply::raw(content_type, page).modified(modified));
     }
+    let license = (data.len() <= MAX_LICENSE_BYTES)
+        .then(|| license_of(&String::from_utf8_lossy(&data)))
+        .flatten();
     let owner = tx
         .table::<Accounts>()
         .get(repo.owner_id)
@@ -156,7 +186,7 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             git: &blob,
             html: &html,
         },
-        license: license_of(&text).map_or(Simple::OTHER, |license| license.simple(ctx)),
+        license: license.map_or(Simple::OTHER, |license| license.simple(ctx)),
     })?;
     Ok(reply.modified(modified))
 }

@@ -106,6 +106,31 @@ impl Lookup for Stored<'_> {
     }
 }
 
+struct Nothing;
+
+impl Lookup for Nothing {
+    fn account(&self, _: &str) -> Option<Mentioned> {
+        None
+    }
+
+    fn issue(&self, _: Option<(&str, &str)>, _: i64) -> Option<Referenced> {
+        None
+    }
+}
+
+/// The HTML of a Markdown file of a repository, as GitHub writes one on a repository page.
+pub(crate) fn file(text: &str, web: &str) -> String {
+    render::render(
+        text,
+        &Settings {
+            gfm: false,
+            context: true,
+            web: web.trim_end_matches('/'),
+            lookup: &Nothing,
+        },
+    )
+}
+
 fn too_large() -> ApiError {
     ApiError::forbidden(concat!(
         "This API renders Markdown text up to 400 KB in size. ",
