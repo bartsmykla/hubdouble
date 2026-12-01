@@ -1,16 +1,18 @@
 use std::collections::HashSet;
 
-use hubdouble_git::{Git, ObjectId, RefChange};
+use hubdouble_git::{Ancestry, Git, ObjectId, RefChange};
 use hubdouble_model::ApiError;
 use hubdouble_store::Tx;
 
 /// A push that moves a branch forward without a force. It reads the lowest commits that it
-/// adds, those without an added parent, once, on the first question that needs them.
+/// adds, those without an added parent, once, on the first question that needs them, and the
+/// history of the old tip only as far as its questions need, once for all of them.
 pub struct BasePush {
     repo: i64,
     old: ObjectId,
     new: ObjectId,
     lowest: Option<HashSet<ObjectId>>,
+    history: Ancestry,
 }
 
 impl BasePush {
@@ -23,6 +25,7 @@ impl BasePush {
                 old,
                 new,
                 lowest: None,
+                history: Ancestry::new(change.repo_id, old),
             }),
             _ => None,
         }
@@ -60,7 +63,7 @@ impl BasePush {
                 .insert(lowest_pushed(tx, git, self.repo, (self.old, self.new))?),
         };
         Ok(!git.reaches_any(tx, self.repo, head, lowest)?
-            && git.shares_history(tx, self.repo, head, self.old)?)
+            && self.history.shares_history(tx, git, head)?)
     }
 }
 

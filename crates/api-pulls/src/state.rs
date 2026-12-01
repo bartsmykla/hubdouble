@@ -487,7 +487,7 @@ fn update_refs(
     let now = git.now();
     let mut stale = false;
     let closes = if let (Some(base), Some(head)) = (base, head) {
-        let reaches = git.is_ancestor(tx, repo_id, head, base)?;
+        let reaches = memo.is_ancestor(tx, git, repo_id, (head, base))?;
         if reaches {
             p.merged_at = Some(now);
             p.merge_commit_sha = Some(base.to_string());

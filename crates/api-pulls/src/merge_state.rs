@@ -7,7 +7,7 @@ use foldhash::fast::FixedState;
 
 use hubdouble_api_gitdata::branch_rules::{self, CheckResults, MergeMethod, RequiredChecks, Via};
 use hubdouble_api_gitdata::codeowners::{self, Reach};
-use hubdouble_git::{Git, GitError, ObjectId, RefChange};
+use hubdouble_git::{Ancestry, Git, GitError, ObjectId, RefChange};
 use hubdouble_model::{ApiError, Issue, IssueState, Pull};
 use hubdouble_store::{Entity, Repos, Rows, Tx, TxMut};
 use sha2::{Digest as _, Sha256};
@@ -140,7 +140,7 @@ pub(crate) struct PushMemo {
     at: Option<(i64, ObjectId)>,
     blob: Option<ObjectId>,
     rules: Option<(ObjectId, Arc<Rules>)>,
-    reaches: Vec<((i64, ObjectId, ObjectId), bool)>,
+    histories: HashMap<(i64, ObjectId), Ancestry>,
     push: Option<BasePush>,
 }
 
@@ -252,13 +252,10 @@ impl PushMemo {
         repo: i64,
         (ancestor, of): (ObjectId, ObjectId),
     ) -> Result<bool, GitError> {
-        let key = (repo, ancestor, of);
-        if let Some(&(_, known)) = self.reaches.iter().find(|(k, _)| *k == key) {
-            return Ok(known);
-        }
-        let answer = git.is_ancestor(tx, repo, ancestor, of)?;
-        self.reaches.push((key, answer));
-        Ok(answer)
+        self.histories
+            .entry((repo, of))
+            .or_insert_with(|| Ancestry::new(repo, of))
+            .contains(tx, git, ancestor)
     }
 
     fn blob(

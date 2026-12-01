@@ -228,7 +228,16 @@ fn bench(c: &mut Criterion) {
             });
         });
     }
-    codeowners_base_push(c);
+    codeowners_base_push(
+        c,
+        "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_pulls_with_codeowners",
+        0,
+    );
+    codeowners_base_push(
+        c,
+        "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_pulls_with_codeowners_after_a_merge_of_65_root_commits",
+        64,
+    );
 }
 
 fn open_pull(tx: &mut hubdouble_store::TxMut<'_>, number: i64, (base, head): (ObjectId, ObjectId)) {
@@ -277,18 +286,19 @@ fn open_pull(tx: &mut hubdouble_store::TxMut<'_>, number: i64, (base, head): (Ob
         .unwrap_or_else(|e| panic!("open pull {number}: {e:?}"));
 }
 
-fn codeowners_base_push(c: &mut Criterion) {
+fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize) {
     let (store, git, _) = world();
     seed_git(&store, &git);
     let sig = Signature::seed();
-    let step = |tree: ObjectId, parent: ObjectId| Commit {
+    let commit_of = |tree: ObjectId, parents: Vec<ObjectId>, message: &str| Commit {
         tree,
-        parents: vec![parent],
+        parents,
         author: sig.clone(),
         committer: sig.clone(),
-        message: "step\n".to_owned(),
+        message: message.to_owned(),
         gpg_signature: None,
     };
+    let step = |tree: ObjectId, parent: ObjectId| commit_of(tree, vec![parent], "step\n");
     let (tree, mut tip) = store
         .update_quiet(|tx| {
             let owners = FileChange::Write {
@@ -312,7 +322,16 @@ fn codeowners_base_push(c: &mut Criterion) {
             let ObjectData::Commit(commit) = git.object(tx, 2, owned)?.data else {
                 panic!("{owned} is not a commit");
             };
-            let mut tip = owned;
+            let mut parents = vec![owned];
+            for n in 0..orphans {
+                let orphan = commit_of(commit.tree, Vec::new(), &format!("orphan {n}\n"));
+                parents.push(git.write_commit(tx, 2, &orphan)?);
+            }
+            let mut tip = if orphans == 0 {
+                owned
+            } else {
+                git.write_commit(tx, 2, &commit_of(commit.tree, parents, "merge\n"))?
+            };
             for _ in 0..5000 {
                 tip = git.write_commit(tx, 2, &step(commit.tree, tip))?;
             }
@@ -324,36 +343,33 @@ fn codeowners_base_push(c: &mut Criterion) {
             Ok((commit.tree, tip))
         })
         .unwrap_or_else(|e| panic!("seed the base history: {e:?}"));
-    c.bench_function(
-        "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_pulls_with_codeowners",
-        |b| {
-            b.iter_custom(|iters| {
-                let mut spent = Duration::ZERO;
-                for _ in 0..iters {
-                    let next = store
-                        .update_quiet(|tx| Ok(git.write_commit(tx, 2, &step(tree, tip))?))
-                        .unwrap_or_else(|e| panic!("write a step: {e:?}"));
-                    let started = Instant::now();
-                    store
-                        .update_quiet(|tx| {
-                            Ok(git.update_ref(
-                                tx,
-                                2,
-                                1,
-                                "refs/heads/main",
-                                Some(tip),
-                                Some(next),
-                                false,
-                            )?)
-                        })
-                        .unwrap_or_else(|e| panic!("push the step: {e:?}"));
-                    spent += started.elapsed();
-                    tip = next;
-                }
-                spent
-            });
-        },
-    );
+    c.bench_function(name, |b| {
+        b.iter_custom(|iters| {
+            let mut spent = Duration::ZERO;
+            for _ in 0..iters {
+                let next = store
+                    .update_quiet(|tx| Ok(git.write_commit(tx, 2, &step(tree, tip))?))
+                    .unwrap_or_else(|e| panic!("write a step: {e:?}"));
+                let started = Instant::now();
+                store
+                    .update_quiet(|tx| {
+                        Ok(git.update_ref(
+                            tx,
+                            2,
+                            1,
+                            "refs/heads/main",
+                            Some(tip),
+                            Some(next),
+                            false,
+                        )?)
+                    })
+                    .unwrap_or_else(|e| panic!("push the step: {e:?}"));
+                spent += started.elapsed();
+                tip = next;
+            }
+            spent
+        });
+    });
 }
 
 criterion_group!(benches, bench);
