@@ -65,19 +65,19 @@ pub(crate) fn register(r: &mut Registrar<'_>) {
         create_for_user,
     );
     rest.handle("repos/create-in-org", CREATE_IN_ORG, create_in_org);
-    let update: hubdouble_rest::Handler = if refresh_workflows {
+    let update_handler: hubdouble_rest::Handler = if refresh_workflows {
         update_with_workflows
     } else {
         update
     };
-    rest.handle("repos/update", UPDATE, update);
+    rest.handle("repos/update", UPDATE, update_handler);
     rest.handle("repos/delete", DELETE, delete);
     rest.extra(
         Method::PATCH,
         "/repositories/{repository_id}",
         "repos/update-by-id",
         UPDATE,
-        update,
+        update_handler,
     );
     rest.extra(
         Method::DELETE,

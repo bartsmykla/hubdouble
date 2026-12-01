@@ -232,7 +232,8 @@ async fn teams_of_a_repository_list_each_team_with_its_permission() {
 async fn contributors_count_the_commits_of_each_author_on_the_default_branch() {
     // Given a repository whose default branch has three commits by an account, two by another
     // account through its noreply address, one by an unknown address and one each by the
-    // noreply address of an account that is gone and of an organization, and an empty one
+    // noreply address of an account that is gone and by two addresses of an organization, and
+    // an empty one
     let by = |name: &str, email: &str| json!({"name": name, "email": email});
     let server = start(vec![
         json!({"kind": "repository", "id": NOTES_REPO_ID, "owner": "alice", "name": "notes",
@@ -254,6 +255,8 @@ async fn contributors_count_the_commits_of_each_author_on_the_default_branch() {
                     "author": by("Gone", "999999+bob@users.noreply.github.com")},
                    {"branch": "main", "message": "org", "files": {"a": "7\n"},
                     "author": by("Acme", "2001+acme@users.noreply.github.com")},
+                   {"branch": "main", "message": "org login", "files": {"a": "8\n"},
+                    "author": by("Acme", "acme@users.noreply.github.com")},
                    {"branch": "side", "message": "five", "files": {"b": "5\n"},
                     "author": by("Stranger", "stranger@example.net")}]}),
         json!({"kind": "repository", "id": EMPTY_REPO_ID, "owner": "alice", "name": "empty",
@@ -274,13 +277,16 @@ async fn contributors_count_the_commits_of_each_author_on_the_default_branch() {
     assert_eq!(known.json()[0]["contributions"], json!(3));
     assert_eq!(known.json()[0]["id"], json!(ALICE_ID));
     assert_eq!(known.json()[1]["contributions"], json!(2));
-    let org = &all.json()[2];
+    let org_login = &all.json()[2];
+    assert_eq!(org_login["type"], json!("Anonymous"));
+    assert_eq!(org_login["email"], json!("acme@users.noreply.github.com"));
+    let org = &all.json()[3];
     assert_eq!(org["type"], json!("Anonymous"));
     assert_eq!(org["email"], json!("2001+acme@users.noreply.github.com"));
-    let gone = &all.json()[3];
+    let gone = &all.json()[4];
     assert_eq!(gone["type"], json!("Anonymous"));
     assert_eq!(gone["email"], json!("999999+bob@users.noreply.github.com"));
-    let anonymous = &all.json()[4];
+    let anonymous = &all.json()[5];
     assert_eq!(anonymous["type"], json!("Anonymous"));
     assert_eq!(anonymous["email"], json!("stranger@example.net"));
     assert_eq!(anonymous["name"], json!("Stranger"));

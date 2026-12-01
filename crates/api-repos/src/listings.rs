@@ -290,14 +290,14 @@ fn linked_account<'t>(tx: &'t Tx, email: &str) -> Option<&'t Arc<Account>> {
     let numbered = email
         .strip_suffix("@users.noreply.github.com")
         .and_then(|local| local.split_once('+'));
-    match numbered {
+    let account = match numbered {
         Some((id, _)) => id
             .parse()
             .ok()
-            .and_then(|id| tx.table::<Accounts>().get(id))
-            .filter(|a| a.kind != AccountKind::Organization),
+            .and_then(|id| tx.table::<Accounts>().get(id)),
         None => account_by_email(tx, email),
-    }
+    };
+    account.filter(|a| a.kind != AccountKind::Organization)
 }
 
 fn author<'t>(account: Option<&'t Arc<Account>>, commit: &hubdouble_git::Commit) -> Author<'t> {
