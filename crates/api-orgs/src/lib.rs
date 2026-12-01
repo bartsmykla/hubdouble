@@ -1,8 +1,10 @@
 mod admin;
 mod admin_teams;
+mod changes;
 mod events;
 mod graphql;
 mod hierarchy;
+mod members;
 mod rest;
 mod view;
 
@@ -36,6 +38,30 @@ const METADATA: Requirement = Requirement {
 const ORG_MEMBER: Requirement = Requirement {
     scopes: &["read:org", "repo", "user"],
     ..MEMBERS
+};
+
+const MEMBER_READ: Requirement = Requirement {
+    scopes: &[],
+    ..MEMBERS
+};
+
+const MEMBER_WRITE: Requirement = Requirement {
+    any_of: &[Grant::write("members")],
+    all_of: &[],
+    scope: Scope::Org,
+    scopes: &[],
+};
+
+const OWN_MEMBERSHIP: Requirement = Requirement {
+    scope: Scope::User,
+    ..MEMBER_WRITE
+};
+
+const SIGNED_IN: Requirement = Requirement {
+    any_of: &[],
+    all_of: &[],
+    scope: Scope::User,
+    scopes: &[],
 };
 
 const TEAMS: Requirement = Requirement {
@@ -90,6 +116,7 @@ pub fn register(r: &mut Registrar<'_>) {
         .register_table::<PublicMemberships>()
         .on_delete(forget);
     rest::register(r.rest);
+    members::register(r.rest);
     graphql::register(r.gql);
     admin::register(r.admin);
 }

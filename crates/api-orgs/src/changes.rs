@@ -1,0 +1,79 @@
+use hubdouble_model::{Account, ApiError, Membership, MembershipState, OrgRole, Timestamp};
+use hubdouble_store::{Memberships, Teams, Tx, TxMut};
+
+use crate::{PublicMemberships, admin_teams, events};
+
+pub fn last_owner(tx: &Tx, membership: &Membership) -> bool {
+    let owns = |m: &Membership| m.role == OrgRole::Admin && m.state == MembershipState::Active;
+    owns(membership)
+        && !tx
+            .table::<Memberships>()
+            .children(membership.org_id)
+            .any(|m| m.id != membership.id && owns(m))
+}
+
+pub fn put(
+    tx: &mut TxMut<'_>,
+    source: &events::Source<'_>,
+    user: &Account,
+    role: OrgRole,
+    state: MembershipState,
+    now: Timestamp,
+) -> Result<Membership, ApiError> {
+    let org = source.org;
+    let previous = tx.table::<Memberships>().of(org.id, user.id).cloned();
+    let old_state = previous.as_ref().map(|m| m.state);
+    let id = previous.as_ref().map_or_else(|| tx.next_id(), |m| m.id);
+    let membership = Membership {
+        id,
+        user_id: user.id,
+        org_id: org.id,
+        role,
+        state,
+    };
+    tx.table_mut::<Memberships>().replace(membership.clone())?;
+    match (old_state, state) {
+        (None, MembershipState::Pending) => {
+            events::invitation(tx, source, &membership, user, now);
+        }
+        (None | Some(MembershipState::Pending), MembershipState::Active) => {
+            events::organization(tx, source, "member_added", &membership, user);
+        }
+        _ => {}
+    }
+    Ok(membership)
+}
+
+pub fn remove(
+    tx: &mut TxMut<'_>,
+    source: &events::Source<'_>,
+    user: &Account,
+    now: Timestamp,
+) -> Result<(), ApiError> {
+    let org = source.org;
+    let id = tx
+        .table::<Memberships>()
+        .of(org.id, user.id)
+        .ok_or_else(ApiError::not_found)?
+        .id;
+    let membership = tx
+        .table_mut::<Memberships>()
+        .remove(id)
+        .ok_or_else(ApiError::not_found)?;
+    if tx.table::<PublicMemberships>().0.contains(&id) {
+        tx.table_mut::<PublicMemberships>().get_mut().0.remove(&id);
+    }
+    if membership.state == MembershipState::Active {
+        events::organization(tx, source, "member_removed", &membership, user);
+        let teams: Vec<_> = tx
+            .table::<Teams>()
+            .children(org.id)
+            .filter(|t| t.members.iter().any(|m| m.user_id == user.id))
+            .cloned()
+            .collect();
+        for team in teams {
+            admin_teams::change_member(tx, source, &team, user, now, None)?;
+        }
+    }
+    Ok(())
+}
