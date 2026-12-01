@@ -63,6 +63,7 @@ struct PolicyBody {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct Body {
     wait_timer: Option<i64>,
     prevent_self_review: Option<bool>,

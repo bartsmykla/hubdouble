@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_admin::ruleset_repository;
 use hubdouble_auth::{Actor, Target, authorize};
-use hubdouble_git::{Git, GitError, ObjectId};
+use hubdouble_git::{Git, GitError, ObjectData, ObjectId, TreeEntry};
 use hubdouble_hooks::emit;
 use hubdouble_model::{
     ApiError, Conclusion, Environment, Event, FieldError, Grant, Repo, Requirement, RunStatus,
@@ -194,10 +194,63 @@ fn branch(tx: &Tx, git: &Git, repo: &Repo, reference: &str, head: ObjectId) -> O
     (full.starts_with("refs/heads/") && tip == head).then_some(full)
 }
 
-fn workflows(tx: &Tx, git: &Git, repo: i64, commit: ObjectId) -> Option<ObjectId> {
-    git.expression(tx, repo, &format!("{commit}:.github/workflows"))
-        .ok()
-        .map(|tree| tree.id)
+struct Trees<'a> {
+    tx: &'a Tx,
+    git: &'a Git,
+    repo: i64,
+}
+
+impl Trees<'_> {
+    fn workflows(&self, commit: ObjectId) -> Option<ObjectId> {
+        self.git
+            .expression(self.tx, self.repo, &format!("{commit}:.github/workflows"))
+            .ok()
+            .map(|tree| tree.id)
+    }
+
+    fn entries(&self, tree: Option<ObjectId>) -> Option<Arc<[TreeEntry]>> {
+        match self.git.object(self.tx, self.repo, tree?).ok()?.data {
+            ObjectData::Tree(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    fn changed_outside(
+        &self,
+        before: Option<ObjectId>,
+        after: Option<ObjectId>,
+        held: Option<ObjectId>,
+    ) -> bool {
+        if before == after {
+            return false;
+        }
+        let (old, new, kept) = (
+            self.entries(before),
+            self.entries(after),
+            self.entries(held),
+        );
+        let entry = |tree: &Option<Arc<[TreeEntry]>>, name: &str| {
+            tree.iter()
+                .flat_map(|entries| entries.iter())
+                .find(|e| e.name == name)
+                .map(|e| e.id)
+        };
+        let names: BTreeSet<&str> = [&old, &new]
+            .into_iter()
+            .flatten()
+            .flat_map(|entries| entries.iter())
+            .map(|e| e.name.as_str())
+            .collect();
+        names.into_iter().any(|name| {
+            let (was, is, kept) = (entry(&old, name), entry(&new, name), entry(&kept, name));
+            match is {
+                _ if was == is => false,
+                Some(_) if is == kept => false,
+                Some(_) if self.entries(is).is_some() => self.changed_outside(was, is, kept),
+                None | Some(_) => true,
+            }
+        })
+    }
 }
 
 fn acts_for_an_app(actor: &Actor) -> bool {
@@ -251,9 +304,16 @@ fn auto_merge(tx: &mut TxMut<'_>, git: &Git, merge: &Merge<'_>) -> Result<Option
         Err(GitError::Conflict { .. }) => return Err(conflict(name)),
         Err(other) => return Err(other.into()),
     };
-    if acts_for_an_app(actor)
-        && workflows(tx, git, repo.id, head) != workflows(tx, git, repo.id, merged)
-    {
+    let trees = Trees {
+        tx,
+        git,
+        repo: repo.id,
+    };
+    let (before, after) = (trees.workflows(head), trees.workflows(merged));
+    let held = (!acts_for_an_app(actor))
+        .then(|| trees.workflows(tip))
+        .flatten();
+    if trees.changed_outside(before, after, held) {
         authorize(tx, actor, &WRITE_WORKFLOWS, Target::Repo(repo))?;
     }
     Ok(Some(

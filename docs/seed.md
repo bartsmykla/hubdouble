@@ -583,6 +583,8 @@ For a release with `draft: false`, the loader creates the tag at `target_commiti
 
 The loader creates the environment if the repository has none with that name. It does not merge the default branch into `ref` and does not check commit statuses.
 
+A deployment with a larger ID is the newer one: the list is newest first by ID, and `auto_inactive` replaces the deployments with a smaller ID. The loader starts allocated IDs above the largest `id` in the seed, as for every kind. Give every deployment of a repository an `id`, or none, so that the IDs follow the file order.
+
 ```yaml
 - kind: deployment
   repository: workshop/demo

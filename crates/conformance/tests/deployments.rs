@@ -774,6 +774,12 @@ async fn an_environment_refuses_protection_that_github_refuses() {
 
     // And no environment was made
     assert_eq!(client.get(&staging).await.status, StatusCode::NOT_FOUND);
+
+    // And a member that GitHub does not describe is refused too
+    let misspelled = client
+        .call_json(Method::PUT, &staging, &json!({"reviewrs": []}))
+        .await;
+    assert_eq!(misspelled.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -1141,4 +1147,104 @@ async fn an_app_without_the_workflows_permission_merges_no_workflow_change() {
     assert_eq!(kept, before);
     assert_eq!(by_user.status, StatusCode::ACCEPTED);
     assert_ne!(sha(&server, "feature"), before);
+}
+
+#[tokio::test]
+async fn a_classic_token_without_the_workflow_scope_merges_no_workflow_deletion() {
+    // Given a workflow file on main and on a topic branch made from it, which main then deletes, and alice with a classic token without the workflow scope
+    let server = start(vec![]).await;
+    let services = server.server.services();
+    let write = |branch: &'static str, change: FileChange| {
+        services
+            .store
+            .update(|tx| {
+                let git = &services.git;
+                let repo = fixture::PUBLIC_REPO_ID;
+                let old = git.resolve_ref(tx, repo, &format!("refs/heads/{branch}"))?;
+                let signature = Signature::seed();
+                git.commit(
+                    tx,
+                    repo,
+                    fixture::ALICE_ID,
+                    branch,
+                    Some(old),
+                    &[change],
+                    "Change a workflow",
+                    &signature,
+                    &signature,
+                    false,
+                )?;
+                Ok::<_, ApiError>(())
+            })
+            .unwrap_or_else(|e| panic!("commit to {branch}: {e}"));
+    };
+    let workflow = FileChange::Write {
+        path: ".github/workflows/ci.yml".to_owned(),
+        data: b"on: push\n".as_slice().into(),
+        mode: EntryMode::File,
+    };
+    write("main", workflow);
+    services
+        .store
+        .update(|tx| {
+            let git = &services.git;
+            let repo = fixture::PUBLIC_REPO_ID;
+            let at = git.resolve_ref(tx, repo, "refs/heads/main")?;
+            git.update_ref(
+                tx,
+                repo,
+                fixture::ALICE_ID,
+                "refs/heads/topic",
+                None,
+                Some(at),
+                false,
+            )?;
+            Ok::<_, ApiError>(())
+        })
+        .unwrap_or_else(|e| panic!("create the topic branch: {e}"));
+    write(
+        "main",
+        FileChange::Delete {
+            path: ".github/workflows/ci.yml".to_owned(),
+        },
+    );
+    let scoped = Token {
+        id: 0,
+        token: "ghp_deployments_conformance_repo_only".to_owned(),
+        kind: TokenKind::Personal,
+        app_id: None,
+        installation_id: None,
+        user_id: Some(fixture::ALICE_ID),
+        repo_ids: None,
+        permissions: BTreeMap::new(),
+        scopes: vec!["repo".to_owned()],
+        expires_at: None,
+        revoked: false,
+        owner_seeded: false,
+        created_at: Timestamp::SEED,
+    };
+    services
+        .store
+        .update_quiet(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                ..scoped.clone()
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the classic token: {e}"));
+    let without = GoGithub::new(&server).with_token(&scoped.token);
+    let with = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let before = sha(&server, "topic");
+
+    // When the topic branch is deployed with the default merge by that token, and by one with the scope
+    let refused = without.post(DEPLOYMENTS, &json!({"ref": "topic"})).await;
+    let kept = sha(&server, "topic");
+    let merged = with.post(DEPLOYMENTS, &json!({"ref": "topic"})).await;
+
+    // Then the deletion needs the workflow scope, and the branch moves only with it
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(kept, before);
+    assert_eq!(merged.status, StatusCode::ACCEPTED);
 }
