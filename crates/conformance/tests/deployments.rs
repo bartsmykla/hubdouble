@@ -217,7 +217,7 @@ async fn a_deployment_is_created_listed_read_and_deleted() {
     let deleted = client.call(Method::DELETE, &one).await;
     let gone = client.get(&one).await;
 
-    // Then the first has the documented defaults and names the App and its bot
+    // Then the first has the documented defaults and names the App's bot, without an App, as live GitHub answers for a bot
     assert_eq!(first["sha"], main);
     assert_eq!(first["ref"], "main");
     assert_eq!(first["task"], "deploy");
@@ -228,7 +228,7 @@ async fn a_deployment_is_created_listed_read_and_deleted() {
     assert_eq!(first["description"], Value::Null);
     assert_eq!(first["payload"], json!({}));
     assert_eq!(first["creator"]["login"], "fixture-app[bot]");
-    assert_eq!(first["performed_via_github_app"]["id"], fixture::APP_ID);
+    assert_eq!(first["performed_via_github_app"], Value::Null);
     assert_eq!(read, first);
 
     // And the second keeps what alice sent, as a user without an App
@@ -348,14 +348,18 @@ async fn a_branch_that_conflicts_with_the_default_branch_is_not_deployed() {
 
 #[tokio::test]
 async fn a_failed_commit_status_refuses_a_deployment_unless_the_contexts_are_waived() {
-    // Given main with a failed status and a passed one
+    // Given main with a failed status, a failed check run of the same name, and a passed status
     let status = |state: &str, context: &str| {
         json!({"kind": "status", "repository": "acme/public", "sha": "main",
             "creator": fixture::ALICE, "state": state, "context": context})
     };
+    let failed_check = json!({"kind": "check_run", "repository": "acme/public",
+        "app": fixture::APP_SLUG, "name": "ci/build", "head_sha": "main",
+        "status": "completed", "conclusion": "failure"});
     let server = start(vec![
         status("failure", "ci/build"),
         status("success", "ci/lint"),
+        failed_check,
     ])
     .await;
     let client = app_client(&server);
@@ -446,7 +450,7 @@ async fn deployment_statuses_are_created_listed_and_read() {
     assert_eq!(first["environment"], "staging");
     assert_eq!(first["environment_url"], "");
     assert_eq!(first["creator"]["login"], "fixture-app[bot]");
-    assert_eq!(first["performed_via_github_app"]["id"], fixture::APP_ID);
+    assert_eq!(first["performed_via_github_app"], Value::Null);
     assert_eq!(first["deployment_url"], deployment["url"]);
     assert_eq!(started.header("location"), first["url"]);
     assert_eq!(read, first);
@@ -661,22 +665,61 @@ async fn an_environment_is_created_updated_listed_and_deleted() {
     );
     assert!(paged.header("link").contains("rel=\"next\""));
 
-    // When the environment is updated without protection, and then deleted
-    let updated = checked(
-        &client.call_json(Method::PUT, &staging, &json!({})).await,
-        200,
-    );
+    // When the environment is deleted
     let deleted = client.call(Method::DELETE, &staging).await;
     let gone = client.get(&staging).await;
     let again = client.call(Method::DELETE, &staging).await;
 
-    // Then it keeps its ID and loses its rules, and a deleted environment is gone
-    assert_eq!(updated["id"], created["id"]);
-    assert_eq!(updated["protection_rules"], json!([]));
-    assert_eq!(updated["deployment_branch_policy"], Value::Null);
+    // Then it is gone
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
     assert_eq!(again.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_environment_update_keeps_what_the_body_leaves_out() {
+    // Given an environment with a wait timer, a reviewer and a branch policy
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let staging = format!("{ENVIRONMENTS}/staging");
+    let put = |body: Value| {
+        let (client, staging) = (client.clone(), staging.clone());
+        async move { checked(&client.call_json(Method::PUT, &staging, &body).await, 200) }
+    };
+    let created = put(json!({"wait_timer": 30,
+        "reviewers": [{"type": "User", "id": fixture::BOB_ID}],
+        "deployment_branch_policy": {"protected_branches": true,
+                                     "custom_branch_policies": false}}))
+    .await;
+
+    // When it is updated with one member, with none, and with each protection cleared
+    let partial = put(json!({"wait_timer": 45, "can_admins_bypass": false})).await;
+    let untouched = put(json!({})).await;
+    let cleared =
+        put(json!({"wait_timer": 0, "reviewers": null, "deployment_branch_policy": null})).await;
+
+    // Then a member that the body leaves out stays, as go-github v93 clears a timer with 0 and the rest with null
+    let rules = |environment: &Value, member: &str| -> Vec<Value> {
+        environment["protection_rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| r[member].clone())
+            .collect()
+    };
+    assert_eq!(created["can_admins_bypass"], true);
+    assert_eq!(rules(&partial, "id"), rules(&created, "id"));
+    assert_eq!(rules(&partial, "id").len(), 3);
+    assert!(rules(&partial, "wait_timer").contains(&json!(45)));
+    assert_eq!(partial["can_admins_bypass"], false);
+    assert_eq!(untouched["protection_rules"], partial["protection_rules"]);
+    assert_eq!(untouched["can_admins_bypass"], false);
+
+    // And the cleared environment keeps its ID and its bypass setting and has no rule
+    assert_eq!(cleared["id"], created["id"]);
+    assert_eq!(cleared["can_admins_bypass"], false);
+    assert_eq!(cleared["protection_rules"], json!([]));
+    assert_eq!(cleared["deployment_branch_policy"], Value::Null);
 }
 
 #[tokio::test]
@@ -1019,4 +1062,41 @@ async fn an_environment_url_holds_the_name_as_it_is() {
             .is_some_and(|u| u.ends_with("environments_filter=Preview+%E2%80%93+docs"))
     );
     assert_eq!(read, created);
+}
+
+#[tokio::test]
+async fn a_tag_that_shares_its_name_with_a_branch_is_deployed_without_a_merge() {
+    // Given a tag named as the feature branch at the same commit, and main ahead of both
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    tag(&server, "feature", "feature");
+    push_to_main(&server, "README.md", "# changed\n");
+    let before = sha(&server, "feature");
+
+    // When the name, which resolves to the tag, is deployed with the default merge
+    let deployment = deploy(&client, &json!({"ref": "feature"})).await;
+
+    // Then the tag is deployed and the branch stays
+    assert_eq!(deployment["sha"], before);
+    assert_eq!(sha(&server, "feature"), before);
+}
+
+#[tokio::test]
+async fn a_text_payload_stays_text_in_the_answer_and_the_webhooks() {
+    // Given a deployment whose payload is text that is no JSON object
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+
+    // When it is created and gets a status
+    let deployment = deploy(&client, &json!({"ref": "main", "payload": "hello"})).await;
+    set_status(&client, &deployment, &json!({"state": "success"})).await;
+    let all = server.deliveries_in_queue_order().await;
+
+    // Then the answer and both deliveries hold the text, as GitHub's description allows
+    assert_eq!(deployment["payload"], "hello");
+    let payloads: Vec<Value> = all
+        .iter()
+        .map(|d| d.json()["deployment"]["payload"].clone())
+        .collect();
+    assert_eq!(payloads, [json!("hello"), json!("hello")]);
 }

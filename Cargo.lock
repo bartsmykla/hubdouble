@@ -2542,10 +2542,8 @@ dependencies = [
  "hubdouble-render",
  "hubdouble-rest",
  "hubdouble-store",
- "hubdouble-testkit",
  "serde",
  "serde_json",
- "tokio",
 ]
 
 [[package]]

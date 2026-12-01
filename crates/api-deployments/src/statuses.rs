@@ -271,13 +271,9 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .get(ctx.param_i64("status_id")?)
         .filter(|s| s.deployment_id == deployment.id)
         .filter(|s| {
-            retained(
-                ctx.tx().table::<DeploymentStatuses>(),
-                deployment.id,
-                ctx.now(),
-            )
-            .iter()
-            .any(|kept| kept.id == s.id)
+            s.created_at.0 >= ctx.now().0 - RETENTION_SECONDS
+                || latest(ctx.tx().table::<DeploymentStatuses>(), deployment.id)
+                    .is_some_and(|newest| newest.id == s.id)
         })
         .cloned()
         .ok_or_else(ApiError::not_found)?;

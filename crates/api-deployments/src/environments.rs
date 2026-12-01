@@ -5,7 +5,7 @@ use hubdouble_auth::repo_role;
 use hubdouble_model::{AccountKind, ApiError, Environment, Repo, Team, Visibility};
 use hubdouble_rest::{Ctx, Page, Reply};
 use hubdouble_store::{Accounts, Deleted, Environments, Teams, Tx};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 
 use crate::deployments::ensure_environment;
@@ -66,8 +66,25 @@ struct PolicyBody {
 struct Body {
     wait_timer: Option<i64>,
     prevent_self_review: Option<bool>,
-    reviewers: Option<Vec<ReviewerBody>>,
-    deployment_branch_policy: Option<PolicyBody>,
+    #[serde(default)]
+    reviewers: Member<Vec<ReviewerBody>>,
+    #[serde(default)]
+    deployment_branch_policy: Member<PolicyBody>,
+    can_admins_bypass: Option<bool>,
+}
+
+#[derive(Default)]
+enum Member<T> {
+    #[default]
+    Absent,
+    Null,
+    Given(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Member<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Member<T>, D::Error> {
+        Option::<T>::deserialize(d).map(|given| given.map_or(Member::Null, Member::Given))
+    }
 }
 
 const MAX_TEAM_DEPTH: usize = 64;
@@ -109,8 +126,7 @@ fn reviewer(tx: &Tx, repo: &Repo, body: &ReviewerBody) -> Result<Reviewer, ApiEr
     }
 }
 
-fn reviewers(tx: &Tx, repo: &Repo, body: &Body) -> Result<Vec<Reviewer>, ApiError> {
-    let listed = body.reviewers.as_deref().unwrap_or_default();
+fn reviewers(tx: &Tx, repo: &Repo, listed: &[ReviewerBody]) -> Result<Vec<Reviewer>, ApiError> {
     if listed.len() > MAX_REVIEWERS {
         return Err(ApiError::unprocessable(
             "An environment can have at most 6 reviewers",
@@ -138,40 +154,62 @@ pub(crate) fn put(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             "wait_timer must be between 0 and 43200 minutes",
         ));
     }
-    if body
-        .deployment_branch_policy
-        .as_ref()
-        .is_some_and(|p| p.protected_branches == p.custom_branch_policies)
+    if let Member::Given(policy) = &body.deployment_branch_policy
+        && policy.protected_branches == policy.custom_branch_policies
     {
         return Err(ApiError::unprocessable(
             "protected_branches and custom_branch_policies cannot have the same value",
         ));
     }
-    let reviewers = reviewers(ctx.tx(), &repo, &body)?;
+    let listed = match &body.reviewers {
+        Member::Absent => None,
+        Member::Null => Some(Vec::new()),
+        Member::Given(list) => Some(reviewers(ctx.tx(), &repo, list)?),
+    };
     let now = ctx.now();
     let tx = ctx.tx_mut()?;
     let environment = ensure_environment(tx, repo.id, &name, now)?;
     let before = tx.table::<Protections>().get(environment.id).cloned();
     let before = before.as_deref();
+    let held_timer = before.and_then(|p| p.wait_timer);
+    let held_reviewers = before.and_then(|p| p.reviewers.as_ref());
+    let held_policy = before.and_then(|p| p.branch_policy);
     let mut rule_id = |held: Option<i64>| held.unwrap_or_else(|| tx.next_id());
-    let wait_timer = body.wait_timer.filter(|m| *m > 0).map(|minutes| WaitTimer {
-        rule_id: rule_id(before.and_then(|p| p.wait_timer).map(|t| t.rule_id)),
-        minutes,
-    });
-    let required = (!reviewers.is_empty()).then(|| RequiredReviewers {
-        rule_id: rule_id(before.and_then(|p| p.reviewers.as_ref()).map(|r| r.rule_id)),
-        prevent_self_review: body.prevent_self_review.unwrap_or(false),
-        reviewers,
-    });
-    let branch_policy = body.deployment_branch_policy.map(|policy| BranchPolicy {
-        rule_id: rule_id(before.and_then(|p| p.branch_policy).map(|b| b.rule_id)),
-        protected_branches: policy.protected_branches,
-        custom_branch_policies: policy.custom_branch_policies,
-    });
+    let wait_timer = match body.wait_timer {
+        None => held_timer,
+        Some(0) => None,
+        Some(minutes) => Some(WaitTimer {
+            rule_id: rule_id(held_timer.map(|t| t.rule_id)),
+            minutes,
+        }),
+    };
+    let chosen = listed.or_else(|| held_reviewers.map(|r| r.reviewers.clone()));
+    let required = chosen
+        .filter(|reviewers| !reviewers.is_empty())
+        .map(|reviewers| RequiredReviewers {
+            rule_id: rule_id(held_reviewers.map(|r| r.rule_id)),
+            prevent_self_review: body
+                .prevent_self_review
+                .or(held_reviewers.map(|r| r.prevent_self_review))
+                .unwrap_or(false),
+            reviewers,
+        });
+    let branch_policy = match body.deployment_branch_policy {
+        Member::Absent => held_policy,
+        Member::Null => None,
+        Member::Given(policy) => Some(BranchPolicy {
+            rule_id: rule_id(held_policy.map(|b| b.rule_id)),
+            protected_branches: policy.protected_branches,
+            custom_branch_policies: policy.custom_branch_policies,
+        }),
+    };
     tx.table_mut::<Protections>().replace(Protection {
         environment_id: environment.id,
         repo_id: repo.id,
-        can_admins_bypass: before.is_none_or(|p| p.can_admins_bypass),
+        can_admins_bypass: body
+            .can_admins_bypass
+            .or(before.map(|p| p.can_admins_bypass))
+            .unwrap_or(true),
         wait_timer,
         reviewers: required,
         branch_policy,

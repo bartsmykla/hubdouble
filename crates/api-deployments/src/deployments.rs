@@ -30,9 +30,9 @@ pub(crate) struct Author {
 
 pub(crate) fn author(ctx: &Ctx<'_>) -> Result<Author, ApiError> {
     match ctx.actor() {
-        Actor::Installation { app, bot, .. } => Ok(Author {
+        Actor::Installation { bot, .. } => Ok(Author {
             account: bot.id,
-            app: Some(app.id),
+            app: None,
         }),
         Actor::User { user, .. } => Ok(Author {
             account: user.id,
@@ -179,6 +179,13 @@ fn branch_behind_default(
     let full = if reference.starts_with("refs/") {
         reference.to_owned()
     } else {
+        let shadowed = ["refs/", "refs/tags/"].iter().any(|prefix| {
+            git.resolve_ref(tx, repo.id, &format!("{prefix}{reference}"))
+                .is_ok()
+        });
+        if shadowed {
+            return None;
+        }
         format!("refs/heads/{reference}")
     };
     let default = format!("refs/heads/{}", repo.default_branch);
@@ -237,7 +244,7 @@ fn failed_contexts(
 ) -> Vec<(String, &'static str)> {
     let passed = StatusState::Success.as_str();
     let Some(required) = required else {
-        return known.into_iter().filter(|(_, s)| *s != passed).collect();
+        return unique(known.into_iter().filter(|(_, s)| *s != passed).collect());
     };
     let mut failed = Vec::new();
     for name in required {
@@ -252,7 +259,18 @@ fn failed_contexts(
             failed.push((name.clone(), StatusState::Pending.as_str()));
         }
     }
-    failed
+    unique(failed)
+}
+
+fn unique(mut contexts: Vec<(String, &'static str)>) -> Vec<(String, &'static str)> {
+    let mut seen: Vec<String> = Vec::new();
+    contexts.retain(|(context, _)| {
+        let key = context.to_lowercase();
+        let new = !seen.contains(&key);
+        seen.push(key);
+        new
+    });
+    contexts
 }
 
 fn checks_failed(reference: &str, failed: &[(String, &'static str)]) -> Result<Reply, ApiError> {
