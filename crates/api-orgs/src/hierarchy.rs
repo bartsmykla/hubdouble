@@ -32,6 +32,7 @@ pub fn descendants<'a>(teams: &'a Teams, team: &Team) -> impl Iterator<Item = &'
         stack.extend(children(next.id));
         Some(next)
     })
+    .take(teams.len())
 }
 
 pub fn team_member(tx: &Tx, team: &Team, user_id: i64) -> Option<TeamRole> {
@@ -137,4 +138,55 @@ pub fn repo_role(tx: &Tx, team: &Team, repo_id: i64) -> Option<RepoRole> {
         .filter(|r| r.repo_id == repo_id)
         .map(|r| r.role)
         .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use hubdouble_model::{Timestamp, node_id};
+    use hubdouble_store::StoreBuilder;
+
+    use super::*;
+
+    fn team(id: i64, parent_id: i64) -> Team {
+        Team {
+            id,
+            node_id: node_id::entity(node_id::TEAM, id),
+            org_id: 1,
+            name: format!("Team {id}"),
+            slug: format!("team-{id}"),
+            description: None,
+            privacy: TeamPrivacy::Closed,
+            notifications_enabled: true,
+            parent_id: Some(parent_id),
+            members: Vec::new(),
+            repos: Vec::new(),
+            created_at: Timestamp::SEED,
+            updated_at: Timestamp::SEED,
+        }
+    }
+
+    #[test]
+    fn a_walk_of_teams_whose_parents_form_a_cycle_ends() {
+        // Given two teams of one organization that are each the parent of the other
+        let store = StoreBuilder::new().build();
+        store
+            .update(|tx| {
+                tx.table_mut::<Teams>().insert(team(2, 3))?;
+                tx.table_mut::<Teams>().insert(team(3, 2))?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .view(|tx| {
+                let teams = tx.table::<Teams>();
+                let first = teams.get(2).unwrap();
+                // When the walks go up and down from one of them
+                let up = ancestors(teams, first).count();
+                let down = descendants(teams, first).count();
+                // Then each ends after at most one step per team
+                assert_eq!((up, down), (2, 2));
+                Ok(())
+            })
+            .unwrap();
+    }
 }
