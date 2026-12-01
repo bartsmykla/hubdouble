@@ -1349,6 +1349,15 @@ async fn the_user_list_pages_every_account_by_id_with_since() {
     assert_eq!(fixture::ALICE_ID, 1001);
     assert_eq!(logins(&body(&grouped, 200, "grouped")), ["bob"]);
     assert_eq!(logins(&body(&doubled, 200, "doubled")), ["alice"]);
+
+    // When a space, and a no-break space, stand before the number
+    let spaced = anonymous.get("users?since=%201001&per_page=1").await;
+    let unbroken = anonymous.get("users?since=%C2%A01001&per_page=1").await;
+
+    // Then only the space is skipped, as live `gh api 'users?since=%201000&per_page=1'` lists
+    // the account after 1000 and `%C2%A01000` the first account (2026-12-01)
+    assert_eq!(logins(&body(&spaced, 200, "spaced")), ["bob"]);
+    assert_eq!(logins(&body(&unbroken, 200, "unbroken")), ["alice"]);
 }
 
 #[tokio::test]
@@ -1544,6 +1553,45 @@ async fn an_address_that_its_holder_deletes_does_not_pass_to_a_younger_account()
         .post("user/emails", &json!({"emails": ["shared@example.com"]}))
         .await;
     assert_eq!(again.status.as_u16(), 201);
+}
+
+#[tokio::test]
+async fn a_bot_created_with_an_email_holds_it_and_a_malformed_email_is_no_address() {
+    // Given a bot created with an email, and a user created with text that is no address
+    let server = start().await;
+    for entry in [
+        json!({"login": "release[bot]", "type": "Bot", "email": "release@example.com",
+               "tokens": [{"token": "ghp_release_bot"}]}),
+        json!({"login": "gus", "email": "invalid", "tokens": [{"token": "ghp_gus"}]}),
+    ] {
+        let created = server.admin(Method::POST, "user", Some(&entry)).await;
+        assert_eq!(created.status.as_u16(), 201, "{:?}", created.body);
+    }
+    let bot = GoGithub::new(&server).with_token("ghp_release_bot");
+    let gus = GoGithub::new(&server).with_token("ghp_gus");
+
+    // When the bot reads its addresses and adds one, and the user reads theirs
+    let before = body(&bot.get("user/emails").await, 200, "list");
+    let added = bot
+        .post("user/emails", &json!({"emails": ["release@work.example"]}))
+        .await;
+    let after = body(&bot.get("user/emails").await, 200, "list");
+    let profile = body(&bot.get("user").await, 200, "profile");
+    let none = body(&gus.get("user/emails").await, 200, "list");
+
+    // Then the bot keeps its primary address and profile email, and the text is no address
+    assert_eq!(
+        before,
+        json!([{"email": "release@example.com", "primary": true, "verified": true,
+                "visibility": "public"}])
+    );
+    assert_eq!(added.status.as_u16(), 201);
+    assert_eq!(
+        addresses(&after),
+        ["release@example.com", "release@work.example"]
+    );
+    assert_eq!(profile["email"], "release@example.com");
+    assert_eq!(none, json!([]));
 }
 
 #[tokio::test]

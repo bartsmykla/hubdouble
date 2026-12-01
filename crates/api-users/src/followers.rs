@@ -139,8 +139,10 @@ fn named<'t>(tx: &'t Tx, login: &str) -> Result<&'t Arc<Account>, ApiError> {
 
 fn page(ctx: &Ctx<'_>, ids: impl Iterator<Item = i64>) -> Result<Reply, ApiError> {
     let accounts = ctx.tx().table::<Accounts>();
-    let listed: Vec<&Arc<Account>> = ids.filter_map(|id| accounts.get(id)).collect();
-    ctx.page(&listed, |a| SimpleUser::new(ctx.urls(), a))
+    let listed: Vec<i64> = ids.collect();
+    ctx.page(&listed, |id| {
+        SimpleUser::new(ctx.urls(), accounts.author(*id))
+    })
 }
 
 fn listed(tx: &Tx, login: &str) -> Result<i64, ApiError> {

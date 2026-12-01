@@ -59,7 +59,7 @@ impl Profile {
 pub(crate) fn profile_email(tx: &Tx, a: &Account) -> Option<String> {
     match tx.table::<Profiles>().get(a.id) {
         Some(profile) if profile.holds_addresses => profile.email.clone(),
-        _ if a.kind == AccountKind::User && !a.verified_email => None,
+        _ if a.kind != AccountKind::Organization && !a.verified_email => None,
         _ => a.email.clone(),
     }
 }
@@ -304,7 +304,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 fn leading_integer(text: &str) -> i64 {
-    let text = text.trim_start();
+    let text = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
