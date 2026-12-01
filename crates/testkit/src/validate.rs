@@ -218,9 +218,6 @@ fn allow_github_conclusions(mut schema: Value) -> Value {
     schema
 }
 
-/// Octokit's `deployment` takes only an object as `payload`. GitHub's description of the
-/// `deployment` and `deployment_status` webhooks takes an object or a string, as the REST
-/// answer does, so a string passes here too.
 fn allow_string_deployment_payload(mut schema: Value) -> Value {
     let payload = "/definitions/deployment/properties/payload";
     let object = schema
@@ -369,10 +366,6 @@ fn event_with_typed_payload() -> Value {
 
 const DEPLOYMENT_STATUS: &str = "#/components/schemas/deployment-status";
 
-/// The description's `deployment-status` whose `target_url`, `log_url` and `environment_url`
-/// are a URI or `""`: GitHub answers `""` for a status without them, which is the `default`
-/// the description itself gives each. Its `state` may also be `waiting`, which GitHub answers
-/// for a status of a job that waits for a review and the description leaves out.
 fn deployment_status_with_empty_urls() -> Value {
     let mut status = OPENAPI
         .doc
