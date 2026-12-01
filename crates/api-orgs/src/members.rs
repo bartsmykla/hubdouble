@@ -394,8 +394,8 @@ fn own_list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let accounts = tx.table::<Accounts>();
     let (mut memberships, behind_sso): (Vec<_>, Vec<_>) = tx
         .table::<Memberships>()
-        .iter()
-        .filter(|m| m.user_id == me.id && state.is_none_or(|state| m.state == state))
+        .memberships_of(me.id)
+        .filter(|m| state.is_none_or(|state| m.state == state))
         .filter_map(|m| Some((m, accounts.get(m.org_id)?)))
         .partition(|(_, org)| sso_passed(ctx, org));
     memberships.sort_by_key(|(_, org)| org.id);

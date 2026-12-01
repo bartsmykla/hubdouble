@@ -1334,8 +1334,12 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
             "fork_of": "acme/private",
         }))
         .entry(json!({
-            "kind": "repository", "owner": "carol", "name": "onward", "visibility": "private",
+            "kind": "repository", "owner": "bob", "name": "deeper", "visibility": "private",
             "fork_of": "bob/shared",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "carol", "name": "onward", "visibility": "private",
+            "fork_of": "bob/deeper",
         }))
         .entry(json!({
             "kind": "repository", "owner": "carol", "name": "mirror", "visibility": "private",
@@ -1383,6 +1387,7 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
 
     // And a fork that another account forked is gone too, while that account keeps its repository
     expect(bob.get("repos/bob/shared").await, 404);
+    expect(bob.get("repos/bob/deeper").await, 404);
     let onward = expect(carol.get("repos/carol/onward").await, 200).json();
     assert_eq!(onward["fork"], true);
     assert_eq!(onward["parent"]["full_name"], "acme/private");
