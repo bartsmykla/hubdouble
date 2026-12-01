@@ -1,11 +1,11 @@
-use hubdouble_auth::{Actor, can_see, repo_role};
+use hubdouble_auth::{Actor, can_see, repo_role, require_sso};
 use hubdouble_model::{
     ApiError, Grant, Installation, MembershipState, OrgRole, RepoRole, RepositorySelection,
     Requirement, Scope, Token, TokenKind,
 };
 use hubdouble_render::{self as render, RepoPermissions};
 use hubdouble_rest::{Ctx, Registry, Reply};
-use hubdouble_store::{Accounts, Installations, Memberships, Repos, Tx};
+use hubdouble_store::{Accounts, Installations, Memberships, Tx};
 use serde::Serialize;
 
 use crate::events;
@@ -129,6 +129,10 @@ fn repositories(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .get(ctx.param_i64("installation_id")?)
         .filter(|i| i.app_id == app_id && reaches(token, i) && accessible(tx, user.id, i))
         .ok_or_else(missing)?;
+    if installation.suspended_at.is_some() {
+        return Err(ApiError::forbidden("This installation has been suspended")
+            .with_docs(REPOSITORIES_DOCS));
+    }
     let owner = tx
         .table::<Accounts>()
         .get(installation.account_id)
@@ -181,11 +185,11 @@ fn change(ctx: &mut Ctx<'_>, add: bool, docs: &'static str) -> Result<Reply, Api
         .get(ctx.param_i64("installation_id")?)
         .map(|i| Installation::clone(i))
         .ok_or_else(missing)?;
-    let repo = tx
-        .table::<Repos>()
-        .get(ctx.param_i64("repository_id")?)
-        .filter(|repo| can_see(tx, ctx.actor(), repo))
-        .ok_or_else(missing)?;
+    let repo = ctx.repo()?;
+    if !can_see(tx, ctx.actor(), repo) {
+        return Err(missing());
+    }
+    require_sso(tx, ctx.actor(), repo).map_err(|e| e.with_docs(docs))?;
     if repo_role(tx, user.id, repo) < Some(RepoRole::Admin) {
         return Err(ApiError::forbidden("Must have admin rights to Repository.").with_docs(docs));
     }
@@ -202,6 +206,12 @@ fn change(ctx: &mut Ctx<'_>, add: bool, docs: &'static str) -> Result<Reply, Api
     }
     if all || before.repo_ids.contains(&repo_id) == add {
         return Ok(Reply::empty());
+    }
+    if !add && before.repo_ids.len() == 1 {
+        return Err(
+            ApiError::unprocessable("The installation would be left without a repository")
+                .with_docs(docs),
+        );
     }
     let mut next = before.clone();
     if add {

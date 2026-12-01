@@ -26,6 +26,7 @@ const SSO_INSTALLATION_ID: i64 = 5002;
 const OTHER_INSTALLATION_ID: i64 = 5003;
 const ALICE_INSTALLATION_ID: i64 = 5004;
 const VAULT_REPO_ID: i64 = 3003;
+const ATTIC_REPO_ID: i64 = 3004;
 const ALICE_USER_TOKEN: &str = "ghu_a11ce000000000000000000000000000000";
 const CAROL_USER_TOKEN: &str = "ghu_ca401000000000000000000000000000000";
 const OTHER_APP_USER_TOKEN: &str = "ghu_07he4000000000000000000000000000000";
@@ -37,6 +38,10 @@ fn setup() -> Builder {
         .entry(json!({
             "kind": "repository", "id": VAULT_REPO_ID, "owner": fixture::SSO_ORG, "name": "vault",
             "visibility": "private"
+        }))
+        .entry(json!({
+            "kind": "repository", "id": ATTIC_REPO_ID, "owner": fixture::ORG, "name": "attic",
+            "visibility": "private", "archived": true
         }))
         .entry(json!({
             "kind": "app", "id": OTHER_APP_ID, "slug": "other-app", "owner": fixture::ALICE,
@@ -119,6 +124,15 @@ async fn event(server: &TestServer, name: &str, action: &str) -> Value {
     assert_eq!(event["event"], name);
     assert_eq!(event["payload"]["action"], action);
     event["payload"].clone()
+}
+
+fn pass_sso(server: &TestServer) {
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| hubdouble_auth::record_sso(tx, fixture::ALICE_ID, fixture::SSO_ORG_ID))
+        .unwrap_or_else(|e| panic!("record the SSO: {e:?}"));
 }
 
 async fn patch_installation(server: &TestServer, id: i64, body: &Value) {
@@ -472,6 +486,29 @@ async fn a_user_token_lists_the_repositories_of_an_installation_with_the_users_r
     assert_eq!(ok(&second)["total_count"], 2);
     assert_eq!(ok(&second)["repositories"][0]["full_name"], "acme/private");
 
+    // When the installation is suspended
+    patch_installation(
+        &server,
+        fixture::INSTALLATION_ID,
+        &json!({"suspended": true}),
+    )
+    .await;
+    let suspended = alice.get(&path).await;
+    let still_listed = ok(&alice.get("user/installations").await);
+    patch_installation(
+        &server,
+        fixture::INSTALLATION_ID,
+        &json!({"suspended": false}),
+    )
+    .await;
+
+    // Then its repositories are closed to the token, and the installation stays in the list
+    assert_eq!(suspended.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        still_listed["installations"][0]["suspended_at"],
+        "2026-01-01T00:00:00Z"
+    );
+
     // When the installation is out of the token's reach: carol has no role in the other
     // organization, the other App's token names this App's installation, a classic token
     // names any, and the ID is unknown
@@ -549,6 +586,14 @@ async fn a_repository_admin_adds_and_removes_a_repository_of_an_installation() {
     assert_eq!(left["total_count"], 1);
     assert_eq!(left["repositories"][0]["full_name"], "acme/private");
 
+    // When she removes the private repository, the last one that the installation holds
+    let answer = alice.call(Method::DELETE, &private).await;
+
+    // Then GitHub refuses it, and the installation keeps the repository
+    assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(events(&server).await, Vec::<Value>::new());
+    assert_eq!(ok(&reader.get(&listed).await)["total_count"], 1);
+
     // When a caller may not change the installation: carol is no admin of the repository, and
     // a user token of the App is not a classic token
     for client in [&carol, &reader] {
@@ -583,7 +628,9 @@ async fn a_repository_admin_adds_and_removes_a_repository_of_an_installation() {
     }
 
     // When the repository or the installation is not there for the caller: bob cannot see the
-    // private repository, the repository belongs to another account, and the ID is unknown
+    // private repository, the repository belongs to another account,
+    // whose SSO alice has passed, and the ID is unknown
+    pass_sso(&server);
     let elsewhere = format!("{listed}/{VAULT_REPO_ID}");
     let unknown = format!(
         "user/installations/5999/repositories/{}",
@@ -597,9 +644,46 @@ async fn a_repository_admin_adds_and_removes_a_repository_of_an_installation() {
             assert_eq!(answer.status, StatusCode::NOT_FOUND, "{method} {path}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_repository_change_follows_sso_and_takes_an_archived_repository() {
+    // Given alice, an owner of both organizations who has not passed the SSO of the second,
+    // and bob, who cannot see the archived private repository of the first
+    let server = setup().start().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let listed = format!(
+        "user/installations/{}/repositories",
+        fixture::INSTALLATION_ID
+    );
+
+    // When alice names a private repository of an organization that enforces SSO before her SSO
+    let all = format!("user/installations/{SSO_INSTALLATION_ID}/repositories/{VAULT_REPO_ID}");
+    for method in [Method::PUT, Method::DELETE] {
+        let answer = alice.call(method.clone(), &all).await;
+
+        // Then GitHub asks for SSO
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method}");
+        assert!(
+            answer.header("x-github-sso").starts_with("required; url="),
+            "{method}"
+        );
+    }
+    pass_sso(&server);
+
+    // When the repository is archived
+    let attic = format!("{listed}/{ATTIC_REPO_ID}");
+    let hidden = bob.call(Method::PUT, &attic).await;
+    let added = alice.call(Method::PUT, &attic).await;
+
+    // Then a caller who cannot see it finds nothing, and an admin adds it as any other
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND);
+    assert_eq!(added.status, StatusCode::NO_CONTENT);
+    let payload = event(&server, "installation_repositories", "added").await;
+    assert_eq!(payload["repositories_added"][0]["full_name"], "acme/attic");
 
     // When the installation holds every repository of its account
-    let all = format!("user/installations/{SSO_INSTALLATION_ID}/repositories/{VAULT_REPO_ID}");
     let added = alice.call(Method::PUT, &all).await;
     let removed = alice.call(Method::DELETE, &all).await;
 
