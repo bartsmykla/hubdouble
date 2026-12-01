@@ -396,9 +396,6 @@ missing:
     code-security/set-configuration-as-default-for-enterprise
     code-security/update-configuration
     code-security/update-enterprise-configuration
-  codes-of-conduct:
-    codes-of-conduct/get-all-codes-of-conduct
-    codes-of-conduct/get-conduct-code
   codespaces:
     codespaces/add-repository-for-secret-for-authenticated-user
     codespaces/add-selected-repo-to-org-secret
@@ -582,8 +579,6 @@ missing:
     repos/delete-deploy-key
     repos/get-deploy-key
     repos/list-deploy-keys
-  emojis:
-    emojis/get
   gists:
     gists/check-is-starred
     gists/create
@@ -684,12 +679,6 @@ missing:
   markdown:
     markdown/render
     markdown/render-raw
-  meta:
-    meta/get
-    meta/get-all-versions
-    meta/get-octocat
-    meta/get-zen
-    meta/root
   metrics:
     repos/get-clones
     repos/get-code-frequency-stats
@@ -917,8 +906,6 @@ missing:
     pulls/request-copilot-code-review
     pulls/rerequest-reviewers
     pulls/update-branch
-  rate-limit:
-    rate-limit/get
   reactions:
     reactions/create-for-commit-comment
     reactions/create-for-issue
