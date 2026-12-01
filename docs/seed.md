@@ -167,7 +167,7 @@ The ID `15368` and the slug `github-actions` belong to the built-in GitHub Actio
 | `events` | List of event names | No | The App's events |
 | `suspended` | Boolean | No | `false` |
 
-Use `selected` to give an installation access to named repositories. The repositories must belong to the account. Each installation permission must be within the App's grant.
+Use `selected` to give an installation access to named repositories. The repositories must belong to the account. Each installation permission must be within the App's grant. An installation never holds `installation_repositories`, which an App holds only for its user access tokens: the default leaves it out, and naming it fails with `422`.
 
 ```yaml
 - kind: installation

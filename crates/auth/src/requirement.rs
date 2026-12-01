@@ -79,6 +79,10 @@ pub const APP_PERMISSIONS: &[&str] = &[
     "workflows",
 ];
 
+/// The names of [`APP_PERMISSIONS`] that an App holds for its user access tokens and that an
+/// installation never holds: GitHub's installation schema has no such property.
+pub const USER_TOKEN_PERMISSIONS: &[&str] = &["installation_repositories"];
+
 /// The App permissions whose reads GitHub serves as public data: the permissions of the
 /// repository and org reads that `docs/inventory/rest-permissions.tsv` marks `public_read`. A
 /// read whose grants are all of these passes for an anonymous caller, for an installation that

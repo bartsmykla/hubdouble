@@ -222,6 +222,14 @@ fn update_installation(
     )?;
     if let Some(permissions) = input.permissions {
         if permissions
+            .keys()
+            .any(|p| hubdouble_auth::USER_TOKEN_PERMISSIONS.contains(&p.as_str()))
+        {
+            return Err(ApiError::unprocessable(
+                "Not a permission of an installation",
+            ));
+        }
+        if permissions
             .iter()
             .any(|(p, v)| app.permissions.get(p).is_none_or(|g| g < v))
         {
