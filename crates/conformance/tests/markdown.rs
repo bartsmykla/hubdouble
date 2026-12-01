@@ -287,6 +287,28 @@ async fn an_installation_that_reads_contents_but_no_issues_gets_no_issue_links()
 }
 
 #[tokio::test]
+async fn mentions_and_references_past_the_bound_stay_text() {
+    // Given a text that mentions a user 10 010 times
+    let server = start().await;
+    let client = GoGithub::new(&server);
+    let text = "@alice ".repeat(10_010);
+
+    // When it is rendered in gfm mode
+    let answer = client
+        .post("markdown", &json!({"text": text, "mode": "gfm"}))
+        .await;
+
+    // Then the first 10 000 are links and the rest text, the bound that `docs/fidelity.md`
+    // records
+    assert_eq!(
+        html(&answer, "mentions")
+            .matches("class=\"user-mention")
+            .count(),
+        10_000
+    );
+}
+
+#[tokio::test]
 async fn a_request_without_a_text_or_with_an_unknown_mode_is_refused() {
     // Given an anonymous client
     let server = start().await;

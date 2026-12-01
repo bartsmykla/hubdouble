@@ -4,6 +4,7 @@ mod render;
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use hubdouble_auth::{Actor, Target, authorize};
@@ -20,6 +21,7 @@ const RAW_DOCS: &str =
     "https://docs.github.com/rest/markdown/markdown#render-a-markdown-document-in-raw-mode";
 const MAX_BODY_BYTES: usize = 401 * 1024;
 const MAX_TEXT_CHARS: usize = 400 * 1024;
+const MAX_LINKS: usize = 10_000;
 const RAW_TYPES: [&str; 2] = ["text/plain", "text/x-markdown"];
 
 const READ_CONTENTS: Requirement = Requirement {
@@ -82,6 +84,7 @@ struct Stored<'a> {
     tx: &'a Tx,
     actor: &'a Actor,
     context: Option<Arc<Repo>>,
+    links_left: Cell<usize>,
 }
 
 impl Stored<'_> {
@@ -95,14 +98,19 @@ impl Stored<'_> {
 
 impl Lookup for Stored<'_> {
     fn account(&self, login: &str) -> Option<Mentioned> {
+        let left = self.links_left.get().checked_sub(1)?;
         let account = self.tx.table::<Accounts>().by_login(login)?;
-        (account.kind != AccountKind::Bot).then(|| Mentioned {
-            login: account.login.clone(),
-            organization: account.kind == AccountKind::Organization,
+        (account.kind != AccountKind::Bot).then(|| {
+            self.links_left.set(left);
+            Mentioned {
+                login: account.login.clone(),
+                organization: account.kind == AccountKind::Organization,
+            }
         })
     }
 
     fn issue(&self, repo: Option<(&str, &str)>, number: i64) -> Option<Referenced> {
+        let left = self.links_left.get().checked_sub(1)?;
         let repo = match repo {
             Some((owner, name)) => self.readable(owner, name)?,
             None => self.context.clone()?,
@@ -114,6 +122,7 @@ impl Lookup for Stored<'_> {
             &READ_ISSUES
         };
         authorize(self.tx, self.actor, needed, Target::Repo(&repo)).ok()?;
+        self.links_left.set(left);
         let owner = self.tx.table::<Accounts>().get(repo.owner_id)?;
         Some(Referenced {
             id: issue.id,
@@ -174,6 +183,7 @@ fn answer(ctx: &Ctx<'_>, text: &str, gfm: bool, context: Option<&str>) -> Result
         tx: ctx.tx(),
         actor: ctx.actor(),
         context: None,
+        links_left: Cell::new(MAX_LINKS),
     };
     stored.context = context
         .filter(|_| gfm)

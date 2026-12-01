@@ -62,6 +62,8 @@ const SCOPES: [(&str, &str); 50] = [
     ("jsx", "source-js-jsx"),
 ];
 
+const MAX_TABLE_CELLS: usize = 200_000;
+
 const ALERTS: [(&str, &str, &str, &str); 5] = [
     (
         "note",
@@ -921,12 +923,11 @@ impl<'a> Writer<'_, 'a> {
                 Event::Text(text) => self.text(text),
                 Event::Code(code) => self.inline_code(code),
                 Event::Html(source) | Event::InlineHtml(source) => self.raw_html(source),
-                Event::SoftBreak => self.soft_break(),
                 Event::HardBreak if self.picture.is_none() => {
                     self.child(true);
                     self.out.push_str("<br>\n");
                 }
-                Event::HardBreak => {}
+                Event::SoftBreak | Event::HardBreak => self.soft_break(),
                 Event::Rule => {
                     self.block_in_item();
                     self.line();
@@ -1013,6 +1014,30 @@ impl<'a> Writer<'_, 'a> {
     }
 }
 
+/// At least as many cells as the tables of `text` have once each row is as wide as its table:
+/// every line under a line of dashes and bars, up to a blank line, counts as a row of the
+/// widest such line above it.
+fn table_cells(text: &str) -> usize {
+    let mut cells = 0usize;
+    let mut columns = 0usize;
+    for line in text.lines() {
+        let line = line.trim_start_matches([' ', '\t', '>']).trim_end();
+        if line.is_empty() {
+            columns = 0;
+            continue;
+        }
+        if line
+            .bytes()
+            .all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'))
+        {
+            let dashed = line.split('|').filter(|part| part.contains('-')).count();
+            columns = columns.max(dashed);
+        }
+        cells = cells.saturating_add(columns);
+    }
+    cells
+}
+
 fn run_of(text: &str) -> String {
     let mut first = DefaultHasher::new();
     text.hash(&mut first);
@@ -1023,8 +1048,10 @@ fn run_of(text: &str) -> String {
 
 /// The HTML of the Markdown `text`, as the rules of `settings` write it.
 pub(crate) fn render(text: &str, settings: &Settings<'_>) -> String {
-    let mut options =
-        Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH;
+    let mut options = Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH;
+    if table_cells(text) <= MAX_TABLE_CELLS {
+        options |= Options::ENABLE_TABLES;
+    }
     if settings.gfm {
         options |= Options::ENABLE_TASKLISTS | Options::ENABLE_GFM;
     }

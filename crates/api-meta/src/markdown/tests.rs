@@ -396,6 +396,52 @@ fn a_repeated_raw_attribute_keeps_its_first_value() {
 }
 
 #[test]
+fn a_picture_keeps_its_sources_for_each_theme() {
+    // Given GitHub's documented theme-aware image, whose live answer of 2026-12-01 is below,
+    // and an image whose alternative text has a hard line break
+    let picture = "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\"><img alt=\"logo\" src=\"light.png\"></picture>";
+    let broken = "![A line  \nbreak](a.png)";
+
+    // When each is rendered in the default mode
+    let themed = rendered(picture, Mode::Markdown);
+    let alt = rendered(broken, Mode::Markdown);
+
+    // Then the source keeps `media` and `srcset` inside GitHub's frame, the attributes of the
+    // image keep their order, and the line break is a space
+    assert_eq!(
+        themed,
+        "<p><themed-picture data-catalyst-inline=\"true\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\"><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"light.png\"><img alt=\"logo\" src=\"light.png\" style=\"max-width: 100%;\"></a></picture></themed-picture></p>\n"
+    );
+    assert_eq!(
+        alt,
+        "<p><a target=\"_blank\" rel=\"noopener noreferrer\" href=\"a.png\"><img src=\"a.png\" alt=\"A line break\" style=\"max-width: 100%;\"></a></p>\n"
+    );
+}
+
+#[test]
+fn a_text_with_more_table_cells_than_the_bound_is_rendered_without_tables() {
+    // Given a text of 100 tables of 600 columns whose 60 rows have one cell each, which
+    // pulldown-cmark fills to 3.6 million cells, and one small table
+    let wide = format!(
+        "{}\n{}\n{}\n",
+        "a|".repeat(600),
+        "-|".repeat(600),
+        "b|\n".repeat(60)
+    );
+    let many = wide.repeat(100);
+    let small = "a|b\n-|-\n1|2\n";
+
+    // When each is rendered in gfm mode
+    let unread = rendered(&many, Mode::Gfm);
+    let read = rendered(small, Mode::Gfm);
+
+    // Then the first has no table and stays near the size of its text, and the second has one
+    assert!(!unread.contains("<table"));
+    assert!(unread.len() < 2 * many.len(), "{}", unread.len());
+    assert!(read.contains("<table role=\"table\">"), "{read}");
+}
+
+#[test]
 fn images_link_to_themselves() {
     // Given live samples of an image with a relative address, one on GitHub's own host and
     // one with a data address

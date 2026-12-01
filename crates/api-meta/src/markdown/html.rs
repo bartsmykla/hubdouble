@@ -151,6 +151,9 @@ const ATTRIBUTES: [&str; 68] = [
     "longdesc",
 ];
 const DIRECTED: [&str; 10] = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol"];
+/// The mark in the attributes of an image where its `src` goes, a character that no attribute
+/// of the cleaner holds.
+pub(crate) const SOURCE: char = '\u{0}';
 const SCHEMES: [&str; 4] = ["http", "https", "mailto", "xmpp"];
 
 /// Appends `text` with `&`, `<` and `>` escaped, as GitHub writes text.
@@ -240,6 +243,8 @@ pub(crate) fn foreign(url: &str, settings: &Settings<'_>) -> bool {
 }
 
 /// Appends an image as GitHub frames one: inside a link to itself, unless a link holds it.
+/// `attributes` are written as they are, with the place of `src` among them marked by
+/// [`SOURCE`], or before them without a mark.
 pub(crate) fn image(
     out: &mut String,
     settings: &Settings<'_>,
@@ -261,10 +266,15 @@ pub(crate) fn image(
         let _ = write!(out, "\" href=\"{address}\">");
     }
     out.push_str("<img");
-    if shown {
-        let _ = write!(out, " src=\"{address}\"");
-    }
-    out.push_str(attributes);
+    let written = if shown {
+        format!(" src=\"{address}\"")
+    } else {
+        String::new()
+    };
+    let (before, after) = attributes.split_once(SOURCE).unwrap_or(("", attributes));
+    out.push_str(before);
+    out.push_str(&written);
+    out.push_str(after);
     out.push_str(" style=\"max-width: 100%;");
     if let Some(height) = height.filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_digit()))
     {
@@ -508,12 +518,17 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
         let own = match name {
             "a" => key == "href",
             "img" => key == "src",
+            "source" => key == "srcset",
             "div" => key == "itemscope" || key == "itemtype",
             "blockquote" | "del" | "ins" | "q" => key == "cite",
             _ => false,
         };
         let refused = key == "href" && !value.is_some_and(|url| allowed_url(&unescaped(url)));
-        if !own && !ATTRIBUTES.contains(&key.as_str()) || name == "img" && key == "src" || refused {
+        if name == "img" && key == "src" {
+            kept.push(SOURCE);
+            continue;
+        }
+        if !own && !ATTRIBUTES.contains(&key.as_str()) || refused {
             continue;
         }
         directed |= key == "dir";
@@ -562,6 +577,9 @@ fn opening(out: &mut String, tag: &Tag<'_>, settings: &Settings<'_>, raw: &mut R
             }
             if settings.context && !directed && DIRECTED.contains(&name) {
                 kept.push_str(" dir=\"auto\"");
+            }
+            if name == "picture" {
+                out.push_str("<themed-picture data-catalyst-inline=\"true\">");
             }
             let _ = write!(out, "<{name}{kept}>");
             if !VOID.contains(&name) {
@@ -613,6 +631,9 @@ pub(crate) fn sanitize(
             let _ = write!(out, "</{name}>");
             if name == "table" && settings.gfm {
                 out.push_str("</markdown-accessiblity-table>");
+            }
+            if name == "picture" {
+                out.push_str("</themed-picture>");
             }
         }
     }
