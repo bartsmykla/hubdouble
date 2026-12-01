@@ -4,10 +4,10 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Repo, SquashMergeCommitMessage, SquashMergeCommitTitle,
-    Timestamp, Visibility, node_id,
+    Account, AccountKind, ApiError, Issue, IssueState, Repo, SquashMergeCommitMessage,
+    SquashMergeCommitTitle, Team, TeamPrivacy, Timestamp, Visibility, node_id,
 };
-use hubdouble_store::{Accounts, Deleted, Repos, StoreBuilder};
+use hubdouble_store::{Accounts, Deleted, Issues, Repos, StoreBuilder, Teams};
 
 fn account(id: i64) -> Account {
     Account {
@@ -98,6 +98,7 @@ fn bench(c: &mut Criterion) {
         });
     });
     fork_chain_deletion(c);
+    team_chain_deletion(c);
 }
 
 fn fork_chain_deletion(c: &mut Criterion) {
@@ -127,6 +128,89 @@ fn fork_chain_deletion(c: &mut Criterion) {
                 store
                     .update(|tx| {
                         tx.delete(&Deleted::Repo(black_box(root.clone())))?;
+                        Err::<(), _>(ApiError::not_found())
+                    })
+                    .unwrap_err()
+            });
+        },
+    );
+}
+
+fn team(id: i64, org_id: i64, parent_id: Option<i64>) -> Team {
+    Team {
+        id,
+        node_id: node_id::entity(node_id::TEAM, id),
+        org_id,
+        name: format!("team{id}"),
+        slug: format!("team{id}"),
+        description: None,
+        privacy: TeamPrivacy::Closed,
+        notifications_enabled: true,
+        parent_id,
+        members: Vec::new(),
+        repos: Vec::new(),
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
+}
+
+fn issue(id: i64, repo_id: i64, number: i64, user_id: i64) -> Issue {
+    Issue {
+        id,
+        node_id: node_id::entity(node_id::ISSUE, id),
+        repo_id,
+        number,
+        title: format!("issue {number}"),
+        body: None,
+        user_id,
+        state: IssueState::Open,
+        state_reason: None,
+        locked: false,
+        active_lock_reason: None,
+        label_ids: Vec::new(),
+        assignee_ids: Vec::new(),
+        closed_by: None,
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+        closed_at: None,
+        last_edited_at: None,
+        pull: None,
+    }
+}
+
+fn team_chain_deletion(c: &mut Criterion) {
+    let store = StoreBuilder::new().build();
+    let root = store
+        .update(|tx| {
+            let org = tx.next_id();
+            tx.table_mut::<Accounts>().insert(account(org))?;
+            let repo = tx.next_id();
+            tx.table_mut::<Repos>()
+                .insert(private_repo(repo, org, None))?;
+            for number in 1..=1000 {
+                let id = tx.next_id();
+                tx.table_mut::<Issues>()
+                    .insert(issue(id, repo, number, org))?;
+            }
+            let mut parent = None;
+            let mut root = None;
+            for _ in 0..1000 {
+                let id = tx.next_id();
+                let team = tx.table_mut::<Teams>().insert(team(id, org, parent))?;
+                root.get_or_insert(team);
+                parent = Some(id);
+            }
+            Ok(root)
+        })
+        .unwrap()
+        .unwrap();
+    c.bench_function(
+        "store_delete_a_team_with_a_chain_of_999_child_teams_beside_1000_issues",
+        |b| {
+            b.iter(|| {
+                store
+                    .update(|tx| {
+                        tx.delete(&Deleted::Team(black_box(root.clone())))?;
                         Err::<(), _>(ApiError::not_found())
                     })
                     .unwrap_err()

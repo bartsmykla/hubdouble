@@ -23,15 +23,22 @@ pub fn ancestors<'a>(teams: &'a Teams, team: &'a Team) -> impl Iterator<Item = &
     .take(teams.len())
 }
 
+pub fn descendants<'a>(teams: &'a Teams, team: &Team) -> impl Iterator<Item = &'a Arc<Team>> {
+    let org_id = team.org_id;
+    let children = move |id| teams.child_teams(id).filter(move |t| t.org_id == org_id);
+    let mut stack: Vec<_> = children(team.id).collect();
+    std::iter::from_fn(move || {
+        let next = stack.pop()?;
+        stack.extend(children(next.id));
+        Some(next)
+    })
+}
+
 pub fn team_member(tx: &Tx, team: &Team, user_id: i64) -> Option<TeamRole> {
     let teams = tx.table::<Teams>();
     let direct = team.members.iter().find(|m| m.user_id == user_id);
-    let inherited = || {
-        teams.children(team.org_id).any(|child| {
-            child.members.iter().any(|m| m.user_id == user_id)
-                && ancestors(teams, child).any(|parent| parent.id == team.id)
-        })
-    };
+    let inherited =
+        || descendants(teams, team).any(|child| child.members.iter().any(|m| m.user_id == user_id));
     let role = direct
         .map(|m| m.role)
         .or_else(|| inherited().then_some(TeamRole::Member))?;

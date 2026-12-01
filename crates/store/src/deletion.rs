@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use hubdouble_model::{Account, ApiError, Environment, Repo, RulesetSource, Team};
@@ -28,6 +29,38 @@ pub enum Deleted {
 pub type DeletionSubscriber = fn(&mut TxMut<'_>, &Deleted) -> Result<(), ApiError>;
 
 pub(crate) fn delete(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    let mut teams = HashSet::new();
+    delete_with(tx, deleted, &mut teams)?;
+    drop_team_requests(tx, &teams);
+    Ok(())
+}
+
+fn drop_team_requests(tx: &mut TxMut<'_>, teams: &HashSet<i64>) {
+    if teams.is_empty() {
+        return;
+    }
+    let requested: Vec<_> = tx
+        .table::<Issues>()
+        .iter()
+        .filter(|i| {
+            i.pull
+                .as_ref()
+                .is_some_and(|p| p.requested_teams.iter().any(|t| teams.contains(t)))
+        })
+        .cloned()
+        .collect();
+    replace_each(tx, requested, |issue| {
+        if let Some(pull) = issue.pull.as_mut() {
+            pull.requested_teams.retain(|t| !teams.contains(t));
+        }
+    });
+}
+
+fn delete_with(
+    tx: &mut TxMut<'_>,
+    deleted: &Deleted,
+    teams: &mut HashSet<i64>,
+) -> Result<(), ApiError> {
     if let Deleted::Account(account) = deleted {
         let repos: Vec<i64> = tx
             .table::<Repos>()
@@ -36,17 +69,17 @@ pub(crate) fn delete(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
             .collect();
         for id in repos {
             if let Some(repo) = tx.table::<Repos>().get(id).cloned() {
-                delete(tx, &Deleted::Repo(repo))?;
+                delete_with(tx, &Deleted::Repo(repo), teams)?;
             }
         }
-        let teams = tx.table::<Teams>();
-        let roots: Vec<_> = teams
+        let table = tx.table::<Teams>();
+        let roots: Vec<_> = table
             .children(account.id)
-            .filter(|t| t.parent_id.is_none_or(|p| teams.get(p).is_none()))
+            .filter(|t| t.parent_id.is_none_or(|p| table.get(p).is_none()))
             .cloned()
             .collect();
         for team in roots {
-            delete(tx, &Deleted::Team(team))?;
+            delete_with(tx, &Deleted::Team(team), teams)?;
         }
         let bots: Vec<_> = tx
             .table::<Apps>()
@@ -55,10 +88,10 @@ pub(crate) fn delete(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
             .filter_map(|a| tx.table::<Accounts>().get(a.bot_id).cloned())
             .collect();
         for bot in bots {
-            delete(tx, &Deleted::Account(bot))?;
+            delete_with(tx, &Deleted::Account(bot), teams)?;
         }
     }
-    delete_nested(tx, deleted)?;
+    delete_nested(tx, deleted, teams)?;
     if let Deleted::Repo(repo) = deleted {
         let environments: Vec<_> = tx
             .table::<Environments>()
@@ -66,7 +99,7 @@ pub(crate) fn delete(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
             .cloned()
             .collect();
         for environment in environments {
-            delete(tx, &Deleted::Environment(environment))?;
+            delete_with(tx, &Deleted::Environment(environment), teams)?;
         }
     }
     for subscriber in tx.deletion_subscribers().iter() {
@@ -78,23 +111,8 @@ pub(crate) fn delete(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
             drop_repo(tx, repo.id);
         }
         Deleted::Team(team) => {
-            let id = team.id;
-            let requested: Vec<_> = tx
-                .table::<Issues>()
-                .iter()
-                .filter(|i| {
-                    i.pull
-                        .as_ref()
-                        .is_some_and(|p| p.requested_teams.contains(&id))
-                })
-                .cloned()
-                .collect();
-            replace_each(tx, requested, |issue| {
-                if let Some(pull) = issue.pull.as_mut() {
-                    pull.requested_teams.retain(|t| *t != id);
-                }
-            });
-            tx.table_mut::<Teams>().remove(id);
+            teams.insert(team.id);
+            tx.table_mut::<Teams>().remove(team.id);
         }
         Deleted::Account(account) => drop_account(tx, account.id),
         Deleted::Environment(environment) => {
@@ -104,18 +122,18 @@ pub(crate) fn delete(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
     Ok(())
 }
 
-fn delete_nested(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+fn delete_nested(
+    tx: &mut TxMut<'_>,
+    deleted: &Deleted,
+    teams: &mut HashSet<i64>,
+) -> Result<(), ApiError> {
     if let Deleted::Team(team) = deleted {
-        let teams = descendants(tx, team.id, |tx, id| {
-            tx.table::<Teams>()
-                .children(team.org_id)
-                .filter(|t| t.parent_id == Some(id))
-                .map(|t| t.id)
-                .collect()
+        let children = descendants(tx, team.id, |tx, id| {
+            tx.table::<Teams>().child_teams(id).map(|t| t.id).collect()
         });
-        for id in teams {
+        for id in children {
             if let Some(child) = tx.table::<Teams>().get(id).cloned() {
-                delete(tx, &Deleted::Team(child))?;
+                delete_with(tx, &Deleted::Team(child), teams)?;
             }
         }
     }
@@ -131,7 +149,7 @@ fn delete_nested(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> 
         });
         for id in forks {
             if let Some(fork) = tx.table::<Repos>().get(id).cloned() {
-                delete(tx, &Deleted::Repo(fork))?;
+                delete_with(tx, &Deleted::Repo(fork), teams)?;
             }
         }
     }

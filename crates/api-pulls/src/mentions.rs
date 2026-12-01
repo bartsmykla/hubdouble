@@ -126,12 +126,7 @@ fn team_members(tx: &Tx, author: i64, team: i64) -> Vec<i64> {
                 members.push(member.user_id);
             }
         }
-        reached.extend(
-            teams
-                .iter()
-                .filter(|t| t.parent_id == Some(id))
-                .map(|t| t.id),
-        );
+        reached.extend(teams.child_teams(id).map(|t| t.id));
     }
     members
 }

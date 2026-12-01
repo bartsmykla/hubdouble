@@ -165,6 +165,11 @@ impl Entity for Team {
     fn parent_id(&self) -> Option<i64> {
         Some(self.org_id)
     }
+    /// The parent team, so that the repository index of [`Teams`] is the index of the child
+    /// teams, which [`Rows::child_teams`] reads.
+    fn repo_id(&self) -> Option<i64> {
+        self.parent_id
+    }
     fn keys(&self) -> Vec<String> {
         vec![pair(self.org_id, &self.slug)]
     }
@@ -174,6 +179,11 @@ impl Rows<Team> {
     #[must_use]
     pub fn by_slug(&self, org_id: i64, slug: &str) -> Option<&Arc<Team>> {
         self.by_key(&pair(org_id, slug))
+    }
+
+    /// The teams whose parent is `team_id`, in ID order.
+    pub fn child_teams(&self, team_id: i64) -> impl DoubleEndedIterator<Item = &Arc<Team>> {
+        self.in_repo(team_id)
     }
 }
 
