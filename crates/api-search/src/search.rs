@@ -692,15 +692,18 @@ pub(crate) fn folded(written: &str) -> String {
 }
 
 fn fold_into(out: &mut String, written: &str) {
+    let straight = |c| match c {
+        '\u{2018}' | '\u{2019}' => '\'',
+        c => c,
+    };
     out.clear();
     if written.is_ascii() {
         out.push_str(written);
         out.make_ascii_lowercase();
+    } else if written.contains('Σ') {
+        out.extend(written.to_lowercase().chars().map(straight));
     } else {
-        out.extend(written.to_lowercase().chars().map(|c| match c {
-            '\u{2018}' | '\u{2019}' => '\'',
-            c => c,
-        }));
+        out.extend(written.chars().flat_map(char::to_lowercase).map(straight));
     }
 }
 
@@ -1124,6 +1127,26 @@ mod tests {
         // best practices finds no practice, specific is not there, and a and b in two fields
         // are no phrase, as live searches of these words show
         assert_eq!(found, [true, false, false, false, true]);
+    }
+
+    #[test]
+    fn a_folded_word_is_its_full_lower_case_with_curly_quotes_made_straight() {
+        // Given words whose lower case Unicode gives by context or as more characters, and
+        // words with curly quotes
+        for (written, expected) in [
+            ("ΟΔΟΣ", "\u{3bf}\u{3b4}\u{3bf}\u{3c2}"),
+            ("ΣΟΦΙΑ", "\u{3c3}\u{3bf}\u{3c6}\u{3b9}\u{3b1}"),
+            ("İstanbul", "i\u{307}stanbul"),
+            ("STRAẞE", "straße"),
+            ("Doesn’t", "doesn't"),
+            ("‘Ok’", "'ok'"),
+        ] {
+            // When the word is folded
+            let folded = folded(written);
+
+            // Then it is the lower case that Unicode gives, a final sigma as ς, with ' for ‘ and ’
+            assert_eq!(folded, expected, "{written}");
+        }
     }
 
     #[test]
