@@ -231,12 +231,12 @@ pub(crate) fn get_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let view = View::of(ctx)?;
     let (id, commit) = commit_at(view.git, view.tx, view.repo.id, &reference)
         .ok_or_else(|| no_commit(&reference))?;
-    if let Some(content_type) = accepted_type(ctx, "sha") {
-        return typed_reply(&content_type, id.to_string())?.header(ETAG, &format!("\"{id}\""));
-    }
     let base = commit.parents.first().copied();
     if let Some(reply) = crate::text_reply(ctx, view.repo.id, || Ok((base, id, vec![id]))) {
         return reply;
+    }
+    if let Some(content_type) = accepted_type(ctx, "sha") {
+        return typed_reply(&content_type, id.to_string())?.header(ETAG, &format!("\"{id}\""));
     }
     let files = view.files(id, &commit)?;
     let pageable = &files[..files.len().min(MAX_COMMIT_FILES)];

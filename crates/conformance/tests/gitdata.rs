@@ -908,8 +908,9 @@ async fn a_byte_outside_ascii_in_accept_keeps_the_other_ranges() {
 async fn a_raw_diff_sha_or_object_answer_follows_the_ranked_github_ranges() {
     // Given a file, a directory, a blob and a commit, and Accept headers whose answers GitHub
     // gave for octocat/Hello-World and octocat/Spoon-Knife on 2026-12-01: the form that a
-    // GitHub range names unless a first ranked `*/*` asks for JSON, a diff over a patch, and
-    // the media types of every range in ranked order as the type of a raw, diff or sha answer
+    // GitHub range names unless a first ranked `*/*` asks for JSON, a diff over a patch over a
+    // sha in any order, and the media types of every range in ranked order as the type of a
+    // raw, diff, patch or sha answer
     let s = server().await;
     let client = alice(&s);
     let blob = client
@@ -974,6 +975,18 @@ async fn a_raw_diff_sha_or_object_answer_follows_the_ranked_github_ranges() {
             "application/vnd.github.patch;q=0.5, application/vnd.github.diff",
             "application/vnd.github.diff,application/vnd.github.patch",
             "diff --git",
+        ),
+        (
+            commit,
+            "application/vnd.github.sha, application/vnd.github.diff",
+            "application/vnd.github.sha,application/vnd.github.diff",
+            "diff --git",
+        ),
+        (
+            commit,
+            "application/vnd.github.sha;q=0.5, application/vnd.github.patch",
+            "application/vnd.github.patch,application/vnd.github.sha",
+            "From ",
         ),
         (
             commit,
