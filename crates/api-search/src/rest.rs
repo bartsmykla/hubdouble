@@ -335,10 +335,11 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
             (start, end, lower, stemmed)
         })
         .collect();
+    let places = WordPlaces::of(&words, phrases);
     let mut lit = vec![(false, false); words.len()];
     let mut runs = Vec::new();
     for (index, phrase) in phrases.iter().enumerate() {
-        light(&words, (index, phrase), &mut lit, &mut runs);
+        light(&words, &places, (index, phrase), &mut lit, &mut runs);
     }
     let terms: Vec<(usize, &str)> = words
         .iter()
@@ -390,35 +391,79 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
     Some((indents.expand(text, from, to), matches))
 }
 
+struct WordPlaces<'p> {
+    keys: HashMap<&'p str, usize>,
+    as_word: Vec<Vec<usize>>,
+    as_stem: Vec<Vec<usize>>,
+    stem_of: Vec<Option<usize>>,
+}
+
+impl<'p> WordPlaces<'p> {
+    fn of(words: &[(usize, usize, String, String)], phrases: &'p [Vec<String>]) -> Self {
+        let mut keys = HashMap::new();
+        for want in phrases.iter().flatten() {
+            let next = keys.len();
+            keys.entry(want.as_str()).or_insert(next);
+        }
+        let mut places = WordPlaces {
+            as_word: vec![Vec::new(); keys.len()],
+            as_stem: vec![Vec::new(); keys.len()],
+            stem_of: vec![None; keys.len()],
+            keys,
+        };
+        for (at, (_, _, word, stemmed)) in words.iter().enumerate() {
+            let own = places.keys.get(word.as_str()).copied();
+            if let Some(key) = own {
+                places.as_word[key].push(at);
+            }
+            if let Some(key) = places
+                .keys
+                .get(stemmed.as_str())
+                .copied()
+                .filter(|&key| Some(key) != own)
+            {
+                places.as_stem[key].push(at);
+                if let Some(word_key) = own {
+                    places.stem_of[word_key] = Some(key);
+                }
+            }
+        }
+        places
+    }
+
+    fn of_key(&self, key: usize) -> Vec<usize> {
+        let mut at = [self.as_word[key].as_slice(), self.as_stem[key].as_slice()].concat();
+        at.sort_unstable();
+        at
+    }
+}
+
 fn light(
     words: &[(usize, usize, String, String)],
+    word_places: &WordPlaces<'_>,
     (index, phrase): (usize, &[String]),
     lit: &mut [(bool, bool)],
     runs: &mut Vec<(usize, usize, usize)>,
 ) {
-    let mut distinct: Vec<&str> = Vec::new();
-    let mut group: HashMap<&str, usize> = HashMap::new();
+    let mut distinct: Vec<(&str, usize)> = Vec::new();
+    let mut group: HashMap<usize, usize> = HashMap::new();
     let clauses: Vec<usize> = phrase
         .iter()
         .map(|want| {
-            *group.entry(want).or_insert_with(|| {
-                distinct.push(want);
+            let key = word_places.keys[want.as_str()];
+            *group.entry(key).or_insert_with(|| {
+                distinct.push((want, key));
                 distinct.len() - 1
             })
         })
         .collect();
-    let mut places = vec![Vec::new(); distinct.len()];
-    let mut shared = false;
-    for (at, (_, _, word, stemmed)) in words.iter().enumerate() {
-        let found = group.get(word.as_str());
-        if let Some(&g) = found {
-            places[g].push(at);
-        }
-        if let Some(&g) = group.get(stemmed.as_str()).filter(|&g| Some(g) != found) {
-            places[g].push(at);
-            shared |= found.is_some();
-        }
-    }
+    let places: Vec<Vec<usize>> = distinct
+        .iter()
+        .map(|&(_, key)| word_places.of_key(key))
+        .collect();
+    let shared = distinct
+        .iter()
+        .any(|&(_, key)| word_places.stem_of[key].is_some_and(|stem| group.contains_key(&stem)));
     let spans = if shared {
         clause_spans(&places, &clauses)
     } else {
@@ -434,7 +479,7 @@ fn light(
             _ => covered.push((from, to)),
         }
     }
-    for (&want, at) in distinct.iter().zip(&places) {
+    for (&(want, _), at) in distinct.iter().zip(&places) {
         let mut span = 0;
         for &p in at {
             while covered.get(span).is_some_and(|&(_, to)| to < p) {
@@ -807,6 +852,27 @@ mod tests {
         assert_eq!(
             hits(text, &["practices practice"]).1,
             [hit("practices", [0, 9])]
+        );
+    }
+
+    #[test]
+    fn a_word_that_holds_two_phrase_words_twice_lets_the_queue_reach_the_next_stem() {
+        // Given a text match fragment of cli/cli issue 4250, where each `issues` holds the words
+        // `issues` and `issue` and a later `issue` holds only `issue`
+        let text = " context\n\nThis is split off from https://github.com/cli/cli/issues/4081, and \
+                    would also improve the experience of the\nconfiguration value proposed in \
+                    https://github.com/cli/cli/issues/4249 (though this issue and that are \
+                    technically\northogonal).\n";
+
+        // Then the span queue reaches the later `issue` from the second `issues`, as the live
+        // search for "issues issue" in cli/cli lit it
+        assert_eq!(
+            hits(text, &["issues issue"]).1,
+            [
+                hit("issues", [60, 66]),
+                hit("issues", [177, 183]),
+                hit("issue", [202, 207])
+            ]
         );
     }
 

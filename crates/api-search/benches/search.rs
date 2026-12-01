@@ -450,6 +450,14 @@ fn phrases(c: &mut Criterion, text_match: &HeaderMap) {
         text_match,
         &world(Some(&"lots ".repeat(13_107)), 1),
     );
+    let words: Vec<String> = (0..64).map(|n| format!("a{n}")).collect();
+    rest_search(
+        c,
+        "GET /search/issues 64 words in a body of 32768 words with text matches",
+        &format!("q=repo:acme/repo+{}", words.join("+")),
+        text_match,
+        &world(Some(&format!("{} ", words.join(" ")).repeat(512)), 1),
+    );
     let query: Vec<String> = ('a'..='m')
         .map(|letter| format!("\"specs {letter}\" \"spec {letter}\""))
         .collect();
