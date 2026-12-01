@@ -22,6 +22,7 @@ const OPTIONAL: [(&str, &str); 4] = [
 ];
 const TITLE_WORDS: usize = 10;
 const LENGTH_TOLERANCE: usize = 50;
+const MAX_LICENSE_BYTES: usize = 128 * 1024;
 const SIMILAR_PERCENT: usize = 980;
 const PREFERRED_EXTENSIONS: [&str; 4] = ["md", "markdown", "txt", "html"];
 const UNSCORED_EXTENSIONS: [&str; 3] = ["spdx", "header", "gemspec"];
@@ -133,6 +134,9 @@ fn similarity(file: &Normalized, known: &Normalized) -> Option<usize> {
 /// The known license whose text `text` is, by the word comparison that `docs/fidelity.md`
 /// describes, or none.
 pub(crate) fn license_of(text: &str) -> Option<&'static License> {
+    if text.len() > MAX_LICENSE_BYTES {
+        return None;
+    }
     let file = normalize(text);
     KNOWN
         .iter()
