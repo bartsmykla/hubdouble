@@ -144,6 +144,7 @@ fn repositories(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         installation.repository_selection
     };
     let items = repos(tx, installation, ids)
+        .filter(|repo| require_sso(tx, ctx.actor(), repo).is_ok())
         .filter_map(|repo| repo_role(tx, user.id, repo).map(|role| (repo, role)));
     let params = ctx.page_params()?;
     let (repositories, total_count) = page(params, items, |(repo, role)| {

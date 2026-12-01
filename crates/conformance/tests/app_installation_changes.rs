@@ -486,6 +486,18 @@ async fn a_user_token_lists_the_repositories_of_an_installation_with_the_users_r
     assert_eq!(ok(&second)["total_count"], 2);
     assert_eq!(ok(&second)["repositories"][0]["full_name"], "acme/private");
 
+    // When alice, who has not passed the SSO of the other organization, lists the repositories
+    // of the installation there, before and after her SSO
+    let vault = format!("user/installations/{SSO_INSTALLATION_ID}/repositories");
+    let before = ok(&alice.get(&vault).await);
+    pass_sso(&server);
+    let after = ok(&alice.get(&vault).await);
+
+    // Then its private repository appears only after it
+    assert_eq!(before["total_count"], 0);
+    assert_eq!(after["total_count"], 1);
+    assert_eq!(after["repositories"][0]["full_name"], "acme-sso/vault");
+
     // When the installation is suspended
     patch_installation(
         &server,
@@ -691,4 +703,34 @@ async fn a_repository_change_follows_sso_and_takes_an_archived_repository() {
     assert_eq!(added.status, StatusCode::NO_CONTENT);
     assert_eq!(removed.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(events(&server).await, Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn an_admin_change_of_repositories_and_suspension_sends_events_of_the_final_state() {
+    // Given an active installation with one repository
+    let server = setup().start().await;
+
+    // When one admin request adds a repository and suspends the installation
+    let answer = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{}", fixture::INSTALLATION_ID),
+            Some(&json!({"suspended": true, "repositories": ["public", "private"]})),
+        )
+        .await;
+
+    // Then the repository event already shows the suspension, and the suspension event follows
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    let events = events(&server).await;
+    let [added, suspend] = &events[..] else {
+        panic!("expected two events, got {events:?}");
+    };
+    assert_eq!(added["event"], "installation_repositories");
+    assert_eq!(added["payload"]["action"], "added");
+    assert_eq!(
+        added["payload"]["installation"]["suspended_at"],
+        "2026-01-01T00:00:00Z"
+    );
+    assert_eq!(suspend["event"], "installation");
+    assert_eq!(suspend["payload"]["action"], "suspend");
 }

@@ -231,6 +231,10 @@ fn update_installation(
         }
         next.permissions = permissions;
     }
+    let suspension = match input.suspended {
+        Some(suspended) => installations::suspension(tx, &mut next, suspended, now)?,
+        None => None,
+    };
     if next != before {
         next.updated_at = now;
         tx.table_mut::<Installations>().replace(next.clone())?;
@@ -242,9 +246,9 @@ fn update_installation(
         if next.permissions != before.permissions {
             events::installation(tx, &next, "new_permissions_accepted")?;
         }
-    }
-    if let Some(suspended) = input.suspended {
-        next = installations::set_suspended(tx, next, suspended, now)?;
+        if let Some(action) = suspension {
+            events::installation(tx, &next, action)?;
+        }
     }
     let rendered = installations::render(tx, &Urls::new(tx.config(), ""), &next)?;
     Ok(json!(rendered))

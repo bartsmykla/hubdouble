@@ -132,27 +132,39 @@ pub(crate) fn set_suspended(
     suspended: bool,
     now: Timestamp,
 ) -> Result<Installation, ApiError> {
-    if installation.suspended_at.is_some() == suspended {
+    let Some(action) = suspension(tx, &mut installation, suspended, now)? else {
         return Ok(installation);
-    }
-    let action = if suspended {
-        let app = tx
-            .table::<Apps>()
-            .get(installation.app_id)
-            .ok_or_else(ApiError::not_found)?;
-        installation.suspended_at = Some(now);
-        installation.suspended_by = Some(app.bot_id);
-        "suspend"
-    } else {
-        installation.suspended_at = None;
-        installation.suspended_by = None;
-        "unsuspend"
     };
     installation.updated_at = now;
     tx.table_mut::<Installations>()
         .replace(installation.clone())?;
     events::installation(tx, &installation, action)?;
     Ok(installation)
+}
+
+/// Sets or clears the suspension fields of an installation that is not stored yet, and answers
+/// the action of the `installation` event to send once it is, or `None` when nothing changed.
+pub(crate) fn suspension(
+    tx: &Tx,
+    installation: &mut Installation,
+    suspended: bool,
+    now: Timestamp,
+) -> Result<Option<&'static str>, ApiError> {
+    if installation.suspended_at.is_some() == suspended {
+        return Ok(None);
+    }
+    if suspended {
+        let app = tx
+            .table::<Apps>()
+            .get(installation.app_id)
+            .ok_or_else(ApiError::not_found)?;
+        installation.suspended_at = Some(now);
+        installation.suspended_by = Some(app.bot_id);
+        return Ok(Some("suspend"));
+    }
+    installation.suspended_at = None;
+    installation.suspended_by = None;
+    Ok(Some("unsuspend"))
 }
 
 fn for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
