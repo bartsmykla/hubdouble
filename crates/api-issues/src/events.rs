@@ -46,6 +46,8 @@ pub(crate) enum What {
     },
     Locked(Option<String>),
     Unlocked,
+    Milestoned(String),
+    Demilestoned(String),
     ReviewRequest {
         name: &'static str,
         reviewer: Reviewer,
@@ -74,6 +76,8 @@ impl What {
             What::ReviewDismissed { .. } => "review_dismissed",
             What::Locked(_) => "locked",
             What::Unlocked => "unlocked",
+            What::Milestoned(_) => "milestoned",
+            What::Demilestoned(_) => "demilestoned",
         }
     }
 
@@ -91,6 +95,8 @@ impl What {
             What::ReviewDismissed { .. } => "RDE",
             What::Locked(_) => "LOE",
             What::Unlocked => "UNLOE",
+            What::Milestoned(_) => "MIE",
+            What::Demilestoned(_) => "DEMIE",
         }
     }
 
@@ -331,6 +337,9 @@ fn fields_of(tx: &Tx, urls: &Urls, e: &IssueEvent) -> Vec<(&'static str, Value)>
         }
         What::Reopened => vec![("state_reason", json!("reopened"))],
         What::Locked(reason) => vec![("lock_reason", json!(reason))],
+        What::Milestoned(title) | What::Demilestoned(title) => {
+            vec![("milestone", json!({"title": title}))]
+        }
         What::Merged(_) | What::PullRef(_) | What::Unlocked | What::AtCommit { .. } => vec![],
         What::ReviewRequest { reviewer, .. } => vec![
             ("review_requester", json!(author(tx, urls, e.actor_id))),

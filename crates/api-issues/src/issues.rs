@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::cursor::{self, Keyed};
 use crate::events::{self, What};
+use crate::milestones::{self, IssueMilestones, Milestone, Milestones};
 use crate::shared::{
     Subject, Who, changed_from, created, emit_issue, emit_subject, full_name, invalid,
     invalid_value, issue_view, label_view, labels_of, payload_urls, subject, to_value, user, who,
@@ -193,6 +194,62 @@ impl<'a> Change<'a> {
         self.emit(tx, issue, action, Vec::new())
     }
 
+    fn milestone(
+        &mut self,
+        tx: &mut TxMut<'_>,
+        issue: &Issue,
+        milestone: &Milestone,
+        added: bool,
+    ) -> Result<(), ApiError> {
+        let (what, action) = if added {
+            (What::Milestoned(milestone.title.clone()), "milestoned")
+        } else {
+            (What::Demilestoned(milestone.title.clone()), "demilestoned")
+        };
+        events::record(
+            tx,
+            issue,
+            self.who.account.id,
+            self.who.via_app,
+            what,
+            self.now,
+        )?;
+        let current = tx.table::<Milestones>().get(milestone.id).cloned();
+        let extra = vec![(
+            "milestone",
+            milestones::payload(tx, self.repo, current.as_deref().unwrap_or(milestone))?,
+        )];
+        self.emit(tx, issue, action, extra)
+    }
+
+    fn milestones(
+        &mut self,
+        tx: &mut TxMut<'_>,
+        issue: &Issue,
+        moved: Option<&Moved>,
+    ) -> Result<(), ApiError> {
+        let Some((from, to)) = moved else {
+            return Ok(());
+        };
+        if let Some(from) = from {
+            self.subject = None;
+            if issue.pull.is_some() {
+                self.milestone(tx, issue, from, false)?;
+                milestones::assign(tx, issue, None, self.now)?;
+            } else {
+                milestones::assign(tx, issue, None, self.now)?;
+                self.milestone(tx, issue, from, false)?;
+            }
+        }
+        if let Some(to) = to {
+            milestones::assign(tx, issue, Some(to.id), self.now)?;
+            self.subject = None;
+            self.milestone(tx, issue, to, true)?;
+        }
+        self.subject = None;
+        Ok(())
+    }
+
     pub(crate) fn labels(
         &mut self,
         tx: &mut TxMut<'_>,
@@ -249,6 +306,14 @@ impl<'a> Change<'a> {
     }
 }
 
+type Moved = (Option<Arc<Milestone>>, Option<Arc<Milestone>>);
+
+fn moved(tx: &Tx, issue_id: i64, to: Option<Arc<Milestone>>) -> Option<Moved> {
+    let from = milestones::of_issue(tx, issue_id).cloned();
+    let same = from.as_ref().map(|m| m.id) == to.as_ref().map(|m| m.id);
+    (!same).then_some((from, to))
+}
+
 pub(crate) fn view_reply(
     tx: &Tx,
     ctx_urls: &hubdouble_render::Urls,
@@ -256,6 +321,28 @@ pub(crate) fn view_reply(
     issue: &Issue,
 ) -> Result<Reply, ApiError> {
     Reply::json(&issue_view(tx, ctx_urls, repo, &full_name(tx, repo), issue))
+}
+
+fn sorted(tx: &Tx, issues: Vec<Arc<Issue>>, sort: &str, ascending: bool) -> Vec<Keyed<Arc<Issue>>> {
+    let comments = tx.table::<IssueComments>();
+    let millis = |t: Timestamp| u64::try_from(t.unix()).unwrap_or(0).saturating_mul(1000);
+    let mut keyed: Vec<Keyed<Arc<Issue>>> = issues
+        .into_iter()
+        .map(|i| Keyed {
+            key: match sort {
+                "updated" => millis(i.updated_at),
+                "comments" => u64::try_from(comments.children(i.id).count()).unwrap_or(u64::MAX),
+                _ => millis(i.created_at),
+            },
+            id: u64::try_from(i.id).unwrap_or(0),
+            item: i,
+        })
+        .collect();
+    keyed.sort_by_key(|e| (e.key, e.id));
+    if !ascending {
+        keyed.reverse();
+    }
+    keyed
 }
 
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -271,11 +358,11 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     let tx = ctx.tx();
     let accounts = tx.table::<Accounts>();
-    let any_milestone = match q.get("milestone") {
-        None | Some("none") => false,
-        Some("*") => true,
-        Some(other) => return Err(refuse("milestone", other)),
-    };
+    let milestone = q
+        .get("milestone")
+        .map(|m| milestones::Wanted::parse(tx, &repo, m).ok_or_else(|| refuse("milestone", m)))
+        .transpose()?;
+    let in_milestone = tx.table::<IssueMilestones>();
     let assignee = q.get("assignee");
     let assignee_id = match assignee {
         None | Some("none" | "*") => None,
@@ -315,12 +402,17 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .get("creator")
         .map(|login| accounts.by_login(login).map(|a| a.id));
     let before_local_epoch = since.is_some_and(|s| s < LOCAL_EPOCH);
-    let issues: Vec<Arc<Issue>> = if unknown || any_milestone || any_type || before_local_epoch {
+    let issues: Vec<Arc<Issue>> = if unknown || any_type || before_local_epoch {
         Vec::new()
     } else {
         tx.table::<Issues>()
             .in_repo(repo.id)
             .filter(|i| state.is_none_or(|s| i.state == s))
+            .filter(|i| {
+                milestone
+                    .as_ref()
+                    .is_none_or(|m| m.keeps(in_milestone, i.id))
+            })
             .filter(|i| wanted_labels.iter().all(|l| i.label_ids.contains(l)))
             .filter(|i| since.is_none_or(|s| i.updated_at >= s))
             .filter(|i| creator.is_none_or(|c| c == Some(i.user_id)))
@@ -333,26 +425,8 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             .cloned()
             .collect()
     };
-    let comments = tx.table::<IssueComments>();
     let ascending = q.get("direction") == Some("asc");
-    let sort = q.get("sort").unwrap_or("created");
-    let millis = |t: Timestamp| u64::try_from(t.unix()).unwrap_or(0).saturating_mul(1000);
-    let mut keyed: Vec<Keyed<Arc<Issue>>> = issues
-        .into_iter()
-        .map(|i| Keyed {
-            key: match sort {
-                "updated" => millis(i.updated_at),
-                "comments" => u64::try_from(comments.children(i.id).count()).unwrap_or(u64::MAX),
-                _ => millis(i.created_at),
-            },
-            id: u64::try_from(i.id).unwrap_or(0),
-            item: i,
-        })
-        .collect();
-    keyed.sort_by_key(|e| (e.key, e.id));
-    if !ascending {
-        keyed.reverse();
-    }
+    let keyed = sorted(tx, issues, q.get("sort").unwrap_or("created"), ascending);
     let urls = ctx.urls();
     let full = full_name(tx, &repo);
     let base = format!("{}/repositories/{}/issues", urls.api, repo.id);
@@ -375,6 +449,7 @@ struct NewIssue {
     #[serde(default)]
     assignees: Vec<String>,
     labels: Option<Value>,
+    milestone: Option<Value>,
 }
 
 fn too_long_body() -> ApiError {
@@ -416,12 +491,16 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let urls = ctx.urls().clone();
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;
-    let (assignees, labels) = if who.can(RepoRole::Write) {
+    let (assignees, labels, milestone) = if who.can(RepoRole::Write) {
         let assignees = assignee_ids(tx, &repo, &logins)?;
+        let milestone = match &input.milestone {
+            Some(value) => milestones::named(tx, &repo, value)?,
+            None => None,
+        };
         let labels = crate::labels::ensure(tx, &repo, who.account.id, &names)?;
-        (assignees, labels.iter().map(|l| l.id).collect())
+        (assignees, labels.iter().map(|l| l.id).collect(), milestone)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), None)
     };
     let id = tx.next_id();
     let number = tx.table_mut::<Counters>().next_number(repo.id);
@@ -446,12 +525,18 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         last_edited_at: None,
         pull: None,
     })?;
+    if let Some(to) = &milestone {
+        milestones::assign(tx, &issue, Some(to.id), now)?;
+    }
     let mut change = Change::new(&repo, &who, git, now);
     change.emit(tx, &issue, "opened", Vec::new())?;
     let author = who.account.id;
     hubdouble_api_pulls::record_mentions(tx, &issue, author, (None, issue.body.as_deref()), now)?;
     change.labels(tx, &issue, &issue.label_ids, true)?;
     change.assignees(tx, &issue, &issue.assignee_ids, true)?;
+    if let Some(to) = &milestone {
+        change.milestone(tx, &issue, to, true)?;
+    }
     let view = issue_view(tx, &urls, &repo, &full_name(tx, &repo), &issue);
     created(&view, &view.url)
 }
@@ -473,6 +558,7 @@ struct Edit {
     reason: Option<StateReason>,
     labels: Option<Vec<String>>,
     assignees: Option<Vec<String>>,
+    milestone: Option<Value>,
 }
 
 fn rest_enum<T>(
@@ -520,6 +606,7 @@ impl Edit {
             reason: rest_enum(input, "state_reason", StateReason::from_rest)?,
             labels,
             assignees,
+            milestone: input.get("milestone").cloned(),
         })
     }
 }
@@ -592,6 +679,40 @@ fn in_order(
     Ok((changes, to, refusal))
 }
 
+#[derive(Default)]
+struct Sorted {
+    labels: (Vec<i64>, Vec<i64>),
+    assignees: (Vec<i64>, Vec<i64>),
+    moved: Option<Moved>,
+}
+
+fn sort_out(
+    tx: &mut TxMut<'_>,
+    repo: &Repo,
+    who: &Who,
+    issue: &mut Issue,
+    (names, logins, milestone): (Option<Vec<String>>, Option<Vec<String>>, Option<Value>),
+) -> Result<Sorted, ApiError> {
+    let mut out = Sorted::default();
+    if let Some(names) = names {
+        let ids: Vec<i64> = crate::labels::ensure(tx, repo, who.account.id, &names)?
+            .iter()
+            .map(|l| l.id)
+            .collect();
+        out.labels = diff(&issue.label_ids, &ids);
+        issue.label_ids = ids;
+    }
+    if let Some(logins) = logins {
+        let ids = assignee_ids(tx, repo, &logins)?;
+        out.assignees = diff(&issue.assignee_ids, &ids);
+        issue.assignee_ids = ids;
+    }
+    if let Some(value) = milestone {
+        out.moved = moved(tx, issue.id, milestones::named(tx, repo, &value)?);
+    }
+    Ok(out)
+}
+
 pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let Edit {
         title,
@@ -600,6 +721,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         reason,
         labels: names,
         assignees: logins,
+        milestone,
     } = Edit::parse(&ctx.body()?)?;
     let repo = ctx.repo()?.clone();
     let number = ctx.param_i64("issue_number")?;
@@ -611,7 +733,6 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if !who.can(RepoRole::Triage) && old.user_id != who.account.id {
         return Err(ApiError::forbidden("Must have admin rights to Repository."));
     }
-    let pushes = who.can(RepoRole::Write);
     let mut issue = Issue::clone(&old);
     let (changes, reopened_or_closed, refusal) =
         in_order(tx, (git, &actor), &mut issue, (title, body), state)?;
@@ -619,28 +740,16 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         issue.last_edited_at = Some(now);
     }
     apply_state(&mut issue, reopened_or_closed, reason, who.account.id, now);
-    let (added_labels, removed_labels) = match names.filter(|_| pushes) {
-        Some(names) => {
-            let ids: Vec<i64> = crate::labels::ensure(tx, &repo, who.account.id, &names)?
-                .iter()
-                .map(|l| l.id)
-                .collect();
-            let d = diff(&old.label_ids, &ids);
-            issue.label_ids = ids;
-            d
-        }
-        None => (Vec::new(), Vec::new()),
+    let Sorted {
+        labels: (added_labels, removed_labels),
+        assignees: (added_assignees, removed_assignees),
+        moved,
+    } = if who.can(RepoRole::Write) {
+        sort_out(tx, &repo, &who, &mut issue, (names, logins, milestone))?
+    } else {
+        Sorted::default()
     };
-    let (added_assignees, removed_assignees) = match logins.filter(|_| pushes) {
-        Some(logins) => {
-            let ids = assignee_ids(tx, &repo, &logins)?;
-            let d = diff(&old.assignee_ids, &ids);
-            issue.assignee_ids = ids;
-            d
-        }
-        None => (Vec::new(), Vec::new()),
-    };
-    if issue == *old {
+    if issue == *old && moved.is_none() {
         return match refusal {
             Some(refused) => hubdouble_api_pulls::kept(&refused),
             None => view_reply(tx, &urls, &repo, &old),
@@ -689,6 +798,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     change.labels(tx, &issue, &removed_labels, false)?;
     change.assignees(tx, &issue, &added_assignees, true)?;
     change.assignees(tx, &issue, &removed_assignees, false)?;
+    change.milestones(tx, &issue, moved.as_ref())?;
     match refusal {
         Some(refused) => hubdouble_api_pulls::kept(&refused),
         None => view_reply(tx, &urls, &repo, &issue),

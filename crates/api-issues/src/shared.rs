@@ -140,6 +140,7 @@ pub fn issue_view(tx: &Tx, urls: &Urls, repo: &Repo, full: &str, i: &Issue) -> r
         assignees,
     );
     v.assignee = first_assigned;
+    v.milestone = crate::milestones::value_of(tx, urls, full, i.id);
     v.comments = count(tx.table::<IssueComments>().children(i.id).count());
     v.closed_by = i.closed_by.map(|id| author(tx, urls, id));
     v.author_association = association(tx, repo, i.user_id);
@@ -255,7 +256,14 @@ pub(crate) struct Subject {
 pub(crate) fn subject(tx: &Tx, git: &Git, repo: &Repo, issue: &Issue) -> Result<Subject, ApiError> {
     let urls = payload_urls(tx);
     let value = if issue.pull.is_some() {
-        to_value(&hubdouble_api_pulls::pull_request(git, tx, &urls, issue)?)?
+        let mut pull = to_value(&hubdouble_api_pulls::pull_request(git, tx, &urls, issue)?)?;
+        if let Some(milestone) =
+            crate::milestones::value_of(tx, &urls, &full_name(tx, repo), issue.id)
+            && let Some(members) = pull.as_object_mut()
+        {
+            members.insert("milestone".to_owned(), milestone);
+        }
+        pull
     } else {
         to_value(&issue_view(tx, &urls, repo, &full_name(tx, repo), issue))?
     };
