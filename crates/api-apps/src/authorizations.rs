@@ -394,6 +394,9 @@ fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if !narrowed.repo_ids.iter().flatten().all(reachable) {
         return Err(AuthError::RepositoryNotAccessible.into());
     }
+    if narrowed.permissions.contains_key("email_addresses") {
+        narrowed.permissions.remove("emails");
+    }
     narrowed
         .permissions
         .entry("metadata".into())
