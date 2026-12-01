@@ -20,7 +20,8 @@ fn forked_from(tx: &Tx, fork: &Repo, owner_id: i64) -> bool {
         parent.fork_of.and_then(|id| repos.get(id))
     })
     .take(repos.len())
-    .any(|parent| parent.owner_id == owner_id)
+    .find(|parent| parent.owner_id != fork.owner_id)
+    .is_some_and(|parent| parent.owner_id == owner_id)
 }
 
 fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Result<(), ApiError> {

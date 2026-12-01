@@ -180,6 +180,7 @@ const UNCHANGEABLE: [(&str, bool); 9] = [
 ];
 
 const DESCRIPTION_LIMIT: usize = 160;
+const CUSTOM_LINK_FLAG: &str = "secret_scanning_push_protection_custom_link_enabled";
 const PUBLIC: &str = "members_can_create_public_repositories";
 const PRIVATE: &str = "members_can_create_private_repositories";
 const ALLOWED: &str = "members_allowed_repository_creation_type";
@@ -258,6 +259,7 @@ fn private(tx: &Tx, org: &Account, view: View) -> MemberView {
 struct View {
     tier: Tier,
     plan: bool,
+    custom_link_flag: bool,
 }
 
 fn render<'a>(tx: &Tx, urls: &Urls, org: &'a Account, view: View) -> Organization<'a> {
@@ -292,6 +294,7 @@ fn render<'a>(tx: &Tx, urls: &Urls, org: &'a Account, view: View) -> Organizatio
             .iter()
             .map(|(name, kind)| (*name, stored.value(org.id, name, *kind)))
             .chain(unchangeable)
+            .filter(|(name, _)| view.custom_link_flag || *name != CUSTOM_LINK_FLAG)
             .filter_map(|(name, value)| Some((name, shown(name, tier, value)?)))
             .collect(),
         private: (tier != Tier::Public).then(|| private(tx, org, view)),
@@ -315,6 +318,7 @@ fn view(ctx: &Ctx<'_>, org: &Account) -> View {
     View {
         tier,
         plan: role != Viewer::Outside && app_holds(ctx, org, "organization_plan", Access::Read),
+        custom_link_flag: ctx.header("x-github-api-version") != Some("2026-03-10"),
     }
 }
 
