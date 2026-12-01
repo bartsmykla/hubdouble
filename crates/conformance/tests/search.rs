@@ -902,15 +902,29 @@ async fn a_search_of_only_unknown_or_hidden_repositories_and_users_is_refused() 
 async fn words_join_with_and_or_and_not_as_github_joins_them() {
     // Given the search records
     let server = server().await;
+    let proposals: &[&str] = &["Old proposal", "Proposal beta", "Proposal alpha"];
+    let parser: &[&str] = &["Parser crashes", "Fix the parser", "Write docs"];
     let cases: &[(&str, &[&str])] = &[
         ("repo:acme/public proposal AND alpha", &["Proposal alpha"]),
+        ("repo:acme/public proposal alpha OR parser", proposals),
+        ("repo:acme/public proposal (alpha OR beta)", proposals),
         (
-            "repo:acme/public proposal alpha OR parser",
-            &["Proposal alpha"],
+            "repo:acme/public alpha OR beta",
+            &["Proposal beta", "Proposal alpha"],
+        ),
+        ("repo:acme/public parser AND crashes OR proposal", parser),
+        (
+            "repo:acme/public proposal OR parser AND crashes",
+            &["Parser crashes"],
+        ),
+        ("repo:acme/public alpha OR proposal AND parser", &[]),
+        (
+            "repo:acme/public parser OR NOT crashes",
+            &["Fix the parser", "Write docs"],
         ),
         (
-            "repo:acme/public proposal (alpha OR beta)",
-            &["Proposal beta", "Proposal alpha"],
+            "repo:acme/public NOT crashes OR parser",
+            &["Fix the parser", "Write docs"],
         ),
         (
             "repo:acme/public proposal NOT beta",
@@ -935,19 +949,62 @@ async fn words_join_with_and_or_and_not_as_github_joins_them() {
         // When the query runs through GraphQL
         let found = titles(&server, fixture::ALICE_TOKEN, query).await;
 
-        // Then AND joins as a space does, OR binds closer than a space, NOT leaves out what it
-        // names, and a qualifier in a word that starts with a parenthesis is text, as live
-        // searches of octocat/Hello-World gave: (is:pr OR readme) found what readme found,
-        // is:pr (is:open) found 1 of the 1404 of is:pr is:open, and is:pr NOT (is:open) found
-        // 2123 of the 2124 of is:pr
+        // Then a word beside OR finds nothing more when a word without OR stands in the
+        // search, AND makes the word before it required, NOT leaves out only the word after
+        // it, and a qualifier in a word that starts with a parenthesis is text, as live
+        // searches of octocat/Hello-World gave on 2026-12-01: must created OR readme and
+        // must (created OR readme) found the 20 of must, created (must OR readme) and
+        // created must OR readme the 3072 of created, must AND readme OR created found 20,
+        // must OR readme AND created the 31 of readme created, must OR NOT readme 8 and
+        // NOT must OR readme 907, (is:pr OR readme) found what readme found, is:pr (is:open)
+        // found 1 of the 1404 of is:pr is:open, and is:pr NOT (is:open) found 2123 of the
+        // 2124 of is:pr
         assert_eq!(found, *expected, "{query}");
     }
 
-    // When an OR query runs through REST
-    let found = rest_json(&server, "q=repo:acme/public+proposal+alpha+OR+beta").await;
+    for (query, expected) in [
+        ("proposal+alpha+OR+beta", proposals),
+        ("alpha+OR+beta", &["Proposal beta", "Proposal alpha"][..]),
+    ] {
+        // When an OR query runs through REST
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
 
-    // Then it finds the same records
-    assert_eq!(item_titles(&found), ["Proposal beta", "Proposal alpha"]);
+        // Then it finds the same records
+        assert_eq!(item_titles(&found), expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn words_without_an_operator_between_them_share_one_field_once_the_text_holds_one() {
+    // Given Parser crashes, with crashes in its title and fails in its body
+    let server = server().await;
+    let crashes: &[&str] = &["Parser crashes"];
+    for (query, expected) in [
+        ("crashes+fails", crashes),
+        ("crashes+fails+NOT+zzz", &[]),
+        ("crashes+fails+zzz+OR+zzz", &[]),
+        ("crashes+fails+parser+AND+parser", &[]),
+        ("crashes+fails+AND+parser", crashes),
+        ("parser+crashes+NOT+zzz", crashes),
+        ("zzz+OR+crashes+fails", crashes),
+        ("crashes+fails+OR+zzz", crashes),
+    ] {
+        // When the words run through REST and GraphQL
+        let rest = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let text = format!("repo:acme/public {}", query.replace('+', " "));
+        let graphql = titles(&server, fixture::ALICE_TOKEN, &text).await;
+
+        // Then the words count across fields without an operator, but once the text holds
+        // AND, OR or NOT, a run of words that no AND or OR follows must stand in one field, as
+        // a run cannot start right after AND, OR or NOT, as live octocat/Hello-World searches
+        // on 2026-12-01 found the 31 of readme created, and the 19 that hold both in the
+        // title, the body or the comments for readme created NOT zzzzqqq and
+        // readme created zzzzqqq OR zzzzqqq, readme created hello AND hello found 4 where
+        // readme created hello found 10, and readme created OR zzzzqqq found the 919 of
+        // readme and zzzzqqq OR readme created the 3072 of created
+        assert_eq!(item_titles(&rest), expected, "{query}");
+        assert_eq!(graphql, expected, "{query}");
+    }
 }
 
 #[tokio::test]
@@ -2020,13 +2077,27 @@ async fn rest_search_leaves_out_empty_groups_and_finds_nothing_for_only_empty_gr
         ("parser+()+OR+proposal", either),
         ("parser+AND+()+OR+proposal", either),
         ("parser+NOT+()+OR+proposal", either),
+        ("proposal+OR+()+parser", parser),
+        ("proposal+OR+%22%22+parser", parser),
+        ("()+OR+proposal+parser", parser),
+        ("parser+proposal+OR+()", parser),
+        ("(proposal+OR+())+parser", parser),
+        ("parser+(proposal+OR+%22%22)", parser),
+        ("proposal+OR+()+OR+parser", either),
+        ("proposal+OR+()+parser+OR+()", either),
+        ("proposal+OR+(parser+OR+())", either),
     ] {
         // When the text is searched
         let found = titles_of(text).await;
 
-        // Then an empty group drops out, also after NOT, an OR after it joins the word before
-        // it, and a text of only empty groups finds nothing, as live octocat/Hello-World
-        // searches of these texts with must and readme show
+        // Then an empty group or empty quoted text drops out, also after NOT, an OR next to it
+        // still makes the word on its other side one that finds nothing more beside a word
+        // without OR, and a text of only empty groups finds nothing, as live
+        // octocat/Hello-World searches of these texts with must and readme show: on
+        // 2026-12-01 must OR () readme, must OR "" readme, () OR must readme,
+        // readme must OR (), (must OR ()) readme and readme (must OR "") found the 919 of
+        // readme, and must OR () OR readme, must OR () readme OR () and
+        // must OR (readme OR ()) the 927 of must OR readme
         assert_eq!(found, expected, "{text}");
     }
 }

@@ -155,51 +155,41 @@ pub(crate) struct Scope {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Node<'q> {
-    Term { negated: bool, term: String },
-    Filter { negated: bool, filter: Filter<'q> },
-    All(Vec<Node<'q>>),
+    Term {
+        negated: bool,
+        term: String,
+    },
+    Filter {
+        negated: bool,
+        filter: Filter<'q>,
+    },
     Any(Vec<Node<'q>>),
-    Not(Box<Node<'q>>),
+    /// Words that one field must hold all of: the title, the body, or the comments.
+    OneField(Vec<String>),
 }
 
 impl<'q> Node<'q> {
-    fn filters<'n>(&'n self, flip: bool, out: &mut Vec<(bool, &'n Filter<'q>)>) {
+    fn filters<'n>(&'n self, out: &mut Vec<(bool, &'n Filter<'q>)>) {
         match self {
-            Node::Term { .. } => {}
-            Node::Filter { negated, filter } => out.push((*negated != flip, filter)),
-            Node::All(nodes) | Node::Any(nodes) => {
+            Node::Filter { negated, filter } => out.push((*negated, filter)),
+            Node::Any(nodes) => {
                 for node in nodes {
-                    node.filters(flip, out);
+                    node.filters(out);
                 }
             }
-            Node::Not(node) => node.filters(!flip, out),
-        }
-    }
-
-    fn wanted_terms<'n>(&'n self, out: &mut Vec<&'n str>) {
-        match self {
-            Node::Term {
-                negated: false,
-                term,
-            } => out.push(term),
-            Node::All(nodes) | Node::Any(nodes) => {
-                for node in nodes {
-                    node.wanted_terms(out);
-                }
-            }
-            _ => {}
+            Node::Term { .. } | Node::OneField(_) => {}
         }
     }
 
     fn every_term<'n>(&'n self, out: &mut Vec<&'n str>) {
         match self {
             Node::Term { term, .. } => out.push(term),
-            Node::All(nodes) | Node::Any(nodes) => {
+            Node::OneField(words) => out.extend(words.iter().map(String::as_str)),
+            Node::Any(nodes) => {
                 for node in nodes {
                     node.every_term(out);
                 }
             }
-            Node::Not(node) => node.every_term(out),
             Node::Filter { .. } => {}
         }
     }
@@ -221,6 +211,9 @@ pub(crate) struct Query<'q> {
     in_named: bool,
     pub(crate) terms: Vec<String>,
     pub(crate) excluded: Vec<String>,
+    /// Words joined by `OR` beside a required word: they find nothing more, as GitHub reads
+    /// them, but rank and light the items that hold them.
+    pub(crate) optional: Vec<String>,
     pub(crate) groups: Vec<Node<'q>>,
     pub(crate) sort: SortKey,
     pub(crate) ascending: bool,
@@ -1257,11 +1250,101 @@ enum Leaf<'q> {
     NoOperand,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Occur {
+    Must,
+    Should,
+    Not,
+}
+
+enum Piece<'q> {
+    Conj(Occur),
+    Not,
+    Clause(Option<Node<'q>>, bool),
+}
+
+fn plain(word: &str) -> bool {
+    !word.contains('"')
+}
+
+fn add_clause<'q>(
+    clauses: &mut Vec<(Occur, Node<'q>)>,
+    conj: Option<Occur>,
+    not: bool,
+    node: Option<Node<'q>>,
+) {
+    if let (Some(conj), Some((last, _))) = (conj, clauses.last_mut())
+        && *last != Occur::Not
+    {
+        *last = conj;
+    }
+    let Some(node) = node else {
+        return;
+    };
+    let occur = match (not, &node, conj) {
+        (true, ..) | (_, Node::Filter { negated: true, .. }, _) => Occur::Not,
+        (_, _, Some(Occur::Should)) => Occur::Should,
+        _ => Occur::Must,
+    };
+    clauses.push((occur, node));
+}
+
+fn one_field_runs(pieces: Vec<Piece<'_>>) -> Vec<Piece<'_>> {
+    let word = |piece: Option<&Piece<'_>>| {
+        matches!(
+            piece,
+            Some(Piece::Clause(Some(Node::Term { negated: false, .. }), true))
+        )
+    };
+    let joined = |piece: Option<&Piece<'_>>| matches!(piece, Some(Piece::Conj(_)));
+    if !pieces
+        .iter()
+        .any(|piece| matches!(piece, Piece::Conj(_) | Piece::Not))
+    {
+        return pieces;
+    }
+    let mut runs = Vec::new();
+    let mut at = 0;
+    while at < pieces.len() {
+        let mut end = at + 1;
+        let starts = at == 0 || matches!(pieces.get(at - 1), Some(Piece::Clause(..)));
+        if starts && word(pieces.get(at)) {
+            while word(pieces.get(end)) && !joined(pieces.get(end + 1)) {
+                end += 1;
+            }
+        }
+        if end - at > 1 {
+            runs.push(at..end);
+        }
+        at = end;
+    }
+    let mut runs = runs.into_iter().peekable();
+    let mut words = Vec::new();
+    let mut out = Vec::with_capacity(pieces.len());
+    for (at, piece) in pieces.into_iter().enumerate() {
+        let Some(run) = runs.peek().filter(|run| run.contains(&at)) else {
+            out.push(piece);
+            continue;
+        };
+        let end = run.end;
+        if let Piece::Clause(Some(Node::Term { term, .. }), _) = piece {
+            words.push(term);
+        }
+        if at + 1 == end {
+            out.push(Piece::Clause(
+                Some(Node::OneField(std::mem::take(&mut words))),
+                false,
+            ));
+            runs.next();
+        }
+    }
+    out
+}
+
 struct Parser<'q> {
     q: Query<'q>,
     toks: Vec<Tok<'q>>,
     read: Vec<Option<Parsed<'q>>>,
-    at: usize,
     scoped: bool,
     slots: Slots,
     text: (usize, usize),
@@ -1429,6 +1512,7 @@ impl<'q> Parser<'q> {
                 in_named: false,
                 terms: Vec::new(),
                 excluded: Vec::new(),
+                optional: Vec::new(),
                 groups: Vec::new(),
                 sort: SortKey::BestMatch,
                 ascending: false,
@@ -1437,7 +1521,6 @@ impl<'q> Parser<'q> {
             },
             toks: Vec::new(),
             read: Vec::new(),
-            at: 0,
             scoped: false,
             slots: Slots::default(),
             text: (0, 0),
@@ -1446,10 +1529,9 @@ impl<'q> Parser<'q> {
     }
 
     fn finish(mut self) -> Query<'q> {
-        self.toks = paired_within(std::mem::take(&mut self.toks), DEPTH);
-        for unit in self.units(0) {
-            self.flatten(unit);
-        }
+        let toks = paired_within(std::mem::take(&mut self.toks), DEPTH);
+        let clauses = self.clauses(&toks);
+        self.emit(clauses);
         if self.empty_group && self.q.every_term().is_empty() {
             self.q.groups.push(Node::Any(Vec::new()));
         }
@@ -1466,103 +1548,94 @@ impl<'q> Parser<'q> {
         q
     }
 
-    fn units(&mut self, depth: usize) -> Vec<Node<'q>> {
-        let mut units = Vec::new();
-        while let Some(&tok) = self.toks.get(self.at) {
-            match tok {
-                Tok::Close => {
-                    self.at += 1;
-                    break;
+    fn clauses(&mut self, toks: &[Tok<'q>]) -> Vec<(Occur, Node<'q>)> {
+        let pieces = self.pieces(toks);
+        let mut clauses = Vec::new();
+        let (mut conj, mut not) = (None, false);
+        for piece in one_field_runs(pieces) {
+            let node = match piece {
+                Piece::Conj(occur) => {
+                    conj = Some(occur);
+                    continue;
                 }
-                Tok::Word("AND" | "OR", parens, _) => {
-                    self.at += 1;
-                    self.parens(parens);
-                }
-                _ => {
-                    let first = match self.atom(depth, false) {
-                        None if self.or_next().is_some() => units.pop(),
-                        first => first,
-                    };
-                    units.extend(self.unit(depth, first));
-                }
-            }
-        }
-        units
-    }
-
-    fn unit(&mut self, depth: usize, first: Option<Node<'q>>) -> Option<Node<'q>> {
-        let mut any: Vec<Node<'q>> = first.into_iter().collect();
-        while let Some(parens) = self.or_next() {
-            self.at += 1;
-            self.parens(parens);
-            any.extend(self.atom(depth, false));
-        }
-        if any.len() > 1 {
-            Some(Node::Any(any))
-        } else {
-            any.pop()
-        }
-    }
-
-    fn or_next(&self) -> Option<usize> {
-        match self.toks.get(self.at) {
-            Some(&Tok::Word("OR", parens, _))
-                if matches!(
-                    self.toks.get(self.at + 1),
-                    Some(Tok::Open | Tok::Word(..) | Tok::Text(..))
-                ) =>
-            {
-                Some(parens)
-            }
-            _ => None,
-        }
-    }
-
-    fn atom(&mut self, depth: usize, mut not: bool) -> Option<Node<'q>> {
-        let mut skipped = false;
-        loop {
-            if skipped && matches!(self.toks.get(self.at), Some(Tok::Word("AND" | "OR", ..))) {
-                return None;
-            }
-            let &tok = self.toks.get(self.at).filter(|&&t| t != Tok::Close)?;
-            self.at += 1;
-            let follows = matches!(
-                self.toks.get(self.at),
-                Some(Tok::Open | Tok::Word(..) | Tok::Text(..))
-            );
-            return match tok {
-                Tok::Word("NOT", parens, _) if follows => {
-                    self.parens(parens);
+                Piece::Not => {
                     not = !not;
                     continue;
                 }
-                Tok::Word("AND" | "OR" | "NOT", parens, _) => {
-                    self.parens(parens);
-                    None
-                }
-                Tok::Close => None,
+                Piece::Clause(node, _) => node,
+            };
+            add_clause(&mut clauses, conj.take(), std::mem::take(&mut not), node);
+        }
+        clauses
+    }
+
+    fn pieces(&mut self, toks: &[Tok<'q>]) -> Vec<Piece<'q>> {
+        let mut pieces = Vec::new();
+        let mut not = false;
+        let mut opened: Vec<bool> = Vec::new();
+        for &tok in toks {
+            let piece = match tok {
                 Tok::Open => {
-                    let units = self.units(depth + 1);
-                    if units.is_empty() {
-                        self.empty_group = true;
-                        return None;
-                    }
-                    let group = Node::All(units);
-                    Some(if not {
-                        Node::Not(Box::new(group))
-                    } else {
-                        group
-                    })
+                    opened.push(false);
+                    continue;
                 }
-                Tok::Word(word, parens, at) => match self.leaf(word, parens, at, not) {
-                    Leaf::Node(node) => node,
-                    Leaf::NoOperand => {
-                        skipped = true;
+                Tok::Close => {
+                    if opened.pop() == Some(true) {
+                        if let Some(outer) = opened.last_mut() {
+                            *outer = true;
+                        }
                         continue;
                     }
+                    self.empty_group = true;
+                    Piece::Clause(None, false)
+                }
+                Tok::Word(op @ ("AND" | "OR" | "NOT"), parens, _) => {
+                    self.parens(parens);
+                    pieces.push(match op {
+                        "NOT" => {
+                            not = !not;
+                            Piece::Not
+                        }
+                        "OR" => Piece::Conj(Occur::Should),
+                        _ => Piece::Conj(Occur::Must),
+                    });
+                    continue;
+                }
+                Tok::Word(word, parens, at) => match self.leaf(word, parens, at, not) {
+                    Leaf::Node(node) => Piece::Clause(node, plain(word)),
+                    Leaf::NoOperand => continue,
                 },
-                Tok::Text(word, parens) => self.text_term(word, parens, not),
+                Tok::Text(word, parens) => {
+                    Piece::Clause(self.text_term(word, parens, not), plain(word))
+                }
             };
+            if let Some(last) = opened.last_mut() {
+                *last = true;
+            }
+            not = false;
+            pieces.push(piece);
+        }
+        pieces
+    }
+
+    fn emit(&mut self, clauses: Vec<(Occur, Node<'q>)>) {
+        let required = clauses
+            .iter()
+            .any(|(occur, node)| *occur == Occur::Must && !matches!(node, Node::Filter { .. }));
+        let mut either = Vec::new();
+        for (occur, node) in clauses {
+            match (occur, node) {
+                (Occur::Should, Node::Term { term, .. }) if required => self.q.optional.push(term),
+                (Occur::Should, Node::OneField(words)) if required => self.q.optional.extend(words),
+                (Occur::Should, _) if required => {}
+                (Occur::Should, node) => either.push(node),
+                (_, node) => self.flatten(node),
+            }
+        }
+        match either.len() {
+            0 => {}
+            1 => either.into_iter().for_each(|node| self.flatten(node)),
+            _ => self.q.groups.push(Node::Any(either)),
         }
     }
 
@@ -1699,11 +1772,6 @@ impl<'q> Parser<'q> {
                 term,
             } => self.q.excluded.push(term),
             Node::Filter { negated, filter } => self.q.add(negated, filter),
-            Node::All(nodes) => {
-                for node in nodes {
-                    self.flatten(node);
-                }
-            }
             group => self.q.groups.push(group),
         }
     }
@@ -1722,13 +1790,16 @@ fn term<'q>(token: &str, not: bool) -> Option<Node<'q>> {
 }
 
 impl<'q> Query<'q> {
-    /// The query as GraphQL `search` reads it. A qualifier joins the operators and groups
-    /// where it stands, unless it only sets the scope or the order or is ignored. A word
-    /// that starts with a parenthesis is text, also when it holds a qualifier. A scope,
-    /// order or ignored qualifier, an empty group and an empty quoted text are no operand.
-    /// The search finds nothing when an operator lacks a word on a side, or when the first
-    /// word that is no qualifier starts with an empty quoted text and another such word
-    /// follows, as REST `search/issues` does.
+    /// The query as GraphQL `search` reads it. Words, qualifiers and operators join as the
+    /// Lucene query parser joins clauses with `AND` as the default, and parentheses group
+    /// nothing: a word next to `OR` finds nothing more beside a required word, `AND` makes
+    /// the word before it required, and `NOT` leaves out the next word. Once the text holds
+    /// an operator, a run of words without one between them must stand in one field. A word
+    /// that starts with a parenthesis is text, also when it holds a qualifier. A scope, order
+    /// or ignored qualifier is no operand, and an empty group or empty quoted text is one
+    /// that drops out. The search finds nothing when an operator lacks a word on a side, or
+    /// when the first word that is no qualifier starts with an empty quoted text and another
+    /// such word follows, as REST `search/issues` does.
     pub(crate) fn parse(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         (parser.toks, parser.text) = toks(text);
@@ -1812,9 +1883,14 @@ impl<'q> Query<'q> {
     }
 
     pub(crate) fn wanted_terms(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = self.terms.iter().map(String::as_str).collect();
+        let mut out: Vec<&str> = self
+            .terms
+            .iter()
+            .chain(&self.optional)
+            .map(String::as_str)
+            .collect();
         for group in &self.groups {
-            group.wanted_terms(&mut out);
+            group.every_term(&mut out);
         }
         out
     }
@@ -1841,7 +1917,7 @@ impl<'q> Query<'q> {
             .flat_map(|c| c.any.iter().map(|f| (c.negated, f)))
             .collect();
         for group in &self.groups {
-            group.filters(false, &mut out);
+            group.filters(&mut out);
         }
         out
     }
@@ -2493,21 +2569,16 @@ mod tests {
         // Given a group of a word with balanced parentheses and a quoted label with some
         let q = Query::parse(r#"(f(x) OR label:"needs (triage)") AND plain"#);
 
-        // Then the group holds both parts whole, and AND is no word
+        // Then both parts stay whole, AND is no word and makes the label before it required,
+        // and f(x) beside OR only ranks, as live must OR readme AND created found the 31 of
+        // readme created
         assert_eq!(q.terms, ["plain"]);
+        assert_eq!(q.optional, ["f(x)"]);
         assert_eq!(
-            q.groups,
-            [Node::Any(vec![
-                Node::Term {
-                    negated: false,
-                    term: "f(x)".into()
-                },
-                Node::Filter {
-                    negated: false,
-                    filter: Filter::Label(vec!["needs (triage)"])
-                },
-            ])]
+            q.filters(),
+            [(false, &Filter::Label(vec!["needs (triage)"]))]
         );
+        assert_eq!(q.groups, []);
     }
 
     #[test]

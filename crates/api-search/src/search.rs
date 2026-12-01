@@ -336,9 +336,8 @@ fn evaluate(env: &Env<'_>, node: &Node<'_>, repo: &Repo, i: &Issue, text: &mut T
         Node::Filter { negated, filter: f } => {
             (filter(env, f, repo, Some(i)) == Some(true)) != *negated
         }
-        Node::All(nodes) => nodes.iter().all(|n| evaluate(env, n, repo, i, text)),
         Node::Any(nodes) => nodes.iter().any(|n| evaluate(env, n, repo, i, text)),
-        Node::Not(node) => !evaluate(env, node, repo, i, text),
+        Node::OneField(words) => text.in_one_field(words),
     }
 }
 
@@ -816,17 +815,17 @@ fn pull_commits(
 }
 
 fn sources<'t>(tx: &'t Tx, i: &'t Issue, scope: QueryScope) -> Sources<'t> {
-    let title = scope.title.then_some((i.title.as_str(), false));
+    let title = scope.title.then_some((Field::Title, i.title.as_str()));
     let body = scope
         .body
-        .then(|| (i.body.as_deref().unwrap_or_default(), true));
+        .then(|| (Field::Body, i.body.as_deref().unwrap_or_default()));
     let comments = scope.comments.then(|| {
         tx.table::<IssueComments>()
             .children(i.id)
             .map(|c| c.body.as_str())
             .chain(review_comments(tx, i).map(|(_, body)| body))
             .chain(review_bodies(tx, i))
-            .map(|body| (body, true))
+            .map(|body| (Field::Comments, body))
     });
     Box::new(
         title
@@ -836,7 +835,22 @@ fn sources<'t>(tx: &'t Tx, i: &'t Issue, scope: QueryScope) -> Sources<'t> {
     )
 }
 
-type Sources<'t> = Box<dyn Iterator<Item = (&'t str, bool)> + 't>;
+type Sources<'t> = Box<dyn Iterator<Item = (Field, &'t str)> + 't>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Title,
+    Body,
+    Comments,
+}
+
+fn field_words(field: Field, text: &str) -> Vec<(String, String)> {
+    if field == Field::Title {
+        analyzed(text)
+    } else {
+        analyzed(&plain_text(text).text)
+    }
+}
 
 fn analyzed(text: &str) -> Vec<(String, String)> {
     words(text)
@@ -874,14 +888,32 @@ impl Text<'_> {
             self.found = vec![false; phrases.list.len()];
         }
         let unread = self.unread.get_or_insert_with(|| sources(tx, i, scope));
-        for (text, markdown) in unread.by_ref() {
-            let field = if markdown {
-                analyzed(&plain_text(text).text)
-            } else {
-                analyzed(text)
-            };
-            phrases.find_in(&field, &mut self.found, &mut self.places);
+        for (field, text) in unread.by_ref() {
+            phrases.find_in(&field_words(field, text), &mut self.found, &mut self.places);
             if self.found[id] {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn in_one_field(&mut self, words: &[String]) -> bool {
+        let phrases = self.phrases;
+        let ids: Vec<usize> = words
+            .iter()
+            .filter_map(|w| phrases.ids.get(w.as_str()).copied())
+            .collect();
+        if ids.len() < words.len() {
+            return false;
+        }
+        let mut found = [Field::Title, Field::Body, Field::Comments]
+            .map(|field| (field, vec![false; phrases.list.len()]));
+        for (field, text) in sources(self.tx, self.issue, self.scope) {
+            let Some((_, found)) = found.iter_mut().find(|(f, _)| *f == field) else {
+                continue;
+            };
+            phrases.find_in(&field_words(field, text), found, &mut self.places);
+            if ids.iter().all(|&id| found[id]) {
                 return true;
             }
         }
