@@ -264,6 +264,7 @@ fn read(armored: &str) -> Option<Read> {
     emails.sort_by_key(|email| email.to_ascii_lowercase());
     let certifications: Vec<&Signature> = users
         .iter()
+        .filter(|u| !revoked_user(&u.signatures))
         .filter_map(|u| newest(u.signatures.iter().filter(own), CERTIFICATIONS))
         .collect();
     let binding = certifications
@@ -281,7 +282,10 @@ fn read(armored: &str) -> Option<Read> {
             material(
                 Tag::PublicSubkey,
                 &sub.key,
-                newest(&sub.signatures, &[SignatureType::SubkeyBinding]),
+                newest(
+                    sub.signatures.iter().filter(own),
+                    &[SignatureType::SubkeyBinding],
+                ),
                 newest(
                     sub.signatures.iter().filter(own),
                     &[SignatureType::SubkeyRevocation],
