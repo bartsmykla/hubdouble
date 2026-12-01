@@ -352,12 +352,40 @@ fn event_with_typed_payload() -> Value {
     })
 }
 
+const DEPLOYMENT_STATUS: &str = "#/components/schemas/deployment-status";
+
+/// The description's `deployment-status` without the `uri` format of `target_url`, `log_url`
+/// and `environment_url`: GitHub answers `""` for a status without them, which is the
+/// `default` the description itself gives each.
+fn deployment_status_with_empty_urls() -> Value {
+    let mut status = OPENAPI
+        .doc
+        .pointer(&DEPLOYMENT_STATUS[1..])
+        .cloned()
+        .unwrap_or_else(|| panic!("the description has no deployment-status"));
+    for name in ["target_url", "log_url", "environment_url"] {
+        if let Some(url) = status
+            .pointer_mut(&format!("/properties/{name}"))
+            .and_then(Value::as_object_mut)
+        {
+            url.remove("format");
+        }
+    }
+    status
+}
+
 pub(crate) fn read_around_description_defects(
     operation_id: &str,
     status: u16,
     schema: &Value,
 ) -> Value {
     let mut schema = schema.clone();
+    let names_status = |v: &Value| v.get("$ref") == Some(&json!(DEPLOYMENT_STATUS));
+    if names_status(&schema) {
+        schema = deployment_status_with_empty_urls();
+    } else if let Some(items) = schema.get_mut("items").filter(|items| names_status(items)) {
+        *items = deployment_status_with_empty_urls();
+    }
     if ONE_OF_READ_AS_ANY_OF.contains(&(operation_id, status))
         && let Some(object) = schema.as_object_mut()
         && let Some(one_of) = object.remove("oneOf")
