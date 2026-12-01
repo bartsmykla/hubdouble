@@ -3,14 +3,16 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hubdouble_auth::{NarrowRequest, USER_TOKEN_TTL, equal_in_constant_time, narrow};
+use hubdouble_auth::{
+    AuthError, NarrowRequest, USER_TOKEN_TTL, equal_in_constant_time, narrow, repo_role,
+};
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, App, Installation, RepositorySelection, Requirement,
     Timestamp, Token, TokenKind,
 };
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Handler, Registry, Reply};
-use hubdouble_store::{Accounts, Apps, Counters, Installations, Tokens, Tx, TxMut};
+use hubdouble_store::{Accounts, Apps, Counters, Installations, Repos, Tokens, Tx, TxMut};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -345,6 +347,15 @@ fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             permissions: body.permissions.as_ref(),
         },
     )?;
+    let repos = tx.table::<Repos>();
+    let reachable = |id: &i64| {
+        repos
+            .get(*id)
+            .is_some_and(|repo| !repo.is_private() || repo_role(tx, user.id, repo).is_some())
+    };
+    if !narrowed.repo_ids.iter().flatten().all(reachable) {
+        return Err(AuthError::RepositoryNotAccessible.into());
+    }
     narrowed
         .permissions
         .entry("metadata".into())

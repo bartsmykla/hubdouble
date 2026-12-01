@@ -645,3 +645,53 @@ async fn a_scoped_token_stays_inside_its_installation_and_goes_with_it_on_reset(
     assert_eq!(check(&server, &scoped).await.status, StatusCode::NOT_FOUND);
     assert_eq!(check(&server, ALICE_ACCESS).await.status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_scope_names_only_repositories_that_the_user_reaches() {
+    // Given the App on every repository of acme, and carol, who can read only one of its two
+    // private repositories
+    let server = started().await;
+    let created = server
+        .admin(
+            Method::POST,
+            "repository",
+            Some(&json!({"owner": fixture::ORG, "name": "third", "visibility": "private"})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let widened = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{}", fixture::INSTALLATION_ID),
+            Some(&json!({"repository_selection": "all"})),
+        )
+        .await;
+    assert_eq!(widened.status, StatusCode::OK, "{:?}", widened.body);
+
+    // When the App scopes her token to the repository she reads, to the one she does not, and
+    // to one that does not exist
+    let hers = scope(
+        &server,
+        &json!({"access_token": CAROL_ACCESS, "target": fixture::ORG,
+                "repositories": [fixture::PRIVATE_REPO]}),
+    )
+    .await;
+    let hidden = scope(
+        &server,
+        &json!({"access_token": CAROL_ACCESS, "target": fixture::ORG,
+                "repositories": ["third"]}),
+    )
+    .await;
+    let absent = scope(
+        &server,
+        &json!({"access_token": CAROL_ACCESS, "target": fixture::ORG,
+                "repositories": ["absent"]}),
+    )
+    .await;
+
+    // Then only the first gives a token, and the hidden one answers as the absent one
+    assert_eq!(hers.status, StatusCode::OK, "{:?}", hers.body);
+    assert_eq!(hidden.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(absent.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(hidden.json()["message"], absent.json()["message"]);
+}

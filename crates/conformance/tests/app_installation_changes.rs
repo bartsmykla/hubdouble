@@ -894,3 +894,108 @@ async fn a_user_access_token_of_the_app_changes_the_repositories_of_its_installa
         "acme/private"
     );
 }
+
+fn scoped(server: &TestServer, value: &str, permissions: &[&str]) -> GoGithub {
+    user_token(server, value, fixture::APP_ID, fixture::ALICE_ID);
+    let permissions = permissions
+        .iter()
+        .map(|name| ((*name).to_owned(), hubdouble_model::Access::Write))
+        .collect::<BTreeMap<_, _>>();
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let token = tx.table::<Tokens>().by_value(value).cloned();
+            let token = token.unwrap_or_else(|| panic!("the token {value}"));
+            tx.table_mut::<Tokens>().replace(Token {
+                installation_id: Some(fixture::INSTALLATION_ID),
+                repo_ids: Some(vec![fixture::PUBLIC_REPO_ID]),
+                permissions,
+                ..(*token).clone()
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("scope the token {value}: {e:?}"));
+    GoGithub::new(server).with_token(value)
+}
+
+#[tokio::test]
+async fn a_scoped_or_suspended_user_access_token_does_not_change_other_repositories() {
+    // Given the installation on acme with both repositories, and alice's user access token of
+    // its App, which holds the permission that GitHub names for the change
+    let server = setup().start().await;
+    let granted = server
+        .admin(
+            Method::PATCH,
+            "app/fixture-app",
+            Some(&json!({"permissions": {
+                "contents": "write", "issues": "write", "pull_requests": "write",
+                "checks": "write", "metadata": "read", "installation_repositories": "write"
+            }})),
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
+    patch_installation(
+        &server,
+        fixture::INSTALLATION_ID,
+        &json!({"repositories": ["public", "private"]}),
+    )
+    .await;
+    let alice = user_token(
+        &server,
+        ALICE_USER_TOKEN,
+        fixture::APP_ID,
+        fixture::ALICE_ID,
+    );
+    let private = format!(
+        "user/installations/{}/repositories/{}",
+        fixture::INSTALLATION_ID,
+        fixture::PRIVATE_REPO_ID
+    );
+
+    // When her token is scoped to the installation and the public repository, first without
+    // and then with the permission among its own
+    let without = scoped(&server, "ghu_a11ce_scoped_without_the_permission", &[])
+        .call(Method::DELETE, &private)
+        .await;
+    let outside = scoped(
+        &server,
+        "ghu_a11ce_scoped_with_the_permission000",
+        &["installation_repositories"],
+    )
+    .call(Method::DELETE, &private)
+    .await;
+
+    // Then the first lacks the permission, and the second does not hold the repository
+    assert_eq!(without.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        without.header("x-accepted-github-permissions"),
+        "installation_repositories=write"
+    );
+    assert_eq!(outside.status, StatusCode::NOT_FOUND);
+
+    // When the installation is suspended
+    patch_installation(
+        &server,
+        fixture::INSTALLATION_ID,
+        &json!({"suspended": true}),
+    )
+    .await;
+    let suspended = alice.call(Method::DELETE, &private).await;
+    patch_installation(
+        &server,
+        fixture::INSTALLATION_ID,
+        &json!({"suspended": false}),
+    )
+    .await;
+
+    // Then the App's token changes nothing
+    assert_eq!(suspended.status, StatusCode::FORBIDDEN);
+
+    // When the suspension is lifted and she removes the repository with her whole token
+    let removed = alice.call(Method::DELETE, &private).await;
+
+    // Then the change is taken
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+}

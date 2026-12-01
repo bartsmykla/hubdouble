@@ -189,6 +189,18 @@ fn change(ctx: &mut Ctx<'_>, add: bool, docs: &'static str) -> Result<Reply, Api
         .map(|i| Installation::clone(i))
         .ok_or_else(missing)?;
     let repo = ctx.repo()?;
+    if app_of(token).is_some() {
+        if before.suspended_at.is_some() {
+            return Err(ApiError::forbidden("This installation has been suspended").with_docs(docs));
+        }
+        if token
+            .repo_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&repo.id))
+        {
+            return Err(missing());
+        }
+    }
     let seen = match app_of(token) {
         Some(_) => !repo.is_private() || repo_role(tx, user.id, repo).is_some(),
         None => can_see(tx, ctx.actor(), repo),
