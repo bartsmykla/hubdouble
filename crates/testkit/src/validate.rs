@@ -482,6 +482,12 @@ fn patch_operation(target: &mut Value, operation: &Value) {
             .get_mut(&last)
             .map(|target| *target = value)
             .is_some(),
+        (Some("replace"), Some((Value::Array(items), last)), Some(value)) => last
+            .parse::<usize>()
+            .ok()
+            .and_then(|at| items.get_mut(at))
+            .map(|target| *target = value)
+            .is_some(),
         (Some("add"), Some((Value::Object(object), last)), Some(value)) => {
             object.insert(last, value);
             true
@@ -919,11 +925,13 @@ mod tests {
             json!({"op": "add", "path": "/properties/d", "value": {}}),
             json!({"op": "add", "path": "/required/-", "value": "d"}),
             json!({"op": "add", "path": "/required/0", "value": "e"}),
+            json!({"op": "replace", "path": "/required/2", "value": "f"}),
         ];
         let unfit = [
             json!({"op": "remove", "path": "/properties/c"}),
             json!({"op": "replace", "path": "/properties/c", "value": {}}),
             json!({"op": "replace", "path": "/properties/a"}),
+            json!({"op": "replace", "path": "/required/2", "value": "c"}),
             json!({"op": "remove", "path": "/required/2"}),
             json!({"op": "remove", "path": "/absent/a"}),
             json!({"op": "remove", "path": "a"}),
@@ -946,9 +954,9 @@ mod tests {
         // Then the schema has every fitting change, and no unfit change passes in silence
         assert_eq!(
             changed,
-            json!({"properties": {"b": {"type": "string"}, "d": {}}, "required": ["e", "b", "d"]})
+            json!({"properties": {"b": {"type": "string"}, "d": {}}, "required": ["e", "b", "f"]})
         );
-        assert_eq!(refused, [true; 10]);
+        assert_eq!(refused, [true; 11]);
     }
 
     #[test]
