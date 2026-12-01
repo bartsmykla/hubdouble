@@ -155,8 +155,10 @@ pub(crate) enum Viewer {
 
 impl Viewer {
     pub(crate) fn of(tx: &Tx, actor: &Actor, org_id: i64) -> Viewer {
-        let Actor::User { user, .. } = actor else {
-            return Viewer::All;
+        let user = match actor {
+            Actor::User { user, .. } => user,
+            Actor::Installation { .. } => return Viewer::All,
+            Actor::Anonymous | Actor::App { .. } => return Viewer::Outside,
         };
         let membership = tx
             .table::<Memberships>()

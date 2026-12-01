@@ -799,7 +799,7 @@ fn app_on(
 }
 
 #[tokio::test]
-async fn an_app_creates_a_repository_for_a_user_only_with_the_creation_grant() {
+async fn an_app_creates_and_lists_repositories_of_a_user_only_within_its_installation() {
     // Given an App on the user's account with repository_creation, and one with metadata only
     let mut entries = app_on(
         4101,
@@ -851,6 +851,10 @@ async fn an_app_creates_a_repository_for_a_user_only_with_the_creation_grant() {
         .post("user/repos", &json!({"name": "by-reader"}))
         .await;
 
+    let own = as_token("ghu_c4ea7040000000000000000000000000000000")
+        .get("user/repos")
+        .await;
+
     // Then only the App with the grant creates, in the account of its installation
     assert_eq!(granted.status, StatusCode::CREATED, "{:?}", granted.body);
     assert_eq!(granted.json()["full_name"], json!("alice/by-user-token"));
@@ -863,6 +867,17 @@ async fn an_app_creates_a_repository_for_a_user_only_with_the_creation_grant() {
     assert_eq!(
         installation.json()["full_name"],
         json!("alice/by-installation")
+    );
+    let listed: Vec<Value> = own
+        .json()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| r["full_name"].clone())
+        .collect();
+    assert_eq!(
+        listed,
+        [json!("alice/by-installation"), json!("alice/by-user-token")]
     );
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     assert!(
@@ -904,6 +919,7 @@ async fn a_repository_that_an_installation_creates_joins_its_selected_repositori
 
     // Then the installation covers the new repository, which has no collaborator
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    assert_eq!(created.json()["allow_forking"], json!(false));
     assert_eq!(created.json()["merge_commit_title"], json!("MERGE_MESSAGE"));
     assert_eq!(read.status, StatusCode::OK);
     let id = created.json()["id"].as_i64().unwrap_or_default();

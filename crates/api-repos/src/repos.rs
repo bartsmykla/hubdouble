@@ -1,16 +1,19 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use http::Method;
 use http::header::{HeaderName, LINK};
 use hubdouble_admin::Registrar;
-use hubdouble_auth::{Actor, can_see, installation_covers, repo_role, require_sso};
+use hubdouble_auth::{
+    Actor, can_see, installation_covers, installation_selects, repo_role, require_sso,
+};
 use hubdouble_model::{
     Account, AccountKind, ApiError, Grant, IssueState, MembershipState, Repo, RepoRole,
-    Requirement, Scope, Timestamp,
+    Requirement, Scope, Timestamp, TokenKind,
 };
 use hubdouble_render::{RepoPermissions, Repository, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Accounts, Issues, Memberships, Repos, Tx};
+use hubdouble_store::{Accounts, Installations, Issues, Memberships, Repos, Tx};
 use serde::Serialize;
 
 use crate::METADATA;
@@ -97,8 +100,32 @@ fn count(n: usize) -> i64 {
 }
 
 pub(crate) fn render(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo, owner: &Account) -> Repository {
+    let forks = tx
+        .table::<Repos>()
+        .iter()
+        .filter(|f| f.fork_of == Some(r.id))
+        .count();
+    render_counted(tx, urls, actor, r, owner, forks)
+}
+
+fn fork_counts(tx: &Tx) -> HashMap<i64, usize> {
+    let mut counts = HashMap::new();
+    for parent in tx.table::<Repos>().iter().filter_map(|r| r.fork_of) {
+        *counts.entry(parent).or_insert(0) += 1;
+    }
+    counts
+}
+
+fn render_counted(
+    tx: &Tx,
+    urls: &Urls,
+    actor: &Actor,
+    r: &Repo,
+    owner: &Account,
+    forks: usize,
+) -> Repository {
     let mut out = Repository::new(urls, r, owner);
-    let forks = count(tx.table::<Repos>().fork_count(r.id));
+    let forks = count(forks);
     let open = count(
         tx.table::<Issues>()
             .in_repo(r.id)
@@ -253,17 +280,23 @@ fn list_for_org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .collect();
     sort(tx, &mut repos, ctx, "created");
     let urls = ctx.urls();
-    ctx.page(&repos, |r| render(tx, urls, actor, r, org))
+    let forks = fork_counts(tx);
+    ctx.page(&repos, |r| {
+        let forks = forks.get(&r.id).copied().unwrap_or(0);
+        render_counted(tx, urls, actor, r, org, forks)
+    })
 }
 
-fn rendered(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo) -> Repository {
-    render(
-        tx,
-        urls,
-        actor,
-        r,
-        tx.table::<Accounts>().author(r.owner_id),
-    )
+fn rendered(
+    tx: &Tx,
+    urls: &Urls,
+    actor: &Actor,
+    r: &Repo,
+    forks: &HashMap<i64, usize>,
+) -> Repository {
+    let owner = tx.table::<Accounts>().author(r.owner_id);
+    let forks = forks.get(&r.id).copied().unwrap_or(0);
+    render_counted(tx, urls, actor, r, owner, forks)
 }
 
 fn links(ctx: &Ctx<'_>, path: &str, page: usize, last: usize) -> Option<String> {
@@ -324,9 +357,10 @@ fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .min(repos.len());
     let end = start.saturating_add(page.per_page).min(repos.len());
     let urls = ctx.urls();
+    let forks = fork_counts(tx);
     let shown: Vec<Repository> = repos[start..end]
         .iter()
-        .map(|r| rendered(tx, urls, actor, r))
+        .map(|r| rendered(tx, urls, actor, r, &forks))
         .collect();
     let reply = Reply::json(&shown)?;
     let last = repos.len().div_ceil(page.per_page).max(1);
@@ -357,7 +391,11 @@ fn list_public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .take(PUBLIC_PAGE)
         .collect();
     let urls = ctx.urls();
-    let shown: Vec<Repository> = repos.iter().map(|r| rendered(tx, urls, actor, r)).collect();
+    let forks = fork_counts(tx);
+    let shown: Vec<Repository> = repos
+        .iter()
+        .map(|r| rendered(tx, urls, actor, r, &forks))
+        .collect();
     let api = &urls.api;
     let first = format!("<{api}/repositories{{?since}}>; rel=\"first\"");
     let link = match repos.last().filter(|_| repos.len() == PUBLIC_PAGE) {
@@ -368,6 +406,18 @@ fn list_public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         None => first,
     };
     Reply::json(&shown)?.header(LINK, &link)
+}
+
+fn app_covers(tx: &Tx, actor: &Actor, r: &Repo) -> bool {
+    let Actor::User { token, .. } = actor else {
+        return true;
+    };
+    let Some(app) = token.app_id.filter(|_| token.kind == TokenKind::User) else {
+        return true;
+    };
+    tx.table::<Installations>()
+        .of(app, r.owner_id)
+        .is_some_and(|i| i.suspended_at.is_none() && installation_selects(i, r))
 }
 
 fn affiliated(tx: &Tx, user: &Account, r: &Repo, affiliation: &str) -> bool {
@@ -432,6 +482,7 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .table::<Repos>()
         .iter()
         .filter(|r| repo_role(tx, user.id, r).is_some() && can_see(tx, actor, r))
+        .filter(|r| app_covers(tx, actor, r))
         .filter(|r| {
             let allowed = require_sso(tx, actor, r).is_ok();
             if !allowed && !blocked.contains(&r.owner_id) {
@@ -459,7 +510,8 @@ fn list_for_authenticated_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .collect();
     sort(tx, &mut repos, ctx, "full_name");
     let urls = ctx.urls();
-    let reply = ctx.page(&repos, |r| rendered(tx, urls, actor, r))?;
+    let forks = fork_counts(tx);
+    let reply = ctx.page(&repos, |r| rendered(tx, urls, actor, r, &forks))?;
     if blocked.is_empty() {
         return Ok(reply);
     }

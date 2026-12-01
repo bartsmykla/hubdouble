@@ -333,7 +333,10 @@ fn create(ctx: &mut Ctx<'_>, owner: &Arc<Account>) -> Result<Reply, ApiError> {
     let urls = ctx.urls().clone();
     let (tx, git) = ctx.tx_mut_and_git()?;
     let mut repo = new_repo(tx, owner, name, visibility, &mut body, now);
-    let mut kept = Settings::default();
+    let mut kept = Settings {
+        allow_forking: owner.kind != AccountKind::Organization || !repo.is_private(),
+        ..Settings::default()
+    };
     body.settings.apply(&mut repo, &mut kept)?;
     if owner.kind == AccountKind::Organization && sender.kind == AccountKind::User {
         repo.collaborators.push(Collaborator {
