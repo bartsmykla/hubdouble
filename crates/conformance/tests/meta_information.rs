@@ -179,6 +179,8 @@ async fn the_meta_kind_takes_every_described_field_and_refuses_what_the_descript
     let mut refused = Vec::new();
     for bad in [
         json!({"hook": null}),
+        json!({"hooks": ["198.51.100.1/32"], "web": 1}),
+        json!({"git": null, "gits": []}),
         json!({"hooks": [1]}),
         json!({"verifiable_password_authentication": "yes"}),
         json!({"ssh_key_fingerprints": {"SHA256_RSA": 1}}),
