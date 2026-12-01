@@ -49,7 +49,7 @@ RUN --network=none --mount=type=cache,target=/src/target \
     ================================================================================ \
     >> /licenses/THIRD-PARTY-NOTICES \
     && cat notices/kstem >> /licenses/THIRD-PARTY-NOTICES \
-    && printf '\n%s\ngithub/gemoji emoji names (MIT)\n\nUsed by:\n    hubdouble-api-meta\n\n' \
+    && printf '\n%s\nEmoji names, of github/gemoji (MIT) and of GitHub\n\nUsed by:\n    hubdouble-api-meta\n\n' \
     ================================================================================ \
     >> /licenses/THIRD-PARTY-NOTICES \
     && cat notices/gemoji >> /licenses/THIRD-PARTY-NOTICES \
