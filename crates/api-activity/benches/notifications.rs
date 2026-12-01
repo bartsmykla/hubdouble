@@ -127,6 +127,7 @@ fn prepare(store: &Store) -> Result<Arc<Account>, ApiError> {
                                 "comment": {"id": number, "body": "Same here"}}),
                 public: true,
                 created_at: Timestamp::SEED.plus_seconds(number),
+                newest_so_far: Timestamp::SEED.plus_seconds(number),
             })?;
         }
         Ok(author)
