@@ -124,8 +124,8 @@ fn delete_nested(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> 
     {
         let forks = descendants(tx, repo.id, |tx, id| {
             tx.table::<Repos>()
-                .iter()
-                .filter(|r| r.fork_of == Some(id) && r.is_private())
+                .forks(id)
+                .filter(|r| r.is_private())
                 .map(|r| r.id)
                 .collect()
         });
@@ -174,11 +174,7 @@ fn adopt_forks(tx: &mut TxMut<'_>, repo: &Repo) {
             None => return,
         },
     };
-    let forks: Vec<_> = repos
-        .iter()
-        .filter(|r| r.fork_of == Some(repo.id))
-        .cloned()
-        .collect();
+    let forks: Vec<_> = repos.forks(repo.id).cloned().collect();
     replace_each(tx, forks, |fork| {
         fork.fork_of = if Some(fork.id) == heir { None } else { parent };
     });

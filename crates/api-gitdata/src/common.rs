@@ -197,8 +197,8 @@ pub(crate) fn network_repo<'t>(tx: &'t Tx, repo: &Repo, owner: &str) -> Option<&
     let repos = tx.table::<Repos>();
     let root = repos.root(repo.id);
     repos
-        .iter()
-        .find(|r| r.owner_id == account.id && repos.root(r.id) == root)
+        .children(account.id)
+        .find(|r| repos.root(r.id) == root)
 }
 
 pub(crate) fn commit_at(

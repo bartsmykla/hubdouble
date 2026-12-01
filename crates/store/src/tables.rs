@@ -187,6 +187,11 @@ impl Entity for Repo {
     fn parent_id(&self) -> Option<i64> {
         Some(self.owner_id)
     }
+    /// The repository this one forks, so that the repository index of [`Repos`] is the
+    /// index of its forks, which [`Rows::forks`] reads.
+    fn repo_id(&self) -> Option<i64> {
+        self.fork_of
+    }
     fn keys(&self) -> Vec<String> {
         vec![pair(self.owner_id, &self.name)]
     }
@@ -199,12 +204,39 @@ impl Rows<Repo> {
         self.by_key(&pair(owner_id, name))
     }
 
+    /// The direct forks of `repo_id`, in ID order, from an index.
+    pub fn forks(&self, repo_id: i64) -> impl DoubleEndedIterator<Item = &Arc<Repo>> {
+        self.in_repo(repo_id)
+    }
+
+    /// The number of direct forks of `repo_id`, without walking them.
+    #[must_use]
+    pub fn fork_count(&self, repo_id: i64) -> usize {
+        self.count_in_repo(repo_id)
+    }
+
+    /// `repo_id` and every fork below it, at any depth, in ID order: for a root, its whole
+    /// network.
+    #[must_use]
+    pub fn network_below(&self, repo_id: i64) -> Vec<i64> {
+        let mut found = vec![repo_id];
+        let mut at = 0;
+        while let Some(&id) = found.get(at)
+            && found.len() <= self.len()
+        {
+            found.extend(self.forks(id).map(|fork| fork.id));
+            at += 1;
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     /// The fork of `repo_id` that becomes the network's new upstream when `repo_id` is a
     /// deleted root: the oldest public fork, else the oldest fork.
     #[must_use]
     pub fn heir(&self, repo_id: i64) -> Option<&Arc<Repo>> {
-        self.iter()
-            .filter(|r| r.fork_of == Some(repo_id))
+        self.forks(repo_id)
             .min_by_key(|r| (r.is_private(), r.created_at, r.id))
     }
 

@@ -571,7 +571,7 @@ impl Git {
         let mut leaving: Vec<Arc<Repo>> = Vec::new();
         let mut staying = vec![repo];
         while let Some(parent) = staying.pop() {
-            for fork in repos.iter().filter(|r| r.fork_of == Some(parent)) {
+            for fork in repos.forks(parent) {
                 if fork.is_private() == private {
                     staying.push(fork.id);
                 } else {
@@ -580,11 +580,7 @@ impl Git {
             }
         }
         leaving.sort_by_key(|r| (r.created_at, r.id));
-        let members: Vec<i64> = repos
-            .iter()
-            .filter(|r| repos.root(r.id) == repo)
-            .map(|r| r.id)
-            .collect();
+        let members = repos.network_below(repo);
         let upstream = private.then(|| leaving.first().map(|r| r.id)).flatten();
         let odb = self.odb(tx, repo);
         for fork in leaving {

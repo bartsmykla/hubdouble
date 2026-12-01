@@ -54,12 +54,7 @@ fn count(n: usize) -> i64 {
 
 pub(crate) fn render(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo, owner: &Account) -> Repository {
     let mut out = Repository::new(urls, r, owner);
-    let forks = count(
-        tx.table::<Repos>()
-            .iter()
-            .filter(|f| f.fork_of == Some(r.id))
-            .count(),
-    );
+    let forks = count(tx.table::<Repos>().fork_count(r.id));
     let open = count(
         tx.table::<Issues>()
             .in_repo(r.id)
