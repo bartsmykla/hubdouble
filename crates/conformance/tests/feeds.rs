@@ -56,6 +56,14 @@ async fn the_feeds_are_public_and_name_the_feed_of_the_signed_in_user() {
     expected["current_user_public_url"] = json!(format!("{web}/bob"));
     expected["_links"]["current_user_public"] = atom(&format!("{web}/bob"));
     assert_eq!(his.json(), expected);
+
+    // And a classic token gets the empty list of accepted scopes, as live GitHub sends
+    assert_eq!(
+        his.headers
+            .get("x-accepted-oauth-scopes")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b""[..])
+    );
 }
 
 #[tokio::test]

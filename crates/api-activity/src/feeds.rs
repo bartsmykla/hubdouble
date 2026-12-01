@@ -3,6 +3,8 @@ use hubdouble_model::ApiError;
 use hubdouble_rest::{Ctx, Reply};
 use serde::Serialize;
 
+use crate::access::scoped;
+
 const ATOM: &str = "application/atom+xml";
 
 #[derive(Serialize)]
@@ -54,7 +56,7 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         Actor::User { user, .. } => Some(format!("{web}/{}", user.login)),
         _ => None,
     };
-    Reply::json(&Feeds {
+    let reply = Reply::json(&Feeds {
         _links: Links {
             timeline: link(&timeline_url),
             user: link(&user_url),
@@ -69,5 +71,6 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         repository_discussions_category_url,
         current_user_public_url,
         security_advisories_url,
-    })
+    })?;
+    scoped(ctx, reply, &[])
 }

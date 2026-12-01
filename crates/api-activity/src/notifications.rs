@@ -421,9 +421,8 @@ fn marked(
     let until = body
         .last_read_at
         .map(|text| {
-            Timestamp::parse_query(&text, now)
+            Timestamp::parse(&text)
                 .ok()
-                .map(|t| t.at)
                 .filter(|at| at.is_datetime())
                 .ok_or_else(|| {
                     ApiError::unprocessable(

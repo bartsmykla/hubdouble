@@ -495,7 +495,12 @@ async fn marking_all_as_read_keeps_what_was_updated_after_last_read_at() {
     assert_eq!(list(&carol, "notifications").await.len(), 2);
 
     // And a last_read_at that is no timestamp is refused
-    for body in [json!({"last_read_at": "soon"}), json!({"last_read_at": 5})] {
+    for body in [
+        json!({"last_read_at": "soon"}),
+        json!({"last_read_at": 5}),
+        json!({"last_read_at": "Nov 31 2025"}),
+        json!({"last_read_at": "2026-01-01"}),
+    ] {
         let refused = carol.call_json(Method::PUT, "notifications", &body).await;
         assert_eq!(refused.status.as_u16(), 422, "{:?}", refused.body);
     }
@@ -1208,4 +1213,32 @@ async fn a_notification_leaves_after_three_months_and_comes_back_with_a_new_even
     // Then the same thread is back
     let back = list(&bob, "notifications").await;
     assert_eq!(thread_path(&back[0]), thread);
+}
+
+#[tokio::test]
+async fn an_assignment_notifies_the_user_who_was_assigned_then_though_not_now() {
+    // Given alice's issue in a repository that bob can write to, with no notification read yet
+    let server = start_with(vec![json!({"kind": "repository", "owner": "acme",
+        "name": "tools", "visibility": "public",
+        "collaborators": [{"login": "bob", "permission": "write"}]})])
+    .await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let bob = as_user(&server, fixture::BOB_TOKEN);
+    let number = open_issue(&alice, "acme/tools", "Fix the build", "").await;
+    let issue = format!("repos/acme/tools/issues/{number}");
+
+    // When alice assigns bob and takes the assignment back before bob reads notifications
+    for assignees in [json!(["bob"]), json!([])] {
+        ok(
+            &alice
+                .call_json(Method::PATCH, &issue, &json!({"assignees": assignees}))
+                .await,
+            "assign",
+        );
+    }
+
+    // Then bob has the notification of the assignment
+    let his = list(&bob, "notifications").await;
+    assert_eq!(his[0]["reason"], "assign");
+    assert_eq!(titles(&his), ["Fix the build"]);
 }

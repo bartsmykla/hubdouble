@@ -153,6 +153,7 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
     let mut causes = Vec::new();
     let mut latest = None;
     let mut only = None;
+    let mut assignees: Vec<i64> = issue.assignee_ids.clone();
     let own = match (event.kind, action) {
         ("IssuesEvent", "opened") => {
             mentioned(tx, subject["body"].as_str(), by, &mut causes);
@@ -166,10 +167,11 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
             Some(STATE_CHANGE)
         }
         ("IssuesEvent" | "PullRequestEvent", "assigned") => {
-            only = Some(match subject["assignees"].as_array() {
-                Some(assignees) => assignees.iter().filter_map(|a| a["id"].as_i64()).collect(),
-                None => issue.assignee_ids.iter().copied().collect(),
-            });
+            assignees = payload["assignees"]
+                .as_array()
+                .map(|listed| listed.iter().filter_map(|a| a["id"].as_i64()).collect())
+                .unwrap_or(assignees);
+            only = Some(assignees.iter().copied().collect());
             None
         }
         ("IssueCommentEvent", "created") => {
@@ -191,12 +193,7 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
         _ => return None,
     };
     let mut standing = vec![(issue.user_id, AUTHOR, How::Standing)];
-    standing.extend(
-        issue
-            .assignee_ids
-            .iter()
-            .map(|id| (*id, ASSIGN, How::Standing)),
-    );
+    standing.extend(assignees.iter().map(|id| (*id, ASSIGN, How::Standing)));
     if let Some(pull) = &issue.pull {
         standing.extend(
             pull.requested_reviewers
