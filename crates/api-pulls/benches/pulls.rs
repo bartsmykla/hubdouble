@@ -633,6 +633,22 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    let globs = (0..1024_u32).fold(String::new(), |text, bits| {
+        let glob: String = (0..10)
+            .map(|bit| if bits >> bit & 1 == 1 { '?' } else { 'a' })
+            .collect();
+        (0..64).fold(text, |text, j| text + &format!("/{glob}/q{j} @owner\n"))
+    });
+    let files: Vec<String> = (0..20_000)
+        .map(|n| format!("aaaaaaaaaa/f{n}.txt"))
+        .collect();
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_20000_files_in_a_directory_that_1024_globs_of_64_rules_each_match",
+        &globs,
+        &files,
+        1,
+    );
     codeowners_change_beside_closed_pulls(c);
 }
 
