@@ -1733,6 +1733,72 @@ async fn a_text_match_gives_the_first_matching_comment_before_the_title_and_the_
 }
 
 #[tokio::test]
+async fn a_text_match_of_a_comment_and_one_other_field_gives_the_comment_last() {
+    // Given an issue about a wallaby in its title and a comment, and one about a wallaby in its
+    // body and a comment
+    let server = server().await;
+    let (titled, bodied) = server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let item = |number, title, body| Item {
+                repo: PUBLIC,
+                number,
+                title,
+                body,
+                author: fixture::ALICE_ID,
+                closed: false,
+                labels: &[],
+                branches: None,
+                draft: false,
+                merged: false,
+            };
+            insert(tx, 7, &item(7, "Wallaby sighting", ""))?;
+            insert(tx, 8, &item(8, "Sighting", "A wallaby"))?;
+            let titled = comment_on(tx, 7, "One wallaby", Timestamp::SEED)?;
+            let bodied = comment_on(tx, 8, "Two wallaby", Timestamp::SEED)?;
+            Ok((titled, bodied))
+        })
+        .unwrap_or_else(|e| panic!("seed the issues: {e:?}"));
+
+    // When the issues are searched for a wallaby with the text-match media type
+    let found = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=wallaby+repo:acme/public&sort=created&order=asc",
+        TEXT_MATCH,
+    )
+    .await
+    .json();
+
+    // Then the title or the body comes before the comment, as in all 272 live
+    // octocat/Hello-World readme results with two fields matched, where a comment came first in
+    // all 24 results with the title and the body also matched
+    let base = repositories_url(&found);
+    let comment = |id: i64, fragment: &str| {
+        json!({"object_url": format!("{base}/issues/comments/{id}"),
+               "object_type": "IssueComment", "property": "body",
+               "fragment": format!("{fragment}\n"),
+               "matches": [{"text": "wallaby", "indices": [4, 11]}]})
+    };
+    assert_eq!(
+        found["items"][0]["text_matches"],
+        json!([{"object_url": format!("{base}/issues/7"), "object_type": "Issue",
+                "property": "title", "fragment": "Wallaby sighting",
+                "matches": [{"text": "Wallaby", "indices": [0, 7]}]},
+               comment(titled, "One wallaby")])
+    );
+    assert_eq!(
+        found["items"][1]["text_matches"],
+        json!([{"object_url": format!("{base}/issues/8"), "object_type": "Issue",
+                "property": "body", "fragment": "A wallaby\n",
+                "matches": [{"text": "wallaby", "indices": [2, 9]}]},
+               comment(bodied, "Two wallaby")])
+    );
+}
+
+#[tokio::test]
 async fn a_search_in_comments_reads_submitted_review_bodies_after_issue_comments() {
     // Given a review body about a wombat on Fix the parser, an earlier review body and a later
     // issue comment about a wombat on Proposal alpha, and a pending review about a wombat on

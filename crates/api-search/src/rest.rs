@@ -262,9 +262,8 @@ fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch
             phrases.push(phrase);
         }
     }
-    let mut out = Vec::new();
     if phrases.is_empty() {
-        return out;
+        return Vec::new();
     }
     let base = format!("{}/repositories/{}", urls.api, i.repo_id);
     let issue_url = format!("{base}/issues/{}", i.number);
@@ -281,7 +280,7 @@ fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch
         let plain = plain_text(markdown);
         found(object_url, object_type, "body", &plain.text, &plain.indents)
     };
-    if q.scope.comments {
+    let comment = q.scope.comments.then(|| {
         let issue_comments = tx
             .table::<IssueComments>()
             .children(i.id)
@@ -289,45 +288,42 @@ fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch
         let review_comments =
             review_comments(tx, i).map(|(id, body)| (Some(("pulls", "ReviewComment", id)), body));
         let reviews = review_bodies(tx, i).map(|body| (None, body));
-        out.extend(
-            issue_comments
-                .chain(review_comments)
-                .chain(reviews)
-                .find_map(|(comment, body)| {
-                    let plain = plain_text(body);
-                    let (fragment, matches) = matched(&plain.text, &plain.indents, &phrases)?;
-                    let (object_url, object_type) = match comment {
-                        Some((path, kind, id)) => {
-                            (format!("{base}/{path}/comments/{id}"), Some(kind))
-                        }
-                        None => (urls.api.clone(), None),
-                    };
-                    Some(TextMatch {
-                        object_url,
-                        object_type,
-                        property: "body",
-                        fragment,
-                        matches,
-                    })
-                }),
-        );
-    }
-    if q.scope.title {
-        let title = found(
+        issue_comments
+            .chain(review_comments)
+            .chain(reviews)
+            .find_map(|(comment, body)| {
+                let plain = plain_text(body);
+                let (fragment, matches) = matched(&plain.text, &plain.indents, &phrases)?;
+                let (object_url, object_type) = match comment {
+                    Some((path, kind, id)) => (format!("{base}/{path}/comments/{id}"), Some(kind)),
+                    None => (urls.api.clone(), None),
+                };
+                Some(TextMatch {
+                    object_url,
+                    object_type,
+                    property: "body",
+                    fragment,
+                    matches,
+                })
+            })
+    });
+    let title = q.scope.title.then(|| {
+        found(
             issue_url.clone(),
             Some("Issue"),
             "title",
             &i.title,
             &Indents::default(),
-        );
-        out.extend(title);
+        )
+    });
+    let body = match &i.body {
+        Some(body) if q.scope.body => plain(issue_url, Some("Issue"), body),
+        _ => None,
+    };
+    match (title.flatten(), body, comment.flatten()) {
+        (Some(title), Some(body), Some(comment)) => vec![comment, title, body],
+        (title, body, comment) => title.into_iter().chain(body).chain(comment).collect(),
     }
-    if q.scope.body
-        && let Some(body) = &i.body
-    {
-        out.extend(plain(issue_url, Some("Issue"), body));
-    }
-    out
 }
 
 fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(String, Vec<Hit>)> {
