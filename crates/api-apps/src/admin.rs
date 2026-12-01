@@ -231,33 +231,20 @@ fn update_installation(
         }
         next.permissions = permissions;
     }
-    let suspension = match (input.suspended, before.suspended_at) {
-        (Some(true), None) => {
-            next.suspended_at = Some(now);
-            next.suspended_by = Some(app.bot_id);
-            Some("suspend")
-        }
-        (Some(false), Some(_)) => {
-            next.suspended_at = None;
-            next.suspended_by = None;
-            Some("unsuspend")
-        }
-        _ => None,
-    };
     if next != before {
         next.updated_at = now;
         tx.table_mut::<Installations>().replace(next.clone())?;
         if next.repo_ids != before.repo_ids
             || next.repository_selection != before.repository_selection
         {
-            events::repository_change(tx, &before, &next)?;
+            events::repository_change(tx, &before, &next, None)?;
         }
         if next.permissions != before.permissions {
             events::installation(tx, &next, "new_permissions_accepted")?;
         }
-        if let Some(action) = suspension {
-            events::installation(tx, &next, action)?;
-        }
+    }
+    if let Some(suspended) = input.suspended {
+        next = installations::set_suspended(tx, next, suspended, now)?;
     }
     let rendered = installations::render(tx, &Urls::new(tx.config(), ""), &next)?;
     Ok(json!(rendered))
@@ -306,10 +293,7 @@ fn apply_repositories(
 
 fn delete_installation(tx: &mut TxMut<'_>, params: &Params) -> Result<(), ApiError> {
     let installation = find_installation(tx, params)?.clone();
-    events::installation(tx, &installation, "deleted")?;
-    revoke_tokens(tx, |token| token.installation_id == Some(installation.id))?;
-    tx.table_mut::<Installations>().remove(installation.id);
-    Ok(())
+    installations::remove(tx, &installation)
 }
 
 #[derive(Deserialize)]

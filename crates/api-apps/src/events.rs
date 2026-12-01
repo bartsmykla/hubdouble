@@ -20,6 +20,7 @@ pub(crate) fn installation(
     emit(
         tx,
         installation,
+        None,
         "installation",
         action,
         Map::from_iter([
@@ -33,6 +34,7 @@ pub(crate) fn repository_change(
     tx: &mut TxMut<'_>,
     prior: &Installation,
     current: &Installation,
+    sender: Option<i64>,
 ) -> Result<(), ApiError> {
     let before = repos(tx, prior, None)
         .map(|repo| repo.id)
@@ -78,6 +80,7 @@ pub(crate) fn repository_change(
         emit(
             tx,
             installation,
+            sender,
             "installation_repositories",
             action,
             payload,
@@ -102,7 +105,14 @@ pub(crate) fn target_renamed(
         ("account".into(), account_value),
         ("changes".into(), json!({ "login": { "from": old_login } })),
     ]);
-    emit(tx, installation, "installation_target", "renamed", payload)
+    emit(
+        tx,
+        installation,
+        None,
+        "installation_target",
+        "renamed",
+        payload,
+    )
 }
 
 pub(crate) fn authorization_revoked(
@@ -130,15 +140,20 @@ pub(crate) fn authorization_revoked(
 fn emit(
     tx: &mut TxMut<'_>,
     installation: &Installation,
+    sender: Option<i64>,
     name: &'static str,
     action: &'static str,
     mut payload: Map<String, Value>,
 ) -> Result<(), ApiError> {
-    let sender_id = tx
-        .table::<Apps>()
-        .get(installation.app_id)
-        .ok_or_else(ApiError::not_found)?
-        .bot_id;
+    let sender_id = match sender {
+        Some(id) => id,
+        None => {
+            tx.table::<Apps>()
+                .get(installation.app_id)
+                .ok_or_else(ApiError::not_found)?
+                .bot_id
+        }
+    };
     let sender = tx
         .table::<Accounts>()
         .get(sender_id)

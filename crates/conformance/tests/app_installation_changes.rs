@@ -1,0 +1,610 @@
+use std::collections::BTreeMap;
+
+use http::{Method, StatusCode};
+use hubdouble_model::{Clock, Token, TokenKind};
+use hubdouble_store::{Installations, Tokens};
+use hubdouble_testkit::{Answer, Builder, GoGithub, TestServer, fixture, validate};
+use serde_json::{Value, json};
+
+const JWT: &str = concat!(
+    "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOjQwMDEsImlhdCI6MTc2NzIyNTU0MCwiZXhwIjoxNzY3MjI2MjAwfQ.",
+    "Fb_Cv3LZFiOrzUD6Lno5Qf6-AANwusj3b1QaF1VaRQfOYIsKZGViN0GQFeGjdguShxI5K_LMgk1PIrCPCOSXqcP6-606bfAyxfZ4",
+    "Fy4ud8oR6GLiB3fpnGL4Nek6rVcnFA-WgRgjJzEIocsWRjfeZysfk2Wk3xo4kd2-cy5p7KJIiTYxl9EGWz91jd-_rsRJ1ChtmRZx",
+    "7D7uE6bxtphwoO8NfojSuCue9yrK1tyUwQFCeTH0FafdsF-TsWjQeC15nOdrhGU-QU9eYHge0Cd5v7Pke48VZcefC27B812TTExpB",
+    "RAAlwwQvlUrAxc_ss-RjTXEqvhU2UZCKyYLpreDhA"
+);
+const OTHER_JWT: &str = concat!(
+    "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOjQwMDIsImlhdCI6MTc2NzIyNTU0MCwiZXhwIjoxNzY3MjI2MjAwfQ.",
+    "gobO4qnik78K0sFVCrmbD6FG02vW0XMALsekmCW_PF0t0GZsJUx0isvZDY84Zp54-2zB9ciCUTM48qfwPNVeTsO9B_8jFncvfp6",
+    "f0uwi0SS8nQWyh7pZJs_7h_T2DlbIVHBjTTgXMtLvWpP5VIe9YjgYQp1TbepKztie1tg6DX61xly-vxhKH-nNZ6_D9zMFbgvEV",
+    "GvNYzQl4KSX0BwtEHs-CFj_DunR-bAuDDaKKeKB2kC99uqfPNpWnlp03z1KYEiH3B7d9zj7nVMCE4RHf9NmXifV0Emikpkqsx2",
+    "hWlO65sop7GoeCOQuKxK6QoYJjtCXQ14lIQyGZIpOOlEpDA"
+);
+
+const OTHER_APP_ID: i64 = 4002;
+const SSO_INSTALLATION_ID: i64 = 5002;
+const OTHER_INSTALLATION_ID: i64 = 5003;
+const ALICE_INSTALLATION_ID: i64 = 5004;
+const VAULT_REPO_ID: i64 = 3003;
+const ALICE_USER_TOKEN: &str = "ghu_a11ce000000000000000000000000000000";
+const CAROL_USER_TOKEN: &str = "ghu_ca401000000000000000000000000000000";
+const OTHER_APP_USER_TOKEN: &str = "ghu_07he4000000000000000000000000000000";
+
+fn setup() -> Builder {
+    TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(json!({
+            "kind": "repository", "id": VAULT_REPO_ID, "owner": fixture::SSO_ORG, "name": "vault",
+            "visibility": "private"
+        }))
+        .entry(json!({
+            "kind": "app", "id": OTHER_APP_ID, "slug": "other-app", "owner": fixture::ALICE,
+            "public_key": fixture::APP_PUBLIC_KEY, "permissions": {"metadata": "read"}
+        }))
+        .entry(json!({
+            "kind": "installation", "id": SSO_INSTALLATION_ID, "app": fixture::APP_SLUG,
+            "account": fixture::SSO_ORG, "repository_selection": "all"
+        }))
+        .entry(json!({
+            "kind": "installation", "id": OTHER_INSTALLATION_ID, "app": "other-app",
+            "account": fixture::ORG
+        }))
+        .entry(json!({
+            "kind": "installation", "id": ALICE_INSTALLATION_ID, "app": fixture::APP_SLUG,
+            "account": fixture::ALICE
+        }))
+}
+
+fn app(server: &TestServer) -> GoGithub {
+    GoGithub::new(server).with_token(JWT)
+}
+
+fn user_token(server: &TestServer, value: &str, app_id: i64, user_id: i64) -> GoGithub {
+    let now = server.clock.now();
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: value.to_owned(),
+                kind: TokenKind::User,
+                app_id: Some(app_id),
+                installation_id: None,
+                user_id: Some(user_id),
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: Some(now.plus_seconds(8 * 3600)),
+                revoked: false,
+                owner_seeded: false,
+                created_at: now,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("add the token {value}: {e:?}"));
+    GoGithub::new(server).with_token(value)
+}
+
+fn ok(answer: &Answer) -> Value {
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    answer.json()
+}
+
+async fn events(server: &TestServer) -> Vec<Value> {
+    server
+        .deliveries_in_queue_order()
+        .await
+        .iter()
+        .map(|delivery| {
+            assert!(delivery.signed_with(fixture::WEBHOOK_SECRET));
+            let payload = delivery.json();
+            let name = delivery.header("X-GitHub-Event").to_owned();
+            let action = payload["action"].as_str().map(str::to_owned);
+            validate::webhook_payload(&name, action.as_deref(), &payload)
+                .unwrap_or_else(|errors| panic!("{name}: {errors:?}"));
+            json!({"event": name, "payload": payload})
+        })
+        .collect()
+}
+
+async fn event(server: &TestServer, name: &str, action: &str) -> Value {
+    let events = events(server).await;
+    let [event] = &events[..] else {
+        panic!("expected one {name} event, got {events:?}");
+    };
+    assert_eq!(event["event"], name);
+    assert_eq!(event["payload"]["action"], action);
+    event["payload"].clone()
+}
+
+async fn patch_installation(server: &TestServer, id: i64, body: &Value) {
+    let answer = server
+        .admin(Method::PATCH, &format!("installation/{id}"), Some(body))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    server.deliveries_in_queue_order().await;
+}
+
+#[tokio::test]
+async fn an_app_reads_suspends_and_unsuspends_only_its_own_installation() {
+    // Given the fixture App with an installation and a token of it, and another App
+    let server = setup().start().await;
+    let app = app(&server);
+    let other = GoGithub::new(&server).with_token(OTHER_JWT);
+    let path = format!("app/installations/{}", fixture::INSTALLATION_ID);
+    let suspended = format!("{path}/suspended");
+    let minted = app.post(&format!("{path}/access_tokens"), &json!({})).await;
+    let token = minted.json()["token"].as_str().unwrap().to_owned();
+    let installation = GoGithub::new(&server).with_token(&token);
+
+    // When the App reads the installation by its ID
+    let read = ok(&app.get(&path).await);
+
+    // Then it is the installation that the organization route gives
+    assert_eq!(read["id"], fixture::INSTALLATION_ID);
+    assert_eq!(read["account"]["login"], fixture::ORG);
+    assert_eq!(read["suspended_at"], Value::Null);
+    assert_eq!(read, ok(&app.get("orgs/acme/installation").await));
+
+    // When the App suspends it
+    let answer = app.call(Method::PUT, &suspended).await;
+
+    // Then the installation is suspended by the App, its token is refused, and the App is told
+    assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    let payload = event(&server, "installation", "suspend").await;
+    assert_eq!(payload["installation"]["id"], fixture::INSTALLATION_ID);
+    let read = ok(&app.get(&path).await);
+    assert_eq!(read["suspended_at"], "2026-01-01T00:00:00Z");
+    assert_eq!(read["suspended_by"]["login"], "fixture-app[bot]");
+    assert_eq!(
+        installation.get("installation/repositories").await.status,
+        StatusCode::FORBIDDEN
+    );
+
+    // When the App suspends it again
+    let answer = app.call(Method::PUT, &suspended).await;
+
+    // Then nothing changes and no event is sent
+    assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    assert_eq!(events(&server).await, Vec::<Value>::new());
+
+    // When the App removes the suspension
+    let answer = app.call(Method::DELETE, &suspended).await;
+
+    // Then the token works again
+    assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    let payload = event(&server, "installation", "unsuspend").await;
+    assert_eq!(payload["installation"]["suspended_at"], Value::Null);
+    assert_eq!(
+        installation.get("installation/repositories").await.status,
+        StatusCode::OK
+    );
+
+    // When another App, or nobody, names the installation
+    // Then the other App finds nothing, and an anonymous caller is asked for a JWT
+    for (method, path) in [
+        (Method::GET, &path),
+        (Method::PUT, &suspended),
+        (Method::DELETE, &suspended),
+        (Method::DELETE, &path),
+    ] {
+        let answer = other.call(method.clone(), path).await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{method} {path}");
+        let answer = GoGithub::new(&server).call(method.clone(), path).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    assert_eq!(events(&server).await, Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn deleting_an_installation_leaves_no_row_of_it_and_tells_only_its_app() {
+    // Given an installation with an installation token and a user token scoped to it
+    let server = setup().start().await;
+    let app = app(&server);
+    let path = format!("app/installations/{}", fixture::INSTALLATION_ID);
+    let minted = app.post(&format!("{path}/access_tokens"), &json!({})).await;
+    let token = minted.json()["token"].as_str().unwrap().to_owned();
+    let installation = GoGithub::new(&server).with_token(&token);
+    user_token(
+        &server,
+        ALICE_USER_TOKEN,
+        fixture::APP_ID,
+        fixture::ALICE_ID,
+    );
+    let store = &server.server.services().store;
+    store
+        .update(|tx| {
+            let scoped = tx.table::<Tokens>().by_value(ALICE_USER_TOKEN).cloned();
+            let scoped = scoped.expect("the user token");
+            tx.table_mut::<Tokens>().replace(Token {
+                installation_id: Some(fixture::INSTALLATION_ID),
+                ..(*scoped).clone()
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+    // When the App deletes the installation
+    let answer = app.call(Method::DELETE, &path).await;
+
+    // Then the App gets the event with the installation and its repositories as they were
+    assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    let payload = event(&server, "installation", "deleted").await;
+    assert_eq!(payload["installation"]["id"], fixture::INSTALLATION_ID);
+    assert_eq!(payload["repositories"][0]["full_name"], "acme/public");
+
+    // Then the store holds no row of the installation: not itself, and none of its tokens
+    let rows = store
+        .view(|tx| {
+            let installation = tx
+                .table::<Installations>()
+                .get(fixture::INSTALLATION_ID)
+                .is_some();
+            let tokens = tx
+                .table::<Tokens>()
+                .iter()
+                .filter(|t| t.installation_id == Some(fixture::INSTALLATION_ID))
+                .count();
+            Ok((installation, tokens))
+        })
+        .unwrap();
+    assert_eq!(rows, (false, 0));
+
+    // Then every route answers as for an installation that never was, and its tokens are refused
+    for path in [path.as_str(), "orgs/acme/installation"] {
+        assert_eq!(app.get(path).await.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(
+        app.call(Method::DELETE, &path).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        installation.get("installation/repositories").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        GoGithub::new(&server)
+            .with_token(ALICE_USER_TOKEN)
+            .get("user/installations")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Then the other installations of the App and of the account stay
+    let left = ok(&app.get("app/installations").await);
+    let ids: Vec<i64> = left
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_i64())
+        .collect();
+    assert_eq!(ids, [SSO_INSTALLATION_ID, ALICE_INSTALLATION_ID]);
+    let other = GoGithub::new(&server).with_token(OTHER_JWT);
+    assert_eq!(
+        ok(&other.get("orgs/acme/installation").await)["id"],
+        OTHER_INSTALLATION_ID
+    );
+}
+
+#[tokio::test]
+async fn the_user_installation_route_finds_a_user_and_an_organization() {
+    // Given the App installed on a user and on an organization
+    let server = setup().start().await;
+    let app = app(&server);
+
+    // When the App asks for the installation of each by login
+    let user = ok(&app.get("users/alice/installation").await);
+    let org = ok(&app.get("users/acme/installation").await);
+
+    // Then both answer, as the route works for users and organizations
+    assert_eq!(user["id"], ALICE_INSTALLATION_ID);
+    assert_eq!(user["target_type"], "User");
+    assert_eq!(org["id"], fixture::INSTALLATION_ID);
+    assert_eq!(org["target_type"], "Organization");
+
+    // When the account has no installation of the App, is a bot, or does not exist
+    for login in ["bob", "fixture-app%5Bbot%5D", "absent"] {
+        let answer = app.get(&format!("users/{login}/installation")).await;
+
+        // Then there is nothing to find
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{login}");
+    }
+
+    // When the caller has no JWT
+    let answer = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .get("users/alice/installation")
+        .await;
+
+    // Then GitHub asks for one
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_user_token_lists_the_installations_of_its_app_that_the_user_reaches() {
+    // Given user tokens of the fixture App for alice, who owns both organizations and has her
+    // own installation, and for carol, who can read only acme's private repository
+    let server = setup().start().await;
+    let alice = user_token(
+        &server,
+        ALICE_USER_TOKEN,
+        fixture::APP_ID,
+        fixture::ALICE_ID,
+    );
+    let carol = user_token(
+        &server,
+        CAROL_USER_TOKEN,
+        fixture::APP_ID,
+        fixture::CAROL_ID,
+    );
+    let outsider = user_token(
+        &server,
+        OTHER_APP_USER_TOKEN,
+        OTHER_APP_ID,
+        fixture::ALICE_ID,
+    );
+
+    // When each lists the installations
+    let hers = ok(&alice.get("user/installations").await);
+    let none = ok(&carol.get("user/installations").await);
+    let others = ok(&outsider.get("user/installations").await);
+
+    // Then alice sees the three installations of the App, carol none, since the installation
+    // on acme does not hold the repository she can read, and the other App's token only its own
+    let ids = |page: &Value| -> Vec<i64> {
+        let installations = page["installations"].as_array().unwrap();
+        installations
+            .iter()
+            .filter_map(|i| i["id"].as_i64())
+            .collect()
+    };
+    assert_eq!(hers["total_count"], 3);
+    assert_eq!(
+        ids(&hers),
+        [
+            fixture::INSTALLATION_ID,
+            SSO_INSTALLATION_ID,
+            ALICE_INSTALLATION_ID
+        ]
+    );
+    assert_eq!(none, json!({"total_count": 0, "installations": []}));
+    assert_eq!(ids(&others), [OTHER_INSTALLATION_ID]);
+
+    // When the installation on acme gets the private repository
+    patch_installation(
+        &server,
+        fixture::INSTALLATION_ID,
+        &json!({"repositories": ["public", "private"]}),
+    )
+    .await;
+
+    // Then carol sees it
+    let now = ok(&carol.get("user/installations").await);
+    assert_eq!(ids(&now), [fixture::INSTALLATION_ID]);
+
+    // When alice reads one installation per page
+    let first = alice.get("user/installations?per_page=1").await;
+
+    // Then the count is of all, and the next page follows
+    assert_eq!(ok(&first)["total_count"], 3);
+    assert_eq!(ids(&ok(&first)), [fixture::INSTALLATION_ID]);
+    assert!(
+        first
+            .header("link")
+            .contains("user/installations?per_page=1&page=2>; rel=\"next\""),
+        "{}",
+        first.header("link")
+    );
+
+    // When a classic token lists the installations
+    let classic = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .get("user/installations")
+        .await;
+
+    // Then GitHub refuses it, as live `gh api user/installations` with an OAuth App token
+    assert_eq!(classic.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        classic.json()["documentation_url"],
+        "https://docs.github.com/rest/apps/installations#list-app-installations-accessible-to-the-user-access-token"
+    );
+}
+
+#[tokio::test]
+async fn a_user_token_lists_the_repositories_of_an_installation_with_the_users_role() {
+    // Given the installation on acme with both repositories, and user tokens for alice, an
+    // owner of acme, and for carol, who can read the private repository
+    let server = setup().start().await;
+    patch_installation(
+        &server,
+        fixture::INSTALLATION_ID,
+        &json!({"repositories": ["public", "private"]}),
+    )
+    .await;
+    let alice = user_token(
+        &server,
+        ALICE_USER_TOKEN,
+        fixture::APP_ID,
+        fixture::ALICE_ID,
+    );
+    let carol = user_token(
+        &server,
+        CAROL_USER_TOKEN,
+        fixture::APP_ID,
+        fixture::CAROL_ID,
+    );
+    let outsider = user_token(
+        &server,
+        OTHER_APP_USER_TOKEN,
+        OTHER_APP_ID,
+        fixture::ALICE_ID,
+    );
+    let path = format!(
+        "user/installations/{}/repositories",
+        fixture::INSTALLATION_ID
+    );
+
+    // When each lists the repositories of the installation
+    let hers = ok(&alice.get(&path).await);
+    let carols = ok(&carol.get(&path).await);
+
+    // Then each gets the repositories that she holds a role on, with that role
+    assert_eq!(hers["total_count"], 2);
+    assert_eq!(hers["repository_selection"], "selected");
+    assert_eq!(hers["repositories"][0]["full_name"], "acme/public");
+    assert_eq!(hers["repositories"][0]["permissions"]["admin"], true);
+    assert_eq!(carols["total_count"], 1);
+    assert_eq!(carols["repositories"][0]["full_name"], "acme/private");
+    assert_eq!(
+        carols["repositories"][0]["permissions"],
+        json!({"admin": false, "maintain": false, "push": false, "triage": false, "pull": true})
+    );
+
+    // When alice reads one repository per page
+    let second = alice.get(&format!("{path}?per_page=1&page=2")).await;
+
+    // Then the count is of all
+    assert_eq!(ok(&second)["total_count"], 2);
+    assert_eq!(ok(&second)["repositories"][0]["full_name"], "acme/private");
+
+    // When the installation is out of the token's reach: carol has no role in the other
+    // organization, the other App's token names this App's installation, a classic token
+    // names any, and the ID is unknown
+    let classic = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    for (client, id) in [
+        (&carol, SSO_INSTALLATION_ID),
+        (&outsider, fixture::INSTALLATION_ID),
+        (&classic, fixture::INSTALLATION_ID),
+        (&alice, 5999),
+    ] {
+        let answer = client
+            .get(&format!("user/installations/{id}/repositories"))
+            .await;
+
+        // Then there is nothing to find
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{id}");
+    }
+}
+
+#[tokio::test]
+async fn a_repository_admin_adds_and_removes_a_repository_of_an_installation() {
+    // Given the installation on acme with the public repository, and classic tokens of alice,
+    // an owner, of carol, who can read the private repository, and of bob, who cannot see it
+    let server = setup().start().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let carol = GoGithub::new(&server).with_token(fixture::CAROL_TOKEN);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let reader = user_token(
+        &server,
+        ALICE_USER_TOKEN,
+        fixture::APP_ID,
+        fixture::ALICE_ID,
+    );
+    let listed = format!(
+        "user/installations/{}/repositories",
+        fixture::INSTALLATION_ID
+    );
+    let private = format!("{listed}/{}", fixture::PRIVATE_REPO_ID);
+    let public = format!("{listed}/{}", fixture::PUBLIC_REPO_ID);
+
+    // When alice adds the private repository
+    let answer = alice.call(Method::PUT, &private).await;
+
+    // Then the installation holds it, and the App is told in her name
+    assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    let payload = event(&server, "installation_repositories", "added").await;
+    assert_eq!(
+        payload["repositories_added"][0]["full_name"],
+        "acme/private"
+    );
+    assert_eq!(payload["repositories_removed"], json!([]));
+    assert_eq!(payload["repository_selection"], "selected");
+    assert_eq!(payload["sender"]["login"], fixture::ALICE);
+    assert_eq!(ok(&reader.get(&listed).await)["total_count"], 2);
+
+    // When she adds it again
+    let answer = alice.call(Method::PUT, &private).await;
+
+    // Then nothing changes and no event is sent
+    assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    assert_eq!(events(&server).await, Vec::<Value>::new());
+
+    // When she removes the public repository
+    let answer = alice.call(Method::DELETE, &public).await;
+
+    // Then only the private one is left
+    assert_eq!(answer.status, StatusCode::NO_CONTENT);
+    let payload = event(&server, "installation_repositories", "removed").await;
+    assert_eq!(
+        payload["repositories_removed"][0]["full_name"],
+        "acme/public"
+    );
+    assert_eq!(payload["sender"]["login"], fixture::ALICE);
+    let left = ok(&reader.get(&listed).await);
+    assert_eq!(left["total_count"], 1);
+    assert_eq!(left["repositories"][0]["full_name"], "acme/private");
+
+    // When a caller may not change the installation: carol is no admin of the repository, and
+    // a user token of the App is not a classic token
+    for client in [&carol, &reader] {
+        for method in [Method::PUT, Method::DELETE] {
+            let answer = client.call(method.clone(), &private).await;
+
+            // Then GitHub refuses the change
+            assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method}");
+        }
+    }
+
+    // When an installation token, which no user stands behind, asks for the change
+    let minted = app(&server)
+        .post(
+            &format!(
+                "app/installations/{}/access_tokens",
+                fixture::INSTALLATION_ID
+            ),
+            &json!({}),
+        )
+        .await;
+    let installation = GoGithub::new(&server).with_token(minted.json()["token"].as_str().unwrap());
+    for method in [Method::PUT, Method::DELETE] {
+        let answer = installation.call(method.clone(), &private).await;
+
+        // Then GitHub names the permission that the route accepts
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method}");
+        assert_eq!(
+            answer.header("x-accepted-github-permissions"),
+            "installation_repositories=write"
+        );
+    }
+
+    // When the repository or the installation is not there for the caller: bob cannot see the
+    // private repository, the repository belongs to another account, and the ID is unknown
+    let elsewhere = format!("{listed}/{VAULT_REPO_ID}");
+    let unknown = format!(
+        "user/installations/5999/repositories/{}",
+        fixture::PUBLIC_REPO_ID
+    );
+    for (client, path) in [(&bob, &private), (&alice, &elsewhere), (&alice, &unknown)] {
+        for method in [Method::PUT, Method::DELETE] {
+            let answer = client.call(method.clone(), path).await;
+
+            // Then there is nothing to find
+            assert_eq!(answer.status, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
+
+    // When the installation holds every repository of its account
+    let all = format!("user/installations/{SSO_INSTALLATION_ID}/repositories/{VAULT_REPO_ID}");
+    let added = alice.call(Method::PUT, &all).await;
+    let removed = alice.call(Method::DELETE, &all).await;
+
+    // Then an add changes nothing, and a remove is refused, as the selection must be `selected`
+    assert_eq!(added.status, StatusCode::NO_CONTENT);
+    assert_eq!(removed.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(events(&server).await, Vec::<Value>::new());
+}

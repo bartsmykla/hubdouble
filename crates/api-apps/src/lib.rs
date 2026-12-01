@@ -3,6 +3,7 @@ mod deliveries;
 mod events;
 mod graphql;
 mod installations;
+mod user_installations;
 
 use hubdouble_admin::Registrar;
 use hubdouble_auth::Actor;
@@ -25,6 +26,7 @@ pub fn register(r: &mut Registrar<'_>) {
     r.rest
         .handle("apps/get-by-slug", Requirement::public(), by_slug);
     installations::register(r.rest);
+    user_installations::register(r.rest);
     deliveries::register(r.rest);
     graphql::register(r.gql);
     admin::register(r.admin);
