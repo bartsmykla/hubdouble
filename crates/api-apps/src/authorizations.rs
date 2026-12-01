@@ -271,6 +271,17 @@ fn delete_authorization(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Ok(Reply::empty())
 }
 
+const ACCOUNT_PERMISSIONS: &[&str] = &[
+    "email_addresses",
+    "emails",
+    "followers",
+    "git_ssh_keys",
+    "gpg_keys",
+    "installation_repositories",
+    "profile",
+    "starring",
+];
+
 const SCOPE_FIELDS: &[&str] = &[
     "access_token",
     "target",
@@ -351,8 +362,19 @@ fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::forbidden("This installation has been suspended"));
     }
     let mut grant = Installation::clone(installation);
+    grant
+        .permissions
+        .retain(|name, _| !ACCOUNT_PERMISSIONS.contains(&name.as_str()));
     for (name, level) in &app.permissions {
-        grant.permissions.entry(name.clone()).or_insert(*level);
+        if ACCOUNT_PERMISSIONS.contains(&name.as_str()) {
+            grant.permissions.insert(name.clone(), *level);
+        }
+    }
+    for (name, alias) in [("emails", "email_addresses"), ("email_addresses", "emails")] {
+        if let Some(level) = grant.permissions.get(name).copied() {
+            let held = grant.permissions.entry(alias.to_owned()).or_insert(level);
+            *held = (*held).max(level);
+        }
     }
     let mut narrowed = narrow(
         tx,

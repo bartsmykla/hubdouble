@@ -757,8 +757,8 @@ async fn a_scope_names_a_private_repository_of_an_sso_organization_only_after_ss
 
 #[tokio::test]
 async fn a_scope_takes_an_account_permission_from_the_app() {
-    // Given an App that may read the emails of its users, installed on acme with repository
-    // permissions only
+    // Given an App that may read the emails of its users, a permission it holds under the name
+    // `emails` of GitHub's REST reference, installed on acme with repository permissions only
     let server = started().await;
     let granted = server
         .admin(
@@ -767,13 +767,14 @@ async fn a_scope_takes_an_account_permission_from_the_app() {
             Some(&json!({"permissions": {
                 "contents": "write", "issues": "write", "pull_requests": "write",
                 "checks": "write", "metadata": "read", "members": "read",
-                "email_addresses": "read"
+                "emails": "read"
             }})),
         )
         .await;
     assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
 
-    // When the App scopes alice's token with that account permission, and with one that
+    // When the App scopes alice's token with that account permission under the name
+    // `email_addresses` of the request schema, and with one that
     // neither the App nor the installation holds
     let emails = scope(
         &server,
@@ -798,4 +799,47 @@ async fn a_scope_takes_an_account_permission_from_the_app() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(beyond.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // When the installation holds an older, lower level of an account permission than the App
+    // holds now, and the scope asks for the App's level
+    let store = &server.server.services().store;
+    store
+        .update(|tx| {
+            let installation = tx
+                .table::<hubdouble_store::Installations>()
+                .get(fixture::INSTALLATION_ID)
+                .cloned();
+            let installation = installation.unwrap_or_else(|| panic!("the installation"));
+            let mut permissions = installation.permissions.clone();
+            permissions.insert("starring".to_owned(), hubdouble_model::Access::Read);
+            tx.table_mut::<hubdouble_store::Installations>().replace(
+                hubdouble_model::Installation {
+                    permissions,
+                    ..(*installation).clone()
+                },
+            )?;
+            let app = tx
+                .table::<hubdouble_store::Apps>()
+                .get(fixture::APP_ID)
+                .cloned();
+            let app = app.unwrap_or_else(|| panic!("the App"));
+            let mut permissions = app.permissions.clone();
+            permissions.insert("starring".to_owned(), hubdouble_model::Access::Write);
+            tx.table_mut::<hubdouble_store::Apps>()
+                .replace(hubdouble_model::App {
+                    permissions,
+                    ..(*app).clone()
+                })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("change the permissions: {e:?}"));
+    let raised = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+                "permissions": {"starring": "write"}}),
+    )
+    .await;
+
+    // Then the App's level counts, as the user grants an account permission to the App
+    assert_eq!(raised.status, StatusCode::OK, "{:?}", raised.body);
 }

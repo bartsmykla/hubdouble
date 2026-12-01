@@ -1077,3 +1077,36 @@ async fn an_installation_never_holds_the_permission_of_user_access_tokens() {
     // Then it is refused
     assert_eq!(named.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+#[tokio::test]
+async fn the_lists_of_a_user_access_token_answer_304_to_their_own_tag() {
+    // Given alice's user access token of the App
+    let server = setup().start().await;
+    let alice = user_token(
+        &server,
+        ALICE_USER_TOKEN,
+        fixture::APP_ID,
+        fixture::ALICE_ID,
+    );
+
+    for path in [
+        "user/installations".to_owned(),
+        format!(
+            "user/installations/{}/repositories",
+            fixture::INSTALLATION_ID
+        ),
+    ] {
+        // When she reads a list, and reads it again with the tag of the first answer
+        let read = alice.get(&path).await;
+        let mut tagged = http::HeaderMap::new();
+        let tag = http::HeaderValue::from_str(read.header("etag"))
+            .unwrap_or_else(|e| panic!("the tag of {path}: {e}"));
+        tagged.insert(http::header::IF_NONE_MATCH, tag);
+        let again = alice.call_headers(Method::GET, &path, tagged).await;
+
+        // Then the unchanged list is not sent again
+        assert_eq!(read.status, StatusCode::OK, "{path}");
+        assert_eq!(again.status, StatusCode::NOT_MODIFIED, "{path}");
+        assert_eq!(again.body.len(), 0, "{path}");
+    }
+}
