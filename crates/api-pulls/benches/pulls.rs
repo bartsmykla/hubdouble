@@ -613,6 +613,14 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    let joined = format!("/{}x @owner\n", "a**/".repeat(100_000));
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_10_files_with_a_rule_that_repeats_a_double_star_slash_100000_times",
+        &joined,
+        &files,
+        1,
+    );
     codeowners_change_beside_closed_pulls(c);
 }
 

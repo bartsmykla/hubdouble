@@ -1573,12 +1573,13 @@ impl<'t> Build<'t> {
         };
         let first = self.glob(piece.glob.start..run.start + 2, target, takes);
         let mut state = State::of(Step::Glob, piece.glob.clone(), next, takes);
-        state.text = self.text_id(piece.glob);
         state.first = first;
         if let Some(((_, later, _), _)) = exits.next() {
             state.tokens = narrow(piece.tokens.start)..narrow(piece.tokens.end);
             state.quiet = narrow(token + 1 - piece.tokens.start);
             state.cut = narrow(later.start);
+        } else {
+            state.text = self.text_id(piece.glob);
         }
         self.add(state)
     }
