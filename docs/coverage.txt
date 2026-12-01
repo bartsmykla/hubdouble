@@ -618,55 +618,35 @@ missing:
     interactions/update-pull-request-creation-cap-for-org
     interactions/update-pull-request-creation-cap-for-repo
   issues:
-    issues/add-assignees
     issues/add-blocked-by-dependency
     issues/add-issue-field-values
     issues/add-relates-to
     issues/add-sub-issue
     issues/approve-suggestion
-    issues/check-user-can-be-assigned
-    issues/check-user-can-be-assigned-to-issue
     issues/create-issue-artifact
-    issues/create-milestone
     issues/delete-issue-artifact
     issues/delete-issue-field-value
-    issues/delete-label
-    issues/delete-milestone
     issues/dismiss-suggestion
     issues/get-event
     issues/get-issue-artifact
-    issues/get-label
-    issues/get-milestone
     issues/get-parent
-    issues/list
-    issues/list-assignees
     issues/list-dependencies-blocked-by
     issues/list-dependencies-blocking
     issues/list-events-for-repo
     issues/list-events-for-timeline
-    issues/list-for-authenticated-user
-    issues/list-for-org
     issues/list-issue-artifacts
     issues/list-issue-field-values-for-issue
-    issues/list-labels-for-milestone
-    issues/list-labels-on-issue
-    issues/list-milestones
     issues/list-relates-to
     issues/list-sub-issues
     issues/list-suggestions
     issues/pin-comment
-    issues/remove-all-labels
-    issues/remove-assignees
     issues/remove-dependency-blocked-by
-    issues/remove-label
     issues/remove-relates-to
     issues/remove-sub-issue
     issues/reprioritize-sub-issue
     issues/set-issue-field-values
-    issues/set-labels
     issues/unpin-comment
     issues/update-issue-artifact
-    issues/update-milestone
   licenses:
     licenses/get
     licenses/get-all-commonly-used
