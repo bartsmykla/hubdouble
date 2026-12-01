@@ -913,20 +913,29 @@ async fn words_join_with_and_or_and_not_as_github_joins_them() {
             &["Old proposal", "Proposal alpha"],
         ),
         (
-            "repo:acme/public (label:docs OR is:merged)",
-            &["Write docs", "Fix the parser"],
+            "repo:acme/public (is:pr OR parser)",
+            &["Parser crashes", "Fix the parser", "Write docs"],
         ),
+        ("repo:acme/public is:pr (is:open)", &[]),
         (
-            "repo:acme/public is:open NOT (label:bug OR is:draft)",
-            &["Proposal alpha"],
+            "repo:acme/public is:pr NOT (is:open)",
+            &[
+                "Old proposal",
+                "Fix the parser",
+                "Proposal beta",
+                "Proposal alpha",
+            ],
         ),
     ];
     for (query, expected) in cases {
         // When the query runs through GraphQL
         let found = titles(&server, fixture::ALICE_TOKEN, query).await;
 
-        // Then AND joins as a space does, OR binds closer than a space, and NOT leaves out
-        // what it names, as live searches of octocat/Hello-World gave
+        // Then AND joins as a space does, OR binds closer than a space, NOT leaves out what it
+        // names, and a qualifier in a word that starts with a parenthesis is text, as live
+        // searches of octocat/Hello-World gave: (is:pr OR readme) found what readme found,
+        // is:pr (is:open) found 1 of the 1404 of is:pr is:open, and is:pr NOT (is:open) found
+        // 2123 of the 2124 of is:pr
         assert_eq!(found, *expected, "{query}");
     }
 
@@ -2008,6 +2017,11 @@ async fn a_first_empty_quoted_text_before_another_word_finds_nothing() {
         (r#"NOT "" parser"#, Some("parser")),
         (r#"""#, Some("")),
         (r#""" """#, Some("")),
+        ("(in:title) parser", None),
+        ("(is:open) parser", None),
+        ("parser (in:title)", None),
+        ("(in:title parser)", None),
+        ("(in:title) OR parser", Some("parser")),
     ] {
         // When the text is searched in acme/public
         let (found, found_rest) = (graphql(text).await, rest(text).await);

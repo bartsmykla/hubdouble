@@ -253,7 +253,11 @@ fn toks(text: &str) -> (Vec<Tok<'_>>, (usize, usize)) {
     let mut parens = (0, 0);
     for token in tokens(text) {
         let first = out.len();
-        push_toks(token, Tok::Word, &mut out);
+        if token.starts_with('(') && token.contains(':') {
+            push_toks(token, Tok::Text, &mut out);
+        } else {
+            push_toks(token, Tok::Word, &mut out);
+        }
         if out[first..]
             .iter()
             .all(|t| matches!(t, Tok::Open | Tok::Close))
@@ -1656,8 +1660,10 @@ fn term<'q>(token: &str, not: bool) -> Option<Node<'q>> {
 
 impl<'q> Query<'q> {
     /// The query as GraphQL `search` reads it. A qualifier joins the operators and groups
-    /// where it stands, unless it only sets the scope or the order or is ignored. Such a
-    /// qualifier, an empty group and an empty quoted text are no operand. The search finds
+    /// where it stands, unless it only sets the scope or the order or is ignored. A word
+    /// that starts with a parenthesis is text, also when it holds a qualifier. A scope,
+    /// order or ignored qualifier, an empty group and an empty quoted text are no operand.
+    /// The search finds
     /// nothing when an operator lacks a word on a side, or when the first word that is no
     /// qualifier starts with an empty quoted text and another such word follows, as REST
     /// `search/issues` does.
@@ -2414,21 +2420,21 @@ mod tests {
 
     #[test]
     fn parentheses_group_only_outside_quotes_and_unbalanced_ends() {
-        // Given a group, a quoted label with parentheses and a word with balanced ones
-        let q = Query::parse(r#"(label:"needs (triage)" OR f(x)) AND plain"#);
+        // Given a group of a word with balanced parentheses and a quoted label with some
+        let q = Query::parse(r#"(f(x) OR label:"needs (triage)") AND plain"#);
 
         // Then the group holds both parts whole, and AND is no word
         assert_eq!(q.terms, ["plain"]);
         assert_eq!(
             q.groups,
             [Node::Any(vec![
-                Node::Filter {
-                    negated: false,
-                    filter: Filter::Label(vec!["needs (triage)"])
-                },
                 Node::Term {
                     negated: false,
                     term: "f(x)".into()
+                },
+                Node::Filter {
+                    negated: false,
+                    filter: Filter::Label(vec!["needs (triage)"])
                 },
             ])]
         );
@@ -2436,15 +2442,18 @@ mod tests {
 
     #[test]
     fn deep_parentheses_and_long_not_chains_parse_without_deep_recursion() {
-        // Given 100000 pairs of parentheses around a label, and 100000 NOT words before a word
-        let parens = format!("{}label:x{}", "(".repeat(100_000), ")".repeat(100_000));
+        // Given 100000 pairs of parentheses around a word and a label, and 100000 NOT words
+        // before a word
+        let parens = format!("{}x label:x{}", "(".repeat(100_000), ")".repeat(100_000));
         let nots = format!("{}x", "NOT ".repeat(100_000));
 
         // When each is parsed
         let grouped = Query::parse(&parens);
         let negated = Query::parse(&nots);
 
-        // Then the parse ends with the label filter, and an even count of NOT keeps the word
+        // Then the parse ends with the word and the label filter, and an even count of NOT
+        // keeps the word
+        assert_eq!(grouped.terms, ["x"]);
         assert_eq!(grouped.filters(), [(false, &Filter::Label(vec!["x"]))]);
         assert_eq!(negated.terms, ["x"]);
     }
