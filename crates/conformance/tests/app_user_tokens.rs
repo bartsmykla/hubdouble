@@ -208,6 +208,18 @@ async fn an_app_checks_a_user_token_with_its_client_credentials() {
     assert_eq!(authorization["created_at"], "2026-01-01T00:00:00Z");
     assert_eq!(authorization["expires_at"], "2026-01-01T08:00:00Z");
 
+    // When the body holds a property that the check does not read, set to null
+    let answer = as_app(
+        &server,
+        Method::POST,
+        "token",
+        &json!({"access_token": ALICE_ACCESS, "repository_ids": null}),
+    )
+    .await;
+
+    // Then the check answers, as its request schema leaves other properties open
+    assert_eq!(answer.status, StatusCode::OK);
+
     // When the token is not a valid user access token of the App: an unknown value, a refresh
     // token, a classic token, and a token of another App
     for token in [
@@ -270,7 +282,7 @@ async fn the_token_routes_need_the_client_credentials_of_the_named_app_and_a_tok
         for malformed in [
             json!({}),
             json!([ALICE_ACCESS]),
-            json!({"access_token": ALICE_ACCESS, "target": fixture::ORG, "repository_ids": null}),
+            json!({"access_token": null, "target": fixture::ORG}),
         ] {
             let answer = as_app(&server, method.clone(), suffix, &malformed).await;
 

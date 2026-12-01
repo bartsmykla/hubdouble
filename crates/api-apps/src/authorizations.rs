@@ -80,14 +80,18 @@ struct TokenBody {
     access_token: Option<String>,
 }
 
-/// The JSON object of the request, decoded: a body of another shape, such as an array, and a
-/// field that is `null` are refused as the request schema refuses them.
-fn object<T: DeserializeOwned>(ctx: &Ctx<'_>) -> Result<T, ApiError> {
+/// The JSON object of the request, decoded: a body of another shape, such as an array, and one
+/// of `fields` set to `null` are refused as the request schema refuses them. Other properties
+/// are left alone, as the schema leaves them open.
+fn object<T: DeserializeOwned>(ctx: &Ctx<'_>, fields: &[&str]) -> Result<T, ApiError> {
     let value: Value = ctx.body()?;
     let invalid =
         || ApiError::unprocessable("Invalid request.\n\nThe body does not match the schema.");
-    let fields = value.as_object().ok_or_else(invalid)?;
-    if fields.values().any(Value::is_null) {
+    let given = value.as_object().ok_or_else(invalid)?;
+    if fields
+        .iter()
+        .any(|field| given.get(*field).is_some_and(Value::is_null))
+    {
         return Err(invalid());
     }
     serde_json::from_value(value).map_err(|_| invalid())
@@ -119,7 +123,7 @@ fn held(tx: &Tx, app: &App, value: &str, now: Timestamp) -> Result<(Token, Accou
 
 fn subject(ctx: &Ctx<'_>) -> Result<(Arc<App>, Token, Account), ApiError> {
     let app = client(ctx)?;
-    let body: TokenBody = object(ctx)?;
+    let body: TokenBody = object(ctx, &["access_token"])?;
     let value = supplied(body.access_token)?;
     let (token, user) = held(ctx.tx(), &app, &value, ctx.now())?;
     Ok((app, token, user))
@@ -276,6 +280,15 @@ fn delete_authorization(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Ok(Reply::empty())
 }
 
+const SCOPE_FIELDS: &[&str] = &[
+    "access_token",
+    "target",
+    "target_id",
+    "repositories",
+    "repository_ids",
+    "permissions",
+];
+
 #[derive(Deserialize)]
 struct ScopeBody {
     access_token: Option<String>,
@@ -309,7 +322,7 @@ fn target<'t>(tx: &'t Tx, body: &ScopeBody) -> Result<&'t Arc<Account>, ApiError
 
 fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let app = client(ctx)?;
-    let mut body: ScopeBody = object(ctx)?;
+    let mut body: ScopeBody = object(ctx, SCOPE_FIELDS)?;
     let value = supplied(body.access_token.take())?;
     if body.target.is_none() && body.target_id.is_none() {
         return Err(ApiError::unprocessable(

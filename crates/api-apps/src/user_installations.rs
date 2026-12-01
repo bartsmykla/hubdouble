@@ -180,27 +180,18 @@ fn change(ctx: &mut Ctx<'_>, add: bool, docs: &'static str) -> Result<Reply, Api
     let Actor::User { token, user } = ctx.actor() else {
         return Err(ApiError::unauthorized());
     };
+    if app_of(token).is_some() && token.installation_id.is_some() {
+        return Err(ApiError::forbidden("Resource not accessible by integration").with_docs(docs));
+    }
     let missing = || ApiError::not_found().with_docs(docs);
     let tx = ctx.tx();
     let before = tx
         .table::<Installations>()
         .get(ctx.param_i64("installation_id")?)
-        .filter(|i| app_of(token).is_none_or(|app| i.app_id == app && reaches(token, i)))
+        .filter(|i| app_of(token).is_none_or(|app| i.app_id == app))
         .map(|i| Installation::clone(i))
         .ok_or_else(missing)?;
     let repo = ctx.repo()?;
-    if app_of(token).is_some() {
-        if before.suspended_at.is_some() {
-            return Err(ApiError::forbidden("This installation has been suspended").with_docs(docs));
-        }
-        if token
-            .repo_ids
-            .as_ref()
-            .is_some_and(|ids| !ids.contains(&repo.id))
-        {
-            return Err(missing());
-        }
-    }
     let seen = match app_of(token) {
         Some(_) => !repo.is_private() || repo_role(tx, user.id, repo).is_some(),
         None => can_see(tx, ctx.actor(), repo),
@@ -208,12 +199,15 @@ fn change(ctx: &mut Ctx<'_>, add: bool, docs: &'static str) -> Result<Reply, Api
     if !seen {
         return Err(missing());
     }
-    require_sso(tx, ctx.actor(), repo).map_err(|e| e.with_docs(docs))?;
     if repo.owner_id != before.account_id {
         return Err(missing());
     }
+    require_sso(tx, ctx.actor(), repo).map_err(|e| e.with_docs(docs))?;
     if repo_role(tx, user.id, repo) < Some(RepoRole::Admin) {
         return Err(ApiError::forbidden("Must have admin rights to Repository.").with_docs(docs));
+    }
+    if app_of(token).is_some() && before.suspended_at.is_some() {
+        return Err(ApiError::forbidden("This installation has been suspended").with_docs(docs));
     }
     let (repo_id, sender, now) = (repo.id, user.id, ctx.now());
     let all = before.repository_selection == RepositorySelection::All;

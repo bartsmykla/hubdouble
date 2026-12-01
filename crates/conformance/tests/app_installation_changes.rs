@@ -28,6 +28,7 @@ const ALICE_INSTALLATION_ID: i64 = 5004;
 const VAULT_REPO_ID: i64 = 3003;
 const ATTIC_REPO_ID: i64 = 3004;
 const ALICE_REPO_ID: i64 = 3005;
+const BOB_REPO_ID: i64 = 3006;
 const ALICE_USER_TOKEN: &str = "ghu_a11ce000000000000000000000000000000";
 const CAROL_USER_TOKEN: &str = "ghu_ca401000000000000000000000000000000";
 const OTHER_APP_USER_TOKEN: &str = "ghu_07he4000000000000000000000000000000";
@@ -38,6 +39,10 @@ fn setup() -> Builder {
         .fixture()
         .entry(json!({
             "kind": "repository", "id": VAULT_REPO_ID, "owner": fixture::SSO_ORG, "name": "vault",
+            "visibility": "private"
+        }))
+        .entry(json!({
+            "kind": "repository", "id": BOB_REPO_ID, "owner": fixture::BOB, "name": "secret",
             "visibility": "private"
         }))
         .entry(json!({
@@ -672,7 +677,16 @@ async fn a_repository_change_follows_sso_and_takes_an_archived_repository() {
         fixture::INSTALLATION_ID
     );
 
-    // When alice names a private repository of an organization that enforces SSO before her SSO
+    // When alice names a private repository of an organization that enforces SSO, before her
+    // SSO, for the installation of another account
+    let elsewhere = alice
+        .call(Method::PUT, &format!("{listed}/{VAULT_REPO_ID}"))
+        .await;
+
+    // Then that installation has no such repository to take, and no SSO is asked
+    assert_eq!(elsewhere.status, StatusCode::NOT_FOUND);
+
+    // When she names it for the installation of its own organization
     let all = format!("user/installations/{SSO_INSTALLATION_ID}/repositories/{VAULT_REPO_ID}");
     for method in [Method::PUT, Method::DELETE] {
         let answer = alice.call(method.clone(), &all).await;
@@ -967,13 +981,14 @@ async fn a_scoped_or_suspended_user_access_token_does_not_change_other_repositor
     .call(Method::DELETE, &private)
     .await;
 
-    // Then the first lacks the permission, and the second does not hold the repository
+    // Then the first lacks the permission, and the second is refused as every scoped token,
+    // since the change would move its own scope
     assert_eq!(without.status, StatusCode::FORBIDDEN);
     assert_eq!(
         without.header("x-accepted-github-permissions"),
         "installation_repositories=write"
     );
-    assert_eq!(outside.status, StatusCode::NOT_FOUND);
+    assert_eq!(outside.status, StatusCode::FORBIDDEN);
 
     // When the installation is suspended
     patch_installation(
@@ -983,6 +998,15 @@ async fn a_scoped_or_suspended_user_access_token_does_not_change_other_repositor
     )
     .await;
     let suspended = alice.call(Method::DELETE, &private).await;
+    let hidden = alice
+        .call(
+            Method::PUT,
+            &format!(
+                "user/installations/{}/repositories/{BOB_REPO_ID}",
+                fixture::INSTALLATION_ID
+            ),
+        )
+        .await;
     patch_installation(
         &server,
         fixture::INSTALLATION_ID,
@@ -990,8 +1014,10 @@ async fn a_scoped_or_suspended_user_access_token_does_not_change_other_repositor
     )
     .await;
 
-    // Then the App's token changes nothing
+    // Then the App's token changes nothing, and a private repository of another account
+    // answers as one that does not exist
     assert_eq!(suspended.status, StatusCode::FORBIDDEN);
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND);
 
     // When the suspension is lifted and she removes the repository with her whole token
     let removed = alice.call(Method::DELETE, &private).await;
