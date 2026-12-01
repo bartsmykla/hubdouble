@@ -257,13 +257,8 @@ fn item(
 }
 
 fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch> {
-    let mut phrases: Vec<Vec<String>> = Vec::new();
-    for phrase in q.wanted_terms().into_iter().map(words) {
-        if !phrase.is_empty() && !phrases.contains(&phrase) {
-            phrases.push(phrase);
-        }
-    }
-    if phrases.is_empty() {
+    let phrases = Wanted::of(q.lit.iter().map(|(term, quoted)| (term.as_str(), *quoted)));
+    if phrases.phrases.is_empty() {
         return Vec::new();
     }
     let base = format!("{}/repositories/{}", urls.api, i.repo_id);
@@ -327,7 +322,42 @@ fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch
     }
 }
 
-fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(String, Vec<Hit>)> {
+struct Wanted {
+    phrases: Vec<Vec<String>>,
+    spans_after: Vec<Option<usize>>,
+    plain_at: HashMap<String, usize>,
+}
+
+impl Wanted {
+    fn of<'w>(clauses: impl IntoIterator<Item = (&'w str, bool)>) -> Wanted {
+        let mut wanted = Wanted {
+            phrases: Vec::new(),
+            spans_after: Vec::new(),
+            plain_at: HashMap::new(),
+        };
+        for (at, (term, quoted)) in clauses.into_iter().enumerate() {
+            let phrase = words(term);
+            let span = (quoted && phrase.len() > 1).then_some(at);
+            if span.is_none() {
+                for word in &phrase {
+                    wanted.plain_at.insert(word.clone(), at);
+                }
+            }
+            match wanted.phrases.iter().position(|known| *known == phrase) {
+                Some(known) => wanted.spans_after[known] = span.or(wanted.spans_after[known]),
+                None if !phrase.is_empty() => {
+                    wanted.phrases.push(phrase);
+                    wanted.spans_after.push(span);
+                }
+                None => {}
+            }
+        }
+        wanted
+    }
+}
+
+fn matched(text: &str, indents: &Indents, wanted: &Wanted) -> Option<(String, Vec<Hit>)> {
+    let phrases = &wanted.phrases;
     let words: Vec<(usize, usize, String, String)> = word_spans(text)
         .map(|(start, end)| {
             let lower = text[start..end].to_lowercase();
@@ -337,7 +367,7 @@ fn matched(text: &str, indents: &Indents, phrases: &[Vec<String>]) -> Option<(St
         .collect();
     let places = WordPlaces::of(&words, phrases);
     let tokens = lucene_tokens(text, indents);
-    let mut starts = PhraseStarts::new(text, &tokens, phrases, &words);
+    let mut starts = PhraseStarts::new(text, &tokens, wanted, &words);
     let mut lit = vec![(false, false); words.len()];
     for (index, phrase) in phrases.iter().enumerate() {
         light(&words, &places, (index, phrase), &mut lit, &mut starts);
@@ -433,7 +463,7 @@ impl<'p> WordPlaces<'p> {
 struct PhraseStarts<'t> {
     text: &'t str,
     tokens: &'t [(usize, usize, usize)],
-    phrases: &'t [Vec<String>],
+    wanted: &'t Wanted,
     words: &'t [(usize, usize, String, String)],
     word_tokens: Vec<(usize, usize)>,
     terms: Vec<Option<(String, String)>>,
@@ -444,13 +474,13 @@ impl<'t> PhraseStarts<'t> {
     fn new(
         text: &'t str,
         tokens: &'t [(usize, usize, usize)],
-        phrases: &'t [Vec<String>],
+        wanted: &'t Wanted,
         words: &'t [(usize, usize, String, String)],
     ) -> Self {
         PhraseStarts {
             text,
             tokens,
-            phrases,
+            wanted,
             words,
             word_tokens: Vec::new(),
             terms: Vec::new(),
@@ -480,6 +510,9 @@ impl<'t> PhraseStarts<'t> {
     }
 
     fn add(&mut self, phrase: usize, from: usize, to: usize) {
+        let Some(&Some(after)) = self.wanted.spans_after.get(phrase) else {
+            return;
+        };
         if self.first.len() < self.tokens.len() {
             self.fill();
         }
@@ -504,8 +537,11 @@ impl<'t> PhraseStarts<'t> {
                     let stemmed = kstem(&term);
                     (term, stemmed)
                 });
-                let words = &self.phrases[phrase];
-                if words.contains(term) || words.contains(stemmed) {
+                let (words, plain_at) = (&self.wanted.phrases[phrase], &self.wanted.plain_at);
+                let holds = |form: &String| {
+                    words.contains(form) && plain_at.get(form).is_none_or(|&at| at < after)
+                };
+                if holds(term) || holds(stemmed) {
                     *first = Some((phrase, last));
                 }
             }
@@ -549,9 +585,7 @@ fn light(
     };
     let mut covered: Vec<(usize, usize)> = Vec::new();
     for (from, to) in spans {
-        if phrase.len() > 1 {
-            starts.add(index, from, to);
-        }
+        starts.add(index, from, to);
         match covered.last_mut() {
             Some(last) if from <= last.1 => last.1 = last.1.max(to),
             _ => covered.push((from, to)),
@@ -750,12 +784,16 @@ fn lucene_tokens(text: &str, indents: &Indents) -> Vec<(usize, usize, usize)> {
 mod tests {
     use super::*;
 
-    fn phrases(query: &[&str]) -> Vec<Vec<String>> {
-        query.iter().map(|&q| words(q)).collect()
+    fn phrases(query: &[&str]) -> Wanted {
+        Wanted::of(query.iter().map(|&q| (q, true)))
     }
 
     fn hits(text: &str, query: &[&str]) -> (String, Vec<(String, [usize; 2])>) {
-        let (fragment, hits) = matched(text, &Indents::default(), &phrases(query)).unwrap();
+        clause_hits(text, &phrases(query))
+    }
+
+    fn clause_hits(text: &str, wanted: &Wanted) -> (String, Vec<(String, [usize; 2])>) {
+        let (fragment, hits) = matched(text, &Indents::default(), wanted).unwrap();
         (
             fragment,
             hits.into_iter().map(|h| (h.text, h.indices)).collect(),
@@ -1004,6 +1042,40 @@ mod tests {
         // Then the cut does not wait, as the token after the first phrase word is no phrase word
         assert_eq!(cut, apart[..192]);
         assert_eq!(apart_found, [hit("best", [185, 189])]);
+    }
+
+    #[test]
+    fn a_later_single_term_of_a_phrase_word_lets_the_cut_through() {
+        // Given Lucene's WeightedSpanTermExtractor, where a term query puts a new entry for its
+        // term in place of the phrase spans before it, and a phrase adds its spans to the entry
+        let text = format!(
+            "{}best practices {}",
+            "word ".repeat(37),
+            "tail ".repeat(40)
+        );
+        let cut = |clauses: &[(&str, bool)]| clause_hits(&text, &Wanted::of(clauses.to_vec())).0;
+
+        // When the phrase comes before or after a word, a quoted word or a hyphenated word that
+        // holds its second word, the token that the cut reads
+        let before_word = cut(&[("best practices", true), ("practices", false)]);
+        let before_quoted = cut(&[("best practices", true), ("practices", true)]);
+        let before_hyphen = cut(&[("best practices", true), ("practices-zzz", false)]);
+        let after_word = cut(&[("practices", false), ("best practices", true)]);
+        let again = cut(&[
+            ("best practices", true),
+            ("practices", false),
+            ("best practices", true),
+        ]);
+
+        // Then only a phrase after the last such term holds the cut back, as live cli/cli 14780
+        // gave a fragment that ends at none for "lines none" none, "lines none" "none" and
+        // "lines none" OR none-zzzzqqq, but one that ends at gh for "lines none" and for
+        // none "lines none"
+        assert_eq!(before_word, text[..199]);
+        assert_eq!(before_quoted, text[..199]);
+        assert_eq!(before_hyphen, text[..199]);
+        assert_eq!(after_word, text[..204]);
+        assert_eq!(again, text[..204]);
     }
 
     fn body_hits(markdown: &str, query: &[&str]) -> (String, Vec<(String, [usize; 2])>) {

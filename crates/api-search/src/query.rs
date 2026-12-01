@@ -215,6 +215,9 @@ pub(crate) struct Query<'q> {
     /// them, but rank and light the items that hold them.
     pub(crate) optional: Vec<String>,
     pub(crate) groups: Vec<Node<'q>>,
+    /// Each word of the text that `NOT` does not negate, in query order, with whether it is
+    /// quoted, as Lucene's highlighter reads the clauses of a query.
+    pub(crate) lit: Vec<(String, bool)>,
     pub(crate) sort: SortKey,
     pub(crate) ascending: bool,
     pub(crate) refusal: Option<Refusal<'q>>,
@@ -1529,6 +1532,7 @@ impl<'q> Parser<'q> {
                 excluded: Vec::new(),
                 optional: Vec::new(),
                 groups: Vec::new(),
+                lit: Vec::new(),
                 sort: SortKey::BestMatch,
                 ascending: false,
                 refusal: None,
@@ -1686,7 +1690,15 @@ impl<'q> Parser<'q> {
     fn text_term(&mut self, token: &str, parens: usize, not: bool) -> Option<Node<'q>> {
         self.text.0 += token.chars().count() + parens;
         self.text.1 += 1;
-        term(token, not)
+        let node = term(token, not);
+        if let Some(Node::Term {
+            negated: false,
+            term,
+        }) = &node
+        {
+            self.q.lit.push((term.clone(), !plain(token)));
+        }
+        node
     }
 
     fn parens(&mut self, parens: usize) {
@@ -1849,11 +1861,11 @@ impl<'q> Query<'q> {
     /// not start with a parenthesis, applies to the whole search wherever it stands, and `AND`,
     /// `OR` and `NOT` join only the words left. The search finds nothing when an operator lacks
     /// a word on a side, also for `NOT` before `NOT`, when the first word left starts with an
-    /// empty quoted text and another
-    /// word follows, or when an `is:` value is unknown. An unknown `draft:` or `archived:` value
-    /// reads as `false`. The first negated `archived:` decides, else the first `archived:`, and
-    /// either one replaces `is:archived`. The first `reason:` decides, also when its value is
-    /// unknown, which finds nothing, else the first negated `reason:` with a known value.
+    /// empty quoted text and another word follows, or when an `is:` value is unknown. An unknown
+    /// `draft:` or `archived:` value reads as `false`. The first negated `archived:` decides,
+    /// else the first `archived:`, and either one replaces `is:archived`. The first `reason:`
+    /// decides, also when its value is unknown, which finds nothing, else the first negated
+    /// `reason:` with a known value.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         let mut left = Vec::new();

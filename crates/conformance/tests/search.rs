@@ -1802,6 +1802,64 @@ async fn a_text_match_highlights_a_commit_sha_in_the_text() {
     );
 }
 
+#[tokio::test]
+async fn a_text_match_cut_waits_for_a_phrase_only_after_the_last_single_term_of_its_word() {
+    // Given an issue whose body holds best practices where the first fragment ends
+    let server = server().await;
+    let body = format!(
+        "{}best practices {}",
+        "word ".repeat(37),
+        "tail ".repeat(40)
+    )
+    .leak();
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let item = Item {
+                repo: PUBLIC,
+                number: 7,
+                title: "Release notes",
+                body,
+                author: fixture::ALICE_ID,
+                closed: false,
+                labels: &[],
+                branches: None,
+                draft: false,
+                merged: false,
+            };
+            insert(tx, 7, &item)
+        })
+        .unwrap_or_else(|e| panic!("seed the issue: {e:?}"));
+    let last_word = async |query: &str| {
+        let found = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}+repo:acme/public"),
+            TEXT_MATCH,
+        )
+        .await
+        .json();
+        found["items"][0]["text_matches"][0]["fragment"]
+            .as_str()
+            .and_then(|fragment| fragment.split_whitespace().last())
+            .map(str::to_owned)
+    };
+
+    // When the phrase is searched alone, before the word practices or after it
+    let alone = last_word("%22best+practices%22").await;
+    let before = last_word("%22best+practices%22+practices").await;
+    let after = last_word("practices+%22best+practices%22").await;
+
+    // Then a word after the phrase lets the cut through, as live cli/cli 14780 gave a fragment
+    // that ends at gh for "lines none" and none "lines none", but at none for
+    // "lines none" none
+    assert_eq!(alone.as_deref(), Some("tail"));
+    assert_eq!(before.as_deref(), Some("practices"));
+    assert_eq!(after.as_deref(), Some("tail"));
+}
+
 fn comment_on(tx: &mut TxMut<'_>, number: i64, body: &str, at: Timestamp) -> Result<i64, ApiError> {
     let issue_id = tx
         .table::<Issues>()
