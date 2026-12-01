@@ -360,6 +360,41 @@ async fn a_license_file_of_more_than_a_mebibyte_has_no_text_in_json_or_html() {
 }
 
 #[tokio::test]
+async fn the_links_escape_the_name_of_the_license_file() {
+    // Given a repository whose license file has a `#` and a space in its name
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(
+            json!({"kind": "repository", "owner": fixture::ORG, "name": "odd-name",
+                   "visibility": "public",
+                   "files": {"LICENSE-MIT #2026.txt": filled_mit()}}),
+        )
+        .start()
+        .await;
+    let client = GoGithub::new(&server);
+    let base = client.base().to_owned();
+
+    // When its license is read
+    let license = ok(&client.get("repos/acme/odd-name/license").await, "license");
+
+    // Then the name is as it is, and each link has it as one escaped path segment, so that
+    // the `#` starts no fragment and the `ref` stays in the query
+    assert_eq!(license["name"], "LICENSE-MIT #2026.txt");
+    assert_eq!(license["path"], "LICENSE-MIT #2026.txt");
+    assert_eq!(license["license"]["key"], "mit");
+    assert_eq!(
+        license["url"],
+        format!("{base}repos/acme/odd-name/contents/LICENSE-MIT%20%232026.txt?ref=main")
+    );
+    for key in ["html_url", "download_url"] {
+        let link = license[key].as_str().unwrap_or_default();
+        assert!(link.ends_with("/main/LICENSE-MIT%20%232026.txt"), "{link}");
+    }
+    assert_eq!(license["_links"]["self"], license["url"]);
+}
+
+#[tokio::test]
 async fn the_license_answer_carries_the_time_of_its_commit() {
     // Given a repository whose seeded commit has the fixed seed time
     let server = start().await;

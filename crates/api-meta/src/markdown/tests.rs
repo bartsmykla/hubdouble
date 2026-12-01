@@ -518,6 +518,33 @@ fn the_table_bound_counts_rows_as_the_parser_ends_lines() {
 }
 
 #[test]
+fn a_heading_anchor_keeps_marks_and_drops_other_numbers() {
+    // Given headings with a Thai tone mark, a combining accent, a superscript and a fraction,
+    // whose live anchors of 2026-12-01 were `เก่ง` and `café---a_b`
+    let text = "# เก่ง\n\n# Cafe\u{301} ² ½ a_b\n";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then the anchors keep the marks, as Ruby's word characters do, and drop `²` and `½`
+    assert!(html.contains("href=\"#เก่ง\""), "{html}");
+    assert!(html.contains("href=\"#cafe\u{301}---a_b\""), "{html}");
+}
+
+#[test]
+fn a_delimiter_row_counts_each_of_its_columns_for_the_table_bound() {
+    // Given a table of two columns whose second delimiter is a colon alone, which the parser
+    // accepts, with 199 000 one-cell rows: 398 000 cells once the rows are filled
+    let text = format!("a|b\n---|:\n{}", "x\n".repeat(199_000));
+
+    // When it is rendered in the default mode
+    let html = rendered(&text, Mode::Markdown);
+
+    // Then it is past the bound of 200 000 cells and read without tables
+    assert!(!html.contains("<table"));
+}
+
+#[test]
 fn images_link_to_themselves() {
     // Given live samples of an image with a relative address, one on GitHub's own host and
     // one with a data address

@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::LazyLock;
+
+use fancy_regex::Regex;
 
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd,
@@ -63,6 +66,11 @@ const SCOPES: [(&str, &str); 50] = [
 ];
 
 const MAX_TABLE_CELLS: usize = 200_000;
+
+/// What GitHub drops from the text of a heading for its anchor: all but Ruby's word characters
+/// (letters, marks, decimal digits and connectors), `-` and the space.
+static OUTSIDE_A_SLUG: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"[^\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\- ]").ok());
 
 const ALERTS: [(&str, &str, &str, &str); 5] = [
     (
@@ -351,12 +359,12 @@ impl<'a> Writer<'_, 'a> {
     }
 
     fn slug(&mut self, text: &str) -> String {
-        let slug: String = text
-            .to_lowercase()
-            .chars()
-            .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
-            .map(|c| if c == ' ' { '-' } else { c })
-            .collect();
+        let lower = text.to_lowercase();
+        let kept = match &*OUTSIDE_A_SLUG {
+            Some(outside) => outside.replace_all(&lower, ""),
+            None => lower.as_str().into(),
+        };
+        let slug = kept.replace(' ', "-");
         let mut unique = slug.clone();
         while self.slugs.contains(&unique) {
             let count = self.slug_counts.entry(slug.clone()).or_insert(0);
@@ -1058,8 +1066,7 @@ fn table_cells(text: &str) -> usize {
             .bytes()
             .all(|b| matches!(b, b'|' | b'-' | b':') || space(b))
         {
-            let dashed = line.split('|').filter(|part| part.contains('-')).count();
-            columns = columns.max(dashed);
+            columns = columns.max(line.split('|').count());
         }
         cells = cells.saturating_add(columns);
     }

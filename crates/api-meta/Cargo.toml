@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+bytes.workspace = true
+fancy-regex.workspace = true
 http.workspace = true
 hubdouble-admin.workspace = true
 hubdouble-auth.workspace = true
@@ -17,12 +19,12 @@ hubdouble-git.workspace = true
 hubdouble-model.workspace = true
 hubdouble-rest.workspace = true
 hubdouble-store.workspace = true
+percent-encoding.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-bytes.workspace = true
 criterion.workspace = true
 hubdouble-gql.workspace = true
 hubdouble-render.workspace = true

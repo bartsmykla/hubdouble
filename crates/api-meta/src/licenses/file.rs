@@ -1,9 +1,11 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
 use hubdouble_git::{EntryMode, ObjectData, ObjectId};
 use hubdouble_model::ApiError;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::Accounts;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
 
 use super::Simple;
@@ -13,6 +15,11 @@ use crate::media::{HTML, RAW};
 const DOCS: &str =
     "https://docs.github.com/rest/licenses/licenses#get-the-license-for-a-repository";
 const BASE64_LINE: usize = 60;
+const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 const MAX_INLINE_BYTES: usize = 1024 * 1024;
 const MAX_RENDERED_BYTES: usize = 400 * 1024;
 
@@ -139,7 +146,7 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     let modified = commit.committer.time;
     if let Some(content_type) = RAW.asked(ctx) {
-        return Ok(Reply::raw(content_type, data.to_vec()).modified(modified));
+        return Ok(Reply::raw(content_type, Bytes::from_owner(data)).modified(modified));
     }
     if let Some(content_type) = HTML.asked(ctx) {
         let shown: &[u8] = if data.len() > MAX_INLINE_BYTES {
@@ -164,11 +171,12 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .ok_or_else(missing)?;
     let urls = ctx.urls();
     let full_name = format!("{}/{}", owner.login, repo.name);
+    let segment = utf8_percent_encode(name, PATH_SEGMENT);
     let own = format!(
-        "{}/repos/{full_name}/contents/{name}?ref={reference}",
+        "{}/repos/{full_name}/contents/{segment}?ref={reference}",
         urls.api
     );
-    let html = format!("{}/{full_name}/blob/{reference}/{name}", urls.web);
+    let html = format!("{}/{full_name}/blob/{reference}/{segment}", urls.web);
     let blob = format!("{}/repos/{full_name}/git/blobs/{sha}", urls.api);
     let (encoding, content) = if data.len() > MAX_INLINE_BYTES {
         ("none", String::new())
@@ -183,7 +191,7 @@ pub(crate) fn for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         url: &own,
         html_url: &html,
         git_url: &blob,
-        download_url: format!("{}/{full_name}/raw/{reference}/{name}", urls.web),
+        download_url: format!("{}/{full_name}/raw/{reference}/{segment}", urls.web),
         kind: "file",
         content,
         encoding,
