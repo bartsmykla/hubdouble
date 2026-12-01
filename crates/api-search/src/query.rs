@@ -1650,7 +1650,7 @@ fn negation(token: &str) -> (bool, &str) {
 }
 
 fn term<'q>(token: &str, not: bool) -> Option<Node<'q>> {
-    let term = unquote(token).to_lowercase();
+    let term = unquote(token).to_owned();
     (!term.is_empty()).then_some(Node::Term { negated: not, term })
 }
 
@@ -2407,7 +2407,7 @@ mod tests {
                 vec![Filter::Label(vec!["Docs"])]
             ]
         );
-        assert_eq!(q.terms, ["exact phrase", "color:v1"]);
+        assert_eq!(q.terms, ["Exact Phrase", "color:v1"]);
         assert!(q.scope.title && !q.scope.body);
         assert_eq!((q.sort, q.ascending), (SortKey::Created, true));
     }

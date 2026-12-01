@@ -1902,10 +1902,11 @@ async fn a_word_that_only_sets_the_search_or_an_unpaired_parenthesis_leaves_an_o
 
 #[tokio::test]
 async fn a_sha_finds_the_pull_request_of_its_commit_only_without_an_in_scope() {
-    // Given the open pull request Proposal alpha with head 1111111 and test merge 2222222, and
+    // Given the open pull request Proposal alpha with head 1a1a1a1 and test merge 2222222, and
     // the merged pull request Fix the parser, merged as 3333333
     let server = server().await;
-    let (head, test_merge, merge) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+    let (head, test_merge, merge) = ("1a".repeat(20), "2".repeat(40), "3".repeat(40));
+    let (upper, mixed) = (head[..8].to_uppercase(), format!("1A{}", &head[2..8]));
     server
         .server
         .services()
@@ -1940,6 +1941,8 @@ async fn a_sha_finds_the_pull_request_of_its_commit_only_without_an_in_scope() {
     let none: &[&str] = &[];
     for (text, expected) in [
         (&head[..7], &["Proposal alpha"][..]),
+        (&upper[..], none),
+        (&mixed[..], none),
         (&merge[..], &["Fix the parser"][..]),
         (&test_merge[..], none),
         (&format!("{head}+in:title")[..], none),
@@ -1953,10 +1956,10 @@ async fn a_sha_finds_the_pull_request_of_its_commit_only_without_an_in_scope() {
         // When the SHA is searched
         let titles = found(text).await;
 
-        // Then a head or merge commit finds its pull request, but not a test merge or a search
-        // with a positive in: value, also an unknown one, as live cli/cli searches of the head
-        // d0d4c8b0 of 15134, the merge aec38089 of 15175 and the test merge dd965928 of the
-        // open 15196 showed
+        // Then a head or merge commit finds its pull request, but not a SHA with a capital
+        // letter, a test merge or a search with a positive in: value, also an unknown one, as
+        // live cli/cli searches of the head d0d4c8b0 of 15134 (not d0D4c8b0 or D0D4C8B0), the
+        // merge aec38089 of 15175 and the test merge dd965928 of the open 15196 showed
         assert_eq!(titles, expected, "{text}");
     }
 

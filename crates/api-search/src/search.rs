@@ -776,7 +776,10 @@ impl Phrases {
 }
 
 pub(crate) fn is_sha(term: &str) -> bool {
-    (7..=40).contains(&term.len()) && term.bytes().all(|b| b.is_ascii_hexdigit())
+    (7..=40).contains(&term.len())
+        && term
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn pull_commits(
