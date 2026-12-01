@@ -691,7 +691,9 @@ impl Inner {
         let rate = RateLimit::after_request(resource, signed_in, semantic, now);
         set(out, "x-ratelimit-limit", &rate.limit.to_string());
         set(out, "x-ratelimit-remaining", &rate.remaining.to_string());
-        set(out, "x-ratelimit-reset", &rate.reset.to_string());
+        if !out.contains_key("x-ratelimit-reset") {
+            set(out, "x-ratelimit-reset", &rate.reset.to_string());
+        }
         set(out, "x-ratelimit-used", &rate.used.to_string());
         set(out, "x-ratelimit-resource", resource);
         if let Some(v) = selected {

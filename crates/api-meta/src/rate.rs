@@ -1,10 +1,29 @@
+use std::collections::BTreeMap;
+
+use http::HeaderName;
 use http::header::AUTHORIZATION;
-use hubdouble_model::{ApiError, Timestamp};
+use hubdouble_model::ApiError;
 use hubdouble_rest::{Ctx, RateLimit, Reply};
 use serde::Serialize;
 
+const RESET: HeaderName = HeaderName::from_static("x-ratelimit-reset");
+const WITHOUT_RATE: &str = "2026-03-10";
 const HOUR: i64 = 3600;
 const MINUTE: i64 = 60;
+const UNUSED_BY_ANYONE: [(&str, u32, i64); 1] = [("integration_manifest", 5000, HOUR)];
+const UNUSED_WHEN_SIGNED_IN: [(&str, u32, i64); 11] = [
+    ("actions_runner_registration", 10_000, HOUR),
+    ("audit_log", 1750, HOUR),
+    ("audit_log_streaming", 15, HOUR),
+    ("code_scanning_autofix", 10, MINUTE),
+    ("code_search", 10, MINUTE),
+    ("copilot_usage_records", 1750, HOUR),
+    ("dependency_sbom", 100, MINUTE),
+    ("dependency_snapshots", 100, MINUTE),
+    ("enterprise_token_inventory", 1750, HOUR),
+    ("scim", 15_000, HOUR),
+    ("source_import", 100, MINUTE),
+];
 
 #[derive(Serialize, Clone, Copy)]
 struct Rate {
@@ -26,37 +45,10 @@ impl From<RateLimit> for Rate {
 }
 
 #[derive(Serialize)]
-struct Resources {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    actions_runner_registration: Option<Rate>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    code_scanning_autofix: Option<Rate>,
-    code_search: Rate,
-    core: Rate,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    dependency_snapshots: Option<Rate>,
-    graphql: Rate,
-    integration_manifest: Rate,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    scim: Option<Rate>,
-    search: Rate,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source_import: Option<Rate>,
-}
-
-#[derive(Serialize)]
 struct Overview {
-    resources: Resources,
-    rate: Rate,
-}
-
-fn unused(limit: u32, window: i64, now: Timestamp) -> Rate {
-    Rate {
-        limit,
-        remaining: limit,
-        reset: now.unix() + window,
-        used: 0,
-    }
+    resources: BTreeMap<&'static str, Rate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate: Option<Rate>,
 }
 
 pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -64,24 +56,32 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let now = ctx.now();
     let applied = |resource| Rate::from(RateLimit::after_request(resource, signed_in, false, now));
     let core = applied("core");
-    let only_signed_in = |limit, window| signed_in.then(|| unused(limit, window, now));
-    Reply::json(&Overview {
-        resources: Resources {
-            actions_runner_registration: only_signed_in(10_000, HOUR),
-            code_scanning_autofix: only_signed_in(10, MINUTE),
-            code_search: if signed_in {
-                unused(10, MINUTE, now)
-            } else {
-                core
+    let mut resources = BTreeMap::from([
+        ("core", core),
+        ("graphql", applied("graphql")),
+        ("search", applied("search")),
+    ]);
+    let signed_in_only: &[(&str, u32, i64)] = if signed_in {
+        &UNUSED_WHEN_SIGNED_IN
+    } else {
+        resources.insert("code_search", core);
+        &[]
+    };
+    for &(name, limit, window) in UNUSED_BY_ANYONE.iter().chain(signed_in_only) {
+        resources.insert(
+            name,
+            Rate {
+                limit,
+                remaining: limit,
+                reset: now.unix() + window,
+                used: 0,
             },
-            core,
-            dependency_snapshots: only_signed_in(100, MINUTE),
-            graphql: applied("graphql"),
-            integration_manifest: unused(5000, HOUR, now),
-            scim: only_signed_in(15_000, HOUR),
-            search: applied("search"),
-            source_import: only_signed_in(100, MINUTE),
-        },
-        rate: core,
-    })
+        );
+    }
+    let removed = signed_in && ctx.header("x-github-api-version") == Some(WITHOUT_RATE);
+    Reply::json(&Overview {
+        resources,
+        rate: (!removed).then_some(core),
+    })?
+    .header(RESET, &core.reset.to_string())
 }

@@ -58,11 +58,22 @@ async fn an_anonymous_rate_limit_reports_the_counters_of_the_answers() {
         .await;
     assert_eq!(graphql.status, StatusCode::FORBIDDEN);
 
-    // When it reads the rate limit
+    // When it reads the rate limit with each API version
     let answer = client.get("rate_limit").await;
     let body = ok(&answer, "rate limit");
+    let mut newer = HeaderMap::new();
+    newer.insert(
+        "x-github-api-version",
+        HeaderValue::from_static("2026-03-10"),
+    );
+    let newer = ok(
+        &client.call_headers(Method::GET, "rate_limit", newer).await,
+        "rate limit of the newer version",
+    );
 
-    // Then each resource has the counters of that resource's answers, and the unused ones are whole
+    // Then each resource has the counters of that resource's answers, the unused ones are whole,
+    // and the newer version keeps `rate`, as live GitHub does for an anonymous caller
+    assert_eq!(newer, body);
     let now = Timestamp::SEED.unix();
     let resources = &body["resources"];
     assert_eq!(
@@ -122,7 +133,8 @@ async fn a_signed_in_rate_limit_reports_the_higher_counters_of_the_answers() {
         "rate limit of the newer version",
     );
 
-    // Then the counters are those of a signed-in caller's answers, with GitHub's documented resources
+    // Then the counters are those of a signed-in caller's answers, with the resources and limits of
+    // a live signed-in read, and the newer version has no `rate`
     let now = Timestamp::SEED.unix() + HOUR;
     let resources = &body["resources"];
     assert_eq!(
@@ -140,20 +152,25 @@ async fn a_signed_in_rate_limit_reports_the_higher_counters_of_the_answers() {
         resources["code_search"],
         json!({"limit": 10, "remaining": 10, "reset": now + MINUTE, "used": 0})
     );
-    assert_eq!(
-        names(resources),
-        [
-            "actions_runner_registration",
-            "code_scanning_autofix",
-            "code_search",
-            "core",
-            "dependency_snapshots",
-            "graphql",
-            "integration_manifest",
-            "scim",
-            "search",
-            "source_import"
-        ]
-    );
-    assert_eq!(newer, body);
+    let unused = |limit: i64, window: i64| json!({"limit": limit, "remaining": limit, "reset": now + window, "used": 0});
+    let mut live = json!({
+        "core": resources["core"],
+        "search": resources["search"],
+        "graphql": resources["graphql"],
+        "integration_manifest": unused(5000, HOUR),
+        "source_import": unused(100, MINUTE),
+        "code_scanning_autofix": unused(10, MINUTE),
+        "actions_runner_registration": unused(10_000, HOUR),
+        "scim": unused(15_000, HOUR),
+        "dependency_snapshots": unused(100, MINUTE),
+        "dependency_sbom": unused(100, MINUTE),
+        "audit_log": unused(1750, HOUR),
+        "audit_log_streaming": unused(15, HOUR),
+        "code_search": unused(10, MINUTE),
+        "copilot_usage_records": unused(1750, HOUR),
+        "enterprise_token_inventory": unused(1750, HOUR),
+    });
+    assert_eq!(*resources, live);
+    assert_eq!(names(&body), ["rate", "resources"]);
+    assert_eq!(newer, json!({"resources": live.take()}));
 }
