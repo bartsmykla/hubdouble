@@ -22,6 +22,11 @@ fn fence(line: &str) -> Option<(u8, usize, &str)> {
     (run >= 3).then_some((mark, run, rest))
 }
 
+fn closes(rest: &[u8], run: usize) -> bool {
+    rest.chunk_by(|a, b| (*a == b'`') == (*b == b'`'))
+        .any(|chunk| chunk.first() == Some(&b'`') && chunk.len() == run)
+}
+
 fn inline<'t>(text: &'t str, found: &mut Vec<&'t str>) {
     let bytes = text.as_bytes();
     let mut span = 0;
@@ -34,12 +39,12 @@ fn inline<'t>(text: &'t str, found: &mut Vec<&'t str>) {
                 .iter()
                 .take_while(|b| **b == b'`')
                 .count();
-            if span == 0 {
-                span = run;
-            } else if span == run {
-                span = 0;
-            }
             at += run;
+            if span == run {
+                span = 0;
+            } else if span == 0 && closes(bytes.get(at..).unwrap_or_default(), run) {
+                span = run;
+            }
             continue;
         }
         at += 1;
@@ -116,12 +121,15 @@ struct Activity {
 fn mentioned(
     tx: &Tx,
     text: Option<&str>,
-    at: Timestamp,
+    (actor_id, at): (i64, Timestamp),
     causes: &mut Vec<(i64, &'static str, How)>,
 ) {
     let accounts = tx.table::<Accounts>();
     for login in mentions(text.unwrap_or_default()) {
-        if let Some(account) = accounts.by_login(login).filter(|a| a.created_at <= at) {
+        if let Some(account) = accounts
+            .by_login(login)
+            .filter(|a| a.created_at <= at && a.id != actor_id)
+        {
             causes.push((account.id, MENTION, How::Named));
         }
     }
@@ -141,17 +149,17 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
         .table::<Issues>()
         .by_number(event.repo_id, subject["number"].as_i64()?)?
         .clone();
-    let at = event.created_at;
+    let by = (event.actor_id, event.created_at);
     let mut causes = Vec::new();
     let mut latest = None;
     let mut only = None;
     let own = match (event.kind, action) {
         ("IssuesEvent", "opened") => {
-            mentioned(tx, subject["body"].as_str(), at, &mut causes);
+            mentioned(tx, subject["body"].as_str(), by, &mut causes);
             Some(AUTHOR)
         }
         ("PullRequestEvent", "opened") => {
-            mentioned(tx, issue.body.as_deref(), at, &mut causes);
+            mentioned(tx, issue.body.as_deref(), by, &mut causes);
             Some(AUTHOR)
         }
         ("IssuesEvent" | "PullRequestEvent", "closed" | "merged" | "reopened") => {
@@ -163,17 +171,17 @@ fn read(tx: &Tx, event: &ActivityEvent) -> Option<Activity> {
         }
         ("IssueCommentEvent", "created") => {
             let comment = &payload["comment"];
-            mentioned(tx, comment["body"].as_str(), at, &mut causes);
+            mentioned(tx, comment["body"].as_str(), by, &mut causes);
             latest = comment["id"].as_i64().map(Latest::IssueComment);
             Some(COMMENT)
         }
         ("PullRequestReviewEvent", "created") => {
-            mentioned(tx, payload["review"]["body"].as_str(), at, &mut causes);
+            mentioned(tx, payload["review"]["body"].as_str(), by, &mut causes);
             Some(COMMENT)
         }
         ("PullRequestReviewCommentEvent", "created") => {
             let comment = &payload["comment"];
-            mentioned(tx, comment["body"].as_str(), at, &mut causes);
+            mentioned(tx, comment["body"].as_str(), by, &mut causes);
             latest = comment["id"].as_i64().map(Latest::ReviewComment);
             Some(COMMENT)
         }
@@ -379,6 +387,8 @@ mod tests {
                 vec!["carol"],
             ),
             ("``@alice`` and `` a ` @bob `` then @carol", vec!["carol"]),
+            ("it's `WIP, @alice please look", vec!["alice"]),
+            ("a `` b ` @alice and @bob", vec!["alice", "bob"]),
             ("~~~\n@alice\n~~~\n@bob", vec!["bob"]),
             (
                 "@alice\n```rust\n@bob\n````\n@carol",
