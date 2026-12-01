@@ -1038,7 +1038,8 @@ async fn an_installation_never_holds_the_permission_of_user_access_tokens() {
             "public_key": fixture::APP_PUBLIC_KEY,
             "webhook": {"url": format!("{{{{env \"{}\"}}}}", fixture::WEBHOOK_URL_ENV),
                         "secret": fixture::WEBHOOK_SECRET},
-            "permissions": {"contents": "read", "installation_repositories": "write"}
+            "permissions": {"contents": "read", "email_addresses": "read",
+                            "installation_repositories": "write"}
         }))
         .entry(json!({
             "kind": "installation", "id": 5010, "app": "changer", "account": fixture::BOB
@@ -1056,13 +1057,17 @@ async fn an_installation_never_holds_the_permission_of_user_access_tokens() {
         )
         .await;
 
-    // Then it holds the App's other permissions only, and its payload is one GitHub can send
-    assert_eq!(read.json()["permissions"], json!({"contents": "read"}));
+    // Then it holds the App's other permissions only, and its payload is one GitHub can send,
+    // with the emails permission under the name of GitHub's webhook payloads
+    assert_eq!(
+        read.json()["permissions"],
+        json!({"contents": "read", "email_addresses": "read"})
+    );
     assert_eq!(suspended.status, StatusCode::OK, "{:?}", suspended.body);
     let payload = event(&server, "installation", "suspend").await;
     assert_eq!(
         payload["installation"]["permissions"],
-        json!({"contents": "read"})
+        json!({"contents": "read", "emails": "read"})
     );
 
     // When an admin request names the permission for the installation

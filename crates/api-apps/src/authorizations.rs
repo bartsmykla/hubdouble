@@ -394,8 +394,12 @@ fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if !narrowed.repo_ids.iter().flatten().all(reachable) {
         return Err(AuthError::RepositoryNotAccessible.into());
     }
-    if narrowed.permissions.contains_key("email_addresses") {
-        narrowed.permissions.remove("emails");
+    if let Some(level) = narrowed.permissions.remove("emails") {
+        let held = narrowed
+            .permissions
+            .entry("email_addresses".into())
+            .or_insert(level);
+        *held = (*held).max(level);
     }
     narrowed
         .permissions

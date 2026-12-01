@@ -791,6 +791,20 @@ async fn a_scope_takes_an_account_permission_from_the_app() {
 
     // Then the first gives a token that reads her emails and nothing of the repositories, and
     // the second is refused
+    assert_eq!(
+        ok(&emails)["installation"]["permissions"],
+        json!({"email_addresses": "read", "metadata": "read"})
+    );
+    let other_name = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+                "permissions": {"emails": "read"}}),
+    )
+    .await;
+    assert_eq!(
+        ok(&other_name)["installation"]["permissions"],
+        json!({"email_addresses": "read", "metadata": "read"})
+    );
     let scoped = ok(&emails)["token"].as_str().unwrap_or_default().to_owned();
     let narrow = GoGithub::new(&server).with_token(&scoped);
     assert_eq!(narrow.get("user/emails").await.status, StatusCode::OK);

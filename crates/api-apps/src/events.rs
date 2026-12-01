@@ -198,6 +198,11 @@ fn installation_value(tx: &Tx, installation: &Installation) -> Result<Value, Api
     if let Some(installation) = value.as_object_mut() {
         installation.remove("client_id");
     }
+    if let Some(permissions) = value.get_mut("permissions").and_then(Value::as_object_mut)
+        && let Some(level) = permissions.remove("email_addresses")
+    {
+        permissions.entry("emails").or_insert(level);
+    }
     for key in ["account", "suspended_by"] {
         if let Some(account) = value.get_mut(key).and_then(Value::as_object_mut) {
             webhook_user(&urls, account);
