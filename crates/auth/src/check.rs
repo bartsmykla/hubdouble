@@ -13,6 +13,7 @@ use crate::sso::has_sso;
 const MAX_TEAM_DEPTH: usize = 32;
 const SIGNED_IN_ORG_READS: &[&str] = &["organization_events"];
 const WEBHOOK_SCOPES: &[&str] = &["admin:repo_hook", "write:repo_hook", "read:repo_hook"];
+const STATUS_SCOPES: &[&str] = &["repo:status", "repo_deployment"];
 
 pub(crate) fn authorize(
     tx: &Tx,
@@ -208,7 +209,11 @@ fn repo_access(
             if repo.is_private() || !public_repo_hook_scope(token, req) {
                 classic_scopes(token, req)?;
             }
-            if token.kind == TokenKind::Personal && !is_read(req) && !webhook_scope(token, req) {
+            if token.kind == TokenKind::Personal
+                && !is_read(req)
+                && !webhook_scope(token, req)
+                && !status_scope(token, req)
+            {
                 let wanted = if repo.is_private() {
                     &["repo"][..]
                 } else {
@@ -533,6 +538,12 @@ fn webhook_scope(token: &Token, req: &Requirement) -> bool {
             .scopes
             .iter()
             .any(|w| WEBHOOK_SCOPES.contains(w) && holds_scope(&token.scopes, w))
+}
+
+fn status_scope(token: &Token, req: &Requirement) -> bool {
+    req.scopes
+        .iter()
+        .any(|w| STATUS_SCOPES.contains(w) && token.scopes.iter().any(|h| h == w))
 }
 
 fn holds_scope(held: &[String], wanted: &str) -> bool {
