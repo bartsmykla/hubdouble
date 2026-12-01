@@ -57,6 +57,34 @@ async fn the_root_links_to_the_api_on_the_base_the_request_came_in_on() {
 }
 
 #[tokio::test]
+async fn the_root_of_the_newer_api_version_has_no_authorizations_or_hub_link() {
+    // Given an anonymous client that asks for API version 2026-03-10
+    let server = start().await;
+    let client = GoGithub::new(&server);
+    let mut newer = HeaderMap::new();
+    newer.insert(
+        "x-github-api-version",
+        HeaderValue::from_static("2026-03-10"),
+    );
+
+    // When it reads the API root with the default version and with the newer one
+    let older = ok(&client.get("").await, "root");
+    let root = ok(
+        &client.call_headers(Method::GET, "", newer).await,
+        "root of the newer version",
+    );
+
+    // Then the newer root lacks the two links that the version removes, and only those
+    let mut expected = older.clone();
+    for removed in ["authorizations_url", "hub_url"] {
+        assert!(older[removed].is_string(), "{removed}");
+        expected.as_object_mut().unwrap().remove(removed);
+    }
+    assert_eq!(root.as_object().unwrap().len(), 31);
+    assert_eq!(root, expected);
+}
+
+#[tokio::test]
 async fn the_versions_list_is_the_set_that_the_version_header_accepts() {
     // Given an anonymous client
     let server = start().await;

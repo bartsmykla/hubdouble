@@ -2,12 +2,15 @@ use hubdouble_model::ApiError;
 use hubdouble_rest::{API_VERSIONS, Ctx, Reply};
 use serde::Serialize;
 
+const WITHOUT_REMOVED_LINKS: &str = "2026-03-10";
+
 #[derive(Serialize)]
 #[expect(clippy::struct_field_names, reason = "the names are GitHub's keys")]
 struct Root {
     current_user_url: String,
     current_user_authorizations_html_url: String,
-    authorizations_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorizations_url: Option<String>,
     code_search_url: String,
     commit_search_url: String,
     emails_url: String,
@@ -17,7 +20,8 @@ struct Root {
     followers_url: String,
     following_url: String,
     gists_url: String,
-    hub_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hub_url: Option<String>,
     issue_search_url: String,
     issues_url: String,
     keys_url: String,
@@ -43,13 +47,14 @@ struct Root {
 pub(crate) fn root(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let urls = ctx.urls();
     let api = |rest: &str| format!("{}{rest}", urls.api);
+    let before_removal = ctx.header("x-github-api-version") != Some(WITHOUT_REMOVED_LINKS);
     Reply::json(&Root {
         current_user_url: api("/user"),
         current_user_authorizations_html_url: format!(
             "{}/settings/connections/applications{{/client_id}}",
             urls.web
         ),
-        authorizations_url: api("/authorizations"),
+        authorizations_url: before_removal.then(|| api("/authorizations")),
         code_search_url: api("/search/code?q={query}{&page,per_page,sort,order}"),
         commit_search_url: api("/search/commits?q={query}{&page,per_page,sort,order}"),
         emails_url: api("/user/emails"),
@@ -59,7 +64,7 @@ pub(crate) fn root(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         followers_url: api("/user/followers"),
         following_url: api("/user/following{/target}"),
         gists_url: api("/gists{/gist_id}"),
-        hub_url: api("/hub"),
+        hub_url: before_removal.then(|| api("/hub")),
         issue_search_url: api("/search/issues?q={query}{&page,per_page,sort,order}"),
         issues_url: api("/issues"),
         keys_url: api("/user/keys"),
