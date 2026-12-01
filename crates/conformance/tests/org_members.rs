@@ -474,6 +474,7 @@ async fn a_membership_is_read_only_by_members_of_the_org() {
 
     // And an unknown state of the caller's own memberships is refused, as live
     // `GET /user/memberships/orgs?state=bogus` is
+    expect(bob.get("user/memberships/orgs?state=").await, 200);
     let unknown = bob.get("user/memberships/orgs?state=bogus").await;
     assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
@@ -536,6 +537,13 @@ async fn membership_writes_refuse_values_outside_the_description() {
     let org = alice
         .call_json(Method::PUT, "orgs/acme/memberships/acme-sso", &json!({}))
         .await;
+    let null_role = alice
+        .call_json(
+            Method::PUT,
+            "orgs/acme/memberships/carol",
+            &json!({"role": null}),
+        )
+        .await;
     let state = bob
         .call_json(Method::PATCH, own, &json!({"state": "pending"}))
         .await;
@@ -545,7 +553,7 @@ async fn membership_writes_refuse_values_outside_the_description() {
         .await;
 
     // Then each is a 422, a user without an invitation has nothing to accept, and nobody joined
-    for answer in [role, org, state, stateless] {
+    for answer in [role, org, null_role, state, stateless] {
         assert_eq!(
             answer.status,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1019,6 +1027,16 @@ async fn membership_routes_need_an_organization_scope_of_a_classic_token() {
     for path in ["orgs/acme/members", "orgs/acme/public_members", "orgs/acme"] {
         expect(unscoped.get(path).await, 200);
     }
+
+    // And it sees no concealed member, though alice is an owner, while her scoped token does
+    assert_eq!(
+        logins(&unscoped.get("orgs/acme/members").await),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        logins(&alice.get("orgs/acme/members").await),
+        ["alice", "bob"]
+    );
 }
 
 #[tokio::test]
@@ -1167,6 +1185,8 @@ async fn a_removed_member_loses_a_private_fork_of_an_organization_repository() {
     expect(bob.get("repos/bob/shared").await, 404);
     let onward = expect(carol.get("repos/carol/onward").await, 200).json();
     assert_eq!(onward["fork"], true);
+    assert_eq!(onward["parent"]["full_name"], "acme/private");
+    assert_eq!(onward["source"]["full_name"], "acme/private");
 }
 
 #[tokio::test]
