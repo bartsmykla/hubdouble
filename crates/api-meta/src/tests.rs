@@ -58,16 +58,35 @@ fn a_bubble_narrower_than_its_tail_has_no_bottom_line() {
 }
 
 #[test]
-fn the_saying_follows_the_clock_and_two_live_sayings_are_among_them() {
-    // Given fourteen seconds in a row, before and after the epoch
-    let seconds = -14..14;
+fn the_sayings_that_the_clock_picks_are_the_fifteen_of_live_github() {
+    // Given fifteen seconds in a row, before and after the epoch
+    let seconds = -15..15;
 
     // When each second picks its saying
     let said: Vec<&str> = seconds.map(|s| saying(Timestamp(s))).collect();
 
-    // Then every second has one, a second always has the same one, and GitHub's own are there
-    assert_eq!(said[..14], said[14..]);
-    assert!(said.contains(&"Design for failure."));
-    assert!(said.contains(&"Keep it logically awesome."));
-    assert_eq!(saying(Timestamp(5)), saying(Timestamp(5)));
+    // Then both rounds give the sayings that 75 live reads of `GET /zen` gave, each once
+    assert_eq!(said[..15], said[15..]);
+    let mut round = said[..15].to_vec();
+    round.sort_unstable();
+    assert_eq!(
+        round,
+        [
+            "Accessible for all.",
+            "Anything added dilutes everything else.",
+            "Approachable is better than simple.",
+            "Avoid administrative distraction.",
+            "Design for failure.",
+            "Encourage flow.",
+            "Favor focus over features.",
+            "Half measures are as bad as nothing at all.",
+            "It's not fully shipped until it's fast.",
+            "Keep it logically awesome.",
+            "Mind your words, they are important.",
+            "Non-blocking is better than blocking.",
+            "Practicality beats purity.",
+            "Responsive is better than fast.",
+            "Speak like a human.",
+        ]
+    );
 }

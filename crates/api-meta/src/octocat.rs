@@ -1,7 +1,8 @@
 use hubdouble_model::{ApiError, Timestamp};
 use hubdouble_rest::{Ctx, Reply};
 
-const ZEN: [&str; 14] = [
+const ZEN: [&str; 15] = [
+    "Accessible for all.",
     "Responsive is better than fast.",
     "It's not fully shipped until it's fast.",
     "Anything added dilutes everything else.",
@@ -39,7 +40,7 @@ const BELOW: &str = "            MMMM::- -:::::::- -::MMMM    |/
 ";
 
 pub(crate) fn saying(now: Timestamp) -> &'static str {
-    let at = usize::try_from(now.unix().rem_euclid(14)).unwrap_or(0);
+    let at = usize::try_from(now.unix().rem_euclid(15)).unwrap_or(0);
     ZEN[at]
 }
 
