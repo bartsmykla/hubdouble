@@ -2541,7 +2541,13 @@ async fn an_issue_number_in_the_text_finds_its_issue_whatever_the_other_words_ar
             .replace('#', "%23")
             .replace('+', "%2B")
             .replace(' ', "+")
-            .replace('"', "%22");
+            .replace('"', "%22")
+            .replace('\t', "%09")
+            .replace('\n', "%0A")
+            .replace('\x0b', "%0B")
+            .replace('\x0c', "%0C")
+            .replace('\r', "%0D")
+            .replace('\u{a0}', "%C2%A0");
         let rest = rest_json(&server, &format!("q={query}")).await;
         let rest: Vec<String> = item_titles(&rest).into_iter().map(str::to_owned).collect();
         let graphql = titles(&server, fixture::ALICE_TOKEN, &text).await;
@@ -2581,19 +2587,34 @@ async fn an_issue_number_in_the_text_finds_its_issue_whatever_the_other_words_ar
         rest.sort();
         graphql.sort();
 
-        // Then each whole word of digits, also after # or inside quotes, finds the issue of
-        // that number beside what the words find, unless an in: value or a qualifier leaves it
-        // out, as live cli/cli searches on 2026-12-01 show: 14780, #14780, "14780",
-        // 14780 zzzzqqq, NOT 14780 zzzzqqq, "zzzzqqq 14780", 14780 -in:title and ( 14780 )
-        // found 14780, 14780 14781 and 14780 OR 14781 found both, and 14780 in:title,
-        // in:body, in:xyz, 14780 is:open, x.14780, x_14780, 014780, 14780-14781, (14780),
-        // 14780), (14780, (#14780), -14780 zzzzqqq, +14780 and 14780, found nothing
+        // Then each whole word of digits between ASCII spaces, tabs or line ends, also after #
+        // or with one quote at an end, finds the issue of that number beside what the words
+        // find, unless an in: value or a qualifier leaves it out, as live cli/cli searches on
+        // 2026-12-01 show: 14780, #14780, "14780", 14780 zzzzqqq, NOT 14780 zzzzqqq,
+        // "zzzzqqq 14780", 14780 -in:title, ( 14780 ), "14780, 14780" and 14780 before a tab,
+        // line feed, vertical tab, form feed or carriage return and zzzzqqq found 14780,
+        // 14780 14781 and 14780 OR 14781 found both, and 14780 in:title, in:body, in:xyz,
+        // 14780 is:open, x.14780, x_14780, 014780, 14780-14781, (14780), 14780), (14780,
+        // (#14780), -14780 zzzzqqq, +14780, 14780, ""14780"", 14780"", ""14780,
+        // zzzzqqq 14780"" and 14780 before a non-breaking space and zzzzqqq found nothing
         assert_eq!(rest, expected, "{text}");
         assert_eq!(graphql, expected, "{text}");
     }
 
     // When the number and a word of other titles are searched
     let (rest, graphql) = found("14780 OR pane").await;
+        ("\"14780", &[closed]),
+        ("14780\"", &[closed]),
+        ("\"\"14780\"\"", &[]),
+        ("14780\"\"", &[]),
+        ("\"\"14780", &[]),
+        ("zzzzqqq 14780\"\"", &[]),
+        ("14780\tzzzzqqq", &[closed]),
+        ("14780\nzzzzqqq", &[closed]),
+        ("14780\x0bzzzzqqq", &[closed]),
+        ("14780\x0czzzzqqq", &[closed]),
+        ("14780\rzzzzqqq", &[closed]),
+        ("14780\u{a0}zzzzqqq", &[]),
 
     // Then the issue of the number ranks first, as 14780 OR codeql gave 14780 first of 110
     assert_eq!((rest.len(), rest.first()), (3, Some(&closed.to_owned())));

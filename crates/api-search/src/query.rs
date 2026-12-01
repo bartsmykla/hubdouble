@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use hubdouble_model::{ReactionContent, StateReason, Timestamp, civil_from_days};
 use num_bigint::{BigInt, BigUint, Sign};
@@ -231,9 +232,11 @@ pub(crate) struct Query<'q> {
     pub(crate) ascending: bool,
     pub(crate) refusal: Option<Refusal<'q>>,
     pub(crate) text_chars: usize,
-    /// The issue numbers that the text names, sorted and once each: each whitespace word of
-    /// a text token, without the quotes around it, that is ASCII digits with no leading zero
-    /// after an optional `#`. A word with another character, such as `(14780)`, names none.
+    /// The issue numbers that the text names, sorted and once each: each word between ASCII
+    /// spaces, tabs or line ends that holds a text token or part of one, without one quote at
+    /// each end, that
+    /// is ASCII digits with no leading zero after an optional `#`. A word with another
+    /// character, such as `(14780)` or a non-breaking space, names none.
     pub(crate) numbers: Vec<i64>,
 }
 
@@ -859,14 +862,20 @@ fn long_end(text: &str) -> Option<(i64, i64)> {
 }
 
 pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
-    let mut rest = text;
+    token_spans(text).map(|span| &text[span])
+}
+
+fn token_spans(text: &str) -> impl Iterator<Item = Range<usize>> {
+    let mut at = 0;
     std::iter::from_fn(move || {
-        rest = rest.trim_start();
-        if rest.is_empty() {
+        let rest = &text[at..];
+        let trimmed = rest.trim_start();
+        at += rest.len() - trimmed.len();
+        if trimmed.is_empty() {
             return None;
         }
         let mut quoted = false;
-        let end = rest
+        let end = trimmed
             .char_indices()
             .find(|&(_, c)| {
                 if c == '"' {
@@ -874,10 +883,10 @@ pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
                 }
                 c.is_whitespace() && !quoted
             })
-            .map_or(rest.len(), |(i, _)| i);
-        let (token, tail) = rest.split_at(end);
-        rest = tail;
-        Some(token)
+            .map_or(trimmed.len(), |(i, _)| i);
+        let span = at..at + end;
+        at = span.end;
+        Some(span)
     })
 }
 
@@ -885,12 +894,24 @@ fn unquote(value: &str) -> &str {
     value.trim_matches('"')
 }
 
-fn numbers_in(texts: &[&str]) -> Vec<i64> {
-    let mut numbers: Vec<i64> = texts
-        .iter()
-        .flat_map(|token| token.split_whitespace())
+fn is_ascii_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
+}
+
+fn numbers_in(text: &str, spans: &[Range<usize>]) -> Vec<i64> {
+    let mut spans = spans.iter().peekable();
+    let mut at = 0;
+    let mut numbers: Vec<i64> = text
+        .split(is_ascii_space)
+        .filter(|word| {
+            let (start, end) = (at, at + word.len());
+            at = end + 1;
+            while spans.next_if(|s| s.end <= start).is_some() {}
+            spans.peek().is_some_and(|s| s.start < end)
+        })
         .filter_map(|word| {
-            let word = unquote(word);
+            let word = word.strip_prefix('"').unwrap_or(word);
+            let word = word.strip_suffix('"').unwrap_or(word);
             let digits = word.strip_prefix('#').unwrap_or(word);
             if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
@@ -1886,8 +1907,9 @@ impl<'q> Query<'q> {
     pub(crate) fn parse(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         (parser.toks, parser.text) = toks(text);
-        let (mut words, mut texts) = (Vec::new(), Vec::new());
-        for token in tokens(text) {
+        let (mut words, mut texts, mut spans) = (Vec::new(), Vec::new(), Vec::new());
+        for span in token_spans(text) {
+            let token = &text[span.clone()];
             let read = Query::read_qualifier(token);
             match &read {
                 Some(Parsed::In(_) | Parsed::Sort(..) | Parsed::Ignored) => {}
@@ -1895,6 +1917,7 @@ impl<'q> Query<'q> {
                 None => {
                     words.push(token);
                     texts.push(token);
+                    spans.push(span);
                 }
             }
             parser.read.push(read);
@@ -1903,7 +1926,7 @@ impl<'q> Query<'q> {
             parser.q.groups.push(Node::Any(Vec::new()));
         }
         let mut q = parser.finish();
-        q.numbers = numbers_in(&texts);
+        q.numbers = numbers_in(text, &spans);
         q
     }
 
@@ -1924,10 +1947,12 @@ impl<'q> Query<'q> {
     /// `reason:` with a known value.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
-        let mut left = Vec::new();
-        for token in tokens(text) {
+        let (mut left, mut spans) = (Vec::new(), Vec::new());
+        for span in token_spans(text) {
+            let token = &text[span.clone()];
             if !parser.extracted(token) {
                 left.push(token);
+                spans.push(span);
             }
         }
         if !left.is_empty() && left.iter().all(|w| is_operator(w)) {
@@ -1942,7 +1967,7 @@ impl<'q> Query<'q> {
             .map(|w| w.chars().count())
             .collect();
         let text_chars = words.iter().sum::<usize>() + words.len().saturating_sub(1);
-        let numbers = numbers_in(&left);
+        let numbers = numbers_in(text, &spans);
         for (at, token) in left.into_iter().enumerate() {
             if is_operator(token) {
                 parser.toks.push(Tok::Word(token, 0, at));
