@@ -1355,3 +1355,39 @@ async fn a_write_refuses_a_body_that_is_no_object() {
     assert_eq!(checked(&client.get(&statuses).await, 200), json!([]));
     assert_eq!(client.get(&staging).await.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn a_replaced_production_deployment_keeps_its_log_in_the_inactive_status() {
+    // Given a successful production deployment with a log and an environment URL, and a transient one
+    let server = start(vec![]).await;
+    let client = app_client(&server);
+    let first = deploy(&client, &json!({"ref": "main"})).await;
+    let done = json!({"state": "success", "log_url": "https://ci.example/logs/1",
+        "description": "Deployed", "environment_url": "https://prod.example"});
+    set_status(&client, &first, &done).await;
+    let transient = deploy(
+        &client,
+        &json!({"ref": "main", "transient_environment": true}),
+    )
+    .await;
+    set_status(&client, &transient, &done).await;
+
+    // When a later production deployment succeeds
+    let second = deploy(&client, &json!({"ref": "main"})).await;
+    set_status(&client, &second, &json!({"state": "success"})).await;
+    let newest = |deployment: &Value| {
+        let path = format!("{DEPLOYMENTS}/{}/statuses", deployment["id"]);
+        let client = client.clone();
+        async move { checked(&client.get(&path).await, 200)[0].clone() }
+    };
+    let (replaced, kept) = (newest(&first).await, newest(&transient).await);
+
+    // Then the earlier one is inactive with its own log and nothing else, as live GitHub answers, and the transient one stays
+    assert_eq!(first["production_environment"], true);
+    assert_eq!(replaced["state"], "inactive");
+    assert_eq!(replaced["log_url"], "https://ci.example/logs/1");
+    assert_eq!(replaced["target_url"], "https://ci.example/logs/1");
+    assert_eq!(replaced["environment_url"], "");
+    assert_eq!(replaced["description"], "");
+    assert_eq!(kept["state"], "success");
+}

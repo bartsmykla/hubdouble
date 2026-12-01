@@ -681,10 +681,8 @@ pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             }),
         );
     }
-    let children: Vec<i64> = statuses.children(deployment.id).map(|s| s.id).collect();
-    for id in children {
-        tx.table_mut::<DeploymentStatuses>().remove(id);
-    }
+    tx.table_mut::<DeploymentStatuses>()
+        .remove_children(deployment.id);
     tx.table_mut::<Deployments>().remove(deployment.id);
     Ok(Reply::empty())
 }

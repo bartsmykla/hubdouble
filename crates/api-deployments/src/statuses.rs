@@ -52,7 +52,11 @@ fn store(
         })
         .unwrap_or_else(|| deployment.environment.clone());
     ensure_environment(tx, deployment.repo_id, &environment, now)?;
-    let log_url = new.log_url.or(new.target_url).unwrap_or_default();
+    let log_url = new
+        .log_url
+        .filter(|url| !url.is_empty())
+        .or(new.target_url)
+        .unwrap_or_default();
     let id = id.unwrap_or_else(|| tx.next_id());
     let status = tx
         .table_mut::<DeploymentStatuses>()
@@ -78,18 +82,18 @@ fn store(
     })?;
     Ok(status)
 }
-fn replaced(tx: &TxMut<'_>, by: &Deployment, environment: &str) -> Vec<Arc<Deployment>> {
+fn replaced(tx: &TxMut<'_>, by: &Deployment, environment: &str) -> Vec<(Arc<Deployment>, String)> {
     let statuses = tx.table::<DeploymentStatuses>();
     tx.table::<Deployments>()
         .in_repo(by.repo_id)
         .filter(|d| {
-            d.id < by.id
-                && !d.transient_environment
-                && !d.production_environment
-                && same_name(&d.environment, environment)
-                && latest(statuses, d.id).is_some_and(|s| s.state == State::Success)
+            d.id < by.id && !d.transient_environment && same_name(&d.environment, environment)
         })
-        .cloned()
+        .filter_map(|d| {
+            latest(statuses, d.id)
+                .filter(|s| s.state == State::Success)
+                .map(|s| (d.clone(), s.log_url.clone()))
+        })
         .collect()
 }
 fn invalid(field: &str, message: &str) -> ApiError {
@@ -138,16 +142,12 @@ pub(crate) fn insert(
     let auto_inactive = new.auto_inactive.unwrap_or(true);
     let status = store(tx, author, deployment, state, new, (id, now))?;
     if state == State::Success && auto_inactive {
-        for earlier in replaced(tx, deployment, &status.environment) {
-            let inactive = (None, now);
-            store(
-                tx,
-                author,
-                &earlier,
-                State::Inactive,
-                NewStatus::default(),
-                inactive,
-            )?;
+        for (earlier, log_url) in replaced(tx, deployment, &status.environment) {
+            let kept = NewStatus {
+                log_url: Some(log_url),
+                ..NewStatus::default()
+            };
+            store(tx, author, &earlier, State::Inactive, kept, (None, now))?;
         }
     }
     if state == State::Inactive {
