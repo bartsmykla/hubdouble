@@ -10,7 +10,9 @@ use hubdouble_store::TxMut;
 use serde::Deserialize;
 use serde_json::Map;
 
-use crate::deployments::{Author, author, ensure_environment, found, object_body, same_name};
+use crate::deployments::{
+    Author, author, ensure_environment, found, object_body, present, same_name,
+};
 use crate::rows::{
     DEPLOYMENT_STATUS, Deployment, DeploymentStatus, DeploymentStatuses, Deployments, State, latest,
 };
@@ -206,12 +208,19 @@ pub(crate) fn state(text: Option<&str>) -> Result<State, ApiError> {
 
 #[derive(Deserialize)]
 struct Body {
+    #[serde(default, deserialize_with = "present")]
     state: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     target_url: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     log_url: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     description: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     environment: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     environment_url: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     auto_inactive: Option<bool>,
 }
 

@@ -233,6 +233,10 @@ async fn a_deployment_is_created_listed_read_and_deleted() {
         200,
     );
     let other_ref = checked(&client.get(&format!("{DEPLOYMENTS}?ref=V1.0.0")).await, 200);
+    let blank = checked(
+        &client.get(&format!("{DEPLOYMENTS}?ref=%20&task=%20")).await,
+        200,
+    );
     let other_task = checked(&client.get(&format!("{DEPLOYMENTS}?task=other")).await, 200);
     let paged = client.get(&format!("{DEPLOYMENTS}?per_page=1")).await;
     let one = format!("{DEPLOYMENTS}/{}", first["id"]);
@@ -284,6 +288,7 @@ async fn a_deployment_is_created_listed_read_and_deleted() {
     assert_eq!(ids(&staging), [second["id"].clone()]);
     assert_eq!(ids(&other_case), [second["id"].clone()]);
     assert_eq!(other_ref, json!([]));
+    assert_eq!(ids(&blank), ids(&listed));
     assert_eq!(other_task, json!([]));
     assert_eq!(ids(&checked(&paged, 200)), [second["id"].clone()]);
     assert!(paged.header("link").contains("rel=\"next\""));
@@ -319,6 +324,9 @@ async fn a_deployment_needs_a_ref_that_the_repository_has() {
     let null_payload = client
         .post(DEPLOYMENTS, &json!({"ref": "main", "payload": null}))
         .await;
+    let null_flag = client
+        .post(DEPLOYMENTS, &json!({"ref": "main", "auto_merge": null}))
+        .await;
     let long_name = client
         .post(
             DEPLOYMENTS,
@@ -332,6 +340,7 @@ async fn a_deployment_needs_a_ref_that_the_repository_has() {
     assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(array_payload.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(null_payload.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(null_flag.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(long_name.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(listed, json!([]));
 }
@@ -1300,12 +1309,12 @@ async fn only_a_success_passes_a_context_and_names_match_without_case() {
         )
         .await;
 
-    // Then the skipped check run refuses the first, as live GitHub lists `skipped` in such a 409, and the second deploys
+    // Then the skipped check run refuses the first, as live GitHub lists `skipped` in such a 409, with the contexts in the order they were made, and the second deploys
     assert_eq!(every.status, StatusCode::CONFLICT);
     assert_eq!(
         every.json()["errors"][0]["contexts"],
-        json!([{"context": "CI/Pr\u{e9}paration", "state": "success"},
-               {"context": "lint", "state": "skipped"}])
+        json!([{"context": "lint", "state": "skipped"},
+               {"context": "CI/Pr\u{e9}paration", "state": "success"}])
     );
     assert_eq!(named.status, StatusCode::CREATED);
 }

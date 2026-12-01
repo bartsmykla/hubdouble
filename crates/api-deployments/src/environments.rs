@@ -8,7 +8,7 @@ use hubdouble_store::{Accounts, Deleted, Environments, Teams, Tx};
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 
-use crate::deployments::{ensure_environment, object_body};
+use crate::deployments::{ensure_environment, object_body, present};
 use crate::rows::{BranchPolicy, Protection, Protections, RequiredReviewers, Reviewer, WaitTimer};
 use crate::view::View;
 
@@ -65,12 +65,15 @@ struct PolicyBody {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Body {
+    #[serde(default, deserialize_with = "present")]
     wait_timer: Option<i64>,
+    #[serde(default, deserialize_with = "present")]
     prevent_self_review: Option<bool>,
     #[serde(default)]
     reviewers: Member<Vec<ReviewerBody>>,
     #[serde(default)]
     deployment_branch_policy: Member<PolicyBody>,
+    #[serde(default, deserialize_with = "present")]
     can_admins_bypass: Option<bool>,
 }
 

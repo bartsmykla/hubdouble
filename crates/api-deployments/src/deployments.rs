@@ -238,13 +238,13 @@ impl Trees<'_> {
     fn changed_path(
         &self,
         (before, after): (Option<ObjectId>, Option<ObjectId>),
-        held: Option<ObjectId>,
+        held: &[ObjectId],
     ) -> Result<Option<String>, ApiError> {
         let mut changed = Vec::new();
         self.changes(before, after, WORKFLOWS, &mut changed)?;
         for (path, new) in changed {
-            if let (Some(new), Some(tip)) = (new, held)
-                && self.holds(tip, &path, new)?
+            if let Some(new) = new
+                && self.held_elsewhere(held, &path, new)?
             {
                 continue;
             }
@@ -253,15 +253,23 @@ impl Trees<'_> {
         Ok(None)
     }
 
-    fn holds(&self, tip: ObjectId, path: &str, blob: ObjectId) -> Result<bool, ApiError> {
-        match self
-            .git
-            .expression(self.tx, self.repo, &format!("{tip}:{path}"))
-        {
-            Ok(object) => Ok(object.id == blob),
-            Err(GitError::NotFound | GitError::WrongKind) => Ok(false),
-            Err(error) => Err(error.into()),
+    fn held_elsewhere(
+        &self,
+        tips: &[ObjectId],
+        path: &str,
+        blob: ObjectId,
+    ) -> Result<bool, ApiError> {
+        for tip in tips {
+            match self
+                .git
+                .expression(self.tx, self.repo, &format!("{tip}:{path}"))
+            {
+                Ok(object) if object.id == blob => return Ok(true),
+                Ok(_) | Err(GitError::NotFound | GitError::WrongKind) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
+        Ok(false)
     }
 
     fn changes(
@@ -391,8 +399,16 @@ fn auto_merge(tx: &mut TxMut<'_>, git: &Git, merge: &Merge<'_>) -> Result<Option
         repo: repo.id,
     };
     let change = (trees.workflows(head)?, trees.workflows(merged)?);
-    let held = (!acts_for_an_app(actor)).then_some(tip);
-    if let Some(path) = trees.changed_path(change, held)?
+    let held: Vec<ObjectId> = if acts_for_an_app(actor) {
+        Vec::new()
+    } else {
+        git.refs(tx, repo.id, "refs/heads/")
+            .into_iter()
+            .filter(|branch| branch.name != full)
+            .map(|branch| branch.target)
+            .collect()
+    };
+    if let Some(path) = trees.changed_path(change, &held)?
         && !writes_workflows(tx, actor, repo)?
     {
         return Err(workflow_refusal(actor, &path));
@@ -413,37 +429,52 @@ fn same_context(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+type Newest = BTreeMap<String, (i64, String, &'static str)>;
+
+fn record(newest: &mut Newest, id: i64, name: &str, state: &'static str) {
+    let key = name.to_lowercase();
+    let first = newest.get(&key).map_or(id, |(first, _, _)| *first);
+    newest.insert(key, (first, name.to_owned(), state));
+}
+
 fn contexts(tx: &Tx, repo: i64, sha: &str) -> Vec<(String, &'static str)> {
-    let mut newest: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
+    let passed = StatusState::Success.as_str();
+    let (mut checks, mut statuses) = (Newest::new(), Newest::new());
     for run in tx
         .table::<CheckRuns>()
         .in_repo(repo)
         .filter(|r| r.head_sha == sha)
     {
-        newest.insert(
-            run.name.to_lowercase(),
-            (run.name.clone(), check_state(run.status, run.conclusion)),
-        );
+        let state = check_state(run.status, run.conclusion);
+        record(&mut checks, run.id, &run.name, state);
     }
-    let passed = StatusState::Success.as_str();
-    let mut statuses: BTreeMap<String, (String, &'static str)> = BTreeMap::new();
     for status in tx
         .table::<Statuses>()
         .in_repo(repo)
         .filter(|s| s.sha == sha)
     {
-        statuses.insert(
-            status.context.to_lowercase(),
-            (status.context.clone(), status.state.as_str()),
+        record(
+            &mut statuses,
+            status.id,
+            &status.context,
+            status.state.as_str(),
         );
     }
-    for (key, status) in statuses {
-        let failed_check = newest.get(&key).is_some_and(|(_, state)| *state != passed);
-        if !failed_check {
-            newest.insert(key, status);
+    for (key, (first, name, state)) in statuses {
+        match checks.get_mut(&key) {
+            Some(check) if check.2 != passed => check.0 = check.0.min(first),
+            Some(check) => *check = (check.0.min(first), name, state),
+            None => {
+                checks.insert(key, (first, name, state));
+            }
         }
     }
-    newest.into_values().collect()
+    let mut ordered: Vec<_> = checks.into_values().collect();
+    ordered.sort_unstable_by_key(|(first, _, _)| *first);
+    ordered
+        .into_iter()
+        .map(|(_, name, state)| (name, state))
+        .collect()
 }
 
 struct Checked {
@@ -493,21 +524,31 @@ fn checks_failed(reference: &str, listed: &[(String, &'static str)]) -> Result<R
 
 #[derive(Deserialize)]
 struct Body {
-    #[serde(rename = "ref")]
+    #[serde(rename = "ref", default, deserialize_with = "present")]
     reference: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     task: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     auto_merge: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
     required_contexts: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     payload: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
     environment: Option<String>,
     description: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     transient_environment: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
     production_environment: Option<bool>,
 }
 
-fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(d).map(Some)
+pub(crate) fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -588,7 +629,7 @@ pub(crate) fn found(ctx: &Ctx<'_>) -> Result<Arc<Deployment>, ApiError> {
 
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
-    let filter = |name: &str| ctx.query().get(name).filter(|v| !v.is_empty());
+    let filter = |name: &str| ctx.query().get(name).filter(|v| !v.trim().is_empty());
     let (sha, reference, task, environment) = (
         filter("sha"),
         filter("ref"),

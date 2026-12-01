@@ -6,7 +6,7 @@ use hubdouble_store::{Accounts, Apps, Repos, Tx};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::deployments::{self, Author, NewDeployment, commit, no_ref};
+use crate::deployments::{self, Author, NewDeployment, commit, no_ref, present};
 use crate::rows::State;
 use crate::statuses::{self, NewStatus};
 
@@ -68,6 +68,7 @@ struct DeploymentSeed {
     task: Option<String>,
     environment: Option<String>,
     description: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     payload: Option<Value>,
     transient_environment: Option<bool>,
     production_environment: Option<bool>,
