@@ -21,6 +21,22 @@ fn forked_from(tx: &Tx, fork: &Repo, owner_id: i64) -> bool {
     .any(|parent| parent.owner_id == owner_id)
 }
 
+fn forked_by_another(tx: &Tx, repo_id: i64, owner_id: i64) -> bool {
+    let repos = tx.table::<Repos>();
+    let mut open = vec![repo_id];
+    let mut visited = 0;
+    while let Some(id) = open.pop().filter(|_| visited <= repos.len()) {
+        visited += 1;
+        for fork in repos.iter().filter(|r| r.fork_of == Some(id)) {
+            if fork.owner_id != owner_id {
+                return true;
+            }
+            open.push(fork.id);
+        }
+    }
+    false
+}
+
 pub fn put(
     tx: &mut TxMut<'_>,
     source: &events::Source<'_>,
@@ -105,6 +121,7 @@ pub fn remove(
             .table::<Repos>()
             .children(user.id)
             .filter(|fork| fork.is_private() && forked_from(tx, fork, org.id))
+            .filter(|fork| !forked_by_another(tx, fork.id, user.id))
             .cloned()
             .collect();
         for fork in forks {
