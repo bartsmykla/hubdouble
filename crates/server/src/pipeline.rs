@@ -22,8 +22,7 @@ use hubdouble_git::ReadJobs;
 use hubdouble_model::{Account, AccountKind, ApiError, FieldError, Repo, Scope, Timestamp};
 use hubdouble_render::Urls;
 use hubdouble_rest::{
-    Access, Ctx, Entry, GithubMedia, MediaRange, Params, Parts, Query, Reply, by_quality,
-    media_ranges,
+    Access, Ctx, Entry, Params, Parts, Query, Reply, media_type, unsupported_ranges,
 };
 use hubdouble_store::{Accounts, RepoRedirects, Repos, Tx};
 use hyper::body::Incoming;
@@ -136,7 +135,8 @@ impl Inner {
                 &id,
             );
         }
-        let (parts, body) = req.into_parts();
+        let (mut parts, body) = req.into_parts();
+        join_accept_fields(&mut parts.headers);
         let (v3, api_path) = split_prefix(parts.uri.path());
         let graphql = parts.method == Method::POST
             && (api_path == "/graphql" || parts.uri.path() == "/api/graphql");
@@ -1422,36 +1422,23 @@ fn api_version(headers: &HeaderMap) -> Result<&'static str, ApiError> {
         })
 }
 
-#[derive(PartialEq)]
-enum Kind {
-    Vendor,
-    Json,
-    Any,
-    Unsupported,
-}
-
-fn kind(range: MediaRange<'_>) -> Kind {
-    if range.is_github() {
-        Kind::Vendor
-    } else if range.is_json() {
-        Kind::Json
-    } else if range.media == "*/*" {
-        Kind::Any
-    } else {
-        Kind::Unsupported
+fn join_accept_fields(headers: &mut HeaderMap) {
+    if headers.get_all(header::ACCEPT).iter().nth(1).is_none() {
+        return;
+    }
+    let fields: Vec<&[u8]> = headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    if let Ok(joined) = HeaderValue::from_bytes(&fields.join(b", ".as_slice())) {
+        headers.insert(header::ACCEPT, joined);
     }
 }
 
 fn unsupported_accept(headers: &HeaderMap, served: &[&str]) -> Option<ApiError> {
     let accept = headers.get(header::ACCEPT)?.to_str().ok()?;
-    if media_ranges(accept).next().is_none()
-        || media_ranges(accept).any(|r| {
-            kind(r) != Kind::Unsupported || served.iter().any(|m| r.media.eq_ignore_ascii_case(m))
-        })
-    {
-        return None;
-    }
-    let names: Vec<&str> = by_quality(accept).map(|r| r.text).collect();
+    let names = unsupported_ranges(accept, served)?;
     Some(
         ApiError::new(
             415,
@@ -1462,54 +1449,6 @@ fn unsupported_accept(headers: &HeaderMap, served: &[&str]) -> Option<ApiError> 
         )
         .with_docs(MEDIA_DOCS),
     )
-}
-
-pub(crate) fn media_type(accept: Option<&str>, default: &str) -> String {
-    let accept = accept.unwrap_or("");
-    let Some(first) = by_quality(accept).next() else {
-        return format!("github.{default}; format=json");
-    };
-    let media = match GithubMedia::of(accept) {
-        Some(github) => vendor_media(github, default),
-        None if media_ranges(accept).any(|r| kind(r) == Kind::Json) => {
-            format!("github.{default}")
-        }
-        None if media_ranges(accept).any(|r| kind(r) == Kind::Any) => {
-            if media_ranges(accept).nth(1).is_some() {
-                format!("github.{default}")
-            } else {
-                format!("github.{default}; format=json")
-            }
-        }
-        None => return "unknown".to_owned(),
-    };
-    if kind(first) == Kind::Unsupported {
-        format!("unknown, {media}")
-    } else {
-        media
-    }
-}
-
-fn vendor_media(github: GithubMedia<'_>, default: &str) -> String {
-    const PARAM: &str = "; param=";
-    let mut out = format!("github.{}{PARAM}", github.version().unwrap_or(default));
-    let start = out.len();
-    for name in github.params() {
-        let named = out.get(start..).unwrap_or_default();
-        if !named.split('.').any(|n| n == name) {
-            if !named.is_empty() {
-                out.push('.');
-            }
-            out.push_str(name);
-        }
-    }
-    if out.len() == start {
-        out.truncate(start - PARAM.len());
-    }
-    if let Some(f) = github.format() {
-        let _ = write!(out, "; format={f}");
-    }
-    out
 }
 
 const AUTHENTICATED_VARY: &str =

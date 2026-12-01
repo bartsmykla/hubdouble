@@ -1794,6 +1794,7 @@ async fn only_a_github_media_type_with_the_text_match_param_adds_text_matches() 
         ("application/vnd.github.text-match.foo+json", true),
         ("application/vnd.github.text-match.+json", true),
         ("application/vnd.github..text-match+json", false),
+        ("*/*, application/vnd.github.text-match+json;q=0.5", false),
     ] {
         // When it is found by its title with each Accept header
         let found = rest(
@@ -1807,14 +1808,32 @@ async fn only_a_github_media_type_with_the_text_match_param_adds_text_matches() 
 
         // Then a text-match name among the names of the GitHub ranges adds the text matches,
         // as live searches on 2026-12-01 gave them for each of these forms but not for
-        // application/json; x=text-match, the param text-matches or a text-match after an
-        // empty name
+        // application/json; x=text-match, the param text-matches, a text-match after an
+        // empty name or a header whose first ranked range is */*
         assert_eq!(
             found["items"][0].get("text_matches").is_some(),
             expected,
             "{accept}"
         );
     }
+
+    // When it is found with application/json and the text-match type in two Accept fields
+    let mut fields = HeaderMap::new();
+    fields.append(header::ACCEPT, HeaderValue::from_static("application/json"));
+    fields.append(header::ACCEPT, HeaderValue::from_static(TEXT_MATCH));
+    let found = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .call_headers(
+            Method::GET,
+            "search/issues?q=parser+in:title+repo:acme/public+is:issue",
+            fields,
+        )
+        .await
+        .json();
+
+    // Then the fields read as one header and add the text matches, as a live search with
+    // these two fields did on 2026-12-01
+    assert!(found["items"][0].get("text_matches").is_some());
 }
 
 #[tokio::test]
@@ -2581,6 +2600,18 @@ async fn an_issue_number_in_the_text_finds_its_issue_whatever_the_other_words_ar
         ("-14780 zzzzqqq", &[]),
         ("+14780", &[]),
         ("14780,", &[]),
+        ("\"14780", &[closed]),
+        ("14780\"", &[closed]),
+        ("\"\"14780\"\"", &[]),
+        ("14780\"\"", &[]),
+        ("\"\"14780", &[]),
+        ("zzzzqqq 14780\"\"", &[]),
+        ("14780\tzzzzqqq", &[closed]),
+        ("14780\nzzzzqqq", &[closed]),
+        ("14780\x0bzzzzqqq", &[closed]),
+        ("14780\x0czzzzqqq", &[closed]),
+        ("14780\rzzzzqqq", &[closed]),
+        ("14780\u{a0}zzzzqqq", &[]),
     ] {
         // When the text is searched through REST and GraphQL
         let (mut rest, mut graphql) = found(text).await;
@@ -2603,18 +2634,6 @@ async fn an_issue_number_in_the_text_finds_its_issue_whatever_the_other_words_ar
 
     // When the number and a word of other titles are searched
     let (rest, graphql) = found("14780 OR pane").await;
-        ("\"14780", &[closed]),
-        ("14780\"", &[closed]),
-        ("\"\"14780\"\"", &[]),
-        ("14780\"\"", &[]),
-        ("\"\"14780", &[]),
-        ("zzzzqqq 14780\"\"", &[]),
-        ("14780\tzzzzqqq", &[closed]),
-        ("14780\nzzzzqqq", &[closed]),
-        ("14780\x0bzzzzqqq", &[closed]),
-        ("14780\x0czzzzqqq", &[closed]),
-        ("14780\rzzzzqqq", &[closed]),
-        ("14780\u{a0}zzzzqqq", &[]),
 
     // Then the issue of the number ranks first, as 14780 OR codeql gave 14780 first of 110
     assert_eq!((rest.len(), rest.first()), (3, Some(&closed.to_owned())));

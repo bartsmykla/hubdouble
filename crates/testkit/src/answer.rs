@@ -225,6 +225,15 @@ pub(crate) fn header<'h>(headers: &'h HeaderMap, name: &str) -> &'h str {
         .unwrap_or("")
 }
 
+fn joined_header(headers: &HeaderMap, name: &str) -> String {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(crate) fn media_type(value: &str) -> &str {
     value.split(';').next().unwrap_or("").trim()
 }
@@ -568,7 +577,7 @@ fn check_operation(
         errors.push(format!("{}: x-ratelimit-remaining is 0", op.id));
     }
     errors.extend(link_errors(x, op.id));
-    let unsupported = unsupported_accept(op.id, header(x.request_headers, "accept"));
+    let unsupported = unsupported_accept(op.id, &joined_header(x.request_headers, "accept"));
     let signed = x.request_headers.contains_key("authorization");
     let sign_in_first = !signed && needs_sign_in(x.method, &op);
     let refused_before = x.status == 401 && (signed || sign_in_first);
@@ -757,7 +766,8 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
     if x.body.is_empty() && is_json(media) && live_empty_body(id, x.status).is_some() {
         return errors;
     }
-    let asked = header(x.request_headers, "accept");
+    let asked = joined_header(x.request_headers, "accept");
+    let asked = asked.as_str();
     let accepts = |variant| {
         asked
             .split(',')

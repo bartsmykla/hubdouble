@@ -157,9 +157,11 @@ async fn an_accept_header_without_json_answers_github_415() {
     };
 
     // When each reads with Accept headers that the live API refused or served on 2026-11-24
+    // and 2026-12-01
     let html = get(&anonymous, REPO, "text/html").await;
     let ordered = get(&anonymous, REPO, "text/html;q=0.5, image/png").await;
     let joined = get(&alice, REPO, "text/html,application/xhtml+xml").await;
+    let spaced = get(&anonymous, REPO, "text/html , image/png;q=0.5 , text/plain").await;
     let missing = get(&anonymous, "repos/acme/absent", "text/html").await;
     let bad_token = get(&stranger, REPO, "text/html").await;
     let user = get(&anonymous, "user", "text/html").await;
@@ -190,6 +192,7 @@ async fn an_accept_header_without_json_answers_github_415() {
     unsupported(&html, "text/html");
     unsupported(&ordered, "image/png, text/html;q=0.5");
     unsupported(&joined, "text/html, application/xhtml+xml");
+    unsupported(&spaced, "text/html , text/plain, image/png;q=0.5 ");
     unsupported(&missing, "text/html");
     unsupported(&graphql, "text/html");
     unsupported(&installation_user, "text/html");
@@ -346,6 +349,258 @@ async fn a_media_type_header_joins_the_names_of_every_github_range_in_quality_or
         // GitHub answered on 2026-12-01
         assert_eq!(answer.status, StatusCode::OK, "{accept}");
         assert_eq!(answer.header("x-github-media-type"), media, "{accept}");
+    }
+}
+
+#[tokio::test]
+async fn a_media_type_header_ranks_and_reads_the_ranges_as_sinatra_does() {
+    // Given an anonymous caller
+    let server = whole_server(&[]).await;
+    let anonymous = GoGithub::new(&server);
+    let foo_bar = "github.v3; param=foo.bar";
+    let bar_foo = "github.v3; param=bar.foo";
+    for (accept, media) in [
+        (
+            "application/vnd.github.foo;q=NaN, application/vnd.github.bar",
+            bar_foo,
+        ),
+        (
+            "application/vnd.github.foo;q=inf, application/vnd.github.bar",
+            bar_foo,
+        ),
+        (
+            "application/vnd.github.foo;q=abc, application/vnd.github.bar",
+            bar_foo,
+        ),
+        (
+            "application/vnd.github.foo;q=0.5x, application/vnd.github.bar;q=0.7",
+            bar_foo,
+        ),
+        (
+            "application/vnd.github.foo, application/vnd.github.bar;q=2",
+            bar_foo,
+        ),
+        (
+            "application/vnd.github.foo;q=0.5e1, application/vnd.github.bar",
+            foo_bar,
+        ),
+        (
+            "application/vnd.github.foo;q=1_0, application/vnd.github.bar;q=2",
+            foo_bar,
+        ),
+        (
+            "application/vnd.github.foo;q=0.5551, application/vnd.github.bar;q=0.5559",
+            bar_foo,
+        ),
+        (
+            "application/vnd.github.foo;Q=0.5, application/vnd.github.bar",
+            foo_bar,
+        ),
+        (
+            "application/vnd.github.foo;q =0.5, application/vnd.github.bar",
+            foo_bar,
+        ),
+        (
+            "application/vnd.github.foo; q=0.5, application/vnd.github.bar",
+            bar_foo,
+        ),
+        (
+            "application/vnd.github.foo;q= 0.5, application/vnd.github.bar",
+            bar_foo,
+        ),
+        (
+            "application/vnd.github.foo;q=\"2\", application/vnd.github.bar",
+            foo_bar,
+        ),
+        (
+            "application/vnd.github.foo;q=\"0.5, application/vnd.github.bar",
+            bar_foo,
+        ),
+        (
+            "application/vnd.github.foo;level=1;q=0.5, application/vnd.github.bar",
+            bar_foo,
+        ),
+        (
+            "application/vnd.github.foo;q=0.5;q=0.9, application/vnd.github.bar;q=0.7",
+            foo_bar,
+        ),
+        (
+            "application/vnd.github.foo;q=0.9;q=0.5, application/vnd.github.bar;q=0.7",
+            bar_foo,
+        ),
+        (
+            "application/vnd.github.foo;x=\"y;q=0.1\", application/vnd.github.bar;q=0.5",
+            foo_bar,
+        ),
+        (
+            "application/vnd.github.foo;x=\"a,application/vnd.github.baz;\", application/vnd.github.bar",
+            foo_bar,
+        ),
+        (
+            "application/vnd.github.foo;x=\"a\\\",application/vnd.github.baz;\", application/vnd.github.bar",
+            foo_bar,
+        ),
+        (
+            "application/vnd.github.foo, \"application/vnd.github.baz\", application/vnd.github.bar",
+            "github.v3; param=foo.baz.bar",
+        ),
+        (
+            "application/vnd.github.foo, application/vnd.github.bar;x=1",
+            bar_foo,
+        ),
+        (
+            "application/vnd.github.a;q=0.5, application/vnd.github.b, application/vnd.github.c;q=0.5, application/vnd.github.d",
+            "github.v3; param=b.d.a.c",
+        ),
+        (
+            "application/*, application/vnd.github.foo+raw",
+            "github.v3; param=foo; format=raw",
+        ),
+        (
+            "text/html, application/vnd.github.foo;x=1",
+            "github.v3; param=foo",
+        ),
+        (
+            "application/vnd.github.foo~bar+json",
+            "github.v3; param=foo",
+        ),
+        (
+            "application/vnd.github.foo--bar+json",
+            "github.v3; param=foo-",
+        ),
+        ("application/vnd.github.foo++json", "github.v3; param=foo+"),
+        (
+            "application/vnd.github.foo+json+x",
+            "github.v3; param=foo; format=json+x",
+        ),
+        (
+            "application/vnd.github.foo+bar.baz+json",
+            "github.v3; param=foo; format=bar.baz+json",
+        ),
+        (
+            "application/vnd.github.v3x+json",
+            "github.v3; param=v3x; format=json",
+        ),
+    ] {
+        // When it reads a repository with ranges whose quality, parameters, quotes or type
+        // characters are unusual
+        let answer = anonymous
+            .call_headers(Method::GET, REPO, accepting(accept))
+            .await;
+
+        // Then the ranges are the ones a scan for types and parameters finds, ranked by the
+        // last q read as Ruby's to_f, fewer stars and more parameters, as GitHub answered on
+        // 2026-12-01
+        assert_eq!(answer.status, StatusCode::OK, "{accept}");
+        assert_eq!(answer.header("x-github-media-type"), media, "{accept}");
+    }
+}
+
+#[tokio::test]
+async fn a_first_ranked_any_range_answers_json_and_a_github_range_first_served_gives_the_format() {
+    // Given an anonymous caller
+    let server = whole_server(&[]).await;
+    let anonymous = GoGithub::new(&server);
+    for (accept, media) in [
+        (
+            "application/vnd.github.foo+1json",
+            "github.v3; param=foo; format=1json",
+        ),
+        (
+            "application/vnd.github.foo+_json",
+            "github.v3; param=foo; format=_json",
+        ),
+        (
+            "application/vnd.github.foo+Json",
+            "github.v3; param=foo; format=Json",
+        ),
+        ("application/vnd.github+1json", "github.v3; format=1json"),
+        (
+            "*/*, application/vnd.github.foo+json;q=0.5",
+            "github.v3; format=json",
+        ),
+        (
+            "*/*;q=0.9, application/vnd.github.foo+json;q=0.5",
+            "github.v3; format=json",
+        ),
+        (
+            "*/*;q=0.9, application/json;q=0.5",
+            "github.v3; format=json",
+        ),
+        ("*/*;q=0.9, text/html;q=0.5", "github.v3; format=json"),
+        (
+            "*/*;q=0.9, text/html;q=0.5, application/vnd.github.foo+json;q=0.4",
+            "github.v3; format=json",
+        ),
+        (
+            "text/html, */*, application/vnd.github.foo+json;q=0.5",
+            "unknown, github.v3; param=foo",
+        ),
+        (
+            "application/json, application/vnd.github.foo+json;q=0.5",
+            "github.v3; param=foo",
+        ),
+        (
+            "text/html, application/vnd.github.foo+json;q=0.5",
+            "unknown, github.v3; param=foo; format=json",
+        ),
+    ] {
+        // When it reads a repository with a */* range, a JSON range or a format past the
+        // first plus
+        let answer = anonymous
+            .call_headers(Method::GET, REPO, accepting(accept))
+            .await;
+
+        // Then a first ranked */* answers the default JSON type without names, the format is
+        // everything after the first plus of the first served range when that range is a
+        // GitHub one, and else there is none, as GitHub answered on 2026-12-01
+        assert_eq!(answer.status, StatusCode::OK, "{accept}");
+        assert_eq!(answer.header("x-github-media-type"), media, "{accept}");
+    }
+}
+
+#[tokio::test]
+async fn repeated_accept_fields_read_as_one_header_joined_in_order() {
+    // Given an anonymous caller
+    let server = whole_server(&[]).await;
+    let anonymous = GoGithub::new(&server);
+    let fields = |values: &[&'static str]| {
+        let mut map = HeaderMap::new();
+        for &value in values {
+            map.append(http::header::ACCEPT, HeaderValue::from_static(value));
+        }
+        map
+    };
+
+    // When it reads a repository with two Accept fields that no range of GitHub serves
+    let refused = anonymous
+        .call_headers(Method::GET, REPO, fields(&["text/x-a", "image/png"]))
+        .await;
+
+    // Then GitHub refuses the fields joined in order, as it refused text/x-probe145a and
+    // image/png on 2026-12-01
+    unsupported(&refused, "text/x-a, image/png");
+
+    for (values, media) in [
+        (&["text/html", "application/json"][..], "unknown, github.v3"),
+        (
+            &["text/x-b", "application/vnd.github.foo+json;q=0.5"],
+            "unknown, github.v3; param=foo; format=json",
+        ),
+        (
+            &["application/vnd.github.foo", "application/vnd.github.bar"],
+            "github.v3; param=foo.bar",
+        ),
+    ] {
+        // When it reads a repository with Accept fields that GitHub served
+        let answer = anonymous
+            .call_headers(Method::GET, REPO, fields(values))
+            .await;
+
+        // Then the media type is the one of the fields joined in order, as GitHub answered
+        // on 2026-12-01
+        assert_eq!(answer.status, StatusCode::OK, "{values:?}");
+        assert_eq!(answer.header("x-github-media-type"), media, "{values:?}");
     }
 }
 
