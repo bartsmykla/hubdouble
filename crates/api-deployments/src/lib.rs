@@ -5,6 +5,7 @@ use hubdouble_rest::Registry;
 mod branch_policies;
 mod deployments;
 mod environments;
+mod protection_rules;
 mod rows;
 mod seed;
 mod statuses;
@@ -26,10 +27,11 @@ const DEPLOYMENTS_WRITE: Requirement =
     repo(&[Grant::write("deployments")], &["repo", "repo_deployment"]);
 const ENVIRONMENTS_READ: Requirement = repo(&[Grant::read("actions")], &[]);
 const ENVIRONMENTS_WRITE: Requirement = repo(&[Grant::write("administration")], &["repo"]);
+const INTEGRATIONS_READ: Requirement = repo(&[Grant::read("administration")], &[]);
 
 /// Registers what this crate owns: the tables, REST operations, deletion subscriber and seed
-/// kind of deployments, their statuses and environments, and the deployment branch policies of an
-/// environment.
+/// kind of deployments, their statuses and environments, and the deployment branch policies and
+/// custom deployment protection rules of an environment.
 pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<rows::Deployments>()
@@ -119,5 +121,30 @@ fn environment_rules(rest: &mut Registry) {
         "repos/delete-deployment-branch-policy",
         ENVIRONMENTS_WRITE,
         branch_policies::delete,
+    );
+    rest.handle(
+        "repos/get-all-deployment-protection-rules",
+        ENVIRONMENTS_READ,
+        protection_rules::list,
+    );
+    rest.handle(
+        "repos/create-deployment-protection-rule",
+        ENVIRONMENTS_WRITE,
+        protection_rules::create,
+    );
+    rest.handle(
+        "repos/list-custom-deployment-rule-integrations",
+        INTEGRATIONS_READ,
+        protection_rules::integrations,
+    );
+    rest.handle(
+        "repos/get-custom-deployment-protection-rule",
+        ENVIRONMENTS_READ,
+        protection_rules::get,
+    );
+    rest.handle(
+        "repos/disable-deployment-protection-rule",
+        ENVIRONMENTS_WRITE,
+        protection_rules::disable,
     );
 }

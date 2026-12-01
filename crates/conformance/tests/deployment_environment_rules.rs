@@ -10,6 +10,22 @@ const TOKEN: &str = "ghs_environment_rules_conformance_installation";
 const ENVIRONMENTS: &str = "repos/acme/public/environments";
 const STAGING: &str = "repos/acme/public/environments/staging";
 const POLICIES: &str = "repos/acme/public/environments/staging/deployment-branch-policies";
+const RULES: &str = "repos/acme/public/environments/staging/deployment_protection_rules";
+const GATE_APP_ID: i64 = 4100;
+const GATE_INSTALLATION_ID: i64 = 5100;
+const GATE_EVENT: &str = "deployment_protection_rule";
+
+fn gate(offset: i64, events: &[&str]) -> [Value; 2] {
+    let slug = format!("gate-{offset}");
+    [
+        json!({"kind": "app", "id": GATE_APP_ID + offset, "slug": slug, "name": slug,
+            "owner": fixture::ORG, "public_key": fixture::APP_PUBLIC_KEY,
+            "permissions": {"deployments": "write", "actions": "read", "metadata": "read"},
+            "events": events}),
+        json!({"kind": "installation", "id": GATE_INSTALLATION_ID + offset, "app": slug,
+            "account": fixture::ORG, "repository_selection": "all"}),
+    ]
+}
 
 async fn start(extra: Vec<Value>) -> TestServer {
     let permissions = json!({"actions": "read", "administration": "write", "metadata": "read"});
@@ -295,4 +311,196 @@ async fn an_environment_without_its_branch_policy_loses_its_patterns() {
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
     environment(&client, STAGING, &custom()).await;
     assert_eq!(checked(&client.get(POLICIES).await, 200)["total_count"], 0);
+}
+
+#[tokio::test]
+async fn custom_protection_rules_are_enabled_listed_read_and_disabled() {
+    // Given two installed Apps that subscribe to the protection rule event, and one that does not
+    let apps = [gate(0, &[GATE_EVENT]), gate(1, &[GATE_EVENT]), gate(2, &[])];
+    let server = start(apps.into_iter().flatten().collect()).await;
+    let client = GoGithub::new(&server).with_token(TOKEN);
+    let staging = environment(&client, STAGING, &custom()).await;
+
+    // When the Apps that can protect the environment are listed
+    let available = checked(&client.get(&format!("{RULES}/apps")).await, 200);
+    let paged = client.get(&format!("{RULES}/apps?per_page=1")).await;
+
+    // Then the list holds the subscribed Apps, each with the URL of its App read
+    let member = "available_custom_deployment_protection_rule_integrations";
+    assert_eq!(available["total_count"], 2);
+    assert_eq!(available[member][0]["id"], GATE_APP_ID);
+    assert_eq!(available[member][0]["slug"], "gate-0");
+    assert_eq!(available[member][1]["id"], GATE_APP_ID + 1);
+    let integration_url = available[member][0]["integration_url"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(integration_url.ends_with("/apps/gate-0"));
+    assert_eq!(checked(&paged, 200)["total_count"], 2);
+    assert_eq!(paged.json()[member].as_array().map(Vec::len), Some(1));
+    assert!(paged.header("link").contains("rel=\"next\""));
+
+    // When a rule is enabled for one of them
+    let empty = checked(&client.get(RULES).await, 200);
+    let body = json!({"integration_id": GATE_APP_ID});
+    let created = checked(&client.post(RULES, &body).await, 201);
+    let path = format!("{RULES}/{}", created["id"]);
+    let read = checked(&client.get(&path).await, 200);
+    let listed = checked(&client.get(RULES).await, 200);
+
+    // Then the rule names its App and is enabled
+    assert_eq!(
+        empty,
+        json!({"total_count": 0, "custom_deployment_protection_rules": []})
+    );
+    assert_eq!(created["enabled"], true);
+    assert_eq!(created["app"], available[member][0]);
+    assert!(
+        created["node_id"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("GA_"))
+    );
+    assert_eq!(read, created);
+    assert_eq!(listed["total_count"], 1);
+    assert_eq!(
+        listed["custom_deployment_protection_rules"],
+        json!([created])
+    );
+
+    // And the environment answer does not list it, as live GitHub leaves custom rules out
+    let after = checked(&client.get(STAGING).await, 200);
+    assert_eq!(after["protection_rules"], staging["protection_rules"]);
+
+    // And a rule of one environment is not found through another
+    environment(&client, &format!("{ENVIRONMENTS}/other"), &Value::Null).await;
+    let elsewhere = format!(
+        "{ENVIRONMENTS}/other/deployment_protection_rules/{}",
+        created["id"]
+    );
+    assert_eq!(client.get(&elsewhere).await.status, StatusCode::NOT_FOUND);
+    let absent = format!("{ENVIRONMENTS}/absent/deployment_protection_rules");
+    assert_eq!(client.get(&absent).await.status, StatusCode::NOT_FOUND);
+    let absent_apps = client.get(&format!("{absent}/apps")).await;
+    assert_eq!(absent_apps.status, StatusCode::NOT_FOUND);
+
+    // When the rule is disabled
+    let disabled = client.call(Method::DELETE, &path).await;
+    let gone = client.get(&path).await;
+    let again = client.call(Method::DELETE, &path).await;
+
+    // Then it is gone, and the App can be enabled again
+    assert_eq!(disabled.status, StatusCode::NO_CONTENT);
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+    assert_eq!(checked(&client.get(RULES).await, 200)["total_count"], 0);
+    checked(&client.post(RULES, &body).await, 201);
+}
+
+#[tokio::test]
+async fn the_rule_list_answers_every_rule_on_each_page() {
+    // Given an environment with two enabled rules
+    let apps = [gate(0, &[GATE_EVENT]), gate(1, &[GATE_EVENT])];
+    let server = start(apps.into_iter().flatten().collect()).await;
+    let client = GoGithub::new(&server).with_token(TOKEN);
+    environment(&client, STAGING, &Value::Null).await;
+    for offset in 0..2 {
+        let body = json!({"integration_id": GATE_APP_ID + offset});
+        checked(&client.post(RULES, &body).await, 201);
+    }
+
+    // When a page past the last is read
+    let page = client.get(&format!("{RULES}?per_page=1&page=3")).await;
+
+    // Then it still holds every rule, as live GitHub answers, with the links of that page
+    let rules = checked(&page, 200);
+    assert_eq!(rules["total_count"], 2);
+    assert_eq!(
+        rules["custom_deployment_protection_rules"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    assert!(page.header("link").contains("rel=\"prev\""));
+}
+
+#[tokio::test]
+async fn a_custom_protection_rule_needs_an_app_that_can_protect_the_repository() {
+    // Given seven installed Apps that subscribe to the event, one that does not, and one that is not installed
+    let mut entries: Vec<Value> = (0..7).flat_map(|n| gate(n, &[GATE_EVENT])).collect();
+    entries.extend(gate(7, &["deployment"]));
+    let [not_installed, _] = gate(8, &[GATE_EVENT]);
+    entries.push(not_installed);
+    let server = start(entries).await;
+    let client = GoGithub::new(&server).with_token(TOKEN);
+    environment(&client, STAGING, &Value::Null).await;
+    let enable = |id: i64| {
+        let client = client.clone();
+        async move { client.post(RULES, &json!({"integration_id": id})).await }
+    };
+
+    // When a rule names no App, an App that is not subscribed, one that is not installed or one that does not exist
+    let refused = [
+        client.post(RULES, &json!({})).await,
+        client.post(RULES, &json!({"integration_id": null})).await,
+        client
+            .post(RULES, &json!({"integration_id": "gate-0"}))
+            .await,
+        enable(GATE_APP_ID + 7).await,
+        enable(GATE_APP_ID + 8).await,
+        enable(999_999).await,
+    ];
+
+    // Then GitHub answers 422
+    for answer in &refused {
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // And an App is enabled once, and an environment holds at most six rules
+    for offset in 0..6 {
+        assert_eq!(
+            enable(GATE_APP_ID + offset).await.status,
+            StatusCode::CREATED
+        );
+    }
+    let twice = enable(GATE_APP_ID).await;
+    let seventh = enable(GATE_APP_ID + 6).await;
+    assert_eq!(twice.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(seventh.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(checked(&client.get(RULES).await, 200)["total_count"], 6);
+}
+
+#[tokio::test]
+async fn a_rule_goes_with_the_installation_of_its_app() {
+    // Given an environment with the rule of an installed App
+    let server = start(gate(0, &[GATE_EVENT]).into()).await;
+    let client = GoGithub::new(&server).with_token(TOKEN);
+    environment(&client, STAGING, &Value::Null).await;
+    let body = json!({"integration_id": GATE_APP_ID});
+    let created = checked(&client.post(RULES, &body).await, 201);
+    let path = format!("{RULES}/{}", created["id"]);
+
+    // When the App is suspended
+    let installation = format!("installation/{GATE_INSTALLATION_ID}");
+    let suspended = server
+        .admin(
+            Method::PATCH,
+            &installation,
+            Some(&json!({"suspended": true})),
+        )
+        .await;
+    assert_eq!(suspended.status, StatusCode::OK);
+
+    // Then the rule stays, and the App cannot be enabled elsewhere
+    assert_eq!(checked(&client.get(RULES).await, 200)["total_count"], 1);
+    let apps = checked(&client.get(&format!("{RULES}/apps")).await, 200);
+    assert_eq!(apps["total_count"], 0);
+
+    // When the App is uninstalled
+    let removed = server.admin(Method::DELETE, &installation, None).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+
+    // Then the rule is gone
+    assert_eq!(checked(&client.get(RULES).await, 200)["total_count"], 0);
+    assert_eq!(client.get(&path).await.status, StatusCode::NOT_FOUND);
+    let disabled = client.call(Method::DELETE, &path).await;
+    assert_eq!(disabled.status, StatusCode::NOT_FOUND);
 }

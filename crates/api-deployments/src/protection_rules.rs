@@ -1,0 +1,191 @@
+use std::sync::Arc;
+
+use http::StatusCode;
+use hubdouble_auth::installation_selects;
+use hubdouble_model::{ApiError, App, Environment, Installation, Repo, node_id};
+use hubdouble_render::Urls;
+use hubdouble_rest::{Ctx, Reply};
+use hubdouble_store::{Apps, Installations, Tx};
+use serde::{Deserialize, Serialize};
+
+use crate::branch_policies::{linked, window};
+use crate::deployments::{object_body, present};
+use crate::environments::found;
+use crate::rows::{CustomRule, CustomRules, PROTECTION_RULE};
+
+const EVENT: &str = "deployment_protection_rule";
+const MAX_RULES: usize = 6;
+
+#[derive(Serialize)]
+struct AppView<'a> {
+    id: i64,
+    node_id: &'a str,
+    slug: &'a str,
+    integration_url: String,
+}
+
+#[derive(Serialize)]
+struct RuleView<'a> {
+    id: i64,
+    node_id: String,
+    app: AppView<'a>,
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+struct Rules<'a> {
+    total_count: usize,
+    custom_deployment_protection_rules: Vec<RuleView<'a>>,
+}
+
+#[derive(Serialize)]
+struct Integrations<'a> {
+    total_count: usize,
+    available_custom_deployment_protection_rule_integrations: Vec<AppView<'a>>,
+}
+
+fn app_view<'a>(urls: &Urls, app: &'a App) -> AppView<'a> {
+    AppView {
+        id: app.id,
+        node_id: &app.node_id,
+        slug: &app.slug,
+        integration_url: format!("{}/apps/{}", urls.api, app.slug),
+    }
+}
+
+fn installed<'a>(
+    tx: &'a Tx,
+    repo: &'a Repo,
+) -> impl Iterator<Item = (&'a Arc<Installation>, &'a Arc<App>)> {
+    let apps = tx.table::<Apps>();
+    tx.table::<Installations>()
+        .iter()
+        .filter(|i| installation_selects(i, repo))
+        .filter_map(|i| Some((i, apps.get(i.app_id)?)))
+}
+
+fn available<'a>(tx: &'a Tx, repo: &'a Repo) -> Vec<&'a Arc<App>> {
+    let mut apps: Vec<&Arc<App>> = installed(tx, repo)
+        .filter(|(i, app)| i.suspended_at.is_none() && app.events.iter().any(|e| e == EVENT))
+        .map(|(_, app)| app)
+        .collect();
+    apps.sort_unstable_by_key(|a| a.id);
+    apps
+}
+
+fn enabled<'a>(
+    tx: &'a Tx,
+    repo: &'a Repo,
+    environment: &Environment,
+) -> Vec<(&'a Arc<CustomRule>, &'a Arc<App>)> {
+    let apps: Vec<&Arc<App>> = installed(tx, repo).map(|(_, app)| app).collect();
+    tx.table::<CustomRules>()
+        .children(environment.id)
+        .filter_map(|rule| {
+            let app = apps.iter().find(|a| a.id == rule.app_id)?;
+            Some((rule, *app))
+        })
+        .collect()
+}
+
+fn rule_view<'a>(urls: &Urls, rule: &CustomRule, app: &'a App) -> RuleView<'a> {
+    RuleView {
+        id: rule.id,
+        node_id: node_id::entity(PROTECTION_RULE, rule.id),
+        app: app_view(urls, app),
+        enabled: true,
+    }
+}
+
+pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let environment = found(ctx)?;
+    let rules = enabled(ctx.tx(), ctx.repo()?, &environment);
+    let reply = Reply::json(&Rules {
+        total_count: rules.len(),
+        custom_deployment_protection_rules: rules
+            .iter()
+            .map(|(rule, app)| rule_view(ctx.urls(), rule, app))
+            .collect(),
+    })?;
+    linked(ctx, rules.len(), reply)
+}
+
+pub(crate) fn integrations(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    found(ctx)?;
+    let apps = available(ctx.tx(), ctx.repo()?);
+    let shown = window(ctx, apps.len())?;
+    let reply = Reply::json(&Integrations {
+        total_count: apps.len(),
+        available_custom_deployment_protection_rule_integrations: apps[shown]
+            .iter()
+            .map(|app| app_view(ctx.urls(), app))
+            .collect(),
+    })?;
+    linked(ctx, apps.len(), reply)
+}
+
+fn rule(ctx: &Ctx<'_>, environment: &Environment) -> Result<(CustomRule, Arc<App>), ApiError> {
+    let id = ctx.param_i64("protection_rule_id")?;
+    enabled(ctx.tx(), ctx.repo()?, environment)
+        .into_iter()
+        .find(|(rule, _)| rule.id == id)
+        .map(|(rule, app)| (**rule, app.clone()))
+        .ok_or_else(ApiError::not_found)
+}
+
+pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let environment = found(ctx)?;
+    let (rule, app) = rule(ctx, &environment)?;
+    Reply::json(&rule_view(ctx.urls(), &rule, &app))
+}
+
+#[derive(Deserialize)]
+struct Body {
+    #[serde(default, deserialize_with = "present")]
+    integration_id: Option<i64>,
+}
+
+pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let environment = found(ctx)?;
+    object_body(ctx)?;
+    let body: Body = ctx.body()?;
+    let integration = body.integration_id.ok_or_else(|| {
+        ApiError::unprocessable("Invalid request.\n\n\"integration_id\" wasn't supplied.")
+    })?;
+    let repo = ctx.repo()?.clone();
+    let app = available(ctx.tx(), &repo)
+        .into_iter()
+        .find(|a| a.id == integration)
+        .cloned()
+        .ok_or_else(|| ApiError::unprocessable("Validation Failed"))?;
+    let kept: Vec<i64> = enabled(ctx.tx(), &repo, &environment)
+        .iter()
+        .map(|(rule, _)| rule.id)
+        .collect();
+    let tx = ctx.tx_mut()?;
+    tx.table_mut::<CustomRules>()
+        .remove_where(|r| r.environment_id == environment.id && !kept.contains(&r.id));
+    let held = tx.table::<CustomRules>();
+    if kept.len() >= MAX_RULES
+        || held
+            .children(environment.id)
+            .any(|r| r.app_id == integration)
+    {
+        return Err(ApiError::unprocessable("Validation Failed"));
+    }
+    let id = tx.next_id();
+    let created = tx.table_mut::<CustomRules>().insert(CustomRule {
+        id,
+        repo_id: repo.id,
+        environment_id: environment.id,
+        app_id: app.id,
+    })?;
+    Ok(Reply::json(&rule_view(ctx.urls(), &created, &app))?.status(StatusCode::CREATED))
+}
+
+pub(crate) fn disable(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let environment = found(ctx)?;
+    let (rule, _) = rule(ctx, &environment)?;
+    ctx.tx_mut()?.table_mut::<CustomRules>().remove(rule.id);
+    Ok(Reply::empty())
+}
