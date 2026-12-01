@@ -238,6 +238,108 @@ fn bench(c: &mut Criterion) {
         "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_pulls_with_codeowners_after_a_merge_of_65_root_commits",
         64,
     );
+    codeowners_change_push(c);
+}
+
+fn codeowners_change_push(c: &mut Criterion) {
+    let (store, git, _) = world();
+    seed_git(&store, &git);
+    let sig = Signature::seed();
+    let owners: String = (1..=1000).fold("* @owner\n".to_owned(), |text, n| {
+        text + &format!("**/area-{n}/ @owner\n")
+    });
+    let owners_file = |n: u64| FileChange::Write {
+        path: ".github/CODEOWNERS".into(),
+        mode: EntryMode::File,
+        data: format!("{owners}# {n}\n").into_bytes().into(),
+    };
+    let mut tip = store
+        .update_quiet(|tx| {
+            let main = git.resolve_ref(tx, 2, "refs/heads/main")?;
+            let owned = git.commit(
+                tx,
+                2,
+                1,
+                "main",
+                Some(main),
+                &[owners_file(0)],
+                "owners",
+                &sig,
+                &sig,
+                false,
+            )?;
+            git.update_ref(tx, 2, 1, "refs/heads/owners", None, Some(owned), false)?;
+            let files: Vec<FileChange> = (1..=50)
+                .map(|n| FileChange::Write {
+                    path: format!("src/area-{}/file.txt", n * 20),
+                    mode: EntryMode::File,
+                    data: b"change\n".to_vec().into(),
+                })
+                .collect();
+            let feature = git.resolve_ref(tx, 2, "refs/heads/feature")?;
+            let head = git.commit(
+                tx,
+                2,
+                1,
+                "feature",
+                Some(feature),
+                &files,
+                "wide",
+                &sig,
+                &sig,
+                false,
+            )?;
+            for number in 1..=10 {
+                open_pull(tx, number, (owned, head));
+            }
+            Ok(owned)
+        })
+        .unwrap_or_else(|e| panic!("seed the code owners: {e:?}"));
+    let mut n = 0;
+    c.bench_function(
+        "push_a_codeowners_change_to_the_base_of_10_pulls_of_50_files_with_1000_rules_that_start_with_a_wildcard",
+        |b| {
+            b.iter_custom(|iters| {
+                let mut spent = Duration::ZERO;
+                for _ in 0..iters {
+                    n += 1;
+                    let next = store
+                        .update_quiet(|tx| {
+                            Ok(git.commit(
+                                tx,
+                                2,
+                                1,
+                                "owners",
+                                Some(tip),
+                                &[owners_file(n)],
+                                "owners",
+                                &sig,
+                                &sig,
+                                false,
+                            )?)
+                        })
+                        .unwrap_or_else(|e| panic!("write the owners: {e:?}"));
+                    let started = Instant::now();
+                    store
+                        .update_quiet(|tx| {
+                            Ok(git.update_ref(
+                                tx,
+                                2,
+                                1,
+                                "refs/heads/main",
+                                Some(tip),
+                                Some(next),
+                                false,
+                            )?)
+                        })
+                        .unwrap_or_else(|e| panic!("push the owners: {e:?}"));
+                    spent += started.elapsed();
+                    tip = next;
+                }
+                spent
+            });
+        },
+    );
 }
 
 fn open_pull(tx: &mut hubdouble_store::TxMut<'_>, number: i64, (base, head): (ObjectId, ObjectId)) {

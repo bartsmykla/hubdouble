@@ -153,11 +153,15 @@ struct Rule {
 
 const ROOT: u8 = 0;
 const NAME: u8 = 1;
+const ENDS: u8 = 2;
+const HOLDS: u8 = 3;
 
 struct Rules {
     text: String,
     all: Vec<Rule>,
     first: HashMap<u64, usize, FixedState>,
+    ends: Vec<usize>,
+    holds: Vec<usize>,
     any: Vec<usize>,
 }
 
@@ -167,11 +171,19 @@ impl Rules {
         let mut all = Vec::with_capacity(lines);
         let mut first: HashMap<u64, usize, FixedState> =
             HashMap::with_capacity_and_hasher(lines, FixedState::default());
-        let mut any = Vec::new();
+        let (mut ends, mut holds, mut any) = (Vec::new(), Vec::new(), Vec::new());
         for (i, (number, raw, pattern, reach)) in codeowners::spans(&text).enumerate() {
             let key = match reach {
                 Reach::Root(prefix) => Some(key_of(ROOT, prefix)),
                 Reach::Name(name) => Some(key_of(NAME, name)),
+                Reach::Ends(tail) => {
+                    ends.push(tail.len());
+                    Some(key_of(ENDS, tail))
+                }
+                Reach::Holds(run) => {
+                    holds.push(run.len());
+                    Some(key_of(HOLDS, run))
+                }
                 Reach::Any => None,
             };
             let next = if let Some(key) = key {
@@ -187,10 +199,16 @@ impl Rules {
                 next,
             });
         }
+        for lengths in [&mut ends, &mut holds] {
+            lengths.sort_unstable();
+            lengths.dedup();
+        }
         Self {
             text,
             all,
             first,
+            ends,
+            holds,
             any,
         }
     }
@@ -209,7 +227,19 @@ impl Rules {
                 &mut found,
             );
             self.chain(key_of(NAME, segment), &mut found);
+            for &len in self.ends.iter().take_while(|&&len| len <= end) {
+                if let Some(tail) = path.get(end - len..end) {
+                    self.chain(key_of(ENDS, tail), &mut found);
+                }
+            }
             end += 1;
+        }
+        for &len in self.holds.iter().take_while(|&&len| len <= path.len()) {
+            for from in 0..=path.len() - len {
+                if let Some(run) = path.get(from..from + len) {
+                    self.chain(key_of(HOLDS, run), &mut found);
+                }
+            }
         }
         found.sort_unstable();
         found.dedup();
@@ -455,5 +485,66 @@ fn open_state(
         "clean"
     } else {
         "unstable"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rule_index_finds_every_rule_whose_pattern_covers_a_path() {
+        // Given rules of each reach, also with wildcards first, a `**/` that can match no
+        // directory and a name of more than one byte
+        let patterns = [
+            "*",
+            "*.js",
+            "**/docs/*",
+            "*test*",
+            "/a?c/",
+            "**/logs",
+            "src/apps/",
+            "apps",
+            "*.é",
+            "**/é/x",
+            "x?/",
+            "?*",
+            "a*b",
+            "**/area-1/",
+            "/",
+        ];
+        let text = patterns
+            .iter()
+            .fold(String::new(), |text, p| text + p + " @o\n");
+        let rules = Rules::of(text);
+        let paths = [
+            "src/apps/main.js",
+            "docs/a.md",
+            "x/docs/b/c.md",
+            "unit_test/x",
+            "abc/d",
+            "deep/logs",
+            "logs/x",
+            "é/x",
+            "a/é/x",
+            "file.é",
+            "x1/z",
+            "a/x/b",
+            "q",
+            "test",
+            "area-1/f",
+            "src/area-1/f.txt",
+            "src/area-10/f.txt",
+        ];
+        for path in paths {
+            // When the index finds the rules of a path
+            let found = rules.covering(path);
+
+            // Then they are the rules whose pattern covers it
+            let covered: Vec<usize> = (0..patterns.len())
+                .filter(|&i| codeowners::covers(patterns[i], path))
+                .collect();
+            assert_eq!(found, covered, "{path}");
+        }
     }
 }

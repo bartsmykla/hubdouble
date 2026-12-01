@@ -171,11 +171,15 @@ pub fn covers(pattern: &str, path: &str) -> bool {
 
 /// The paths that a pattern can cover, for an index of rules: [`covers`] is true only when
 /// the path starts with the segments of [`Reach::Root`], the literal segments that lead the
-/// pattern, or for [`Reach::Name`] when one of its segments is the name.
+/// pattern, for [`Reach::Name`] when one of its segments is the name, for [`Reach::Ends`]
+/// when the path up to the end of one of its segments ends with the text, and for
+/// [`Reach::Holds`] when the path holds the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reach<'p> {
     Root(&'p str),
     Name(&'p str),
+    Ends(&'p str),
+    Holds(&'p str),
     Any,
 }
 
@@ -189,7 +193,7 @@ pub fn reach(pattern: &str) -> Reach<'_> {
         if p.as_bytes()[at] != b'/' || at == start {
             return start
                 .checked_sub(1)
-                .map_or(Reach::Any, |end| Reach::Root(&p[..end]));
+                .map_or_else(|| literal_reach(p), |end| Reach::Root(&p[..end]));
         }
         start = at + 1;
     }
@@ -200,6 +204,22 @@ pub fn reach(pattern: &str) -> Reach<'_> {
     } else {
         Reach::Name(p)
     }
+}
+
+fn literal_reach(p: &str) -> Reach<'_> {
+    let tail = unrooted(p.rsplit(['*', '?']).next().unwrap_or_default());
+    if !tail.is_empty() {
+        return Reach::Ends(tail);
+    }
+    p.split(['*', '?'])
+        .map(unrooted)
+        .max_by_key(|run| run.len())
+        .filter(|run| !run.is_empty())
+        .map_or(Reach::Any, Reach::Holds)
+}
+
+fn unrooted(run: &str) -> &str {
+    run.strip_prefix('/').unwrap_or(run)
 }
 
 /// The owners of `path`: those of the last rule whose pattern covers it. `None` when no rule
@@ -480,6 +500,14 @@ mod tests {
             "logs",
             "docs/*/",
             "a*/",
+            "**/docs/*",
+            "*test*",
+            "a*b",
+            "x?/",
+            "*.d/",
+            "***/y",
+            "?",
+            "**/*",
         ];
         let paths = [
             "docs/sub/a.md",
@@ -498,18 +526,32 @@ mod tests {
             "x.js",
             "apps.js",
             "src/apps",
+            "unit_test_data/x",
+            "a/x/b",
+            "ab",
+            "x1/z",
+            "lib.d/f",
+            "z/y",
+            "y",
+            "q",
         ];
         // When each pattern meets each path
         for pattern in patterns {
             let reach = reach(pattern);
             for path in paths {
                 let segments: Vec<&str> = path.split('/').collect();
+                let mut ends = path
+                    .match_indices('/')
+                    .map(|(at, _)| at)
+                    .chain([path.len()]);
                 let admitted = match reach {
                     Reach::Root(prefix) => {
                         let literal: Vec<&str> = prefix.split('/').collect();
                         segments.starts_with(&literal)
                     }
                     Reach::Name(name) => segments.contains(&name),
+                    Reach::Ends(tail) => ends.any(|end| path[..end].ends_with(tail)),
+                    Reach::Holds(run) => path.contains(run),
                     Reach::Any => true,
                 };
                 // Then a covered path is in the reach of the pattern
@@ -519,6 +561,7 @@ mod tests {
                 );
             }
         }
+        assert!(covers("**/docs/*", "docs/a.md") && covers("**/logs", "logs"));
         let text = patterns
             .iter()
             .chain(&["//a/b//", "a//b", "/a", "a/b", "/", "\ta", "x?/"])
@@ -531,8 +574,13 @@ mod tests {
         assert_eq!(reach("/src/a*/b"), Reach::Root("src"));
         assert_eq!(reach("/src//docs/*"), Reach::Root("src"));
         assert_eq!(reach("apps/"), Reach::Name("apps"));
-        assert_eq!(reach("*.js"), Reach::Any);
-        assert_eq!(reach("/a?c/"), Reach::Any);
+        assert_eq!(reach("*.js"), Reach::Ends(".js"));
+        assert_eq!(reach("/a?c/"), Reach::Ends("c"));
+        assert_eq!(reach("**/logs"), Reach::Ends("logs"));
+        assert_eq!(reach("**/docs/*"), Reach::Holds("docs/"));
+        assert_eq!(reach("*test*"), Reach::Holds("test"));
+        assert_eq!(reach("*"), Reach::Any);
+        assert_eq!(reach("**/*"), Reach::Any);
     }
 
     #[test]
