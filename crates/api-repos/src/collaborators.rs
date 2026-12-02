@@ -132,6 +132,7 @@ pub(crate) fn grant(
 
 #[derive(Deserialize)]
 struct Add {
+    #[serde(default, deserialize_with = "crate::deploy_keys::present")]
     permission: Option<String>,
 }
 
@@ -157,7 +158,8 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         }
         return Ok(Reply::empty());
     }
-    if org_owned && org_member(ctx.tx(), &repo, user.id) {
+    let has_access = hubdouble_auth::repo_role(ctx.tx(), user.id, &repo).is_some();
+    if has_access || org_owned && org_member(ctx.tx(), &repo, user.id) {
         let mut updated = (*repo).clone();
         updated.collaborators.push(Collaborator {
             user_id: user.id,

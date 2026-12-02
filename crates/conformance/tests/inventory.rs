@@ -20,7 +20,8 @@ const APP_ONLY_422: &str =
     "the pinned description lists 422, the docs name no cause, and only an App can call it";
 
 const HOOK_DELIVERY_422: &str = "the pinned description lists 422 for a delivery read or redelivery, and the docs name no cause";
-const COLLABORATOR_REMOVAL_422: &str = "the pinned description lists 422 for removing a collaborator, the docs name no cause, and a removal is a write that live GitHub may not take from this suite";
+const COLLABORATOR_REMOVAL_422: &str =
+    "the pinned description lists 422 for removing a collaborator, and the docs name no cause";
 
 const GPG_KEY_DELETE_422: &str =
     "the pinned description lists 422 for the deletion of a GPG key, and the docs name no cause";

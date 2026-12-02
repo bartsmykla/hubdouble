@@ -1682,16 +1682,70 @@ async fn a_body_that_is_not_an_object_is_refused_without_a_change() {
     let created = alice
         .post(&format!("{PUBLIC}/keys"), &json!([KEY_ONE, "CI", false]))
         .await;
+    let null_permission = put(
+        &alice,
+        &format!("{PUBLIC}/collaborators/{DAVE}"),
+        &json!({"permission": null}),
+    )
+    .await;
+    let null_permissions = alice
+        .call_json(
+            Method::PATCH,
+            &format!("{PUBLIC}/invitations/{}", invitation["id"]),
+            &json!({"permissions": null}),
+        )
+        .await;
+    let null_title = alice
+        .post(
+            &format!("{PUBLIC}/keys"),
+            &json!({"key": KEY_ONE, "title": null}),
+        )
+        .await;
 
-    // Then each is refused, bob has no role, the invitation keeps its role, and no key is added
-    for answer in [&added, &updated, &created] {
+    // Then each is refused, as are a null permission, permissions and title, which the
+    // schemas give only as strings; bob has no role, the invitation keeps its role, dave gets
+    // no invitation, and no key is added
+    for answer in [
+        &added,
+        &updated,
+        &created,
+        &null_permission,
+        &null_permissions,
+        &null_title,
+    ] {
         checked(answer, 422);
     }
     assert_eq!(role(&server, fixture::BOB).await, "");
     let listed = checked(&alice.get(&format!("{PUBLIC}/invitations")).await, 200);
+    assert_eq!(ids(&listed), ids(&json!([invitation])));
     assert_eq!(listed[0]["permissions"], "write");
     let keys = checked(&alice.get(&format!("{PUBLIC}/keys")).await, 200);
     assert_eq!(ids(&keys), Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn a_member_of_a_team_with_access_to_a_fork_is_added_without_an_invitation() {
+    // Given alice's private fork of acme/private, and an acme team that holds carol and has
+    // write access to the fork
+    let server = start(vec![
+        json!({"kind": "org_membership", "org": fixture::ORG, "login": fixture::CAROL}),
+        json!({"kind": "repository", "owner": fixture::ALICE, "name": "fork",
+               "visibility": "private", "fork_of": "acme/private"}),
+        json!({"kind": "team", "org": fixture::ORG, "name": "Fork Writers",
+               "members": [{"login": fixture::CAROL}],
+               "repositories": [{"repository": "alice/fork", "permission": "write"}]}),
+    ])
+    .await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+
+    // When alice adds carol to the fork
+    let added = put(&alice, "repos/alice/fork/collaborators/carol", &json!({})).await;
+    let invitations = checked(&alice.get("repos/alice/fork/invitations").await, 200);
+
+    // Then carol, whose team is already a collaborator, is added at once with 204, as the
+    // description lists for an existing team member, and has no invitation
+    checked(&added, 204);
+    assert_eq!(ids(&invitations), Vec::<i64>::new());
 }
 
 #[tokio::test]

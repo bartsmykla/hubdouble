@@ -436,18 +436,24 @@ impl Permissions {
 
 #[derive(Deserialize)]
 struct Update {
-    permissions: Option<Permissions>,
+    #[serde(default, deserialize_with = "crate::deploy_keys::present")]
+    permissions: Option<String>,
 }
 
 fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let held = in_repo(ctx)?;
     object_body(ctx)?;
     let body: Update = ctx.body()?;
-    let org_owned = crate::owner(ctx.tx(), ctx.repo()?)?.kind == AccountKind::Organization;
     let asked = body
         .permissions
-        .map(Permissions::role)
-        .filter(|_| org_owned);
+        .map(|name| {
+            serde_json::from_value::<Permissions>(Value::String(name))
+                .map(Permissions::role)
+                .map_err(|e| ApiError::unprocessable(format!("Invalid request.\n\n{e}")))
+        })
+        .transpose()?;
+    let org_owned = crate::owner(ctx.tx(), ctx.repo()?)?.kind == AccountKind::Organization;
+    let asked = asked.filter(|_| org_owned);
     let changed = match asked {
         Some(role) if role != held.role => {
             let changed = Invitation {

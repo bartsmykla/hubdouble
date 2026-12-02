@@ -370,12 +370,13 @@ fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 #[derive(Deserialize)]
 struct Create {
     key: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     title: Option<String>,
     #[serde(default, deserialize_with = "present")]
     read_only: Option<bool>,
 }
 
-fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+pub(crate) fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
