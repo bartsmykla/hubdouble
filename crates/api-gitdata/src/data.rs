@@ -371,10 +371,10 @@ impl NewPerson {
         let (name, email) = (self.name.trim_matches(crud), self.email.trim_matches(crud));
         if [&self.name, &self.email]
             .iter()
-            .any(|s| s.contains(['<', '>']))
+            .any(|s| s.contains(['<', '>', '\0']))
             || [name, email]
                 .iter()
-                .any(|s| s.is_empty() || s.contains(['\n', '\0']))
+                .any(|s| s.is_empty() || s.contains('\n'))
         {
             return Err(unprocessable(
                 resource,
