@@ -95,16 +95,40 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("issues/get-comment", READ, comments::get);
     rest.handle("issues/update-comment", WRITE, comments::update);
     rest.handle("issues/delete-comment", WRITE, comments::delete);
+    register_reactions(rest);
+
+    graphql::register(r.gql);
+}
+
+fn register_reactions(rest: &mut hubdouble_rest::Registry) {
     rest.handle(
         "reactions/list-for-issue-comment",
         ISSUES_READ,
-        reactions::list,
+        reactions::list_for_comment,
     );
     rest.handle(
         "reactions/create-for-issue-comment",
         ISSUES_WRITE,
-        reactions::create,
+        reactions::create_for_comment,
     );
-
-    graphql::register(r.gql);
+    rest.handle(
+        "reactions/delete-for-issue-comment",
+        ISSUES_WRITE,
+        reactions::delete_for_comment,
+    );
+    rest.handle(
+        "reactions/list-for-issue",
+        ISSUES_READ,
+        reactions::list_for_issue,
+    );
+    rest.handle(
+        "reactions/create-for-issue",
+        ISSUES_WRITE,
+        reactions::create_for_issue,
+    );
+    rest.handle(
+        "reactions/delete-for-issue",
+        ISSUES_WRITE,
+        reactions::delete_for_issue,
+    );
 }
