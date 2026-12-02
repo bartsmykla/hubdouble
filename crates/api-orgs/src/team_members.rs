@@ -158,38 +158,42 @@ pub fn invitations(ctx: &Ctx<'_>, org: &Account, t: &Team) -> Result<Reply, ApiE
     let invitations = tx.table::<TeamInvitations>();
     let sent = tx.table::<OrgInvitations>();
     let teams = tx.table::<Teams>();
-    let first = |user_id: i64| -> Option<Sent> {
-        if let Some(sent) = sent.get(org.id, user_id) {
-            return Some(*sent);
+    let mut held: BTreeMap<i64, (usize, Sent)> = BTreeMap::new();
+    for (team, user_id, invitation) in invitations.all() {
+        if teams.get(team).is_none_or(|t| t.org_id != org.id) {
+            continue;
         }
-        invitations
-            .of_user(user_id)
-            .filter(|(team, _)| teams.get(*team).is_some_and(|t| t.org_id == org.id))
-            .map(|(_, invitation)| Sent {
-                inviter: invitation.inviter,
-                created_at: invitation.created_at,
-            })
-            .min_by_key(|sent| sent.created_at)
-    };
-    let mut items: Vec<(&Arc<Membership>, &Arc<Account>, Sent)> = invitations
+        let first = Sent {
+            inviter: invitation.inviter,
+            created_at: invitation.created_at,
+        };
+        let entry = held.entry(user_id).or_insert((0, first));
+        entry.0 += 1;
+        if first.created_at < entry.1.created_at {
+            entry.1 = first;
+        }
+    }
+    let mut items: Vec<(&Arc<Membership>, &Arc<Account>, Sent, usize)> = invitations
         .of_team(t.id)
         .filter_map(|(user_id, _)| {
             let membership = memberships
                 .of(org.id, user_id)
                 .filter(|m| m.state == MembershipState::Pending)?;
-            Some((membership, accounts.get(user_id)?, first(user_id)?))
+            let (count, first) = *held.get(&user_id)?;
+            let sent = sent.get(org.id, user_id).copied().unwrap_or(first);
+            Some((membership, accounts.get(user_id)?, sent, count))
         })
         .collect();
-    items.sort_by_key(|(membership, _, _)| membership.id);
-    ctx.page(&items, |(membership, account, sent)| {
+    items.sort_by_key(|(membership, _, _, _)| membership.id);
+    ctx.page(&items, |(membership, account, sent, count)| {
         events::invitation_body(
             tx,
             ctx.urls(),
             org,
             membership,
             account,
-            sent.inviter,
-            sent.created_at,
+            (sent.inviter, sent.created_at),
+            *count,
         )
     })
 }

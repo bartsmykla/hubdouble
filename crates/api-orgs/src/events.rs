@@ -68,7 +68,21 @@ pub fn invitation(
     now: Timestamp,
 ) {
     let urls = Urls::new(tx.config(), "");
-    let invitation = invitation_body(tx, &urls, source.org, membership, user, source.sender, now);
+    let teams = tx.table::<Teams>();
+    let team_count = tx
+        .table::<TeamInvitations>()
+        .of_user(user.id)
+        .filter(|(team, _)| teams.get(*team).is_some_and(|t| t.org_id == source.org.id))
+        .count();
+    let invitation = invitation_body(
+        tx,
+        &urls,
+        source.org,
+        membership,
+        user,
+        (source.sender, now),
+        team_count,
+    );
     source.send(
         tx,
         "organization",
@@ -81,29 +95,25 @@ pub fn invitation(
     );
 }
 
-/// GitHub's `organization-invitation` of a pending organization membership, with the teams
-/// that the invitation holds.
+/// GitHub's `organization-invitation` of a pending organization membership, sent by the
+/// inviter at the time of `sent`, with the number of the organization's teams that the
+/// invitation holds.
 pub fn invitation_body(
     tx: &Tx,
     urls: &Urls,
     org: &Account,
     membership: &Membership,
     user: &Account,
-    inviter: i64,
-    created_at: Timestamp,
+    sent: (i64, Timestamp),
+    team_count: usize,
 ) -> Value {
+    let (inviter, created_at) = sent;
     let inviter = tx.table::<Accounts>().author(inviter);
     let id = membership.id;
     let role = match membership.role {
         hubdouble_model::OrgRole::Admin => "admin",
         hubdouble_model::OrgRole::Member => "direct_member",
     };
-    let teams = tx.table::<Teams>();
-    let team_count = tx
-        .table::<TeamInvitations>()
-        .of_user(user.id)
-        .filter(|(team, _)| teams.get(*team).is_some_and(|t| t.org_id == org.id))
-        .count();
     json!({
         "id": id, "node_id": node_id::entity("OI", id), "login": user.login,
         "email": user.email, "role": role, "created_at": created_at,

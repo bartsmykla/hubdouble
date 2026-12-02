@@ -99,6 +99,13 @@ impl TeamInvitations {
             .filter(move |((_, user), _)| *user == user_id)
             .map(|((team, _), invitation)| (*team, invitation))
     }
+
+    /// Every pending team membership as its team ID, user ID and invitation.
+    pub fn all(&self) -> impl Iterator<Item = (i64, i64, &Invitation)> {
+        self.0
+            .iter()
+            .map(|((team, user), invitation)| (*team, *user, invitation))
+    }
 }
 
 pub fn invite(tx: &mut TxMut<'_>, team_id: i64, user_id: i64, invitation: Invitation) {
