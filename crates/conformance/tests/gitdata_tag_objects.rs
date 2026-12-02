@@ -216,6 +216,42 @@ async fn a_tagger_name_and_email_lose_the_outer_characters_git_drops() {
 }
 
 #[tokio::test]
+async fn a_signature_at_the_end_of_the_message_is_the_tag_signature() {
+    // Given a blob that git hashes as hello.txt, and a message that ends in an armored signature
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    hello_tree(&client).await;
+    let signature = "-----BEGIN PGP SIGNATURE-----\nx\n-----END PGP SIGNATURE-----\n";
+    let message = format!("v1\n{signature}");
+
+    // When a tag object is created with that message, as `git tag -s` writes one
+    let signed = client
+        .post(
+            TAGS,
+            &json!({
+                "tag": "signed",
+                "message": message,
+                "object": HELLO_BLOB,
+                "type": "blob",
+                "tagger": {"name": "Monalisa Octocat", "email": "octocat@github.com", "date": "2011-06-17T14:53:35-07:00"}
+            }),
+        )
+        .await;
+
+    // Then the bytes are git's, the message reads back whole, and the signature is not unsigned
+    let signed = created(&signed);
+    assert_eq!(signed["sha"], "7bfe4ee1f10cf6b172273f7f9ff66c46c3d3d9e4");
+    assert_eq!(signed["message"], message.as_str());
+    assert_eq!(signed["verification"]["verified"], false);
+    assert_ne!(signed["verification"]["reason"], "unsigned");
+    assert_eq!(signed["verification"]["signature"], signature);
+    let read = client
+        .get(&format!("{TAGS}/7bfe4ee1f10cf6b172273f7f9ff66c46c3d3d9e4"))
+        .await;
+    assert_eq!(read.json(), signed);
+}
+
+#[tokio::test]
 async fn a_tag_without_a_tagger_names_the_caller_at_the_current_time() {
     // Given the commit at the tip of main
     let s = server().await;

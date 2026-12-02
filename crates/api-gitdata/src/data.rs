@@ -524,7 +524,11 @@ fn render_tag(ctx: &Ctx<'_>, id: ObjectId, t: &Tag) -> Result<GitTag, ApiError> 
         tag: t.name.clone(),
         sha: id,
         url: links.object(ObjectKind::Tag, id),
-        message: t.message.clone(),
+        message: match &t.gpg_signature {
+            Some(s) if t.message.is_empty() => s.clone(),
+            Some(s) => format!("{}\n{s}", t.message),
+            None => t.message.clone(),
+        },
         tagger: (&tagger).into(),
         object: RefObject {
             kind: kind_name(t.target_kind),
@@ -542,6 +546,25 @@ fn render_tag(ctx: &Ctx<'_>, id: ObjectId, t: &Tag) -> Result<GitTag, ApiError> 
             },
         },
     })
+}
+
+const SIGNATURE_STARTS: [&str; 4] = [
+    "-----BEGIN PGP SIGNATURE-----",
+    "-----BEGIN PGP MESSAGE-----",
+    "-----BEGIN SSH SIGNATURE-----",
+    "-----BEGIN SIGNED MESSAGE-----",
+];
+
+fn split_signature(mut message: String) -> (String, Option<String>) {
+    let start = std::iter::once(0)
+        .chain(message.match_indices('\n').map(|(i, _)| i + 1))
+        .rfind(|&i| SIGNATURE_STARTS.iter().any(|s| message[i..].starts_with(s)));
+    let Some(start) = start else {
+        return (message, None);
+    };
+    let signature = message.split_off(start);
+    message.pop();
+    (message, Some(signature))
 }
 
 #[derive(Deserialize)]
@@ -593,13 +616,14 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         Some(p) => p.signature(now, "Tag", "tagger")?,
         None => signature_of(sender(ctx.actor())?, now),
     };
+    let (message, gpg_signature) = split_signature(message);
     let tag = Tag {
         target,
         target_kind,
         name,
         tagger: Some(tagger),
         message,
-        gpg_signature: None,
+        gpg_signature,
     };
     let id = ctx
         .git()
