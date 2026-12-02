@@ -1679,12 +1679,12 @@ impl<'m> Stepper<'m, '_> {
         self.outside = self.outside.saturating_sub(list_bytes(list));
     }
 
-    fn shrink_lent<T>(&mut self, list: &mut Vec<T>) -> Option<()> {
-        self.room_after(shrink_bytes(list))?;
-        self.release(list);
-        list.shrink_to_fit();
-        self.lend(list);
-        Some(())
+    fn shrink_lent<T>(&mut self, list: &mut Vec<T>) {
+        if self.room_after(shrink_bytes(list)).is_some() {
+            self.release(list);
+            list.shrink_to_fit();
+            self.lend(list);
+        }
     }
 }
 
@@ -2669,7 +2669,7 @@ impl Matcher {
                     chains.push((scope, inner));
                     inner = narrow(chains.len() - 1);
                 }
-                at.shrink_lent(&mut frame)?;
+                at.shrink_lent(&mut frame);
                 if let Some(at) = frames.get_mut(c as usize) {
                     *at = frame;
                 }
@@ -5635,32 +5635,27 @@ mod tests {
     }
 
     #[test]
-    fn a_full_lent_list_shrinks_in_no_room_and_one_with_spare_slots_needs_room_for_its_items() {
-        // Given a walk with no room left that lent a list of 4 items in 4 slots and one of 4
-        // items in 8 slots
+    fn a_lent_list_shrinks_only_in_room_for_its_items_and_keeps_its_slots_otherwise() {
+        // Given a walk with no room left that lent a list of 4 items in 8 slots
         let mut at = Stepper::new((Groups::new(&[]), Built::after(2)), 0);
-        let (mut full, mut spare) = (Vec::<u32>::with_capacity(4), Vec::<u32>::with_capacity(8));
-        full.extend(0..4);
-        spare.extend(0..4);
-        at.lend(&full);
-        at.lend(&spare);
+        let mut list = Vec::<u32>::with_capacity(8);
+        list.extend(0..4);
+        at.lend(&list);
         at.budget = at.held();
-
-        // When the walk shrinks each list
-        let shrunk = (at.shrink_lent(&mut full), at.shrink_lent(&mut spare));
-
-        // Then the full list keeps its slots, and the other does not fit
-        assert_eq!(shrunk, (Some(()), None));
-        assert_eq!((full.capacity(), spare.capacity()), (4, 8));
-
-        // When the walk has room for the 4 items of the list with spare slots
-        at.budget = at.held() + 16;
         let held = at.held();
-        let shrunk = at.shrink_lent(&mut spare);
 
-        // Then that list shrinks to its items, and the walk holds its 4 spare slots less
-        assert!(shrunk.is_some());
-        assert_eq!((spare.capacity(), at.held()), (4, held - 16));
+        // When the walk shrinks the list
+        at.shrink_lent(&mut list);
+
+        // Then the list keeps its 8 slots and the walk holds the same bytes
+        assert_eq!((list.capacity(), at.held()), (8, held));
+
+        // When the walk has room for the 4 items of the list and shrinks it
+        at.budget = held + 16;
+        at.shrink_lent(&mut list);
+
+        // Then the list shrinks to its items, and the walk holds its 4 spare slots less
+        assert_eq!((list.capacity(), at.held()), (4, held - 16));
     }
 
     #[test]
