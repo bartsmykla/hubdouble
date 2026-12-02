@@ -1679,10 +1679,32 @@ fn buckets(capacity: usize) -> usize {
     }
 }
 
+const CONTROL_GROUP: usize = if cfg!(all(
+    any(
+        all(
+            target_feature = "sse2",
+            any(target_arch = "x86", target_arch = "x86_64")
+        ),
+        all(target_feature = "lsx", target_arch = "loongarch64"),
+    ),
+    not(miri),
+)) {
+    16
+} else if cfg!(any(
+    target_pointer_width = "64",
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    target_arch = "wasm32",
+)) {
+    8
+} else {
+    4
+};
+
 fn slot_bytes(capacity: usize, entry: usize) -> usize {
     match buckets(capacity) {
         0 => 0,
-        buckets => buckets * (entry + 1) + 16,
+        buckets => buckets * (entry + 1) + CONTROL_GROUP,
     }
 }
 
@@ -3357,7 +3379,7 @@ fn list_growth<T>(list: &Vec<T>, more: usize) -> usize {
 fn table_most(items: usize, entry: usize) -> usize {
     let before = match buckets(items) {
         0..=4 => 0,
-        last => last / 2 * (entry + 1) + 16,
+        last => last / 2 * (entry + 1) + CONTROL_GROUP,
     };
     slot_bytes(items, entry) + before
 }
