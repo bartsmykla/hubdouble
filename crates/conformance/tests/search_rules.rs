@@ -891,6 +891,11 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
         "q=bilby+repo:acme/public+sort:reactions-rocket-desc+-sort:reactions-eyes-desc",
         "q=bilby+repo:acme/public+sort:reactions-rocket-desc&sort=reactions-eyes&order=desc",
         "q=bilby+repo:acme/public+sort:reactions-eyes-desc+sort:reactions-rocket-desc&sort=foo",
+        "q=bilby+repo:acme/public+sort:reactions-rocket-desc,reactions-eyes-desc",
+        "q=bilby+repo:acme/public+sort:reactions-eyes-desc,reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:foo,,reactions-eyes-desc",
+        "q=bilby+repo:acme/public+-sort:reactions-eyes-desc,reactions-rocket-desc+sort:reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:reactions-eyes-desc,reactions-rocket-desc+sort:interactions-asc",
     ] {
         // When alice searches those issues through REST with those sorts
         let answer = alice.get(&format!("search/issues?{search}")).await;
@@ -903,10 +908,11 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
         found.push(numbers);
     }
 
-    // Then the first valid qualifier orders the issues and the next one orders its ties, an
-    // unknown value, a repeated key and a negated qualifier add no key, a valid REST `sort`
-    // replaces every qualifier and an unknown one keeps them, as live searches of
-    // jquery/jquery gave, and the ties left follow the first key's order
+    // Then the first valid qualifier orders the issues and the next one orders its ties, each
+    // key of a comma list counts in its place as one more qualifier, an unknown or empty
+    // value, a repeated key and a negated qualifier add no key, a valid REST `sort` replaces
+    // every qualifier and an unknown one keeps them, as live searches of jquery/jquery gave,
+    // and the ties left follow the first key's order
     assert_eq!(
         found,
         [
@@ -918,6 +924,11 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
             vec![rocket, none, eyes],
             vec![rocket, none, eyes],
             vec![eyes, none, rocket],
+            vec![eyes, rocket, none],
+            vec![rocket, eyes, none],
+            vec![eyes, rocket, none],
+            vec![eyes, none, rocket],
+            vec![rocket, none, eyes],
             vec![eyes, rocket, none],
         ]
     );

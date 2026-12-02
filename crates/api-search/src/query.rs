@@ -233,8 +233,8 @@ pub(crate) struct Query<'q> {
     pub(crate) lit: Vec<(&'q str, bool)>,
     pub(crate) sort: SortKey,
     pub(crate) ascending: bool,
-    /// The keys of the later valid `sort:` qualifiers, in query order, each of which orders
-    /// the ties of the keys before it. No key repeats one before it.
+    /// The later valid keys of the `sort:` qualifiers and their comma lists, in query order,
+    /// each of which orders the ties of the keys before it. No key repeats one before it.
     pub(crate) then: Vec<(SortKey, bool)>,
     pub(crate) refusal: Option<Refusal<'q>>,
     pub(crate) text_chars: usize,
@@ -1323,7 +1323,7 @@ enum Parsed<'q> {
     Filter(Filter<'q>),
     Positive(Filter<'q>),
     In(Scope),
-    Sort(SortKey, bool),
+    Sort(&'q str),
     Ignored,
 }
 
@@ -1835,11 +1835,13 @@ impl<'q> Parser<'q> {
                 }
                 None
             }
-            Parsed::Sort(key, ascending) => {
-                if self.q.sort == SortKey::BestMatch {
-                    (self.q.sort, self.q.ascending) = (key, ascending);
-                } else if key != self.q.sort && self.q.then.iter().all(|&(k, _)| k != key) {
-                    self.q.then.push((key, ascending));
+            Parsed::Sort(value) => {
+                for (key, ascending) in list(value).filter_map(sort_key) {
+                    if self.q.sort == SortKey::BestMatch {
+                        (self.q.sort, self.q.ascending) = (key, ascending);
+                    } else if key != self.q.sort && self.q.then.iter().all(|&(k, _)| k != key) {
+                        self.q.then.push((key, ascending));
+                    }
                 }
                 None
             }
@@ -2205,12 +2207,7 @@ impl<'q> Query<'q> {
             },
             "in" | "sort" if negated => return Some(Parsed::Ignored),
             "in" => return Some(Self::scope_in(value)),
-            "sort" => {
-                return Some(match sort_key(value) {
-                    Some((key, ascending)) => Parsed::Sort(key, ascending),
-                    None => Parsed::Ignored,
-                });
-            }
+            "sort" => return Some(Parsed::Sort(value)),
             _ => return None,
         };
         Some(Parsed::Filter(filter))
