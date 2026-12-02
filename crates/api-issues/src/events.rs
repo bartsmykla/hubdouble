@@ -195,7 +195,7 @@ pub(crate) fn record(
     Ok(())
 }
 
-fn synthesized(issue: &Issue, recorded: &[IssueEvent]) -> Vec<IssueEvent> {
+fn synthesized(issue: &Issue, recorded: &[Arc<IssueEvent>]) -> Vec<IssueEvent> {
     let make = |id: i64, actor_id: i64, what: What, created_at: Timestamp| IssueEvent {
         id,
         node_id: node_id::entity(what.prefix(), id),
@@ -286,16 +286,20 @@ fn pull_event(e: &Arc<StateEvent>) -> IssueEvent {
     }
 }
 
-fn events_of(tx: &Tx, issue: &Issue) -> Vec<IssueEvent> {
-    let mut events: Vec<IssueEvent> = tx
+fn events_of(tx: &Tx, issue: &Issue) -> Vec<Arc<IssueEvent>> {
+    let mut events: Vec<Arc<IssueEvent>> = tx
         .table::<IssueEvents>()
         .children(issue.id)
-        .map(|e| IssueEvent::clone(e))
-        .chain(tx.table::<StateEvents>().children(issue.id).map(pull_event))
+        .cloned()
+        .chain(
+            tx.table::<StateEvents>()
+                .children(issue.id)
+                .map(|e| Arc::new(pull_event(e))),
+        )
         .collect();
     events.sort_by_key(|e| (e.created_at, e.id));
     let extra = synthesized(issue, &events);
-    events.extend(extra);
+    events.extend(extra.into_iter().map(Arc::new));
     events.sort_by_key(|e| e.created_at);
     events
 }
@@ -393,7 +397,7 @@ fn is_synthesized(e: &IssueEvent, issue: &Issue) -> bool {
 /// second (`0` without one) and its place after it.
 type Rank = (i64, usize);
 
-fn ranked<'t>(tx: &Tx, issue: &'t Arc<Issue>) -> Vec<(IssueEvent, Rank, &'t Arc<Issue>)> {
+fn ranked<'t>(tx: &Tx, issue: &'t Arc<Issue>) -> Vec<(Arc<IssueEvent>, Rank, &'t Arc<Issue>)> {
     let mut anchor: Option<(Timestamp, i64)> = None;
     events_of(tx, issue)
         .into_iter()
@@ -418,12 +422,12 @@ pub(crate) fn list_for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let page = ctx.page_params_within(&REPOSITORY_EVENTS)?;
     let tx = ctx.tx();
-    let mut events: Vec<(IssueEvent, Rank, &Arc<Issue>)> = tx
+    let mut events: Vec<(Arc<IssueEvent>, Rank, &Arc<Issue>)> = tx
         .table::<Issues>()
         .in_repo(repo.id)
         .flat_map(|issue| ranked(tx, issue))
         .collect();
-    let newest_first = |(e, rank, issue): &(IssueEvent, Rank, &Arc<Issue>)| {
+    let newest_first = |(e, rank, issue): &(Arc<IssueEvent>, Rank, &Arc<Issue>)| {
         std::cmp::Reverse((e.created_at, *rank, issue.id))
     };
     let shown = page.page.saturating_mul(page.per_page).min(events.len());
@@ -444,11 +448,11 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let id = ctx.param_i64("event_id")?;
     let tx = ctx.tx();
     let issues = tx.table::<Issues>();
-    let stored = tx
-        .table::<IssueEvents>()
-        .get(id)
-        .map(|e| IssueEvent::clone(e))
-        .or_else(|| tx.table::<StateEvents>().get(id).map(pull_event));
+    let stored = tx.table::<IssueEvents>().get(id).cloned().or_else(|| {
+        tx.table::<StateEvents>()
+            .get(id)
+            .map(|e| Arc::new(pull_event(e)))
+    });
     let in_repo = |i: &&Arc<Issue>| i.repo_id == repo.id;
     let (event, issue) = match stored {
         Some(e) => {
