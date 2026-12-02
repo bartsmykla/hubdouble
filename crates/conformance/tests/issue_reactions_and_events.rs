@@ -173,6 +173,10 @@ async fn an_issue_takes_reactions_that_its_rollup_counts_and_a_repeat_answers_th
     );
     let hearts = read(&alice, &format!("{path}?content=heart")).await;
     assert_eq!(ids(&hearts), [heart.json()["id"].as_i64().unwrap()]);
+    let second = alice.get(&format!("{path}?per_page=1&page=2")).await;
+    assert_eq!(ids(&second.json()), [plus.json()["id"].as_i64().unwrap()]);
+    assert!(second.header("link").contains(r#"rel="prev""#));
+    assert!(!second.header("link").contains(r#"rel="next""#));
     let issue = read(&alice, &format!("{REPO}/issues/{number}")).await;
     assert_eq!(counts(&issue), (json!(2), json!(1), json!(1)));
     assert!(ends_with(&issue["reactions"]["url"], &path));
@@ -400,6 +404,9 @@ async fn the_repository_lists_its_issue_events_newest_first_each_with_its_issue(
     let deepest = alice
         .get(&format!("{REPO}/issues/events?per_page=100&page=300"))
         .await;
+    let second = alice
+        .get(&format!("{REPO}/issues/events?per_page=1&page=2"))
+        .await;
 
     // Then the list runs newest first, a merge's closed above its merged as GitHub lists them,
     // each event names its issue, and each read and issue list matches the repository list
@@ -437,6 +444,9 @@ async fn the_repository_lists_its_issue_events_newest_first_each_with_its_issue(
     assert_eq!(elsewhere.status, StatusCode::NOT_FOUND);
     assert_eq!(too_deep.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(deepest.status, StatusCode::OK);
+    assert_eq!(second.json(), json!([all[1]]));
+    assert!(second.header("link").contains(r#"rel="prev""#));
+    assert!(second.header("link").contains(r#"rel="next""#));
 }
 
 #[tokio::test]
