@@ -326,6 +326,13 @@ fn codeowners_reads(c: &mut Criterion) {
         &areas,
         &files,
     );
+    let past = format!("{areas}/{}x @acme\n", "a**/".repeat(100_000));
+    codeowners_read(
+        c,
+        "read_the_review_decision_of_an_approved_pull_of_50_files_beside_1000_wildcard_rules_and_a_rule_that_repeats_a_double_star_slash_100000_times",
+        &past,
+        &files,
+    );
     let (owners, files) = shared_rules_and_own_rules(1024, 2000);
     codeowners_read(
         c,
