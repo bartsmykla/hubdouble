@@ -5,23 +5,19 @@ use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hubdouble_admin::{
-    AdminHandler, AdminRequest, Registrar, SeedCtx, Services, clear_repository_properties,
-    error_response, json_response, read_json,
+    AdminHandler, AdminRequest, Registrar, SeedCtx, Services, error_response, json_response,
+    read_json,
 };
-use hubdouble_auth::repo_role;
-use hubdouble_git::{Git, ObjectId};
-use hubdouble_model::{
-    AccountKind, ApiError, Enforcement, Environment, FieldError, Release, Repo, Ruleset,
-    RulesetSource, RulesetTarget, Visibility, node_id,
-};
-use hubdouble_render::{OrganizationSimple, Repository, SimpleUser, Urls};
+use hubdouble_model::{ApiError, Environment, Release, Repo, node_id};
+use hubdouble_render::{Repository, Urls};
 use hubdouble_rest::Params;
-use hubdouble_store::{
-    Accounts, Deleted, Environments, Releases, RepoRedirects, Repos, Rulesets, Table, Tx, TxMut,
-};
+use hubdouble_store::{Accounts, Deleted, Environments, Releases, Repos, Table, Tx, TxMut};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+
+use crate::edit::{Edit, Text};
+use crate::settings::SettingsBody;
 
 pub(crate) fn register(r: &mut Registrar<'_>) {
     let refresh_workflows = r
@@ -200,60 +196,6 @@ fn rendered(tx: &Tx, repo: &Repo) -> Result<Value, ApiError> {
         .map_err(|e| ApiError::internal(e.to_string()))
 }
 
-fn new_owner(tx: &Tx, login: &str, current: i64) -> Result<Option<i64>, ApiError> {
-    let to = tx
-        .table::<Accounts>()
-        .by_login(login)
-        .filter(|a| a.kind != AccountKind::Bot)
-        .ok_or_else(|| ApiError::unprocessable(format!("no account {login}")))?;
-    Ok((to.id != current).then_some(to.id))
-}
-
-fn visibility(
-    named: Option<&str>,
-    private: Option<bool>,
-    old: &Repo,
-) -> Result<Option<Visibility>, ApiError> {
-    let visibility = match (named, private) {
-        (Some(v), _) => Some(Visibility::from_rest(v).ok_or_else(|| {
-            ApiError::unprocessable(format!("visibility {v} is not public, private or internal"))
-        })?),
-        (None, Some(true)) if !old.is_private() => Some(Visibility::Private),
-        (None, Some(false)) => Some(Visibility::Public),
-        (None, _) => None,
-    };
-    if old.fork_of.is_some() && visibility.is_some_and(|v| v != old.visibility) {
-        return Err(
-            ApiError::unprocessable("Validation Failed").with_error(FieldError {
-                resource: "Repository".to_owned(),
-                field: "visibility".to_owned(),
-                code: "invalid".to_owned(),
-                message: None,
-                value: None,
-            }),
-        );
-    }
-    Ok(visibility)
-}
-
-fn edit_default_branch(
-    tx: &Tx,
-    git: &Git,
-    repo: &mut Repo,
-    branch: Option<String>,
-    edited: &mut Map<String, Value>,
-) -> Result<Option<ObjectId>, ApiError> {
-    let Some(name) = branch.filter(|name| *name != repo.default_branch) else {
-        return Ok(None);
-    };
-    let target = git
-        .resolve_ref(tx, repo.id, &format!("refs/heads/{name}"))
-        .map_err(|_| ApiError::unprocessable(format!("no branch {name}")))?;
-    edited.insert("default_branch".to_owned(), from(&repo.default_branch));
-    repo.default_branch = name;
-    Ok(Some(target))
-}
-
 fn edit_repo(
     tx: &mut TxMut<'_>,
     services: &Services,
@@ -264,210 +206,32 @@ fn edit_repo(
     let old = named_repo(tx, params)?;
     let e: RepoEdit = decode(body)?;
     let sender = sender(tx, e.sender.as_deref(), old.owner_id)?;
-    let mut new = Repo::clone(&old);
-    let mut edited = Map::new();
-    if let Some(d) = e
-        .description
-        .map(blank_to_none)
-        .filter(|d| *d != old.description)
-    {
-        edited.insert("description".to_owned(), from(&old.description));
-        new.description = d;
-    }
-    if let Some(h) = e.homepage.map(blank_to_none).filter(|h| *h != old.homepage) {
-        edited.insert("homepage".to_owned(), from(&old.homepage));
-        new.homepage = h;
-    }
-    if let Some(t) = e.topics.filter(|t| *t != old.topics) {
-        edited.insert("topics".to_owned(), from(&old.topics));
-        new.topics = t;
-    }
-    let branch_target =
-        edit_default_branch(tx, &services.git, &mut new, e.default_branch, &mut edited)?;
-    let renamed = e.name.filter(|n| *n != old.name);
-    if let Some(n) = &renamed {
-        if !Repo::valid_name(n) {
-            return Err(ApiError::unprocessable(format!("{n} is not a valid name")));
-        }
-        new.name.clone_from(n);
-    }
-    let previous_owner = crate::owner(tx, &old)?.clone();
-    let transferred = match e.owner {
-        Some(login) => new_owner(tx, &login, old.owner_id)?,
-        None => None,
+    let edit = Edit {
+        name: e.name,
+        owner: e.owner,
+        description: e
+            .description
+            .map_or(Text::Keep, |d| Text::Set(blank_to_none(d))),
+        homepage: e
+            .homepage
+            .map_or(Text::Keep, |h| Text::Set(blank_to_none(h))),
+        default_branch: e.default_branch,
+        topics: e.topics,
+        archived: e.archived,
+        visibility: crate::edit::named_visibility(e.visibility.as_deref())?,
+        private: e.private,
+        settings: SettingsBody::default(),
     };
-    if let Some(to) = transferred {
-        new.owner_id = to;
-        clear_repository_properties(tx, old.id);
-    }
-    if let Some(v) = visibility(e.visibility.as_deref(), e.private, &old)? {
-        new.visibility = v;
-    }
-    if let Some(a) = e.archived {
-        new.archived = a;
-    }
-    new.updated_at = services.clock.now();
-    tx.table_mut::<Repos>().replace(new.clone())?;
-    if renamed.is_some() || transferred.is_some() {
-        let owner = crate::owner(tx, &new)?.login.clone();
-        let mut redirects = tx.table_mut::<RepoRedirects>();
-        let redirects = redirects.get_mut();
-        redirects.moved(&previous_owner.login, &old.name, old.id);
-        redirects.claim(&owner, &new.name);
-    }
-    if let Some(target) = branch_target.filter(|_| refresh_workflows) {
-        hubdouble_api_actions::refresh_default_branch(tx, &services.git, &old, target)?;
-    }
-    let id = old.id;
-    if !edited.is_empty() {
-        let changes = Map::from_iter([("changes".to_owned(), Value::Object(edited))]);
-        crate::emit(tx, "repository", "edited", id, sender, changes);
-    }
-    if renamed.is_some() {
-        let changes = json!({ "repository": { "name": from(&old.name) } });
-        crate::emit(tx, "repository", "renamed", id, sender, changes_of(changes));
-    }
-    if transferred.is_some() {
-        let urls = Urls::new(tx.config(), "");
-        let from = if previous_owner.kind == AccountKind::Organization {
-            json!({ "organization": OrganizationSimple::new(&urls, &previous_owner) })
-        } else {
-            json!({ "user": SimpleUser::new(&urls, &previous_owner) })
-        };
-        let changes = json!({ "owner": { "from": from } });
-        crate::emit(
-            tx,
-            "repository",
-            "transferred",
-            id,
-            sender,
-            changes_of(changes),
-        );
-    }
-    if new.archived != old.archived {
-        let action = if new.archived {
-            "archived"
-        } else {
-            "unarchived"
-        };
-        crate::emit(tx, "repository", action, id, sender, Map::new());
-        if !new.archived {
-            hubdouble_api_pulls::unarchived(tx, &services.git, id, sender)?;
-        }
-    }
-    change_visibility(tx, &services.git, old.visibility, &new)?;
-    if new.visibility != old.visibility {
-        emit_visibility(tx, new.visibility, id, sender);
-    }
+    let new = crate::edit::change(
+        tx,
+        &services.git,
+        services.clock.now(),
+        &old,
+        edit,
+        sender,
+        refresh_workflows,
+    )?;
     Ok(Some(rendered(tx, &new)?))
-}
-
-fn change_visibility(
-    tx: &mut TxMut<'_>,
-    git: &Git,
-    from: Visibility,
-    root: &Repo,
-) -> Result<(), ApiError> {
-    if from != Visibility::Public && root.visibility == Visibility::Public {
-        disable_push_rulesets(tx, root.id)?;
-    }
-    match (from, root.visibility) {
-        (from, to) if from == to => Ok(()),
-        (_, Visibility::Internal) => internalize_forks(tx, root),
-        (Visibility::Internal, Visibility::Private) => {
-            git.split_network(tx, root.id)?;
-            privatize_forks(tx, root)
-        }
-        _ => git.split_network(tx, root.id),
-    }
-}
-
-fn network_forks(tx: &TxMut<'_>, root: &Repo) -> Vec<i64> {
-    let mut forks = tx.table::<Repos>().network_below(root.id);
-    forks.retain(|&id| id != root.id);
-    forks
-}
-
-fn user_owned(tx: &TxMut<'_>, repo: &Repo) -> bool {
-    tx.table::<Accounts>()
-        .get(repo.owner_id)
-        .is_some_and(|a| a.kind == AccountKind::User)
-}
-
-fn internalize_forks(tx: &mut TxMut<'_>, root: &Repo) -> Result<(), ApiError> {
-    for id in network_forks(tx, root) {
-        let Some(fork) = tx.table::<Repos>().get(id).cloned() else {
-            continue;
-        };
-        let visibility = if user_owned(tx, &fork) {
-            Visibility::Private
-        } else {
-            Visibility::Internal
-        };
-        if fork.visibility != visibility {
-            let mut changed = Repo::clone(&fork);
-            changed.visibility = visibility;
-            tx.table_mut::<Repos>().replace(changed)?;
-        }
-    }
-    Ok(())
-}
-
-fn disable_push_rulesets(tx: &mut TxMut<'_>, repo: i64) -> Result<(), ApiError> {
-    let push: Vec<Ruleset> = tx
-        .table::<Rulesets>()
-        .in_repo(repo)
-        .filter(|r| {
-            r.source_type == RulesetSource::Repository
-                && r.target == RulesetTarget::Push
-                && r.enforcement != Enforcement::Disabled
-        })
-        .map(|r| Ruleset::clone(r))
-        .collect();
-    for mut ruleset in push {
-        ruleset.enforcement = Enforcement::Disabled;
-        tx.table_mut::<Rulesets>().replace(ruleset)?;
-    }
-    Ok(())
-}
-
-fn privatize_forks(tx: &mut TxMut<'_>, root: &Repo) -> Result<(), ApiError> {
-    for id in network_forks(tx, root) {
-        let Some(fork) = tx.table::<Repos>().get(id).cloned() else {
-            continue;
-        };
-        if user_owned(tx, &fork) && repo_role(tx, fork.owner_id, root).is_none() {
-            let children: Vec<Arc<Repo>> = tx.table::<Repos>().forks(fork.id).cloned().collect();
-            for child in children {
-                let mut adopted = Repo::clone(&child);
-                adopted.fork_of = fork.fork_of;
-                tx.table_mut::<Repos>().replace(adopted)?;
-            }
-            tx.delete(&Deleted::Repo(fork))?;
-        } else if fork.visibility != Visibility::Private {
-            let mut private = Repo::clone(&fork);
-            private.visibility = Visibility::Private;
-            tx.table_mut::<Repos>().replace(private)?;
-        }
-    }
-    Ok(())
-}
-
-fn emit_visibility(tx: &mut TxMut<'_>, to: Visibility, id: i64, sender: i64) {
-    match to {
-        Visibility::Private => {
-            crate::emit(tx, "repository", "privatized", id, sender, Map::new());
-        }
-        Visibility::Public => {
-            crate::emit(tx, "repository", "publicized", id, sender, Map::new());
-            crate::emit(tx, "public", None, id, sender, Map::new());
-        }
-        Visibility::Internal => {}
-    }
-}
-
-fn changes_of(changes: Value) -> Map<String, Value> {
-    Map::from_iter([("changes".to_owned(), changes)])
 }
 
 #[derive(Deserialize)]

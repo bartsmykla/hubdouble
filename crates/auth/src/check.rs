@@ -51,6 +51,16 @@ pub(crate) fn authorize(
                 _ => account_scopes(token, req),
             },
             Actor::Anonymous => Err(requires_authentication()),
+            Actor::Installation {
+                token,
+                installation,
+                ..
+            } if on_user_account(tx, installation)
+                && !(req.any_of.is_empty() && req.all_of.is_empty())
+                && satisfies(req, |p| installation_level(token, installation, p)) =>
+            {
+                Ok(())
+            }
             Actor::App { .. } | Actor::Installation { .. } => Err(integration_denied(req)),
         },
         Scope::Repo => match target {
@@ -62,6 +72,14 @@ pub(crate) fn authorize(
             Target::Repo(_) | Target::None => Err(no_target()),
         },
     }
+}
+
+fn on_user_account(tx: &Tx, installation: &Installation) -> bool {
+    installation.suspended_at.is_none()
+        && tx
+            .table::<Accounts>()
+            .get(installation.account_id)
+            .is_some_and(|a| a.kind == AccountKind::User)
 }
 
 pub(crate) fn signed_in(
@@ -294,7 +312,7 @@ fn repo_access(
                     .then_some(RepoRole::Read));
             if held >= Some(needed_role(req)) {
                 Ok(())
-            } else if hidden(req) {
+            } else if hidden(req) || (held.is_none() && reads_administration(req)) {
                 Err(ApiError::not_found())
             } else {
                 Err(user_denied(token, req))
@@ -559,6 +577,17 @@ fn hidden(req: &Requirement) -> bool {
         .iter()
         .chain(req.all_of)
         .any(|g| matches!(g.permission, "repository_hooks" | "organization_hooks"))
+}
+
+fn reads_administration(req: &Requirement) -> bool {
+    req.all_of.is_empty()
+        && matches!(
+            req.any_of,
+            [Grant {
+                permission: "administration",
+                access: Access::Read
+            }]
+        )
 }
 
 fn role_for(g: &Grant) -> RepoRole {

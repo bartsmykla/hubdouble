@@ -471,8 +471,11 @@ fn refused_id(route: &str, path: &str) -> bool {
             .is_none()
 }
 
-const ALIASED_ROUTES: [(&str, &str, &str); 3] = [
+const ALIASED_ROUTES: [(&str, &str, &str); 6] = [
     ("GET", "/repositories/{repository_id}", "/repos/o/r"),
+    ("PATCH", "/repositories/{repository_id}", "/repos/o/r"),
+    ("DELETE", "/repositories/{repository_id}", "/repos/o/r"),
+    ("GET", "/user/{account_id}/repos", "/users/u/repos"),
     (
         "GET",
         "/organizations/{org_id}/public_members/{username}",
@@ -527,6 +530,21 @@ fn by_id_form(path: &str) -> Option<(&'static str, &str)> {
         })
 }
 
+fn user_by_id(request: &str, target: &str) -> bool {
+    let named = request
+        .strip_prefix("/users/")
+        .and_then(|rest| rest.split_once('/'));
+    let numbered = target
+        .strip_prefix("/user/")
+        .and_then(|rest| rest.split_once('/'));
+    match (named, numbered) {
+        (Some((_, wanted)), Some((id, tail))) => {
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && tail == wanted
+        }
+        _ => false,
+    }
+}
+
 fn link_errors(x: &Exchange<'_>, id: &str) -> Vec<String> {
     let request = api_path(x.path);
     let mut errors = Vec::new();
@@ -560,7 +578,7 @@ fn link_errors(x: &Exchange<'_>, id: &str) -> Vec<String> {
                 .is_some_and(|(n, t)| {
                     !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && t == tail
                 }),
-            None => target == request,
+            None => target == request || user_by_id(request, target),
         };
         if !github_form {
             errors.push(format!(
