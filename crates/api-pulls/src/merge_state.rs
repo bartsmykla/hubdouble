@@ -2758,17 +2758,12 @@ impl Matcher {
         if found.is_empty() {
             return Some(stepped);
         }
-        let n = found.len();
-        let mut room = room.checked_sub(groups.most(3 * n) + 2 * n * size_of::<(u32, u32)>())?;
+        let mut room = room.checked_sub(groups.most(3 * found.len()))?;
         found.sort_unstable();
         let [file, dir, parts] = scratch;
         file.clear();
         dir.clear();
-        parts.clear();
-        for list in [&mut *file, &mut *dir, &mut *parts] {
-            reserve_within(list, n, &mut room)?;
-        }
-        let (mut plain, mut enclosed) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut plain, mut enclosed) = (Vec::new(), Vec::new());
         for same in found.chunk_by(|a, b| a.0 == b.0) {
             let Some(&(state, _)) = same.first() else {
                 continue;
@@ -2776,18 +2771,22 @@ impl Matcher {
             let Some(at) = self.states.get(state as usize) else {
                 continue;
             };
+            if same.len() > 1 {
+                parts.clear();
+                reserve_within(parts, same.len(), &mut room)?;
+            }
             let group = groups.union_of(same, parts);
             match at.step {
                 Step::Done => {
                     if at.takes.file {
-                        file.push(group);
+                        push_within(file, group, &mut room)?;
                     }
                     if at.takes.dir {
-                        dir.push(group);
+                        push_within(dir, group, &mut room)?;
                     }
                 }
-                Step::Segments => enclosed.push((at.next, group)),
-                Step::Glob => plain.push((state, group)),
+                Step::Segments => push_within(&mut enclosed, (at.next, group), &mut room)?,
+                Step::Glob => push_within(&mut plain, (state, group), &mut room)?,
             }
         }
         enclosed.sort_unstable();
@@ -4787,6 +4786,35 @@ mod tests {
         assert!(made);
         assert_ne!(list_bytes(&keys), 0);
         assert_eq!(at.room(), Some((2 << 20) - list_bytes(&keys)));
+    }
+
+    #[test]
+    fn a_step_of_finished_rules_holds_no_room_for_the_steps_after_them() {
+        // Given a matcher whose rule ends in one finished state, and 4096 entries of that state
+        let rules = Rules::of("a @o\n".to_owned(), LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let done = matcher
+            .states
+            .iter()
+            .position(|at| matches!(at.step, Step::Done))
+            .map_or(0, narrow);
+        let mut found: Vec<(u32, u32)> = (0..4096).map(|group| (done, group)).collect();
+
+        // When the step runs in the room of its groups, of the list of the groups it joins, and
+        // of 64 bytes more
+        let mut groups = Groups::new(&matcher.groups);
+        let mut built = Built::after(matcher.wide.next());
+        let room = groups.most(3 * found.len()) + 4 * found.len() + 64;
+        let stepped = matcher.stepped(
+            (&mut found, room),
+            (&mut groups, &mut built),
+            &mut Default::default(),
+        );
+
+        // Then it ends with the joined group of the entries and no later step
+        let stepped = stepped.expect("the step fits in its room");
+        assert!(stepped.file.is_some() || stepped.dir.is_some());
+        assert!(stepped.frame.is_none() && stepped.scope.is_none());
     }
 
     #[test]
