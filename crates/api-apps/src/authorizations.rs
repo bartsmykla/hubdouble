@@ -165,6 +165,7 @@ fn scoped(
     ctx: &Ctx<'_>,
     token: &Token,
     installation: &Installation,
+    app: &App,
 ) -> Result<ScopedInstallation, ApiError> {
     let account = ctx
         .tx()
@@ -174,7 +175,7 @@ fn scoped(
     let selection = selection(installation, token.repo_ids.as_deref());
     let account = SimpleUser::new(ctx.urls(), account);
     Ok(ScopedInstallation {
-        permissions: effective(token, installation),
+        permissions: effective(token, installation, app),
         repository_selection: selection.as_str(),
         single_file_name: None,
         has_multiple_single_files: false,
@@ -184,15 +185,24 @@ fn scoped(
     })
 }
 
-fn effective(token: &Token, installation: &Installation) -> BTreeMap<String, Access> {
+fn effective(token: &Token, installation: &Installation, app: &App) -> BTreeMap<String, Access> {
     token
         .permissions
         .iter()
         .filter_map(|(name, level)| {
-            if name == "metadata" || ACCOUNT_PERMISSIONS.contains(&name.as_str()) {
+            if name == "metadata" {
                 return Some((name.clone(), *level));
             }
-            let held = installation.permissions.get(name)?;
+            let held = if ACCOUNT_PERMISSIONS.contains(&name.as_str()) {
+                let other = match name.as_str() {
+                    "emails" => "email_addresses",
+                    "email_addresses" => "emails",
+                    same => same,
+                };
+                app.permissions.get(name).max(app.permissions.get(other))?
+            } else {
+                installation.permissions.get(name)?
+            };
             Some((name.clone(), (*level).min(*held)))
         })
         .collect()
@@ -207,7 +217,7 @@ fn authorization(
     let installation = token
         .installation_id
         .and_then(|id| ctx.tx().table::<Installations>().get(id))
-        .map(|installation| scoped(ctx, token, installation))
+        .map(|installation| scoped(ctx, token, installation, app))
         .transpose()?;
     let mut hashed_token = String::with_capacity(64);
     for byte in Sha256::digest(token.token.as_bytes()) {
@@ -268,7 +278,7 @@ fn reset(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let permissions = old
         .installation_id
         .and_then(|id| ctx.tx().table::<Installations>().get(id))
-        .map_or_else(|| old.permissions.clone(), |i| effective(&old, i));
+        .map_or_else(|| old.permissions.clone(), |i| effective(&old, i, &app));
     let like = Token {
         permissions,
         ..old.clone()

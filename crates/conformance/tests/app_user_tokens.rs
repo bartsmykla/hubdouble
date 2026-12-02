@@ -989,3 +989,67 @@ async fn a_scoped_token_sees_no_installation_that_dropped_its_repositories() {
     );
     assert_eq!(narrow.get(&path).await.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn a_scoped_token_shows_an_account_permission_at_the_apps_current_level() {
+    // Given an App that may write the profiles of its users, and alice's token scoped with it
+    let server = started().await;
+    let granted = server
+        .admin(
+            Method::PATCH,
+            "app/fixture-app",
+            Some(&json!({"permissions": {
+                "contents": "write", "issues": "write", "pull_requests": "write",
+                "checks": "write", "metadata": "read", "profile": "write"
+            }})),
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
+    let scoped = ok(&scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+                "permissions": {"profile": "write"}}),
+    )
+    .await)["token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+
+    // When the App's registration loses the permission without the admin update, as a reset
+    // to the seed restores a registration
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let app = tx
+                .table::<hubdouble_store::Apps>()
+                .get(fixture::APP_ID)
+                .cloned();
+            let app = app.unwrap_or_else(|| panic!("the App"));
+            let mut permissions = app.permissions.clone();
+            permissions.remove("profile");
+            tx.table_mut::<hubdouble_store::Apps>()
+                .replace(hubdouble_model::App {
+                    permissions,
+                    ..(*app).clone()
+                })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("change the App: {e:?}"));
+
+    // Then a check of the token, and the token that a reset gives, no longer list it
+    let checked = ok(&check(&server, &scoped).await);
+    assert_eq!(checked["installation"]["permissions"].get("profile"), None);
+    let reset = as_app(
+        &server,
+        Method::PATCH,
+        "token",
+        &json!({"access_token": scoped}),
+    )
+    .await;
+    assert_eq!(
+        ok(&reset)["installation"]["permissions"].get("profile"),
+        None
+    );
+}

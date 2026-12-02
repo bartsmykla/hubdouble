@@ -1233,3 +1233,63 @@ async fn a_permission_that_the_app_gives_up_leaves_its_installations_at_once() {
     assert_eq!(permissions["contents"], "read");
     assert_eq!(permissions["pull_requests"], "read");
 }
+
+#[tokio::test]
+async fn an_sso_blocked_repository_counts_toward_the_installations_only_after_sso() {
+    // Given carol's user access token of the App, and the installation in the organization that
+    // enforces SSO
+    let server = setup().start().await;
+    let carol = user_token(
+        &server,
+        CAROL_USER_TOKEN,
+        fixture::APP_ID,
+        fixture::CAROL_ID,
+    );
+
+    // When carol, an outside collaborator of the vault in the organization that enforces SSO,
+    // which is the only repository of an installation there, lists the installations before
+    // and after her SSO
+    let vault_only = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{SSO_INSTALLATION_ID}"),
+            Some(&json!({"repositories": ["vault"]})),
+        )
+        .await;
+    assert_eq!(vault_only.status, StatusCode::OK, "{:?}", vault_only.body);
+    server.deliveries_in_queue_order().await;
+    let collaborator = server
+        .admin(
+            Method::PUT,
+            &format!(
+                "repository/{}/vault/collaborators/{}",
+                fixture::SSO_ORG,
+                fixture::CAROL
+            ),
+            Some(&json!({"permission": "read"})),
+        )
+        .await;
+    assert_eq!(
+        collaborator.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        collaborator.body
+    );
+    let ids = |page: &Value| -> Vec<i64> {
+        page["installations"]
+            .as_array()
+            .map_or_default(|all| all.iter().filter_map(|i| i["id"].as_i64()).collect())
+    };
+    let before = ids(&ok(&carol.get("user/installations").await));
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| hubdouble_auth::record_sso(tx, fixture::CAROL_ID, fixture::SSO_ORG_ID))
+        .unwrap_or_else(|e| panic!("record the SSO: {e:?}"));
+    let after = ids(&ok(&carol.get("user/installations").await));
+
+    // Then the installation counts for her only once her SSO lets her read the repository
+    assert!(!before.contains(&SSO_INSTALLATION_ID), "{before:?}");
+    assert!(after.contains(&SSO_INSTALLATION_ID), "{after:?}");
+}

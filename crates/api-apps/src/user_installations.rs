@@ -1,6 +1,6 @@
-use hubdouble_auth::{Actor, can_see, repo_role, require_sso};
+use hubdouble_auth::{Actor, can_see, has_sso, repo_role, require_sso};
 use hubdouble_model::{
-    ApiError, Grant, Installation, MembershipState, OrgRole, RepoRole, RepositorySelection,
+    ApiError, Grant, Installation, MembershipState, OrgRole, Repo, RepoRole, RepositorySelection,
     Requirement, Scope, Token, TokenKind,
 };
 use hubdouble_render::{self as render, RepoPermissions};
@@ -66,14 +66,21 @@ pub(crate) fn accessible(tx: &Tx, user_id: i64, installation: &Installation) -> 
             .table::<Memberships>()
             .of(installation.account_id, user_id)
             .is_some_and(|m| m.state == MembershipState::Active && m.role == OrgRole::Admin)
-        || repos(tx, installation, None).any(|repo| repo_role(tx, user_id, repo).is_some())
+        || repos(tx, installation, None).any(|repo| reads(tx, user_id, repo))
+}
+
+fn reads(tx: &Tx, user_id: i64, repo: &Repo) -> bool {
+    let enforced = tx
+        .table::<Accounts>()
+        .get(repo.owner_id)
+        .is_some_and(|owner| owner.sso_enforced);
+    let passed = !repo.is_private() || !enforced || has_sso(tx, user_id, repo.owner_id);
+    passed && repo_role(tx, user_id, repo).is_some()
 }
 
 fn within_scope(tx: &Tx, token: &Token, user_id: i64, installation: &Installation) -> bool {
     match token.repo_ids.as_deref() {
-        Some(ids) => {
-            repos(tx, installation, Some(ids)).any(|repo| repo_role(tx, user_id, repo).is_some())
-        }
+        Some(ids) => repos(tx, installation, Some(ids)).any(|repo| reads(tx, user_id, repo)),
         None => accessible(tx, user_id, installation),
     }
 }
