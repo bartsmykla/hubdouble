@@ -4,7 +4,9 @@ use http::HeaderName;
 use hubdouble_auth::{
     Actor, can_see, installation_covers, installation_selects, repo_role, require_sso,
 };
-use hubdouble_model::{Access, Account, ApiError, IssueState, Repo, RepoRole, Token, TokenKind};
+use hubdouble_model::{
+    Access, Account, ApiError, IssueState, Repo, RepoRole, Token, TokenKind, Visibility,
+};
 use hubdouble_render::{RepoPermissions, Repository, Urls};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, Apps, Installations, Issues, Repos, Tx};
@@ -141,6 +143,17 @@ pub(crate) fn scoped(ctx: &Ctx<'_>, reply: Reply, accepted: &[&str]) -> Result<R
     }
 }
 
+fn granted_role(tx: &Tx, user_id: i64, repo: &Repo) -> bool {
+    if repo.visibility != Visibility::Internal {
+        return repo_role(tx, user_id, repo).is_some();
+    }
+    let private = Repo {
+        visibility: Visibility::Private,
+        ..repo.clone()
+    };
+    repo_role(tx, user_id, &private).is_some()
+}
+
 pub(crate) fn collaborators_only<'c>(
     ctx: &'c Ctx<'_>,
     docs: &'static str,
@@ -155,8 +168,11 @@ pub(crate) fn collaborators_only<'c>(
     require_sso(tx, actor, repo)?;
     match actor {
         Actor::Anonymous => Err(ApiError::new(401, "Requires authentication").with_docs(docs)),
+        Actor::App { .. } => Err(ApiError::forbidden(
+            "Resource not accessible by integration",
+        )),
         Actor::User { user, token }
-            if repo_role(tx, user.id, repo).is_some() && app_reaches(tx, token, repo) =>
+            if granted_role(tx, user.id, repo) && app_reaches(tx, token, repo) =>
         {
             Ok(repo)
         }

@@ -391,6 +391,31 @@ async fn the_stargazer_and_watcher_lists_are_for_collaborators_only() {
 }
 
 #[tokio::test]
+async fn an_internal_repository_lists_its_stargazers_only_to_a_granted_role() {
+    // Given an internal repository of the org, which every member can read
+    let server = start_with(vec![json!({"kind": "repository", "owner": fixture::ORG,
+        "name": "inside", "visibility": "internal", "files": {"README.md": "# inside\n"}})])
+    .await;
+    let member = as_user(&server, fixture::BOB_TOKEN);
+    let admin = as_user(&server, fixture::ALICE_TOKEN);
+    assert_eq!(status(&member, Method::GET, "repos/acme/inside").await, 200);
+
+    for path in [
+        "repos/acme/inside/stargazers",
+        "repos/acme/inside/subscribers",
+    ] {
+        // When a member without a grant on it and an org admin list it
+        let by_member = status(&member, Method::GET, path).await;
+        let by_admin = status(&admin, Method::GET, path).await;
+
+        // Then only the admin gets the list, as live GitHub answered 404 to a member with
+        // pull access through internal visibility alone
+        assert_eq!(by_member, 404, "{path}");
+        assert_eq!(by_admin, 200, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn starred_repositories_sort_by_star_time_and_hide_what_the_caller_cannot_see() {
     // Given alice starred the public repository and, a minute later, the private one
     let server = start().await;

@@ -186,7 +186,7 @@ struct Week {
 
 fn week_of(t: Timestamp) -> i64 {
     let day = t.unix().div_euclid(DAY);
-    (day - (day + THURSDAY).rem_euclid(7)) * DAY
+    (day - (day + THURSDAY).rem_euclid(7)).saturating_mul(DAY)
 }
 
 pub(crate) fn history(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -199,11 +199,12 @@ pub(crate) fn history(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     let newest = week_of(ctx.now());
     let oldest = week_of(repo.created_at).min(newest);
-    let weeks = usize::try_from((newest - oldest) / WEEK + 1).unwrap_or(usize::MAX);
+    let weeks = usize::try_from(newest.saturating_sub(oldest) / WEEK + 1).unwrap_or(usize::MAX);
     let mut by_week: HashMap<i64, [u32; 7]> = HashMap::new();
     for star in ctx.tx().table::<Stars>().in_repo(repo.id) {
         let week = week_of(star.starred_at);
-        let day = usize::try_from((star.starred_at.unix() - week) / DAY).unwrap_or_default();
+        let day =
+            usize::try_from(star.starred_at.unix().saturating_sub(week) / DAY).unwrap_or_default();
         if let Some(count) = by_week.entry(week).or_default().get_mut(day) {
             *count += 1;
         }
@@ -212,7 +213,8 @@ pub(crate) fn history(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let end = start.saturating_add(page.per_page).min(weeks);
     let shown: Vec<Week> = (start..end)
         .map(|back| {
-            let start = newest - i64::try_from(back).unwrap_or(i64::MAX).saturating_mul(WEEK);
+            let back = i64::try_from(back).unwrap_or(i64::MAX);
+            let start = newest.saturating_sub(back.saturating_mul(WEEK));
             let days = by_week.get(&start).copied().unwrap_or_default();
             Week {
                 start,
@@ -406,5 +408,6 @@ mod tests {
         assert_eq!(week_of(Timestamp(sunday + WEEK - 1)), sunday);
         assert_eq!(week_of(Timestamp(sunday - 1)), sunday - WEEK);
         assert_eq!(week_of(Timestamp(-1)), -4 * DAY);
+        assert_eq!(week_of(Timestamp(i64::MIN)), i64::MIN);
     }
 }
