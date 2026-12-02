@@ -8,7 +8,7 @@ use hubdouble_admin::{Admin, Registrar, SeedCtx};
 use hubdouble_model::{AccountKind, ApiError, FieldError, Grant, Requirement, Scope, Timestamp};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Accounts, Deleted, Entity, Repos, Rows, Tx, TxMut};
+use hubdouble_store::{Accounts, Deleted, Entity, Repos, Rows, Tokens, Tx, TxMut};
 use num_bigint::BigUint;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
@@ -58,8 +58,17 @@ pub(crate) struct DeployKey {
     pub(crate) title: String,
     pub(crate) read_only: bool,
     pub(crate) added_by_id: Option<i64>,
+    pub(crate) token_id: Option<i64>,
     pub(crate) created_at: Timestamp,
     pub(crate) last_used: Option<Timestamp>,
+}
+
+fn alive(tx: &Tx, key: &DeployKey) -> bool {
+    key.token_id.is_none_or(|id| {
+        tx.table::<Tokens>()
+            .get(id)
+            .is_some_and(|token| !token.revoked)
+    })
 }
 
 impl Entity for DeployKey {
@@ -89,8 +98,12 @@ pub(crate) fn register(r: &mut Registrar<'_>) {
     reason = "a deletion subscriber returns a Result"
 )]
 pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
-    if let Deleted::Repo(repo) = deleted {
-        tx.table_mut::<DeployKeys>().remove_in_repo(repo.id);
+    match deleted {
+        Deleted::Repo(repo) => tx.table_mut::<DeployKeys>().remove_in_repo(repo.id),
+        Deleted::Account(account) => tx
+            .table_mut::<DeployKeys>()
+            .remove_where(|k| k.token_id.is_some() && k.added_by_id == Some(account.id)),
+        Deleted::Team(_) | Deleted::Environment(_) => {}
     }
     Ok(())
 }
@@ -263,6 +276,7 @@ struct NewKey {
     title: Option<String>,
     read_only: bool,
     added_by_id: Option<i64>,
+    token_id: Option<i64>,
     created_at: Timestamp,
     last_used: Option<Timestamp>,
 }
@@ -280,8 +294,11 @@ fn insert(tx: &mut TxMut<'_>, new: NewKey, sender_id: i64) -> Result<Arc<DeployK
             "key is too short. GitHub recommends using ssh-keygen to generate a RSA key of at least 3072 bits.",
         ));
     }
-    if tx.table::<DeployKeys>().by_key(&key).is_some() {
-        return Err(invalid_key("key is already in use"));
+    if let Some(held) = tx.table::<DeployKeys>().by_key(&key).cloned() {
+        if alive(tx, &held) {
+            return Err(invalid_key("key is already in use"));
+        }
+        tx.table_mut::<DeployKeys>().remove(held.id);
     }
     let row = DeployKey {
         id: tx.next_id(),
@@ -290,6 +307,7 @@ fn insert(tx: &mut TxMut<'_>, new: NewKey, sender_id: i64) -> Result<Arc<DeployK
         title: new.title.or(comment).unwrap_or_default(),
         read_only: new.read_only,
         added_by_id: new.added_by_id,
+        token_id: new.token_id,
         created_at: new.created_at,
         last_used: new.last_used,
     };
@@ -350,7 +368,7 @@ fn held(ctx: &Ctx<'_>) -> Result<Arc<DeployKey>, ApiError> {
     ctx.tx()
         .table::<DeployKeys>()
         .get(id)
-        .filter(|k| k.repo_id == repo_id)
+        .filter(|k| k.repo_id == repo_id && alive(ctx.tx(), k))
         .cloned()
         .ok_or_else(|| not_found(ctx))
 }
@@ -359,7 +377,12 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     visible(ctx)?;
     let repo = ctx.repo()?;
     let full_name = crate::full_name(ctx.tx(), repo)?;
-    let rows: Vec<&Arc<DeployKey>> = ctx.tx().table::<DeployKeys>().in_repo(repo.id).collect();
+    let rows: Vec<&Arc<DeployKey>> = ctx
+        .tx()
+        .table::<DeployKeys>()
+        .in_repo(repo.id)
+        .filter(|k| alive(ctx.tx(), k))
+        .collect();
     paged(ctx, &rows, |k| {
         Ok(view(ctx.tx(), ctx.urls(), &full_name, k))
     })
@@ -398,12 +421,17 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo_id = ctx.repo()?.id;
     let by = sender(ctx)?;
     let added_by_id = matches!(ctx.actor(), hubdouble_auth::Actor::User { .. }).then_some(by.id);
+    let token_id = match ctx.actor() {
+        hubdouble_auth::Actor::User { token, .. } if token.app_id.is_none() => Some(token.id),
+        _ => None,
+    };
     let new = NewKey {
         repo_id,
         text,
         title: body.title,
         read_only: body.read_only.unwrap_or(false),
         added_by_id,
+        token_id,
         created_at: ctx.now(),
         last_used: None,
     };
@@ -471,6 +499,7 @@ fn seed_key(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
         title: seed.title,
         read_only: seed.read_only.unwrap_or(false),
         added_by_id: Some(adder.id),
+        token_id: None,
         created_at: time(seed.created_at.as_deref(), "created_at")?
             .unwrap_or_else(|| ctx.clock.now()),
         last_used: time(seed.last_used.as_deref(), "last_used")?,

@@ -356,7 +356,7 @@ pub(crate) fn paged<T, R: Serialize>(
     }
 }
 
-fn page(ctx: &Ctx<'_>, rows: &[Arc<Invitation>]) -> Result<Reply, ApiError> {
+fn page(ctx: &Ctx<'_>, rows: &[&Arc<Invitation>]) -> Result<Reply, ApiError> {
     let now = ctx.now();
     paged(ctx, rows, |i| render(ctx.tx(), ctx.urls(), i, now))
 }
@@ -392,12 +392,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             ApiError::forbidden("Must have admin rights to Repository.").with_docs(LIST_DOCS)
         );
     }
-    let rows: Vec<Arc<Invitation>> = ctx
-        .tx()
-        .table::<Invitations>()
-        .in_repo(repo.id)
-        .cloned()
-        .collect();
+    let rows: Vec<&Arc<Invitation>> = ctx.tx().table::<Invitations>().in_repo(repo.id).collect();
     page(ctx, &rows)
 }
 
@@ -504,7 +499,7 @@ fn sso(ctx: &Ctx<'_>, repo: &Repo) -> Result<(), ApiError> {
 fn mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = signed_in_user(ctx)?;
     let tx = ctx.tx();
-    let mut rows: Vec<Arc<Invitation>> = Vec::new();
+    let mut rows: Vec<&Arc<Invitation>> = Vec::new();
     let mut needs_sso: BTreeSet<i64> = BTreeSet::new();
     for invitation in tx.table::<Invitations>().children(user.id) {
         if !token_reaches(tx, ctx.actor(), invitation, Access::Read) {
@@ -516,7 +511,7 @@ fn mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         if sso(ctx, repo).is_err() {
             needs_sso.insert(repo.owner_id);
         } else {
-            rows.push(invitation.clone());
+            rows.push(invitation);
         }
     }
     let mut reply = page(ctx, &rows)?;
@@ -787,6 +782,7 @@ mod tests {
                         title: String::new(),
                         read_only: true,
                         added_by_id: None,
+                        token_id: None,
                         created_at: Timestamp::SEED,
                         last_used: None,
                     })?;

@@ -1783,3 +1783,49 @@ async fn the_users_invitation_list_names_its_scopes_and_answers_a_matching_etag_
     );
     assert_eq!(again.status.as_u16(), 304);
 }
+
+#[tokio::test]
+async fn a_deploy_key_goes_with_the_personal_token_that_created_it() {
+    // Given a key alice adds to acme/public with her personal token, and a second token of hers
+    let server = start(vec![json!({"kind": "token", "user": fixture::ALICE,
+                                   "token": "ghp_alice_second_token", "scopes": ["repo"]})])
+    .await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let key = checked(
+        &alice
+            .post(&format!("{PUBLIC}/keys"), &json!({"key": KEY_ONE}))
+            .await,
+        201,
+    );
+
+    // When the token that created it is revoked, and alice reads and adds keys with the other
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let token = tx
+                .table::<Tokens>()
+                .iter()
+                .find(|t| t.token == fixture::ALICE_TOKEN)
+                .cloned()
+                .ok_or_else(hubdouble_model::ApiError::not_found)?;
+            let mut revoked = (*token).clone();
+            revoked.revoked = true;
+            tx.table_mut::<Tokens>().replace(revoked)?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("revoke the token: {e}"));
+    let second = user(&server, "ghp_alice_second_token");
+    let read = second.get(&format!("{PUBLIC}/keys/{}", key["id"])).await;
+    let listed = checked(&second.get(&format!("{PUBLIC}/keys")).await, 200);
+    let again = second
+        .post(&format!("{NOTES}/keys"), &json!({"key": KEY_ONE}))
+        .await;
+
+    // Then the key is gone with the token, as GitHub deletes a deploy key with the personal
+    // access token that created it, and its key can be added again
+    checked(&read, 404);
+    assert_eq!(ids(&listed), Vec::<i64>::new());
+    checked(&again, 201);
+}
