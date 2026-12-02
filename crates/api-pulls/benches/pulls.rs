@@ -298,6 +298,21 @@ fn shared_rules_and_own_rules(shared: u32, files: usize) -> (String, Vec<String>
     (owners, paths)
 }
 
+fn sibling_directories_under_globs(globs: usize, files: usize) -> (String, Vec<String>) {
+    let shared = (0..globs).fold(String::new(), |text, g| {
+        let glob = format!("{}*{}", "a".repeat(g / 8 + 1), "a".repeat(g % 8 + 1));
+        (0..63).fold(text, |text, n| text + &format!("/{glob}/q{g}x{n} @w{n}\n"))
+    });
+    let prefix = "a".repeat(globs / 8 + 1);
+    let paths: Vec<String> = (0..files)
+        .map(|m| format!("{prefix}x{m}aaaaaaaa/own"))
+        .collect();
+    let owners = paths.iter().enumerate().fold(shared, |text, (m, path)| {
+        text + &format!("/{path} @own-{m}\n")
+    });
+    (owners, paths)
+}
+
 fn codeowners_reads(c: &mut Criterion) {
     let areas: String = (1..=1000).fold("* @acme\n".to_owned(), |text, n| {
         text + &format!("**/area-{n}/ @acme\n")
@@ -315,6 +330,13 @@ fn codeowners_reads(c: &mut Criterion) {
     codeowners_read(
         c,
         "read_the_review_decision_of_an_approved_pull_of_2000_files_under_1024_shared_rules_of_unknown_owners_and_a_rule_each",
+        &owners,
+        &files,
+    );
+    let (owners, files) = sibling_directories_under_globs(512, 2000);
+    codeowners_read(
+        c,
+        "read_the_review_decision_of_an_approved_pull_of_2000_sibling_directories_that_512_globs_of_63_rules_each_match",
         &owners,
         &files,
     );
@@ -649,7 +671,36 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    let (owners, files) = sibling_directories_under_globs(512, 2000);
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_2000_sibling_directories_that_512_globs_of_63_rules_each_match",
+        &owners,
+        &files,
+        1,
+    );
+    codeowners_change_beside_other_directories(c);
     codeowners_change_beside_closed_pulls(c);
+}
+
+fn codeowners_change_beside_other_directories(c: &mut Criterion) {
+    for (root, place) in [
+        ("", "other_directories"),
+        ("shared/", "other_directories_under_the_same_root"),
+    ] {
+        let areas = (1..=20_000).fold(String::new(), |text, n| {
+            text + &format!("/{root}area-{n}/ @owner\n")
+        });
+        codeowners_change_push(
+            c,
+            &format!(
+                "push_a_codeowners_change_to_the_base_of_100_pulls_beside_20000_rules_of_{place}"
+            ),
+            &format!("{areas}/{root}changes/ @owner\n"),
+            &[format!("{root}changes/1.txt")],
+            100,
+        );
+    }
 }
 
 fn owners_file(owners: &str, n: u64) -> FileChange {
