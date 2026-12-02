@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 const WITHOUT_REPO_SCOPE: &str = "ghp_alice_without_repo";
 const ALICE_PUBLIC_ID: i64 = 3101;
 const ALICE_SECRET_ID: i64 = 3102;
+const SSO_SECRET_ID: i64 = 3103;
 
 async fn start() -> TestServer {
     TestServer::builder()
@@ -22,6 +23,11 @@ async fn start() -> TestServer {
             json!({"kind": "repository", "id": ALICE_SECRET_ID, "owner": fixture::ALICE,
                    "name": "secret", "visibility": "private", "has_issues": true,
                    "files": {"README.md": "# secret\n"}}),
+        )
+        .entry(
+            json!({"kind": "repository", "id": SSO_SECRET_ID, "owner": fixture::SSO_ORG,
+                   "name": "vault", "visibility": "private",
+                   "files": {"README.md": "# vault\n"}}),
         )
         .start()
         .await
@@ -101,45 +107,121 @@ async fn the_hovercard_names_the_owner_of_a_repository() {
 
 #[tokio::test]
 async fn the_hovercard_names_the_author_of_an_issue_and_their_first_one() {
-    // Given alice opens two issues in acme/public, and bob opens one
+    // Given alice opens an issue in her notes, then two in acme/public, and bob opens one in
+    // acme/public and then one in alice/notes
     let server = start().await;
     let alice = with(&server, fixture::ALICE_TOKEN);
     let bob = with(&server, fixture::BOB_TOKEN);
-    let first = open_issue(&alice, "acme/public", "first").await;
-    let second = open_issue(&alice, "acme/public", "second").await;
+    let ever = open_issue(&alice, "alice/notes", "ever").await;
+    let in_org = open_issue(&alice, "acme/public", "first in acme").await;
+    let again = open_issue(&alice, "acme/public", "again").await;
     let bobs = open_issue(&bob, "acme/public", "bob's").await;
+    let in_repo = open_issue(&bob, "alice/notes", "bob's in notes").await;
     let card = |login: &str, id: i64| {
         format!("users/{login}/hovercard?subject_type=issue&subject_id={id}")
     };
 
-    // When bob reads alice's hovercard for each issue
-    let on_first = bob.get(&card("alice", first)).await;
-    let on_second = bob.get(&card("alice", second)).await;
+    // When bob reads the hovercards of each author for each issue
+    let on_ever = bob.get(&card("alice", ever)).await;
+    let on_org = bob.get(&card("alice", in_org)).await;
+    let on_again = bob.get(&card("alice", again)).await;
     let on_bobs = bob.get(&card("alice", bobs)).await;
+    let on_repo = bob.get(&card("bob", in_repo)).await;
 
-    // Then her first issue in the organization carries the suffix of live
-    // `users/sodahsu/hovercard` on cli/cli issue 15217, the next one the plain context of
-    // live `users/babakks/hovercard` on issue 15070 (2026-12-02), and another's issue none
+    // Then each carries the suffix that live GitHub writes (2026-12-02): `their first ever`
+    // (`users/oscarmd26` on issue subject 6752077085), `their first in @cli` for an
+    // organization (`users/sodahsu` on cli/cli issue 15217), `their first in
+    // octocat/Spoon-Knife` for a repository of a user (`users/samsak123` on 6752191672), and
+    // none for a later one (`users/babakks` on cli/cli issue 15070); another's issue has none
     assert_eq!(
-        contexts(&on_first),
+        contexts(&on_ever),
+        [context(
+            "Opened this issue (their first ever)",
+            "issue-opened"
+        )]
+    );
+    assert_eq!(
+        contexts(&on_org),
         [context(
             "Opened this issue (their first in @acme)",
             "issue-opened"
         )]
     );
     assert_eq!(
-        contexts(&on_second),
+        contexts(&on_again),
         [context("Opened this issue", "issue-opened")]
     );
     assert_eq!(contexts(&on_bobs), []);
+    assert_eq!(
+        contexts(&on_repo),
+        [context(
+            "Opened this issue (their first in alice/notes)",
+            "issue-opened"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn an_earlier_issue_that_the_caller_cannot_see_does_not_change_the_hovercard() {
+    // Given alice opens an issue in acme/private and then one in acme/public; carol reads the
+    // private repository and bob does not
+    let server = start().await;
+    let alice = with(&server, fixture::ALICE_TOKEN);
+    let bob = with(&server, fixture::BOB_TOKEN);
+    let carol = with(&server, fixture::CAROL_TOKEN);
+    open_issue(&alice, "acme/private", "hidden").await;
+    let public = open_issue(&alice, "acme/public", "shown").await;
+    let card = format!("users/alice/hovercard?subject_type=issue&subject_id={public}");
+
+    // When both read alice's hovercard for the public issue
+    let for_bob = bob.get(&card).await;
+    let for_carol = carol.get(&card).await;
+
+    // Then bob learns nothing of the hidden issue, and carol, who sees it, gets no suffix
+    assert_eq!(
+        contexts(&for_bob),
+        [context(
+            "Opened this issue (their first ever)",
+            "issue-opened"
+        )]
+    );
+    assert_eq!(
+        contexts(&for_carol),
+        [context("Opened this issue", "issue-opened")]
+    );
+}
+
+#[tokio::test]
+async fn a_private_subject_of_an_organization_that_enforces_sso_needs_sso() {
+    // Given a private repository of acme-sso, of which alice is an admin, and her classic
+    // token that has not passed the organization's SSO
+    let server = start().await;
+    let alice = with(&server, fixture::ALICE_TOKEN);
+
+    // When she reads her hovercard for that repository
+    let answer = alice
+        .get(&format!(
+            "users/alice/hovercard?subject_type=repository&subject_id={SSO_SECRET_ID}"
+        ))
+        .await;
+
+    // Then the organization's SSO refuses it, as for its other resources
+    assert_eq!(answer.status.as_u16(), 403);
+    assert!(
+        answer.header("x-github-sso").starts_with("required; url="),
+        "{:?}",
+        answer.header("x-github-sso")
+    );
 }
 
 #[tokio::test]
 async fn the_hovercard_names_the_author_of_a_pull_request_by_either_id() {
-    // Given alice opens a pull request from the feature branch of acme/public
+    // Given alice opens an issue in acme/public and then a pull request from its feature
+    // branch
     let server = start().await;
     let alice = with(&server, fixture::ALICE_TOKEN);
     let bob = with(&server, fixture::BOB_TOKEN);
+    open_issue(&alice, "acme/public", "an issue first").await;
     let opened = alice
         .post(
             "repos/acme/public/pulls",
@@ -171,12 +253,12 @@ async fn the_hovercard_names_the_author_of_a_pull_request_by_either_id() {
         ))
         .await;
 
-    // Then the first two name the pull request, with the suffix of live
-    // `users/sjawhar/hovercard` on cli/cli pull request 15207, as live GitHub reads the issue
-    // ID of pull request 15213 as that pull request, and the third is 404, as live GitHub
-    // answers that issue ID as a pull request ID (2026-12-02)
+    // Then the first two name the pull request as her first, which counts pull requests apart
+    // from issues, as live `users/ArianPashae/hovercard` names pull request 5383003950 their
+    // first in @cli and 5399803250 not (2026-12-02); live GitHub reads the issue ID of pull
+    // request 15213 as that pull request, and answers that issue ID as a pull request ID 404
     let named = [context(
-        "Opened this pull request (their first in @acme)",
+        "Opened this pull request (their first ever)",
         "git-pull-request",
     )];
     assert_eq!(contexts(&by_pull), named);
@@ -193,7 +275,8 @@ async fn a_hovercard_subject_that_is_incomplete_unknown_or_not_a_user_is_404() {
     let public = fixture::PUBLIC_REPO_ID;
 
     // When he sends a type without an ID, an ID without a type, an unknown type, a type in
-    // another case, an ID that is no number, an empty ID and IDs that name nothing of the type
+    // another case, an ID that is no number, an empty or negative ID and IDs that name nothing
+    // of the type
     let type_alone = bob.get(&format!("{base}?subject_type=repository")).await;
     let failing = [
         format!("{base}?subject_id={public}"),
@@ -201,6 +284,7 @@ async fn a_hovercard_subject_that_is_incomplete_unknown_or_not_a_user_is_404() {
         format!("{base}?subject_type=Repository&subject_id={public}"),
         format!("{base}?subject_type=repository&subject_id=abc"),
         format!("{base}?subject_type=repository&subject_id="),
+        format!("{base}?subject_type=repository&subject_id=-{public}"),
         format!("{base}?subject_type=repository&subject_id=999999999"),
         format!(
             "{base}?subject_type=organization&subject_id={}",
@@ -217,6 +301,22 @@ async fn a_hovercard_subject_that_is_incomplete_unknown_or_not_a_user_is_404() {
     assert_eq!(contexts(&type_alone), []);
     for path in &failing {
         assert_eq!(bob.get(path).await.status.as_u16(), 404, "{path}");
+    }
+
+    // And an ID with a sign, space around it or text after it is read as its leading number,
+    // as live `users/octocat/hovercard` reads `%2B1300192`, `%201300192` and `1300192x`
+    // (2026-12-02)
+    for id in [
+        format!("%2B{ALICE_PUBLIC_ID}"),
+        format!("%20{ALICE_PUBLIC_ID}"),
+        format!("{ALICE_PUBLIC_ID}x"),
+    ] {
+        let path = format!("{base}?subject_type=repository&subject_id={id}");
+        assert_eq!(
+            contexts(&bob.get(&path).await),
+            [context("Owns this repository", "repo")],
+            "{path}"
+        );
     }
 
     // And an organization subject answers without a context, and the ghost user has a card
