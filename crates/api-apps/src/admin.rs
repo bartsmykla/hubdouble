@@ -318,10 +318,7 @@ fn update_installation(
 
 fn folded(permissions: &BTreeMap<String, Access>) -> BTreeMap<String, Access> {
     let mut one = permissions.clone();
-    if let Some(level) = one.remove("emails") {
-        let held = one.entry("email_addresses".to_owned()).or_insert(level);
-        *held = (*held).max(level);
-    }
+    crate::installations::schema_names(&mut one);
     one
 }
 

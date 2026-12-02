@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::admin::revoke_tokens;
 use crate::events;
-use crate::installations::{secret, selection};
+use crate::installations::{schema_names, secret, selection};
 use crate::user_installations::{accessible, reads};
 
 pub(crate) fn register(registry: &mut Registry) {
@@ -174,8 +174,10 @@ fn scoped(
         .ok_or_else(ApiError::not_found)?;
     let selection = selection(installation, token.repo_ids.as_deref());
     let account = SimpleUser::new(ctx.urls(), account);
+    let mut permissions = effective(token, installation, app);
+    schema_names(&mut permissions);
     Ok(ScopedInstallation {
-        permissions: effective(token, installation, app),
+        permissions,
         repository_selection: selection.as_str(),
         single_file_name: None,
         has_multiple_single_files: false,
@@ -419,13 +421,7 @@ fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if !narrowed.repo_ids.iter().flatten().all(reachable) {
         return Err(AuthError::RepositoryNotAccessible.into());
     }
-    if let Some(level) = narrowed.permissions.remove("emails") {
-        let held = narrowed
-            .permissions
-            .entry("email_addresses".into())
-            .or_insert(level);
-        *held = (*held).max(level);
-    }
+    schema_names(&mut narrowed.permissions);
     narrowed
         .permissions
         .entry("metadata".into())

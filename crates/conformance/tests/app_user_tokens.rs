@@ -1466,10 +1466,12 @@ async fn a_scoped_token_keeps_the_apps_key_and_block_grants_under_either_name() 
     let keys = narrow.get("user/keys").await;
     let blocks = narrow.get("user/blocks").await;
 
-    // Then the first holds both grants of the App and reads the keys and the blocks, and the
-    // second is given, as both names name one permission
+    // Then the first holds both grants of the App, under the names of the permission schema,
+    // and reads the keys and the blocks, and the second is given, as both names name one
+    // permission
     let permissions = &whole["installation"]["permissions"];
-    assert_eq!(permissions["keys"], "read", "{permissions:?}");
+    assert_eq!(permissions["git_ssh_keys"], "read", "{permissions:?}");
+    assert_eq!(permissions.get("keys"), None, "{permissions:?}");
     assert_eq!(permissions["blocking"], "read", "{permissions:?}");
     assert_eq!(keys.status, StatusCode::OK, "{:?}", keys.body);
     assert_eq!(blocks.status, StatusCode::OK, "{:?}", blocks.body);

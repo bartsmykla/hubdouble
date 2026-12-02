@@ -1133,6 +1133,44 @@ async fn an_installation_never_holds_the_permission_of_user_access_tokens() {
 }
 
 #[tokio::test]
+async fn the_key_permission_reads_under_its_schema_name_and_its_other_name_is_no_change() {
+    // Given an App seeded with the key permission under the name of GitHub's REST reference,
+    // and an installation of it seeded without permissions of its own
+    let server = setup()
+        .entry(json!({
+            "kind": "app", "id": 4011, "slug": "keyring", "owner": fixture::ALICE,
+            "public_key": fixture::APP_PUBLIC_KEY,
+            "webhook": {"url": format!("{{{{env \"{}\"}}}}", fixture::WEBHOOK_URL_ENV),
+                        "secret": fixture::WEBHOOK_SECRET},
+            "permissions": {"contents": "read", "keys": "read"}
+        }))
+        .entry(json!({
+            "kind": "installation", "id": 5011, "app": "keyring", "account": fixture::BOB
+        }))
+        .start()
+        .await;
+
+    // When the installation is read, and an admin request sends back what the read answered
+    let read = server.admin(Method::GET, "installation/5011", None).await;
+    let same = server
+        .admin(
+            Method::PATCH,
+            "installation/5011",
+            Some(&json!({"permissions": read.json()["permissions"]})),
+        )
+        .await;
+
+    // Then the read names the permission as the permission schema does, and the other name
+    // is taken as no change, so no event is sent
+    assert_eq!(
+        read.json()["permissions"],
+        json!({"contents": "read", "git_ssh_keys": "read"})
+    );
+    assert_eq!(same.status, StatusCode::OK, "{:?}", same.body);
+    assert_eq!(events(&server).await, Vec::<Value>::new());
+}
+
+#[tokio::test]
 async fn the_lists_of_a_user_access_token_answer_304_to_their_own_tag() {
     // Given alice's user access token of the App
     let server = setup().start().await;

@@ -66,14 +66,17 @@ pub(crate) fn render(
         account,
         suspended_by.map(AsRef::as_ref),
     );
-    if let Some(level) = rendered.permissions.remove("emails") {
-        let held = rendered
-            .permissions
-            .entry("email_addresses".to_owned())
-            .or_insert(level);
-        *held = (*held).max(level);
-    }
+    schema_names(&mut rendered.permissions);
     Ok(rendered)
+}
+
+pub(crate) fn schema_names(permissions: &mut BTreeMap<String, Access>) {
+    for (alias, name) in [("emails", "email_addresses"), ("keys", "git_ssh_keys")] {
+        if let Some(level) = permissions.remove(alias) {
+            let held = permissions.entry(name.to_owned()).or_insert(level);
+            *held = (*held).max(level);
+        }
+    }
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
