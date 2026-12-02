@@ -110,8 +110,8 @@ fn comments(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let view = view::rest_view(ctx)?;
     let outdated = ctx.tx().table::<anchors::OutdatedAt>();
     ctx.page(&rows, |c| {
-        let outdated_at = outdated.get(c.thread_id).map(|o| o.commit.as_str());
-        view::ReviewCommentOfReview::new(view.comment(c, issue.number), outdated_at)
+        let outdated_at = outdated.get(c.thread_id).map(|o| o.commit.to_string());
+        view::ReviewCommentOfReview::new(view.comment(c, issue.number), outdated_at.as_deref())
     })
 }
 
