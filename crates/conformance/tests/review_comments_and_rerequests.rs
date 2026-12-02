@@ -91,12 +91,15 @@ async fn the_comments_of_one_review_list_in_order_without_line_fields() {
     );
     let first = alice.get(&format!("{path}?per_page=1")).await;
 
-    // Then only the review's comments come, oldest first, without the line and subject fields
+    // Then only the review's comments come, oldest first, without the line and subject fields, and marked as not
+    // made by Copilot, as live cli/cli review 6110298273 marks a person's comment
     let bodies: Vec<&Value> = all.as_array().unwrap().iter().map(|c| &c["body"]).collect();
     assert_eq!(bodies, [&json!("First"), &json!("Second")]);
     for comment in all.as_array().unwrap() {
         assert_eq!(comment["pull_request_review_id"], review);
         assert_eq!(comment["user"]["login"], fixture::ALICE);
+        assert_eq!(comment["is_copilot_code_review"], false);
+        assert_eq!(comment["copilot_code_review_sources"], json!([]));
         for field in LINE_FIELDS {
             assert!(comment.get(field).is_none(), "{field} in {comment}");
         }

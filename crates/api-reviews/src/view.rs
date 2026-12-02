@@ -6,6 +6,7 @@ use hubdouble_render::{ReactionRollup, ReviewCommentLinks, SimpleUser, Team, Url
 use hubdouble_rest::Ctx;
 use hubdouble_store::{Accounts, Issues, Reactions, Teams, Tx};
 use serde::Serialize;
+use serde_json::Value;
 
 pub fn pull(ctx: &Ctx<'_>) -> Result<Arc<Issue>, ApiError> {
     ctx.tx()
@@ -112,7 +113,8 @@ impl<'a> View<'a> {
 }
 
 /// A review comment as `pulls/list-comments-for-review` writes it: GitHub leaves out the line,
-/// side and subject fields that the other review comment answers carry.
+/// side and subject fields that the other review comment answers carry, and marks every comment
+/// as not made by Copilot code review, which hubdouble does not have.
 #[derive(Serialize)]
 pub struct ReviewCommentOfReview {
     pub url: String,
@@ -138,6 +140,8 @@ pub struct ReviewCommentOfReview {
     #[serde(rename = "_links")]
     pub links: ReviewCommentLinks,
     pub reactions: ReactionRollup,
+    pub is_copilot_code_review: bool,
+    pub copilot_code_review_sources: [Value; 0],
 }
 
 impl From<hubdouble_render::ReviewComment> for ReviewCommentOfReview {
@@ -163,6 +167,8 @@ impl From<hubdouble_render::ReviewComment> for ReviewCommentOfReview {
             author_association: c.author_association,
             links: c.links,
             reactions: c.reactions,
+            is_copilot_code_review: false,
+            copilot_code_review_sources: [],
         }
     }
 }
