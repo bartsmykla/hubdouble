@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use foldhash::fast::FixedState;
 use hubdouble_api_orgs::TeamViewer;
 use hubdouble_auth::{Actor, Target, authorize};
 use hubdouble_git::{Ancestry, Git, ObjectId};
@@ -720,7 +721,12 @@ fn each_token(text: &str, mut each: impl FnMut(Token<&str>)) {
         });
     };
     let mut at = 0;
-    for (start, word) in text.unicode_word_indices() {
+    each_word(text, |start, word| {
+        if word.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            emit((start, start + word.len()), at, false);
+            at += 1;
+            return;
+        }
         if !word.chars().all(char::is_alphanumeric) {
             emit((start, start + word.len()), at, true);
         }
@@ -728,7 +734,50 @@ fn each_token(text: &str, mut each: impl FnMut(Token<&str>)) {
             emit((start + from, start + to), at, false);
             at += 1;
         }
+    });
+}
+
+/// Calls `each` with the byte offset and the text of each Unicode word of `text` that holds
+/// a letter or a digit, in order, as `unicode_word_indices` gives them.
+pub(crate) fn each_word<'t>(text: &'t str, mut each: impl FnMut(usize, &'t str)) {
+    if text.is_ascii() {
+        ascii_words(text).for_each(|(start, word)| each(start, word));
+    } else {
+        text.unicode_word_indices()
+            .for_each(|(start, word)| each(start, word));
     }
+}
+
+fn ascii_words(text: &str) -> impl Iterator<Item = (usize, &str)> + '_ {
+    let bytes = text.as_bytes();
+    let part = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let joins = |before: u8, mid: u8, after: u8| {
+        (before.is_ascii_alphabetic()
+            && after.is_ascii_alphabetic()
+            && matches!(mid, b':' | b'.' | b'\''))
+            || (before.is_ascii_digit()
+                && after.is_ascii_digit()
+                && matches!(mid, b',' | b';' | b'.' | b'\''))
+    };
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let start = at + bytes.get(at..)?.iter().position(part)?;
+            let mut end = start;
+            loop {
+                end += bytes[end..].iter().take_while(|b| part(b)).count();
+                match bytes.get(end - 1..end + 2) {
+                    Some(&[before, mid, after]) if joins(before, mid, after) => end += 2,
+                    _ => break,
+                }
+            }
+            at = end;
+            let word = &text[start..end];
+            if word.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                return Some((start, word));
+            }
+        }
+    })
 }
 
 /// The tokens of a field in order. Each run of letters and digits of a Unicode word is a
@@ -787,7 +836,7 @@ struct Phrase {
 }
 
 impl Phrase {
-    fn new(word: &Word, distinct: &mut HashMap<String, usize>) -> Phrase {
+    fn new(word: &Word, distinct: &mut HashMap<String, usize, FixedState>) -> Phrase {
         let words = words(&word.text);
         let len = words.len();
         let mut group: HashMap<usize, usize> = HashMap::new();
@@ -892,7 +941,7 @@ impl Phrase {
 struct Phrases {
     ids: HashMap<Word, usize>,
     list: Vec<Phrase>,
-    words: HashMap<String, usize>,
+    words: HashMap<String, usize, FixedState>,
 }
 
 impl Phrases {
@@ -900,7 +949,7 @@ impl Phrases {
         let mut phrases = Phrases {
             ids: HashMap::new(),
             list: Vec::new(),
-            words: HashMap::new(),
+            words: HashMap::default(),
         };
         for term in terms {
             if phrases.ids.contains_key(term) {
@@ -1114,6 +1163,32 @@ mod tests {
         // best practices finds no practice, specific is not there, and a and b in two fields
         // are no phrase, as live searches of these words show
         assert_eq!(found, [true, false, false, false, true]);
+    }
+
+    #[test]
+    fn the_words_of_an_ascii_text_are_its_unicode_words() {
+        // Given every text of up to five characters from letters, digits and the ASCII
+        // characters that the Unicode word rules join or break on
+        let alphabet = b"aZ1_:.',; \"-\r\n";
+        let mut bytes = Vec::new();
+        for len in 0..=5u32 {
+            for mut n in 0..alphabet.len().pow(len) {
+                bytes.clear();
+                for _ in 0..len {
+                    bytes.push(alphabet[n % alphabet.len()]);
+                    n /= alphabet.len();
+                }
+                let text = std::str::from_utf8(&bytes).unwrap();
+
+                // When its words are read
+                let mut words = Vec::new();
+                each_word(text, |start, word| words.push((start, word)));
+
+                // Then they are the words and offsets that unicode-segmentation gives
+                let expected: Vec<(usize, &str)> = text.unicode_word_indices().collect();
+                assert_eq!(words, expected, "{text:?}");
+            }
+        }
     }
 
     #[test]

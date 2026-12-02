@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 comrak.workspace = true
+foldhash.workspace = true
 http.workspace = true
 hubdouble-admin.workspace = true
 hubdouble-api-checks.workspace = true

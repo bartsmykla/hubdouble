@@ -226,17 +226,17 @@ pub(crate) struct Query<'q> {
     pub(crate) optional: Vec<Word>,
     pub(crate) groups: Vec<Node<'q>>,
     /// Each word of the text that `NOT` does not negate, in query order, as Lucene's
-    /// highlighter reads the clauses of a query.
-    pub(crate) lit: Vec<Word>,
+    /// highlighter reads the clauses of a query: its text without quotes, and whether it is
+    /// quoted.
+    pub(crate) lit: Vec<(&'q str, bool)>,
     pub(crate) sort: SortKey,
     pub(crate) ascending: bool,
     pub(crate) refusal: Option<Refusal<'q>>,
     pub(crate) text_chars: usize,
     /// The issue numbers that the text names, sorted and once each: each word between ASCII
     /// spaces, tabs or line ends that holds a text token or part of one, without one quote at
-    /// each end, that
-    /// is ASCII digits with no leading zero after an optional `#`. A word with another
-    /// character, such as `(14780)` or a non-breaking space, names none.
+    /// each end, that is ASCII digits with no leading zero after an optional `#`. A word with
+    /// another character, such as `(14780)` or a non-breaking space, names none.
     pub(crate) numbers: Vec<i64>,
 }
 
@@ -899,29 +899,39 @@ fn is_ascii_space(c: char) -> bool {
 }
 
 fn numbers_in(text: &str, spans: &[Range<usize>]) -> Vec<i64> {
-    let mut spans = spans.iter().peekable();
-    let mut at = 0;
-    let mut numbers: Vec<i64> = text
-        .split(is_ascii_space)
-        .filter(|word| {
-            let (start, end) = (at, at + word.len());
-            at = end + 1;
-            while spans.next_if(|s| s.end <= start).is_some() {}
-            spans.peek().is_some_and(|s| s.start < end)
-        })
-        .filter_map(|word| {
-            let word = word.strip_prefix('"').unwrap_or(word);
-            let word = word.strip_suffix('"').unwrap_or(word);
-            let digits = word.strip_prefix('#').unwrap_or(word);
-            if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            digits.parse().ok()
-        })
-        .collect();
+    let bytes = text.as_bytes();
+    let space = |b: &u8| is_ascii_space(char::from(*b));
+    let mut numbers = Vec::new();
+    let mut read = 0;
+    for span in spans {
+        if span.end <= read {
+            continue;
+        }
+        let start = span.start.max(read);
+        let from = bytes[read..start]
+            .iter()
+            .rposition(space)
+            .map_or(read, |i| read + i + 1);
+        let to = bytes[span.end..]
+            .iter()
+            .position(space)
+            .map_or(bytes.len(), |i| span.end + i);
+        numbers.extend(bytes[from..to].split(space).filter_map(issue_number));
+        read = to;
+    }
     numbers.sort_unstable();
     numbers.dedup();
     numbers
+}
+
+fn issue_number(word: &[u8]) -> Option<i64> {
+    let word = word.strip_prefix(b"\"").unwrap_or(word);
+    let word = word.strip_suffix(b"\"").unwrap_or(word);
+    let digits = word.strip_prefix(b"#").unwrap_or(word);
+    if digits.starts_with(b"0") || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 fn list(value: &str) -> impl Iterator<Item = &str> {
@@ -1762,7 +1772,7 @@ impl<'q> Parser<'q> {
         }
     }
 
-    fn text_term(&mut self, token: &str, parens: usize, not: bool) -> Leaf<'q> {
+    fn text_term(&mut self, token: &'q str, parens: usize, not: bool) -> Leaf<'q> {
         self.text.0 += token.chars().count() + parens;
         self.text.1 += 1;
         if !token.chars().any(char::is_alphanumeric) {
@@ -1772,12 +1782,8 @@ impl<'q> Parser<'q> {
             self.wordless |= !unquote(token).is_empty();
         }
         let node = term(token, not);
-        if let Some(Node::Term {
-            negated: false,
-            term,
-        }) = &node
-        {
-            self.q.lit.push(term.clone());
+        if !not && node.is_some() {
+            self.q.lit.push((unquote(token), !plain(token)));
         }
         Leaf::Node(node)
     }
@@ -2194,6 +2200,25 @@ mod tests {
         Word {
             text: text.to_owned(),
             quoted,
+        }
+    }
+
+    #[test]
+    fn a_number_that_a_non_breaking_space_joins_to_a_word_on_either_side_names_no_issue() {
+        // Given numbers that a non-breaking space joins to a text word or a qualifier before
+        // or after them, beside numbers between ASCII spaces
+        for (text, expected) in [
+            ("zzzzqqq\u{a0}14780 14781", &[14781][..]),
+            ("14780\u{a0}zzzzqqq 14781", &[14781]),
+            ("label:bug 14780 label:x\u{a0}14781", &[14780]),
+            ("14781\u{a0}label:x 14780", &[14780]),
+        ] {
+            // When the text is read for GraphQL and for REST
+            let (graphql, rest) = (Query::parse(text), Query::parse_rest(text));
+
+            // Then only a number between ASCII spaces names an issue
+            assert_eq!(graphql.numbers, expected, "{text:?}");
+            assert_eq!(rest.numbers, expected, "{text:?}");
         }
     }
 

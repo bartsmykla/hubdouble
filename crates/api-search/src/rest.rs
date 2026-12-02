@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
+use foldhash::fast::FixedState;
 use http::header::LINK;
 use hubdouble_api_issues::issue_view;
 use hubdouble_auth::Actor;
@@ -10,14 +11,13 @@ use hubdouble_rest::{Ctx, GithubMedia, Page, Reply, Vnd, accept_header};
 use hubdouble_store::{Accounts, IssueComments, Repos, Tx};
 use serde::Serialize;
 use serde_json::{Value, json};
-use unicode_segmentation::UnicodeSegmentation;
 
 use crate::kstem::kstem;
 use crate::plain::{Indents, plain_text};
-use crate::query::{Filter, Is, Query, Refusal, Word, YEARS, is_operator, sort_key, tokens};
+use crate::query::{Filter, Is, Query, Refusal, YEARS, is_operator, sort_key, tokens};
 use crate::search::{
-    PHRASE_SLOP, TEXT_CHARS, TOO_LONG, Token, analyzed, folded, people_known, review_bodies,
-    review_comments, run, targets, words,
+    PHRASE_SLOP, TEXT_CHARS, TOO_LONG, Token, analyzed, each_word, folded, people_known,
+    review_bodies, review_comments, run, targets, words,
 };
 
 const OPERATION_DOCS: &str =
@@ -260,7 +260,7 @@ fn item(
 }
 
 fn text_matches(tx: &Tx, urls: &Urls, i: &Issue, q: &Query<'_>) -> Vec<TextMatch> {
-    let phrases = Wanted::of(&q.lit);
+    let phrases = Wanted::of(q.lit.iter().copied());
     if phrases.phrases.is_empty() {
         return Vec::new();
     }
@@ -335,15 +335,15 @@ impl Wanted {
     /// The phrases that light a field: the tokens of a quoted word of the query as one
     /// phrase, and each token of a word without quotes alone, as Lucene reads a phrase query
     /// and the term queries of the tokens of one word.
-    fn of<'w>(clauses: impl IntoIterator<Item = &'w Word>) -> Wanted {
+    fn of<'w>(clauses: impl IntoIterator<Item = (&'w str, bool)>) -> Wanted {
         let mut wanted = Wanted {
             phrases: Vec::new(),
             quoted_at: Vec::new(),
             plain_at: HashMap::new(),
         };
-        for (at, word) in clauses.into_iter().enumerate() {
-            let tokens = words(&word.text);
-            if word.quoted && tokens.len() > 1 {
+        for (at, (text, quoted)) in clauses.into_iter().enumerate() {
+            let tokens = words(text);
+            if quoted && tokens.len() > 1 {
                 wanted.add(tokens, Some(at));
                 continue;
             }
@@ -374,7 +374,7 @@ fn matched(text: &str, indents: &Indents, wanted: &Wanted) -> Option<(String, Ve
     let words = analyzed(text);
     let places = WordPlaces::of(&words, phrases);
     let tokens = lucene_tokens(text, indents);
-    let mut starts = PhraseStarts::new(text, &tokens, wanted, &words);
+    let mut starts = PhraseStarts::new(text, &tokens, wanted, (&words, &places.keys));
     let mut lit = vec![(false, false); words.len()];
     for (index, phrase) in phrases.iter().enumerate() {
         light(&words, &places, (index, phrase), &mut lit, &mut starts);
@@ -431,8 +431,10 @@ fn matched(text: &str, indents: &Indents, wanted: &Wanted) -> Option<(String, Ve
 
 /// For each distinct phrase word, the positions of the tokens that hold it as written or as
 /// their `KStem` form, and beside them the indices of those tokens.
+type Keys<'k> = HashMap<&'k str, usize, FixedState>;
+
 struct WordPlaces<'p> {
-    keys: HashMap<&'p str, usize>,
+    keys: Keys<'p>,
     at: Vec<Vec<usize>>,
     tokens: Vec<Vec<usize>>,
     stem_of: Vec<Option<usize>>,
@@ -440,7 +442,7 @@ struct WordPlaces<'p> {
 
 impl<'p> WordPlaces<'p> {
     fn of(words: &[Token], phrases: &'p [Vec<String>]) -> Self {
-        let mut keys = HashMap::new();
+        let mut keys = Keys::default();
         for want in phrases.iter().flatten() {
             let next = keys.len();
             keys.entry(want.as_str()).or_insert(next);
@@ -457,12 +459,11 @@ impl<'p> WordPlaces<'p> {
                 places.at[key].push(token.at);
                 places.tokens[key].push(index);
             }
-            if let Some(key) = places
-                .keys
-                .get(token.stemmed.as_str())
-                .copied()
-                .filter(|&key| Some(key) != own)
-            {
+            let stem = (token.stemmed != token.word)
+                .then(|| places.keys.get(token.stemmed.as_str()).copied())
+                .flatten()
+                .filter(|&key| Some(key) != own);
+            if let Some(key) = stem {
                 places.at[key].push(token.at);
                 places.tokens[key].push(index);
                 if let Some(word_key) = own {
@@ -479,8 +480,11 @@ struct PhraseStarts<'t> {
     tokens: &'t [(usize, usize, usize)],
     wanted: &'t Wanted,
     words: &'t [Token],
+    keys: &'t Keys<'t>,
     word_tokens: Vec<(usize, usize)>,
-    terms: Vec<Option<(String, String)>>,
+    terms: Vec<Option<[Option<usize>; 2]>>,
+    phrase: Option<usize>,
+    clauses: Vec<Option<usize>>,
     first: Vec<Option<(usize, usize)>>,
 }
 
@@ -489,17 +493,36 @@ impl<'t> PhraseStarts<'t> {
         text: &'t str,
         tokens: &'t [(usize, usize, usize)],
         wanted: &'t Wanted,
-        words: &'t [Token],
+        (words, keys): (&'t [Token], &'t Keys<'t>),
     ) -> Self {
         PhraseStarts {
             text,
             tokens,
             wanted,
             words,
+            keys,
             word_tokens: Vec::new(),
             terms: Vec::new(),
+            phrase: None,
+            clauses: Vec::new(),
             first: Vec::new(),
         }
+    }
+
+    /// Keeps, for each distinct phrase word of `phrase`, the first quoted clause of that
+    /// phrase after the last plain clause of the word.
+    fn clauses_of(&mut self, phrase: usize) {
+        let (quoted_at, plain_at) = (&self.wanted.quoted_at[phrase], &self.wanted.plain_at);
+        self.clauses.clear();
+        self.clauses.resize(self.keys.len(), None);
+        for word in &self.wanted.phrases[phrase] {
+            let cleared = plain_at.get(word);
+            self.clauses[self.keys[word.as_str()]] = quoted_at
+                .iter()
+                .copied()
+                .find(|&at| cleared.is_none_or(|&cleared| cleared < at));
+        }
+        self.phrase = Some(phrase);
     }
 
     fn fill(&mut self) {
@@ -525,40 +548,38 @@ impl<'t> PhraseStarts<'t> {
     }
 
     fn add(&mut self, phrase: usize, from: usize, to: usize) {
-        let quoted_at = &self.wanted.quoted_at[phrase];
-        if quoted_at.is_empty() {
+        let Some(&lowest) = self.wanted.quoted_at[phrase].first() else {
             return;
-        }
+        };
         if self.first.len() < self.tokens.len() {
             self.fill();
+        }
+        if self.phrase != Some(phrase) {
+            self.clauses_of(phrase);
         }
         let (Some(&(start, _)), Some(&(_, last))) =
             (self.word_tokens.get(from), self.word_tokens.get(to))
         else {
             return;
         };
-        let (text, next) = (self.text, self.tokens.get(start + 1));
-        let (Some(first), Some(term), Some(&(from, to, _))) =
+        let (text, keys, next) = (self.text, self.keys, self.tokens.get(start + 1));
+        let (Some(first), Some(forms), Some(&(from, to, _))) =
             (self.first.get_mut(start), self.terms.get_mut(start), next)
         else {
             return;
         };
-        let (term, stemmed) = term.get_or_insert_with(|| {
+        if first.is_some_and(|(known, _)| known < lowest) {
+            return;
+        }
+        let forms = forms.get_or_insert_with(|| {
             let term = folded(&text[from..to]);
-            let stemmed = kstem(&term).into_owned();
-            (term, stemmed)
+            let stemmed = kstem(&term);
+            [term.as_str(), &*stemmed].map(|form| keys.get(form).copied())
         });
-        let (words, plain_at) = (&self.wanted.phrases[phrase], &self.wanted.plain_at);
-        let Some(clause) = [&*term, &*stemmed]
-            .into_iter()
-            .filter(|form| words.contains(form))
-            .filter_map(|form| {
-                let cleared = plain_at.get(form);
-                quoted_at
-                    .iter()
-                    .copied()
-                    .find(|&at| cleared.is_none_or(|&cleared| cleared < at))
-            })
+        let Some(clause) = forms
+            .iter()
+            .flatten()
+            .filter_map(|&key| self.clauses[key])
             .min()
         else {
             return;
@@ -764,7 +785,7 @@ fn fragments(
 fn lucene_tokens(text: &str, indents: &Indents) -> Vec<(usize, usize, usize)> {
     let mut tokens = Vec::new();
     let (mut at, mut units) = (0, 0);
-    for (start, word) in text.unicode_word_indices() {
+    each_word(text, |start, word| {
         units += text[at..start].chars().map(char::len_utf16).sum::<usize>()
             + indents.added_before(start)
             - indents.added_before(at);
@@ -778,7 +799,7 @@ fn lucene_tokens(text: &str, indents: &Indents) -> Vec<(usize, usize, usize)> {
         }
         at = start + word.len();
         tokens.push((piece, at, units));
-    }
+    });
     tokens
 }
 
@@ -787,18 +808,11 @@ mod tests {
     use super::*;
 
     fn phrases(query: &[&str]) -> Wanted {
-        clauses(&query.iter().map(|&q| (q, true)).collect::<Vec<_>>())
+        Wanted::of(query.iter().map(|&q| (q, true)))
     }
 
     fn clauses(query: &[(&str, bool)]) -> Wanted {
-        let words: Vec<Word> = query
-            .iter()
-            .map(|&(text, quoted)| Word {
-                text: text.to_owned(),
-                quoted,
-            })
-            .collect();
-        Wanted::of(&words)
+        Wanted::of(query.iter().copied())
     }
 
     fn hits(text: &str, query: &[&str]) -> (String, Vec<(String, [usize; 2])>) {

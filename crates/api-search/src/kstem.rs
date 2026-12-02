@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use foldhash::fast::FixedState;
+
 const MAX_WORD_LEN: usize = 50;
 
 #[derive(Clone, Copy)]
@@ -10,8 +12,8 @@ struct Entry {
     exception: bool,
 }
 
-static DICTIONARY: LazyLock<HashMap<&'static str, Entry>> = LazyLock::new(|| {
-    let mut dictionary = HashMap::new();
+static DICTIONARY: LazyLock<HashMap<&'static str, Entry, FixedState>> = LazyLock::new(|| {
+    let mut dictionary = HashMap::default();
     let mut section = "";
     for line in include_str!("kstem.txt").lines() {
         if line.starts_with('#') {
