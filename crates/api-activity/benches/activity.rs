@@ -257,7 +257,9 @@ fn feeds_with(
             .unwrap_or_else(|| panic!("{path}"));
         let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
         let events = if public { "events" } else { "private events" };
-        let name = if recent == 0 {
+        let name = if (repos, count, recent, public) == (1, 1_000, 1_000, true) {
+            path.to_owned()
+        } else if recent == 0 {
             format!("{path} of {count} expired {events}")
         } else if recent < count {
             format!("{path} of {count} {events}, all but the newest {recent} expired")

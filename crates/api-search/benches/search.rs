@@ -831,11 +831,16 @@ fn base_sha_search(c: &mut Criterion, pull_commits: i64) {
             Ok(middle)
         })
         .unwrap_or_else(|e| panic!("seed the pull request histories: {e:?}"));
+    let commits = if pull_commits == 1 {
+        String::new()
+    } else {
+        format!("of {pull_commits} commits ")
+    };
     graphql_search(
         c,
         &format!(
-            "search the sha of a base commit across 100 pull requests of {pull_commits} commits \
-             that left a base of 2000 commits at its first"
+            "search the sha of a base commit across 100 pull requests {commits}that left a base \
+             of 2000 commits at its first"
         ),
         &format!("repo:acme/repo {} is:pr", &middle.to_string()[..7]),
         &world,
