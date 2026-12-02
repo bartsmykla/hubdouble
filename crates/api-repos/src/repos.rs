@@ -54,12 +54,7 @@ fn count(n: usize) -> i64 {
 
 pub(crate) fn render(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo, owner: &Account) -> Repository {
     let mut out = Repository::new(urls, r, owner);
-    let forks = count(
-        tx.table::<Repos>()
-            .iter()
-            .filter(|f| f.fork_of == Some(r.id))
-            .count(),
-    );
+    let forks = count(tx.table::<Repos>().fork_count(r.id));
     let open = count(
         tx.table::<Issues>()
             .in_repo(r.id)
@@ -98,12 +93,7 @@ fn full(tx: &Tx, urls: &Urls, actor: &Actor, r: &Repo) -> Result<FullRepository,
     let owner = crate::owner(tx, r)?;
     let repos = tx.table::<Repos>();
     let root = repos.root(r.id);
-    let network = count(
-        repos
-            .iter()
-            .filter(|f| f.fork_of.is_some() && repos.root(f.id) == root)
-            .count(),
-    );
+    let network = count(repos.fork_count_below(root));
     Ok(FullRepository {
         repo: render(tx, urls, actor, r, owner),
         network_count: network,

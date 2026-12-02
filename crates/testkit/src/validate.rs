@@ -110,6 +110,7 @@ fn allow_newer_fields(mut schema: Value) -> Value {
             json!({ "type": ["string", "null"] }),
         ),
         ("issue", "type", json!({ "type": ["object", "null"] })),
+        ("issue", "status", json!({ "type": ["object", "null"] })),
         (
             "issue",
             "issue_field_values",
@@ -134,6 +135,16 @@ fn allow_newer_fields(mut schema: Value) -> Value {
             "issue",
             "pinned_comment",
             json!({ "oneOf": [{ "$ref": "#/definitions/issue-comment" }, { "type": "null" }] }),
+        ),
+        (
+            "issue-comment",
+            "pin",
+            json!({ "type": ["object", "null"] }),
+        ),
+        (
+            "issue-comment",
+            "minimized",
+            json!({ "type": ["object", "null"] }),
         ),
         (
             "repository$transferred/properties/changes/properties/owner/properties/from",

@@ -1,12 +1,12 @@
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use hubdouble_admin::Registrar;
 use hubdouble_model::{
-    Access, ApiError, Issue, IssueComment, IssueState, Label, Pull, PullRef, Repo, Review,
-    ReviewComment, ReviewState, Side, StateReason, SubjectType, Timestamp, Token, TokenKind,
-    node_id,
+    Access, ApiError, Enforcement, Issue, IssueComment, IssueState, Label, Pull, PullRef, Repo,
+    Review, ReviewComment, ReviewState, Rule, Ruleset, RulesetSource, RulesetTarget, Side,
+    StateReason, SubjectType, Timestamp, Token, TokenKind, node_id,
 };
 use hubdouble_store::{
-    IssueComments, Issues, Labels, Repos, ReviewComments, Reviews, Tokens, TxMut,
+    IssueComments, Issues, Labels, Repos, ReviewComments, Reviews, Rulesets, Tokens, TxMut,
 };
 use hubdouble_testkit::{Answer, GoGithub, Graphql, TestServer, fixture};
 use serde_json::{Value, json};
@@ -990,6 +990,8 @@ async fn words_without_an_operator_between_them_share_one_field_once_the_text_ho
         ("crashes+fails+OR+zzz", crashes),
         ("crashes+()+fails+NOT+zzz", &[]),
         ("crashes+%22%22+fails+NOT+zzz", crashes),
+        ("crashes+---+fails+NOT+zzz", &[]),
+        ("crashes+%22---%22+fails+NOT+zzz", crashes),
     ] {
         // When the words run through REST and GraphQL
         let rest = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
@@ -1008,7 +1010,9 @@ async fn words_without_an_operator_between_them_share_one_field_once_the_text_ho
         // readme created hello found 10, and readme created OR zzzzqqq found the 919 of
         // readme and zzzzqqq OR readme created the 3072 of created. An empty group inside a run
         // does not end it, but an empty quoted text does, as readme () created NOT zzzzqqq
-        // found 19 and readme "" created NOT zzzzqqq found 31
+        // found 19 and readme "" created NOT zzzzqqq found 31. A word of only punctuation
+        // reads as an empty group, and quoted as an empty quoted text, as
+        // readme --- created NOT zzzzqqq found 19 and readme "---" created NOT zzzzqqq 31
         assert_eq!(item_titles(&rest), expected, "{query}");
         assert_eq!(graphql, expected, "{query}");
     }
@@ -1579,6 +1583,73 @@ async fn rest_search_reads_repeated_and_bad_archived_qualifiers_as_github_does()
 }
 
 #[tokio::test]
+async fn rest_search_reads_a_language_by_its_linguist_name_or_alias_and_drops_an_unknown_one() {
+    // Given the search records with acme/public in Vim Script and erin's notes in JavaScript,
+    // and the searches of each repository and of both that each case must equal
+    let server = server().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            for (id, language) in [(PUBLIC, "Vim Script"), (NOTES, "JavaScript")] {
+                let repo = tx
+                    .table::<Repos>()
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(ApiError::not_found)?;
+                tx.table_mut::<Repos>().replace(Repo {
+                    language: Some(language.to_owned()),
+                    ..(*repo).clone()
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("set the languages: {e:?}"));
+    let titles = async |query: &str| {
+        let found = rest_json(
+            &server,
+            &format!("q=repo:acme/public+repo:erin/notes+{query}"),
+        )
+        .await;
+        item_titles(&found)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let both = titles("").await;
+    let public = titles("-repo:erin/notes").await;
+    let notes = titles("-repo:acme/public").await;
+    assert!(!public.is_empty() && !notes.is_empty());
+    let cases: &[(&str, &[String])] = &[
+        ("language:javascript", &notes),
+        ("language:js", &notes),
+        ("language:node", &notes),
+        ("-language:js", &public),
+        ("language:vim-script", &public),
+        ("language:%22vim+script%22", &public),
+        ("language:vimscript", &public),
+        ("language:VIM", &public),
+        ("language:py", &[]),
+        ("language:rusthon", &[]),
+        ("language:pypy", &both),
+        ("language:pyde", &both),
+        ("language:foobarbaz", &both),
+        ("-language:foobarbaz", &both),
+    ];
+    for (query, expected) in cases {
+        // When both repositories are searched through REST with a language qualifier
+        let found = titles(query).await;
+
+        // Then a Linguist name, with a dash or a space, or an alias picks the repository of
+        // that language, and a value that names no language, such as an interpreter or an
+        // extension, drops the qualifier, also when negated, as live searches of jquery/jquery,
+        // vim/vim and psf/requests gave
+        assert_eq!(found, *expected, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn rest_search_reads_only_the_first_4000_repositories_of_its_scope() {
     // Given erin's notes and 4000 more public repositories of erin, with an issue about a comet
     // in the first and in the last of them, and the sixth of them archived
@@ -1756,6 +1827,83 @@ async fn a_text_match_search_names_the_matched_field() {
 }
 
 #[tokio::test]
+async fn only_a_github_media_type_with_the_text_match_param_adds_text_matches() {
+    // Given an issue titled Parser crashes
+    let server = server().await;
+    for (accept, expected) in [
+        (TEXT_MATCH, true),
+        ("application/vnd.github.v3.text-match+json", true),
+        (
+            "application/vnd.github.text-match+json; charset=utf-8",
+            true,
+        ),
+        ("application/vnd.github.text-match", true),
+        (
+            "application/json, application/vnd.github.text-match+json",
+            true,
+        ),
+        ("application/json; x=text-match", false),
+        ("application/vnd.github.text-matches+json", false),
+        ("application/vnd.github+json", false),
+        (
+            "application/vnd.github+json, application/vnd.github.text-match+json",
+            true,
+        ),
+        (
+            "application/vnd.github.foo+json, application/vnd.github.text-match+json",
+            true,
+        ),
+        (
+            "application/vnd.github.text-match+json;q=0.1, application/vnd.github.foo+json",
+            true,
+        ),
+        ("application/vnd.github.raw.text-match+json", true),
+        ("application/vnd.github.text-match.foo+json", true),
+        ("application/vnd.github.text-match.+json", true),
+        ("application/vnd.github..text-match+json", false),
+        ("*/*, application/vnd.github.text-match+json;q=0.5", false),
+    ] {
+        // When it is found by its title with each Accept header
+        let found = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            "q=parser+in:title+repo:acme/public+is:issue",
+            accept,
+        )
+        .await
+        .json();
+
+        // Then a text-match name among the names of the GitHub ranges adds the text matches,
+        // as live searches on 2026-12-01 gave them for each of these forms but not for
+        // application/json; x=text-match, the param text-matches, a text-match after an
+        // empty name or a header whose first ranked range is */*
+        assert_eq!(
+            found["items"][0].get("text_matches").is_some(),
+            expected,
+            "{accept}"
+        );
+    }
+
+    // When it is found with application/json and the text-match type in two Accept fields
+    let mut fields = HeaderMap::new();
+    fields.append(header::ACCEPT, HeaderValue::from_static("application/json"));
+    fields.append(header::ACCEPT, HeaderValue::from_static(TEXT_MATCH));
+    let found = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .call_headers(
+            Method::GET,
+            "search/issues?q=parser+in:title+repo:acme/public+is:issue",
+            fields,
+        )
+        .await
+        .json();
+
+    // Then the fields read as one header and add the text matches, as a live search with
+    // these two fields did on 2026-12-01
+    assert!(found["items"][0].get("text_matches").is_some());
+}
+
+#[tokio::test]
 async fn a_text_match_highlights_a_commit_sha_in_the_text() {
     // Given an issue whose body names commit 7fd1a60
     let server = server().await;
@@ -1802,6 +1950,107 @@ async fn a_text_match_highlights_a_commit_sha_in_the_text() {
     );
 }
 
+#[tokio::test]
+async fn a_text_match_cut_waits_for_a_phrase_only_after_the_last_single_term_of_its_word() {
+    // Given an issue whose body holds best practices where the first fragment ends
+    let server = server().await;
+    let body = format!(
+        "{}best practices {}",
+        "word ".repeat(37),
+        "tail ".repeat(40)
+    )
+    .leak();
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let item = Item {
+                repo: PUBLIC,
+                number: 7,
+                title: "Release notes",
+                body,
+                author: fixture::ALICE_ID,
+                closed: false,
+                labels: &[],
+                branches: None,
+                draft: false,
+                merged: false,
+            };
+            insert(tx, 7, &item)
+        })
+        .unwrap_or_else(|e| panic!("seed the issue: {e:?}"));
+    let last_word = async |query: &str| {
+        let found = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}+repo:acme/public"),
+            TEXT_MATCH,
+        )
+        .await
+        .json();
+        found["items"][0]["text_matches"][0]["fragment"]
+            .as_str()
+            .and_then(|fragment| fragment.split_whitespace().last())
+            .map(str::to_owned)
+    };
+
+    // When the phrase is searched alone, before the word practices or after it
+    let alone = last_word("%22best+practices%22").await;
+    let before = last_word("%22best+practices%22+practices").await;
+    let after = last_word("practices+%22best+practices%22").await;
+
+    // Then a word after the phrase lets the cut through, as live cli/cli 14780 gave a fragment
+    // that ends at gh for "lines none" and none "lines none", but at none for
+    // "lines none" none
+    assert_eq!(alone.as_deref(), Some("tail"));
+    assert_eq!(before.as_deref(), Some("practices"));
+    assert_eq!(after.as_deref(), Some("tail"));
+
+    let (short, long) = (["best", "practices", "tail"], ["practices", "tail", "tail"]);
+    for (query, expected) in [
+        (
+            "%22best+practices%22+practices+%22best+practices+tail%22+%22best+practices%22",
+            long,
+        ),
+        (
+            "%22best+practices%22+%22best+practices+tail%22+%22best+practices%22",
+            short,
+        ),
+        ("%22best+practices%22+%22best+practices+tail%22", short),
+        ("%22best+practices+tail%22+%22best+practices%22", long),
+        (
+            "%22best+practices%22+practices+%22best+practices+tail%22",
+            long,
+        ),
+        (
+            "practices+%22best+practices+tail%22+%22best+practices%22",
+            long,
+        ),
+    ] {
+        // When two phrases start at best, with a word practices before or between them
+        let found = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}+repo:acme/public"),
+            TEXT_MATCH,
+        )
+        .await
+        .json();
+        let fragment = found["items"][0]["text_matches"][0]["fragment"]
+            .as_str()
+            .unwrap_or_default();
+        let words: Vec<&str> = fragment.split_whitespace().collect();
+
+        // Then the first phrase clause after the last word practices holds the cut, as live
+        // cli/cli 14780 ended at gh issue for "lines none" none "lines none gh" "lines none",
+        // "lines none gh" "lines none", "lines none" none "lines none gh" and
+        // none "lines none gh" "lines none", but at gh for "lines none" "lines none gh" and
+        // "lines none" "lines none gh" "lines none"
+        assert_eq!(words[words.len().saturating_sub(3)..], expected, "{query}");
+    }
+}
+
 fn comment_on(tx: &mut TxMut<'_>, number: i64, body: &str, at: Timestamp) -> Result<i64, ApiError> {
     let issue_id = tx
         .table::<Issues>()
@@ -1830,6 +2079,16 @@ fn review_on(
     (state, body): (ReviewState, &str),
     at: Timestamp,
 ) -> Result<(), ApiError> {
+    review_by(tx, number, fixture::BOB_ID, (state, body), at)
+}
+
+fn review_by(
+    tx: &mut TxMut<'_>,
+    number: i64,
+    user_id: i64,
+    (state, body): (ReviewState, &str),
+    at: Timestamp,
+) -> Result<(), ApiError> {
     let issue_id = tx
         .table::<Issues>()
         .by_number(PUBLIC, number)
@@ -1841,7 +2100,7 @@ fn review_on(
         node_id: node_id::entity(node_id::REVIEW, id),
         repo_id: PUBLIC,
         issue_id,
-        user_id: fixture::BOB_ID,
+        user_id,
         state,
         body: body.into(),
         commit_id: None,
@@ -2117,6 +2376,348 @@ async fn rest_search_leaves_out_empty_groups_and_finds_nothing_for_only_empty_gr
 }
 
 #[tokio::test]
+async fn a_word_of_only_punctuation_drops_out_without_taking_an_operator_from_the_words() {
+    // Given the search records, and what parser and parser crashes find through REST and
+    // GraphQL in every repository that the actor can read, where a qualifier of GraphQL would
+    // join the operators
+    let server = server().await;
+    let both = async |text: &str| {
+        let query = text.replace(' ', "+").replace('"', "%22");
+        let found = rest_json(&server, &format!("q={query}")).await;
+        let rest: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        (rest, titles(&server, fixture::ALICE_TOKEN, text).await)
+    };
+    let parser = both("parser").await;
+    let crashes = both("parser crashes").await;
+    assert_ne!(parser.0.len(), 0);
+    assert_ne!(crashes, both("parser NOT crashes").await);
+    let public = both("repo:acme/public").await;
+    assert_ne!(public.0.len(), 0);
+    let none = (Vec::new(), Vec::new());
+    for (text, expected) in [
+        ("repo:acme/public ---", &none),
+        ("repo:acme/public \"---\"", &none),
+        ("repo:acme/public NOT \"---\"", &none),
+        ("repo:acme/public \"\"", &public),
+        ("parser ---", &parser),
+        ("--- parser", &parser),
+        ("parser OR ---", &parser),
+        ("--- OR parser", &parser),
+        ("parser NOT ---", &parser),
+        ("NOT --- parser", &parser),
+        ("parser \"---\"", &parser),
+        ("\"---\" parser", &parser),
+        ("\"---\" OR parser", &parser),
+        ("parser NOT --- crashes", &crashes),
+        ("parser NOT \"---\" crashes", &crashes),
+    ] {
+        // When the text is searched through REST and GraphQL
+        let found = both(text).await;
+
+        // Then the word of only punctuation drops out, and a NOT before it does not reach the
+        // next word, but a text left with no other word finds nothing, unlike an empty quoted
+        // text, as live octocat/Hello-World searches on 2026-12-01 show: must ---, --- must,
+        // must OR ---, --- OR must, must NOT ---, NOT --- must, must "---", "---" must and
+        // "---" OR must found the 20 of must, must NOT --- readme and must NOT "---" readme
+        // the 12 of must readme where must NOT readme found 8, ---, "---" and NOT "---" found
+        // nothing, and "" the 10916 of the repository
+        assert_eq!(&found, expected, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_word_split_by_a_hyphen_needs_its_parts_in_one_field_and_an_underscore_joins_one_token() {
+    // Given an issue with mux and empty far apart in its body, one with empty in its title and
+    // mux in its body, one titled with GH_TOKEN, and one with gh and token apart in its title
+    let server = server().await;
+    let far = format!("mux {}empty", "word ".repeat(20)).leak();
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let item = |number, title, body| Item {
+                repo: PUBLIC,
+                number,
+                title,
+                body,
+                author: fixture::ALICE_ID,
+                closed: false,
+                labels: &[],
+                branches: None,
+                draft: false,
+                merged: false,
+            };
+            insert(tx, 7, &item(7, "Release notes", far))?;
+            insert(tx, 8, &item(8, "Empty pane", "The mux"))?;
+            insert(tx, 9, &item(9, "Read GH_TOKEN first", ""))?;
+            insert(tx, 10, &item(10, "gh needs a token", ""))
+        })
+        .unwrap_or_else(|e| panic!("seed the issues: {e:?}"));
+    let both = async |text: &str| {
+        let text = format!("repo:acme/public {text}");
+        let query = text.replace(' ', "+").replace('"', "%22");
+        let found = rest_json(&server, &format!("q={query}")).await;
+        let mut rest: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        let mut graphql = titles(&server, fixture::ALICE_TOKEN, &text).await;
+        rest.sort();
+        graphql.sort();
+        (rest, graphql)
+    };
+    let (far, apart, joined, spaced) = (
+        "Release notes",
+        "Empty pane",
+        "Read GH_TOKEN first",
+        "gh needs a token",
+    );
+    for (text, expected) in [
+        ("empty-mux", &[far][..]),
+        ("mux-empty", &[far]),
+        ("empty/mux", &[far]),
+        ("empty,mux", &[far]),
+        ("empty mux", &[apart, far]),
+        ("\"empty mux\"", &[]),
+        ("gh_token", &[joined]),
+        ("\"gh_token\"", &[joined]),
+        ("token", &[joined, spaced]),
+        ("\"gh token\"", &[joined, spaced]),
+        ("gh_token NOT token", &[]),
+        ("token NOT gh_token", &[spaced]),
+        ("token_first", &[]),
+    ] {
+        // When the text is searched through REST and GraphQL
+        let (rest, graphql) = both(text).await;
+
+        // Then a word split by a hyphen, a slash or a comma needs all its parts in one field
+        // in any order, and a word joined by an underscore finds only the whole token, beside
+        // its parts, as live cli/cli searches on 2026-12-01 show: empty-mux, mux-empty,
+        // empty/mux and empty,mux found 5 without 14780, which holds empty in its title and
+        // mux in its body, where empty mux found 6 and "empty mux" 3, gh_token and "gh_token"
+        // found 248, and gh_token NOT token, gh_token NOT "gh token" and lines_none nothing,
+        // where lines and none are common
+        assert_eq!(rest, expected, "{text}");
+        assert_eq!(graphql, expected, "{text}");
+    }
+
+    let matches = async |text: &str, title: &str| {
+        let found = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q=repo:acme/public+{text}"),
+            TEXT_MATCH,
+        )
+        .await
+        .json();
+        found["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|i| i["title"] == title))
+            .map(|item| item["text_matches"][0]["matches"].clone())
+    };
+
+    // When the words are searched with the text-match media type
+    let whole = matches("gh_token", joined).await;
+    let part = matches("token", joined).await;
+    let parts = matches("empty-mux", far).await;
+
+    // Then a whole token lights whole, a part lights alone, and each part of a split word
+    // lights wherever it stands, as live cli/cli matches lit GH_TOKEN for gh_token, TOKEN of
+    // GITHUB_TOKEN for token, and mux and empty far apart for empty-mux
+    assert_eq!(
+        whole,
+        Some(json!([{"text": "GH_TOKEN", "indices": [5, 13]}]))
+    );
+    assert_eq!(part, Some(json!([{"text": "TOKEN", "indices": [8, 13]}])));
+    assert_eq!(
+        parts,
+        Some(json!([{"text": "mux", "indices": [0, 3]}, {"text": "empty", "indices": [104, 109]}]))
+    );
+}
+
+#[tokio::test]
+async fn a_curly_apostrophe_reads_as_a_straight_one_that_joins_a_title_word_but_splits_a_body_word()
+{
+    // Given an issue with doesn't in its title, one with doesn’t in its body, and one with
+    // doesn't in its body
+    let server = server().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let item = |number, title, body| Item {
+                repo: PUBLIC,
+                number,
+                title,
+                body,
+                author: fixture::ALICE_ID,
+                closed: false,
+                labels: &[],
+                branches: None,
+                draft: false,
+                merged: false,
+            };
+            insert(tx, 7, &item(7, "It doesn't close", ""))?;
+            insert(tx, 8, &item(8, "Curly pane", "It doesn’t close"))?;
+            insert(tx, 9, &item(9, "Straight pane", "It doesn't stop"))
+        })
+        .unwrap_or_else(|e| panic!("seed the issues: {e:?}"));
+    let (title, curly) = ("It doesn't close", "Curly pane");
+    for (text, expected) in [
+        ("doesn't in:body", [curly]),
+        ("doesn’t in:body", [curly]),
+        ("doesn‘t in:body", [curly]),
+        ("doesn't in:title", [title]),
+        ("doesn’t in:title", [title]),
+        ("doesn‘t in:title", [title]),
+    ] {
+        // When the text is searched through REST and GraphQL
+        let text = format!("repo:acme/public {text}");
+        let query = text
+            .replace(' ', "+")
+            .replace('\'', "%27")
+            .replace('’', "%E2%80%99")
+            .replace('‘', "%E2%80%98");
+        let found = rest_json(&server, &format!("q={query}")).await;
+        let graphql = titles(&server, fixture::ALICE_TOKEN, &text).await;
+
+        // Then ‘, ’ and ' are one character, and a body reads ' as a break, as live cli/cli
+        // searches on 2026-12-01 show: doesn't, doesn’t and doesn‘t each found the same 13
+        // bodies, all with doesn’t, and the same 138 titles, with doesn't
+        assert_eq!(item_titles(&found), expected, "{text}");
+        assert_eq!(graphql, expected, "{text}");
+    }
+
+    // When doesn't is searched in bodies with the text-match media type
+    let found = rest(
+        &server,
+        Some(fixture::ALICE_TOKEN),
+        "q=repo:acme/public+doesn%27t+in:body",
+        TEXT_MATCH,
+    )
+    .await
+    .json();
+
+    // Then the curly word lights whole, as each of the 13 live matches lit doesn’t
+    assert_eq!(
+        found["items"][0]["text_matches"][0]["matches"],
+        json!([{"text": "doesn’t", "indices": [3, 10]}])
+    );
+}
+
+#[tokio::test]
+async fn an_issue_number_in_the_text_finds_its_issue_whatever_the_other_words_are() {
+    // Given the closed issue 14780 and the open issues 14781 and 14782, whose texts hold no
+    // number
+    let server = server().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let item = |number, title, closed| Item {
+                repo: PUBLIC,
+                number,
+                title,
+                body: "",
+                author: fixture::ALICE_ID,
+                closed,
+                labels: &[],
+                branches: None,
+                draft: false,
+                merged: false,
+            };
+            insert(tx, 7, &item(14780, "Release notes", true))?;
+            insert(tx, 8, &item(14781, "Empty pane", false))?;
+            insert(tx, 9, &item(14782, "Pane resize", false))
+        })
+        .unwrap_or_else(|e| panic!("seed the issues: {e:?}"));
+    let found = async |text: &str| {
+        let text = format!("repo:acme/public {text}");
+        let query = text
+            .replace('#', "%23")
+            .replace('+', "%2B")
+            .replace(' ', "+")
+            .replace('"', "%22")
+            .replace('\t', "%09")
+            .replace('\n', "%0A")
+            .replace('\x0b', "%0B")
+            .replace('\x0c', "%0C")
+            .replace('\r', "%0D")
+            .replace('\u{a0}', "%C2%A0");
+        let rest = rest_json(&server, &format!("q={query}")).await;
+        let rest: Vec<String> = item_titles(&rest).into_iter().map(str::to_owned).collect();
+        let graphql = titles(&server, fixture::ALICE_TOKEN, &text).await;
+        (rest, graphql)
+    };
+    let (closed, open) = ("Release notes", "Empty pane");
+    for (text, expected) in [
+        ("14780", &[closed][..]),
+        ("#14780", &[closed]),
+        ("\"14780\"", &[closed]),
+        ("14780 zzzzqqq", &[closed]),
+        ("NOT 14780 zzzzqqq", &[closed]),
+        ("\"zzzzqqq 14780\"", &[closed]),
+        ("14780 -in:title", &[closed]),
+        ("14780 14781", &[open, closed]),
+        ("14780 OR 14781", &[open, closed]),
+        ("14781 OR 14780", &[open, closed]),
+        ("14780 in:title", &[]),
+        ("14780 in:body", &[]),
+        ("14780 in:xyz", &[]),
+        ("14780 is:open", &[]),
+        ("x.14780", &[]),
+        ("x_14780", &[]),
+        ("014780", &[]),
+        ("14780-14781", &[]),
+        ("( 14780 )", &[closed]),
+        ("(14780)", &[]),
+        ("14780)", &[]),
+        ("(14780", &[]),
+        ("(#14780)", &[]),
+        ("-14780 zzzzqqq", &[]),
+        ("+14780", &[]),
+        ("14780,", &[]),
+        ("\"14780", &[closed]),
+        ("14780\"", &[closed]),
+        ("\"\"14780\"\"", &[]),
+        ("14780\"\"", &[]),
+        ("\"\"14780", &[]),
+        ("zzzzqqq 14780\"\"", &[]),
+        ("14780\tzzzzqqq", &[closed]),
+        ("14780\nzzzzqqq", &[closed]),
+        ("14780\x0bzzzzqqq", &[closed]),
+        ("14780\x0czzzzqqq", &[closed]),
+        ("14780\rzzzzqqq", &[closed]),
+        ("14780\u{a0}zzzzqqq", &[]),
+    ] {
+        // When the text is searched through REST and GraphQL
+        let (mut rest, mut graphql) = found(text).await;
+        rest.sort();
+        graphql.sort();
+
+        // Then each whole word of digits between ASCII spaces, tabs or line ends, also after #
+        // or with one quote at an end, finds the issue of that number beside what the words
+        // find, unless an in: value or a qualifier leaves it out, as live cli/cli searches on
+        // 2026-12-01 show: 14780, #14780, "14780", 14780 zzzzqqq, NOT 14780 zzzzqqq,
+        // "zzzzqqq 14780", 14780 -in:title, ( 14780 ), "14780, 14780" and 14780 before a tab,
+        // line feed, vertical tab, form feed or carriage return and zzzzqqq found 14780,
+        // 14780 14781 and 14780 OR 14781 found both, and 14780 in:title, in:body, in:xyz,
+        // 14780 is:open, x.14780, x_14780, 014780, 14780-14781, (14780), 14780), (14780,
+        // (#14780), -14780 zzzzqqq, +14780, 14780, ""14780"", 14780"", ""14780,
+        // zzzzqqq 14780"" and 14780 before a non-breaking space and zzzzqqq found nothing
+        assert_eq!(rest, expected, "{text}");
+        assert_eq!(graphql, expected, "{text}");
+    }
+
+    // When the number and a word of other titles are searched
+    let (rest, graphql) = found("14780 OR pane").await;
+
+    // Then the issue of the number ranks first, as 14780 OR codeql gave 14780 first of 110
+    assert_eq!((rest.len(), rest.first()), (3, Some(&closed.to_owned())));
+    assert_eq!(graphql.len(), 3);
+}
+
+#[tokio::test]
 async fn a_word_that_only_sets_the_search_or_an_unpaired_parenthesis_leaves_or_and_not_to_the_words()
  {
     // Given the search records, and the issues that parser and parser OR proposal find through
@@ -2257,6 +2858,13 @@ async fn a_sha_finds_the_pull_request_of_its_commit_only_without_an_in_scope() {
         (format!("{short}+is:issue"), none),
         (format!("{short}+NOT+NOT+zzz"), none),
         (format!("{short}+OR"), none),
+        (format!("x.{short}"), &["Proposal alpha"][..]),
+        (format!("{short}.x"), &["Proposal alpha"][..]),
+        (format!("x-{short}"), &["Proposal alpha"][..]),
+        (format!("{short}/x"), &["Proposal alpha"][..]),
+        (format!("x_{short}"), none),
+        (format!("{short}_x"), none),
+        (format!("%C3%A9{short}"), none),
     ] {
         // When the SHA stands among words that no item holds
         let titles = found(&text).await;
@@ -2266,7 +2874,9 @@ async fn a_sha_finds_the_pull_request_of_its_commit_only_without_an_in_scope() {
         // 2026-12-01 found 15134 for d0d4c8b0 zzzzqqq, d0d4c8b0 zzzzqqq NOT yyyyxxx,
         // zzzzqqq NOT d0d4c8b0, zzzzqqq -d0d4c8b0, zzzzqqq "d0d4c8b0", "d0d4c8b0 zzzzqqq" and
         // zzzzqqq (d0d4c8b0), but nothing for d0d4c8b0 is:issue, d0d4c8b0 NOT NOT zzzzqqq and
-        // d0d4c8b0 OR
+        // d0d4c8b0 OR. A dot, dash or slash ends the SHA, but an underscore or a letter joins
+        // it to the word, as x.d0d4c8b0, d0d4c8b0.x, x-d0d4c8b0 and d0d4c8b0/x found 15134,
+        // and x_d0d4c8b0, d0d4c8b0_x and éd0d4c8b0 found nothing
         assert_eq!(titles, expected, "{text}");
     }
 
@@ -2514,4 +3124,141 @@ async fn a_semantic_search_needs_a_sign_in_and_falls_back_on_quoted_text() {
     // parameter
     assert_eq!(repeated.json()["search_type"], "lexical");
     assert_eq!(repeated.header("x-ratelimit-limit"), "30");
+}
+
+fn approvals_on_main(id: i64, approvals: u32) -> Ruleset {
+    Ruleset {
+        id,
+        node_id: node_id::entity(node_id::RULESET, id),
+        source_type: RulesetSource::Repository,
+        source_id: PUBLIC,
+        repo_id: Some(PUBLIC),
+        name: "reviews".to_owned(),
+        target: RulesetTarget::Branch,
+        enforcement: Enforcement::Active,
+        bypass_actors: Vec::new(),
+        conditions: Some(json!({"ref_name": {"include": ["refs/heads/main"], "exclude": []}})),
+        rules: vec![Rule {
+            rule_type: "pull_request".to_owned(),
+            parameters: Some(json!({"dismiss_stale_reviews_on_push": false,
+                                    "require_code_owner_review": false,
+                                    "require_last_push_approval": false,
+                                    "required_approving_review_count": approvals,
+                                    "required_review_thread_resolution": false})),
+        }],
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
+}
+
+#[tokio::test]
+async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_review_rule() {
+    // Given pull requests by bob on main without a review rule: one that alice, an admin,
+    // approves, one that only carol, who cannot write, approves after a comment of alice,
+    // one by alice without a review, and one on develop where alice asked for changes and
+    // then commented, as live searches of sindresorhus/execa and NixOS/nixpkgs read them on
+    // 2026-12-01
+    let server = &server().await;
+    let store = &server.server.services().store;
+    store
+        .update_quiet(|tx| {
+            let at = Timestamp::SEED;
+            let later = at.plus_seconds(60);
+            review_by(tx, 1, fixture::ALICE_ID, (ReviewState::Approved, ""), at)?;
+            review_by(tx, 6, fixture::ALICE_ID, (ReviewState::Commented, "hm"), at)?;
+            review_by(tx, 6, fixture::CAROL_ID, (ReviewState::Approved, ""), later)?;
+            review_by(
+                tx,
+                3,
+                fixture::ALICE_ID,
+                (ReviewState::ChangesRequested, ""),
+                at,
+            )?;
+            review_by(
+                tx,
+                3,
+                fixture::ALICE_ID,
+                (ReviewState::Commented, "ok"),
+                later,
+            )
+        })
+        .unwrap_or_else(|e| panic!("seed the reviews: {e:?}"));
+    let found = |query: &'static str| async move {
+        let query = format!("q=repo:acme/public+is:pr+{}", query.replace(' ', "+"));
+        let found = rest_json(server, &query).await;
+        let mut found: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        found.sort_unstable();
+        found
+    };
+    let (alpha, beta, fix, old) = (
+        "Proposal alpha",
+        "Proposal beta",
+        "Fix the parser",
+        "Old proposal",
+    );
+    // When the pull requests are searched by review state
+    // Then an approval or a change request counts only from a reviewer with write access, a
+    // comment counts for neither, the last known review: qualifier wins, else an unknown one
+    // finds nothing, a -review: counts only without either, and nothing needs a review
+    for (query, expected) in [
+        ("review:approved", vec![alpha]),
+        ("review:changes_requested", vec![fix]),
+        ("review:none", vec![old, beta]),
+        ("review:required", vec![]),
+        ("review:changes_requested review:approved", vec![alpha]),
+        ("review:approved review:changes_requested", vec![fix]),
+        ("-review:approved review:approved", vec![alpha]),
+        ("review:approved -review:approved", vec![alpha]),
+        (
+            "-review:approved -review:changes_requested",
+            vec![old, beta],
+        ),
+        ("review:zzz", vec![]),
+        ("review:zzz review:approved", vec![alpha]),
+        ("review:approved review:zzz", vec![alpha]),
+        ("review:zzz -review:approved", vec![]),
+        ("-review:zzz", vec![fix, old, alpha, beta]),
+    ] {
+        assert_eq!(found(query).await, expected, "{query}");
+    }
+
+    // When a rule on main asks for one approval, as on cli/cli
+    let rule = store
+        .update_quiet(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Rulesets>()
+                .insert(approvals_on_main(id, 1))?;
+            Ok(id)
+        })
+        .unwrap_or_else(|e| panic!("seed the rule: {e:?}"));
+
+    // Then the pull requests on main that are not approved need a review and still have none
+    for (query, expected) in [
+        ("review:approved", vec![alpha]),
+        ("review:required", vec![old, beta]),
+        ("review:none", vec![old, beta]),
+        ("review:changes_requested", vec![fix]),
+    ] {
+        assert_eq!(found(query).await, expected, "{query}");
+    }
+
+    // When the rule asks for two approvals
+    store
+        .update_quiet(|tx| {
+            tx.table_mut::<Rulesets>()
+                .replace(approvals_on_main(rule, 2))?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("change the rule: {e:?}"));
+
+    // Then the pull request with one approval still needs a review but has one, as cli/cli
+    // #9541 was found by review:required and not by review:none on 2026-12-02
+    for (query, expected) in [
+        ("review:approved", vec![]),
+        ("review:required", vec![old, alpha, beta]),
+        ("review:none", vec![old, beta]),
+        ("review:changes_requested", vec![fix]),
+    ] {
+        assert_eq!(found(query).await, expected, "{query}");
+    }
 }

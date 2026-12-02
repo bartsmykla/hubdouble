@@ -1156,6 +1156,50 @@ async fn a_deleted_user_or_team_leaves_no_assignment_or_review_request() {
 }
 
 #[tokio::test]
+async fn deleting_a_parent_team_drops_its_child_teams_review_request_and_keeps_another_teams() {
+    // Given a pull request that asks a child team and another team to review
+    let access = json!([{"repository": "acme/public", "permission": "write"}]);
+    let server = start(vec![
+        json!({"kind": "team", "org": "acme", "name": "Root", "repositories": access}),
+        json!({"kind": "team", "org": "acme", "name": "Child", "parent": "root",
+               "repositories": access}),
+        json!({"kind": "team", "org": "acme", "name": "Other", "repositories": access}),
+        json!({"kind": "pull_request", "repository": "acme/public", "user": "alice",
+               "title": "Ship the feature", "head": "feature", "base": "main"}),
+    ])
+    .await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let requested = alice
+        .post(
+            "repos/acme/public/pulls/1/requested_reviewers",
+            &json!({"team_reviewers": ["child", "other"]}),
+        )
+        .await;
+    assert_eq!(requested.status.as_u16(), 201, "{:?}", requested.body);
+
+    // When the parent team is deleted
+    admin(&server, Method::DELETE, "team/acme/root", None).await;
+
+    // Then the pull request asks only the other team to review, on one page of one
+    let reviewers = alice
+        .get("repos/acme/public/pulls/1/requested_reviewers?per_page=1")
+        .await;
+    let body = reviewers.json();
+    let slugs: Vec<&Value> = body["teams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| &t["slug"])
+        .collect();
+    assert_eq!(slugs, [&json!("other")], "{body}");
+    assert!(
+        reviewers.header("link").is_empty(),
+        "{}",
+        reviewers.header("link")
+    );
+}
+
+#[tokio::test]
 async fn deleting_an_app_drops_its_bot_account_and_frees_its_slug() {
     // Given an App without installations
     let spare = json!({"slug": "spare-app", "owner": "acme",

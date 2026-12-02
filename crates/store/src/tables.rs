@@ -1,10 +1,13 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::{Arc, LazyLock};
 
+use foldhash::fast::FixedState;
+
 use hubdouble_model::{
-    Account, App, CheckRun, CheckSuite, Delivery, Environment, Installation, Issue, IssueComment,
-    Label, Membership, Pull, Reaction, Release, ReleaseAsset, Repo, Review, ReviewComment,
-    ReviewThread, Ruleset, Status, Team, Timestamp, Token, WorkflowJob, WorkflowRun,
+    Account, App, CLOSING_KEYWORDS, CheckRun, CheckSuite, Delivery, Environment, Installation,
+    Issue, IssueComment, Label, Membership, Pull, Reaction, Release, ReleaseAsset, Repo, Review,
+    ReviewComment, ReviewThread, Ruleset, Status, Team, Timestamp, Token, WorkflowJob, WorkflowRun,
 };
 
 use crate::blobs::Blobs;
@@ -96,7 +99,11 @@ impl RepoRedirects {
 
     /// Drops every redirect to a deleted repository.
     pub fn forget(&mut self, repo_id: i64) {
-        self.names.retain(|_, id| *id != repo_id);
+        self.forget_all(|id| id == repo_id);
+    }
+
+    pub(crate) fn forget_all(&mut self, gone: impl Fn(i64) -> bool) {
+        self.names.retain(|_, id| !gone(*id));
     }
 }
 
@@ -146,12 +153,27 @@ impl Entity for Membership {
     fn keys(&self) -> Vec<String> {
         vec![format!("{}/{}", self.org_id, self.user_id)]
     }
+    /// The member, so that [`Rows::memberships_of`] lists a user's memberships.
+    fn references(&self) -> Vec<i64> {
+        vec![self.user_id]
+    }
+    fn same_references(&self, old: &Self) -> bool {
+        self.user_id == old.user_id
+    }
 }
 
 impl Rows<Membership> {
     #[must_use]
     pub fn of(&self, org_id: i64, user_id: i64) -> Option<&Arc<Membership>> {
         self.by_key(&format!("{org_id}/{user_id}"))
+    }
+
+    /// The organization memberships of `user_id`, in ID order.
+    pub fn memberships_of(
+        &self,
+        user_id: i64,
+    ) -> impl DoubleEndedIterator<Item = &Arc<Membership>> {
+        self.referring(user_id)
     }
 }
 
@@ -165,8 +187,23 @@ impl Entity for Team {
     fn parent_id(&self) -> Option<i64> {
         Some(self.org_id)
     }
+    /// The parent team, so that the repository index of [`Teams`] is the index of the child
+    /// teams, which [`Rows::child_teams`] reads.
+    fn repo_id(&self) -> Option<i64> {
+        self.parent_id
+    }
     fn keys(&self) -> Vec<String> {
         vec![pair(self.org_id, &self.slug)]
+    }
+    /// The members, so that [`Rows::teams_of`] lists the teams of a user.
+    fn references(&self) -> Vec<i64> {
+        self.members.iter().map(|m| m.user_id).collect()
+    }
+    fn same_references(&self, old: &Self) -> bool {
+        self.members
+            .iter()
+            .map(|m| m.user_id)
+            .eq(old.members.iter().map(|m| m.user_id))
     }
 }
 
@@ -174,6 +211,16 @@ impl Rows<Team> {
     #[must_use]
     pub fn by_slug(&self, org_id: i64, slug: &str) -> Option<&Arc<Team>> {
         self.by_key(&pair(org_id, slug))
+    }
+
+    /// The teams whose parent is `team_id`, in ID order.
+    pub fn child_teams(&self, team_id: i64) -> impl DoubleEndedIterator<Item = &Arc<Team>> {
+        self.in_repo(team_id)
+    }
+
+    /// The teams that `user_id` is a direct member of, in ID order.
+    pub fn teams_of(&self, user_id: i64) -> impl DoubleEndedIterator<Item = &Arc<Team>> {
+        self.referring(user_id)
     }
 }
 
@@ -187,8 +234,24 @@ impl Entity for Repo {
     fn parent_id(&self) -> Option<i64> {
         Some(self.owner_id)
     }
+    /// The repository this one forks, so that the repository index of [`Repos`] is the
+    /// index of its forks, which [`Rows::forks`] reads.
+    fn repo_id(&self) -> Option<i64> {
+        self.fork_of
+    }
     fn keys(&self) -> Vec<String> {
         vec![pair(self.owner_id, &self.name)]
+    }
+    /// The collaborators, so that [`Rows::collaborating`] lists the repositories of a
+    /// collaborator.
+    fn references(&self) -> Vec<i64> {
+        self.collaborators.iter().map(|c| c.user_id).collect()
+    }
+    fn same_references(&self, old: &Self) -> bool {
+        self.collaborators
+            .iter()
+            .map(|c| c.user_id)
+            .eq(old.collaborators.iter().map(|c| c.user_id))
     }
 }
 
@@ -199,12 +262,56 @@ impl Rows<Repo> {
         self.by_key(&pair(owner_id, name))
     }
 
+    /// The direct forks of `repo_id`, in ID order, from an index.
+    pub fn forks(&self, repo_id: i64) -> impl DoubleEndedIterator<Item = &Arc<Repo>> {
+        self.in_repo(repo_id)
+    }
+
+    /// The repositories that list `user_id` as a collaborator, in ID order, from an index.
+    pub fn collaborating(&self, user_id: i64) -> impl DoubleEndedIterator<Item = &Arc<Repo>> {
+        self.referring(user_id)
+    }
+
+    /// The number of direct forks of `repo_id`, without walking them.
+    #[must_use]
+    pub fn fork_count(&self, repo_id: i64) -> usize {
+        self.count_in_repo(repo_id)
+    }
+
+    /// `repo_id` and every fork below it, at any depth, in ID order: for a root, its whole
+    /// network. A repository of a fork cycle is listed once.
+    #[must_use]
+    pub fn network_below(&self, repo_id: i64) -> Vec<i64> {
+        let mut found = vec![repo_id];
+        let mut at = 0;
+        while let Some(&id) = found.get(at) {
+            found.extend(self.ids_in_repo(id).filter(|&fork| fork != repo_id));
+            at += 1;
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// The number of forks below `repo_id` at any depth, as [`Rows::network_below`] lists them
+    /// without `repo_id`, from the fork index without listing or sorting them.
+    #[must_use]
+    pub fn fork_count_below(&self, repo_id: i64) -> usize {
+        let mut below = vec![repo_id];
+        let mut count = 0;
+        while let Some(id) = below.pop() {
+            for fork in self.ids_in_repo(id).filter(|&fork| fork != repo_id) {
+                count += 1;
+                below.push(fork);
+            }
+        }
+        count
+    }
+
     /// The fork of `repo_id` that becomes the network's new upstream when `repo_id` is a
     /// deleted root: the oldest public fork, else the oldest fork.
     #[must_use]
     pub fn heir(&self, repo_id: i64) -> Option<&Arc<Repo>> {
-        self.iter()
-            .filter(|r| r.fork_of == Some(repo_id))
+        self.forks(repo_id)
             .min_by_key(|r| (r.is_private(), r.created_at, r.id))
     }
 
@@ -229,6 +336,10 @@ impl Entity for App {
     }
     fn node_id(&self) -> Option<&str> {
         Some(&self.node_id)
+    }
+    /// The owner, so that [`Rows::children`] lists the apps of an account.
+    fn parent_id(&self) -> Option<i64> {
+        Some(self.owner_id)
     }
     fn keys(&self) -> Vec<String> {
         vec![
@@ -316,6 +427,133 @@ impl Entity for Issue {
     fn parent_id(&self) -> Option<i64> {
         self.pull.as_ref()?.head.repo_id
     }
+    /// For a pull request, the [`local_reference`] or [`named_reference`] key of each issue
+    /// that a word after a closing keyword of its body may name: a superset of the issues that
+    /// the body closes.
+    fn references(&self) -> Vec<i64> {
+        let Some(body) = self.body.as_deref().filter(|_| self.pull.is_some()) else {
+            return Vec::new();
+        };
+        let mut local = Vec::new();
+        let mut keys = Vec::new();
+        let mut after_keyword = false;
+        let mut read = |word: &[u8]| {
+            if after_keyword {
+                reference_keys(word, &mut local, &mut keys);
+            }
+            let mut keyword = word;
+            while let [b'(', rest @ ..] = keyword {
+                keyword = rest;
+            }
+            while let [rest @ .., b':'] = keyword {
+                keyword = rest;
+            }
+            after_keyword = CLOSING_KEYWORDS
+                .iter()
+                .any(|k| k.as_bytes().eq_ignore_ascii_case(keyword));
+        };
+        for part in body
+            .as_bytes()
+            .split(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+            .filter(|part| !part.is_empty())
+        {
+            if part.is_ascii() {
+                read(part);
+            } else if let Ok(part) = std::str::from_utf8(part) {
+                part.split_whitespace().for_each(|w| read(w.as_bytes()));
+            }
+        }
+        local.sort_unstable();
+        local.dedup();
+        keys.extend(local.into_iter().map(|n| local_reference(self.repo_id, n)));
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+    fn same_references(&self, old: &Issue) -> bool {
+        self.pull.is_some() == old.pull.is_some()
+            && self.repo_id == old.repo_id
+            && self.body == old.body
+    }
+}
+
+/// The key under which [`Rows::referring`] finds a pull request of repository `repo_id` whose
+/// body may close its issue `number` without naming a repository, as `#5` or `GH-5` do.
+#[must_use]
+pub fn local_reference(repo_id: i64, number: i64) -> i64 {
+    let mut hasher = FixedState::default().build_hasher();
+    hasher.write_u8(b'#');
+    hasher.write_i64(repo_id);
+    hasher.write_i64(number);
+    hasher.finish().cast_signed()
+}
+
+/// The key under which [`Rows::referring`] finds a pull request whose body may close issue
+/// `number` of the repository `owner/name`, in any case, as `owner/name#5` or an issue URL do.
+#[must_use]
+pub fn named_reference(owner: &str, name: &str, number: i64) -> i64 {
+    named_key(owner.as_bytes(), name.as_bytes(), number)
+}
+
+fn named_key(owner: &[u8], name: &[u8], number: i64) -> i64 {
+    let mut hasher = FixedState::default().build_hasher();
+    for part in [owner, name] {
+        hasher.write_u8(b'/');
+        for byte in part {
+            hasher.write_u8(byte.to_ascii_lowercase());
+        }
+    }
+    hasher.write_i64(number);
+    hasher.finish().cast_signed()
+}
+
+#[inline(never)]
+fn reference_keys(word: &[u8], local: &mut Vec<i64>, keys: &mut Vec<i64>) {
+    let mut word = word;
+    while let [b'(', rest @ ..] = word {
+        word = rest;
+    }
+    if let [b'#', rest @ ..] = word {
+        local.extend(leading_number(rest));
+        return;
+    }
+    if word
+        .get(..3)
+        .is_some_and(|gh| gh.eq_ignore_ascii_case(b"gh-"))
+    {
+        local.extend(leading_number(&word[3..]));
+    }
+    if let Some(at) = word.iter().position(|&b| b == b'#')
+        && let Some((owner, name)) = split_once(&word[..at], b'/')
+    {
+        keys.extend(leading_number(&word[at + 1..]).map(|n| named_key(owner, name, n)));
+    }
+    let mut before: [&[u8]; 3] = [b"", b"", b""];
+    for (at, segment) in word.split(|&b| b == b'/').enumerate() {
+        let [owner, name, kind] = before;
+        if at >= 3
+            && matches!(kind, b"issues" | b"pull")
+            && let Some(number) = leading_number(segment)
+        {
+            keys.push(named_key(owner, name, number));
+        }
+        before = [name, kind, segment];
+    }
+}
+
+fn split_once(bytes: &[u8], at: u8) -> Option<(&[u8], &[u8])> {
+    let i = bytes.iter().position(|&b| b == at)?;
+    Some((&bytes[..i], &bytes[i + 1..]))
+}
+
+fn leading_number(text: &[u8]) -> Option<i64> {
+    let run = &text[..text.iter().take_while(|b| b.is_ascii_digit()).count()];
+    if run.is_empty() {
+        return None;
+    }
+    run.iter().try_fold(0_i64, |n, d| {
+        n.checked_mul(10)?.checked_add(i64::from(d - b'0'))
+    })
 }
 
 impl Rows<Issue> {
@@ -503,11 +741,51 @@ pub struct ActivityEvent {
     /// Whether the repository was public when the event happened.
     pub public: bool,
     pub created_at: Timestamp,
+    /// At least the newest `created_at` of this event and of every event with a lower ID, so a
+    /// feed can stop at the first event below which every event has expired, also after the
+    /// clock moved back.
+    pub newest_so_far: Timestamp,
 }
 
 impl ActivityEvent {
     /// How long GitHub's feeds list an event after it happened.
     pub const RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
+}
+
+/// A list of [`ActivityEvents`] that [`Rows::events_in`] reads from an index. A public list
+/// holds the events whose repository was public when they happened; a feed still checks the
+/// repository's visibility now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventList {
+    /// Every event of a repository of the organization.
+    Org(i64),
+    Public,
+    PublicOrg(i64),
+    PublicActor(i64),
+    PublicRepo(i64),
+}
+
+impl EventList {
+    fn key(self) -> i64 {
+        let (id, list) = match self {
+            EventList::Org(id) => (id, 0),
+            EventList::Public => (0, 1),
+            EventList::PublicOrg(id) => (id, 2),
+            EventList::PublicActor(id) => (id, 3),
+            EventList::PublicRepo(id) => (id, 4),
+        };
+        id.wrapping_mul(8).wrapping_add(list)
+    }
+
+    fn holds(self, event: &ActivityEvent) -> bool {
+        match self {
+            EventList::Org(id) => event.org_id == Some(id),
+            EventList::Public => event.public,
+            EventList::PublicOrg(id) => event.public && event.org_id == Some(id),
+            EventList::PublicActor(id) => event.public && event.actor_id == id,
+            EventList::PublicRepo(id) => event.public && event.repo_id == id,
+        }
+    }
 }
 
 impl Entity for ActivityEvent {
@@ -519,5 +797,29 @@ impl Entity for ActivityEvent {
     }
     fn parent_id(&self) -> Option<i64> {
         Some(self.actor_id)
+    }
+    /// The [`EventList`]s of the event, so that [`Rows::events_in`] lists them.
+    fn references(&self) -> Vec<i64> {
+        let mut lists: Vec<EventList> = self.org_id.map(EventList::Org).into_iter().collect();
+        if self.public {
+            lists.extend([
+                EventList::Public,
+                EventList::PublicActor(self.actor_id),
+                EventList::PublicRepo(self.repo_id),
+            ]);
+            lists.extend(self.org_id.map(EventList::PublicOrg));
+        }
+        lists.into_iter().map(EventList::key).collect()
+    }
+}
+
+impl Rows<ActivityEvent> {
+    /// The events of `list`, in ID order, from an index.
+    pub fn events_in(
+        &self,
+        list: EventList,
+    ) -> impl DoubleEndedIterator<Item = &Arc<ActivityEvent>> {
+        self.referring(list.key())
+            .filter(move |event| list.holds(event))
     }
 }

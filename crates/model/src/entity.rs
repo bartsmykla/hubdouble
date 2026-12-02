@@ -458,6 +458,12 @@ pub struct Issue {
     pub pull: Option<Pull>,
 }
 
+/// The words of a pull request body that make the reference after them close an issue. GitHub
+/// matches them without regard to ASCII case.
+pub const CLOSING_KEYWORDS: [&str; 9] = [
+    "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+];
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueComment {

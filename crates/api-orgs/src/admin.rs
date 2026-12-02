@@ -272,8 +272,8 @@ fn remove_membership(
         events::organization(tx, &source, "member_removed", &membership, &user);
         let teams: Vec<_> = tx
             .table::<Teams>()
-            .children(org.id)
-            .filter(|t| t.members.iter().any(|m| m.user_id == user.id))
+            .teams_of(user.id)
+            .filter(|t| t.org_id == org.id)
             .cloned()
             .collect();
         for team in teams {

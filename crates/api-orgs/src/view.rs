@@ -6,7 +6,7 @@ use hubdouble_rest::Ctx;
 use hubdouble_store::{Repos, Teams};
 use serde::Serialize;
 
-use crate::hierarchy::{TeamViewer, ancestors};
+use crate::hierarchy::{TeamViewer, ancestors, descendants};
 
 pub fn team(ctx: &Ctx<'_>, org: &Account, t: &ModelTeam, viewer: TeamViewer) -> Team {
     let parent = ancestors(ctx.tx().table::<Teams>(), t)
@@ -51,9 +51,8 @@ struct TeamOrganization<'a> {
 
 pub fn full_team<'a>(ctx: &Ctx<'_>, org: &'a Account, t: &ModelTeam) -> FullTeam<'a> {
     let teams = ctx.tx().table::<Teams>();
-    let members: BTreeSet<_> = teams
-        .children(t.org_id)
-        .filter(|other| other.id == t.id || ancestors(teams, other).any(|p| p.id == t.id))
+    let members: BTreeSet<_> = std::iter::once(t)
+        .chain(descendants(teams, t).map(AsRef::as_ref))
         .flat_map(|other| other.members.iter().map(|m| m.user_id))
         .collect();
     let repos: BTreeSet<_> = std::iter::once(t)

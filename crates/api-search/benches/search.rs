@@ -10,11 +10,11 @@ use hubdouble_git::{EntryMode, FileChange, GitBuilder, ReadJobs, Signature};
 use hubdouble_gql::{Registry, Request, execute};
 use hubdouble_model::{
     Account, AccountKind, Issue, IssueComment, IssueState, ManualClock, Pull, PullRef, Repo,
-    Timestamp, Visibility, node_id,
+    Review, ReviewState, Team, TeamMember, TeamPrivacy, TeamRole, Timestamp, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query};
-use hubdouble_store::{Accounts, IssueComments, Issues, Repos, StoreBuilder};
+use hubdouble_store::{Accounts, IssueComments, Issues, Repos, Reviews, StoreBuilder, Teams};
 use serde_json::json;
 
 const QUERY: &str = "query($query: String!, $first: Int!) {
@@ -152,9 +152,9 @@ fn world(body: Option<&str>, issues: i64) -> World {
         admin: &mut Admin::new(),
     };
     hubdouble_api_search::register(&mut r);
+    hubdouble_api_issues::register(&mut r);
     hubdouble_api_pulls::register_tables(r.store);
     r.gql.object::<Issue>("PullRequest");
-    r.gql.object::<Issue>("Issue");
     let git = git.build();
     let store = builder.build();
     let urls = store
@@ -272,6 +272,128 @@ fn qualifier_searches(c: &mut Criterion, items: &World) {
     );
 }
 
+fn unscoped_search(c: &mut Criterion) {
+    let spread = world(None, 1);
+    spread
+        .store
+        .update_quiet(|tx| {
+            for id in 1_000_000..1_100_000 {
+                tx.table_mut::<Repos>().insert(Repo {
+                    id,
+                    node_id: node_id::entity(node_id::REPOSITORY, id),
+                    name: format!("repo{id}"),
+                    ..repo()
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the benchmark repositories: {e:?}"));
+    rest_search(
+        c,
+        "GET /search/issues a word without a repository qualifier beside 100000 repositories",
+        "q=grammar&per_page=50",
+        &HeaderMap::new(),
+        &spread,
+    );
+}
+
+fn linked_search(c: &mut Criterion) {
+    let linked = world(None, 20_000);
+    linked
+        .store
+        .update_quiet(|tx| {
+            for number in (2..=20_000).step_by(2) {
+                tx.table_mut::<Issues>().replace(Issue {
+                    body: Some(format!("Fixes #{}", number - 1)),
+                    ..issue(number)
+                })?;
+            }
+            tx.table_mut::<Repos>().insert(Repo {
+                id: 3,
+                node_id: node_id::entity(node_id::REPOSITORY, 3),
+                name: "other".into(),
+                ..repo()
+            })?;
+            for number in 1..=10 {
+                let id = 2_000_000 + number;
+                tx.table_mut::<Issues>().insert(Issue {
+                    id,
+                    node_id: node_id::entity(node_id::ISSUE, id),
+                    repo_id: 3,
+                    pull: None,
+                    ..issue(number)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the benchmark links: {e:?}"));
+    graphql_search(
+        c,
+        "search linked:pr in a repository of 10 issues beside 10000 closing pull requests",
+        "repo:acme/other linked:pr",
+        &linked,
+    );
+
+    let named = world(None, 2_000);
+    named
+        .store
+        .update_quiet(|tx| {
+            let body: Vec<String> = (1..2_000)
+                .step_by(2)
+                .map(|n| format!("fixes #{n}"))
+                .collect();
+            tx.table_mut::<Issues>().replace(Issue {
+                body: Some(body.join(" ")),
+                ..issue(2)
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the benchmark links: {e:?}"));
+    graphql_search(
+        c,
+        "search linked:pr over 1000 issues that one pull request body names",
+        "repo:acme/repo is:issue linked:pr",
+        &named,
+    );
+
+    let elsewhere = world(None, 10);
+    elsewhere
+        .store
+        .update_quiet(|tx| {
+            for n in 0..10_000 {
+                let repo_id = 1_000 + n;
+                tx.table_mut::<Repos>().insert(Repo {
+                    id: repo_id,
+                    node_id: node_id::entity(node_id::REPOSITORY, repo_id),
+                    name: format!("fork-{n}"),
+                    ..repo()
+                })?;
+                let id = 3_000_000 + n;
+                let mut pull = issue(2);
+                if let Some(p) = pull.pull.as_mut() {
+                    p.id = 4_000_000 + n;
+                    p.node_id = node_id::entity(node_id::PULL_REQUEST, p.id);
+                }
+                tx.table_mut::<Issues>().insert(Issue {
+                    id,
+                    node_id: node_id::entity(node_id::ISSUE, id),
+                    repo_id,
+                    number: 1,
+                    body: Some("Fixes #1".into()),
+                    ..pull
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the benchmark links: {e:?}"));
+    graphql_search(
+        c,
+        "search linked:pr in a repository of 10 items beside 10000 repositories that close their #1",
+        "repo:acme/repo linked:pr",
+        &elsewhere,
+    );
+}
+
 fn bench(c: &mut Criterion) {
     let items = world(None, 1000);
     graphql_search(
@@ -367,11 +489,85 @@ fn bench(c: &mut Criterion) {
             1,
         ),
     );
+    unscoped_search(c);
+    linked_search(c);
     phrases(c, &text_match);
     comment_search(c, &text_match);
     sha_search(c, 250);
     sha_search(c, 10_000);
-    base_sha_search(c);
+    base_sha_search(c, 1);
+    base_sha_search(c, 250);
+}
+
+fn review_search(c: &mut Criterion) {
+    let items = world(None, 1000);
+    items
+        .store
+        .update_quiet(|tx| {
+            tx.table_mut::<Accounts>().insert(Account {
+                id: 5_000_000,
+                node_id: node_id::entity(node_id::USER, 5_000_000),
+                login: "reviewer".into(),
+                kind: AccountKind::User,
+                ..account()
+            })?;
+            for t in 1..=5_000_i64 {
+                tx.table_mut::<Teams>().insert(Team {
+                    id: 1_000_000 + t,
+                    node_id: node_id::entity(node_id::TEAM, 1_000_000 + t),
+                    org_id: 1,
+                    name: format!("team-{t}"),
+                    slug: format!("team-{t}"),
+                    description: None,
+                    privacy: TeamPrivacy::Closed,
+                    notifications_enabled: true,
+                    parent_id: None,
+                    members: (0..10)
+                        .map(|m| 2_000_000 + t * 10 + m)
+                        .chain([5_000_000])
+                        .map(|user_id| TeamMember {
+                            user_id,
+                            role: TeamRole::Member,
+                        })
+                        .collect(),
+                    repos: Vec::new(),
+                    created_at: Timestamp::SEED,
+                    updated_at: Timestamp::SEED,
+                })?;
+            }
+            for number in (2..=1_000_i64).step_by(2) {
+                for k in 0..3 {
+                    let id = 3_000_000 + number * 3 + k;
+                    tx.table_mut::<Reviews>().insert(Review {
+                        id,
+                        node_id: node_id::entity(node_id::REVIEW, id),
+                        repo_id: 2,
+                        issue_id: 100 + number,
+                        user_id: 4_000_000 + k,
+                        body: String::new(),
+                        state: ReviewState::Approved,
+                        commit_id: None,
+                        submitted_at: Some(Timestamp::SEED),
+                        created_at: Timestamp::SEED,
+                        last_edited_at: None,
+                    })?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the teams and reviews: {e:?}"));
+    graphql_search(
+        c,
+        "search pulls of no review among 500 pulls of 3 reviews in an organization of 5000 teams",
+        "repo:acme/repo is:pr review:none",
+        &items,
+    );
+    graphql_search(
+        c,
+        "search pulls that ask a review of a user in 5000 teams among 500 pulls without team requests",
+        "repo:acme/repo is:pr review-requested:reviewer",
+        &items,
+    );
 }
 
 fn comment_search(c: &mut Criterion, text_match: &HeaderMap) {
@@ -554,7 +750,7 @@ fn sha_search(c: &mut Criterion, pull_commits: usize) {
     );
 }
 
-fn base_sha_search(c: &mut Criterion) {
+fn base_sha_search(c: &mut Criterion, pull_commits: i64) {
     let world = world(None, 200);
     let sig = Signature::seed();
     let middle = world
@@ -607,18 +803,21 @@ fn base_sha_search(c: &mut Criterion) {
                     Some(first),
                     false,
                 )?;
-                let head = world.git.commit(
-                    tx,
-                    2,
-                    1,
-                    &branch,
-                    Some(first),
-                    &[note(10_000 + number)],
-                    "topic",
-                    &sig,
-                    &sig,
-                    false,
-                )?;
+                let mut head = first;
+                for n in 0..pull_commits {
+                    head = world.git.commit(
+                        tx,
+                        2,
+                        1,
+                        &branch,
+                        Some(head),
+                        &[note(10_000 + number * 1_000 + n)],
+                        "topic",
+                        &sig,
+                        &sig,
+                        false,
+                    )?;
+                }
                 let mut issue = Issue::clone(
                     tx.table::<Issues>()
                         .by_number(2, number)
@@ -632,14 +831,21 @@ fn base_sha_search(c: &mut Criterion) {
             Ok(middle)
         })
         .unwrap_or_else(|e| panic!("seed the pull request histories: {e:?}"));
+    let commits = if pull_commits == 1 {
+        String::new()
+    } else {
+        format!("of {pull_commits} commits ")
+    };
     graphql_search(
         c,
-        "search the sha of a base commit across 100 pull requests that left a base of 2000 \
-         commits at its first",
+        &format!(
+            "search the sha of a base commit across 100 pull requests {commits}that left a base \
+             of 2000 commits at its first"
+        ),
         &format!("repo:acme/repo {} is:pr", &middle.to_string()[..7]),
         &world,
     );
 }
 
-criterion_group!(benches, bench);
+criterion_group!(benches, bench, review_search);
 criterion_main!(benches);

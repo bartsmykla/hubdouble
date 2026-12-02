@@ -3,14 +3,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use bytes::Bytes;
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Delivery, DeliveryRequest, DeliveryResponse, Environment, Repo,
-    Team, TeamPrivacy, Timestamp, Visibility, node_id,
+    Account, AccountKind, ApiError, App, Collaborator, Delivery, DeliveryRequest, DeliveryResponse,
+    Environment, Issue, IssueState, Membership, MembershipState, OrgRole, Repo, RepoRole, Team,
+    TeamMember, TeamPrivacy, TeamRepo, TeamRole, Timestamp, Visibility, node_id,
 };
 
 use crate::{
-    Accounts, Blob, Blobs, Committed, Counters, Deleted, DeletionSubscriber, Deliveries,
-    Environments, OutboxEntry, OutboxUse, Repos, Sequence, Store, StoreBuilder, Table, Teams,
-    TxMut,
+    Accounts, ActivityEvent, ActivityEvents, Apps, Blob, Blobs, Committed, Counters, Deleted,
+    DeletionSubscriber, Deliveries, Environments, EventList, Issues, Memberships, OutboxEntry,
+    OutboxUse, Repos, Sequence, Store, StoreBuilder, Table, Teams, TxMut,
 };
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -602,6 +603,50 @@ fn an_index_key_held_by_another_row_is_refused() {
     assert_eq!(seen(&s).logins, ["Octo"]);
 }
 
+fn public_event(id: i64, actor_id: i64, repo_id: i64, org_id: i64) -> ActivityEvent {
+    ActivityEvent {
+        id,
+        kind: "PushEvent",
+        actor_id,
+        repo_id,
+        repo_name: "octo/hello".to_owned(),
+        org_id: Some(org_id),
+        payload: serde_json::Value::Null,
+        public: true,
+        created_at: Timestamp::SEED,
+        newest_so_far: Timestamp::SEED,
+    }
+}
+
+#[test]
+fn an_event_list_holds_only_the_events_of_its_own_id() {
+    // Given two events whose actors, repositories and organizations differ only in high bits
+    let far = 1_i64 << 61;
+    let s = store();
+    s.update(|tx| {
+        let mut events = tx.table_mut::<ActivityEvents>();
+        events.insert(public_event(1, 7, 8, 9))?;
+        events.insert(public_event(2, 7 + far, 8 + far, 9 + far))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // When each list of the first IDs is read
+    s.view(|tx| {
+        let events = tx.table::<ActivityEvents>();
+        let ids = |list| events.events_in(list).map(|e| e.id).collect::<Vec<_>>();
+
+        // Then it lists only the first event
+        assert_eq!(ids(EventList::PublicActor(7)), [1]);
+        assert_eq!(ids(EventList::PublicRepo(8)), [1]);
+        assert_eq!(ids(EventList::PublicOrg(9)), [1]);
+        assert_eq!(ids(EventList::Org(9)), [1]);
+        assert_eq!(ids(EventList::PublicActor(7 + far)), [2]);
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[expect(
     clippy::unnecessary_wraps,
     reason = "a deletion subscriber returns a Result"
@@ -692,6 +737,79 @@ fn team(id: i64, org_id: i64, parent_id: Option<i64>) -> Team {
 }
 
 #[test]
+fn a_replaced_row_is_found_only_by_its_new_members_parent_and_slug() {
+    // Given two root teams and a child team of the first with members 7 and 8
+    let s = store();
+    let member = |user_id| TeamMember {
+        user_id,
+        role: TeamRole::Member,
+    };
+    s.update(|tx| {
+        let mut teams = tx.table_mut::<Teams>();
+        teams.insert(team(1, 2, None))?;
+        teams.insert(team(3, 2, None))?;
+        teams.insert(Team {
+            members: vec![member(7), member(8)],
+            ..team(4, 2, Some(1))
+        })?;
+        Ok(())
+    })
+    .unwrap();
+    let seen = |s: &Store| {
+        s.view(|tx| {
+            let teams = tx.table::<Teams>();
+            Ok((
+                [7, 8, 9].map(|user| teams.teams_of(user).map(|t| t.id).collect::<Vec<_>>()),
+                [1, 3].map(|parent| teams.child_teams(parent).map(|t| t.id).collect::<Vec<_>>()),
+                ["team-4", "renamed"].map(|slug| teams.by_slug(2, slug).map(|t| t.id)),
+            ))
+        })
+        .unwrap()
+    };
+
+    // When the child team is replaced with other members and the same parent and slug
+    s.update(|tx| {
+        tx.table_mut::<Teams>().replace(Team {
+            members: vec![member(8), member(9)],
+            ..team(4, 2, Some(1))
+        })?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Then it is a team of its new members only
+    assert_eq!(
+        seen(&s),
+        (
+            [vec![], vec![4], vec![4]],
+            [vec![4], vec![]],
+            [Some(4), None]
+        )
+    );
+
+    // When it is replaced again under the other parent with another slug
+    s.update(|tx| {
+        tx.table_mut::<Teams>().replace(Team {
+            slug: "renamed".to_owned(),
+            members: vec![member(9)],
+            ..team(4, 2, Some(3))
+        })?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Then only its new parent, slug and member find it
+    assert_eq!(
+        seen(&s),
+        (
+            [vec![], vec![], vec![4]],
+            [vec![], vec![4]],
+            [None, Some(4)]
+        )
+    );
+}
+
+#[test]
 fn deleting_an_account_deletes_deep_chains_of_private_forks_and_nested_teams_deepest_first() {
     // Given a chain of private forks under the account's first repository, and a chain of
     // nested teams under its root team, each deeper than a call per level fits in a stack
@@ -737,6 +855,307 @@ fn deleting_an_account_deletes_deep_chains_of_private_forks_and_nested_teams_dee
         let repos: Vec<i64> = tx.table::<Repos>().iter().map(|r| r.id).collect();
         assert_eq!(repos, [12]);
         assert_eq!(tx.table::<Teams>().iter().count(), 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn deleting_an_account_whose_forks_teams_and_app_bots_form_cycles_deletes_each_once() {
+    // Given two private repositories that are forks of each other, two teams that are parents
+    // of each other, and an app of the account whose bot owns an app whose bot is the account
+    let s = deleting(note_deletion);
+    s.update(|tx| {
+        let mut x = repo(20, 1, "x");
+        x.fork_of = Some(21);
+        let mut y = repo(21, 1, "y");
+        y.fork_of = Some(20);
+        tx.table_mut::<Repos>().insert(x)?;
+        tx.table_mut::<Repos>().insert(y)?;
+        tx.table_mut::<Teams>().insert(team(30, 1, Some(31)))?;
+        tx.table_mut::<Teams>().insert(team(31, 1, Some(30)))?;
+        tx.table_mut::<Accounts>().insert(account(3, "bot"))?;
+        tx.table_mut::<Apps>().insert(app(40, 1, 3))?;
+        tx.table_mut::<Apps>().insert(app(41, 3, 1))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // When the account is deleted
+    s.update(|tx| {
+        let octo = tx.table::<Accounts>().get(1).cloned().unwrap();
+        tx.delete(&Deleted::Account(octo))
+    })
+    .unwrap();
+
+    // Then the deletion ends, each entity went once, and only the other account stays
+    s.view(|tx| {
+        let mut notes = tx.table::<Notes>().0.clone();
+        notes.sort();
+        assert_eq!(
+            notes,
+            [
+                "account 1 true",
+                "account 3 true",
+                "repo 10 true",
+                "repo 11 true",
+                "repo 20 true",
+                "repo 21 true",
+                "team 30 true",
+                "team 31 true",
+            ]
+        );
+        let accounts: Vec<i64> = tx.table::<Accounts>().iter().map(|a| a.id).collect();
+        assert_eq!(accounts, [2]);
+        let repos: Vec<i64> = tx.table::<Repos>().iter().map(|r| r.id).collect();
+        assert_eq!(repos, [12]);
+        assert_eq!(tx.table::<Teams>().iter().count(), 0);
+        assert_eq!(tx.table::<Apps>().iter().count(), 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_fork_cycle_lists_and_counts_each_repository_below_it_once() {
+    // Given two repositories that are forks of each other, a fork of the second, and a
+    // repository outside their network
+    let s = store();
+    s.update(|tx| {
+        tx.table_mut::<Accounts>().insert(account(1, "octo"))?;
+        let mut x = repo(20, 1, "x");
+        x.fork_of = Some(21);
+        let mut y = repo(21, 1, "y");
+        y.fork_of = Some(20);
+        let mut z = repo(22, 1, "z");
+        z.fork_of = Some(21);
+        for repo in [x, y, z, repo(23, 1, "other")] {
+            tx.table_mut::<Repos>().insert(repo)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // When the network below each repository of the cycle and its fork count are read
+    // Then each lists the three repositories of the network once and counts the other two
+    s.view(|tx| {
+        let repos = tx.table::<Repos>();
+        for id in [20, 21] {
+            assert_eq!(repos.network_below(id), [20, 21, 22], "below {id}");
+            assert_eq!(repos.fork_count_below(id), 2, "below {id}");
+        }
+        assert_eq!(repos.network_below(22), [22]);
+        assert_eq!(repos.fork_count_below(22), 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn deleting_a_team_of_a_parent_cycle_deletes_the_cycle_and_the_teams_under_it() {
+    // Given two teams that are parents of each other, and a third team under the first
+    let s = deleting(note_deletion);
+    s.update(|tx| {
+        tx.table_mut::<Teams>().insert(team(29, 1, Some(30)))?;
+        tx.table_mut::<Teams>().insert(team(30, 1, Some(31)))?;
+        tx.table_mut::<Teams>().insert(team(31, 1, Some(30)))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // When the first team of the cycle is deleted
+    s.update(|tx| {
+        let first = tx.table::<Teams>().get(30).cloned().unwrap();
+        tx.delete(&Deleted::Team(first))
+    })
+    .unwrap();
+
+    // Then each of the three teams went once
+    s.view(|tx| {
+        let mut notes = tx.table::<Notes>().0.clone();
+        notes.sort();
+        assert_eq!(notes, ["team 29 true", "team 30 true", "team 31 true"]);
+        assert_eq!(tx.table::<Teams>().iter().count(), 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn deleting_an_account_deletes_a_deep_chain_of_app_bots_deepest_first() {
+    // Given an app of the account whose bot owns an app whose bot owns an app, and so on,
+    // deeper than a call per bot fits in a stack
+    const DEPTH: i64 = 10_000;
+    let s = deleting(note_deletion);
+    s.update(|tx| {
+        for level in 1..=DEPTH {
+            let bot = 1_000 + level;
+            let owner = if level == 1 { 1 } else { bot - 1 };
+            tx.table_mut::<Accounts>()
+                .insert(account(bot, &format!("bot-{level}")))?;
+            tx.table_mut::<Apps>()
+                .insert(app(100_000 + level, owner, bot))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // When the account is deleted
+    s.update(|tx| {
+        let octo = tx.table::<Accounts>().get(1).cloned().unwrap();
+        tx.delete(&Deleted::Account(octo))
+    })
+    .unwrap();
+
+    // Then the account's repositories went first, then each bot before the owner of its app,
+    // and only the other account stays
+    let bots = (1_001..=1_000 + DEPTH)
+        .rev()
+        .map(|id| format!("account {id} true"));
+    let expected: Vec<String> = ["repo 10 true".to_owned(), "repo 11 true".to_owned()]
+        .into_iter()
+        .chain(bots)
+        .chain(["account 1 true".to_owned()])
+        .collect();
+    s.view(|tx| {
+        assert_eq!(tx.table::<Notes>().0, expected);
+        let accounts: Vec<i64> = tx.table::<Accounts>().iter().map(|a| a.id).collect();
+        assert_eq!(accounts, [2]);
+        assert_eq!(tx.table::<Apps>().iter().count(), 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn app(id: i64, owner_id: i64, bot_id: i64) -> App {
+    App {
+        id,
+        node_id: node_id::entity(node_id::APP, id),
+        slug: format!("app-{id}"),
+        name: format!("App {id}"),
+        owner_id,
+        bot_id,
+        description: None,
+        external_url: String::new(),
+        client_id: format!("Iv1.app{id}"),
+        client_secret: String::new(),
+        public_key_pem: String::new(),
+        private_key_pem: None,
+        webhook: None,
+        permissions: BTreeMap::new(),
+        events: Vec::new(),
+        device_flow: false,
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
+}
+
+fn issue(id: i64, repo_id: i64, assignee_ids: Vec<i64>) -> Issue {
+    Issue {
+        id,
+        node_id: node_id::entity(node_id::ISSUE, id),
+        repo_id,
+        number: 1,
+        title: "todo".to_owned(),
+        body: None,
+        user_id: 2,
+        state: IssueState::Open,
+        state_reason: None,
+        locked: false,
+        active_lock_reason: None,
+        label_ids: Vec::new(),
+        assignee_ids,
+        closed_by: None,
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+        closed_at: None,
+        last_edited_at: None,
+        pull: None,
+    }
+}
+
+#[test]
+fn deleting_an_account_drops_what_names_it_or_its_app_bots_and_grants_on_its_repositories() {
+    // Given octo's App, whose bot and octo share another account's team, repository, issue and
+    // organization with carol, and a team of that account that grants octo's repository
+    let s = deleting(note_deletion);
+    let member = |user_id| TeamMember {
+        user_id,
+        role: TeamRole::Member,
+    };
+    let collaborator = |user_id| Collaborator {
+        user_id,
+        role: RepoRole::Write,
+    };
+    let membership = |id, user_id| Membership {
+        id,
+        org_id: 2,
+        user_id,
+        role: OrgRole::Member,
+        state: MembershipState::Active,
+    };
+    s.update(|tx| {
+        tx.table_mut::<Accounts>()
+            .insert(account(3, "app-50[bot]"))?;
+        tx.table_mut::<Accounts>().insert(account(4, "carol"))?;
+        tx.table_mut::<Apps>().insert(app(50, 1, 3))?;
+        let mut shared = team(200, 2, None);
+        shared.members = vec![member(1), member(3), member(4)];
+        shared.repos = [10, 12]
+            .map(|repo_id| TeamRepo {
+                repo_id,
+                role: RepoRole::Read,
+            })
+            .into();
+        tx.table_mut::<Teams>().insert(shared)?;
+        let mut kept = tx.table::<Repos>().get(12).map(|r| (**r).clone()).unwrap();
+        kept.collaborators = vec![collaborator(1), collaborator(3), collaborator(4)];
+        tx.table_mut::<Repos>().replace(kept)?;
+        tx.table_mut::<Issues>()
+            .insert(issue(300, 12, vec![3, 1, 4]))?;
+        for (id, user_id) in [(400, 1), (401, 3), (402, 4)] {
+            tx.table_mut::<Memberships>()
+                .insert(membership(id, user_id))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // When octo is deleted
+    s.update(|tx| {
+        let octo = tx.table::<Accounts>().get(1).cloned().unwrap();
+        tx.delete(&Deleted::Account(octo))
+    })
+    .unwrap();
+
+    // Then the bot went as its own deletion before octo, and neither octo, the bot nor octo's
+    // repositories are named anywhere, while carol and the other repository stay
+    s.view(|tx| {
+        assert_eq!(
+            tx.table::<Notes>().0,
+            [
+                "repo 10 true",
+                "repo 11 true",
+                "account 3 true",
+                "account 1 true"
+            ]
+        );
+        let accounts: Vec<i64> = tx.table::<Accounts>().iter().map(|a| a.id).collect();
+        assert_eq!(accounts, [2, 4]);
+        assert!(tx.table::<Apps>().get(50).is_none());
+        let shared = tx.table::<Teams>().get(200).unwrap();
+        assert_eq!(shared.members, [member(4)]);
+        let granted: Vec<i64> = shared.repos.iter().map(|r| r.repo_id).collect();
+        assert_eq!(granted, [12]);
+        let kept = tx.table::<Repos>().get(12).unwrap();
+        assert_eq!(kept.collaborators, [collaborator(4)]);
+        assert_eq!(tx.table::<Issues>().get(300).unwrap().assignee_ids, [4]);
+        let members: Vec<i64> = tx
+            .table::<Memberships>()
+            .iter()
+            .map(|m| m.user_id)
+            .collect();
+        assert_eq!(members, [4]);
         Ok(())
     })
     .unwrap();

@@ -39,21 +39,11 @@ pub fn lines(text: &str) -> impl Iterator<Item = Line<'_>> {
 }
 
 /// The rules of [`lines`] as byte ranges into `text`: the line number, the line as written and
-/// the pattern, with the [`reach`] of the pattern, without reading the owners.
+/// the pattern, without reading the owners.
 pub fn spans(
     text: &str,
-) -> impl Iterator<
-    Item = (
-        usize,
-        std::ops::Range<usize>,
-        std::ops::Range<usize>,
-        Reach<'_>,
-    ),
-> {
-    let bytes = text.as_bytes();
-    let mut ends = memchr::memchr_iter(b'\n', bytes);
-    let mut wild = memchr::memchr2_iter(b'*', b'?', bytes).peekable();
-    let mut doubled = memchr::memmem::find_iter(bytes, b"//").peekable();
+) -> impl Iterator<Item = (usize, std::ops::Range<usize>, std::ops::Range<usize>)> {
+    let mut ends = memchr::memchr_iter(b'\n', text.as_bytes());
     let (mut start, mut number) = (0, 0);
     std::iter::from_fn(move || {
         while start < text.len() {
@@ -79,37 +69,10 @@ pub fn spans(
                 continue;
             }
             let from = at + first;
-            let reach =
-                if marked(&mut wild, from..from + len) || marked(&mut doubled, from..from + len) {
-                    reach(pattern)
-                } else {
-                    plain_reach(pattern)
-                };
-            return Some((number, at..at + raw.len(), from..from + len, reach));
+            return Some((number, at..at + raw.len(), from..from + len));
         }
         None
     })
-}
-
-fn marked(
-    found: &mut std::iter::Peekable<impl Iterator<Item = usize>>,
-    span: std::ops::Range<usize>,
-) -> bool {
-    while found.next_if(|&at| at < span.start).is_some() {}
-    found.peek().is_some_and(|&at| at < span.end)
-}
-
-fn plain_reach(pattern: &str) -> Reach<'_> {
-    let lead = pattern.starts_with('/');
-    let trail = pattern.len() > 1 && pattern.ends_with('/');
-    let p = &pattern[usize::from(lead)..pattern.len() - usize::from(trail)];
-    if p.is_empty() {
-        Reach::Any
-    } else if lead || p.contains('/') {
-        Reach::Root(p)
-    } else {
-        Reach::Name(p)
-    }
 }
 
 fn rule_of(raw: &str) -> Option<&str> {
@@ -140,27 +103,21 @@ fn tokens(line: &str) -> impl Iterator<Item = (usize, &str)> {
 /// `docs/b/c.md`, and `docs/*/` owns `docs/b/c.md` but not `docs/a.md`).
 #[must_use]
 pub fn covers(pattern: &str, path: &str) -> bool {
-    let dir_only = pattern.ends_with('/');
-    let trimmed = pattern.trim_end_matches('/');
-    let anchored = trimmed.starts_with('/') || trimmed.contains('/');
-    let p = trimmed.trim_start_matches('/');
-    if p.is_empty() {
+    let Some(shape) = Shape::of(pattern) else {
         return false;
-    }
-    let last = p.rsplit('/').next().unwrap_or(p);
-    let into_dirs = last == "**" || !last.contains('*');
+    };
     let mut start = 0;
     for segment in path.split('/') {
         let end = start + segment.len();
         let is_file = end == path.len();
         start = end + 1;
-        if (is_file && dir_only) || (!is_file && !into_dirs && !dir_only) {
+        if !shape.takes(is_file) {
             continue;
         }
-        let hit = if anchored {
-            codeowners_glob(p, &path[..end])
+        let hit = if shape.anchored {
+            codeowners_glob(shape.core, &path[..end])
         } else {
-            codeowners_glob(p, segment)
+            codeowners_glob(shape.core, segment)
         };
         if hit {
             return true;
@@ -169,57 +126,50 @@ pub fn covers(pattern: &str, path: &str) -> bool {
     false
 }
 
-/// The paths that a pattern can cover, for an index of rules: [`covers`] is true only when
-/// the path starts with the segments of [`Reach::Root`], the literal segments that lead the
-/// pattern, for [`Reach::Name`] when one of its segments is the name, for [`Reach::Ends`]
-/// when the path up to the end of one of its segments ends with the text, and for
-/// [`Reach::Holds`] when the path holds the text.
+/// How [`covers`] reads a pattern. [`covers`] is true when `core` matches, with
+/// [`codeowners_glob`], the path or one of its parent directories that [`Shape::takes`]: the
+/// whole path up to that point when `anchored`, or else its last segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reach<'p> {
-    Root(&'p str),
-    Name(&'p str),
-    Ends(&'p str),
-    Holds(&'p str),
-    Any,
+pub struct Shape<'p> {
+    /// The pattern without its leading and trailing slashes.
+    pub core: &'p str,
+    pub anchored: bool,
+    pub dir_only: bool,
+    /// Whether a directory that the pattern matches gives its files the pattern's owners.
+    pub into_dirs: bool,
 }
 
-/// The [`Reach`] of a pattern.
-#[must_use]
-pub fn reach(pattern: &str) -> Reach<'_> {
-    let trimmed = pattern.trim_end_matches('/');
-    let p = trimmed.trim_start_matches('/');
-    let mut start = 0usize;
-    for at in memchr::memchr3_iter(b'/', b'*', b'?', p.as_bytes()) {
-        if p.as_bytes()[at] != b'/' || at == start {
-            return start
-                .checked_sub(1)
-                .map_or_else(|| literal_reach(p), |end| Reach::Root(&p[..end]));
+impl<'p> Shape<'p> {
+    /// `None` for a pattern of slashes only, which covers nothing.
+    #[must_use]
+    pub fn of(pattern: &'p str) -> Option<Self> {
+        let trimmed = pattern.trim_end_matches('/');
+        let core = trimmed.trim_start_matches('/');
+        if core.is_empty() {
+            return None;
         }
-        start = at + 1;
+        let slash = core.bytes().rposition(|b| b == b'/');
+        let last = slash
+            .and_then(|at| core.get(at + 1..))
+            .unwrap_or(core)
+            .as_bytes();
+        Some(Self {
+            core,
+            anchored: trimmed.len() != core.len() || slash.is_some(),
+            dir_only: pattern.ends_with('/'),
+            into_dirs: last == b"**" || !last.contains(&b'*'),
+        })
     }
-    if p.is_empty() {
-        Reach::Any
-    } else if start != 0 || p.len() != trimmed.len() {
-        Reach::Root(p)
-    } else {
-        Reach::Name(p)
-    }
-}
 
-fn literal_reach(p: &str) -> Reach<'_> {
-    let tail = unrooted(p.rsplit(['*', '?']).next().unwrap_or_default());
-    if !tail.is_empty() {
-        return Reach::Ends(tail);
+    /// Whether a match of a file (`true`) or of a directory covers a path.
+    #[must_use]
+    pub fn takes(&self, is_file: bool) -> bool {
+        if is_file {
+            !self.dir_only
+        } else {
+            self.into_dirs || self.dir_only
+        }
     }
-    p.split(['*', '?'])
-        .map(unrooted)
-        .max_by_key(|run| run.len())
-        .filter(|run| !run.is_empty())
-        .map_or(Reach::Any, Reach::Holds)
-}
-
-fn unrooted(run: &str) -> &str {
-    run.strip_prefix('/').unwrap_or(run)
 }
 
 /// The owners of `path`: those of the last rule whose pattern covers it. `None` when no rule
@@ -389,9 +339,21 @@ fn owner_kind(owner: &str, owners: &impl Owners) -> Option<&'static str> {
     Some("Invalid owner")
 }
 
+fn bad_pattern(pattern: &str) -> bool {
+    pattern.starts_with('!') || pattern.contains('[') || pattern.contains(']')
+}
+
+/// Whether [`check`] accepts each owner in `names`, that is whether each can write now.
+#[must_use]
+pub fn can_all_write<'n>(names: impl IntoIterator<Item = &'n str>, owners: &impl Owners) -> bool {
+    names
+        .into_iter()
+        .all(|name| owner_kind(name, owners).is_none())
+}
+
 fn problems(line: &Line<'_>, owners: &impl Owners) -> Vec<(usize, &'static str)> {
     let (column, pattern) = line.pattern;
-    if pattern.starts_with('!') || pattern.contains('[') || pattern.contains(']') {
+    if bad_pattern(pattern) {
         return vec![(column, "Invalid pattern")];
     }
     line.owners
@@ -425,6 +387,12 @@ impl Line<'_> {
     pub fn is_valid(&self, owners: &impl Owners) -> bool {
         problems(self, owners).is_empty()
     }
+
+    /// Whether [`check`] accepts the pattern of this rule, whoever its owners are.
+    #[must_use]
+    pub fn has_valid_pattern(&self) -> bool {
+        !bad_pattern(self.pattern.1)
+    }
 }
 
 #[cfg(test)]
@@ -453,6 +421,8 @@ mod tests {
             ("a*/", "apps/main.go", true),
             ("a*/", "src/apps/main.go", true),
             ("a*/", "apps", false),
+            ("**/docs/*", "docs/a.md", true),
+            ("**/logs", "logs", true),
         ] {
             assert_eq!(covers(pattern, path), want, "{pattern} against {path}");
         }
@@ -464,7 +434,7 @@ mod tests {
         let text = "# owners\r\n*.js @a # web\r\n\r\n  /docs/  @b\n\t#x\nlogs @c";
         // When its spans are read
         let read: Vec<(usize, &str, &str)> = spans(text)
-            .map(|(n, raw, pattern, _)| (n, &text[raw], &text[pattern]))
+            .map(|(n, raw, pattern)| (n, &text[raw], &text[pattern]))
             .collect();
         // Then they are the rules of lines, by number, line and pattern
         let expected: Vec<(usize, &str, &str)> = lines(text)
@@ -479,108 +449,6 @@ mod tests {
                 (6, "logs @c", "logs")
             ]
         );
-    }
-
-    #[test]
-    fn a_pattern_covers_only_paths_in_its_reach() {
-        // Given patterns of each reach and paths at the root, deeper and with the name inside
-        let patterns = [
-            "*",
-            "*.js",
-            "/build/logs/",
-            "docs/*",
-            "apps/",
-            "apps",
-            "/docs/",
-            "**/logs",
-            "/a?c/",
-            "/scripts/ci.sh",
-            "src/apps/main.go",
-            "/",
-            "logs",
-            "docs/*/",
-            "a*/",
-            "**/docs/*",
-            "*test*",
-            "a*b",
-            "x?/",
-            "*.d/",
-            "***/y",
-            "?",
-            "**/*",
-        ];
-        let paths = [
-            "docs/sub/a.md",
-            "apps/main.go",
-            "apps",
-            "apps/x",
-            "src/apps/main.go",
-            "docs/a.md",
-            "docs",
-            "build/logs/y.log",
-            "deep/logs/x.log",
-            "logs",
-            "abc/d",
-            "scripts/ci.sh",
-            "other/scripts/ci.sh",
-            "x.js",
-            "apps.js",
-            "src/apps",
-            "unit_test_data/x",
-            "a/x/b",
-            "ab",
-            "x1/z",
-            "lib.d/f",
-            "z/y",
-            "y",
-            "q",
-        ];
-        // When each pattern meets each path
-        for pattern in patterns {
-            let reach = reach(pattern);
-            for path in paths {
-                let segments: Vec<&str> = path.split('/').collect();
-                let mut ends = path
-                    .match_indices('/')
-                    .map(|(at, _)| at)
-                    .chain([path.len()]);
-                let admitted = match reach {
-                    Reach::Root(prefix) => {
-                        let literal: Vec<&str> = prefix.split('/').collect();
-                        segments.starts_with(&literal)
-                    }
-                    Reach::Name(name) => segments.contains(&name),
-                    Reach::Ends(tail) => ends.any(|end| path[..end].ends_with(tail)),
-                    Reach::Holds(run) => path.contains(run),
-                    Reach::Any => true,
-                };
-                // Then a covered path is in the reach of the pattern
-                assert!(
-                    !covers(pattern, path) || admitted,
-                    "{pattern} against {path}"
-                );
-            }
-        }
-        assert!(covers("**/docs/*", "docs/a.md") && covers("**/logs", "logs"));
-        let text = patterns
-            .iter()
-            .chain(&["//a/b//", "a//b", "/a", "a/b", "/", "\ta", "x?/"])
-            .fold(String::new(), |text, p| text + p + " @o\n");
-        for (_, _, pattern, found) in spans(&text) {
-            assert_eq!(found, reach(&text[pattern.clone()]), "{}", &text[pattern]);
-        }
-        assert_eq!(reach("/build/logs/"), Reach::Root("build/logs"));
-        assert_eq!(reach("docs/*"), Reach::Root("docs"));
-        assert_eq!(reach("/src/a*/b"), Reach::Root("src"));
-        assert_eq!(reach("/src//docs/*"), Reach::Root("src"));
-        assert_eq!(reach("apps/"), Reach::Name("apps"));
-        assert_eq!(reach("*.js"), Reach::Ends(".js"));
-        assert_eq!(reach("/a?c/"), Reach::Ends("c"));
-        assert_eq!(reach("**/logs"), Reach::Ends("logs"));
-        assert_eq!(reach("**/docs/*"), Reach::Holds("docs/"));
-        assert_eq!(reach("*test*"), Reach::Holds("test"));
-        assert_eq!(reach("*"), Reach::Any);
-        assert_eq!(reach("**/*"), Reach::Any);
     }
 
     #[test]

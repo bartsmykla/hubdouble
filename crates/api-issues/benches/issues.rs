@@ -12,17 +12,18 @@ use hubdouble_api_issues::{comment_view, issue_view};
 use hubdouble_auth::Actor;
 use hubdouble_git::{EntryMode, FileChange, Git, GitBuilder, ReadJobs, Signature};
 use hubdouble_model::{
-    Account, AccountKind, Config, Issue, IssueComment, IssueState, ManualClock, Repo, Timestamp,
-    Token, TokenKind, Visibility, node_id,
+    Account, AccountKind, ApiError, Config, Issue, IssueComment, IssueState, ManualClock, Pull,
+    PullRef, Repo, Timestamp, Token, TokenKind, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, IssueComments, Issues, Repos, Store, StoreBuilder};
+use hubdouble_store::{Accounts, Deleted, IssueComments, Issues, Repos, Store, StoreBuilder};
 
 const OWNER: i64 = 1;
 const REPO: i64 = 2;
 const ISSUE: i64 = 3;
 const COMMENTS: i64 = 30;
+const SMALL: i64 = 9;
 
 fn account(id: i64, login: &str) -> Account {
     Account {
@@ -293,5 +294,172 @@ fn pull_label_edit(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench, pull_label_edit);
+fn closed_by_one_body(c: &mut Criterion) {
+    const NAMED: i64 = 5_000;
+    let mut builder = StoreBuilder::new();
+    let mut git = GitBuilder::new(&mut builder);
+    let mut rest = Registry::new();
+    let mut gql = hubdouble_gql::Registry::new();
+    let mut registrar = Registrar {
+        store: &mut builder,
+        git: &mut git,
+        rest: &mut rest,
+        gql: &mut gql,
+        admin: &mut Admin::new(),
+    };
+    hubdouble_api_pulls::register(&mut registrar);
+    hubdouble_api_issues::register(&mut registrar);
+    let git = git.build();
+    let store = builder.build();
+    let body = (1..=NAMED).fold(String::new(), |body, n| {
+        body + "Closes #" + &n.to_string() + "\n"
+    });
+    let urls = store
+        .update_quiet(|tx| {
+            tx.table_mut::<Accounts>().insert(account(OWNER, "alice"))?;
+            tx.table_mut::<Repos>().insert(repo())?;
+            for number in 1..=NAMED {
+                let id = 100 + number;
+                tx.table_mut::<Issues>().insert(Issue {
+                    id,
+                    node_id: node_id::entity(node_id::ISSUE, id),
+                    number,
+                    ..issue()
+                })?;
+            }
+            let id = 100 + NAMED + 1;
+            let side = |ref_name: &str| PullRef {
+                repo_id: Some(REPO),
+                ref_name: ref_name.to_owned(),
+                sha: "0".repeat(40),
+            };
+            tx.table_mut::<Issues>().insert(Issue {
+                id,
+                node_id: node_id::entity(node_id::PULL_REQUEST, id),
+                number: NAMED + 1,
+                body: Some(body.clone()),
+                pull: Some(Pull {
+                    id,
+                    node_id: node_id::entity(node_id::PULL_REQUEST, id),
+                    head: side("feature"),
+                    base: side("main"),
+                    draft: false,
+                    merged_at: None,
+                    merge_commit_sha: None,
+                    merged_by: None,
+                    mergeable: None,
+                    rebaseable: None,
+                    maintainer_can_modify: false,
+                    requested_reviewers: Vec::new(),
+                    requested_teams: Vec::new(),
+                }),
+                ..issue()
+            })?;
+            Ok(Urls::new(tx.config(), ""))
+        })
+        .unwrap();
+    let ids: Vec<String> = (1..=100)
+        .map(|number| node_id::entity(node_id::ISSUE, 100 + number))
+        .collect();
+    let variables = serde_json::json!({ "ids": ids });
+    let variables =
+        hubdouble_gql::Variables::from(variables.as_object().cloned().unwrap_or_default());
+    let clock = ManualClock::new(Timestamp::SEED);
+    let query = "query($ids: [ID!]!) { nodes(ids: $ids) { ... on Issue { \
+                 closedByPullRequestsReferences(first: 1) { totalCount } } } }";
+    let run = || {
+        hubdouble_gql::execute(
+            &gql,
+            &store,
+            &git,
+            &Actor::Anonymous,
+            hubdouble_gql::Request {
+                query,
+                operation_name: None,
+                variables: &variables,
+                clock: &clock,
+                urls: &urls,
+                request_id: "",
+            },
+        )
+        .unwrap()
+    };
+    let answer = serde_json::to_value(run()).unwrap();
+    let total = |node: usize| &answer["data"]["nodes"][node]["closedByPullRequestsReferences"];
+    assert_eq!(total(0)["totalCount"], 1, "{answer}");
+    assert_eq!(total(10)["totalCount"], 0, "{answer}");
+    c.bench_function(
+        "issues_graphql_closed_by_of_100_issues_that_one_pull_body_of_5000_closing_words_names",
+        |b| b.iter(|| black_box(run())),
+    );
+}
+
+fn repository_deletion_beside_closing_commits(c: &mut Criterion) {
+    const COMMITS: usize = 10_000;
+    let mut builder = StoreBuilder::new();
+    let mut git = GitBuilder::new(&mut builder);
+    let mut rest = Registry::new();
+    let mut gql = hubdouble_gql::Registry::new();
+    let mut registrar = Registrar {
+        store: &mut builder,
+        git: &mut git,
+        rest: &mut rest,
+        gql: &mut gql,
+        admin: &mut Admin::new(),
+    };
+    hubdouble_api_pulls::register(&mut registrar);
+    hubdouble_api_issues::register(&mut registrar);
+    let git = git.build();
+    let store = builder.build();
+    let small = store
+        .update_quiet(|tx| {
+            tx.table_mut::<Accounts>().insert(account(OWNER, "alice"))?;
+            tx.table_mut::<Repos>().insert(repo())?;
+            let small = tx.table_mut::<Repos>().insert(Repo {
+                id: SMALL,
+                node_id: node_id::entity(node_id::REPOSITORY, SMALL),
+                name: "small".to_owned(),
+                ..repo()
+            })?;
+            let sig = Signature::seed();
+            let mut parent = None;
+            for _ in 0..COMMITS {
+                parent = Some(git.commit(
+                    tx,
+                    REPO,
+                    OWNER,
+                    "main",
+                    parent,
+                    &[],
+                    "Fixes #1",
+                    &sig,
+                    &sig,
+                    false,
+                )?);
+            }
+            Ok(small)
+        })
+        .unwrap();
+    c.bench_function(
+        "issues_delete_a_repository_beside_10000_commits_of_another_that_close_an_issue",
+        |b| {
+            b.iter(|| {
+                store
+                    .update(|tx| {
+                        tx.delete(&Deleted::Repo(black_box(small.clone())))?;
+                        Err::<(), _>(ApiError::not_found())
+                    })
+                    .unwrap_err()
+            });
+        },
+    );
+}
+
+criterion_group!(
+    benches,
+    bench,
+    pull_label_edit,
+    closed_by_one_body,
+    repository_deletion_beside_closing_commits
+);
 criterion_main!(benches);

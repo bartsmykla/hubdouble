@@ -279,11 +279,7 @@ impl GoGithub {
     pub async fn call_headers(&self, method: Method, path: &str, headers: HeaderMap) -> Answer {
         let (http, request) = self.request(method, path).build_split();
         let mut request = request.unwrap_or_else(|e| panic!("build the request: {e}"));
-        for (name, value) in headers {
-            if let Some(name) = name {
-                request.headers_mut().insert(name, value);
-            }
-        }
+        replace_headers(request.headers_mut(), &headers);
         self.exchange(reqwest::RequestBuilder::from_parts(http, request))
             .await
     }
@@ -324,11 +320,7 @@ impl GoGithub {
             .body(bytes)
             .build_split();
         let mut request = request.unwrap_or_else(|e| panic!("build the request: {e}"));
-        for (name, value) in headers {
-            if let Some(name) = name {
-                request.headers_mut().insert(name, value);
-            }
-        }
+        replace_headers(request.headers_mut(), &headers);
         self.exchange(reqwest::RequestBuilder::from_parts(http, request))
             .await
     }
@@ -358,6 +350,15 @@ impl GoGithub {
             }
         }
         panic!("{path} still answers mergeable null after 10 reads");
+    }
+}
+
+fn replace_headers(target: &mut HeaderMap, headers: &HeaderMap) {
+    for name in headers.keys() {
+        target.remove(name);
+    }
+    for (name, value) in headers {
+        target.append(name, value.clone());
     }
 }
 

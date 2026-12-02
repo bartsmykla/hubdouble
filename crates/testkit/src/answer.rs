@@ -20,10 +20,12 @@ const PROSE_REDIRECTS: [u16; 3] = [301, 302, 307];
 const RAW_BY_CONTENT: [(&str, [&str; 2]); 1] =
     [("git/get-blob", ["text/plain", "application/octet-stream"])];
 
-const UNDOCUMENTED_VARIANTS: [(&str, &[&str]); 2] = [
+const UNDOCUMENTED_FORMS: [(&str, &[&str]); 2] = [
     ("pulls/get", &["diff", "patch"]),
-    ("repos/get-content", &["raw", "raw+json"]),
+    ("repos/get-content", &["raw"]),
 ];
+
+const FORMS: [&str; 4] = ["diff", "patch", "sha", "raw"];
 
 /// An answer where live GitHub differs from its docs, and live GitHub wins.
 struct LiveEvidence {
@@ -225,6 +227,15 @@ pub(crate) fn header<'h>(headers: &'h HeaderMap, name: &str) -> &'h str {
         .unwrap_or("")
 }
 
+fn joined_header(headers: &HeaderMap, name: &str) -> String {
+    headers
+        .get_all(name)
+        .iter()
+        .map(|v| String::from_utf8_lossy(v.as_bytes()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(crate) fn media_type(value: &str) -> &str {
     value.split(';').next().unwrap_or("").trim()
 }
@@ -233,9 +244,39 @@ pub(crate) fn is_json(media: &str) -> bool {
     media == "application/json" || media.ends_with("+json")
 }
 
-fn github_media_variant(media: &str) -> Option<&str> {
-    let media = media.strip_prefix("application/vnd.github.")?;
-    Some(media.strip_prefix("v3.").unwrap_or(media))
+fn accept_ranges(asked: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(asked);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let (mut quoted, mut escaped) = (false, false);
+        for (at, c) in text.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                ',' if !quoted => {
+                    rest = Some(&text[at + 1..]);
+                    return Some(&text[..at]);
+                }
+                _ => {}
+            }
+        }
+        rest = None;
+        Some(text)
+    })
+}
+
+fn after_github<'a>(id: &str, media: &'a str) -> Option<&'a str> {
+    let (_, subtype) = media.split_once('/')?;
+    let (vnd, rest) = subtype.split_at_checked(4)?;
+    let (github, rest) = rest.split_at_checked(6)?;
+    let vnd = vnd == "vnd." || id == "repos/get-content" && vnd.eq_ignore_ascii_case("vnd.");
+    (vnd && github.eq_ignore_ascii_case("github")).then_some(rest)
+}
+
+fn github_media_variant<'a>(id: &str, media: &'a str) -> Option<&'a str> {
+    let variant = after_github(id, media)?.strip_prefix('.')?;
+    Some(variant.strip_prefix("v3.").unwrap_or(variant))
 }
 
 /// The API path: the URL path without the `/api/v3` prefix of an enterprise base URL.
@@ -568,7 +609,7 @@ fn check_operation(
         errors.push(format!("{}: x-ratelimit-remaining is 0", op.id));
     }
     errors.extend(link_errors(x, op.id));
-    let unsupported = unsupported_accept(op.id, header(x.request_headers, "accept"));
+    let unsupported = unsupported_accept(op.id, &joined_header(x.request_headers, "accept"));
     let signed = x.request_headers.contains_key("authorization");
     let sign_in_first = !signed && needs_sign_in(x.method, &op);
     let refused_before = x.status == 401 && (signed || sign_in_first);
@@ -668,15 +709,17 @@ fn needs_sign_in(method: &str, op: &Operation) -> bool {
 fn unsupported_accept(id: &str, asked: &str) -> bool {
     let served = |range: &str| {
         let is = |media: &str| range.eq_ignore_ascii_case(media);
-        range
-            .get(..22)
-            .is_some_and(|p| p.eq_ignore_ascii_case("application/vnd.github"))
+        after_github(id, range).is_some()
             || ["application/json", "text/*", "application/*", "*/*"]
                 .into_iter()
                 .any(is)
             || id == "repos/get-release-asset" && is("application/octet-stream")
     };
-    let ranges = || asked.split(',').map(media_type).filter(|r| !r.is_empty());
+    let ranges = || {
+        accept_ranges(asked)
+            .map(media_type)
+            .filter(|r| !r.is_empty())
+    };
     ranges().next().is_some() && !ranges().any(served)
 }
 
@@ -745,22 +788,26 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
         errors.extend(not_modified(x, id));
         return errors;
     }
+    let asked = joined_header(x.request_headers, "accept");
+    let asked = asked.as_str();
     let answered = header(x.headers, "content-type");
-    let media = media_type(answered);
+    let content = response.get("content").and_then(Value::as_object);
+    let media = listed_media(x, (id, content), asked, &mut errors);
     if x.body.is_empty() && is_json(media) && live_empty_body(id, x.status).is_some() {
         return errors;
     }
-    let asked = header(x.request_headers, "accept");
-    let accepts = |variant| {
-        asked
-            .split(',')
-            .any(|range| github_media_variant(media_type(range)) == Some(variant))
-    };
+    let names_raw = accept_ranges(asked).any(|range| names_form(id, media_type(range), "raw"));
     let content_success = id == "repos/get-content" && x.status == 200;
-    let raw_json = content_success && github_media_variant(media) == Some("raw+json");
-    let is_json = !raw_json && is_json(media);
-    let schema_type = schema_type(x.status, content_success && accepts_object(asked), media);
-    let content = response.get("content").and_then(Value::as_object);
+    let form = x.status == 200
+        && FORMS
+            .into_iter()
+            .any(|form| names_form(id, media, form) && serves(id, x.status, content, media));
+    let is_json = !form && is_json(media);
+    let schema_type = schema_type(
+        x.status,
+        content_success && accepts_object(id, asked),
+        media,
+    );
     match content {
         None if x.status >= 400 => errors.extend(error_body(x, id)),
         None => {
@@ -779,7 +826,7 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
             errors.extend(error_body_with(x, id, false));
         }
         Some(content) if is_json => match content.get(schema_type) {
-            Some(_) if json_refused(id, x.status, asked, schema_type, content, x.body) => {
+            Some(_) if json_refused(id, x.status, asked, content, x.body) => {
                 errors.push(format!(
                     "{id} {}: JSON answered to Accept {asked:?}",
                     x.status
@@ -802,29 +849,28 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
             None => errors.push(format!("{id} {}: JSON where the docs give none", x.status)),
         },
         Some(content) => {
-            let variant = |a: &str| {
-                github_media_variant(a).is_some_and(|v| Some(v) == github_media_variant(media))
-            };
-            let named = asked
-                .split(',')
+            let named = accept_ranges(asked)
                 .map(media_type)
-                .any(|a| a == media || variant(a));
+                .any(|a| same_media(id, a, media));
             let ok = x.status == 200;
-            let documented = (content.keys().any(|k| k == media || variant(k))
+            let raw_by_content = ok
+                && names_raw
+                && RAW_BY_CONTENT
+                    .iter()
+                    .any(|(op, m)| *op == id && m.contains(&media));
+            let documented = (content.keys().any(|k| same_media(id, k, media))
                 && (content.len() == 1 || named))
-                || (ok
-                    && accepts("raw")
-                    && RAW_BY_CONTENT
-                        .iter()
-                        .any(|(op, m)| *op == id && m.contains(&media)));
-            let custom = ok
-                && named
-                && github_media_variant(media).is_some_and(|v| {
-                    UNDOCUMENTED_VARIANTS
-                        .iter()
-                        .any(|(op, variants)| *op == id && variants.contains(&v))
-                });
-            if !documented && !custom {
+                || raw_by_content;
+            let custom = ok && named && undocumented_form(id, media);
+            if (form || raw_by_content)
+                && any_first(asked)
+                && content.contains_key("application/json")
+            {
+                errors.push(format!(
+                    "{id} {}: {answered:?} answered to Accept {asked:?}, where */* ranks first",
+                    x.status
+                ));
+            } else if !documented && !custom {
                 errors.push(format!(
                     "{id} {}: {answered:?} answered to Accept {asked:?}",
                     x.status
@@ -835,13 +881,56 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
     errors
 }
 
-fn accepts_object(asked: &str) -> bool {
-    asked.split(',').any(|range| {
-        matches!(
-            github_media_variant(media_type(range)),
-            Some("object" | "object+json")
-        )
-    })
+fn listed_media<'a>(
+    x: &Exchange<'a>,
+    (id, content): (&str, Option<&serde_json::Map<String, Value>>),
+    asked: &str,
+    errors: &mut Vec<String>,
+) -> &'a str {
+    let answered = header(x.headers, "content-type");
+    let media = media_type(answered);
+    if !media.contains(',') {
+        return media;
+    }
+    let listed: Vec<_> = media.split(',').map(str::trim).collect();
+    let mut sorted = listed.clone();
+    let mut ranges: Vec<_> = accept_ranges(asked)
+        .map(media_type)
+        .filter(|r| !r.is_empty())
+        .collect();
+    sorted.sort_unstable();
+    ranges.sort_unstable();
+    if sorted != ranges {
+        errors.push(format!(
+            "{id} {}: {answered:?} does not list the ranges of Accept {asked:?}",
+            x.status
+        ));
+    }
+    FORMS
+        .into_iter()
+        .find_map(|form| {
+            listed
+                .iter()
+                .find(|m| names_form(id, m, form) && serves(id, x.status, content, m))
+        })
+        .copied()
+        .unwrap_or(media)
+}
+
+fn any_first(asked: &str) -> bool {
+    hubdouble_rest::ranked(asked)
+        .next()
+        .is_some_and(|r| r.media == "*/*")
+}
+
+fn accepts_object(id: &str, asked: &str) -> bool {
+    !any_first(asked)
+        && accept_ranges(asked).any(|range| {
+            matches!(
+                github_media_variant(id, media_type(range)),
+                Some("object" | "object+json")
+            )
+        })
 }
 
 fn schema_type(status: u16, object: bool, media: &str) -> &str {
@@ -854,37 +943,65 @@ fn schema_type(status: u16, object: bool, media: &str) -> &str {
     }
 }
 
-fn same_media(a: &str, b: &str) -> bool {
-    a == b || github_media_variant(a).is_some_and(|v| Some(v) == github_media_variant(b))
+fn same_media(id: &str, a: &str, b: &str) -> bool {
+    a == b
+        || github_media_variant(id, a).is_some_and(|v| Some(v) == github_media_variant(id, b))
+        || FORMS
+            .into_iter()
+            .any(|form| names_form(id, a, form) && names_form(id, b, form))
 }
 
 fn json_refused(
     id: &str,
     status: u16,
     asked: &str,
-    schema_type: &str,
     content: &serde_json::Map<String, Value>,
     body: &[u8],
 ) -> bool {
-    let ranges = || asked.split(',').map(media_type).filter(|r| !r.is_empty());
-    let file = id == "repos/get-content"
-        && status == 200
-        && serde_json::from_slice::<Value>(body).is_ok_and(|body| body["type"] == "file");
-    let serves = |r: &str| {
-        let variant = github_media_variant(r);
-        content.keys().any(|k| !is_json(k) && same_media(k, r))
-            || status == 200
-                && (UNDOCUMENTED_VARIANTS.iter().any(|(op, variants)| {
-                    *op == id && variant.is_some_and(|v| variants.contains(&v))
-                }) || variant == Some("raw") && RAW_BY_CONTENT.iter().any(|(op, _)| *op == id))
+    let ranges = || {
+        accept_ranges(asked)
+            .map(media_type)
+            .filter(|r| !r.is_empty())
     };
-    let allows_json = |r: &str| {
-        (is_json(r) && !(file && serves(r)))
-            || r == "application/*"
-            || r == "*/*"
-            || same_media(r, schema_type)
+    let directory = id == "repos/get-content"
+        && !serde_json::from_slice::<Value>(body).is_ok_and(|body| body["type"] == "file");
+    let form = |r: &str| {
+        FORMS.into_iter().any(|form| names_form(id, r, form))
+            && serves(id, status, Some(content), r)
     };
-    ranges().next().is_some() && !ranges().any(allows_json) && ranges().any(serves)
+    !directory && !any_first(asked) && ranges().any(form)
+}
+
+fn serves(
+    id: &str,
+    status: u16,
+    content: Option<&serde_json::Map<String, Value>>,
+    range: &str,
+) -> bool {
+    content
+        .into_iter()
+        .flat_map(serde_json::Map::keys)
+        .any(|k| !is_json(k) && same_media(id, k, range))
+        || status == 200
+            && (undocumented_form(id, range)
+                || names_form(id, range, "raw") && RAW_BY_CONTENT.iter().any(|(op, _)| *op == id))
+}
+
+fn undocumented_form(id: &str, media: &str) -> bool {
+    UNDOCUMENTED_FORMS
+        .iter()
+        .any(|(op, forms)| *op == id && forms.iter().any(|form| names_form(id, media, form)))
+}
+
+fn names_form(id: &str, media: &str, form: &str) -> bool {
+    github_media_variant(id, media).is_some_and(|variant| {
+        variant
+            .split('+')
+            .next()
+            .unwrap_or_default()
+            .split('.')
+            .any(|name| name == form)
+    })
 }
 
 fn json_media_error(x: &Exchange<'_>, id: &str) -> Option<String> {
@@ -1923,6 +2040,51 @@ mod tests {
             Ok(())
         );
         assert_eq!(answer_with(content, 200, json, json, &file), Ok(()));
+        // When the file answers as JSON an Accept whose raw range ranks over a wildcard or
+        // after application/*, which live GitHub answered raw on 2026-12-01
+        // Then the checker refuses it, and takes the JSON when */* ranks first, as GitHub does
+        for accept in [
+            "*/*, application/vnd.github.raw",
+            "application/vnd.github.raw, */*;q=0.4",
+            "application/*, application/vnd.github.raw",
+            "application/*, application/vnd.github.raw;q=0.5",
+        ] {
+            assert!(
+                answer_with(content, 200, accept, json, &file).is_err(),
+                "{accept}"
+            );
+        }
+        let any_first = "*/*, application/vnd.github.raw;q=0.5";
+        assert_eq!(answer_with(content, 200, any_first, json, &file), Ok(()));
+        // When the file answers raw where */* ranks first, which live GitHub answered as JSON
+        // Then the checker refuses it, and takes the raw answer when the raw range ranks first
+        let raw = "application/vnd.github.raw; charset=utf-8";
+        assert!(answer_with(content, 200, any_first, raw, b"hello").is_err());
+        let raw_first = "application/vnd.github.raw, */*;q=0.4";
+        assert_eq!(answer_with(content, 200, raw_first, raw, b"hello"), Ok(()));
+        // When a blob answers its text where */* ranks over the raw range, which live GitHub
+        // answered as JSON on 2026-12-01, and where the raw range ranks first, which GitHub
+        // answered as text/plain
+        // Then the checker refuses the first and takes the second
+        let blob = "/repos/o/r/git/blobs/980a0d5f19a64b4b30a87d4206aade58726b60e3";
+        let text = "text/plain; charset=utf-8";
+        assert!(answer_with(blob, 200, any_first, text, b"Hello World!\n").is_err());
+        let raw_before = "application/vnd.github.raw;q=0.5, */*;q=0.4";
+        assert_eq!(
+            answer_with(blob, 200, raw_before, text, b"Hello World!\n"),
+            Ok(())
+        );
+        // When the directory answers its list to an object range that */* ranks over, which
+        // live GitHub answered with the list on 2026-12-01, and to an object range that ranks
+        // first, which GitHub answered with an object
+        // Then the checker takes the first and refuses the second
+        let object_after = "*/*, application/vnd.github.object;q=0.5";
+        assert_eq!(
+            answer_with(content, 200, object_after, json, &directory),
+            Ok(())
+        );
+        let object_first = "application/vnd.github.object;q=0.5, */*;q=0.4";
+        assert!(answer_with(content, 200, object_first, json, &directory).is_err());
     }
 
     #[test]
@@ -2017,6 +2179,173 @@ mod tests {
         assert_eq!(answer(commit, v3_sha, v3_sha), Ok(()));
         assert_eq!(answer(pull, diff, diff), Ok(()));
         assert_eq!(answer(content, raw, raw), Ok(()));
+    }
+
+    #[test]
+    fn a_raw_answer_follows_quoted_ranges_listed_types_and_the_vendor_rules_of_its_read() {
+        // Given a file and a blob read, and Accept headers that live GitHub answered raw on
+        // 2026-12-01: a quoted comma inside a range, a raw+json range after a JSON one or
+        // alone, a vendor range under another type, vnd. in upper case, which only the file
+        // read serves, and a diff range before a raw one, which neither read serves as a diff
+        let content = "/repos/o/r/contents/README.md";
+        let blob = "/repos/o/r/git/blobs/980a0d5f19a64b4b30a87d4206aade58726b60e3";
+        let raw = b"Hello World!\n";
+        let diff_raw = "application/vnd.github.diff, application/vnd.github.raw";
+        let raw_json = "application/vnd.github.raw+json";
+        for (path, accept, content_type) in [
+            (
+                content,
+                diff_raw,
+                "application/vnd.github.diff,application/vnd.github.raw; charset=utf-8",
+            ),
+            (blob, diff_raw, "text/plain; charset=utf-8"),
+            (blob, raw_json, "text/plain; charset=utf-8"),
+            (
+                content,
+                r#"application/vnd.github.raw;x="a,b", application/json"#,
+                "application/vnd.github.raw,application/json; charset=utf-8",
+            ),
+            (
+                content,
+                "application/json, application/vnd.github.raw+json",
+                "application/json,application/vnd.github.raw+json; charset=utf-8",
+            ),
+            (
+                content,
+                "audio/vnd.github.raw",
+                "audio/vnd.github.raw; charset=utf-8",
+            ),
+            (
+                content,
+                "application/VND.GitHub.v3.raw",
+                "application/VND.GitHub.v3.raw; charset=utf-8",
+            ),
+            (blob, "audio/vnd.github.raw", "text/plain; charset=utf-8"),
+            (
+                blob,
+                "application/json, application/vnd.github.raw+json",
+                "text/plain; charset=utf-8",
+            ),
+            (
+                content,
+                "application/vnd.github.raw+foo",
+                "application/vnd.github.raw+foo; charset=utf-8",
+            ),
+            (
+                blob,
+                "application/vnd.github.raw+foo",
+                "text/plain; charset=utf-8",
+            ),
+            (
+                content,
+                "application/vnd.github.foo.raw",
+                "application/vnd.github.foo.raw; charset=utf-8",
+            ),
+            (
+                blob,
+                "application/vnd.github.foo.raw",
+                "text/plain; charset=utf-8",
+            ),
+            (
+                blob,
+                "application/vnd.github.raw.foo",
+                "text/plain; charset=utf-8",
+            ),
+        ] {
+            // When the read answers the raw text with that type
+            // Then the checker takes it
+            assert_eq!(
+                answer_with(path, 200, accept, content_type, raw),
+                Ok(()),
+                "{accept}"
+            );
+        }
+        // When the blob read answers raw to vnd. in upper case, which GitHub refused with 415,
+        // or its JSON to a raw+json range, which GitHub answered raw
+        let json = "application/json";
+        let blob_json = serde_json::to_vec(&documented_example(
+            "/repos/{owner}/{repo}/git/blobs/{file_sha}",
+            "default",
+        ))
+        .unwrap();
+        // Then the checker refuses both, and takes the JSON for a JSON Accept
+        assert!(answer_with(blob, 200, "application/VND.github.raw", "text/plain", raw).is_err());
+        assert!(answer_with(blob, 200, raw_json, json, &blob_json).is_err());
+        assert_eq!(answer_with(blob, 200, json, json, &blob_json), Ok(()));
+        // And it refuses the JSON blob for each Accept that GitHub answered raw
+        for accept in [
+            "application/json, application/vnd.github.raw+json",
+            "application/vnd.github.foo.raw",
+        ] {
+            assert!(
+                answer_with(blob, 200, accept, json, &blob_json).is_err(),
+                "{accept}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_commit_answer_follows_a_diff_or_patch_named_anywhere_in_a_github_range() {
+        // Given a commit read, and Accept headers that live GitHub answered with a diff, a
+        // patch or a sha on 2026-12-01: the form as the last dotted name, before a format,
+        // after a JSON range and before a */* of lower quality
+        let commit = "/repos/o/r/commits/7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
+        let diff: &[u8] = b"diff --git a/README b/README\n";
+        let sha: &[u8] = b"7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
+        let json = "application/json";
+        let mut documented = documented_example("/repos/{owner}/{repo}/commits/{ref}", "default");
+        documented["files"] = Value::Array(Vec::new());
+        let commit_json = serde_json::to_vec(&documented).unwrap();
+        assert_eq!(answer_with(commit, 200, json, json, &commit_json), Ok(()));
+        for (accept, content_type, text) in [
+            (
+                "application/vnd.github.foo.diff",
+                "application/vnd.github.foo.diff; charset=utf-8",
+                diff,
+            ),
+            (
+                "application/vnd.github.diff+foo",
+                "application/vnd.github.diff+foo; charset=utf-8",
+                diff,
+            ),
+            (
+                "application/vnd.github.diff+json",
+                "application/vnd.github.diff+json; charset=utf-8",
+                diff,
+            ),
+            (
+                "application/vnd.github.sha+json",
+                "application/vnd.github.sha+json; charset=utf-8",
+                sha,
+            ),
+            (
+                "application/json, application/vnd.github.diff",
+                "application/json,application/vnd.github.diff; charset=utf-8",
+                diff,
+            ),
+            (
+                "application/vnd.github.v3+json, application/vnd.github.foo.patch",
+                "application/vnd.github.v3+json,application/vnd.github.foo.patch; charset=utf-8",
+                diff,
+            ),
+            (
+                "application/vnd.github.diff, */*;q=0.1",
+                "application/vnd.github.diff,*/*; charset=utf-8",
+                diff,
+            ),
+        ] {
+            // When the read answers the text with that type
+            // Then the checker takes it, and refuses a JSON answer
+            assert_eq!(
+                answer_with(commit, 200, accept, content_type, text),
+                Ok(()),
+                "{accept}"
+            );
+            assert!(
+                answer_with(commit, 200, accept, json, &commit_json).is_err(),
+                "{accept}"
+            );
+        }
     }
 
     #[test]

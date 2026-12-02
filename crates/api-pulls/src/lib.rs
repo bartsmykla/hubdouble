@@ -30,7 +30,9 @@ pub use merge_state::mergeable_state;
 pub use render::{hide_unreadable_repos, pull_request, pull_request_simple};
 pub use reopen::{reopen, reopened};
 pub use review_requests::{Reviewer, change_reviewers};
-pub use reviewing::{merge_base_changed, review_decision, review_submitted};
+pub use reviewing::{
+    has_counted_review, merge_base_changed, review_decision, review_state, review_submitted,
+};
 pub use state::{diff_base, sync_refs, unarchived};
 pub use timeline::{StateEvent, StateEvents, StateKind, referenced, review_dismissed, via_app};
 
@@ -65,7 +67,7 @@ pub fn register_tables(b: &mut StoreBuilder) {
         .register_table::<state::HeldPushes>()
         .register_table::<merge_state::MergeStates>()
         .register_table::<reviewing::LastPushes>()
-        .register_table::<reviewing::ReviewOrder>()
+        .register_table::<reviewing::ReviewOrders>()
         .register_table::<association::Contributors>()
         .on_delete(forget);
 }

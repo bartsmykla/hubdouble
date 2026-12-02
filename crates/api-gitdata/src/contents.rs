@@ -10,8 +10,7 @@ use hubdouble_store::Tx;
 use serde::Serialize;
 
 use self::submodules::SubmoduleUrls;
-use crate::common::{Links, accepted_media, accepts, commit_at, wrapped_base64};
-use crate::data::RAW;
+use crate::common::{Links, accepted_type, accepts, commit_at, typed_reply, wrapped_base64};
 
 const MAX_SYMLINKS: usize = 40;
 const MAX_DIRECTORY_ENTRIES: usize = 1_000;
@@ -319,16 +318,8 @@ fn file(
             value: None,
         }));
     }
-    if let Some(media) = accepted_media(ctx, "raw") {
-        let content_type = match media {
-            "application/vnd.github.raw+json" => "application/vnd.github.raw+json; charset=utf-8",
-            "application/vnd.github.v3.raw" => "application/vnd.github.v3.raw; charset=utf-8",
-            "application/vnd.github.v3.raw+json" => {
-                "application/vnd.github.v3.raw+json; charset=utf-8"
-            }
-            _ => RAW,
-        };
-        return Reply::raw(content_type, data.to_vec())
+    if let Some(content_type) = accepted_type(ctx, "raw") {
+        return typed_reply(&content_type, data.to_vec())?
             .header(http::header::ETAG, &format!("\"{id}\""));
     }
     let content = if data.len() > MAX_INLINE_BYTES {

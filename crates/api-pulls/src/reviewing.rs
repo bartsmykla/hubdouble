@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use hubdouble_api_gitdata::branch_rules::{self, Before, MergeMethod, Via, flag, parameter};
 use hubdouble_api_gitdata::codeowners;
@@ -7,7 +7,7 @@ use hubdouble_git::{Git, ObjectId, RefChange};
 use hubdouble_model::{
     AccountKind, ApiError, Issue, Pull, Repo, RepoRole, ReviewState, Rule, Team,
 };
-use hubdouble_store::{Accounts, Entity, Repos, ReviewThreads, Reviews, Rows, Table, Tx, TxMut};
+use hubdouble_store::{Accounts, Entity, Repos, ReviewThreads, Reviews, Rows, Tx, TxMut};
 use serde_json::Value;
 
 pub(crate) type LastPushes = Rows<LastPush>;
@@ -25,19 +25,33 @@ impl Entity for LastPush {
     }
 }
 
-#[derive(Clone, Default)]
+pub(crate) type ReviewOrders = Rows<ReviewOrder>;
+
+#[derive(Clone)]
 pub(crate) struct ReviewOrder {
-    last: u64,
-    submitted: HashMap<i64, u64>,
+    id: i64,
+    order: u64,
 }
 
-impl Table for ReviewOrder {}
+impl Entity for ReviewOrder {
+    fn id(&self) -> i64 {
+        self.id
+    }
+}
 
-pub(crate) fn next_order(tx: &mut TxMut<'_>) -> u64 {
-    let mut order = tx.table_mut::<ReviewOrder>();
-    let order = order.get_mut();
-    order.last += 1;
-    order.last
+const LAST_HANDED_OUT: i64 = 0;
+
+pub(crate) fn next_order(tx: &mut TxMut<'_>) -> Result<u64, ApiError> {
+    let order = order_of(tx, LAST_HANDED_OUT) + 1;
+    tx.table_mut::<ReviewOrders>().replace(ReviewOrder {
+        id: LAST_HANDED_OUT,
+        order,
+    })?;
+    Ok(order)
+}
+
+fn order_of(tx: &Tx, id: i64) -> u64 {
+    tx.table::<ReviewOrders>().get(id).map_or(0, |o| o.order)
 }
 
 pub(crate) fn recorded_push(tx: &Tx, issue_id: i64) -> Option<(i64, u64)> {
@@ -68,24 +82,22 @@ pub(crate) fn record_push(
 
 /// Records that the review `review_id` was submitted now, after every push and submission
 /// recorded before it, for the approval of the last push.
-pub fn review_submitted(tx: &mut TxMut<'_>, review_id: i64) {
-    let order = next_order(tx);
-    tx.table_mut::<ReviewOrder>()
-        .get_mut()
-        .submitted
-        .insert(review_id, order);
+///
+/// # Errors
+///
+/// A store error.
+pub fn review_submitted(tx: &mut TxMut<'_>, review_id: i64) -> Result<(), ApiError> {
+    let order = next_order(tx)?;
+    tx.table_mut::<ReviewOrders>().replace(ReviewOrder {
+        id: review_id,
+        order,
+    })?;
+    Ok(())
 }
 
 pub(crate) fn forget_reviews(tx: &mut TxMut<'_>, reviews: &[i64]) {
-    if reviews
-        .iter()
-        .any(|id| tx.table::<ReviewOrder>().submitted.contains_key(id))
-    {
-        let mut order = tx.table_mut::<ReviewOrder>();
-        for id in reviews {
-            order.get_mut().submitted.remove(id);
-        }
-    }
+    tx.table_mut::<ReviewOrders>()
+        .remove_all(reviews.iter().copied());
 }
 
 /// Records that the merge base of `issue` changed and brought new changes, so the approval of
@@ -96,7 +108,7 @@ pub(crate) fn forget_reviews(tx: &mut TxMut<'_>, reviews: &[i64]) {
 /// A store error.
 pub fn merge_base_changed(tx: &mut TxMut<'_>, issue: &Issue) -> Result<(), ApiError> {
     let (pusher, _) = last_push(tx, issue);
-    let order = next_order(tx);
+    let order = next_order(tx)?;
     record_push(tx, issue.id, Some((pusher, order)))
 }
 
@@ -104,14 +116,6 @@ fn last_push(tx: &Tx, issue: &Issue) -> (i64, u64) {
     tx.table::<LastPushes>()
         .get(issue.id)
         .map_or((issue.user_id, 0), |p| (p.pusher, p.order))
-}
-
-fn submitted_order(tx: &Tx, review_id: i64) -> u64 {
-    tx.table::<ReviewOrder>()
-        .submitted
-        .get(&review_id)
-        .copied()
-        .unwrap_or(0)
 }
 
 fn base_repo<'t>(tx: &'t Tx, p: &Pull) -> Option<&'t Repo> {
@@ -172,7 +176,7 @@ pub(crate) fn pushed(
     if !counts_as_push(tx, git, issue, change)? {
         return Ok(());
     }
-    let order = next_order(tx);
+    let order = next_order(tx)?;
     tx.table_mut::<LastPushes>().replace(LastPush {
         issue_id: issue.id,
         pusher: change.sender,
@@ -310,7 +314,7 @@ fn tally(tx: &Tx, issue: &Issue, repo: &Repo) -> Tally {
         {
             continue;
         }
-        let order = submitted_order(tx, review.id);
+        let order = order_of(tx, review.id);
         let key = ((order, review.submitted_at, review.id), review.state);
         let last = reviewers.entry(review.user_id).or_insert(key);
         if key.0 > last.0 {
@@ -340,11 +344,42 @@ fn tally(tx: &Tx, issue: &Issue, repo: &Repo) -> Tally {
 pub fn review_decision(tx: &Tx, issue: &Issue, p: &Pull) -> Option<&'static str> {
     let repo = base_repo(tx, p)?;
     let asks = Asks::of(&branch_rules::rules(tx, None, repo, &p.base.ref_name, true));
-    if !asks.any() {
-        return None;
+    asks.any().then(|| decided(tx, issue, repo, &asks))
+}
+
+/// Whether the latest review of a reviewer with write access, other than the author, approves
+/// or asks for changes. Search's `review:none` finds the pull requests without one, whatever
+/// the rules of the base branch ask.
+#[must_use]
+pub fn has_counted_review(tx: &Tx, issue: &Issue, p: &Pull) -> bool {
+    base_repo(tx, p).is_some_and(|repo| {
+        let tally = tally(tx, issue, repo);
+        tally.approvals > 0 || tally.changes > 0
+    })
+}
+
+/// The review state that search's `review:required`, `review:approved` and
+/// `review:changes_requested` read: the [`review_decision`] when a
+/// rule on the base branch asks for reviews, and otherwise `CHANGES_REQUESTED` or `APPROVED`
+/// from the latest review of each reviewer with write access, or `None` without either.
+#[must_use]
+pub fn review_state(tx: &Tx, issue: &Issue, p: &Pull) -> Option<&'static str> {
+    let repo = base_repo(tx, p)?;
+    let asks = Asks::of(&branch_rules::rules(tx, None, repo, &p.base.ref_name, true));
+    if asks.any() {
+        return Some(decided(tx, issue, repo, &asks));
     }
     let tally = tally(tx, issue, repo);
-    Some(if tally.changes > 0 {
+    if tally.changes > 0 {
+        Some("CHANGES_REQUESTED")
+    } else {
+        (tally.approvals > 0).then_some("APPROVED")
+    }
+}
+
+fn decided(tx: &Tx, issue: &Issue, repo: &Repo, asks: &Asks) -> &'static str {
+    let tally = tally(tx, issue, repo);
+    if tally.changes > 0 {
         "CHANGES_REQUESTED"
     } else if tally.approvals >= asks.approvals.max(1)
         && (!asks.last_push || tally.approved_since_push)
@@ -353,7 +388,7 @@ pub fn review_decision(tx: &Tx, issue: &Issue, p: &Pull) -> Option<&'static str>
         "APPROVED"
     } else {
         "REVIEW_REQUIRED"
-    })
+    }
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {

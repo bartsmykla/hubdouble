@@ -28,5 +28,9 @@ criterion.workspace = true
 name = "router"
 harness = false
 
+[[bench]]
+name = "media"
+harness = false
+
 [lints]
 workspace = true

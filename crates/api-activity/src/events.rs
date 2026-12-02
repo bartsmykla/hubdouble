@@ -1,13 +1,14 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use http::HeaderName;
-use hubdouble_auth::{Actor, Target, authorize, repo_role};
-use hubdouble_model::{Account, AccountKind, ApiError, Repo, RepoRole, Timestamp, Visibility};
+use hubdouble_auth::{Actor, Target, authorize, write_repos};
+use hubdouble_model::{Account, AccountKind, ApiError, Repo, Timestamp, Visibility};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::{Ctx, PageLimit, Reply};
-use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, Repos, Tx};
+use hubdouble_store::{Accounts, ActivityEvent, ActivityEvents, EventList, Repos, Tx};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -172,19 +173,46 @@ fn ghost_user(urls: &Urls) -> Value {
     serde_json::to_value(SimpleUser::new(urls, &Account::ghost())).unwrap_or_default()
 }
 
-fn reply<'e>(
+fn reply<'e, S>(
     ctx: &Ctx<'_>,
     per_page: usize,
-    events: impl Iterator<Item = &'e Arc<ActivityEvent>>,
-) -> Result<Reply, ApiError> {
+    newest_first: impl IntoIterator<Item = S>,
+    keep: impl Fn(&ActivityEvent) -> bool,
+) -> Result<Reply, ApiError>
+where
+    S: Iterator<Item = &'e Arc<ActivityEvent>>,
+{
     let oldest = ctx.now().plus_seconds(-ActivityEvent::RETENTION_SECONDS);
     let tx = ctx.tx();
     let accounts = tx.table::<Accounts>();
-    let mut kept: Vec<(&ActivityEvent, &Account)> = events
-        .filter(|e| e.created_at >= oldest)
-        .map(|e| (e.as_ref(), accounts.author(e.actor_id).as_ref()))
+    let keep = &keep;
+    let mut streams: Vec<_> = newest_first
+        .into_iter()
+        .map(|events| {
+            events
+                .take_while(move |e| e.newest_so_far >= oldest)
+                .filter(move |e| e.created_at >= oldest && keep(e))
+                .peekable()
+        })
         .collect();
-    kept.sort_unstable_by_key(|(e, _)| std::cmp::Reverse(e.id));
+    let mut heads: BinaryHeap<(i64, usize)> = streams
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(at, events)| Some((events.peek()?.id, at)))
+        .collect();
+    let mut kept: Vec<(&ActivityEvent, &Account)> = Vec::new();
+    while kept.len() < EVENTS.results
+        && let Some((_, at)) = heads.pop()
+        && let Some(events) = streams.get_mut(at)
+        && let Some(e) = events.next()
+    {
+        kept.push((e.as_ref(), accounts.author(e.actor_id).as_ref()));
+        if kept.len() < EVENTS.results
+            && let Some(next) = events.peek()
+        {
+            heads.push((next.id, at));
+        }
+    }
     let shown_to = (ctx.actor(), ctx.urls());
     ctx.page_within_sized(&EVENTS, per_page, MOST_PER_PAGE, &kept, |e| {
         view(tx, shown_to, e)
@@ -222,20 +250,42 @@ fn reaches_private(ctx: &Ctx<'_>, repo: &Arc<Repo>) -> bool {
     authorize(tx, ctx.actor(), &REPO_METADATA, Target::Repo(&private)).is_ok()
 }
 
-fn shown(ctx: &Ctx<'_>, e: &ActivityEvent, own: bool) -> bool {
+#[derive(Default)]
+struct Reached(RefCell<HashMap<i64, bool>>);
+
+impl Reached {
+    fn reaches(&self, ctx: &Ctx<'_>, repo: &Arc<Repo>) -> bool {
+        *self
+            .0
+            .borrow_mut()
+            .entry(repo.id)
+            .or_insert_with(|| reaches_private(ctx, repo))
+    }
+}
+
+fn shown(ctx: &Ctx<'_>, e: &ActivityEvent, own: Option<&Reached>) -> bool {
     match ctx.tx().table::<Repos>().get(e.repo_id) {
-        Some(repo) => (e.public && !repo.is_private()) || (own && reaches_private(ctx, repo)),
+        Some(repo) => {
+            (e.public && !repo.is_private()) || own.is_some_and(|own| own.reaches(ctx, repo))
+        }
         None => e.public,
     }
+}
+
+type Stream<'e> = Box<dyn Iterator<Item = &'e Arc<ActivityEvent>> + 'e>;
+
+fn newest<'e>(events: impl DoubleEndedIterator<Item = &'e Arc<ActivityEvent>> + 'e) -> Stream<'e> {
+    Box::new(events.rev())
 }
 
 pub(crate) fn public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let events = ctx
         .tx()
         .table::<ActivityEvents>()
-        .iter()
-        .filter(|e| shown(ctx, e, false));
-    reply(ctx, PUBLIC_PER_PAGE, events)
+        .events_in(EventList::Public);
+    reply(ctx, PUBLIC_PER_PAGE, [newest(events)], |e| {
+        shown(ctx, e, None)
+    })
 }
 
 pub(crate) fn network(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -245,18 +295,12 @@ pub(crate) fn network(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         authorize(tx, ctx.actor(), &REPO_METADATA, Target::Repo(repo))?;
     }
     let repos = tx.table::<Repos>();
-    let root = repos.root(repo.id);
-    let members: Vec<i64> = repos
-        .iter()
-        .filter(|r| repos.root(r.id) == root)
-        .map(|r| r.id)
-        .collect();
+    let members = repos.network_below(repos.root(repo.id));
     let rows = tx.table::<ActivityEvents>();
     let events = members
         .iter()
-        .flat_map(|id| rows.in_repo(*id))
-        .filter(|e| shown(ctx, e, false));
-    reply(ctx, PER_PAGE, events)
+        .map(|id| newest(rows.events_in(EventList::PublicRepo(*id))));
+    reply(ctx, PER_PAGE, events, |e| shown(ctx, e, None))
 }
 
 pub(crate) fn org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -264,31 +308,32 @@ pub(crate) fn org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let org = organization(tx, ctx.param("org")?)?.id;
     let events = tx
         .table::<ActivityEvents>()
-        .iter()
-        .filter(|e| e.org_id == Some(org) && shown(ctx, e, false));
-    reply(ctx, PER_PAGE, events)
+        .events_in(EventList::PublicOrg(org));
+    reply(ctx, PER_PAGE, [newest(events)], |e| shown(ctx, e, None))
 }
 
 pub(crate) fn repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
-    let all = reaches_private(ctx, repo);
-    let events = ctx
-        .tx()
-        .table::<ActivityEvents>()
-        .in_repo(repo.id)
-        .filter(|e| all || e.public);
-    reply(ctx, PER_PAGE, events)
+    let rows = ctx.tx().table::<ActivityEvents>();
+    let events = if reaches_private(ctx, repo) {
+        newest(rows.in_repo(repo.id))
+    } else {
+        newest(rows.events_in(EventList::PublicRepo(repo.id)))
+    };
+    reply(ctx, PER_PAGE, [events], |_| true)
 }
 
 fn by_user(ctx: &Ctx<'_>, only_public: bool) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let user = person(tx, ctx.param("username")?)?;
-    let own = !only_public && is_user(ctx.actor(), user);
-    let events = tx
-        .table::<ActivityEvents>()
-        .children(user.id)
-        .filter(|e| shown(ctx, e, own));
-    reply(ctx, PER_PAGE, events)
+    let rows = tx.table::<ActivityEvents>();
+    let own = (!only_public && is_user(ctx.actor(), user)).then(Reached::default);
+    let events = if own.is_some() {
+        newest(rows.children(user.id))
+    } else {
+        newest(rows.events_in(EventList::PublicActor(user.id)))
+    };
+    reply(ctx, PER_PAGE, [events], |e| shown(ctx, e, own.as_ref()))
 }
 
 pub(crate) fn user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -306,29 +351,28 @@ pub(crate) fn user_org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::not_found());
     }
     let org = organization(tx, ctx.param("org")?)?.id;
-    let events = tx
-        .table::<ActivityEvents>()
-        .iter()
-        .filter(|e| e.org_id == Some(org) && shown(ctx, e, true));
-    reply(ctx, PER_PAGE, events)
+    let events = tx.table::<ActivityEvents>().events_in(EventList::Org(org));
+    let own = Reached::default();
+    reply(ctx, PER_PAGE, [newest(events)], |e| {
+        shown(ctx, e, Some(&own))
+    })
 }
 
 fn received_by(ctx: &Ctx<'_>, only_public: bool) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let user = person(tx, ctx.param("username")?)?;
-    let own = !only_public && is_user(ctx.actor(), user);
-    let watched: BTreeSet<i64> = tx
-        .table::<Repos>()
-        .iter()
-        .filter(|r| repo_role(tx, user.id, r) >= Some(RepoRole::Write))
-        .map(|r| r.id)
-        .collect();
+    let own = (!only_public && is_user(ctx.actor(), user)).then(Reached::default);
     let rows = tx.table::<ActivityEvents>();
-    let events = watched
-        .iter()
-        .flat_map(|id| rows.in_repo(*id))
-        .filter(|e| e.actor_id != user.id && shown(ctx, e, own));
-    reply(ctx, PER_PAGE, events)
+    let events: Vec<Stream<'_>> = write_repos(tx, user.id)
+        .into_iter()
+        .map(|id| match own {
+            Some(_) => newest(rows.in_repo(id)),
+            None => newest(rows.events_in(EventList::PublicRepo(id))),
+        })
+        .collect();
+    reply(ctx, PER_PAGE, events, |e| {
+        e.actor_id != user.id && shown(ctx, e, own.as_ref())
+    })
 }
 
 pub(crate) fn received(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

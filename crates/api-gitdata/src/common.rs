@@ -2,14 +2,17 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use http::header::CONTENT_TYPE;
 use hubdouble_auth::Actor;
 use hubdouble_git::{Commit, Git, ObjectData, ObjectId, ObjectKind, Signature, SignatureState};
 use hubdouble_model::node_id::{self, Part};
 use hubdouble_model::{Account, ApiError, FieldError, Repo, Timestamp};
 use hubdouble_render::{SimpleUser, Urls};
-use hubdouble_rest::Ctx;
+use hubdouble_rest::{Ctx, GithubMedia, Reply, Vnd, accept_header, ranked};
 use hubdouble_store::{Accounts, Repos, Tx};
 use serde::Serialize;
+
+use crate::data::RAW;
 
 const BASE64_LINE: usize = 60;
 
@@ -100,16 +103,31 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn accepts(ctx: &Ctx<'_>, name: &str) -> bool {
-    accepted_media(ctx, name).is_some()
+    accept_header(ctx.headers()).is_some_and(|accept| names(ctx, &accept, name))
 }
 
-pub(crate) fn accepted_media<'a>(ctx: &'a Ctx<'_>, name: &str) -> Option<&'a str> {
-    ctx.header("accept")?.split(',').find_map(|range| {
-        let media = range.split(';').next()?.trim();
-        let kind = media.strip_prefix("application/vnd.github.")?;
-        let kind = kind.strip_prefix("v3.").unwrap_or(kind);
-        (kind.strip_suffix("+json").unwrap_or(kind) == name).then_some(media)
+fn names(ctx: &Ctx<'_>, accept: &str, name: &str) -> bool {
+    GithubMedia::of(accept, Vnd::of(ctx.operation_id()))
+        .is_some_and(|media| media.params().any(|param| param == name))
+}
+
+pub(crate) fn accepted_type(ctx: &Ctx<'_>, name: &str) -> Option<String> {
+    let accept = accept_header(ctx.headers())?;
+    names(ctx, &accept, name).then(|| {
+        let mut joined = String::new();
+        for range in ranked(&accept) {
+            if !joined.is_empty() {
+                joined.push(',');
+            }
+            joined.push_str(range.media);
+        }
+        joined.push_str("; charset=utf-8");
+        joined
     })
+}
+
+pub(crate) fn typed_reply(content_type: &str, body: impl Into<Vec<u8>>) -> Result<Reply, ApiError> {
+    Reply::raw(RAW, body.into()).header(CONTENT_TYPE, content_type)
 }
 
 /// The range a diff or patch answer shows: the base commit (none for the empty tree), the head
@@ -124,25 +142,23 @@ pub fn text_reply(
     ctx: &Ctx<'_>,
     repo: i64,
     range: impl FnOnce() -> Result<TextRange, ApiError>,
-) -> Option<Result<hubdouble_rest::Reply, ApiError>> {
-    let diff = accepts(ctx, "diff");
-    if !diff && !accepts(ctx, "patch") {
-        return None;
-    }
+) -> Option<Result<Reply, ApiError>> {
+    let (diff, content_type) = [true, false].into_iter().find_map(|diff| {
+        Some((
+            diff,
+            accepted_type(ctx, if diff { "diff" } else { "patch" })?,
+        ))
+    })?;
     let (git, tx) = (ctx.git(), ctx.tx());
     Some(range().and_then(|(base, head, commits)| {
         let text = if diff {
-            git.diff(tx, repo, base, head).map(|t| (DIFF_MEDIA, t))
+            git.diff(tx, repo, base, head)
         } else {
-            git.patch(tx, repo, &commits).map(|t| (PATCH_MEDIA, t))
+            git.patch(tx, repo, &commits)
         };
-        text.map(|(media, t)| hubdouble_rest::Reply::raw(media, t))
-            .map_err(|_| ApiError::not_found())
+        typed_reply(&content_type, text.map_err(|_| ApiError::not_found())?)
     }))
 }
-
-const DIFF_MEDIA: &str = "application/vnd.github.diff; charset=utf-8";
-const PATCH_MEDIA: &str = "application/vnd.github.patch; charset=utf-8";
 
 pub(crate) fn unprocessable(resource: &str, field: &str, message: &str) -> ApiError {
     ApiError::unprocessable(message).with_error(FieldError {
@@ -197,8 +213,8 @@ pub(crate) fn network_repo<'t>(tx: &'t Tx, repo: &Repo, owner: &str) -> Option<&
     let repos = tx.table::<Repos>();
     let root = repos.root(repo.id);
     repos
-        .iter()
-        .find(|r| r.owner_id == account.id && repos.root(r.id) == root)
+        .children(account.id)
+        .find(|r| repos.root(r.id) == root)
 }
 
 pub(crate) fn commit_at(

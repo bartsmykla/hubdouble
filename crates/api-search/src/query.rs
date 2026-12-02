@@ -1,5 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::LazyLock;
 
 use hubdouble_model::{ReactionContent, StateReason, Timestamp, civil_from_days};
 use num_bigint::{BigInt, BigUint, Sign};
@@ -109,7 +111,7 @@ pub(crate) enum Filter<'q> {
     Milestone,
     Project,
     Status(Status),
-    Language(&'q str),
+    Language(&'static str),
     Count(Count, Bounds<i64>),
     Date(When, Bounds<Timestamp>),
     Draft(bool),
@@ -148,16 +150,25 @@ pub(crate) struct Scope {
     pub(crate) title: bool,
     pub(crate) body: bool,
     pub(crate) comments: bool,
-    /// Whether a SHA finds the pull requests that hold its commit, which only a search
-    /// without a positive `in:` value does, also when the value names no known field.
-    pub(crate) commits: bool,
+    /// Whether a SHA finds the pull requests that hold its commit and an issue number finds
+    /// its issue, which only a search without a positive `in:` value does, also when the
+    /// value names no known field.
+    pub(crate) ids: bool,
+}
+
+/// A word of the search text without its quotes. The tokens of a quoted word are a phrase,
+/// and one field must hold all the tokens of a word without quotes, in any order.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Word {
+    pub(crate) text: String,
+    pub(crate) quoted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Node<'q> {
     Term {
         negated: bool,
-        term: String,
+        term: Word,
     },
     Filter {
         negated: bool,
@@ -165,7 +176,7 @@ pub(crate) enum Node<'q> {
     },
     Any(Vec<Node<'q>>),
     /// Words that one field must hold all of: the title, the body, or the comments.
-    OneField(Vec<String>),
+    OneField(Vec<Word>),
 }
 
 impl<'q> Node<'q> {
@@ -181,10 +192,10 @@ impl<'q> Node<'q> {
         }
     }
 
-    fn every_term<'n>(&'n self, out: &mut Vec<&'n str>) {
+    fn every_term<'n>(&'n self, out: &mut Vec<&'n Word>) {
         match self {
             Node::Term { term, .. } => out.push(term),
-            Node::OneField(words) => out.extend(words.iter().map(String::as_str)),
+            Node::OneField(words) => out.extend(words),
             Node::Any(nodes) => {
                 for node in nodes {
                     node.every_term(out);
@@ -209,16 +220,25 @@ pub(crate) struct Query<'q> {
     joined: [Option<usize>; 4],
     pub(crate) scope: Scope,
     in_named: bool,
-    pub(crate) terms: Vec<String>,
-    pub(crate) excluded: Vec<String>,
+    pub(crate) terms: Vec<Word>,
+    pub(crate) excluded: Vec<Word>,
     /// Words joined by `OR` beside a required word: they find nothing more, as GitHub reads
     /// them, but rank and light the items that hold them.
-    pub(crate) optional: Vec<String>,
+    pub(crate) optional: Vec<Word>,
     pub(crate) groups: Vec<Node<'q>>,
+    /// Each word of the text that `NOT` does not negate, in query order, as Lucene's
+    /// highlighter reads the clauses of a query: its text without quotes, and whether it is
+    /// quoted.
+    pub(crate) lit: Vec<(&'q str, bool)>,
     pub(crate) sort: SortKey,
     pub(crate) ascending: bool,
     pub(crate) refusal: Option<Refusal<'q>>,
     pub(crate) text_chars: usize,
+    /// The issue numbers that the text names, sorted and once each: each word between ASCII
+    /// spaces, tabs or line ends that holds a text token or part of one, without one quote at
+    /// each end, that is ASCII digits with no leading zero after an optional `#`. A word with
+    /// another character, such as `(14780)` or a non-breaking space, names none.
+    pub(crate) numbers: Vec<i64>,
 }
 
 /// Why REST search refuses a query with a 422.
@@ -843,14 +863,20 @@ fn long_end(text: &str) -> Option<(i64, i64)> {
 }
 
 pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
-    let mut rest = text;
+    token_spans(text).map(|span| &text[span])
+}
+
+fn token_spans(text: &str) -> impl Iterator<Item = Range<usize>> {
+    let mut at = 0;
     std::iter::from_fn(move || {
-        rest = rest.trim_start();
-        if rest.is_empty() {
+        let rest = &text[at..];
+        let trimmed = rest.trim_start();
+        at += rest.len() - trimmed.len();
+        if trimmed.is_empty() {
             return None;
         }
         let mut quoted = false;
-        let end = rest
+        let end = trimmed
             .char_indices()
             .find(|&(_, c)| {
                 if c == '"' {
@@ -858,10 +884,10 @@ pub(crate) fn tokens(text: &str) -> impl Iterator<Item = &str> {
                 }
                 c.is_whitespace() && !quoted
             })
-            .map_or(rest.len(), |(i, _)| i);
-        let (token, tail) = rest.split_at(end);
-        rest = tail;
-        Some(token)
+            .map_or(trimmed.len(), |(i, _)| i);
+        let span = at..at + end;
+        at = span.end;
+        Some(span)
     })
 }
 
@@ -869,8 +895,61 @@ fn unquote(value: &str) -> &str {
     value.trim_matches('"')
 }
 
+fn is_ascii_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
+}
+
+fn numbers_in(text: &str, spans: &[Range<usize>]) -> Vec<i64> {
+    let bytes = text.as_bytes();
+    let space = |b: &u8| is_ascii_space(char::from(*b));
+    let mut numbers = Vec::new();
+    let mut read = 0;
+    for span in spans {
+        if span.end <= read {
+            continue;
+        }
+        let start = span.start.max(read);
+        let from = bytes[read..start]
+            .iter()
+            .rposition(space)
+            .map_or(read, |i| read + i + 1);
+        let to = bytes[span.end..]
+            .iter()
+            .position(space)
+            .map_or(bytes.len(), |i| span.end + i);
+        numbers.extend(bytes[from..to].split(space).filter_map(issue_number));
+        read = to;
+    }
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
+fn issue_number(word: &[u8]) -> Option<i64> {
+    let word = word.strip_prefix(b"\"").unwrap_or(word);
+    let word = word.strip_suffix(b"\"").unwrap_or(word);
+    let digits = word.strip_prefix(b"#").unwrap_or(word);
+    if digits.starts_with(b"0") || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
 fn list(value: &str) -> impl Iterator<Item = &str> {
     value.split(',').map(unquote).filter(|v| !v.is_empty())
+}
+
+static LANGUAGES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
+    include_str!("languages.tsv")
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .collect()
+});
+
+fn language(value: &str) -> Option<&'static str> {
+    LANGUAGES
+        .get(unquote(value).to_lowercase().as_str())
+        .copied()
 }
 
 fn bounds<T: Copy>(
@@ -1248,6 +1327,7 @@ enum Parsed<'q> {
 enum Leaf<'q> {
     Node(Option<Node<'q>>),
     NoOperand,
+    NoWord,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1363,7 +1443,7 @@ struct Parser<'q> {
     scoped: bool,
     slots: Slots,
     text: (usize, usize),
-    empty_group: bool,
+    wordless: bool,
 }
 
 #[derive(Default)]
@@ -1386,6 +1466,14 @@ struct Slots {
     not_archived: Option<bool>,
     reason: Option<Reason>,
     not_reason: Option<Reason>,
+    review: Option<Reviewed>,
+    not_reviews: Vec<Review>,
+}
+
+#[derive(Clone, Copy)]
+enum Reviewed {
+    Known(Review),
+    Unknown,
 }
 
 #[derive(Clone, Copy)]
@@ -1411,6 +1499,8 @@ impl Slots {
                 self.archived.get_or_insert(v);
             }
             Parsed::Filter(Filter::Reason(v)) => self.reason_of(Reason::Known(v), negated),
+            Parsed::Filter(Filter::Review(v)) if negated => self.not_reviews.push(v),
+            Parsed::Filter(Filter::Review(v)) => self.review = Some(Reviewed::Known(v)),
             Parsed::Filter(Filter::Is(v @ (Is::Open | Is::Closed | Is::Pull | Is::Issue))) => {
                 let by_is = key.eq_ignore_ascii_case("is");
                 let state = matches!(v, Is::Open | Is::Closed);
@@ -1446,6 +1536,15 @@ impl Slots {
             (Some(Reason::Unknown), _) => q.groups.push(Node::Any(Vec::new())),
             (None, Some(Reason::Known(v))) => q.add(true, Filter::Reason(v)),
             (None, _) => {}
+        }
+        match self.review {
+            Some(Reviewed::Known(v)) => q.add(false, Filter::Review(v)),
+            Some(Reviewed::Unknown) => q.groups.push(Node::Any(Vec::new())),
+            None => {
+                for v in self.not_reviews {
+                    q.add(true, Filter::Review(v));
+                }
+            }
         }
         if let Some(v) = self.not_archived {
             q.add(true, Filter::Archived(v));
@@ -1529,17 +1628,19 @@ impl<'q> Parser<'q> {
                 excluded: Vec::new(),
                 optional: Vec::new(),
                 groups: Vec::new(),
+                lit: Vec::new(),
                 sort: SortKey::BestMatch,
                 ascending: false,
                 refusal: None,
                 text_chars: 0,
+                numbers: Vec::new(),
             },
             toks: Vec::new(),
             read: Vec::new(),
             scoped: false,
             slots: Slots::default(),
             text: (0, 0),
-            empty_group: false,
+            wordless: false,
         }
     }
 
@@ -1547,7 +1648,7 @@ impl<'q> Parser<'q> {
         let toks = paired_within(std::mem::take(&mut self.toks), DEPTH);
         let clauses = self.clauses(&toks);
         self.emit(clauses);
-        if self.empty_group && self.q.every_term().is_empty() {
+        if self.wordless && self.q.every_term().is_empty() {
             self.q.groups.push(Node::Any(Vec::new()));
         }
         let mut q = self.q;
@@ -1557,7 +1658,7 @@ impl<'q> Parser<'q> {
                 title: true,
                 body: true,
                 comments: true,
-                commits: !q.in_named,
+                ids: !q.in_named,
             };
         }
         q
@@ -1602,8 +1703,7 @@ impl<'q> Parser<'q> {
                         }
                         continue;
                     }
-                    self.empty_group = true;
-                    Piece::EmptyGroup
+                    self.no_word()
                 }
                 Tok::Word(op @ ("AND" | "OR" | "NOT"), parens, _) => {
                     self.parens(parens);
@@ -1620,10 +1720,13 @@ impl<'q> Parser<'q> {
                 Tok::Word(word, parens, at) => match self.leaf(word, parens, at, not) {
                     Leaf::Node(node) => Piece::Clause(node, plain(word)),
                     Leaf::NoOperand => continue,
+                    Leaf::NoWord => self.no_word(),
                 },
-                Tok::Text(word, parens) => {
-                    Piece::Clause(self.text_term(word, parens, not), plain(word))
-                }
+                Tok::Text(word, parens) => match self.text_term(word, parens, not) {
+                    Leaf::Node(node) => Piece::Clause(node, plain(word)),
+                    Leaf::NoOperand => continue,
+                    Leaf::NoWord => self.no_word(),
+                },
             };
             if let Some(last) = opened.last_mut() {
                 *last = true;
@@ -1674,19 +1777,34 @@ impl<'q> Parser<'q> {
                 .and_then(|(key, value)| Query::qualifier(key, unquote(value), negated)),
             None => None,
         };
-        Leaf::Node(match parsed {
+        match parsed {
             Some(parsed) => {
                 self.parens(parens);
-                self.qualifier_node(parsed, negated)
+                Leaf::Node(self.qualifier_node(parsed, negated))
             }
             None => self.text_term(token, parens, not),
-        })
+        }
     }
 
-    fn text_term(&mut self, token: &str, parens: usize, not: bool) -> Option<Node<'q>> {
+    fn text_term(&mut self, token: &'q str, parens: usize, not: bool) -> Leaf<'q> {
         self.text.0 += token.chars().count() + parens;
         self.text.1 += 1;
-        term(token, not)
+        if !token.chars().any(char::is_alphanumeric) {
+            if plain(token) {
+                return Leaf::NoWord;
+            }
+            self.wordless |= !unquote(token).is_empty();
+        }
+        let node = term(token, not);
+        if !not && node.is_some() {
+            self.q.lit.push((unquote(token), !plain(token)));
+        }
+        Leaf::Node(node)
+    }
+
+    fn no_word(&mut self) -> Piece<'q> {
+        self.wordless = true;
+        Piece::EmptyGroup
     }
 
     fn parens(&mut self, parens: usize) {
@@ -1736,7 +1854,13 @@ impl<'q> Parser<'q> {
                     self.slots.reason_of(Reason::Unknown, negated);
                     return true;
                 }
-                "is" | "type" | "state" | "review" => {
+                "review" => {
+                    if !negated {
+                        self.slots.review.get_or_insert(Reviewed::Unknown);
+                    }
+                    return true;
+                }
+                "is" | "type" | "state" => {
                     if !negated {
                         self.q.groups.push(Node::Any(Vec::new()));
                     }
@@ -1801,8 +1925,14 @@ fn negation(token: &str) -> (bool, &str) {
 }
 
 fn term<'q>(token: &str, not: bool) -> Option<Node<'q>> {
-    let term = unquote(token).to_owned();
-    (!term.is_empty()).then_some(Node::Term { negated: not, term })
+    let text = unquote(token).to_owned();
+    text.chars().any(char::is_alphanumeric).then(|| Node::Term {
+        negated: not,
+        term: Word {
+            text,
+            quoted: !plain(token),
+        },
+    })
 }
 
 impl<'q> Query<'q> {
@@ -1814,14 +1944,17 @@ impl<'q> Query<'q> {
     /// group inside a run does not end it, but an empty quoted text does. A word that starts
     /// with a parenthesis is text, also when it holds a qualifier. A scope, order or ignored
     /// qualifier is no operand, and an empty group or empty quoted text is one that drops
-    /// out. The search finds nothing when an operator lacks a word on a side, also for `NOT`
+    /// out. A word of only punctuation reads as an empty group, and quoted as an empty quoted
+    /// text that is no first word, but a text with no other word then finds nothing. The search
+    /// finds nothing when an operator lacks a word on a side, also for `NOT`
     /// before `NOT`, or when the first word that is no qualifier starts with an empty quoted
     /// text and another such word follows, as REST `search/issues` does.
     pub(crate) fn parse(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         (parser.toks, parser.text) = toks(text);
-        let (mut words, mut texts) = (Vec::new(), Vec::new());
-        for token in tokens(text) {
+        let (mut words, mut texts, mut spans) = (Vec::new(), Vec::new(), Vec::new());
+        for span in token_spans(text) {
+            let token = &text[span.clone()];
             let read = Query::read_qualifier(token);
             match &read {
                 Some(Parsed::In(_) | Parsed::Sort(..) | Parsed::Ignored) => {}
@@ -1829,6 +1962,7 @@ impl<'q> Query<'q> {
                 None => {
                     words.push(token);
                     texts.push(token);
+                    spans.push(span);
                 }
             }
             parser.read.push(read);
@@ -1836,7 +1970,9 @@ impl<'q> Query<'q> {
         if !operators_join_words(&words) || empty_quote_leads(&texts) {
             parser.q.groups.push(Node::Any(Vec::new()));
         }
-        parser.finish()
+        let mut q = parser.finish();
+        q.numbers = numbers_in(text, &spans);
+        q
     }
 
     fn read_qualifier(token: &'q str) -> Option<Parsed<'q>> {
@@ -1849,17 +1985,21 @@ impl<'q> Query<'q> {
     /// not start with a parenthesis, applies to the whole search wherever it stands, and `AND`,
     /// `OR` and `NOT` join only the words left. The search finds nothing when an operator lacks
     /// a word on a side, also for `NOT` before `NOT`, when the first word left starts with an
-    /// empty quoted text and another
-    /// word follows, or when an `is:` value is unknown. An unknown `draft:` or `archived:` value
-    /// reads as `false`. The first negated `archived:` decides, else the first `archived:`, and
-    /// either one replaces `is:archived`. The first `reason:` decides, also when its value is
-    /// unknown, which finds nothing, else the first negated `reason:` with a known value.
+    /// empty quoted text and another word follows, or when an `is:` value is unknown. An unknown
+    /// `draft:` or `archived:` value reads as `false`. The first negated `archived:` decides,
+    /// else the first `archived:`, and either one replaces `is:archived`. The first `reason:`
+    /// decides, also when its value is unknown, which finds nothing, else the first negated
+    /// `reason:` with a known value. The last `review:` with a known value decides, else a
+    /// `review:` with an unknown value, which finds nothing, else each negated one with a known
+    /// value applies.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
-        let mut left = Vec::new();
-        for token in tokens(text) {
+        let (mut left, mut spans) = (Vec::new(), Vec::new());
+        for span in token_spans(text) {
+            let token = &text[span.clone()];
             if !parser.extracted(token) {
                 left.push(token);
+                spans.push(span);
             }
         }
         if !left.is_empty() && left.iter().all(|w| is_operator(w)) {
@@ -1874,6 +2014,7 @@ impl<'q> Query<'q> {
             .map(|w| w.chars().count())
             .collect();
         let text_chars = words.iter().sum::<usize>() + words.len().saturating_sub(1);
+        let numbers = numbers_in(text, &spans);
         for (at, token) in left.into_iter().enumerate() {
             if is_operator(token) {
                 parser.toks.push(Tok::Word(token, 0, at));
@@ -1884,6 +2025,7 @@ impl<'q> Query<'q> {
         std::mem::take(&mut parser.slots).apply(&mut parser.q);
         let mut q = parser.finish();
         q.text_chars = text_chars;
+        q.numbers = numbers;
         for clause in q.clauses.iter().filter(|c| c.negated) {
             match clause.any[..] {
                 [Filter::Repo(name)] => q.dropped_repos.push(name),
@@ -1900,26 +2042,16 @@ impl<'q> Query<'q> {
             .any(|group| matches!(group, Node::Any(nodes) if nodes.is_empty()))
     }
 
-    pub(crate) fn wanted_terms(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = self
-            .terms
-            .iter()
-            .chain(&self.optional)
-            .map(String::as_str)
-            .collect();
+    pub(crate) fn wanted_terms(&self) -> Vec<&Word> {
+        let mut out: Vec<&Word> = self.terms.iter().chain(&self.optional).collect();
         for group in &self.groups {
             group.every_term(&mut out);
         }
         out
     }
 
-    pub(crate) fn every_term(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = self
-            .terms
-            .iter()
-            .chain(&self.excluded)
-            .map(String::as_str)
-            .collect();
+    pub(crate) fn every_term(&self) -> Vec<&Word> {
+        let mut out: Vec<&Word> = self.terms.iter().chain(&self.excluded).collect();
         for group in &self.groups {
             group.every_term(&mut out);
         }
@@ -1998,7 +2130,10 @@ impl<'q> Query<'q> {
             "label" => Filter::Label(list(value).collect()),
             "milestone" => Filter::Milestone,
             "project" => Filter::Project,
-            "language" => Filter::Language(value),
+            "language" => match language(value) {
+                Some(name) => Filter::Language(name),
+                None => return Some(Parsed::Ignored),
+            },
             "comments" => Filter::Count(Count::Comments, count(value, int_end)?),
             "reactions" => Filter::Count(Count::Reactions, count(value, int_end)?),
             "interactions" => Filter::Count(Count::Interactions, count(value, long_end)?),
@@ -2078,6 +2213,32 @@ impl<'q> Query<'q> {
 mod tests {
     use super::*;
 
+    fn word(text: &str, quoted: bool) -> Word {
+        Word {
+            text: text.to_owned(),
+            quoted,
+        }
+    }
+
+    #[test]
+    fn a_number_that_a_non_breaking_space_joins_to_a_word_on_either_side_names_no_issue() {
+        // Given numbers that a non-breaking space joins to a text word or a qualifier before
+        // or after them, beside numbers between ASCII spaces
+        for (text, expected) in [
+            ("zzzzqqq\u{a0}14780 14781", &[14781][..]),
+            ("14780\u{a0}zzzzqqq 14781", &[14781]),
+            ("label:bug 14780 label:x\u{a0}14781", &[14780]),
+            ("14781\u{a0}label:x 14780", &[14780]),
+        ] {
+            // When the text is read for GraphQL and for REST
+            let (graphql, rest) = (Query::parse(text), Query::parse_rest(text));
+
+            // Then only a number between ASCII spaces names an issue
+            assert_eq!(graphql.numbers, expected, "{text:?}");
+            assert_eq!(rest.numbers, expected, "{text:?}");
+        }
+    }
+
     #[test]
     fn parses_the_proposals_query_the_client_sends() {
         // Given the query internal/proposals/proposals.go:385 builds
@@ -2102,14 +2263,14 @@ mod tests {
             ]
         );
         assert_eq!((q.sort, q.ascending), (SortKey::Updated, false));
-        assert_eq!(q.terms, Vec::<String>::new());
+        assert_eq!(q.terms, []);
         assert_eq!(
             q.scope,
             Scope {
                 title: true,
                 body: true,
                 comments: true,
-                commits: true
+                ids: true
             }
         );
     }
@@ -2577,7 +2738,10 @@ mod tests {
                 vec![Filter::Label(vec!["Docs"])]
             ]
         );
-        assert_eq!(q.terms, ["Exact Phrase", "color:v1"]);
+        assert_eq!(
+            q.terms,
+            [word("Exact Phrase", true), word("color:v1", false)]
+        );
         assert!(q.scope.title && !q.scope.body);
         assert_eq!((q.sort, q.ascending), (SortKey::Created, true));
     }
@@ -2590,8 +2754,8 @@ mod tests {
         // Then both parts stay whole, AND is no word and makes the label before it required,
         // and f(x) beside OR only ranks, as live must OR readme AND created found the 31 of
         // readme created
-        assert_eq!(q.terms, ["plain"]);
-        assert_eq!(q.optional, ["f(x)"]);
+        assert_eq!(q.terms, [word("plain", false)]);
+        assert_eq!(q.optional, [word("f(x)", false)]);
         assert_eq!(
             q.filters(),
             [(false, &Filter::Label(vec!["needs (triage)"]))]
@@ -2612,7 +2776,7 @@ mod tests {
 
         // Then the parse ends with the word and the label filter, and NOT before NOT finds
         // nothing, as live NOT NOT readme did
-        assert_eq!(grouped.terms, ["x"]);
+        assert_eq!(grouped.terms, [word("x", false)]);
         assert_eq!(grouped.filters(), [(false, &Filter::Label(vec!["x"]))]);
         assert!(negated.finds_nothing());
     }
@@ -2671,8 +2835,8 @@ mod tests {
         let q = Query::parse("parser NOT in:title proposal");
 
         // Then it leaves out proposal and the search reads only titles
-        assert_eq!(q.terms, ["parser"]);
-        assert_eq!(q.excluded, ["proposal"]);
+        assert_eq!(q.terms, [word("parser", false)]);
+        assert_eq!(q.excluded, [word("proposal", false)]);
         assert!(q.scope.title && !q.scope.body && !q.scope.comments);
     }
 
@@ -2755,8 +2919,8 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(q.excluded, ["spec"]);
-        assert_eq!(q.terms, Vec::<String>::new());
+        assert_eq!(q.excluded, [word("spec", false)]);
+        assert_eq!(q.terms, []);
         assert_eq!(
             (q.sort, q.ascending),
             (SortKey::Reactions(Some(ReactionContent::ThumbsDown)), false)

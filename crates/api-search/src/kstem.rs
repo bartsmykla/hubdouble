@@ -1,5 +1,8 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
+
+use foldhash::fast::FixedState;
 
 const MAX_WORD_LEN: usize = 50;
 
@@ -9,8 +12,8 @@ struct Entry {
     exception: bool,
 }
 
-static DICTIONARY: LazyLock<HashMap<&'static str, Entry>> = LazyLock::new(|| {
-    let mut dictionary = HashMap::new();
+static DICTIONARY: LazyLock<HashMap<&'static str, Entry, FixedState>> = LazyLock::new(|| {
+    let mut dictionary = HashMap::default();
     let mut section = "";
     for line in include_str!("kstem.txt").lines() {
         if line.starts_with('#') {
@@ -52,15 +55,15 @@ static DICTIONARY: LazyLock<HashMap<&'static str, Entry>> = LazyLock::new(|| {
 
 /// Returns the stem of a lower case word as Lucene's `KStemFilter` gives it,
 /// which GitHub's search index applies to the words of issues.
-pub(crate) fn kstem(term: &str) -> String {
+pub(crate) fn kstem(term: &str) -> Cow<'_, str> {
     if term.len() <= 2 || term.len() >= MAX_WORD_LEN {
-        return term.to_owned();
+        return Cow::Borrowed(term);
     }
     if let Some(entry) = DICTIONARY.get(term) {
-        return entry.root.unwrap_or(term).to_owned();
+        return Cow::Borrowed(entry.root.unwrap_or(term));
     }
     if !term.bytes().all(|b| b.is_ascii_lowercase()) {
-        return term.to_owned();
+        return Cow::Borrowed(term);
     }
     let mut stemmer = Stemmer {
         word: term.as_bytes().to_vec(),
@@ -71,8 +74,9 @@ pub(crate) fn kstem(term: &str) -> String {
     };
     stemmer.run();
     match stemmer.matched.and_then(|entry| entry.root) {
-        Some(root) => root.to_owned(),
-        None => stemmer.current().to_owned(),
+        Some(root) => Cow::Borrowed(root),
+        None if stemmer.current() == term => Cow::Borrowed(term),
+        None => Cow::Owned(stemmer.current().to_owned()),
     }
 }
 

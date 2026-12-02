@@ -586,8 +586,9 @@ async fn an_issue_and_a_pull_request_carry_the_issue_fields_that_live_github_sen
     seen.push(("webhook".to_owned(), octokit(opened[0])["issue"].clone()));
 
     // Then each carries no type and no field values, and only an issue carries the empty
-    // sub-issue and dependency summaries and no pinned comment, as live octocat/Hello-World
-    // answers and GH Archive payloads show
+    // sub-issue and dependency summaries, no pinned comment and no status, as live
+    // octocat/Hello-World answers and GH Archive payloads show, and live search and GitHub's
+    // webhook schema show for the status on 2026-12-01
     assert_eq!(seen.len(), 7, "{seen:?}");
     for (what, item) in seen {
         let is_issue = item["number"] == issue;
@@ -603,6 +604,7 @@ async fn an_issue_and_a_pull_request_carry_the_issue_fields_that_live_github_sen
                 json!({"blocked_by": 0, "total_blocked_by": 0, "blocking": 0, "total_blocking": 0}),
             ),
             ("pinned_comment", Value::Null),
+            ("status", Value::Null),
         ];
         let fields = item.as_object().unwrap();
         for (key, value) in issue_only {
@@ -610,6 +612,58 @@ async fn an_issue_and_a_pull_request_carry_the_issue_fields_that_live_github_sen
             assert_eq!(fields.get(key), want, "{what} {key}");
         }
         assert!(fields.contains_key("type"), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_comment_carries_a_null_minimized_and_only_on_an_issue_a_null_pin() {
+    // Given a comment on an issue and a comment on a pull request in acme/public
+    let server = start().await;
+    let alice = as_alice(&server);
+    let issue = open_issue(&alice, &json!({"title": "pin"})).await["number"]
+        .as_i64()
+        .unwrap();
+    let pull = pull_request(&server, "pin too", "b", IssueState::Open);
+    let on_issue = comment(&alice, issue, "on the issue").await;
+    let on_pull = comment(&alice, pull, "on the pull").await;
+
+    // When REST reads them one by one and in the lists, and webhooks carry them
+    let mut seen = vec![
+        ("create issue".to_owned(), on_issue),
+        ("create pull".to_owned(), on_pull),
+    ];
+    for number in [issue, pull] {
+        let listed = alice.get(&format!("{REPO}/issues/{number}/comments")).await;
+        let listed = valid("issues/list-comments", &listed);
+        seen.push((format!("list {number}"), listed[0].clone()));
+    }
+    let all = alice.get(&format!("{REPO}/issues/comments")).await;
+    for c in valid("issues/list-comments-for-repo", &all)
+        .as_array()
+        .unwrap()
+    {
+        let one = alice
+            .get(&format!("{REPO}/issues/comments/{}", c["id"]))
+            .await;
+        seen.push(("repo list".to_owned(), c.clone()));
+        seen.push(("get".to_owned(), valid("issues/get-comment", &one)));
+    }
+    for delivery in of(&deliveries(&server).await, "issue_comment", "created") {
+        seen.push(("webhook".to_owned(), octokit(delivery)["comment"].clone()));
+    }
+
+    // Then each carries `minimized: null`, and only a comment on the issue carries `pin: null`,
+    // as live cli/cli comments and GH Archive payloads showed on 2026-12-01
+    assert_eq!(seen.len(), 10, "{seen:?}");
+    for (what, c) in seen {
+        let fields = c.as_object().unwrap();
+        let on_issue = c["issue_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/issues/{issue}"));
+        assert_eq!(fields.get("minimized"), Some(&Value::Null), "{what}");
+        let pin = on_issue.then_some(&Value::Null);
+        assert_eq!(fields.get("pin"), pin, "{what} {c}");
     }
 }
 

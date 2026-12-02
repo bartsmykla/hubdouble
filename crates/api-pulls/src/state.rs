@@ -166,7 +166,7 @@ pub(crate) fn sync_reopened(
         .ok()
         .filter(|&old| old != new);
     if let Some(pusher) = held.as_ref().and_then(|held| held.counted) {
-        let order = crate::reviewing::next_order(tx);
+        let order = crate::reviewing::next_order(tx)?;
         crate::reviewing::record_push(tx, issue.id, Some((pusher, order)))?;
     } else if let (None, Some(old), Some(head_repo)) = (&held, old, p.head.repo_id) {
         let push = RefChange {
@@ -319,9 +319,10 @@ pub fn unarchived(
             branch_moved(tx, git, &replayed, &p.head.ref_name, Some(issue.id))?;
         }
         if let Some(held) = held {
-            let counted = held
-                .counted
-                .map(|pusher| (pusher, crate::reviewing::next_order(tx)));
+            let counted = match held.counted {
+                Some(pusher) => Some((pusher, crate::reviewing::next_order(tx)?)),
+                None => None,
+            };
             crate::reviewing::record_push(tx, issue.id, counted.or(before))?;
         }
     }

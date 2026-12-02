@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 
 use http::Method;
-use hubdouble_model::{ApiError, Clock, Timestamp, Token, TokenKind, Visibility};
-use hubdouble_store::{Accounts, ActivityEvents, Repos, Tokens};
+use hubdouble_model::{
+    ApiError, Clock, RepoRole, Team, TeamMember, TeamPrivacy, TeamRepo, TeamRole, Timestamp, Token,
+    TokenKind, Visibility, node_id,
+};
+use hubdouble_store::{Accounts, ActivityEvents, Repos, Teams, Tokens};
 use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 
@@ -181,6 +184,77 @@ async fn a_push_an_issue_and_a_pull_request_reach_the_repository_user_and_org_fe
     }
     let dashboard = feed(&alice, "users/alice/events/orgs/acme").await;
     assert!(ids(&dashboard).contains(&newest[0]));
+}
+
+#[tokio::test]
+async fn an_issue_in_the_feed_has_no_closed_by_status_or_association_and_a_comment_keeps_pin_and_minimized()
+ {
+    // Given alice opened, commented on and closed an issue, and commented on a pull request
+    let server = start().await;
+    let (issue, pull) = act(&server).await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    for number in [&issue["number"], &pull["number"]] {
+        ok(
+            &alice
+                .post(
+                    &format!("repos/acme/public/issues/{number}/comments"),
+                    &json!({"body": "noted"}),
+                )
+                .await,
+            "comment",
+        );
+    }
+    ok(
+        &alice
+            .call_json(
+                Method::PATCH,
+                &format!("repos/acme/public/issues/{}", issue["number"]),
+                &json!({"state": "closed"}),
+            )
+            .await,
+        "close",
+    );
+
+    // When the repository's events are read
+    let events = feed(&alice, "repos/acme/public/events").await;
+
+    // Then no issue of an IssuesEvent or IssueCommentEvent has `closed_by`, `status` or
+    // `author_association`, and each comment keeps `minimized` and, on an issue, `pin`, as
+    // GH Archive payloads of 2026-11-30 show
+    let mut issues = 0;
+    let mut comments = Vec::new();
+    for event in &events {
+        let payload = &event["payload"];
+        if !matches!(
+            event["type"].as_str(),
+            Some("IssuesEvent" | "IssueCommentEvent")
+        ) {
+            continue;
+        }
+        issues += 1;
+        let fields = payload["issue"].as_object().unwrap();
+        for dropped in ["closed_by", "status", "author_association"] {
+            assert_eq!(fields.get(dropped), None, "{dropped} in {event}");
+        }
+        if let Some(comment) = payload["comment"].as_object() {
+            let on_issue = payload["issue"]["number"] == issue["number"];
+            comments.push((
+                on_issue,
+                comment.get("pin").cloned(),
+                comment.get("minimized").cloned(),
+                comment.get("author_association").cloned(),
+            ));
+        }
+    }
+    assert_eq!(issues, 4, "{events:?}");
+    comments.sort_by_key(|c| c.0);
+    assert_eq!(
+        comments,
+        [
+            (false, None, Some(Value::Null), None),
+            (true, Some(Value::Null), Some(Value::Null), None),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -488,6 +562,96 @@ async fn events_from_before_a_repository_became_public_stay_hidden_from_callers_
             "{who} {path}: {events:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_child_team_member_and_an_org_admin_receive_the_events_of_repositories_they_can_push_to()
+{
+    // Given bob is in a child team whose parent team can push to the public repository, alice
+    // administers acme, carol opens an issue in the private repository, which she can read,
+    // and alice acts in both repositories
+    let server = start().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let team = |id: i64, slug: &str| Team {
+                id,
+                node_id: node_id::entity(node_id::TEAM, id),
+                org_id: fixture::ORG_ID,
+                name: slug.to_owned(),
+                slug: slug.to_owned(),
+                description: None,
+                privacy: TeamPrivacy::Closed,
+                notifications_enabled: true,
+                parent_id: None,
+                members: Vec::new(),
+                repos: Vec::new(),
+                created_at: Timestamp::SEED,
+                updated_at: Timestamp::SEED,
+            };
+            let (parent, child) = (tx.next_id(), tx.next_id());
+            tx.table_mut::<Teams>().insert(Team {
+                repos: vec![TeamRepo {
+                    repo_id: fixture::PUBLIC_REPO_ID,
+                    role: RepoRole::Write,
+                }],
+                ..team(parent, "parent")
+            })?;
+            tx.table_mut::<Teams>().insert(Team {
+                parent_id: Some(parent),
+                members: vec![TeamMember {
+                    user_id: fixture::BOB_ID,
+                    role: TeamRole::Member,
+                }],
+                ..team(child, "child")
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    let carol = GoGithub::new(&server).with_token(fixture::CAROL_TOKEN);
+    ok(
+        &carol
+            .post("repos/acme/private/issues", &json!({"title": "From carol"}))
+            .await,
+        "carol's issue",
+    );
+    act(&server).await;
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+
+    // When bob and alice read their received events
+    let by_bob = feed(&bob, "users/bob/received_events").await;
+    let by_alice = feed(&alice, "users/alice/received_events").await;
+
+    // Then bob receives alice's events in the public repository, and alice receives carol's
+    // issue in the private repository
+    assert_eq!(
+        types(&by_bob)[..4],
+        [
+            "PullRequestEvent",
+            "IssuesEvent",
+            "CreateEvent",
+            "PushEvent"
+        ]
+    );
+    assert!(
+        by_bob.iter().all(|e| e["repo"]["name"] == "acme/public"),
+        "{by_bob:?}"
+    );
+    let from_others: Vec<_> = by_alice
+        .iter()
+        .map(|e| (&e["type"], &e["repo"]["name"], &e["actor"]["login"]))
+        .collect();
+    assert_eq!(
+        from_others,
+        [(
+            &json!("IssuesEvent"),
+            &json!("acme/private"),
+            &json!("carol")
+        )]
+    );
 }
 
 #[tokio::test]
@@ -1039,6 +1203,55 @@ async fn a_new_event_drops_the_events_past_30_days_from_the_store() {
 }
 
 #[tokio::test]
+async fn a_network_feed_lists_the_events_of_all_its_repositories_newest_first() {
+    // Given bob's public fork of acme/public, and issues opened in turn in each of them
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(
+            json!({"kind": "repository", "id": 9001, "owner": "bob", "name": "public",
+                      "visibility": "public", "fork_of": "acme/public"}),
+        )
+        .start()
+        .await;
+    for n in 0..3 {
+        for (token, repo) in [
+            (fixture::ALICE_TOKEN, "acme/public"),
+            (fixture::BOB_TOKEN, "bob/public"),
+        ] {
+            let client = GoGithub::new(&server).with_token(token);
+            let title = format!("{repo} {n}");
+            ok(
+                &client
+                    .post(&format!("repos/{repo}/issues"), &json!({"title": title}))
+                    .await,
+                "issue",
+            );
+        }
+    }
+
+    // When the network feed is read
+    let network = feed(&GoGithub::new(&server), "networks/acme/public/events").await;
+
+    // Then it lists the issues of both repositories, the newest first
+    let titles: Vec<&str> = network
+        .iter()
+        .filter_map(|e| e["payload"]["issue"]["title"].as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "bob/public 2",
+            "acme/public 2",
+            "bob/public 1",
+            "acme/public 1",
+            "bob/public 0",
+            "acme/public 0"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_busy_repository_keeps_only_the_events_that_a_feed_can_still_list() {
     // Given one issue of carol in acme/public, then 700 issues of alice there
     let server = start().await;
@@ -1075,9 +1288,15 @@ async fn a_busy_repository_keeps_only_the_events_that_a_feed_can_still_list() {
     let anonymous = GoGithub::new(&server);
     let carol = feed(&anonymous, "users/carol/events").await;
     let last_page = feed(&anonymous, "repos/acme/public/events?per_page=100&page=3").await;
+    let network_last_page = feed(
+        &anonymous,
+        "networks/acme/public/events?per_page=100&page=3",
+    )
+    .await;
 
     // Then alice's oldest issue, past the 300 newest of every feed it is in, is gone, and
-    // carol's issue stays in her feed, while the repository feed still pages to 300 events
+    // carol's issue stays in her feed, while the repository and network feeds still page to
+    // 300 events
     assert!(!titles.iter().any(|t| t == "alice 0"));
     assert!(titles.iter().any(|t| t == "carol"));
     assert_eq!(
@@ -1087,13 +1306,13 @@ async fn a_busy_repository_keeps_only_the_events_that_a_feed_can_still_list() {
             .collect::<Vec<_>>(),
         [json!("carol")]
     );
-    assert_eq!(last_page.len(), 100);
-    assert_eq!(
-        last_page
-            .last()
-            .map(|e| e["payload"]["issue"]["title"].clone()),
-        Some(json!("alice 400"))
-    );
+    for page in [&last_page, &network_last_page] {
+        assert_eq!(page.len(), 100);
+        assert_eq!(
+            page.last().map(|e| e["payload"]["issue"]["title"].clone()),
+            Some(json!("alice 400"))
+        );
+    }
 }
 
 #[tokio::test]

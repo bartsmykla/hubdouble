@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use http::Method;
 use hubdouble_model::{
     Access, Reaction, ReactionContent, ReactionSubjectKind, Timestamp, Token, TokenKind, node_id,
 };
@@ -594,6 +595,104 @@ async fn a_linked_qualifier_counts_only_links_to_a_repository_the_searcher_can_r
             vec![public_pull.as_i64().unwrap_or_default()],
         ]
     );
+}
+
+#[tokio::test]
+async fn a_linked_qualifier_follows_each_edit_of_the_pull_request_body() {
+    // Given an issue and a pull request whose body names it without a closing keyword
+    let server = server().await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let issue = created(
+        &alice
+            .post("repos/acme/public/issues", &json!({"title": "Bug"}))
+            .await,
+    )["number"]
+        .as_i64()
+        .unwrap_or_default();
+    let path = "repos/acme/public/pulls/1";
+    created(
+        &alice
+            .call_json(
+                Method::PATCH,
+                path,
+                &json!({"body": format!("see #{issue}")}),
+            )
+            .await,
+    );
+    let linked = async || {
+        [
+            numbers(&alice, "linked:pr").await,
+            numbers(&alice, "linked:issue").await,
+        ]
+    };
+
+    // When the body is edited to close the issue, and then back
+    let before = linked().await;
+    created(
+        &alice
+            .call_json(
+                Method::PATCH,
+                path,
+                &json!({"body": format!("(closes GH-{issue})")}),
+            )
+            .await,
+    );
+    let closing = linked().await;
+    created(
+        &alice
+            .call_json(
+                Method::PATCH,
+                path,
+                &json!({"body": format!("see #{issue}")}),
+            )
+            .await,
+    );
+    let after = linked().await;
+
+    // Then only the closing body links the two
+    assert_eq!(before, [Vec::<i64>::new(), Vec::new()]);
+    assert_eq!(closing, [vec![issue], vec![1]]);
+    assert_eq!(after, [Vec::<i64>::new(), Vec::new()]);
+}
+
+#[tokio::test]
+async fn a_linked_qualifier_finds_an_issue_that_a_body_names_by_repository_in_any_case_or_url() {
+    // Given an issue of acme/public, and its URL with the repository in other cases
+    let server = server().await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let issue = created(
+        &alice
+            .post("repos/acme/public/issues", &json!({"title": "Bug"}))
+            .await,
+    );
+    let number = issue["number"].as_i64().unwrap_or_default();
+    let url = issue["html_url"]
+        .as_str()
+        .unwrap_or_default()
+        .replace("/acme/public/", "/Acme/PUBLIC/");
+    let linked_by = async |body: String| {
+        created(
+            &alice
+                .call_json(
+                    Method::PATCH,
+                    "repos/acme/public/pulls/1",
+                    &json!({"body": body}),
+                )
+                .await,
+        );
+        numbers(&alice, "linked:pr").await
+    };
+
+    // When the pull request body closes it by name, by URL, and by its number in another
+    // repository
+    let by_name = linked_by(format!("Fixes ACME/Public#{number}")).await;
+    let by_url = linked_by(format!("fixes {url}")).await;
+    let elsewhere = linked_by(format!("Fixes acme/private#{number}")).await;
+
+    // Then the name and the URL link the issue, and the other repository does not
+    assert_eq!(by_name, [number]);
+    assert_eq!(by_url, [number]);
+    assert_eq!(elsewhere, Vec::<i64>::new());
 }
 
 #[tokio::test]

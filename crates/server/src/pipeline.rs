@@ -21,7 +21,10 @@ use hubdouble_auth::{Actor, Target};
 use hubdouble_git::ReadJobs;
 use hubdouble_model::{Account, AccountKind, ApiError, FieldError, Repo, Scope, Timestamp};
 use hubdouble_render::Urls;
-use hubdouble_rest::{Access, Ctx, Entry, Params, Parts, Query, Reply};
+use hubdouble_rest::{
+    Access, Ctx, Entry, Params, Parts, Query, Reply, Vnd, accept_header, media_type,
+    unsupported_ranges,
+};
 use hubdouble_store::{Accounts, RepoRedirects, Repos, Tx};
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
@@ -133,7 +136,8 @@ impl Inner {
                 &id,
             );
         }
-        let (parts, body) = req.into_parts();
+        let (mut parts, body) = req.into_parts();
+        join_accept_fields(&mut parts.headers);
         let (v3, api_path) = split_prefix(parts.uri.path());
         let graphql = parts.method == Method::POST
             && (api_path == "/graphql" || parts.uri.path() == "/api/graphql");
@@ -308,7 +312,7 @@ impl Inner {
         } else {
             &[]
         };
-        if let Some(unsupported) = unsupported_accept(r.headers, served) {
+        if let Some(unsupported) = unsupported_accept(r.headers, served, r.entry.operation_id) {
             if matches!(actor, Actor::Anonymous) && !r.entry.authenticates {
                 let requirement = &r.entry.requirement;
                 if requirement.scope == Scope::App {
@@ -405,7 +409,7 @@ impl Inner {
             .unwrap_or_default();
         let request_id = self.request_id();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(unsupported) = unsupported_accept(&parts.headers, &[]) {
+            if let Some(unsupported) = unsupported_accept(&parts.headers, &[], "graphql") {
                 return Err(unsupported);
             }
             let request = match &request {
@@ -457,7 +461,7 @@ impl Inner {
     }
 
     fn graphql_schema(&self, parts: &RequestParts, who: Who) -> HttpResponse {
-        let result = match unsupported_accept(&parts.headers, &[]) {
+        let result = match unsupported_accept(&parts.headers, &[], "graphql") {
             Some(unsupported) => Err(unsupported),
             None => Ok(Reply::raw(
                 hubdouble_rest::JSON,
@@ -513,7 +517,7 @@ impl Inner {
         self.common_headers(
             &mut reply.headers,
             (&HeaderMap::new(), false),
-            "graphql",
+            ("graphql", "graphql"),
             None,
         );
         set(
@@ -559,7 +563,12 @@ impl Inner {
         let semantic =
             resource == "search" && semantic(&Query::parse(parts.uri.query().unwrap_or("")));
         let request = (&parts.headers, semantic);
-        self.common_headers(&mut reply.headers, request, resource, selected);
+        self.common_headers(
+            &mut reply.headers,
+            request,
+            (operation_id, resource),
+            selected,
+        );
         for (name, value) in &fault.headers {
             if let (Ok(n), Ok(v)) = (
                 HeaderName::from_bytes(name.as_bytes()),
@@ -590,7 +599,12 @@ impl Inner {
         }
         let selected = (!version.is_empty()).then_some(version);
         let request = (&parts.headers, semantic);
-        let media = self.common_headers(&mut reply.headers, request, resource, selected);
+        let media = self.common_headers(
+            &mut reply.headers,
+            request,
+            (operation_id, resource),
+            selected,
+        );
         if let Some(scopes) = &who.scopes {
             set(&mut reply.headers, "x-oauth-scopes", scopes);
             if resource == "graphql" {
@@ -670,15 +684,13 @@ impl Inner {
         &self,
         out: &mut HeaderMap,
         (request, semantic): (&HeaderMap, bool),
-        resource: &str,
+        (operation_id, resource): (&str, &str),
         selected: Option<&str>,
     ) -> String {
         let now = self.services.clock.now();
         let default = if resource == "graphql" { "v4" } else { "v3" };
-        let media = media_type(
-            request.get(header::ACCEPT).and_then(|v| v.to_str().ok()),
-            default,
-        );
+        let vnd = Vnd::of(operation_id);
+        let media = media_type(accept_header(request).as_deref(), default, vnd);
         if !out.contains_key("x-github-request-id") {
             set(out, "x-github-request-id", &self.request_id());
         }
@@ -1419,73 +1431,27 @@ fn api_version(headers: &HeaderMap) -> Result<&'static str, ApiError> {
         })
 }
 
-#[derive(Clone, Copy)]
-struct Range<'a> {
-    text: &'a str,
-    media: &'a str,
-    q: f32,
-}
-
-#[derive(PartialEq)]
-enum Kind<'a> {
-    Vendor(&'a str),
-    Json,
-    Any,
-    Unsupported,
-}
-
-impl<'a> Range<'a> {
-    fn kind(self) -> Kind<'a> {
-        const VENDOR: &str = "application/vnd.github";
-        let media = self.media;
-        if let Some(rest) = media
-            .get(..VENDOR.len())
-            .filter(|p| p.eq_ignore_ascii_case(VENDOR))
-            .and_then(|_| media.get(VENDOR.len()..))
-        {
-            Kind::Vendor(rest)
-        } else if ["application/json", "text/*", "application/*"]
-            .iter()
-            .any(|m| media.eq_ignore_ascii_case(m))
-        {
-            Kind::Json
-        } else if media == "*/*" {
-            Kind::Any
-        } else {
-            Kind::Unsupported
-        }
+fn join_accept_fields(headers: &mut HeaderMap) {
+    if headers.get_all(header::ACCEPT).iter().nth(1).is_none() {
+        return;
+    }
+    let fields: Vec<&[u8]> = headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    if let Ok(joined) = HeaderValue::from_bytes(&fields.join(b", ".as_slice())) {
+        headers.insert(header::ACCEPT, joined);
     }
 }
 
-fn ranges(accept: &str) -> impl Iterator<Item = Range<'_>> + Clone {
-    accept
-        .split(',')
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(|text| {
-            let mut params = text.split(';');
-            let media = params.next().unwrap_or_default().trim();
-            let q = params
-                .filter_map(|p| p.split_once('='))
-                .find(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
-                .and_then(|(_, value)| value.trim().parse().ok())
-                .unwrap_or(1.0);
-            Range { text, media, q }
-        })
-}
-
-fn unsupported_accept(headers: &HeaderMap, served: &[&str]) -> Option<ApiError> {
-    let accept = headers.get(header::ACCEPT)?.to_str().ok()?;
-    if ranges(accept).next().is_none()
-        || ranges(accept).any(|r| {
-            r.kind() != Kind::Unsupported || served.iter().any(|m| r.media.eq_ignore_ascii_case(m))
-        })
-    {
-        return None;
-    }
-    let mut sorted: Vec<Range<'_>> = ranges(accept).collect();
-    sorted.sort_by(|a, b| b.q.total_cmp(&a.q));
-    let names: Vec<&str> = sorted.iter().map(|r| r.text).collect();
+fn unsupported_accept(
+    headers: &HeaderMap,
+    served: &[&str],
+    operation_id: &str,
+) -> Option<ApiError> {
+    let accept = accept_header(headers)?;
+    let names = unsupported_ranges(&accept, served, Vnd::of(operation_id))?;
     Some(
         ApiError::new(
             415,
@@ -1496,60 +1462,6 @@ fn unsupported_accept(headers: &HeaderMap, served: &[&str]) -> Option<ApiError> 
         )
         .with_docs(MEDIA_DOCS),
     )
-}
-
-pub(crate) fn media_type(accept: Option<&str>, default: &str) -> String {
-    let accept = accept.unwrap_or("");
-    let first = ranges(accept).fold(None, |best: Option<Range<'_>>, r| match best {
-        Some(b) if b.q >= r.q => Some(b),
-        _ => Some(r),
-    });
-    let Some(first) = first else {
-        return format!("github.{default}; format=json");
-    };
-    let vendor = ranges(accept).find_map(|r| match r.kind() {
-        Kind::Vendor(rest) => Some(rest),
-        _ => None,
-    });
-    let media = match vendor {
-        Some(range) => vendor_media(range, default),
-        None if ranges(accept).any(|r| r.kind() == Kind::Json) => format!("github.{default}"),
-        None if ranges(accept).any(|r| r.kind() == Kind::Any) => {
-            if ranges(accept).nth(1).is_some() {
-                format!("github.{default}")
-            } else {
-                format!("github.{default}; format=json")
-            }
-        }
-        None => return "unknown".to_owned(),
-    };
-    if first.kind() == Kind::Unsupported {
-        format!("unknown, {media}")
-    } else {
-        media
-    }
-}
-
-fn vendor_media(range: &str, default: &str) -> String {
-    let (names, format) = match range.split_once('+') {
-        Some((n, f)) => (n, Some(f)),
-        None => (range, None),
-    };
-    let mut names = names.split('.').filter(|s| !s.is_empty()).peekable();
-    let version = names
-        .next_if(|n| {
-            n.strip_prefix('v')
-                .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .unwrap_or(default);
-    let mut out = format!("github.{version}");
-    if let Some(p) = names.next() {
-        let _ = write!(out, "; param={p}");
-    }
-    if let Some(f) = format {
-        let _ = write!(out, "; format={f}");
-    }
-    out
 }
 
 const AUTHENTICATED_VARY: &str =
@@ -2168,9 +2080,20 @@ mod unit {
                 "v4",
                 "github.v4; param=merge-info-preview; format=json",
             ),
+            (
+                Some("audio/vnd.github+json"),
+                "v3",
+                "github.v3; format=json",
+            ),
+            (Some("audio/vnd.github.diff"), "v3", "github.v3; param=diff"),
+            (Some("application/VND.github.diff"), "v3", "unknown"),
         ] {
-            assert_eq!(media_type(accept, default), want, "{accept:?}");
+            assert_eq!(media_type(accept, default, Vnd::Lower), want, "{accept:?}");
         }
+        assert_eq!(
+            media_type(Some("application/VND.github.object"), "v3", Vnd::AnyCase),
+            "github.v3; param=object"
+        );
     }
 
     #[test]

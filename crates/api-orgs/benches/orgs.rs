@@ -6,7 +6,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
 use hubdouble_auth::Actor;
-use hubdouble_git::{GitBuilder, ReadJobs};
+use hubdouble_git::{Git, GitBuilder, ReadJobs};
 use hubdouble_gql::{Args, Ctx as GqlCtx, GqlError, Obj, Request, Resolved, Target};
 use hubdouble_model::{
     Account, AccountKind, ApiError, ManualClock, Membership, MembershipState, OrgRole, Repo,
@@ -15,7 +15,7 @@ use hubdouble_model::{
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, Memberships, Repos, Store, StoreBuilder, Teams};
+use hubdouble_store::{Accounts, Memberships, Repos, Store, StoreBuilder, Teams, TxMut};
 use serde_json::{Value, json};
 
 const TEAMS: &str = include_str!("../../../docs/inventory/graphql/teams.graphql");
@@ -150,7 +150,57 @@ fn prepare(store: &Store) -> Result<(Actor, Arc<Repo>), ApiError> {
     })
 }
 
-fn bench(c: &mut Criterion) {
+fn chain(tx: &mut TxMut<'_>) -> Result<(), ApiError> {
+    tx.table_mut::<Accounts>().insert(account(
+        200,
+        "chain",
+        AccountKind::Organization,
+        node_id::ORGANIZATION,
+    ))?;
+    tx.table_mut::<Accounts>()
+        .insert(account(2, "bob", AccountKind::User, node_id::USER))?;
+    tx.table_mut::<Accounts>()
+        .insert(account(201, "carol", AccountKind::User, node_id::USER))?;
+    tx.table_mut::<Memberships>().insert(Membership {
+        id: 202,
+        org_id: 200,
+        user_id: 2,
+        role: OrgRole::Member,
+        state: MembershipState::Active,
+    })?;
+    let carol = || {
+        vec![TeamMember {
+            user_id: 201,
+            role: TeamRole::Member,
+        }]
+    };
+    let team = |id: i64, parent_id: Option<i64>, members: Vec<TeamMember>| Team {
+        id,
+        node_id: node_id::entity(node_id::TEAM, id),
+        org_id: 200,
+        name: format!("Team {id}"),
+        slug: format!("team-{id}"),
+        description: None,
+        privacy: TeamPrivacy::Closed,
+        notifications_enabled: true,
+        parent_id,
+        members,
+        repos: Vec::new(),
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    };
+    for id in 1_000..2_000 {
+        tx.table_mut::<Teams>()
+            .insert(team(id, (id > 1_000).then(|| id - 1), carol()))?;
+    }
+    tx.table_mut::<Teams>()
+        .insert(team(3_000, None, Vec::new()))?;
+    tx.table_mut::<Teams>()
+        .insert(team(3_001, Some(3_000), carol()))?;
+    Ok(())
+}
+
+fn server() -> (Store, Git, Registry, hubdouble_gql::Registry) {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
     let mut rest = Registry::new();
@@ -166,59 +216,36 @@ fn bench(c: &mut Criterion) {
     gql.object::<Repo>("Repository");
     gql.object::<Account>("User");
     gql.field("User", "databaseId", gql_user_id);
-    let clock = ManualClock::new(Timestamp::SEED);
     let git = git.build();
-    let store = builder.build();
+    (builder.build(), git, rest, gql)
+}
+
+fn bench(c: &mut Criterion) {
+    let (store, git, rest, gql) = server();
     let (actor, repo) = prepare(&store).unwrap_or_else(|e| panic!("{e}"));
-    let urls = store
-        .view(|tx| Ok(Urls::new(tx.config(), "")))
-        .unwrap_or_else(|e| panic!("{e}"));
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        http::header::ACCEPT,
-        http::HeaderValue::from_static("application/vnd.github.v3.repository+json"),
-    );
-    let body = Bytes::new();
-    for (path, query) in [
+    let paths = [
         ("/orgs/acme/members/bob", ""),
         ("/orgs/acme/teams", "per_page=100"),
         ("/orgs/acme/teams/team-5", ""),
         ("/orgs/acme/teams/team-5/memberships/bob", ""),
         ("/orgs/acme/teams/team-6/repos/acme/demo", ""),
         ("/repos/acme/demo/collaborators/bob/permission", ""),
-    ] {
-        let route = rest
-            .route(&Method::GET, path)
-            .unwrap_or_else(|| panic!("{path}"));
-        let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
-        let query = Query::parse(query);
-        c.bench_function(path, |b| {
-            b.iter(|| {
-                store
-                    .view(|tx| {
-                        let read_jobs = ReadJobs::default();
-                        let mut ctx = Ctx::new(Parts {
-                            operation_id: entry.operation_id,
-                            path,
-                            params: &route.params,
-                            query: &query,
-                            headers: &headers,
-                            body: &body,
-                            actor: black_box(&actor),
-                            repo: Some(&repo),
-                            git: &git,
-                            read_jobs: &read_jobs,
-                            access: Access::Read(tx),
-                            clock: &clock,
-                            urls: &urls,
-                        });
-                        (entry.handler)(&mut ctx)
-                    })
-                    .unwrap_or_else(|e| panic!("{e}"))
-            });
-        });
-    }
+    ];
+    get(c, (&store, &git, &rest), (&actor, &repo), &paths);
 
+    let (chained, chained_git, chained_rest, _) = server();
+    chained.update(chain).unwrap_or_else(|e| panic!("{e}"));
+    get(
+        c,
+        (&chained, &chained_git, &chained_rest),
+        (&actor, &repo),
+        &[("/orgs/chain/teams/team-3000/memberships/carol", "")],
+    );
+
+    let clock = ManualClock::new(Timestamp::SEED);
+    let urls = store
+        .view(|tx| Ok(Urls::new(tx.config(), "")))
+        .unwrap_or_else(|e| panic!("{e}"));
     let vars = json!({"org": "acme", "login": "bob", "owner": "acme", "n0": "demo", "n1": "demo"});
     let vars = &hubdouble_gql::Variables::from(
         vars.as_object()
@@ -245,6 +272,56 @@ fn bench(c: &mut Criterion) {
                 .unwrap_or_else(|e| panic!("{e}"));
                 assert!(result.errors.is_empty(), "{:?}", result.errors);
                 result
+            });
+        });
+    }
+}
+
+fn get(
+    c: &mut Criterion,
+    (store, git, rest): (&Store, &Git, &Registry),
+    (actor, repo): (&Actor, &Arc<Repo>),
+    paths: &[(&'static str, &str)],
+) {
+    let clock = ManualClock::new(Timestamp::SEED);
+    let urls = store
+        .view(|tx| Ok(Urls::new(tx.config(), "")))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static("application/vnd.github.v3.repository+json"),
+    );
+    let body = Bytes::new();
+    for &(path, query) in paths {
+        let route = rest
+            .route(&Method::GET, path)
+            .unwrap_or_else(|| panic!("{path}"));
+        let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
+        let query = Query::parse(query);
+        c.bench_function(path, |b| {
+            b.iter(|| {
+                store
+                    .view(|tx| {
+                        let read_jobs = ReadJobs::default();
+                        let mut ctx = Ctx::new(Parts {
+                            operation_id: entry.operation_id,
+                            path,
+                            params: &route.params,
+                            query: &query,
+                            headers: &headers,
+                            body: &body,
+                            actor: black_box(actor),
+                            repo: Some(repo),
+                            git,
+                            read_jobs: &read_jobs,
+                            access: Access::Read(tx),
+                            clock: &clock,
+                            urls: &urls,
+                        });
+                        (entry.handler)(&mut ctx)
+                    })
+                    .unwrap_or_else(|e| panic!("{e}"))
             });
         });
     }

@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use foldhash::fast::FixedState;
 use hubdouble_api_orgs::TeamViewer;
 use hubdouble_auth::{Actor, Target, authorize};
 use hubdouble_git::{Ancestry, Git, ObjectId};
@@ -13,12 +15,13 @@ use hubdouble_model::{
 use hubdouble_store::{
     Accounts, IssueComments, Issues, Labels, Reactions, Repos, ReviewComments, Reviews, Teams, Tx,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::kstem::kstem;
 use crate::plain::plain_text;
 use crate::query::{
     Clause, Count, Filter, Is, Missing, Node, Person, Query, Review, Scope as QueryScope, SortKey,
-    Status, When,
+    Status, When, Word,
 };
 
 const fn read(grants: &'static [Grant]) -> Requirement {
@@ -82,24 +85,55 @@ struct Env<'a> {
     tx: &'a Tx,
     git: &'a Git,
     actor: &'a Actor,
-    linked: Option<Linked>,
     phrases: Phrases,
+    numbers: Vec<i64>,
     shas: Vec<&'a str>,
     histories: RefCell<Histories>,
+    closed_by_pull: RefCell<HashMap<i64, Vec<i64>>>,
+    teams_of: RefCell<HashMap<i64, Vec<i64>>>,
 }
 
 type Histories = HashMap<(i64, ObjectId), Ancestry>;
 
-#[derive(Default)]
-struct Linked {
-    issues: HashSet<i64>,
-    pulls: HashSet<i64>,
+impl Env<'_> {
+    fn closes(&self, pull: &Issue, issue_id: i64) -> bool {
+        self.closed_by_pull
+            .borrow_mut()
+            .entry(pull.id)
+            .or_insert_with(|| {
+                hubdouble_api_issues::closing_issues(self.tx, pull)
+                    .map(|closed| closed.id)
+                    .collect()
+            })
+            .contains(&issue_id)
+    }
+
+    fn on_requested_team(&self, p: &Pull, user: i64) -> bool {
+        if p.requested_teams.is_empty() {
+            return false;
+        }
+        let mut teams_of = self.teams_of.borrow_mut();
+        let teams = teams_of.entry(user).or_insert_with(|| {
+            let mut ids: Vec<i64> = self
+                .tx
+                .table::<Teams>()
+                .teams_of(user)
+                .map(|t| t.id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        });
+        p.requested_teams
+            .iter()
+            .any(|t| teams.binary_search(t).is_ok())
+    }
 }
 
-fn uses_links(q: &Query<'_>) -> bool {
-    q.filters()
-        .iter()
-        .any(|(_, f)| matches!(f, Filter::LinkedPull | Filter::LinkedIssue))
+fn readable(env: &Env<'_>, issue: &Issue, requirement: &Requirement) -> bool {
+    env.tx
+        .table::<Repos>()
+        .get(issue.repo_id)
+        .is_some_and(|repo| authorize(env.tx, env.actor, requirement, Target::Repo(repo)).is_ok())
 }
 
 pub(crate) struct Targets {
@@ -171,35 +205,18 @@ pub(crate) fn run<'t>(
     if q.finds_nothing() {
         return Vec::new();
     }
-    let mut env = Env {
+    let env = Env {
         tx,
         git,
         actor,
-        linked: None,
         phrases: Phrases::new(q.every_term()),
+        numbers: query_numbers(q),
         shas: query_shas(q),
         histories: RefCell::default(),
+        closed_by_pull: RefCell::default(),
+        teams_of: RefCell::default(),
     };
     let repos = repos(tx, actor, q);
-    if uses_links(q) {
-        let issues = tx.table::<Issues>();
-        let readable = |id: i64, req: &Requirement| {
-            issues
-                .get(id)
-                .and_then(|i| tx.table::<Repos>().get(i.repo_id))
-                .is_some_and(|repo| authorize(tx, actor, req, Target::Repo(repo)).is_ok())
-        };
-        let mut linked = Linked::default();
-        for (pull, issue) in hubdouble_api_issues::closing_links(tx) {
-            if readable(issue, &ISSUES) {
-                linked.pulls.insert(pull);
-            }
-            if readable(pull, &PULLS) {
-                linked.issues.insert(issue);
-            }
-        }
-        env.linked = Some(linked);
-    }
     let mut found = Vec::new();
     let in_scope = |repo: &&Arc<Repo>| q.clauses.iter().all(|c| holds_for_repo(&env, c, repo));
     let searchable = repos.into_iter().filter(in_scope).filter_map(|repo| {
@@ -217,7 +234,9 @@ pub(crate) fn run<'t>(
     }
     let terms = q.wanted_terms();
     match q.sort {
-        SortKey::BestMatch if !terms.is_empty() || !env.shas.is_empty() => {
+        SortKey::BestMatch
+            if !terms.is_empty() || !env.shas.is_empty() || !env.numbers.is_empty() =>
+        {
             let terms = Phrases::new(terms);
             found.sort_by_cached_key(|&(i, hit)| {
                 (hit, title_matches(i, &terms), i.created_at, i.id)
@@ -241,15 +260,22 @@ pub(crate) fn run<'t>(
     found.into_iter().map(|(i, _)| i).collect()
 }
 
+fn query_numbers(q: &Query<'_>) -> Vec<i64> {
+    if !q.scope.ids {
+        return Vec::new();
+    }
+    q.numbers.clone()
+}
+
 fn query_shas<'q>(q: &'q Query<'_>) -> Vec<&'q str> {
-    if !q.scope.commits {
+    if !q.scope.ids {
         return Vec::new();
     }
     let mut shas: Vec<&str> = q
         .every_term()
         .into_iter()
-        .chain(q.optional.iter().map(String::as_str))
-        .flat_map(|term| term.split(|c: char| !c.is_ascii_alphanumeric()))
+        .chain(&q.optional)
+        .flat_map(|term| term.text.split(|c: char| !c.is_alphanumeric() && c != '_'))
         .filter(|word| is_sha(word))
         .collect();
     shas.sort_unstable();
@@ -257,7 +283,7 @@ fn query_shas<'q>(q: &'q Query<'_>) -> Vec<&'q str> {
     shas
 }
 
-fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
+fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> impl Iterator<Item = &'t Arc<Repo>> {
     let table = tx.table::<Repos>();
     let sorted = |mut ids: Vec<i64>| {
         ids.sort_unstable();
@@ -290,17 +316,18 @@ fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> Vec<&'t Arc<Repo>> {
     let listed = !q.repos.is_empty() || !q.owners.is_empty();
     let dropped_any = !q.dropped_repos.is_empty() || !q.dropped_owners.is_empty();
     let widened = named.is_empty() && owners.is_empty() && dropped_any;
-    let mut repos: Vec<&Arc<Repo>> = if !listed || widened {
-        table.iter().collect()
+    let (every, mut chosen) = if !listed || widened {
+        (Some(table.iter()), Vec::new())
     } else {
-        named
+        let chosen: Vec<&Arc<Repo>> = named
             .into_iter()
             .chain(owners.iter().flat_map(|id| table.children(*id)))
-            .collect()
+            .collect();
+        (None, chosen)
     };
-    repos.sort_unstable_by_key(|r| r.id);
-    repos.dedup_by_key(|r| r.id);
-    repos
+    chosen.sort_unstable_by_key(|r| r.id);
+    chosen.dedup_by_key(|r| r.id);
+    every.into_iter().flatten().chain(chosen)
 }
 
 fn named_repo<'t>(tx: &'t Tx, full: &str) -> Option<&'t Arc<Repo>> {
@@ -317,7 +344,7 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Hit {
     Text,
-    Commit,
+    Id,
 }
 
 fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> Option<Hit> {
@@ -336,8 +363,8 @@ fn matches(env: &Env<'_>, q: &Query<'_>, repo: &Repo, i: &Issue) -> Option<Hit> 
         found: Default::default(),
         places: Vec::new(),
     };
-    if text.in_commits(&env.shas) {
-        return Some(Hit::Commit);
+    if env.numbers.binary_search(&i.number).is_ok() || text.in_commits(&env.shas) {
+        return Some(Hit::Id);
     }
     (q.terms.iter().all(|t| text.has(t))
         && !q.excluded.iter().any(|t| text.has(t))
@@ -442,13 +469,12 @@ fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, issue: Option<&Issue>) -> 
         },
         (Filter::LinkedPull, Some(i)) => {
             pull.is_none()
-                && env
-                    .linked
-                    .as_ref()
-                    .is_some_and(|l| l.issues.contains(&i.id))
+                && hubdouble_api_issues::closing_pull_candidates(tx, i)
+                    .any(|p| env.closes(p, i.id) && readable(env, p, &PULLS))
         }
         (Filter::LinkedIssue, Some(i)) => {
-            pull.is_some() && env.linked.as_ref().is_some_and(|l| l.pulls.contains(&i.id))
+            pull.is_some()
+                && hubdouble_api_issues::closing_issues(tx, i).any(|c| readable(env, c, &ISSUES))
         }
         (Filter::Reason(StateReason::Completed), Some(i)) => {
             i.state == IssueState::Closed
@@ -512,14 +538,6 @@ fn team_id(env: &Env<'_>, name: &str) -> Option<i64> {
         .map(|t| t.id)
 }
 
-fn on_requested_team(tx: &Tx, p: &Pull, user: i64) -> bool {
-    let teams = tx.table::<Teams>();
-    p.requested_teams
-        .iter()
-        .filter_map(|id| teams.get(*id))
-        .any(|t| t.members.iter().any(|m| m.user_id == user))
-}
-
 fn has_reviewed(tx: &Tx, i: &Issue, user: i64) -> bool {
     tx.table::<Reviews>()
         .children(i.id)
@@ -555,23 +573,23 @@ fn involves(env: &Env<'_>, person: Person, login: &str, i: &Issue) -> bool {
         }
         Person::ReviewedBy => pull.is_some() && has_reviewed(tx, i, who.id),
         Person::ReviewRequested => {
-            pull.is_some_and(|p| requested(p) || on_requested_team(tx, p, who.id))
+            pull.is_some_and(|p| requested(p) || env.on_requested_team(p, who.id))
         }
         Person::UserReviewRequested => pull.is_some_and(requested),
-        Person::TeamReviewRequestedUser => pull.is_some_and(|p| on_requested_team(tx, p, who.id)),
+        Person::TeamReviewRequestedUser => pull.is_some_and(|p| env.on_requested_team(p, who.id)),
         Person::ReviewInvolves => pull.is_some_and(|p| {
-            requested(p) || on_requested_team(tx, p, who.id) || has_reviewed(tx, i, who.id)
+            requested(p) || env.on_requested_team(p, who.id) || has_reviewed(tx, i, who.id)
         }),
     }
 }
 
 fn reviewed(tx: &Tx, review: Review, i: &Issue, p: &Pull) -> bool {
-    let decision = hubdouble_api_pulls::review_decision(tx, i, p);
+    let state = || hubdouble_api_pulls::review_state(tx, i, p);
     match review {
-        Review::None => decision.is_none(),
-        Review::Required => decision == Some("REVIEW_REQUIRED"),
-        Review::Approved => decision == Some("APPROVED"),
-        Review::ChangesRequested => decision == Some("CHANGES_REQUESTED"),
+        Review::None => !hubdouble_api_pulls::has_counted_review(tx, i, p),
+        Review::Required => state() == Some("REVIEW_REQUIRED"),
+        Review::Approved => state() == Some("APPROVED"),
+        Review::ChangesRequested => state() == Some("CHANGES_REQUESTED"),
     }
 }
 
@@ -649,31 +667,177 @@ fn mentions(text: &str, handle: &str) -> bool {
     })
 }
 
+/// The tokens of a word of the search text: its Unicode words, each whole and [`folded`].
 pub(crate) fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+    text.unicode_words().map(folded).collect()
+}
+
+/// The form in which search compares a token: in lower case, with `‘` and `’` read as `'`.
+pub(crate) fn folded(written: &str) -> String {
+    let mut out = String::new();
+    fold_into(&mut out, written);
+    out
+}
+
+fn fold_into(out: &mut String, written: &str) {
+    let straight = |c| match c {
+        '\u{2018}' | '\u{2019}' => '\'',
+        c => c,
+    };
+    out.clear();
+    if written.is_ascii() {
+        out.push_str(written);
+        out.make_ascii_lowercase();
+    } else if written.contains('Σ') {
+        out.extend(written.to_lowercase().chars().map(straight));
+    } else {
+        out.extend(written.chars().flat_map(char::to_lowercase).map(straight));
+    }
+}
+
+/// A token of a field, with its byte offsets, its lower case and `KStem` forms and its
+/// position.
+pub(crate) struct Token<W = String> {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) word: W,
+    pub(crate) stemmed: W,
+    pub(crate) at: usize,
+    pub(crate) whole: bool,
+}
+
+fn each_token(text: &str, mut each: impl FnMut(Token<&str>)) {
+    let mut lower = String::new();
+    let mut emit = |(start, end): (usize, usize), at: usize, whole: bool| {
+        fold_into(&mut lower, &text[start..end]);
+        let stemmed = kstem(&lower);
+        each(Token {
+            start,
+            end,
+            word: &lower,
+            stemmed: &stemmed,
+            at,
+            whole,
+        });
+    };
+    let mut at = 0;
+    each_word(text, |start, word| {
+        if word.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            emit((start, start + word.len()), at, false);
+            at += 1;
+            return;
+        }
+        if !word.chars().all(char::is_alphanumeric) {
+            emit((start, start + word.len()), at, true);
+        }
+        for (from, to) in runs(word) {
+            emit((start + from, start + to), at, false);
+            at += 1;
+        }
+    });
+}
+
+/// Calls `each` with the byte offset and the text of each Unicode word of `text` that holds
+/// a letter or a digit, in order, as `unicode_word_indices` gives them.
+pub(crate) fn each_word<'t>(text: &'t str, mut each: impl FnMut(usize, &'t str)) {
+    if text.is_ascii() {
+        ascii_words(text).for_each(|(start, word)| each(start, word));
+    } else {
+        text.unicode_word_indices()
+            .for_each(|(start, word)| each(start, word));
+    }
+}
+
+fn ascii_words(text: &str) -> impl Iterator<Item = (usize, &str)> + '_ {
+    let bytes = text.as_bytes();
+    let part = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let joins = |before: u8, mid: u8, after: u8| {
+        (before.is_ascii_alphabetic()
+            && after.is_ascii_alphabetic()
+            && matches!(mid, b':' | b'.' | b'\''))
+            || (before.is_ascii_digit()
+                && after.is_ascii_digit()
+                && matches!(mid, b',' | b';' | b'.' | b'\''))
+    };
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let start = at + bytes.get(at..)?.iter().position(part)?;
+            let mut end = start;
+            loop {
+                end += bytes[end..].iter().take_while(|b| part(b)).count();
+                match bytes.get(end - 1..end + 2) {
+                    Some(&[before, mid, after]) if joins(before, mid, after) => end += 2,
+                    _ => break,
+                }
+            }
+            at = end;
+            let word = &text[start..end];
+            if word.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                return Some((start, word));
+            }
+        }
+    })
+}
+
+/// The tokens of a field in order. Each run of letters and digits of a Unicode word is a
+/// token with its own position. A Unicode word that holds more than letters and digits, such
+/// as `GH_TOKEN` or `can't`, is also a whole token at the position of its first run.
+pub(crate) fn analyzed(text: &str) -> Vec<Token> {
+    let mut out = Vec::new();
+    each_token(text, |token| {
+        out.push(Token {
+            start: token.start,
+            end: token.end,
+            word: token.word.to_owned(),
+            stemmed: token.stemmed.to_owned(),
+            at: token.at,
+            whole: token.whole,
+        });
+    });
+    out
+}
+
+fn runs(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut start = None;
+    text.char_indices()
+        .map(Some)
+        .chain([None])
+        .filter_map(move |next| match (next, start) {
+            (Some((i, c)), None) if c.is_alphanumeric() => {
+                start = Some(i);
+                None
+            }
+            (Some((_, c)), Some(_)) if c.is_alphanumeric() => None,
+            (Some((i, _)), Some(s)) => {
+                start = None;
+                Some((s, i))
+            }
+            (None, Some(s)) => Some((s, text.len())),
+            _ => None,
+        })
 }
 
 fn title_matches(i: &Issue, terms: &Phrases) -> bool {
     let mut found = vec![false; terms.list.len()];
-    terms.find_in(&analyzed(&i.title), &mut found, &mut Vec::new());
+    terms.find_in(&i.title, &mut found, &mut Vec::new());
     found.contains(&true)
 }
 
-/// One phrase of a query. Its distinct words are its groups, and `words` holds for each
-/// group the index of its word among the distinct words of all phrases of the query.
+/// One word of a query. Its distinct tokens are its groups, and `words` holds for each group
+/// the index of its token among the distinct tokens of all words of the query. The tokens of
+/// a quoted word are a phrase, and those of a word without quotes stand in any order.
 struct Phrase {
     len: usize,
     words: Vec<usize>,
     runs: Vec<Vec<(usize, usize)>>,
     slots: Vec<usize>,
+    any_order: bool,
 }
 
 impl Phrase {
-    fn new(text: &str, distinct: &mut HashMap<String, usize>) -> Phrase {
-        let words = words(text);
+    fn new(word: &Word, distinct: &mut HashMap<String, usize, FixedState>) -> Phrase {
+        let words = words(&word.text);
         let len = words.len();
         let mut group: HashMap<usize, usize> = HashMap::new();
         let mut ids: Vec<usize> = Vec::new();
@@ -699,6 +863,7 @@ impl Phrase {
             words: ids,
             runs,
             slots,
+            any_order: !word.quoted,
         }
     }
 
@@ -740,6 +905,9 @@ impl Phrase {
     /// `KStem` form is that word. A repeated phrase word takes a new position each time, and
     /// the positions less their place in the phrase are at most 10 apart, in any order.
     fn placed(&self, at: &[Vec<usize>]) -> bool {
+        if self.any_order {
+            return !self.words.is_empty() && self.words.iter().all(|&w| !at[w].is_empty());
+        }
         if self
             .words
             .iter()
@@ -769,47 +937,47 @@ impl Phrase {
     }
 }
 
-/// The distinct phrases of a query and the distinct words of those phrases.
+/// The distinct words of a query and the distinct tokens of those words.
 struct Phrases {
-    ids: HashMap<String, usize>,
+    ids: HashMap<Word, usize>,
     list: Vec<Phrase>,
-    words: HashMap<String, usize>,
+    words: HashMap<String, usize, FixedState>,
 }
 
 impl Phrases {
-    fn new<'t>(terms: impl IntoIterator<Item = &'t str>) -> Phrases {
+    fn new<'t>(terms: impl IntoIterator<Item = &'t Word>) -> Phrases {
         let mut phrases = Phrases {
             ids: HashMap::new(),
             list: Vec::new(),
-            words: HashMap::new(),
+            words: HashMap::default(),
         };
         for term in terms {
             if phrases.ids.contains_key(term) {
                 continue;
             }
-            phrases.ids.insert(term.to_owned(), phrases.list.len());
+            phrases.ids.insert(term.clone(), phrases.list.len());
             let phrase = Phrase::new(term, &mut phrases.words);
             phrases.list.push(phrase);
         }
         phrases
     }
 
-    /// Marks in `found` each phrase that `field` holds, from one pass over its words that
-    /// keeps the positions of each distinct query word once. `at` is room for the positions
+    /// Marks in `found` each word that `field` holds, from one pass over its tokens that
+    /// keeps the positions of each distinct query token once. `at` is room for the positions
     /// that the call clears and reuses.
-    fn find_in(&self, field: &[(String, String)], found: &mut [bool], at: &mut Vec<Vec<usize>>) {
+    fn find_in(&self, field: &str, found: &mut [bool], at: &mut Vec<Vec<usize>>) {
         at.resize_with(self.words.len(), Vec::new);
         at.iter_mut().for_each(Vec::clear);
-        for (p, (word, stemmed)) in field.iter().enumerate() {
-            if let Some(&w) = self.words.get(word) {
-                at[w].push(p);
+        each_token(field, |token| {
+            if let Some(&w) = self.words.get(token.word) {
+                at[w].push(token.at);
             }
-            if stemmed != word
-                && let Some(&w) = self.words.get(stemmed)
+            if token.stemmed != token.word
+                && let Some(&w) = self.words.get(token.stemmed)
             {
-                at[w].push(p);
+                at[w].push(token.at);
             }
-        }
+        });
         for (found, phrase) in found.iter_mut().zip(&self.list) {
             *found = *found || phrase.placed(at);
         }
@@ -829,7 +997,7 @@ fn pull_commits(
     histories: &RefCell<Histories>,
     i: &Issue,
     p: &Pull,
-) -> Vec<String> {
+) -> Vec<ObjectId> {
     let (Ok(head), Ok(base)) = (
         p.head.sha.parse::<ObjectId>(),
         hubdouble_api_pulls::diff_base(git, tx, i),
@@ -841,10 +1009,15 @@ fn pull_commits(
         .entry((i.repo_id, base))
         .or_insert_with(|| Ancestry::new(i.repo_id, base))
         .newest_outside(tx, git, head, PULL_COMMITS)
-        .map_or_else(
-            |_| Vec::new(),
-            |commits| commits.iter().map(ObjectId::to_string).collect(),
-        )
+        .unwrap_or_default()
+}
+
+fn has_hex_prefix(id: &ObjectId, prefix: &str) -> bool {
+    let nibbles = id.0.iter().flat_map(|&byte| [byte >> 4, byte & 0xf]);
+    prefix
+        .chars()
+        .zip(nibbles)
+        .all(|(c, nibble)| char::from_digit(u32::from(nibble), 16) == Some(c))
 }
 
 fn sources<'t>(tx: &'t Tx, i: &'t Issue, scope: QueryScope) -> Sources<'t> {
@@ -877,22 +1050,12 @@ enum Field {
     Comments,
 }
 
-fn field_words(field: Field, text: &str) -> Vec<(String, String)> {
+fn field_text(field: Field, text: &str) -> Cow<'_, str> {
     if field == Field::Title {
-        analyzed(text)
+        Cow::Borrowed(text)
     } else {
-        analyzed(&plain_text(text).text)
+        Cow::Owned(plain_text(text).text)
     }
-}
-
-fn analyzed(text: &str) -> Vec<(String, String)> {
-    words(text)
-        .into_iter()
-        .map(|w| {
-            let stemmed = kstem(&w);
-            (w, stemmed)
-        })
-        .collect()
 }
 
 struct Text<'a> {
@@ -903,13 +1066,13 @@ struct Text<'a> {
     phrases: &'a Phrases,
     histories: &'a RefCell<Histories>,
     unread: Option<Sources<'a>>,
-    commits: Option<Vec<String>>,
+    commits: Option<Vec<ObjectId>>,
     found: [Vec<bool>; 3],
     places: Vec<Vec<usize>>,
 }
 
 impl Text<'_> {
-    fn has(&mut self, term: &str) -> bool {
+    fn has(&mut self, term: &Word) -> bool {
         let Some(&id) = self.phrases.ids.get(term) else {
             return false;
         };
@@ -917,11 +1080,11 @@ impl Text<'_> {
         self.found.iter().any(|found| holds(found)) || self.read_until(holds)
     }
 
-    fn in_one_field(&mut self, words: &[String]) -> bool {
+    fn in_one_field(&mut self, words: &[Word]) -> bool {
         let phrases = self.phrases;
         let ids: Vec<usize> = words
             .iter()
-            .filter_map(|w| phrases.ids.get(w.as_str()).copied())
+            .filter_map(|w| phrases.ids.get(w).copied())
             .collect();
         if ids.len() < words.len() {
             return false;
@@ -936,7 +1099,7 @@ impl Text<'_> {
         for (field, text) in unread.by_ref() {
             let found = &mut self.found[field as usize];
             found.resize(phrases.list.len(), false);
-            phrases.find_in(&field_words(field, text), found, &mut self.places);
+            phrases.find_in(&field_text(field, text), found, &mut self.places);
             if holds(found) {
                 return true;
             }
@@ -961,7 +1124,7 @@ impl Text<'_> {
                         .commits
                         .get_or_insert_with(|| pull_commits(git, tx, histories, i, p))
                         .iter()
-                        .any(|commit| commit.starts_with(sha)))
+                        .any(|commit| has_hex_prefix(commit, sha)))
         })
     }
 }
@@ -970,21 +1133,29 @@ impl Text<'_> {
 mod tests {
     use super::*;
 
+    fn quoted(text: &str) -> Word {
+        Word {
+            text: text.to_owned(),
+            quoted: true,
+        }
+    }
+
     fn found(haystack: &str, query: &str) -> bool {
         let mut found = [false];
-        Phrases::new([query]).find_in(&analyzed(haystack), &mut found, &mut Vec::new());
+        Phrases::new([&quoted(query)]).find_in(haystack, &mut found, &mut Vec::new());
         found[0]
     }
 
     #[test]
     fn one_pass_over_each_field_finds_every_phrase_only_inside_one_field() {
         // Given five query phrases, and two fields that hold a and b only apart
-        let phrases = Phrases::new(["spec", "best practices", "a b", "specific", "practice best"]);
-        let fields = [analyzed("The specs of a"), analyzed("b and best practice")];
+        let words = ["spec", "best practices", "a b", "specific", "practice best"].map(quoted);
+        let phrases = Phrases::new(&words);
+        let fields = ["The specs of a", "b and best practice"];
 
         // When the fields are read in turn
         let (mut found, mut places) = (vec![false; 5], Vec::new());
-        for field in &fields {
+        for field in fields {
             phrases.find_in(field, &mut found, &mut places);
         }
 
@@ -992,6 +1163,52 @@ mod tests {
         // best practices finds no practice, specific is not there, and a and b in two fields
         // are no phrase, as live searches of these words show
         assert_eq!(found, [true, false, false, false, true]);
+    }
+
+    #[test]
+    fn the_words_of_an_ascii_text_are_its_unicode_words() {
+        // Given every text of up to five characters from letters, digits and the ASCII
+        // characters that the Unicode word rules join or break on
+        let alphabet = b"aZ1_:.',; \"-\r\n";
+        let mut bytes = Vec::new();
+        for len in 0..=5u32 {
+            for mut n in 0..alphabet.len().pow(len) {
+                bytes.clear();
+                for _ in 0..len {
+                    bytes.push(alphabet[n % alphabet.len()]);
+                    n /= alphabet.len();
+                }
+                let text = std::str::from_utf8(&bytes).unwrap();
+
+                // When its words are read
+                let mut words = Vec::new();
+                each_word(text, |start, word| words.push((start, word)));
+
+                // Then they are the words and offsets that unicode-segmentation gives
+                let expected: Vec<(usize, &str)> = text.unicode_word_indices().collect();
+                assert_eq!(words, expected, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_folded_word_is_its_full_lower_case_with_curly_quotes_made_straight() {
+        // Given words whose lower case Unicode gives by context or as more characters, and
+        // words with curly quotes
+        for (written, expected) in [
+            ("ΟΔΟΣ", "\u{3bf}\u{3b4}\u{3bf}\u{3c2}"),
+            ("ΣΟΦΙΑ", "\u{3c3}\u{3bf}\u{3c6}\u{3b9}\u{3b1}"),
+            ("İstanbul", "i\u{307}stanbul"),
+            ("STRAẞE", "straße"),
+            ("Doesn’t", "doesn't"),
+            ("‘Ok’", "'ok'"),
+        ] {
+            // When the word is folded
+            let folded = folded(written);
+
+            // Then it is the lower case that Unicode gives, a final sigma as ς, with ' for ‘ and ’
+            assert_eq!(folded, expected, "{written}");
+        }
     }
 
     #[test]

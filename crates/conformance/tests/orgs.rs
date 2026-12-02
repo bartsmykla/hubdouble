@@ -629,6 +629,27 @@ async fn repository_checks_return_team_permissions_and_legacy_collaborator_roles
     assert_eq!(repo["permissions"]["push"], true);
     assert_eq!(repo["permissions"]["admin"], false);
     assert_eq!(repo["permissions"]["maintain"], true);
+    for (accept, status) in [
+        ("audio/vnd.github.v3.repository+json", StatusCode::OK),
+        (
+            "application/VND.github.v3.repository+json, application/json",
+            StatusCode::NO_CONTENT,
+        ),
+    ] {
+        // When: the media type comes under another type, or with vnd. in upper case.
+        let response = client
+            .call_headers(
+                Method::GET,
+                TEAM_REPO,
+                http::HeaderMap::from_iter([(
+                    http::header::ACCEPT,
+                    http::HeaderValue::from_static(accept),
+                )]),
+            )
+            .await;
+        // Then: the check reads it as live GitHub read every other GitHub range on 2026-12-01.
+        assert_eq!(response.status, status, "{accept}");
+    }
 
     // Then: go-github v93 github/repos_collaborators.go:111 keeps the default media type.
     let collaborator = body(

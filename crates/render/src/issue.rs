@@ -115,7 +115,7 @@ pub struct IssueDependenciesSummary {
 }
 
 /// GitHub's `issue`; for a pull request it carries `pull_request` and `draft`, and otherwise
-/// the sub-issue and dependency summaries and `pinned_comment`.
+/// the sub-issue and dependency summaries, `pinned_comment` and `status`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Issue {
     pub id: i64,
@@ -151,6 +151,8 @@ pub struct Issue {
     pub issue_field_values: Vec<serde_json::Value>,
     #[serde(rename = "type")]
     pub issue_type: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sub_issues_summary: Option<SubIssuesSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,6 +215,7 @@ impl Issue {
             author_association: "NONE",
             issue_field_values: Vec::new(),
             issue_type: None,
+            status: i.pull.is_none().then_some(serde_json::Value::Null),
             sub_issues_summary: i.pull.is_none().then(SubIssuesSummary::default),
             issue_dependencies_summary: i.pull.is_none().then(IssueDependenciesSummary::default),
             performed_via_github_app: None,
@@ -221,7 +224,7 @@ impl Issue {
     }
 }
 
-/// GitHub's `issue-comment`.
+/// GitHub's `issue-comment`; only a comment on an issue that is not a pull request carries `pin`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct IssueComment {
     pub id: i64,
@@ -234,8 +237,11 @@ pub struct IssueComment {
     pub updated_at: m::Timestamp,
     pub issue_url: String,
     pub author_association: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin: Option<serde_json::Value>,
     pub performed_via_github_app: Option<Integration>,
     pub reactions: ReactionRollup,
+    pub minimized: Option<serde_json::Value>,
 }
 
 impl IssueComment {
@@ -267,7 +273,9 @@ impl IssueComment {
             updated_at: c.updated_at,
             issue_url: url!("{}/repos/{full_name}/issues/{number}", urls.api),
             author_association: "NONE",
+            pin: (!is_pull).then_some(serde_json::Value::Null),
             performed_via_github_app: None,
+            minimized: None,
         }
     }
 }

@@ -1,12 +1,13 @@
 mod fake;
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use fake::{Notes, Probe, World};
 use hubdouble_auth::Actor;
 use hubdouble_git::ReadJobs;
-use hubdouble_gql::{Ctx, ErrorType, GqlError, Obj, Registry, Resolved, Target};
+use hubdouble_gql::{Ctx, ErrorType, GqlError, Memo, Obj, Registry, Resolved, Target};
 use hubdouble_model::{Account, AccountKind, Repo, Timestamp, Visibility, node_id};
 use hubdouble_store::{Accounts, Repos};
 use serde_json::{Value, json};
@@ -540,6 +541,7 @@ fn load_checks_the_target_and_the_actors_grant() {
             clock: &w.clock,
             urls: &w.urls,
             registry: &w.registry,
+            memo: None,
         };
         let kind = |t: Target<'_>| match cx.load(t) {
             Ok(Resolved::Object { type_name, .. }) => Ok(type_name),
@@ -630,4 +632,46 @@ fn query_node_belongs_to_the_engine() {
 fn a_field_outside_the_schema_panics() {
     let mut r = Registry::with_schema(fake::SCHEMA.clone());
     r.field("Repository", "nope", wrong_value);
+}
+
+#[test]
+fn a_query_makes_a_memoized_value_once_per_type_and_id_and_a_mutation_on_each_ask() {
+    // Given a query's view with its memo and a mutation's view without one
+    let w = world();
+    let memo = Memo::default();
+    let read_jobs = ReadJobs::default();
+    let asked = w.store.view(|tx| {
+        let view = |memo| Ctx {
+            tx,
+            git: &w.git,
+            read_jobs: &read_jobs,
+            actor: &Actor::Anonymous,
+            clock: &w.clock,
+            urls: &w.urls,
+            registry: &w.registry,
+            memo,
+        };
+        let calls = Cell::new(0);
+        let make = |value: i64| {
+            calls.set(calls.get() + 1);
+            value
+        };
+        // When each view asks twice for one ID, and the query also for another ID and type
+        let query = view(Some(&memo));
+        let kept = [
+            *query.memoized(1, || make(10)),
+            *query.memoized(1, || make(20)),
+            *query.memoized(2, || make(30)),
+        ];
+        let other_type = *query.memoized(1, || u8::try_from(make(40)).unwrap_or(0));
+        let in_query = calls.get();
+        let mutation = view(None);
+        let fresh = [
+            *mutation.memoized(1, || make(50)),
+            *mutation.memoized(1, || make(60)),
+        ];
+        Ok((kept, other_type, in_query, fresh))
+    });
+    // Then the query keeps the first value of each type and ID, and the mutation makes each
+    assert_eq!(asked, Ok(([10, 10, 30], 40, 3, [50, 60])));
 }

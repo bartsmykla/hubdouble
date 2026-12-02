@@ -7,7 +7,8 @@ use hubdouble_admin::SeedCtx;
 use hubdouble_auth::repo_role;
 use hubdouble_git::{Git, ObjectId, RefChange};
 use hubdouble_model::{
-    Access, ApiError, Issue, IssueState, Repo, RepoRole, RepositorySelection, Visibility,
+    Access, ApiError, CLOSING_KEYWORDS, Issue, IssueState, Repo, RepoRole, RepositorySelection,
+    Visibility,
 };
 use hubdouble_store::{Accounts, Deleted, Entity, Installations, Issues, Repos, Rows, Tx, TxMut};
 use serde::Deserialize;
@@ -17,12 +18,8 @@ use crate::events::{self, What};
 use crate::issues::apply_state;
 use crate::shared::emit_issue;
 
-pub use targets::closing_links;
-pub(crate) use targets::pull_closing_issues;
-
-const CLOSING_KEYWORDS: [&str; 9] = [
-    "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
-];
+pub(crate) use targets::{ClosedIssues, keyword_candidates, pull_closing_issues};
+pub use targets::{closing_issues, closing_pull_candidates};
 
 pub(crate) fn closing_references<'t>(
     text: &'t str,
@@ -131,6 +128,9 @@ impl Entity for IssueLink {
     fn keys(&self) -> Vec<String> {
         vec![format!("{}:{}", self.issue_id, self.pull_issue_id)]
     }
+    fn references(&self) -> Vec<i64> {
+        vec![self.pull_issue_id]
+    }
 }
 
 pub(crate) type IssueLinks = Rows<IssueLink>;
@@ -149,12 +149,17 @@ pub(crate) type MergeCloses = Rows<MergeClose>;
 
 pub(crate) struct CommitClose {
     id: i64,
+    repo_id: i64,
     key: String,
 }
 
 impl Entity for CommitClose {
     fn id(&self) -> i64 {
         self.id
+    }
+
+    fn repo_id(&self) -> Option<i64> {
+        Some(self.repo_id)
     }
 
     fn keys(&self) -> Vec<String> {
@@ -179,13 +184,17 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
         .collect();
     tx.table_mut::<events::IssueEvents>()
         .remove_in_repo(repo.id);
-    tx.table_mut::<IssueLinks>()
-        .remove_where(|l| l.repo_id == repo.id || issues.contains(&l.pull_issue_id));
+    let links = tx.table::<IssueLinks>();
+    let naming: Vec<i64> = issues
+        .iter()
+        .flat_map(|&pull| links.referring(pull).map(|l| l.id))
+        .collect();
+    let mut links = tx.table_mut::<IssueLinks>();
+    links.remove_in_repo(repo.id);
+    links.remove_all(naming);
     tx.table_mut::<MergeCloses>()
         .remove_all(issues.iter().copied());
-    let prefix = format!("{}/", repo.id);
-    tx.table_mut::<CommitCloses>()
-        .remove_where(|c| c.key.starts_with(&prefix));
+    tx.table_mut::<CommitCloses>().remove_in_repo(repo.id);
     Ok(())
 }
 
@@ -295,8 +304,11 @@ fn close_from(
     issues.sort_unstable_by_key(|i| i.id);
     issues.dedup_by_key(|i| i.id);
     let id = tx.next_id();
-    tx.table_mut::<CommitCloses>()
-        .insert(CommitClose { id, key })?;
+    tx.table_mut::<CommitCloses>().insert(CommitClose {
+        id,
+        repo_id: source,
+        key,
+    })?;
     for issue in &issues {
         close(tx, git, issue, sender, Some((source, sha)))?;
     }
@@ -476,9 +488,203 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{closing_references, references};
+    use hubdouble_model::{
+        Issue, IssueState, Pull, PullRef, Repo, SquashMergeCommitMessage, SquashMergeCommitTitle,
+        Timestamp, Visibility,
+    };
+    use hubdouble_store::{
+        Deleted, Entity, Issues, Repos, StoreBuilder, local_reference, named_reference,
+    };
+
+    use super::{
+        CommitClose, CommitCloses, IssueLink, IssueLinks, MergeCloses, closing_references, forget,
+        references,
+    };
+    use crate::events::IssueEvents;
 
     const WEB: &str = "https://github.com";
+
+    fn repo(id: i64) -> Repo {
+        Repo {
+            id,
+            node_id: format!("R_{id}"),
+            owner_id: 1,
+            name: format!("repo-{id}"),
+            description: None,
+            homepage: None,
+            language: None,
+            topics: Vec::new(),
+            visibility: Visibility::Public,
+            fork_of: None,
+            default_branch: "main".to_owned(),
+            archived: false,
+            disabled: false,
+            is_template: false,
+            has_issues: true,
+            has_projects: false,
+            has_wiki: false,
+            has_discussions: false,
+            allow_merge_commit: true,
+            allow_squash_merge: true,
+            allow_rebase_merge: true,
+            squash_merge_commit_title: SquashMergeCommitTitle::CommitOrPrTitle,
+            squash_merge_commit_message: SquashMergeCommitMessage::CommitMessages,
+            allow_auto_merge: false,
+            delete_branch_on_merge: false,
+            collaborators: Vec::new(),
+            created_at: Timestamp::SEED,
+            updated_at: Timestamp::SEED,
+            pushed_at: None,
+        }
+    }
+
+    #[test]
+    fn deleting_a_repository_forgets_the_links_and_closing_commits_that_name_it() {
+        // Given repositories 10 and 20, each with an issue and a pull request, a link of each
+        // repository that names a pull request of the other, a link within repository 20, and
+        // a closing commit of each
+        let mut builder = StoreBuilder::new();
+        builder.register_table::<IssueEvents>();
+        builder.register_table::<IssueLinks>();
+        builder.register_table::<MergeCloses>();
+        builder.register_table::<CommitCloses>().on_delete(forget);
+        let store = builder.build();
+        store
+            .update(|tx| {
+                for id in [10, 20] {
+                    tx.table_mut::<Repos>().insert(repo(id))?;
+                    for number in [1, 2] {
+                        let mut issue = pull_with("");
+                        issue.id = id + number;
+                        issue.node_id = format!("I_{}", issue.id);
+                        issue.repo_id = id;
+                        issue.number = number;
+                        match issue.pull.as_mut() {
+                            Some(pull) if number == 2 => {
+                                pull.id = id + 4;
+                                pull.node_id = format!("PR_{}", pull.id);
+                            }
+                            _ => issue.pull = None,
+                        }
+                        tx.table_mut::<Issues>().insert(issue)?;
+                    }
+                    tx.table_mut::<CommitCloses>().insert(CommitClose {
+                        id: id + 3,
+                        repo_id: id,
+                        key: format!("{id}/abc"),
+                    })?;
+                }
+                for (id, repo_id, issue_id, pull_issue_id) in
+                    [(30, 10, 11, 22), (31, 20, 21, 12), (32, 20, 21, 22)]
+                {
+                    tx.table_mut::<IssueLinks>().insert(IssueLink {
+                        id,
+                        repo_id,
+                        issue_id,
+                        pull_issue_id,
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // When repository 10 is deleted
+        store
+            .update(|tx| {
+                let gone = tx.table::<Repos>().get(10).cloned().unwrap();
+                tx.delete(&Deleted::Repo(gone))
+            })
+            .unwrap();
+
+        // Then only the link within repository 20 and its closing commit stay
+        store
+            .view(|tx| {
+                let links: Vec<i64> = tx.table::<IssueLinks>().iter().map(|l| l.id).collect();
+                assert_eq!(links, [32]);
+                let commits: Vec<i64> = tx.table::<CommitCloses>().iter().map(|c| c.id).collect();
+                assert_eq!(commits, [23]);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn pull_with(body: &str) -> Issue {
+        let side = PullRef {
+            repo_id: Some(1),
+            ref_name: "main".into(),
+            sha: String::new(),
+        };
+        Issue {
+            id: 2,
+            node_id: String::new(),
+            repo_id: 1,
+            number: 2,
+            title: String::new(),
+            body: Some(body.into()),
+            user_id: 3,
+            state: IssueState::Open,
+            state_reason: None,
+            locked: false,
+            active_lock_reason: None,
+            label_ids: Vec::new(),
+            assignee_ids: Vec::new(),
+            closed_by: None,
+            created_at: Timestamp::SEED,
+            updated_at: Timestamp::SEED,
+            closed_at: None,
+            last_edited_at: None,
+            pull: Some(Pull {
+                id: 4,
+                node_id: String::new(),
+                head: side.clone(),
+                base: side,
+                draft: false,
+                merged_at: None,
+                merge_commit_sha: None,
+                merged_by: None,
+                mergeable: None,
+                rebaseable: None,
+                maintainer_can_modify: false,
+                requested_reviewers: Vec::new(),
+                requested_teams: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_store_finds_a_pull_request_by_each_issue_that_its_body_closes() {
+        for text in [
+            "See #2. (Fixes #12), resolves: Acme/other#13!\nClosed #bad; close #15.\n\
+             Fixes GH-25284 fixes: https://github.com/H3rmt/hyprshell/issues/533 closes see#16",
+            "FIXES\u{2003}#0042 Resolved https://github.com/a/b/pull/7#issuecomment-1",
+            "closes <https://github.com/a/b/issues/18> fix a/b#19,a/b#20 (resolve: gh-21)",
+            "fixes gh-org/repo#3 fixes (((#4",
+        ] {
+            // Given a pull request of repository 1 with closing references in its body
+            let pull = pull_with(text);
+            let closed: Vec<(&str, i64)> = closing_references(text, WEB).collect();
+            assert!(!closed.is_empty(), "{text}");
+
+            // When the store indexes the pull request
+            let indexed = pull.references();
+
+            // Then it finds the pull request by the repository and number of each closed issue,
+            // and not by the same number in another repository
+            for (qualifier, number) in closed {
+                let key = match qualifier.split_once('/') {
+                    Some((owner, name)) => {
+                        named_reference(&owner.to_uppercase(), &name.to_lowercase(), number)
+                    }
+                    None => local_reference(pull.repo_id, number),
+                };
+                assert!(indexed.contains(&key), "{qualifier}#{number} of {text}");
+                assert!(
+                    !indexed.contains(&local_reference(pull.repo_id + 1, number)),
+                    "{number} of {text}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn closing_references_return_only_the_named_targets() {
