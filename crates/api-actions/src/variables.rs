@@ -122,8 +122,8 @@ fn owner(ctx: &Ctx<'_>, place: Place, write: bool) -> Result<Owner, ApiError> {
     let repo = ctx.repo()?;
     if let Place::Environment = place {
         let owner = find_environment(ctx.tx(), repo.id, ctx.param("environment_name")?)?;
-        collaborator(ctx, repo, permission, write)?;
         admin(ctx, repo, permission, write)?;
+        collaborator(ctx, repo, permission, write)?;
         return Ok(owner);
     }
     collaborator(ctx, repo, permission, write)?;
@@ -312,7 +312,7 @@ fn org_access(
 
 fn create(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
     let owner = owner(ctx, place, true)?;
-    let body: Body = object_body(ctx)?;
+    let mut body: Body = object_body(ctx)?;
     let name = body
         .name
         .as_deref()
@@ -320,7 +320,7 @@ fn create(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
     let name = checked_name(name)?;
     let value = body
         .value
-        .clone()
+        .take()
         .ok_or_else(|| field_error("value", "missing_field", None))?;
     let value = checked_value(value)?;
     let (visibility, selected) = match place {
@@ -373,7 +373,7 @@ fn create(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
 fn update(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
     let owner = owner(ctx, place, true)?;
     let entry = found(ctx, &owner)?;
-    let body: Body = object_body(ctx)?;
+    let mut body: Body = object_body(ctx)?;
     let mut changed = (*entry).clone();
     if let Some(name) = body.name.as_deref() {
         let name = checked_name(name)?;
@@ -388,7 +388,7 @@ fn update(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
         }
         changed.value.name = name;
     }
-    if let Some(value) = body.value.clone() {
+    if let Some(value) = body.value.take() {
         changed.value.value = Some(checked_value(value)?);
     }
     if let Place::Org = place {

@@ -526,7 +526,7 @@ Use `POST /_hubdouble/actions/oidc/token` with the admin token to mint a token f
 | Field | Type | Required | Default |
 | --- | --- | --- | --- |
 | `repository` | `owner/repo` string | Exactly one of `repository` and `organization` | None |
-| `environment` | Environment name of `repository`, matched without case | No; needs `repository` | None |
+| `environment` | Environment name of `repository`, its ASCII letters matched in any case | No; needs `repository` | None |
 | `organization` | Organization login string | Exactly one of `repository` and `organization` | None |
 | `name` | String | Yes | None |
 | `value` | String for a variable, `null` for a secret | For a variable | None |
