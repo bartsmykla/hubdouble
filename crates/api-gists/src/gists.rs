@@ -3,7 +3,7 @@ use std::sync::Arc;
 use http::StatusCode;
 use http::header::{LINK, LOCATION};
 use hubdouble_model::{ApiError, FieldError, Timestamp};
-use hubdouble_rest::{Ctx, GithubMedia, PageLimit, Reply, Vnd, accept_header};
+use hubdouble_rest::{Ctx, GithubMedia, Page, PageLimit, Reply, Vnd, accept_header};
 use hubdouble_store::{Accounts, TxMut};
 use serde_json::{Map, Value};
 
@@ -42,18 +42,28 @@ pub(crate) fn new_files<'v>(
     entries: impl IntoIterator<Item = (&'v str, Option<&'v str>)>,
 ) -> Result<Files, ApiError> {
     let mut files = Files::new();
-    let mut unnamed = 0;
+    let mut unnamed = Vec::new();
     for (name, content) in entries {
         let Some(content) = content.filter(|c| !blank(c)) else {
             continue;
         };
-        let name = if name.is_empty() {
-            unnamed += 1;
-            format!("gistfile{unnamed}.txt")
+        let file = Arc::new(File::new(content));
+        if name.is_empty() {
+            unnamed.push(file);
         } else {
-            name.to_owned()
+            files.insert(name.to_owned(), file);
+        }
+    }
+    let mut n = 0;
+    for file in unnamed {
+        let name = loop {
+            n += 1;
+            let name = format!("gistfile{n}.txt");
+            if !files.contains_key(&name) {
+                break name;
+            }
         };
-        files.insert(name, Arc::new(File::new(content)));
+        files.insert(name, file);
     }
     if files.is_empty() {
         Err(missing_files())
@@ -96,7 +106,7 @@ pub(crate) fn insert(
 
 fn public_flag(value: Option<&Value>) -> Result<bool, ApiError> {
     match value {
-        None | Some(Value::Null) => Ok(false),
+        None => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
         Some(Value::String(s)) if s == "true" || s == "false" => Ok(s == "true"),
         Some(other) => Err(ApiError::unprocessable(format!(
@@ -107,7 +117,7 @@ fn public_flag(value: Option<&Value>) -> Result<bool, ApiError> {
 
 fn description(value: Option<&Value>) -> Result<Option<String>, ApiError> {
     match value {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
         Some(other) => Err(invalid("description", other)),
     }
@@ -327,24 +337,31 @@ fn listing<'t>(
                 .min(shown.len());
             let end = start.saturating_add(page.per_page).min(shown.len());
             let rendered: Vec<_> = shown[start..end].iter().map(render).collect();
-            let reply = Reply::json(&rendered)?;
-            let last = shown.len().div_ceil(page.per_page).max(1);
-            let mut rels = Vec::with_capacity(3);
-            if page.page > 1 {
-                rels.push(((page.page - 1).min(last), "prev"));
-            }
-            if page.page < last {
-                rels.push((page.page + 1, "next"));
-            }
-            if page.page > 1 {
-                rels.push((1, "first"));
-            }
-            if rels.is_empty() {
-                Ok(reply)
-            } else {
-                reply.header(LINK, &ctx.links(&rels))
-            }
+            full_page_links(ctx, Reply::json(&rendered)?, page, rendered.len())
         }
+    }
+}
+
+fn full_page_links(
+    ctx: &Ctx<'_>,
+    reply: Reply,
+    page: Page,
+    shown: usize,
+) -> Result<Reply, ApiError> {
+    let mut rels = Vec::with_capacity(3);
+    if page.page > 1 {
+        rels.push((page.page - 1, "prev"));
+    }
+    if shown == page.per_page {
+        rels.push((page.page + 1, "next"));
+    }
+    if page.page > 1 {
+        rels.push((1, "first"));
+    }
+    if rels.is_empty() {
+        Ok(reply)
+    } else {
+        reply.header(LINK, &ctx.links(&rels))
     }
 }
 
@@ -396,10 +413,12 @@ pub(crate) fn list_starred(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = crate::access::signed_in(ctx)?.id;
     let tx = ctx.tx();
     let gists_table = tx.table::<Gists>();
+    let secret = reads_secret_of(ctx, user);
     let gists: Vec<&Arc<Gist>> = tx
         .table::<GistStars>()
         .children(user)
         .filter_map(|s| gists_table.get(s.gist_id))
+        .filter(|g| secret || g.public)
         .collect();
     listing(ctx, gists, &Order::Created, &Paging::All)
 }
@@ -413,9 +432,17 @@ pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         urls: ctx.urls(),
         base64: false,
     };
-    Ok(ctx
-        .page(&revisions, |r| view.commit(gist, r))?
-        .modified(gist.updated_at))
+    let page = ctx.page_params()?;
+    let start = (page.page - 1)
+        .saturating_mul(page.per_page)
+        .min(revisions.len());
+    let end = start.saturating_add(page.per_page).min(revisions.len());
+    let rendered: Vec<_> = revisions[start..end]
+        .iter()
+        .map(|r| view.commit(gist, r))
+        .collect();
+    let reply = Reply::json(&rendered)?.modified(gist.updated_at);
+    full_page_links(ctx, reply, page, rendered.len())
 }
 
 pub(crate) fn get_revision(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

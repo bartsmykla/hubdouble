@@ -218,3 +218,15 @@ fn a_file_field_of_another_type_is_refused_and_deletes_nothing() {
     // Then each answers 422
     assert_eq!(refusals, [Some(422); 4]);
 }
+
+#[test]
+fn a_file_without_a_name_takes_a_free_gistfile_name() {
+    // Given a create with an unnamed file beside a file named gistfile1.txt
+    let files = files(&[("", "unnamed"), ("gistfile1.txt", "named")]);
+
+    // Then both are kept, and the unnamed one takes the next free name
+    let content = |name: &str| files.get(name).map(|f| f.content.to_string());
+    assert_eq!(files.len(), 2);
+    assert_eq!(content("gistfile1.txt").as_deref(), Some("named"));
+    assert_eq!(content("gistfile2.txt").as_deref(), Some("unnamed"));
+}

@@ -404,6 +404,7 @@ async fn invalid_input_answers_422() {
     // And a description or content of another type answers 422 and changes nothing
     for change in [
         json!({"description": 42}),
+        json!({"description": null}),
         json!({"files": {"a.txt": {"content": null}}}),
     ] {
         let refused = alice
@@ -450,6 +451,17 @@ async fn a_gist_answers_its_30_newest_revisions_and_lists_every_one() {
     let commits = commits.as_array().cloned().unwrap_or_default();
     assert_eq!(commits.len(), 32);
     assert_eq!(history[..], commits[..30]);
+
+    // And a full page links the next one and no last, as live
+    // gists/6cad326836d38bd3a7ae/commits?per_page=1 links page 2 after its only commit
+    let full = alice
+        .get(&format!("gists/{gist}/commits?per_page=16&page=2"))
+        .await;
+    let link = full.header("link").to_owned();
+    assert_eq!(body(&full, 200, "page").as_array().map(Vec::len), Some(16));
+    assert!(link.contains("page=3>; rel=\"next\""), "{link}");
+    assert!(link.contains("page=1>; rel=\"prev\""), "{link}");
+    assert!(!link.contains("rel=\"last\""), "{link}");
 
     // And a missing gist's commit list links the docs of that operation
     let missing = alice
@@ -503,22 +515,30 @@ async fn a_read_takes_any_case_base64_and_if_modified_since() {
 
 #[tokio::test]
 async fn a_token_without_the_gist_scope_lists_no_secret_gist_and_a_missing_gist_has_no_star() {
-    // Given alice with a secret gist, and her fixture token without the gist scope
+    // Given alice with a secret gist that she starred, and her fixture token without the gist
+    // scope
     let server = start().await;
     let alice = with(&server, ALICE_GIST);
     let secret = id(&create(&alice, false, json!({"b.txt": {"content": "b"}})).await);
+    let starred = alice
+        .call(Method::PUT, &format!("gists/{secret}/star"))
+        .await;
+    assert_eq!(starred.status.as_u16(), 204);
     let scopeless = with(&server, fixture::ALICE_TOKEN);
 
-    // When that token lists her gists, and checks the star of a gist that does not exist
+    // When that token lists her gists and her stars, and checks the star of a gist that does not
+    // exist
     let own = body(&scopeless.get("gists").await, 200, "own");
     let hers = body(&scopeless.get("users/alice/gists").await, 200, "hers");
+    let stars = body(&scopeless.get("gists/starred").await, 200, "starred");
     let missing = scopeless
         .call(Method::GET, "gists/00000000000000000000000000000000/star")
         .await;
 
-    // Then neither list holds the secret gist, the gist reads by its ID, and the check is 404
+    // Then no list holds the secret gist, the gist reads by its ID, and the check is 404
     assert_eq!(own, json!([]));
     assert_eq!(hers, json!([]));
+    assert_eq!(stars, json!([]));
     let read = scopeless.get(&format!("gists/{secret}")).await;
     assert_eq!(body(&read, 200, "get")["id"], secret.as_str());
     assert_eq!(missing.status.as_u16(), 404);
