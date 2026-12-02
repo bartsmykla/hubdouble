@@ -1,18 +1,31 @@
 use std::collections::BTreeSet;
 
-use hubdouble_model::{Account, RepoRole, Team as ModelTeam, Timestamp};
-use hubdouble_render::{OrganizationSimple, RepoPermissions, Repository, SimpleUser, Team, Urls};
+use hubdouble_model::{Account, Repo, RepoRole, Team as ModelTeam, Timestamp};
+use hubdouble_render::{
+    OrganizationSimple, RepoPermissions, Repository, SimpleUser, Team, TeamSimple, Urls,
+};
 use hubdouble_rest::Ctx;
-use hubdouble_store::{Repos, Teams};
+use hubdouble_store::{Repos, Teams, Tx};
 use serde::Serialize;
 
 use crate::hierarchy::{TeamViewer, ancestors, descendants};
+use crate::team_state::{TeamPermissions, legacy_permission};
+
+pub fn team_simple(tx: &Tx, urls: &Urls, t: &ModelTeam, org: &Account) -> TeamSimple {
+    let mut rendered = TeamSimple::new(urls, t, org);
+    rendered.permission = legacy_permission(tx.table::<TeamPermissions>().of(t.id));
+    rendered
+}
 
 pub fn team(ctx: &Ctx<'_>, org: &Account, t: &ModelTeam, viewer: TeamViewer) -> Team {
-    let parent = ancestors(ctx.tx().table::<Teams>(), t)
+    let tx = ctx.tx();
+    let parent = ancestors(tx.table::<Teams>(), t)
         .next()
         .filter(|parent| viewer.can_see(parent));
-    Team::new(ctx.urls(), t, org, parent.map(AsRef::as_ref))
+    Team {
+        team: team_simple(tx, ctx.urls(), t, org),
+        parent: parent.map(|parent| team_simple(tx, ctx.urls(), parent, org)),
+    }
 }
 
 #[derive(Serialize)]
@@ -97,6 +110,31 @@ pub struct TeamRepository {
     #[serde(flatten)]
     pub rendered: Repository,
     pub role_name: &'static str,
+}
+
+/// A repository with the permissions that a team gives on it.
+pub fn team_repository(
+    urls: &Urls,
+    repo: &Repo,
+    owner: &Account,
+    role: RepoRole,
+) -> TeamRepository {
+    let mut rendered = Repository::new(urls, repo, owner);
+    rendered.permissions = Some(RepoPermissions::of(role));
+    TeamRepository {
+        rendered,
+        role_name: role.as_str(),
+    }
+}
+
+/// GitHub's `team-member`: a member of a team, with the role and whether the membership comes
+/// only through a child team.
+#[derive(Serialize)]
+pub struct TeamMemberView {
+    #[serde(flatten)]
+    pub user: SimpleUser,
+    pub role: &'static str,
+    pub inherited: bool,
 }
 
 #[derive(Serialize)]

@@ -1,0 +1,579 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use http::{HeaderName, StatusCode};
+use hubdouble_auth::{self as auth, Actor};
+use hubdouble_model::{
+    Account, ApiError, FieldError, Repo, RepoRole, Team, TeamPrivacy, TeamRole, node_id,
+};
+use hubdouble_rest::{Ctx, Registry, Reply};
+use hubdouble_store::{Accounts, Repos, Teams, Tx};
+use serde_json::{Map, Value};
+
+use crate::hierarchy::{TeamViewer, ancestors};
+use crate::rest::{organization, signed_in, team};
+use crate::team_state::{self, TeamPermissions};
+use crate::{
+    MEMBER_WRITE, OWN_MEMBERSHIPS, TEAM_MEMBERSHIP, TEAM_REPOSITORY_WRITE, TEAMS, admin_teams,
+    events, members, view,
+};
+
+pub fn register(rest: &mut Registry) {
+    rest.handle_by_role("teams/create", MEMBER_WRITE, create);
+    rest.handle_by_role("teams/update-in-org", MEMBER_WRITE, update);
+    rest.handle_by_role("teams/delete-in-org", MEMBER_WRITE, delete);
+    rest.handle("teams/list-child-in-org", TEAMS, list_children);
+    rest.handle("teams/list-repos-in-org", TEAM_MEMBERSHIP, list_repos);
+    rest.handle(
+        "teams/add-or-update-repo-permissions-in-org",
+        TEAM_REPOSITORY_WRITE,
+        add_repo,
+    );
+    rest.handle(
+        "teams/remove-repo-in-org",
+        TEAM_REPOSITORY_WRITE,
+        remove_repo,
+    );
+    rest.handle(
+        "teams/list-for-authenticated-user",
+        OWN_MEMBERSHIPS,
+        list_own,
+    );
+}
+
+/// The organization and the team that `{org}` and `{team_slug}` name, `404` when the caller
+/// cannot see the team.
+pub fn named(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<Team>), ApiError> {
+    signed_in(ctx)?;
+    let org = organization(ctx.tx(), ctx.param("org")?)?.clone();
+    let id = team(ctx, &org)?.id;
+    let found = ctx
+        .tx()
+        .table::<Teams>()
+        .get(id)
+        .cloned()
+        .ok_or_else(ApiError::not_found)?;
+    Ok((org, found))
+}
+
+/// Whether the caller may change the team: an owner of its organization, an installation on
+/// it, or a maintainer of the team.
+pub fn manages(ctx: &Ctx<'_>, org: &Account, t: &Team) -> bool {
+    match TeamViewer::new(ctx.tx(), ctx.actor(), org.id) {
+        TeamViewer::Admin => true,
+        TeamViewer::Member(user) => t
+            .members
+            .iter()
+            .any(|m| m.user_id == user && m.role == TeamRole::Maintainer),
+        TeamViewer::Outside => false,
+    }
+}
+
+pub fn owns(ctx: &Ctx<'_>, org: &Account) -> bool {
+    matches!(
+        TeamViewer::new(ctx.tx(), ctx.actor(), org.id),
+        TeamViewer::Admin
+    )
+}
+
+pub fn not_manager() -> ApiError {
+    ApiError::forbidden("You must be an organization owner or team maintainer to do this.")
+}
+
+pub fn invalid(resource: &str, field: &str, code: &str) -> ApiError {
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: resource.to_owned(),
+        field: field.to_owned(),
+        code: code.to_owned(),
+        message: None,
+        value: None,
+    })
+}
+
+fn team_invalid(field: &str) -> ApiError {
+    invalid("Team", field, "invalid")
+}
+
+/// A member of a `PATCH` body: absent, `null`, or a value.
+enum Patch<T> {
+    Keep,
+    Clear,
+    Set(T),
+}
+
+impl<T> Patch<T> {
+    fn value(self) -> Option<T> {
+        match self {
+            Patch::Set(value) => Some(value),
+            Patch::Keep | Patch::Clear => None,
+        }
+    }
+}
+
+fn text(body: &Map<String, Value>, name: &str) -> Result<Patch<String>, ApiError> {
+    match body.get(name) {
+        None => Ok(Patch::Keep),
+        Some(Value::Null) => Ok(Patch::Clear),
+        Some(Value::String(s)) => Ok(Patch::Set(s.clone())),
+        Some(_) => Err(team_invalid(name)),
+    }
+}
+
+fn choice<T: Copy>(
+    body: &Map<String, Value>,
+    name: &str,
+    choices: &[(&str, T)],
+) -> Result<Option<T>, ApiError> {
+    match body.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => choices
+            .iter()
+            .find(|(text, _)| text == s)
+            .map(|(_, value)| Some(*value))
+            .ok_or_else(|| team_invalid(name)),
+        Some(_) => Err(team_invalid(name)),
+    }
+}
+
+const PRIVACY: [(&str, TeamPrivacy); 2] = [
+    ("secret", TeamPrivacy::Secret),
+    ("closed", TeamPrivacy::Closed),
+];
+
+const NOTIFICATIONS: [(&str, bool); 2] = [
+    ("notifications_enabled", true),
+    ("notifications_disabled", false),
+];
+
+const CREATE_PERMISSIONS: [(&str, RepoRole); 2] =
+    [("pull", RepoRole::Read), ("push", RepoRole::Write)];
+
+const UPDATE_PERMISSIONS: [(&str, RepoRole); 3] = [
+    ("pull", RepoRole::Read),
+    ("push", RepoRole::Write),
+    ("admin", RepoRole::Admin),
+];
+
+const REPO_PERMISSIONS: [(&str, RepoRole); 5] = [
+    ("pull", RepoRole::Read),
+    ("triage", RepoRole::Triage),
+    ("push", RepoRole::Write),
+    ("maintain", RepoRole::Maintain),
+    ("admin", RepoRole::Admin),
+];
+
+fn name(body: &Map<String, Value>) -> Result<Option<(String, String)>, ApiError> {
+    match text(body, "name")? {
+        Patch::Keep => Ok(None),
+        Patch::Set(name) => {
+            let slug = admin_teams::slugify(&name);
+            if slug.is_empty() {
+                return Err(team_invalid("name"));
+            }
+            Ok(Some((name, slug)))
+        }
+        Patch::Clear => Err(team_invalid("name")),
+    }
+}
+
+fn unique(tx: &Tx, org_id: i64, team_id: i64, name: &str, slug: &str) -> Result<(), ApiError> {
+    let taken = tx.table::<Teams>().children(org_id).any(|t| {
+        t.id != team_id && (t.slug == slug || t.name.to_lowercase() == name.to_lowercase())
+    });
+    if taken {
+        return Err(invalid("Team", "name", "already_exists"));
+    }
+    Ok(())
+}
+
+/// The parent that `parent_team_id`, or else `parent_team_slug`, names.
+fn parent(
+    ctx: &Ctx<'_>,
+    org: &Account,
+    body: &Map<String, Value>,
+) -> Result<Patch<Arc<Team>>, ApiError> {
+    let tx = ctx.tx();
+    let teams = tx.table::<Teams>();
+    let viewer = TeamViewer::new(tx, ctx.actor(), org.id);
+    let visible = |t: Option<&Arc<Team>>| {
+        t.filter(|t| t.org_id == org.id && viewer.can_see(t))
+            .cloned()
+    };
+    let (field, found) = match (body.get("parent_team_id"), body.get("parent_team_slug")) {
+        (Some(Value::Number(id)), _) => (
+            "parent_team_id",
+            visible(id.as_i64().and_then(|id| teams.get(id))),
+        ),
+        (Some(Value::Null), _) | (None, Some(Value::Null)) => return Ok(Patch::Clear),
+        (Some(_), _) => return Err(team_invalid("parent_team_id")),
+        (None, Some(Value::String(slug))) => {
+            ("parent_team_slug", visible(teams.by_slug(org.id, slug)))
+        }
+        (None, Some(_)) => return Err(team_invalid("parent_team_slug")),
+        (None, None) => return Ok(Patch::Keep),
+    };
+    let found = found.ok_or_else(|| team_invalid(field))?;
+    if found.privacy == TeamPrivacy::Secret {
+        return Err(team_invalid(field));
+    }
+    Ok(Patch::Set(found))
+}
+
+fn names(body: &Map<String, Value>, field: &str) -> Result<Vec<String>, ApiError> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| team_invalid(field))
+            })
+            .collect(),
+        Some(_) => Err(team_invalid(field)),
+    }
+}
+
+fn maintainers(tx: &Tx, org: &Account, logins: &[String]) -> Result<Vec<Arc<Account>>, ApiError> {
+    logins
+        .iter()
+        .map(|login| {
+            crate::rest::user(tx, login)
+                .ok()
+                .filter(|user| crate::hierarchy::org_role(tx, org.id, user.id).is_some())
+                .cloned()
+                .ok_or_else(|| team_invalid("maintainers"))
+        })
+        .collect()
+}
+
+fn repositories(ctx: &Ctx<'_>, names: &[String]) -> Result<Vec<Arc<Repo>>, ApiError> {
+    let tx = ctx.tx();
+    names
+        .iter()
+        .map(|full_name| {
+            full_name
+                .split_once('/')
+                .and_then(|(owner, name)| {
+                    let owner = tx.table::<Accounts>().by_login(owner)?;
+                    tx.table::<Repos>().by_name(owner.id, name)
+                })
+                .filter(|repo| auth::can_see(tx, ctx.actor(), repo))
+                .cloned()
+                .ok_or_else(|| team_invalid("repo_names"))
+        })
+        .collect()
+}
+
+fn source(ctx: &Ctx<'_>, org: &Arc<Account>) -> i64 {
+    members::sender(ctx, org)
+}
+
+fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    signed_in(ctx)?;
+    let org = organization(ctx.tx(), ctx.param("org")?)?.clone();
+    if matches!(
+        TeamViewer::new(ctx.tx(), ctx.actor(), org.id),
+        TeamViewer::Outside
+    ) {
+        return Err(ApiError::forbidden(format!(
+            "You must be a member of {} to create a team.",
+            org.login
+        )));
+    }
+    let body: Map<String, Value> = ctx.body()?;
+    let (name, slug) = name(&body)?.ok_or_else(|| invalid("Team", "name", "missing_field"))?;
+    let description = text(&body, "description")?.value();
+    let notifications = choice(&body, "notification_setting", &NOTIFICATIONS)?.unwrap_or(true);
+    let permission = choice(&body, "permission", &CREATE_PERMISSIONS)?.unwrap_or(RepoRole::Read);
+    let parent = parent(ctx, &org, &body)?.value();
+    let privacy = choice(&body, "privacy", &PRIVACY)?.unwrap_or(if parent.is_some() {
+        TeamPrivacy::Closed
+    } else {
+        TeamPrivacy::Secret
+    });
+    if privacy == TeamPrivacy::Secret && parent.is_some() {
+        return Err(team_invalid("privacy"));
+    }
+    let maintainers = maintainers(ctx.tx(), &org, &names(&body, "maintainers")?)?;
+    let repos = repositories(ctx, &names(&body, "repo_names")?)?;
+    unique(ctx.tx(), org.id, 0, &name, &slug)?;
+    let creator = match ctx.actor() {
+        Actor::User { user, .. } => Some(user.clone()),
+        _ => None,
+    };
+    let sender = source(ctx, &org);
+    let now = ctx.now();
+    let tx = ctx.tx_mut()?;
+    let source = events::Source { org: &org, sender };
+    let id = tx.next_id();
+    let created = tx.table_mut::<Teams>().insert(Team {
+        id,
+        node_id: node_id::entity(node_id::TEAM, id),
+        org_id: org.id,
+        name,
+        slug,
+        description,
+        privacy,
+        notifications_enabled: notifications,
+        parent_id: parent.map(|p| p.id),
+        members: Vec::new(),
+        repos: Vec::new(),
+        created_at: now,
+        updated_at: now,
+    })?;
+    team_state::set_permission(tx, id, permission);
+    events::team(tx, &source, "created", &created, None, None);
+    for user in creator.iter().chain(&maintainers) {
+        let current = admin_teams::current(tx, id)?;
+        admin_teams::change_member(tx, &source, &current, user, now, Some(TeamRole::Maintainer))?;
+    }
+    for repo in &repos {
+        let current = admin_teams::current(tx, id)?;
+        admin_teams::change_repo(tx, &source, &current, repo, now, Some(permission))?;
+    }
+    let created = admin_teams::current(ctx.tx(), id)?;
+    Ok(Reply::json(&view::full_team(ctx, &org, &created))?.status(StatusCode::CREATED))
+}
+
+fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (org, t) = named(ctx)?;
+    update_team(ctx, &org, &t)
+}
+
+/// `PATCH` of a team, by slug today and by ID through the legacy route.
+pub fn update_team(
+    ctx: &mut Ctx<'_>,
+    org: &Arc<Account>,
+    old: &Arc<Team>,
+) -> Result<Reply, ApiError> {
+    if !manages(ctx, org, old) {
+        return Err(not_manager());
+    }
+    let body: Map<String, Value> = ctx.body()?;
+    let mut changed = Team::clone(old);
+    if let Some((name, slug)) = name(&body)?
+        && name != changed.name
+    {
+        unique(ctx.tx(), org.id, old.id, &name, &slug)?;
+        changed.name = name;
+        changed.slug = slug;
+    }
+    match text(&body, "description")? {
+        Patch::Keep => {}
+        Patch::Clear => changed.description = None,
+        Patch::Set(description) => changed.description = Some(description),
+    }
+    if let Some(privacy) = choice(&body, "privacy", &PRIVACY)? {
+        changed.privacy = privacy;
+    }
+    if let Some(notifications) = choice(&body, "notification_setting", &NOTIFICATIONS)? {
+        changed.notifications_enabled = notifications;
+    }
+    let permission = choice(&body, "permission", &UPDATE_PERMISSIONS)?;
+    match parent(ctx, org, &body)? {
+        Patch::Keep => {}
+        Patch::Clear => changed.parent_id = None,
+        Patch::Set(parent) => {
+            let teams = ctx.tx().table::<Teams>();
+            if parent.id == old.id || ancestors(teams, &parent).any(|up| up.id == old.id) {
+                let field = if body.contains_key("parent_team_id") {
+                    "parent_team_id"
+                } else {
+                    "parent_team_slug"
+                };
+                return Err(team_invalid(field));
+            }
+            changed.parent_id = Some(parent.id);
+        }
+    }
+    if admin_teams::nested_secret(ctx.tx(), &changed) {
+        return Err(team_invalid("privacy"));
+    }
+    let sender = source(ctx, org);
+    let now = ctx.now();
+    let tx = ctx.tx_mut()?;
+    let source = events::Source { org, sender };
+    let saved = admin_teams::save(tx, &source, old, changed, now)?;
+    if let Some(permission) = permission {
+        team_state::set_permission(tx, saved.id, permission);
+    }
+    Reply::json(&view::full_team(ctx, org, &saved))
+}
+
+fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (org, t) = named(ctx)?;
+    delete_team(ctx, &org, t)
+}
+
+/// `DELETE` of a team with its child teams; only an owner may delete a team that has some.
+pub fn delete_team(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: Arc<Team>) -> Result<Reply, ApiError> {
+    if !manages(ctx, org, &t) {
+        return Err(not_manager());
+    }
+    let parent = ctx
+        .tx()
+        .table::<Teams>()
+        .child_teams(t.id)
+        .any(|child| child.org_id == org.id && child.id != t.id);
+    if parent && !owns(ctx, org) {
+        return Err(ApiError::forbidden(
+            "Only organization owners can delete a team that has child teams.",
+        ));
+    }
+    let sender = source(ctx, org);
+    let source = events::Source { org, sender };
+    admin_teams::remove(ctx.tx_mut()?, &source, t)?;
+    Ok(Reply::empty())
+}
+
+fn list_children(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (org, t) = named(ctx)?;
+    children(ctx, &org, &t)
+}
+
+pub fn children(ctx: &Ctx<'_>, org: &Account, t: &Team) -> Result<Reply, ApiError> {
+    let viewer = TeamViewer::new(ctx.tx(), ctx.actor(), org.id);
+    let mut items: Vec<&Arc<Team>> = ctx
+        .tx()
+        .table::<Teams>()
+        .child_teams(t.id)
+        .filter(|child| child.org_id == org.id && child.id != t.id && viewer.can_see(child))
+        .collect();
+    items.sort_by_key(|child| child.id);
+    ctx.page(&items, |child| view::team(ctx, org, child, viewer))
+}
+
+fn list_repos(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (_, t) = named(ctx)?;
+    repos(ctx, &t)
+}
+
+/// The repositories of the team and of its ancestors that the caller can see, by repository
+/// ID, each with the highest role a team on the way gives.
+pub fn repos(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
+    let tx = ctx.tx();
+    let mut roles: BTreeMap<i64, RepoRole> = BTreeMap::new();
+    for granted in std::iter::once(t)
+        .chain(ancestors(tx.table::<Teams>(), t).map(AsRef::as_ref))
+        .flat_map(|t| &t.repos)
+    {
+        let role = roles.entry(granted.repo_id).or_insert(granted.role);
+        *role = (*role).max(granted.role);
+    }
+    let accounts = tx.table::<Accounts>();
+    let items: Vec<(&Arc<Repo>, &Arc<Account>, RepoRole)> = roles
+        .into_iter()
+        .filter_map(|(id, role)| {
+            let repo = tx.table::<Repos>().get(id)?;
+            Some((repo, accounts.get(repo.owner_id)?, role))
+        })
+        .filter(|(repo, _, _)| auth::can_see(tx, ctx.actor(), repo))
+        .collect();
+    ctx.page(&items, |(repo, owner, role)| {
+        view::team_repository(ctx.urls(), repo, owner, *role)
+    })
+}
+
+fn administers(ctx: &Ctx<'_>, repo: &Repo) -> bool {
+    match ctx.actor() {
+        Actor::User { user, .. } => {
+            auth::repo_role(ctx.tx(), user.id, repo) == Some(RepoRole::Admin)
+        }
+        Actor::Installation { .. } => auth::installation_covers(ctx.actor(), repo),
+        Actor::Anonymous | Actor::App { .. } => false,
+    }
+}
+
+fn no_admin() -> ApiError {
+    ApiError::forbidden("Must have admin rights to Repository.")
+}
+
+fn add_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (org, t) = named(ctx)?;
+    add_team_repo(ctx, &org, &t)
+}
+
+/// `PUT` of a repository on a team; without `permission`, the team's own default applies.
+pub fn add_team_repo(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Team) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?.clone();
+    if !administers(ctx, &repo) {
+        return Err(no_admin());
+    }
+    let body: Map<String, Value> = ctx.body()?;
+    let role = match choice(&body, "permission", &REPO_PERMISSIONS)
+        .map_err(|_| invalid("TeamRepository", "permission", "invalid"))?
+    {
+        Some(role) => role,
+        None => ctx.tx().table::<TeamPermissions>().of(t.id),
+    };
+    let sender = source(ctx, org);
+    let now = ctx.now();
+    let tx = ctx.tx_mut()?;
+    let source = events::Source { org, sender };
+    admin_teams::change_repo(tx, &source, t, &repo, now, Some(role))?;
+    Ok(Reply::empty())
+}
+
+fn remove_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (org, t) = named(ctx)?;
+    remove_team_repo(ctx, &org, &t)
+}
+
+/// `DELETE` of a repository from a team, by a team manager or an admin of the repository.
+pub fn remove_team_repo(
+    ctx: &mut Ctx<'_>,
+    org: &Arc<Account>,
+    t: &Team,
+) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?.clone();
+    if !manages(ctx, org, t) && !administers(ctx, &repo) {
+        return Err(no_admin());
+    }
+    if !t.repos.iter().any(|r| r.repo_id == repo.id) {
+        return Ok(Reply::empty());
+    }
+    let sender = source(ctx, org);
+    let now = ctx.now();
+    let tx = ctx.tx_mut()?;
+    let source = events::Source { org, sender };
+    admin_teams::change_repo(tx, &source, t, &repo, now, None)?;
+    Ok(Reply::empty())
+}
+
+fn list_own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let Actor::User { user, .. } = ctx.actor() else {
+        return Err(ApiError::new(401, "Requires authentication"));
+    };
+    let tx = ctx.tx();
+    let teams = tx.table::<Teams>();
+    let mut ids = BTreeSet::new();
+    for joined in teams.teams_of(user.id) {
+        ids.insert(joined.id);
+        ids.extend(ancestors(teams, joined).map(|up| up.id));
+    }
+    let accounts = tx.table::<Accounts>();
+    let (shown, behind_sso): (Vec<_>, Vec<_>) = ids
+        .into_iter()
+        .filter_map(|id| {
+            let t = teams.get(id)?;
+            Some((t, accounts.get(t.org_id)?))
+        })
+        .filter(|(_, org)| {
+            !matches!(
+                TeamViewer::new(tx, ctx.actor(), org.id),
+                TeamViewer::Outside
+            )
+        })
+        .partition(|(_, org)| members::sso_passed(ctx, org));
+    let reply = ctx.page(&shown, |(t, org)| view::full_team(ctx, org, t))?;
+    let orgs: BTreeSet<i64> = behind_sso.iter().map(|(_, org)| org.id).collect();
+    if orgs.is_empty() {
+        return Ok(reply);
+    }
+    let ids: Vec<String> = orgs.iter().map(ToString::to_string).collect();
+    reply.header(
+        HeaderName::from_static("x-github-sso"),
+        &format!("partial-results; organizations={}", ids.join(",")),
+    )
+}

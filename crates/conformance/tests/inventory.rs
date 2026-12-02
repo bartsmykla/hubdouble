@@ -26,6 +26,8 @@ const COLLABORATOR_REMOVAL_422: &str =
 const GPG_KEY_DELETE_422: &str =
     "the pinned description lists 422 for the deletion of a GPG key, and the docs name no cause";
 
+const ENTERPRISE_TEAM_422: &str = "the pinned description lists 422 only as enterprise_team_unsupported, and hubdouble has no enterprise teams";
+
 const DESCRIBED_NOT_SENT: &[(&str, Case, &str)] = &[
     (
         "DELETE /user/gpg_keys/{gpg_key_id}",
@@ -41,6 +43,16 @@ const DESCRIBED_NOT_SENT: &[(&str, Case, &str)] = &[
         "POST /orgs/{org}/hooks/{hook_id}/deliveries/{delivery_id}/attempts",
         Case::Invalid,
         HOOK_DELIVERY_422,
+    ),
+    (
+        "DELETE /orgs/{org}/teams/{team_slug}",
+        Case::Invalid,
+        ENTERPRISE_TEAM_422,
+    ),
+    (
+        "GET /orgs/{org}/teams/{team_slug}/invitations",
+        Case::Invalid,
+        ENTERPRISE_TEAM_422,
     ),
     (
         "GET /repos/{owner}/{repo}/hooks/{hook_id}/deliveries/{delivery_id}",

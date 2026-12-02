@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use hubdouble_auth::{SsoSessions, has_sso};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Membership, MembershipState, OrgRole, Repo, Timestamp,
+    Account, AccountKind, ApiError, Membership, MembershipState, OrgRole, Repo, Team, TeamRole,
+    Timestamp,
 };
 use hubdouble_store::{Accounts, Deleted, Memberships, Repos, Teams, Tx, TxMut};
 
+use crate::team_state::{self, TeamInvitations};
 use crate::{PublicMemberships, admin_teams, events};
 
 pub fn last_owner(tx: &Tx, membership: &Membership) -> bool {
@@ -93,10 +95,40 @@ pub fn put(
         }
         (None | Some(MembershipState::Pending), MembershipState::Active) => {
             events::organization(tx, source, "member_added", &membership, user);
+            join_invited_teams(tx, source, user, now)?;
         }
         _ => {}
     }
     Ok(membership)
+}
+
+fn invited_teams(tx: &Tx, org_id: i64, user_id: i64) -> Vec<(Arc<Team>, TeamRole)> {
+    let teams = tx.table::<Teams>();
+    tx.table::<TeamInvitations>()
+        .of_user(user_id)
+        .filter_map(|(team, invitation)| Some((teams.get(team)?.clone(), invitation.role)))
+        .filter(|(team, _)| team.org_id == org_id)
+        .collect()
+}
+
+fn join_invited_teams(
+    tx: &mut TxMut<'_>,
+    source: &events::Source<'_>,
+    user: &Account,
+    now: Timestamp,
+) -> Result<(), ApiError> {
+    let invited = invited_teams(tx, source.org.id, user.id);
+    let pairs: Vec<(i64, i64)> = invited.iter().map(|(t, _)| (t.id, user.id)).collect();
+    team_state::uninvite(tx, &pairs);
+    for (team, role) in invited {
+        let team = tx
+            .table::<Teams>()
+            .get(team.id)
+            .cloned()
+            .ok_or_else(ApiError::not_found)?;
+        admin_teams::change_member(tx, source, &team, user, now, Some(role))?;
+    }
+    Ok(())
 }
 
 pub fn remove(
@@ -118,6 +150,11 @@ pub fn remove(
     if tx.table::<PublicMemberships>().0.contains(&id) {
         tx.table_mut::<PublicMemberships>().get_mut().0.remove(&id);
     }
+    let invited: Vec<(i64, i64)> = invited_teams(tx, org.id, user.id)
+        .iter()
+        .map(|(team, _)| (team.id, user.id))
+        .collect();
+    team_state::uninvite(tx, &invited);
     if membership.state == MembershipState::Active {
         events::organization(tx, source, "member_removed", &membership, user);
         let teams: Vec<_> = tx

@@ -1,0 +1,696 @@
+use std::collections::BTreeMap;
+
+use http::{Method, StatusCode};
+use hubdouble_api_orgs::{TeamInvitations, TeamPermissions};
+use hubdouble_testkit::{Answer, Builder, GoGithub, TestServer, fixture, validate};
+use serde_json::{Value, json};
+
+const OWNER: &str = "ghp_a11ce_team_owner_conformance";
+const BOB: &str = "ghp_b0b_team_member_conformance";
+const CAROL: &str = "ghp_ca401_team_outsider_conformance";
+const ROOT: i64 = 6101;
+const CHILD: i64 = 6102;
+const CREW: i64 = 6103;
+const SSO_TEAM: i64 = 6104;
+const WRITER: [&str; 4] = ["repo", "read:org", "write:org", "user"];
+
+fn setup() -> Builder {
+    let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for mut entry in fixture::seed() {
+        match entry["kind"].as_str() {
+            Some("app") => {
+                entry["events"] = json!(["organization", "membership", "team", "team_add"]);
+                entry["permissions"]["members"] = json!("write");
+                entry["permissions"]["administration"] = json!("write");
+            }
+            Some("installation") => {
+                entry["repository_selection"] = json!("all");
+                if let Some(fields) = entry.as_object_mut() {
+                    fields.remove("repositories");
+                }
+                entry["permissions"]["members"] = json!("write");
+                entry["permissions"]["administration"] = json!("write");
+            }
+            Some("user") => {
+                let (token, scopes) = match entry["login"].as_str() {
+                    Some(fixture::ALICE) => (OWNER, json!(["repo", "admin:org", "user"])),
+                    Some(fixture::BOB) => (BOB, json!(WRITER)),
+                    _ => (CAROL, json!(WRITER)),
+                };
+                entry["tokens"] = json!([{"token": token, "scopes": scopes}]);
+            }
+            _ => {}
+        }
+        builder = builder.entry(entry);
+    }
+    builder
+        .entry(json!({
+            "kind": "team", "id": ROOT, "org": "acme", "name": "Root",
+            "privacy": "closed",
+            "repositories": [{"repository": "acme/public", "permission": "maintain"}],
+        }))
+        .entry(json!({
+            "kind": "team", "id": CHILD, "org": "acme", "name": "Child", "parent": "root",
+            "members": [{"login": "bob", "role": "maintainer"}],
+            "repositories": [{"repository": "acme/public", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "team", "id": CREW, "org": "acme", "name": "Crew", "privacy": "closed",
+            "permission": "push", "members": [{"login": "bob"}],
+        }))
+        .entry(json!({
+            "kind": "team", "id": SSO_TEAM, "org": "acme-sso", "name": "Guarded",
+            "members": [{"login": "alice"}],
+        }))
+}
+
+fn client(server: &TestServer, token: &str) -> GoGithub {
+    GoGithub::new(server).with_token(token)
+}
+
+fn expect(answer: Answer, status: u16) -> Answer {
+    assert_eq!(answer.status.as_u16(), status, "{:?}", answer.body);
+    answer
+}
+
+fn ids(answer: &Answer, field: &str) -> Vec<Value> {
+    answer
+        .json()
+        .as_array()
+        .unwrap_or_else(|| panic!("not a list: {:?}", answer.body))
+        .iter()
+        .map(|item| item[field].clone())
+        .collect()
+}
+
+async fn deliveries(server: &TestServer) -> Vec<(String, Value)> {
+    let drained = server.admin(Method::POST, "hooks/drain", None).await;
+    assert_eq!(drained.status, StatusCode::NO_CONTENT);
+    server
+        .receiver
+        .received()
+        .await
+        .iter()
+        .map(|delivery| {
+            let event = delivery.header("x-github-event").to_owned();
+            let payload = delivery.json();
+            let action = payload["action"].as_str().map(str::to_owned);
+            assert!(delivery.signed_with(fixture::WEBHOOK_SECRET));
+            validate::webhook_payload(&event, action.as_deref(), &payload)
+                .unwrap_or_else(|errors| panic!("{event}.{action:?}: {errors:?}"));
+            let name = action.map_or_else(|| event.clone(), |a| format!("{event}.{a}"));
+            (name, payload)
+        })
+        .collect()
+}
+
+fn names(events: &[(String, Value)]) -> Vec<&str> {
+    events.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+#[tokio::test]
+async fn an_owner_creates_edits_and_deletes_a_team_and_each_write_sends_its_webhooks() {
+    // Given acme, its owner alice and its member bob
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+
+    // When alice creates a team under root with bob as maintainer and acme/private, as
+    // go-github v93 github/teams.go CreateTeam sends it
+    let created = expect(
+        alice
+            .post(
+                "orgs/acme/teams",
+                &json!({
+                    "name": "Platform Crew", "description": "builds", "privacy": "closed",
+                    "maintainers": ["bob"], "repo_names": ["acme/private"],
+                    "permission": "push", "parent_team_id": ROOT,
+                }),
+            )
+            .await,
+        201,
+    )
+    .json();
+
+    // Then the team is closed, under root, with alice and bob and the repository
+    assert_eq!(created["slug"], "platform-crew");
+    assert_eq!(created["parent"]["id"], ROOT);
+    assert_eq!(created["privacy"], "closed");
+    assert_eq!(created["permission"], "push");
+    assert_eq!(created["members_count"], 2);
+    let maintainer = alice
+        .get("orgs/acme/teams/platform-crew/memberships/bob")
+        .await;
+    assert_eq!(expect(maintainer, 200).json()["role"], "maintainer");
+    let repos = expect(alice.get("orgs/acme/teams/platform-crew/repos").await, 200);
+    let roles: Vec<(Value, Value)> = repos
+        .json()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| (r["full_name"].clone(), r["role_name"].clone()))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            (json!("acme/public"), json!("maintain")),
+            (json!("acme/private"), json!("write"))
+        ]
+    );
+    let events = deliveries(&server).await;
+    assert_eq!(
+        names(&events),
+        [
+            "team.created",
+            "membership.added",
+            "membership.added",
+            "team.added_to_repository",
+            "team_add"
+        ]
+    );
+    assert_eq!(events[0].1["team"]["parent"]["id"], ROOT);
+    assert_eq!(events[1].1["member"]["id"], fixture::ALICE_ID);
+    assert_eq!(events[2].1["member"]["id"], fixture::BOB_ID);
+    assert_eq!(events[4].1["repository"]["id"], fixture::PRIVATE_REPO_ID);
+    assert_eq!(events[4].1["team"]["slug"], "platform-crew");
+
+    // When alice renames it, moves it out of root and turns its notifications off
+    let edited = expect(
+        alice
+            .call_json(
+                Method::PATCH,
+                "orgs/acme/teams/platform-crew",
+                &json!({"name": "Core", "parent_team_id": null,
+                        "notification_setting": "notifications_disabled"}),
+            )
+            .await,
+        200,
+    )
+    .json();
+
+    // Then the slug follows the name, the parent is gone and team edited names what changed
+    assert_eq!(edited["slug"], "core");
+    assert!(edited["parent"].is_null());
+    assert_eq!(edited["notification_setting"], "notifications_disabled");
+    expect(alice.get("orgs/acme/teams/platform-crew").await, 404);
+    let events = deliveries(&server).await;
+    assert_eq!(names(&events), ["team.edited"]);
+    assert_eq!(
+        events[0].1["changes"],
+        json!({"name": {"from": "Platform Crew"}})
+    );
+
+    // When alice deletes root, which has a child
+    expect(
+        alice.call(Method::DELETE, "orgs/acme/teams/root").await,
+        204,
+    );
+
+    // Then root and child are gone, each with team deleted, and core stays
+    expect(alice.get("orgs/acme/teams/child").await, 404);
+    expect(alice.get("orgs/acme/teams/core").await, 200);
+    let mut deleted: Vec<Value> = deliveries(&server)
+        .await
+        .iter()
+        .map(|(name, payload)| {
+            assert_eq!(name, "team.deleted");
+            payload["team"]["id"].clone()
+        })
+        .collect();
+    deleted.sort_by_key(Value::to_string);
+    assert_eq!(deleted, [json!(ROOT), json!(CHILD)]);
+}
+
+#[tokio::test]
+async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
+    // Given bob, a member of acme
+    let server = setup().start().await;
+    let bob = client(&server, BOB);
+
+    // When bob creates a team, and a child of crew
+    let alone = expect(
+        bob.post("orgs/acme/teams", &json!({"name": "Solo"})).await,
+        201,
+    )
+    .json();
+    let nested = expect(
+        bob.post(
+            "orgs/acme/teams",
+            &json!({"name": "Nested", "parent_team_slug": "crew"}),
+        )
+        .await,
+        201,
+    )
+    .json();
+
+    // Then the first is secret, the child closed, and bob maintains both
+    assert_eq!(alone["privacy"], "secret");
+    assert_eq!(alone["permission"], "pull");
+    assert_eq!(nested["privacy"], "closed");
+    assert_eq!(nested["parent"]["id"], CREW);
+    for slug in ["solo", "nested"] {
+        let membership = bob
+            .get(&format!("orgs/acme/teams/{slug}/memberships/bob"))
+            .await;
+        assert_eq!(expect(membership, 200).json()["role"], "maintainer");
+    }
+}
+
+#[tokio::test]
+async fn invalid_team_writes_answer_422_and_change_nothing() {
+    // Given acme's owner and its teams
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+
+    // When alice sends a create or an update GitHub refuses
+    for (method, path, body, field) in [
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"description": "x"}),
+            "name",
+        ),
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"name": "Crew"}),
+            "name",
+        ),
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"name": "Hidden", "privacy": "secret", "parent_team_id": ROOT}),
+            "privacy",
+        ),
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"name": "Orphan", "parent_team_id": 1}),
+            "parent_team_id",
+        ),
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"name": "Odd", "privacy": "public"}),
+            "privacy",
+        ),
+        (
+            Method::PATCH,
+            "orgs/acme/teams/root",
+            json!({"parent_team_id": CHILD}),
+            "parent_team_id",
+        ),
+        (
+            Method::PATCH,
+            "orgs/acme/teams/root",
+            json!({"privacy": "secret"}),
+            "privacy",
+        ),
+    ] {
+        let answer = expect(alice.call_json(method, path, &body).await, 422);
+
+        // Then the answer names the field, and no team or webhook comes of it
+        assert_eq!(answer.json()["errors"][0]["field"], field, "{body}");
+    }
+    let teams = expect(alice.get("orgs/acme/teams").await, 200);
+    assert_eq!(ids(&teams, "id"), [json!(ROOT), json!(CHILD), json!(CREW)]);
+    assert_eq!(names(&deliveries(&server).await), Vec::<&str>::new());
+}
+
+#[tokio::test]
+async fn only_an_owner_or_a_maintainer_changes_a_team_and_only_an_owner_deletes_a_parent() {
+    // Given bob, a plain member of crew and the maintainer of child, under root
+    let server = setup().start().await;
+    let bob = client(&server, BOB);
+    let carol = client(&server, CAROL);
+    let rename = json!({"name": "Renamed"});
+
+    // When bob edits crew, adds alice to it and deletes it
+    let answers = [
+        bob.call_json(Method::PATCH, "orgs/acme/teams/crew", &rename)
+            .await,
+        bob.call_json(
+            Method::PUT,
+            "orgs/acme/teams/crew/memberships/alice",
+            &json!({}),
+        )
+        .await,
+        bob.call(Method::DELETE, "orgs/acme/teams/crew").await,
+        bob.call_json(Method::PATCH, "orgs/acme/teams/root", &rename)
+            .await,
+    ];
+
+    // Then each is refused
+    for answer in answers {
+        expect(answer, 403);
+    }
+
+    // When carol, outside acme, creates a team
+    expect(
+        carol
+            .post("orgs/acme/teams", &json!({"name": "Mine"}))
+            .await,
+        403,
+    );
+
+    // When bob edits child, which he maintains, and creates a team under it
+    expect(
+        bob.call_json(
+            Method::PATCH,
+            "orgs/acme/teams/child",
+            &json!({"description": "kept"}),
+        )
+        .await,
+        200,
+    );
+    expect(
+        bob.post(
+            "orgs/acme/teams",
+            &json!({"name": "Grandchild", "parent_team_id": CHILD}),
+        )
+        .await,
+        201,
+    );
+
+    // Then he may not delete child, which now has a child of its own, but alice may
+    expect(bob.call(Method::DELETE, "orgs/acme/teams/child").await, 403);
+    let alice = client(&server, OWNER);
+    expect(
+        alice.call(Method::DELETE, "orgs/acme/teams/child").await,
+        204,
+    );
+    expect(alice.get("orgs/acme/teams/grandchild").await, 404);
+}
+
+#[tokio::test]
+async fn team_memberships_add_change_and_remove_members_through_one_path() {
+    // Given acme's owner alice and crew, with bob as a member
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+    let path = "orgs/acme/teams/crew/memberships/bob";
+
+    // When alice makes bob a maintainer, then removes him, as go-github v93 github/teams.go
+    // AddTeamMembershipBySlug and RemoveTeamMembershipBySlug send it
+    let changed = expect(
+        alice
+            .call_json(Method::PUT, path, &json!({"role": "maintainer"}))
+            .await,
+        200,
+    )
+    .json();
+    expect(alice.call(Method::DELETE, path).await, 204);
+    let added = expect(alice.call_json(Method::PUT, path, &json!({})).await, 200).json();
+
+    // Then the role changed without a webhook, and the removal and the new membership send one
+    assert_eq!(changed["role"], "maintainer");
+    assert_eq!(changed["state"], "active");
+    assert_eq!(added["role"], "member");
+    let events = deliveries(&server).await;
+    assert_eq!(names(&events), ["membership.removed", "membership.added"]);
+    assert_eq!(events[0].1["team"]["id"], CREW);
+
+    // When alice adds an organization, or sends an unknown role
+    let org = alice
+        .call_json(
+            Method::PUT,
+            "orgs/acme/teams/crew/memberships/acme-sso",
+            &json!({}),
+        )
+        .await;
+    let role = alice
+        .call_json(Method::PUT, path, &json!({"role": "owner"}))
+        .await;
+
+    // Then both are refused
+    expect(org, 422);
+    expect(role, 422);
+}
+
+#[tokio::test]
+async fn a_user_outside_the_org_gets_a_pending_team_membership_until_the_invitation_is_accepted() {
+    // Given carol, outside acme, and bob, who maintains child but does not own acme
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+    let carol = client(&server, CAROL);
+    let bob = client(&server, BOB);
+
+    // When bob adds carol to child, and alice adds her to crew as a maintainer
+    let refused = bob
+        .call_json(
+            Method::PUT,
+            "orgs/acme/teams/child/memberships/carol",
+            &json!({}),
+        )
+        .await;
+    let pending = alice
+        .call_json(
+            Method::PUT,
+            "orgs/acme/teams/crew/memberships/carol",
+            &json!({"role": "maintainer"}),
+        )
+        .await;
+
+    // Then only alice may, and carol's membership waits for her as an org invitation
+    expect(refused, 403);
+    assert_eq!(expect(pending, 200).json()["state"], "pending");
+    let membership = alice.get("orgs/acme/teams/crew/memberships/carol").await;
+    assert_eq!(expect(membership, 200).json()["state"], "pending");
+    let invitations = expect(alice.get("orgs/acme/teams/crew/invitations").await, 200);
+    assert_eq!(ids(&invitations, "login"), [json!("carol")]);
+    assert_eq!(invitations.json()[0]["team_count"], 1);
+    let members = expect(alice.get("orgs/acme/teams/crew/members").await, 200);
+    assert_eq!(ids(&members, "login"), [json!("bob")]);
+    expect(bob.get("orgs/acme/teams/crew/invitations").await, 403);
+    let events = deliveries(&server).await;
+    assert_eq!(names(&events), ["organization.member_invited"]);
+    assert_eq!(events[0].1["invitation"]["team_count"], 1);
+
+    // When carol accepts the org invitation
+    expect(
+        carol
+            .call_json(
+                Method::PATCH,
+                "user/memberships/orgs/acme",
+                &json!({"state": "active"}),
+            )
+            .await,
+        200,
+    );
+
+    // Then she is an active maintainer of crew and the invitation list is empty
+    let membership = alice.get("orgs/acme/teams/crew/memberships/carol").await;
+    let membership = expect(membership, 200).json();
+    assert_eq!(membership["state"], "active");
+    assert_eq!(membership["role"], "maintainer");
+    let invitations = expect(alice.get("orgs/acme/teams/crew/invitations").await, 200);
+    assert_eq!(ids(&invitations, "login"), Vec::<Value>::new());
+    let events = deliveries(&server).await;
+    assert_eq!(
+        names(&events),
+        ["organization.member_added", "membership.added"]
+    );
+    assert_eq!(events[1].1["member"]["id"], fixture::CAROL_ID);
+}
+
+#[tokio::test]
+async fn a_withdrawn_pending_team_membership_leaves_the_org_invitation() {
+    // Given carol's pending membership of crew
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+    let path = "orgs/acme/teams/crew/memberships/carol";
+    expect(alice.call_json(Method::PUT, path, &json!({})).await, 200);
+
+    // When alice removes it
+    expect(alice.call(Method::DELETE, path).await, 204);
+
+    // Then the team has no membership or invitation for carol, and acme still invites her
+    expect(alice.get(path).await, 404);
+    let invitations = expect(alice.get("orgs/acme/teams/crew/invitations").await, 200);
+    assert_eq!(ids(&invitations, "login"), Vec::<Value>::new());
+    let org = expect(alice.get("orgs/acme/memberships/carol").await, 200);
+    assert_eq!(org.json()["state"], "pending");
+}
+
+#[tokio::test]
+async fn team_lists_show_child_teams_and_inherited_members_and_repositories() {
+    // Given root with child, whose maintainer is bob, and both teams on acme/public
+    let server = setup().start().await;
+    let bob = client(&server, BOB);
+
+    // When bob lists root's child teams, members, maintainers and repositories
+    let children = expect(bob.get("orgs/acme/teams/root/teams").await, 200);
+    let members = expect(bob.get("orgs/acme/teams/root/members").await, 200);
+    let maintainers = expect(
+        bob.get("orgs/acme/teams/child/members?role=maintainer")
+            .await,
+        200,
+    );
+    let none = expect(
+        bob.get("orgs/acme/teams/root/members?role=maintainer")
+            .await,
+        200,
+    );
+    let repos = expect(bob.get("orgs/acme/teams/child/repos").await, 200);
+
+    // Then child is listed, bob is a member of root only through child, and child reaches
+    // acme/public with the higher role of root
+    assert_eq!(ids(&children, "id"), [json!(CHILD)]);
+    assert_eq!(children.json()[0]["parent"]["id"], ROOT);
+    let member = &members.json()[0];
+    assert_eq!(member["login"], "bob");
+    assert_eq!(member["role"], "member");
+    assert_eq!(member["inherited"], true);
+    assert_eq!(maintainers.json()[0]["inherited"], false);
+    assert_eq!(ids(&none, "login"), Vec::<Value>::new());
+    let repo = &repos.json()[0];
+    assert_eq!(repo["id"], fixture::PUBLIC_REPO_ID);
+    assert_eq!(repo["role_name"], "maintain");
+    assert_eq!(repo["permissions"]["maintain"], true);
+}
+
+#[tokio::test]
+async fn the_teams_of_the_authenticated_user_include_parent_teams_and_skip_orgs_behind_sso() {
+    // Given bob in child and crew, and alice in a team of the SSO-enforced acme-sso
+    let server = setup().start().await;
+
+    // When each lists their teams, as go-github v93 github/teams.go ListUserTeams sends it
+    let bobs = expect(client(&server, BOB).get("user/teams").await, 200);
+    let alices = expect(client(&server, OWNER).get("user/teams").await, 200);
+
+    // Then bob gets root through child, by ID, and alice gets none and the SSO header
+    assert_eq!(ids(&bobs, "id"), [json!(ROOT), json!(CHILD), json!(CREW)]);
+    assert_eq!(bobs.json()[0]["organization"]["login"], "acme");
+    assert_eq!(ids(&alices, "id"), Vec::<Value>::new());
+    assert_eq!(
+        alices.header("x-github-sso"),
+        format!("partial-results; organizations={}", fixture::SSO_ORG_ID)
+    );
+}
+
+#[tokio::test]
+async fn repository_writes_need_admin_on_the_repository_and_send_team_webhooks() {
+    // Given crew without a repository and with the seeded permission push, alice, an admin of
+    // acme's repositories, and bob, a member who maintains child
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+    let bob = client(&server, BOB);
+    let path = "orgs/acme/teams/crew/repos/acme/private";
+
+    // When bob adds acme/public, which he maintains through root, to crew, and alice adds
+    // acme/private, changes it and removes it
+    let refused = bob
+        .call_json(
+            Method::PUT,
+            "orgs/acme/teams/crew/repos/acme/public",
+            &json!({"permission": "push"}),
+        )
+        .await;
+    expect(alice.call_json(Method::PUT, path, &json!({})).await, 204);
+    let read = expect(alice.get("orgs/acme/teams/crew/repos").await, 200);
+    expect(
+        alice
+            .call_json(Method::PUT, path, &json!({"permission": "admin"}))
+            .await,
+        204,
+    );
+    expect(alice.call(Method::DELETE, path).await, 204);
+
+    // Then bob is refused, the team's permission gives write, and each change sends its webhook
+    expect(refused, 403);
+    assert_eq!(read.json()[0]["role_name"], "write");
+    let events = deliveries(&server).await;
+    assert_eq!(
+        names(&events),
+        [
+            "team.added_to_repository",
+            "team_add",
+            "team.edited",
+            "team.removed_from_repository"
+        ]
+    );
+    assert_eq!(
+        events[2].1["changes"]["repository"]["permissions"]["from"],
+        json!({"pull": true, "push": true, "admin": false})
+    );
+    assert_eq!(events[3].1["repository"]["id"], fixture::PRIVATE_REPO_ID);
+
+    // When alice names a repository that does not exist, or an unknown permission
+    let unseen = "orgs/acme/teams/crew/repos/acme/absent";
+    let absent = [
+        alice.call_json(Method::PUT, unseen, &json!({})).await,
+        alice.call(Method::DELETE, unseen).await,
+    ];
+    let unknown = alice
+        .call_json(Method::PUT, path, &json!({"permission": "owner"}))
+        .await;
+
+    // Then GitHub answers 404 for the repository and 422 for the permission
+    for answer in absent {
+        expect(answer, 404);
+    }
+    expect(unknown, 422);
+}
+
+#[tokio::test]
+async fn deleting_a_user_or_a_team_leaves_no_pending_membership_or_default_permission() {
+    // Given carol's pending membership of crew and child's default permission push
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+    expect(
+        alice
+            .call_json(
+                Method::PUT,
+                "orgs/acme/teams/crew/memberships/carol",
+                &json!({}),
+            )
+            .await,
+        200,
+    );
+    expect(
+        alice
+            .call_json(
+                Method::PATCH,
+                "orgs/acme/teams/child",
+                &json!({"permission": "push"}),
+            )
+            .await,
+        200,
+    );
+
+    let rows = || {
+        server
+            .server
+            .services()
+            .store
+            .view(|tx| {
+                Ok(BTreeMap::from([
+                    (
+                        "invitations",
+                        tx.table::<TeamInvitations>()
+                            .of_user(fixture::CAROL_ID)
+                            .count(),
+                    ),
+                    (
+                        "permissions",
+                        usize::from(tx.table::<TeamPermissions>().holds(CHILD)),
+                    ),
+                ]))
+            })
+            .unwrap_or_else(|error| panic!("{error}"))
+    };
+    assert_eq!(
+        rows(),
+        BTreeMap::from([("invitations", 1), ("permissions", 1)])
+    );
+
+    // When carol and then root, with child under it, are deleted
+    for path in ["user/carol", "team/acme/root"] {
+        let answer = server.admin(Method::DELETE, path, None).await;
+        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{path}");
+    }
+
+    // Then neither side table keeps a row for them
+    assert_eq!(
+        rows(),
+        BTreeMap::from([("invitations", 0), ("permissions", 0)])
+    );
+}

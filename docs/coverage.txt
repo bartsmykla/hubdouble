@@ -855,32 +855,20 @@ missing:
     security-advisories/update-repository-advisory-comment
   teams:
     teams/add-member-legacy
-    teams/add-or-update-membership-for-user-in-org
     teams/add-or-update-membership-for-user-legacy
-    teams/add-or-update-repo-permissions-in-org
     teams/add-or-update-repo-permissions-legacy
     teams/check-permissions-for-repo-legacy
-    teams/create
-    teams/delete-in-org
     teams/delete-legacy
     teams/get-legacy
     teams/get-member-legacy
     teams/get-membership-for-user-legacy
-    teams/list-child-in-org
     teams/list-child-legacy
-    teams/list-for-authenticated-user
-    teams/list-members-in-org
     teams/list-members-legacy
-    teams/list-pending-invitations-in-org
     teams/list-pending-invitations-legacy
-    teams/list-repos-in-org
     teams/list-repos-legacy
     teams/remove-member-legacy
-    teams/remove-membership-for-user-in-org
     teams/remove-membership-for-user-legacy
-    teams/remove-repo-in-org
     teams/remove-repo-legacy
-    teams/update-in-org
     teams/update-legacy
   users:
     users/create-issue-field-for-authenticated-user

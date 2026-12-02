@@ -4,11 +4,12 @@ use hubdouble_auth::{self as auth, Actor, Target};
 use hubdouble_model::{
     Account, AccountKind, ApiError, MembershipState, Repo, Requirement, Team, TeamMember,
 };
-use hubdouble_render::{RepoPermissions, Repository, TeamMembership};
+use hubdouble_render::TeamMembership;
 use hubdouble_rest::{Ctx, GithubMedia, Registry, Reply, Vnd, accept_header};
 use hubdouble_store::{Accounts, Memberships, Teams, Tx};
 
 use crate::hierarchy::{TeamViewer, pushes};
+use crate::team_state::TeamInvitations;
 use crate::{
     COLLABORATOR_PERMISSION, ORG_MEMBER, PublicMemberships, TEAM_MEMBERSHIP, TEAM_REPOSITORY,
     TEAMS, hierarchy, members, view,
@@ -47,7 +48,7 @@ pub fn register(rest: &mut Registry) {
     );
 }
 
-fn signed_in(ctx: &Ctx<'_>) -> Result<(), ApiError> {
+pub fn signed_in(ctx: &Ctx<'_>) -> Result<(), ApiError> {
     if matches!(ctx.actor(), Actor::Anonymous) {
         Err(ApiError::new(401, "Requires authentication"))
     } else {
@@ -131,7 +132,7 @@ fn list_teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     ctx.page(&items, |team| view::team(ctx, org, team, viewer))
 }
 
-fn team<'a>(ctx: &'a Ctx<'_>, org: &Account) -> Result<&'a Team, ApiError> {
+pub fn team<'a>(ctx: &'a Ctx<'_>, org: &Account) -> Result<&'a Team, ApiError> {
     ctx.tx()
         .table::<Teams>()
         .by_slug(org.id, ctx.param("team_slug")?)
@@ -151,8 +152,21 @@ fn membership(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let org = organization(ctx.tx(), ctx.param("org")?)?;
     let t = team(ctx, org)?;
     let u = user(ctx.tx(), ctx.param("username")?)?;
-    let role = hierarchy::team_member(ctx.tx(), t, u.id).ok_or_else(ApiError::not_found)?;
-    Reply::json(&TeamMembership::new(
+    Reply::json(&team_membership(ctx, t, u).ok_or_else(ApiError::not_found)?)
+}
+
+/// The user's membership of the team: active, inherited through a child team included, or
+/// pending while the user's organization invitation waits.
+pub fn team_membership(ctx: &Ctx<'_>, t: &Team, u: &Account) -> Option<TeamMembership> {
+    let tx = ctx.tx();
+    let (role, state) = match hierarchy::team_member(tx, t, u.id) {
+        Some(role) => (role, "active"),
+        None => (
+            tx.table::<TeamInvitations>().get(t.id, u.id)?.role,
+            "pending",
+        ),
+    };
+    let mut rendered = TeamMembership::new(
         ctx.urls(),
         t,
         &TeamMember {
@@ -160,7 +174,9 @@ fn membership(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             role,
         },
         u,
-    ))
+    );
+    rendered.state = state;
+    Some(rendered)
 }
 
 fn team_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -178,12 +194,7 @@ fn team_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Ok(Reply::empty());
     }
     let owner = repository_owner(ctx.tx(), repo)?;
-    let mut rendered = Repository::new(ctx.urls(), repo, owner);
-    rendered.permissions = Some(RepoPermissions::of(role));
-    Reply::json(&view::TeamRepository {
-        rendered,
-        role_name: role.as_str(),
-    })
+    Reply::json(&view::team_repository(ctx.urls(), repo, owner, role))
 }
 
 fn repository_owner<'a>(tx: &'a Tx, repo: &Repo) -> Result<&'a Account, ApiError> {

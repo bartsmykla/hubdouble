@@ -1,7 +1,10 @@
 use hubdouble_model::{Account, Event, Membership, RepoRole, Team, Timestamp, node_id};
-use hubdouble_render::{OrgMembership, SimpleUser, TeamSimple, Urls};
+use hubdouble_render::{OrgMembership, SimpleUser, Urls};
 use hubdouble_store::{Accounts, Teams, Tx, TxMut};
 use serde_json::{Map, Value, json};
+
+use crate::team_state::TeamInvitations;
+use crate::view;
 
 pub struct Source<'a> {
     pub org: &'a Account,
@@ -13,7 +16,7 @@ impl Source<'_> {
         &self,
         tx: &mut TxMut<'_>,
         event: &'static str,
-        action: &'static str,
+        action: Option<&'static str>,
         repo_id: Option<i64>,
         payload: Value,
     ) {
@@ -24,7 +27,7 @@ impl Source<'_> {
             tx,
             Event {
                 name: event,
-                action: Some(action),
+                action,
                 repo_id,
                 org_id: Some(self.org.id),
                 sender_id: self.sender,
@@ -51,7 +54,7 @@ pub fn organization(
     source.send(
         tx,
         "organization",
-        action,
+        Some(action),
         None,
         json!({ "membership": body }),
     );
@@ -65,32 +68,52 @@ pub fn invitation(
     now: Timestamp,
 ) {
     let urls = Urls::new(tx.config(), "");
+    let invitation = invitation_body(tx, &urls, source.org, membership, user, source.sender, now);
+    source.send(
+        tx,
+        "organization",
+        Some("member_invited"),
+        None,
+        json!({
+            "invitation": invitation,
+            "user": SimpleUser::new(&urls, user),
+        }),
+    );
+}
+
+/// GitHub's `organization-invitation` of a pending organization membership, with the teams
+/// that the invitation holds.
+pub fn invitation_body(
+    tx: &Tx,
+    urls: &Urls,
+    org: &Account,
+    membership: &Membership,
+    user: &Account,
+    inviter: i64,
+    created_at: Timestamp,
+) -> Value {
     let inviter = tx
         .table::<Accounts>()
-        .get(source.sender)
-        .map_or(source.org, AsRef::as_ref);
+        .get(inviter)
+        .map_or(org, AsRef::as_ref);
     let id = membership.id;
-    let org = &source.org.login;
     let role = match membership.role {
         hubdouble_model::OrgRole::Admin => "admin",
         hubdouble_model::OrgRole::Member => "direct_member",
     };
-    source.send(
-        tx,
-        "organization",
-        "member_invited",
-        None,
-        json!({
-            "invitation": {
-                "id": id, "node_id": node_id::entity("OI", id), "login": user.login,
-                "email": user.email, "role": role, "created_at": now,
-                "failed_at": null, "failed_reason": null,
-                "inviter": SimpleUser::new(&urls, inviter), "team_count": 0,
-                "invitation_teams_url": format!("{}/orgs/{org}/invitations/{id}/teams", urls.api),
-            },
-            "user": SimpleUser::new(&urls, user),
-        }),
-    );
+    let teams = tx.table::<Teams>();
+    let team_count = tx
+        .table::<TeamInvitations>()
+        .of_user(user.id)
+        .filter(|(team, _)| teams.get(*team).is_some_and(|t| t.org_id == org.id))
+        .count();
+    json!({
+        "id": id, "node_id": node_id::entity("OI", id), "login": user.login,
+        "email": user.email, "role": role, "created_at": created_at,
+        "failed_at": null, "failed_reason": null,
+        "inviter": SimpleUser::new(urls, inviter), "team_count": team_count,
+        "invitation_teams_url": format!("{}/orgs/{}/invitations/{id}/teams", urls.api, org.login),
+    })
 }
 
 pub fn membership(
@@ -105,7 +128,7 @@ pub fn membership(
     source.send(
         tx,
         "membership",
-        action,
+        Some(action),
         None,
         json!({
             "scope": "team",
@@ -134,7 +157,7 @@ pub fn collaborator(
     if action == "edited" {
         body["changes"] = json!({ "old_permission": { "from": legacy_role(before) } });
     }
-    source.send(tx, "member", action, Some(repo_id), body);
+    source.send(tx, "member", Some(action), Some(repo_id), body);
 }
 
 fn legacy_role(role: Option<RepoRole>) -> &'static str {
@@ -159,13 +182,21 @@ pub fn team(
     if let Some(changes) = changes {
         body["changes"] = Value::Object(changes);
     }
-    source.send(tx, "team", action, repo_id, body);
+    source.send(tx, "team", Some(action), repo_id, body);
+}
+
+/// GitHub's `team_add`, which goes with `team` `added_to_repository` when a repository joins a
+/// team.
+pub fn team_add(tx: &mut TxMut<'_>, source: &Source<'_>, team: &Team, repo_id: i64) {
+    let urls = Urls::new(tx.config(), "");
+    let body = json!({ "team": team_payload(tx, &urls, team, source.org) });
+    source.send(tx, "team_add", None, Some(repo_id), body);
 }
 
 fn team_payload(tx: &Tx, urls: &Urls, team: &Team, org: &Account) -> Value {
-    let mut body = json!(TeamSimple::new(urls, team, org));
+    let mut body = json!(view::team_simple(tx, urls, team, org));
     if let Some(parent) = team.parent_id.and_then(|id| tx.table::<Teams>().get(id)) {
-        body["parent"] = json!(TeamSimple::new(urls, parent, org));
+        body["parent"] = json!(view::team_simple(tx, urls, parent, org));
     }
     body
 }

@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 use crate::admin::{self, Permission, Sender, decode, invalid, org, param, read, sender, write};
+use crate::team_state::{self, DefaultPermission};
 use crate::{events, hierarchy, rest};
 
 pub fn register(admin: &mut Admin) {
@@ -40,6 +41,7 @@ struct Seed {
     privacy: Option<TeamPrivacy>,
     description: Option<String>,
     notifications_enabled: Option<bool>,
+    permission: Option<DefaultPermission>,
     sender: Option<String>,
     #[serde(default)]
     members: Vec<MemberSeed>,
@@ -95,6 +97,9 @@ fn seed(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
         created_at: now,
         updated_at: now,
     })?;
+    if let Some(permission) = seed.permission {
+        team_state::set_permission(tx, id, permission.role());
+    }
     events::team(tx, &source, "created", &team, None, None);
     for member in seed.members {
         let user = rest::user(tx, &member.login)?.clone();
@@ -127,7 +132,7 @@ fn seed(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn slugify(name: &str) -> String {
+pub fn slugify(name: &str) -> String {
     name.split(|c: char| !c.is_alphanumeric())
         .filter(|part| !part.is_empty())
         .map(str::to_lowercase)
@@ -167,7 +172,7 @@ fn parent(
     Ok(Some(team.id))
 }
 
-fn current(tx: &Tx, id: i64) -> Result<Arc<Team>, ApiError> {
+pub fn current(tx: &Tx, id: i64) -> Result<Arc<Team>, ApiError> {
     tx.table::<Teams>()
         .get(id)
         .cloned()
@@ -198,6 +203,7 @@ struct Edit {
     parent: PatchText,
     privacy: Option<TeamPrivacy>,
     notifications_enabled: Option<bool>,
+    permission: Option<DefaultPermission>,
     sender: Option<String>,
 }
 
@@ -222,9 +228,7 @@ fn edit(tx: &mut TxMut<'_>, params: &Params, now: Timestamp, body: Value) -> Res
         sender: sender(tx, &org, input.sender.as_deref())?,
     };
     let mut team = (*old).clone();
-    let mut changes = Map::new();
     if let Some(name) = input.name.filter(|name| *name != team.name) {
-        changes.insert("name".into(), json!({ "from": team.name }));
         team.slug = slugify(&name);
         team.name = name;
     }
@@ -232,39 +236,73 @@ fn edit(tx: &mut TxMut<'_>, params: &Params, now: Timestamp, body: Value) -> Res
         team.slug = slug;
     }
     check_slug(&team.slug)?;
-    if let PatchText::Set(description) = input.description
-        && description != team.description
-    {
-        if let Some(before) = &team.description {
-            changes.insert("description".into(), json!({ "from": before }));
-        }
+    if let PatchText::Set(description) = input.description {
         team.description = description;
     }
-    if let Some(privacy) = input.privacy.filter(|privacy| *privacy != team.privacy) {
-        changes.insert("privacy".into(), json!({ "from": team.privacy.as_str() }));
+    if let Some(privacy) = input.privacy {
         team.privacy = privacy;
     }
-    let teams = tx.table::<Teams>();
     if let PatchText::Set(parent_slug) = input.parent {
-        team.parent_id = parent(teams, org.id, team.id, team.privacy, parent_slug.as_deref())?;
-    }
-    if team.privacy == TeamPrivacy::Secret
-        && (team.parent_id.is_some()
-            || teams
-                .child_teams(team.id)
-                .any(|child| child.org_id == org.id))
-    {
-        return Err(invalid("privacy", "A secret team cannot be nested"));
+        team.parent_id = parent(
+            tx.table::<Teams>(),
+            org.id,
+            team.id,
+            team.privacy,
+            parent_slug.as_deref(),
+        )?;
     }
     if let Some(notify) = input.notifications_enabled {
         team.notifications_enabled = notify;
     }
-    if team != *old {
-        team.updated_at = now;
-        tx.table_mut::<Teams>().replace(team.clone())?;
-        events::team(tx, &source, "edited", &team, None, Some(changes));
+    if nested_secret(tx, &team) {
+        return Err(invalid("privacy", "A secret team cannot be nested"));
     }
+    if let Some(permission) = input.permission {
+        team_state::set_permission(tx, team.id, permission.role());
+    }
+    save(tx, &source, &old, team, now)?;
     Ok(())
+}
+
+/// Whether the team is secret and has a parent or a child team, which GitHub refuses: "When a
+/// team is nested, the `privacy` for parent teams cannot be `secret`".
+pub fn nested_secret(tx: &Tx, team: &Team) -> bool {
+    team.privacy == TeamPrivacy::Secret
+        && (team.parent_id.is_some()
+            || tx
+                .table::<Teams>()
+                .child_teams(team.id)
+                .any(|child| child.org_id == team.org_id && child.id != team.id))
+}
+
+/// Stores an edited team and sends `team` `edited` with what changed, when anything did.
+pub fn save(
+    tx: &mut TxMut<'_>,
+    source: &events::Source<'_>,
+    old: &Team,
+    mut team: Team,
+    now: Timestamp,
+) -> Result<Arc<Team>, ApiError> {
+    if team == *old {
+        return current(tx, team.id);
+    }
+    let mut changes = Map::new();
+    if team.name != old.name {
+        changes.insert("name".into(), json!({ "from": old.name }));
+    }
+    if team.description != old.description
+        && let Some(before) = &old.description
+    {
+        changes.insert("description".into(), json!({ "from": before }));
+    }
+    if team.privacy != old.privacy {
+        changes.insert("privacy".into(), json!({ "from": old.privacy.as_str() }));
+    }
+    team.updated_at = now;
+    let saved = Arc::new(team);
+    tx.table_mut::<Teams>().replace(saved.clone())?;
+    events::team(tx, source, "edited", &saved, None, Some(changes));
+    Ok(saved)
 }
 
 fn delete(tx: &mut TxMut<'_>, params: &Params, _: Timestamp, body: Value) -> Result<(), ApiError> {
@@ -274,6 +312,16 @@ fn delete(tx: &mut TxMut<'_>, params: &Params, _: Timestamp, body: Value) -> Res
         org: &org,
         sender: sender(tx, &org, input.sender.as_deref())?,
     };
+    remove(tx, &source, team)
+}
+
+/// Deletes a team with its child teams, and sends `team` `deleted` for each.
+pub fn remove(
+    tx: &mut TxMut<'_>,
+    source: &events::Source<'_>,
+    team: Arc<Team>,
+) -> Result<(), ApiError> {
+    let org_id = team.org_id;
     let mut seen = HashSet::from([team.id]);
     let mut gone = vec![team];
     let mut next = 0;
@@ -281,16 +329,15 @@ fn delete(tx: &mut TxMut<'_>, params: &Params, _: Timestamp, body: Value) -> Res
         gone.extend(
             tx.table::<Teams>()
                 .child_teams(parent)
-                .filter(|t| t.org_id == org.id && seen.insert(t.id))
+                .filter(|t| t.org_id == org_id && seen.insert(t.id))
                 .cloned(),
         );
         next += 1;
     }
     for team in &gone {
-        events::team(tx, &source, "deleted", team, None, None);
+        events::team(tx, source, "deleted", team, None, None);
     }
-    tx.delete(&Deleted::Team(gone[0].clone()))?;
-    Ok(())
+    tx.delete(&Deleted::Team(gone[0].clone()))
 }
 
 #[derive(Deserialize)]
@@ -423,7 +470,7 @@ fn repo_action(
     change_repo(tx, &source, &team, &repository, now, role)
 }
 
-fn change_repo(
+pub fn change_repo(
     tx: &mut TxMut<'_>,
     source: &events::Source<'_>,
     team: &Team,
@@ -466,6 +513,9 @@ fn change_repo(
         (None, None) => return Ok(()),
     };
     events::team(tx, source, action, &updated, Some(repository.id), changes);
+    if old.is_none() {
+        events::team_add(tx, source, &updated, repository.id);
+    }
     Ok(())
 }
 

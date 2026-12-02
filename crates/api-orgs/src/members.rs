@@ -198,7 +198,7 @@ fn object(ctx: &Ctx<'_>) -> Result<Map<String, Value>, ApiError> {
     ctx.body()
 }
 
-fn sender(ctx: &Ctx<'_>, org: &Account) -> i64 {
+pub fn sender(ctx: &Ctx<'_>, org: &Account) -> i64 {
     ctx.actor().account().map_or(org.id, |a| a.id)
 }
 
