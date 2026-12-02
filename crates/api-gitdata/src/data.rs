@@ -515,18 +515,35 @@ fn render_tag(ctx: &Ctx<'_>, id: ObjectId, t: &Tag) -> Result<GitTag, ApiError> 
 
 #[derive(Deserialize)]
 struct NewTag {
-    tag: String,
-    message: String,
-    object: String,
-    #[serde(rename = "type")]
-    kind: String,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    object: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
     #[serde(default)]
     tagger: Option<NewPerson>,
 }
 
+fn supplied(value: Option<String>, name: &str) -> Result<String, ApiError> {
+    value.ok_or_else(|| {
+        ApiError::unprocessable(format!("Invalid request.\n\n\"{name}\" wasn't supplied."))
+    })
+}
+
 pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let body: NewTag = ctx.body()?;
-    let target_kind = match body.kind.as_str() {
+    let name = supplied(body.tag, "tag")?;
+    let message = supplied(body.message, "message")?;
+    let object = supplied(body.object, "object")?;
+    let kind = supplied(body.kind, "type")?;
+    let repo = ctx.repo()?.id;
+    if ctx.git().refs(ctx.tx(), repo, "").is_empty() {
+        return Err(ApiError::conflict("Git Repository is empty."));
+    }
+    let target_kind = match kind.as_str() {
         "commit" => ObjectKind::Commit,
         "tree" => ObjectKind::Tree,
         "blob" => ObjectKind::Blob,
@@ -539,7 +556,7 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         }
     };
     let missing = || unprocessable("Tag", "object", "Object does not exist");
-    let target = parse_oid(&body.object).ok_or_else(missing)?;
+    let target = parse_oid(&object).ok_or_else(missing)?;
     let now = ctx.now();
     let tagger = match &body.tagger {
         Some(p) => p.signature(now, "Tag", "tagger")?,
@@ -548,12 +565,11 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tag = Tag {
         target,
         target_kind,
-        name: body.tag,
+        name,
         tagger: Some(tagger),
-        message: body.message,
+        message,
         gpg_signature: None,
     };
-    let repo = ctx.repo()?.id;
     let id = ctx
         .git()
         .write_tag(ctx.tx(), repo, &tag)

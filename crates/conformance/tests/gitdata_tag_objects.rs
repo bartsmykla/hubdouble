@@ -271,6 +271,36 @@ async fn a_tag_object_is_refused_for_a_bad_type_object_or_name() {
 }
 
 #[tokio::test]
+async fn a_tag_object_in_an_empty_repository_is_a_conflict() {
+    // Given a repository of alice with no commit and no ref
+    let s = TestServer::builder()
+        .fixture()
+        .entry(json!({"kind": "repository", "owner": "alice", "name": "empty", "visibility": "public"}))
+        .register(hubdouble_api_gitdata::register)
+        .start()
+        .await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    assert_eq!(
+        client
+            .get("repos/alice/empty/git/matching-refs/")
+            .await
+            .json(),
+        json!([])
+    );
+
+    // When a tag object of a blob SHA is created there
+    let answer = client
+        .post(
+            "repos/alice/empty/git/tags",
+            &json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob"}),
+        )
+        .await;
+
+    // Then it answers 409, as live GitHub answers a tag read in an empty repository
+    assert_eq!(answer.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn a_tag_object_needs_contents_write_on_a_repository_the_caller_sees() {
     // Given a blob that git hashes as hello.txt
     let s = server().await;
