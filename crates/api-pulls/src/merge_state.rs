@@ -572,8 +572,10 @@ impl Classes {
         let Some(found) = rules.reachable(paths, room) else {
             return Some(Self::by(rules, rules.whole.get()?.as_ref()?, paths, limits));
         };
-        if found.len().saturating_mul(paths.len()) <= DIRECT {
-            return Some(Self::direct(rules, &found, paths, limits.0));
+        if found.len().saturating_mul(paths.len()) <= DIRECT
+            && let Some(classes) = Self::direct(rules, &found, paths, limits.0)
+        {
+            return Some(Some(classes));
         }
         Some(Self::by(rules, &View::of(rules, &found)?, paths, limits))
     }
@@ -5211,6 +5213,40 @@ mod tests {
             panic!("not an index of paths");
         };
         assert!(parts.0.get().is_some_and(Option::is_none));
+    }
+
+    #[test]
+    fn a_push_whose_direct_build_passes_its_limit_indexes_the_files_with_the_matcher() {
+        // Given a file that 64 lines cover, few enough for a direct build: `* @a`, then 63
+        // copies of `* @b`, which the matcher keeps once, and the smallest limit that the
+        // matcher fits
+        let text = (0..63).fold("* @a\n".to_owned(), |text, _| text + "* @b\n");
+        let rules = Rules::of(text.clone(), LIMITS);
+        let paths = vec!["a.rs".to_owned()];
+        let mut room = usize::MAX;
+        let Some(found) = rules.reachable(&paths, &mut room) else {
+            panic!("no reachable rules without a room");
+        };
+        assert_eq!(found.len() * paths.len(), DIRECT);
+        let matcher = view(&rules, &found);
+        let smallest = |fits: &dyn Fn(usize) -> bool| (0..4 << 10).find(|&limit| fits(limit));
+        let by = |limit| Classes::by(&rules, &matcher, &paths, (limit, WALK_BYTES)).is_some();
+        let direct = |limit| Classes::direct(&rules, &found, &paths, limit).is_some();
+        let (Some(limit), Some(direct)) = (smallest(&by), smallest(&direct)) else {
+            panic!("no build fits 4 KiB");
+        };
+        assert!(limit < direct);
+
+        // When a push indexes the file in that limit
+        let classes = Classes::of(&rules, &paths, (limit, WALK_BYTES), &mut room);
+
+        // Then the push builds the index with the matcher, which gives the file the owners of
+        // its last valid line
+        let who = Writers(&["*"]);
+        assert_eq!(
+            classes.flatten().map(|classes| classes.groups(&who)),
+            Some(last_valid_owners(&text, &paths, &who))
+        );
     }
 
     #[test]
