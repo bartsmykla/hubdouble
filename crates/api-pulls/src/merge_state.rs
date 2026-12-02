@@ -474,18 +474,16 @@ impl Interned {
             at = self.earlier.get(at as usize).copied().unwrap_or(NONE);
         }
         let copy = count * size_of::<Box<str>>() + names.clone().map(str::len).sum::<usize>();
-        let mut held = self.bytes();
-        for (growth, old) in [
-            (vec_growth(&self.owners, 1), list_bytes(&self.owners)),
-            (vec_growth(&self.earlier, 1), list_bytes(&self.earlier)),
-            (vec_growth(&self.stamps, 1), list_bytes(&self.stamps)),
-            (map_growth(&self.heads, 1), table_bytes(&self.heads)),
-        ] {
-            room.checked_sub(held + growth)?;
-            if growth > 0 {
-                held = held + growth - old;
-            }
-        }
+        let held = held_after(
+            self.bytes(),
+            &[
+                (vec_growth(&self.owners, 1), list_bytes(&self.owners)),
+                (vec_growth(&self.earlier, 1), list_bytes(&self.earlier)),
+                (vec_growth(&self.stamps, 1), list_bytes(&self.stamps)),
+                (map_growth(&self.heads, 1), table_bytes(&self.heads)),
+            ],
+            room,
+        )?;
         room.checked_sub(held + copy)?;
         self.owners.reserve(1);
         self.earlier.reserve(1);
@@ -501,6 +499,16 @@ impl Interned {
         self.names += copy;
         Some(id)
     }
+}
+
+fn held_after(mut held: usize, growths: &[(usize, usize)], room: usize) -> Option<usize> {
+    for &(growth, old) in growths {
+        room.checked_sub(held + growth)?;
+        if growth > 0 {
+            held = held + growth - old;
+        }
+    }
+    Some(held)
 }
 
 fn run<'i, T>(items: &'i [T], ends: &[u32], i: usize) -> &'i [T] {
@@ -821,13 +829,31 @@ impl Merged {
                 .filter(|names| !self.owners.contains_key(*names))
                 .count()
         };
-        let growth = map_growth(&self.owners, new)
-            + ids_bytes
-            + list_growth(&self.chains, classes.chains.len())
-            + list_growth(&self.chain_ends, classes.chain_ends.len())
-            + list_growth(&self.lists, classes.lists.len())
-            + list_growth(&self.list_ends, classes.list_ends.len());
-        limit.checked_sub(self.bytes() + part_bytes + growth)?;
+        let (chains, chain_ends) = (classes.chains.len(), classes.chain_ends.len());
+        let (lists, list_ends) = (classes.lists.len(), classes.list_ends.len());
+        let held = held_after(
+            self.bytes() + part_bytes,
+            &[
+                (vec_growth(&self.chains, chains), list_bytes(&self.chains)),
+                (
+                    vec_growth(&self.chain_ends, chain_ends),
+                    list_bytes(&self.chain_ends),
+                ),
+                (vec_growth(&self.lists, lists), list_bytes(&self.lists)),
+                (
+                    vec_growth(&self.list_ends, list_ends),
+                    list_bytes(&self.list_ends),
+                ),
+                (table_growth(&self.owners, new), table_bytes(&self.owners)),
+            ],
+            limit,
+        )?;
+        limit.checked_sub(held + ids_bytes)?;
+        self.chains.reserve(chains);
+        self.chain_ends.reserve(chain_ends);
+        self.lists.reserve(lists);
+        self.list_ends.reserve(list_ends);
+        self.owners.reserve(new);
         self.parts += 1;
         let offset = narrow(self.chain_ends.len());
         let ids: Vec<u32> = classes
@@ -2162,9 +2188,7 @@ impl Matcher {
             if parts.is_some_and(|(slashes, ..)| slashes >= MAX_SEGMENTS) {
                 continue;
             }
-            let lists = (start.capacity() + anywhere.capacity()) * size_of::<(u32, u32)>()
-                + list_growth(&start, 1)
-                + list_growth(&anywhere, 1);
+            let lists = (start.capacity() + anywhere.capacity()) * size_of::<(u32, u32)>();
             if build.held() + build.most(shape.core.len(), parts) + lists > limit {
                 return None;
             }
@@ -2172,12 +2196,16 @@ impl Matcher {
                 rule.pattern.start as usize + pattern.len() - pattern.trim_start_matches('/').len();
             let core = from..from + shape.core.len();
             let state = build.pattern(core, shape.anchored, Takes::of(&shape));
-            match build.states.get(state as usize) {
-                Some(at) if at.step == Step::Segments => anywhere.push((at.next, id)),
-                Some(_) if shape.anchored => start.push((state, id)),
-                Some(_) => anywhere.push((state, id)),
-                None => {}
+            let (list, entry) = match build.states.get(state as usize) {
+                Some(at) if at.step == Step::Segments => (&mut anywhere, (at.next, id)),
+                Some(_) if shape.anchored => (&mut start, (state, id)),
+                Some(_) => (&mut anywhere, (state, id)),
+                None => continue,
+            };
+            if build.held() + lists + vec_growth(list, 1) > limit {
+                return None;
             }
+            list.push(entry);
         }
         let lists = (start.capacity() + anywhere.capacity()) * size_of::<(u32, u32)>();
         let Build {
@@ -2982,6 +3010,8 @@ impl Matcher {
         crossed.sort_unstable();
         crossed.dedup();
         let accept = active.last() == Some(&narrow(tokens.len()));
+        drop((active, next));
+        spare += 2 * positions * size_of::<u32>();
         let more = usize::from(accept) + crossed.len();
         spare.checked_sub(vec_growth(out, more))?;
         let before = list_bytes(out);
@@ -6269,6 +6299,90 @@ mod tests {
         // Then the first refuses and the second fits, with the 3 owner lists held once
         assert_eq!((tight, added), (None, Some(())));
         assert_eq!(merged.owners.len(), 3);
+    }
+
+    #[test]
+    fn a_part_that_grows_the_full_lists_of_a_merge_takes_room_for_one_list_at_a_time() {
+        // Given a merge of a part of 1024 classes in 1024 lists of one class, whose chain, chain
+        // end, list and list end slots are all full, and a part of one more class in one list
+        let part = |classes: u32| Classes {
+            owners: vec![vec![Box::from("@o")].into_boxed_slice()].into(),
+            chains: vec![(0, 0); classes as usize].into(),
+            chain_ends: (1..=classes).collect(),
+            lists: (0..classes).collect(),
+            list_ends: (1..=classes).collect(),
+        };
+        let merge = || {
+            let mut merged = Merged::new(1);
+            merged
+                .add(part(1024), &[NONE], usize::MAX)
+                .expect("no bound");
+            merged
+        };
+        let merged = merge();
+        let full = [&merged.chain_ends, &merged.lists, &merged.list_ends].map(Vec::capacity);
+        assert_eq!((merged.chains.capacity(), full), (1024, [1024; 3]));
+        let room = merged.bytes()
+            + part(1).bytes()
+            + size_of::<u32>()
+            + list_bytes(&merged.chains)
+            + list_bytes(&merged.chain_ends)
+            + list_bytes(&merged.lists)
+            + 2 * list_bytes(&merged.list_ends);
+
+        // When the part is added in one byte less than the merge, the part with its file, the
+        // doubled chain, chain end and list slots, and the old and new list end slots that grow
+        // last hold, and then in that room
+        let tight = merge().add(part(1), &[NONE], room - 1);
+        let added = merge().add(part(1), &[NONE], room);
+
+        // Then the first refuses and the second fits, as each list gives back its old slots
+        // before the next one grows
+        assert_eq!((tight, added), (None, Some(())));
+    }
+
+    #[test]
+    fn a_step_takes_room_for_its_output_after_it_gives_back_its_position_lists() {
+        // Given the state of the rule `/**a` and 20 times `**/a` and then `y`, that reads its
+        // rule token by token and whose later `**/` can leave a name after an `a`, and an output
+        // list of 64 steps in 64 slots
+        let rules = Rules::of(format!("/**a{}y @o\n", "**/a".repeat(20)), LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let (state, positions) = matcher
+            .states
+            .iter()
+            .enumerate()
+            .find(|(_, at)| !at.tokens.is_empty())
+            .map(|(state, at)| (narrow(state), at.tokens.len() + 1))
+            .expect("a state that reads tokens");
+        let step = |room: usize| {
+            let (mut out, mut room): (Steps, _) = ((0..64).map(|n| (n, n)).collect(), room);
+            let stepped = matcher.step_on(&rules.text, (state, 0), "aa", (&mut out, &mut room));
+            stepped.map(|()| out.len())
+        };
+
+        // When the state steps through the name `aa`, which crosses a later exit of the rule,
+        // without a bound, and in the least room it fits
+        let unbound = step(1 << 20);
+        let (mut least, mut most) = (0, 1 << 20);
+        while least < most {
+            let room = usize::midpoint(least, most);
+            if step(room).is_some() {
+                most = room;
+            } else {
+                least = room + 1;
+            }
+        }
+
+        // Then it adds the exits it crosses to the output, and it needs room for its 128 new
+        // output slots, but less than for those slots and its two lists of positions together
+        let slots = 128 * size_of::<(u32, u32)>();
+        let lists = 2 * positions * size_of::<u32>();
+        assert!(unbound.is_some_and(|len| len > 64));
+        assert!(
+            least >= slots && least < slots + lists,
+            "{least} of {slots} and {lists}"
+        );
     }
 
     #[test]
