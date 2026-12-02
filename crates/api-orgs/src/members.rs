@@ -4,7 +4,7 @@ use http::HeaderName;
 use hubdouble_auth::{self as auth, Actor, Target};
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, FieldError, Membership, MembershipState, OrgRole,
-    Requirement, TokenKind,
+    Requirement, Token, TokenKind,
 };
 use hubdouble_render::{OrgMembership, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Registry, Reply};
@@ -83,10 +83,15 @@ pub enum Viewer {
     Outside,
 }
 
-fn installed(tx: &Tx, app_id: i64, org_id: i64) -> Option<&Arc<hubdouble_model::Installation>> {
+fn installed<'t>(
+    tx: &'t Tx,
+    token: &Token,
+    app_id: i64,
+    org_id: i64,
+) -> Option<&'t Arc<hubdouble_model::Installation>> {
     tx.table::<Installations>()
         .of(app_id, org_id)
-        .filter(|i| i.suspended_at.is_none())
+        .filter(|i| i.suspended_at.is_none() && token.installation_id.is_none_or(|id| id == i.id))
 }
 
 pub fn viewer(ctx: &Ctx<'_>, org: &Account) -> Viewer {
@@ -98,7 +103,7 @@ pub fn viewer(ctx: &Ctx<'_>, org: &Account) -> Viewer {
             let reaches = token
                 .app_id
                 .filter(|_| token.kind == TokenKind::User)
-                .is_none_or(|app| installed(ctx.tx(), app, org.id).is_some());
+                .is_none_or(|app| installed(ctx.tx(), token, app, org.id).is_some());
             match hierarchy::org_role(ctx.tx(), org.id, user.id).filter(|_| reaches) {
                 Some(OrgRole::Admin) => Viewer::Owner,
                 Some(OrgRole::Member) => Viewer::Member,
@@ -134,7 +139,13 @@ pub fn app_holds(ctx: &Ctx<'_>, org: &Account, permission: &str, access: Access)
             let Some(app) = token.app_id.filter(|_| token.kind == TokenKind::User) else {
                 return true;
             };
-            installed(ctx.tx(), app, org.id).and_then(|i| i.permissions.get(permission))
+            let granted =
+                installed(ctx.tx(), token, app, org.id).and_then(|i| i.permissions.get(permission));
+            if token.installation_id.is_some() {
+                token.permissions.get(permission).min(granted)
+            } else {
+                granted
+            }
         }
         _ => return true,
     };
