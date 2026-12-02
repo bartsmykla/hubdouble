@@ -334,39 +334,37 @@ fn chains_of<I: Iterator<Item = usize> + Clone>(
     (classes, copies_of): (usize, impl Fn(usize) -> I),
     (bytes, limit): (usize, usize),
 ) -> Option<Chains> {
-    let most = (0..classes)
-        .map(|class| copies_of(class).count())
-        .sum::<usize>();
-    let room =
-        limit.checked_sub(bytes + classes * size_of::<u32>() + most * size_of::<(u32, u32)>())?;
-    let (mut chains, mut chain_ends) = (Vec::with_capacity(most), Vec::with_capacity(classes));
+    let room = limit.checked_sub(bytes + classes * size_of::<u32>())?;
+    let mut chain_ends = Vec::with_capacity(classes);
     let (mut interned, mut copies) = (Interned::default(), Vec::new());
-    for (class, stamp) in (0..classes).zip(1_u32..) {
-        let all = copies_of(class);
-        let count = all.clone().count();
-        copies.clear();
-        room.checked_sub(interned.bytes() + list_bytes(&copies) + vec_growth(&copies, count))?;
-        copies.reserve(count);
-        copies.extend(all);
-        copies.sort_unstable_by(|a, b| b.cmp(a));
-        for &i in &copies {
-            let Some(names) = rules.owners(i) else {
-                continue;
-            };
-            let always = names.clone().next().is_none();
-            let id = interned.id(names, room.checked_sub(list_bytes(&copies))?)?;
-            if interned.stamps.get(id as usize) == Some(&stamp) {
-                continue;
-            }
-            if let Some(at) = interned.stamps.get_mut(id as usize) {
-                *at = stamp;
-            }
-            chains.push((narrow(i), id));
-            if always {
-                break;
-            }
-        }
-        chain_ends.push(narrow(chains.len()));
+    let mut kept = 0;
+    for class in 0..classes {
+        let held = (&mut interned, &mut copies);
+        kept_chains(
+            rules,
+            copies_of(class),
+            held,
+            (narrow(class + 1), room),
+            |_, _| {
+                kept += 1;
+            },
+        )?;
+        chain_ends.push(narrow(kept));
+    }
+    let room = room.checked_sub(kept * size_of::<(u32, u32)>())?;
+    let mut chains = Vec::with_capacity(kept);
+    interned.stamps.fill(0);
+    for class in 0..classes {
+        let held = (&mut interned, &mut copies);
+        kept_chains(
+            rules,
+            copies_of(class),
+            held,
+            (narrow(class + 1), room),
+            |i, id| {
+                chains.push((narrow(i), id));
+            },
+        )?;
     }
     drop(copies);
     let Interned {
@@ -377,8 +375,42 @@ fn chains_of<I: Iterator<Item = usize> + Clone>(
         stamps,
     } = interned;
     drop((heads, earlier, stamps));
-    room.checked_sub(names + list_bytes(&owners) + shrink_bytes(&owners) + shrink_bytes(&chains))?;
+    room.checked_sub(names + list_bytes(&owners) + shrink_bytes(&owners))?;
     Some((owners.into(), chains.into(), chain_ends.into()))
+}
+
+fn kept_chains(
+    rules: &Rules,
+    all: impl Iterator<Item = usize> + Clone,
+    (interned, copies): (&mut Interned, &mut Vec<usize>),
+    (stamp, room): (u32, usize),
+    mut keep: impl FnMut(usize, u32),
+) -> Option<()> {
+    let count = all.clone().count();
+    copies.clear();
+    room.checked_sub(interned.bytes() + list_bytes(copies) + vec_growth(copies, count))?;
+    copies.reserve(count);
+    copies.extend(all);
+    copies.sort_unstable_by(|a, b| b.cmp(a));
+    let room = room.checked_sub(list_bytes(copies))?;
+    for &i in copies.iter() {
+        let Some(names) = rules.owners(i) else {
+            continue;
+        };
+        let always = names.clone().next().is_none();
+        let id = interned.id(names, room)?;
+        if interned.stamps.get(id as usize) == Some(&stamp) {
+            continue;
+        }
+        if let Some(at) = interned.stamps.get_mut(id as usize) {
+            *at = stamp;
+        }
+        keep(i, id);
+        if always {
+            break;
+        }
+    }
+    Some(())
 }
 
 #[derive(Default)]
@@ -4674,6 +4706,26 @@ mod tests {
         // Then both parts fit while they are shared, and the lists of the files do not
         assert!(first.is_some() && second.is_some() && held <= 1 << 20);
         assert!(classes.is_none());
+    }
+
+    #[test]
+    fn a_class_holds_room_only_for_the_chains_it_keeps() {
+        // Given 200000 rules of one class that differ only in their comment, so that they share
+        // one owner list
+        let text = (0..200_000)
+            .map(|k| format!("* @a #{k}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rules = Rules::of(text, LIMITS);
+
+        // When their chains are built within 2 MiB, which their 1.6 MB of rule numbers fit,
+        // but not also a chain for each of them
+        let built = chains_of(&rules, (1, |_| 0..200_000), (0, 2 << 20));
+
+        // Then the class keeps one chain, of the last rule
+        let (owners, chains, ends) = built.expect("the chains fit");
+        assert_eq!(owners.len(), 1);
+        assert_eq!((&*chains, &*ends), (&[(199_999, 0)][..], &[1][..]));
     }
 
     #[test]
