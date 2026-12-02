@@ -70,17 +70,6 @@ fn commit(c: &Commit) -> gix_object::Commit {
     }
 }
 
-fn tag(t: &Tag) -> gix_object::Tag {
-    gix_object::Tag {
-        target: oid(t.target),
-        target_kind: kind(t.target_kind),
-        name: t.name.as_str().into(),
-        tagger: t.tagger.as_ref().map(actor),
-        message: t.message.as_str().into(),
-        signature: t.gpg_signature.as_deref().map(BString::from),
-    }
-}
-
 fn write(object: &gix_object::Object) -> Result<Vec<u8>, GitError> {
     let mut out = Vec::new();
     object
@@ -91,9 +80,12 @@ fn write(object: &gix_object::Object) -> Result<Vec<u8>, GitError> {
 
 fn tag_bytes(t: &Tag) -> Result<Vec<u8>, GitError> {
     let mut out = write(&gix_object::Object::Tag(gix_object::Tag {
+        target: oid(t.target),
+        target_kind: kind(t.target_kind),
+        name: t.name.as_str().into(),
+        tagger: t.tagger.as_ref().map(actor),
         message: BString::default(),
         signature: None,
-        ..tag(t)
     }))?;
     out.push(b'\n');
     out.extend_from_slice(t.message.as_bytes());

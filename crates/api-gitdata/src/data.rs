@@ -533,15 +533,21 @@ struct GitTag {
     verification: Verification,
 }
 
-fn render_tag(ctx: &Ctx<'_>, id: ObjectId, t: &Tag) -> Result<GitTag, ApiError> {
+fn render_tag(ctx: &Ctx<'_>, id: ObjectId, t: &Tag, scanned: bool) -> Result<GitTag, ApiError> {
     let links = Links::of(ctx)?;
     let repo = ctx.repo()?.id;
     let tagger = t
         .tagger
         .clone()
         .unwrap_or_else(hubdouble_git::Signature::seed);
-    let message = format!("{}{}", t.message, t.gpg_signature.as_deref().unwrap_or(""));
-    let (_, signature) = split_signature(message.clone());
+    let (message, signature) = match &t.gpg_signature {
+        Some(s) => (format!("{}{s}", t.message), Some(s.clone())),
+        None if scanned => (t.message.clone(), None),
+        None => (
+            t.message.clone(),
+            signature_start(&t.message).map(|i| t.message[i..].to_owned()),
+        ),
+    };
     Ok(GitTag {
         node_id: object_node_id(ObjectKind::Tag, repo, id),
         tag: t.name.clone(),
@@ -574,15 +580,10 @@ const SIGNATURE_STARTS: [&str; 4] = [
     "-----BEGIN SIGNED MESSAGE-----",
 ];
 
-fn split_signature(mut message: String) -> (String, Option<String>) {
-    let start = std::iter::once(0)
+fn signature_start(message: &str) -> Option<usize> {
+    std::iter::once(0)
         .chain(message.match_indices('\n').map(|(i, _)| i + 1))
-        .rfind(|&i| SIGNATURE_STARTS.iter().any(|s| message[i..].starts_with(s)));
-    let Some(start) = start else {
-        return (message, None);
-    };
-    let signature = message.split_off(start);
-    (message, Some(signature))
+        .rfind(|&i| SIGNATURE_STARTS.iter().any(|s| message[i..].starts_with(s)))
 }
 
 #[derive(Deserialize)]
@@ -634,7 +635,8 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         Some(p) => p.signature(now, "Tag", "tagger")?,
         None => caller(sender(ctx.actor())?, now),
     };
-    let (message, gpg_signature) = split_signature(message);
+    let mut message = message;
+    let gpg_signature = signature_start(&message).map(|i| message.split_off(i));
     let tag = Tag {
         target,
         target_kind,
@@ -654,7 +656,7 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             GitError::Invalid(_) => unprocessable("Tag", "tag", "tag is not a valid tag name"),
             other => other.into(),
         })?;
-    let tag = render_tag(ctx, id, &tag)?;
+    let tag = render_tag(ctx, id, &tag, true)?;
     Reply::json(&tag)?
         .status(StatusCode::CREATED)
         .header(LOCATION, &tag.url)
@@ -664,5 +666,5 @@ pub(crate) fn get_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (id, ObjectData::Tag(t)) = object_param(ctx, "tag_sha")? else {
         return Err(ApiError::not_found());
     };
-    Reply::json(&render_tag(ctx, id, &t)?)
+    Reply::json(&render_tag(ctx, id, &t, false)?)
 }
