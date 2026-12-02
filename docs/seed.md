@@ -716,6 +716,50 @@ GitHub computes the languages of a repository from its files. hubdouble stores w
     Shell: 912
 ```
 
+## `repository_invitation`
+
+A pending invitation to a repository. The invitee becomes a collaborator only by accepting it through `PATCH /user/repository_invitations/{invitation_id}`.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `repository` | `owner/repo` string | Yes | None |
+| `invitee` | User login string, not the repository owner | Yes | None |
+| `inviter` | User login string | Yes for a repository of an organization | The owner of a personal repository |
+| `permission` | `read`, `triage`, `write`, `maintain`, or `admin` | No | `write` |
+| `created_at` | RFC 3339 time string | No | The server's current time |
+
+An invitation older than 7 days is listed with `expired: true` and cannot be accepted. The ID is allocated. A second invitation of the same user to the same repository changes the role of the first.
+
+```yaml
+- kind: repository_invitation
+  repository: workshop/demo
+  invitee: bob
+  inviter: alice
+  permission: triage
+```
+
+## `deploy_key`
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `repository` | `owner/repo` string | Yes | None |
+| `key` | OpenSSH public key line, not used by another deploy key | Yes | None |
+| `title` | String | No | The key's comment, else empty |
+| `read_only` | Boolean | No | `false` |
+| `added_by` | User login string | No | The repository owner |
+| `created_at` | RFC 3339 time string | No | The server's current time |
+| `last_used` | RFC 3339 time string | No | `null` |
+
+`last_used` records a Git access that hubdouble does not serve. The ID is allocated.
+
+```yaml
+- kind: deploy_key
+  repository: workshop/demo
+  key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHaSw601QLuAPAILOu5mzYiHEjI06gxucUPArdc/9DHt ci
+  read_only: true
+  last_used: 2026-02-03T04:05:06Z
+```
+
 ## `ruleset`
 
 | Field | Type | Required | Default |
