@@ -409,16 +409,12 @@ fn list(ctx: &Ctx<'_>, variable: bool, org: bool) -> Result<Reply, ApiError> {
         .map(|entry| &entry.value)
         .collect();
     items.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    let count = items.len();
-    let (start, size) = crate::window(ctx)?;
-    let start = start.min(count);
-    let end = start.saturating_add(size).min(count);
-    crate::page(
-        ctx,
-        if variable { "variables" } else { "secrets" },
-        count,
-        &items[start..end],
-    )
+    let (params, key) = if variable {
+        (ctx.page_params_sized(10, 30)?, "variables")
+    } else {
+        (ctx.page_params()?, "secrets")
+    };
+    crate::page_of(ctx, key, params, &items)
 }
 
 fn applies(entry: &Entry, repo: &Repo) -> bool {

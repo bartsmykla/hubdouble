@@ -121,9 +121,18 @@ fn page<T: Serialize>(
     count: usize,
     values: &[T],
 ) -> Result<Reply, ApiError> {
+    page_sized(ctx, key, count, ctx.page_params()?, values)
+}
+
+fn page_sized<T: Serialize>(
+    ctx: &Ctx<'_>,
+    key: &str,
+    count: usize,
+    Page { page, per_page }: Page,
+    values: &[T],
+) -> Result<Reply, ApiError> {
     let body = Collection { key, count, values };
     let reply = Reply::json(&body)?;
-    let Page { page, per_page } = ctx.page_params()?;
     match ctx.link_header(page, count.div_ceil(per_page).max(1)) {
         Some(link) => reply.header(LINK, &link),
         None => Ok(reply),
@@ -148,4 +157,18 @@ impl<T: Serialize> Serialize for Collection<'_, T> {
 fn window(ctx: &Ctx<'_>) -> Result<(usize, usize), ApiError> {
     let Page { page, per_page } = ctx.page_params()?;
     Ok(((page - 1).saturating_mul(per_page), per_page))
+}
+
+/// One page of `items` under `key`, with `total_count` and the `Link` header, from the
+/// `page` and `per_page` that `params` read.
+fn page_of<T: Serialize>(
+    ctx: &Ctx<'_>,
+    key: &str,
+    params: Page,
+    items: &[T],
+) -> Result<Reply, ApiError> {
+    let count = items.len();
+    let start = (params.page - 1).saturating_mul(params.per_page).min(count);
+    let end = start.saturating_add(params.per_page).min(count);
+    page_sized(ctx, key, count, params, &items[start..end])
 }
