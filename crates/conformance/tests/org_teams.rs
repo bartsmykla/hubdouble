@@ -492,29 +492,7 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
     }
     deliveries(&server).await;
 
-    // When bob names a team with marks, as the description's example, names two teams that
-    // differ by an underscore and a hyphen, names teams with a comma below, a dotted capital I,
-    // a separate combining mark, and a stacked Vietnamese letter written both precomposed and
-    // decomposed, and then changes only the permission of solo
-    let marked = bob
-        .post("orgs/acme/teams", &json!({"name": "My TEam Näme"}))
-        .await;
-    let underscored = bob
-        .post("orgs/acme/teams", &json!({"name": "release_managers"}))
-        .await;
-    let hyphenated = bob
-        .post("orgs/acme/teams", &json!({"name": "release-managers"}))
-        .await;
-    let mut marks = Vec::new();
-    for name in [
-        "Echipa Ștefan",
-        "İzmir",
-        "Na\u{308}me",
-        "Việt Nam",
-        "Vie\u{323}\u{302}t Team",
-    ] {
-        marks.push(bob.post("orgs/acme/teams", &json!({"name": name})).await);
-    }
+    // When bob changes only the permission of solo
     let permission = bob
         .call_json(
             Method::PATCH,
@@ -523,26 +501,7 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
         )
         .await;
 
-    // Then the slug is the description's my-team-name, an underscore stays, so the two
-    // release teams are distinct, every mark folds into its base letter, and the permission
-    // edit answers 201 and sends team edited with it
-    assert_eq!(expect(marked, 201).json()["slug"], "my-team-name");
-    assert_eq!(expect(underscored, 201).json()["slug"], "release_managers");
-    assert_eq!(expect(hyphenated, 201).json()["slug"], "release-managers");
-    let slugs: Vec<Value> = marks
-        .into_iter()
-        .map(|answer| expect(answer, 201).json()["slug"].clone())
-        .collect();
-    assert_eq!(
-        slugs,
-        [
-            json!("echipa-stefan"),
-            json!("izmir"),
-            json!("name"),
-            json!("viet-nam"),
-            json!("viet-team")
-        ]
-    );
+    // Then the edit answers 201 and sends team edited with it
     assert_eq!(expect(permission, 201).json()["permission"], "push");
     let events = deliveries(&server).await;
     let edited: Vec<&Value> = events
@@ -552,6 +511,48 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
         .collect();
     assert_eq!(edited.len(), 1);
     assert_eq!(edited[0]["team"]["permission"], "push");
+}
+
+#[tokio::test]
+async fn a_team_slug_folds_marks_to_base_letters_and_keeps_underscores() {
+    // Given bob, a member of acme
+    let server = setup().start().await;
+    let bob = client(&server, BOB);
+
+    // When bob names a team with marks, as the description's example, two teams that differ
+    // by an underscore and a hyphen, and teams with a comma below, a dotted capital I, a
+    // separate combining mark, and a stacked Vietnamese letter written both precomposed and
+    // decomposed
+    let mut slugs = Vec::new();
+    for name in [
+        "My TEam Näme",
+        "release_managers",
+        "release-managers",
+        "Echipa Ștefan",
+        "İzmir",
+        "Na\u{308}me",
+        "Việt Nam",
+        "Vie\u{323}\u{302}t Team",
+    ] {
+        let created = bob.post("orgs/acme/teams", &json!({"name": name})).await;
+        slugs.push(expect(created, 201).json()["slug"].clone());
+    }
+
+    // Then the first slug is the description's my-team-name, an underscore stays, so the two
+    // release teams are distinct, and every mark folds into its base letter
+    assert_eq!(
+        slugs,
+        [
+            "my-team-name",
+            "release_managers",
+            "release-managers",
+            "echipa-stefan",
+            "izmir",
+            "name",
+            "viet-nam",
+            "viet-team",
+        ]
+    );
 }
 
 #[tokio::test]
