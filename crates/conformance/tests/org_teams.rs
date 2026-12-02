@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use http::{Method, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use hubdouble_api_orgs::{TeamInvitations, TeamPermissions};
 use hubdouble_model::{Timestamp, Token, TokenKind};
 use hubdouble_store::Tokens;
@@ -242,6 +242,32 @@ async fn an_owner_creates_edits_and_deletes_a_team_and_each_write_sends_its_webh
 }
 
 #[tokio::test]
+async fn a_create_under_the_newer_api_version_takes_no_permission() {
+    // Given alice and the API version whose description drops `permission` from the create
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-github-api-version",
+        HeaderValue::from_static("2026-03-10"),
+    );
+
+    // When she creates a team with a permission that the older version refuses
+    let body = json!({"name": "Newer", "permission": "admin"});
+    let created = alice
+        .call_json_headers(
+            Method::POST,
+            "orgs/acme/teams",
+            body.to_string().into_bytes(),
+            headers,
+        )
+        .await;
+
+    // Then the team is created with the default permission
+    assert_eq!(expect(created, 201).json()["permission"], "pull");
+}
+
+#[tokio::test]
 async fn a_seeded_slug_is_ascii_and_a_new_team_on_it_in_another_case_is_refused_as_a_team() {
     // Given a seeded team platform under the slug OPS
     let server = setup()
@@ -265,8 +291,10 @@ async fn a_seeded_slug_is_ascii_and_a_new_team_on_it_in_another_case_is_refused_
     // Then the name is taken, as slugs match without case, and the admin API refuses a slug
     // that is not ASCII, as it makes an html_url that GitHub's team schema refuses
     let error = &expect(answer, 422).json()["errors"][0];
-    assert_eq!(error["resource"], "Team");
-    assert_eq!(error["code"], "already_exists");
+    assert_eq!(
+        (&error["resource"], &error["field"], &error["code"]),
+        (&json!("Team"), &json!("data"), &json!("unprocessable"))
+    );
     assert_eq!(other.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
@@ -492,7 +520,7 @@ async fn invalid_team_writes_answer_422_and_change_nothing() {
             Method::POST,
             "orgs/acme/teams",
             json!({"name": "Crew"}),
-            "name",
+            "data",
         ),
         (
             Method::POST,
@@ -540,7 +568,7 @@ async fn invalid_team_writes_answer_422_and_change_nothing() {
             Method::POST,
             "orgs/acme/teams",
             json!({"name": "ROOT"}),
-            "name",
+            "data",
         ),
     ] {
         let answer = expect(alice.call_json(method, path, &body).await, 422);

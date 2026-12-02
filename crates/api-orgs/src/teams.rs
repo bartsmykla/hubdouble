@@ -182,7 +182,15 @@ fn unique(tx: &Tx, org_id: i64, team_id: i64, name: &str, slug: &str) -> Result<
             && (t.slug.eq_ignore_ascii_case(slug) || t.name.to_lowercase() == name.to_lowercase())
     });
     if taken {
-        return Err(invalid("Team", "name", "already_exists"));
+        return Err(
+            ApiError::unprocessable("Validation Failed").with_error(FieldError {
+                resource: "Team".to_owned(),
+                field: "data".to_owned(),
+                code: "unprocessable".to_owned(),
+                message: Some("Name must be unique for this org".to_owned()),
+                value: None,
+            }),
+        );
     }
     Ok(())
 }
@@ -330,7 +338,10 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             org.login
         )));
     }
-    let body: Map<String, Value> = ctx.body()?;
+    let mut body: Map<String, Value> = ctx.body()?;
+    if ctx.header("x-github-api-version") == Some("2026-03-10") {
+        body.remove("permission");
+    }
     no_nulls(&body, &[])?;
     let (name, slug) = name(&body)?.ok_or_else(|| invalid("Team", "name", "missing_field"))?;
     let description = text(&body, "description")?.value();
