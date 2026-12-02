@@ -410,8 +410,12 @@ impl<'a> PlanView<'a> {
 }
 
 fn plans(ctx: &Ctx<'_>, listing: &Listing<'_>) -> Result<Reply, ApiError> {
+    let plans = listing.plans();
+    if plans.is_empty() {
+        return Err(ApiError::not_found());
+    }
     let urls = ctx.urls();
-    ctx.page(&listing.plans(), |plan| PlanView::new(urls, plan))
+    ctx.page(&plans, |plan| PlanView::new(urls, plan))
 }
 
 fn purchase_rest(urls: &Urls, listing: &Listing<'_>, purchase: &Purchase) -> Value {
@@ -518,17 +522,25 @@ fn billed(tx: &Tx, user_id: i64) -> Vec<i64> {
 
 fn mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
-    let (app_id, user_id) = match ctx.actor() {
-        Actor::User { token, user } if token.kind == TokenKind::User => (token.app_id, user.id),
-        _ => (None, 0),
+    let (app_id, user_id, scope) = match ctx.actor() {
+        Actor::User { token, user } if token.kind == TokenKind::User => {
+            (token.app_id, user.id, token.installation_id)
+        }
+        _ => (None, 0, None),
     };
     let Some(app_id) = app_id else {
         return ctx.page(&Vec::<Value>::new(), Clone::clone);
     };
+    let target = scope.map(|id| {
+        tx.table::<Installations>()
+            .get(id)
+            .map(|installation| installation.account_id)
+    });
     let listing = Listing::Live { tx, app_id };
     let accounts = tx.table::<Accounts>();
     let rows: Vec<&Purchase> = billed(tx, user_id)
         .into_iter()
+        .filter(|id| target.is_none_or(|target| target == Some(*id)))
         .filter(|id| accounts.get(*id).is_some())
         .filter_map(|id| listing.of_account(id))
         .collect();

@@ -106,11 +106,9 @@ async fn an_app_reads_and_changes_the_webhook_configuration_that_its_deliveries_
     );
     assert_eq!(delivery.json()["action"], "revoked");
 
-    // When the App moves its webhook to a port that no one listens on and an event goes out
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let moved = format!("http://{}/elsewhere", closed.local_addr().unwrap());
-    drop(closed);
-    let moved = moved.as_str();
+    // When the App moves its webhook to port 0, which no connection reaches, and an event goes
+    // out
+    let moved = "http://127.0.0.1:0/elsewhere";
     let answer = app(&server)
         .call_json(Method::PATCH, "app/hook/config", &json!({"url": moved}))
         .await;
@@ -669,6 +667,71 @@ async fn a_user_lists_the_purchases_of_the_app_for_their_accounts() {
 
     // Then there is nothing to list, as live GitHub answers an OAuth App's token
     assert_eq!(personal, json!([]));
+
+    // When she lists them with a user token scoped to the org's installation
+    let now = server.clock.now();
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: "ghu_5c0bed00000000000000000000000000000".to_owned(),
+                kind: TokenKind::User,
+                app_id: Some(fixture::APP_ID),
+                installation_id: Some(fixture::INSTALLATION_ID),
+                user_id: Some(fixture::ALICE_ID),
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: Some(now.plus_seconds(8 * 3600)),
+                revoked: false,
+                owner_seeded: false,
+                created_at: now,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let scoped = ok(&GoGithub::new(&server)
+        .with_token("ghu_5c0bed00000000000000000000000000000")
+        .get("user/marketplace_purchases")
+        .await);
+
+    // Then only the org's purchase is listed, as the token is scoped to it
+    assert_eq!(scoped.as_array().map(Vec::len), Some(1));
+    assert_eq!(scoped[0]["account"]["login"], fixture::ORG);
+}
+
+#[tokio::test]
+async fn an_app_without_a_listing_or_with_a_draft_plan_sells_nothing() {
+    // Given an App whose listing has only a draft plan, and one with no listing
+    let server = builder()
+        .entry(
+            json!({"kind": "marketplace_plan", "id": FREE_PLAN_ID, "app": "other-app",
+                      "name": "Soon", "price_model": "FREE", "state": "draft"}),
+        )
+        .start()
+        .await;
+
+    // When the App without a listing lists its plans
+    let answer = app(&server).get("marketplace_listing/plans").await;
+
+    // Then there is no listing to find
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+
+    // When an account buys the draft plan
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": "other-app", "account": fixture::BOB, "plan": FREE_PLAN_ID})),
+        )
+        .await;
+
+    // Then the purchase is refused, as only a published plan can be bought
+    assert_eq!(bought.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -857,9 +920,13 @@ async fn a_change_at_once_without_a_plan_applies_the_pending_change() {
         .await;
     assert_eq!(pending.status, StatusCode::OK, "{:?}", pending.body);
 
-    // When the change takes effect, without naming the plan again or a sender
+    // When the change takes effect after the billing date of 2026-02-01 passed, without naming
+    // the plan again or a sender
+    let start = server.clock.now();
+    server.clock.advance(40 * 86_400);
     let applied = server.admin(Method::PATCH, &acme, Some(&json!({}))).await;
     assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.body);
+    server.clock.set(start);
 
     // Then the org is on the free plan, nothing is pending, and the App got changed from the
     // org's admin, as a sender is a user
@@ -869,6 +936,10 @@ async fn a_change_at_once_without_a_plan_applies_the_pending_change() {
     assert_eq!(read["marketplace_purchase"]["plan"]["id"], FREE_PLAN_ID);
     assert_eq!(read["marketplace_pending_change"], Value::Null);
     assert_eq!(read["marketplace_purchase"]["billing_cycle"], "yearly");
+    assert_eq!(
+        read["marketplace_purchase"]["next_billing_date"],
+        "2027-03-01T00:00:00Z"
+    );
     let events = purchase_events(&server).await;
     assert_eq!(events.last().unwrap()["action"], "changed");
     assert_eq!(

@@ -148,9 +148,9 @@ fn holder<'t>(tx: &'t Tx, login: &str) -> Result<&'t Account, ApiError> {
 fn plan_of(tx: &Tx, app_id: i64, plan_id: i64) -> Result<Plan, ApiError> {
     tx.table::<Plans>()
         .get(plan_id)
-        .filter(|p| p.app_id == app_id)
+        .filter(|p| p.app_id == app_id && p.state == "published")
         .map(|p| Plan::clone(p))
-        .ok_or_else(|| ApiError::unprocessable("No such plan of the App's listing"))
+        .ok_or_else(|| ApiError::unprocessable("No such published plan of the App's listing"))
 }
 
 fn next_billing(now: Timestamp, cycle: &str) -> Result<Timestamp, ApiError> {
@@ -338,13 +338,20 @@ fn change(
         )?;
         return Ok(json!({ "id": next.id }));
     }
+    let cycle_now = billing_cycle.unwrap_or_else(|| before.billing_cycle.clone());
     let next = Purchase {
         plan_id,
         unit_count,
-        billing_cycle: billing_cycle.unwrap_or_else(|| before.billing_cycle.clone()),
+        billing_cycle: cycle_now.clone(),
         on_free_trial: input.on_free_trial.unwrap_or(before.on_free_trial),
         free_trial_ends_on: input.free_trial_ends_on.or(before.free_trial_ends_on),
-        next_billing_date: input.next_billing_date.or(before.next_billing_date),
+        next_billing_date: match input.next_billing_date {
+            Some(date) => Some(date),
+            None => match before.next_billing_date {
+                Some(date) if date <= now => Some(next_billing(now, &cycle_now)?),
+                other => other,
+            },
+        },
         pending: None,
         updated_at: now,
         ..before.clone()
