@@ -98,9 +98,6 @@ impl<'a> View<'a> {
         );
         view.author_association =
             hubdouble_api_pulls::association(self.tx, self.repo, comment.user_id);
-        if comment.subject_type == SubjectType::Line && comment.line.is_none() {
-            view.position = Some(1);
-        }
         let mut reactions = self.tx.table::<Reactions>().children(comment.id);
         if let Some(first) = reactions.next() {
             view.reactions = ReactionRollup::new(
@@ -113,8 +110,9 @@ impl<'a> View<'a> {
 }
 
 /// A review comment as `pulls/list-comments-for-review` writes it: GitHub leaves out the line,
-/// side and subject fields that the other review comment answers carry, and marks every comment
-/// as not made by Copilot code review, which hubdouble does not have.
+/// side and subject fields that the other review comment answers carry, gives an outdated line
+/// comment `position` 1, and marks every comment as not made by Copilot code review, which
+/// hubdouble does not have.
 #[derive(Serialize)]
 pub struct ReviewCommentOfReview {
     pub url: String,
@@ -146,6 +144,7 @@ pub struct ReviewCommentOfReview {
 
 impl From<hubdouble_render::ReviewComment> for ReviewCommentOfReview {
     fn from(c: hubdouble_render::ReviewComment) -> Self {
+        let outdated = c.subject_type == SubjectType::Line.as_str() && c.line.is_none();
         Self {
             url: c.url,
             pull_request_review_id: c.pull_request_review_id,
@@ -153,7 +152,7 @@ impl From<hubdouble_render::ReviewComment> for ReviewCommentOfReview {
             node_id: c.node_id,
             diff_hunk: c.diff_hunk,
             path: c.path,
-            position: c.position,
+            position: if outdated { Some(1) } else { c.position },
             original_position: c.original_position,
             commit_id: c.commit_id,
             original_commit_id: c.original_commit_id,
