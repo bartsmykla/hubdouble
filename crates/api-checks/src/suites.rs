@@ -152,8 +152,6 @@ pub fn reset(tx: &mut TxMut<'_>, suite: i64, now: Timestamp) -> Result<Arc<Check
     Ok(changed)
 }
 
-/// Gives every suite on the commit that a ref now points to, made before any push made it a
-/// tip, the `before` and `after` of that first push.
 fn first_push(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), ApiError> {
     let Some(new) = change
         .new
