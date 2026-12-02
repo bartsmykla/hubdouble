@@ -240,6 +240,12 @@ async fn a_tag_object_is_refused_for_a_bad_type_object_or_name() {
                "tagger": {"name": "A", "email": "a@example.com", "date": "2011-06-17T14:53:35+99:99"}}),
         json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
                "tagger": {"name": "A <B>", "email": "a@example.com"}}),
+        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
+               "tagger": {"name": "A\u{0}B", "email": "a@example.com"}}),
+        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
+               "tagger": {"name": "A", "email": "a@example.com", "date": "2011-02-29T12:00:00Z"}}),
+        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
+               "tagger": {"name": "A", "email": "a@example.com", "date": "1970-01-01T00:00:00+00:01"}}),
     ] {
         refused.push(client.post(TAGS, &body).await);
     }
@@ -263,6 +269,9 @@ async fn a_tag_object_is_refused_for_a_bad_type_object_or_name() {
             named("tag"),
             named("tag"),
             None,
+            named("tagger"),
+            named("tagger"),
+            named("tagger"),
             named("tagger"),
             named("tagger"),
             named("tagger"),

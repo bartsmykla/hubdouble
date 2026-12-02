@@ -350,6 +350,7 @@ impl NewPerson {
         let (time, offset_minutes) = match &self.date {
             Some(d) => Timestamp::parse(d)
                 .ok()
+                .filter(|t| t.unix() >= 0 && real_day(d))
                 .zip(zone_minutes(d))
                 .ok_or_else(|| {
                     unprocessable(
@@ -362,12 +363,12 @@ impl NewPerson {
         };
         if [&self.name, &self.email]
             .iter()
-            .any(|s| s.contains(['<', '>', '\n']))
+            .any(|s| s.contains(['<', '>', '\n', '\0']))
         {
             return Err(unprocessable(
                 resource,
                 field,
-                &format!("{field} name and email cannot hold <, > or a newline"),
+                &format!("{field} name and email cannot hold <, >, a newline or a NUL"),
             ));
         }
         Ok(hubdouble_git::Signature {
@@ -377,6 +378,21 @@ impl NewPerson {
             offset_minutes,
         })
     }
+}
+
+fn real_day(date: &str) -> bool {
+    let number = |range: std::ops::Range<usize>| date.get(range)?.parse::<u32>().ok();
+    let (Some(year), Some(month), Some(day)) = (number(0..4), number(5..7), number(8..10)) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=last).contains(&day)
 }
 
 fn zone_minutes(date: &str) -> Option<i32> {
