@@ -2832,7 +2832,9 @@ mod tests {
 
             // Then NOT and OR join the words around the qualifier, as live octocat/Hello-World
             // searches found 905 items for both readme NOT in:xyz must and readme NOT must, and
-            // 925 for both must OR in:xyz readme and must OR readme
+            // 925 for both must OR in:xyz readme and must OR readme, and live jquery/jquery
+            // issue searches gave the same 287 items in the same order for ajax NOT
+            // sort:created-asc deferred and ajax NOT deferred sort:created-asc
             assert_eq!(q, same, "{text}");
         }
 
