@@ -241,7 +241,7 @@ impl<'a> Verified<'a> {
             .filter(|(_, domain)| domain.eq_ignore_ascii_case("users.noreply.github.com"))
             .is_some_and(|(local, _)| {
                 let login = match local.split_once('+') {
-                    Some((id, login)) if id == self.account.id.to_string() => login,
+                    Some((id, login)) if id.parse() == Ok(self.account.id) => login,
                     Some(_) => return false,
                     None => local,
                 };

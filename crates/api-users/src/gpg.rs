@@ -11,7 +11,7 @@ use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Entity, Rows, Tx, TxMut};
 use pgp::armor::Dearmor;
 use pgp::composed::{Deserializable, SignedPublicKey};
-use pgp::packet::{Signature, SignatureType, SubpacketData};
+use pgp::packet::{PacketParser, Signature, SignatureType, SubpacketData};
 use pgp::ser::Serialize as _;
 use pgp::types::{KeyDetails, PacketHeaderVersion, PublicParams, Tag};
 use serde::Serialize;
@@ -228,7 +228,15 @@ fn one_key(armored: &str) -> Option<SignedPublicKey> {
         return None;
     }
     drop(keys);
-    (key.to_bytes().ok()? == bytes).then_some(key)
+    (packets(&key.to_bytes().ok()?)? == packets(&bytes)?).then_some(key)
+}
+
+fn packets(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut packets = PacketParser::new(bytes)
+        .map(|packet| packet.ok()?.to_bytes().ok())
+        .collect::<Option<Vec<_>>>()?;
+    packets.sort_unstable();
+    Some(packets)
 }
 
 fn read(armored: &str) -> Option<Read> {
@@ -571,7 +579,11 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let added = Added {
         armored_public_key: required(&body, "armored_public_key")?,
         name: text(&body, "name")?,
-        web_flow: ctx.git().web_flow_public_key().ok(),
+        web_flow: Some(
+            ctx.git()
+                .web_flow_public_key()
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+        ),
     };
     let now = ctx.now();
     let row = add(ctx.tx_mut()?, user.id, added, false, now)?;
@@ -616,6 +628,7 @@ mod tests {
     const EXPIRING: &str = include_str!("../testdata/gpg/ed25519-expiring.asc");
     const CERTIFY_ONLY: &str = include_str!("../testdata/gpg/certify-only-with-signing-subkey.asc");
     const TWO_KEYS: &str = include_str!("../testdata/gpg/two-keys.asc");
+    const PHOTO: &str = include_str!("../testdata/gpg/photo-between-user-ids.asc");
     const REVOKED_SUBKEY: &str = include_str!("../testdata/gpg/revoked-encryption-subkey.asc");
 
     fn capabilities(m: &Material) -> [bool; 4] {
@@ -688,6 +701,18 @@ mod tests {
         assert_eq!(key.subkeys[0].key_id, "F757692A8DBABE93");
         assert_eq!(capabilities(&key.subkeys[0]), [true, false, false, false]);
         assert_eq!(key.emails, ["1003+carol@users.noreply.github.com"]);
+    }
+
+    #[test]
+    fn a_key_with_a_photo_between_its_user_ids_is_read() {
+        // Given a key that gpg writes as a user ID, a photo ID and a second user ID, the order
+        // of a key that live GitHub serves (`users/jwiegley/gpg_keys`, 2026-12-01)
+        // When it is read
+        let key = read(PHOTO).expect("a key");
+
+        // Then it is the key 86F082375B34E090 with both addresses
+        assert_eq!(key.primary.key_id, "86F082375B34E090");
+        assert_eq!(key.emails, ["gail@example.com", "gail@work.example"]);
     }
 
     #[test]
