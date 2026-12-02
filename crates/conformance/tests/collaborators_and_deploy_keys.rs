@@ -1829,3 +1829,71 @@ async fn a_deploy_key_goes_with_the_personal_token_that_created_it() {
     assert_eq!(ids(&listed), Vec::<i64>::new());
     checked(&again, 201);
 }
+
+#[tokio::test]
+async fn a_fork_of_an_internal_repository_takes_no_outside_collaborator() {
+    // Given alice's private fork of the internal acme/root, and an invitation of dave to it
+    // that the seed made
+    let server = start(vec![
+        json!({"kind": "repository", "owner": fixture::ORG, "name": "root",
+               "visibility": "internal", "files": {"README.md": "# root\n"}}),
+        json!({"kind": "repository", "owner": fixture::ALICE, "name": "fork",
+               "visibility": "private", "fork_of": "acme/root"}),
+        json!({"kind": "repository_invitation", "repository": "alice/fork",
+               "invitee": DAVE}),
+    ])
+    .await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let dave = user(&server, DAVE_TOKEN);
+    let seeded = checked(&dave.get("user/repository_invitations").await, 200);
+
+    // When alice adds dave, who has no access to acme/root, and bob, a member of acme who reads
+    // it, and dave accepts the seeded invitation
+    let outside = put(&alice, "repos/alice/fork/collaborators/dave", &json!({})).await;
+    let member = put(&alice, "repos/alice/fork/collaborators/bob", &json!({})).await;
+    let accepted = dave
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", seeded[0]["id"]),
+        )
+        .await;
+
+    // Then dave is refused both ways, as GitHub says outside collaborators "can no longer be
+    // added to forks unless they're added to the root" of an internal repository, and bob is
+    // invited
+    let refused = checked(&outside, 422);
+    assert_eq!(refused["errors"][0]["resource"], "Repository");
+    assert_eq!(refused["errors"][0]["code"], "custom");
+    checked(&member, 201);
+    checked(&accepted, 422);
+}
+
+#[tokio::test]
+async fn a_direct_add_without_a_permission_keeps_the_role_of_a_pending_invitation() {
+    // Given carol's triage invitation to acme/public, after which carol joins acme
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let path = format!("{PUBLIC}/collaborators/carol");
+    checked(
+        &put(&alice, &path, &json!({"permission": "triage"})).await,
+        201,
+    );
+    checked(
+        &server
+            .admin(
+                Method::POST,
+                "org_membership",
+                Some(&json!({"org": fixture::ORG, "login": fixture::CAROL})),
+            )
+            .await,
+        201,
+    );
+
+    // When alice adds carol, now a member, without a permission
+    let added = put(&alice, &path, &json!({})).await;
+
+    // Then carol is added at once with the invitation's triage role, as an add without a
+    // permission keeps the role of a pending invitation
+    checked(&added, 204);
+    assert_eq!(role(&server, fixture::CAROL).await, "triage");
+}

@@ -243,6 +243,13 @@ pub(crate) fn invite(
     Ok(tx.table_mut::<Invitations>().insert(invitation)?)
 }
 
+pub(crate) fn pending_role(tx: &Tx, repo_id: i64, user_id: i64) -> Option<RepoRole> {
+    tx.table::<Invitations>()
+        .children(user_id)
+        .find(|i| i.repo_id == repo_id)
+        .map(|i| i.role)
+}
+
 pub(crate) fn withdraw(tx: &mut TxMut<'_>, repo_id: i64, user_id: i64) {
     let pending: Vec<i64> = tx
         .table::<Invitations>()
@@ -558,6 +565,9 @@ fn accept(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::not_found());
     }
     let repo = writable(ctx, &invitation, ACCEPT_DOCS)?;
+    if collaborators::outside_of_internal_root(ctx.tx(), &repo, user.id) {
+        return Err(collaborators::outside_fork_refused());
+    }
     let role = granted_role(crate::owner(ctx.tx(), &repo)?, &invitation);
     let tx = ctx.tx_mut()?;
     tx.table_mut::<Invitations>().remove(invitation.id);

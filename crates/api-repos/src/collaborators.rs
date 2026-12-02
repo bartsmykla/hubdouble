@@ -4,7 +4,7 @@ use http::StatusCode;
 use hubdouble_admin::Registrar;
 use hubdouble_model::{
     Account, AccountKind, ApiError, Collaborator, FieldError, Grant, MembershipState, Repo,
-    RepoRole, Requirement, Scope,
+    RepoRole, Requirement, Scope, Visibility,
 };
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Reply};
@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::invitations::{self, render, sender};
 
+const MAX_FORK_DEPTH: usize = 64;
 const WRITE: Requirement = Requirement {
     any_of: &[Grant::write("administration")],
     all_of: &[],
@@ -32,6 +33,33 @@ pub(crate) fn owner_refused() -> ApiError {
         field: "collaborator".to_owned(),
         code: "custom".to_owned(),
         message: Some("Repository owner cannot be a collaborator".to_owned()),
+        value: None,
+    })
+}
+
+pub(crate) fn outside_of_internal_root(tx: &Tx, repo: &Repo, user_id: i64) -> bool {
+    let repos = tx.table::<Repos>();
+    let mut root = repo;
+    for _ in 0..MAX_FORK_DEPTH {
+        match root.fork_of.and_then(|id| repos.get(id)) {
+            Some(parent) => root = parent,
+            None => break,
+        }
+    }
+    root.id != repo.id
+        && root.visibility == Visibility::Internal
+        && hubdouble_auth::repo_role(tx, user_id, root).is_none()
+}
+
+pub(crate) fn outside_fork_refused() -> ApiError {
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: "Repository".to_owned(),
+        field: "collaborator".to_owned(),
+        code: "custom".to_owned(),
+        message: Some(
+            "Outside collaborators can no longer be added to forks unless they're added to the root."
+                .to_owned(),
+        ),
         value: None,
     })
 }
@@ -160,15 +188,19 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     let has_access = hubdouble_auth::repo_role(ctx.tx(), user.id, &repo).is_some();
     if has_access || org_owned && org_member(ctx.tx(), &repo, user.id) {
+        let pending = invitations::pending_role(ctx.tx(), repo.id, user.id);
         let mut updated = (*repo).clone();
         updated.collaborators.push(Collaborator {
             user_id: user.id,
-            role: asked.unwrap_or(RepoRole::Write),
+            role: asked.or(pending).unwrap_or(RepoRole::Write),
         });
         let tx = ctx.tx_mut()?;
         invitations::withdraw(tx, repo.id, user.id);
         tx.table_mut::<Repos>().replace(updated)?;
         return Ok(Reply::empty());
+    }
+    if outside_of_internal_root(ctx.tx(), &repo, user.id) {
+        return Err(outside_fork_refused());
     }
     let now = ctx.now();
     let invitation = invitations::invite(ctx.tx_mut()?, repo.id, user.id, by.id, asked, now)?;
