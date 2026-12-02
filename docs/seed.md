@@ -745,7 +745,7 @@ An invitation older than 7 days is listed with `expired: true` and cannot be acc
 | `repository` | `owner/repo` string | Yes | None |
 | `key` | OpenSSH public key line, not used by another deploy key | Yes | None |
 | `title` | String | No | The key's comment, else empty |
-| `read_only` | Boolean | No | `true` |
+| `read_only` | Boolean | No | `false` |
 | `added_by` | User login string; the webhook's `sender` | Yes for a repository of an organization | The owner of a personal repository |
 | `created_at` | RFC 3339 time string | No | The server's current time |
 | `last_used` | RFC 3339 time string | No | `null` |

@@ -6,7 +6,7 @@ use hubdouble_auth::{Actor, installation_selects, repo_role};
 use hubdouble_model::node_id::Part;
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, Grant, Repo, RepoRole, Requirement, Scope, Timestamp,
-    node_id,
+    TokenKind, node_id,
 };
 use hubdouble_render::{Repository, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Page, Reply};
@@ -274,6 +274,14 @@ struct View {
     expired: bool,
 }
 
+fn granted_role(owner: &Account, invitation: &Invitation) -> RepoRole {
+    if owner.kind == AccountKind::Organization {
+        invitation.role
+    } else {
+        RepoRole::Write
+    }
+}
+
 pub(crate) fn render(
     tx: &Tx,
     urls: &Urls,
@@ -299,7 +307,7 @@ pub(crate) fn render(
         repository: minimal_repository(urls, repo, owner)?,
         invitee: SimpleUser::new(urls, accounts.author(invitation.invitee_id)),
         inviter: SimpleUser::new(urls, accounts.author(invitation.inviter_id)),
-        permissions: invitation.role.as_str(),
+        permissions: granted_role(owner, invitation).as_str(),
         created_at: invitation.created_at,
         url: format!("{}/user/repository_invitations/{}", urls.api, invitation.id),
         html_url: format!("{}/{}/{}/invitations", urls.web, owner.login, repo.name),
@@ -342,7 +350,7 @@ fn token_reaches(tx: &Tx, actor: &Actor, invitation: &Invitation, needed: Access
     let Some(repo) = tx.table::<Repos>().get(invitation.repo_id) else {
         return false;
     };
-    if let Some(app_id) = token.app_id {
+    if let Some(app_id) = token.app_id.filter(|_| token.kind == TokenKind::User) {
         return tx
             .table::<Installations>()
             .of(app_id, repo.owner_id)
@@ -458,7 +466,16 @@ fn mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .tx()
         .table::<Invitations>()
         .children(user.id)
-        .filter(|i| token_reaches(ctx.tx(), ctx.actor(), i, Access::Read))
+        .filter(|i| {
+            token_reaches(ctx.tx(), ctx.actor(), i, Access::Read)
+                && ctx
+                    .tx()
+                    .table::<Repos>()
+                    .get(i.repo_id)
+                    .is_some_and(|repo| {
+                        hubdouble_auth::require_sso(ctx.tx(), ctx.actor(), repo).is_ok()
+                    })
+        })
         .cloned()
         .collect();
     page(ctx, &rows)
@@ -485,14 +502,10 @@ fn accept(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::not_found());
     }
     let repo = writable(ctx, &invitation, ACCEPT_DOCS)?;
-    let role = if crate::owner(ctx.tx(), &repo)?.kind == AccountKind::Organization {
-        invitation.role
-    } else {
-        RepoRole::Write
-    };
+    let role = granted_role(crate::owner(ctx.tx(), &repo)?, &invitation);
     let tx = ctx.tx_mut()?;
     tx.table_mut::<Invitations>().remove(invitation.id);
-    if !repo.collaborators.iter().any(|c| c.user_id == user.id) {
+    if repo.owner_id != user.id && !repo.collaborators.iter().any(|c| c.user_id == user.id) {
         collaborators::grant(tx, &repo, &user, Some(role), user.id)?;
     }
     Ok(Reply::empty())

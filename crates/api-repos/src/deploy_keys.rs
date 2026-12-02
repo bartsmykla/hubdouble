@@ -29,6 +29,8 @@ const WRITE: Requirement = Requirement {
 };
 
 const MIN_RSA_BITS: usize = 3072;
+const MAX_BLOB: usize = 16 * 1024;
+const MAX_FIELDS: usize = 4;
 const P256: &str = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff";
 const B256: &str = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b";
 const P384: &str = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff";
@@ -132,8 +134,11 @@ fn invalid_key(message: &str) -> ApiError {
 }
 
 fn wire_strings(mut bytes: &[u8]) -> Option<Vec<&[u8]>> {
-    let mut fields = Vec::with_capacity(4);
+    let mut fields = Vec::with_capacity(MAX_FIELDS);
     while !bytes.is_empty() {
+        if fields.len() == MAX_FIELDS {
+            return None;
+        }
         let length = usize::try_from(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
         let end = 4usize.checked_add(length)?;
         fields.push(bytes.get(4..end)?);
@@ -218,7 +223,7 @@ fn parse_key(text: &str) -> Option<ParsedKey> {
     let mut parts = text.split_ascii_whitespace();
     let kind = parts.next()?;
     let blob = parts.next()?;
-    if !KEY_TYPES.contains(&kind) {
+    if !KEY_TYPES.contains(&kind) || blob.len() > MAX_BLOB {
         return None;
     }
     let bytes = STANDARD.decode(blob).ok()?;
@@ -369,7 +374,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         repo_id,
         text,
         title: body.title,
-        read_only: body.read_only.unwrap_or(true),
+        read_only: body.read_only.unwrap_or(false),
         added_by_id,
         created_at: ctx.now(),
         last_used: None,
@@ -436,7 +441,7 @@ fn seed_key(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
         repo_id: repo.id,
         text: seed.key,
         title: seed.title,
-        read_only: seed.read_only.unwrap_or(true),
+        read_only: seed.read_only.unwrap_or(false),
         added_by_id: Some(adder.id),
         created_at: time(seed.created_at.as_deref(), "created_at")?
             .unwrap_or_else(|| ctx.clock.now()),
@@ -526,25 +531,29 @@ mod tests {
     }
 
     #[test]
-    fn an_off_curve_point_a_padded_integer_and_another_encoding_of_a_key_are_caught() {
+    fn an_off_curve_point_a_padded_integer_and_a_non_canonical_encoding_are_refused() {
         // Given the P-256 key with its point moved off the curve, an RSA exponent with a
-        // redundant leading zero, and the ed25519 key's blob encoded with trailing padding bits
+        // redundant leading zero, and the P-256 key's blob with trailing bits set in its last
+        // base64 character, which decodes to the same bytes
         let mut moved = wire_point(P256_KEY);
         if let Some(last) = moved.last_mut() {
             *last ^= 1;
         }
         let off_curve = line("ecdsa-sha2-nistp256", &[b"nistp256", &moved]);
         let padded = line("ssh-rsa", &[&[0, 1, 0, 1], &[0, 0xc1, 0x22, 0x33]]);
-        let canonical = parse_key(ED25519).map(|p| p.key);
+        let trailing = P256_KEY.replace("BuE=", "BuF=");
 
-        // When each is parsed
-        let refused = [parse_key(&off_curve), parse_key(&padded)];
-        let reparsed = parse_key(&format!("{ED25519} comment")).map(|p| p.key);
+        // When each is parsed, and the canonical P-256 key
+        let refused = [
+            parse_key(&off_curve),
+            parse_key(&padded),
+            parse_key(&trailing),
+        ];
+        let canonical = parse_key(P256_KEY).map(|p| p.key);
 
-        // Then the first two are refused, and a key's stored form is its canonical encoding
+        // Then the three are refused, and the canonical key keeps its own encoding
         assert!(refused.iter().all(Option::is_none), "{refused:?}");
-        assert_eq!(reparsed, canonical);
-        assert_eq!(canonical.as_deref(), Some(ED25519));
+        assert_eq!(canonical.as_deref(), Some(P256_KEY));
     }
 
     const ED25519: &str =
@@ -573,7 +582,8 @@ mod tests {
     fn a_key_whose_blob_names_another_type_or_an_unknown_type_is_refused() {
         // Given an ed25519 blob labelled as RSA, a DSA line, a blob that ends after its type
         // name, one with a byte past its key, RSA keys whose exponent is negative, even or
-        // below 3 or whose modulus is zero, a private key header and garbage
+        // below 3 or whose modulus is zero, a private key header, garbage, a blob with more
+        // fields than any key type has, and a blob longer than 16 KiB
         let blob = ED25519.split_once(' ').map_or_default(|(_, b)| b);
         let bytes = STANDARD.decode(blob).unwrap_or_default();
         let mut longer = bytes.clone();
@@ -592,6 +602,8 @@ mod tests {
             "-----BEGIN OPENSSH PRIVATE KEY-----".to_owned(),
             "ssh-ed25519 not-base64!".to_owned(),
             "ssh-ed25519".to_owned(),
+            line("ssh-ed25519", &[&[7; 32], &[], &[], &[]]),
+            format!("ssh-ed25519 {}", "A".repeat(16 * 1024 + 4)),
         ];
 
         // When each is parsed

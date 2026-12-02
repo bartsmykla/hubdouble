@@ -494,7 +494,7 @@ async fn an_admin_creates_lists_reads_and_deletes_deploy_keys() {
     assert_eq!(first["verified"], true);
     assert_eq!(first["added_by"], "alice");
     assert_eq!(first["last_used"], Value::Null);
-    assert_eq!(second["read_only"], true);
+    assert_eq!(second["read_only"], false);
     assert_eq!(second["title"], "deploy@host");
     assert_eq!(ids(&listed), ids(&json!([first, second])));
     assert_eq!(read, first);
@@ -1262,6 +1262,15 @@ async fn a_seeded_invitation_to_a_personal_repository_is_a_write_invitation() {
     assert_eq!(listed[0]["permissions"], "write");
 }
 
+fn sso(server: &TestServer, user_id: i64) {
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| hubdouble_auth::record_sso(tx, user_id, fixture::SSO_ORG_ID))
+        .unwrap_or_else(|e| panic!("record SSO: {e}"));
+}
+
 fn app_user_token(server: &TestServer, token: &str, app_id: i64) {
     server
         .server
@@ -1364,8 +1373,17 @@ async fn an_admin_invitation_to_a_repository_moved_to_a_person_grants_write() {
         String::from_utf8_lossy(&moved.body)
     );
 
-    // When dave accepts the invitation
-    let accepted = user(&server, DAVE_TOKEN)
+    // When alice reads and updates the invitation and dave lists and accepts it
+    let one = format!("repos/alice/public/invitations/{}", invitation["id"]);
+    let updated = checked(
+        &alice
+            .call_json(Method::PATCH, &one, &json!({"permissions": "admin"}))
+            .await,
+        200,
+    );
+    let dave = user(&server, DAVE_TOKEN);
+    let listed = checked(&dave.get("user/repository_invitations").await, 200);
+    let accepted = dave
         .call(
             Method::PATCH,
             &format!("user/repository_invitations/{}", invitation["id"]),
@@ -1380,15 +1398,53 @@ async fn an_admin_invitation_to_a_repository_moved_to_a_person_grants_write() {
         200,
     );
 
-    // Then dave is a writer, the one role of a personal repository's collaborator
+    // Then the invitation shows write, the one role of a personal repository's collaborator,
+    // and dave becomes a writer
+    assert_eq!(updated["permissions"], "write");
+    assert_eq!(listed[0]["permissions"], "write");
     checked(&accepted, 204);
     assert_eq!(permission["role_name"], "write");
 }
 
 #[tokio::test]
-async fn accepting_or_declining_needs_sso_for_an_sso_enforced_organization() {
-    // Given carol's invitation to a private repository of the SSO-enforced acme-sso, and carol,
-    // who has no SSO session for it
+async fn populated_lists_page_with_links() {
+    // Given two invitations and two deploy keys on acme/public
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let mut invited = Vec::new();
+    for login in [fixture::CAROL, DAVE] {
+        let path = format!("{PUBLIC}/collaborators/{login}");
+        invited.push(checked(&put(&alice, &path, &json!({})).await, 201)["id"].clone());
+    }
+    let mut keys = Vec::new();
+    for key in [KEY_ONE, KEY_TWO] {
+        let added = alice
+            .post(&format!("{PUBLIC}/keys"), &json!({"key": key}))
+            .await;
+        keys.push(checked(&added, 201)["id"].clone());
+    }
+
+    // When alice reads page 2 of each list, one per page
+    let invitations = alice
+        .get(&format!("{PUBLIC}/invitations?per_page=1&page=2"))
+        .await;
+    let key_page = alice.get(&format!("{PUBLIC}/keys?per_page=1&page=2")).await;
+
+    // Then each page holds the second row, and its Link names the first page as prev and first
+    for (answer, rows) in [(&invitations, &invited), (&key_page, &keys)] {
+        let page = checked(answer, 200);
+        assert_eq!(page.as_array().map(Vec::len), Some(1));
+        assert_eq!(page[0]["id"], rows[1]);
+        let link = answer.header("link");
+        assert!(link.contains("page=1>; rel=\"prev\""), "{link}");
+        assert!(link.contains("page=1>; rel=\"first\""), "{link}");
+    }
+}
+
+#[tokio::test]
+async fn an_sso_enforced_organization_hides_and_guards_its_invitations_without_sso() {
+    // Given carol's invitation to a private repository of the SSO-enforced acme-sso, carol, who
+    // has no SSO session for it, and alice, its owner, who has one
     let server = start(vec![
         json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "secured",
                "visibility": "private", "files": {"README.md": "# secured\n"}}),
@@ -1396,16 +1452,28 @@ async fn accepting_or_declining_needs_sso_for_an_sso_enforced_organization() {
                "invitee": fixture::CAROL, "inviter": fixture::ALICE}),
     ])
     .await;
+    sso(&server, fixture::ALICE_ID);
+    let held = checked(
+        &user(&server, fixture::ALICE_TOKEN)
+            .get("repos/acme-sso/secured/invitations")
+            .await,
+        200,
+    );
     let carol = user(&server, fixture::CAROL_TOKEN);
-    let listed = checked(&carol.get("user/repository_invitations").await, 200);
-    let one = format!("user/repository_invitations/{}", listed[0]["id"]);
+    let one = format!("user/repository_invitations/{}", held[0]["id"]);
 
-    // When carol accepts it and declines it
+    // When carol lists her invitations, accepts and declines this one, then gets an SSO
+    // session and lists again
+    let hidden = checked(&carol.get("user/repository_invitations").await, 200);
     let accepted = carol.call(Method::PATCH, &one).await;
     let declined = carol.call(Method::DELETE, &one).await;
-    let left = checked(&carol.get("user/repository_invitations").await, 200);
+    sso(&server, fixture::CAROL_ID);
+    let shown = checked(&carol.get("user/repository_invitations").await, 200);
 
-    // Then both answer GitHub's SSO 403 and the invitation stays
+    // Then the list leaves the organization's invitation out, as GitHub leaves out the
+    // organizations a token has no SSO for, both writes answer GitHub's SSO 403, and after SSO
+    // the invitation is still there
+    assert_eq!(ids(&hidden), Vec::<i64>::new());
     for answer in [&accepted, &declined] {
         assert_eq!(answer.status.as_u16(), 403);
         assert!(
@@ -1414,7 +1482,7 @@ async fn accepting_or_declining_needs_sso_for_an_sso_enforced_organization() {
             answer.header("x-github-sso")
         );
     }
-    assert_eq!(ids(&left), ids(&listed));
+    assert_eq!(ids(&shown), ids(&held));
 }
 
 #[tokio::test]
@@ -1441,4 +1509,48 @@ async fn an_add_without_a_permission_keeps_the_role_of_a_pending_invitation() {
     assert_eq!(again["permissions"], "admin");
     assert_eq!(changed["id"], first["id"]);
     assert_eq!(changed["permissions"], "triage");
+}
+
+#[tokio::test]
+async fn an_invitee_who_came_to_own_the_repository_does_not_become_its_collaborator() {
+    // Given dave's invitation to acme/public, after which the repository moves to dave
+    let server = start(vec![]).await;
+    let invitation = checked(
+        &put(
+            &user(&server, fixture::ALICE_TOKEN),
+            &format!("{PUBLIC}/collaborators/{DAVE}"),
+            &json!({}),
+        )
+        .await,
+        201,
+    );
+    let moved = server
+        .admin(
+            Method::PATCH,
+            "repos/acme/public",
+            Some(&json!({"owner": DAVE})),
+        )
+        .await;
+    assert!(
+        moved.status.is_success(),
+        "{}",
+        String::from_utf8_lossy(&moved.body)
+    );
+    let quiet = deliveries(&server, "member").await;
+
+    // When dave accepts the invitation
+    let dave = user(&server, DAVE_TOKEN);
+    let accepted = dave
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", invitation["id"]),
+        )
+        .await;
+    let left = checked(&dave.get("user/repository_invitations").await, 200);
+    let sent = deliveries(&server, "member").await;
+
+    // Then the invitation is used up, and the owner gets no collaborator role and no member event
+    checked(&accepted, 204);
+    assert_eq!(ids(&left), Vec::<i64>::new());
+    assert_eq!(quiet.len() + sent.len(), 0, "{sent:?}");
 }
