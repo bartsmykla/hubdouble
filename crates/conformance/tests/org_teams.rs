@@ -1347,6 +1347,48 @@ async fn deleting_a_parent_team_deletes_a_fork_of_a_fork_whose_grant_it_ended() 
 }
 
 #[tokio::test]
+async fn removing_a_fork_from_a_team_keeps_a_fork_of_it_whose_owner_reaches_its_upstream() {
+    // Given readers, which gives bob acme/private, holders, which gives bob other's private
+    // direct fork of it, and bob's private fork of other's fork
+    let server = setup()
+        .entry(json!({
+            "kind": "org", "login": "other", "members": [{"login": "alice", "role": "admin"}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "other", "name": "fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "copy",
+            "fork_of": "other/fork", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Readers",
+            "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Holders",
+            "members": [{"login": "bob"}],
+            "repositories": [{"repository": "other/fork", "permission": "read"}],
+        }))
+        .start()
+        .await;
+
+    // When alice removes other's fork from holders
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/holders/repos/other/fork")
+            .await,
+        204,
+    );
+
+    // Then bob keeps his copy, as he still reaches acme/private, whose access a private fork
+    // of it inherits
+    expect(client(&server, BOB).get("repos/bob/copy").await, 200);
+}
+
+#[tokio::test]
 async fn a_team_repository_write_to_an_old_repository_name_redirects_to_the_new_one() {
     // Given acme/public renamed to acme/shiny, and acme/teams, whose name is also a segment of
     // the route, renamed to acme/team-docs

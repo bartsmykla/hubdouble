@@ -46,12 +46,14 @@ fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Resu
 }
 
 /// Deletes, for each pair of a private repository and the users who reached it before a change,
-/// each private fork of it that one of those users owns and that the user no longer has a role
-/// on the repository it comes from, as GitHub deletes the private forks of a user whose team
-/// loses access to a repository. The repositories are the organization's own or direct forks of
-/// them that another account owns. Every pair is decided before any fork goes, so a fork that
-/// moves up when its parent fork goes is still judged against the repository it came from.
-/// Forks of other users, a fork that an organization owns, and what lies below it, stay.
+/// each private fork of it that one of those users owns and that the user no longer reaches,
+/// with a role neither on the repository it comes from nor on a repository that one forks, as
+/// GitHub deletes the private forks of a user whose team loses access to a repository and a
+/// private fork inherits the access of its upstream. The repositories are the organization's own
+/// or direct forks of them that another account owns. Every pair is decided before any fork
+/// goes, so a fork that moves up when its parent fork goes is still judged against the
+/// repository it came from. Forks of other users, a fork that an organization owns, and what
+/// lies below it, stay.
 pub fn revoke_forks(tx: &mut TxMut<'_>, lost: &[(i64, Vec<i64>)]) -> Result<(), ApiError> {
     let repos = tx.table::<Repos>();
     let mut doomed = Vec::new();
@@ -69,7 +71,7 @@ pub fn revoke_forks(tx: &mut TxMut<'_>, lost: &[(i64, Vec<i64>)]) -> Result<(), 
                 below.push(fork.id);
                 if fork.is_private()
                     && users.contains(&fork.owner_id)
-                    && hubdouble_auth::repo_role(tx, fork.owner_id, source).is_none()
+                    && !upstream_role(tx, fork.owner_id, source)
                 {
                     doomed.push(fork.clone());
                 }
@@ -80,6 +82,15 @@ pub fn revoke_forks(tx: &mut TxMut<'_>, lost: &[(i64, Vec<i64>)]) -> Result<(), 
         return Ok(());
     }
     delete_forks(tx, &doomed)
+}
+
+fn upstream_role(tx: &Tx, user_id: i64, source: &Repo) -> bool {
+    let repos = tx.table::<Repos>();
+    std::iter::successors(Some(source), |repo| {
+        repo.fork_of.and_then(|id| repos.get(id)).map(AsRef::as_ref)
+    })
+    .take(repos.len())
+    .any(|repo| hubdouble_auth::repo_role(tx, user_id, repo).is_some())
 }
 
 fn delete_forks(tx: &mut TxMut<'_>, doomed: &[Arc<Repo>]) -> Result<(), ApiError> {
