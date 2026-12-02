@@ -108,7 +108,11 @@ fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let installation = own(ctx)?;
+    let accepted = ctx.header("x-github-api-version") == Some("2026-03-10");
     remove(ctx.tx_mut()?, &installation)?;
+    if accepted {
+        return Ok(Reply::empty().status(StatusCode::ACCEPTED));
+    }
     Ok(Reply::empty())
 }
 

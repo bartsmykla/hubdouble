@@ -1146,3 +1146,38 @@ async fn the_lists_of_a_user_access_token_answer_304_to_their_own_tag() {
         assert_eq!(again.body.len(), 0, "{path}");
     }
 }
+
+#[tokio::test]
+async fn the_uninstall_answers_202_to_the_api_version_that_documents_it() {
+    // Given an installation of the fixture App, and another one of it on alice
+    let server = setup().start().await;
+    let app = app(&server);
+
+    // When the App uninstalls each, once with the newer API version and once without one
+    let mut newer = http::HeaderMap::new();
+    newer.insert(
+        "x-github-api-version",
+        http::HeaderValue::from_static("2026-03-10"),
+    );
+    let accepted = app
+        .call_headers(
+            Method::DELETE,
+            &format!("app/installations/{}", fixture::INSTALLATION_ID),
+            newer,
+        )
+        .await;
+    let done = app
+        .call(
+            Method::DELETE,
+            &format!("app/installations/{ALICE_INSTALLATION_ID}"),
+        )
+        .await;
+
+    // Then each version answers its own documented status, and both installations are gone
+    assert_eq!(accepted.status, StatusCode::ACCEPTED);
+    assert_eq!(done.status, StatusCode::NO_CONTENT);
+    for id in [fixture::INSTALLATION_ID, ALICE_INSTALLATION_ID] {
+        let read = app.get(&format!("app/installations/{id}")).await;
+        assert_eq!(read.status, StatusCode::NOT_FOUND, "{id}");
+    }
+}
