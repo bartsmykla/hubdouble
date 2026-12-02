@@ -899,6 +899,8 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
         "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc,reactions-rocket-desc%22",
         "q=bilby+repo:acme/public+sort:reactions-rocket-desc,%22reactions-eyes-desc%22",
         "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc%22,reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:%22reactions-rocket-desc,%20reactions-eyes-desc%22",
+        "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc%20,%09reactions-rocket-desc%22",
     ] {
         // When alice searches those issues through REST with those sorts
         let answer = alice.get(&format!("search/issues?{search}")).await;
@@ -913,7 +915,8 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
 
     // Then the first valid qualifier orders the issues and the next one orders its ties, each
     // key of a comma list, quoted or not, counts in its place as one more qualifier, a quoted
-    // list counts as the same list, an unknown or empty
+    // list counts as the same list with the spaces and tabs around its keys left out, an
+    // unknown or empty
     // value, a repeated key and a negated qualifier add no key, a valid REST `sort` replaces
     // every qualifier and an unknown one keeps them, as live searches of jquery/jquery gave,
     // and the ties left follow the first key's order
@@ -934,6 +937,8 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
             vec![eyes, none, rocket],
             vec![rocket, none, eyes],
             vec![eyes, rocket, none],
+            vec![eyes, rocket, none],
+            vec![rocket, eyes, none],
             vec![eyes, rocket, none],
             vec![rocket, eyes, none],
             vec![eyes, rocket, none],
