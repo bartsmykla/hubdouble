@@ -62,6 +62,8 @@ pub struct PendingChange {
     pub id: i64,
     pub plan_id: i64,
     pub unit_count: Option<i64>,
+    /// The cycle the change moves to, as a yearly to monthly switch is a downgrade too.
+    pub billing_cycle: Option<String>,
     pub effective_date: Timestamp,
 }
 

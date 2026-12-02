@@ -81,11 +81,13 @@ fn taken() -> ApiError {
     ApiError::unprocessable("Validation Failed")
 }
 
-/// The bytes that every secret of the App made from `code` derive from, so one seed makes the
-/// same App on every server.
-fn derived(code: &str, purpose: &str) -> [u8; 32] {
+/// The bytes that every secret of the App made from manifest `id` with `code` derive from, so
+/// one seed makes the same App on every server, and two manifests, even with a reused code,
+/// never share a secret.
+fn derived(id: i64, code: &str, purpose: &str) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"hubdouble:app-manifest:");
+    hash.update(id.to_be_bytes());
     hash.update(code.as_bytes());
     hash.update(b":");
     hash.update(purpose.as_bytes());
@@ -109,9 +111,9 @@ struct Keys {
     public_pem: String,
 }
 
-fn keys(code: &str) -> Result<Keys, ApiError> {
+fn keys(id: i64, code: &str) -> Result<Keys, ApiError> {
     let fail = || ApiError::internal("Could not make the App's private key");
-    let mut rng = ChaCha20Rng::from_seed(derived(code, "key"));
+    let mut rng = ChaCha20Rng::from_seed(derived(id, code, "key"));
     let private = PrivateKey::new(&mut rng, KEY_BITS).map_err(|_| fail())?;
     let private_pem = private.to_pkcs1_pem(LineEnding::LF).map_err(|_| fail())?;
     let public_pem = private
@@ -158,8 +160,8 @@ fn convert(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         private_pem: manifest.private_key_pem.clone(),
         public_pem: manifest.public_key_pem.clone(),
     };
-    let client_secret = hex(&derived(&manifest.code, "client_secret"), 40);
-    let webhook_secret = hex(&derived(&manifest.code, "webhook_secret"), 40);
+    let client_secret = hex(&derived(manifest.id, &manifest.code, "client_secret"), 40);
+    let webhook_secret = hex(&derived(manifest.id, &manifest.code, "webhook_secret"), 40);
     let urls = ctx.urls().clone();
     let tx = ctx.tx_mut()?;
     let app = create(
@@ -344,7 +346,7 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         .id;
     let id = s.id.unwrap_or_else(|| ctx.tx.next_id());
     let created_at = s.created_at.unwrap_or_else(|| ctx.clock.now());
-    let keys = keys(&s.code)?;
+    let keys = keys(id, &s.code)?;
     ctx.tx.table_mut::<Manifests>().insert(Manifest {
         private_key_pem: keys.private_pem,
         public_key_pem: keys.public_pem,

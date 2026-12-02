@@ -82,7 +82,13 @@ fn plan_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
             ));
         }
         Some(n) => n,
-        None => plans.children(app_id).map(|p| p.number).max().unwrap_or(0) + 1,
+        None => plans
+            .children(app_id)
+            .map(|p| p.number)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| ApiError::unprocessable("The listing has no free plan number"))?,
     };
     let id = s.id.unwrap_or_else(|| ctx.tx.next_id());
     ctx.tx.table_mut::<Plans>().insert(Plan {
@@ -282,13 +288,12 @@ fn change(
     let before = find(tx, params)?;
     let sender_id = sender(tx, input.sender.as_deref(), before.account_id)?;
     let billing_cycle = cycle(input.billing_cycle)?;
-    let other = billing_cycle.is_some()
-        || input.on_free_trial.is_some()
+    let other = input.on_free_trial.is_some()
         || input.free_trial_ends_on.is_some()
         || input.next_billing_date.is_some();
     if input.pending && other {
         return Err(ApiError::unprocessable(
-            "A pending change takes a plan and a unit count only",
+            "A pending change takes a plan, a unit count and a billing cycle only",
         ));
     }
     let due = before.pending.as_ref().filter(|_| !input.pending);
@@ -301,6 +306,7 @@ fn change(
         .unit_count
         .or(due.and_then(|change| change.unit_count))
         .or(before.unit_count);
+    let billing_cycle = billing_cycle.or(due.and_then(|change| change.billing_cycle.clone()));
     let previous = hook_purchase(tx, &before, before.plan_id, before.unit_count)?;
     if input.pending {
         let effective_date = input
@@ -312,13 +318,18 @@ fn change(
                 id: tx.next_id(),
                 plan_id,
                 unit_count,
+                billing_cycle: billing_cycle.clone(),
                 effective_date,
             }),
             updated_at: now,
             ..before.clone()
         };
         tx.table_mut::<Purchases>().replace(next.clone())?;
-        let upcoming = hook_purchase(tx, &next, plan_id, unit_count)?;
+        let coming = Purchase {
+            billing_cycle: billing_cycle.unwrap_or_else(|| before.billing_cycle.clone()),
+            ..next.clone()
+        };
+        let upcoming = hook_purchase(tx, &coming, plan_id, unit_count)?;
         send(
             tx,
             &next,

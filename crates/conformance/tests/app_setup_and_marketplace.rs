@@ -302,6 +302,42 @@ async fn a_manifest_code_expires_after_an_hour() {
 }
 
 #[tokio::test]
+async fn a_code_used_again_by_a_new_manifest_makes_an_app_with_its_own_secrets() {
+    // Given a converted manifest
+    let server = builder()
+        .entry(manifest(
+            CODE,
+            "Octo App",
+            fixture::ALICE,
+            "https://example.com/hook",
+        ))
+        .start()
+        .await;
+    let first = convert(&server, CODE).await.json();
+
+    // When a new manifest comes with the same code and is converted
+    let mut again = manifest(
+        CODE,
+        "Second App",
+        fixture::ALICE,
+        "https://example.com/hook",
+    );
+    again.as_object_mut().unwrap().remove("kind");
+    let seeded = server
+        .admin(Method::POST, "app_manifest", Some(&again))
+        .await;
+    assert_eq!(seeded.status, StatusCode::CREATED, "{:?}", seeded.body);
+    let second = convert(&server, CODE).await;
+    assert_eq!(second.status, StatusCode::CREATED);
+    let second = second.json();
+
+    // Then the second App shares no secret or key with the first
+    for field in ["client_secret", "webhook_secret", "pem"] {
+        assert_ne!(first[field], second[field], "{field}");
+    }
+}
+
+#[tokio::test]
 async fn a_manifest_whose_name_is_taken_does_not_convert() {
     // Given a manifest that names the fixture App's name
     let server = builder()
@@ -815,7 +851,7 @@ async fn a_change_at_once_without_a_plan_applies_the_pending_change() {
         .admin(
             Method::PATCH,
             &acme,
-            Some(&json!({"plan": FREE_PLAN_ID, "pending": true})),
+            Some(&json!({"plan": FREE_PLAN_ID, "pending": true, "billing_cycle": "yearly"})),
         )
         .await;
     assert_eq!(pending.status, StatusCode::OK, "{:?}", pending.body);
@@ -831,6 +867,7 @@ async fn a_change_at_once_without_a_plan_applies_the_pending_change() {
         .await);
     assert_eq!(read["marketplace_purchase"]["plan"]["id"], FREE_PLAN_ID);
     assert_eq!(read["marketplace_pending_change"], Value::Null);
+    assert_eq!(read["marketplace_purchase"]["billing_cycle"], "yearly");
     let events = purchase_events(&server).await;
     assert_eq!(events.last().unwrap()["action"], "changed");
     assert_eq!(
