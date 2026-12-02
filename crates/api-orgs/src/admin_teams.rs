@@ -146,8 +146,8 @@ const FOLDS: [(&str, &str); 24] = [
     ("ñńņňŉ", "n"),
     ("òóôõöøōŏő", "o"),
     ("ŕŗř", "r"),
-    ("śŝşš", "s"),
-    ("ţťŧ", "t"),
+    ("śŝşšș", "s"),
+    ("ţťŧț", "t"),
     ("ùúûüũūŭůűų", "u"),
     ("ŵ", "w"),
     ("ýÿŷ", "y"),
@@ -158,6 +158,8 @@ const FOLDS: [(&str, &str); 24] = [
     ("þ", "th"),
     ("ĳ", "ij"),
 ];
+
+const COMBINING_MARKS: std::ops::RangeInclusive<char> = '\u{300}'..='\u{36f}';
 
 /// Refuses a team name or slug that another team of the organization has, without case, with
 /// GitHub's answer to a duplicate name.
@@ -229,6 +231,9 @@ pub fn slugify(name: &str) -> String {
     let mut slug = String::with_capacity(name.len());
     let mut gap = false;
     for c in name.chars().flat_map(char::to_lowercase) {
+        if COMBINING_MARKS.contains(&c) {
+            continue;
+        }
         let folded = FOLDS
             .iter()
             .find(|(from, _)| from.contains(c))
