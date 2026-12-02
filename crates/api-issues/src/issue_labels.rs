@@ -6,7 +6,7 @@ use hubdouble_store::{Issues, Labels};
 use serde_json::Value;
 
 use crate::issues::{Change, issue_by_number, label_names};
-use crate::shared::{full_name, invalid, label_view, labels_of, who};
+use crate::shared::{full_name, invalid, label_view, labels_of, page_or_empty, who};
 
 const TRIAGE_ACCESS: &str = "Must have triage access to repository";
 
@@ -23,7 +23,7 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     rows.sort_unstable_by_key(|l| l.id);
     let urls = ctx.urls();
     let full = full_name(tx, &repo);
-    ctx.page(&rows, |l| label_view(urls, &full, l))
+    page_or_empty(ctx, &rows, |l| label_view(urls, &full, l))
 }
 
 fn names(ctx: &Ctx<'_>) -> Result<Vec<String>, ApiError> {

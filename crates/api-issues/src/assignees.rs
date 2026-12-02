@@ -9,7 +9,7 @@ use hubdouble_store::{Accounts, IssueComments, Issues, Tx};
 use serde::Deserialize;
 
 use crate::issues::{Change, issue_by_number, view_reply};
-use crate::shared::who;
+use crate::shared::{page_or_empty, who};
 
 const UNASSIGNABLE: &str = "User cannot be assigned to this issue.";
 
@@ -46,7 +46,7 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .collect();
     rows.sort_by_cached_key(|a| a.login.to_lowercase());
     let urls = ctx.urls();
-    ctx.page(&rows, |a| r::SimpleUser::new(urls, a))
+    page_or_empty(ctx, &rows, |a| r::SimpleUser::new(urls, a))
 }
 
 pub(crate) fn check(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

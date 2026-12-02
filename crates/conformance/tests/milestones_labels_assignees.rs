@@ -138,8 +138,6 @@ fn error(answer: &Answer) -> (Value, Value, Value) {
     (e["resource"].clone(), e["field"].clone(), e["code"].clone())
 }
 
-/// The deliveries to the App that subscribes to every event of these tests, each checked
-/// against octokit's schema and the webhook secret.
 fn sent(all: &[Delivery], event: &str, action: &str) -> Vec<Value> {
     all.iter()
         .filter(|d| {
@@ -1095,6 +1093,9 @@ async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outs
     let empty = alice
         .get("issues?filter=all&labels=nothing&per_page=1&page=2")
         .await;
+    let no_milestones = alice
+        .get(&format!("{REPO}/milestones?page=2&per_page=25"))
+        .await;
     let bad_filter = alice.get("issues?filter=bogus").await;
     let bad_since = alice.get("user/issues?since=garbage").await;
     let outsider = carol.get("orgs/acme/issues").await;
@@ -1111,6 +1112,8 @@ async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outs
     assert_eq!(empty.status, StatusCode::OK);
     assert_eq!(empty.json(), json!([]));
     assert_eq!(empty.header("link"), "");
+    assert_eq!(no_milestones.json(), json!([]));
+    assert_eq!(no_milestones.header("link"), "");
     assert_eq!(bad_type.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         error(&bad_type),

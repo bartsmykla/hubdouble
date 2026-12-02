@@ -67,6 +67,18 @@ pub(crate) fn created(body: &impl Serialize, location: &str) -> Result<Reply, Ap
         .header(http::header::LOCATION, location)
 }
 
+pub(crate) fn page_or_empty<T, R: Serialize>(
+    ctx: &Ctx<'_>,
+    items: &[T],
+    render: impl FnMut(&T) -> R,
+) -> Result<Reply, ApiError> {
+    if items.is_empty() {
+        ctx.page_params()?;
+        return Reply::json(&Vec::<Value>::new());
+    }
+    ctx.page(items, render)
+}
+
 pub(crate) fn to_value(v: &impl Serialize) -> Result<Value, ApiError> {
     serde_json::to_value(v).map_err(|e| ApiError::internal(e.to_string()))
 }

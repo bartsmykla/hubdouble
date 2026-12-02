@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::shared::{
     author, changed_from, created, emit, full_name, invalid, invalid_value, label_view,
-    payload_urls, to_value, who,
+    page_or_empty, payload_urls, to_value, who,
 };
 
 const NODE_PREFIX: &str = "MI";
@@ -390,7 +390,7 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     let urls = ctx.urls();
     let full = full_name(tx, &repo);
-    ctx.page(&rows, |(_, m)| view(tx, urls, &full, m))
+    page_or_empty(ctx, &rows, |(_, m)| view(tx, urls, &full, m))
 }
 
 fn completeness(open: usize, closed: usize) -> u64 {
@@ -580,7 +580,7 @@ pub(crate) fn labels(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let rows: Vec<_> = ids.iter().filter_map(|id| labels.get(*id)).collect();
     let urls = ctx.urls();
     let full = full_name(tx, &repo);
-    ctx.page(&rows, |l| label_view(urls, &full, l))
+    page_or_empty(ctx, &rows, |l| label_view(urls, &full, l))
 }
 
 #[expect(
