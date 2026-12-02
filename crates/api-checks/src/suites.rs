@@ -252,21 +252,37 @@ pub fn list_for_ref(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     page_object(ctx, "check_suites", &suites, |suite| view.suite(suite))
 }
 
-fn find(ctx: &Ctx<'_>) -> Result<Arc<CheckSuite>, ApiError> {
+const GET_DOCS: &str = "https://docs.github.com/rest/checks/suites#get-a-check-suite";
+const LIST_RUNS_DOCS: &str =
+    "https://docs.github.com/rest/checks/runs#list-check-runs-in-a-check-suite";
+
+fn find(ctx: &Ctx<'_>, docs: Option<&str>) -> Result<Arc<CheckSuite>, ApiError> {
     if ctx.param("check_suite_id")?.starts_with('+') {
         return Err(ApiError::not_found());
     }
-    find_id(ctx, ctx.param_i64("check_suite_id")?)
+    find_id(ctx, ctx.param_i64("check_suite_id")?, docs)
 }
 
-fn find_id(ctx: &Ctx<'_>, id: i64) -> Result<Arc<CheckSuite>, ApiError> {
+fn find_id(ctx: &Ctx<'_>, id: i64, docs: Option<&str>) -> Result<Arc<CheckSuite>, ApiError> {
     let repo = ctx.repo()?.id;
     ctx.tx()
         .table::<CheckSuites>()
         .get(id)
         .filter(|s| s.repo_id == repo)
         .cloned()
-        .ok_or_else(ApiError::not_found)
+        .ok_or_else(|| match docs {
+            Some(docs) => ApiError::not_found().with_docs(docs),
+            None => ApiError::not_found(),
+        })
+}
+
+fn leading_id(segment: &str) -> i64 {
+    let rest = segment.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    if rest.starts_with(char::is_whitespace) {
+        0
+    } else {
+        leading_integer(rest)
+    }
 }
 
 #[derive(Deserialize)]
@@ -310,16 +326,17 @@ pub fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Ok(Reply::json(&rest_view(ctx)?.suite(&suite))?.status(status))
 }
 
-/// Reads the suite whose ID leads the path segment, such as `12` in `12oops`.
+/// Reads the suite whose ID leads the path segment after ASCII spaces, such as `12` in `12oops`.
 pub fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let suite = find_id(ctx, leading_integer(ctx.param("check_suite_id")?))?;
+    let id = leading_id(ctx.param("check_suite_id")?);
+    let suite = find_id(ctx, id, Some(GET_DOCS))?;
     Reply::json(&rest_view(ctx)?.suite(&suite))
 }
 
 /// Lists a suite's runs: with `filter=latest`, the default, the newest run of each name, oldest
 /// first; with `filter=all`, every run, newest first.
 pub fn list_runs(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let suite = find(ctx)?;
+    let suite = find(ctx, Some(LIST_RUNS_DOCS))?;
     let query = ctx.query();
     let name = filter(query, "check_name");
     let status = filter(query, "status");
@@ -349,7 +366,7 @@ pub fn list_runs(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub fn rerequest(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let suite = find(ctx)?;
+    let suite = find(ctx, None)?;
     let (app, sender) = app_actor(ctx.actor())?;
     if app != suite.app_id {
         return Err(ApiError::forbidden("Invalid app_id"));

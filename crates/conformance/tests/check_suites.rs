@@ -338,6 +338,9 @@ async fn a_suite_reads_back_with_its_runs_as_github_orders_them() {
     let suffixed_runs = client
         .get(&format!("{SUITES}/{suite}oops/check-runs"))
         .await;
+    let absent_runs = client.get(&format!("{SUITES}/999999/check-runs")).await;
+    let tabbed = client.get(&format!("{SUITES}/%09{suite}")).await;
+    let spaced = client.get(&format!("{SUITES}/%C2%A0{suite}")).await;
     // Then the latest runs list oldest first and every run newest first, as live cli/cli does
     let id = |n: usize| made[n]["id"].as_i64().unwrap_or_default();
     assert_eq!(got["id"], suite);
@@ -358,6 +361,19 @@ async fn a_suite_reads_back_with_its_runs_as_github_orders_them() {
     // Then a suite read takes the leading digits of its ID and the run list does not, as live cli/cli answers
     assert_eq!(checked(&suffixed, 200, "checks/get-suite")["id"], suite);
     assert_eq!(suffixed_runs.status, StatusCode::NOT_FOUND);
+    // Then a suite read skips ASCII white space only, and a missing suite names its operation's docs, as live cli/cli answers
+    assert_eq!(checked(&tabbed, 200, "checks/get-suite")["id"], suite);
+    assert_eq!(spaced.status, StatusCode::NOT_FOUND);
+    let docs = |answer: &Answer| answer.json()["documentation_url"].clone();
+    assert_eq!(
+        docs(&absent),
+        "https://docs.github.com/rest/checks/suites#get-a-check-suite"
+    );
+    assert_eq!(
+        docs(&absent_runs),
+        "https://docs.github.com/rest/checks/runs#list-check-runs-in-a-check-suite"
+    );
+    assert_eq!(docs(&suffixed_runs), "https://docs.github.com/rest");
 }
 
 #[tokio::test]
