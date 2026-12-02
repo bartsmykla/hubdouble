@@ -566,6 +566,39 @@ fn an_event_reaches_only_installations_granted_its_permission() {
 }
 
 #[test]
+fn a_milestone_event_needs_issues_or_pull_requests_read() {
+    // Given two Apps that subscribe to milestone events, installation A with issues read and installation B with contents read only
+    let store = world();
+    store
+        .update_quiet(|tx| {
+            tx.table_mut::<Apps>()
+                .replace(app(APP_A, "alpha", &["milestone"]))?;
+            tx.table_mut::<Apps>()
+                .replace(app(APP_B, "beta", &["milestone"]))?;
+            let mut b = installation(INSTALL_B, APP_B, Some(vec![OTHER]));
+            b.permissions = BTreeMap::from([("contents".to_owned(), Access::Read)]);
+            tx.table_mut::<Installations>()
+                .replace(installation(INSTALL_A, APP_A, None))?;
+            tx.table_mut::<Installations>().replace(b)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // When a milestone event on the repository commits
+    emit_one(
+        &store,
+        Event {
+            action: Some("created"),
+            ..event("milestone", OTHER)
+        },
+    );
+
+    // Then only the installation with issues read gets it
+    let got: Vec<i64> = store.take_outbox().iter().map(|c| c.entry.app_id).collect();
+    assert_eq!(got, [APP_A]);
+}
+
+#[test]
 fn an_app_with_checks_write_gets_check_events_without_subscribing() {
     // Given App A with checks write and App B with checks read, neither subscribed to check events, and installations that grant both checks write
     let store = world();
