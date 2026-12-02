@@ -19,9 +19,9 @@ pub fn codeowners_glob(pattern: &str, text: &str) -> bool {
 
 /// [`codeowners_glob`], or `None` when the match would hold more than `room` heap bytes at
 /// once. A match that the literal head of the pattern decides, or whose rest is `*`, `**` or
-/// `**/*`, holds none. Any other holds 4 bytes for each pattern token, two rows of one byte for
-/// each text character, and a copy of both rests as `char`s when either is not ASCII, each
-/// list up to twice its length.
+/// `**/*`, holds none. Any other holds 4 bytes for each byte of the rest of the pattern, two
+/// rows of one byte more than the rest of the text has bytes, and 4 bytes for each byte of both
+/// rests when either is not ASCII, each list reserved once at that size.
 #[must_use]
 pub fn codeowners_glob_within(pattern: &str, text: &str, room: usize) -> Option<bool> {
     matches::<false>(pattern, text, room)
@@ -67,16 +67,22 @@ fn matches<const SETS: bool>(pattern: &str, text: &str, room: usize) -> Option<b
     let chars = if ascii {
         0
     } else {
-        2 * size_of::<char>() * (p + t)
+        size_of::<char>() * (p + t)
     };
-    room.checked_sub(chars + 2 * size_of::<u32>() * p.max(4) + 2 * (t + 1))?;
+    room.checked_sub(chars + size_of::<u32>() * p + 2 * (t + 1))?;
     Some(if ascii {
         run(tail, path, SETS, segment_start, hidden)
     } else {
-        let pattern: Vec<char> = pattern[literal..].chars().collect();
-        let text: Vec<char> = text[literal..].chars().collect();
+        let pattern = chars_of(&pattern[literal..]);
+        let text = chars_of(&text[literal..]);
         run(&pattern, &text, SETS, segment_start, hidden)
     })
+}
+
+fn chars_of(text: &str) -> Vec<char> {
+    let mut chars = Vec::with_capacity(text.len());
+    chars.extend(text.chars());
+    chars
 }
 
 fn has_hidden_child(path: &[u8]) -> bool {
@@ -276,7 +282,7 @@ struct Tokens<'p, U> {
 
 impl<'p, U: Unit> Tokens<'p, U> {
     fn of(pattern: &'p [U], sets: bool, segment_start: bool) -> Option<Self> {
-        let mut starts = Vec::new();
+        let mut starts = Vec::with_capacity(pattern.len());
         let (mut at, mut boundary) = (0, segment_start);
         while let Some((token, len)) =
             next_token(pattern.get(at..).unwrap_or_default(), sets, boundary)
@@ -473,21 +479,32 @@ mod tests {
 
     #[test]
     fn a_glob_answers_within_no_room_unless_it_needs_the_full_match() {
-        // Given a long text that is not ASCII, whose 100000 characters take 400 KB as `char`s
+        // Given a text that is not ASCII, whose rest after `b` has 200000 bytes, and the rest
+        // `*é*` of 4 bytes, so that the full match holds 4 * 4 + 2 * 200001 + 4 * 200004 bytes
         let text = format!("b{}", "é".repeat(100_000));
+        let held = 4 * 4 + 2 * 200_001 + 4 * 200_004;
         // When globs that their literal head or a plain star rest decide run without room, and
-        // one that needs the full match runs within 400 KB and without a bound
+        // one that needs the full match runs within one byte less than it holds, within exactly
+        // that and without a bound
         let answers = [
             codeowners_glob_within("a*é*", &text, 0),
             codeowners_glob_within("b*", &text, 0),
             codeowners_glob_within("b**/*", &text, 0),
-            codeowners_glob_within("b*é*", &text, size_of::<char>() * 100_000),
+            codeowners_glob_within("b*é*", &text, held - 1),
+            codeowners_glob_within("b*é*", &text, held),
             codeowners_glob_within("b*é*", &text, usize::MAX),
         ];
-        // Then only the full match needs more room than that
+        // Then only the full match needs room, and exactly what it holds
         assert_eq!(
             answers,
-            [Some(false), Some(true), Some(true), None, Some(true)]
+            [
+                Some(false),
+                Some(true),
+                Some(true),
+                None,
+                Some(true),
+                Some(true)
+            ]
         );
     }
 }
