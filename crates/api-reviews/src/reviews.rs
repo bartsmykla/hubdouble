@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use http::header::LINK;
 use hubdouble_api_pulls::{StateKind, review_dismissed, via_app};
 use hubdouble_git::Git;
 use hubdouble_model::{ApiError, FieldError, Issue, Review, ReviewState, Timestamp, node_id};
@@ -102,31 +101,9 @@ fn comments(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .collect();
     rows.sort_unstable_by_key(|c| (c.created_at, c.id));
     let view = view::rest_view(ctx)?;
-    let reply = ctx.page(&rows, |c| {
+    ctx.page(&rows, |c| {
         view::ReviewCommentOfReview::from(view.comment(c, issue.number))
-    })?;
-    let Some(link) = reply.headers.get(LINK).and_then(|v| v.to_str().ok()) else {
-        return Ok(reply);
-    };
-    let base = format!(
-        "{}/repositories/{}/pulls/{}/reviews/{}/comments",
-        ctx.urls().api,
-        issue.repo_id,
-        issue.number,
-        review.id
-    );
-    let link = by_repository_id(link, &base);
-    reply.header(LINK, &link)
-}
-
-fn by_repository_id(link: &str, base: &str) -> String {
-    link.split(", <")
-        .map(|part| {
-            let query = part.split_once('?').map_or("", |(_, query)| query);
-            format!("<{base}?{query}")
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    })
 }
 
 #[derive(Deserialize)]
