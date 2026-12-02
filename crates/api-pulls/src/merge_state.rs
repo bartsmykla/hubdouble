@@ -1485,6 +1485,16 @@ impl<'g> Groups<'g> {
         }
     }
 
+    fn mark(&self) -> (usize, usize, usize) {
+        let slots = self.unions.capacity().max(self.full);
+        (self.len(), self.added.capacity(), slots)
+    }
+
+    fn shrink(&mut self, (_, added, unions): (usize, usize, usize), room: &mut usize) {
+        shrink_table_within(&mut self.unions, unions, (room, &mut self.full));
+        shrink_list_within(&mut self.added, added, room);
+    }
+
     fn len(&self) -> usize {
         self.fixed.len() + self.added.len()
     }
@@ -1994,6 +2004,18 @@ impl Built {
         }
     }
 
+    fn mark(&self) -> (usize, [usize; 3]) {
+        let slots = self.ids.capacity().max(self.full);
+        let lists = (self.indexes.capacity(), self.entries.capacity());
+        (self.next(), [lists.0, lists.1, slots])
+    }
+
+    fn shrink(&mut self, (_, [indexes, entries, ids]): (usize, [usize; 3]), room: &mut usize) {
+        shrink_table_within(&mut self.ids, ids, (room, &mut self.full));
+        shrink_list_within(&mut self.indexes, indexes, room);
+        shrink_list_within(&mut self.entries, entries, room);
+    }
+
     fn next(&self) -> usize {
         self.first + self.indexes.len()
     }
@@ -2172,15 +2194,14 @@ impl Matcher {
         let mut fans = HashMap::default();
         let (mut found, mut scratch): (Steps, [Vec<u32>; 3]) = Default::default();
         let base = groups.held();
+        let held = |wide: &Built, groups: &Groups<'_>, fans: &HashMap<_, _, _>, lists: usize| {
+            wide.held() + groups.held().saturating_sub(base) + table_bytes(fans) + lists
+        };
         for (source, index) in [(START, &self.start), (ANYWHERE, &self.anywhere)] {
             for (fan, at) in (0_u32..).zip(&index.fans) {
-                let held = wide.held()
-                    + groups.held().saturating_sub(base)
-                    + table_bytes(&fans)
-                    + list_bytes(&found)
-                    + scratch.iter().map(list_bytes).sum::<usize>();
+                let lists = list_bytes(&found) + scratch.iter().map(list_bytes).sum::<usize>();
                 let Some(mut room) = budget
-                    .checked_sub(held + table_growth(&fans, 1))
+                    .checked_sub(held(&wide, groups, &fans, lists) + table_growth(&fans, 1))
                     .filter(|_| at.steps.len() > CHEAP)
                 else {
                     continue;
@@ -2189,13 +2210,17 @@ impl Matcher {
                 if index.expand(&[fan], &mut found, &mut room).is_none() {
                     continue;
                 }
-                let found = (found.as_mut_slice(), room);
-                let marks = (groups.len(), wide.next());
-                if let Some(stepped) = self.stepped(found, (groups, &mut wide), &mut scratch) {
+                let marks = (groups.mark(), wide.mark());
+                let fanned = (found.as_mut_slice(), room);
+                if let Some(stepped) = self.stepped(fanned, (groups, &mut wide), &mut scratch) {
                     fans.insert((source, fan), stepped);
                 } else {
-                    groups.truncate(marks.0);
-                    wide.truncate(marks.1);
+                    groups.truncate(marks.0.0);
+                    wide.truncate(marks.1.0);
+                    let lists = list_bytes(&found) + scratch.iter().map(list_bytes).sum::<usize>();
+                    let mut room = budget.saturating_sub(held(&wide, groups, &fans, lists));
+                    groups.shrink(marks.0, &mut room);
+                    wide.shrink(marks.1, &mut room);
                 }
             }
         }
@@ -2227,14 +2252,14 @@ impl Matcher {
                     continue;
                 }
                 if out.len() == out.capacity() {
-                    out.sort_unstable();
-                    out.dedup();
-                    sorted = out.len();
-                    if 4 * out.len() > 3 * out.capacity() {
-                        _ = reserve_within(out, out.capacity(), room);
-                    }
-                    if seen(out.as_slice()) {
-                        continue;
+                    let recent = 4 * (out.len() - sorted) < out.capacity();
+                    if !recent || reserve_within(out, out.capacity(), room).is_none() {
+                        out.sort_unstable();
+                        out.dedup();
+                        sorted = out.len();
+                        if seen(out.as_slice()) {
+                            continue;
+                        }
                     }
                 }
                 push_within(out, key, room)?;
@@ -3069,8 +3094,8 @@ impl<'t> Build<'t> {
             + map_growth(&self.regions, slashes + 1)
             + map_growth(&self.scopes, states)
             + map_growth(&self.done, 1)
-            + 3 * slashes * size_of::<usize>()
-            + 3 * stars * size_of::<(Range<usize>, Run)>()
+            + list_growth(&Vec::<usize>::new(), slashes)
+            + list_growth(&Vec::<(Range<usize>, Run)>::new(), stars)
             + stars * size_of::<(Mark, u32)>()
     }
 
@@ -3347,6 +3372,30 @@ fn reserve_table_within<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
     table.reserve(more);
     *room = (*room + before).checked_sub(kept_bytes(table, full))?;
     Some(())
+}
+
+fn shrink_list_within<T>(list: &mut Vec<T>, capacity: usize, room: &mut usize) {
+    let target = capacity.max(list.len());
+    if target < list.capacity() && target * size_of::<T>() <= *room {
+        let before = list_bytes(list);
+        list.shrink_to(target);
+        *room += before.saturating_sub(list_bytes(list));
+    }
+}
+
+fn shrink_table_within<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
+    table: &mut HashMap<K, V, S>,
+    capacity: usize,
+    (room, full): (&mut usize, &mut usize),
+) {
+    let target = capacity.max(table.len());
+    let slots = table.capacity().max(*full);
+    if buckets(target) < buckets(slots) && slot_bytes(target, size_of::<(K, V)>()) <= *room {
+        let before = kept_bytes(table, *full);
+        table.shrink_to(target);
+        *full = 0;
+        *room += before.saturating_sub(table_bytes(table));
+    }
 }
 
 fn free_lists<K: AsRef<[u32]>, V, S>(map: HashMap<K, V, S>, spare: &mut usize) {
@@ -4919,13 +4968,16 @@ mod tests {
             "apple-berry-cocoa-apple-dates",
             "apple-berry-cocoa-dates-dates",
         ] {
-            // When the matcher makes the keys of the name in 32 bytes, room for 4 keys
-            let mut keys = Vec::new();
-            let made = matcher.keys(name, narrow(name.len()), &mut keys, &mut 32);
+            for room in [32, 96] {
+                // When the matcher makes the keys of the name in 32 bytes, room for 4 keys, or
+                // in 96 bytes
+                let mut keys = Vec::new();
+                let made = matcher.keys(name, narrow(name.len()), &mut keys, &mut { room });
 
-            // Then the four keys of the four words fit
-            assert!(made.is_some(), "{name}");
-            assert_eq!(keys.len(), 4, "{name}");
+                // Then the four keys of the four words fit in a list of 4 keys
+                assert!(made.is_some(), "{name} {room}");
+                assert_eq!((keys.len(), keys.capacity()), (4, 4), "{name} {room}");
+            }
         }
     }
 
@@ -5148,7 +5200,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_fan_that_does_not_fit_its_room_leaves_no_group_or_index_behind() {
+    fn a_wide_fan_that_does_not_fit_its_room_leaves_no_group_or_index_or_their_bytes_behind() {
         // Given 16 rules `/p*/qN` and 16 rules `/p*/**/zN`, so that the step of the wide glob
         // `p*` builds an index of the 16 globs and then one of the 16 double stars
         let text = (0..16).fold(String::new(), |text, n| {
@@ -5163,19 +5215,52 @@ mod tests {
             .map(|budget| {
                 let mut groups = Groups::new(&matcher.groups);
                 let (wide, fans) = matcher.wide_steps(&mut groups, budget);
-                (budget, groups.len(), wide.next(), fans.len())
+                let ends = (groups.len(), wide.next(), groups.held() + wide.held());
+                (budget, ends, fans.len())
             })
             .collect();
 
         // Then each room keeps the fan, or ends with no group and no index past those of the
-        // matcher, and the largest room keeps it
-        for &(budget, groups, next, fans) in &rooms {
+        // matcher and no bytes held for them, and the largest room keeps it
+        for &(budget, ends, fans) in &rooms {
             assert!(
-                fans > 0 || (groups, next) == (matcher.groups.len(), 2),
+                fans > 0 || ends == (matcher.groups.len(), 2, 0),
                 "room {budget}"
             );
         }
         assert!(rooms.last().is_some_and(|&(.., fans)| fans > 0));
+    }
+
+    #[test]
+    fn the_bound_of_a_rule_build_holds_the_lists_of_the_scan_of_the_rule() {
+        // Given a build whose lists and tables have room for each state of the rules below
+        let cores = ["a/b", "a*/b*", "a/b/c/d/e", "a/b/c/d/e/f", "a*/**/b*/c?/**"];
+        let text = cores.join(" ");
+        let room = 1 << 10;
+        let build = Build {
+            text: &text,
+            states: Vec::with_capacity(room),
+            tokens: Vec::with_capacity(room),
+            exits: Vec::with_capacity(room),
+            texts: HashMap::with_capacity_and_hasher(room, FixedState::default()),
+            globs: HashMap::with_capacity_and_hasher(room, FixedState::default()),
+            regions: HashMap::with_capacity_and_hasher(room, FixedState::default()),
+            scopes: HashMap::with_capacity_and_hasher(room, FixedState::default()),
+            done: HashMap::with_capacity_and_hasher(room, FixedState::default()),
+        };
+
+        for (at, core) in cores.iter().scan(0, |at, core| {
+            let start = *at;
+            *at += core.len() + 1;
+            Some((start..start + core.len(), core))
+        }) {
+            // When the build takes the bound of the rule
+            let most = build.most(core.len(), Some(parts(core.as_bytes())));
+
+            // Then the bound holds the lists of slashes and runs that the scan of the rule makes
+            let (slashes, runs) = scan(&text, at);
+            assert!(most >= list_bytes(&slashes) + list_bytes(&runs), "{core}");
+        }
     }
 
     #[test]
