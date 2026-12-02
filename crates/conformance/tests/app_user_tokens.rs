@@ -1386,3 +1386,46 @@ async fn a_scoped_token_lists_no_repository_of_another_installation_of_its_app()
     assert!(!narrow.iter().any(|n| n == "alice/own"), "{narrow:?}");
     assert!(narrow.iter().any(|n| n.starts_with("acme/")), "{narrow:?}");
 }
+
+#[tokio::test]
+async fn a_scoped_token_lists_no_membership_outside_its_installation() {
+    // Given alice, a member of acme, an installation of the App on her own account as well as
+    // on acme, and her token scoped to her own account
+    let server = started().await;
+    let created = server
+        .admin(
+            Method::POST,
+            "installation",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::ALICE})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let scoped = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ALICE}),
+    )
+    .await;
+    let scoped = ok(&scoped)["token"].as_str().unwrap_or_default().to_owned();
+
+    // When her whole token and the scoped one list her organization memberships
+    let orgs = |listed: &Value| -> Vec<String> {
+        listed.as_array().map_or_default(|all| {
+            all.iter()
+                .filter_map(|m| m["organization"]["login"].as_str().map(str::to_owned))
+                .collect()
+        })
+    };
+    let whole = orgs(&ok(&GoGithub::new(&server)
+        .with_token(ALICE_ACCESS)
+        .get("user/memberships/orgs")
+        .await));
+    let narrow = orgs(&ok(&GoGithub::new(&server)
+        .with_token(&scoped)
+        .get("user/memberships/orgs")
+        .await));
+
+    // Then only the whole token lists her membership of acme, as the scoped one reaches only
+    // the installation on her own account
+    assert!(whole.iter().any(|o| o == fixture::ORG), "{whole:?}");
+    assert!(!narrow.iter().any(|o| o == fixture::ORG), "{narrow:?}");
+}

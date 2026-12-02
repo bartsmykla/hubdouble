@@ -94,6 +94,16 @@ fn installed<'t>(
         .filter(|i| i.suspended_at.is_none() && token.installation_id.is_none_or(|id| id == i.id))
 }
 
+fn scope_reaches(ctx: &Ctx<'_>, org: &Account) -> bool {
+    match ctx.actor() {
+        Actor::User { token, .. } if token.installation_id.is_some() => token
+            .app_id
+            .filter(|_| token.kind == TokenKind::User)
+            .is_some_and(|app| installed(ctx.tx(), token, app, org.id).is_some()),
+        _ => true,
+    }
+}
+
 pub fn viewer(ctx: &Ctx<'_>, org: &Account) -> Viewer {
     match ctx.actor() {
         Actor::Installation { installation, .. } if installation.account_id == org.id => {
@@ -408,6 +418,7 @@ fn own_list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .memberships_of(me.id)
         .filter(|m| state.is_none_or(|state| m.state == state))
         .filter_map(|m| Some((m, accounts.get(m.org_id)?)))
+        .filter(|(_, org)| scope_reaches(ctx, org))
         .partition(|(_, org)| sso_passed(ctx, org));
     memberships.sort_by_key(|(_, org)| org.id);
     let reply = ctx.page(&memberships, |(membership, org)| {
