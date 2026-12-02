@@ -1411,3 +1411,63 @@ async fn an_installation_token_answers_the_key_permission_under_its_schema_name(
     assert_eq!(minted["permissions"]["git_ssh_keys"], "read", "{minted:?}");
     assert_eq!(minted["permissions"].get("keys"), None, "{minted:?}");
 }
+
+#[tokio::test]
+async fn an_app_giving_up_a_tokens_only_permission_leaves_the_token_no_wider() {
+    // Given a stored installation token that names only the contents read, of an installation
+    // that may also write issues
+    let server = setup().start().await;
+    let token = "ghs_contents_only_token_of_the_installation0";
+    let now = server.clock.now();
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: token.to_owned(),
+                kind: TokenKind::Installation,
+                app_id: Some(fixture::APP_ID),
+                installation_id: Some(fixture::INSTALLATION_ID),
+                user_id: None,
+                repo_ids: None,
+                permissions: BTreeMap::from([(
+                    "contents".to_owned(),
+                    hubdouble_model::Access::Read,
+                )]),
+                scopes: Vec::new(),
+                expires_at: Some(now.plus_seconds(3600)),
+                revoked: false,
+                owner_seeded: false,
+                created_at: now,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("add the token: {e:?}"));
+
+    // When the App gives up the contents permission and keeps the issues write
+    let granted = server
+        .admin(
+            Method::PATCH,
+            "app/fixture-app",
+            Some(&json!({"permissions": {
+                "issues": "write", "pull_requests": "write", "checks": "write",
+                "metadata": "read"
+            }})),
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
+    let opened = GoGithub::new(&server)
+        .with_token(token)
+        .call_json(
+            Method::POST,
+            "repos/acme/public/issues",
+            &json!({"title": "Wider"}),
+        )
+        .await;
+
+    // Then the token holds none of the installation's other permissions
+    assert_eq!(opened.status, StatusCode::FORBIDDEN, "{:?}", opened.body);
+}

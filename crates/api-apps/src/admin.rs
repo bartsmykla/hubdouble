@@ -193,7 +193,10 @@ fn update_app(
         .iter()
         .filter(|t| t.app_id == Some(id) && t.installation_id.is_some())
         .filter_map(|token| {
-            let kept = within(&token.permissions, &granted);
+            let mut kept = within(&token.permissions, &granted);
+            if kept.is_empty() && !token.permissions.is_empty() {
+                kept.insert("metadata".to_owned(), Access::Read);
+            }
             (kept != token.permissions).then(|| Token {
                 permissions: kept,
                 ..Token::clone(token)
