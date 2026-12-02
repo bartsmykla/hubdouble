@@ -425,19 +425,14 @@ pub fn save(
         changes.insert("notification_setting".into(), json!({ "from": from }));
     }
     team.updated_at = now;
-    let moved = (team.parent_id != old.parent_id).then(|| {
-        let kept = granted_repos(tx, std::slice::from_ref(&team));
-        let lost: Vec<i64> = granted_repos(tx, std::slice::from_ref(old))
-            .into_iter()
-            .filter(|id| !kept.contains(id))
-            .collect();
-        (lost, members_below(tx, std::slice::from_ref(old)))
-    });
+    let moved = (team.parent_id != old.parent_id).then(|| reach(tx, old));
     let saved = Arc::new(team);
     tx.table_mut::<Teams>().replace(saved.clone())?;
     events::team(tx, source, "edited", &saved, None, Some(changes));
-    if let Some((granted, members)) = moved {
-        changes::revoke_forks(tx, &granted, &members)?;
+    if let Some(reach) = moved {
+        for (repo, users) in &reach {
+            changes::revoke_forks(tx, std::slice::from_ref(repo), users)?;
+        }
         return current(tx, saved.id);
     }
     Ok(saved)
@@ -487,6 +482,23 @@ pub fn remove(
         changes::revoke_forks(tx, &granted, &members)?;
     }
     Ok(())
+}
+
+fn reach(tx: &Tx, team: &Team) -> Vec<(i64, Vec<i64>)> {
+    let members = members_below(tx, std::slice::from_ref(team));
+    let repos = tx.table::<Repos>();
+    granted_repos(tx, std::slice::from_ref(team))
+        .into_iter()
+        .filter_map(|id| {
+            let repo = repos.get(id)?;
+            let users: Vec<i64> = members
+                .iter()
+                .copied()
+                .filter(|&user| hubdouble_auth::repo_role(tx, user, repo).is_some())
+                .collect();
+            (!users.is_empty()).then_some((id, users))
+        })
+        .collect()
 }
 
 fn members_below(tx: &Tx, teams: &[Team]) -> Vec<i64> {

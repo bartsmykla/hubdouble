@@ -1377,6 +1377,57 @@ async fn moving_a_team_from_its_parent_deletes_the_forks_of_members_who_lose_inh
 }
 
 #[tokio::test]
+async fn moving_a_team_under_a_grant_beyond_the_access_depth_deletes_the_lost_forks() {
+    // Given near, which gives acme/private, lower under it with bob and bob's private fork,
+    // and a chain of 32 teams below far, which gives acme/private too
+    let mut builder = setup()
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Near",
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Lower", "parent": "near",
+            "members": [{"login": "bob"}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "private-fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Far",
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }));
+    let mut parent = String::from("far");
+    for level in 1..=32 {
+        let name = format!("level-{level}");
+        builder = builder.entry(json!({
+            "kind": "team", "org": "acme", "name": name, "parent": parent,
+        }));
+        parent = name;
+    }
+    let server = builder.start().await;
+    let alice = client(&server, OWNER);
+    let bob = client(&server, BOB);
+    let deepest = expect(alice.get("orgs/acme/teams/level-32").await, 200).json();
+    expect(bob.get("repos/bob/private-fork").await, 200);
+
+    // When alice moves lower under the deepest team of the chain
+    let edited = alice
+        .call_json(
+            Method::PATCH,
+            "orgs/acme/teams/lower",
+            &json!({"parent_team_id": deepest["id"]}),
+        )
+        .await;
+
+    // Then bob, for whom far's grant lies beyond the depth that access follows, has lost
+    // acme/private, and his private fork of it goes
+    expect(edited, 201);
+    expect(bob.get("repos/acme/private").await, 404);
+    expect(bob.get("repos/bob/private-fork").await, 404);
+}
+
+#[tokio::test]
 async fn removing_an_org_member_from_two_teams_keeps_the_grant_of_a_deleted_fork_gone() {
     // Given bob in gate, his only way to acme/private, and in holders, which holds his private
     // fork of it
