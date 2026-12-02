@@ -94,7 +94,6 @@ fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn comments(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let issue = view::pull(ctx)?;
     let review = find(ctx, &issue)?;
-    let page = ctx.page_params()?;
     let mut rows: Vec<_> = ctx
         .tx()
         .table::<ReviewComments>()
@@ -103,17 +102,10 @@ fn comments(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .collect();
     rows.sort_unstable_by_key(|c| (c.created_at, c.id));
     let view = view::rest_view(ctx)?;
-    let start = (page.page - 1)
-        .saturating_mul(page.per_page)
-        .min(rows.len());
-    let end = start.saturating_add(page.per_page).min(rows.len());
-    let rendered: Vec<view::ReviewCommentOfReview> = rows[start..end]
-        .iter()
-        .map(|c| view.comment(c, issue.number).into())
-        .collect();
-    let reply = Reply::json(&rendered)?;
-    let last = rows.len().div_ceil(page.per_page).max(1);
-    let Some(link) = ctx.link_header(page.page, last) else {
+    let reply = ctx.page(&rows, |c| {
+        view::ReviewCommentOfReview::from(view.comment(c, issue.number))
+    })?;
+    let Some(link) = reply.headers.get(LINK).and_then(|v| v.to_str().ok()) else {
         return Ok(reply);
     };
     let base = format!(
@@ -123,7 +115,8 @@ fn comments(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         issue.number,
         review.id
     );
-    reply.header(LINK, &by_repository_id(&link, &base))
+    let link = by_repository_id(link, &base);
+    reply.header(LINK, &link)
 }
 
 fn by_repository_id(link: &str, base: &str) -> String {

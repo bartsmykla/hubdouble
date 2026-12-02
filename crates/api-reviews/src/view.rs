@@ -118,7 +118,6 @@ pub struct ReviewCommentOfReview {
     pub node_id: String,
     pub diff_hunk: String,
     pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original_position: Option<i64>,

@@ -3,9 +3,14 @@
 mod support;
 
 use http::{Method, StatusCode};
-use hubdouble_testkit::{GoGithub, fixture};
+use hubdouble_model::{ApiError, Issue, node_id};
+use hubdouble_store::Issues;
+use hubdouble_testkit::{GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
-use support::{PULL, TOKEN, api_call, check, drain, field_id, fixture_server, head_sha, webhook};
+use support::{
+    PULL, TOKEN, api_call, check, drain, field_id, fixture_server, head_sha, update_feature,
+    webhook,
+};
 
 const LINE_FIELDS: [&str; 7] = [
     "line",
@@ -16,6 +21,30 @@ const LINE_FIELDS: [&str; 7] = [
     "start_side",
     "subject_type",
 ];
+
+fn add_second_pull(server: &TestServer) {
+    let services = server.server.services();
+    services
+        .store
+        .update_quiet(|tx| {
+            let first = tx
+                .table::<Issues>()
+                .by_number(fixture::PUBLIC_REPO_ID, 1)
+                .cloned()
+                .ok_or_else(ApiError::not_found)?;
+            let mut second = Issue::clone(&first);
+            second.id = tx.next_id();
+            second.node_id = node_id::entity(node_id::ISSUE, second.id);
+            second.number = 2;
+            if let Some(pull) = second.pull.as_mut() {
+                pull.id = tx.next_id();
+                pull.node_id = node_id::entity(node_id::PULL_REQUEST, pull.id);
+            }
+            tx.table_mut::<Issues>().insert(second)?;
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("add a second pull request: {error}"));
+}
 
 async fn review_with_two_comments(client: &GoGithub, sha: &str) -> i64 {
     let draft = json!({
@@ -92,8 +121,9 @@ async fn the_comments_of_one_review_list_in_order_without_line_fields() {
 
 #[tokio::test]
 async fn a_review_lists_comments_only_on_its_pull_request_and_to_who_may_see_it() {
-    // Given alice's pending review with a comment
+    // Given alice's pending review with a comment on pull request 1, and a pull request 2
     let server = fixture_server().await;
+    add_second_pull(&server);
     let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
     let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
     let draft = json!({
@@ -111,21 +141,45 @@ async fn a_review_lists_comments_only_on_its_pull_request_and_to_who_may_see_it(
     let id = field_id(&pending, "id");
     let path = format!("{PULL}/reviews/{id}/comments");
 
-    // When alice, bob, and requests through an absent pull request or an absent review list it
+    // When alice, bob, and requests through the other pull request or an absent review list it
     let own = alice.get(&path).await;
     let other = bob.get(&path).await;
+    let second_pull = "repos/acme/public/pulls/2";
+    let second = alice.get(&format!("{second_pull}/reviews")).await;
     let wrong_pull = alice
-        .get(&format!("repos/acme/public/pulls/2/reviews/{id}/comments"))
+        .get(&format!("{second_pull}/reviews/{id}/comments"))
         .await;
     let absent = alice.get(&format!("{PULL}/reviews/1/comments")).await;
 
-    // Then only alice sees the draft comment, and the others answer 404
+    // Then only alice sees the draft comment through its own pull request, and the others answer 404
     assert_eq!(
         check(&own, 200, "pulls/list-comments-for-review")[0]["body"],
         "Draft"
     );
+    assert_eq!(check(&second, 200, "pulls/list-reviews"), json!([]));
     for answer in [&other, &wrong_pull, &absent] {
         check(answer, 404, "pulls/list-comments-for-review");
+    }
+}
+
+#[tokio::test]
+async fn a_comment_moved_by_a_push_lists_with_a_null_position() {
+    // Given a review whose comments a later push to the head moved
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let review = review_with_two_comments(&alice, &head_sha(&server)).await;
+    update_feature(&server, "insert\nfirst\nmiddle\nlast\n");
+
+    // When the review's comments are listed
+    let answer = alice
+        .get(&format!("{PULL}/reviews/{review}/comments"))
+        .await;
+
+    // Then each comment has the position key, null, as the review-comment schema requires it
+    let listed = check(&answer, 200, "pulls/list-comments-for-review");
+    for comment in listed.as_array().unwrap() {
+        assert_eq!(comment.get("position"), Some(&Value::Null), "{comment}");
+        assert!(comment["original_position"].is_i64(), "{comment}");
     }
 }
 
