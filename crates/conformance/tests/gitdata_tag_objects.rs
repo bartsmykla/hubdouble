@@ -320,6 +320,24 @@ async fn a_tag_without_a_tagger_names_the_caller_at_the_current_time() {
     assert_ne!(by_app["sha"], by_user["sha"]);
 }
 
+async fn refused_fields(client: &GoGithub, cases: &[(Value, Option<&str>)]) {
+    for (body, field) in cases {
+        let answer = client.post(TAGS, body).await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(
+            answer.json()["errors"][0]["field"].as_str(),
+            *field,
+            "{body}"
+        );
+    }
+}
+
+fn tagged(tagger: Value) -> Value {
+    let mut body = json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob"});
+    body["tagger"] = tagger;
+    body
+}
+
 #[tokio::test]
 async fn a_tag_object_is_refused_for_a_bad_type_object_or_name() {
     // Given a blob that git hashes as hello.txt
@@ -328,104 +346,94 @@ async fn a_tag_object_is_refused_for_a_bad_type_object_or_name() {
     hello_tree(&client).await;
     let tag = |object: &str, kind: &str, name: &str| json!({"tag": name, "message": "m", "object": object, "type": kind});
 
-    // When a tag object names a type outside the enum, an absent object, a wrong kind or a bad name
-    let mut refused = Vec::new();
-    for body in [
-        tag(HELLO_BLOB, "tag", "t"),
-        tag(ZERO_OID, "commit", "t"),
-        tag("not-a-sha", "commit", "t"),
-        tag(HELLO_BLOB, "commit", "t"),
-        tag(HELLO_BLOB, "blob", "a..b"),
-        tag(HELLO_BLOB, "blob", ""),
-        tag(HELLO_BLOB, "blob", "HEAD"),
-        tag(HELLO_BLOB, "blob", "-v1"),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB}),
-        json!(["t", "m", HELLO_BLOB, "blob", null]),
-        json!({}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob", "tagger": {}}),
-        json!({"tag": null, "message": "m", "object": HELLO_BLOB, "type": "blob"}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob", "tagger": null}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"email": "a@example.com"}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": null, "email": "a@example.com"}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": "A", "email": "a@example.com", "date": null}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": ["A", "a@example.com"]}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": "A", "email": "a@example.com", "date": "yesterday"}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": "A", "email": "a@example.com", "date": "2011-06-17T14:53:35+99:99"}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": "A <B>", "email": "a@example.com"}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": "A\u{0}B", "email": "a@example.com"}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": "\u{0}Alice", "email": "a@example.com"}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": "  ", "email": "a@example.com"}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": "A", "email": "a@example.com", "date": "2011-02-29T12:00:00Z"}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": "A", "email": "a@example.com", "date": "1970-01-01T00:00:00+00:01"}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": "A", "email": "a@example.com", "date": "2011-06-17T14:53:60Z"}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": "A", "email": "a@example.com", "date": "9999-12-31T23:59:59-01:00"}}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": null}),
-        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
-               "tagger": {"name": "A", "email": "a@example.com", "date": "2011-06-17t14:53:35z"}}),
-        json!({"tag": "v1", "message": 42, "type": null, "tagger": {"name": ["A"], "email": "a@example.com"}}),
-    ] {
-        refused.push(client.post(TAGS, &body).await);
-    }
+    // When a tag object names a type outside the enum, an absent object, a wrong kind or a bad
+    // name, or its body breaks the schema
+    // Then each answers 422, with the field of a value error and no field for a schema answer
+    refused_fields(
+        &client,
+        &[
+            (tag(HELLO_BLOB, "tag", "t"), None),
+            (tag(ZERO_OID, "commit", "t"), Some("object")),
+            (tag("not-a-sha", "commit", "t"), Some("object")),
+            (tag(HELLO_BLOB, "commit", "t"), Some("type")),
+            (tag(HELLO_BLOB, "blob", "a..b"), Some("tag")),
+            (tag(HELLO_BLOB, "blob", ""), Some("tag")),
+            (tag(HELLO_BLOB, "blob", "HEAD"), Some("tag")),
+            (tag(HELLO_BLOB, "blob", "-v1"), Some("tag")),
+            (json!({"tag": "t", "message": "m", "object": HELLO_BLOB}), None),
+            (json!(["t", "m", HELLO_BLOB, "blob", null]), None),
+            (json!({}), None),
+            (json!({"tag": null, "message": "m", "object": HELLO_BLOB, "type": "blob"}), None),
+            (json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": null}), None),
+            (json!({"tag": "v1", "message": 42, "type": null, "tagger": {"name": ["A"], "email": "a@example.com"}}), None),
+        ],
+    )
+    .await;
+}
 
-    // Then each answers 422 and the error names the field
-    let fields: Vec<Option<String>> = refused
-        .iter()
-        .map(|a| {
-            assert_eq!(a.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", a.json());
-            a.json()["errors"][0]["field"].as_str().map(str::to_owned)
-        })
-        .collect();
-    let named = |f: &str| Some(f.to_owned());
-    assert_eq!(
-        fields,
-        [
-            None,
-            named("object"),
-            named("object"),
-            named("type"),
-            named("tag"),
-            named("tag"),
-            named("tag"),
-            named("tag"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            named("tagger"),
-            named("tagger"),
-            named("tagger"),
-            named("tagger"),
-            named("tagger"),
-            named("tagger"),
-            None,
-            named("tagger"),
-            None,
-            None,
-            None,
-        ]
-    );
+#[tokio::test]
+async fn a_tagger_is_refused_for_a_bad_shape_identity_or_date() {
+    // Given a blob that git hashes as hello.txt
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    hello_tree(&client).await;
+    let person =
+        |name: &str, date: &str| json!({"name": name, "email": "a@example.com", "date": date});
+
+    // When the tagger breaks the schema, names someone git cannot write, or dates the tag wrongly
+    // Then each answers 422, on `tagger` for a value git cannot write and with no field for a
+    // schema answer
+    refused_fields(
+        &client,
+        &[
+            (tagged(json!({})), None),
+            (tagged(json!(null)), None),
+            (tagged(json!({"email": "a@example.com"})), None),
+            (
+                tagged(json!({"name": null, "email": "a@example.com"})),
+                None,
+            ),
+            (
+                tagged(json!({"name": "A", "email": "a@example.com", "date": null})),
+                None,
+            ),
+            (tagged(json!(["A", "a@example.com"])), None),
+            (tagged(person("A", "yesterday")), None),
+            (tagged(person("A", "2011-06-17T14:53:35+99:99")), None),
+            (tagged(person("A", "2011-06-17T14:53:60Z")), None),
+            (tagged(person("A", "2011-06-17t14:53:35z")), None),
+            (
+                tagged(json!({"name": "A <B>", "email": "a@example.com"})),
+                Some("tagger"),
+            ),
+            (
+                tagged(json!({"name": "A\u{0}B", "email": "a@example.com"})),
+                Some("tagger"),
+            ),
+            (
+                tagged(json!({"name": "\u{0}Alice", "email": "a@example.com"})),
+                Some("tagger"),
+            ),
+            (
+                tagged(json!({"name": "  ", "email": "a@example.com"})),
+                Some("tagger"),
+            ),
+            (tagged(person("A", "2011-02-29T12:00:00Z")), Some("tagger")),
+            (
+                tagged(person("A", "1970-01-01T00:00:00+00:01")),
+                Some("tagger"),
+            ),
+            (
+                tagged(person("A", "9999-12-31T23:59:59-01:00")),
+                Some("tagger"),
+            ),
+            (
+                tagged(person("A", "2011-06-17T14:53:35Z\n")),
+                Some("tagger"),
+            ),
+        ],
+    )
+    .await;
 }
 
 #[tokio::test]

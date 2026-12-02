@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use http::StatusCode;
@@ -434,6 +435,10 @@ impl Person {
 }
 
 fn date_time(date: &str) -> bool {
+    date.split('\n').any(date_time_line)
+}
+
+fn date_time_line(date: &str) -> bool {
     let b = date.as_bytes();
     if b.len() < 20 {
         return false;
@@ -488,7 +493,7 @@ fn given_or<'a>(value: Option<&'a str>, other: Option<&'a str>) -> Result<&'a st
 fn inspect(value: &Value) -> String {
     match value {
         Value::Null => "nil".to_owned(),
-        Value::String(s) => format!("{s:?}"),
+        Value::String(s) => ruby_string(s),
         Value::Array(items) => {
             let items: Vec<String> = items.iter().map(inspect).collect();
             format!("[{}]", items.join(", "))
@@ -496,12 +501,40 @@ fn inspect(value: &Value) -> String {
         Value::Object(fields) => {
             let fields: Vec<String> = fields
                 .iter()
-                .map(|(k, v)| format!("{k:?}=>{}", inspect(v)))
+                .map(|(k, v)| format!("{}=>{}", ruby_string(k), inspect(v)))
                 .collect();
             format!("{{{}}}", fields.join(", "))
         }
         other => other.to_string(),
     }
+}
+
+fn ruby_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{1b}' => out.push_str("\\e"),
+            '\u{7}' => out.push_str("\\a"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\u{b}' => out.push_str("\\v"),
+            '\u{7f}' => out.push_str("\\x7F"),
+            '#' if matches!(chars.peek(), Some('{' | '$' | '@')) => out.push_str("\\#"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04X}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn as_text(value: &Value) -> String {
@@ -805,7 +838,9 @@ impl Schema {
         for item in items {
             match item {
                 Value::String(text) => texts.push(text),
-                other => self.wrong(name, &other, "a string"),
+                other => self
+                    .lines
+                    .push(format!("For 'items', {} is not a string.", inspect(&other))),
             }
         }
         Some(texts)
