@@ -818,7 +818,7 @@ impl Merged {
             .map(|names| {
                 let next = narrow(self.owners.len());
                 *self.owners.entry(names).or_insert_with_key(|names| {
-                    self.names += names_bytes(names);
+                    self.names += names_heap_bytes(names);
                     next
                 })
             })
@@ -922,11 +922,14 @@ impl Merged {
 }
 
 fn names_bytes(names: &[Box<str>]) -> usize {
-    size_of::<Box<[Box<str>]>>()
-        + names
-            .iter()
-            .map(|name| name.len() + size_of::<Box<str>>())
-            .sum::<usize>()
+    size_of::<Box<[Box<str>]>>() + names_heap_bytes(names)
+}
+
+fn names_heap_bytes(names: &[Box<str>]) -> usize {
+    names
+        .iter()
+        .map(|name| name.len() + size_of::<Box<str>>())
+        .sum()
 }
 
 impl Entity for MergeFacts {
@@ -1940,7 +1943,7 @@ impl Built {
             + vec_growth(&self.entries, 1)
             + table_growth(&self.ids, 1)
             + unions;
-        *room = room.checked_sub(most)?;
+        room.checked_sub(most)?;
         let before = self.held() + groups.held();
         let key: Box<[(u32, u32)]> = entries.as_slice().into();
         let index = Index::of(entries, states, (groups, &mut unions))?;
@@ -1949,7 +1952,9 @@ impl Built {
         self.indexes.push(index);
         self.entries.push(key.clone());
         self.ids.insert(key, id);
-        debug_assert!(self.held() + groups.held() <= before + most);
+        let after = self.held() + groups.held();
+        debug_assert!(after <= before + most);
+        *room = (*room + before).checked_sub(after)?;
         Some(id)
     }
 
@@ -2129,16 +2134,19 @@ impl Matcher {
     fn keys(&self, segment: &str, chars: u32, out: &mut Vec<u64>, room: &mut usize) -> Option<()> {
         out.clear();
         let bytes = segment.as_bytes();
+        let mut sorted = 0;
         let mut add = |kind: u8, part: &[u8]| {
             for key in [key_of(kind, part, 0), key_of(kind, part, chars)] {
-                if !self.known.contains(&key) {
+                let seen = |keys: &[u64]| keys.binary_search(&key).is_ok();
+                if !self.known.contains(&key) || seen(out.get(..sorted).unwrap_or_default()) {
                     continue;
                 }
                 if out.len() == out.capacity() {
                     out.sort_unstable();
                     out.dedup();
-                    if 2 * out.len() > out.capacity() {
-                        reserve_within(out, out.capacity(), room)?;
+                    sorted = out.len();
+                    if seen(out.as_slice()) {
+                        continue;
                     }
                 }
                 push_within(out, key, room)?;
@@ -2545,12 +2553,14 @@ fn joined(at: &mut Stepper<'_, '_>, out: &mut Vec<Stepped>) -> Option<()> {
     if hits < 2 {
         return Some(());
     }
+    let files = out.iter().filter(|part| part.file.is_some()).count();
+    let dirs = out.iter().filter(|part| part.dir.is_some()).count();
     let mut room = at.room()?;
     let [file, dir, _] = &mut at.scratch;
     file.clear();
     dir.clear();
-    reserve_within(file, hits, &mut room)?;
-    reserve_within(dir, hits, &mut room)?;
+    reserve_within(file, files, &mut room)?;
+    reserve_within(dir, dirs, &mut room)?;
     for part in out.iter_mut() {
         file.extend(part.file.take());
         dir.extend(part.dir.take());
@@ -4787,6 +4797,26 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_of_a_name_that_repeats_a_word_take_room_only_for_its_distinct_keys() {
+        // Given four rules of a five-letter word each, and a name that holds the four words and
+        // the first of them a second time before the last
+        let text = ["apple", "berry", "cocoa", "dates"]
+            .iter()
+            .fold(String::new(), |text, word| text + &format!("*{word}* @o\n"));
+        let rules = Rules::of(text, LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let name = "apple-berry-cocoa-apple-dates";
+
+        // When the matcher makes the keys of the name in 32 bytes, room for 4 keys
+        let mut keys = Vec::new();
+        let made = matcher.keys(name, narrow(name.len()), &mut keys, &mut 32);
+
+        // Then the four keys of the four words fit
+        assert!(made.is_some());
+        assert_eq!(keys.len(), 4);
+    }
+
+    #[test]
     fn a_walk_over_a_long_name_holds_the_keys_of_the_name_within_its_room() {
         // Given 4096 rules that each take a word of 8 digits inside a name, and a file whose
         // name holds every word
@@ -4869,6 +4899,63 @@ mod tests {
         assert!(matches!(joined, Some(Group::Union(parts)) if parts.iter().copied().eq(0..4096)));
         assert_eq!(stepped.dir, stepped.file);
         assert!(stepped.frame.is_none() && stepped.scope.is_none());
+    }
+
+    #[test]
+    fn an_index_build_takes_from_its_room_only_the_bytes_it_keeps() {
+        // Given a matcher of the rule `*.rs`, and 64 entries of one of its states
+        let rules = Rules::of("*.rs @o\n".to_owned(), LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let glob = matcher
+            .states
+            .iter()
+            .position(|at| matches!(at.step, Step::Glob))
+            .map_or(0, narrow);
+        let entries: Steps = (0..64).map(|group| (glob, group)).collect();
+
+        // When the built indexes add an index of those entries in 1 MiB
+        let mut groups = Groups::new(&matcher.groups);
+        let mut built = Built::after(matcher.wide.next());
+        let before = built.held() + groups.held();
+        let mut room = 1 << 20;
+        let added = built.add(entries, (&matcher.states, &mut room), &mut groups);
+
+        // Then the room left is 1 MiB less what the indexes and groups hold after the build
+        assert!(added.is_some());
+        let kept = built.held() + groups.held() - before;
+        assert_eq!(room, (1 << 20) - kept);
+    }
+
+    #[test]
+    fn a_join_of_file_hits_takes_room_only_for_the_list_of_the_files() {
+        // Given four steps that each end a file at one group and end no directory
+        let rules = Rules::of("a @o\n".to_owned(), LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let file = Stepped {
+            file: Some(7),
+            ..Stepped::default()
+        };
+        let mut out = vec![file; 4];
+
+        // When they join in a walk with 16 bytes of room, room for the four groups of the files
+        let fixed = (
+            Groups::new(&matcher.groups),
+            Built::after(matcher.wide.next()),
+        );
+        let mut at = Stepper::new(fixed, 0);
+        at.budget = at.held() + 16;
+        let made = super::joined(&mut at, &mut out);
+
+        // Then the join fits and ends the files at that group, with no directory
+        assert!(made.is_some());
+        assert!(matches!(
+            out.as_slice(),
+            [Stepped {
+                file: Some(7),
+                dir: None,
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -4972,9 +5059,11 @@ mod tests {
         // When the merge adds the part within 1 MiB
         let added = merged.add(part, &[0; 1000], 1 << 20);
 
-        // Then the part fits, as the merge takes the names without a copy
+        // Then the part fits, as the merge takes the names without a copy, and the merge counts
+        // the 25000 names and their 16-byte pointers once, as its table holds the list pointer
         assert!(added.is_some());
         assert!(merged.bytes() <= 1 << 20);
+        assert_eq!(merged.names, 25_000 * (12 + 16));
     }
 
     #[test]
