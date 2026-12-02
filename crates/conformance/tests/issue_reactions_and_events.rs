@@ -437,6 +437,25 @@ async fn one_comment_of_an_issue_is_pinned_and_each_pin_and_unpin_sends_a_webhoo
         .collect();
     assert_eq!(pinned_ids, [json!(comments[0]), json!(comments[1])]);
     assert_eq!(unpinned_ids, [json!(comments[0]), json!(comments[1])]);
+    let order: Vec<(Value, Value)> = all
+        .iter()
+        .filter(|d| {
+            d.header("x-github-hook-installation-target-id") == APP_ID.to_string()
+                && d.header("x-github-event") == "issue_comment"
+        })
+        .map(Delivery::json)
+        .filter(|p| p["action"] == json!("pinned") || p["action"] == json!("unpinned"))
+        .map(|p| (p["action"].clone(), p["comment"]["id"].clone()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (json!("pinned"), json!(comments[0])),
+            (json!("unpinned"), json!(comments[0])),
+            (json!("pinned"), json!(comments[1])),
+            (json!("unpinned"), json!(comments[1])),
+        ]
+    );
     assert_eq!(
         pinned[1]["issue"]["pinned_comment"]["id"],
         json!(comments[1])
