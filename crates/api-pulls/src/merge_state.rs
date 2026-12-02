@@ -2228,16 +2228,14 @@ impl Matcher {
                 }
                 groups.truncate(marks.0.0);
                 wide.truncate(marks.1.0);
-                found.clear();
-                scratch.iter_mut().for_each(Vec::clear);
+                renew(&mut found, lists_marks.0);
+                for (list, capacity) in scratch.iter_mut().zip(lists_marks.1) {
+                    renew(list, capacity);
+                }
                 let lists = list_bytes(&found) + scratch.iter().map(list_bytes).sum::<usize>();
                 let mut room = budget.saturating_sub(held(&wide, groups, &fans, lists));
                 groups.shrink(marks.0, &mut room);
                 wide.shrink(marks.1, &mut room);
-                shrink_list_within(&mut found, lists_marks.0, &mut room);
-                for (list, capacity) in scratch.iter_mut().zip(lists_marks.1) {
-                    shrink_list_within(list, capacity, &mut room);
-                }
             }
         }
         (wide, fans)
@@ -2268,13 +2266,7 @@ impl Matcher {
                     continue;
                 }
                 if cramped {
-                    let tail = out.get(sorted..).unwrap_or_default();
-                    if let Err(at) = tail.binary_search(&key) {
-                        if out.len() == out.capacity() {
-                            return None;
-                        }
-                        out.insert(sorted + at, key);
-                    }
+                    add_to_runs(out, sorted, key)?;
                     continue;
                 }
                 if out.len() == out.capacity() {
@@ -2381,15 +2373,18 @@ impl Matcher {
         out: &mut Vec<Stepped>,
     ) -> Option<()> {
         at.sig.sort_unstable();
-        at.key.clear();
-        let mut room = at.room()?;
-        reserve_within(&mut at.key, 1 + at.sig.len(), &mut room)?;
-        at.key.push(source);
-        at.key.extend_from_slice(&at.sig);
-        if let Some(&(from, to)) = at.sigs.get(at.key.as_slice()) {
-            at.hold(out, (to - from) as usize)?;
-            out.extend_from_slice(at.parts.get(from as usize..to as usize)?);
-            return Some(());
+        let cached = at.sig.len() > CHEAP;
+        if cached {
+            at.key.clear();
+            let mut room = at.room()?;
+            reserve_within(&mut at.key, 1 + at.sig.len(), &mut room)?;
+            at.key.push(source);
+            at.key.extend_from_slice(&at.sig);
+            if let Some(&(from, to)) = at.sigs.get(at.key.as_slice()) {
+                at.hold(out, (to - from) as usize)?;
+                out.extend_from_slice(at.parts.get(from as usize..to as usize)?);
+                return Some(());
+            }
         }
         let mut joining = std::mem::take(&mut at.joining);
         joining.clear();
@@ -2400,7 +2395,7 @@ impl Matcher {
             joining.push(self.fan_step(at, source, fan)?);
         }
         joined(at, &mut joining)?;
-        if at.sig.len() > CHEAP && (joining.len() <= CHEAP || seen_before(at)?) {
+        if cached && (joining.len() <= CHEAP || seen_before(at)?) {
             let key_bytes = size_of_val(at.key.as_slice());
             at.room_after(
                 table_growth(&at.sigs, 1) + key_bytes + vec_growth(&at.parts, joining.len()),
@@ -2453,14 +2448,15 @@ impl Matcher {
         if let Some(&stepped) = at.known.get(at.key.as_slice()) {
             return Some(stepped);
         }
-        let key_bytes = at.key.len() * size_of::<u32>();
-        let room = at.room_after(table_growth(&at.known, 1) + key_bytes)?;
+        let room = at.room()?;
         let stepped = self.stepped(
             (&mut at.found, room),
             (&mut at.groups, &mut at.built),
             &mut at.scratch,
         )?;
         if at.found.len() > CHEAP || stepped.frame.is_some() || stepped.scope.is_some() {
+            let key_bytes = at.key.len() * size_of::<u32>();
+            at.room_after(table_growth(&at.known, 1) + key_bytes)?;
             at.keys += key_bytes;
             at.known.insert(at.key.as_slice().into(), stepped);
         }
@@ -2769,6 +2765,36 @@ fn closure(
             }
             carry = p + 1;
         }
+    }
+}
+
+fn add_to_runs(out: &mut Vec<u64>, sorted: usize, key: u64) -> Option<()> {
+    let mut runs = out.get(sorted..).unwrap_or_default();
+    while let Some((run, rest)) = runs
+        .len()
+        .checked_ilog2()
+        .and_then(|top| runs.split_at_checked(1 << top))
+    {
+        if run.binary_search(&key).is_ok() {
+            return Some(());
+        }
+        runs = rest;
+    }
+    if out.len() == out.capacity() {
+        return None;
+    }
+    out.push(key);
+    let merged = 1 << (out.len() - sorted).trailing_zeros();
+    let from = out.len() - merged;
+    out.get_mut(from..)?.sort_unstable();
+    Some(())
+}
+
+fn renew<T>(list: &mut Vec<T>, capacity: usize) {
+    list.clear();
+    if list.capacity() > capacity {
+        drop(std::mem::take(list));
+        *list = Vec::with_capacity(capacity);
     }
 }
 
@@ -5256,9 +5282,9 @@ mod tests {
     }
 
     #[test]
-    fn a_signature_whose_fans_are_all_cached_takes_no_room_for_the_fan_cache_of_the_walk() {
+    fn a_short_signature_whose_fans_are_cached_takes_no_room_for_a_fan_cache_or_a_signature_key() {
         // Given a matcher that cached the step of its wide fan `p*`, and a walk whose signature
-        // holds only that fan
+        // holds only that fan, too few fans for the walk to cache the signature
         let text = (0..16).fold(String::new(), |text, n| {
             text + &format!("/p*/q{n} @w{n}\n/p*/**/z{n} @v{n}\n")
         });
@@ -5276,10 +5302,46 @@ mod tests {
         let mut out = Vec::new();
         let made = matcher.sig_steps(&mut at, source, &mut out);
 
-        // Then it gives the cached step and holds no fan cache of its own
+        // Then it gives the cached step and holds no fan cache and no signature key of its own
         assert!(made.is_some());
         assert_eq!(out.len(), 1);
-        assert_eq!(at.fans.capacity(), 0);
+        assert_eq!((at.fans.capacity(), at.key.capacity()), (0, 0));
+    }
+
+    #[test]
+    fn a_step_that_the_walk_does_not_cache_takes_no_room_for_the_step_cache() {
+        // Given a matcher whose rule ends in one finished state, and a walk that found one
+        // entry of that state, a step with no later index that the walk does not cache
+        let rules = Rules::of("a @o\n".to_owned(), LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let done = matcher
+            .states
+            .iter()
+            .position(|at| matches!(at.step, Step::Done))
+            .map_or(0, narrow);
+
+        // When the step is made in each room from none up to 1 KiB, until one fits
+        let fit = (0..1 << 10).find_map(|room| {
+            let fixed = (
+                Groups::new(&matcher.groups),
+                Built::after(matcher.wide.next()),
+            );
+            let mut at = Stepper::new(fixed, 0);
+            at.found.push((done, 0));
+            at.budget = at.held() + room;
+            let stepped = matcher.found_step(&mut at, START)?;
+            Some((stepped, at))
+        });
+
+        // Then the step ends files and directories, caches nothing, and the smallest room it
+        // fits leaves less than one entry of the step cache
+        let (stepped, at) = fit.expect("the step fits in 1 KiB");
+        assert!(stepped.file.is_some() && stepped.dir.is_some());
+        assert!(at.known.is_empty());
+        assert!(
+            at.room()
+                .is_some_and(|left| left < table_growth(&at.known, 1))
+        );
     }
 
     #[test]
@@ -5309,6 +5371,38 @@ mod tests {
         assert!(made.is_some());
         assert_eq!((keys.len(), keys.capacity()), (16, 16));
         assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn the_tail_of_a_key_list_that_cannot_grow_takes_each_new_key_once_until_it_is_full() {
+        // Given a list of 3 sorted keys with room for 15 more, and 15 new keys in falling
+        // order, each followed by a repeat of every new key before it
+        let mut keys = Vec::with_capacity(18);
+        keys.extend([1000, 2000, 3000]);
+        let new: Vec<u64> = (1..=15).rev().collect();
+
+        // When each key is added to the tail after the 3 sorted keys
+        let added = new.iter().enumerate().all(|(n, &key)| {
+            super::add_to_runs(&mut keys, 3, key).is_some()
+                && new
+                    .get(..n)
+                    .unwrap_or_default()
+                    .iter()
+                    .all(|&seen| super::add_to_runs(&mut keys, 3, seen).is_some())
+        });
+
+        // Then each new key is in the tail once, every key again finds its place in the full
+        // list, and only a key not yet in it does not fit
+        assert!(added);
+        let mut tail = keys.get(3..).unwrap_or_default().to_vec();
+        tail.sort_unstable();
+        assert_eq!(tail, (1..=15).collect::<Vec<u64>>());
+        assert!(
+            new.iter()
+                .all(|&key| super::add_to_runs(&mut keys, 3, key).is_some())
+        );
+        assert_eq!(keys.len(), 18);
+        assert!(super::add_to_runs(&mut keys, 3, 16).is_none());
     }
 
     #[test]
