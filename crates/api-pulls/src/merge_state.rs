@@ -6201,28 +6201,53 @@ mod tests {
     fn groups_expand_to_their_final_classes_in_the_room_that_the_refinement_gives_back() {
         // Given a class of 1024 heads whose first half then splits off into a second class, a
         // group that held the first class before the split and a group that holds the second
-        let mut spare = 1 << 30;
-        let mut parts = Partition::new(1024, &mut spare).expect("the heads fit");
-        let (mut out, mut records) = (Vec::new(), Vec::new());
         let all: Vec<u32> = (0..1024).collect();
-        for heads in [&all[..], &all[..512]] {
-            parts
-                .refine(heads, &mut out, &mut spare)
-                .expect("the classes fit");
-            records.extend_from_slice(&out);
-        }
+        let refined = || {
+            let mut spare = 1 << 30;
+            let mut parts = Partition::new(1024, &mut spare).expect("the heads fit");
+            let (mut out, mut records) = (Vec::new(), Vec::new());
+            for heads in [&all[..], &all[..512]] {
+                parts
+                    .refine(heads, &mut out, &mut spare)
+                    .expect("the classes fit");
+                records.extend_from_slice(&out);
+            }
+            (parts, records)
+        };
         let (record_ends, times) = ([1, 2], [1, 2]);
+        let (mut parts, records) = refined();
+        let (mut counted, _) = refined();
+        let held: usize = [
+            &counted.place,
+            &counted.class,
+            &counted.marks,
+            &counted.touched,
+            &counted.parent,
+        ]
+        .map(list_bytes)
+        .iter()
+        .sum();
 
-        // When the groups expand to their final classes with no room left
+        // When the groups expand to their final classes with no room left, and in a room of
+        // 1 MiB
         let finished = parts.finish((&records, &record_ends), &times, &mut 0);
+        let mut spare = 1 << 20;
+        let (finals, final_ends) = counted
+            .finish((&records, &record_ends), &times, &mut spare)
+            .expect("no bound");
 
         // Then they fit in the room that the lists of the refinement give back, the first group
-        // holds both classes and the second only the second, and the second class keeps the
-        // first half of the heads
+        // holds both classes and the second only the second, the second class keeps the first
+        // half of the heads, and the room ends short of only the final classes and their ends
+        // after the refinement lists and the parent of each class are given back
         assert_eq!(finished, Some((vec![0, 1, 1], vec![2, 3])));
         let mut kept = parts.class(1).to_vec();
         kept.sort_unstable();
         assert_eq!(kept, all[..512]);
+        assert_eq!(
+            spare + list_bytes(&finals) + list_bytes(&final_ends),
+            (1 << 20) + held
+        );
     }
 
     #[test]
