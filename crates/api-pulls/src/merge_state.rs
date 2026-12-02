@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
 use std::ops::Range;
@@ -1117,28 +1118,38 @@ struct View {
 
 impl View {
     fn of(rules: &Rules, found: &[u32]) -> Option<Self> {
-        let room = rules.limit.checked_sub(view_bytes(found.len()))?;
-        let mut head_of: HashMap<&str, u32, FixedState> =
-            HashMap::with_capacity_and_hasher(found.len(), FixedState::default());
-        let (mut heads, mut counts, mut ids) = (Vec::new(), Vec::new(), Vec::new());
+        let mut spare = rules.limit.checked_sub(2 * size_of_val(found))?;
+        let mut head_of: HashMap<&str, u32, FixedState> = HashMap::default();
+        let (mut heads, mut counts) = (Vec::new(), Vec::new());
+        let mut ids = Vec::with_capacity(found.len());
         for &i in found {
-            let id = *head_of.entry(rules.pattern(i)).or_insert_with(|| {
-                heads.push(i);
-                counts.push(0_u32);
-                narrow(heads.len() - 1)
-            });
+            reserve_table_within(&mut head_of, 1, (&mut spare, 0))?;
+            let id = match head_of.entry(rules.pattern(i)) {
+                Entry::Occupied(at) => *at.get(),
+                Entry::Vacant(at) => {
+                    grow(&mut heads, 1, &mut spare)?;
+                    grow(&mut counts, 1, &mut spare)?;
+                    heads.push(i);
+                    counts.push(0_u32);
+                    *at.insert(narrow(heads.len() - 1))
+                }
+            };
             if let Some(count) = counts.get_mut(id as usize) {
                 *count += 1;
             }
             ids.push(id);
         }
+        spare += table_bytes(&head_of);
         drop(head_of);
+        spare = spare.checked_sub(size_of_val(counts.as_slice()))?;
         let mut cursor = Vec::with_capacity(counts.len());
         let mut total = 0;
         for &count in &counts {
             cursor.push(total);
             total += count;
         }
+        free(counts, &mut spare);
+        spare = spare.checked_sub(total as usize * size_of::<u32>())?;
         let mut copies = vec![NONE; total as usize];
         for (&i, &id) in found.iter().zip(&ids).rev() {
             if let Some(at) = cursor.get_mut(id as usize) {
@@ -1148,6 +1159,9 @@ impl View {
                 *at += 1;
             }
         }
+        free(ids, &mut spare);
+        spare =
+            spare.checked_sub(size_of_val(copies.as_slice()) + size_of_val(cursor.as_slice()))?;
         let mut kept = Vec::with_capacity(copies.len());
         let mut copy_ends = Vec::with_capacity(cursor.len());
         let mut seen: HashSet<&str, FixedState> = HashSet::default();
@@ -1159,11 +1173,23 @@ impl View {
                 kept.push(*one);
             } else {
                 seen.clear();
-                kept.extend(run.iter().copied().filter(|&i| seen.insert(rules.raw(i))));
+                for &i in run {
+                    let old = set_bytes(&seen);
+                    spare.checked_sub(set_growth(&seen, 1))?;
+                    seen.reserve(1);
+                    spare = (spare + old).checked_sub(set_bytes(&seen))?;
+                    if seen.insert(rules.raw(i)) {
+                        kept.push(i);
+                    }
+                }
             }
             copy_ends.push(narrow(kept.len()));
         }
-        let matcher = Matcher::of(&rules.text, &rules.all, &heads, (rules.budget, room))?;
+        spare += set_bytes(&seen);
+        drop(seen);
+        free(copies, &mut spare);
+        free(cursor, &mut spare);
+        let matcher = Matcher::of(&rules.text, &rules.all, &heads, (rules.budget, spare))?;
         Some(Self {
             matcher,
             heads,
@@ -3489,12 +3515,6 @@ fn parts(core: &[u8]) -> (usize, usize, usize) {
     (slashes, runs, wide)
 }
 
-fn view_bytes(found: usize) -> usize {
-    slot_bytes(found, size_of::<(&str, u32)>())
-        + 2 * table_most(found, size_of::<&str>())
-        + 14 * found * size_of::<u32>()
-}
-
 fn list_bytes<T>(list: &Vec<T>) -> usize {
     list.capacity() * size_of::<T>()
 }
@@ -5062,6 +5082,27 @@ mod tests {
 
         // And some limit reads the light rules through a matcher and the heavy rule alone
         assert!(views_beside_single_rules);
+    }
+
+    #[test]
+    fn a_view_of_many_copies_of_one_pattern_fits_the_room_its_lists_take_at_their_peak() {
+        // Given 262144 lines of `* @a` that differ only in their comment, whose lists and set
+        // of seen lines take less than 18 MiB at their peak, and whose set of seen lines alone
+        // takes more than 8 MiB
+        let text: String = (0..262_144)
+            .flat_map(|n: u32| ["* @a #".to_owned(), n.to_string(), "\n".to_owned()])
+            .collect();
+        let whole = |limit| {
+            let rules = Rules::of(text.clone(), (WALK_BYTES, COPY_LINES, limit));
+            rules.whole().map(|view| view.copies.len())
+        };
+
+        // When the rules are read as one view within the 32 MiB of a matcher, and within 8 MiB
+        let (fitted, tight) = (whole(MATCHER_BYTES), whole(8 << 20));
+
+        // Then the first holds every line as a copy of the one pattern, and the second does
+        // not fit
+        assert_eq!((fitted, tight), (Some(262_144), None));
     }
 
     #[test]
