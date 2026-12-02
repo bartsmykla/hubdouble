@@ -111,8 +111,8 @@ impl<'a> View<'a> {
 
 /// A review comment as `pulls/list-comments-for-review` writes it: GitHub leaves out the line,
 /// side and subject fields that the other review comment answers carry, gives an outdated line
-/// comment `position` 1, and marks every comment as not made by Copilot code review, which
-/// hubdouble does not have.
+/// comment `position` 1 and its original commit, and marks every comment as not made by Copilot
+/// code review, which hubdouble does not have.
 #[derive(Serialize)]
 pub struct ReviewCommentOfReview {
     pub url: String,
@@ -155,7 +155,11 @@ impl From<hubdouble_render::ReviewComment> for ReviewCommentOfReview {
             path: c.path,
             position: if outdated { Some(1) } else { c.position },
             original_position: c.original_position,
-            commit_id: c.commit_id,
+            commit_id: if outdated {
+                c.original_commit_id.clone()
+            } else {
+                c.commit_id
+            },
             original_commit_id: c.original_commit_id,
             in_reply_to_id: c.in_reply_to_id,
             user: c.user,

@@ -326,7 +326,7 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
                 continue;
             }
             let threads = followed(tx, &issue);
-            move_threads(tx, git, &issue, &threads, (head, head), false, true)?;
+            move_threads(tx, git, &issue, &threads, (head, head), false)?;
         }
         return Ok(());
     }
@@ -341,7 +341,7 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
         return Ok(());
     };
     let threads = followed(tx, &issue);
-    move_threads(tx, git, &issue, &threads, (old, new), change.forced, true)
+    move_threads(tx, git, &issue, &threads, (old, new), change.forced)
 }
 
 fn open_for_threads(tx: &Tx, issue: &Issue) -> bool {
@@ -400,7 +400,6 @@ pub(crate) fn follow_head(
         std::slice::from_ref(thread),
         (at, head),
         forced,
-        false,
     )
 }
 
@@ -411,7 +410,6 @@ fn move_threads(
     threads: &[ReviewThread],
     (old, new): (ObjectId, ObjectId),
     forced: bool,
-    pushed: bool,
 ) -> Result<(), ApiError> {
     if threads.is_empty() {
         return Ok(());
@@ -496,8 +494,7 @@ fn move_threads(
                 tx,
                 (thread, &updated),
                 (comments, position),
-                file.filter(|_| !(pushed && updated.is_outdated))
-                    .map(|_| new_sha.as_str()),
+                file.map(|_| new_sha.as_str()),
             )?;
         }
     }
