@@ -505,8 +505,50 @@ fn inspect(value: &Value) -> String {
                 .collect();
             format!("{{{}}}", fields.join(", "))
         }
-        other => other.to_string(),
+        Value::Number(n) => match n.as_f64() {
+            Some(f) if n.is_f64() => ruby_float(f),
+            _ => n.to_string(),
+        },
+        other @ Value::Bool(_) => other.to_string(),
     }
+}
+
+fn ruby_float(value: f64) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let scientific = format!("{value:e}");
+    let Some((mantissa, exponent)) = scientific.split_once('e') else {
+        return scientific;
+    };
+    let Ok(exponent) = exponent.parse::<i32>() else {
+        return scientific;
+    };
+    let (sign, mantissa) = mantissa
+        .strip_prefix('-')
+        .map_or(("", mantissa), |m| ("-", m));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let point = exponent + 1;
+    if !(-3..=15).contains(&point) {
+        let (first, rest) = digits.split_at(1);
+        let rest = if rest.is_empty() { "0" } else { rest };
+        let exp_sign = if exponent < 0 { '-' } else { '+' };
+        return format!(
+            "{sign}{first}.{rest}e{exp_sign}{:02}",
+            exponent.unsigned_abs()
+        );
+    }
+    let count = i32::try_from(digits.len()).unwrap_or(i32::MAX);
+    if point <= 0 {
+        let zeros = "0".repeat(usize::try_from(-point).unwrap_or(0));
+        return format!("{sign}0.{zeros}{digits}");
+    }
+    if point >= count {
+        let zeros = "0".repeat(usize::try_from(point - count).unwrap_or(0));
+        return format!("{sign}{digits}{zeros}.0");
+    }
+    let (whole, fraction) = digits.split_at(usize::try_from(point).unwrap_or(0));
+    format!("{sign}{whole}.{fraction}")
 }
 
 fn ruby_string(text: &str) -> String {
@@ -525,7 +567,6 @@ fn ruby_string(text: &str) -> String {
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
             '\u{b}' => out.push_str("\\v"),
-            '\u{7f}' => out.push_str("\\x7F"),
             '#' if matches!(chars.peek(), Some('{' | '$' | '@')) => out.push_str("\\#"),
             c if c.is_control() => {
                 let _ = write!(out, "\\u{:04X}", u32::from(c));
@@ -985,4 +1026,32 @@ pub(crate) fn get_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::not_found());
     };
     Reply::json(&render_tag(ctx, id, &t, false)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ruby_float;
+
+    #[test]
+    fn a_float_is_written_as_ruby_writes_it() {
+        // Given floats and the text of Ruby's spec/ruby/core/float/shared/to_s.rb (v3_4_0)
+        let cases = [
+            (0.0001, "0.0001"),
+            (-0.0001, "-0.0001"),
+            (0.00001, "1.0e-05"),
+            (-0.00001, "-1.0e-05"),
+            (100_000_000_000_000.0, "100000000000000.0"),
+            (1_000_000_000_000_000.0, "1.0e+15"),
+            (10_000_000_000_000_000.0, "1.0e+16"),
+            (1.5, "1.5"),
+            (1e20, "1.0e+20"),
+            (2.554_021_731_435_405e163, "2.554021731435405e+163"),
+        ];
+
+        // When each is written
+        // Then the text is Ruby's
+        for (value, text) in cases {
+            assert_eq!(ruby_float(value), text, "{value}");
+        }
+    }
 }
