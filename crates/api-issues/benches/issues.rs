@@ -7,7 +7,8 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
 use hubdouble_api_issues::{
-    IssueMilestone, IssueMilestones, Milestone, Milestones, comment_view, issue_view,
+    Dependencies, Dependency, IssueMilestone, IssueMilestones, Milestone, Milestones, SubIssue,
+    SubIssues, comment_view, issue_view,
 };
 use hubdouble_auth::Actor;
 use hubdouble_git::{EntryMode, FileChange, Git, GitBuilder, ReadJobs, Signature};
@@ -578,6 +579,67 @@ fn milestone_issue(c: &mut Criterion) {
 }
 
 #[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+fn relationship_issue(c: &mut Criterion) {
+    const PARENT: i64 = 1000;
+    const ISSUES: i64 = 100;
+    let mut builder = StoreBuilder::new();
+    builder.register_table::<SubIssues>();
+    builder.register_table::<Dependencies>();
+    let store = builder.build();
+    store
+        .update(|tx| {
+            tx.table_mut::<Accounts>().insert(account(OWNER, "alice"))?;
+            tx.table_mut::<Repos>().insert(repo())?;
+            for n in 0..=ISSUES {
+                let id = PARENT + n;
+                tx.table_mut::<Issues>().insert(Issue {
+                    id,
+                    node_id: node_id::entity(node_id::ISSUE, id),
+                    number: n + 1,
+                    ..issue()
+                })?;
+                if n == 0 {
+                    continue;
+                }
+                tx.table_mut::<SubIssues>().insert(SubIssue {
+                    sub_issue_id: id,
+                    repo_id: REPO,
+                    parent_id: PARENT,
+                    parent_repo_id: REPO,
+                    priority: n,
+                })?;
+                tx.table_mut::<Dependencies>().insert(Dependency {
+                    id: 5000 + n,
+                    blocked_id: PARENT,
+                    repo_id: REPO,
+                    blocking_id: id,
+                    blocking_repo_id: REPO,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let urls = Urls::new(&Config::default(), "");
+    let render = |id: i64| {
+        store
+            .view(|tx| {
+                let repo = tx.table::<Repos>().get(REPO).unwrap();
+                let issue = tx.table::<Issues>().get(id).unwrap();
+                let v = issue_view(tx, &urls, repo, "alice/public", issue);
+                Ok(serde_json::to_vec(black_box(&v)).unwrap())
+            })
+            .unwrap()
+    };
+    c.bench_function(
+        "issues_render_a_parent_of_100_sub_issues_blocked_by_100",
+        |b| b.iter(|| render(PARENT)),
+    );
+    c.bench_function("issues_render_one_sub_issue_of_100", |b| {
+        b.iter(|| render(PARENT + ISSUES / 2));
+    });
+}
+
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn seed_issue_reactions(store: &Store, users: i64) {
     store
         .update_quiet(|tx| {
@@ -711,6 +773,7 @@ criterion_group!(
     closed_by_one_body,
     repository_deletion_beside_closing_commits,
     milestone_issue,
+    relationship_issue,
     repository_events
 );
 criterion_main!(benches);
