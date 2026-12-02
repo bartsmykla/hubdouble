@@ -317,7 +317,6 @@ const ACCOUNT_PERMISSIONS: &[&str] = &[
     "installation_repositories",
     "interaction_limits",
     "keys",
-    "organization_events",
     "profile",
     "starring",
     "watching",

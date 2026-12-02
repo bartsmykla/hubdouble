@@ -1432,9 +1432,9 @@ async fn a_scoped_token_lists_no_membership_outside_its_installation() {
 
 #[tokio::test]
 async fn a_scoped_token_keeps_the_apps_key_and_block_grants_under_either_name() {
-    // Given an App that may read the keys, the blocks, the interaction limits and the
-    // organization events of its users, the first two under the names of GitHub's REST
-    // reference
+    // Given an App that may read the keys, the blocks and the interaction limits of its users,
+    // the first two under the names of GitHub's REST reference, and the organization events,
+    // which acme's installation does not hold
     let server = started().await;
     let granted = server
         .admin(
@@ -1475,16 +1475,19 @@ async fn a_scoped_token_keeps_the_apps_key_and_block_grants_under_either_name() 
     let keys = narrow.get("user/keys").await;
     let blocks = narrow.get("user/blocks").await;
 
-    // Then the first holds every user grant of the App, under the names of the permission
-    // schema, and reads the keys and the blocks, the second is given, as both names name one
-    // permission, and the third is given from the App's grant, as no installation holds it
+    // Then the first holds every grant of the App on the user's own account, under the names
+    // of the permission schema, and not the organization events, which an organization's
+    // installation grants, and it reads the keys and the blocks; the second is given, as both
+    // names name one permission, and the third is given from the App's grant, as no
+    // installation holds it
     let permissions = &whole["installation"]["permissions"];
     assert_eq!(permissions["git_ssh_keys"], "read", "{permissions:?}");
     assert_eq!(permissions.get("keys"), None, "{permissions:?}");
     assert_eq!(permissions["blocking"], "read", "{permissions:?}");
     assert_eq!(permissions["interaction_limits"], "read", "{permissions:?}");
     assert_eq!(
-        permissions["organization_events"], "read",
+        permissions.get("organization_events"),
+        None,
         "{permissions:?}"
     );
     assert_eq!(keys.status, StatusCode::OK, "{:?}", keys.body);
