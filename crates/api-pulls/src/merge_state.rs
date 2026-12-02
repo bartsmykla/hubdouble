@@ -306,13 +306,22 @@ impl Partition {
         Some((kids, ends))
     }
 
-    fn expand(
-        &self,
+    fn finish(
+        &mut self,
         records: (&[u32], &[u32]),
         times: &[u32],
         spare: &mut usize,
     ) -> Option<(Vec<u32>, Vec<u32>)> {
+        for list in [
+            &mut self.place,
+            &mut self.class,
+            &mut self.marks,
+            &mut self.touched,
+        ] {
+            free(std::mem::take(list), spare);
+        }
         let (kids, kid_ends) = self.children(spare)?;
+        free(std::mem::take(&mut self.parent), spare);
         *spare = spare.checked_sub(size_of_val(times))?;
         let (mut finals, mut final_ends) = (Vec::new(), Vec::with_capacity(times.len()));
         let mut stack = Vec::new();
@@ -656,7 +665,7 @@ impl Classes {
         spare += table_bytes(&sets) + sets.values().map(|set| size_of_val(&**set)).sum::<usize>();
         drop(sets);
         free(list, &mut spare);
-        let (finals, final_ends) = parts.expand((&records, &record_ends), &times, &mut spare)?;
+        let (finals, final_ends) = parts.finish((&records, &record_ends), &times, &mut spare)?;
         free(records, &mut spare);
         free(record_ends, &mut spare);
         free(times, &mut spare);
@@ -667,6 +676,10 @@ impl Classes {
             },
             &mut spare,
         )?;
+        drop(walk);
+        for list in [finals, final_ends, slot] {
+            free(list, &mut spare);
+        }
         let mut known: HashMap<u32, u32, FixedState> = HashMap::default();
         let mut total = 0;
         for &list in &of_files {
@@ -693,10 +706,9 @@ impl Classes {
             *list = at;
         }
         spare += table_bytes(&known);
-        drop((known, walk));
-        for list in [finals, final_ends, items, item_ends, slot] {
-            free(list, &mut spare);
-        }
+        drop(known);
+        free(items, &mut spare);
+        free(item_ends, &mut spare);
         let bytes = limit.checked_sub(spare)?;
         let parts = &parts;
         let copies_of = move |class: usize| {
@@ -6151,26 +6163,29 @@ mod tests {
     fn groups_expand_to_their_final_classes_only_within_their_room() {
         // Given a class of 1000 heads that then splits into one class for each head, and 100
         // groups that each held it before the splits
-        let mut spare = usize::MAX;
-        let mut parts = Partition::new(1000, &mut spare).expect("the heads fit");
-        let mut out = Vec::new();
         let all: Vec<u32> = (0..1000).collect();
-        parts
-            .refine(&all, &mut out, &mut spare)
-            .expect("the class fits");
-        for head in 0..1000 {
+        let refined = || {
+            let mut spare = 1 << 30;
+            let mut parts = Partition::new(1000, &mut spare).expect("the heads fit");
+            let mut out = Vec::new();
             parts
-                .refine(&[head], &mut out, &mut spare)
-                .expect("the split fits");
-        }
+                .refine(&all, &mut out, &mut spare)
+                .expect("the class fits");
+            for head in 0..1000 {
+                parts
+                    .refine(&[head], &mut out, &mut spare)
+                    .expect("the split fits");
+            }
+            parts
+        };
         let (records, record_ends, times) =
             (vec![0; 100], (1..=100).collect::<Vec<u32>>(), [1; 100]);
 
         // When the groups expand to their final classes within one byte less than 100 times
         // 1000 class numbers take, and without a bound
-        let tight = parts.expand((&records, &record_ends), &times, &mut (400_000 - 1));
-        let (finals, final_ends) = parts
-            .expand((&records, &record_ends), &times, &mut spare)
+        let tight = refined().finish((&records, &record_ends), &times, &mut (400_000 - 1));
+        let (finals, final_ends) = refined()
+            .finish((&records, &record_ends), &times, &mut (1 << 30))
             .expect("no bound");
 
         // Then the tight expansion refuses, and each group holds the 1000 classes
@@ -6180,6 +6195,34 @@ mod tests {
             classes.sort_unstable();
             assert_eq!(classes, all);
         }
+    }
+
+    #[test]
+    fn groups_expand_to_their_final_classes_in_the_room_that_the_refinement_gives_back() {
+        // Given a class of 1024 heads whose first half then splits off into a second class, a
+        // group that held the first class before the split and a group that holds the second
+        let mut spare = 1 << 30;
+        let mut parts = Partition::new(1024, &mut spare).expect("the heads fit");
+        let (mut out, mut records) = (Vec::new(), Vec::new());
+        let all: Vec<u32> = (0..1024).collect();
+        for heads in [&all[..], &all[..512]] {
+            parts
+                .refine(heads, &mut out, &mut spare)
+                .expect("the classes fit");
+            records.extend_from_slice(&out);
+        }
+        let (record_ends, times) = ([1, 2], [1, 2]);
+
+        // When the groups expand to their final classes with no room left
+        let finished = parts.finish((&records, &record_ends), &times, &mut 0);
+
+        // Then they fit in the room that the lists of the refinement give back, the first group
+        // holds both classes and the second only the second, and the second class keeps the
+        // first half of the heads
+        assert_eq!(finished, Some((vec![0, 1, 1], vec![2, 3])));
+        let mut kept = parts.class(1).to_vec();
+        kept.sort_unstable();
+        assert_eq!(kept, all[..512]);
     }
 
     #[test]
