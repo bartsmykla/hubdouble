@@ -49,6 +49,12 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("issues/lock", WRITE, issues::lock);
     rest.handle("issues/unlock", WRITE, issues::unlock);
     rest.handle("issues/list-events", READ, events::list);
+    rest.handle(
+        "issues/list-events-for-repo",
+        ISSUES_READ,
+        events::list_for_repo,
+    );
+    rest.handle("issues/get-event", READ, events::get);
     rest.handle("issues/add-labels", WRITE, issues::add_labels);
     rest.handle("issues/list-labels-for-repo", READ, labels::list);
     rest.handle("issues/create-label", WRITE, labels::create);

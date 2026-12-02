@@ -5,14 +5,15 @@ use hubdouble_api_repos::DeletedRepos;
 use hubdouble_auth::{Actor, Target};
 use hubdouble_git::ObjectId;
 use hubdouble_model::{
-    ApiError, Grant, Issue, IssueState, Requirement, Scope, StateReason, Timestamp, node_id,
+    ApiError, Grant, Issue, IssueState, Repo, Requirement, Scope, StateReason, Timestamp, node_id,
 };
 use hubdouble_render::{self as r, Urls};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, Entity, Issues, Repos, Rows, Teams, Tx, TxMut};
 use serde_json::{Value, json};
 
-use crate::shared::{author, full_name, integration};
+use crate::comments::REPOSITORY_COMMENTS;
+use crate::shared::{author, full_name, integration, issue_view};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum What {
@@ -285,15 +286,7 @@ fn pull_event(e: &Arc<StateEvent>) -> IssueEvent {
     }
 }
 
-pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let repo = ctx.repo()?.clone();
-    let number = ctx.param_i64("issue_number")?;
-    let tx = ctx.tx();
-    let issue: Arc<Issue> = tx
-        .table::<Issues>()
-        .by_number(repo.id, number)
-        .cloned()
-        .ok_or_else(ApiError::not_found)?;
+fn events_of(tx: &Tx, issue: &Issue) -> Vec<IssueEvent> {
     let mut events: Vec<IssueEvent> = tx
         .table::<IssueEvents>()
         .children(issue.id)
@@ -301,13 +294,40 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .chain(tx.table::<StateEvents>().children(issue.id).map(pull_event))
         .collect();
     events.sort_by_key(|e| (e.created_at, e.id));
-    let extra = synthesized(&issue, &events);
+    let extra = synthesized(issue, &events);
     events.extend(extra);
     events.sort_by_key(|e| e.created_at);
-    let urls = ctx.urls();
-    let actor = ctx.actor();
-    let full = full_name(tx, &repo);
-    ctx.page(&events, |e| {
+    events
+}
+
+struct Render<'a> {
+    tx: &'a Tx,
+    urls: &'a Urls,
+    actor: &'a Actor,
+    repo: &'a Repo,
+    full: String,
+}
+
+impl<'a> Render<'a> {
+    fn new(ctx: &'a Ctx<'_>, repo: &'a Repo) -> Render<'a> {
+        let tx = ctx.tx();
+        Render {
+            tx,
+            urls: ctx.urls(),
+            actor: ctx.actor(),
+            repo,
+            full: full_name(tx, repo),
+        }
+    }
+
+    fn event(&self, e: &IssueEvent, issue: Option<&Issue>) -> Value {
+        let Render {
+            tx,
+            urls,
+            actor,
+            repo,
+            ref full,
+        } = *self;
         let (commit_id, commit_url) = match &e.what {
             What::Merged(Some(sha))
             | What::AtCommit {
@@ -335,8 +355,77 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         for (k, value) in fields_of(tx, urls, e) {
             v[k] = value;
         }
+        if let Some(issue) = issue {
+            let mut i = json!(issue_view(tx, urls, repo, full, issue));
+            if let Some(members) = i.as_object_mut() {
+                members.remove("closed_by");
+            }
+            v["issue"] = i;
+        }
         v
+    }
+}
+
+fn issue_by_number(ctx: &Ctx<'_>, repo: &Repo) -> Result<Arc<Issue>, ApiError> {
+    ctx.tx()
+        .table::<Issues>()
+        .by_number(repo.id, ctx.param_i64("issue_number")?)
+        .cloned()
+        .ok_or_else(ApiError::not_found)
+}
+
+pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?.clone();
+    let issue = issue_by_number(ctx, &repo)?;
+    let events = events_of(ctx.tx(), &issue);
+    let render = Render::new(ctx, &repo);
+    ctx.page(&events, |e| render.event(e, None))
+}
+
+/// The events of every issue and pull request of the repository, newest first.
+pub(crate) fn list_for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?.clone();
+    let tx = ctx.tx();
+    let mut events: Vec<(IssueEvent, &Arc<Issue>)> = tx
+        .table::<Issues>()
+        .in_repo(repo.id)
+        .flat_map(|issue| events_of(tx, issue).into_iter().map(move |e| (e, issue)))
+        .collect();
+    events.sort_by_key(|(e, _)| std::cmp::Reverse((e.created_at, e.id)));
+    let render = Render::new(ctx, &repo);
+    ctx.page_within(&REPOSITORY_COMMENTS, &events, |(e, issue)| {
+        render.event(e, Some(issue))
     })
+}
+
+/// One event of the repository: a recorded event, a pull request's state event, or the merge
+/// or state change of an issue that no recorded event holds.
+pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?.clone();
+    let id = ctx.param_i64("event_id")?;
+    let tx = ctx.tx();
+    let issues = tx.table::<Issues>();
+    let issue_id = tx
+        .table::<IssueEvents>()
+        .get(id)
+        .map(|e| e.issue_id)
+        .or_else(|| tx.table::<StateEvents>().get(id).map(|e| e.issue_id))
+        .or_else(|| {
+            issues
+                .get(id)
+                .or_else(|| issues.by_alt_id(id))
+                .map(|i| i.id)
+        });
+    let issue = issue_id
+        .and_then(|i| issues.get(i))
+        .filter(|i| i.repo_id == repo.id)
+        .cloned()
+        .ok_or_else(ApiError::not_found)?;
+    let event = events_of(tx, &issue)
+        .into_iter()
+        .find(|e| e.id == id)
+        .ok_or_else(ApiError::not_found)?;
+    Reply::json(&Render::new(ctx, &repo).event(&event, Some(&issue)))
 }
 
 fn fields_of(tx: &Tx, urls: &Urls, e: &IssueEvent) -> Vec<(&'static str, Value)> {
