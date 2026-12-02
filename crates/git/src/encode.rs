@@ -78,7 +78,7 @@ fn write(object: &gix_object::Object) -> Result<Vec<u8>, GitError> {
     Ok(out)
 }
 
-fn tag_bytes(t: &Tag) -> Result<Vec<u8>, GitError> {
+pub(crate) fn unsigned_tag_bytes(t: &Tag) -> Result<Vec<u8>, GitError> {
     let mut out = write(&gix_object::Object::Tag(gix_object::Tag {
         target: oid(t.target),
         target_kind: kind(t.target_kind),
@@ -89,6 +89,11 @@ fn tag_bytes(t: &Tag) -> Result<Vec<u8>, GitError> {
     }))?;
     out.push(b'\n');
     out.extend_from_slice(t.message.as_bytes());
+    Ok(out)
+}
+
+fn tag_bytes(t: &Tag) -> Result<Vec<u8>, GitError> {
+    let mut out = unsigned_tag_bytes(t)?;
     if let Some(signature) = &t.gpg_signature {
         out.extend_from_slice(signature.as_bytes());
     }

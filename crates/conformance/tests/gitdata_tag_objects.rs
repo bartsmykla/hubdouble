@@ -245,6 +245,13 @@ async fn a_signature_at_the_end_of_the_message_is_the_tag_signature() {
     assert_eq!(signed["verification"]["verified"], false);
     assert_ne!(signed["verification"]["reason"], "unsigned");
     assert_eq!(signed["verification"]["signature"], signature);
+    assert_eq!(
+        signed["verification"]["payload"],
+        format!(
+            "object {HELLO_BLOB}\ntype blob\ntag signed\n\
+             tagger Monalisa Octocat <octocat@github.com> 1308347615 -0700\n\nv1\n"
+        )
+    );
     let read = client
         .get(&format!("{TAGS}/7bfe4ee1f10cf6b172273f7f9ff66c46c3d3d9e4"))
         .await;

@@ -580,13 +580,31 @@ fn render_tag(ctx: &Ctx<'_>, id: ObjectId, t: &Tag, scanned: bool) -> Result<Git
         .tagger
         .clone()
         .unwrap_or_else(hubdouble_git::Signature::seed);
-    let (message, signature) = match &t.gpg_signature {
-        Some(s) => (format!("{}{s}", t.message), Some(s.clone())),
+    let (message, start) = match &t.gpg_signature {
+        Some(s) => (format!("{}{s}", t.message), Some(t.message.len())),
         None if scanned => (t.message.clone(), None),
-        None => (
-            t.message.clone(),
-            signature_start(&t.message).map(|i| t.message[i..].to_owned()),
-        ),
+        None => (t.message.clone(), signature_start(&t.message)),
+    };
+    let verification = match start {
+        None => Verification::unsigned(),
+        Some(i) => {
+            let signed = Tag {
+                target: t.target,
+                target_kind: t.target_kind,
+                name: t.name.clone(),
+                tagger: t.tagger.clone(),
+                message: message[..i].to_owned(),
+                gpg_signature: None,
+            };
+            let payload = ctx.git().tag_payload(&signed)?;
+            Verification {
+                verified: false,
+                reason: hubdouble_git::SignatureState::UnknownKey.as_str(),
+                signature: Some(message[i..].to_owned()),
+                payload: Some(String::from_utf8_lossy(&payload).into_owned()),
+                verified_at: None,
+            }
+        }
     };
     Ok(GitTag {
         node_id: object_node_id(ObjectKind::Tag, repo, id),
@@ -600,16 +618,7 @@ fn render_tag(ctx: &Ctx<'_>, id: ObjectId, t: &Tag, scanned: bool) -> Result<Git
             sha: t.target,
             url: links.object(t.target_kind, t.target),
         },
-        verification: match signature {
-            None => Verification::unsigned(),
-            Some(s) => Verification {
-                verified: false,
-                reason: hubdouble_git::SignatureState::UnknownKey.as_str(),
-                signature: Some(s),
-                payload: None,
-                verified_at: None,
-            },
-        },
+        verification,
     })
 }
 

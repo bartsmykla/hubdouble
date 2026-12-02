@@ -634,6 +634,16 @@ impl Git {
         refs::any(tx, repo)
     }
 
+    /// The bytes a tag's signature signs: the tag object up to the signature, with `message`
+    /// taken as the text before it and `gpg_signature` left out.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::Invalid`] when the tag cannot be written.
+    pub fn tag_payload(&self, tag: &Tag) -> Result<Vec<u8>, GitError> {
+        crate::encode::unsigned_tag_bytes(tag)
+    }
+
     /// Every ref change goes through here, and runs the subscribers in the same transaction.
     /// `sender` is the account ID of the actor. `old` is the value the caller expects, `None`
     /// meaning the ref must not exist; `new` `None` deletes the ref. Setting a ref to its
