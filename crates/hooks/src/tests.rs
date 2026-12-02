@@ -511,11 +511,18 @@ fn repository_deleted_reaches_organization_hooks_and_no_app_or_repository_hook()
 
 #[test]
 fn an_event_reaches_only_installations_granted_its_permission() {
-    // Given two Apps that subscribe to the same events on one repository, and installation B with contents and checks read but no issues permission
+    // Given two Apps that subscribe to the same events on one repository, and installation B with contents, checks and pull requests read but no issues permission
     let store = world();
     store
         .update_quiet(|tx| {
-            let events = ["push", "issue_comment", "check_run", "label", "deployment"];
+            let events = [
+                "push",
+                "issue_comment",
+                "check_run",
+                "label",
+                "milestone",
+                "deployment",
+            ];
             tx.table_mut::<Apps>()
                 .replace(app(APP_A, "alpha", &events))?;
             tx.table_mut::<Apps>()
@@ -526,6 +533,7 @@ fn an_event_reaches_only_installations_granted_its_permission() {
             b.permissions = BTreeMap::from([
                 ("contents".to_owned(), Access::Read),
                 ("checks".to_owned(), Access::Read),
+                ("pull_requests".to_owned(), Access::Read),
             ]);
             tx.table_mut::<Installations>().replace(a)?;
             tx.table_mut::<Installations>().replace(b)?;
@@ -538,6 +546,7 @@ fn an_event_reaches_only_installations_granted_its_permission() {
         ("check_run", Some("created"), vec![APP_A, APP_B]),
         ("check_run", Some("requested_action"), vec![APP_A]),
         ("label", Some("created"), vec![APP_A, APP_B]),
+        ("milestone", Some("created"), vec![APP_A, APP_B]),
         ("deployment", Some("created"), vec![]),
     ];
     for (name, action, want) in cases {
@@ -554,6 +563,39 @@ fn an_event_reaches_only_installations_granted_its_permission() {
         got.sort_unstable();
         assert_eq!(got, want, "{name} {action:?}");
     }
+}
+
+#[test]
+fn a_milestone_event_needs_issues_or_pull_requests_read() {
+    // Given two Apps that subscribe to milestone events, installation A with issues read and installation B with contents read only
+    let store = world();
+    store
+        .update_quiet(|tx| {
+            tx.table_mut::<Apps>()
+                .replace(app(APP_A, "alpha", &["milestone"]))?;
+            tx.table_mut::<Apps>()
+                .replace(app(APP_B, "beta", &["milestone"]))?;
+            let mut b = installation(INSTALL_B, APP_B, Some(vec![OTHER]));
+            b.permissions = BTreeMap::from([("contents".to_owned(), Access::Read)]);
+            tx.table_mut::<Installations>()
+                .replace(installation(INSTALL_A, APP_A, None))?;
+            tx.table_mut::<Installations>().replace(b)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // When a milestone event on the repository commits
+    emit_one(
+        &store,
+        Event {
+            action: Some("created"),
+            ..event("milestone", OTHER)
+        },
+    );
+
+    // Then only the installation with issues read gets it
+    let got: Vec<i64> = store.take_outbox().iter().map(|c| c.entry.app_id).collect();
+    assert_eq!(got, [APP_A]);
 }
 
 #[test]

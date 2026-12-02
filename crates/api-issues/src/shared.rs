@@ -67,6 +67,26 @@ pub(crate) fn created(body: &impl Serialize, location: &str) -> Result<Reply, Ap
         .header(http::header::LOCATION, location)
 }
 
+pub(crate) fn label_filter(labels: Option<&str>) -> impl Iterator<Item = &str> {
+    labels
+        .map(|l| l.trim_end_matches(','))
+        .filter(|l| !l.is_empty())
+        .into_iter()
+        .flat_map(|l| l.split(','))
+}
+
+pub(crate) fn page_or_empty<T, R: Serialize>(
+    ctx: &Ctx<'_>,
+    items: &[T],
+    render: impl FnMut(&T) -> R,
+) -> Result<Reply, ApiError> {
+    if items.is_empty() {
+        ctx.page_params()?;
+        return Reply::json(&Vec::<Value>::new());
+    }
+    ctx.page(items, render)
+}
+
 pub(crate) fn to_value(v: &impl Serialize) -> Result<Value, ApiError> {
     serde_json::to_value(v).map_err(|e| ApiError::internal(e.to_string()))
 }
@@ -140,6 +160,7 @@ pub fn issue_view(tx: &Tx, urls: &Urls, repo: &Repo, full: &str, i: &Issue) -> r
         assignees,
     );
     v.assignee = first_assigned;
+    v.milestone = crate::milestones::value_of(tx, urls, full, i.id);
     v.comments = count(tx.table::<IssueComments>().children(i.id).count());
     v.closed_by = i.closed_by.map(|id| author(tx, urls, id));
     v.author_association = association(tx, repo, i.user_id);
@@ -255,7 +276,14 @@ pub(crate) struct Subject {
 pub(crate) fn subject(tx: &Tx, git: &Git, repo: &Repo, issue: &Issue) -> Result<Subject, ApiError> {
     let urls = payload_urls(tx);
     let value = if issue.pull.is_some() {
-        to_value(&hubdouble_api_pulls::pull_request(git, tx, &urls, issue)?)?
+        let mut pull = to_value(&hubdouble_api_pulls::pull_request(git, tx, &urls, issue)?)?;
+        if let Some(milestone) =
+            crate::milestones::value_of(tx, &urls, &full_name(tx, repo), issue.id)
+            && let Some(members) = pull.as_object_mut()
+        {
+            members.insert("milestone".to_owned(), milestone);
+        }
+        pull
     } else {
         to_value(&issue_view(tx, &urls, repo, &full_name(tx, repo), issue))?
     };

@@ -46,6 +46,8 @@ pub(crate) enum What {
     },
     Locked(Option<String>),
     Unlocked,
+    Milestoned(String),
+    Demilestoned(String),
     ReviewRequest {
         name: &'static str,
         reviewer: Reviewer,
@@ -74,6 +76,8 @@ impl What {
             What::ReviewDismissed { .. } => "review_dismissed",
             What::Locked(_) => "locked",
             What::Unlocked => "unlocked",
+            What::Milestoned(_) => "milestoned",
+            What::Demilestoned(_) => "demilestoned",
         }
     }
 
@@ -91,6 +95,8 @@ impl What {
             What::ReviewDismissed { .. } => "RDE",
             What::Locked(_) => "LOE",
             What::Unlocked => "UNLOE",
+            What::Milestoned(_) => "MIE",
+            What::Demilestoned(_) => "DEMIE",
         }
     }
 
@@ -131,6 +137,40 @@ impl Entity for IssueEvent {
 }
 
 pub(crate) type IssueEvents = Rows<IssueEvent>;
+
+pub(crate) fn last_state_change(tx: &Tx, issue: &Issue) -> Option<Timestamp> {
+    let recorded = tx
+        .try_table::<IssueEvents>()
+        .into_iter()
+        .flat_map(|t| t.children(issue.id))
+        .filter(|e| e.what.state().is_some())
+        .map(|e| e.created_at);
+    let pulled = tx
+        .try_table::<StateEvents>()
+        .into_iter()
+        .flat_map(|t| t.children(issue.id))
+        .filter(|e| matches!(e.kind, StateKind::Closed | StateKind::Reopened))
+        .map(|e| e.created_at);
+    recorded.chain(pulled).chain(issue.closed_at).max()
+}
+
+pub(crate) fn changed_state(tx: &Tx, issue: &Issue, user: i64) -> bool {
+    let recorded = tx
+        .try_table::<IssueEvents>()
+        .into_iter()
+        .flat_map(|t| t.children(issue.id))
+        .any(|e| e.actor_id == user && e.what.state().is_some());
+    let pulled = || {
+        tx.try_table::<StateEvents>()
+            .into_iter()
+            .flat_map(|t| t.children(issue.id))
+            .any(|e| {
+                e.actor_id == user && matches!(e.kind, StateKind::Closed | StateKind::Reopened)
+            })
+    };
+    let merged = || issue.pull.as_ref().and_then(|p| p.merged_by) == Some(user);
+    recorded || pulled() || merged()
+}
 
 pub(crate) fn record(
     tx: &mut TxMut<'_>,
@@ -331,6 +371,9 @@ fn fields_of(tx: &Tx, urls: &Urls, e: &IssueEvent) -> Vec<(&'static str, Value)>
         }
         What::Reopened => vec![("state_reason", json!("reopened"))],
         What::Locked(reason) => vec![("lock_reason", json!(reason))],
+        What::Milestoned(title) | What::Demilestoned(title) => {
+            vec![("milestone", json!({"title": title}))]
+        }
         What::Merged(_) | What::PullRef(_) | What::Unlocked | What::AtCommit { .. } => vec![],
         What::ReviewRequest { reviewer, .. } => vec![
             ("review_requester", json!(author(tx, urls, e.actor_id))),

@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
-use hubdouble_model::{ApiError, Label, Repo, RepoRole, node_id};
+use hubdouble_model::{ApiError, Issue, Label, Repo, RepoRole, Timestamp, node_id};
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Labels, TxMut};
+use hubdouble_store::{Issues, Labels, TxMut};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::shared::{
-    DEFAULT_LABEL_COLOR, changed_from, created, emit, full_name, invalid, label_view, payload_urls,
-    to_value, who,
+    DEFAULT_LABEL_COLOR, Who, changed_from, created, emit, full_name, invalid, label_view,
+    payload_urls, to_value, who,
 };
 
 const MAX_DESCRIPTION: usize = 100;
@@ -108,6 +108,27 @@ pub(crate) fn ensure(
     Ok(out)
 }
 
+pub(crate) fn applied(
+    tx: &mut TxMut<'_>,
+    repo: &Repo,
+    who: &Who,
+    names: &[String],
+) -> Result<Vec<Arc<Label>>, ApiError> {
+    if who.can(RepoRole::Write) {
+        return ensure(tx, repo, who.account.id, names);
+    }
+    let mut out: Vec<Arc<Label>> = Vec::with_capacity(names.len());
+    for name in names {
+        check(Some(name), None, None)?;
+        if let Some(label) = tx.table::<Labels>().by_name(repo.id, name)
+            && !out.iter().any(|l| l.id == label.id)
+        {
+            out.push(label.clone());
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let tx = ctx.tx();
@@ -116,6 +137,59 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let urls = ctx.urls();
     let full = full_name(tx, &repo);
     ctx.page(&labels, |l| label_view(urls, &full, l))
+}
+
+pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?.clone();
+    let tx = ctx.tx();
+    let label = tx
+        .table::<Labels>()
+        .by_name(repo.id, ctx.param("name")?)
+        .ok_or_else(ApiError::not_found)?;
+    Reply::json(&label_view(ctx.urls(), &full_name(tx, &repo), label))
+}
+
+fn restamp(
+    tx: &mut TxMut<'_>,
+    label: &Label,
+    now: Timestamp,
+    removed: bool,
+) -> Result<(), ApiError> {
+    let labeled: Vec<Arc<Issue>> = tx
+        .table::<Issues>()
+        .in_repo(label.repo_id)
+        .filter(|i| i.label_ids.contains(&label.id))
+        .cloned()
+        .collect();
+    for old in labeled {
+        let mut issue = Issue::clone(&old);
+        if removed {
+            issue.label_ids.retain(|id| *id != label.id);
+        }
+        issue.updated_at = now;
+        tx.table_mut::<Issues>().replace(issue)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let repo = ctx.repo()?.clone();
+    let name = ctx.param("name")?.to_owned();
+    let who = who(ctx, &repo)?;
+    if !who.can(RepoRole::Write) {
+        return Err(ApiError::forbidden("Must have push access to repository"));
+    }
+    let now = ctx.now();
+    let tx = ctx.tx_mut()?;
+    let label = tx
+        .table::<Labels>()
+        .by_name(repo.id, &name)
+        .cloned()
+        .ok_or_else(ApiError::not_found)?;
+    restamp(tx, &label, now, true)?;
+    label_event(tx, &repo, &label, "deleted", who.account.id, None)?;
+    tx.table_mut::<Labels>().remove(label.id);
+    Ok(Reply::empty())
 }
 
 #[derive(Deserialize)]
@@ -174,6 +248,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::forbidden("Must have push access to repository"));
     }
     let urls = ctx.urls().clone();
+    let now = ctx.now();
     let tx = ctx.tx_mut()?;
     let old = tx
         .table::<Labels>()
@@ -201,13 +276,14 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if input.contains_key("description") && description != old.description {
         changes.extend(changed_from(
             "description",
-            old.description.clone().map_or(Value::Null, Value::from),
+            Value::from(old.description.clone().unwrap_or_default()),
         ));
         label.description = description;
     }
     let label = Arc::new(label);
     if !changes.is_empty() {
         tx.table_mut::<Labels>().replace(label.clone())?;
+        restamp(tx, &label, now, false)?;
         label_event(
             tx,
             &repo,

@@ -1,16 +1,23 @@
+mod across;
+mod assignees;
 mod comments;
 mod cursor;
 mod events;
 mod graphql;
+mod issue_labels;
 mod issues;
 mod labels;
 mod links;
+mod milestones;
 mod reactions;
 mod shared;
 
 use hubdouble_admin::Registrar;
 
 pub use links::{closing_issues, closing_pull_candidates};
+pub use milestones::{
+    IssueMilestone, IssueMilestones, Milestone, MilestoneNumber, MilestoneNumbers, Milestones,
+};
 pub use shared::{comment_view, issue_view};
 
 use crate::shared::{ISSUES_READ, ISSUES_WRITE, READ, WRITE};
@@ -26,6 +33,11 @@ pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<links::CommitCloses>()
         .on_delete(links::forget);
+    r.store.register_table::<milestones::Milestones>();
+    r.store.register_table::<milestones::MilestoneNumbers>();
+    r.store
+        .register_table::<milestones::IssueMilestones>()
+        .on_delete(milestones::forget);
     r.git.on_ref_update(links::ref_updated);
     r.admin.kind("issue_link", links::seed);
 
@@ -41,6 +53,38 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("issues/list-labels-for-repo", READ, labels::list);
     rest.handle("issues/create-label", WRITE, labels::create);
     rest.handle("issues/update-label", WRITE, labels::update);
+    rest.handle("issues/get-label", READ, labels::get);
+    rest.handle("issues/delete-label", WRITE, labels::delete);
+    rest.handle("issues/list-labels-on-issue", READ, issue_labels::list);
+    rest.handle("issues/set-labels", WRITE, issue_labels::set);
+    rest.handle("issues/remove-label", WRITE, issue_labels::remove);
+    rest.handle("issues/remove-all-labels", WRITE, issue_labels::remove_all);
+    rest.handle("issues/list-milestones", READ, milestones::list);
+    rest.handle("issues/create-milestone", WRITE, milestones::create);
+    rest.handle("issues/get-milestone", READ, milestones::get);
+    rest.handle("issues/update-milestone", WRITE, milestones::update);
+    rest.handle("issues/delete-milestone", WRITE, milestones::delete);
+    rest.handle("issues/list-labels-for-milestone", READ, milestones::labels);
+    rest.handle("issues/list-assignees", READ, assignees::list);
+    rest.handle("issues/check-user-can-be-assigned", READ, assignees::check);
+    rest.handle(
+        "issues/check-user-can-be-assigned-to-issue",
+        READ,
+        assignees::check_on_issue,
+    );
+    rest.handle("issues/add-assignees", WRITE, assignees::add);
+    rest.handle("issues/remove-assignees", WRITE, assignees::remove);
+    rest.handle("issues/list", across::SIGNED_IN, across::list);
+    rest.handle(
+        "issues/list-for-authenticated-user",
+        across::SIGNED_IN,
+        across::list_for_user,
+    );
+    rest.handle(
+        "issues/list-for-org",
+        across::SIGNED_IN,
+        across::list_for_org,
+    );
     rest.handle("issues/list-comments", READ, comments::list);
     rest.handle(
         "issues/list-comments-for-repo",

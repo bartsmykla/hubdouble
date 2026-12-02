@@ -1,5 +1,3 @@
-#![expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
-
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -8,7 +6,9 @@ use bytes::Bytes;
 use criterion::{Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
-use hubdouble_api_issues::{comment_view, issue_view};
+use hubdouble_api_issues::{
+    IssueMilestone, IssueMilestones, Milestone, Milestones, comment_view, issue_view,
+};
 use hubdouble_auth::Actor;
 use hubdouble_git::{EntryMode, FileChange, Git, GitBuilder, ReadJobs, Signature};
 use hubdouble_model::{
@@ -106,6 +106,7 @@ fn issue() -> Issue {
     }
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn bench(c: &mut Criterion) {
     let store = StoreBuilder::new().build();
     store
@@ -184,6 +185,7 @@ fn personal(user: Arc<Account>) -> Actor {
     }
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn seed_pull(store: &Store, git: &Git) -> (Arc<Repo>, Arc<Account>) {
     store
         .update_quiet(|tx| {
@@ -233,6 +235,35 @@ fn seed_pull(store: &Store, git: &Git) -> (Arc<Repo>, Arc<Account>) {
         .unwrap()
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+fn seed_listed_repos(store: &Store, repo: &Repo) {
+    store
+        .update_quiet(|tx| {
+            for r in 0..10 {
+                let repo_id = 20_000 + r;
+                tx.table_mut::<Repos>().insert(Repo {
+                    id: repo_id,
+                    node_id: node_id::entity(node_id::REPOSITORY, repo_id),
+                    name: format!("listed-{r}"),
+                    ..repo.clone()
+                })?;
+                for n in 1..=10 {
+                    let id = repo_id * 100 + n;
+                    tx.table_mut::<Issues>().insert(Issue {
+                        id,
+                        node_id: node_id::entity(node_id::ISSUE, id),
+                        repo_id,
+                        number: n,
+                        ..issue()
+                    })?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn pull_label_edit(c: &mut Criterion) {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
@@ -292,8 +323,37 @@ fn pull_label_edit(c: &mut Criterion) {
             black_box(call(Method::PATCH, "/repos/alice/public/issues/1", body))
         });
     });
+    seed_listed_repos(&store, &repo);
+    let everything = Query::parse("filter=all&per_page=100");
+    let route = rest.route(&Method::GET, "/issues").unwrap();
+    let handler = route.entry.unwrap().handler;
+    let none = Bytes::new();
+    c.bench_function("issues_list_100_across_repositories", |b| {
+        b.iter(|| {
+            store
+                .view(|tx| {
+                    black_box(handler(&mut Ctx::new(Parts {
+                        operation_id: route.operation_id,
+                        path: "/issues",
+                        params: &route.params,
+                        query: &everything,
+                        headers: &headers,
+                        body: &none,
+                        actor: &actor,
+                        repo: None,
+                        git: &git,
+                        read_jobs: &ReadJobs::default(),
+                        access: Access::Read(tx),
+                        clock: &clock,
+                        urls: &urls,
+                    })))
+                })
+                .unwrap()
+        });
+    });
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn closed_by_one_body(c: &mut Criterion) {
     const NAMED: i64 = 5_000;
     let mut builder = StoreBuilder::new();
@@ -394,6 +454,7 @@ fn closed_by_one_body(c: &mut Criterion) {
     );
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn repository_deletion_beside_closing_commits(c: &mut Criterion) {
     const COMMITS: usize = 10_000;
     let mut builder = StoreBuilder::new();
@@ -455,11 +516,70 @@ fn repository_deletion_beside_closing_commits(c: &mut Criterion) {
     );
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+fn milestone_issue(c: &mut Criterion) {
+    const MILESTONE: i64 = 900;
+    const ISSUES: i64 = 100;
+    let mut builder = StoreBuilder::new();
+    builder.register_table::<Milestones>();
+    builder.register_table::<IssueMilestones>();
+    let store = builder.build();
+    store
+        .update(|tx| {
+            tx.table_mut::<Accounts>().insert(account(OWNER, "alice"))?;
+            tx.table_mut::<Repos>().insert(repo())?;
+            tx.table_mut::<Milestones>().insert(Milestone {
+                id: MILESTONE,
+                node_id: node_id::entity("MI", MILESTONE),
+                repo_id: REPO,
+                number: 1,
+                title: "v1".to_owned(),
+                description: None,
+                creator_id: OWNER,
+                open: true,
+                created_at: Timestamp::SEED,
+                updated_at: Timestamp::SEED,
+                due_on: None,
+                closed_at: None,
+            })?;
+            for n in 0..ISSUES {
+                let id = 1000 + n;
+                tx.table_mut::<Issues>().insert(Issue {
+                    id,
+                    node_id: node_id::entity(node_id::ISSUE, id),
+                    number: n + 1,
+                    ..issue()
+                })?;
+                tx.table_mut::<IssueMilestones>().insert(IssueMilestone {
+                    issue_id: id,
+                    repo_id: REPO,
+                    milestone_id: MILESTONE,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let urls = Urls::new(&Config::default(), "");
+    c.bench_function("issues_render_one_issue_of_a_milestone_of_100", |b| {
+        b.iter(|| {
+            store
+                .view(|tx| {
+                    let repo = tx.table::<Repos>().get(REPO).unwrap();
+                    let issue = tx.table::<Issues>().get(1000).unwrap();
+                    let v = issue_view(tx, &urls, repo, "alice/public", issue);
+                    Ok(serde_json::to_vec(black_box(&v)).unwrap())
+                })
+                .unwrap()
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench,
     pull_label_edit,
     closed_by_one_body,
-    repository_deletion_beside_closing_commits
+    repository_deletion_beside_closing_commits,
+    milestone_issue
 );
 criterion_main!(benches);
