@@ -604,6 +604,36 @@ async fn the_newer_api_version_leaves_out_forks_and_history_and_an_unknown_kind_
 }
 
 #[tokio::test]
+async fn a_file_past_the_content_budget_has_no_content_and_no_language() {
+    // Given alice's gist whose first file passes 900 KiB, and a Python file after it
+    let server = start().await;
+    let alice = with(&server, ALICE_GIST);
+    let big = "x".repeat(950 * 1024);
+    let gist = id(&create(
+        &alice,
+        true,
+        json!({"a.json": {"content": big}, "b.py": {"content": "print(1)\n"}}),
+    )
+    .await);
+
+    // When it is read and listed
+    let read = body(&alice.get(&format!("gists/{gist}")).await, 200, "get");
+    let listed = body(&alice.get("gists").await, 200, "list");
+
+    // Then the first file is cut, and the Python file has no content and no language, as live
+    // gists/2909a08b3efd0c48b7e1ef2b78a8ee1f answers
+    let first = &read["files"]["a.json"];
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["content"].as_str().map(str::len), Some(900 * 1024));
+    assert_eq!(first["language"], "JSON");
+    let python = &read["files"]["b.py"];
+    assert_eq!(python["content"], "");
+    assert_eq!(python["truncated"], true);
+    assert_eq!(python["language"], Value::Null);
+    assert_eq!(listed[0]["files"]["b.py"]["language"], Value::Null);
+}
+
+#[tokio::test]
 async fn a_token_without_the_gist_scope_lists_no_secret_gist_and_a_missing_gist_has_no_star() {
     // Given alice with a secret gist that she starred, and her fixture token without the gist
     // scope

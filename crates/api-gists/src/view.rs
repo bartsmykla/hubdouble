@@ -36,6 +36,7 @@ pub(crate) const COUNTED_REVISIONS: usize = 10;
 
 const KINDS: &[(&str, &str, Option<&str>)] = &[
     ("cpp", "text/plain", Some("C++")),
+    ("css", "text/css", Some("CSS")),
     ("csv", "text/csv", Some("CSV")),
     ("h", "text/plain", Some("C++")),
     ("html", "text/html", Some("HTML")),
@@ -185,19 +186,19 @@ impl<'a> View<'a> {
         login: &str,
         name: &'g str,
         f: &'g File,
-        budget: Option<&mut usize>,
+        budget: &mut usize,
+        full: bool,
     ) -> FileView<'g> {
         let (kind, language) = kind(name);
-        let full = budget.is_some();
-        let (content, truncated) = if let Some(budget) = budget {
-            let shown = share(&f.content, budget);
-            let end = shown.len();
+        let shown = share(&f.content, budget);
+        let language = language.filter(|_| f.content.is_empty() || !shown.is_empty());
+        let (content, truncated) = if full {
             let content = if self.base64 {
                 Cow::Owned(encode64(shown.as_bytes()))
             } else {
                 Cow::Borrowed(shown)
             };
-            (Some(content), Some(end < f.content.len()))
+            (Some(content), Some(shown.len() < f.content.len()))
         } else {
             (None, None)
         };
@@ -235,8 +236,10 @@ impl<'a> View<'a> {
         let mut files: BTreeMap<&str, FileView<'_>> = BTreeMap::new();
         let mut budget = CONTENT_BUDGET;
         for (name, f) in at.into_iter().flat_map(|r| r.files.iter()).take(MAX_FILES) {
-            let budget = full.then_some(&mut budget);
-            files.insert(name, self.file(gist, &owner.login, name, f, budget));
+            files.insert(
+                name,
+                self.file(gist, &owner.login, name, f, &mut budget, full),
+            );
         }
         let truncated = at.is_some_and(|r| r.files.len() > MAX_FILES);
         let history = full.then(|| {
@@ -303,6 +306,7 @@ mod tests {
         assert_eq!(kind("README.MD"), ("text/markdown", Some("Markdown")));
         assert_eq!(kind("run.log"), ("text/plain", None));
         assert_eq!(kind("Makefile"), ("text/plain", None));
+        assert_eq!(kind("hide.css"), ("text/css", Some("CSS")));
     }
 
     #[test]

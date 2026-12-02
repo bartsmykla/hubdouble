@@ -501,7 +501,6 @@ pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     let page = ctx.page_params()?;
     let revisions = tx.table::<Revisions>();
-    let total = revisions.children(gist.id).count();
     let rendered: Vec<_> = revisions
         .children(gist.id)
         .rev()
@@ -511,6 +510,11 @@ pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .map(|(rank, r)| view.commit(gist, r, rank))
         .collect();
     let more = rendered.len() == page.per_page;
+    let total = if rendered.is_empty() {
+        revisions.children(gist.id).count()
+    } else {
+        usize::MAX
+    };
     let reply = Reply::json(&rendered)?.modified(gist.updated_at);
     full_page_links(ctx, reply, page, (more, total), RelOrder::FirstPrev)
 }
