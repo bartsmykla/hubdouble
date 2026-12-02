@@ -388,27 +388,43 @@ fn is_synthesized(e: &IssueEvent, issue: &Issue) -> bool {
     e.id == issue.id || issue.pull.as_ref().is_some_and(|p| p.id == e.id)
 }
 
+/// Where an event stands among the events of its second: its own ID, or, for a merge or state
+/// change that no recorded event holds, the ID of the last recorded event of its issue in that
+/// second (`0` without one) and its place after it.
+type Rank = (i64, usize);
+
+fn ranked<'t>(tx: &Tx, issue: &'t Arc<Issue>) -> Vec<(IssueEvent, Rank, &'t Arc<Issue>)> {
+    let mut anchor: Option<(Timestamp, i64)> = None;
+    events_of(tx, issue)
+        .into_iter()
+        .enumerate()
+        .map(|(at, e)| {
+            let rank = if is_synthesized(&e, issue) {
+                let last = anchor.filter(|(second, _)| *second == e.created_at);
+                (last.map_or(0, |(_, id)| id), at + 1)
+            } else {
+                anchor = Some((e.created_at, e.id));
+                (e.id, 0)
+            };
+            (e, rank, issue)
+        })
+        .collect()
+}
+
 /// The events of every issue and pull request of the repository, newest first. Events of one
-/// second follow their IDs, which grow in creation order; the merge and state change that no
-/// recorded event holds come after them, in the order of their issue's own list.
+/// second follow their IDs, which grow in creation order; a merge or state change that no
+/// recorded event holds follows the last recorded event of its issue in that second.
 pub(crate) fn list_for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let page = ctx.page_params_within(&REPOSITORY_EVENTS)?;
     let tx = ctx.tx();
-    let mut events: Vec<(IssueEvent, i64, &Arc<Issue>)> = tx
+    let mut events: Vec<(IssueEvent, Rank, &Arc<Issue>)> = tx
         .table::<Issues>()
         .in_repo(repo.id)
-        .flat_map(|issue| {
-            events_of(tx, issue)
-                .into_iter()
-                .enumerate()
-                .map(move |(at, e)| (e, i64::try_from(at).unwrap_or(i64::MAX), issue))
-        })
+        .flat_map(|issue| ranked(tx, issue))
         .collect();
-    let newest_first = |(e, at, issue): &(IssueEvent, i64, &Arc<Issue>)| {
-        let synthesized = is_synthesized(e, issue);
-        let rank = if synthesized { *at } else { e.id };
-        std::cmp::Reverse((e.created_at, synthesized, rank, issue.id))
+    let newest_first = |(e, rank, issue): &(IssueEvent, Rank, &Arc<Issue>)| {
+        std::cmp::Reverse((e.created_at, *rank, issue.id))
     };
     let shown = page.page.saturating_mul(page.per_page).min(events.len());
     if shown < events.len() {
@@ -448,7 +464,10 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .into_iter()
         .find(|e| e.id == id)
         .ok_or_else(ApiError::not_found)?;
-    Reply::json(&Render::new(ctx, &repo).event(&event, Some(&issue)))
+    Ok(
+        Reply::json(&Render::new(ctx, &repo).event(&event, Some(&issue)))?
+            .modified(event.created_at),
+    )
 }
 
 fn fields_of(tx: &Tx, urls: &Urls, e: &IssueEvent) -> Vec<(&'static str, Value)> {

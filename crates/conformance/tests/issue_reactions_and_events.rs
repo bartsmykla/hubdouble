@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use http::{Method, StatusCode};
+use http::header::IF_MODIFIED_SINCE;
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use hubdouble_api_issues::PinnedComments;
 use hubdouble_model::{Access, Clock, Token, TokenKind};
 use hubdouble_store::Tokens;
@@ -432,6 +433,70 @@ async fn events_of_one_second_on_two_issues_list_the_later_event_first() {
         .collect();
     assert_eq!(numbers, [&json!(older), &json!(newer)]);
     assert!(number_of(&events[0]["id"]) > number_of(&events[1]["id"]));
+}
+
+#[tokio::test]
+async fn a_label_after_a_merge_in_the_same_second_lists_above_the_merge() {
+    // Given an issue, at the clock time of the merge that comes next
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let (number, _) = issue_with_comments(&alice, 0).await;
+
+    // When the pull request is merged and the issue labeled afterwards, in the same second
+    let merged = alice
+        .call_json(Method::PUT, &format!("{REPO}/pulls/1/merge"), &json!({}))
+        .await;
+    assert_eq!(merged.status, StatusCode::OK);
+    let labeled = alice
+        .post(
+            &format!("{REPO}/issues/{number}/labels"),
+            &json!({"labels": ["bug"]}),
+        )
+        .await;
+    assert_eq!(labeled.status, StatusCode::OK);
+    let events = read(&alice, &format!("{REPO}/issues/events")).await;
+
+    // Then the label is the newest event, and the merge's closed and merged follow it
+    let all = events.as_array().unwrap();
+    assert_eq!(all[0]["event"], json!("labeled"));
+    assert_eq!(all[0]["issue"]["number"], json!(number));
+    let pull: Vec<&Value> = all[1..]
+        .iter()
+        .filter(|e| e["event"] == json!("closed") || e["event"] == json!("merged"))
+        .map(|e| &e["event"])
+        .collect();
+    assert_eq!(pull, [&json!("closed"), &json!("merged")]);
+}
+
+#[tokio::test]
+async fn an_unchanged_event_answers_not_modified_since_its_creation() {
+    // Given a labeled issue
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let (number, _) = issue_with_comments(&alice, 0).await;
+    let labeled = alice
+        .post(
+            &format!("{REPO}/issues/{number}/labels"),
+            &json!({"labels": ["bug"]}),
+        )
+        .await;
+    assert_eq!(labeled.status, StatusCode::OK);
+    let events = read(&alice, &format!("{REPO}/issues/events")).await;
+    let path = format!("{REPO}/issues/events/{}", events[0]["id"]);
+    let first = alice.get(&path).await;
+    server.clock.advance(60);
+
+    // When it is read again with its Last-Modified in If-Modified-Since
+    let mut since = HeaderMap::new();
+    since.insert(
+        IF_MODIFIED_SINCE,
+        HeaderValue::from_str(first.header("last-modified")).unwrap(),
+    );
+    let again = alice.call_headers(Method::GET, &path, since).await;
+
+    // Then it answers 304
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(again.status, StatusCode::NOT_MODIFIED);
 }
 
 #[tokio::test]
