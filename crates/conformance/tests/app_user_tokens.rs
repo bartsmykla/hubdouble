@@ -1122,3 +1122,60 @@ async fn a_scope_names_a_public_repository_of_an_sso_organization_before_sso() {
     // Then a public repository needs no SSO, as the views of her installations show it
     assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
 }
+
+#[tokio::test]
+async fn a_scoped_token_stars_only_inside_its_scope_and_with_its_own_permission() {
+    // Given an App that may write the stars of its users, on both repositories of acme, and
+    // alice's whole token
+    let server = started().await;
+    let granted = server
+        .admin(
+            Method::PATCH,
+            "app/fixture-app",
+            Some(&json!({"permissions": {
+                "contents": "write", "issues": "write", "pull_requests": "write",
+                "checks": "write", "metadata": "read", "starring": "write"
+            }})),
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
+    patch_installation(&server, &json!({"repositories": ["public", "private"]})).await;
+    let whole = GoGithub::new(&server).with_token(ALICE_ACCESS);
+    let starred = whole.call(Method::PUT, "user/starred/acme/private").await;
+    assert_eq!(starred.status, StatusCode::NO_CONTENT);
+
+    // When her token is scoped to the private repository with the permission, and another one
+    // to both repositories without it
+    let token = |body: Value| {
+        let server = &server;
+        async move {
+            ok(&scope(server, &body).await)["token"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        }
+    };
+    let narrow = token(json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+                              "repositories": [fixture::PRIVATE_REPO],
+                              "permissions": {"starring": "write"}}))
+    .await;
+    let bare = token(json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+                            "permissions": {"metadata": "read"}}))
+    .await;
+    let outside = GoGithub::new(&server)
+        .with_token(&narrow)
+        .call(Method::PUT, "user/starred/acme/public")
+        .await;
+    let listed = ok(&GoGithub::new(&server)
+        .with_token(&bare)
+        .get("user/starred")
+        .await);
+
+    // Then the first stars no public repository outside its scope, and the second lists no
+    // private star, as it holds no starring permission
+    assert_eq!(outside.status, StatusCode::FORBIDDEN);
+    let names: Vec<&str> = listed
+        .as_array()
+        .map_or_default(|all| all.iter().filter_map(|r| r["full_name"].as_str()).collect());
+    assert!(!names.contains(&"acme/private"), "{names:?}");
+}
