@@ -225,6 +225,9 @@ pub fn list_for_ref(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 fn find(ctx: &Ctx<'_>) -> Result<Arc<CheckSuite>, ApiError> {
+    if ctx.param("check_suite_id")?.starts_with('+') {
+        return Err(ApiError::not_found());
+    }
     find_id(ctx, ctx.param_i64("check_suite_id")?)
 }
 

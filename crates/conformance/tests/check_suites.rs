@@ -590,9 +590,14 @@ async fn an_older_suite_keeps_the_pull_request_of_its_branch() {
         200,
         "checks/list-for-suite",
     );
+    let signed = client.get(&format!("{SUITES}/+{suite}")).await;
+    let signed_runs = client.get(&format!("{SUITES}/+{suite}/check-runs")).await;
     // Then the old suite and its run still list the pull request at its new head
     assert_eq!(got["head_sha"], old);
     assert_eq!(got["pull_requests"][0]["number"], 1);
     assert_eq!(got["pull_requests"][0]["head"]["sha"], new);
     assert_eq!(runs["check_runs"][0]["pull_requests"][0]["number"], 1);
+    // Then a signed suite ID reads the suite and not its runs, as live cli/cli answers
+    assert_eq!(checked(&signed, 200, "checks/get-suite")["id"], suite);
+    assert_eq!(signed_runs.status, StatusCode::NOT_FOUND);
 }
