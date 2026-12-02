@@ -580,7 +580,10 @@ const SIGNATURE_STARTS: [&str; 4] = [
     "-----BEGIN SIGNED MESSAGE-----",
 ];
 
-fn signature_start(message: &str) -> Option<usize> {
+/// Where the signature of a tag message starts: the last line that opens a PGP, SSH or X.509
+/// signature, as git's `parse_signed_buffer` finds it.
+#[must_use]
+pub fn signature_start(message: &str) -> Option<usize> {
     std::iter::once(0)
         .chain(message.match_indices('\n').map(|(i, _)| i + 1))
         .rfind(|&i| SIGNATURE_STARTS.iter().any(|s| message[i..].starts_with(s)))
