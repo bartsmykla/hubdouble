@@ -434,7 +434,10 @@ async fn a_user_token_lists_the_installations_of_its_app_that_the_user_reaches()
         .await;
 
     // Then GitHub refuses it, as live `gh api user/installations` with an OAuth App token
+    // answers, with an empty list of accepted scopes
     assert_eq!(classic.status, StatusCode::FORBIDDEN);
+    assert!(classic.headers.contains_key("x-accepted-oauth-scopes"));
+    assert_eq!(classic.header("x-accepted-oauth-scopes"), "");
     assert_eq!(
         classic.json()["documentation_url"],
         "https://docs.github.com/rest/apps/installations#list-app-installations-accessible-to-the-user-access-token"
@@ -532,6 +535,17 @@ async fn a_user_token_lists_the_repositories_of_an_installation_with_the_users_r
         still_listed["installations"][0]["suspended_at"],
         "2026-01-01T00:00:00Z"
     );
+
+    // When a classic token asks for the repositories of an installation
+    let refused = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .get(&path)
+        .await;
+
+    // Then GitHub answers 404 and names the scopes of a user, as live
+    // `gh api -i user/installations/1/repositories` with an OAuth App token answers
+    assert_eq!(refused.status, StatusCode::NOT_FOUND);
+    assert_eq!(refused.header("x-accepted-oauth-scopes"), "read:user, user");
 
     // When the installation is out of the token's reach: carol has no role in the other
     // organization, the other App's token names this App's installation, a classic token

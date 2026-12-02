@@ -92,6 +92,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             "You must authenticate with an access token authorized to a GitHub App in order to list installations",
         )
         .with_docs(LIST_DOCS)
+        .with_header("X-Accepted-OAuth-Scopes", "")
     })?;
     let tx = ctx.tx();
     let items = tx
@@ -124,7 +125,8 @@ fn repositories(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::unauthorized());
     };
     let missing = || ApiError::not_found().with_docs(REPOSITORIES_DOCS);
-    let app_id = app_of(token).ok_or_else(missing)?;
+    let app_id = app_of(token)
+        .ok_or_else(|| missing().with_header("X-Accepted-OAuth-Scopes", "read:user, user"))?;
     let tx = ctx.tx();
     let installation = tx
         .table::<Installations>()
