@@ -8,13 +8,12 @@ use hubdouble_model::{
 };
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Accounts, Memberships, Repos, Tx, TxMut};
+use hubdouble_store::{Accounts, Deleted, Memberships, Repos, Tx, TxMut};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::invitations::{self, render, sender};
 
-const MAX_FORK_DEPTH: usize = 64;
 const WRITE: Requirement = Requirement {
     any_of: &[Grant::write("administration")],
     all_of: &[],
@@ -39,16 +38,42 @@ pub(crate) fn owner_refused() -> ApiError {
 
 pub(crate) fn outside_of_internal_root(tx: &Tx, repo: &Repo, user_id: i64) -> bool {
     let repos = tx.table::<Repos>();
-    let mut root = repo;
-    for _ in 0..MAX_FORK_DEPTH {
-        match root.fork_of.and_then(|id| repos.get(id)) {
-            Some(parent) => root = parent,
-            None => break,
-        }
+    let root_id = repos.root(repo.id);
+    root_id != repo.id
+        && !org_member(tx, repo, user_id)
+        && repos.get(root_id).is_some_and(|root| {
+            root.visibility == Visibility::Internal
+                && hubdouble_auth::repo_role(tx, user_id, root).is_none()
+        })
+}
+
+fn delete_private_forks(tx: &mut TxMut<'_>, repo_id: i64, user_id: i64) -> Result<(), ApiError> {
+    let Some(repo) = tx.table::<Repos>().get(repo_id).cloned() else {
+        return Ok(());
+    };
+    if repo.visibility != Visibility::Private
+        || hubdouble_auth::repo_role(tx, user_id, &repo).is_some()
+    {
+        return Ok(());
     }
-    root.id != repo.id
-        && root.visibility == Visibility::Internal
-        && hubdouble_auth::repo_role(tx, user_id, root).is_none()
+    let mut below = tx.table::<Repos>().network_below(repo.id);
+    below.retain(|&id| id != repo.id);
+    for id in below {
+        let Some(fork) = tx.table::<Repos>().get(id).cloned() else {
+            continue;
+        };
+        if fork.owner_id != user_id {
+            continue;
+        }
+        let children: Vec<Arc<Repo>> = tx.table::<Repos>().forks(fork.id).cloned().collect();
+        for child in children {
+            let mut adopted = Repo::clone(&child);
+            adopted.fork_of = fork.fork_of;
+            tx.table_mut::<Repos>().replace(adopted)?;
+        }
+        tx.delete(&Deleted::Repo(fork))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn outside_fork_refused() -> ApiError {
@@ -217,6 +242,7 @@ fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         invitations::cancel_sent_by(tx, repo.id, user.id);
         invitations::withdraw(tx, repo.id, user.id);
         grant(tx, &repo, &user, None, by.id)?;
+        delete_private_forks(tx, repo.id, user.id)?;
     }
     Ok(Reply::empty())
 }

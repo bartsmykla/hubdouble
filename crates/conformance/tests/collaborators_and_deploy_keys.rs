@@ -1899,10 +1899,10 @@ async fn a_direct_add_without_a_permission_keeps_the_role_of_a_pending_invitatio
 }
 
 #[tokio::test]
-async fn a_direct_add_ignores_an_expired_invitation_and_checks_an_internal_root() {
+async fn a_direct_add_ignores_an_expired_invitation_and_takes_a_member_of_a_forks_organization() {
     // Given carol's admin invitation to acme/public from 2020, which has expired, after which
     // carol joins acme; and acme-sso's private fork of the internal acme/root, with dave a member
-    // of acme-sso who has no access to acme/root
+    // of acme-sso
     let server = start(vec![
         json!({"kind": "repository_invitation", "repository": "acme/public",
                "invitee": fixture::CAROL, "inviter": fixture::ALICE, "permission": "admin",
@@ -1922,11 +1922,79 @@ async fn a_direct_add_ignores_an_expired_invitation_and_checks_an_internal_root(
     let carol = put(&alice, &format!("{PUBLIC}/collaborators/carol"), &json!({})).await;
     let dave = put(&alice, "repos/acme-sso/fork/collaborators/dave", &json!({})).await;
 
-    // Then carol gets the add's write default, not the expired invitation's admin, and dave,
-    // who has no access to the internal root, is refused though he is a member of the fork's
-    // organization
+    // Then carol gets the add's write default, not the expired invitation's admin, and dave, a
+    // member of the fork's organization and so not an outside collaborator, is added at once
     checked(&carol, 204);
     assert_eq!(role(&server, fixture::CAROL).await, "write");
-    let refused = checked(&dave, 422);
+    checked(&dave, 204);
+}
+
+#[tokio::test]
+async fn removing_a_collaborator_deletes_their_forks_of_the_private_repository() {
+    // Given dave, a direct reader of acme/private, with his private fork of it, and alice's
+    // private fork of it
+    let server = start(vec![
+        json!({"kind": "repository", "owner": DAVE, "name": "private",
+               "visibility": "private", "fork_of": "acme/private"}),
+        json!({"kind": "repository", "owner": fixture::ALICE, "name": "fork",
+               "visibility": "private", "fork_of": "acme/private"}),
+    ])
+    .await;
+    checked(
+        &server
+            .admin(
+                Method::PUT,
+                "repository/acme/private/collaborators/dave",
+                Some(&json!({"permission": "read"})),
+            )
+            .await,
+        204,
+    );
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let dave = user(&server, DAVE_TOKEN);
+    checked(&dave.get("repos/dave/private").await, 200);
+
+    // When alice removes dave from acme/private
+    let removed = alice
+        .call(Method::DELETE, "repos/acme/private/collaborators/dave")
+        .await;
+
+    // Then dave's fork is gone, as GitHub deletes a removed collaborator's forks of a private
+    // repository, and alice's fork stays
+    checked(&removed, 204);
+    checked(&dave.get("repos/dave/private").await, 404);
+    checked(&alice.get("repos/alice/fork").await, 200);
+}
+
+#[tokio::test]
+async fn a_fork_far_below_an_internal_root_takes_no_outside_collaborator() {
+    // Given a chain of 70 private forks of alice below the internal acme/root
+    let mut extra = vec![
+        json!({"kind": "repository", "owner": fixture::ORG, "name": "root",
+                                "visibility": "internal", "files": {"README.md": "# root\n"}}),
+    ];
+    let mut parent = "acme/root".to_owned();
+    for depth in 1..=70 {
+        let name = format!("fork{depth}");
+        extra.push(
+            json!({"kind": "repository", "owner": fixture::ALICE, "name": name,
+                          "visibility": "private", "fork_of": parent}),
+        );
+        parent = format!("{}/{name}", fixture::ALICE);
+    }
+    let server = start(extra).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+
+    // When alice adds dave, who has no access to acme/root, to the deepest fork
+    let added = put(
+        &alice,
+        &format!("repos/{parent}/collaborators/dave"),
+        &json!({}),
+    )
+    .await;
+
+    // Then dave is refused, as outside collaborators "can no longer be added to forks unless
+    // they're added to the root" of an internal repository
+    let refused = checked(&added, 422);
     assert_eq!(refused["errors"][0]["resource"], "Repository");
 }
