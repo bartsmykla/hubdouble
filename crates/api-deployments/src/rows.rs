@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use hubdouble_model::node_id::{self, Part};
 use hubdouble_model::{ApiError, Timestamp};
-use hubdouble_store::{Apps, Deleted, Entity, Rows, TxMut};
+use hubdouble_store::{Apps, Deleted, Entity, Repos, Rows, TxMut};
 use serde_json::Value;
 
 pub(crate) const DEPLOYMENT: &str = "DE";
@@ -304,8 +304,15 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
         }
         Deleted::Installation(installation) => {
             let id = installation.id;
-            tx.table_mut::<CustomRules>()
-                .remove_where(|r| r.installation_id == id);
+            let rules = tx.table::<CustomRules>();
+            let doomed: Vec<i64> = tx
+                .table::<Repos>()
+                .children(installation.account_id)
+                .flat_map(|repo| rules.in_repo(repo.id))
+                .filter(|r| r.installation_id == id)
+                .map(|r| r.id)
+                .collect();
+            tx.table_mut::<CustomRules>().remove_all(doomed);
             Ok(())
         }
     }
