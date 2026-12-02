@@ -66,7 +66,9 @@ pub(crate) fn authorize(
             Actor::App { .. } | Actor::Installation { .. } => Err(integration_denied(req)),
         },
         Scope::Repo => match target {
-            Target::Repo(repo) => repo_access(tx, actor, req, repo, base_url, operation_public),
+            Target::Repo(repo) => {
+                repo_access(tx, actor, req, repo, base_url, operation_public, true)
+            }
             Target::Org(_) | Target::None => Err(no_target()),
         },
         Scope::Org => match target {
@@ -256,6 +258,7 @@ fn repo_access(
     repo: &Repo,
     base_url: &str,
     operation_public: bool,
+    user_role: bool,
 ) -> Result<(), ApiError> {
     if !reaches(tx, actor, req, repo) {
         return Err(ApiError::not_found());
@@ -312,7 +315,7 @@ fn repo_access(
             let held = repo_role(tx, user.id, repo)
                 .or((!repo.is_private() && (public_data || !is_read(req)))
                     .then_some(RepoRole::Read));
-            if held >= Some(needed_role(req)) {
+            if held >= Some(needed_role(req)) || !user_role && held.is_some() {
                 Ok(())
             } else if hidden(req) || (held.is_none() && reads_administration(req)) {
                 Err(ApiError::not_found())
@@ -375,6 +378,19 @@ pub(crate) fn org_grant(
     operation_public: bool,
 ) -> Result<(), ApiError> {
     org_access(tx, actor, req, org, base_url, operation_public, false)
+}
+
+/// The repository check of [`authorize`] without the repository role a user needs, for an
+/// operation whose handler decides the role; the user must still see the repository.
+pub(crate) fn repo_grant(
+    tx: &Tx,
+    actor: &Actor,
+    req: &Requirement,
+    repo: &Repo,
+    base_url: &str,
+    operation_public: bool,
+) -> Result<(), ApiError> {
+    repo_access(tx, actor, req, repo, base_url, operation_public, false)
 }
 
 fn org_access(

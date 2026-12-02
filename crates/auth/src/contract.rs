@@ -139,10 +139,12 @@ pub fn authorize_operation(
     crate::check::authorize(tx, actor, req, target, &tx.config().base_url, public_read)
 }
 
-/// [`authorize_operation`] for an operation whose handler decides the role that a user needs in
-/// the target organization, as a team write that a team maintainer or, for a create, any member
-/// may make. On an org target the grant, the classic scopes and SSO are checked and the owner
-/// role is not; every other target is checked as [`authorize_operation`] checks it.
+/// [`authorize_operation`] for an operation whose handler decides the role that a user needs,
+/// as a team write that a team maintainer or, for a create, any member may make, and the
+/// removal of a repository from a team that a team maintainer may make without admin on the
+/// repository. On an org or a repository target the grant, the classic scopes, SSO and, for a
+/// repository, that the user sees it are checked, and the user's role is not; every other
+/// target is checked as [`authorize_operation`] checks it.
 ///
 /// # Errors
 ///
@@ -154,9 +156,13 @@ pub fn authorize_operation_by_handler_role(
     target: Target<'_>,
     public_read: bool,
 ) -> Result<(), ApiError> {
+    let base_url = &tx.config().base_url;
     match (req.scope, target) {
         (Scope::Org, Target::Org(org)) => {
-            crate::check::org_grant(tx, actor, req, org, &tx.config().base_url, public_read)
+            crate::check::org_grant(tx, actor, req, org, base_url, public_read)
+        }
+        (Scope::Repo, Target::Repo(repo)) => {
+            crate::check::repo_grant(tx, actor, req, repo, base_url, public_read)
         }
         _ => authorize_operation(tx, actor, req, target, public_read),
     }
