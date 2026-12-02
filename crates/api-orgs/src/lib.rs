@@ -173,6 +173,7 @@ pub fn register(r: &mut Registrar<'_>) {
         .register_table::<OrgSettings>()
         .register_table::<TeamPermissions>()
         .register_table::<TeamInvitations>()
+        .register_table::<team_state::OrgInvitations>()
         .on_delete(forget);
     rest::register(r.rest);
     teams::register(r.rest);

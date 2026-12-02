@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::hierarchy::{self, descendants};
 use crate::rest::{team_membership, user};
-use crate::team_state::{self, Invitation, TeamInvitations};
+use crate::team_state::{self, Invitation, OrgInvitations, Sent, TeamInvitations};
 use crate::teams::{invalid, manages, named, not_manager, owns};
 use crate::view::TeamMemberView;
 use crate::{MEMBER_WRITE, TEAM_INVITATIONS, TEAMS, admin_teams, changes, events, members};
@@ -184,15 +184,22 @@ pub fn invitations(ctx: &Ctx<'_>, org: &Account, t: &Team) -> Result<Reply, ApiE
     let accounts = tx.table::<Accounts>();
     let memberships = tx.table::<Memberships>();
     let invitations = tx.table::<TeamInvitations>();
+    let sent = tx.table::<OrgInvitations>();
     let teams = tx.table::<Teams>();
-    let first = |user_id: i64| {
+    let first = |user_id: i64| -> Option<Sent> {
+        if let Some(sent) = sent.get(org.id, user_id) {
+            return Some(*sent);
+        }
         invitations
             .of_user(user_id)
             .filter(|(team, _)| teams.get(*team).is_some_and(|t| t.org_id == org.id))
-            .map(|(_, invitation)| invitation)
-            .min_by_key(|invitation| invitation.created_at)
+            .map(|(_, invitation)| Sent {
+                inviter: invitation.inviter,
+                created_at: invitation.created_at,
+            })
+            .min_by_key(|sent| sent.created_at)
     };
-    let mut items: Vec<(&Arc<Membership>, &Arc<Account>, &Invitation)> = invitations
+    let mut items: Vec<(&Arc<Membership>, &Arc<Account>, Sent)> = invitations
         .of_team(t.id)
         .filter_map(|(user_id, _)| {
             let membership = memberships
@@ -202,15 +209,15 @@ pub fn invitations(ctx: &Ctx<'_>, org: &Account, t: &Team) -> Result<Reply, ApiE
         })
         .collect();
     items.sort_by_key(|(membership, _, _)| membership.id);
-    ctx.page(&items, |(membership, account, invitation)| {
+    ctx.page(&items, |(membership, account, sent)| {
         events::invitation_body(
             tx,
             ctx.urls(),
             org,
             membership,
             account,
-            invitation.inviter,
-            invitation.created_at,
+            sent.inviter,
+            sent.created_at,
         )
     })
 }

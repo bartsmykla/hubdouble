@@ -228,11 +228,10 @@ pub fn slugify(name: &str) -> String {
 }
 
 fn check_slug(slug: &str) -> Result<(), ApiError> {
-    let fits = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-    if slug.is_empty() || !slug.chars().all(fits) {
+    if slug.is_empty() || !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(invalid(
             "slug",
-            "A team slug contains only lowercase ASCII letters, digits and hyphens",
+            "A team slug contains only ASCII letters, digits and hyphens",
         ));
     }
     Ok(())

@@ -145,4 +145,50 @@ pub fn forget_user(tx: &mut TxMut<'_>, user_id: i64) {
         .map(|(team, _)| (team, user_id))
         .collect();
     uninvite(tx, &invited);
+    let sent: Vec<(i64, i64)> = tx
+        .table::<OrgInvitations>()
+        .0
+        .keys()
+        .filter(|(org, user)| *org == user_id || *user == user_id)
+        .copied()
+        .collect();
+    for (org, user) in sent {
+        close_invitation(tx, org, user);
+    }
+}
+
+/// The time and inviter of each organization invitation, by organization and user, as the
+/// invitation's own fields that every team's invitation list shows.
+#[derive(Clone, Default)]
+pub struct OrgInvitations(BTreeMap<(i64, i64), Sent>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sent {
+    pub inviter: i64,
+    pub created_at: Timestamp,
+}
+
+impl Table for OrgInvitations {}
+
+impl OrgInvitations {
+    #[must_use]
+    pub fn get(&self, org_id: i64, user_id: i64) -> Option<&Sent> {
+        self.0.get(&(org_id, user_id))
+    }
+}
+
+pub fn open_invitation(tx: &mut TxMut<'_>, org_id: i64, user_id: i64, sent: Sent) {
+    tx.table_mut::<OrgInvitations>()
+        .get_mut()
+        .0
+        .insert((org_id, user_id), sent);
+}
+
+pub fn close_invitation(tx: &mut TxMut<'_>, org_id: i64, user_id: i64) {
+    if tx.table::<OrgInvitations>().get(org_id, user_id).is_some() {
+        tx.table_mut::<OrgInvitations>()
+            .get_mut()
+            .0
+            .remove(&(org_id, user_id));
+    }
 }

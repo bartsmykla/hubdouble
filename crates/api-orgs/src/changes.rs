@@ -131,10 +131,20 @@ pub fn put(
     tx.table_mut::<Memberships>().replace(membership.clone())?;
     match (old_state, state) {
         (None, MembershipState::Pending) => {
+            team_state::open_invitation(
+                tx,
+                org.id,
+                user.id,
+                team_state::Sent {
+                    inviter: source.sender,
+                    created_at: now,
+                },
+            );
             events::invitation(tx, source, &membership, user, now);
         }
         (None | Some(MembershipState::Pending), MembershipState::Active) => {
             events::organization(tx, source, "member_added", &membership, user);
+            team_state::close_invitation(tx, org.id, user.id);
             join_invited_teams(tx, source, user, now)?;
         }
         _ => {}
@@ -195,6 +205,7 @@ pub fn remove(
         .map(|(team, _)| (team.id, user.id))
         .collect();
     team_state::uninvite(tx, &invited);
+    team_state::close_invitation(tx, org.id, user.id);
     if membership.state == MembershipState::Active {
         events::organization(tx, source, "member_removed", &membership, user);
         let teams: Vec<_> = tx

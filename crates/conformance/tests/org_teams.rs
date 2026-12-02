@@ -242,36 +242,32 @@ async fn an_owner_creates_edits_and_deletes_a_team_and_each_write_sends_its_webh
 }
 
 #[tokio::test]
-async fn a_seeded_slug_is_lowercase_ascii_and_a_new_team_on_it_is_refused_as_a_team() {
-    // Given a seeded team platform under the slug ops
+async fn a_seeded_slug_is_ascii_and_a_new_team_on_it_in_another_case_is_refused_as_a_team() {
+    // Given a seeded team platform under the slug OPS
     let server = setup()
-        .entry(json!({"kind": "team", "org": "acme", "name": "Platform", "slug": "ops"}))
+        .entry(json!({"kind": "team", "org": "acme", "name": "Platform", "slug": "OPS"}))
         .start()
         .await;
 
-    // When alice creates a team named Ops, whose slug is ops, and the admin API creates teams
-    // under the slugs OPS and 开发
+    // When alice creates a team named Ops, whose slug is ops, and the admin API creates a
+    // team under the slug 开发
     let answer = client(&server, OWNER)
         .post("orgs/acme/teams", &json!({"name": "Ops"}))
         .await;
-    let mut refused = Vec::new();
-    for slug in ["OPS", "开发"] {
-        let created = server
-            .admin(
-                Method::POST,
-                "team",
-                Some(&json!({"org": "acme", "name": "Other", "slug": slug})),
-            )
-            .await;
-        refused.push(created.status);
-    }
+    let other = server
+        .admin(
+            Method::POST,
+            "team",
+            Some(&json!({"org": "acme", "name": "Other", "slug": "开发"})),
+        )
+        .await;
 
-    // Then the name is taken, and the admin API takes neither slug, as a slug that is not
-    // lowercase ASCII makes an html_url that GitHub's team schema refuses
+    // Then the name is taken, as slugs match without case, and the admin API refuses a slug
+    // that is not ASCII, as it makes an html_url that GitHub's team schema refuses
     let error = &expect(answer, 422).json()["errors"][0];
     assert_eq!(error["resource"], "Team");
     assert_eq!(error["code"], "already_exists");
-    assert_eq!(refused, [StatusCode::UNPROCESSABLE_ENTITY; 2]);
+    assert_eq!(other.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -316,7 +312,7 @@ async fn a_fork_that_outlives_its_upstream_can_still_leave_a_team() {
 
 #[tokio::test]
 async fn a_team_shows_its_organization_project_settings() {
-    // Given acme with repository projects turned off
+    // Given acme with repository projects turned off and a Twitter name
     let server = setup().start().await;
     let alice = client(&server, OWNER);
     expect(
@@ -324,7 +320,7 @@ async fn a_team_shows_its_organization_project_settings() {
             .call_json(
                 Method::PATCH,
                 "orgs/acme",
-                &json!({"has_repository_projects": false}),
+                &json!({"has_repository_projects": false, "twitter_username": "acme"}),
             )
             .await,
         200,
@@ -333,9 +329,12 @@ async fn a_team_shows_its_organization_project_settings() {
     // When alice reads a team
     let team = expect(alice.get("orgs/acme/teams/crew").await, 200).json();
 
-    // Then its organization carries the settings that GET /orgs/{org} answers
-    assert_eq!(team["organization"]["has_organization_projects"], true);
-    assert_eq!(team["organization"]["has_repository_projects"], false);
+    // Then its organization carries the settings and profile that GET /orgs/{org} answers
+    let organization = &team["organization"];
+    assert_eq!(organization["has_organization_projects"], true);
+    assert_eq!(organization["has_repository_projects"], false);
+    assert_eq!(organization["twitter_username"], "acme");
+    assert_eq!(organization["is_verified"], false);
 }
 
 #[tokio::test]
@@ -373,6 +372,19 @@ async fn an_invitation_through_two_teams_lists_the_same_time_in_both() {
     assert_eq!(crew[0]["id"], root[0]["id"]);
     assert_eq!(crew[0]["created_at"], root[0]["created_at"]);
     assert_eq!(root[0]["team_count"], 2);
+
+    // When alice withdraws carol's crew membership
+    expect(
+        alice
+            .call(Method::DELETE, "orgs/acme/teams/crew/memberships/carol")
+            .await,
+        204,
+    );
+
+    // Then root still shows the invitation as it was sent, with its first time
+    let after = expect(alice.get("orgs/acme/teams/root/invitations").await, 200).json();
+    assert_eq!(after[0]["created_at"], crew[0]["created_at"]);
+    assert_eq!(after[0]["team_count"], 1);
 }
 
 #[tokio::test]
