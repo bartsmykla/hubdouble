@@ -3059,6 +3059,31 @@ async fn a_semantic_search_needs_a_sign_in_and_falls_back_on_quoted_text() {
     assert_eq!(repeated.header("x-ratelimit-limit"), "30");
 }
 
+fn approvals_on_main(id: i64, approvals: u32) -> Ruleset {
+    Ruleset {
+        id,
+        node_id: node_id::entity(node_id::RULESET, id),
+        source_type: RulesetSource::Repository,
+        source_id: PUBLIC,
+        repo_id: Some(PUBLIC),
+        name: "reviews".to_owned(),
+        target: RulesetTarget::Branch,
+        enforcement: Enforcement::Active,
+        bypass_actors: Vec::new(),
+        conditions: Some(json!({"ref_name": {"include": ["refs/heads/main"], "exclude": []}})),
+        rules: vec![Rule {
+            rule_type: "pull_request".to_owned(),
+            parameters: Some(json!({"dismiss_stale_reviews_on_push": false,
+                                    "require_code_owner_review": false,
+                                    "require_last_push_approval": false,
+                                    "required_approving_review_count": approvals,
+                                    "required_review_thread_resolution": false})),
+        }],
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
+}
+
 #[tokio::test]
 async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_review_rule() {
     // Given pull requests by bob on main without a review rule: one that alice, an admin,
@@ -3134,29 +3159,8 @@ async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_rev
     let rule = store
         .update_quiet(|tx| {
             let id = tx.next_id();
-            tx.table_mut::<Rulesets>().insert(Ruleset {
-                id,
-                node_id: node_id::entity(node_id::RULESET, id),
-                source_type: RulesetSource::Repository,
-                source_id: PUBLIC,
-                repo_id: Some(PUBLIC),
-                name: "reviews".to_owned(),
-                target: RulesetTarget::Branch,
-                enforcement: Enforcement::Active,
-                bypass_actors: Vec::new(),
-                conditions: Some(json!({"ref_name": {
-                    "include": ["refs/heads/main"], "exclude": []}})),
-                rules: vec![Rule {
-                    rule_type: "pull_request".to_owned(),
-                    parameters: Some(json!({"dismiss_stale_reviews_on_push": false,
-                                            "require_code_owner_review": false,
-                                            "require_last_push_approval": false,
-                                            "required_approving_review_count": 1,
-                                            "required_review_thread_resolution": false})),
-                }],
-                created_at: Timestamp::SEED,
-                updated_at: Timestamp::SEED,
-            })?;
+            tx.table_mut::<Rulesets>()
+                .insert(approvals_on_main(id, 1))?;
             Ok(id)
         })
         .unwrap_or_else(|e| panic!("seed the rule: {e:?}"));
@@ -3174,17 +3178,8 @@ async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_rev
     // When the rule asks for two approvals
     store
         .update_quiet(|tx| {
-            let mut two = Ruleset::clone(
-                tx.table::<Rulesets>()
-                    .get(rule)
-                    .unwrap_or_else(|| panic!("the rule {rule}")),
-            );
-            two.rules[0].parameters = Some(json!({"dismiss_stale_reviews_on_push": false,
-                                                  "require_code_owner_review": false,
-                                                  "require_last_push_approval": false,
-                                                  "required_approving_review_count": 2,
-                                                  "required_review_thread_resolution": false}));
-            tx.table_mut::<Rulesets>().replace(two)?;
+            tx.table_mut::<Rulesets>()
+                .replace(approvals_on_main(rule, 2))?;
             Ok(())
         })
         .unwrap_or_else(|e| panic!("change the rule: {e:?}"));
