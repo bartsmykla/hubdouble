@@ -9,6 +9,7 @@ mod issues;
 mod labels;
 mod links;
 mod milestones;
+mod pins;
 mod reactions;
 mod shared;
 
@@ -18,13 +19,14 @@ pub use links::{closing_issues, closing_pull_candidates};
 pub use milestones::{
     IssueMilestone, IssueMilestones, Milestone, MilestoneNumber, MilestoneNumbers, Milestones,
 };
+pub use pins::{PinnedComment, PinnedComments};
 pub use shared::{comment_view, issue_view};
 
 use crate::shared::{ISSUES_READ, ISSUES_WRITE, READ, WRITE};
 
-/// Registers what this crate owns: the issue event and manual link side tables, the `issue_link` kind,
+/// Registers what this crate owns: the issue event, comment pin and manual link side tables, the `issue_link` kind,
 /// the ref subscriber that closes issues from commits and pull requests on the default branch,
-/// the issue, label, comment and reaction operations, and the `Issue`,
+/// the issue, label, comment, comment pin and reaction operations, and the `Issue`,
 /// `IssueComment` and `Repository.issue` GraphQL types and fields.
 pub fn register(r: &mut Registrar<'_>) {
     r.store.register_table::<events::IssueEvents>();
@@ -38,6 +40,9 @@ pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<milestones::IssueMilestones>()
         .on_delete(milestones::forget);
+    r.store
+        .register_table::<pins::PinnedComments>()
+        .on_delete(pins::forget);
     r.git.on_ref_update(links::ref_updated);
     r.admin.kind("issue_link", links::seed);
 
@@ -49,6 +54,12 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("issues/lock", WRITE, issues::lock);
     rest.handle("issues/unlock", WRITE, issues::unlock);
     rest.handle("issues/list-events", READ, events::list);
+    rest.handle(
+        "issues/list-events-for-repo",
+        ISSUES_READ,
+        events::list_for_repo,
+    );
+    rest.handle("issues/get-event", READ, events::get);
     rest.handle("issues/add-labels", WRITE, issues::add_labels);
     rest.handle("issues/list-labels-for-repo", READ, labels::list);
     rest.handle("issues/create-label", WRITE, labels::create);
@@ -95,16 +106,42 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("issues/get-comment", READ, comments::get);
     rest.handle("issues/update-comment", WRITE, comments::update);
     rest.handle("issues/delete-comment", WRITE, comments::delete);
+    rest.handle("issues/pin-comment", ISSUES_WRITE, pins::pin);
+    rest.handle("issues/unpin-comment", ISSUES_WRITE, pins::unpin);
+    register_reactions(rest);
+
+    graphql::register(r.gql);
+}
+
+fn register_reactions(rest: &mut hubdouble_rest::Registry) {
     rest.handle(
         "reactions/list-for-issue-comment",
         ISSUES_READ,
-        reactions::list,
+        reactions::list_for_comment,
     );
     rest.handle(
         "reactions/create-for-issue-comment",
         ISSUES_WRITE,
-        reactions::create,
+        reactions::create_for_comment,
     );
-
-    graphql::register(r.gql);
+    rest.handle(
+        "reactions/delete-for-issue-comment",
+        ISSUES_WRITE,
+        reactions::delete_for_comment,
+    );
+    rest.handle(
+        "reactions/list-for-issue",
+        ISSUES_READ,
+        reactions::list_for_issue,
+    );
+    rest.handle(
+        "reactions/create-for-issue",
+        ISSUES_WRITE,
+        reactions::create_for_issue,
+    );
+    rest.handle(
+        "reactions/delete-for-issue",
+        ISSUES_WRITE,
+        reactions::delete_for_issue,
+    );
 }

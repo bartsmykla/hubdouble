@@ -658,8 +658,37 @@ pub fn openapi_response(operation_id: &str, status: u16, body: &Value) -> Result
     check(&schema, &OPENAPI.registry, Draft::Draft4, body)
 }
 
+fn described_webhook(event: &str, action: &str) -> Option<&'static str> {
+    let doc = &OPENAPI.doc;
+    doc.get("x-webhooks")?
+        .as_object()?
+        .values()
+        .filter_map(|w| w.get("post"))
+        .filter(|operation| {
+            operation
+                .get("operationId")
+                .and_then(Value::as_str)
+                .and_then(|id| id.split_once('/'))
+                .is_some_and(|(name, _)| name.replace('-', "_") == event)
+        })
+        .filter_map(|operation| {
+            operation
+                .pointer("/requestBody/content/application~1json/schema/$ref")?
+                .as_str()
+        })
+        .find(|schema| {
+            schema
+                .strip_prefix('#')
+                .and_then(|pointer| doc.pointer(&format!("{pointer}/properties/action/enum")))
+                .and_then(Value::as_array)
+                .is_some_and(|actions| actions.iter().any(|a| a.as_str() == Some(action)))
+        })
+}
+
 /// Validates a webhook payload against octokit's schema for `event` and `action`
-/// (`issue_comment$created`, or `push$event` for an event without actions).
+/// (`issue_comment$created`, or `push$event` for an event without actions), or, for an action
+/// that octokit's last release predates, against the payload schema of the pinned
+/// description's webhook operation for that event and action (`webhook-issue-comment-pinned`).
 ///
 /// # Errors
 ///
@@ -678,7 +707,13 @@ pub fn webhook_payload(
         ))
         .is_none()
     {
-        return Err(vec![format!("octokit has no schema {name}")]);
+        return match action.and_then(|a| described_webhook(event, a)) {
+            Some(schema) => {
+                let target = json!({ "$ref": format!("{OPENAPI_URI}{schema}") });
+                check(&target, &OPENAPI.registry, Draft::Draft4, payload)
+            }
+            None => Err(vec![format!("octokit has no schema {name}")]),
+        };
     }
     let target = json!({ "$ref": format!("{OCTOKIT_URI}#/definitions/{name}") });
     check(&target, registry, Draft::Draft7, payload)
@@ -1065,6 +1100,36 @@ mod tests {
     fn an_unknown_operation_or_event_has_no_schema() {
         assert!(openapi_response("nope/nope", 200, &json!({})).is_err());
         assert!(webhook_payload("nope", None, &json!({})).is_err());
+        assert!(webhook_payload("issue_comment", Some("nope"), &json!({})).is_err());
+    }
+
+    #[test]
+    fn an_action_newer_than_octokit_is_checked_against_the_description() {
+        // Given an issue_comment action that octokit 7.6.1 has no schema for
+        let incomplete = json!({"action": "pinned"});
+
+        // When its payload is checked
+        let errors = webhook_payload("issue_comment", Some("pinned"), &incomplete).unwrap_err();
+
+        // Then the description's webhook-issue-comment-pinned schema finds each of its four
+        // missing required members, where an action that no source describes has one error
+        let undescribed = webhook_payload("issue_comment", Some("nope"), &incomplete).unwrap_err();
+        let misnamed = webhook_payload("issue-comment", Some("pinned"), &incomplete).unwrap_err();
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        assert_eq!(undescribed.len(), 1, "{undescribed:?}");
+        assert_eq!(misnamed.len(), 1, "{misnamed:?}");
+        let promoted = json!({"action": "promote_to_enterprise",
+                              "definition": {"property_name": "team", "value_type": "string"}});
+        assert_eq!(
+            webhook_payload("custom_property", Some("promote_to_enterprise"), &promoted),
+            Ok(())
+        );
+        let closed = webhook_payload("discussion", Some("closed"), &json!({"action": "closed"}))
+            .unwrap_err();
+        assert_eq!(closed.len(), 3, "{closed:?}");
+        let plural = webhook_payload("discussions", Some("closed"), &json!({"action": "closed"}))
+            .unwrap_err();
+        assert_eq!(plural.len(), 1, "{plural:?}");
     }
 
     #[test]

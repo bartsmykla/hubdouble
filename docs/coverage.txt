@@ -598,25 +598,21 @@ missing:
     issues/delete-issue-artifact
     issues/delete-issue-field-value
     issues/dismiss-suggestion
-    issues/get-event
     issues/get-issue-artifact
     issues/get-parent
     issues/list-dependencies-blocked-by
     issues/list-dependencies-blocking
-    issues/list-events-for-repo
     issues/list-events-for-timeline
     issues/list-issue-artifacts
     issues/list-issue-field-values-for-issue
     issues/list-relates-to
     issues/list-sub-issues
     issues/list-suggestions
-    issues/pin-comment
     issues/remove-dependency-blocked-by
     issues/remove-relates-to
     issues/remove-sub-issue
     issues/reprioritize-sub-issue
     issues/set-issue-field-values
-    issues/unpin-comment
     issues/update-issue-artifact
   metrics:
     repos/get-clones
@@ -844,15 +840,11 @@ missing:
     pulls/update-branch
   reactions:
     reactions/create-for-commit-comment
-    reactions/create-for-issue
     reactions/create-for-release
     reactions/delete-for-commit-comment
-    reactions/delete-for-issue
-    reactions/delete-for-issue-comment
     reactions/delete-for-pull-request-comment
     reactions/delete-for-release
     reactions/list-for-commit-comment
-    reactions/list-for-issue
     reactions/list-for-release
   releases:
     repos/create-release

@@ -13,11 +13,14 @@ use hubdouble_auth::Actor;
 use hubdouble_git::{EntryMode, FileChange, Git, GitBuilder, ReadJobs, Signature};
 use hubdouble_model::{
     Account, AccountKind, ApiError, Config, Issue, IssueComment, IssueState, ManualClock, Pull,
-    PullRef, Repo, Timestamp, Token, TokenKind, Visibility, node_id,
+    PullRef, Reaction, ReactionContent, ReactionSubjectKind, Repo, Timestamp, Token, TokenKind,
+    Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, Deleted, IssueComments, Issues, Repos, Store, StoreBuilder};
+use hubdouble_store::{
+    Accounts, Deleted, IssueComments, Issues, Reactions, Repos, Store, StoreBuilder,
+};
 
 const OWNER: i64 = 1;
 const REPO: i64 = 2;
@@ -574,12 +577,140 @@ fn milestone_issue(c: &mut Criterion) {
     });
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+fn seed_issue_reactions(store: &Store, users: i64) {
+    store
+        .update_quiet(|tx| {
+            let subject = tx.table::<Issues>().by_number(REPO, 1).unwrap().id;
+            for user in 0..users {
+                let id = tx.next_id();
+                tx.table_mut::<Reactions>().insert(Reaction {
+                    id,
+                    node_id: node_id::entity(node_id::REACTION, id),
+                    repo_id: REPO,
+                    subject_kind: ReactionSubjectKind::Issue,
+                    subject_id: subject,
+                    user_id: if user == 0 { OWNER } else { 100_000 + user },
+                    content: ReactionContent::Heart,
+                    created_at: Timestamp::SEED,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+fn repository_events(c: &mut Criterion) {
+    const ISSUES: usize = 100;
+    let mut builder = StoreBuilder::new();
+    let mut git = GitBuilder::new(&mut builder);
+    let mut rest = Registry::new();
+    let mut gql = hubdouble_gql::Registry::new();
+    let mut admin = Admin::new();
+    let mut registrar = Registrar {
+        store: &mut builder,
+        git: &mut git,
+        rest: &mut rest,
+        gql: &mut gql,
+        admin: &mut admin,
+    };
+    hubdouble_api_pulls::register(&mut registrar);
+    hubdouble_api_issues::register(&mut registrar);
+    let git = git.build();
+    let store = builder.build();
+    let clock = ManualClock::new(Timestamp::SEED);
+    let (repo, account) = seed_pull(&store, &git);
+    let actor = personal(account);
+    let headers = HeaderMap::new();
+    let query = Query::default();
+    let urls = Urls::new(&Config::default(), "");
+    let call = |method: Method, path: &str, query: &Query, body: &Bytes| {
+        let route = rest.route(&method, path).unwrap();
+        let handler = route.entry.unwrap().handler;
+        store
+            .update_quiet(|tx| {
+                handler(&mut Ctx::new(Parts {
+                    operation_id: route.operation_id,
+                    path,
+                    params: &route.params,
+                    query,
+                    headers: &headers,
+                    body,
+                    actor: &actor,
+                    repo: Some(&repo),
+                    git: &git,
+                    read_jobs: &ReadJobs::default(),
+                    access: Access::Write(tx.reborrow()),
+                    clock: &clock,
+                    urls: &urls,
+                }))
+            })
+            .unwrap()
+    };
+    let open = Bytes::from(r#"{"title":"t"}"#);
+    let edits = [
+        Bytes::from(r#"{"labels":["a","b"]}"#),
+        Bytes::from(r#"{"labels":[]}"#),
+        Bytes::from(r#"{"state":"closed"}"#),
+    ];
+    for n in 1..=ISSUES {
+        call(Method::POST, "/repos/alice/public/issues", &query, &open);
+        for body in &edits {
+            let path = format!("/repos/alice/public/issues/{n}");
+            call(Method::PATCH, &path, &query, body);
+        }
+    }
+    let none = Bytes::new();
+    let read = |path: &str, query: &Query| {
+        let route = rest.route(&Method::GET, path).unwrap();
+        let handler = route.entry.unwrap().handler;
+        store
+            .view(|tx| {
+                handler(&mut Ctx::new(Parts {
+                    operation_id: route.operation_id,
+                    path,
+                    params: &route.params,
+                    query,
+                    headers: &headers,
+                    body: &none,
+                    actor: &actor,
+                    repo: Some(&repo),
+                    git: &git,
+                    read_jobs: &ReadJobs::default(),
+                    access: Access::Read(tx),
+                    clock: &clock,
+                    urls: &urls,
+                }))
+            })
+            .unwrap()
+    };
+    let list = "/repos/alice/public/issues/events";
+    let all = Query::parse("per_page=100");
+    let first: serde_json::Value = serde_json::from_slice(&read(list, &all).body).unwrap();
+    let one = format!("{list}/{}", first[ISSUES / 2]["id"]);
+    c.bench_function("issues_list_page_of_30_repository_events_of_500", |b| {
+        b.iter(|| black_box(read(list, &query)));
+    });
+    c.bench_function("issues_read_one_event_of_500_repository_events", |b| {
+        b.iter(|| black_box(read(&one, &query)));
+    });
+    seed_issue_reactions(&store, 500);
+    c.bench_function(
+        "issues_list_page_of_30_reactions_of_an_issue_with_500",
+        |b| {
+            b.iter(|| black_box(read("/repos/alice/public/issues/1/reactions", &query)));
+        },
+    );
+}
+
 criterion_group!(
     benches,
     bench,
     pull_label_edit,
     closed_by_one_body,
     repository_deletion_beside_closing_commits,
-    milestone_issue
+    milestone_issue,
+    repository_events
 );
 criterion_main!(benches);

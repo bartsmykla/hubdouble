@@ -229,6 +229,7 @@ pub(crate) fn ref_updated(
             .as_ref()
             .and_then(|p| p.merged_by)
             .unwrap_or(change.sender);
+        record_merge(tx, git, change, &pull, sender)?;
         for issue in closed_by_merge(tx, &pull, sender) {
             close(tx, git, &issue, sender, None)?;
         }
@@ -249,6 +250,7 @@ fn from_commits(
     let web = tx.config().web_url.clone();
     for (sha, commit) in git.newly_reachable_commits(tx, change)? {
         let message = (commit.message.as_str(), web.as_str());
+        let hex = sha.to_string();
         let closed = if default {
             let Some(closed) = close_from(tx, git, (source, sender), sha, message)? else {
                 continue;
@@ -260,6 +262,9 @@ fn from_commits(
         let mut named: Vec<Arc<Issue>> = references(message.0, message.1)
             .filter_map(|(qualifier, number)| named_issue(tx, source, qualifier, number))
             .filter(|i| !closed.contains(&i.id))
+            .filter(|i| {
+                i.pull.as_ref().and_then(|p| p.merge_commit_sha.as_deref()) != Some(hex.as_str())
+            })
             .filter(|i| writable(tx, i.repo_id))
             .filter(|i| i.repo_id == source || can_read(tx, sender, i.repo_id))
             .cloned()
@@ -406,6 +411,39 @@ fn named_issue<'a>(
         lookup_repo(tx, qualifier)?.id
     };
     tx.table::<Issues>().by_number(repo, number)
+}
+
+fn record_merge(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    change: &RefChange,
+    pull: &Issue,
+    sender: i64,
+) -> Result<(), ApiError> {
+    let Some(p) = &pull.pull else {
+        return Ok(());
+    };
+    let on_base = change.repo_id == pull.repo_id
+        && change.name.strip_prefix("refs/heads/") == Some(p.base.ref_name.as_str());
+    let lands = on_base && change.new.map(|n| n.to_string()) == p.merge_commit_sha;
+    if !lands {
+        return Ok(());
+    }
+    let at = p.merged_at.unwrap_or_else(|| git.now());
+    let via_app = tx.table::<Accounts>().get(sender).and_then(|a| a.app_id);
+    let merged = What::Merged(p.merge_commit_sha.clone());
+    events::record(tx, pull, sender, via_app, merged, at)?;
+    if pull.state == IssueState::Closed {
+        events::record(
+            tx,
+            pull,
+            sender,
+            via_app,
+            What::Closed(pull.state_reason),
+            at,
+        )?;
+    }
+    Ok(())
 }
 
 fn close(
