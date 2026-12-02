@@ -186,6 +186,9 @@ async fn a_link_that_is_malformed_held_or_past_four_is_refused_and_adds_nothing(
     let malformed = add(&alice, &["https://twitter.com/alice", "not a link"]).await;
     let other_scheme = add(&alice, &["ftp://example.com/alice"]).await;
     let no_authority = add(&alice, &["https:example.com/alice"]).await;
+    let empty_authority = add(&alice, &["https:///example.com/alice"]).await;
+    let backslash = add(&alice, &["https://\\example.com/alice"]).await;
+    let control = add(&alice, &["https://twit\nter.com/alice"]).await;
     let again = add(&alice, &["https://twitter.com/alice", held]).await;
 
     // Then each answers 422, the description's status for a failed validation, as the
@@ -196,6 +199,9 @@ async fn a_link_that_is_malformed_held_or_past_four_is_refused_and_adds_nothing(
         &malformed,
         &other_scheme,
         &no_authority,
+        &empty_authority,
+        &backslash,
+        &control,
         &again,
     ] {
         assert_eq!(answer.status.as_u16(), 422);
