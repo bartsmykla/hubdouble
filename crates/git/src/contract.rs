@@ -168,7 +168,10 @@ pub struct Tag {
     pub target_kind: ObjectKind,
     pub name: String,
     pub tagger: Option<Signature>,
+    /// The message as git stores it before `gpg_signature`, its last newline included. With
+    /// `gpg_signature` unset it may still end in a signature, as a seeded message can.
     pub message: String,
+    /// The armored signature that git appends to `message`, when it was split off.
     pub gpg_signature: Option<String>,
 }
 
@@ -623,6 +626,22 @@ impl Git {
     #[must_use]
     pub fn refs(&self, tx: &Tx, repo: i64, prefix: &str) -> Vec<Ref> {
         refs::list(tx, repo, prefix)
+    }
+
+    /// Whether the repository has any ref, without listing them.
+    #[must_use]
+    pub fn has_refs(&self, tx: &Tx, repo: i64) -> bool {
+        refs::any(tx, repo)
+    }
+
+    /// The bytes a tag's signature signs: the headers of `tag`, a blank line and `message`, the
+    /// text before the signature; `tag.message` and `tag.gpg_signature` are not read.
+    ///
+    /// # Errors
+    ///
+    /// [`GitError::Invalid`] when the tag cannot be written.
+    pub fn tag_payload(&self, tag: &Tag, message: &str) -> Result<Vec<u8>, GitError> {
+        crate::encode::unsigned_tag_bytes(tag, message)
     }
 
     /// Every ref change goes through here, and runs the subscribers in the same transaction.

@@ -16,6 +16,7 @@ use hubdouble_git::{
 use hubdouble_model::{Grant, Requirement, Scope};
 
 pub use common::{account_by_email, decode_base64, text_reply, wrapped_base64};
+pub use data::signature_start;
 pub use refs::{denied_workflow, workflow_refusal};
 
 pub(crate) const READ_CONTENTS: Requirement = Requirement {
@@ -58,6 +59,7 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("git/create-ref", WRITE_CONTENTS, refs::create_ref);
     rest.handle("git/update-ref", WRITE_CONTENTS, refs::update_ref);
     rest.handle("git/delete-ref", WRITE_CONTENTS, refs::delete_ref);
+    rest.handle("git/create-tag", WRITE_CONTENTS, data::create_tag);
     rest.handle("git/get-tag", READ_CONTENTS, data::get_tag);
     rest.handle("repos/get-content", READ_CONTENTS, contents::get_content);
     rest.handle("repos/list-commits", READ_CONTENTS, repos::list_commits);

@@ -70,22 +70,33 @@ fn commit(c: &Commit) -> gix_object::Commit {
     }
 }
 
-fn tag(t: &Tag) -> gix_object::Tag {
-    gix_object::Tag {
-        target: oid(t.target),
-        target_kind: kind(t.target_kind),
-        name: t.name.as_str().into(),
-        tagger: t.tagger.as_ref().map(actor),
-        message: t.message.as_str().into(),
-        signature: t.gpg_signature.as_deref().map(BString::from),
-    }
-}
-
 fn write(object: &gix_object::Object) -> Result<Vec<u8>, GitError> {
     let mut out = Vec::new();
     object
         .write_to(&mut out)
         .map_err(|e| GitError::Invalid(e.to_string()))?;
+    Ok(out)
+}
+
+pub(crate) fn unsigned_tag_bytes(t: &Tag, message: &str) -> Result<Vec<u8>, GitError> {
+    let mut out = write(&gix_object::Object::Tag(gix_object::Tag {
+        target: oid(t.target),
+        target_kind: kind(t.target_kind),
+        name: t.name.as_str().into(),
+        tagger: t.tagger.as_ref().map(actor),
+        message: BString::default(),
+        signature: None,
+    }))?;
+    out.push(b'\n');
+    out.extend_from_slice(message.as_bytes());
+    Ok(out)
+}
+
+fn tag_bytes(t: &Tag) -> Result<Vec<u8>, GitError> {
+    let mut out = unsigned_tag_bytes(t, &t.message)?;
+    if let Some(signature) = &t.gpg_signature {
+        out.extend_from_slice(signature.as_bytes());
+    }
     Ok(out)
 }
 
@@ -98,7 +109,7 @@ pub(crate) fn hash(data: &ObjectData) -> Result<ObjectId, GitError> {
         ObjectData::Blob(b) => return hash_bytes(Kind::Blob, b),
         ObjectData::Tree(t) => (Kind::Tree, write(&gix_object::Object::Tree(tree(t)))?),
         ObjectData::Commit(c) => (Kind::Commit, commit_bytes(c)?),
-        ObjectData::Tag(t) => (Kind::Tag, write(&gix_object::Object::Tag(tag(t)))?),
+        ObjectData::Tag(t) => (Kind::Tag, tag_bytes(t)?),
     };
     hash_bytes(k, &bytes)
 }

@@ -33,5 +33,25 @@ fn codeowners_rules(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, file_contents, codeowners_rules);
+fn tag_signatures(c: &mut Criterion) {
+    let mut message = (1..=1_000).fold(String::new(), |mut text, n| {
+        let _ = writeln!(text, "- change {n} of the release notes, one line each");
+        text
+    });
+    let unsigned = message.clone();
+    message.push_str(
+        "-----BEGIN PGP SIGNATURE-----\n\niQIzBAABCAAd\n=Mj7Z\n-----END PGP SIGNATURE-----\n",
+    );
+    let mut group = c.benchmark_group("tags");
+    group.throughput(Throughput::Bytes(message.len() as u64));
+    group.bench_function("find the signature of a signed tag message", |b| {
+        b.iter(|| hubdouble_api_gitdata::signature_start(black_box(&message)));
+    });
+    group.bench_function("find no signature in an unsigned tag message", |b| {
+        b.iter(|| hubdouble_api_gitdata::signature_start(black_box(&unsigned)));
+    });
+    group.finish();
+}
+
+criterion_group!(benches, file_contents, codeowners_rules, tag_signatures);
 criterion_main!(benches);
