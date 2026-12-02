@@ -708,6 +708,45 @@ async fn a_linked_qualifier_follows_each_edit_of_the_pull_request_body() {
 }
 
 #[tokio::test]
+async fn a_positive_linked_qualifier_makes_rest_search_drop_the_negated_ones() {
+    // Given an issue of acme/public that pull request 1 closes, and another issue
+    let server = server().await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let issues = public_issues(&alice, ["Bug".to_owned(), "Idea".to_owned()]).await;
+    let [linked, _] = issues[..] else {
+        panic!("two issues: {issues:?}");
+    };
+    created(
+        &alice
+            .call_json(
+                Method::PATCH,
+                "repos/acme/public/pulls/1",
+                &json!({"body": format!("Fixes #{linked}")}),
+            )
+            .await,
+    );
+    let search = |query: &str| format!("q=repo:acme/public+is:issue+{query}");
+    let unlinked = rest_numbers(&alice, &search("-linked:pr")).await;
+    assert!(!unlinked.is_empty() && !unlinked.contains(&linked));
+
+    let mut found = Vec::new();
+    for query in [
+        "linked:pr+-linked:pr",
+        "-linked:pr+linked:pr",
+        "linked:pr+-linked:issue",
+        "-linked:pr",
+    ] {
+        // When alice searches the issues by their links through REST
+        found.push(rest_numbers(&alice, &search(query)).await);
+    }
+
+    // Then a positive linked: decides and the negated ones apply only alone, as live
+    // jquery/jquery searches found the 271 issues of linked:pr for linked:pr -linked:pr in
+    // either order and for linked:pr -linked:issue, and 2123 for -linked:pr
+    assert_eq!(found, [vec![linked], vec![linked], vec![linked], unlinked]);
+}
+
+#[tokio::test]
 async fn a_linked_qualifier_finds_an_issue_that_a_body_names_by_repository_in_any_case_or_url() {
     // Given an issue of acme/public, and its URL with the repository in other cases
     let server = server().await;

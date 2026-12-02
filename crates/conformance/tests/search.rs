@@ -1781,6 +1781,94 @@ async fn a_negated_issue_status_beside_dropped_commit_states_finds_nothing() {
 }
 
 #[tokio::test]
+async fn a_negated_rest_qualifier_drops_the_same_positive_one_where_github_does() {
+    // Given the items of acme/public: pulls by bob and alice with heads under prompts/ to
+    // main and one fix-parser pull to develop, issues by carol and alice, the labels bug,
+    // Bug and docs, no comment, no assignee, no milestone and no language
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    let all = titles("").await;
+    let not_bob = titles("-author:bob").await;
+    let neither = titles("-author:bob+-author:alice").await;
+    let not_alice = titles("-involves:alice").await;
+    let not_bug = titles("-label:bug").await;
+    let not_docs_or_bug = titles("-label:docs,bug").await;
+    let not_prompts = titles("-head:prompts").await;
+    let not_main = titles("-base:main").await;
+    for set in [&not_bob, &neither, &not_alice, &not_bug, &not_docs_or_bug] {
+        assert!(!set.is_empty() && *set != all);
+    }
+    assert!(!not_prompts.is_empty() && !not_main.is_empty());
+    let cases: &[(&str, &[String])] = &[
+        ("author:bob+-author:BOB", &not_bob),
+        ("-author:bob+author:bob", &not_bob),
+        (
+            "author:bob+author:alice+-author:bob+-author:alice",
+            &neither,
+        ),
+        ("involves:alice+-involves:alice", &not_alice),
+        ("assignee:alice+-assignee:ALICE", &all),
+        ("mentions:alice+-mentions:alice", &all),
+        ("commenter:alice+-commenter:alice", &all),
+        ("reviewed-by:alice+-reviewed-by:alice", &all),
+        ("review-involves:alice+-review-involves:alice", &all),
+        ("label:bug+-label:BUG", &not_bug),
+        ("label:%22bug%22+-label:bug", &not_bug),
+        ("label:bug+-label:docs,bug", &not_docs_or_bug),
+        (
+            "label:bug+label:docs+-label:bug+-label:docs",
+            &not_docs_or_bug,
+        ),
+        ("head:prompts+-head:PROMPTS", &not_prompts),
+        ("base:main+-base:MAIN", &not_main),
+        ("language:java+-language:JAVA", &all),
+        ("language:cpp+-language:c%2B%2B", &all),
+        ("comments:%3E5+-comments:%3E5", &all),
+        ("comments:%22%3E5%22+-comments:%3E5", &all),
+        ("interactions:%3E5+-interactions:%3E5", &all),
+        ("created:%3C2000-01-01+-created:%3C2000-01-01", &all),
+        ("closed:%3C2000-01-01+-closed:%3C2000-01-01", &all),
+        ("label:bug,docs+-label:bug,docs", &[]),
+        ("label:bug,docs+-label:bug+-label:docs", &[]),
+        ("language:java+-language:python", &[]),
+        ("comments:%3E5+-comments:%3E%3D6", &[]),
+        ("created:%3C2000-01-01+-created:%3C%3D1999-12-31", &[]),
+        ("review-requested:alice+-review-requested:alice", &[]),
+        (
+            "user-review-requested:alice+-user-review-requested:alice",
+            &[],
+        ),
+        (
+            "team-review-requested-user:alice+-team-review-requested-user:alice",
+            &[],
+        ),
+        ("milestone:v1+-milestone:v1", &[]),
+    ];
+    for (query, expected) in cases {
+        // When a qualifier and its negation are searched through REST
+        let found = titles(query).await;
+
+        // Then the negation drops each positive qualifier of the same name and value and still
+        // drops its items, as live jquery/jquery searches found all 2394 issues or 3270 pulls
+        // for each such pair whose positive value finds none: author:, in any case and order,
+        // also two of them, assignee:, mentions:, commenter:, involves:, reviewed-by:,
+        // review-involves:, label: in any case or quoted, or beside a negated list or each of
+        // two, head: and base: in any case, language: in any case or alias, and comments:,
+        // reactions:, interactions:, created:, updated:, closed: and merged: with the same text;
+        // and it keeps the positive one, as they found none for a label list beside its negated
+        // list or values, language:java -language:python, comments:>100000 -comments:>=100001,
+        // created:<2000-01-01 -created:<=1999-12-31, review-requested:,
+        // user-review-requested:, team-review-requested-user: and milestone:
+        assert_eq!(found, *expected, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn an_issue_status_that_github_does_not_know_or_outside_an_organization_is_refused() {
     // Given acme/public of the organization acme, and erin/notes of the user erin
     let server = server().await;

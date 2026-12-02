@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -1526,12 +1526,51 @@ struct Slots<'q> {
     review: Option<Reviewed>,
     not_reviews: Vec<Review>,
     statuses: Option<Vec<Filter<'static>>>,
+    linked: Vec<Filter<'static>>,
+    not_linked: Vec<Filter<'static>>,
+    held: Vec<(&'q str, &'q str, Filter<'q>)>,
+    cancels: HashSet<String>,
 }
 
 fn push_new(list: &mut Vec<Is>, value: Is) {
     if !list.contains(&value) {
         list.push(value);
     }
+}
+
+fn cancellable(filter: &Filter<'_>) -> bool {
+    matches!(
+        filter,
+        Filter::Person(
+            Person::Author
+                | Person::Assignee
+                | Person::Mentions
+                | Person::Commenter
+                | Person::Involves
+                | Person::ReviewedBy
+                | Person::ReviewInvolves,
+            _,
+        ) | Filter::Label(_)
+            | Filter::Language(_)
+            | Filter::Head(_)
+            | Filter::Base(_)
+            | Filter::Count(..)
+            | Filter::Date(..)
+    )
+}
+
+fn cancel_keys<'a>(
+    key: &'a str,
+    value: &'a str,
+    filter: &'a Filter<'_>,
+) -> impl Iterator<Item = String> + 'a {
+    let values: Vec<String> = match filter {
+        Filter::Person(_, v) | Filter::Head(v) | Filter::Base(v) => vec![v.to_ascii_lowercase()],
+        Filter::Label(values) => values.iter().map(|v| v.to_ascii_lowercase()).collect(),
+        Filter::Language(name) => vec![(*name).to_owned()],
+        _ => vec![value.to_owned()],
+    };
+    values.into_iter().map(move |v| format!("{key}:{v}"))
 }
 
 #[derive(Clone, Copy)]
@@ -1546,7 +1585,7 @@ enum Reason {
     Unknown,
 }
 
-impl Slots<'_> {
+impl<'q> Slots<'q> {
     fn take<'p>(&mut self, parsed: Parsed<'p>, key: &str, negated: bool) -> Option<Parsed<'p>> {
         match parsed {
             Parsed::Filter(Filter::Is(v @ (Is::Public | Is::Private))) => self.visibility = Some(v),
@@ -1581,9 +1620,61 @@ impl Slots<'_> {
                 self.not_merge = Some(v);
             }
             Parsed::Filter(Filter::Is(v @ (Is::Merged | Is::Unmerged))) => self.merge = Some(v),
+            Parsed::Filter(Filter::LinkedPull) => self.linked_of(Filter::LinkedPull, negated),
+            Parsed::Filter(Filter::LinkedIssue) => self.linked_of(Filter::LinkedIssue, negated),
             parsed => return Some(parsed),
         }
         None
+    }
+
+    fn hold(
+        &mut self,
+        parsed: Parsed<'q>,
+        key: &'q str,
+        value: &'q str,
+        negated: bool,
+    ) -> Option<Parsed<'q>> {
+        match parsed {
+            Parsed::Filter(filter)
+                if !negated
+                    && cancellable(&filter)
+                    && !matches!(&filter, Filter::Label(values) if values.len() != 1) =>
+            {
+                self.held.push((key, value, filter));
+                None
+            }
+            Parsed::Filter(filter) if negated && cancellable(&filter) => {
+                self.cancels.extend(cancel_keys(key, value, &filter));
+                Some(Parsed::Filter(filter))
+            }
+            parsed => Some(parsed),
+        }
+    }
+
+    fn linked_of(&mut self, filter: Filter<'static>, negated: bool) {
+        if negated {
+            self.not_linked.push(filter);
+        } else {
+            self.linked.push(filter);
+        }
+    }
+
+    fn apply_held(&mut self, q: &mut Query<'q>) {
+        for (key, value, filter) in std::mem::take(&mut self.held) {
+            if self.cancels.is_empty()
+                || !cancel_keys(key, value, &filter).all(|k| self.cancels.contains(&k))
+            {
+                q.add(false, filter);
+            }
+        }
+        let (linked, negated) = if self.linked.is_empty() {
+            (std::mem::take(&mut self.not_linked), true)
+        } else {
+            (std::mem::take(&mut self.linked), false)
+        };
+        for filter in linked {
+            q.add(negated, filter);
+        }
     }
 
     fn reason_of(&mut self, reason: Reason, negated: bool) {
@@ -1620,8 +1711,9 @@ impl Slots<'_> {
         }
     }
 
-    fn apply(mut self, q: &mut Query<'_>) {
+    fn apply(mut self, q: &mut Query<'q>) {
         self.apply_statuses(q);
+        self.apply_held(q);
         match (self.reason, self.not_reason) {
             (Some(Reason::Known(v)), _) => q.add(false, Filter::Reason(v)),
             (Some(Reason::Unknown), _) => q.groups.push(Node::Any(Vec::new())),
@@ -2026,7 +2118,8 @@ impl<'q> Parser<'q> {
         };
         if let Some(node) = self
             .slots
-            .take(parsed, key, negated)
+            .hold(parsed, key, value, negated)
+            .and_then(|parsed| self.slots.take(parsed, key, negated))
             .and_then(|parsed| self.qualifier_node(parsed, negated))
         {
             self.flatten(node);
@@ -2145,7 +2238,13 @@ impl<'q> Query<'q> {
     /// The first `reason:` decides, also when its value is unknown, which finds nothing, else
     /// the first negated `reason:` with a known value. The last `review:` with a known value
     /// decides, else a `review:` with an unknown value, which finds nothing, else each negated
-    /// one with a known value applies.
+    /// one with a known value applies. A negated `linked:` applies only when no `linked:`
+    /// applies. A negated `author:`, `assignee:`, `mentions:`, `commenter:`, `involves:`,
+    /// `reviewed-by:`, `review-involves:`, `head:` or `base:` first drops each positive one of
+    /// the same name and value in any case, a negated `label:` each positive `label:` of one
+    /// value that it lists in any case, a negated `language:` each positive one of the same
+    /// language, and a negated count or date qualifier each positive one of the same name and
+    /// text.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         let (mut left, mut spans) = (Vec::new(), Vec::new());
