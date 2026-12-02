@@ -590,32 +590,76 @@ pub fn signature_start(message: &str) -> Option<usize> {
         .rfind(|&i| SIGNATURE_STARTS.iter().any(|s| message[i..].starts_with(s)))
 }
 
-#[derive(Deserialize)]
-struct NewTag {
-    #[serde(default)]
-    tag: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    object: Option<String>,
-    #[serde(default, rename = "type")]
-    kind: Option<String>,
-    #[serde(default)]
-    tagger: Option<NewPerson>,
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Object<T>, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Fields(std::marker::PhantomData))
+    }
 }
 
-fn supplied(value: Option<String>, name: &str) -> Result<String, ApiError> {
-    value.ok_or_else(|| {
-        ApiError::unprocessable(format!("Invalid request.\n\n\"{name}\" wasn't supplied."))
-    })
+#[derive(Deserialize)]
+#[expect(
+    clippy::option_option,
+    reason = "an absent field, a null and a value are three requests"
+)]
+struct NewTag {
+    #[serde(default, deserialize_with = "present")]
+    tag: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    message: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    object: Option<Option<String>>,
+    #[serde(default, rename = "type", deserialize_with = "present")]
+    kind: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    tagger: Option<Option<Object<NewPerson>>>,
+}
+
+#[expect(
+    clippy::option_option,
+    reason = "an absent field, a null and a value are three requests"
+)]
+fn supplied(value: Option<Option<String>>, name: &str) -> Result<String, ApiError> {
+    match value {
+        Some(Some(value)) => Ok(value),
+        Some(None) => Err(ApiError::unprocessable(format!(
+            "Invalid request.\n\nFor 'properties/{name}', nil is not a string."
+        ))),
+        None => Err(ApiError::unprocessable(format!(
+            "Invalid request.\n\n\"{name}\" wasn't supplied."
+        ))),
+    }
 }
 
 pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let body: NewTag = ctx.body()?;
+    let Object(body) = ctx.body::<Object<NewTag>>()?;
     let name = supplied(body.tag, "tag")?;
     let message = supplied(body.message, "message")?;
     let object = supplied(body.object, "object")?;
     let kind = supplied(body.kind, "type")?;
+    let given = match body.tagger {
+        Some(None) => {
+            return Err(ApiError::unprocessable(
+                "Invalid request.\n\nFor 'properties/tagger', nil is not an object.",
+            ));
+        }
+        Some(Some(Object(p))) => Some(p),
+        None => None,
+    };
     let repo = ctx.repo()?.id;
     if !ctx.git().has_refs(ctx.tx(), repo) {
         return Err(ApiError::conflict("Git Repository is empty."));
@@ -635,7 +679,7 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let missing = || unprocessable("Tag", "object", "Object does not exist");
     let target = parse_oid(&object).ok_or_else(missing)?;
     let now = ctx.now();
-    let tagger = match &body.tagger {
+    let tagger = match &given {
         Some(p) => p.signature(now, "Tag", "tagger")?,
         None => caller(sender(ctx.actor())?, now),
     };
