@@ -8,8 +8,6 @@ use crate::{WRITE, view};
 
 const DOCS: &str = "https://docs.github.com/rest/pulls/copilot-code-review#request-a-copilot-code-review-for-a-pull-request";
 
-const EFFORTS: [&str; 4] = ["lite", "balanced", "max", "adaptive"];
-
 pub fn register(registry: &mut Registry) {
     registry.handle("pulls/request-copilot-code-review", WRITE, request);
 }
@@ -40,7 +38,7 @@ fn effort(body: Option<Value>) -> Result<Option<String>, ApiError> {
 fn request(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     view::pull(ctx)?;
     let effort = effort(ctx.body()?)?;
-    let denied = if effort.is_some_and(|e| !EFFORTS.contains(&e.as_str())) {
+    let denied = if effort.is_some() {
         Denied {
             message: "The requested review effort is not available. Available effort levels: none.",
             documentation_url: DOCS,

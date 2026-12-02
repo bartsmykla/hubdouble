@@ -376,11 +376,11 @@ async fn a_copilot_review_request_answers_repository_ineligible_and_changes_noth
     let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
     let path = format!("{PULL}/copilot-code-review");
 
-    // When bob asks for a Copilot review without a body, with a null body, with a documented effort, with an unknown
-    // effort, with malformed bodies, and on an absent pull request
+    // When bob asks for a Copilot review without a body, with a null body, with the description's example effort, with
+    // an unknown effort, with malformed bodies, and on an absent pull request
     let plain = bob.call(Method::POST, &path).await;
     let null = bob.call_json(Method::POST, &path, &Value::Null).await;
-    let effort = bob
+    let example = bob
         .call_json(Method::POST, &path, &json!({"review_effort": "balanced"}))
         .await;
     let unknown = bob
@@ -399,16 +399,16 @@ async fn a_copilot_review_request_answers_repository_ineligible_and_changes_noth
         )
         .await;
 
-    // Then a well-formed request answers 422 REPOSITORY_INELIGIBLE, an unknown effort INVALID_REVIEW_EFFORT, a
-    // malformed body 422 without a reason, and nothing changes
-    for answer in [&plain, &null, &effort] {
+    // Then a request without an effort answers 422 REPOSITORY_INELIGIBLE, any effort INVALID_REVIEW_EFFORT, as no
+    // effort level is available without Copilot, a malformed body 422 without a reason, and nothing changes
+    for answer in [&plain, &null] {
         let body = check(answer, 422, "pulls/request-copilot-code-review");
         assert_eq!(body["failure_reason"], "REPOSITORY_INELIGIBLE");
     }
-    assert_eq!(
-        check(&unknown, 422, "pulls/request-copilot-code-review")["failure_reason"],
-        "INVALID_REVIEW_EFFORT"
-    );
+    for answer in [&example, &unknown] {
+        let body = check(answer, 422, "pulls/request-copilot-code-review");
+        assert_eq!(body["failure_reason"], "INVALID_REVIEW_EFFORT");
+    }
     for answer in [&number, &array] {
         let body = check(answer, 422, "pulls/request-copilot-code-review");
         assert!(body.get("failure_reason").is_none(), "{body}");
