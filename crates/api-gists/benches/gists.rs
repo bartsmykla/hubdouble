@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 
 const GISTS: usize = 1_000;
 const FILES: usize = 10;
+const REVISIONS: usize = 1_000;
 
 fn octocat() -> Account {
     Account {
@@ -175,6 +176,17 @@ fn bench(c: &mut Criterion) {
     c.bench_function("GET /gists/public of 1000 gists, per_page=100", |b| {
         b.iter(|| world.call(&Method::GET, "/gists/public", "per_page=100", &empty));
     });
+    for n in 0..REVISIONS {
+        let change = json!({"files": {"file-0.md": {"content": format!("revision {n}\n")}}});
+        world.call(&Method::PATCH, &one, "", &Bytes::from(change.to_string()));
+    }
+    let commits = format!("{one}/commits");
+    for per_page in ["per_page=1", "per_page=100"] {
+        let name = format!("GET /gists/{{gist_id}}/commits of 1001 revisions, {per_page}");
+        c.bench_function(&name, |b| {
+            b.iter(|| world.call(&Method::GET, &commits, per_page, &empty));
+        });
+    }
     let body = create_body(GISTS);
     c.bench_function("POST /gists of 10 files", |b| {
         b.iter(|| world.call(&Method::POST, "/gists", "", &body));

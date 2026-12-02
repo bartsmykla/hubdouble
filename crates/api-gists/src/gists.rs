@@ -226,7 +226,8 @@ pub(crate) fn edit(old: &Files, changes: &Map<String, Value>) -> Result<Files, A
             _ => text(change, "content")?,
         };
         let filename = text(change, "filename")?;
-        if (content.is_none() && filename.is_none()) || content.is_some_and(blank) {
+        let names_a_file = change.contains_key("filename");
+        if (content.is_none() && !names_a_file) || content.is_some_and(blank) {
             continue;
         }
         let file = match (content, old.get(name)) {
@@ -352,22 +353,18 @@ fn listing<'t>(
                 .min(shown.len());
             let end = start.saturating_add(page.per_page).min(shown.len());
             let rendered: Vec<_> = shown[start..end].iter().map(render).collect();
-            full_page_links(ctx, Reply::json(&rendered)?, page, rendered.len())
+            let more = rendered.len() == page.per_page && end < PUBLIC.results;
+            full_page_links(ctx, Reply::json(&rendered)?, page, more)
         }
     }
 }
 
-fn full_page_links(
-    ctx: &Ctx<'_>,
-    reply: Reply,
-    page: Page,
-    shown: usize,
-) -> Result<Reply, ApiError> {
+fn full_page_links(ctx: &Ctx<'_>, reply: Reply, page: Page, more: bool) -> Result<Reply, ApiError> {
     let mut rels = Vec::with_capacity(3);
     if page.page > 1 {
         rels.push((page.page - 1, "prev"));
     }
-    if shown == page.per_page {
+    if more {
         rels.push((page.page + 1, "next"));
     }
     if page.page > 1 {
@@ -441,23 +438,23 @@ pub(crate) fn list_starred(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let gist = find(ctx)?;
-    let revisions: Vec<&Arc<Revision>> = tx.table::<Revisions>().children(gist.id).rev().collect();
     let view = View {
         tx,
         urls: ctx.urls(),
         base64: false,
     };
     let page = ctx.page_params()?;
-    let start = (page.page - 1)
-        .saturating_mul(page.per_page)
-        .min(revisions.len());
-    let end = start.saturating_add(page.per_page).min(revisions.len());
-    let rendered: Vec<_> = revisions[start..end]
-        .iter()
+    let rendered: Vec<_> = tx
+        .table::<Revisions>()
+        .children(gist.id)
+        .rev()
+        .skip((page.page - 1).saturating_mul(page.per_page))
+        .take(page.per_page)
         .map(|r| view.commit(gist, r))
         .collect();
+    let more = rendered.len() == page.per_page;
     let reply = Reply::json(&rendered)?.modified(gist.updated_at);
-    full_page_links(ctx, reply, page, rendered.len())
+    full_page_links(ctx, reply, page, more)
 }
 
 pub(crate) fn get_revision(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

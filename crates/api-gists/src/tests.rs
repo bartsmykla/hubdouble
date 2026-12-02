@@ -220,6 +220,21 @@ fn a_file_field_of_another_type_is_refused_and_deletes_nothing() {
 }
 
 #[test]
+fn a_null_filename_keeps_the_file_and_its_name() -> Result<(), ApiError> {
+    // Given a gist with a and b
+    let before = files(&[("a.txt", "a"), ("b.txt", "b")]);
+
+    // When an update names a with a null filename and no content
+    let change = json!({"a.txt": {"filename": null}});
+    let after = edit(&before, change.as_object().ok_or_else(ApiError::not_found)?)?;
+
+    // Then a stays as it was, since the object holds filename, and only an object without
+    // content and filename deletes the file
+    assert_eq!(after, before);
+    Ok(())
+}
+
+#[test]
 fn a_file_without_a_name_takes_a_free_gistfile_name() {
     // Given a create with an unnamed file beside a file named gistfile1.txt
     let files = files(&[("", "unnamed"), ("gistfile1.txt", "named")]);
