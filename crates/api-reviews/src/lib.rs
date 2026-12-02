@@ -12,6 +12,8 @@ mod seed;
 mod stale;
 mod view;
 
+pub use anchors::{Outdated, OutdatedAt};
+
 const READ: Requirement = Requirement {
     any_of: &[Grant::read("pull_requests")],
     all_of: &[],
@@ -36,6 +38,7 @@ pub fn register(r: &mut Registrar<'_>) {
         .on_delete(stale::forget);
     r.store
         .register_table::<anchors::Starts>()
+        .register_table::<anchors::OutdatedAt>()
         .on_delete(anchors::forget);
     r.git.on_ref_update(anchors::ref_changed);
     r.git.on_ref_update(stale::ref_changed);

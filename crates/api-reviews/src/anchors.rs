@@ -127,6 +127,22 @@ impl Entity for Start {
     }
 }
 
+/// The commit that the comments of each outdated thread had when a push outdated it, keyed by
+/// thread ID; the rows of a repository go with it.
+pub type OutdatedAt = Rows<Outdated>;
+
+#[derive(Clone)]
+pub struct Outdated {
+    thread_id: i64,
+    pub commit: String,
+}
+
+impl Entity for Outdated {
+    fn id(&self) -> i64 {
+        self.thread_id
+    }
+}
+
 #[expect(
     clippy::unnecessary_wraps,
     reason = "a deletion subscriber returns a Result"
@@ -140,7 +156,8 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
         .in_repo(repo.id)
         .map(|t| t.id)
         .collect();
-    tx.table_mut::<Starts>().remove_all(threads);
+    tx.table_mut::<Starts>().remove_all(threads.iter().copied());
+    tx.table_mut::<OutdatedAt>().remove_all(threads);
     Ok(())
 }
 
@@ -658,6 +675,14 @@ fn save(
         tx.table_mut::<ReviewThreads>()
             .replace(updated.clone())
             .map_err(|e| ApiError::internal(e.to_string()))?;
+    }
+    if !updated.is_outdated {
+        tx.table_mut::<OutdatedAt>().remove(thread.id);
+    } else if let Some(first) = comments.first().filter(|_| !thread.is_outdated) {
+        tx.table_mut::<OutdatedAt>().replace(Outdated {
+            thread_id: thread.id,
+            commit: first.commit_id.clone(),
+        })?;
     }
     for comment in comments {
         let mut comment = ReviewComment::clone(comment);

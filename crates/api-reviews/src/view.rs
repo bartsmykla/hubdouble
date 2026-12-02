@@ -111,8 +111,8 @@ impl<'a> View<'a> {
 
 /// A review comment as `pulls/list-comments-for-review` writes it: GitHub leaves out the line,
 /// side and subject fields that the other review comment answers carry, gives an outdated line
-/// comment `position` 1 and its original commit, and marks every comment as not made by Copilot
-/// code review, which hubdouble does not have.
+/// comment `position` 1 and the commit it had when it became outdated, and marks every comment
+/// as not made by Copilot code review, which hubdouble does not have.
 #[derive(Serialize)]
 pub struct ReviewCommentOfReview {
     pub url: String,
@@ -143,8 +143,10 @@ pub struct ReviewCommentOfReview {
     pub copilot_code_review_severity: Option<&'static str>,
 }
 
-impl From<hubdouble_render::ReviewComment> for ReviewCommentOfReview {
-    fn from(c: hubdouble_render::ReviewComment) -> Self {
+impl ReviewCommentOfReview {
+    /// `outdated_at` is the commit the comment had when a push outdated it; an outdated line
+    /// comment without one gives its original commit.
+    pub fn new(c: hubdouble_render::ReviewComment, outdated_at: Option<&str>) -> Self {
         let outdated = c.subject_type == SubjectType::Line.as_str() && c.line.is_none();
         Self {
             url: c.url,
@@ -156,7 +158,7 @@ impl From<hubdouble_render::ReviewComment> for ReviewCommentOfReview {
             position: if outdated { Some(1) } else { c.position },
             original_position: c.original_position,
             commit_id: if outdated {
-                c.original_commit_id.clone()
+                outdated_at.map_or_else(|| c.original_commit_id.clone(), str::to_owned)
             } else {
                 c.commit_id
             },

@@ -3,8 +3,9 @@
 mod support;
 
 use http::{Method, StatusCode};
+use hubdouble_api_reviews::OutdatedAt;
 use hubdouble_model::{ApiError, Issue, Team, node_id};
-use hubdouble_store::{Issues, Teams};
+use hubdouble_store::{Deleted, Issues, Repos, Teams};
 use hubdouble_testkit::{GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 use support::{
@@ -332,6 +333,74 @@ async fn a_base_push_that_shortens_the_diff_moves_the_position_of_a_comment() {
     let listed = check(&answer, 200, "pulls/list-comments-for-review");
     assert_eq!(listed[0]["position"], 4, "{listed}");
     assert_eq!(listed[0]["original_position"], 11, "{listed}");
+}
+
+#[tokio::test]
+async fn a_comment_that_one_push_moves_and_a_later_push_outdates_keeps_the_commit_it_moved_to() {
+    // Given comments on the first and last line of src/feature.txt, and a push that inserts a line above both
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let created = head_sha(&server);
+    let review = review_with_two_comments(&alice, &created).await;
+    update_feature(&server, "insert\nfirst\nmiddle\nlast\n");
+    let moved = head_sha(&server);
+
+    // When a second push changes the first line, and the review's comments are listed
+    update_feature(&server, "insert\nchanged\nmiddle\nlast\n");
+    let head = head_sha(&server);
+    let answer = alice
+        .get(&format!("{PULL}/reviews/{review}/comments"))
+        .await;
+
+    // Then the outdated comment keeps the commit the first push moved it to, and the other is on the head, as
+    // live rust-lang/rust comment 4680735045 of review 6040071568 keeps a commit between its original and the
+    // head (gh api GET, 2026-12-02)
+    let listed = check(&answer, 200, "pulls/list-comments-for-review");
+    let commits: Vec<(&Value, &Value, &Value)> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (&c["position"], &c["commit_id"], &c["original_commit_id"]))
+        .collect();
+    assert_eq!(
+        commits,
+        [
+            (&json!(1), &json!(moved), &json!(created)),
+            (&json!(4), &json!(head), &json!(created))
+        ],
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn deleting_the_repository_drops_the_commits_of_its_outdated_threads() {
+    // Given a review comment that a push outdated
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    review_with_two_comments(&alice, &head_sha(&server)).await;
+    update_feature(&server, "other\nmiddle\nend\n");
+    let store = &server.server.services().store;
+    let rows = |store: &hubdouble_store::Store| {
+        store
+            .view(|tx| Ok(tx.table::<OutdatedAt>().iter().count()))
+            .unwrap_or_else(|e| panic!("read the outdated threads: {e}"))
+    };
+    assert_eq!(rows(store), 2);
+
+    // When the repository is deleted
+    store
+        .update(|tx| {
+            let repo = tx
+                .table::<Repos>()
+                .get(fixture::PUBLIC_REPO_ID)
+                .cloned()
+                .ok_or_else(ApiError::not_found)?;
+            tx.delete(&Deleted::Repo(repo))
+        })
+        .unwrap_or_else(|e| panic!("delete acme/public: {e}"));
+
+    // Then no row is left
+    assert_eq!(rows(store), 0);
 }
 
 #[tokio::test]

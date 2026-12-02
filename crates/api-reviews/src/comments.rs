@@ -185,6 +185,8 @@ pub fn remove(tx: &mut TxMut<'_>, comment: &ReviewComment) {
     if !has_comments {
         tx.table_mut::<ReviewThreads>().remove(comment.thread_id);
         tx.table_mut::<anchors::Starts>().remove(comment.thread_id);
+        tx.table_mut::<anchors::OutdatedAt>()
+            .remove(comment.thread_id);
     }
 }
 
