@@ -3,11 +3,23 @@
     reason = "tests fail immediately when an answer and its contract differ"
 )]
 
-use http::StatusCode;
-use hubdouble_testkit::{GoGithub, TestServer, fixture};
+use std::collections::BTreeMap;
+
+use http::{Method, StatusCode};
+use hubdouble_model::{Access, Timestamp, Token, TokenKind};
+use hubdouble_store::Tokens;
+use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 
 const VARIABLES: &str = "repos/acme/public/actions/variables";
+const NONE: [&str; 0] = [];
+const STAGE: &str = "repos/acme/public/environments/stage%2Fone/variables";
+const ORG_VARIABLES: &str = "orgs/acme/actions/variables";
+const APP_ID: i64 = 4010;
+const INSTALLATION_ID: i64 = 5010;
+const OUTSIDE_REPO_ID: i64 = 3010;
+const WRITER: &str = "ghs_variables_writer";
+const METADATA: &str = "ghs_variables_metadata_only";
 
 async fn start(extra: Vec<Value>) -> TestServer {
     let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
@@ -17,8 +29,84 @@ async fn start(extra: Vec<Value>) -> TestServer {
     builder.start().await
 }
 
+async fn server() -> TestServer {
+    let permissions = json!({"actions_variables": "write", "environments": "write",
+        "organization_actions_variables": "write", "metadata": "read"});
+    let server = start(vec![
+        json!({"kind": "app", "id": APP_ID, "slug": "variables", "owner": fixture::ORG,
+               "public_key": fixture::APP_PUBLIC_KEY, "permissions": permissions, "events": []}),
+        json!({"kind": "installation", "id": INSTALLATION_ID, "app": "variables",
+               "account": fixture::ORG, "repository_selection": "all", "permissions": permissions}),
+        json!({"kind": "environment", "repository": "acme/public", "name": "stage/one"}),
+        json!({"kind": "environment", "repository": "acme/private", "name": "stage/one"}),
+        json!({"kind": "repository", "id": OUTSIDE_REPO_ID, "owner": fixture::BOB, "name": "own"}),
+    ])
+    .await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            for (token, permissions) in [
+                (WRITER, BTreeMap::new()),
+                (
+                    METADATA,
+                    BTreeMap::from([("metadata".to_owned(), Access::Read)]),
+                ),
+            ] {
+                let id = tx.next_id();
+                tx.table_mut::<Tokens>().insert(Token {
+                    id,
+                    token: token.to_owned(),
+                    kind: TokenKind::Installation,
+                    app_id: Some(APP_ID),
+                    installation_id: Some(INSTALLATION_ID),
+                    user_id: None,
+                    repo_ids: None,
+                    permissions,
+                    scopes: Vec::new(),
+                    expires_at: None,
+                    revoked: false,
+                    owner_seeded: true,
+                    created_at: Timestamp::SEED,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    server
+}
+
 fn alice(server: &TestServer) -> GoGithub {
     GoGithub::new(server).with_token(fixture::ALICE_TOKEN)
+}
+
+fn writer(server: &TestServer) -> GoGithub {
+    GoGithub::new(server).with_token(WRITER)
+}
+
+async fn send(client: &GoGithub, method: Method, path: &str, body: &Value) -> Answer {
+    client.call_json(method, path, body).await
+}
+
+async fn created(client: &GoGithub, path: &str, body: &Value) {
+    let answer = send(client, Method::POST, path, body).await;
+    assert_eq!(answer.status, StatusCode::CREATED, "{path} {body}");
+    assert_eq!(answer.json(), json!({}));
+}
+
+async fn no_content(client: &GoGithub, method: Method, path: &str, body: &Value) {
+    let answer = send(client, method.clone(), path, body).await;
+    assert_eq!(
+        answer.status,
+        StatusCode::NO_CONTENT,
+        "{method} {path} {body}"
+    );
+    assert!(answer.body.is_empty());
+}
+
+async fn status(client: &GoGithub, method: Method, path: &str, body: &Value) -> StatusCode {
+    send(client, method, path, body).await.status
 }
 
 fn names(list: &Value) -> Vec<&str> {
@@ -70,4 +158,639 @@ async fn variable_lists_page_by_ten_and_at_most_thirty() {
             "{path}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_repository_variable_is_created_renamed_and_deleted_by_name_without_case() {
+    // Given an installation with actions_variables write on acme/public
+    let server = server().await;
+    let client = writer(&server);
+
+    // When a variable is created in lower case, and created again in upper case
+    created(&client, VARIABLES, &json!({"name": "mode", "value": "one"})).await;
+    let again = send(
+        &client,
+        Method::POST,
+        VARIABLES,
+        &json!({"name": "MODE", "value": "two"}),
+    )
+    .await;
+
+    // Then the second answers 409, which gh's `variable set` reads as "exists, so update"
+    assert_eq!(again.status, StatusCode::CONFLICT);
+    let read = client.get(&format!("{VARIABLES}/Mode")).await;
+    assert_eq!(read.status, StatusCode::OK);
+    let read = read.json();
+    assert_eq!(read["name"], "MODE");
+    assert_eq!(read["value"], "one");
+
+    // When it is renamed and changed a minute later
+    server.clock.advance(60);
+    no_content(
+        &client,
+        Method::PATCH,
+        &format!("{VARIABLES}/mode"),
+        &json!({"name": "level", "value": "two"}),
+    )
+    .await;
+
+    // Then only the new name answers, with the old creation time
+    assert_eq!(
+        client.get(&format!("{VARIABLES}/MODE")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let renamed = client.get(&format!("{VARIABLES}/LEVEL")).await.json();
+    assert_eq!(renamed["value"], "two");
+    assert_eq!(renamed["created_at"], read["created_at"]);
+    assert_ne!(renamed["updated_at"], read["updated_at"]);
+    let listed = client.get(VARIABLES).await.json();
+    assert_eq!(listed["total_count"], 1);
+    assert_eq!(listed["variables"][0], renamed);
+
+    // When it is renamed to a name another variable has
+    created(&client, VARIABLES, &json!({"name": "other", "value": "x"})).await;
+    let taken = send(
+        &client,
+        Method::PATCH,
+        &format!("{VARIABLES}/level"),
+        &json!({"name": "Other"}),
+    )
+    .await;
+
+    // Then that is refused and nothing changes
+    assert_eq!(taken.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(client.get(VARIABLES).await.json()["total_count"], 2);
+
+    // When it is deleted, twice
+    no_content(
+        &client,
+        Method::DELETE,
+        &format!("{VARIABLES}/level"),
+        &json!(null),
+    )
+    .await;
+
+    // Then the second delete finds nothing
+    assert_eq!(
+        client
+            .call(Method::DELETE, &format!("{VARIABLES}/level"))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(client.get(VARIABLES).await.json()["total_count"], 1);
+}
+
+#[tokio::test]
+async fn names_and_values_follow_githubs_rules_for_variables() {
+    // Given a repository, an environment and an organization
+    let server = server().await;
+    let client = writer(&server);
+    let org = json!({"visibility": "all"});
+
+    for path in [VARIABLES, STAGE, ORG_VARIABLES] {
+        // When names that the docs forbid are sent: other characters, a GITHUB_ prefix in any
+        // case, a leading digit, and no name
+        for name in ["A-B", "A B", "GITHUB_TOKEN", "github_x", "1ST", ""] {
+            let mut body = json!({"name": name, "value": "x"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(org.as_object().unwrap().clone());
+            // Then each is refused
+            assert_eq!(
+                status(&client, Method::POST, path, &body).await,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path} {name}"
+            );
+        }
+
+        // When a value above the documented 48 KB is sent, or none
+        let big = "x".repeat(48 * 1024 + 1);
+        for body in [
+            json!({"name": "BIG", "value": big}),
+            json!({"name": "NONE"}),
+        ] {
+            let mut body = body;
+            body.as_object_mut()
+                .unwrap()
+                .extend(org.as_object().unwrap().clone());
+            // Then it is refused
+            assert_eq!(
+                status(&client, Method::POST, path, &body).await,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path}"
+            );
+        }
+
+        // When the names the rules allow are sent: underscores and digits after the first byte
+        for name in ["_LEAD", "a1_b2", "GITHUBX"] {
+            let mut body = json!({"name": name, "value": "x"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(org.as_object().unwrap().clone());
+            // Then each is created and listed in upper case
+            created(&client, path, &body).await;
+        }
+        let listed = client.get(path).await.json();
+        let names: Vec<&str> = listed["variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["A1_B2", "GITHUBX", "_LEAD"], "{path}");
+    }
+}
+
+#[tokio::test]
+async fn an_environment_holds_its_own_variables_found_by_an_encoded_name_without_case() {
+    // Given acme/public with the environment stage/one and a repository variable MODE
+    let server = server().await;
+    let client = writer(&server);
+    created(
+        &client,
+        VARIABLES,
+        &json!({"name": "MODE", "value": "repo"}),
+    )
+    .await;
+
+    // When the environment gets its own MODE, through the name in another case
+    created(
+        &client,
+        "repos/acme/public/environments/STAGE%2FONE/variables",
+        &json!({"name": "mode", "value": "env"}),
+    )
+    .await;
+
+    // Then each scope answers its own value
+    let env = client.get(&format!("{STAGE}/MODE")).await;
+    assert_eq!(env.status, StatusCode::OK);
+    assert_eq!(env.json()["value"], "env");
+    assert_eq!(
+        client.get(&format!("{VARIABLES}/MODE")).await.json()["value"],
+        "repo"
+    );
+    let listed = client.get(STAGE).await.json();
+    assert_eq!(listed["total_count"], 1);
+    assert_eq!(client.get(VARIABLES).await.json()["total_count"], 1);
+    let other = client
+        .get("repos/acme/private/environments/stage%2Fone/variables")
+        .await
+        .json();
+    assert_eq!(other["total_count"], 0);
+
+    // When it is updated and deleted
+    no_content(
+        &client,
+        Method::PATCH,
+        &format!("{STAGE}/mode"),
+        &json!({"value": "changed"}),
+    )
+    .await;
+    assert_eq!(
+        client.get(&format!("{STAGE}/MODE")).await.json()["value"],
+        "changed"
+    );
+    no_content(
+        &client,
+        Method::DELETE,
+        &format!("{STAGE}/MODE"),
+        &json!(null),
+    )
+    .await;
+
+    // Then it is gone, and the repository variable stays
+    assert_eq!(
+        client.get(&format!("{STAGE}/MODE")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(client.get(VARIABLES).await.json()["total_count"], 1);
+
+    // When an environment that does not exist is named, as the environment routes answer it
+    let missing = "repos/acme/public/environments/missing/variables";
+    for (method, path) in [
+        (Method::GET, missing.to_owned()),
+        (Method::POST, missing.to_owned()),
+        (Method::GET, format!("{missing}/MODE")),
+        (Method::PATCH, format!("{missing}/MODE")),
+        (Method::DELETE, format!("{missing}/MODE")),
+    ] {
+        // Then each answers 404
+        let body = json!({"name": "MODE", "value": "x"});
+        assert_eq!(
+            status(&client, method.clone(), &path, &body).await,
+            StatusCode::NOT_FOUND,
+            "{method} {path}"
+        );
+    }
+    assert_eq!(
+        alice(&server)
+            .get("repos/acme/public/environments/missing")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+async fn org_names(client: &GoGithub, repo: &str) -> Vec<String> {
+    let listed = client
+        .get(&format!("repos/acme/{repo}/actions/organization-variables"))
+        .await;
+    assert_eq!(listed.status, StatusCode::OK);
+    listed.json()["variables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn selected(client: &GoGithub, name: &str) -> Vec<i64> {
+    let answer = client
+        .get(&format!("{ORG_VARIABLES}/{name}/repositories"))
+        .await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let body = answer.json();
+    let ids: Vec<i64> = body["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(body["total_count"], ids.len());
+    ids
+}
+
+#[tokio::test]
+async fn an_organization_variable_reaches_the_repositories_it_selects() {
+    // Given an installation with organization_actions_variables write on acme
+    let server = server().await;
+    let client = writer(&server);
+    let (public, private) = (fixture::PUBLIC_REPO_ID, fixture::PRIVATE_REPO_ID);
+
+    // When a variable is created for the selected acme/public
+    created(
+        &client,
+        ORG_VARIABLES,
+        &json!({"name": "shared", "value": "1", "visibility": "selected",
+                "selected_repository_ids": [public]}),
+    )
+    .await;
+
+    // Then the organization answers it with its visibility and repository link, and only
+    // acme/public lists it
+    let read = client.get(&format!("{ORG_VARIABLES}/shared")).await;
+    assert_eq!(read.status, StatusCode::OK);
+    let read = read.json();
+    assert_eq!(read["name"], "SHARED");
+    assert_eq!(read["value"], "1");
+    assert_eq!(read["visibility"], "selected");
+    assert_eq!(
+        read["selected_repositories_url"],
+        format!(
+            "{}/orgs/acme/actions/variables/SHARED/repositories",
+            server.base
+        )
+    );
+    let listed = client.get(ORG_VARIABLES).await.json();
+    assert_eq!(listed["total_count"], 1);
+    assert_eq!(listed["variables"][0], read);
+    assert_eq!(org_names(&client, "public").await, ["SHARED"]);
+    assert_eq!(org_names(&client, "private").await, NONE);
+    assert_eq!(selected(&client, "SHARED").await, [public]);
+
+    // When the selection is replaced, then grown and shrunk one repository at a time
+    no_content(
+        &client,
+        Method::PUT,
+        &format!("{ORG_VARIABLES}/shared/repositories"),
+        &json!({"selected_repository_ids": [private]}),
+    )
+    .await;
+    assert_eq!(selected(&client, "shared").await, [private]);
+    assert_eq!(org_names(&client, "public").await, NONE);
+    assert_eq!(org_names(&client, "private").await, ["SHARED"]);
+    no_content(
+        &client,
+        Method::PUT,
+        &format!("{ORG_VARIABLES}/shared/repositories/{public}"),
+        &json!(null),
+    )
+    .await;
+    assert_eq!(selected(&client, "shared").await, [public, private]);
+    no_content(
+        &client,
+        Method::DELETE,
+        &format!("{ORG_VARIABLES}/shared/repositories/{private}"),
+        &json!(null),
+    )
+    .await;
+
+    // Then the repositories follow each change
+    assert_eq!(selected(&client, "shared").await, [public]);
+    assert_eq!(org_names(&client, "public").await, ["SHARED"]);
+    assert_eq!(org_names(&client, "private").await, NONE);
+
+    // When a repository outside acme is selected
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            format!("{ORG_VARIABLES}/shared/repositories"),
+            json!({"selected_repository_ids": [OUTSIDE_REPO_ID]}),
+        ),
+        (
+            Method::POST,
+            ORG_VARIABLES.to_owned(),
+            json!({"name": "OUT", "value": "1", "visibility": "selected",
+                   "selected_repository_ids": [OUTSIDE_REPO_ID]}),
+        ),
+    ] {
+        // Then it is refused
+        assert_eq!(
+            status(&client, method, &path, &body).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        status(
+            &client,
+            Method::PUT,
+            &format!("{ORG_VARIABLES}/shared/repositories/{OUTSIDE_REPO_ID}"),
+            &json!(null)
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(selected(&client, "shared").await, [public]);
+}
+
+#[tokio::test]
+async fn an_organization_variable_follows_a_change_of_its_visibility() {
+    // Given an organization variable for the selected acme/public
+    let server = server().await;
+    let client = writer(&server);
+    let public = fixture::PUBLIC_REPO_ID;
+    created(
+        &client,
+        ORG_VARIABLES,
+        &json!({"name": "shared", "value": "1", "visibility": "selected",
+                "selected_repository_ids": [public]}),
+    )
+    .await;
+
+    // When the visibility becomes private
+    no_content(
+        &client,
+        Method::PATCH,
+        &format!("{ORG_VARIABLES}/shared"),
+        &json!({"visibility": "private"}),
+    )
+    .await;
+
+    // Then only the private repository lists it, the selection is gone, and the four
+    // selection routes answer 409
+    let read = client.get(&format!("{ORG_VARIABLES}/SHARED")).await.json();
+    assert_eq!(read["visibility"], "private");
+    assert!(read.get("selected_repositories_url").is_none());
+    assert_eq!(org_names(&client, "public").await, NONE);
+    assert_eq!(org_names(&client, "private").await, ["SHARED"]);
+    for (method, path) in [
+        (Method::GET, format!("{ORG_VARIABLES}/shared/repositories")),
+        (Method::PUT, format!("{ORG_VARIABLES}/shared/repositories")),
+        (
+            Method::PUT,
+            format!("{ORG_VARIABLES}/shared/repositories/{public}"),
+        ),
+        (
+            Method::DELETE,
+            format!("{ORG_VARIABLES}/shared/repositories/{public}"),
+        ),
+    ] {
+        let body = json!({"selected_repository_ids": [public]});
+        assert_eq!(
+            status(&client, method.clone(), &path, &body).await,
+            StatusCode::CONFLICT,
+            "{method} {path}"
+        );
+    }
+
+    // When the visibility becomes all, and repositories are sent beside it
+    let mixed = send(
+        &client,
+        Method::PATCH,
+        &format!("{ORG_VARIABLES}/shared"),
+        &json!({"visibility": "all", "selected_repository_ids": [public]}),
+    )
+    .await;
+    assert_eq!(mixed.status, StatusCode::UNPROCESSABLE_ENTITY);
+    no_content(
+        &client,
+        Method::PATCH,
+        &format!("{ORG_VARIABLES}/shared"),
+        &json!({"visibility": "all", "value": "2"}),
+    )
+    .await;
+
+    // Then every repository lists it with the new value
+    assert_eq!(org_names(&client, "public").await, ["SHARED"]);
+    assert_eq!(org_names(&client, "private").await, ["SHARED"]);
+    let value = client
+        .get("repos/acme/public/actions/organization-variables")
+        .await
+        .json();
+    assert_eq!(value["variables"][0]["value"], "2");
+    assert!(value["variables"][0].get("visibility").is_none());
+
+    // When a create leaves out the visibility, or names one twice
+    assert_eq!(
+        status(
+            &client,
+            Method::POST,
+            ORG_VARIABLES,
+            &json!({"name": "NO_VISIBILITY", "value": "1"})
+        )
+        .await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let again = send(
+        &client,
+        Method::POST,
+        ORG_VARIABLES,
+        &json!({"name": "Shared", "value": "1", "visibility": "all"}),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::CONFLICT);
+
+    // When it is deleted
+    no_content(
+        &client,
+        Method::DELETE,
+        &format!("{ORG_VARIABLES}/shared"),
+        &json!(null),
+    )
+    .await;
+
+    // Then no repository lists it
+    assert_eq!(org_names(&client, "public").await, NONE);
+    assert_eq!(org_names(&client, "private").await, NONE);
+    assert_eq!(
+        client.get(&format!("{ORG_VARIABLES}/shared")).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+fn routes() -> Vec<(Method, String, Value)> {
+    let variable = json!({"name": "NEW", "value": "x", "visibility": "all"});
+    let none = json!(null);
+    let public = fixture::PUBLIC_REPO_ID;
+    vec![
+        (Method::GET, VARIABLES.to_owned(), none.clone()),
+        (Method::POST, VARIABLES.to_owned(), variable.clone()),
+        (Method::GET, format!("{VARIABLES}/SEEDED"), none.clone()),
+        (
+            Method::PATCH,
+            format!("{VARIABLES}/SEEDED"),
+            json!({"value": "y"}),
+        ),
+        (Method::DELETE, format!("{VARIABLES}/SEEDED"), none.clone()),
+        (Method::GET, STAGE.to_owned(), none.clone()),
+        (Method::POST, STAGE.to_owned(), variable.clone()),
+        (Method::GET, format!("{STAGE}/SEEDED"), none.clone()),
+        (
+            Method::PATCH,
+            format!("{STAGE}/SEEDED"),
+            json!({"value": "y"}),
+        ),
+        (Method::DELETE, format!("{STAGE}/SEEDED"), none.clone()),
+        (Method::GET, ORG_VARIABLES.to_owned(), none.clone()),
+        (Method::POST, ORG_VARIABLES.to_owned(), variable),
+        (Method::GET, format!("{ORG_VARIABLES}/SEEDED"), none.clone()),
+        (
+            Method::PATCH,
+            format!("{ORG_VARIABLES}/SEEDED"),
+            json!({"value": "y"}),
+        ),
+        (
+            Method::GET,
+            format!("{ORG_VARIABLES}/SEEDED/repositories"),
+            none.clone(),
+        ),
+        (
+            Method::PUT,
+            format!("{ORG_VARIABLES}/SEEDED/repositories"),
+            json!({"selected_repository_ids": [public]}),
+        ),
+        (
+            Method::PUT,
+            format!("{ORG_VARIABLES}/SEEDED/repositories/{public}"),
+            none.clone(),
+        ),
+        (
+            Method::DELETE,
+            format!("{ORG_VARIABLES}/SEEDED/repositories/{public}"),
+            none.clone(),
+        ),
+        (Method::DELETE, format!("{ORG_VARIABLES}/SEEDED"), none),
+    ]
+}
+
+#[tokio::test]
+async fn every_variable_route_needs_its_permission_and_hides_an_unseen_repository() {
+    // Given a seeded variable in each scope, and the fixture's private repository
+    let server = server().await;
+    for entry in [
+        json!({"repository": "acme/public", "name": "seeded", "value": "1"}),
+        json!({"repository": "acme/public", "environment": "stage/one", "name": "seeded", "value": "1"}),
+        json!({"organization": "acme", "name": "seeded", "value": "1",
+               "visibility": "selected", "repositories": ["acme/public"]}),
+    ] {
+        assert_eq!(
+            server
+                .admin(Method::POST, "actions_variable", Some(&entry))
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+    }
+    let metadata = GoGithub::new(&server).with_token(METADATA);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+
+    for (method, path, body) in routes() {
+        // When a token without the route's permission calls it
+        let denied = send(&metadata, method.clone(), &path, &body).await;
+
+        // Then it answers 403 and names the permission
+        assert_eq!(denied.status, StatusCode::FORBIDDEN, "{method} {path}");
+        assert_ne!(denied.header("x-accepted-github-permissions"), "");
+
+        // When bob, who cannot see acme/private, names it
+        if path.starts_with("repos/") {
+            let hidden = path.replacen("acme/public", "acme/private", 1);
+            let answer = send(&bob, method.clone(), &hidden, &body).await;
+
+            // Then it answers 404
+            assert_eq!(answer.status, StatusCode::NOT_FOUND, "{method} {hidden}");
+        } else {
+            // And bob, a member who is not an owner, gets 403 for the organization's variables
+            let answer = send(&bob, method.clone(), &path, &body).await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+    }
+
+    // When the writer calls each route in turn
+    for (method, path, body) in routes() {
+        let answer = send(&writer(&server), method.clone(), &path, &body).await;
+
+        // Then each succeeds
+        assert!(
+            answer.status.is_success(),
+            "{method} {path} {}",
+            answer.status
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_admin_api_reads_and_deletes_an_environment_variable() {
+    // Given an environment variable seeded through the admin API
+    let server = server().await;
+    let entry = json!({"repository": "acme/public", "environment": "STAGE/ONE",
+                       "name": "mode", "value": "env"});
+    assert_eq!(
+        server
+            .admin(Method::POST, "actions_variable", Some(&entry))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    let path = "actions/repos/acme/public/environments/stage%2Fone/variables/MODE";
+
+    // When it is read through the admin API and the REST API
+    let admin = server.admin(Method::GET, path, None).await;
+    let rest = writer(&server).get(&format!("{STAGE}/mode")).await;
+
+    // Then both answer it
+    assert_eq!(admin.status, StatusCode::OK);
+    assert_eq!(admin.json()["value"], "env");
+    assert_eq!(rest.json()["value"], "env");
+
+    // When it is deleted through the admin API
+    let deleted = server.admin(Method::DELETE, path, None).await;
+
+    // Then REST no longer finds it, and an unknown environment fails the seed kind
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        writer(&server).get(&format!("{STAGE}/mode")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let unknown = json!({"repository": "acme/public", "environment": "missing",
+                         "name": "mode", "value": "env"});
+    assert_eq!(
+        server
+            .admin(Method::POST, "actions_variable", Some(&unknown))
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 }
