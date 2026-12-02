@@ -812,11 +812,15 @@ impl Merged {
         let part_bytes = classes.bytes() + size_of_val(of_files);
         let owner_bytes: usize = classes.owners.iter().map(|names| names_bytes(names)).sum();
         let ids_bytes = classes.owners.len() * size_of::<u32>();
-        let new = classes
-            .owners
-            .iter()
-            .filter(|names| !self.owners.contains_key(*names))
-            .count();
+        let new = if self.owners.len() + classes.owners.len() <= self.owners.capacity() {
+            0
+        } else {
+            classes
+                .owners
+                .iter()
+                .filter(|names| !self.owners.contains_key(*names))
+                .count()
+        };
         let growth = map_growth(&self.owners, new)
             + ids_bytes
             + list_growth(&self.chains, classes.chains.len())
