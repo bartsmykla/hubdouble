@@ -2364,8 +2364,11 @@ impl Matcher {
             at.room_after(memo_growth + vec_growth(&at.parts, out.len()))?;
             let from = narrow(at.parts.len());
             at.parts.extend_from_slice(out);
+            let span = (from, narrow(at.parts.len()));
             at.memo
-                .insert((source, segment.text), (from, narrow(at.parts.len())));
+                .entry((source, segment.text))
+                .and_modify(|marked| *marked = span)
+                .or_insert(span);
         }
         Some(())
     }
@@ -5363,6 +5366,39 @@ mod tests {
     }
 
     #[test]
+    fn a_short_step_that_leads_to_a_later_index_is_cached() {
+        for (rule, step) in [("*.rs @o\n", Step::Glob), ("/a/**/b @o\n", Step::Segments)] {
+            // Given a rule whose matcher has a state of that step, and a walk that found one
+            // entry of that state
+            let rules = Rules::of(rule.to_owned(), LIMITS);
+            let matcher = &whole(&rules).matcher;
+            let state = matcher
+                .states
+                .iter()
+                .position(|at| at.step == step)
+                .map_or(0, narrow);
+            let fixed = (
+                Groups::new(&matcher.groups),
+                Built::after(matcher.wide.next()),
+            );
+            let mut at = Stepper::new(fixed, 1 << 20);
+            at.found.push((state, 0));
+
+            // When the walk makes the step
+            let stepped = matcher.found_step(&mut at, START);
+
+            // Then the step leads to a later index, a frame for a glob and a scope for
+            // directories, and the walk caches it
+            let index = stepped.and_then(|stepped| match step {
+                Step::Glob => stepped.frame,
+                _ => stepped.scope,
+            });
+            assert!(index.is_some(), "{rule}");
+            assert_eq!(at.known.len(), 1, "{rule}");
+        }
+    }
+
+    #[test]
     fn a_signature_that_a_full_set_of_seen_signatures_holds_is_seen_with_no_room_left() {
         // Given a walk with no room left whose set of seen signatures is full and holds the
         // hash of its signature key
@@ -5427,30 +5463,25 @@ mod tests {
         let rules = Rules::of("/p*/q*/r @o\n".to_owned(), LIMITS);
         let matcher = &whole(&rules).matcher;
         let smallest = |others: &[&'static str]| {
-            (0..4 << 10).find(|&room| {
+            (0..4 << 10).find_map(|room| {
                 let fixed = (
                     Groups::new(&matcher.groups),
                     Built::after(matcher.wide.next()),
                 );
                 let mut at = Stepper::new(fixed, 1 << 20);
                 let (mut first, mut next, mut out) = (Vec::new(), Vec::new(), Vec::new());
-                let Some(frame) = matcher.segment(&mut at, "p1", &mut first).and_then(|p1| {
-                    matcher.step(&rules.text, &mut at, START, &p1, &mut out)?;
-                    out.first()?.frame
-                }) else {
-                    return false;
-                };
+                let p1 = matcher.segment(&mut at, "p1", &mut first)?;
+                matcher.step(&rules.text, &mut at, START, &p1, &mut out)?;
+                let frame = out.first()?.frame?;
                 at.memo = HashMap::with_capacity_and_hasher(3, FixedState::default());
                 at.memo.insert((frame, "q1"), (NONE, NONE));
                 at.memo
                     .extend(others.iter().map(|&text| ((frame, text), (NONE, NONE))));
-                let Some(q1) = matcher.segment(&mut at, "q1", &mut next) else {
-                    return false;
-                };
+                let slots = at.memo.capacity();
+                let q1 = matcher.segment(&mut at, "q1", &mut next)?;
                 at.budget = at.held() + room;
-                matcher
-                    .step(&rules.text, &mut at, frame, &q1, &mut out)
-                    .is_some()
+                matcher.step(&rules.text, &mut at, frame, &q1, &mut out)?;
+                Some((room, at.memo.capacity() == slots))
             })
         };
 
@@ -5458,9 +5489,11 @@ mod tests {
         // and with a full memo
         let (free, full) = (smallest(&["x1"]), smallest(&["x1", "x2"]));
 
-        // Then the full memo needs no more room, since the entry of `q1` is already there
+        // Then the full memo needs no more room and keeps its slots, since the entry of `q1` is
+        // already there
         assert!(free.is_some());
-        assert_eq!(full, free);
+        assert_eq!(full.map(|(room, _)| room), free.map(|(room, _)| room));
+        assert_eq!(full.map(|(_, kept)| kept), Some(true));
     }
 
     #[test]
