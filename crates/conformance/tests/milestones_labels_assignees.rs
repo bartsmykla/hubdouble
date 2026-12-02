@@ -267,22 +267,28 @@ async fn a_milestone_is_created_edited_closed_reopened_and_deleted_with_a_webhoo
 }
 
 #[tokio::test]
-async fn a_milestone_refuses_a_due_date_that_names_no_day_of_its_month() {
+async fn a_milestone_refuses_a_due_date_that_names_no_day_or_passes_year_9999() {
     // Given a writer of acme/public and a milestone
     let server = start().await;
     let alice = as_alice(&server);
     let path = format!("{REPO}/milestones");
     made(&alice, &path, &json!({"title": "v1"})).await;
 
-    // When a milestone is written with the 31st of February
+    // When a milestone is written with the 31st of February or a time after year 9999
     let due_on = json!("2027-02-31T00:00:00Z");
     let created = alice
         .post(&path, &json!({"title": "v2", "due_on": due_on}))
         .await;
     let edited = patch(&alice, &format!("{path}/1"), &json!({"due_on": due_on})).await;
+    let past_9999 = alice
+        .post(
+            &path,
+            &json!({"title": "v3", "due_on": "9999-12-31T23:59:59-01:00"}),
+        )
+        .await;
 
-    // Then both writes are refused on `due_on`
-    for answer in [&created, &edited] {
+    // Then each write is refused on `due_on`
+    for answer in [&created, &edited, &past_9999] {
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             error(answer),
@@ -428,6 +434,13 @@ async fn milestones_list_by_state_due_date_and_completeness() {
     made(&alice, &issues, &json!({"title": "c", "milestone": 3})).await;
     patch(&alice, &format!("{issues}/1"), &json!({"state": "closed"})).await;
     patch(&alice, &format!("{issues}/3"), &json!({"state": "closed"})).await;
+    server.clock.advance(60);
+    patch(
+        &alice,
+        &format!("{path}/2"),
+        &json!({"description": "later"}),
+    )
+    .await;
 
     // When the list is read with each state, sort and direction
     let numbers =
@@ -439,10 +452,14 @@ async fn milestones_list_by_state_due_date_and_completeness() {
     let complete = numbers("?sort=completeness").await;
     let most_complete = numbers("?sort=completeness&direction=desc").await;
     let other_state = numbers("?state=bogus").await;
+    let by_number = numbers("?sort=number&direction=desc").await;
+    let by_title = numbers("?sort=title&direction=desc").await;
+    let by_update = numbers("?sort=updated&direction=asc").await;
+    let by_other = numbers("?sort=bogus&direction=asc").await;
     let paged = alice.get(&format!("{path}?per_page=1")).await;
 
-    // Then open milestones come by default, those without a due date first, and completeness
-    // orders by the share of closed issues
+    // Then open milestones come by default, those without a due date first, completeness
+    // orders by the share of closed issues, and number, title and update time order as named
     assert_eq!(default, [json!(2), json!(3), json!(1)]);
     assert_eq!(descending, [json!(1), json!(3), json!(2)]);
     assert_eq!(closed, [json!(4)]);
@@ -450,6 +467,10 @@ async fn milestones_list_by_state_due_date_and_completeness() {
     assert_eq!(complete, [json!(2), json!(1), json!(3)]);
     assert_eq!(most_complete, [json!(3), json!(1), json!(2)]);
     assert_eq!(other_state, default);
+    assert_eq!(by_number, [json!(3), json!(2), json!(1)]);
+    assert_eq!(by_title, [json!(2), json!(3), json!(1)]);
+    assert_eq!(by_update, [json!(1), json!(3), json!(2)]);
+    assert_eq!(by_other, by_update);
     assert_eq!(column(&paged.json(), "number"), [json!(2)]);
     assert!(paged.header("link").contains("rel=\"next\""));
 }

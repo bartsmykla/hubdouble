@@ -332,7 +332,7 @@ impl Input {
             Sent::Value(s) => Sent::Value(
                 Timestamp::parse(&s)
                     .ok()
-                    .filter(|_| real_date(&s))
+                    .filter(|t| real_date(&s) && t.unix() <= LAST_SECOND_OF_9999)
                     .ok_or_else(|| invalid_value("Milestone", "due_on", &s))?,
             ),
         };
@@ -350,6 +350,8 @@ fn title_taken(tx: &Tx, repo_id: i64, title: &str, except: Option<i64>) -> bool 
         .in_repo(repo_id)
         .any(|m| m.title == title && Some(m.id) != except)
 }
+
+const LAST_SECOND_OF_9999: i64 = 253_402_300_799;
 
 fn real_date(text: &str) -> bool {
     let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<u32>().ok();
@@ -394,6 +396,8 @@ fn found(ctx: &Ctx<'_>, repo: &Repo) -> Result<Arc<Milestone>, ApiError> {
         .ok_or_else(ApiError::not_found)
 }
 
+type SortKey<'m> = (Option<i64>, &'m str);
+
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let q = ctx.query();
@@ -402,24 +406,32 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         Some("all") => None,
         _ => Some(true),
     };
-    let by_completeness = q.get("sort") == Some("completeness");
+    let sort = q.get("sort");
     let descending = q.get("direction").is_some_and(|d| d != "asc");
     let tx = ctx.tx();
-    let mut rows: Vec<(Option<i64>, &Arc<Milestone>)> = tx
+    let mut rows: Vec<(SortKey<'_>, &Arc<Milestone>)> = tx
         .table::<Milestones>()
         .in_repo(repo.id)
         .filter(|m| open.is_none_or(|o| m.open == o))
         .map(|m| {
-            let key = if by_completeness {
-                let (open, closed, _) = counts(tx, m.id);
-                i64::try_from(completeness(open, closed)).ok()
-            } else {
-                m.due_on.map(Timestamp::unix)
+            let key = match sort {
+                None | Some("due_on") => (m.due_on.map(Timestamp::unix), ""),
+                Some("completeness") => {
+                    let (open, closed, _) = counts(tx, m.id);
+                    (i64::try_from(completeness(open, closed)).ok(), "")
+                }
+                Some("number") => (None, ""),
+                Some("title") => (None, m.title.as_str()),
+                Some(_) => {
+                    let (_, _, changed) = counts(tx, m.id);
+                    let at = changed.map_or(m.updated_at, |at| at.max(m.updated_at));
+                    (Some(at.unix()), "")
+                }
             };
             (key, m)
         })
         .collect();
-    rows.sort_by_key(|(key, m)| (*key, m.number));
+    rows.sort_by(|(a, m), (b, n)| a.cmp(b).then(m.number.cmp(&n.number)));
     if descending {
         rows.reverse();
     }
