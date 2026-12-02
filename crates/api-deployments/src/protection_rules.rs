@@ -79,7 +79,8 @@ fn enabled<'a>(
     let installations = tx.table::<Installations>();
     let apps = tx.table::<Apps>();
     tx.table::<CustomRules>()
-        .children(environment.id)
+        .in_repo(repo.id)
+        .filter(|rule| rule.environment_id == environment.id)
         .filter_map(|rule| {
             installations
                 .get(rule.installation_id)
@@ -193,8 +194,8 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .remove_where(|r| r.environment_id == environment.id && !kept.contains(&r.id));
     let held = tx.table::<CustomRules>();
     if held
-        .children(environment.id)
-        .any(|r| r.app_id == integration)
+        .in_repo(repo.id)
+        .any(|r| r.environment_id == environment.id && r.app_id == integration)
     {
         return Err(invalid(RESOURCE, "integration_id", "already_exists"));
     }
