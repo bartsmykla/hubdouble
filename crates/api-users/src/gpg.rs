@@ -11,7 +11,7 @@ use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Entity, Rows, Tx, TxMut};
 use pgp::armor::Dearmor;
 use pgp::composed::{SignedPublicKey, SignedPublicKeyParser};
-use pgp::packet::{Packet, PacketParser, PacketTrait, Signature, SignatureType, SubpacketData};
+use pgp::packet::{Packet, PacketParser, PacketTrait, Signature, SignatureType};
 use pgp::ser::Serialize as _;
 use pgp::types::{KeyDetails, PacketHeaderVersion, PublicParams, Tag};
 use serde::Serialize;
@@ -154,20 +154,12 @@ fn material(
     key: &(impl KeyDetails + pgp::ser::Serialize),
     binding: Option<&Signature>,
     revoked: bool,
-    primary: bool,
 ) -> Option<Material> {
     if !supported(key.public_params()) {
         return None;
     }
-    let stated = binding.is_some_and(|s| {
-        s.config().is_some_and(|c| {
-            c.hashed_subpackets()
-                .any(|p| matches!(p.data, SubpacketData::KeyFlags(_)))
-        })
-    });
     let flags = binding.map(Signature::key_flags);
     let flag = |read: fn(&pgp::packet::KeyFlags) -> bool| flags.as_ref().is_some_and(read);
-    let unstated = primary && !stated;
     let created = i64::from(key.created_at().as_secs());
     let expires_at = binding
         .and_then(Signature::key_expiration_time)
@@ -178,10 +170,10 @@ fn material(
         id: 0,
         key_id: hex(key.legacy_key_id().as_ref()),
         public_key: packet(tag, key)?,
-        can_sign: unstated || flag(pgp::packet::KeyFlags::sign),
+        can_sign: flag(pgp::packet::KeyFlags::sign),
         can_encrypt_comms: flag(pgp::packet::KeyFlags::encrypt_comms),
         can_encrypt_storage: flag(pgp::packet::KeyFlags::encrypt_storage),
-        can_certify: unstated || flag(pgp::packet::KeyFlags::certify),
+        can_certify: flag(pgp::packet::KeyFlags::certify),
         expires_at,
         revoked,
     })
@@ -327,7 +319,7 @@ fn read(armored: &str) -> Option<Read> {
                 &[SignatureType::Key],
             )
         });
-    let primary = material(Tag::PublicKey, &key.primary_key, binding, false, true)?;
+    let primary = material(Tag::PublicKey, &key.primary_key, binding, false)?;
     let subkeys = key
         .public_subkeys
         .iter()
@@ -344,7 +336,6 @@ fn read(armored: &str) -> Option<Read> {
                     &[SignatureType::SubkeyRevocation],
                 )
                 .is_some(),
-                false,
             )
         })
         .collect::<Option<Vec<_>>>()?;
