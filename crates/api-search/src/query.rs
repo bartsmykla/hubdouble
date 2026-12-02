@@ -1596,6 +1596,9 @@ impl Slots<'_> {
 
     fn apply_statuses(&mut self, q: &mut Query<'_>) {
         let mut statuses = self.statuses.take();
+        if q.issue_status && !self.commit_states.is_empty() {
+            statuses.get_or_insert_with(Vec::new);
+        }
         for value in self.commit_states.difference(&self.not_commit_states) {
             let any = statuses.get_or_insert_with(Vec::new);
             any.extend(rest_commit_state(value).map(Filter::Status));
@@ -2130,8 +2133,9 @@ impl<'q> Query<'q> {
     /// commit state other than `pending`, `success` or `failure` in lower case finds nothing.
     /// The values of the `status:` qualifiers find any of their items, each negated one drops
     /// its items, a negated commit state first drops each positive commit state of the same
-    /// value in the same case, which a negated issue status does not, and
-    /// [`Query::issue_status`] tells that the query names an issue status. The
+    /// value in the same case, which a negated issue status does not, and the search finds
+    /// nothing when a negated issue status stands beside positive commit states that negated
+    /// ones all drop. [`Query::issue_status`] tells that the query names an issue status. The
     /// search finds nothing when an operator lacks a word on a side, also for `NOT` before
     /// `NOT`, when the first word left starts with an empty quoted text and another word
     /// follows, when an `is:` or `type:` value is unknown, or when a `state:` value is unknown
