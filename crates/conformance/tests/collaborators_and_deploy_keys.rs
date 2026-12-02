@@ -7,6 +7,7 @@ use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer, fixture, validat
 use serde_json::{Value, json};
 
 const INSTALLATION_TOKEN: &str = "ghs_collaborators_conformance_installation";
+const APP_USER_TOKEN: &str = "ghu_carol_of_an_app_without_administration";
 const DAVE: &str = "dave";
 const DAVE_TOKEN: &str = "ghp_da5e00000000000000000000000000000000";
 const NOTES: &str = "repos/alice/notes";
@@ -59,6 +60,22 @@ async fn start(extra: Vec<Value>) -> TestServer {
                 app_id: Some(fixture::APP_ID),
                 installation_id: Some(fixture::INSTALLATION_ID),
                 user_id: None,
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: Timestamp::SEED,
+            })?;
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: APP_USER_TOKEN.to_owned(),
+                kind: TokenKind::User,
+                app_id: Some(fixture::APP_ID),
+                installation_id: None,
+                user_id: Some(fixture::CAROL_ID),
                 repo_ids: None,
                 permissions: BTreeMap::new(),
                 scopes: Vec::new(),
@@ -650,4 +667,43 @@ async fn an_installation_without_administration_is_refused_and_a_hidden_reposito
     for (method, path, answer) in &hidden {
         assert_eq!(answer.status.as_u16(), 404, "{method} {path}");
     }
+}
+
+#[tokio::test]
+async fn an_app_user_token_without_administration_cannot_manage_its_users_invitations() {
+    // Given carol's invitation to acme/public, and her token of an App without administration
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let invitation = checked(
+        &put(&alice, &format!("{PUBLIC}/collaborators/carol"), &json!({})).await,
+        201,
+    );
+    let one = format!("user/repository_invitations/{}", invitation["id"]);
+    let app_user = user(&server, APP_USER_TOKEN);
+
+    // When the App's token lists, accepts and declines carol's invitations
+    let answers = [
+        app_user.get("user/repository_invitations").await,
+        app_user.call(Method::PATCH, &one).await,
+        app_user.call(Method::DELETE, &one).await,
+    ];
+    let left = checked(
+        &user(&server, fixture::CAROL_TOKEN)
+            .get("user/repository_invitations")
+            .await,
+        200,
+    );
+
+    // Then each is a 403 naming the administration permission, and the invitation stays
+    for answer in &answers {
+        assert_eq!(answer.status.as_u16(), 403);
+        assert!(
+            answer
+                .header("x-accepted-github-permissions")
+                .contains("administration="),
+            "{}",
+            String::from_utf8_lossy(&answer.body)
+        );
+    }
+    assert_eq!(ids(&left), ids(&json!([invitation])));
 }
