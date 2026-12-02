@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use http::StatusCode;
 use hubdouble_model::{Access, Clock, Token, TokenKind};
 use hubdouble_store::{Installations, Tokens};
-use hubdouble_testkit::fixture::{ALICE_TOKEN, APP_ID, INSTALLATION_ID};
+use hubdouble_testkit::fixture::{ALICE_TOKEN, APP_ID, BOB_TOKEN, INSTALLATION_ID};
 use hubdouble_testkit::{Answer, GoGithub, TestServer};
 use serde_json::{Value, json};
 
@@ -547,14 +547,20 @@ async fn a_tag_object_needs_contents_write_on_a_repository_the_caller_sees() {
     hello_tree(&client).await;
     let body = json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob"});
 
-    // When a token with contents read creates one, and a caller names a missing repository
+    // When a token with contents read creates one, a caller names a missing repository, and
+    // bob names a private repository he cannot see
     let read_only = GoGithub::new(&s)
         .with_token(READ_TOKEN)
         .post(TAGS, &body)
         .await;
     let unseen = client.post("repos/acme/absent/git/tags", &body).await;
+    let hidden = GoGithub::new(&s)
+        .with_token(BOB_TOKEN)
+        .post("repos/acme/private/git/tags", &body)
+        .await;
 
-    // Then the first is 403 with the accepted permission and the second 404
+    // Then the first is 403 with the accepted permission and the others 404
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND);
     assert_eq!(read_only.status, StatusCode::FORBIDDEN);
     assert_eq!(
         read_only.header("x-accepted-github-permissions"),
