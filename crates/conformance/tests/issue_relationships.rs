@@ -1,7 +1,13 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use http::{Method, StatusCode};
 use hubdouble_api_issues::{Dependencies, Relations, SubIssues};
+use hubdouble_model::{Access, Clock, Repo, Token, TokenKind};
+use hubdouble_store::{Repos, Tokens};
 use hubdouble_testkit::fixture::{
-    ALICE, ALICE_ID, ALICE_TOKEN, APP_PUBLIC_KEY, BOB_TOKEN, ORG, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
+    ALICE, ALICE_ID, ALICE_TOKEN, APP_ID, APP_PUBLIC_KEY, BOB_TOKEN, INSTALLATION_ID, ORG,
+    PRIVATE_REPO_ID, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
 };
 use hubdouble_testkit::validate::webhook_payload;
 use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer};
@@ -446,14 +452,16 @@ async fn each_sub_issue_change_sends_sub_issues_to_both_repositories() {
     );
     assert_eq!(parents(&parent_removed).len(), 2);
     let (_, first) = &sub_added[0];
-    assert_eq!(first["sub_issue_id"], json!(sub.id));
-    assert_eq!(first["sub_issue_repo"]["full_name"], json!("acme/private"));
     assert_eq!(
         first["parent_issue"]["sub_issues_summary"]["total"],
         json!(1)
     );
     assert_eq!(first["sender"]["id"], json!(ALICE_ID));
+    for member in ["sub_issue_id", "sub_issue", "sub_issue_repo"] {
+        assert!(first.get(member).is_none(), "{member} of a private issue");
+    }
     let (_, on_sub) = &parent_added[0];
+    assert_eq!(on_sub["sub_issue_id"], json!(sub.id));
     assert_eq!(
         on_sub["parent_issue_repo"]["full_name"],
         json!("acme/public")
@@ -464,7 +472,8 @@ async fn each_sub_issue_change_sends_sub_issues_to_both_repositories() {
         gone["parent_issue"]["sub_issues_summary"]["total"],
         json!(0)
     );
-    assert!(gone["sub_issue"].get("parent_issue_url").is_none());
+    let (_, left) = &parent_removed[0];
+    assert!(left["sub_issue"].get("parent_issue_url").is_none());
 }
 
 async fn block(gh: &GoGithub, blocked: &Made, by: i64) -> Answer {
@@ -644,19 +653,27 @@ async fn each_dependency_change_sends_issue_dependencies_to_both_repositories() 
 
     // Then the blocked issue's repository gets blocked_by actions and the other blocking actions
     let all = server.deliveries_in_queue_order().await;
-    for (action, repo, other) in [
-        ("blocked_by_added", "acme/public", "blocking_issue_repo"),
-        ("blocked_by_removed", "acme/public", "blocking_issue_repo"),
-        ("blocking_added", "acme/private", "blocked_issue_repo"),
-        ("blocking_removed", "acme/private", "blocked_issue_repo"),
-    ] {
+    for action in ["blocked_by_added", "blocked_by_removed"] {
         let events = sent(&all, "issue_dependencies", action);
         assert_eq!(events.len(), 1, "{action}");
         let (to, p) = &events[0];
-        assert_eq!(to, repo, "{action}");
+        assert_eq!(to, "acme/public", "{action}");
+        assert_eq!(p["blocked_issue_id"], json!(blocked.id), "{action}");
+        for member in ["blocking_issue_id", "blocking_issue", "blocking_issue_repo"] {
+            assert!(
+                p.get(member).is_none(),
+                "{action}: {member} of a private issue"
+            );
+        }
+    }
+    for action in ["blocking_added", "blocking_removed"] {
+        let events = sent(&all, "issue_dependencies", action);
+        assert_eq!(events.len(), 1, "{action}");
+        let (to, p) = &events[0];
+        assert_eq!(to, "acme/private", "{action}");
         assert_eq!(p["blocked_issue_id"], json!(blocked.id), "{action}");
         assert_eq!(p["blocking_issue_id"], json!(blocking.id), "{action}");
-        assert!(p[other]["full_name"].is_string(), "{action}");
+        assert_eq!(p["blocked_issue_repo"]["full_name"], json!("acme/public"));
     }
     let (_, added) = &sent(&all, "issue_dependencies", "blocked_by_added")[0];
     assert_eq!(
@@ -849,4 +866,137 @@ async fn deleting_a_repository_leaves_no_relationship_of_its_issues() {
     );
     let related = read(&alice, &format!("{REPO}/issues/{}/relates_to", kept.number)).await;
     assert_eq!(related, json!([]));
+}
+
+const PUBLIC_ONLY_TOKEN: &str = "ghs_publiconlyissues000000000000000000";
+const METADATA_TOKEN: &str = "ghs_metadataonlyrelations0000000000000";
+
+fn installation_token(server: &TestServer, token: &str, permissions: &[(&str, Access)]) {
+    let now = server.clock.now();
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: token.to_owned(),
+                kind: TokenKind::Installation,
+                app_id: Some(APP_ID),
+                installation_id: Some(INSTALLATION_ID),
+                user_id: None,
+                repo_ids: None,
+                permissions: permissions
+                    .iter()
+                    .map(|(name, access)| ((*name).to_owned(), *access))
+                    .collect::<BTreeMap<_, _>>(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: now,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("add the installation token: {e:?}"));
+}
+
+#[tokio::test]
+async fn a_caller_that_cannot_see_a_repository_neither_reads_nor_moves_its_relationships() {
+    // Given a public issue under a private parent, a public parent with a public and a private
+    // sub-issue, and an installation that covers only acme/public
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let child = issue(&alice, REPO, "child").await;
+    let secret = issue(&alice, PRIVATE, "secret parent").await;
+    let under = alice
+        .post(
+            &format!("{PRIVATE}/issues/{}/sub_issues", secret.number),
+            &json!({"sub_issue_id": child.id}),
+        )
+        .await;
+    assert_eq!(under.status, StatusCode::CREATED);
+    let parent = issue(&alice, REPO, "public parent").await;
+    let shown = issue(&alice, REPO, "shown").await;
+    let hidden = issue(&alice, PRIVATE, "hidden").await;
+    assert_eq!(
+        add_sub(&alice, &parent, &shown).await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        add_sub(&alice, &parent, &hidden).await.status,
+        StatusCode::CREATED
+    );
+    installation_token(
+        &server,
+        PUBLIC_ONLY_TOKEN,
+        &[("issues", Access::Write), ("metadata", Access::Read)],
+    );
+    installation_token(&server, METADATA_TOKEN, &[("metadata", Access::Read)]);
+    let app = client(&server, PUBLIC_ONLY_TOKEN);
+
+    // When the installation reads the child, moves it to the public parent, and places a
+    // sub-issue next to the private one
+    let read_child = read(&app, &format!("{REPO}/issues/{}", child.number)).await;
+    let moved = app
+        .post(
+            &format!("{REPO}/issues/{}/sub_issues", parent.number),
+            &json!({"sub_issue_id": child.id, "replace_parent": true}),
+        )
+        .await;
+    let placed = app
+        .call_json(
+            Method::PATCH,
+            &format!("{REPO}/issues/{}/sub_issues/priority", parent.number),
+            &json!({"sub_issue_id": shown.id, "after_id": hidden.id}),
+        )
+        .await;
+
+    // Then the child names no parent, and both writes are refused
+    assert!(read_child.get("parent_issue_url").is_none());
+    assert_eq!(moved.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(placed.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let still = read(
+        &alice,
+        &format!("{PRIVATE}/issues/{}/sub_issues", secret.number),
+    )
+    .await;
+    assert_eq!(ids(&still), [child.id]);
+
+    // When the installation without the issues grant adds a dependency, and the installation
+    // adds one in the private repository after it is archived
+    let metadata = client(&server, METADATA_TOKEN);
+    let denied = block(&metadata, &parent, shown.id).await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let repo = tx
+                .table::<Repos>()
+                .get(PRIVATE_REPO_ID)
+                .cloned()
+                .ok_or_else(hubdouble_model::ApiError::not_found)?;
+            let mut archived: Repo = Repo::clone(&repo);
+            archived.archived = true;
+            tx.table_mut::<Repos>().replace(Arc::new(archived))?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("archive the repository: {e}"));
+    let archived = app
+        .post(
+            &format!("{PRIVATE}/issues/{}/dependencies/blocked_by", secret.number),
+            &json!({"issue_id": shown.id}),
+        )
+        .await;
+
+    // Then the first lacks the grant and the second finds no repository
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert!(
+        denied
+            .header("x-accepted-github-permissions")
+            .contains("issues=write")
+    );
+    assert_eq!(archived.status, StatusCode::NOT_FOUND);
 }

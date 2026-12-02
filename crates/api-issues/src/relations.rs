@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_auth::{Actor, Target, authorize};
-use hubdouble_model::{ApiError, Issue, Repo, RepoRole, Requirement, Scope};
+use hubdouble_model::{ApiError, Issue, Repo, RepoRole, Requirement, Scope, Visibility};
 use hubdouble_render::{self as r, Urls};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, Issues, Repos, Tx};
@@ -91,6 +91,25 @@ pub(crate) fn writer(ctx: &Ctx<'_>) -> Result<Writer, ApiError> {
         actor: ctx.actor().clone(),
         urls: ctx.urls().clone(),
     })
+}
+
+/// Whether the caller may change the relationships of the issues of `repo`, a repository other
+/// than the path's: the `issues` write grant on it, and triage for a user.
+pub(crate) fn may_change(tx: &Tx, actor: &Actor, repo: &Arc<Repo>) -> bool {
+    authorize(tx, actor, &ISSUES_WRITE, Target::Repo(repo)).is_ok()
+        && match actor {
+            Actor::User { user, .. } => {
+                hubdouble_auth::repo_role(tx, user.id, repo).unwrap_or(RepoRole::Read)
+                    >= RepoRole::Triage
+            }
+            _ => true,
+        }
+}
+
+/// Whether a delivery to `to` may carry an issue of `other`: one of the same repository or of
+/// a public one. Any App of `to` may get the delivery, also one that cannot see `other`.
+pub(crate) fn shown_in(to: &Repo, other: &Repo) -> bool {
+    to.id == other.id || other.visibility == Visibility::Public
 }
 
 /// The issue of the path for a relationship read: `404` without it.

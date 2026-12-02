@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use http::StatusCode;
-use hubdouble_model::{ApiError, IssueState};
+use hubdouble_model::{ApiError, IssueState, Visibility};
 use hubdouble_render::{SubIssuesSummary, Urls};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Deleted, Entity, Issues, Repos, Rows, Tx, TxMut};
@@ -9,7 +9,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::relations::{
-    self, Writer, issue_value, members, readable, readable_all, refuse_pull, repo_value, writer,
+    self, Writer, issue_value, may_change, members, readable, readable_all, refuse_pull,
+    repo_value, shown_in, writer,
 };
 use crate::shared::{emit, full_name};
 
@@ -86,11 +87,15 @@ pub(crate) fn summary(tx: &Tx, parent: i64) -> SubIssuesSummary {
     }
 }
 
-/// The API URL of the parent of `issue`, when it has one.
+/// The API URL of the parent of `issue`, when it has one in the same repository or in a public
+/// one: the form renders without a viewer, so a parent in another private repository stays out.
 pub(crate) fn parent_url(tx: &Tx, urls: &Urls, issue: i64) -> Option<String> {
     let row = rows(tx)?.get(issue)?;
     let parent = tx.table::<Issues>().get(row.parent_id)?;
     let repo = tx.table::<Repos>().get(parent.repo_id)?;
+    if repo.id != row.repo_id && repo.visibility != Visibility::Public {
+        return None;
+    }
     Some(format!(
         "{}/repos/{}/issues/{}",
         urls.api,
@@ -184,22 +189,38 @@ fn changed(tx: &mut TxMut<'_>, row: &SubIssue, sender: i64, added: bool) -> Resu
     } else {
         ("sub_issue_removed", "parent_issue_removed")
     };
-    let payload = members(vec![
-        ("sub_issue_id", Value::from(row.sub_issue_id)),
-        ("sub_issue", sub.clone()),
-        ("sub_issue_repo", repo_value(tx, &sub_repo)?),
-        ("parent_issue_id", Value::from(row.parent_id)),
-        ("parent_issue", parent.clone()),
-    ]);
-    emit(tx, "sub_issues", on_parent, &parent_repo, sender, payload);
-    let payload = members(vec![
-        ("parent_issue_id", Value::from(row.parent_id)),
-        ("parent_issue", parent),
-        ("parent_issue_repo", repo_value(tx, &parent_repo)?),
-        ("sub_issue_id", Value::from(row.sub_issue_id)),
-        ("sub_issue", sub),
-    ]);
-    emit(tx, "sub_issues", on_sub, &sub_repo, sender, payload);
+    let mut payload = Vec::new();
+    if shown_in(&parent_repo, &sub_repo) {
+        payload.push(("sub_issue_id", Value::from(row.sub_issue_id)));
+        payload.push(("sub_issue", sub.clone()));
+        payload.push(("sub_issue_repo", repo_value(tx, &sub_repo)?));
+    }
+    payload.push(("parent_issue_id", Value::from(row.parent_id)));
+    payload.push(("parent_issue", parent.clone()));
+    emit(
+        tx,
+        "sub_issues",
+        on_parent,
+        &parent_repo,
+        sender,
+        members(payload),
+    );
+    let mut payload = Vec::new();
+    if shown_in(&sub_repo, &parent_repo) {
+        payload.push(("parent_issue_id", Value::from(row.parent_id)));
+        payload.push(("parent_issue", parent));
+        payload.push(("parent_issue_repo", repo_value(tx, &parent_repo)?));
+    }
+    payload.push(("sub_issue_id", Value::from(row.sub_issue_id)));
+    payload.push(("sub_issue", sub));
+    emit(
+        tx,
+        "sub_issues",
+        on_sub,
+        &sub_repo,
+        sender,
+        members(payload),
+    );
     Ok(())
 }
 
@@ -253,7 +274,9 @@ pub(crate) fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         if old.parent_id == parent.id {
             return Err(refused("Issue may not contain duplicate sub-issues"));
         }
-        if body.replace_parent != Some(true) {
+        let old_repo = tx.table::<Repos>().get(old.parent_repo_id).cloned();
+        if body.replace_parent != Some(true) || old_repo.is_none_or(|r| !may_change(tx, &actor, &r))
+        {
             return Err(refused("Sub issue may only have one parent"));
         }
     }
@@ -353,6 +376,7 @@ pub(crate) fn reprioritize(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let at = order
         .iter()
         .position(|s| s.sub_issue_id == anchor)
+        .filter(|_| readable(tx, &actor, anchor).is_some())
         .ok_or_else(|| {
             ApiError::unprocessable("The positional sub-issue is not a sub-issue of this issue")
         })?;

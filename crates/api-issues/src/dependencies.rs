@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::relations::{
     self, Writer, authorize_write, issue_value, members, readable, readable_all, refuse_pull,
-    repo_value, writer,
+    repo_value, shown_in, writer,
 };
 use crate::shared::emit;
 
@@ -128,28 +128,32 @@ fn changed(tx: &mut TxMut<'_>, d: &Dependency, sender: i64, added: bool) -> Resu
     } else {
         ("blocked_by_removed", "blocking_removed")
     };
-    let payload = members(vec![
+    let mut payload = vec![
         ("blocked_issue_id", Value::from(d.blocked_id)),
         ("blocked_issue", blocked.clone()),
-        ("blocking_issue_id", Value::from(d.blocking_id)),
-        ("blocking_issue", blocking.clone()),
-        ("blocking_issue_repo", repo_value(tx, &blocking_repo)?),
-    ]);
+    ];
+    if shown_in(&blocked_repo, &blocking_repo) {
+        payload.push(("blocking_issue_id", Value::from(d.blocking_id)));
+        payload.push(("blocking_issue", blocking.clone()));
+        payload.push(("blocking_issue_repo", repo_value(tx, &blocking_repo)?));
+    }
     emit(
         tx,
         "issue_dependencies",
         on_blocked,
         &blocked_repo,
         sender,
-        payload,
+        members(payload),
     );
-    let payload = members(vec![
-        ("blocked_issue_id", Value::from(d.blocked_id)),
-        ("blocked_issue", blocked),
-        ("blocked_issue_repo", repo_value(tx, &blocked_repo)?),
-        ("blocking_issue_id", Value::from(d.blocking_id)),
-        ("blocking_issue", blocking),
-    ]);
+    let mut payload = Vec::new();
+    if shown_in(&blocking_repo, &blocked_repo) {
+        payload.push(("blocked_issue_id", Value::from(d.blocked_id)));
+        payload.push(("blocked_issue", blocked));
+        payload.push(("blocked_issue_repo", repo_value(tx, &blocked_repo)?));
+    }
+    payload.push(("blocking_issue_id", Value::from(d.blocking_id)));
+    payload.push(("blocking_issue", blocking));
+    let payload = members(payload);
     emit(
         tx,
         "issue_dependencies",
