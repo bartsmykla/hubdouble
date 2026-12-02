@@ -1076,7 +1076,7 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
         names.join(" ")
     };
     let everywhere = titles(&alice, "issues").await;
-    let no_pulls = titles(&alice, "issues?pulls=false&direction=asc").await;
+    let no_pulls = titles(&alice, "issues?pulls=0&direction=asc").await;
     let all_states = titles(&alice, "issues?state=all&owned=true").await;
     let created = titles(&alice, "issues?filter=created&orgs=true").await;
     let mentioned = titles(&alice, "issues?filter=mentioned").await;
@@ -1085,7 +1085,7 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     let org = titles(&alice, "orgs/acme/issues").await;
     let org_all = titles(&alice, "orgs/acme/issues?filter=repos&state=bogus").await;
     let collaborator = titles(&carol, "user/issues?filter=all&state=all").await;
-    let outside_orgs = titles(&alice, "issues?filter=all&orgs=false").await;
+    let outside_orgs = titles(&alice, "issues?filter=all&orgs=off").await;
     let nowhere = titles(
         &alice,
         "issues?filter=all&collab=true&orgs=false&owned=false",

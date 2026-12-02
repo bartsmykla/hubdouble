@@ -165,9 +165,9 @@ fn collaborates(repo: &Repo, user: i64) -> bool {
 
 fn flag(ctx: &Ctx<'_>, name: &str) -> Option<bool> {
     match ctx.query().get(name) {
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        _ => None,
+        None | Some("") => None,
+        Some("0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF") => Some(false),
+        Some(_) => Some(true),
     }
 }
 
