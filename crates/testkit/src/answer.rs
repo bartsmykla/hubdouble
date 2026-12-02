@@ -686,10 +686,6 @@ fn check_operation(
     }
 }
 
-/// The response of the answer's status, after the breaking changes of the requested API version
-/// that replace that status whole: a patch of `null` removes it, a patch with a `description`
-/// or a `$ref` replaces it. A patch that edits only part of a response, or one written as a
-/// list of operations, is not applied, and the status reads as the description writes it.
 fn documented_response<'v>(
     x: &Exchange<'_>,
     op: &'v Value,
