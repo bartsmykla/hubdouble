@@ -249,11 +249,25 @@ impl<E: Entity> Rows<E> {
     }
 
     fn raw_replace(&mut self, e: Arc<E>) -> Option<Arc<E>> {
+        let id = e.id();
+        if let Some(old) = self.by_id.get_mut(&id)
+            && same_index(&**old, &*e)
+        {
+            if !e.same_references(old) {
+                for number in old.references() {
+                    remove_from(&mut self.by_reference, number, id);
+                }
+                for number in e.references() {
+                    self.by_reference.entry(number).or_default().insert(id);
+                }
+            }
+            return Some(std::mem::replace(old, e));
+        }
         let moved = self
             .by_id
-            .get(&e.id())
+            .get(&id)
             .is_none_or(|old| !e.same_references(old));
-        let old = self.unindex(e.id(), moved);
+        let old = self.unindex(id, moved);
         self.index(e, moved);
         old
     }
@@ -321,6 +335,16 @@ impl<E: Entity> Rows<E> {
         }
         Some(e)
     }
+}
+
+fn same_index<E: Entity>(old: &E, new: &E) -> bool {
+    old.node_id() == new.node_id()
+        && old.alt_node_id() == new.alt_node_id()
+        && old.alt_id() == new.alt_id()
+        && old.repo_id() == new.repo_id()
+        && old.number() == new.number()
+        && old.parent_id() == new.parent_id()
+        && old.keys() == new.keys()
 }
 
 fn remove_from(index: &mut Groups, key: i64, id: i64) {

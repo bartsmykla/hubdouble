@@ -737,6 +737,79 @@ fn team(id: i64, org_id: i64, parent_id: Option<i64>) -> Team {
 }
 
 #[test]
+fn a_replaced_row_is_found_only_by_its_new_members_parent_and_slug() {
+    // Given two root teams and a child team of the first with members 7 and 8
+    let s = store();
+    let member = |user_id| TeamMember {
+        user_id,
+        role: TeamRole::Member,
+    };
+    s.update(|tx| {
+        let mut teams = tx.table_mut::<Teams>();
+        teams.insert(team(1, 2, None))?;
+        teams.insert(team(3, 2, None))?;
+        teams.insert(Team {
+            members: vec![member(7), member(8)],
+            ..team(4, 2, Some(1))
+        })?;
+        Ok(())
+    })
+    .unwrap();
+    let seen = |s: &Store| {
+        s.view(|tx| {
+            let teams = tx.table::<Teams>();
+            Ok((
+                [7, 8, 9].map(|user| teams.teams_of(user).map(|t| t.id).collect::<Vec<_>>()),
+                [1, 3].map(|parent| teams.child_teams(parent).map(|t| t.id).collect::<Vec<_>>()),
+                ["team-4", "renamed"].map(|slug| teams.by_slug(2, slug).map(|t| t.id)),
+            ))
+        })
+        .unwrap()
+    };
+
+    // When the child team is replaced with other members and the same parent and slug
+    s.update(|tx| {
+        tx.table_mut::<Teams>().replace(Team {
+            members: vec![member(8), member(9)],
+            ..team(4, 2, Some(1))
+        })?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Then it is a team of its new members only
+    assert_eq!(
+        seen(&s),
+        (
+            [vec![], vec![4], vec![4]],
+            [vec![4], vec![]],
+            [Some(4), None]
+        )
+    );
+
+    // When it is replaced again under the other parent with another slug
+    s.update(|tx| {
+        tx.table_mut::<Teams>().replace(Team {
+            slug: "renamed".to_owned(),
+            members: vec![member(9)],
+            ..team(4, 2, Some(3))
+        })?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Then only its new parent, slug and member find it
+    assert_eq!(
+        seen(&s),
+        (
+            [vec![], vec![], vec![4]],
+            [vec![], vec![4]],
+            [None, Some(4)]
+        )
+    );
+}
+
+#[test]
 fn deleting_an_account_deletes_deep_chains_of_private_forks_and_nested_teams_deepest_first() {
     // Given a chain of private forks under the account's first repository, and a chain of
     // nested teams under its root team, each deeper than a call per level fits in a stack
