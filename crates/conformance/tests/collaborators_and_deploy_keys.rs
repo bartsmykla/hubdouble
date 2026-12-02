@@ -1640,3 +1640,60 @@ async fn removing_a_collaborator_also_withdraws_their_own_pending_invitation() {
     checked(&accepted, 404);
     assert_eq!(role(&server, fixture::CAROL).await, "");
 }
+
+#[tokio::test]
+async fn a_body_that_is_not_an_object_is_refused_without_a_change() {
+    // Given carol's write invitation to acme/public, and bob, a member of acme without a role
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let invitation = checked(
+        &put(&alice, &format!("{PUBLIC}/collaborators/carol"), &json!({})).await,
+        201,
+    );
+
+    // When alice sends each write a JSON array, which the pinned request schemas do not allow
+    let added = put(
+        &alice,
+        &format!("{PUBLIC}/collaborators/bob"),
+        &json!(["admin"]),
+    )
+    .await;
+    let updated = alice
+        .call_json(
+            Method::PATCH,
+            &format!("{PUBLIC}/invitations/{}", invitation["id"]),
+            &json!(["admin"]),
+        )
+        .await;
+    let created = alice
+        .post(&format!("{PUBLIC}/keys"), &json!([KEY_ONE, "CI", false]))
+        .await;
+
+    // Then each is refused, bob has no role, the invitation keeps its role, and no key is added
+    for answer in [&added, &updated, &created] {
+        checked(answer, 422);
+    }
+    assert_eq!(role(&server, fixture::BOB).await, "");
+    let listed = checked(&alice.get(&format!("{PUBLIC}/invitations")).await, 200);
+    assert_eq!(listed[0]["permissions"], "write");
+    let keys = checked(&alice.get(&format!("{PUBLIC}/keys")).await, 200);
+    assert_eq!(ids(&keys), Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn the_users_invitation_list_names_the_scopes_it_accepts() {
+    // Given carol with a classic token
+    let server = start(vec![]).await;
+
+    // When carol lists her invitations
+    let listed = user(&server, fixture::CAROL_TOKEN)
+        .get("user/repository_invitations")
+        .await;
+
+    // Then the answer names the scopes live GitHub names for it
+    checked(&listed, 200);
+    assert_eq!(
+        listed.header("x-accepted-oauth-scopes"),
+        "public_repo, repo, repo:invite"
+    );
+}

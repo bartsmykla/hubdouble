@@ -184,6 +184,20 @@ pub(crate) fn administers(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
     }
 }
 
+pub(crate) fn object_body(ctx: &Ctx<'_>) -> Result<(), ApiError> {
+    let body = ctx.raw_body();
+    let object = matches!(
+        body.iter().find(|b| !b.is_ascii_whitespace()),
+        None | Some(b'{' | b'n')
+    );
+    if object || serde_json::from_slice::<Value>(body).is_err() {
+        return Ok(());
+    }
+    Err(ApiError::unprocessable(
+        "Invalid request.\n\nThe request body is not an object.",
+    ))
+}
+
 pub(crate) fn sender(ctx: &Ctx<'_>) -> Result<Arc<Account>, ApiError> {
     ctx.actor()
         .account()
@@ -427,6 +441,7 @@ struct Update {
 
 fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let held = in_repo(ctx)?;
+    object_body(ctx)?;
     let body: Update = ctx.body()?;
     let org_owned = crate::owner(ctx.tx(), ctx.repo()?)?.kind == AccountKind::Organization;
     let asked = body
@@ -498,7 +513,13 @@ fn mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             rows.push(invitation.clone());
         }
     }
-    let reply = page(ctx, &rows)?;
+    let mut reply = page(ctx, &rows)?;
+    if matches!(ctx.actor(), Actor::User { token, .. } if token.app_id.is_none()) {
+        reply = reply.header(
+            HeaderName::from_static("x-accepted-oauth-scopes"),
+            &INVITE_SCOPES.join(", "),
+        )?;
+    }
     if needs_sso.is_empty() {
         return Ok(reply);
     }
@@ -731,7 +752,7 @@ mod tests {
                 tx.table_mut::<Repos>().insert(repo(11, 1, "two"))?;
                 tx.table_mut::<Repos>().insert(repo(12, 4, "kept"))?;
                 for (id, repo_id, invitee_id, inviter_id) in [
-                    (20, 10, 2, 1),
+                    (20, 10, 2, 4),
                     (21, 11, 3, 1),
                     (22, 12, 3, 4),
                     (23, 12, 2, 3),

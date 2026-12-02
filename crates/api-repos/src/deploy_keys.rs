@@ -29,7 +29,7 @@ const WRITE: Requirement = Requirement {
 };
 
 const MIN_RSA_BITS: usize = 3072;
-const RSA_MINIMUM_AFTER_SEED: i64 = 286 * 24 * 60 * 60;
+const RSA_MINIMUM_SINCE: Timestamp = Timestamp(1_791_936_000);
 const MAX_BLOB: usize = 16 * 1024;
 const MAX_FIELDS: usize = 4;
 const P256: &str = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff";
@@ -261,10 +261,6 @@ struct NewKey {
     last_used: Option<Timestamp>,
 }
 
-fn rsa_minimum_since() -> Timestamp {
-    Timestamp::SEED.plus_seconds(RSA_MINIMUM_AFTER_SEED)
-}
-
 fn insert(tx: &mut TxMut<'_>, new: NewKey, sender_id: i64) -> Result<Arc<DeployKey>, ApiError> {
     let ParsedKey {
         key,
@@ -273,7 +269,7 @@ fn insert(tx: &mut TxMut<'_>, new: NewKey, sender_id: i64) -> Result<Arc<DeployK
     } = parse_key(&new.text).ok_or_else(|| {
         invalid_key("key is invalid. You must supply a key in OpenSSH public key format")
     })?;
-    if short_rsa && new.created_at >= rsa_minimum_since() {
+    if short_rsa && new.created_at >= RSA_MINIMUM_SINCE {
         return Err(invalid_key(
             "key is too short. GitHub recommends using ssh-keygen to generate a RSA key of at least 3072 bits.",
         ));
@@ -368,6 +364,7 @@ struct Create {
 }
 
 fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    crate::invitations::object_body(ctx)?;
     let body: Create = ctx.body()?;
     let text = body
         .key

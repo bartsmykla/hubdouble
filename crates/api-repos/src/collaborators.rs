@@ -138,6 +138,7 @@ struct Add {
 fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let user = person(ctx.tx(), ctx.param("username")?)?.clone();
+    invitations::object_body(ctx)?;
     let body: Add = ctx.body()?;
     if user.id == repo.owner_id {
         return Err(owner_refused());
