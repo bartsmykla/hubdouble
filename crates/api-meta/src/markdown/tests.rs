@@ -279,6 +279,46 @@ fn a_footnote_is_named_as_its_definition_writes_it() {
 }
 
 #[test]
+fn a_footnote_label_is_folded_and_its_name_is_escaped() {
+    // Given a note `Straße` cited as written and as `STRASSE`, and notes named in other
+    // scripts and with marks, whose live answer of 2026-12-01 is below
+    let text = "a[^Straße] b[^STRASSE] c[^résumé] d[^脚注] e[^a b]x [^A_b.c~d]\n\n[^Straße]: one\n[^résumé]: two\n[^脚注]: three\n[^A_b.c~d]: four";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then both spellings cite the one note, and each name is percent-escaped in ids and links
+    assert_eq!(
+        html,
+        "<p>a<sup><a href=\"#fn-Stra%C3%9Fe\" id=\"user-content-fnref-Stra%C3%9Fe\" data-footnote-ref=\"\">1</a></sup> b<sup><a href=\"#fn-Stra%C3%9Fe\" id=\"user-content-fnref-Stra%C3%9Fe-2\" data-footnote-ref=\"\">1</a></sup> c<sup><a href=\"#fn-r%C3%A9sum%C3%A9\" id=\"user-content-fnref-r%C3%A9sum%C3%A9\" data-footnote-ref=\"\">2</a></sup> d<sup><a href=\"#fn-%E8%84%9A%E6%B3%A8\" id=\"user-content-fnref-%E8%84%9A%E6%B3%A8\" data-footnote-ref=\"\">3</a></sup> e[^a b]x <sup><a href=\"#fn-A_b.c~d\" id=\"user-content-fnref-A_b.c~d\" data-footnote-ref=\"\">4</a></sup></p>\n<section data-footnotes=\"\">\n<ol>\n<li id=\"user-content-fn-Stra%C3%9Fe\">\n<p>one <a href=\"#fnref-Stra%C3%9Fe\" data-footnote-backref=\"\" aria-label=\"Back to reference 1\">↩</a> <a href=\"#fnref-Stra%C3%9Fe-2\" data-footnote-backref=\"\" aria-label=\"Back to reference 1-2\">↩<sup>2</sup></a></p>\n</li>\n<li id=\"user-content-fn-r%C3%A9sum%C3%A9\">\n<p>two <a href=\"#fnref-r%C3%A9sum%C3%A9\" data-footnote-backref=\"\" aria-label=\"Back to reference 2\">↩</a></p>\n</li>\n<li id=\"user-content-fn-%E8%84%9A%E6%B3%A8\">\n<p>three <a href=\"#fnref-%E8%84%9A%E6%B3%A8\" data-footnote-backref=\"\" aria-label=\"Back to reference 3\">↩</a></p>\n</li>\n<li id=\"user-content-fn-A_b.c~d\">\n<p>four <a href=\"#fnref-A_b.c~d\" data-footnote-backref=\"\" aria-label=\"Back to reference 4\">↩</a></p>\n</li>\n</ol>\n</section>\n"
+    );
+}
+
+#[test]
+fn the_id_of_a_footnote_reference_is_in_lower_case_in_gfm_mode() {
+    // Given a note `Straße` cited as `STRASSE` and a note with marks in its name, where live
+    // GitHub answered on 2026-12-01 with the ids `user-content-fnref-stra%c3%9fe-<run>` and
+    // `user-content-fnref-r%c3%a9sum%c3%a9!$&amp;+-<run>` for the two references
+    let text = "a[^STRASSE] c[^Résumé!$&+]\n\n[^Straße]: one\n[^résumé!$&+]: two";
+
+    // When it is rendered in `gfm` mode
+    let html = rendered(text, Mode::Gfm);
+
+    // Then the id of each reference is in lower case, and every link and the id of each note
+    // keep the name as its definition writes it
+    for expected in [
+        "href=\"#user-content-fn-Stra%C3%9Fe-",
+        "id=\"user-content-fnref-stra%c3%9fe-",
+        "<li id=\"user-content-fn-Stra%C3%9Fe-",
+        "href=\"#user-content-fnref-Stra%C3%9Fe-",
+        "href=\"#user-content-fn-r%C3%A9sum%C3%A9!$&amp;+-",
+        "id=\"user-content-fnref-r%c3%a9sum%c3%a9!$&amp;+-",
+    ] {
+        assert!(html.contains(expected), "{expected} in {html}");
+    }
+}
+
+#[test]
 fn links_keep_only_the_schemes_that_github_keeps() {
     // Given live samples of links: to GitHub, relative, to an anchor, to a mail address, with
     // a script, FTP, IRC and data scheme, with characters to escape and with a title

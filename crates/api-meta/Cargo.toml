@@ -23,6 +23,7 @@ percent-encoding.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+unicase.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

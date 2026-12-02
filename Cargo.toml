@@ -92,6 +92,7 @@ tar = { version = "=0.4.46", default-features = false }
 tempfile = "=3.27.0"
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+unicase = "=2.10.0"
 unicode-segmentation = "=1.13.3"
 url = "=2.5.9"
 uuid = { version = "=1.29.3", features = ["v4"] }

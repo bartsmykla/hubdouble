@@ -2620,6 +2620,7 @@ dependencies = [
  "pulldown-cmark",
  "serde",
  "serde_json",
+ "unicase",
 ]
 
 [[package]]

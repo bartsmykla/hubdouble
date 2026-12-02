@@ -5,9 +5,12 @@ use std::sync::LazyLock;
 
 use fancy_regex::Regex;
 
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd,
 };
+
+use unicase::UniCase;
 
 use super::html::{self, Frame, Raw};
 use super::{Settings, inline};
@@ -528,7 +531,8 @@ impl<'a> Writer<'_, 'a> {
     fn note_name(&self, label: &str, reference: bool, again: usize) -> String {
         let mut name = String::from(if reference { "fnref-" } else { "fn-" });
         let written = self.note_labels.get(label).map_or(label, String::as_str);
-        html::attribute(&mut name, written);
+        let escaped = utf8_percent_encode(written, NOTE_NAME).to_string();
+        html::attribute(&mut name, &escaped);
         if again > 1 {
             let _ = write!(name, "-{again}");
         }
@@ -540,7 +544,7 @@ impl<'a> Writer<'_, 'a> {
 
     fn cite(&mut self, label: &str) {
         self.child(true);
-        let label = label.to_lowercase();
+        let label = folded(label);
         let cited = &mut self.cited;
         let place = *self.cited_places.entry(label.clone()).or_insert_with(|| {
             cited.push(Cited { label, count: 0 });
@@ -550,8 +554,9 @@ impl<'a> Writer<'_, 'a> {
         let again = self.cited[place].count;
         let label = self.cited[place].label.clone();
         let target = self.note_name(&label, false, 1);
-        let own = self.note_name(&label, true, again);
+        let mut own = self.note_name(&label, true, again);
         let (prefix, described) = if self.settings.gfm {
+            own.make_ascii_lowercase();
             ("user-content-", " aria-describedby=\"footnote-label\"")
         } else {
             ("", "")
@@ -641,7 +646,7 @@ impl<'a> Writer<'_, 'a> {
             }
             note.push(event);
         }
-        self.notes.entry(label.to_lowercase()).or_insert(note);
+        self.notes.entry(folded(label)).or_insert(note);
     }
 
     fn start_alert(&mut self, kind: BlockQuoteKind, empty: bool) {
@@ -1092,7 +1097,25 @@ fn table_cells(text: &str) -> usize {
     cells
 }
 
-/// The label of each footnote definition of `text` as it is written, by its lower-case form.
+const NOTE_NAME: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'<')
+    .add(b'>')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
+fn folded(label: &str) -> String {
+    UniCase::unicode(label).to_folded_case()
+}
+
+/// The label of each footnote definition of `text` as it is written, by its folded form.
 /// GitHub matches a reference in any case and names the note as its definition does.
 fn note_labels(text: &str) -> HashMap<String, String> {
     let mut labels = HashMap::new();
@@ -1104,7 +1127,7 @@ fn note_labels(text: &str) -> HashMap<String, String> {
             .map(|(label, _)| label);
         if let Some(label) = label {
             labels
-                .entry(label.to_lowercase())
+                .entry(folded(label))
                 .or_insert_with(|| label.to_owned());
         }
     }
