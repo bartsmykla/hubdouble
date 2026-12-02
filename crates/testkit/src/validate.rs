@@ -1090,8 +1090,14 @@ mod tests {
         // When its payload is checked
         let errors = webhook_payload("issue_comment", Some("pinned"), &incomplete).unwrap_err();
 
-        // Then the description's webhook-issue-comment-pinned schema names its missing members
-        assert!(errors.iter().any(|e| e.contains("comment")), "{errors:?}");
+        // Then the description's webhook-issue-comment-pinned schema names each missing member
+        assert!(!errors.iter().any(|e| e.contains("octokit")), "{errors:?}");
+        for member in ["issue", "comment", "repository", "sender"] {
+            assert!(
+                errors.iter().any(|e| e.contains(&format!("\"{member}\""))),
+                "{member}: {errors:?}"
+            );
+        }
     }
 
     #[test]
