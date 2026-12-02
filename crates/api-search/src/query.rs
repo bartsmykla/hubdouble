@@ -1582,11 +1582,13 @@ impl Slots {
     }
 
     fn apply(self, q: &mut Query<'_>) {
-        if let Some(any) = self.statuses {
-            q.clauses.push(Clause {
+        match self.statuses {
+            Some(any) if any.is_empty() => q.groups.push(Node::Any(Vec::new())),
+            Some(any) => q.clauses.push(Clause {
                 negated: false,
                 any,
-            });
+            }),
+            None => {}
         }
         match (self.reason, self.not_reason) {
             (Some(Reason::Known(v)), _) => q.add(false, Filter::Reason(v)),
@@ -2364,14 +2366,11 @@ mod tests {
             let not = Query::parse_rest(&negated);
 
             // Then the value finds nothing, and its negation drops nothing
-            let nothing = q.groups == [Node::Any(Vec::new())] && q.clauses.is_empty()
-                || q.groups.is_empty()
-                    && q.clauses
-                        == [Clause {
-                            negated: false,
-                            any: Vec::new(),
-                        }];
-            assert!(nothing && q.refusal.is_none(), "{value}");
+            assert_eq!(
+                (q.finds_nothing(), q.clauses, q.refusal),
+                (true, Vec::new(), None),
+                "{value}"
+            );
             assert_eq!(
                 (not.groups, not.clauses, not.refusal),
                 (Vec::new(), Vec::new(), None),
