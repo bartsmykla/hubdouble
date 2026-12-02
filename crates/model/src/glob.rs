@@ -19,9 +19,12 @@ pub fn codeowners_glob(pattern: &str, text: &str) -> bool {
 
 /// [`codeowners_glob`], or `None` when the match would hold more than `room` heap bytes at
 /// once. A match that the literal head of the pattern decides, or whose rest is `*`, `**` or
-/// `**/*`, holds none. Any other holds 4 bytes for each byte of the rest of the pattern, two
-/// rows of one byte more than the rest of the text has bytes, and 4 bytes for each byte of both
-/// rests when either is not ASCII, each list reserved once at that size.
+/// `**/*`, holds none. Any other holds 4 bytes for each byte of the rest of the pattern and of
+/// the text when either is not ASCII. When its bounded backtracking does not decide it, it
+/// also holds 4 bytes for each character of the rest of the pattern, and, unless the
+/// characters after the last wildcard of the pattern miss the end of the text, two rows of
+/// one byte more than the characters of the text that they leave. Each list is reserved once
+/// at its size.
 #[must_use]
 pub fn codeowners_glob_within(pattern: &str, text: &str, room: usize) -> Option<bool> {
     matches::<false>(pattern, text, room)
@@ -62,21 +65,13 @@ fn matches<const SETS: bool>(pattern: &str, text: &str, room: usize) -> Option<b
         _ => {}
     }
     let hidden = leading_dot || (SETS && has_hidden_child(path));
-    let ascii = tail.is_ascii() && path.is_ascii();
-    let (p, t) = (tail.len(), path.len());
-    let chars = if ascii {
-        0
-    } else {
-        size_of::<char>() * (p + t)
-    };
-    room.checked_sub(chars + size_of::<u32>() * p + 2 * (t + 1))?;
-    Some(if ascii {
-        run(tail, path, SETS, segment_start, hidden)
-    } else {
-        let pattern = chars_of(&pattern[literal..]);
-        let text = chars_of(&text[literal..]);
-        run(&pattern, &text, SETS, segment_start, hidden)
-    })
+    if tail.is_ascii() && path.is_ascii() {
+        return run(tail, path, (SETS, segment_start, hidden), room);
+    }
+    let room = room.checked_sub(size_of::<char>() * (tail.len() + path.len()))?;
+    let pattern = chars_of(&pattern[literal..]);
+    let text = chars_of(&text[literal..]);
+    run(&pattern, &text, (SETS, segment_start, hidden), room)
 }
 
 fn chars_of(text: &str) -> Vec<char> {
@@ -105,13 +100,20 @@ fn has_hidden_child(path: &[u8]) -> bool {
     rest.len() > 1 && contains_pair(last)
 }
 
-fn run<U: Unit>(pattern: &[U], text: &[U], sets: bool, segment_start: bool, hidden: bool) -> bool {
+fn run<U: Unit>(
+    pattern: &[U],
+    text: &[U],
+    (sets, segment_start, hidden): (bool, bool, bool),
+    room: usize,
+) -> Option<bool> {
     if hidden {
-        return tokens_match::<_, true>(pattern, text, sets, segment_start);
+        return tokens_match::<_, true>(pattern, text, (sets, segment_start), room);
     }
     let mut budget = (pattern.len() + 1) * (text.len() + 1);
-    backtrack(pattern, text, sets, &mut budget, 0, segment_start)
-        .unwrap_or_else(|| tokens_match::<_, false>(pattern, text, sets, segment_start))
+    match backtrack(pattern, text, sets, &mut budget, 0, segment_start) {
+        Some(found) => Some(found),
+        None => tokens_match::<_, false>(pattern, text, (sets, segment_start), room),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -310,39 +312,42 @@ impl<'p, U: Unit> Tokens<'p, U> {
 fn tokens_match<U: Unit, const HIDDEN: bool>(
     pattern: &[U],
     text: &[U],
-    sets: bool,
-    segment_start: bool,
-) -> bool {
+    (sets, segment_start): (bool, bool),
+    room: usize,
+) -> Option<bool> {
+    let room = room.checked_sub(size_of::<u32>() * pattern.len())?;
     let Some(tokens) = Tokens::of(pattern, sets, segment_start) else {
-        return false;
+        return Some(false);
     };
     let mut starts = &tokens.starts[..];
     let mut text = text;
     while let Some((&start, before)) = starts.split_last() {
         let last = tokens.at(start);
         if matches!(last, Token::InSegment | Token::Anything | Token::Segments) {
-            return table::<_, HIDDEN>((&tokens, starts), text, segment_start);
+            return table::<_, HIDDEN>((&tokens, starts), text, segment_start, room);
         }
         let Some((&u, rest)) = text.split_last() else {
-            return false;
+            return Some(false);
         };
         if !fits(last, u) {
-            return false;
+            return Some(false);
         }
         if HIDDEN && leading_dot_at(text, rest.len(), segment_start) {
-            return table::<_, true>((&tokens, starts), text, segment_start);
+            return table::<_, true>((&tokens, starts), text, segment_start, room);
         }
         (starts, text) = (before, rest);
     }
-    text.is_empty()
+    Some(text.is_empty())
 }
 
 fn table<U: Unit, const HIDDEN: bool>(
     (tokens, starts): (&Tokens<'_, U>, &[u32]),
     text: &[U],
     segment_start: bool,
-) -> bool {
+    room: usize,
+) -> Option<bool> {
     let n = text.len();
+    room.checked_sub(2 * (n + 1))?;
     let mut later = vec![false; n + 1];
     let mut row = vec![false; n + 1];
     later[n] = true;
@@ -367,7 +372,7 @@ fn table<U: Unit, const HIDDEN: bool>(
         }
         std::mem::swap(&mut row, &mut later);
     }
-    later[0]
+    Some(later[0])
 }
 
 #[cfg(test)]
@@ -478,32 +483,50 @@ mod tests {
     }
 
     #[test]
-    fn a_glob_answers_within_no_room_unless_it_needs_the_full_match() {
-        // Given a text that is not ASCII, whose rest after `b` has 200000 bytes, and the rest
-        // `*é*` of 4 bytes, so that the full match holds 4 * 4 + 2 * 200001 + 4 * 200004 bytes
+    fn a_glob_holds_room_only_for_the_lists_its_match_needs() {
+        // Given a text that is not ASCII, whose rest after `b` holds 100000 times `é` in 200000
+        // bytes, the rest `*é*` of 4 bytes that bounded backtracking decides, and the rest of
+        // 70 times `*é` in 210 bytes that nests too deep for it, whose table holds 4 bytes for
+        // each of its 140 characters and two rows of one byte more than the 99999 characters
+        // before its last `é`
         let text = format!("b{}", "é".repeat(100_000));
-        let held = 4 * 4 + 2 * 200_001 + 4 * 200_004;
-        // When globs that their literal head or a plain star rest decide run without room, and
-        // one that needs the full match runs within one byte less than it holds, within exactly
-        // that and without a bound
+        let deep = format!("b{}", "*é".repeat(70));
+        let copies = |rest: usize| 4 * (rest + 200_000);
+        let table = copies(210) + 4 * 140 + 2 * 100_000;
+        // And an ASCII rest of 70 times `*a` and a `b` that nests too deep, against 100 times
+        // `a`, whose last `b` misses the end of the text, so that it holds only 4 bytes for each
+        // of its 141 characters
+        let (ascii, letters) = (format!("{}b", "*a".repeat(70)), "a".repeat(100));
+        // When the globs run without room, within one byte less than what they hold, within
+        // exactly that and without a bound
         let answers = [
             codeowners_glob_within("a*é*", &text, 0),
             codeowners_glob_within("b*", &text, 0),
             codeowners_glob_within("b**/*", &text, 0),
-            codeowners_glob_within("b*é*", &text, held - 1),
-            codeowners_glob_within("b*é*", &text, held),
-            codeowners_glob_within("b*é*", &text, usize::MAX),
+            codeowners_glob_within("?", "x", 0),
+            codeowners_glob_within("b*é*", &text, copies(4) - 1),
+            codeowners_glob_within("b*é*", &text, copies(4)),
+            codeowners_glob_within(&deep, &text, table - 1),
+            codeowners_glob_within(&deep, &text, table),
+            codeowners_glob_within(&deep, &text, usize::MAX),
+            codeowners_glob_within(&ascii, &letters, 4 * 141 - 1),
+            codeowners_glob_within(&ascii, &letters, 4 * 141),
         ];
-        // Then only the full match needs room, and exactly what it holds
+        // Then a match needs room only for the lists it reads, and exactly what they hold
         assert_eq!(
             answers,
             [
                 Some(false),
                 Some(true),
                 Some(true),
+                Some(true),
                 None,
                 Some(true),
-                Some(true)
+                None,
+                Some(true),
+                Some(true),
+                None,
+                Some(false)
             ]
         );
     }
