@@ -167,4 +167,5 @@ async fn a_committer_with_only_a_date_takes_the_name_and_email_of_the_author() {
     assert_eq!(made["committer"]["name"], "Monalisa Octocat");
     assert_eq!(made["committer"]["email"], "octocat@github.com");
     assert_eq!(made["committer"]["date"], "2011-06-17T21:53:35Z");
+    assert_eq!(made["sha"], "35cb88a5cfb099d3e044c44e746d81aadfff58a6");
 }
