@@ -103,7 +103,7 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
         Deleted::Account(account) => tx
             .table_mut::<DeployKeys>()
             .remove_where(|k| k.token_id.is_some() && k.added_by_id == Some(account.id)),
-        Deleted::Team(_) | Deleted::Environment(_) => {}
+        Deleted::Team(_) | Deleted::Environment(_) | Deleted::Installation(_) => {}
     }
     Ok(())
 }

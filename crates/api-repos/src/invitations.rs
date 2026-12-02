@@ -171,7 +171,7 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
         Deleted::Account(account) => tx
             .table_mut::<Invitations>()
             .remove_where(|i| i.invitee_id == account.id || i.inviter_id == account.id),
-        Deleted::Team(_) | Deleted::Environment(_) => {}
+        Deleted::Team(_) | Deleted::Environment(_) | Deleted::Installation(_) => {}
     }
     Ok(())
 }
