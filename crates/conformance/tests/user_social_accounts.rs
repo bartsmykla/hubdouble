@@ -185,10 +185,19 @@ async fn a_link_that_is_malformed_held_or_past_four_is_refused_and_adds_nothing(
         .await;
     let malformed = add(&alice, &["https://twitter.com/alice", "not a link"]).await;
     let other_scheme = add(&alice, &["ftp://example.com/alice"]).await;
+    let no_authority = add(&alice, &["https:example.com/alice"]).await;
     let again = add(&alice, &["https://twitter.com/alice", held]).await;
 
-    // Then each answers 422, the description's status for a failed validation
-    for answer in [&missing, &scalar, &malformed, &other_scheme, &again] {
+    // Then each answers 422, the description's status for a failed validation, as the
+    // description asks for "Full URLs"
+    for answer in [
+        &missing,
+        &scalar,
+        &malformed,
+        &other_scheme,
+        &no_authority,
+        &again,
+    ] {
         assert_eq!(answer.status.as_u16(), 422);
     }
     assert_eq!(malformed.json()["errors"][0]["code"], "invalid");
@@ -211,8 +220,12 @@ async fn a_link_that_is_malformed_held_or_past_four_is_refused_and_adds_nothing(
     )
     .await;
 
-    // Then that is refused and adds none, and four fit
+    // Then that is refused with a `custom` error that carries a message, as GitHub's docs say
+    // of that code, and adds none, and four fit
     assert_eq!(over.status.as_u16(), 422);
+    let error = &over.json()["errors"][0];
+    assert_eq!(error["code"], "custom");
+    assert!(error["message"].is_string(), "{error}");
     assert_eq!(urls(&own(&alice).await), [held]);
     assert_eq!(add(&alice, &three).await.status.as_u16(), 201);
     assert_eq!(own(&alice).await.as_array().map(Vec::len), Some(4));

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use http::StatusCode;
-use hubdouble_model::{ApiError, FieldError, Grant, Requirement, Scope};
+use hubdouble_model::{ApiError, FieldError, Requirement};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Entity, Rows, Tx, TxMut};
 use serde::Serialize;
@@ -9,23 +9,9 @@ use serde_json::Value;
 use url::Url;
 
 use crate::followers::listed;
-use crate::users::me;
+use crate::users::{PROFILE_WRITE, SIGNED_IN, invalid_request, me};
 
-const SIGNED_IN: Requirement = Requirement {
-    scope: Scope::User,
-    any_of: &[],
-    all_of: &[],
-    scopes: &[],
-};
-const WRITE: Requirement = Requirement {
-    scope: Scope::User,
-    any_of: &[Grant::write("profile")],
-    all_of: &[],
-    scopes: &["user"],
-};
-
-/// The most social accounts that a profile holds, as GitHub's profile docs say.
-pub(crate) const MAX_ACCOUNTS: usize = 4;
+const MAX_ACCOUNTS: usize = 4;
 
 pub(crate) fn register(registry: &mut Registry) {
     registry.handle(
@@ -35,12 +21,12 @@ pub(crate) fn register(registry: &mut Registry) {
     );
     registry.handle(
         "users/add-social-account-for-authenticated-user",
-        WRITE,
+        PROFILE_WRITE,
         add,
     );
     registry.handle(
         "users/delete-social-account-for-authenticated-user",
-        WRITE,
+        PROFILE_WRITE,
         delete,
     );
     registry.handle(
@@ -98,8 +84,7 @@ const NOT_MASTODON: &[&str] = &[
     "pinterest.com",
 ];
 
-/// The provider that GitHub names for a profile link, read from its host and path.
-pub(crate) fn provider(url: &Url) -> &'static str {
+fn provider(url: &Url) -> &'static str {
     let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
         return "generic";
     };
@@ -134,16 +119,24 @@ pub(crate) fn provider(url: &Url) -> &'static str {
     }
 }
 
-fn invalid_request(detail: &str) -> ApiError {
-    ApiError::unprocessable(format!("Invalid request.\n\n{detail}"))
-}
-
 fn refused(code: &str, url: &str) -> ApiError {
     ApiError::unprocessable("Validation Failed").with_error(FieldError {
         resource: "SocialAccount".to_owned(),
         field: "account_urls".to_owned(),
         code: code.to_owned(),
         message: None,
+        value: Some(Value::from(url)),
+    })
+}
+
+fn too_many(url: &str) -> ApiError {
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: "SocialAccount".to_owned(),
+        field: "account_urls".to_owned(),
+        code: "custom".to_owned(),
+        message: Some(format!(
+            "You can add up to {MAX_ACCOUNTS} links to social accounts on your profile"
+        )),
         value: Some(Value::from(url)),
     })
 }
@@ -165,11 +158,16 @@ fn named(ctx: &Ctx<'_>) -> Result<Vec<String>, ApiError> {
     }
 }
 
-/// Reads a profile link as GitHub takes it: an absolute `http` or `https` URL with a host.
-pub(crate) fn parse(text: &str) -> Result<Url, ApiError> {
+fn parse(text: &str) -> Result<Url, ApiError> {
     Url::parse(text)
         .ok()
-        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .filter(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.host_str().is_some()
+                && text
+                    .get(u.scheme().len()..)
+                    .is_some_and(|rest| rest.starts_with("://"))
+        })
         .ok_or_else(|| refused("invalid", text))
 }
 
@@ -180,8 +178,7 @@ fn held(tx: &Tx, user_id: i64) -> Vec<&SocialAccount> {
         .collect()
 }
 
-/// Adds the links to a user's profile in their order, after the links that it holds.
-pub(crate) fn add_links(
+fn add_links(
     tx: &mut TxMut<'_>,
     user_id: i64,
     urls: Vec<String>,
@@ -203,7 +200,7 @@ pub(crate) fn add_links(
     }
     let count = tx.table::<SocialAccounts>().children(user_id).count();
     if let Some((_, over)) = wanted.get(MAX_ACCOUNTS.saturating_sub(count)) {
-        return Err(refused("custom", over));
+        return Err(too_many(over));
     }
     let mut added = Vec::with_capacity(wanted.len());
     for (provider, url) in wanted {
