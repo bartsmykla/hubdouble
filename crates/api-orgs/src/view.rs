@@ -63,6 +63,16 @@ struct TeamOrganization<'a> {
 }
 
 pub fn full_team<'a>(ctx: &Ctx<'_>, org: &'a Account, t: &ModelTeam) -> FullTeam<'a> {
+    full_team_as(ctx, org, t, TeamViewer::new(ctx.tx(), ctx.actor(), org.id))
+}
+
+/// [`full_team`] with the parent shown as `viewer` sees it.
+pub fn full_team_as<'a>(
+    ctx: &Ctx<'_>,
+    org: &'a Account,
+    t: &ModelTeam,
+    viewer: TeamViewer,
+) -> FullTeam<'a> {
     let teams = ctx.tx().table::<Teams>();
     let members: BTreeSet<_> = std::iter::once(t)
         .chain(descendants(teams, t).map(AsRef::as_ref))
@@ -73,7 +83,7 @@ pub fn full_team<'a>(ctx: &Ctx<'_>, org: &'a Account, t: &ModelTeam) -> FullTeam
         .flat_map(|other| other.repos.iter().map(|r| r.repo_id))
         .collect();
     FullTeam {
-        team: team(ctx, org, t, TeamViewer::new(ctx.tx(), ctx.actor(), org.id)),
+        team: team(ctx, org, t, viewer),
         created_at: t.created_at,
         updated_at: t.updated_at,
         members_count: members.len(),

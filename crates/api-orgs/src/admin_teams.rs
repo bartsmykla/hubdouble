@@ -434,11 +434,18 @@ pub fn remove(
     for team in &gone {
         events::team(tx, source, "deleted", team, None, None);
     }
-    let removed: Vec<Team> = gone.iter().map(|t| Team::clone(t)).collect();
-    let granted = granted_repos(tx, &removed);
-    let members = members_below(tx, &removed);
+    let lost: Vec<(Vec<i64>, Vec<i64>)> = gone
+        .iter()
+        .map(|t| {
+            let members = t.members.iter().map(|m| m.user_id).collect();
+            (granted_repos(tx, std::slice::from_ref(t)), members)
+        })
+        .collect();
     tx.delete(&Deleted::Team(gone[0].clone()))?;
-    changes::revoke_forks(tx, org_id, &granted, &members)
+    for (granted, members) in lost {
+        changes::revoke_forks(tx, org_id, &granted, &members)?;
+    }
+    Ok(())
 }
 
 fn members_below(tx: &Tx, teams: &[Team]) -> Vec<i64> {

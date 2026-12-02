@@ -4,7 +4,8 @@ use std::sync::Arc;
 use http::{HeaderName, StatusCode};
 use hubdouble_auth::{self as auth, Actor, Target};
 use hubdouble_model::{
-    Access, Account, ApiError, FieldError, Repo, RepoRole, Team, TeamPrivacy, TeamRole, TokenKind,
+    Access, Account, ApiError, FieldError, OrgRole, Repo, RepoRole, Team, TeamPrivacy, TeamRole,
+    TokenKind,
 };
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Installations, Repos, Teams, Tx};
@@ -251,6 +252,16 @@ fn maintainers(tx: &Tx, org: &Account, logins: &[String]) -> Result<Vec<Arc<Acco
         .collect()
 }
 
+fn sees(ctx: &Ctx<'_>, repo: &Repo) -> bool {
+    auth::can_see(ctx.tx(), ctx.actor(), repo)
+        && (!repo.is_private()
+            || ctx
+                .tx()
+                .table::<Accounts>()
+                .get(repo.owner_id)
+                .is_none_or(|owner| members::sso_passed(ctx, owner)))
+}
+
 fn repositories(
     ctx: &Ctx<'_>,
     org: &Account,
@@ -266,12 +277,15 @@ fn repositories(
                     let owner = tx.table::<Accounts>().by_login(owner)?;
                     tx.table::<Repos>().by_name(owner.id, name)
                 })
-                .filter(|repo| auth::can_see(tx, ctx.actor(), repo))
+                .filter(|repo| sees(ctx, repo))
                 .filter(|repo| admin_teams::org_owns(tx, org.id, repo))
                 .cloned()
                 .ok_or_else(|| team_invalid("repo_names"))?;
             if !administers(ctx, org, &repo) {
                 return Err(no_admin());
+            }
+            if repo.archived {
+                return Err(ApiError::new(403, auth::ARCHIVED_REST));
             }
             Ok(repo)
         })
@@ -483,7 +497,7 @@ pub fn repos(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
             let repo = tx.table::<Repos>().get(id)?;
             Some((repo, accounts.get(repo.owner_id)?, role))
         })
-        .filter(|(repo, _, _)| auth::can_see(tx, ctx.actor(), repo))
+        .filter(|(repo, _, _)| sees(ctx, repo))
         .collect();
     ctx.page(&items, |(repo, owner, role)| {
         view::team_repository(ctx.urls(), repo, owner, *role)
@@ -627,7 +641,15 @@ fn list_own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             })
         })
         .partition(|(_, org)| members::sso_passed(ctx, org));
-    let reply = ctx.page(&shown, |(t, org)| view::full_team(ctx, org, t))?;
+    let me = user.id;
+    let reply = ctx.page(&shown, |(t, org)| {
+        let viewer = match crate::hierarchy::org_role(tx, org.id, me) {
+            Some(OrgRole::Admin) => TeamViewer::Admin,
+            Some(OrgRole::Member) => TeamViewer::Member(me),
+            None => TeamViewer::Outside,
+        };
+        view::full_team_as(ctx, org, t, viewer)
+    })?;
     let orgs: BTreeSet<i64> = behind_sso.iter().map(|(_, org)| org.id).collect();
     if orgs.is_empty() {
         return Ok(reply);

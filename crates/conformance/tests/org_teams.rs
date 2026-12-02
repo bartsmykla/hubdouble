@@ -868,6 +868,99 @@ async fn the_teams_of_a_user_token_of_an_app_without_members_access_are_listed()
         [json!("root"), json!("child"), json!("crew"), json!("dev")]
     );
     assert_eq!(teams.json()[3]["name"], "开发");
+    assert_eq!(teams.json()[1]["parent"]["id"], ROOT);
+}
+
+#[tokio::test]
+async fn deleting_a_parent_team_deletes_only_the_forks_of_members_of_the_child_that_gave_access() {
+    // Given hub with two children: one gives bob acme/private, the other holds only dave;
+    // both own a private fork of acme/private
+    let server = setup()
+        .entry(json!({
+            "kind": "user", "login": "dave", "tokens": [{"token": DAVE}],
+        }))
+        .entry(json!({"kind": "org_membership", "org": "acme", "login": "dave"}))
+        .entry(json!({"kind": "team", "org": "acme", "name": "Hub"}))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Readers", "parent": "hub",
+            "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Others", "parent": "hub",
+            "members": [{"login": "dave"}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "private-fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "dave", "name": "private-fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
+        .start()
+        .await;
+
+    // When alice deletes hub
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/hub")
+            .await,
+        204,
+    );
+
+    // Then bob, who lost acme/private, loses his fork, and dave, who never had it, keeps his
+    expect(
+        client(&server, BOB).get("repos/bob/private-fork").await,
+        404,
+    );
+    expect(
+        client(&server, DAVE).get("repos/dave/private-fork").await,
+        200,
+    );
+}
+
+#[tokio::test]
+async fn a_team_create_refuses_an_archived_repository_and_one_behind_sso() {
+    // Given acme's archived repository and a private fork of acme/private in the SSO-enforced
+    // acme-sso, where alice, an owner of both, has no SSO
+    let server = setup()
+        .entry(json!({
+            "kind": "repository", "owner": "acme", "name": "old", "visibility": "public",
+            "archived": true, "files": {"README.md": "# old\n"},
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "acme-sso", "name": "fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Holders",
+            "repositories": [{"repository": "acme-sso/fork", "permission": "read"}],
+        }))
+        .start()
+        .await;
+    let alice = client(&server, OWNER);
+
+    // When alice creates a team with each, and lists the repositories of holders
+    let archived = alice
+        .post(
+            "orgs/acme/teams",
+            &json!({"name": "Old", "repo_names": ["acme/old"]}),
+        )
+        .await;
+    let behind_sso = alice
+        .post(
+            "orgs/acme/teams",
+            &json!({"name": "Guarded", "repo_names": ["acme-sso/fork"]}),
+        )
+        .await;
+    let listed = expect(alice.get("orgs/acme/teams/holders/repos").await, 200);
+
+    // Then GitHub keeps teams off an archived repository, and the fork behind SSO is neither
+    // added nor listed
+    expect(archived, 403);
+    expect(behind_sso, 422);
+    assert_eq!(ids(&listed, "full_name"), Vec::<Value>::new());
 }
 
 fn user_token(server: &TestServer, token: &str, user_id: i64, app_id: i64) {
