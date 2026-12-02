@@ -1693,6 +1693,10 @@ async fn a_negated_commit_state_drops_the_same_positive_one_but_a_negated_issue_
             &["Write docs".to_owned()],
         ),
         ("status:%22in+progress%22+-status:%22in+progress%22", &[]),
+        (
+            "status:done+status:pending+-status:done",
+            &["Proposal beta".to_owned()],
+        ),
     ];
     assert!(![&all, &not_pending, &not_success].contains(&&pending));
     assert_eq!(success, ["Proposal alpha"]);
@@ -1701,15 +1705,17 @@ async fn a_negated_commit_state_drops_the_same_positive_one_but_a_negated_issue_
         let found = titles(query).await;
 
         // Then a negated commit state drops each positive one of the same value in the same
-        // case and still drops its items, while a negated issue status keeps the positive one,
-        // as live jquery/jquery searches found the 2592 of -status:pending for
+        // case, as live jquery/jquery searches found the 2592 of -status:pending for
         // status:pending -status:pending in either order, the 5488 of -status:success for
         // status:success -status:success, all 5664 items for status:error -status:error and
-        // status:SUCCESS -status:SUCCESS, none for status:error -status:ERROR, the 3072 of
-        // status:pending for status:pending -status:PENDING, the 176 of status:success for
-        // status:pending status:success -status:pending, 2373 of the 5434 of status:done for
-        // status:pending status:done -status:pending, and none for status:"in progress"
-        // -status:"in progress" and status:done -status:done
+        // status:SUCCESS -status:SUCCESS, none for status:error -status:ERROR, and the 3072
+        // of status:pending for status:pending -status:PENDING; it still drops its items from
+        // the other statuses, as they found the 176 of status:success for status:pending
+        // status:success -status:pending and 2373 of the 5434 of status:done for
+        // status:pending status:done -status:pending; and a negated issue status keeps its
+        // positive one and drops its items, as they found none for status:"in progress"
+        // -status:"in progress" and status:done -status:done, and 11 of the 3072 of
+        // status:pending for status:done status:pending -status:done
         assert_eq!(found, *expected, "{query}");
     }
 }
