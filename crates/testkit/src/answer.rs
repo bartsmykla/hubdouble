@@ -56,8 +56,9 @@ const NO_DOCS_ON_LIVE_GITHUB: [LiveEvidence; 1] = [LiveEvidence {
 }];
 
 /// The only answers with a status that the description leaves out: each one is an error body,
-/// as the docs prose describes errors.
-const UNDESCRIBED_ON_LIVE_GITHUB: [LiveEvidence; 3] = [
+/// as the docs prose describes errors. The command of an entry may read a GitHub client's source
+/// that relies on the status, rather than a live answer.
+const UNDESCRIBED_BY_CLIENT_EVIDENCE: [LiveEvidence; 3] = [
     LiveEvidence {
         operation_id: "actions/create-repo-variable",
         status: 409,
@@ -78,8 +79,8 @@ const UNDESCRIBED_ON_LIVE_GITHUB: [LiveEvidence; 3] = [
     },
 ];
 
-fn live_undescribed(id: &str, status: u16) -> bool {
-    UNDESCRIBED_ON_LIVE_GITHUB
+fn client_undescribed(id: &str, status: u16) -> bool {
+    UNDESCRIBED_BY_CLIENT_EVIDENCE
         .iter()
         .any(|e| e.operation_id == id && e.status == status && !e.command.is_empty())
 }
@@ -705,7 +706,7 @@ fn check_operation(
             }
         }
         None if x.status == 412 => errors.extend(precondition_failed(x, op.id)),
-        None if live_undescribed(op.id, x.status) => errors.extend(error_body(x, op.id)),
+        None if client_undescribed(op.id, x.status) => errors.extend(error_body(x, op.id)),
         None if PROSE_REDIRECTS.contains(&x.status) => errors.extend(redirect(x, op.id)),
         None => errors.push(format!(
             "{}: {} is neither documented for the operation nor by the docs prose",
@@ -1567,7 +1568,7 @@ mod tests {
         let post = |path| check(&exchange("POST", path, 409, &h, body), &yes);
         assert!(post("/repos/o/r/actions/variables").is_ok());
         assert!(post("/repos/o/r/labels").is_err());
-        for e in UNDESCRIBED_ON_LIVE_GITHUB {
+        for e in UNDESCRIBED_BY_CLIENT_EVIDENCE {
             assert!(e.command.starts_with("gh api") && !e.date.is_empty());
         }
     }
