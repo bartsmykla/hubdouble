@@ -156,11 +156,7 @@ fn repository(
             .in_repo(repo.id)
             .filter(|i| i.state == IssueState::Open)
             .count();
-        let forks = tx
-            .table::<Repos>()
-            .iter()
-            .filter(|f| f.fork_of == Some(repo.id))
-            .count();
+        let forks = tx.table::<Repos>().fork_count(repo.id);
         counted.push((repo.id, count(open), count(forks)));
         (count(open), count(forks))
     });
@@ -216,10 +212,10 @@ fn listed(
     let since = ctx.since(docs)?;
     let wanted: Vec<&str> = q
         .get("labels")
+        .map(|l| l.trim_end_matches(','))
+        .filter(|l| !l.is_empty())
         .into_iter()
         .flat_map(|l| l.split(','))
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
         .collect();
     let tx = ctx.tx();
     let (repos, withheld) = readable(tx, ctx.actor(), repos);

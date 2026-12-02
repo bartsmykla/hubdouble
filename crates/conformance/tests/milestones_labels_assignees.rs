@@ -1165,6 +1165,9 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     let created = titles(&alice, "issues?filter=created&orgs=true").await;
     let mentioned = titles(&alice, "issues?filter=mentioned").await;
     let everything = titles(&alice, "issues?filter=all&labels=bug").await;
+    let trailing_comma = titles(&alice, "issues?filter=all&labels=bug,").await;
+    let spaced = titles(&alice, "issues?filter=all&labels=%20bug").await;
+    let blank_between = titles(&alice, "issues?filter=all&labels=bug,,bug").await;
     let own = titles(&alice, "user/issues?state=all").await;
     let org = titles(&alice, "orgs/acme/issues").await;
     let org_all = titles(&alice, "orgs/acme/issues?filter=repos&state=bogus").await;
@@ -1195,6 +1198,9 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     );
     assert_eq!(mentioned, "alice/own#2");
     assert_eq!(everything, "acme/private#1 acme/public#1");
+    assert_eq!(trailing_comma, everything);
+    assert_eq!(spaced, "");
+    assert_eq!(blank_between, "");
     assert_eq!(own, "alice/own#1");
     assert_eq!(org, "acme/public#3 acme/private#1 acme/public#1");
     assert_eq!(
