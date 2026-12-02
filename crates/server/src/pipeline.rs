@@ -345,7 +345,7 @@ impl Inner {
         };
         let request = named.as_ref().map(|(path, params)| r.named(path, params));
         let r = request.as_ref().unwrap_or(r);
-        let resolved = resolve_target(tx, r.params)?;
+        let resolved = resolve_target(tx, r.params, r.entry.requirement.scope)?;
         let (target, repo) = match &resolved {
             Resolved::Moved(repo) => {
                 hubdouble_auth::authorize_redirect(tx, &actor, &r.entry.requirement, repo)?;
@@ -1253,8 +1253,14 @@ enum Resolved {
     Org(Arc<Account>),
 }
 
-fn resolve_target(tx: &Tx, params: &Params) -> Result<Resolved, ApiError> {
+fn resolve_target(tx: &Tx, params: &Params, scope: Scope) -> Result<Resolved, ApiError> {
     let accounts = tx.table::<Accounts>();
+    if scope == Scope::Org
+        && let Some(org) = params.get("org")
+    {
+        let org = accounts.by_login(org).ok_or_else(ApiError::not_found)?;
+        return Ok(Resolved::Org(org.clone()));
+    }
     if let (Some(owner), Some(name)) = (params.get("owner"), params.get("repo")) {
         let repos = tx.table::<Repos>();
         if let Some(repo) = accounts
