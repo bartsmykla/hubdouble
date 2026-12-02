@@ -17,6 +17,10 @@ env:
   BASE_REF: ${{ github.event_name == 'push' && github.event.before || 'origin/main' }}
   ROUNDS: 5
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   plan:
     runs-on: ubuntu-latest
@@ -24,27 +28,20 @@ jobs:
     outputs:
       base: ${{ steps.plan.outputs.base }}
       head: ${{ steps.plan.outputs.head }}
-      benches: ${{ steps.plan.outputs.benches }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: the base, the head and the criterion bench binaries that either has
+      - name: the base and the head
         id: plan
         run: |
           base=$(git rev-parse "$BASE_REF")
           head=$(git rev-parse HEAD)
-          benches=$(
-            for sha in "$base" "$head"; do
-              git grep -h -A1 '^\[\[bench\]\]' "$sha" -- 'crates/*/Cargo.toml'
-            done | sed -n 's/^name = "\(.*\)"$/\1/p' | grep -vx targets | sort -u | jq -Rnc '[inputs]'
-          )
-          echo "base $base, head $head, criterion bench binaries $benches"
+          echo "base $base, head $head"
           {
             echo "base=$base"
             echo "head=$head"
-            echo "benches=$benches"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -70,7 +67,7 @@ jobs:
       - name: build the benchmarks
         run: |
           out="$RUNNER_TEMP/out"
-          mkdir -p "$out/benches-$SIDE" "$out/targets-$SIDE" "$out/expected-$SIDE"
+          mkdir -p "$out/benches-$SIDE" "$out/targets-$SIDE" "$out/expected-$SIDE" "$out/lists-$SIDE"
           cargo bench --workspace --bench '*' --locked --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .executable != null
                       and (.target.kind | index("bench"))) | "\(.target.name) \(.executable)"' \
@@ -83,9 +80,16 @@ jobs:
               done
           test -x "$out/targets-$SIDE/targets"
           for exe in "$out/benches-$SIDE"/*; do
-            "$exe" --bench --list --format terse
-          done > "$out/expected-$SIDE/expected-$SIDE.txt"
-          wc -l "$out/expected-$SIDE/expected-$SIDE.txt"
+            "$exe" --bench --list --format terse > "$out/lists-$SIDE/$(basename "$exe").txt"
+          done
+          cat "$out/lists-$SIDE"/*.txt > "$out/expected-$SIDE/expected-$SIDE.txt"
+          wc -l "$out/lists-$SIDE"/*.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lists-${{ matrix.side }}
+          path: ${{ runner.temp }}/out/lists-${{ matrix.side }}
+          if-no-files-found: error
+          retention-days: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benches-${{ matrix.side }}
@@ -138,16 +142,59 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  shards:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      shards: ${{ steps.shards.outputs.shards }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lists-*
+          path: ${{ runner.temp }}
+      - name: the bench binaries of either side, grouped so that each benchmark runs in one job
+        id: shards
+        run: |
+          python3 -I - "$RUNNER_TEMP" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, pathlib, sys
+
+          parent = {}
+
+          def find(x):
+              while parent.setdefault(x, x) != x:
+                  parent[x] = parent[parent[x]]
+                  x = parent[x]
+              return x
+
+          for path in sorted(pathlib.Path(sys.argv[1]).glob("lists-*/*.txt")):
+              binary = ("binary", path.stem)
+              find(binary)
+              for line in path.read_text().splitlines():
+                  title = line.removesuffix(": benchmark")
+                  if title != line:
+                      parent[find(binary)] = find(("title", title))
+          groups = {}
+          for kind, name in list(parent):
+              if kind == "binary":
+                  groups.setdefault(find((kind, name)), []).append(name)
+          shards = sorted(sorted(group) for group in groups.values())
+          shards = [{"name": group[0], "benches": " ".join(group)} for group in shards]
+          print(json.dumps(shards), file=sys.stderr)
+          print("shards=" + json.dumps(shards))
+          PY
+
   criterion:
-    needs: [plan, build]
+    name: criterion ${{ matrix.shard.name }}
+    needs: [plan, build, shards]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        bench: ${{ fromJSON(needs.plan.outputs.benches) }}
+        shard: ${{ fromJSON(needs.shards.outputs.shards) }}
     env:
-      BENCH: ${{ matrix.bench }}
+      BENCHES: ${{ matrix.shard.benches }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -165,16 +212,18 @@ jobs:
             order="base head"
             if [ $((round % 2)) -eq 0 ]; then order="head base"; fi
             for side in $order; do
-              exe="$RUNNER_TEMP/benches-$side/$BENCH"
-              if [ -f "$exe" ]; then
-                chmod +x "$exe"
-                "$exe" --bench --warm-up-time 1 --measurement-time 1 --save-baseline "$side-$round"
-              fi
+              for bench in $BENCHES; do
+                exe="$RUNNER_TEMP/benches-$side/$bench"
+                if [ -f "$exe" ]; then
+                  chmod +x "$exe"
+                  "$exe" --bench --warm-up-time 1 --measurement-time 1 --save-baseline "$side-$round"
+                fi
+              done
             done
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: criterion-${{ matrix.bench }}
+          name: criterion-${{ matrix.shard.name }}
           path: |
             target/criterion
             !target/criterion/**/report
@@ -239,7 +288,7 @@ jobs:
           retention-days: 1
 
   bench:
-    needs: [plan, build, image, criterion, targets]
+    needs: [plan, build, image, shards, criterion, targets]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
