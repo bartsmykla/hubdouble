@@ -691,16 +691,83 @@ fn codeowners_change_beside_other_directories(c: &mut Criterion) {
         let areas = (1..=20_000).fold(String::new(), |text, n| {
             text + &format!("/{root}area-{n}/ @owner\n")
         });
-        codeowners_change_push(
+        let owners = format!("{areas}/{root}changes/ @owner\n");
+        let (store, git, _) = world();
+        seed_git(&store, &git);
+        let tip = seed_codeowners(
+            &store,
+            &git,
+            &owners,
+            &[format!("{root}changes/1.txt")],
+            100,
+        );
+        push_codeowners_back_and_forth(
             c,
             &format!(
                 "push_a_codeowners_change_to_the_base_of_100_pulls_beside_20000_rules_of_{place}"
             ),
-            &format!("{areas}/{root}changes/ @owner\n"),
-            &[format!("{root}changes/1.txt")],
-            100,
+            (&store, &git),
+            &owners,
+            tip,
         );
     }
+}
+
+fn push_codeowners_back_and_forth(
+    c: &mut Criterion,
+    name: &str,
+    (store, git): (&Store, &Git),
+    owners: &str,
+    tip: ObjectId,
+) {
+    let sig = Signature::seed();
+    let [first, second] = store
+        .update_quiet(|tx| {
+            let commit = |tx: &mut hubdouble_store::TxMut<'_>, parent: ObjectId, n: u64| {
+                git.commit(
+                    tx,
+                    2,
+                    1,
+                    "owners",
+                    Some(parent),
+                    &[owners_file(owners, n)],
+                    "owners",
+                    &sig,
+                    &sig,
+                    false,
+                )
+            };
+            let first = commit(tx, tip, 1)?;
+            let second = commit(tx, first, 2)?;
+            git.update_ref(tx, 2, 1, "refs/heads/main", Some(tip), Some(first), false)?;
+            Ok([first, second])
+        })
+        .unwrap_or_else(|e| panic!("write the owners: {e:?}"));
+    let mut at = (first, second);
+    c.bench_function(name, |b| {
+        b.iter_custom(|iters| {
+            let mut spent = Duration::ZERO;
+            for _ in 0..iters {
+                let started = Instant::now();
+                store
+                    .update_quiet(|tx| {
+                        Ok(git.update_ref(
+                            tx,
+                            2,
+                            1,
+                            "refs/heads/main",
+                            Some(at.0),
+                            Some(at.1),
+                            true,
+                        )?)
+                    })
+                    .unwrap_or_else(|e| panic!("push the owners: {e:?}"));
+                spent += started.elapsed();
+                at = (at.1, at.0);
+            }
+            spent
+        });
+    });
 }
 
 fn owners_file(owners: &str, n: u64) -> FileChange {
