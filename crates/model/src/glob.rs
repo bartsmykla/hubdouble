@@ -101,6 +101,7 @@ enum Token<'p, U> {
     Segments,
 }
 
+#[inline]
 fn next_token<U: Unit>(
     pattern: &[U],
     sets: bool,
