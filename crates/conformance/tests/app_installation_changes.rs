@@ -629,6 +629,8 @@ async fn a_repository_admin_adds_and_removes_a_repository_of_an_installation() {
 
     // Then GitHub refuses it, and the installation keeps the repository
     assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(answer.json()["errors"][0]["resource"], "Installation");
+    assert_eq!(answer.json()["errors"][0]["code"], "custom");
     assert_eq!(events(&server).await, Vec::<Value>::new());
     assert_eq!(ok(&reader.get(&listed).await)["total_count"], 1);
 

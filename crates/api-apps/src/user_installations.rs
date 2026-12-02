@@ -1,7 +1,7 @@
 use hubdouble_auth::{Actor, can_see, has_sso, repo_role, require_sso};
 use hubdouble_model::{
-    ApiError, Grant, Installation, MembershipState, OrgRole, Repo, RepoRole, RepositorySelection,
-    Requirement, Scope, Token, TokenKind,
+    ApiError, FieldError, Grant, Installation, MembershipState, OrgRole, Repo, RepoRole,
+    RepositorySelection, Requirement, Scope, Token, TokenKind,
 };
 use hubdouble_render::{self as render, RepoPermissions};
 use hubdouble_rest::{Ctx, Registry, Reply};
@@ -188,6 +188,18 @@ fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     change(ctx, false, REMOVE_DOCS)
 }
 
+fn refused(message: &str, docs: &'static str) -> ApiError {
+    ApiError::unprocessable("Validation Failed")
+        .with_error(FieldError {
+            resource: "Installation".to_owned(),
+            field: "repository_id".to_owned(),
+            code: "custom".to_owned(),
+            message: Some(message.to_owned()),
+            value: None,
+        })
+        .with_docs(docs)
+}
+
 fn change(ctx: &mut Ctx<'_>, add: bool, docs: &'static str) -> Result<Reply, ApiError> {
     let Actor::User { token, user } = ctx.actor() else {
         return Err(ApiError::unauthorized());
@@ -224,19 +236,19 @@ fn change(ctx: &mut Ctx<'_>, add: bool, docs: &'static str) -> Result<Reply, Api
     let (repo_id, sender, now) = (repo.id, user.id, ctx.now());
     let all = before.repository_selection == RepositorySelection::All;
     if !add && all {
-        return Err(ApiError::unprocessable(
+        return Err(refused(
             "The installation has access to all repositories of the account",
-        )
-        .with_docs(docs));
+            docs,
+        ));
     }
     if all || before.repo_ids.contains(&repo_id) == add {
         return Ok(Reply::empty());
     }
     if !add && repos(tx, &before, None).all(|held| held.id == repo_id) {
-        return Err(
-            ApiError::unprocessable("The installation would be left without a repository")
-                .with_docs(docs),
-        );
+        return Err(refused(
+            "The installation would be left without a repository",
+            docs,
+        ));
     }
     let mut next = before.clone();
     if add {
