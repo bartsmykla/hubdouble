@@ -5,6 +5,7 @@ mod emails;
 mod followers;
 mod gpg;
 mod graphql;
+mod hovercard;
 mod keys;
 mod oauth;
 mod params;
@@ -27,6 +28,7 @@ pub fn register(r: &mut Registrar<'_>) {
     gpg::register(r.rest);
     blocks::register(r.rest);
     social::register(r.rest);
+    hovercard::register(r.rest);
     oauth::register(r.rest);
     device::register(r.rest);
     sso::register(r.rest);

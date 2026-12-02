@@ -26,11 +26,18 @@ const COLLABORATOR_REMOVAL_422: &str =
 const GPG_KEY_DELETE_422: &str =
     "the pinned description lists 422 for the deletion of a GPG key, and the docs name no cause";
 
+const HOVERCARD_422: &str = "the pinned description lists 422 for a hovercard, and live GitHub gave one only for an issue ID whose cause no read shows (gh api users/babakks/hovercard?subject_type=issue&subject_id=5605140960, 2026-12-02)";
+
 const DESCRIBED_NOT_SENT: &[(&str, Case, &str)] = &[
     (
         "DELETE /user/gpg_keys/{gpg_key_id}",
         Case::Invalid,
         GPG_KEY_DELETE_422,
+    ),
+    (
+        "GET /users/{username}/hovercard",
+        Case::Invalid,
+        HOVERCARD_422,
     ),
     (
         "GET /orgs/{org}/hooks/{hook_id}/deliveries/{delivery_id}",
