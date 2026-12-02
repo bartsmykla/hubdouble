@@ -1368,35 +1368,52 @@ async fn an_unknown_state_value_finds_nothing_unless_a_known_state_gives_the_sta
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    let (open, all) = (titles("is:open").await, titles("").await);
+    let (open, closed) = (titles("is:open").await, titles("is:closed").await);
+    let all = titles("").await;
     let cases: &[(&str, &[String])] = &[
         ("state:CLOSED+state:open", &open),
         ("state:open+state:CLOSED", &open),
         ("state:zzz+state:open", &open),
         ("state:CLOSED+is:open", &open),
         ("state:zzz+is:open", &open),
+        ("state:zzz+is:closed", &closed),
         ("state:CLOSED+state:closed+state:open", &all),
+        ("state:zzz+-state:zzz", &all),
+        ("-state:zzz+state:zzz", &all),
+        ("state:CLOSED+-state:CLOSED", &all),
+        ("state:zzz+state:open+-state:closed", &open),
+        ("state:zzz+-state:zzz+-state:open", &closed),
         ("state:CLOSED", &[]),
         ("state:CLOSED+-state:closed", &[]),
+        ("state:Zzz+-state:zzz", &[]),
+        ("state:zzz+-state:yyy", &[]),
+        ("state:zzz+state:open+-state:open", &[]),
+        ("state:zzz+is:merged", &[]),
         ("is:zzz+is:open", &[]),
         ("is:open+is:zzz", &[]),
         ("type:zzz+type:issue", &[]),
         ("type:issue+type:zzz", &[]),
         ("is:zzz+state:open", &[]),
     ];
-    assert!(!open.is_empty() && open != all);
+    assert!(!open.is_empty() && !closed.is_empty() && open != all);
     for (query, expected) in cases {
         // When a query with an unknown state:, is: or type: value runs through REST
         let found = titles(query).await;
 
-        // Then an unknown state: value gives way to a positive state: with a known value or
-        // to is:open, in any order, but not to a negated state:, while an unknown is: or type:
-        // value finds nothing beside any other, as live jquery/jquery searches found the 72
-        // issues of is:issue state:open for state:CLOSED state:open, state:open state:CLOSED,
-        // state:zzz state:open and state:CLOSED is:open, the 98 items of is:open for
-        // state:zzz is:open, all 2394 issues for state:CLOSED state:closed state:open, and
-        // none for state:CLOSED, state:CLOSED -state:closed, is:zzz is:open, is:open is:zzz,
-        // type:zzz type:issue, type:issue type:zzz and is:zzz state:open
+        // Then a negated state: drops each positive state: of the same value in the same case,
+        // and an unknown state: value left gives way to is:open or is:closed or to a positive
+        // state: with a known value left, in any order, but not to a negated state: or
+        // is:merged, while an unknown is: or type: value finds nothing beside any other, as
+        // live jquery/jquery searches found the 72 issues of is:issue state:open for
+        // state:CLOSED state:open, state:open state:CLOSED, state:zzz state:open and
+        // state:CLOSED is:open, the 98 items of is:open for state:zzz is:open and state:zzz
+        // state:open -state:closed, the 5566 of is:closed for state:zzz is:closed and
+        // state:zzz -state:zzz -state:open, all 2394 issues for state:CLOSED state:closed
+        // state:open, all 5664 items for state:zzz -state:zzz in either order and for
+        // state:CLOSED -state:CLOSED, and none for state:CLOSED, state:CLOSED -state:closed,
+        // state:Zzz -state:zzz, state:zzz -state:yyy, state:zzz state:open -state:open,
+        // state:zzz is:merged, is:zzz is:open, is:open is:zzz, type:zzz type:issue,
+        // type:issue type:zzz and is:zzz state:open
         assert_eq!(found, *expected, "{query}");
     }
 }

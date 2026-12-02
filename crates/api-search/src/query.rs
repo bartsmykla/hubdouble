@@ -1487,21 +1487,18 @@ struct Parser<'q> {
     toks: Vec<Tok<'q>>,
     read: Vec<Option<Parsed<'q>>>,
     scoped: bool,
-    slots: Slots,
+    slots: Slots<'q>,
     text: (usize, usize),
     wordless: bool,
 }
 
 #[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag records one qualifier of the query until the parse applies them"
-)]
-struct Slots {
+struct Slots<'q> {
     is_state: Option<Is>,
     states: Vec<Is>,
     not_states: Vec<Is>,
-    unknown_state: bool,
+    unknown_states: Vec<&'q str>,
+    not_unknown_states: Vec<&'q str>,
     is_kind: Option<Is>,
     type_kind: Option<Is>,
     merge: Option<Is>,
@@ -1534,8 +1531,8 @@ enum Reason {
     Unknown,
 }
 
-impl Slots {
-    fn take<'q>(&mut self, parsed: Parsed<'q>, key: &str, negated: bool) -> Option<Parsed<'q>> {
+impl Slots<'_> {
+    fn take<'p>(&mut self, parsed: Parsed<'p>, key: &str, negated: bool) -> Option<Parsed<'p>> {
         match parsed {
             Parsed::Filter(Filter::Is(v @ (Is::Public | Is::Private))) => self.visibility = Some(v),
             Parsed::Filter(Filter::Is(v @ (Is::Locked | Is::Unlocked))) => self.lock = Some(v),
@@ -1657,7 +1654,11 @@ impl Slots {
             q.add(false, Filter::Is(state));
             return;
         }
-        if self.unknown_state && self.states.is_empty() {
+        let unknown = self
+            .unknown_states
+            .iter()
+            .any(|v| !self.not_unknown_states.contains(v));
+        if unknown && self.states.iter().all(|s| self.not_states.contains(s)) {
             q.groups.push(Node::Any(Vec::new()));
             return;
         }
@@ -1941,7 +1942,11 @@ impl<'q> Parser<'q> {
                     return true;
                 }
                 "state" => {
-                    self.slots.unknown_state |= !negated;
+                    if negated {
+                        self.slots.not_unknown_states.push(value);
+                    } else {
+                        self.slots.unknown_states.push(value);
+                    }
                     return true;
                 }
                 "is" | "type" => {
@@ -2101,9 +2106,9 @@ impl<'q> Query<'q> {
     /// search finds nothing when an operator lacks a word on a side, also for `NOT` before
     /// `NOT`, when the first word left starts with an empty quoted text and another word
     /// follows, when an `is:` or `type:` value is unknown, or when a `state:` value is unknown
-    /// and neither a `state:` with a known value nor `is:open` or `is:closed` gives the state,
-    /// while a negated `state:` alone does not. An unknown `draft:` or `archived:` value reads
-    /// as `false`. The first negated `archived:` decides,
+    /// and neither `is:open` or `is:closed` nor a `state:` with a known value gives the state,
+    /// where a negated `state:` first drops each `state:` of the same value in the same case.
+    /// An unknown `draft:` or `archived:` value reads as `false`. The first negated `archived:` decides,
     /// else the first `archived:`, and either one replaces `is:archived`. The first `reason:`
     /// decides, also when its value is unknown, which finds nothing, else the first negated
     /// `reason:` with a known value. The last `review:` with a known value decides, else a
