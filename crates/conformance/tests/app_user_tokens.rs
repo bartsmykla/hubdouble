@@ -1300,3 +1300,40 @@ async fn a_token_scoped_to_an_organization_creates_no_repository_for_its_user() 
     assert_eq!(narrow.status, StatusCode::FORBIDDEN, "{:?}", narrow.body);
     assert_eq!(whole.status, StatusCode::CREATED, "{:?}", whole.body);
 }
+
+#[tokio::test]
+async fn a_scoped_token_lists_only_its_repositories_among_the_users_repositories() {
+    // Given an installation on both repositories of acme, and alice's token scoped to the
+    // private one
+    let server = started().await;
+    patch_installation(&server, &json!({"repositories": ["public", "private"]})).await;
+    let scoped = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+                "repositories": [fixture::PRIVATE_REPO]}),
+    )
+    .await;
+    let scoped = ok(&scoped)["token"].as_str().unwrap_or_default().to_owned();
+
+    // When her whole token and the scoped one list her repositories
+    let names = |listed: &Value| -> Vec<String> {
+        listed.as_array().map_or_default(|all| {
+            all.iter()
+                .filter_map(|r| r["full_name"].as_str().map(str::to_owned))
+                .collect()
+        })
+    };
+    let whole = names(&ok(&GoGithub::new(&server)
+        .with_token(ALICE_ACCESS)
+        .get("user/repos")
+        .await));
+    let narrow = names(&ok(&GoGithub::new(&server)
+        .with_token(&scoped)
+        .get("user/repos")
+        .await));
+
+    // Then the whole token lists both, and the scoped one only the repository of its scope
+    assert!(whole.iter().any(|n| n == "acme/public"), "{whole:?}");
+    assert!(whole.iter().any(|n| n == "acme/private"), "{whole:?}");
+    assert_eq!(narrow, ["acme/private"]);
+}

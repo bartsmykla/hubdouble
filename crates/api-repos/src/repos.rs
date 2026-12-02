@@ -386,9 +386,19 @@ fn app_covers(tx: &Tx, actor: &Actor, r: &Repo) -> bool {
     let Some(app) = token.app_id.filter(|_| token.kind == TokenKind::User) else {
         return true;
     };
-    tx.table::<Installations>()
-        .of(app, r.owner_id)
-        .is_some_and(|i| i.suspended_at.is_none() && installation_selects(i, r))
+    let in_scope = token
+        .repo_ids
+        .as_ref()
+        .is_none_or(|ids| ids.contains(&r.id));
+    in_scope
+        && tx
+            .table::<Installations>()
+            .of(app, r.owner_id)
+            .is_some_and(|i| {
+                i.suspended_at.is_none()
+                    && installation_selects(i, r)
+                    && token.installation_id.is_none_or(|id| id == i.id)
+            })
 }
 
 fn affiliated(tx: &Tx, user: &Account, r: &Repo, affiliation: &str) -> bool {
