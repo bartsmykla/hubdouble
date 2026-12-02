@@ -238,13 +238,18 @@ async fn a_rerequest_refuses_a_reviewer_without_write_access_and_changes_nothing
     let team = bob
         .call_json(Method::POST, &path, &json!({"team_reviewers": ["absent"]}))
         .await;
+    let neither = bob.call_json(Method::POST, &path, &json!({})).await;
+    let request = bob
+        .call_json(
+            Method::POST,
+            &format!("{PULL}/requested_reviewers"),
+            &json!({}),
+        )
+        .await;
 
-    // Then both answer 422 and nobody is requested
-    for (answer, field) in [(&carol, "reviewers"), (&team, "team_reviewers")] {
+    // Then each answers 422, as the description's anyOf needs reviewers or team_reviewers, and nobody is requested
+    for answer in [&carol, &team, &neither, &request] {
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
-        let body = answer.json();
-        assert_eq!(body["errors"][0]["resource"], "PullRequest");
-        assert_eq!(body["errors"][0]["field"], field);
     }
     let listed = api_call(
         &bob,

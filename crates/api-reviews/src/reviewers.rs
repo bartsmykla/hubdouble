@@ -52,8 +52,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 #[derive(Deserialize)]
 struct Request {
     reviewers: Option<Vec<String>>,
-    #[serde(default)]
-    team_reviewers: Vec<String>,
+    team_reviewers: Option<Vec<String>>,
 }
 
 fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -67,6 +66,12 @@ fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn change(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
     let issue = view::pull(ctx)?;
     let request: Request = ctx.body()?;
+    let sent = !ctx.raw_body().iter().all(u8::is_ascii_whitespace);
+    if add && sent && request.reviewers.is_none() && request.team_reviewers.is_none() {
+        return Err(ApiError::unprocessable(
+            "Invalid request.\n\nNo subschema in \"anyOf\" matched.",
+        ));
+    }
     if !add && request.reviewers.is_none() {
         return Err(invalid(
             "PullRequest",
@@ -97,7 +102,7 @@ fn change(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
             })?;
         ids.push(Reviewer::User(user.id));
     }
-    for slug in request.team_reviewers {
+    for slug in request.team_reviewers.unwrap_or_default() {
         let team = ctx
             .tx()
             .table::<Teams>()
