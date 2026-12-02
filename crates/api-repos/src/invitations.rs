@@ -1,16 +1,20 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use http::HeaderName;
 use http::header::LINK;
 use hubdouble_admin::{Admin, Registrar, SeedCtx};
 use hubdouble_auth::{Actor, installation_selects, repo_role};
 use hubdouble_model::node_id::Part;
 use hubdouble_model::{
-    Access, Account, AccountKind, ApiError, Grant, Repo, RepoRole, Requirement, Scope, Timestamp,
-    TokenKind, node_id,
+    Access, Account, AccountKind, ApiError, Grant, MembershipState, Repo, RepoRole, Requirement,
+    Scope, Timestamp, TokenKind, node_id,
 };
 use hubdouble_render::{Repository, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Page, Reply};
-use hubdouble_store::{Accounts, Deleted, Entity, Installations, Repos, Rows, Tx, TxMut};
+use hubdouble_store::{
+    Accounts, Deleted, Entity, Installations, Memberships, Repos, Rows, Tx, TxMut,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -460,25 +464,49 @@ fn signed_in_user(ctx: &Ctx<'_>) -> Result<Arc<Account>, ApiError> {
     }
 }
 
+fn sso(ctx: &Ctx<'_>, repo: &Repo) -> Result<(), ApiError> {
+    let Actor::User { user, .. } = ctx.actor() else {
+        return Ok(());
+    };
+    let member = ctx
+        .tx()
+        .table::<Memberships>()
+        .of(repo.owner_id, user.id)
+        .is_some_and(|m| m.state == MembershipState::Active);
+    if member {
+        hubdouble_auth::require_sso(ctx.tx(), ctx.actor(), repo)
+    } else {
+        Ok(())
+    }
+}
+
 fn mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = signed_in_user(ctx)?;
-    let rows: Vec<Arc<Invitation>> = ctx
-        .tx()
-        .table::<Invitations>()
-        .children(user.id)
-        .filter(|i| {
-            token_reaches(ctx.tx(), ctx.actor(), i, Access::Read)
-                && ctx
-                    .tx()
-                    .table::<Repos>()
-                    .get(i.repo_id)
-                    .is_some_and(|repo| {
-                        hubdouble_auth::require_sso(ctx.tx(), ctx.actor(), repo).is_ok()
-                    })
-        })
-        .cloned()
-        .collect();
-    page(ctx, &rows)
+    let tx = ctx.tx();
+    let mut rows: Vec<Arc<Invitation>> = Vec::new();
+    let mut needs_sso: BTreeSet<i64> = BTreeSet::new();
+    for invitation in tx.table::<Invitations>().children(user.id) {
+        if !token_reaches(tx, ctx.actor(), invitation, Access::Read) {
+            continue;
+        }
+        let Some(repo) = tx.table::<Repos>().get(invitation.repo_id) else {
+            continue;
+        };
+        if sso(ctx, repo).is_err() {
+            needs_sso.insert(repo.owner_id);
+        } else {
+            rows.push(invitation.clone());
+        }
+    }
+    let reply = page(ctx, &rows)?;
+    if needs_sso.is_empty() {
+        return Ok(reply);
+    }
+    let ids: Vec<String> = needs_sso.iter().map(i64::to_string).collect();
+    reply.header(
+        HeaderName::from_static("x-github-sso"),
+        &format!("partial-results; organizations={}", ids.join(",")),
+    )
 }
 
 fn own(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<Invitation>), ApiError> {
@@ -522,7 +550,7 @@ fn writable(
         .get(invitation.repo_id)
         .cloned()
         .ok_or_else(ApiError::not_found)?;
-    hubdouble_auth::require_sso(ctx.tx(), ctx.actor(), &repo)?;
+    sso(ctx, &repo)?;
     if repo.archived {
         return Err(ApiError::new(403, hubdouble_auth::ARCHIVED_REST).with_docs(docs));
     }

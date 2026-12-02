@@ -180,6 +180,7 @@ fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx_mut()?;
     if direct_role(&repo, user.id).is_some() {
         invitations::cancel_sent_by(tx, repo.id, user.id);
+        invitations::withdraw(tx, repo.id, user.id);
         grant(tx, &repo, &user, None, by.id)?;
     }
     Ok(Reply::empty())

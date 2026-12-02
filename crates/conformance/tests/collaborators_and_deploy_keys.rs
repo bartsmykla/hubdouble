@@ -1105,23 +1105,42 @@ fn rsa_line(modulus_bytes: usize) -> String {
 }
 
 #[tokio::test]
-async fn an_rsa_deploy_key_needs_at_least_3072_bits() {
-    // Given alice, an owner of acme, and RSA public keys of 2048 and 3072 bits with exponent 65537
+async fn an_rsa_deploy_key_needs_at_least_3072_bits_from_2026_10_14() {
+    // Given alice, an owner of acme, RSA public keys of 2048 and 3072 bits with exponent 65537,
+    // and the server's clock on 2026-10-14, when GitHub's minimum took effect
     let server = start(vec![]).await;
     let alice = user(&server, fixture::ALICE_TOKEN);
     let keys = format!("{PUBLIC}/keys");
+    let cutoff = Timestamp::parse("2026-10-14T00:00:00Z")
+        .unwrap_or_else(|e| panic!("parse the cutoff: {e:?}"));
+    server.clock.set(cutoff);
 
-    // When alice adds each
+    // When alice adds each, and the admin API imports a 2048-bit key made in 2019
     let short = alice.post(&keys, &json!({"key": rsa_line(256)})).await;
     let long = alice.post(&keys, &json!({"key": rsa_line(384)})).await;
+    let old = server
+        .admin(
+            Method::POST,
+            "deploy_key",
+            Some(&json!({"repository": "acme/public", "key": rsa_line(255),
+                         "added_by": fixture::ALICE, "created_at": "2019-04-02T17:37:07Z"})),
+        )
+        .await;
 
-    // Then GitHub's PublicKey key error refuses the 2048-bit key, as GitHub refuses RSA keys under
-    // 3072 bits uploaded after 2026-10-14, and the 3072-bit key is added
+    // Then GitHub's PublicKey key error refuses the new 2048-bit key, as GitHub refuses RSA keys
+    // under 3072 bits uploaded from 2026-10-14, the 3072-bit key is added, and the key from
+    // before that date is kept
     let refused = checked(&short, 422);
     assert_eq!(refused["errors"][0]["resource"], "PublicKey");
     assert_eq!(refused["errors"][0]["field"], "key");
     assert_eq!(refused["errors"][0]["code"], "custom");
     checked(&long, 201);
+    assert_eq!(
+        old.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&old.body)
+    );
 }
 
 #[tokio::test]
@@ -1442,14 +1461,18 @@ async fn populated_lists_page_with_links() {
 }
 
 #[tokio::test]
-async fn an_sso_enforced_organization_hides_and_guards_its_invitations_without_sso() {
-    // Given carol's invitation to a private repository of the SSO-enforced acme-sso, carol, who
-    // has no SSO session for it, and alice, its owner, who has one
+async fn an_sso_enforced_organization_guards_its_members_invitations_not_outside_ones() {
+    // Given invitations to a private repository of the SSO-enforced acme-sso for carol, a member
+    // of acme-sso without an SSO session, and for dave, an outside collaborator, and alice, its
+    // owner, who has an SSO session
     let server = start(vec![
+        json!({"kind": "org_membership", "org": fixture::SSO_ORG, "login": fixture::CAROL}),
         json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "secured",
                "visibility": "private", "files": {"README.md": "# secured\n"}}),
         json!({"kind": "repository_invitation", "repository": "acme-sso/secured",
                "invitee": fixture::CAROL, "inviter": fixture::ALICE}),
+        json!({"kind": "repository_invitation", "repository": "acme-sso/secured",
+               "invitee": DAVE, "inviter": fixture::ALICE}),
     ])
     .await;
     sso(&server, fixture::ALICE_ID);
@@ -1459,21 +1482,34 @@ async fn an_sso_enforced_organization_hides_and_guards_its_invitations_without_s
             .await,
         200,
     );
+    let id_of = |login: &str| {
+        held.as_array()
+            .and_then(|l| l.iter().find(|i| i["invitee"]["login"] == login))
+            .map_or_default(|i| i["id"].clone())
+    };
     let carol = user(&server, fixture::CAROL_TOKEN);
-    let one = format!("user/repository_invitations/{}", held[0]["id"]);
+    let dave = user(&server, DAVE_TOKEN);
+    let carols = format!("user/repository_invitations/{}", id_of(fixture::CAROL));
+    let daves = format!("user/repository_invitations/{}", id_of(DAVE));
 
-    // When carol lists her invitations, accepts and declines this one, then gets an SSO
-    // session and lists again
-    let hidden = checked(&carol.get("user/repository_invitations").await, 200);
-    let accepted = carol.call(Method::PATCH, &one).await;
-    let declined = carol.call(Method::DELETE, &one).await;
+    // When carol lists her invitations, accepts and declines hers, then gets an SSO session and
+    // lists again, and dave lists and accepts his without one
+    let hidden = carol.get("user/repository_invitations").await;
+    let accepted = carol.call(Method::PATCH, &carols).await;
+    let declined = carol.call(Method::DELETE, &carols).await;
     sso(&server, fixture::CAROL_ID);
     let shown = checked(&carol.get("user/repository_invitations").await, 200);
+    let outside = checked(&dave.get("user/repository_invitations").await, 200);
+    let outside_accepted = dave.call(Method::PATCH, &daves).await;
 
-    // Then the list leaves the organization's invitation out, as GitHub leaves out the
-    // organizations a token has no SSO for, both writes answer GitHub's SSO 403, and after SSO
-    // the invitation is still there
-    assert_eq!(ids(&hidden), Vec::<i64>::new());
+    // Then carol's list leaves the organization out and names it in X-GitHub-SSO, as GitHub
+    // answers a list across organizations, both of her writes answer GitHub's SSO 403, and after
+    // SSO her invitation is still there; dave, an outside collaborator, needs no SSO
+    assert_eq!(ids(&checked(&hidden, 200)), Vec::<i64>::new());
+    assert_eq!(
+        hidden.header("x-github-sso"),
+        format!("partial-results; organizations={}", fixture::SSO_ORG_ID)
+    );
     for answer in [&accepted, &declined] {
         assert_eq!(answer.status.as_u16(), 403);
         assert!(
@@ -1482,7 +1518,15 @@ async fn an_sso_enforced_organization_hides_and_guards_its_invitations_without_s
             answer.header("x-github-sso")
         );
     }
-    assert_eq!(ids(&shown), ids(&held));
+    assert_eq!(
+        ids(&shown),
+        vec![id_of(fixture::CAROL).as_i64().unwrap_or_default()]
+    );
+    assert_eq!(
+        ids(&outside),
+        vec![id_of(DAVE).as_i64().unwrap_or_default()]
+    );
+    checked(&outside_accepted, 204);
 }
 
 #[tokio::test]
@@ -1553,4 +1597,46 @@ async fn an_invitee_who_came_to_own_the_repository_does_not_become_its_collabora
     checked(&accepted, 204);
     assert_eq!(ids(&left), Vec::<i64>::new());
     assert_eq!(quiet.len() + sent.len(), 0, "{sent:?}");
+}
+
+#[tokio::test]
+async fn removing_a_collaborator_also_withdraws_their_own_pending_invitation() {
+    // Given carol's admin invitation to acme/public, after which the admin API makes her a reader
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let invitation = checked(
+        &put(
+            &alice,
+            &format!("{PUBLIC}/collaborators/carol"),
+            &json!({"permission": "admin"}),
+        )
+        .await,
+        201,
+    );
+    checked(
+        &server
+            .admin(
+                Method::PUT,
+                "repository/acme/public/collaborators/carol",
+                Some(&json!({"permission": "read"})),
+            )
+            .await,
+        204,
+    );
+
+    // When alice removes carol, and carol accepts the older invitation
+    let removed = alice
+        .call(Method::DELETE, &format!("{PUBLIC}/collaborators/carol"))
+        .await;
+    let accepted = user(&server, fixture::CAROL_TOKEN)
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", invitation["id"]),
+        )
+        .await;
+
+    // Then the removal took the invitation with it, and carol has no role
+    checked(&removed, 204);
+    checked(&accepted, 404);
+    assert_eq!(role(&server, fixture::CAROL).await, "");
 }
