@@ -5,7 +5,6 @@ use http::{HeaderName, StatusCode};
 use hubdouble_auth::{self as auth, Actor, Target};
 use hubdouble_model::{
     Access, Account, ApiError, FieldError, Repo, RepoRole, Team, TeamPrivacy, TeamRole, TokenKind,
-    node_id,
 };
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Installations, Repos, Teams, Tx};
@@ -326,23 +325,21 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx_mut()?;
     let source = events::Source { org: &org, sender };
     let id = tx.next_id();
-    let created = tx.table_mut::<Teams>().insert(Team {
-        id,
-        node_id: node_id::entity(node_id::TEAM, id),
-        org_id: org.id,
-        name,
-        slug,
-        description,
-        privacy,
-        notifications_enabled: notifications,
-        parent_id: parent.map(|p| p.id),
-        members: Vec::new(),
-        repos: Vec::new(),
-        created_at: now,
-        updated_at: now,
-    })?;
-    team_state::set_permission(tx, id, permission);
-    events::team(tx, &source, "created", &created, None, None);
+    admin_teams::insert(
+        tx,
+        &source,
+        admin_teams::NewTeam {
+            id,
+            name,
+            slug,
+            description,
+            privacy,
+            parent_id: parent.map(|p| p.id),
+            notifications_enabled: notifications,
+            permission,
+        },
+        now,
+    )?;
     for user in creator.iter().chain(&maintainers) {
         let current = admin_teams::current(tx, id)?;
         admin_teams::change_member(tx, &source, &current, user, now, Some(TeamRole::Maintainer))?;
@@ -498,27 +495,41 @@ pub fn repos(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
     })
 }
 
-/// Whether the caller administers the repository: a user with the admin role on it, or an
-/// installation that covers it, each with the App's `administration` write where an App acts.
+/// Whether the caller may write the repository's access: a user with the admin role on it,
+/// whose classic token holds `repo`, or `public_repo` for a public repository, as plan section
+/// 4.2 asks of a repository write, and whose App user token's installation on the repository's
+/// owner selects it with `administration` write; or an installation that covers it with that
+/// permission.
 fn administers(ctx: &Ctx<'_>, org: &Account, repo: &Repo) -> bool {
     let tx = ctx.tx();
-    let role = match ctx.actor() {
+    match ctx.actor() {
         Actor::User { user, token } => {
-            let selected = token
-                .app_id
-                .filter(|_| token.kind == TokenKind::User)
-                .is_none_or(|app| {
-                    tx.table::<Installations>()
-                        .of(app, repo.owner_id)
-                        .filter(|i| i.suspended_at.is_none())
-                        .is_some_and(|i| auth::installation_selects(i, repo))
-                });
-            selected && auth::repo_role(tx, user.id, repo) == Some(RepoRole::Admin)
+            let app = match token.app_id.filter(|_| token.kind == TokenKind::User) {
+                Some(app) => tx
+                    .table::<Installations>()
+                    .of(app, repo.owner_id)
+                    .filter(|i| i.suspended_at.is_none())
+                    .is_some_and(|i| {
+                        auth::installation_selects(i, repo)
+                            && i.permissions
+                                .get("administration")
+                                .is_some_and(|level| *level >= Access::Write)
+                    }),
+                None => true,
+            };
+            let scoped = token.kind != TokenKind::Personal
+                || token
+                    .scopes
+                    .iter()
+                    .any(|scope| scope == "repo" || scope == "public_repo" && !repo.is_private());
+            app && scoped && auth::repo_role(tx, user.id, repo) == Some(RepoRole::Admin)
         }
-        Actor::Installation { .. } => auth::installation_covers(ctx.actor(), repo),
+        Actor::Installation { .. } => {
+            auth::installation_covers(ctx.actor(), repo)
+                && members::app_holds(ctx, org, "administration", Access::Write)
+        }
         Actor::Anonymous | Actor::App { .. } => false,
-    };
-    role && members::app_holds(ctx, org, "administration", Access::Write)
+    }
 }
 
 fn no_admin() -> ApiError {
@@ -602,10 +613,14 @@ pub fn remove_team_repo(
     Ok(Reply::empty())
 }
 
+/// `GET /user/teams`: the teams of the user and their parent teams, by team ID. GitHub asks no
+/// permission of an App user token here, so its App needs only an installation on the team's
+/// organization, as such a token reaches only what both the user and the App reach.
 fn list_own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let Actor::User { user, .. } = ctx.actor() else {
+    let Actor::User { user, token } = ctx.actor() else {
         return Err(ApiError::new(401, "Requires authentication"));
     };
+    let app = token.app_id.filter(|_| token.kind == TokenKind::User);
     let tx = ctx.tx();
     let teams = tx.table::<Teams>();
     let mut ids = BTreeSet::new();
@@ -621,10 +636,11 @@ fn list_own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             Some((t, accounts.get(t.org_id)?))
         })
         .filter(|(_, org)| {
-            !matches!(
-                TeamViewer::new(tx, ctx.actor(), org.id),
-                TeamViewer::Outside
-            )
+            app.is_none_or(|app| {
+                tx.table::<Installations>()
+                    .of(app, org.id)
+                    .is_some_and(|i| i.suspended_at.is_none())
+            })
         })
         .partition(|(_, org)| members::sso_passed(ctx, org));
     let reply = ctx.page(&shown, |(t, org)| view::full_team(ctx, org, t))?;

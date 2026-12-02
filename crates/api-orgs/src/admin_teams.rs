@@ -82,25 +82,23 @@ fn seed(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
         privacy,
         seed.parent.as_deref(),
     )?;
-    let team = tx.table_mut::<Teams>().insert(Team {
-        id,
-        node_id: node_id::entity(node_id::TEAM, id),
-        org_id: org.id,
-        name: seed.name,
-        slug,
-        description: seed.description,
-        privacy,
-        parent_id,
-        notifications_enabled: seed.notifications_enabled.unwrap_or(true),
-        members: Vec::new(),
-        repos: Vec::new(),
-        created_at: now,
-        updated_at: now,
-    })?;
-    if let Some(permission) = seed.permission {
-        team_state::set_permission(tx, id, permission.role());
-    }
-    events::team(tx, &source, "created", &team, None, None);
+    insert(
+        tx,
+        &source,
+        NewTeam {
+            id,
+            name: seed.name,
+            slug,
+            description: seed.description,
+            privacy,
+            parent_id,
+            notifications_enabled: seed.notifications_enabled.unwrap_or(true),
+            permission: seed
+                .permission
+                .map_or(RepoRole::Read, DefaultPermission::role),
+        },
+        now,
+    )?;
     for member in seed.members {
         let user = rest::user(tx, &member.login)?.clone();
         let team = current(tx, id)?;
@@ -161,7 +159,47 @@ const FOLDS: [(&str, &str); 24] = [
 
 /// GitHub's slug of a team name: lowercase ASCII letters and digits, Latin letters with marks
 /// folded to their base letters, as the description's `My TEam Näme` gives `my-team-name`, and
-/// a hyphen for each run of anything else.
+/// a hyphen for each run of anything else, so the slug fits the team's `html_url`.
+/// A team to create, without members and repositories, which join it after.
+pub struct NewTeam {
+    pub id: i64,
+    pub name: String,
+    pub slug: String,
+    pub description: Option<String>,
+    pub privacy: TeamPrivacy,
+    pub parent_id: Option<i64>,
+    pub notifications_enabled: bool,
+    pub permission: RepoRole,
+}
+
+/// Stores a new team of the source's organization with its `permission`, and sends `team`
+/// `created`; the seed, the admin API and `POST /orgs/{org}/teams` all create through it.
+pub fn insert(
+    tx: &mut TxMut<'_>,
+    source: &events::Source<'_>,
+    new: NewTeam,
+    now: Timestamp,
+) -> Result<Arc<Team>, ApiError> {
+    let team = tx.table_mut::<Teams>().insert(Team {
+        id: new.id,
+        node_id: node_id::entity(node_id::TEAM, new.id),
+        org_id: source.org.id,
+        name: new.name,
+        slug: new.slug,
+        description: new.description,
+        privacy: new.privacy,
+        parent_id: new.parent_id,
+        notifications_enabled: new.notifications_enabled,
+        members: Vec::new(),
+        repos: Vec::new(),
+        created_at: now,
+        updated_at: now,
+    })?;
+    team_state::set_permission(tx, new.id, new.permission);
+    events::team(tx, source, "created", &team, None, None);
+    Ok(team)
+}
+
 pub fn slugify(name: &str) -> String {
     let mut slug = String::with_capacity(name.len());
     let mut gap = false;
@@ -390,8 +428,20 @@ pub fn remove(
     }
     let removed: Vec<Team> = gone.iter().map(|t| Team::clone(t)).collect();
     let granted = granted_repos(tx, &removed);
+    let members = members_below(tx, &removed);
     tx.delete(&Deleted::Team(gone[0].clone()))?;
-    changes::revoke_forks(tx, org_id, &granted)
+    changes::revoke_forks(tx, org_id, &granted, &members)
+}
+
+/// The direct members of the teams and of the teams below them, who hold what the teams give.
+fn members_below(tx: &Tx, teams: &[Team]) -> Vec<i64> {
+    let table = tx.table::<Teams>();
+    let ids: std::collections::BTreeSet<i64> = teams
+        .iter()
+        .flat_map(|t| std::iter::once(t).chain(hierarchy::descendants(table, t).map(AsRef::as_ref)))
+        .flat_map(|t| t.members.iter().map(|m| m.user_id))
+        .collect();
+    ids.into_iter().collect()
 }
 
 #[derive(Deserialize)]
@@ -482,7 +532,7 @@ pub fn change_member(
         (Some(_), None) => {
             events::membership(tx, source, "removed", team, user);
             let granted = granted_repos(tx, std::slice::from_ref(team));
-            changes::revoke_forks(tx, team.org_id, &granted)?;
+            changes::revoke_forks(tx, team.org_id, &granted, &[user.id])?;
         }
         _ => {}
     }
@@ -595,7 +645,8 @@ pub fn change_repo(
         events::team_add(tx, source, &updated, repository.id);
     }
     if role.is_none() {
-        changes::revoke_forks(tx, team.org_id, &[repository.id])?;
+        let members = members_below(tx, std::slice::from_ref(team));
+        changes::revoke_forks(tx, team.org_id, &[repository.id], &members)?;
     }
     Ok(())
 }

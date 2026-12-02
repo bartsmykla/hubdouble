@@ -45,12 +45,17 @@ fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Resu
     delete_forks(tx, &doomed)
 }
 
-/// Deletes each private fork of the named private repositories of the organization, whose
-/// access a change just took away from someone, when the fork's owner no longer has a role on
-/// the repository it comes from, as GitHub deletes the private forks of a user whose team loses
-/// access to a repository. A fork that another organization owns, and what lies below it,
-/// stay.
-pub fn revoke_forks(tx: &mut TxMut<'_>, org_id: i64, repo_ids: &[i64]) -> Result<(), ApiError> {
+/// Deletes each private fork of the named private repositories of the organization that one of
+/// `users`, whose access to them a change just took away, owns and no longer has a role on the
+/// repository it comes from, as GitHub deletes the private forks of a user whose team loses
+/// access to a repository. Forks of other users, a fork that another organization owns, and
+/// what lies below it, stay.
+pub fn revoke_forks(
+    tx: &mut TxMut<'_>,
+    org_id: i64,
+    repo_ids: &[i64],
+    users: &[i64],
+) -> Result<(), ApiError> {
     let repos = tx.table::<Repos>();
     let mut doomed = Vec::new();
     let sources = repo_ids
@@ -66,6 +71,7 @@ pub fn revoke_forks(tx: &mut TxMut<'_>, org_id: i64, repo_ids: &[i64]) -> Result
                 }
                 below.push(fork.id);
                 if fork.is_private()
+                    && users.contains(&fork.owner_id)
                     && hubdouble_auth::repo_role(tx, fork.owner_id, source).is_none()
                 {
                     doomed.push(fork.clone());

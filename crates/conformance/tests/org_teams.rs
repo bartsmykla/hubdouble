@@ -12,6 +12,9 @@ const OWNER: &str = "ghp_a11ce_team_owner_conformance";
 const BOB: &str = "ghp_b0b_team_member_conformance";
 const CAROL: &str = "ghp_ca401_team_outsider_conformance";
 const PUBLIC_REPO: &str = "ghp_a11ce_public_repo_only_conformance";
+const ORG_ONLY: &str = "ghp_a11ce_admin_org_only_conformance";
+const DAVE: &str = "ghp_da7e_fork_owner_conformance";
+const BOB_APP: &str = "ghu_b0b_of_a_metadata_only_app";
 const ROOT: i64 = 6101;
 const CHILD: i64 = 6102;
 const CREW: i64 = 6103;
@@ -43,7 +46,8 @@ fn setup() -> Builder {
                 };
                 entry["tokens"] = if entry["login"] == fixture::ALICE {
                     json!([{"token": token, "scopes": scopes},
-                           {"token": PUBLIC_REPO, "scopes": ["public_repo"]}])
+                           {"token": PUBLIC_REPO, "scopes": ["public_repo"]},
+                           {"token": ORG_ONLY, "scopes": ["admin:org"]}])
                 } else {
                     json!([{"token": token, "scopes": scopes}])
                 };
@@ -777,10 +781,18 @@ async fn removing_a_team_repository_deletes_the_private_forks_of_members_who_los
             "kind": "repository", "owner": "bob", "name": "vault-fork",
             "fork_of": "acme/vault", "visibility": "private",
         }))
+        .entry(json!({
+            "kind": "user", "login": "dave", "tokens": [{"token": DAVE}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "dave", "name": "private-fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
         .start()
         .await;
     let alice = client(&server, OWNER);
     let bob = client(&server, BOB);
+    let dave = client(&server, DAVE);
     expect(bob.get("repos/bob/private-fork").await, 200);
 
     // When alice removes acme/private from readers
@@ -792,9 +804,96 @@ async fn removing_a_team_repository_deletes_the_private_forks_of_members_who_los
     );
 
     // Then bob's fork of acme/private is gone, as GitHub deletes the private forks of a user
-    // who loses access, and his fork of acme/vault, whose access did not change, stays
+    // who loses access; his fork of acme/vault, whose access did not change, stays, and so
+    // does the fork of dave, who never reached acme/private through readers
     expect(bob.get("repos/bob/private-fork").await, 404);
     expect(bob.get("repos/bob/vault-fork").await, 200);
+    expect(dave.get("repos/dave/private-fork").await, 200);
+}
+
+#[tokio::test]
+async fn a_team_create_with_repositories_needs_a_repository_scope_on_a_classic_token() {
+    // Given alice, an owner and admin of acme's repositories, with a classic token that holds
+    // admin:org and no repository scope
+    let server = setup().start().await;
+    let alice = client(&server, ORG_ONLY);
+
+    // When she creates a team with acme/public, and one without a repository
+    let with_repo = alice
+        .post(
+            "orgs/acme/teams",
+            &json!({"name": "Writers", "repo_names": ["acme/public"]}),
+        )
+        .await;
+    let without = alice
+        .post("orgs/acme/teams", &json!({"name": "Plain"}))
+        .await;
+
+    // Then the first is refused, as a repository write needs repo or public_repo, and the
+    // second needs only admin:org
+    expect(with_repo, 403);
+    expect(without, 201);
+}
+
+#[tokio::test]
+async fn the_teams_of_a_user_token_of_an_app_without_members_access_are_listed() {
+    // Given an App on acme that holds only metadata read, and bob's user token of it
+    let server = setup()
+        .entry(json!({
+            "kind": "app", "id": 4301, "slug": "plain", "owner": "acme",
+            "public_key": fixture::APP_PUBLIC_KEY, "events": [],
+            "permissions": {"metadata": "read"},
+        }))
+        .entry(json!({
+            "kind": "installation", "id": 5301, "app": "plain", "account": "acme",
+            "repository_selection": "all", "permissions": {"metadata": "read"},
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "开发", "slug": "dev",
+            "members": [{"login": "bob"}],
+        }))
+        .start()
+        .await;
+    user_token(&server, BOB_APP, fixture::BOB_ID, 4301);
+
+    // When bob lists his teams with it
+    let teams = expect(client(&server, BOB_APP).get("user/teams").await, 200);
+
+    // Then his acme teams are there, as GitHub asks no permission for this list, among them the
+    // seeded team named in another script under the slug the seed gives it
+    let slugs = ids(&teams, "slug");
+    assert_eq!(
+        slugs,
+        [json!("root"), json!("child"), json!("crew"), json!("dev")]
+    );
+    assert_eq!(teams.json()[3]["name"], "开发");
+}
+
+fn user_token(server: &TestServer, token: &str, user_id: i64, app_id: i64) {
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: token.into(),
+                kind: TokenKind::User,
+                user_id: Some(user_id),
+                app_id: Some(app_id),
+                installation_id: None,
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: true,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 #[tokio::test]
