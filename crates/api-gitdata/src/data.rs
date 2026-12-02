@@ -519,27 +519,26 @@ fn render_tag(ctx: &Ctx<'_>, id: ObjectId, t: &Tag) -> Result<GitTag, ApiError> 
         .tagger
         .clone()
         .unwrap_or_else(hubdouble_git::Signature::seed);
+    let message = format!("{}{}", t.message, t.gpg_signature.as_deref().unwrap_or(""));
+    let (_, signature) = split_signature(message.clone());
     Ok(GitTag {
         node_id: object_node_id(ObjectKind::Tag, repo, id),
         tag: t.name.clone(),
         sha: id,
         url: links.object(ObjectKind::Tag, id),
-        message: match &t.gpg_signature {
-            Some(s) => format!("{}{s}", t.message),
-            None => t.message.clone(),
-        },
+        message,
         tagger: (&tagger).into(),
         object: RefObject {
             kind: kind_name(t.target_kind),
             sha: t.target,
             url: links.object(t.target_kind, t.target),
         },
-        verification: match &t.gpg_signature {
+        verification: match signature {
             None => Verification::unsigned(),
             Some(s) => Verification {
                 verified: false,
                 reason: hubdouble_git::SignatureState::UnknownKey.as_str(),
-                signature: Some(s.clone()),
+                signature: Some(s),
                 payload: None,
                 verified_at: None,
             },

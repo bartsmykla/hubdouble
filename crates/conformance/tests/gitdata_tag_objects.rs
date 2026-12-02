@@ -382,6 +382,43 @@ async fn a_tag_object_is_refused_for_a_bad_type_object_or_name() {
 }
 
 #[tokio::test]
+async fn a_seeded_tag_whose_message_ends_in_a_signature_reads_as_signed() {
+    // Given a seeded annotated tag whose message ends in an armored signature
+    let signature = "-----BEGIN PGP SIGNATURE-----\nx\n-----END PGP SIGNATURE-----\n";
+    let message = format!("v1\n{signature}");
+    let s = TestServer::builder()
+        .fixture()
+        .entry(
+            json!({"kind": "repository", "owner": "alice", "name": "signed", "visibility": "public",
+                      "files": {"README.md": "# signed\n"},
+                      "tags": [{"name": "v1", "message": message}]}),
+        )
+        .register(hubdouble_api_gitdata::register)
+        .start()
+        .await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    let tag = client
+        .get("repos/alice/signed/git/ref/tags/v1")
+        .await
+        .json()["object"]["sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // When the tag object is read
+    let read = client
+        .get(&format!("repos/alice/signed/git/tags/{tag}"))
+        .await;
+
+    // Then the message reads whole and the signature is the tag's, as GitHub reads git/git v2.47.0
+    assert_eq!(read.status, StatusCode::OK);
+    let read = read.json();
+    assert_eq!(read["message"], message.as_str());
+    assert_eq!(read["verification"]["signature"], signature);
+    assert_ne!(read["verification"]["reason"], "unsigned");
+}
+
+#[tokio::test]
 async fn a_tag_object_in_an_empty_repository_is_a_conflict() {
     // Given a repository of alice with no commit and no ref
     let s = TestServer::builder()
