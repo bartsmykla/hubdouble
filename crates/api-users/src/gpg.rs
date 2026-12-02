@@ -313,13 +313,19 @@ fn read(armored: &str) -> Option<Read> {
         .filter(|u| !revoked_user(&u.signatures))
         .filter_map(|u| newest(u.signatures.iter().filter(own), CERTIFICATIONS))
         .collect();
+    let created = |s: &&&Signature| s.created().map(pgp::types::Timestamp::as_secs);
     let binding = certifications
         .iter()
         .filter(|s| s.is_primary())
-        .max_by_key(|s| s.created().map(pgp::types::Timestamp::as_secs))
-        .or(certifications.first())
+        .max_by_key(created)
+        .or_else(|| certifications.iter().max_by_key(created))
         .copied()
-        .or_else(|| newest(&key.details.direct_signatures, &[SignatureType::Key]));
+        .or_else(|| {
+            newest(
+                key.details.direct_signatures.iter().filter(own),
+                &[SignatureType::Key],
+            )
+        });
     let primary = material(Tag::PublicKey, &key.primary_key, binding, false, true)?;
     let subkeys = key
         .public_subkeys

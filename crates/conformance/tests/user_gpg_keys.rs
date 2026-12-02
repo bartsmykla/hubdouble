@@ -8,29 +8,15 @@ use hubdouble_store::Tokens;
 use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 
-/// `gpg --list-keys --with-colons` lists this key as 89CE0ADABFBCCDD3 with usage `sc`, the user
-/// IDs `Alice <alice@example.com>` and `Alice (work) <alice@work.example>`, the encryption subkey
-/// 579B79C0963BA359 and no expiry.
 const RSA: &str = include_str!("../../api-users/testdata/gpg/rsa-with-encryption-subkey.asc");
-/// gpg lists this key as D975ACFA85F452CD, `Bob <bob@example.com>`, expiring at 1830297600
-/// (2028-01-01T00:00:00Z), with the encryption subkey 02C97689D7B7445E.
 const EXPIRING: &str = include_str!("../../api-users/testdata/gpg/ed25519-expiring.asc");
-/// gpg lists this key as A1AE74AD153D6256 with usage `c`, the user ID
-/// `Carol <1003+carol@users.noreply.github.com>` and the signing subkey F757692A8DBABE93.
 const CERTIFY_ONLY: &str =
     include_str!("../../api-users/testdata/gpg/certify-only-with-signing-subkey.asc");
 const TWO_KEYS: &str = include_str!("../../api-users/testdata/gpg/two-keys.asc");
-/// gpg lists this key as E221AC436BDA583C with the revoked encryption subkey 1EA463CD6EA37C86
-/// and the signing subkey DC12173E403E0973.
 const REVOKED_SUBKEY: &str =
     include_str!("../../api-users/testdata/gpg/revoked-encryption-subkey.asc");
-
-/// gpg lists these two keys as 01155828DBFEA3CB and EFEFFF3A954EA32B, each with the subkey
-/// FD9F66DB8DE98DAE.
 const SHARED_SUBKEY_FIRST: &str =
     include_str!("../../api-users/testdata/gpg/shared-subkey-first.asc");
-/// gpg lists this key as FAF48895AA5A5E45 with the user IDs `Hana <hana@example.com>` and
-/// `Hana (work) <hana@example.com>`.
 const SAME_ADDRESS: &str =
     include_str!("../../api-users/testdata/gpg/two-user-ids-one-address.asc");
 const SHARED_SUBKEY_SECOND: &str =
