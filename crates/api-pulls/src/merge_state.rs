@@ -1708,15 +1708,15 @@ impl Index {
         (held, limit): (&mut usize, usize),
     ) -> Option<Self> {
         let n = entries.len();
-        let mut unions = groups.most(2 * n);
-        let most = Index::most(n)
-            + 3 * n * size_of::<(u32, u32)>()
-            + unions
-            + list_growth(&groups.added, 2 * n);
+        let unions = groups.most(2 * n) + list_growth(&groups.added, 2 * n);
+        let most = Index::most(n) + 3 * n * size_of::<(u32, u32)>() + unions;
         if *held + groups.held() + most > limit {
             return None;
         }
-        let index = Index::of(grouped(entries, groups), states, (groups, &mut unions))?;
+        let before = groups.held();
+        let entries = grouped(entries, groups);
+        let mut room = (unions + before).checked_sub(groups.held())?;
+        let index = Index::of(entries, states, (groups, &mut room))?;
         *held += index.bytes();
         Some(index)
     }
