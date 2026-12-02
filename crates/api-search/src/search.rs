@@ -528,6 +528,7 @@ fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, issue: Option<&Issue>) -> 
         (Filter::Reason(reason), Some(i)) => {
             i.state == IssueState::Closed && i.state_reason == Some(*reason)
         }
+        (Filter::InProgress, Some(i)) => pull.is_some() && i.state == IssueState::Open,
     })
 }
 

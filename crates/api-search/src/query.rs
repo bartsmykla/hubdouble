@@ -121,6 +121,7 @@ pub(crate) enum Filter<'q> {
     LinkedPull,
     LinkedIssue,
     Reason(StateReason),
+    InProgress,
 }
 
 impl Filter<'_> {
@@ -208,6 +209,10 @@ impl<'q> Node<'q> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag records one fact of the parse that the search reads"
+)]
 pub(crate) struct Query<'q> {
     pub(crate) repos: Vec<&'q str>,
     /// Repositories that a REST `-repo:` takes out of the scope that `repos` names.
@@ -217,6 +222,9 @@ pub(crate) struct Query<'q> {
     pub(crate) dropped_owners: Vec<&'q str>,
     /// Whether a REST `is:` qualifier, not `type:`, names issues or pull requests.
     pub(crate) is_kind: bool,
+    /// Whether a REST `status:` names an issue status, which GitHub knows only in a scope of
+    /// organizations and their repositories.
+    pub(crate) issue_status: bool,
     pub(crate) clauses: Vec<Clause<'q>>,
     joined: [Option<usize>; 5],
     pub(crate) scope: Scope,
@@ -1309,6 +1317,21 @@ fn rest_value<'q>(key: &str, value: &'q str) -> Option<&'q str> {
     }
 }
 
+#[expect(
+    clippy::option_option,
+    reason = "none is a status that GitHub does not know, and some none one that no item has"
+)]
+fn issue_status(value: &str) -> Option<Option<Filter<'static>>> {
+    Some(Some(match value.to_ascii_lowercase().as_str() {
+        "done" => Filter::Reason(StateReason::Completed),
+        "not planned" => Filter::Reason(StateReason::NotPlanned),
+        "duplicate" => Filter::Reason(StateReason::Duplicate),
+        "in progress" => Filter::InProgress,
+        "backlog" | "todo" | "in_progress" | "cancelled" => return Some(None),
+        _ => return None,
+    }))
+}
+
 fn commit_state(value: &str) -> bool {
     ["pending", "success", "failure", "error", "expected"]
         .iter()
@@ -1491,6 +1514,7 @@ struct Slots {
     not_reason: Option<Reason>,
     review: Option<Reviewed>,
     not_reviews: Vec<Review>,
+    statuses: Option<Vec<Filter<'static>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1522,6 +1546,10 @@ impl Slots {
                 self.archived.get_or_insert(v);
             }
             Parsed::Filter(Filter::Reason(v)) => self.reason_of(Reason::Known(v), negated),
+            Parsed::Filter(Filter::Status(v)) if !negated => self
+                .statuses
+                .get_or_insert_with(Vec::new)
+                .push(Filter::Status(v)),
             Parsed::Filter(Filter::Review(v)) if negated => self.not_reviews.push(v),
             Parsed::Filter(Filter::Review(v)) => self.review = Some(Reviewed::Known(v)),
             Parsed::Filter(Filter::Is(v @ (Is::Open | Is::Closed | Is::Pull | Is::Issue))) => {
@@ -1554,6 +1582,12 @@ impl Slots {
     }
 
     fn apply(self, q: &mut Query<'_>) {
+        if let Some(any) = self.statuses {
+            q.clauses.push(Clause {
+                negated: false,
+                any,
+            });
+        }
         match (self.reason, self.not_reason) {
             (Some(Reason::Known(v)), _) => q.add(false, Filter::Reason(v)),
             (Some(Reason::Unknown), _) => q.groups.push(Node::Any(Vec::new())),
@@ -1643,6 +1677,7 @@ impl<'q> Parser<'q> {
                 owners: Vec::new(),
                 dropped_owners: Vec::new(),
                 is_kind: false,
+                issue_status: false,
                 clauses: Vec::new(),
                 joined: [None; 5],
                 scope: Scope::default(),
@@ -1894,7 +1929,7 @@ impl<'q> Parser<'q> {
                     }
                     return true;
                 }
-                "is" | "type" | "state" | "status" if key != "status" || commit_state(value) => {
+                "is" | "type" | "state" => {
                     if !negated {
                         self.q.groups.push(Node::Any(Vec::new()));
                     }
@@ -1915,7 +1950,26 @@ impl<'q> Parser<'q> {
                     self.q.groups.push(Node::Any(Vec::new()));
                     return true;
                 }
-                "status" => return self.refuse(Refusal::Status),
+                "status" => {
+                    let status = if commit_state(value) {
+                        None
+                    } else {
+                        let Some(status) = issue_status(value) else {
+                            return self.refuse(Refusal::Status);
+                        };
+                        self.q.issue_status = true;
+                        status
+                    };
+                    match (status, negated) {
+                        (Some(filter), true) => self.q.add(true, filter),
+                        (_, true) => {}
+                        (status, false) => {
+                            let any = self.slots.statuses.get_or_insert_with(Vec::new);
+                            any.extend(status);
+                        }
+                    }
+                    return true;
+                }
                 "linked" => return self.refuse(Refusal::Linked),
                 _ => return false,
             },
@@ -2018,11 +2072,17 @@ impl<'q> Query<'q> {
     /// The query as REST `search/issues` reads it. A word that is a known qualifier, and does
     /// not start with a parenthesis, applies to the whole search wherever it stands, and `AND`,
     /// `OR` and `NOT` join only the words left. A qualifier name with a capital letter is no
-    /// qualifier but text. A `state:`, `status:` or `linked:` value with a capital letter is
-    /// an unknown value. A `reason:` value is read in any case, with `-` or a space for `_`,
-    /// except `completed`, which is read only in lower case. A `status:` value that is a
-    /// commit state other than `pending`, `success` or `failure` in lower case finds
-    /// nothing, and another one refuses the query. The search finds nothing when an operator lacks
+    /// qualifier but text. A `state:` or `linked:` value with a capital letter is an unknown
+    /// value. A `reason:` value is read in any case, with `-` or a space for `_`, except
+    /// `completed`, which is read only in lower case. A `status:` value is a commit state, or
+    /// one of the issue statuses `Done`, `Not planned`, `Duplicate` and `In progress`, read in
+    /// any case, which find the items closed as completed and the closed pulls, the issues
+    /// closed for that reason, and the open pulls, or `backlog`, `todo`, `in_progress` and
+    /// `cancelled`, which find nothing, and another value refuses the query. A commit state
+    /// other than `pending`, `success` or `failure` in lower case finds nothing. The values of
+    /// the `status:` qualifiers find any of their items, each negated one drops its items, and
+    /// [`Query::issue_status`] tells that the query names an issue status. The search finds
+    /// nothing when an operator lacks
     /// a word on a side, also for `NOT` before `NOT`, when the first word left starts with an
     /// empty quoted text and another word follows, or when an `is:` value is unknown. An unknown
     /// `draft:` or `archived:` value reads as `false`. The first negated `archived:` decides,
@@ -2304,11 +2364,14 @@ mod tests {
             let not = Query::parse_rest(&negated);
 
             // Then the value finds nothing, and its negation drops nothing
-            assert_eq!(
-                (q.groups, q.clauses, q.refusal),
-                (vec![Node::Any(Vec::new())], Vec::new(), None),
-                "{value}"
-            );
+            let nothing = q.groups == [Node::Any(Vec::new())] && q.clauses.is_empty()
+                || q.groups.is_empty()
+                    && q.clauses
+                        == [Clause {
+                            negated: false,
+                            any: Vec::new(),
+                        }];
+            assert!(nothing && q.refusal.is_none(), "{value}");
             assert_eq!(
                 (not.groups, not.clauses, not.refusal),
                 (Vec::new(), Vec::new(), None),

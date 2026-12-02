@@ -1356,10 +1356,7 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
     assert!(assigned["total_count"].is_u64(), "{assigned}");
 }
 
-#[tokio::test]
-async fn a_close_reason_finds_the_issues_closed_for_it() {
-    // Given Write docs closed with no reason, an open issue, and issues closed as not planned,
-    // closed as a duplicate, and reopened
+async fn server_with_close_reasons() -> TestServer {
     let server = server().await;
     server
         .server
@@ -1397,6 +1394,14 @@ async fn a_close_reason_finds_the_issues_closed_for_it() {
             Ok(())
         })
         .unwrap_or_else(|e| panic!("seed the issues: {e:?}"));
+    server
+}
+
+#[tokio::test]
+async fn a_close_reason_finds_the_issues_closed_for_it() {
+    // Given Write docs closed with no reason, an open issue, and issues closed as not planned,
+    // closed as a duplicate, and reopened
+    let server = server_with_close_reasons().await;
 
     for (reason, expected) in [
         ("completed", "Write docs"),
@@ -1459,6 +1464,132 @@ async fn a_close_reason_finds_the_issues_closed_for_it() {
         // reason:foo reason:duplicate, the 8772 of -reason:duplicate for -reason:duplicate
         // -reason:not_planned, and all 8789 issues for -reason:foo -reason:duplicate
         assert_eq!(found, *expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn an_issue_status_finds_the_items_of_its_state_in_a_repository_of_an_organization() {
+    // Given the open pulls Proposal alpha and the draft Proposal beta, the merged pull Fix
+    // the parser, the closed pull Old proposal, the open issue Parser crashes, Write docs
+    // closed with no reason, and issues closed as not planned, closed as a duplicate, and
+    // reopened, in acme/public of the organization acme
+    let server = server_with_close_reasons().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    let done = ["Fix the parser", "Old proposal", "Write docs"];
+    let in_progress = ["Proposal alpha", "Proposal beta"];
+    let pulls = [
+        "Fix the parser",
+        "Old proposal",
+        "Proposal alpha",
+        "Proposal beta",
+    ];
+    let open_issues = ["Parser crashes", "Reopened"];
+    let all: Vec<&str> = [
+        &done[..],
+        &in_progress,
+        &open_issues,
+        &["Duplicate", "Not planned"],
+    ]
+    .concat();
+    let but = |left: &[&str]| -> Vec<&str> {
+        all.iter()
+            .copied()
+            .filter(|title| !left.contains(title))
+            .collect()
+    };
+    let cases: &[(&str, Vec<&str>)] = &[
+        ("status:done", done.to_vec()),
+        ("status:Done", done.to_vec()),
+        ("status:%22not+planned%22", vec!["Not planned"]),
+        ("status:%22Not+Planned%22", vec!["Not planned"]),
+        ("status:Duplicate", vec!["Duplicate"]),
+        ("status:%22in+progress%22", in_progress.to_vec()),
+        ("status:%22In+Progress%22", in_progress.to_vec()),
+        ("status:backlog", Vec::new()),
+        ("status:todo", Vec::new()),
+        ("status:IN_PROGRESS", Vec::new()),
+        ("status:cancelled", Vec::new()),
+        ("-status:done", but(&done)),
+        ("-status:backlog", all.clone()),
+        (
+            "status:done+status:duplicate",
+            [&done[..], &["Duplicate"]].concat(),
+        ),
+        ("status:backlog+status:done", done.to_vec()),
+        ("status:done+-status:done", Vec::new()),
+        (
+            "-status:done+-status:%22not+planned%22",
+            but(&[&done[..], &["Not planned"]].concat()),
+        ),
+        ("status:%22in+progress%22+status:pending", pulls.to_vec()),
+        ("status:success+status:pending", pulls.to_vec()),
+        ("-status:success+-status:pending", but(&pulls)),
+        ("status:done+status:SUCCESS", done.to_vec()),
+        ("status:error+status:done", done.to_vec()),
+    ];
+    for (query, expected) in cases {
+        // When the items are searched by issue statuses through REST
+        let mut expected = expected.clone();
+        expected.sort_unstable();
+        let found = titles(query).await;
+
+        // Then Done finds closed pulls and the issues closed as completed, Not planned and
+        // Duplicate the issues closed for them, and In progress open pulls, each in any case,
+        // while Backlog, Todo, in_progress and Cancelled find nothing; the issue statuses and
+        // commit states of a query find any of them, a commit state in another case or one
+        // that no pull has adds nothing, and each negated one drops its items, as live
+        // jquery/jquery searches found 5434 items for status:done and status:Done as for
+        // is:closed reason:completed, 130 for status:"not planned" and 2 for
+        // status:duplicate as for their reasons, 23 open pulls for status:"In Progress",
+        // none for status:backlog, status:todo, status:in_progress and status:cancelled,
+        // 5436 for status:done status:duplicate, 5434 for status:backlog status:done,
+        // status:done status:SUCCESS and status:done status:error, 5444 for status:done
+        // status:success, 198 for the 176 of status:success and the 22 of status:failure,
+        // none for status:done -status:done, and the 100 left of 230 for -status:done
+        // -status:"not planned"
+        assert_eq!(found, expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn an_issue_status_that_github_does_not_know_or_outside_an_organization_is_refused() {
+    // Given acme/public of the organization acme, and erin/notes of the user erin
+    let server = server().await;
+    for query in [
+        "repo:acme/public+status:canceled",
+        "repo:acme/public+status:not_planned",
+        "repo:acme/public+status:open",
+        "repo:acme/public+status:completed",
+        "repo:acme/public+status:in-progress",
+        "repo:acme/public+status:%22to+do%22",
+        "repo:acme/public+status:done,duplicate",
+        "repo:acme/public+status:done+status:zzz",
+        "repo:erin/notes+status:done",
+        "repo:erin/notes+status:backlog",
+        "repo:erin/notes+-status:done",
+        "repo:erin/notes+status:done+status:success",
+    ] {
+        // When a status that GitHub does not know is searched, or a known one in a
+        // repository of a user
+        let answer = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+
+        // Then the query is refused, as live jquery/jquery searches refused status:canceled,
+        // status:not_planned, status:open, status:completed, status:in-progress,
+        // status:"To do", status:done,duplicate and status:done status:zzz, and searches of
+        // user:octocat and octocat/Hello-World refused status:done, status:backlog,
+        // -status:done and status:done status:success
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
     }
 }
 

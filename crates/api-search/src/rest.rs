@@ -72,11 +72,11 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             ApiError::new(401, "Semantic search requires authentication").with_docs(OPERATION_DOCS),
         );
     }
-    if let Some(refusal) = q.refusal {
-        return Err(refused(
-            refusal,
-            organization_scope(ctx.tx(), ctx.actor(), &q),
-        ));
+    if let Some(refusal) = q.refusal.or(q.issue_status.then_some(Refusal::Status)) {
+        let organizations = organization_scope(ctx.tx(), ctx.actor(), &q);
+        if q.refusal.is_some() || !organizations {
+            return Err(refused(refusal, organizations));
+        }
     }
     if user_to_server(ctx.actor()) && !q.is_kind {
         return Err(
