@@ -642,6 +642,73 @@ async fn access_through_a_team_of_the_upstream_org_counts_for_a_fork() {
 }
 
 #[tokio::test]
+async fn a_user_token_scoped_to_one_installation_sees_no_team_of_another() {
+    // Given alice's fork of an acme repository that a team of acme may read, an App installed
+    // on alice and on acme, and alice's user tokens of the App: one whole, and one scoped to
+    // the installation on alice
+    let server = start(vec![
+        json!({"kind": "repository", "owner": "alice", "name": "fork", "visibility": "private",
+               "fork_of": "acme/private"}),
+        json!({"kind": "team", "org": "acme", "name": "Builders",
+               "members": [{"login": "bob"}],
+               "repositories": [{"repository": "alice/fork", "permission": "read"}]}),
+        json!({"kind": "app", "id": 4301, "slug": "forker", "owner": "alice",
+               "public_key": APP_PUBLIC_KEY,
+               "permissions": {"administration": "read", "metadata": "read"}, "events": []}),
+        json!({"kind": "installation", "id": 5301, "app": "forker", "account": "alice"}),
+        json!({"kind": "installation", "id": 5302, "app": "forker", "account": "acme"}),
+    ])
+    .await;
+    app_token(&server, OUTSIDE_USER_TOKEN, TokenKind::User, 4301, 5301);
+    let scoped = "ghu_5c0bed00000000000000000000000000000000";
+    let now = server.clock.now();
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: scoped.to_owned(),
+                kind: TokenKind::User,
+                app_id: Some(4301),
+                installation_id: Some(5301),
+                user_id: Some(ALICE_ID),
+                repo_ids: None,
+                permissions: std::collections::BTreeMap::from([
+                    ("administration".to_owned(), hubdouble_model::Access::Read),
+                    ("metadata".to_owned(), hubdouble_model::Access::Read),
+                ]),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: now,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the scoped token: {e:?}"));
+
+    // When both tokens list the teams of the fork
+    let whole = GoGithub::new(&server)
+        .with_token(OUTSIDE_USER_TOKEN)
+        .get("repos/alice/fork/teams")
+        .await;
+    let narrow = GoGithub::new(&server)
+        .with_token(scoped)
+        .get("repos/alice/fork/teams")
+        .await;
+
+    // Then the whole token lists the team of acme, and the scoped one, which reaches only the
+    // installation on alice, lists none
+    assert_eq!(whole.status, StatusCode::OK, "{:?}", whole.body);
+    assert_eq!(names(&whole, "slug"), ["builders"]);
+    assert_eq!(narrow.status, StatusCode::OK, "{:?}", narrow.body);
+    assert_eq!(narrow.json(), json!([]));
+}
+
+#[tokio::test]
 async fn a_pre_release_tag_named_without_a_hyphen_comes_after_its_releases() {
     // Given tags as Go names them: releases, and candidates and a beta without a hyphen, and
     // tags of several families as OpenSSL names them
