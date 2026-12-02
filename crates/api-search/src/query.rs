@@ -1855,6 +1855,9 @@ impl<'q> Parser<'q> {
         let Some((key, value)) = bare.split_once(':') else {
             return false;
         };
+        if key.bytes().any(|b| b.is_ascii_uppercase()) {
+            return false;
+        }
         let value = unquote(value);
         let parsed = match Query::qualifier(key, value, negated) {
             Some(parsed) => parsed,
@@ -1994,7 +1997,8 @@ impl<'q> Query<'q> {
 
     /// The query as REST `search/issues` reads it. A word that is a known qualifier, and does
     /// not start with a parenthesis, applies to the whole search wherever it stands, and `AND`,
-    /// `OR` and `NOT` join only the words left. The search finds nothing when an operator lacks
+    /// `OR` and `NOT` join only the words left. A qualifier name with a capital letter is no
+    /// qualifier but text. The search finds nothing when an operator lacks
     /// a word on a side, also for `NOT` before `NOT`, when the first word left starts with an
     /// empty quoted text and another word follows, or when an `is:` value is unknown. An unknown
     /// `draft:` or `archived:` value reads as `false`. The first negated `archived:` decides,
@@ -2224,6 +2228,35 @@ mod tests {
             text: text.to_owned(),
             quoted,
         }
+    }
+
+    #[test]
+    fn a_rest_qualifier_name_with_a_capital_letter_is_a_word_of_text() {
+        // Given qualifiers whose names hold a capital letter, which GitHub REST finds no issue
+        // of `jquery/jquery` for, or which it searches all repositories for as text
+        for text in [
+            "SORT:created-asc",
+            "Sort:created-asc",
+            "IS:issue",
+            "Is:issue",
+            "REPO:jquery/jquery",
+            "LABEL:bug",
+            "State:closed",
+            "LANGUAGE:javascript",
+        ] {
+            // When the text is read for REST
+            let q = Query::parse_rest(text);
+
+            // Then it scopes, filters and orders nothing, and searches for the word
+            assert!(
+                q.repos.is_empty() && q.clauses.is_empty() && !q.is_kind,
+                "{text:?}"
+            );
+            assert_eq!(q.sort, SortKey::BestMatch, "{text:?}");
+            assert_eq!(q.terms, [word(text, false)], "{text:?}");
+        }
+        let lower = Query::parse_rest("sort:created-asc");
+        assert_eq!((lower.sort, lower.ascending), (SortKey::Created, true));
     }
 
     #[test]
