@@ -1053,3 +1053,38 @@ async fn a_scoped_token_shows_an_account_permission_at_the_apps_current_level() 
         None
     );
 }
+
+#[tokio::test]
+async fn a_scope_names_only_repositories_on_which_the_user_holds_a_role() {
+    // Given the installation on acme with both repositories, and carol, who holds a role on the
+    // private one only
+    let server = started().await;
+    patch_installation(&server, &json!({"repositories": ["public", "private"]})).await;
+
+    // When the App scopes her token to each repository
+    let public = scope(
+        &server,
+        &json!({"access_token": CAROL_ACCESS, "target": fixture::ORG,
+                "repositories": [fixture::PUBLIC_REPO]}),
+    )
+    .await;
+    let private = scope(
+        &server,
+        &json!({"access_token": CAROL_ACCESS, "target": fixture::ORG,
+                "repositories": [fixture::PRIVATE_REPO]}),
+    )
+    .await;
+
+    // Then only the repository she holds a role on gives a token, and that token sees its
+    // installation
+    assert_eq!(public.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let token = ok(&private)["token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let listed = ok(&GoGithub::new(&server)
+        .with_token(&token)
+        .get("user/installations")
+        .await);
+    assert_eq!(listed["total_count"], 1);
+}

@@ -418,11 +418,7 @@ fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         },
     )?;
     let repos = tx.table::<Repos>();
-    let reachable = |id: &i64| {
-        repos
-            .get(*id)
-            .is_some_and(|repo| !repo.is_private() || reads(tx, user.id, repo))
-    };
+    let reachable = |id: &i64| repos.get(*id).is_some_and(|repo| reads(tx, user.id, repo));
     if !narrowed.repo_ids.iter().flatten().all(reachable) {
         return Err(AuthError::RepositoryNotAccessible.into());
     }
