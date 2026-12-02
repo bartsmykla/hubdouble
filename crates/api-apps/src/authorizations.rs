@@ -401,12 +401,6 @@ fn scope(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             grant.permissions.insert(name.clone(), *level);
         }
     }
-    for (name, alias) in [("emails", "email_addresses"), ("email_addresses", "emails")] {
-        if let Some(level) = grant.permissions.get(name).copied() {
-            let held = grant.permissions.entry(alias.to_owned()).or_insert(level);
-            *held = (*held).max(level);
-        }
-    }
     let mut narrowed = narrow(
         tx,
         &grant,

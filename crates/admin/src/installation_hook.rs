@@ -15,12 +15,11 @@ pub(crate) fn created(
     let urls = Urls::new(tx.config(), "");
     let mut installed =
         hubdouble_render::Installation::new(&urls, installation, app, account, None);
-    if let Some(level) = installed.permissions.remove("email_addresses") {
-        let held = installed
-            .permissions
-            .entry("emails".to_owned())
-            .or_insert(level);
-        *held = (*held).max(level);
+    for (from, to) in [("email_addresses", "emails"), ("keys", "git_ssh_keys")] {
+        if let Some(level) = installed.permissions.remove(from) {
+            let held = installed.permissions.entry(to.to_owned()).or_insert(level);
+            *held = (*held).max(level);
+        }
     }
     let mut rendered =
         serde_json::to_value(installed).map_err(|e| ApiError::internal(e.to_string()))?;
