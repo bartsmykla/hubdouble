@@ -7,9 +7,11 @@ use serde_json::json;
 
 pub mod actions;
 pub use graphql::{RollupState, rollup_state};
+pub use preferences::{SuitePreference, SuitePreferences};
 pub use runs::{AnnotationInput, annotation};
 mod events;
 mod graphql;
+mod preferences;
 mod pushes;
 mod runs;
 mod seed;
@@ -54,6 +56,11 @@ pub fn register(r: &mut Registrar<'_>) {
     r.rest
         .handle("checks/rerequest-suite", CHECKS_WRITE, suites::rerequest);
     r.rest.handle(
+        "checks/set-suites-preferences",
+        CHECKS_WRITE,
+        preferences::set,
+    );
+    r.rest.handle(
         "repos/create-commit-status",
         STATUSES_WRITE,
         statuses::create,
@@ -72,6 +79,9 @@ pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<pushes::FirstPushes>()
         .on_delete(pushes::forget);
+    r.store
+        .register_table::<preferences::SuitePreferences>()
+        .on_delete(preferences::forget);
     r.git.on_ref_update(suites::pushed);
     seed::register(r.admin);
 }

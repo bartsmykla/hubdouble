@@ -11,10 +11,10 @@ use hubdouble_store::{Apps, CheckRuns, CheckSuites, Installations, Repos, Tx, Tx
 use serde_json::json;
 
 use crate::events::{self, To};
-use crate::pushes;
 use crate::runs::app_actor;
 use crate::view::{self, View, latest, no_commit};
 use crate::{app_filter, filter, page_object};
+use crate::{preferences, pushes};
 
 const PRIORITY: [Conclusion; 9] = [
     Conclusion::ActionRequired,
@@ -152,7 +152,8 @@ pub fn reset(tx: &mut TxMut<'_>, suite: i64, now: Timestamp) -> Result<Arc<Check
 }
 
 /// GitHub makes a suite for every App with `checks: write` on the repository when a branch is
-/// pushed, and asks that App alone to run its checks.
+/// pushed, and asks that App alone to run its checks, unless the repository's check suite
+/// preferences turn that App's automatic suites off.
 pub fn pushed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), ApiError> {
     pushes::record(tx, git, change)?;
     let (Some(branch), Some(new)) = (change.name.strip_prefix("refs/heads/"), change.new) else {
@@ -175,6 +176,7 @@ pub fn pushed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), A
                 && apps.get(i.app_id).is_some()
         })
         .map(|i| i.app_id)
+        .filter(|&app| preferences::auto_trigger(tx, repo.id, app))
         .filter(|&app| newest(tx, repo.id, app, &sha).is_none())
         .collect();
     let now = git.now();
@@ -221,16 +223,19 @@ pub fn list_for_ref(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     page_object(ctx, "check_suites", &suites, |suite| view.suite(suite))
 }
 
-pub fn rerequest(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+fn find(ctx: &Ctx<'_>) -> Result<Arc<CheckSuite>, ApiError> {
     let id = ctx.param_i64("check_suite_id")?;
     let repo = ctx.repo()?.id;
-    let suite = ctx
-        .tx()
+    ctx.tx()
         .table::<CheckSuites>()
         .get(id)
         .filter(|s| s.repo_id == repo)
         .cloned()
-        .ok_or_else(ApiError::not_found)?;
+        .ok_or_else(ApiError::not_found)
+}
+
+pub fn rerequest(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let suite = find(ctx)?;
     let (app, sender) = app_actor(ctx.actor())?;
     if app != suite.app_id {
         return Err(ApiError::forbidden("Invalid app_id"));
