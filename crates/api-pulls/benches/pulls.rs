@@ -686,8 +686,29 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    codeowners_change_of_a_name_that_repeats_words(c);
     codeowners_change_beside_other_directories(c);
     codeowners_change_beside_closed_pulls(c);
+}
+
+fn codeowners_change_of_a_name_that_repeats_words(c: &mut Criterion) {
+    let words: Vec<String> = (0..4096).map(|n| format!("w{n:04}")).collect();
+    let rules = words.iter().fold("* @owner\n".to_owned(), |text, word| {
+        text + &format!("/other/*{word}* @owner\n")
+    });
+    let (once, repeated) = words.split_at(3967);
+    let name = repeated
+        .iter()
+        .zip((1..=129).rev())
+        .flat_map(|(word, times)| std::iter::repeat_n(word.as_str(), times))
+        .fold(once.join("-"), |name, word| name + "-" + word);
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_a_file_whose_name_holds_the_words_of_4096_rules_of_another_directory_and_fewer_copies_of_each_later_word",
+        &rules,
+        &[format!("src/{name}")],
+        1,
+    );
 }
 
 fn codeowners_change_beside_other_directories(c: &mut Criterion) {

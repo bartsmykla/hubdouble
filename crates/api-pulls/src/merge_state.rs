@@ -2145,6 +2145,9 @@ impl Matcher {
                     out.sort_unstable();
                     out.dedup();
                     sorted = out.len();
+                    if 4 * out.len() > 3 * out.capacity() {
+                        reserve_within(out, out.capacity(), room)?;
+                    }
                     if seen(out.as_slice()) {
                         continue;
                     }
