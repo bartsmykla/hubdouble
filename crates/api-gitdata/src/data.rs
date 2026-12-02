@@ -529,7 +529,8 @@ fn ruby_float(value: f64) -> String {
         .map_or(("", mantissa), |m| ("-", m));
     let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
     let point = exponent + 1;
-    if !(-3..=15).contains(&point) {
+    let count = i32::try_from(digits.len()).unwrap_or(i32::MAX);
+    if point < -3 || (point > 15 && point >= count) {
         let (first, rest) = digits.split_at(1);
         let rest = if rest.is_empty() { "0" } else { rest };
         let exp_sign = if exponent < 0 { '-' } else { '+' };
@@ -538,7 +539,6 @@ fn ruby_float(value: f64) -> String {
             exponent.unsigned_abs()
         );
     }
-    let count = i32::try_from(digits.len()).unwrap_or(i32::MAX);
     if point <= 0 {
         let zeros = "0".repeat(usize::try_from(-point).unwrap_or(0));
         return format!("{sign}0.{zeros}{digits}");
@@ -1045,6 +1045,7 @@ mod tests {
             (10_000_000_000_000_000.0, "1.0e+16"),
             (1.5, "1.5"),
             (1e20, "1.0e+20"),
+            (1_234_567_890_123_456.7, "1234567890123456.8"),
             (2.554_021_731_435_405e163, "2.554021731435405e+163"),
         ];
 
