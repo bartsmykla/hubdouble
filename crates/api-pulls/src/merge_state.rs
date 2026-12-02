@@ -371,32 +371,34 @@ fn chains_of<I: Iterator<Item = usize> + Clone>(
     let (mut interned, mut copies) = (Interned::default(), Vec::new());
     let mut kept = 0;
     for class in 0..classes {
+        let all = copies_of(class);
+        let count = all.clone().count();
+        copies.clear();
+        room.checked_sub(interned.bytes() + list_bytes(&copies) + vec_growth(&copies, count))?;
+        copies.reserve(count);
+        copies.extend(all);
         let held = (&mut interned, &mut copies);
-        kept_chains(
-            rules,
-            copies_of(class),
-            held,
-            (narrow(class + 1), room),
-            |_, _| {
-                kept += 1;
-            },
-        )?;
+        kept_chains(rules, held, (narrow(class + 1), room), |_, _| {
+            kept += 1;
+            true
+        })?;
         chain_ends.push(narrow(kept));
     }
     let room = room.checked_sub(kept * size_of::<(u32, u32)>())?;
+    room.checked_sub(interned.bytes() + list_bytes(&copies))?;
     let mut chains = Vec::with_capacity(kept);
     interned.stamps.fill(0);
-    for class in 0..classes {
+    for (class, &end) in chain_ends.iter().enumerate() {
+        if chains.len() == end as usize {
+            continue;
+        }
+        copies.clear();
+        copies.extend(copies_of(class));
         let held = (&mut interned, &mut copies);
-        kept_chains(
-            rules,
-            copies_of(class),
-            held,
-            (narrow(class + 1), room),
-            |i, id| {
-                chains.push((narrow(i), id));
-            },
-        )?;
+        kept_chains(rules, held, (narrow(class + 1), room), |i, id| {
+            chains.push((narrow(i), id));
+            chains.len() < end as usize
+        })?;
     }
     drop(copies);
     let Interned {
@@ -413,16 +415,10 @@ fn chains_of<I: Iterator<Item = usize> + Clone>(
 
 fn kept_chains(
     rules: &Rules,
-    all: impl Iterator<Item = usize> + Clone,
     (interned, copies): (&mut Interned, &mut Vec<usize>),
     (stamp, room): (u32, usize),
-    mut keep: impl FnMut(usize, u32),
+    mut keep: impl FnMut(usize, u32) -> bool,
 ) -> Option<()> {
-    let count = all.clone().count();
-    copies.clear();
-    room.checked_sub(interned.bytes() + list_bytes(copies) + vec_growth(copies, count))?;
-    copies.reserve(count);
-    copies.extend(all);
     copies.sort_unstable_by(|a, b| b.cmp(a));
     let room = room.checked_sub(list_bytes(copies))?;
     for &i in copies.iter() {
@@ -437,8 +433,7 @@ fn kept_chains(
         if let Some(at) = interned.stamps.get_mut(id as usize) {
             *at = stamp;
         }
-        keep(i, id);
-        if always {
+        if !keep(i, id) || always {
             break;
         }
     }
