@@ -286,8 +286,9 @@ async fn a_tag_without_a_tagger_names_the_caller_at_the_current_time() {
         .unwrap()
         .to_owned();
     let body = json!({"tag": "v2.0.0", "message": "v2.0.0", "object": main, "type": "commit"});
+    s.clock.advance(86_400 * 30 + 17);
 
-    // When a user and an installation create a tag object without a tagger
+    // When a user and an installation create a tag object without a tagger, a month after the seed
     let by_user = user.post(TAGS, &body).await;
     let by_app = app.post(TAGS, &body).await;
 
