@@ -840,7 +840,6 @@ missing:
     pull-request-stacks/unstack
     pulls/check-if-merged
     pulls/get-merge-async-result
-    pulls/list-comments-for-review
     pulls/merge-async
     pulls/request-copilot-code-review
     pulls/rerequest-reviewers

@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use hubdouble_auth::Actor;
-use hubdouble_model::{ApiError, Issue, Pull, Repo, Review, ReviewComment};
-use hubdouble_render::{ReactionRollup, SimpleUser, Team, Urls, escape};
+use hubdouble_model::{ApiError, Issue, Pull, Repo, Review, ReviewComment, Timestamp};
+use hubdouble_render::{ReactionRollup, ReviewCommentLinks, SimpleUser, Team, Urls, escape};
 use hubdouble_rest::Ctx;
 use hubdouble_store::{Accounts, Issues, Reactions, Teams, Tx};
+use serde::Serialize;
 
 pub fn pull(ctx: &Ctx<'_>) -> Result<Arc<Issue>, ApiError> {
     ctx.tx()
@@ -104,6 +105,63 @@ impl<'a> View<'a> {
             );
         }
         view
+    }
+}
+
+/// A review comment as `pulls/list-comments-for-review` writes it: GitHub leaves out the line,
+/// side and subject fields that the other review comment answers carry.
+#[derive(Serialize)]
+pub struct ReviewCommentOfReview {
+    pub url: String,
+    pub pull_request_review_id: Option<i64>,
+    pub id: i64,
+    pub node_id: String,
+    pub diff_hunk: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_position: Option<i64>,
+    pub commit_id: String,
+    pub original_commit_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_reply_to_id: Option<i64>,
+    pub user: Option<SimpleUser>,
+    pub body: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub html_url: String,
+    pub pull_request_url: String,
+    pub author_association: &'static str,
+    #[serde(rename = "_links")]
+    pub links: ReviewCommentLinks,
+    pub reactions: ReactionRollup,
+}
+
+impl From<hubdouble_render::ReviewComment> for ReviewCommentOfReview {
+    fn from(c: hubdouble_render::ReviewComment) -> Self {
+        Self {
+            url: c.url,
+            pull_request_review_id: c.pull_request_review_id,
+            id: c.id,
+            node_id: c.node_id,
+            diff_hunk: c.diff_hunk,
+            path: c.path,
+            position: c.position,
+            original_position: c.original_position,
+            commit_id: c.commit_id,
+            original_commit_id: c.original_commit_id,
+            in_reply_to_id: c.in_reply_to_id,
+            user: c.user,
+            body: c.body,
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+            html_url: c.html_url,
+            pull_request_url: c.pull_request_url,
+            author_association: c.author_association,
+            links: c.links,
+            reactions: c.reactions,
+        }
     }
 }
 

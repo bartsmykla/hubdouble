@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use http::header::LINK;
 use hubdouble_api_pulls::{StateKind, review_dismissed, via_app};
 use hubdouble_git::Git;
 use hubdouble_model::{ApiError, FieldError, Issue, Review, ReviewState, Timestamp, node_id};
@@ -14,6 +15,7 @@ pub fn register(registry: &mut Registry) {
         ("pulls/list-reviews", READ, list as fn(&mut Ctx<'_>) -> _),
         ("pulls/create-review", WRITE, |ctx| simple(create(ctx))),
         ("pulls/get-review", READ, get),
+        ("pulls/list-comments-for-review", READ, comments),
         ("pulls/delete-pending-review", WRITE, |ctx| {
             simple(delete(ctx))
         }),
@@ -87,6 +89,51 @@ fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let issue = view::pull(ctx)?;
     let review = find(ctx, &issue)?;
     Reply::json(&view::rest_view(ctx)?.review(&review, issue.number))
+}
+
+fn comments(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let issue = view::pull(ctx)?;
+    let review = find(ctx, &issue)?;
+    let page = ctx.page_params()?;
+    let mut rows: Vec<_> = ctx
+        .tx()
+        .table::<ReviewComments>()
+        .children(issue.id)
+        .filter(|c| c.review_id == Some(review.id))
+        .collect();
+    rows.sort_unstable_by_key(|c| (c.created_at, c.id));
+    let view = view::rest_view(ctx)?;
+    let start = (page.page - 1)
+        .saturating_mul(page.per_page)
+        .min(rows.len());
+    let end = start.saturating_add(page.per_page).min(rows.len());
+    let rendered: Vec<view::ReviewCommentOfReview> = rows[start..end]
+        .iter()
+        .map(|c| view.comment(c, issue.number).into())
+        .collect();
+    let reply = Reply::json(&rendered)?;
+    let last = rows.len().div_ceil(page.per_page).max(1);
+    let Some(link) = ctx.link_header(page.page, last) else {
+        return Ok(reply);
+    };
+    let base = format!(
+        "{}/repositories/{}/pulls/{}/reviews/{}/comments",
+        ctx.urls().api,
+        issue.repo_id,
+        issue.number,
+        review.id
+    );
+    reply.header(LINK, &by_repository_id(&link, &base))
+}
+
+fn by_repository_id(link: &str, base: &str) -> String {
+    link.split(", <")
+        .map(|part| {
+            let query = part.split_once('?').map_or("", |(_, query)| query);
+            format!("<{base}?{query}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(Deserialize)]
