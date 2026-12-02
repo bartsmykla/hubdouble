@@ -736,6 +736,56 @@ async fn a_milestone_answers_304_until_it_or_one_of_its_issues_changes() {
 }
 
 #[tokio::test]
+async fn a_renamed_repository_ends_the_304_of_its_milestones_and_issues() {
+    // Given a milestone with an issue, read by repository ID
+    let server = start().await;
+    let alice = as_alice(&server);
+    made(
+        &alice,
+        &format!("{REPO}/milestones"),
+        &json!({"title": "v1"}),
+    )
+    .await;
+    made(
+        &alice,
+        &format!("{REPO}/issues"),
+        &json!({"title": "a", "milestone": 1}),
+    )
+    .await;
+    let milestone = format!("repositories/{PUBLIC_REPO_ID}/milestones/1");
+    let issue = format!("repositories/{PUBLIC_REPO_ID}/issues/1");
+    let since = |answer: &Answer| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            IF_MODIFIED_SINCE,
+            HeaderValue::from_str(answer.header("last-modified")).unwrap(),
+        );
+        headers
+    };
+    let first_milestone = alice.get(&milestone).await;
+    let first_issue = alice.get(&issue).await;
+
+    // When the repository is renamed in a later second and both are read again
+    server.clock.advance(60);
+    patch(&alice, REPO, &json!({"name": "renamed"})).await;
+    let milestone_again = alice
+        .call_headers(Method::GET, &milestone, since(&first_milestone))
+        .await;
+    let issue_again = alice
+        .call_headers(Method::GET, &issue, since(&first_issue))
+        .await;
+
+    // Then both answer with their new URLs instead of 304
+    assert_eq!(milestone_again.status, StatusCode::OK);
+    assert_eq!(issue_again.status, StatusCode::OK);
+    assert!(
+        milestone_again.json()["url"]
+            .as_str()
+            .is_some_and(|u| u.contains("/acme/renamed/"))
+    );
+}
+
+#[tokio::test]
 async fn an_issue_answers_304_until_its_milestone_changes() {
     // Given an issue in a milestone
     let server = start().await;

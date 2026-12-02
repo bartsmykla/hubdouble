@@ -444,7 +444,8 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let issue = issue_by_number(ctx.tx(), &repo, ctx.param_i64("issue_number")?)?;
     let changed = milestones::changed(ctx.tx(), issue.id)
-        .map_or(issue.updated_at, |at| at.max(issue.updated_at));
+        .map_or(issue.updated_at, |at| at.max(issue.updated_at))
+        .max(repo.updated_at);
     Ok(view_reply(ctx.tx(), ctx.urls(), &repo, &issue)?.modified(changed))
 }
 

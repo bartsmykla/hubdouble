@@ -468,7 +468,7 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let m = found(ctx, &repo)?;
     let tx = ctx.tx();
     let view = view(tx, ctx.urls(), &full_name(tx, &repo), &m);
-    Ok(Reply::json(&view)?.modified(view.updated_at))
+    Ok(Reply::json(&view)?.modified(view.updated_at.max(repo.updated_at)))
 }
 
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
