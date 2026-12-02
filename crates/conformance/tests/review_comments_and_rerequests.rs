@@ -214,6 +214,35 @@ async fn outdated_and_file_comments_list_at_position_one() {
 }
 
 #[tokio::test]
+async fn comments_that_a_push_moves_and_keeps_list_their_new_diff_position() {
+    // Given comments on the first and last line of src/feature.txt, a file the pull request adds, so its diff is
+    // one hunk of added lines where line n is at position n
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let review = review_with_two_comments(&alice, &head_sha(&server)).await;
+
+    // When a push inserts a line above both, and the review's comments are listed
+    update_feature(&server, "insert\nfirst\nmiddle\nlast\n");
+    let answer = alice
+        .get(&format!("{PULL}/reviews/{review}/comments"))
+        .await;
+
+    // Then each comment has the position of its moved line in the new diff, and keeps its original position
+    let listed = check(&answer, 200, "pulls/list-comments-for-review");
+    let positions: Vec<(&Value, &Value)> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (&c["position"], &c["original_position"]))
+        .collect();
+    assert_eq!(
+        positions,
+        [(&json!(2), &json!(1)), (&json!(4), &json!(3))],
+        "{listed}"
+    );
+}
+
+#[tokio::test]
 async fn a_review_with_no_comments_lists_an_empty_array() {
     // Given an approval without comments
     let server = fixture_server().await;

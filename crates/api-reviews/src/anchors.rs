@@ -434,7 +434,7 @@ fn move_threads(
     for file in &shown {
         shown_files.entry(&file.path).or_default().push(file);
     }
-    let mut shown_lines: HashMap<String, HashSet<(Side, i64)>> = HashMap::new();
+    let mut shown_lines: HashMap<String, HashMap<(Side, i64), i64>> = HashMap::new();
     let mut base_changes: Vec<(ObjectId, Changes)> = Vec::new();
     let new_sha = new.to_string();
     for thread in threads {
@@ -479,11 +479,20 @@ fn move_threads(
             })?;
         }
         if file.is_some() || updated != *thread {
+            let position = updated
+                .line
+                .filter(|_| !updated.is_outdated)
+                .and_then(|line| {
+                    shown_lines
+                        .get(&updated.path)
+                        .and_then(|lines| lines.get(&(updated.diff_side, line)))
+                        .copied()
+                });
             let comments = comments.get(&thread.id).map_or(&[][..], Vec::as_slice);
             save(
                 tx,
                 (thread, &updated),
-                comments,
+                (comments, position),
                 file.map(|_| new_sha.as_str()),
             )?;
         }
@@ -515,17 +524,22 @@ impl Changes {
     }
 }
 
-fn lines_of(files: &[&FileDiff]) -> HashSet<(Side, i64)> {
-    files
+fn lines_of(files: &[&FileDiff]) -> HashMap<(Side, i64), i64> {
+    let mut positions = HashMap::new();
+    for entry in files
         .iter()
         .filter_map(|file| file.patch.as_deref())
         .flat_map(lines)
-        .map(|entry| (entry.side, entry.line))
-        .collect()
+    {
+        positions
+            .entry((entry.side, entry.line))
+            .or_insert(entry.position);
+    }
+    positions
 }
 
-fn shows(lines: &HashSet<(Side, i64)>, thread: &ReviewThread) -> bool {
-    let has = |side: Side, line: i64| lines.contains(&(side, line));
+fn shows(lines: &HashMap<(Side, i64), i64>, thread: &ReviewThread) -> bool {
+    let has = |side: Side, line: i64| lines.contains_key(&(side, line));
     thread.line.is_some_and(|line| has(thread.diff_side, line))
         && thread
             .start_line
@@ -636,7 +650,7 @@ fn moved(
 fn save(
     tx: &mut TxMut<'_>,
     (thread, updated): (&ReviewThread, &ReviewThread),
-    comments: &[Arc<ReviewComment>],
+    (comments, position): (&[Arc<ReviewComment>], Option<i64>),
     sha: Option<&str>,
 ) -> Result<(), ApiError> {
     if updated != thread {
@@ -649,7 +663,7 @@ fn save(
         comment.path.clone_from(&updated.path);
         comment.line = updated.line;
         comment.start_line = updated.start_line;
-        comment.position = None;
+        comment.position = position;
         if let Some(sha) = sha {
             sha.clone_into(&mut comment.commit_id);
         }
