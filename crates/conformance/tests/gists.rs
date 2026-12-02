@@ -503,6 +503,12 @@ async fn a_gist_answers_its_30_newest_revisions_and_lists_every_one() {
         .await;
     let link = full.header("link").to_owned();
     assert_eq!(body(&full, 200, "page").as_array().map(Vec::len), Some(16));
+    let rels: Vec<&str> = link
+        .split(", ")
+        .filter_map(|l| l.split("rel=\"").nth(1))
+        .map(|r| r.trim_end_matches('"'))
+        .collect();
+    assert_eq!(rels, ["next", "first", "prev"], "{link}");
     assert!(link.contains("page=3>; rel=\"next\""), "{link}");
     assert!(link.contains("page=1>; rel=\"prev\""), "{link}");
     assert!(!link.contains("rel=\"last\""), "{link}");

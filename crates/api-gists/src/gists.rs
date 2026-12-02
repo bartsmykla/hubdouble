@@ -334,6 +334,12 @@ pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Ok(Reply::empty())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelOrder {
+    PrevFirst,
+    FirstPrev,
+}
+
 enum Paging {
     All,
     Public,
@@ -381,7 +387,13 @@ fn listing<'t>(
             let end = start.saturating_add(page.per_page).min(shown.len());
             let rendered: Vec<_> = shown[start..end].iter().map(render).collect();
             let more = rendered.len() == page.per_page && end < PUBLIC.results;
-            full_page_links(ctx, Reply::json(&rendered)?, page, more, shown.len())
+            full_page_links(
+                ctx,
+                Reply::json(&rendered)?,
+                page,
+                (more, shown.len()),
+                RelOrder::PrevFirst,
+            )
         }
     }
 }
@@ -390,8 +402,8 @@ fn full_page_links(
     ctx: &Ctx<'_>,
     reply: Reply,
     page: Page,
-    more: bool,
-    total: usize,
+    (more, total): (bool, usize),
+    order: RelOrder,
 ) -> Result<Reply, ApiError> {
     let last = total.div_ceil(page.per_page).max(1);
     if page.page > last {
@@ -401,14 +413,18 @@ fn full_page_links(
         };
     }
     let mut rels = Vec::with_capacity(3);
-    if page.page > 1 {
+    let back = page.page > 1;
+    if back && order == RelOrder::PrevFirst {
         rels.push((page.page - 1, "prev"));
     }
     if more {
         rels.push((page.page + 1, "next"));
     }
-    if page.page > 1 {
+    if back {
         rels.push((1, "first"));
+    }
+    if back && order == RelOrder::FirstPrev {
+        rels.push((page.page - 1, "prev"));
     }
     if rels.is_empty() {
         Ok(reply)
@@ -496,7 +512,7 @@ pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .collect();
     let more = rendered.len() == page.per_page;
     let reply = Reply::json(&rendered)?.modified(gist.updated_at);
-    full_page_links(ctx, reply, page, more, total)
+    full_page_links(ctx, reply, page, (more, total), RelOrder::FirstPrev)
 }
 
 pub(crate) fn get_revision(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
