@@ -369,7 +369,16 @@ fn real_date(text: &str) -> bool {
         4 | 6 | 9 | 11 => 30,
         _ => 31,
     };
-    (1..=days).contains(&day)
+    (1..=days).contains(&day) && real_offset(text)
+}
+
+fn real_offset(text: &str) -> bool {
+    let Some(at) = text.get(19..).and_then(|rest| rest.find(['+', '-'])) else {
+        return true;
+    };
+    let offset = &text[19 + at + 1..];
+    let number = |range: std::ops::Range<usize>| offset.get(range)?.parse::<u32>().ok();
+    matches!((number(0..2), number(3..5)), (Some(hours), Some(minutes)) if hours <= 23 && minutes <= 59)
 }
 
 fn leading_number(text: &str) -> Option<i64> {
@@ -659,6 +668,10 @@ mod tests {
         assert!(!real_date("2027-02-31T00:00:00Z"));
         assert!(!real_date("2027-04-31T00:00:00Z"));
         assert!(!real_date("2100-02-29T00:00:00Z"));
+        assert!(real_date("2028-01-01T00:00:00+05:30"));
+        assert!(real_date("2028-01-01T00:00:00.5-23:59"));
+        assert!(!real_date("2028-01-01T00:00:00+00:60"));
+        assert!(!real_date("2028-01-01T00:00:00-24:00"));
     }
 
     #[test]

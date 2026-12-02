@@ -286,6 +286,12 @@ async fn a_milestone_refuses_a_due_date_that_names_no_day_or_leaves_years_0_to_9
             &json!({"title": "v3", "due_on": "9999-12-31T23:59:59-01:00"}),
         )
         .await;
+    let bad_offset = alice
+        .post(
+            &path,
+            &json!({"title": "v5", "due_on": "2028-01-01T00:00:00+00:60"}),
+        )
+        .await;
     let before_0000 = alice
         .post(
             &path,
@@ -294,7 +300,7 @@ async fn a_milestone_refuses_a_due_date_that_names_no_day_or_leaves_years_0_to_9
         .await;
 
     // Then each write is refused on `due_on`
-    for answer in [&created, &edited, &past_9999, &before_0000] {
+    for answer in [&created, &edited, &past_9999, &before_0000, &bad_offset] {
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             error(answer),
