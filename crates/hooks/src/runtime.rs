@@ -15,8 +15,8 @@ use tokio::time::Instant;
 
 use crate::delivery::{Outcome, Pool, Wire, form_chunks, send, signature_1, signature_256};
 use crate::{
-    ContentType, Hooks, HooksError, LastResponse, LastResponses, Notice, Options, QUEUE_BYTES,
-    Stats,
+    AppHookConfig, ContentType, Hooks, HooksError, LastResponse, LastResponses, Notice, Options,
+    QUEUE_BYTES, Stats,
 };
 
 pub(crate) const OVER_BUDGET: &str = "Queue full";
@@ -99,7 +99,7 @@ impl Target {
             app_id: app.id,
             url: hook.url.clone(),
             secret: hook.secret.clone(),
-            form: false,
+            form: AppHookConfig::of(tx, app.id).content_type == ContentType::Form,
             kind: "integration",
             owner_id: app.id,
         })
