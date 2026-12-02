@@ -5,7 +5,7 @@ use hubdouble_admin::{AdminRequest, Registrar, SeedCtx, error_response, json_res
 use hubdouble_auth::Actor;
 use hubdouble_model::{
     AccountKind, ApiError, Conclusion, Grant, Installation, Repo, RepoRole, RepositorySelection,
-    Requirement, Timestamp, Token,
+    Requirement, Timestamp, Token, TokenKind,
 };
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, Deleted, Entity, Environments, Repos, Rows, Table, Tx, TxMut};
@@ -453,14 +453,30 @@ pub(crate) fn collaborator(
         Actor::App { .. } => false,
     };
     if !has_access {
-        return Err(
-            ApiError::forbidden("Repository collaborator access required").with_header(
-                "X-Accepted-GitHub-Permissions",
-                format!("{permission}={}", if write { "write" } else { "read" }),
-            ),
-        );
+        return Err(refused(
+            ctx,
+            "Repository collaborator access required",
+            permission,
+            write,
+        ));
     }
     Ok(())
+}
+
+fn refused(ctx: &Ctx<'_>, message: &str, permission: &str, write: bool) -> ApiError {
+    let error = ApiError::forbidden(message);
+    let names_permissions = match ctx.actor() {
+        Actor::User { token, .. } => token.kind == TokenKind::User,
+        Actor::Installation { .. } | Actor::App { .. } | Actor::Anonymous => true,
+    };
+    if names_permissions {
+        error.with_header(
+            "X-Accepted-GitHub-Permissions",
+            format!("{permission}={}", if write { "write" } else { "read" }),
+        )
+    } else {
+        error
+    }
 }
 
 fn permission(variable: bool) -> &'static str {
@@ -483,16 +499,21 @@ fn get(ctx: &Ctx<'_>, variable: bool) -> Result<Reply, ApiError> {
     Reply::json(&entry.value)
 }
 
-pub(crate) fn admin(ctx: &Ctx<'_>, repo: &Repo, permission: &'static str) -> Result<(), ApiError> {
+pub(crate) fn admin(
+    ctx: &Ctx<'_>,
+    repo: &Repo,
+    permission: &'static str,
+    write: bool,
+) -> Result<(), ApiError> {
     if let Actor::User { user, .. } = ctx.actor()
         && hubdouble_auth::repo_role(ctx.tx(), user.id, repo) < Some(RepoRole::Admin)
     {
-        return Err(
-            ApiError::forbidden("Must have admin rights to Repository.").with_header(
-                "X-Accepted-GitHub-Permissions",
-                format!("{permission}=write"),
-            ),
-        );
+        return Err(refused(
+            ctx,
+            "Must have admin rights to Repository.",
+            permission,
+            write,
+        ));
     }
     Ok(())
 }

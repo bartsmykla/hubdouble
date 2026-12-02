@@ -119,14 +119,14 @@ fn owner(ctx: &Ctx<'_>, place: Place, write: bool) -> Result<Owner, ApiError> {
         Place::Org => return Ok(Owner::Org(find_org(ctx.tx(), ctx.param("org")?)?)),
     };
     let repo = ctx.repo()?;
+    if let Place::Environment = place {
+        let owner = find_environment(ctx.tx(), repo.id, ctx.param("environment_name")?)?;
+        collaborator(ctx, repo, permission, write)?;
+        admin(ctx, repo, permission, write)?;
+        return Ok(owner);
+    }
     collaborator(ctx, repo, permission, write)?;
-    if write && matches!(place, Place::Environment) {
-        admin(ctx, repo, permission)?;
-    }
-    match place {
-        Place::Environment => find_environment(ctx.tx(), repo.id, ctx.param("environment_name")?),
-        Place::Repo | Place::Org => Ok(Owner::Repo(repo.id)),
-    }
+    Ok(Owner::Repo(repo.id))
 }
 
 fn reaches(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
@@ -398,7 +398,7 @@ fn delete(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
 }
 
 fn selecting(ctx: &Ctx<'_>) -> Result<(Owner, Arc<Entry>), ApiError> {
-    let owner = owner(ctx, Place::Org, true)?;
+    let owner = Owner::Org(find_org(ctx.tx(), ctx.param("org")?)?);
     let entry = found(ctx, &owner)?;
     if entry.visibility != Some(Visibility::Selected) {
         return Err(ApiError::conflict(
@@ -449,13 +449,14 @@ fn change_selected(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
     {
         return Err(ApiError::not_found());
     }
+    if entry.selected.contains(&repo) == add {
+        return Ok(Reply::empty());
+    }
     let mut changed = (*entry).clone();
     changed.selected.retain(|id| *id != repo);
     if add {
         changed.selected.push(repo);
     }
-    if changed.selected != entry.selected {
-        ctx.tx_mut()?.table_mut::<Entries>().replace(changed)?;
-    }
+    ctx.tx_mut()?.table_mut::<Entries>().replace(changed)?;
     Ok(Reply::empty())
 }

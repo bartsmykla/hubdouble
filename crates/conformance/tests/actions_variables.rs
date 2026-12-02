@@ -312,12 +312,13 @@ async fn names_and_values_follow_githubs_rules_for_variables() {
             created(&client, path, &body).await;
         }
         let listed = client.get(path).await.json();
-        let names: Vec<&str> = listed["variables"]
+        let mut names: Vec<&str> = listed["variables"]
             .as_array()
             .unwrap()
             .iter()
             .map(|v| v["name"].as_str().unwrap())
             .collect();
+        names.sort_unstable();
         assert_eq!(names, ["A1_B2", "GITHUBX", "_LEAD"], "{path}");
     }
 }
@@ -1018,9 +1019,14 @@ async fn repository_variables_need_write_access_and_environment_variables_admin(
     // Then each is done, as GitHub's guide asks write access for a repository variable
     assert_eq!(carol.get(repo).await.json()["variables"][0]["value"], "2");
 
-    // When she reads, creates, updates and deletes an environment variable
-    let listed = carol.get(env).await;
-    let writes = [
+    // When she reads, creates, updates and deletes an environment variable, and reads an
+    // environment that does not exist
+    let missing = carol
+        .get("repos/acme/team/environments/missing/variables")
+        .await;
+    let answers = [
+        carol.get(env).await,
+        carol.get(&format!("{env}/MODE")).await,
         send(&carol, Method::POST, env, &body).await,
         send(
             &carol,
@@ -1032,15 +1038,14 @@ async fn repository_variables_need_write_access_and_environment_variables_admin(
         send(&carol, Method::DELETE, &format!("{env}/MODE"), &json!(null)).await,
     ];
 
-    // Then she reads it, and each write is refused with the write permission named, as the
-    // guide asks admin access for an environment of an organization repository
-    assert_eq!(listed.status, StatusCode::OK);
-    for answer in writes {
+    // Then the missing environment answers 404 before any role check, and each call on the
+    // environment is refused, as live `cli/cli` answered a reader of its environment variables
+    // "Must have admin rights" without X-Accepted-GitHub-Permissions for a classic token
+    // (2026-12-02); the guide asks admin access for an environment of an organization repository
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    for answer in answers {
         assert_eq!(answer.status, StatusCode::FORBIDDEN);
-        assert_eq!(
-            answer.header("x-accepted-github-permissions"),
-            "environments=write"
-        );
+        assert_eq!(answer.header("x-accepted-github-permissions"), "");
     }
 
     // When alice, an owner of acme, creates one
