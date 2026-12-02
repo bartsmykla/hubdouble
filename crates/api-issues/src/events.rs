@@ -8,7 +8,7 @@ use hubdouble_model::{
     ApiError, Grant, Issue, IssueState, Repo, Requirement, Scope, StateReason, Timestamp, node_id,
 };
 use hubdouble_render::{self as r, Urls};
-use hubdouble_rest::{Ctx, Reply};
+use hubdouble_rest::{Ctx, PageLimit, Reply};
 use hubdouble_store::{Accounts, Entity, Issues, Repos, Rows, Teams, Tx, TxMut};
 use serde_json::{Value, json};
 
@@ -382,24 +382,34 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     ctx.page(&events, |e| render.event(e, None))
 }
 
-/// The events of every issue and pull request of the repository, newest first.
+const REPOSITORY_EVENTS: PageLimit = REPOSITORY_COMMENTS;
+
+/// The events of every issue and pull request of the repository, newest first. Events of one
+/// issue at the same second keep the order of that issue's own list, reversed.
 pub(crate) fn list_for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
-    let page = ctx.page_params_within(&REPOSITORY_COMMENTS)?;
+    let page = ctx.page_params_within(&REPOSITORY_EVENTS)?;
     let tx = ctx.tx();
-    let mut events: Vec<(IssueEvent, &Arc<Issue>)> = tx
+    let mut events: Vec<(IssueEvent, usize, &Arc<Issue>)> = tx
         .table::<Issues>()
         .in_repo(repo.id)
-        .flat_map(|issue| events_of(tx, issue).into_iter().map(move |e| (e, issue)))
+        .flat_map(|issue| {
+            events_of(tx, issue)
+                .into_iter()
+                .enumerate()
+                .map(move |(at, e)| (e, at, issue))
+        })
         .collect();
-    let newest_first = |(e, _): &(IssueEvent, &Arc<Issue>)| std::cmp::Reverse((e.created_at, e.id));
+    let newest_first = |(e, at, issue): &(IssueEvent, usize, &Arc<Issue>)| {
+        std::cmp::Reverse((e.created_at, issue.id, *at))
+    };
     let shown = page.page.saturating_mul(page.per_page).min(events.len());
     if shown < events.len() {
         events.select_nth_unstable_by_key(shown, newest_first);
     }
     events[..shown].sort_unstable_by_key(newest_first);
     let render = Render::new(ctx, &repo);
-    ctx.page_within(&REPOSITORY_COMMENTS, &events, |(e, issue)| {
+    ctx.page_within(&REPOSITORY_EVENTS, &events, |(e, _, issue)| {
         render.event(e, Some(issue))
     })
 }

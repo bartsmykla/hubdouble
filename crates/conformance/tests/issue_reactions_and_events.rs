@@ -246,7 +246,15 @@ async fn every_route_hides_an_unseen_repository_and_needs_an_issues_grant() {
         .clone();
     let pinned = put(&alice, &format!("{REPO}/issues/comments/{comment}/pin")).await;
     assert_eq!(pinned.status, StatusCode::OK);
+    let labeled = alice
+        .post(
+            &format!("{REPO}/issues/{number}/labels"),
+            &json!({"labels": ["bug"]}),
+        )
+        .await;
+    assert_eq!(labeled.status, StatusCode::OK);
     let event = read(&alice, &format!("{REPO}/issues/events")).await;
+    let event_id = number_of(&event[0]["id"]);
     let bob = client(&server, BOB_TOKEN);
     let metadata_only = client(&server, METADATA_TOKEN);
     let calls: Vec<(Method, String)> = vec![
@@ -261,7 +269,7 @@ async fn every_route_hides_an_unseen_repository_and_needs_an_issues_grant() {
             format!("issues/comments/{comment}/reactions/{comment_reaction}"),
         ),
         (Method::GET, "issues/events".to_owned()),
-        (Method::GET, format!("issues/events/{}", event[0]["id"])),
+        (Method::GET, format!("issues/events/{event_id}")),
         (Method::PUT, format!("issues/comments/{comment}/pin")),
         (Method::DELETE, format!("issues/comments/{comment}/pin")),
     ];
@@ -296,7 +304,7 @@ async fn every_route_hides_an_unseen_repository_and_needs_an_issues_grant() {
 
 #[tokio::test]
 async fn the_repository_lists_its_issue_events_newest_first_each_with_its_issue() {
-    // Given an issue that is labeled and then closed, and a pull request that is closed
+    // Given an issue that is labeled and then closed, and a pull request that is merged
     let server = start().await;
     let alice = client(&server, ALICE_TOKEN);
     let (number, _) = issue_with_comments(&alice, 0).await;
@@ -318,25 +326,36 @@ async fn the_repository_lists_its_issue_events_newest_first_each_with_its_issue(
         .await;
     assert_eq!(closed.status, StatusCode::OK);
     server.clock.advance(60);
-    let pull_closed = alice
-        .call_json(
-            Method::PATCH,
-            &format!("{REPO}/pulls/1"),
-            &json!({"state": "closed"}),
-        )
+    let merged = alice
+        .call_json(Method::PUT, &format!("{REPO}/pulls/1/merge"), &json!({}))
         .await;
-    assert_eq!(pull_closed.status, StatusCode::OK);
+    assert_eq!(merged.status, StatusCode::OK, "{}", merged.json());
 
-    // When the repository's events, one of them, and an event of no repository issue are read
+    // When the repository's events, two of them, and an event of no repository issue are read
     let events = read(&alice, &format!("{REPO}/issues/events")).await;
-    let first = &events[0];
-    let one = read(&alice, &format!("{REPO}/issues/events/{}", events[1]["id"])).await;
+    let all = events.as_array().unwrap();
+    let split = all
+        .iter()
+        .position(|e| e["issue"]["number"] != json!(1))
+        .unwrap();
+    let at = |name: &str| all.iter().position(|e| e["event"] == json!(name)).unwrap();
+    let merge = read(
+        &alice,
+        &format!("{REPO}/issues/events/{}", all[at("merged")]["id"]),
+    )
+    .await;
+    let one = read(
+        &alice,
+        &format!("{REPO}/issues/events/{}", all[split]["id"]),
+    )
+    .await;
+    let on_pull = read(&alice, &format!("{REPO}/issues/1/events")).await;
     let on_issue = read(&alice, &format!("{REPO}/issues/{number}/events")).await;
     let unknown = alice.get(&format!("{REPO}/issues/events/999999999")).await;
     let elsewhere = alice
         .get(&format!(
             "repos/acme/private/issues/events/{}",
-            events[1]["id"]
+            all[split]["id"]
         ))
         .await;
     let too_deep = alice
@@ -346,39 +365,38 @@ async fn the_repository_lists_its_issue_events_newest_first_each_with_its_issue(
         .get(&format!("{REPO}/issues/events?per_page=100&page=300"))
         .await;
 
-    // Then the list runs newest first, each event names its issue, and the read matches the list
-    let names: Vec<(Value, Value)> = events
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| (e["event"].clone(), e["issue"]["number"].clone()))
-        .collect();
-    assert_eq!(
-        names,
-        [
-            (json!("closed"), json!(1)),
-            (json!("closed"), json!(number)),
-            (json!("labeled"), json!(number)),
-        ]
+    // Then the list runs newest first, a merge's closed above its merged as GitHub lists them,
+    // each event names its issue, and each read and issue list matches the repository list
+    assert_eq!(all[0]["event"], json!("closed"));
+    assert_eq!(at("merged"), 1);
+    assert!(
+        all[split..]
+            .iter()
+            .all(|e| e["issue"]["number"] == json!(number))
     );
+    let names: Vec<&Value> = all[split..].iter().map(|e| &e["event"]).collect();
+    assert_eq!(names, [&json!("closed"), &json!("labeled")]);
     assert!(ends_with(
-        &first["issue"]["pull_request"]["url"],
+        &all[0]["issue"]["pull_request"]["url"],
         &format!("{REPO}/pulls/1")
     ));
-    assert_eq!(events[1]["issue"]["state"], json!("closed"));
-    assert!(events[1]["issue"].get("closed_by").is_none());
-    assert_eq!(one, events[1]);
+    assert_eq!(all[split]["issue"]["state"], json!("closed"));
+    assert!(all[split]["issue"].get("closed_by").is_none());
+    assert_eq!(merge, all[at("merged")]);
+    assert_eq!(one, all[split]);
     assert!(ends_with(
         &one["url"],
         &format!("/{REPO}/issues/events/{}", one["id"])
     ));
-    let mut own: Vec<Value> = on_issue.as_array().unwrap().clone();
-    for e in &mut own {
-        assert!(e.get("issue").is_none());
-        e["issue"] = events[1]["issue"].clone();
+    for (own, part) in [(&on_pull, &all[..split]), (&on_issue, &all[split..])] {
+        let mut own: Vec<Value> = own.as_array().unwrap().clone();
+        for e in &mut own {
+            assert!(e.get("issue").is_none());
+            e["issue"] = part[0]["issue"].clone();
+        }
+        own.reverse();
+        assert_eq!(own, part);
     }
-    own.reverse();
-    assert_eq!(own, events.as_array().unwrap()[1..]);
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     assert_eq!(elsewhere.status, StatusCode::NOT_FOUND);
     assert_eq!(too_deep.status, StatusCode::UNPROCESSABLE_ENTITY);
