@@ -438,7 +438,7 @@ pub fn save(
     tx.table_mut::<Teams>().replace(saved.clone())?;
     events::team(tx, source, "edited", &saved, None, Some(changes));
     if let Some(reach) = moved {
-        revoke_lost(tx, &reach)?;
+        changes::revoke_forks(tx, &reach)?;
         return current(tx, saved.id);
     }
     Ok(saved)
@@ -479,7 +479,7 @@ pub fn remove(
     let teams: Vec<Team> = gone.iter().map(|t| Team::clone(t)).collect();
     let lost = reach(tx, granted_repos(tx, &teams), &members_below(tx, &teams));
     tx.delete(&Deleted::Team(gone[0].clone()))?;
-    revoke_lost(tx, &lost)
+    changes::revoke_forks(tx, &lost)
 }
 
 fn reach(tx: &Tx, repo_ids: Vec<i64>, members: &[i64]) -> Vec<(i64, Vec<i64>)> {
@@ -496,13 +496,6 @@ fn reach(tx: &Tx, repo_ids: Vec<i64>, members: &[i64]) -> Vec<(i64, Vec<i64>)> {
             (!users.is_empty()).then_some((id, users))
         })
         .collect()
-}
-
-fn revoke_lost(tx: &mut TxMut<'_>, reach: &[(i64, Vec<i64>)]) -> Result<(), ApiError> {
-    for (repo, users) in reach {
-        changes::revoke_forks(tx, std::slice::from_ref(repo), users)?;
-    }
-    Ok(())
 }
 
 fn members_below(tx: &Tx, teams: &[Team]) -> Vec<i64> {
@@ -657,7 +650,7 @@ pub fn change_member(
         (None, Some(_)) => events::membership(tx, source, "added", team, user),
         (Some(_), None) => {
             events::membership(tx, source, "removed", team, user);
-            revoke_lost(tx, &lost)?;
+            changes::revoke_forks(tx, &lost)?;
         }
         _ => {}
     }
@@ -774,7 +767,7 @@ pub fn change_repo(
     if old.is_none() {
         events::team_add(tx, source, &updated, repository.id);
     }
-    revoke_lost(tx, &lost)
+    changes::revoke_forks(tx, &lost)
 }
 
 fn repo_changes(role: RepoRole) -> Map<String, Value> {

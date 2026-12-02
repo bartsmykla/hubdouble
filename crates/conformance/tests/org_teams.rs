@@ -1270,6 +1270,56 @@ async fn deleting_a_parent_team_deletes_only_the_forks_of_members_of_the_child_t
 }
 
 #[tokio::test]
+async fn deleting_a_parent_team_deletes_a_fork_of_a_fork_whose_grant_it_ended() {
+    // Given hub with two children: readers gives bob acme/private, holders gives dave only
+    // bob's private fork of it, and dave owns a private fork of bob's fork
+    let server = setup()
+        .entry(json!({
+            "kind": "user", "login": "dave", "tokens": [{"token": DAVE}],
+        }))
+        .entry(json!({"kind": "org_membership", "org": "acme", "login": "dave"}))
+        .entry(json!({"kind": "team", "org": "acme", "name": "Hub"}))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Readers", "parent": "hub",
+            "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "private-fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Holders", "parent": "hub",
+            "members": [{"login": "dave"}],
+            "repositories": [{"repository": "bob/private-fork", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "dave", "name": "deeper-fork",
+            "fork_of": "bob/private-fork", "visibility": "private",
+        }))
+        .start()
+        .await;
+    let dave = client(&server, DAVE);
+    expect(dave.get("repos/dave/deeper-fork").await, 200);
+
+    // When alice deletes hub, which ends both grants at once
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/hub")
+            .await,
+        204,
+    );
+
+    // Then bob's fork goes, and so does dave's, as dave lost the only grant on the fork his
+    // came from, though bob's went first and dave's moved up to acme/private
+    expect(
+        client(&server, BOB).get("repos/bob/private-fork").await,
+        404,
+    );
+    expect(dave.get("repos/dave/deeper-fork").await, 404);
+}
+
+#[tokio::test]
 async fn a_team_repository_write_to_an_old_repository_name_redirects_to_the_new_one() {
     // Given acme/public renamed to acme/shiny, and acme/teams, whose name is also a segment of
     // the route, renamed to acme/team-docs
