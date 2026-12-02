@@ -2132,10 +2132,10 @@ impl<'q> Query<'q> {
     /// and so find nothing, as no item keeps one, and another value refuses the query. A
     /// commit state other than `pending`, `success` or `failure` in lower case finds nothing.
     /// The values of the `status:` qualifiers find any of their items, each negated one drops
-    /// its items, a negated commit state first drops each positive commit state of the same
-    /// value in the same case, which a negated issue status does not, and the search finds
-    /// nothing when a negated issue status stands beside positive commit states that negated
-    /// ones all drop. [`Query::issue_status`] tells that the query names an issue status. The
+    /// its items, and a negated commit state first drops each positive commit state of the same
+    /// value in the same case unless the query names an issue status, while a negated issue
+    /// status drops no positive one. [`Query::issue_status`] tells that the query names an
+    /// issue status. The
     /// search finds nothing when an operator lacks a word on a side, also for `NOT` before
     /// `NOT`, when the first word left starts with an empty quoted text and another word
     /// follows, when an `is:` or `type:` value is unknown, or when a `state:` value is unknown
