@@ -140,6 +140,7 @@ pub struct ReviewCommentOfReview {
     pub reactions: ReactionRollup,
     pub is_copilot_code_review: bool,
     pub copilot_code_review_sources: [Value; 0],
+    pub copilot_code_review_severity: Option<&'static str>,
 }
 
 impl From<hubdouble_render::ReviewComment> for ReviewCommentOfReview {
@@ -168,6 +169,7 @@ impl From<hubdouble_render::ReviewComment> for ReviewCommentOfReview {
             reactions: c.reactions,
             is_copilot_code_review: false,
             copilot_code_review_sources: [],
+            copilot_code_review_severity: None,
         }
     }
 }

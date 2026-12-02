@@ -122,6 +122,10 @@ async fn the_comments_of_one_review_list_in_order_without_line_fields() {
         assert_eq!(comment["user"]["login"], fixture::ALICE);
         assert_eq!(comment["is_copilot_code_review"], false);
         assert_eq!(comment["copilot_code_review_sources"], json!([]));
+        assert_eq!(
+            comment.get("copilot_code_review_severity"),
+            Some(&Value::Null)
+        );
         for field in LINE_FIELDS {
             assert!(comment.get(field).is_none(), "{field} in {comment}");
         }
