@@ -350,7 +350,7 @@ impl NewPerson {
         let (time, offset_minutes) = match &self.date {
             Some(d) => Timestamp::parse(d)
                 .ok()
-                .filter(|t| real_day(d) && d.get(17..19) != Some("60") && t.unix() <= LAST_SECOND)
+                .filter(|_| real_day(d) && d.get(17..19) != Some("60"))
                 .zip(zone_minutes(d))
                 .ok_or_else(|| {
                     unprocessable(
@@ -361,7 +361,7 @@ impl NewPerson {
                 })?,
             None => (now, 0),
         };
-        if time.unix() < 0 {
+        if !(0..=LAST_SECOND).contains(&time.unix()) {
             return Err(unprocessable(
                 resource,
                 field,
