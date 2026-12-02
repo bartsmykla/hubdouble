@@ -386,6 +386,7 @@ impl Inner {
         if let (Access::Write(_), Some(repo)) = (&access, repo)
             && repo.archived
             && !ARCHIVED_WRITES.contains(&r.entry.operation_id)
+            && hubdouble_auth::can_see(tx, &actor, repo)
         {
             return Err(ApiError::new(403, hubdouble_auth::ARCHIVED_REST)
                 .with_docs(r.entry.documentation_url));
