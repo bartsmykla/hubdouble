@@ -1645,7 +1645,13 @@ async fn rest_search_reads_a_language_by_its_linguist_name_or_alias_and_drops_an
         ("language:java,javascript", &[]),
         ("language:javascript,vim", &notes),
         ("language:foobarbaz,javascript", &both),
+        ("-language:foobarbaz,javascript", &both),
         ("-language:javascript,vim", &public),
+        ("language:,vim", &public),
+        ("language:%22%22,vim", &public),
+        ("-language:,javascript", &public),
+        ("language:,", &both),
+        ("-language:,", &both),
     ];
     for (query, expected) in cases {
         // When both repositories are searched through REST with language qualifiers
@@ -1655,7 +1661,7 @@ async fn rest_search_reads_a_language_by_its_linguist_name_or_alias_and_drops_an
         // that language, and a value that names no language, such as an interpreter or an
         // extension, drops the qualifier, also when negated. Two languages pick the
         // repositories of either, a negated one leaves out its repositories, and a list of
-        // values reads only the value before its first comma, as live searches of
+        // values reads only its first value that is not empty, as live searches of
         // jquery/jquery, vim/vim and psf/requests gave
         assert_eq!(found, *expected, "{query}");
     }
