@@ -56,13 +56,26 @@ fn delete_private_forks(tx: &mut TxMut<'_>, repo_id: i64, user_id: i64) -> Resul
     {
         return Ok(());
     }
-    let mut below = tx.table::<Repos>().network_below(repo.id);
-    below.retain(|&id| id != repo.id);
-    for id in below {
+    let mut pending: Vec<i64> = tx.table::<Repos>().forks(repo.id).map(|r| r.id).collect();
+    while let Some(id) = pending.pop() {
         let Some(fork) = tx.table::<Repos>().get(id).cloned() else {
             continue;
         };
+        if tx
+            .table::<Accounts>()
+            .get(fork.owner_id)
+            .is_none_or(|a| a.kind == AccountKind::Organization)
+        {
+            continue;
+        }
+        let children: Vec<Arc<Repo>> = tx.table::<Repos>().forks(fork.id).cloned().collect();
+        pending.extend(children.iter().map(|c| c.id));
         if fork.owner_id == user_id {
+            for child in children {
+                let mut adopted = Repo::clone(&child);
+                adopted.fork_of = fork.fork_of;
+                tx.table_mut::<Repos>().replace(adopted)?;
+            }
             tx.delete(&Deleted::Repo(fork))?;
         }
     }
