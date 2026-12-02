@@ -8,6 +8,7 @@ mod graphql;
 mod keys;
 mod oauth;
 mod params;
+mod social;
 mod ssh;
 mod sso;
 mod state;
@@ -25,6 +26,7 @@ pub fn register(r: &mut Registrar<'_>) {
     keys::register(r.rest);
     gpg::register(r.rest);
     blocks::register(r.rest);
+    social::register(r.rest);
     oauth::register(r.rest);
     device::register(r.rest);
     sso::register(r.rest);
