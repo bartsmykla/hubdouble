@@ -2,9 +2,7 @@ use hubdouble_model::{ApiError, Timestamp};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::TxMut;
 
-use crate::access::{find, find_with, signed_in, writer};
-
-const CHECK_DOCS: &str = "https://docs.github.com/rest/gists/gists#check-if-a-gist-is-starred";
+use crate::access::{find, signed_in, writer};
 use crate::rows::{GistStar, GistStars, star_key};
 
 /// Stars `gist_id` for `user_id` once; a second star keeps the first.
@@ -39,7 +37,7 @@ pub(crate) fn add(
 /// `gists/00000000000000000000000000000000/star` does.
 pub(crate) fn check(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = signed_in(ctx)?.id;
-    let gist = find_with(ctx.tx(), ctx.param("gist_id")?, CHECK_DOCS)?;
+    let gist = find(ctx)?;
     if ctx
         .tx()
         .table::<GistStars>()
@@ -54,7 +52,7 @@ pub(crate) fn check(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 pub(crate) fn star(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = writer(ctx)?.id;
-    let gist = find(ctx.tx(), ctx.param("gist_id")?)?.id;
+    let gist = find(ctx)?.id;
     let now = ctx.now();
     add(ctx.tx_mut()?, gist, user, now)?;
     Ok(Reply::empty())
@@ -62,7 +60,7 @@ pub(crate) fn star(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 pub(crate) fn unstar(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = writer(ctx)?.id;
-    let gist = find(ctx.tx(), ctx.param("gist_id")?)?.id;
+    let gist = find(ctx)?.id;
     let star = ctx
         .tx()
         .table::<GistStars>()

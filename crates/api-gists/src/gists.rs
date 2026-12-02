@@ -134,8 +134,10 @@ fn render(ctx: &Ctx<'_>, gist: &Gist, revision: Option<&Revision>) -> Result<Rep
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let owner_id = writer(ctx)?.id;
     let body: Map<String, Value> = ctx.body()?;
+    let files = files_object(&body)?
+        .ok_or_else(|| ApiError::unprocessable("Invalid request.\n\n\"files\" wasn't supplied."))?;
     let mut entries = Vec::new();
-    for (name, file) in files_object(&body)?.into_iter().flatten() {
+    for (name, file) in files {
         let file = file.as_object().ok_or_else(|| invalid("files", file))?;
         entries.push((name.as_str(), text(file, "content")?));
     }
@@ -154,7 +156,7 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let gist = find(ctx.tx(), ctx.param("gist_id")?)?;
+    let gist = find(ctx)?;
     render(ctx, gist, None)
 }
 
@@ -243,7 +245,7 @@ fn same(a: &Files, b: &Files) -> bool {
 }
 
 pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let gist = own(ctx, ctx.param("gist_id")?)?;
+    let gist = own(ctx)?;
     let body: Map<String, Value> = ctx.body()?;
     let changes = files_object(&body)?;
     if !body.contains_key("description") && changes.is_none() {
@@ -281,7 +283,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let gist = own(ctx, ctx.param("gist_id")?)?;
+    let gist = own(ctx)?;
     remove_gist(ctx.tx_mut()?, gist.id);
     Ok(Reply::empty())
 }
@@ -374,7 +376,7 @@ pub(crate) fn list_starred(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
-    let gist = find(tx, ctx.param("gist_id")?)?;
+    let gist = find(ctx)?;
     let revisions: Vec<&Arc<Revision>> = tx.table::<Revisions>().children(gist.id).rev().collect();
     let view = View {
         tx,
@@ -388,7 +390,7 @@ pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 pub(crate) fn get_revision(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
-    let gist = find(tx, ctx.param("gist_id")?)?;
+    let gist = find(ctx)?;
     let sha = ctx.param("sha")?;
     let revision = tx
         .table::<Revisions>()

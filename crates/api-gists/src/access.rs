@@ -54,17 +54,35 @@ pub(crate) fn find_with<'t>(tx: &'t Tx, key: &str, docs: &str) -> Result<&'t Arc
         .ok_or_else(|| ApiError::not_found().with_docs(docs))
 }
 
-pub(crate) fn find<'t>(tx: &'t Tx, key: &str) -> Result<&'t Arc<Gist>, ApiError> {
-    find_with(tx, key, GET_DOCS)
+/// The docs of the operation, which live GitHub links from the `404` of a missing gist, as
+/// `gists/0000.../commits`, `.../star` and `.../{sha}` answered (2026-12-02).
+fn docs(operation_id: &str) -> &'static str {
+    match operation_id {
+        "gists/update" => "https://docs.github.com/rest/gists/gists#update-a-gist",
+        "gists/delete" => "https://docs.github.com/rest/gists/gists#delete-a-gist",
+        "gists/list-commits" => "https://docs.github.com/rest/gists/gists#list-gist-commits",
+        "gists/get-revision" => "https://docs.github.com/rest/gists/gists#get-a-gist-revision",
+        "gists/check-is-starred" => {
+            "https://docs.github.com/rest/gists/gists#check-if-a-gist-is-starred"
+        }
+        "gists/star" => "https://docs.github.com/rest/gists/gists#star-a-gist",
+        "gists/unstar" => "https://docs.github.com/rest/gists/gists#unstar-a-gist",
+        _ => GET_DOCS,
+    }
 }
 
-/// The gist `key` of the signed-in writer: another user's gist is `404`, as GitHub hides it.
-pub(crate) fn own(ctx: &Ctx<'_>, key: &str) -> Result<Arc<Gist>, ApiError> {
+/// The gist of the request's `gist_id`; `404` with the operation's docs for none.
+pub(crate) fn find<'c>(ctx: &'c Ctx<'_>) -> Result<&'c Arc<Gist>, ApiError> {
+    find_with(ctx.tx(), ctx.param("gist_id")?, docs(ctx.operation_id()))
+}
+
+/// The gist of the signed-in writer: another user's gist is `404`, as GitHub hides it.
+pub(crate) fn own(ctx: &Ctx<'_>) -> Result<Arc<Gist>, ApiError> {
     let user = writer(ctx)?.id;
-    let gist = find(ctx.tx(), key)?;
+    let gist = find(ctx)?;
     if gist.owner_id == user {
         Ok(Arc::clone(gist))
     } else {
-        Err(ApiError::not_found().with_docs(GET_DOCS))
+        Err(ApiError::not_found().with_docs(docs(ctx.operation_id())))
     }
 }

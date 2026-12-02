@@ -14,6 +14,9 @@ use crate::rows::{File, Gist, Revision, Revisions};
 pub(crate) const MAX_CONTENT: usize = 1024 * 1024;
 /// The most files that a gist answers.
 pub(crate) const MAX_FILES: usize = 300;
+/// The most revisions in a single gist's `history`, as live
+/// `gists/968220c97e8da1d047a9a480fa432e54` answers 30 of more (2026-12-02).
+pub(crate) const MAX_HISTORY: usize = 30;
 
 const KINDS: &[(&str, &str, Option<&str>)] = &[
     ("cpp", "text/plain", Some("C++")),
@@ -45,11 +48,10 @@ const KINDS: &[(&str, &str, Option<&str>)] = &[
 
 /// The `type` and `language` of a file name, as live gists give them for its extension.
 pub(crate) fn kind(name: &str) -> (&'static str, Option<&'static str>) {
-    let extension = name
-        .rsplit_once('.')
-        .map_or_else(String::new, |(_, e)| e.to_ascii_lowercase());
+    let extension = name.rsplit_once('.').map_or("", |(_, e)| e);
+    let lower = extension.bytes().map(|b| b.to_ascii_lowercase());
     KINDS
-        .binary_search_by(|(e, _, _)| (*e).cmp(extension.as_str()))
+        .binary_search_by(|(e, _, _)| e.bytes().cmp(lower.clone()))
         .map_or(("text/plain", None), |at| (KINDS[at].1, KINDS[at].2))
 }
 
@@ -221,6 +223,7 @@ impl<'a> View<'a> {
                 .children(gist.id)
                 .rev()
                 .skip_while(|r| at.is_some_and(|at| r.id > at.id))
+                .take(MAX_HISTORY)
                 .map(|r| self.commit(gist, r))
                 .collect()
         });

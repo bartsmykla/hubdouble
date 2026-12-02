@@ -386,6 +386,59 @@ async fn invalid_input_answers_422() {
     assert_eq!(typed.status.as_u16(), 422);
     let kept = body(&alice.get(&format!("gists/{gist}")).await, 200, "get");
     assert_eq!(kept["files"]["a.txt"]["content"], "a");
+
+    // And a create without files answers 422 without field errors, as the request schema
+    // refuses a missing required property
+    let unsupplied = alice.post("gists", &json!({"description": "x"})).await;
+    assert_eq!(unsupplied.status.as_u16(), 422);
+    assert!(unsupplied.json().get("errors").is_none());
+}
+
+#[tokio::test]
+async fn a_gist_answers_its_30_newest_revisions_and_lists_every_one() {
+    // Given alice's gist
+    let server = start().await;
+    let alice = with(&server, ALICE_GIST);
+    let gist = id(&create(&alice, true, json!({"a.txt": {"content": "0"}})).await);
+
+    // When she updates its file 31 times
+    for n in 1..=31 {
+        let answer = alice
+            .call_json(
+                Method::PATCH,
+                &format!("gists/{gist}"),
+                &json!({"files": {"a.txt": {"content": n.to_string()}}}),
+            )
+            .await;
+        body(&answer, 200, "update");
+    }
+
+    // Then the gist holds the 30 newest of its 32 revisions, and the commit list pages through
+    // all of them
+    let read = body(&alice.get(&format!("gists/{gist}")).await, 200, "get");
+    let history = read["history"].as_array().cloned().unwrap_or_default();
+    assert_eq!(history.len(), 30);
+    let commits = body(
+        &alice
+            .get(&format!("gists/{gist}/commits?per_page=100"))
+            .await,
+        200,
+        "commits",
+    );
+    let commits = commits.as_array().cloned().unwrap_or_default();
+    assert_eq!(commits.len(), 32);
+    assert_eq!(history[..], commits[..30]);
+
+    // And a missing gist's commit list links the docs of that operation
+    let missing = alice
+        .get("gists/00000000000000000000000000000000/commits")
+        .await;
+    assert_eq!(missing.status.as_u16(), 404);
+    assert!(
+        missing.json()["documentation_url"]
+            .as_str()
+            .is_some_and(|d| d.ends_with("#list-gist-commits"))
+    );
 }
 
 fn headers(name: header::HeaderName, value: &'static str) -> HeaderMap {
