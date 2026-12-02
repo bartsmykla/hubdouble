@@ -173,8 +173,9 @@ struct Partition {
 }
 
 impl Partition {
-    fn new(heads: usize) -> Self {
-        Self {
+    fn new(heads: usize, spare: &mut usize) -> Option<Self> {
+        *spare = spare.checked_sub(heads * size_of::<u32>())?;
+        Some(Self {
             heads: Vec::new(),
             place: vec![UNSEEN; heads],
             class: Vec::new(),
@@ -182,18 +183,21 @@ impl Partition {
             parent: Vec::new(),
             marks: Vec::new(),
             touched: Vec::new(),
-        }
+        })
     }
 
-    fn open(&mut self, run: (u32, u32), parent: u32) -> u32 {
+    fn open(&mut self, run: (u32, u32), parent: u32, spare: &mut usize) -> Option<u32> {
         let id = narrow(self.runs.len());
+        grow(&mut self.runs, 1, spare)?;
+        grow(&mut self.parent, 1, spare)?;
+        grow(&mut self.marks, 1, spare)?;
         self.runs.push(run);
         self.parent.push(parent);
         self.marks.push(0);
-        id
+        Some(id)
     }
 
-    fn refine(&mut self, covering: &[u32], out: &mut Vec<u32>) {
+    fn refine(&mut self, covering: &[u32], out: &mut Vec<u32>, spare: &mut usize) -> Option<()> {
         out.clear();
         let fresh = narrow(self.heads.len());
         for &head in covering {
@@ -203,6 +207,7 @@ impl Partition {
             let at = *spot;
             if at == UNSEEN {
                 *spot = narrow(self.heads.len());
+                grow(&mut self.heads, 1, spare)?;
                 self.heads.push(head);
                 continue;
             }
@@ -216,6 +221,7 @@ impl Partition {
                 continue;
             };
             if *mark == 0 {
+                grow(&mut self.touched, 1, spare)?;
                 self.touched.push(class);
             }
             let to = start + *mark;
@@ -232,25 +238,31 @@ impl Partition {
         }
         let end = narrow(self.heads.len());
         if end > fresh {
-            let id = self.open((fresh, end), UNSEEN);
+            let id = self.open((fresh, end), UNSEEN, spare)?;
+            let more = end as usize - self.class.len();
+            grow(&mut self.class, more, spare)?;
             self.class.resize(end as usize, id);
+            grow(out, 1, spare)?;
             out.push(id);
         }
         let mut touched = std::mem::take(&mut self.touched);
         for &class in &touched {
-            let (Some(mark), Some(run)) = (
+            let (Some(mark), Some(&run)) = (
                 self.marks.get_mut(class as usize).map(std::mem::take),
-                self.runs.get_mut(class as usize),
+                self.runs.get(class as usize),
             ) else {
                 continue;
             };
+            grow(out, 1, spare)?;
             if run.0 + mark == run.1 {
                 out.push(class);
                 continue;
             }
             let split = (run.0, run.0 + mark);
-            run.0 += mark;
-            let id = self.open(split, class);
+            let id = self.open(split, class, spare)?;
+            if let Some(run) = self.runs.get_mut(class as usize) {
+                run.0 += mark;
+            }
             for at in self
                 .class
                 .get_mut(split.0 as usize..split.1 as usize)
@@ -262,9 +274,12 @@ impl Partition {
         }
         touched.clear();
         self.touched = touched;
+        Some(())
     }
 
-    fn children(&self) -> (Vec<u32>, Vec<u32>) {
+    fn children(&self, spare: &mut usize) -> Option<(Vec<u32>, Vec<u32>)> {
+        let kids = self.parent.iter().filter(|&&p| p != UNSEEN).count();
+        *spare = spare.checked_sub((2 * self.runs.len() + kids) * size_of::<u32>())?;
         let mut ends = vec![0_u32; self.runs.len()];
         for &parent in &self.parent {
             if let Some(count) = ends.get_mut(parent as usize) {
@@ -287,26 +302,43 @@ impl Partition {
                 *at += 1;
             }
         }
-        (kids, ends)
+        free(next, spare);
+        Some((kids, ends))
     }
 
-    fn expand(&self, records: (&[u32], &[u32]), times: &[u32]) -> (Vec<u32>, Vec<u32>) {
-        let (kids, kid_ends) = self.children();
-        let (mut finals, mut final_ends, mut stack) = (Vec::new(), Vec::new(), Vec::new());
+    fn expand(
+        &self,
+        records: (&[u32], &[u32]),
+        times: &[u32],
+        spare: &mut usize,
+    ) -> Option<(Vec<u32>, Vec<u32>)> {
+        let (kids, kid_ends) = self.children(spare)?;
+        *spare = spare.checked_sub(size_of_val(times))?;
+        let (mut finals, mut final_ends) = (Vec::new(), Vec::with_capacity(times.len()));
+        let mut stack = Vec::new();
         for (i, &time) in times.iter().enumerate() {
             for &class in run(records.0, records.1, i) {
+                grow(&mut finals, 1, spare)?;
                 finals.push(class);
                 let all = run(&kids, &kid_ends, class as usize);
-                let later = all.partition_point(|&kid| kid < time);
-                stack.extend_from_slice(all.get(later..).unwrap_or_default());
+                let later = all.get(all.partition_point(|&kid| kid < time)..);
+                let later = later.unwrap_or_default();
+                grow(&mut stack, later.len(), spare)?;
+                stack.extend_from_slice(later);
             }
             while let Some(class) = stack.pop() {
+                grow(&mut finals, 1, spare)?;
                 finals.push(class);
-                stack.extend_from_slice(run(&kids, &kid_ends, class as usize));
+                let kids = run(&kids, &kid_ends, class as usize);
+                grow(&mut stack, kids.len(), spare)?;
+                stack.extend_from_slice(kids);
             }
             final_ends.push(narrow(finals.len()));
         }
-        (finals, final_ends)
+        free(kids, spare);
+        free(kid_ends, spare);
+        free(stack, spare);
+        Some((finals, final_ends))
     }
 
     fn class(&self, class: usize) -> &[u32] {
@@ -588,30 +620,33 @@ impl Classes {
         (limit, budget): (usize, usize),
     ) -> Option<(Self, Vec<u32>)> {
         let walk = view.matcher.walk(&rules.text, paths, budget).ok()?;
-        let mut parts = Partition::new(view.heads.len());
+        let mut spare = limit.checked_sub(walk.groups.len() * size_of::<u32>())?;
+        let mut slot = vec![NONE; walk.groups.len()];
+        let mut parts = Partition::new(view.heads.len(), &mut spare)?;
         let (mut records, mut record_ends, mut times, mut list) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut slot = vec![NONE; walk.groups.len()];
         let mut sets = HashMap::default();
-        let (mut bytes, mut spare) = (0, limit);
         for &group in &walk.hits {
             let Some(at) = slot.get_mut(group as usize).filter(|at| **at == NONE) else {
                 continue;
             };
             *at = narrow(times.len());
             walk.fill(group, &mut sets, &mut spare)?;
-            parts.refine(walk.members(group, &sets), &mut list);
+            parts.refine(walk.members(group, &sets), &mut list, &mut spare)?;
+            grow(&mut records, list.len(), &mut spare)?;
+            grow(&mut record_ends, 1, &mut spare)?;
+            grow(&mut times, 1, &mut spare)?;
             records.extend_from_slice(&list);
             record_ends.push(narrow(records.len()));
             times.push(narrow(parts.runs.len()));
-            bytes += (list.len() + 2) * size_of::<u32>();
-            if bytes > limit {
-                return None;
-            }
         }
+        spare += table_bytes(&sets) + sets.values().map(|set| size_of_val(&**set)).sum::<usize>();
         drop(sets);
-        let (finals, final_ends) = parts.expand((&records, &record_ends), &times);
-        drop((records, record_ends, times));
+        free(list, &mut spare);
+        let (finals, final_ends) = parts.expand((&records, &record_ends), &times, &mut spare)?;
+        free(records, &mut spare);
+        free(record_ends, &mut spare);
+        free(times, &mut spare);
         let (items, item_ends, mut of_files) = walk.lists(
             |group| {
                 slot.get(group as usize)
@@ -626,14 +661,11 @@ impl Classes {
                 continue;
             }
             total += run(&items, &item_ends, list as usize).len();
-            limit.checked_sub(
-                bytes
-                    + table_bytes(&known)
-                    + map_growth(&known, 1)
-                    + (total + known.len() + 1) * size_of::<u32>(),
-            )?;
-            known.insert(list, narrow(known.len()));
+            spare.checked_sub((total + known.len() + 1) * size_of::<u32>())?;
+            let at = narrow(known.len());
+            put(&mut known, (list, at), &mut spare)?;
         }
+        spare = spare.checked_sub((total + known.len()) * size_of::<u32>())?;
         let (mut lists, mut list_ends) =
             (Vec::with_capacity(total), Vec::with_capacity(known.len()));
         for list in &mut of_files {
@@ -647,8 +679,12 @@ impl Classes {
             }
             *list = at;
         }
-        bytes += (lists.len() + list_ends.len()) * size_of::<u32>();
-        drop((known, finals, final_ends, items, item_ends, slot, walk));
+        spare += table_bytes(&known);
+        drop((known, walk));
+        for list in [finals, final_ends, items, item_ends, slot] {
+            free(list, &mut spare);
+        }
+        let bytes = limit.checked_sub(spare)?;
         let parts = &parts;
         let copies_of = move |class: usize| {
             parts
@@ -3084,6 +3120,52 @@ fn list_bytes<T>(list: &Vec<T>) -> usize {
     list.capacity() * size_of::<T>()
 }
 
+fn grow<T>(list: &mut Vec<T>, more: usize, spare: &mut usize) -> Option<()> {
+    let (need, old) = (list.len().checked_add(more)?, list.capacity());
+    if need <= old {
+        return Some(());
+    }
+    let target = need.max(2 * old).max(4);
+    spare.checked_sub(target.checked_mul(size_of::<T>())?)?;
+    list.reserve_exact(target - list.len());
+    *spare = spare.checked_sub((list.capacity() - old) * size_of::<T>())?;
+    Some(())
+}
+
+fn free<T>(list: Vec<T>, spare: &mut usize) {
+    *spare += list_bytes(&list);
+    drop(list);
+}
+
+fn boxed<T>(list: Vec<T>, spare: &mut usize) -> Option<Box<[T]>> {
+    if list.len() < list.capacity() {
+        spare.checked_sub(size_of_val(list.as_slice()))?;
+    }
+    *spare += (list.capacity() - list.len()) * size_of::<T>();
+    Some(list.into_boxed_slice())
+}
+
+fn put<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
+    map: &mut HashMap<K, V, S>,
+    (key, value): (K, V),
+    spare: &mut usize,
+) -> Option<()> {
+    let old = table_bytes(map);
+    spare.checked_sub(map_growth(map, 1))?;
+    map.insert(key, value);
+    *spare = spare.checked_sub(table_bytes(map).saturating_sub(old))?;
+    Some(())
+}
+
+fn free_lists<K: AsRef<[u32]>, V, S>(map: HashMap<K, V, S>, spare: &mut usize) {
+    *spare += table_bytes(&map)
+        + map
+            .keys()
+            .map(|key| size_of_val(key.as_ref()))
+            .sum::<usize>();
+    drop(map);
+}
+
 fn shrink_bytes<T>(list: &Vec<T>) -> usize {
     if list.len() < list.capacity() {
         size_of_val(list.as_slice())
@@ -3288,7 +3370,9 @@ impl Walk<'_> {
         sets: &mut HashMap<u32, Box<[u32]>, FixedState>,
         spare: &mut usize,
     ) -> Option<()> {
-        let mut stack = vec![(group, false)];
+        let mut stack = Vec::new();
+        grow(&mut stack, 1, spare)?;
+        stack.push((group, false));
         while let Some((at, ready)) = stack.pop() {
             if sets.contains_key(&at) {
                 continue;
@@ -3297,6 +3381,7 @@ impl Walk<'_> {
                 continue;
             };
             if !ready {
+                grow(&mut stack, parts.len() + 1, spare)?;
                 stack.push((at, true));
                 stack.extend(
                     parts
@@ -3307,14 +3392,17 @@ impl Walk<'_> {
                 continue;
             }
             let mut all = Vec::new();
+            let count = parts.iter().map(|&part| self.members(part, sets).len());
+            grow(&mut all, count.sum(), spare)?;
             for &part in parts {
                 all.extend_from_slice(self.members(part, sets));
             }
             all.sort_unstable();
             all.dedup();
-            *spare = spare.checked_sub(all.len() * size_of::<u32>())?;
-            sets.insert(at, all.into());
+            let all = boxed(all, spare)?;
+            put(sets, (at, all), spare)?;
         }
+        free(stack, spare);
         Some(())
     }
 
@@ -3361,6 +3449,7 @@ impl Walk<'_> {
         let (mut items, mut ends) = (Vec::new(), Vec::new());
         let mut interned: HashMap<Box<[u32]>, u32, FixedState> = HashMap::default();
         let mut memo: HashMap<Box<[u32]>, u32, FixedState> = HashMap::default();
+        *spare = spare.checked_sub((self.parent.len() + self.files.len()) * size_of::<u32>())?;
         let mut acc = vec![NONE; self.parent.len()];
         let (mut key, mut list) = (Vec::new(), Vec::new());
         for node in 1..self.parent.len() {
@@ -3375,15 +3464,21 @@ impl Walk<'_> {
                 before
             } else {
                 key.clear();
+                grow(&mut key, hits.len() + 1, spare)?;
                 key.push(before);
                 key.extend_from_slice(hits);
                 if let Some(&id) = memo.get(key.as_slice()) {
                     id
                 } else {
                     list.clear();
-                    if before != NONE {
-                        list.extend_from_slice(run(&items, &ends, before as usize));
-                    }
+                    let earlier = if before == NONE {
+                        &[][..]
+                    } else {
+                        run(&items, &ends, before as usize)
+                    };
+                    let count = hits.iter().map(|&group| classes_of(group).len());
+                    grow(&mut list, earlier.len() + count.sum::<usize>(), spare)?;
+                    list.extend_from_slice(earlier);
                     for &group in hits {
                         list.extend_from_slice(classes_of(group));
                     }
@@ -3394,15 +3489,18 @@ impl Walk<'_> {
                     } else if let Some(&id) = interned.get(list.as_slice()) {
                         id
                     } else {
-                        *spare = spare.checked_sub((2 * list.len() + 1) * size_of::<u32>())?;
+                        grow(&mut items, list.len(), spare)?;
+                        grow(&mut ends, 1, spare)?;
                         items.extend_from_slice(&list);
                         ends.push(narrow(items.len()));
                         let id = narrow(ends.len() - 1);
-                        interned.insert(list.as_slice().into(), id);
+                        *spare = spare.checked_sub(size_of_val(list.as_slice()))?;
+                        put(&mut interned, (list.as_slice().into(), id), spare)?;
                         id
                     };
                     if list.len() > CHEAP {
-                        memo.insert(key.as_slice().into(), id);
+                        *spare = spare.checked_sub(size_of_val(key.as_slice()))?;
+                        put(&mut memo, (key.as_slice().into(), id), spare)?;
                     }
                     id
                 }
@@ -3411,11 +3509,17 @@ impl Walk<'_> {
                 *at = id;
             }
         }
-        let of_files = self
-            .files
-            .iter()
-            .map(|&file| acc.get(file as usize).copied().unwrap_or(NONE))
-            .collect();
+        let mut of_files = Vec::with_capacity(self.files.len());
+        of_files.extend(
+            self.files
+                .iter()
+                .map(|&file| acc.get(file as usize).copied().unwrap_or(NONE)),
+        );
+        free(acc, spare);
+        free(key, spare);
+        free(list, spare);
+        free_lists(interned, spare);
+        free_lists(memo, spare);
         Some((items, ends, of_files))
     }
 }
@@ -4706,6 +4810,41 @@ mod tests {
         // Then both parts fit while they are shared, and the lists of the files do not
         assert!(first.is_some() && second.is_some() && held <= 1 << 20);
         assert!(classes.is_none());
+    }
+
+    #[test]
+    fn groups_expand_to_their_final_classes_only_within_their_room() {
+        // Given a class of 1000 heads that then splits into one class for each head, and 100
+        // groups that each held it before the splits
+        let mut spare = usize::MAX;
+        let mut parts = Partition::new(1000, &mut spare).expect("the heads fit");
+        let mut out = Vec::new();
+        let all: Vec<u32> = (0..1000).collect();
+        parts
+            .refine(&all, &mut out, &mut spare)
+            .expect("the class fits");
+        for head in 0..1000 {
+            parts
+                .refine(&[head], &mut out, &mut spare)
+                .expect("the split fits");
+        }
+        let (records, record_ends, times) =
+            (vec![0; 100], (1..=100).collect::<Vec<u32>>(), [1; 100]);
+
+        // When the groups expand to their final classes within one byte less than 100 times
+        // 1000 class numbers take, and without a bound
+        let tight = parts.expand((&records, &record_ends), &times, &mut (400_000 - 1));
+        let (finals, final_ends) = parts
+            .expand((&records, &record_ends), &times, &mut spare)
+            .expect("no bound");
+
+        // Then the tight expansion refuses, and each group holds the 1000 classes
+        assert!(tight.is_none());
+        for group in 0..100 {
+            let mut classes = run(&finals, &final_ends, group).to_vec();
+            classes.sort_unstable();
+            assert_eq!(classes, all);
+        }
     }
 
     #[test]
