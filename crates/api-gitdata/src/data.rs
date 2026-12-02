@@ -736,7 +736,7 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         Some(p) => p.signature(now, "Tag", "tagger")?,
         None => caller(sender(ctx.actor())?, now),
     };
-    if name == "HEAD" {
+    if name == "HEAD" || name.starts_with('-') {
         return Err(unprocessable("Tag", "tag", "tag is not a valid tag name"));
     }
     let mut message = message;
