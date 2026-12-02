@@ -469,7 +469,7 @@ impl Classes {
             of_files.push(narrow(sets.len()));
             lists.push(narrow(sets.len()));
             list_ends.push(narrow(lists.len()));
-            bytes += 2 * size_of::<u32>() + covering.len() * size_of::<usize>();
+            bytes += covering.len() * size_of::<usize>();
             if bytes > limit {
                 return None;
             }
