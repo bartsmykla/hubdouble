@@ -3,10 +3,11 @@ use hubdouble_admin::Registrar;
 use hubdouble_model::{
     Access, ApiError, Enforcement, Issue, IssueComment, IssueState, Label, Pull, PullRef, Repo,
     Review, ReviewComment, ReviewState, Rule, Ruleset, RulesetSource, RulesetTarget, Side,
-    StateReason, SubjectType, Timestamp, Token, TokenKind, node_id,
+    StateReason, Status, StatusState, SubjectType, Timestamp, Token, TokenKind, node_id,
 };
 use hubdouble_store::{
-    IssueComments, Issues, Labels, Repos, ReviewComments, Reviews, Rulesets, Tokens, TxMut,
+    IssueComments, Issues, Labels, Repos, ReviewComments, Reviews, Rulesets, Statuses, Tokens,
+    TxMut,
 };
 use hubdouble_testkit::{Answer, GoGithub, Graphql, TestServer, fixture};
 use serde_json::{Value, json};
@@ -186,16 +187,16 @@ fn insert(tx: &mut TxMut<'_>, age: i64, item: &Item) -> Result<(), ApiError> {
     let pull = match item.branches {
         Some((head, base)) => {
             let pull_id = tx.next_id();
-            let branch = |name: &str| PullRef {
+            let branch = |name: &str, sha: String| PullRef {
                 repo_id: Some(item.repo),
                 ref_name: name.into(),
-                sha: "0".repeat(40),
+                sha,
             };
             Some(Pull {
                 id: pull_id,
                 node_id: node_id::entity(node_id::PULL_REQUEST, pull_id),
-                head: branch(head),
-                base: branch(base),
+                head: branch(head, format!("{pull_id:040x}")),
+                base: branch(base, "0".repeat(40)),
                 draft: item.draft,
                 merged_at: item.merged.then_some(Timestamp::SEED),
                 merge_commit_sha: None,
@@ -1397,6 +1398,36 @@ async fn server_with_close_reasons() -> TestServer {
     server
 }
 
+fn succeed_head_of(server: &TestServer, number: i64) {
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let sha = tx
+                .table::<Issues>()
+                .by_number(PUBLIC, number)
+                .and_then(|i| Some(i.pull.as_ref()?.head.sha.clone()))
+                .ok_or_else(ApiError::not_found)?;
+            let id = tx.next_id();
+            tx.table_mut::<Statuses>().insert(Status {
+                id,
+                node_id: node_id::entity(node_id::STATUS, id),
+                repo_id: PUBLIC,
+                sha,
+                state: StatusState::Success,
+                context: "ci".into(),
+                description: None,
+                target_url: None,
+                creator_id: fixture::ALICE_ID,
+                created_at: Timestamp::SEED,
+                updated_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the commit status: {e:?}"));
+}
+
 #[tokio::test]
 async fn a_close_reason_finds_the_issues_closed_for_it() {
     // Given Write docs closed with no reason, an open issue, and issues closed as not planned,
@@ -1469,11 +1500,13 @@ async fn a_close_reason_finds_the_issues_closed_for_it() {
 
 #[tokio::test]
 async fn an_issue_status_finds_the_items_of_its_state_in_a_repository_of_an_organization() {
-    // Given the open pulls Proposal alpha and the draft Proposal beta, the merged pull Fix
-    // the parser, the closed pull Old proposal, the open issue Parser crashes, Write docs
-    // closed with no reason, and issues closed as not planned, closed as a duplicate, and
-    // reopened, in acme/public of the organization acme
+    // Given the open pull Proposal alpha, whose head alone has a successful commit status,
+    // the draft Proposal beta, the merged pull Fix the parser, the closed pull Old proposal,
+    // the open issue Parser crashes, Write docs closed with no reason, and issues closed as
+    // not planned, closed as a duplicate, and reopened, in acme/public of the organization
+    // acme
     let server = server_with_close_reasons().await;
+    succeed_head_of(&server, 1);
     let titles = async |query: &str| {
         let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
         let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
@@ -1527,6 +1560,11 @@ async fn an_issue_status_finds_the_items_of_its_state_in_a_repository_of_an_orga
             but(&[&done[..], &["Not planned"]].concat()),
         ),
         ("status:%22in+progress%22+status:pending", pulls.to_vec()),
+        ("status:success", vec!["Proposal alpha"]),
+        (
+            "status:done+status:success",
+            [&done[..], &["Proposal alpha"]].concat(),
+        ),
         ("status:success+status:pending", pulls.to_vec()),
         ("-status:success+-status:pending", but(&pulls)),
         ("status:done+status:SUCCESS", done.to_vec()),
@@ -1540,16 +1578,18 @@ async fn an_issue_status_finds_the_items_of_its_state_in_a_repository_of_an_orga
 
         // Then Done finds closed pulls and the issues closed as completed, Not planned and
         // Duplicate the issues closed for them, and In progress open pulls, each in any case,
-        // while Backlog, Todo, in_progress and Cancelled find nothing; the issue statuses and
-        // commit states of a query find any of them, a commit state in another case or one
-        // that no pull has adds nothing, and each negated one drops its items, as live
+        // while Backlog, Todo, in_progress and Cancelled find nothing; a commit state finds the
+        // pulls whose head has it; the issue statuses and commit states of a query find any of
+        // them, a commit state in another case or one that no pull has adds nothing, and each
+        // negated one drops its items, as live
         // jquery/jquery searches found 5434 items for status:done and status:Done as for
         // is:closed reason:completed, 130 for status:"not planned" and 2 for
         // status:duplicate as for their reasons, 23 open pulls for status:"In Progress",
         // none for status:backlog, status:todo, status:in_progress and status:cancelled,
         // 5436 for status:done status:duplicate, 5434 for status:backlog status:done,
         // status:done status:SUCCESS and status:done status:error, 5444 for status:done
-        // status:success, 198 for the 176 of status:success and the 22 of status:failure,
+        // status:success, as for the 5434 of status:done and the 10 of status:success
+        // -status:done, 198 for the 176 of status:success and the 22 of status:failure,
         // none for status:done -status:done, and the 100 left of 230 for -status:done
         // -status:"not planned"
         assert_eq!(found, expected, "{query}");
