@@ -175,6 +175,16 @@ fn allow_newer_fields(mut schema: Value) -> Value {
             "organization",
             json!({ "$ref": "#/definitions/organization" }),
         ),
+        (
+            "team$edited/properties/changes",
+            "notification_setting",
+            json!({
+                "type": "object",
+                "required": ["from"],
+                "properties": { "from": { "type": "string" } },
+                "additionalProperties": false,
+            }),
+        ),
     ];
     let access = json!({ "type": "string", "enum": ["read", "write"] });
     let permissions = [
