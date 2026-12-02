@@ -96,11 +96,11 @@ The App routes accept a numeric App ID in place of the slug. App and user reads 
 | `PUT /_hubdouble/repository/{owner}/{repo}/collaborators/{login}` | Required `permission` and optional `sender` | `204`. Sets the collaborator's permission. |
 | `DELETE /_hubdouble/repository/{owner}/{repo}/collaborators/{login}` | Optional `sender` | `204`. Removes the collaborator. |
 | `GET /_hubdouble/team/{org}/{slug}` | None | `200` with the stored team, including `id`, `nodeId`, `orgId`, `name`, `slug`, `description`, `privacy`, `notificationsEnabled`, `parentId`, `members`, `repos`, `createdAt`, and `updatedAt`. |
-| `PATCH /_hubdouble/team/{org}/{slug}` | Optional `name`, `slug`, `description`, `parent` (team slug), `privacy` (`closed` or `secret`), `notifications_enabled`, and `sender`. Set `description` or `parent` to null to clear it. | `204`. Updates the team. |
-| `DELETE /_hubdouble/team/{org}/{slug}` | Optional `sender` | `204`. Removes the team and unsets it as the parent of its direct children. |
+| `PATCH /_hubdouble/team/{org}/{slug}` | Optional `name`, `slug`, `description`, `parent` (team slug), `privacy` (`closed` or `secret`), `notifications_enabled`, `permission` (`pull`, `push`, or `admin`), and `sender`. Set `description` or `parent` to null to clear it. | `204`. Updates the team. |
+| `DELETE /_hubdouble/team/{org}/{slug}` | Optional `sender` | `204`. Removes the team and its child teams, with a `team` `deleted` event for each, as `DELETE /orgs/{org}/teams/{team_slug}` does. |
 | `PUT /_hubdouble/team/{org}/{slug}/members/{login}` | Optional `role` (`member` by default, or `maintainer`) and `sender` | `204`. Sets the team member's role. |
 | `DELETE /_hubdouble/team/{org}/{slug}/members/{login}` | Optional `sender` | `204`. Removes the team member. |
-| `PUT /_hubdouble/team/{org}/{slug}/repos/{owner}/{repo}` | Required `permission` and optional `sender` | `204`. Sets the team's repository permission. |
+| `PUT /_hubdouble/team/{org}/{slug}/repos/{owner}/{repo}` | Required `permission` and optional `sender` | `204`. Sets the team's repository permission. A repository new to the team sends `team` `added_to_repository` and `team_add`. |
 | `DELETE /_hubdouble/team/{org}/{slug}/repos/{owner}/{repo}` | Optional `sender` | `204`. Removes the team's repository permission. |
 
 ## Checks and Actions

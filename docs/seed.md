@@ -450,6 +450,7 @@ A file with blank content is left out, and a gist must keep at least one file. T
 | `privacy` | `closed` or `secret` | No | `closed` |
 | `description` | String | No | None |
 | `notifications_enabled` | Boolean | No | `true` |
+| `permission` | `pull`, `push`, or `admin`: the team's `permission`, which a repository added through `PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}` without one gets | No | `pull` |
 | `sender` | User login string | No | The first active org admin, or the org if it has no active admin |
 | `members` | List of member objects | No | `[]` |
 | `members[].login` | User login string | Yes | None |
