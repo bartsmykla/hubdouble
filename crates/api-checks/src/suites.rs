@@ -257,10 +257,11 @@ const LIST_RUNS_DOCS: &str =
     "https://docs.github.com/rest/checks/runs#list-check-runs-in-a-check-suite";
 
 fn find(ctx: &Ctx<'_>, docs: Option<&str>) -> Result<Arc<CheckSuite>, ApiError> {
-    if ctx.param("check_suite_id")?.starts_with('+') {
+    let segment = ctx.param("check_suite_id")?;
+    if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ApiError::not_found());
     }
-    find_id(ctx, ctx.param_i64("check_suite_id")?, docs)
+    find_id(ctx, segment.parse().unwrap_or(-1), docs)
 }
 
 fn find_id(ctx: &Ctx<'_>, id: i64, docs: Option<&str>) -> Result<Arc<CheckSuite>, ApiError> {

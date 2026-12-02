@@ -339,6 +339,10 @@ async fn a_suite_reads_back_with_its_runs_as_github_orders_them() {
         .get(&format!("{SUITES}/{suite}oops/check-runs"))
         .await;
     let absent_runs = client.get(&format!("{SUITES}/999999/check-runs")).await;
+    let huge_runs = client
+        .get(&format!("{SUITES}/99999999999999999999/check-runs"))
+        .await;
+    let negative_runs = client.get(&format!("{SUITES}/-{suite}/check-runs")).await;
     let tabbed = client.get(&format!("{SUITES}/%09{suite}")).await;
     let spaced = client.get(&format!("{SUITES}/%C2%A0{suite}")).await;
     // Then the latest runs list oldest first and every run newest first, as live cli/cli does
@@ -374,6 +378,8 @@ async fn a_suite_reads_back_with_its_runs_as_github_orders_them() {
         "https://docs.github.com/rest/checks/runs#list-check-runs-in-a-check-suite"
     );
     assert_eq!(docs(&suffixed_runs), "https://docs.github.com/rest");
+    assert_eq!(docs(&negative_runs), "https://docs.github.com/rest");
+    assert_eq!(docs(&huge_runs), docs(&absent_runs));
 }
 
 #[tokio::test]
