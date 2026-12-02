@@ -68,8 +68,12 @@ fn token(
 }
 
 async fn start() -> TestServer {
-    let mut builder = TestServer::builder().register(hubdouble_api_checks::register);
-    for entry in entries() {
+    start_with(TestServer::builder(), entries()).await
+}
+
+async fn start_with(builder: hubdouble_testkit::Builder, entries: Vec<Value>) -> TestServer {
+    let mut builder = builder.register(hubdouble_api_checks::register);
+    for entry in entries {
         builder = builder.entry(entry);
     }
     let server = builder.start().await;
@@ -434,4 +438,71 @@ async fn deleting_a_repository_drops_its_suite_preferences() {
         .unwrap_or_else(|e| panic!("delete acme/public: {e}"));
     // Then no preference row is left
     assert!(!held(store));
+}
+
+#[tokio::test]
+async fn the_latest_runs_of_an_actions_suite_are_every_job_of_its_newest_attempt() {
+    // Given a workflow with two jobs named Lint, as grafana/grafana's frontend-lint.yml has
+    let mut seed = entries();
+    for entry in &mut seed {
+        if entry["kind"] == "repository" && entry["name"] == fixture::PUBLIC_REPO {
+            entry["files"][".github/workflows/twins.yml"] = json!(concat!(
+                "name: Twins\non: workflow_dispatch\njobs:\n",
+                "  first: {name: Lint}\n  second: {name: Lint}\n",
+            ));
+        }
+        if entry["kind"] == "installation" && entry["id"] == fixture::INSTALLATION_ID {
+            entry["permissions"]["actions"] = json!("write");
+        }
+        if entry["kind"] == "app" && entry["id"] == fixture::APP_ID {
+            entry["permissions"]["actions"] = json!("write");
+        }
+    }
+    seed.push(json!({"kind": "actions", "auto_complete": "success",
+        "oidc_signing_key": fixture::APP_PRIVATE_KEY}));
+    let builder = TestServer::builder().register(hubdouble_api_actions::register);
+    let server = start_with(builder, seed).await;
+    let client = app_client(&server);
+    let dispatched = checked(
+        &client
+            .post(
+                "repos/acme/public/actions/workflows/twins.yml/dispatches",
+                &json!({"ref": "main", "return_run_details": true}),
+            )
+            .await,
+        200,
+        "actions/create-workflow-dispatch",
+    );
+    let run = dispatched["workflow_run_id"].as_i64().unwrap_or_default();
+    // When the run is re-run once
+    checked(
+        &client
+            .call(
+                Method::POST,
+                &format!("repos/acme/public/actions/runs/{run}/rerun"),
+            )
+            .await,
+        201,
+        "actions/re-run-workflow",
+    );
+    let suites = checked(
+        &client
+            .get("repos/acme/public/commits/main/check-suites?app_id=15368")
+            .await,
+        200,
+        "checks/list-suites-for-ref",
+    );
+    let suite = suites["check_suites"][0]["id"].as_i64().unwrap_or_default();
+    let runs = |query: &str| format!("{SUITES}/{suite}/check-runs?check_name=Lint&{query}");
+    let latest = checked(&client.get(&runs("")).await, 200, "checks/list-for-suite");
+    let all = checked(
+        &client.get(&runs("filter=all")).await,
+        200,
+        "checks/list-for-suite",
+    );
+    // Then both Lint jobs of the second attempt are latest, as live grafana/grafana suite 126699064408 lists both of its Lint jobs
+    assert_eq!(all["total_count"], 4);
+    let newest: Vec<i64> = ids(&all).into_iter().take(2).rev().collect();
+    assert_eq!(ids(&latest), newest);
+    assert_eq!(suites["check_suites"][0]["latest_check_runs_count"], 2);
 }
