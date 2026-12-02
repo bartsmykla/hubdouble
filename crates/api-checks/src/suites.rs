@@ -152,11 +152,41 @@ pub fn reset(tx: &mut TxMut<'_>, suite: i64, now: Timestamp) -> Result<Arc<Check
     Ok(changed)
 }
 
+/// Gives every suite on the commit that a ref now points to, made before any push made it a
+/// tip, the `before` and `after` of that first push.
+fn first_push(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), ApiError> {
+    let Some(new) = change
+        .new
+        .and_then(|id| git.peel_to_commit(tx, change.repo_id, id).ok())
+    else {
+        return Ok(());
+    };
+    let sha = new.to_string();
+    let (Some(before), Some(after)) = pushes::of_commit(tx, change.repo_id, &sha) else {
+        return Ok(());
+    };
+    let stale: Vec<Arc<CheckSuite>> = tx
+        .table::<CheckSuites>()
+        .in_repo(change.repo_id)
+        .filter(|s| s.head_sha == sha && s.before.is_none())
+        .cloned()
+        .collect();
+    for suite in stale {
+        tx.table_mut::<CheckSuites>().replace(CheckSuite {
+            before: Some(before.clone()),
+            after: Some(after.clone()),
+            ..(*suite).clone()
+        })?;
+    }
+    Ok(())
+}
+
 /// GitHub makes a suite for every App with `checks: write` on the repository when a branch is
 /// pushed, and asks that App alone to run its checks, unless the repository's check suite
 /// preferences turn that App's automatic suites off.
 pub fn pushed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), ApiError> {
     pushes::record(tx, git, change)?;
+    first_push(tx, git, change)?;
     let (Some(branch), Some(new)) = (change.name.strip_prefix("refs/heads/"), change.new) else {
         return Ok(());
     };

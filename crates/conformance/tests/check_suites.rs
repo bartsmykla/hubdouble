@@ -1,6 +1,6 @@
 use http::{Method, StatusCode};
 use hubdouble_api_checks::SuitePreferences;
-use hubdouble_git::{EntryMode, FileChange, Signature};
+use hubdouble_git::{Commit, EntryMode, FileChange, ObjectData, Signature};
 use hubdouble_model::{Access, ApiError, Timestamp, Token, TokenKind};
 use hubdouble_store::{Deleted, Repos, Tokens};
 use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer, fixture, validate};
@@ -600,4 +600,69 @@ async fn an_older_suite_keeps_the_pull_request_of_its_branch() {
     // Then a signed suite ID reads the suite and not its runs, as live cli/cli answers
     assert_eq!(checked(&signed, 200, "checks/get-suite")["id"], suite);
     assert_eq!(signed_runs.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_suite_made_before_its_commit_is_pushed_takes_the_first_push() {
+    // Given a commit that no ref points to yet, and the App's suite on it
+    let server = start().await;
+    let client = app_client(&server);
+    let services = server.server.services();
+    let (tip, commit) = services
+        .store
+        .view(|tx| {
+            let git = &services.git;
+            let tip = git.resolve_ref(tx, fixture::PUBLIC_REPO_ID, "refs/heads/feature")?;
+            let head = git.peel_to_commit(tx, fixture::PUBLIC_REPO_ID, tip)?;
+            let ObjectData::Commit(parent) = git.object(tx, fixture::PUBLIC_REPO_ID, head)?.data
+            else {
+                return Err(ApiError::internal("feature is no commit"));
+            };
+            let commit = git.write_commit(
+                tx,
+                fixture::PUBLIC_REPO_ID,
+                &Commit {
+                    tree: parent.tree,
+                    parents: vec![tip],
+                    author: Signature::seed(),
+                    committer: Signature::seed(),
+                    message: "Not pushed yet".to_owned(),
+                    gpg_signature: None,
+                },
+            )?;
+            Ok((tip, commit))
+        })
+        .unwrap_or_else(|e| panic!("write a commit: {e}"));
+    let made = checked(
+        &client
+            .post(SUITES, &json!({"head_sha": commit.to_string()}))
+            .await,
+        201,
+        "checks/create-suite",
+    );
+    // When feature moves to the commit
+    services
+        .store
+        .update(|tx| {
+            services.git.update_ref(
+                tx,
+                fixture::PUBLIC_REPO_ID,
+                fixture::ALICE_ID,
+                "refs/heads/feature",
+                Some(tip),
+                Some(commit),
+                false,
+            )?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("move feature: {e}"));
+    let got = checked(
+        &client.get(&format!("{SUITES}/{}", made["id"])).await,
+        200,
+        "checks/get-suite",
+    );
+    // Then the suite takes the before and after of that push, as plan section 4.5 says of every suite on a commit
+    assert_eq!(made["before"], Value::Null);
+    assert_eq!(got["before"], tip.to_string());
+    assert_eq!(got["after"], commit.to_string());
 }
