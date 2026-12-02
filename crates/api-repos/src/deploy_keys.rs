@@ -126,13 +126,15 @@ fn view<'a>(tx: &'a Tx, urls: &Urls, full_name: &str, key: &'a DeployKey) -> Vie
 }
 
 fn invalid_key(message: &str) -> ApiError {
-    ApiError::unprocessable("Validation Failed").with_error(FieldError {
-        resource: "PublicKey".to_owned(),
-        field: "key".to_owned(),
-        code: "custom".to_owned(),
-        message: Some(message.to_owned()),
-        value: None,
-    })
+    ApiError::unprocessable("Validation Failed")
+        .with_error(FieldError {
+            resource: "PublicKey".to_owned(),
+            field: "key".to_owned(),
+            code: "custom".to_owned(),
+            message: Some(message.to_owned()),
+            value: None,
+        })
+        .with_docs(format!("{DOCS}#create-a-deploy-key"))
 }
 
 fn wire_strings(mut bytes: &[u8]) -> Option<Vec<&[u8]>> {
@@ -222,6 +224,9 @@ struct ParsedKey {
 }
 
 fn parse_key(text: &str) -> Option<ParsedKey> {
+    if text.trim_end_matches(['\r', '\n']).contains(['\r', '\n']) {
+        return None;
+    }
     let mut parts = text.split_ascii_whitespace();
     let kind = parts.next()?;
     let blob = parts.next()?;
@@ -605,8 +610,8 @@ mod tests {
     fn a_key_whose_blob_names_another_type_or_an_unknown_type_is_refused() {
         // Given an ed25519 blob labelled as RSA, a DSA line, a blob that ends after its type
         // name, one with a byte past its key, RSA keys whose exponent is negative, even or
-        // below 3 or whose modulus is zero, a private key header, garbage, a blob with more
-        // fields than any key type has, and a blob longer than 16 KiB
+        // below 3 or whose modulus is zero, a private key header, garbage, two key lines, a
+        // blob with more fields than any key type has, and a blob longer than 16 KiB
         let blob = ED25519.split_once(' ').map_or_default(|(_, b)| b);
         let bytes = STANDARD.decode(blob).unwrap_or_default();
         let mut longer = bytes.clone();
@@ -625,6 +630,7 @@ mod tests {
             "-----BEGIN OPENSSH PRIVATE KEY-----".to_owned(),
             "ssh-ed25519 not-base64!".to_owned(),
             "ssh-ed25519".to_owned(),
+            format!("{ED25519}\n{P256_KEY}"),
             line("ssh-ed25519", &[&[7; 32], &[], &[], &[]]),
             format!("ssh-ed25519 {}", "A".repeat(16 * 1024 + 4)),
         ];

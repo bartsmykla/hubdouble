@@ -570,6 +570,10 @@ async fn a_deploy_key_must_be_a_new_openssh_public_key() {
         assert_eq!(body["errors"][0]["resource"], "PublicKey");
         assert_eq!(body["errors"][0]["field"], "key");
         assert_eq!(body["errors"][0]["code"], "custom");
+        assert_eq!(
+            body["documentation_url"],
+            "https://docs.github.com/rest/deploy-keys/deploy-keys#create-a-deploy-key"
+        );
     }
     checked(&missing, 422);
     checked(&null_access, 422);
@@ -1129,7 +1133,7 @@ async fn an_rsa_deploy_key_needs_at_least_3072_bits_from_2026_10_14() {
         .unwrap_or_else(|e| panic!("parse the cutoff: {e:?}"));
     server.clock.set(cutoff);
 
-    // When alice adds each, and the admin API imports a 2048-bit key made in 2019
+    // When alice adds each, and the admin API imports a 2040-bit key made in 2019
     let short = alice.post(&keys, &json!({"key": rsa_line(256)})).await;
     let long = alice.post(&keys, &json!({"key": rsa_line(384)})).await;
     let old = server

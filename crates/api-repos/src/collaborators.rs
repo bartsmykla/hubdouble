@@ -91,10 +91,10 @@ pub(crate) fn grant(
     user: &Account,
     role: Option<RepoRole>,
     sender_id: i64,
-) -> Result<Option<RepoRole>, ApiError> {
+) -> Result<(), ApiError> {
     let before = direct_role(repo, user.id);
     if before == role {
-        return Ok(before);
+        return Ok(());
     }
     let mut updated = repo.clone();
     updated.collaborators.retain(|c| c.user_id != user.id);
@@ -124,10 +124,10 @@ pub(crate) fn grant(
             "edited"
         }
         (Some(_), None) => "removed",
-        (None, None) => return Ok(before),
+        (None, None) => return Ok(()),
     };
     crate::emit(tx, "member", action, repo.id, sender_id, payload);
-    Ok(before)
+    Ok(())
 }
 
 #[derive(Deserialize)]
