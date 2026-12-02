@@ -13,16 +13,23 @@ use serde_json::Value;
 
 use crate::{READ, WRITE, documented, invalid, shape_error, view};
 
+const REQUEST_DOCS: &str =
+    "https://docs.github.com/rest/pulls/review-requests#request-reviewers-for-a-pull-request";
 const REREQUEST_DOCS: &str =
     "https://docs.github.com/rest/pulls/review-requests#rerequest-reviewers-for-a-pull-request";
+const REMOVE_DOCS: &str = "https://docs.github.com/rest/pulls/review-requests#remove-requested-reviewers-from-a-pull-request";
 
 pub fn register(registry: &mut Registry) {
     registry.handle("pulls/list-requested-reviewers", READ, list);
-    registry.handle("pulls/request-reviewers", WRITE, add);
+    registry.handle("pulls/request-reviewers", WRITE, |ctx| {
+        documented(add(ctx), REQUEST_DOCS)
+    });
     registry.handle("pulls/rerequest-reviewers", WRITE, |ctx| {
         documented(add(ctx), REREQUEST_DOCS)
     });
-    registry.handle("pulls/remove-requested-reviewers", WRITE, remove);
+    registry.handle("pulls/remove-requested-reviewers", WRITE, |ctx| {
+        documented(remove(ctx), REMOVE_DOCS)
+    });
 }
 
 #[derive(Default, Serialize)]
