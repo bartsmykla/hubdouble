@@ -902,6 +902,52 @@ async fn the_teams_of_the_authenticated_user_include_parent_teams_and_skip_orgs_
 }
 
 #[tokio::test]
+async fn team_removals_keep_the_forks_of_members_who_had_no_access_to_lose() {
+    for path in [
+        "orgs/acme/teams/far/repos/acme/private",
+        "orgs/acme/teams/far",
+        "orgs/acme/teams/deep/memberships/bob",
+    ] {
+        // Given bob's private fork of acme/private, and far, which gives acme/private from
+        // above a chain of 32 teams that ends in deep, whose member bob is, so bob's access
+        // stops short of far's grant
+        let mut builder = setup()
+            .entry(json!({
+                "kind": "repository", "owner": "bob", "name": "private-fork",
+                "fork_of": "acme/private", "visibility": "private",
+            }))
+            .entry(json!({
+                "kind": "team", "org": "acme", "name": "Far",
+                "repositories": [{"repository": "acme/private", "permission": "read"}],
+            }));
+        let mut parent = String::from("far");
+        for level in 1..=32 {
+            let name = format!("level-{level}");
+            builder = builder.entry(json!({
+                "kind": "team", "org": "acme", "name": name, "parent": parent,
+            }));
+            parent = name;
+        }
+        let server = builder
+            .entry(json!({
+                "kind": "team", "org": "acme", "name": "Deep", "parent": parent,
+                "members": [{"login": "bob"}],
+            }))
+            .start()
+            .await;
+        let bob = client(&server, BOB);
+        expect(bob.get("repos/acme/private").await, 404);
+
+        // When alice removes acme/private from far, deletes far, or removes bob from deep
+        let removed = client(&server, OWNER).call(Method::DELETE, path).await;
+
+        // Then bob's fork stays, as none of them took access away from him
+        expect(removed, 204);
+        expect(bob.get("repos/bob/private-fork").await, 200);
+    }
+}
+
+#[tokio::test]
 async fn repository_writes_need_admin_on_the_repository_and_send_team_webhooks() {
     // Given crew without a repository and with the seeded permission push, alice, an admin of
     // acme's repositories, and bob, a member who maintains child
