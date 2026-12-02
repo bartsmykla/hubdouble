@@ -189,7 +189,7 @@ fn listed(
         Some("all") => None,
         _ => Some(IssueState::Open),
     };
-    let since = ctx.since(docs)?.map(|s| s.at);
+    let since = ctx.since(docs)?;
     let wanted: Vec<&str> = q
         .get("labels")
         .into_iter()
@@ -217,7 +217,7 @@ fn listed(
                 .in_repo(repo.id)
                 .filter(|i| pulls || i.pull.is_none())
                 .filter(|i| state.is_none_or(|s| i.state == s))
-                .filter(|i| since.is_none_or(|s| i.updated_at >= s))
+                .filter(|i| since.is_none_or(|s| s.admits(i.updated_at)))
                 .filter(|i| label_ids.iter().all(|l| i.label_ids.contains(l)))
                 .filter(|i| filter.keeps(tx, user.id, i))
                 .map(|i| {

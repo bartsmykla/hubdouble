@@ -1107,6 +1107,8 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     let counted = read(&alice, "issues?per_page=1").await;
     let typed = titles(&alice, "orgs/acme/issues?filter=all&type=Bug").await;
     let org_no_pulls = titles(&alice, "orgs/acme/issues?pulls=f").await;
+    let since_last = titles(&alice, "issues?filter=created&since=2026-01-01T00:05:00Z").await;
+    let after_last = titles(&alice, "issues?filter=created&since=2026-01-01T00:05:00.5Z").await;
     let own_narrowed = titles(&alice, "user/issues?state=all&collab=0").await;
 
     // Then each list holds the issues of its repositories that the filter keeps, newest first
@@ -1134,6 +1136,8 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     assert_eq!(counted[0]["repository"]["open_issues_count"], json!(3));
     assert_eq!(typed, "");
     assert_eq!(org_no_pulls, "acme/private#1 acme/public#1");
+    assert_eq!(since_last, "acme/public#3");
+    assert_eq!(after_last, "");
     assert_eq!(own_narrowed, "");
 }
 
