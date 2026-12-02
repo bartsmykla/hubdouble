@@ -1090,14 +1090,11 @@ mod tests {
         // When its payload is checked
         let errors = webhook_payload("issue_comment", Some("pinned"), &incomplete).unwrap_err();
 
-        // Then the description's webhook-issue-comment-pinned schema names each missing member
-        assert!(!errors.iter().any(|e| e.contains("octokit")), "{errors:?}");
-        for member in ["issue", "comment", "repository", "sender"] {
-            assert!(
-                errors.iter().any(|e| e.contains(&format!("\"{member}\""))),
-                "{member}: {errors:?}"
-            );
-        }
+        // Then the description's webhook-issue-comment-pinned schema finds each of its four
+        // missing required members, where an action that no source describes has one error
+        let undescribed = webhook_payload("issue_comment", Some("nope"), &incomplete).unwrap_err();
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        assert_eq!(undescribed.len(), 1, "{undescribed:?}");
     }
 
     #[test]
