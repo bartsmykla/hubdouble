@@ -659,8 +659,9 @@ pub fn openapi_response(operation_id: &str, status: u16, body: &Value) -> Result
 }
 
 /// The payload schema reference (`#/components/schemas/...`) of the description's webhook
-/// operation whose `X-Github-Event` header is `event` and whose payload `action` takes `action`,
-/// whatever the operation's key is (`custom-property-promoted-to-enterprise` takes
+/// operation for `event`, named by its operation ID (`discussion/closed`, whose header example
+/// says `discussions`) or by its `X-Github-Event` header, and whose payload `action` takes
+/// `action`, whatever the operation's key is (`custom-property-promoted-to-enterprise` takes
 /// `promote_to_enterprise`).
 fn described_webhook(event: &str, action: &str) -> Option<&'static str> {
     let doc = &OPENAPI.doc;
@@ -669,7 +670,12 @@ fn described_webhook(event: &str, action: &str) -> Option<&'static str> {
         .values()
         .filter_map(|w| w.get("post"))
         .filter(|operation| {
-            operation
+            let by_id = operation
+                .get("operationId")
+                .and_then(Value::as_str)
+                .and_then(|id| id.split_once('/'))
+                .is_some_and(|(name, _)| name.replace('-', "_") == event);
+            let by_header = operation
                 .get("parameters")
                 .and_then(Value::as_array)
                 .into_iter()
@@ -679,7 +685,8 @@ fn described_webhook(event: &str, action: &str) -> Option<&'static str> {
                         .and_then(Value::as_str)
                         .is_some_and(|n| n.eq_ignore_ascii_case("x-github-event"))
                         && p.get("example").and_then(Value::as_str) == Some(event)
-                })
+                });
+            by_id || by_header
         })
         .filter_map(|operation| {
             operation
@@ -1134,6 +1141,9 @@ mod tests {
             webhook_payload("custom_property", Some("promote_to_enterprise"), &promoted),
             Ok(())
         );
+        let closed = webhook_payload("discussion", Some("closed"), &json!({"action": "closed"}))
+            .unwrap_err();
+        assert_eq!(closed.len(), 3, "{closed:?}");
     }
 
     #[test]
