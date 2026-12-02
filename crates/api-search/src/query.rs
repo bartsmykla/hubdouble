@@ -2135,18 +2135,17 @@ impl<'q> Query<'q> {
     /// its items, and a negated commit state first drops each positive commit state of the same
     /// value in the same case unless the query names an issue status, while a negated issue
     /// status drops no positive one. [`Query::issue_status`] tells that the query names an
-    /// issue status. The
-    /// search finds nothing when an operator lacks a word on a side, also for `NOT` before
-    /// `NOT`, when the first word left starts with an empty quoted text and another word
-    /// follows, when an `is:` or `type:` value is unknown, or when a `state:` value is unknown
-    /// and neither `is:open` or `is:closed` nor a `state:` with a known value gives the state,
-    /// where a negated `state:` first drops each `state:` of the same value in the same case.
-    /// An unknown `draft:` or `archived:` value reads as `false`. The first negated `archived:` decides,
-    /// else the first `archived:`, and either one replaces `is:archived`. The first `reason:`
-    /// decides, also when its value is unknown, which finds nothing, else the first negated
-    /// `reason:` with a known value. The last `review:` with a known value decides, else a
-    /// `review:` with an unknown value, which finds nothing, else each negated one with a known
-    /// value applies.
+    /// issue status. The search finds nothing when an operator lacks a word on a side, also for
+    /// `NOT` before `NOT`, when the first word left starts with an empty quoted text and another
+    /// word follows, when an `is:` or `type:` value is unknown, or when a `state:` value is
+    /// unknown and neither `is:open` or `is:closed` nor a `state:` with a known value gives the
+    /// state, where a negated `state:` first drops each `state:` of the same value in the same
+    /// case. An unknown `draft:` or `archived:` value reads as `false`. The first negated
+    /// `archived:` decides, else the first `archived:`, and either one replaces `is:archived`.
+    /// The first `reason:` decides, also when its value is unknown, which finds nothing, else
+    /// the first negated `reason:` with a known value. The last `review:` with a known value
+    /// decides, else a `review:` with an unknown value, which finds nothing, else each negated
+    /// one with a known value applies.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         let (mut left, mut spans) = (Vec::new(), Vec::new());
