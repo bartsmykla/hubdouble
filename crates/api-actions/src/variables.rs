@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use http::StatusCode;
+use hubdouble_auth::{Actor, can_see};
 use hubdouble_model::{ApiError, FieldError, Grant, Requirement, Scope};
 use hubdouble_render::Repository;
 use hubdouble_rest::{Ctx, Registry, Reply};
@@ -254,13 +255,13 @@ fn checked_value(value: String) -> Result<String, ApiError> {
     Ok(value)
 }
 
-fn checked_repos(tx: &Tx, org: i64, ids: &[i64]) -> Result<Vec<i64>, ApiError> {
+fn checked_repos(tx: &Tx, actor: &Actor, org: i64, ids: &[i64]) -> Result<Vec<i64>, ApiError> {
     let mut checked = Vec::with_capacity(ids.len());
     for id in ids {
         if tx
             .table::<Repos>()
             .get(*id)
-            .is_none_or(|r| r.owner_id != org)
+            .is_none_or(|r| r.owner_id != org || !can_see(tx, actor, r))
         {
             return Err(field_error("selected_repository_ids", "invalid", None));
         }
@@ -272,7 +273,7 @@ fn checked_repos(tx: &Tx, org: i64, ids: &[i64]) -> Result<Vec<i64>, ApiError> {
 }
 
 fn org_access(
-    tx: &Tx,
+    ctx: &Ctx<'_>,
     org: i64,
     body: &Body,
     had: Option<(Visibility, &[i64])>,
@@ -282,12 +283,12 @@ fn org_access(
         .or(had.map(|(v, _)| v))
         .ok_or_else(|| field_error("visibility", "missing_field", None))?;
     let selected = match (visibility, &body.selected_repository_ids) {
-        (Visibility::Selected, Some(ids)) => checked_repos(tx, org, ids)?,
+        (Visibility::Selected, Some(ids)) => checked_repos(ctx.tx(), ctx.actor(), org, ids)?,
         (Visibility::Selected, None) => had.map_or_else(Vec::new, |(_, ids)| ids.to_vec()),
-        (_, Some(ids)) if !ids.is_empty() => {
+        (_, Some(_)) => {
             return Err(field_error("selected_repository_ids", "invalid", None));
         }
-        (_, _) => Vec::new(),
+        (_, None) => Vec::new(),
     };
     Ok((visibility, selected))
 }
@@ -307,7 +308,7 @@ fn create(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
     let value = checked_value(value)?;
     let (visibility, selected) = match place {
         Place::Org => {
-            let (visibility, selected) = org_access(ctx.tx(), owner.id(), &body, None)?;
+            let (visibility, selected) = org_access(ctx, owner.id(), &body, None)?;
             (Some(visibility), selected)
         }
         Place::Repo | Place::Environment => (None, Vec::new()),
@@ -375,7 +376,7 @@ fn update(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
     }
     if let Place::Org = place {
         let had = entry.visibility.map(|v| (v, entry.selected.as_slice()));
-        let (visibility, selected) = org_access(ctx.tx(), owner.id(), &body, had)?;
+        let (visibility, selected) = org_access(ctx, owner.id(), &body, had)?;
         changed.visibility = Some(visibility);
         changed.selected = selected;
     }
@@ -409,7 +410,7 @@ fn selected_repos(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .selected
         .iter()
         .filter_map(|id| tx.table::<Repos>().get(*id))
-        .filter(|r| r.owner_id == owner.id())
+        .filter(|r| r.owner_id == owner.id() && can_see(tx, ctx.actor(), r))
         .collect();
     repos.sort_unstable_by_key(|r| r.id);
     crate::page_of(ctx, "repositories", ctx.page_params()?, &repos, |r| {
@@ -420,7 +421,12 @@ fn selected_repos(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn set_selected(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (owner, entry) = selecting(ctx)?;
     let body: Selection = object_body(ctx)?;
-    let selected = checked_repos(ctx.tx(), owner.id(), &body.selected_repository_ids)?;
+    let selected = checked_repos(
+        ctx.tx(),
+        ctx.actor(),
+        owner.id(),
+        &body.selected_repository_ids,
+    )?;
     let mut changed = (*entry).clone();
     changed.selected = selected;
     ctx.tx_mut()?.table_mut::<Entries>().replace(changed)?;
@@ -430,9 +436,12 @@ fn set_selected(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn change_selected(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
     let (owner, entry) = selecting(ctx)?;
     let repo = ctx.param_i64("repository_id")?;
-    if ctx.tx().table::<Repos>().get(repo).is_none_or(|r| {
-        r.owner_id != owner.id() || !hubdouble_auth::can_see(ctx.tx(), ctx.actor(), r)
-    }) {
+    if ctx
+        .tx()
+        .table::<Repos>()
+        .get(repo)
+        .is_none_or(|r| r.owner_id != owner.id() || !can_see(ctx.tx(), ctx.actor(), r))
+    {
         return Err(ApiError::not_found());
     }
     let mut changed = (*entry).clone();

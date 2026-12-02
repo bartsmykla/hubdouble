@@ -331,19 +331,18 @@ fn seed_entry(
             "Only selected visibility takes repositories",
         ));
     }
-    let selected = input
-        .repositories
-        .iter()
-        .map(|name| {
-            let repo = resolve_repo(&ctx.tx, name)?;
-            if repo.owner_id != owner.id() {
-                return Err(ApiError::unprocessable(
-                    "The organization does not own the selected repository",
-                ));
-            }
-            Ok(repo.id)
-        })
-        .collect::<Result<_, _>>()?;
+    let mut selected: Vec<i64> = Vec::with_capacity(input.repositories.len());
+    for name in &input.repositories {
+        let repo = resolve_repo(&ctx.tx, name)?;
+        if repo.owner_id != owner.id() {
+            return Err(ApiError::unprocessable(
+                "The organization does not own the selected repository",
+            ));
+        }
+        if !selected.contains(&repo.id) {
+            selected.push(repo.id);
+        }
+    }
     let now = ctx.clock.now();
     let existing = ctx
         .tx

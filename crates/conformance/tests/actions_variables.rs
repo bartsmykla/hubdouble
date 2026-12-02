@@ -152,6 +152,11 @@ async fn variable_lists_page_by_ten_and_at_most_thirty() {
             first.header("link").contains("page=4>; rel=\"last\""),
             "{path}"
         );
+        let second = client.get(&format!("{path}?page=2")).await.json();
+        assert_eq!(
+            names(&second),
+            (10..20).map(|i| format!("V{i:02}")).collect::<Vec<_>>()
+        );
         let body = most.json();
         assert_eq!(body["variables"].as_array().unwrap().len(), 30);
         assert!(
@@ -901,6 +906,71 @@ async fn selecting_a_private_repository_needs_a_token_that_reaches_it() {
         selected(&writer(&server), "shared").await,
         [fixture::PUBLIC_REPO_ID]
     );
+
+    // When the token names the private repository in a bulk write, a create and an update
+    let ids = json!([fixture::PRIVATE_REPO_ID]);
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            format!("{ORG_VARIABLES}/shared/repositories"),
+            json!({"selected_repository_ids": ids}),
+        ),
+        (
+            Method::POST,
+            ORG_VARIABLES.to_owned(),
+            json!({"name": "OTHER", "value": "1", "visibility": "selected",
+                   "selected_repository_ids": ids}),
+        ),
+        (
+            Method::PATCH,
+            format!("{ORG_VARIABLES}/shared"),
+            json!({"selected_repository_ids": ids}),
+        ),
+    ] {
+        // Then each is refused
+        assert_eq!(
+            status(&client, method.clone(), &path, &body).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{method} {path}"
+        );
+    }
+
+    // When a token that reaches it selects it, and the admin:org token lists the selection
+    no_content(
+        &writer(&server),
+        Method::PUT,
+        &path(fixture::PRIVATE_REPO_ID),
+        &json!(null),
+    )
+    .await;
+
+    // Then the private repository is left out for the token that does not reach it
+    assert_eq!(selected(&client, "shared").await, [fixture::PUBLIC_REPO_ID]);
+    assert_eq!(
+        selected(&writer(&server), "shared").await,
+        [fixture::PUBLIC_REPO_ID, fixture::PRIVATE_REPO_ID]
+    );
+}
+
+#[tokio::test]
+async fn a_seeded_selection_names_each_repository_once() {
+    // Given a seed that names acme/public twice for a selected variable
+    let server = server().await;
+    let entry = json!({"organization": "acme", "name": "shared", "value": "1",
+        "visibility": "selected", "repositories": ["acme/public", "ACME/public"]});
+    assert_eq!(
+        server
+            .admin(Method::POST, "actions_variable", Some(&entry))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+
+    // When the selection is listed
+    let ids = selected(&writer(&server), "shared").await;
+
+    // Then it holds the repository once
+    assert_eq!(ids, [fixture::PUBLIC_REPO_ID]);
 }
 
 #[tokio::test]
@@ -982,6 +1052,13 @@ async fn a_body_that_is_no_object_or_holds_null_changes_nothing() {
         &json!([[fixture::PRIVATE_REPO_ID]]),
     )
     .await;
+    let empty = send(
+        &client,
+        Method::PATCH,
+        &format!("{ORG_VARIABLES}/shared"),
+        &json!({"visibility": "all", "selected_repository_ids": []}),
+    )
+    .await;
     let nulls = [json!({"value": null}), json!({"name": null, "value": "2"})];
     let mut answers = Vec::new();
     for body in &nulls {
@@ -990,6 +1067,11 @@ async fn a_body_that_is_no_object_or_holds_null_changes_nothing() {
 
     // Then each is refused, and nothing changed
     assert_eq!(array.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(empty.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        client.get(&format!("{ORG_VARIABLES}/shared")).await.json()["visibility"],
+        "selected"
+    );
     for answer in answers {
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
     }
