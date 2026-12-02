@@ -242,26 +242,41 @@ pub(crate) fn run<'t>(
                 (hit, title_matches(i, &terms), i.created_at, i.id)
             });
         }
+        _ if !q.then.is_empty() => {
+            found.sort_unstable_by_key(|(i, _)| i.id);
+            for &key in q.then.iter().rev().chain([&(q.sort, q.ascending)]) {
+                found.sort_by_cached_key(|(i, _)| sort_value(tx, i, key, q.ascending));
+            }
+        }
         SortKey::BestMatch | SortKey::Created => {
             found.sort_unstable_by_key(|(i, _)| (i.created_at, i.id));
         }
         SortKey::Updated => found.sort_unstable_by_key(|(i, _)| (i.updated_at, i.id)),
-        SortKey::Comments => found.sort_by_cached_key(|(i, _)| (comments(tx, i), i.id)),
-        SortKey::Reactions(content) => {
-            let none_last = q.ascending && content.is_some();
-            found.sort_by_cached_key(|(i, _)| {
-                let count = reactions(tx, i, content);
-                (none_last && count == 0, count, i.id)
-            });
-        }
-        SortKey::Interactions => {
-            found.sort_by_cached_key(|(i, _)| (comments(tx, i) + reactions(tx, i, None), i.id));
-        }
+        key => found.sort_by_cached_key(|(i, _)| {
+            (sort_value(tx, i, (key, q.ascending), q.ascending), i.id)
+        }),
     }
     if !q.ascending {
         found.reverse();
     }
     found.into_iter().map(|(i, _)| i).collect()
+}
+
+fn sort_value(tx: &Tx, i: &Issue, (key, ascending): (SortKey, bool), first: bool) -> (bool, i64) {
+    let (none_last, value) = match key {
+        SortKey::BestMatch | SortKey::Created => (false, i.created_at.0),
+        SortKey::Updated => (false, i.updated_at.0),
+        SortKey::Comments => (false, comments(tx, i)),
+        SortKey::Reactions(content) => {
+            let count = reactions(tx, i, content);
+            (ascending && content.is_some() && count == 0, count)
+        }
+        SortKey::Interactions => (false, comments(tx, i) + reactions(tx, i, None)),
+    };
+    (
+        none_last == first,
+        if ascending == first { value } else { !value },
+    )
 }
 
 fn query_numbers(q: &Query<'_>) -> Vec<i64> {

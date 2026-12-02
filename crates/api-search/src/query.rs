@@ -233,6 +233,9 @@ pub(crate) struct Query<'q> {
     pub(crate) lit: Vec<(&'q str, bool)>,
     pub(crate) sort: SortKey,
     pub(crate) ascending: bool,
+    /// The keys of the later valid `sort:` qualifiers, in query order, each of which orders
+    /// the ties of the keys before it. No key repeats one before it.
+    pub(crate) then: Vec<(SortKey, bool)>,
     pub(crate) refusal: Option<Refusal<'q>>,
     pub(crate) text_chars: usize,
     /// The issue numbers that the text names, sorted and once each: each word between ASCII
@@ -1631,6 +1634,7 @@ impl<'q> Parser<'q> {
                 lit: Vec::new(),
                 sort: SortKey::BestMatch,
                 ascending: false,
+                then: Vec::new(),
                 refusal: None,
                 text_chars: 0,
                 numbers: Vec::new(),
@@ -1832,7 +1836,11 @@ impl<'q> Parser<'q> {
                 None
             }
             Parsed::Sort(key, ascending) => {
-                (self.q.sort, self.q.ascending) = (key, ascending);
+                if self.q.sort == SortKey::BestMatch {
+                    (self.q.sort, self.q.ascending) = (key, ascending);
+                } else if key != self.q.sort && self.q.then.iter().all(|&(k, _)| k != key) {
+                    self.q.then.push((key, ascending));
+                }
                 None
             }
             Parsed::Ignored => None,

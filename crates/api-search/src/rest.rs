@@ -92,6 +92,7 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .and_then(|sort| sort_key(&format!("{sort}-{order}")))
     {
         (q.sort, q.ascending) = (key, ascending);
+        q.then.clear();
     }
     let (tx, urls) = (ctx.tx(), ctx.urls());
     let targets = targets(tx, ctx.actor(), &q);

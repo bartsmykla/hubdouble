@@ -831,3 +831,86 @@ async fn a_sort_by_one_reaction_kind_follows_its_order_and_puts_issues_without_i
         );
     }
 }
+
+#[tokio::test]
+async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
+    // Given three issues of one word in acme/public, created in turn: one with a rocket, one
+    // with eyes and one with no reaction
+    let server = server().await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let mut issues = Vec::new();
+    for title in ["bilby rocket", "bilby eyes", "bilby none"] {
+        let issue = created(
+            &alice
+                .post("repos/acme/public/issues", &json!({"title": title}))
+                .await,
+        );
+        issues.push(issue["number"].as_i64().unwrap_or_default());
+    }
+    let [rocket, eyes, none] = issues[..] else {
+        panic!("three issues: {issues:?}");
+    };
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            for (number, content) in [
+                (rocket, ReactionContent::Rocket),
+                (eyes, ReactionContent::Eyes),
+            ] {
+                let issue = tx
+                    .table::<Issues>()
+                    .in_repo(fixture::PUBLIC_REPO_ID)
+                    .find(|i| i.number == number)
+                    .map_or(0, |i| i.id);
+                let id = tx.next_id();
+                tx.table_mut::<Reactions>().insert(Reaction {
+                    id,
+                    node_id: node_id::entity(node_id::REACTION, id),
+                    repo_id: fixture::PUBLIC_REPO_ID,
+                    subject_kind: ReactionSubjectKind::Issue,
+                    subject_id: issue,
+                    user_id: ALICE_ID,
+                    content,
+                    created_at: Timestamp::SEED,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the reactions: {e}"));
+
+    let mut found = Vec::new();
+    for search in [
+        "q=bilby+repo:acme/public+sort:reactions-rocket-desc+sort:reactions-eyes-desc",
+        "q=bilby+repo:acme/public+sort:reactions-eyes-desc+sort:reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:foo-desc+sort:reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:reactions-rocket-desc&sort=reactions-eyes&order=desc",
+        "q=bilby+repo:acme/public+sort:reactions-eyes-desc+sort:reactions-rocket-desc&sort=foo",
+    ] {
+        // When alice searches those issues through REST with those sorts
+        let answer = alice.get(&format!("search/issues?{search}")).await;
+        let numbers: Vec<i64> = created(&answer)["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{search}: items"))
+            .iter()
+            .filter_map(|item| item["number"].as_i64())
+            .collect();
+        found.push(numbers);
+    }
+
+    // Then the first valid qualifier orders the issues and the next one orders its ties, an
+    // unknown value adds no key, a valid REST `sort` replaces every qualifier and an unknown
+    // one keeps them, as live searches of jquery/jquery gave, and the ties left are newest
+    // first
+    assert_eq!(
+        found,
+        [
+            vec![rocket, eyes, none],
+            vec![eyes, rocket, none],
+            vec![rocket, none, eyes],
+            vec![eyes, none, rocket],
+            vec![eyes, rocket, none],
+        ]
+    );
+}
