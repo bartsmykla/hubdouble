@@ -55,9 +55,6 @@ const NO_DOCS_ON_LIVE_GITHUB: [LiveEvidence; 1] = [LiveEvidence {
     date: "2026-11-25",
 }];
 
-/// The only answers with a status that the description leaves out: each one is an error body,
-/// as the docs prose describes errors. The command of an entry may read a GitHub client's source
-/// that relies on the status, rather than a live answer.
 const UNDESCRIBED_BY_CLIENT_EVIDENCE: [LiveEvidence; 3] = [
     LiveEvidence {
         operation_id: "actions/create-repo-variable",
@@ -1561,7 +1558,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_live_evidence_key_answers_a_status_the_description_leaves_out() {
+    fn only_a_client_evidence_key_answers_a_status_the_description_leaves_out() {
         let h = github_headers();
         let yes = |_: &str| true;
         let body = br#"{"message":"Already exists","documentation_url":"https://docs.github.com/rest","status":"409"}"#;
