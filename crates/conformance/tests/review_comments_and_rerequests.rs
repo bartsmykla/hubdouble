@@ -259,6 +259,51 @@ async fn a_rerequest_refuses_a_reviewer_without_write_access_and_changes_nothing
 }
 
 #[tokio::test]
+async fn a_copilot_review_request_answers_repository_ineligible_and_changes_nothing() {
+    // Given a server without Copilot
+    let server = fixture_server().await;
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let path = format!("{PULL}/copilot-code-review");
+
+    // When bob asks for a Copilot review, with and without an effort, with a malformed effort, and on an absent pull request
+    let plain = bob.call(Method::POST, &path).await;
+    let effort = bob
+        .call_json(Method::POST, &path, &json!({"review_effort": "balanced"}))
+        .await;
+    let malformed = bob
+        .call_json(Method::POST, &path, &json!({"review_effort": 5}))
+        .await;
+    let absent = bob
+        .call(
+            Method::POST,
+            "repos/acme/public/pulls/99/copilot-code-review",
+        )
+        .await;
+
+    // Then each eligible request answers 422 REPOSITORY_INELIGIBLE, a malformed body 422 without a reason, and nothing changes
+    for answer in [&plain, &effort] {
+        let body = check(answer, 422, "pulls/request-copilot-code-review");
+        assert_eq!(body["failure_reason"], "REPOSITORY_INELIGIBLE");
+    }
+    assert!(
+        check(&malformed, 422, "pulls/request-copilot-code-review")
+            .get("failure_reason")
+            .is_none()
+    );
+    check(&absent, 404, "pulls/request-copilot-code-review");
+    let pull = api_call(
+        &bob,
+        Method::GET,
+        &format!("{PULL}/requested_reviewers"),
+        None,
+        ("pulls/list-requested-reviewers", 200),
+    )
+    .await;
+    assert_eq!(pull, json!({"users": [], "teams": []}));
+    assert!(drain(&server).await.is_empty());
+}
+
+#[tokio::test]
 async fn the_operations_hide_an_unseen_repository_and_ask_for_pull_requests_permission() {
     // Given an installation token with metadata read only
     let server = fixture_server().await;
@@ -267,6 +312,7 @@ async fn the_operations_hide_an_unseen_repository_and_ask_for_pull_requests_perm
     for (method, route) in [
         (Method::GET, "1/reviews/8/comments"),
         (Method::POST, "1/requested_reviewers/rerequest"),
+        (Method::POST, "1/copilot-code-review"),
     ] {
         // When it calls each operation on the public and on the private repository
         let denied = client

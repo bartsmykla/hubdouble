@@ -3,6 +3,7 @@ use hubdouble_model::{ApiError, FieldError, Grant, Requirement, Scope};
 
 mod anchors;
 mod comments;
+mod copilot;
 mod events;
 mod graphql;
 mod reviewers;
@@ -28,6 +29,7 @@ pub fn register(r: &mut Registrar<'_>) {
     reviews::register(r.rest);
     comments::register(r.rest);
     reviewers::register(r.rest);
+    copilot::register(r.rest);
     graphql::register(r.gql);
     r.store
         .register_table::<stale::Baselines>()
