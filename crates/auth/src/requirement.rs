@@ -3,8 +3,8 @@ use hubdouble_model::{Requirement, Scope};
 use crate::error::AuthError;
 
 /// Every GitHub App permission name: the properties of the `app-permissions` schema in the pinned
-/// `OpenAPI` bundle, plus `actions_variables`, which GitHub grants and names in
-/// `X-Accepted-GitHub-Permissions` but leaves out of that schema, `emails`, the name that
+/// `OpenAPI` bundle, plus `actions_variables` and `organization_actions_variables`, which GitHub
+/// grants and names in `X-Accepted-GitHub-Permissions` but leaves out of that schema, `emails`, the name that
 /// GitHub's REST reference gives the schema's `email_addresses`, `watching`, which the REST
 /// access data of `spec/github-apps/access.json` asks of a user token for the watched
 /// repositories, `repository_creation`, which the access data of the docs names for the two
@@ -43,6 +43,7 @@ pub const APP_PERMISSIONS: &[&str] = &[
     "members",
     "merge_queues",
     "metadata",
+    "organization_actions_variables",
     "organization_administration",
     "organization_announcement_banners",
     "organization_copilot_agent_settings",
