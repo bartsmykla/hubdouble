@@ -109,11 +109,7 @@ fn app_reads_issues(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
     };
     tx.table::<Installations>()
         .of(app, repo.owner_id)
-        .is_some_and(|installation| {
-            ["issues", "pull_requests"]
-                .iter()
-                .any(|name| installation.permissions.get(*name) >= Some(&Access::Read))
-        })
+        .is_some_and(|installation| installation.permissions.get("issues") >= Some(&Access::Read))
 }
 
 fn readable<'r>(tx: &Tx, actor: &Actor, repos: &'r [Arc<Repo>]) -> (Vec<&'r Arc<Repo>>, Vec<i64>) {
@@ -189,6 +185,13 @@ fn flag(ctx: &Ctx<'_>, name: &str) -> Option<bool> {
         None | Some("") => None,
         Some("0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF") => Some(false),
         Some(_) => Some(true),
+    }
+}
+
+fn no_type(ctx: &Ctx<'_>, docs: &str) -> Result<(), ApiError> {
+    match ctx.query().get("type") {
+        Some(value) => Err(invalid_value("Issue", "type", value).with_docs(docs)),
+        None => Ok(()),
     }
 }
 
@@ -280,6 +283,7 @@ fn listed(
 
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
+    no_type(ctx, ALL_DOCS)?;
     let tx = ctx.tx();
     let repos: Vec<Arc<Repo>> = tx
         .table::<Repos>()
@@ -292,6 +296,7 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
+    no_type(ctx, USER_DOCS)?;
     let tx = ctx.tx();
     let repos: Vec<Arc<Repo>> = tx
         .table::<Repos>()
@@ -318,8 +323,8 @@ pub(crate) fn list_for_org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .ok_or_else(ApiError::not_found)?;
     authorize(tx, actor, &ORGANIZATION, Target::Org(org))?;
     let typed = match ctx.query().get("type") {
-        None | Some("none") => false,
-        Some(t) if t == "*" || DEFAULT_TYPES.iter().any(|d| d.eq_ignore_ascii_case(t)) => true,
+        None => false,
+        Some(t) if DEFAULT_TYPES.iter().any(|d| d.eq_ignore_ascii_case(t)) => true,
         Some(other) => return Err(invalid_value("Issue", "type", other).with_docs(ORG_DOCS)),
     };
     let repos: Vec<Arc<Repo>> = tx

@@ -1219,6 +1219,9 @@ async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outs
 
     // When a list gets a value it does not know, or a caller it does not serve
     let bad_type = alice.get("orgs/acme/issues?type=no-such-type").await;
+    let any_type = alice.get("orgs/acme/issues?type=*").await;
+    let typed_list = alice.get("issues?type=Bug").await;
+    let typed_own = alice.get("user/issues?type=none").await;
     let empty = alice
         .get("issues?filter=all&labels=nothing&per_page=1&page=2")
         .await;
@@ -1244,6 +1247,12 @@ async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outs
     assert_eq!(no_milestones.json(), json!([]));
     assert_eq!(no_milestones.header("link"), "");
     assert_eq!(bad_type.status, StatusCode::UNPROCESSABLE_ENTITY);
+    for answer in [&any_type, &typed_list, &typed_own] {
+        assert_eq!(
+            error(answer),
+            (json!("Issue"), json!("type"), json!("invalid"))
+        );
+    }
     assert_eq!(
         error(&bad_type),
         (json!("Issue"), json!("type"), json!("invalid"))
