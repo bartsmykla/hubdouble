@@ -948,8 +948,9 @@ static LANGUAGES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
 });
 
 fn language(value: &str) -> Option<&'static str> {
+    let first = value.split(',').next().unwrap_or_default();
     LANGUAGES
-        .get(unquote(value).to_lowercase().as_str())
+        .get(unquote(first).to_lowercase().as_str())
         .copied()
 }
 
