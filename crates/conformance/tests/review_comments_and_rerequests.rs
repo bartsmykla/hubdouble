@@ -211,7 +211,12 @@ async fn a_review_lists_comments_only_on_its_pull_request_and_to_who_may_see_it(
     );
     assert_eq!(check(&second, 200, "pulls/list-reviews"), json!([]));
     for answer in [&other, &wrong_pull, &absent] {
-        check(answer, 404, "pulls/list-comments-for-review");
+        let body = check(answer, 404, "pulls/list-comments-for-review");
+        assert_eq!(
+            body["documentation_url"],
+            "https://docs.github.com/rest/pulls/reviews#list-comments-for-a-pull-request-review",
+            "{body}"
+        );
     }
 }
 
@@ -588,7 +593,11 @@ async fn only_the_author_or_a_collaborator_rerequests_and_only_a_team_with_acces
     // Then carol is forbidden for both, without a Copilot failure_reason, as the description leaves it out for an
     // authorization failure other than a flagged actor, the team is refused as GitHub refuses a team without
     // repository access, and nobody is requested
-    check(&stranger, 403, "pulls/rerequest-reviewers");
+    let body = check(&stranger, 403, "pulls/rerequest-reviewers");
+    assert_eq!(
+        body["documentation_url"],
+        "https://docs.github.com/rest/pulls/review-requests#rerequest-reviewers-for-a-pull-request"
+    );
     let body = check(&copilot, 403, "pulls/request-copilot-code-review");
     assert!(body.get("failure_reason").is_none(), "{body}");
     assert_eq!(team.status, StatusCode::UNPROCESSABLE_ENTITY);

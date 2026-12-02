@@ -4,12 +4,14 @@ use hubdouble_rest::{Ctx, Registry, Reply};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{WRITE, reviewers, shape_error, view};
+use crate::{WRITE, documented, reviewers, shape_error, view};
 
 const DOCS: &str = "https://docs.github.com/rest/pulls/copilot-code-review#request-a-copilot-code-review-for-a-pull-request";
 
 pub fn register(registry: &mut Registry) {
-    registry.handle("pulls/request-copilot-code-review", WRITE, request);
+    registry.handle("pulls/request-copilot-code-review", WRITE, |ctx| {
+        documented(request(ctx), DOCS)
+    });
 }
 
 #[derive(Serialize)]

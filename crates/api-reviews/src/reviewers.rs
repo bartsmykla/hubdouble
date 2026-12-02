@@ -11,12 +11,17 @@ use hubdouble_store::{Accounts, Teams};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{READ, WRITE, invalid, shape_error, view};
+use crate::{READ, WRITE, documented, invalid, shape_error, view};
+
+const REREQUEST_DOCS: &str =
+    "https://docs.github.com/rest/pulls/review-requests#rerequest-reviewers-for-a-pull-request";
 
 pub fn register(registry: &mut Registry) {
     registry.handle("pulls/list-requested-reviewers", READ, list);
     registry.handle("pulls/request-reviewers", WRITE, add);
-    registry.handle("pulls/rerequest-reviewers", WRITE, add);
+    registry.handle("pulls/rerequest-reviewers", WRITE, |ctx| {
+        documented(add(ctx), REREQUEST_DOCS)
+    });
     registry.handle("pulls/remove-requested-reviewers", WRITE, remove);
 }
 

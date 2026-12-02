@@ -7,14 +7,21 @@ use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Issues, ReviewComments, Reviews, TxMut};
 use serde::Deserialize;
 
-use crate::{READ, WRITE, anchors, comments, events, invalid, refuse_long_body, stale, view};
+use crate::{
+    READ, WRITE, anchors, comments, documented, events, invalid, refuse_long_body, stale, view,
+};
+
+const COMMENTS_DOCS: &str =
+    "https://docs.github.com/rest/pulls/reviews#list-comments-for-a-pull-request-review";
 
 pub fn register(registry: &mut Registry) {
     for (id, grant, handler) in [
         ("pulls/list-reviews", READ, list as fn(&mut Ctx<'_>) -> _),
         ("pulls/create-review", WRITE, |ctx| simple(create(ctx))),
         ("pulls/get-review", READ, get),
-        ("pulls/list-comments-for-review", READ, comments),
+        ("pulls/list-comments-for-review", READ, |ctx| {
+            documented(comments(ctx), COMMENTS_DOCS)
+        }),
         ("pulls/delete-pending-review", WRITE, |ctx| {
             simple(delete(ctx))
         }),

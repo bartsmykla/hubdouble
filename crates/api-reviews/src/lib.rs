@@ -1,5 +1,6 @@
 use hubdouble_admin::Registrar;
-use hubdouble_model::{ApiError, FieldError, Grant, Requirement, Scope};
+use hubdouble_model::{ApiError, DOCS, FieldError, Grant, Requirement, Scope};
+use hubdouble_rest::Reply;
 
 mod anchors;
 mod comments;
@@ -52,6 +53,16 @@ fn invalid(resource: &str, field: &str, message: &str) -> ApiError {
         code: "invalid".to_owned(),
         message: None,
         value: None,
+    })
+}
+
+fn documented(answer: Result<Reply, ApiError>, docs: &str) -> Result<Reply, ApiError> {
+    answer.map_err(|e| {
+        if e.documentation_url == DOCS {
+            e.with_docs(docs)
+        } else {
+            e
+        }
     })
 }
 
