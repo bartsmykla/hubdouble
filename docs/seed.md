@@ -445,7 +445,7 @@ A file with blank content is left out, and a gist must keep at least one file. T
 | `id` | Integer | No | Allocated ID |
 | `org` (alias `organization`) | Organization login string | Yes | None |
 | `name` | String | Yes | None |
-| `slug` | ASCII letters, digits and hyphens, stored in lowercase | No | Lowercase ASCII words from `name`, with Latin letters folded to their base letters (`My TEam Näme` gives `my-team-name`) and hyphens between them; a `name` without Latin letters or digits needs a `slug` |
+| `slug` | ASCII letters, digits, hyphens and underscores, stored in lowercase | No | Lowercase ASCII words from `name`, with Latin letters folded to their base letters (`My TEam Näme` gives `my-team-name`), underscores kept, and hyphens between them; a `name` without Latin letters, digits or underscores needs a `slug` |
 | `parent` | Team slug string | No | No parent |
 | `privacy` | `closed` or `secret` | No | `closed` |
 | `description` | String | No | None |

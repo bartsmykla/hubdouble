@@ -221,9 +221,10 @@ pub fn insert(
     Ok(team)
 }
 
-/// GitHub's slug of a team name: lowercase ASCII letters and digits, Latin letters with marks
-/// folded to their base letters, as the description's `My TEam Näme` gives `my-team-name`, and
-/// a hyphen for each run of anything else, so the slug fits the team's `html_url`.
+/// GitHub's slug of a team name: lowercase ASCII letters, digits and underscores, Latin letters
+/// with marks folded to their base letters, as the description's `My TEam Näme` gives
+/// `my-team-name`, and a hyphen for each run of anything else, so the slug fits the team's
+/// `html_url`.
 pub fn slugify(name: &str) -> String {
     let mut slug = String::with_capacity(name.len());
     let mut gap = false;
@@ -233,7 +234,7 @@ pub fn slugify(name: &str) -> String {
             .find(|(from, _)| from.contains(c))
             .map(|(_, to)| *to);
         let mut push = |c: char| {
-            if c.is_ascii_alphanumeric() {
+            if c.is_ascii_alphanumeric() || c == '_' {
                 if gap && !slug.is_empty() {
                     slug.push('-');
                 }
@@ -252,10 +253,14 @@ pub fn slugify(name: &str) -> String {
 }
 
 fn check_slug(slug: &str) -> Result<(), ApiError> {
-    if slug.is_empty() || !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+    if slug.is_empty()
+        || !slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
         return Err(invalid(
             "slug",
-            "A team slug contains only ASCII letters, digits and hyphens",
+            "A team slug contains only ASCII letters, digits, hyphens and underscores",
         ));
     }
     Ok(())

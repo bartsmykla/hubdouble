@@ -492,10 +492,16 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
     }
     deliveries(&server).await;
 
-    // When bob names a team with marks, as the description's example, and then changes only
-    // the permission of solo
+    // When bob names a team with marks, as the description's example, names two teams that
+    // differ by an underscore and a hyphen, and then changes only the permission of solo
     let marked = bob
         .post("orgs/acme/teams", &json!({"name": "My TEam Näme"}))
+        .await;
+    let underscored = bob
+        .post("orgs/acme/teams", &json!({"name": "release_managers"}))
+        .await;
+    let hyphenated = bob
+        .post("orgs/acme/teams", &json!({"name": "release-managers"}))
         .await;
     let permission = bob
         .call_json(
@@ -505,9 +511,12 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
         )
         .await;
 
-    // Then the slug is the description's my-team-name, and the permission edit answers 201
-    // and sends team edited with it
+    // Then the slug is the description's my-team-name, an underscore stays, so the two
+    // release teams are distinct, and the permission edit answers 201 and sends team edited
+    // with it
     assert_eq!(expect(marked, 201).json()["slug"], "my-team-name");
+    assert_eq!(expect(underscored, 201).json()["slug"], "release_managers");
+    assert_eq!(expect(hyphenated, 201).json()["slug"], "release-managers");
     assert_eq!(expect(permission, 201).json()["permission"], "push");
     let events = deliveries(&server).await;
     let edited: Vec<&Value> = events
