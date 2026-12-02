@@ -162,15 +162,15 @@ fn parse(text: &str) -> Result<Url, ApiError> {
     Url::parse(text)
         .ok()
         .filter(|u| {
-            !text.chars().any(|c| c.is_whitespace() || c.is_control())
+            !text
+                .chars()
+                .any(|c| c == '\\' || c.is_whitespace() || c.is_control())
                 && matches!(u.scheme(), "http" | "https")
                 && u.host_str().is_some()
                 && text
                     .get(u.scheme().len()..)
                     .and_then(|rest| rest.strip_prefix("://"))
-                    .is_some_and(|authority| {
-                        !authority.is_empty() && !authority.starts_with(['/', '\\'])
-                    })
+                    .is_some_and(|authority| !authority.is_empty() && !authority.starts_with('/'))
         })
         .ok_or_else(|| refused("invalid", text))
 }

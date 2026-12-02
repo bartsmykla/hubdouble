@@ -188,6 +188,7 @@ async fn a_link_that_is_malformed_held_or_past_four_is_refused_and_adds_nothing(
     let no_authority = add(&alice, &["https:example.com/alice"]).await;
     let empty_authority = add(&alice, &["https:///example.com/alice"]).await;
     let backslash = add(&alice, &["https://\\example.com/alice"]).await;
+    let inner_backslash = add(&alice, &["https://example.com/alice\\profile"]).await;
     let control = add(&alice, &["https://twit\nter.com/alice"]).await;
     let again = add(&alice, &["https://twitter.com/alice", held]).await;
 
@@ -201,6 +202,7 @@ async fn a_link_that_is_malformed_held_or_past_four_is_refused_and_adds_nothing(
         &no_authority,
         &empty_authority,
         &backslash,
+        &inner_backslash,
         &control,
         &again,
     ] {
