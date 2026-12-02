@@ -686,8 +686,10 @@ fn check_operation(
     }
 }
 
-/// The response of the answer's status, as the breaking change of the requested API version
-/// patches the description: a patch of `null` removes the status, any other patch replaces it.
+/// The response of the answer's status, after the breaking changes of the requested API version
+/// that replace that status whole: a patch of `null` removes it, a patch with a `description`
+/// or a `$ref` replaces it. A patch that edits only part of a response, or one written as a
+/// list of operations, is not applied, and the status reads as the description writes it.
 fn documented_response<'v>(
     x: &Exchange<'_>,
     op: &'v Value,
@@ -698,6 +700,9 @@ fn documented_response<'v>(
         .request_headers
         .get("x-github-api-version")
         .and_then(|v| v.to_str().ok());
+    let whole = |patch: &&Value| {
+        patch.is_null() || patch.get("description").is_some() || patch.get("$ref").is_some()
+    };
     let patched = op
         .get("x-github-breaking-changes")
         .and_then(Value::as_array)
@@ -706,7 +711,8 @@ fn documented_response<'v>(
         .filter(|change| {
             version.is_some() && change.get("version").and_then(Value::as_str) == version
         })
-        .find_map(|change| change.pointer("/patch/responses")?.get(&status));
+        .filter_map(|change| change.pointer("/patch/responses")?.get(&status))
+        .find(whole);
     match patched {
         Some(patch) => Some(patch).filter(|p| !p.is_null()),
         None => responses.and_then(|r| r.get(&status)),
@@ -1604,6 +1610,49 @@ mod tests {
             // Then only the status that the version documents passes
             assert_eq!(check(&x, &yes).is_ok(), passes, "{selected} {status}");
         }
+    }
+
+    #[test]
+    fn a_patch_that_edits_part_of_a_response_leaves_the_status_as_written() {
+        // Given a list of attestations, whose 2026-03-10 patch only drops one property of the
+        // 200 schema, answered with an empty list
+        let yes = |_: &str| true;
+        let newer = HeaderMap::from_iter([(
+            http::HeaderName::from_static("x-github-api-version"),
+            "2026-03-10".parse().unwrap(),
+        )]);
+        let mut headers = github_headers();
+        headers.insert(
+            "x-github-api-version-selected",
+            "2026-03-10".parse().unwrap(),
+        );
+
+        // When the newer version answers it
+        let x = Exchange {
+            request_headers: &newer,
+            ..exchange(
+                "GET",
+                "/orgs/o/attestations/sha256:0",
+                200,
+                &headers,
+                br#"{"attestations":[]}"#,
+            )
+        };
+
+        // Then the answer is checked against the 200 of the description, which refuses a
+        // property of the wrong type
+        assert!(check(&x, &yes).is_ok(), "{:?}", check(&x, &yes));
+        let wrong = Exchange {
+            request_headers: &newer,
+            ..exchange(
+                "GET",
+                "/orgs/o/attestations/sha256:0",
+                200,
+                &headers,
+                br#"{"attestations":[{"repository_id":"wrong"}]}"#,
+            )
+        };
+        assert!(check(&wrong, &yes).is_err());
     }
 
     #[test]
