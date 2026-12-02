@@ -215,6 +215,37 @@ fn one_slow_round_does_not_decide_a_row_but_a_median_change_over_20_percent_does
 }
 
 #[test]
+fn the_last_lines_of_the_gate_name_every_failure_above_many_passing_benches() {
+    // Given a latency row that regresses and 200 criterion benches that hold steady
+    let dir = TempDir::new().unwrap();
+    for n in 1..=5 {
+        round(dir.path(), "base", n, &[(&LATENCY, Some(10.0))]);
+        round(dir.path(), "head", n, &[(&LATENCY, Some(20.0))]);
+    }
+    let benches: Vec<String> = (0..200).map(|n| format!("steady {n}")).collect();
+    let names: Vec<&str> = benches.iter().map(String::as_str).collect();
+    bench_list(dir.path(), "base", &names);
+    bench_list(dir.path(), "head", &names);
+    for bench in &names {
+        for n in 1..=5 {
+            criterion_run(dir.path(), bench, "base", n, 100.0);
+            criterion_run(dir.path(), bench, "head", n, 100.0);
+        }
+    }
+
+    // When the gate compares them
+    let (failed, out) = gate::compare(dir.path(), Some(&dir.path().join("rounds")), None);
+
+    // Then the lines that a short log tail keeps name the regressed row
+    assert_eq!(failed, 1);
+    let tail: Vec<&str> = out.lines().rev().take(3).collect();
+    assert!(
+        tail.iter().any(|line| line.contains(LATENCY.name)),
+        "{tail:?}"
+    );
+}
+
+#[test]
 fn the_gate_needs_every_round_and_a_value_on_both_sides_of_every_row() {
     // Given a row main measured that the head drops, and a row the head did not measure in round 2
     let dir = TempDir::new().unwrap();

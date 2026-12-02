@@ -553,6 +553,22 @@ pub(crate) fn compare(target: &Path, dir: Option<&Path>, cpu: Option<&str>) -> (
         }
     }
     failed += criterion(&target.join("criterion"), &mut out);
+    let failures: String = out
+        .lines()
+        .filter(|line| {
+            ["REGRESS", "MISS", "WRONG"]
+                .iter()
+                .any(|tag| line.starts_with(tag))
+        })
+        .flat_map(|line| [line, "\n"])
+        .collect();
+    if !failures.is_empty() {
+        let _ = writeln!(
+            out,
+            "the failures again, as a log tail cuts the lines above:"
+        );
+        out.push_str(&failures);
+    }
     let _ = writeln!(
         out,
         "{failed} regressions beyond the {:.0} % budget or missed targets",
