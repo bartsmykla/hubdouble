@@ -297,20 +297,48 @@ pub(crate) fn render(
     serde_json::to_value(view).map_err(|e| ApiError::internal(e.to_string()))
 }
 
-fn page(ctx: &Ctx<'_>, rows: &[Arc<Invitation>]) -> Result<Reply, ApiError> {
+pub(crate) fn paged<T, R: Serialize>(
+    ctx: &Ctx<'_>,
+    rows: &[T],
+    mut render: impl FnMut(&T) -> Result<R, ApiError>,
+) -> Result<Reply, ApiError> {
     let Page { page, per_page } = ctx.page_params()?;
     let start = (page - 1).saturating_mul(per_page).min(rows.len());
     let end = start.saturating_add(per_page).min(rows.len());
-    let now = ctx.now();
     let rendered = rows[start..end]
         .iter()
-        .map(|i| render(ctx.tx(), ctx.urls(), i, now))
-        .collect::<Result<Vec<Value>, ApiError>>()?;
+        .map(&mut render)
+        .collect::<Result<Vec<R>, ApiError>>()?;
     let reply = Reply::json(&rendered)?;
-    match ctx.link_header(page, rows.len().div_ceil(per_page).max(1)) {
+    if rows.is_empty() {
+        return Ok(reply);
+    }
+    match ctx.link_header(page, rows.len().div_ceil(per_page)) {
         Some(link) => reply.header(LINK, &link),
         None => Ok(reply),
     }
+}
+
+fn page(ctx: &Ctx<'_>, rows: &[Arc<Invitation>]) -> Result<Reply, ApiError> {
+    let now = ctx.now();
+    paged(ctx, rows, |i| render(ctx.tx(), ctx.urls(), i, now))
+}
+
+fn token_reaches(tx: &Tx, actor: &Actor, invitation: &Invitation) -> bool {
+    let Actor::User { token, .. } = actor else {
+        return false;
+    };
+    if token.app_id.is_some() {
+        return true;
+    }
+    let private = tx
+        .table::<Repos>()
+        .get(invitation.repo_id)
+        .is_none_or(|r| r.is_private());
+    token
+        .scopes
+        .iter()
+        .any(|s| s == "repo" || s == "repo:invite" || (s == "public_repo" && !private))
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -370,7 +398,12 @@ struct Update {
 fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let held = in_repo(ctx)?;
     let body: Update = ctx.body()?;
-    let changed = match body.permissions.map(Permissions::role) {
+    let org_owned = crate::owner(ctx.tx(), ctx.repo()?)?.kind == AccountKind::Organization;
+    let asked = body
+        .permissions
+        .map(Permissions::role)
+        .filter(|_| org_owned);
+    let changed = match asked {
         Some(role) if role != held.role => {
             let changed = Invitation {
                 role,
@@ -407,6 +440,7 @@ fn mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .tx()
         .table::<Invitations>()
         .children(user.id)
+        .filter(|i| token_reaches(ctx.tx(), ctx.actor(), i))
         .cloned()
         .collect();
     page(ctx, &rows)
@@ -419,7 +453,7 @@ fn own(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<Invitation>), ApiError> {
         .tx()
         .table::<Invitations>()
         .get(id)
-        .filter(|i| i.invitee_id == user.id)
+        .filter(|i| i.invitee_id == user.id && token_reaches(ctx.tx(), ctx.actor(), i))
         .cloned()
         .ok_or_else(ApiError::not_found)?;
     Ok((user, invitation))
@@ -441,7 +475,9 @@ fn accept(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     let tx = ctx.tx_mut()?;
     tx.table_mut::<Invitations>().remove(invitation.id);
-    collaborators::grant(tx, &repo, &user, Some(invitation.role), user.id)?;
+    if !repo.collaborators.iter().any(|c| c.user_id == user.id) {
+        collaborators::grant(tx, &repo, &user, Some(invitation.role), user.id)?;
+    }
     Ok(Reply::empty())
 }
 

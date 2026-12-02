@@ -12,7 +12,7 @@ use hubdouble_store::{Deleted, Entity, Repos, Rows, Tx, TxMut};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::invitations::{administers, seeded_person, seeded_repository, sender};
+use crate::invitations::{administers, paged, seeded_person, seeded_repository, sender};
 
 const READ: Requirement = Requirement {
     any_of: &[Grant::read("administration")],
@@ -134,6 +134,17 @@ fn wire_strings(mut bytes: &[u8]) -> Option<Vec<&[u8]>> {
     Some(fields)
 }
 
+fn positive(mpint: &[u8]) -> bool {
+    mpint.first().is_some_and(|b| b & 0x80 == 0) && mpint.iter().any(|b| *b != 0)
+}
+
+fn rsa_exponent(mpint: &[u8]) -> bool {
+    let digits: Vec<u8> = mpint.iter().copied().skip_while(|b| *b == 0).collect();
+    positive(mpint)
+        && digits.last().is_some_and(|b| b & 1 == 1)
+        && (digits.len() > 1 || digits.first().is_some_and(|b| *b >= 3))
+}
+
 fn ecdsa_point(curve: &[u8], point: &[u8]) -> bool {
     let size = match curve {
         b"nistp256" => 32,
@@ -147,7 +158,7 @@ fn ecdsa_point(curve: &[u8], point: &[u8]) -> bool {
 fn well_formed(kind: &str, fields: &[&[u8]]) -> bool {
     match (kind, fields) {
         ("ssh-ed25519", [_, key]) => key.len() == 32,
-        ("ssh-rsa", [_, exponent, modulus]) => !exponent.is_empty() && !modulus.is_empty(),
+        ("ssh-rsa", [_, exponent, modulus]) => rsa_exponent(exponent) && positive(modulus),
         ("sk-ssh-ed25519@openssh.com", [_, key, application]) => {
             key.len() == 32 && !application.is_empty()
         }
@@ -265,7 +276,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let full_name = crate::full_name(ctx.tx(), repo)?;
     let rows: Vec<&Arc<DeployKey>> = ctx.tx().table::<DeployKeys>().in_repo(repo.id).collect();
-    ctx.page(&rows, |k| view(ctx.urls(), &full_name, k))
+    paged(ctx, &rows, |k| Ok(view(ctx.urls(), &full_name, k)))
 }
 
 fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -434,12 +445,19 @@ mod tests {
     #[test]
     fn a_key_whose_blob_names_another_type_or_an_unknown_type_is_refused() {
         // Given an ed25519 blob labelled as RSA, a DSA line, a blob that ends after its type
-        // name, one with a byte past its key, a private key header and garbage
+        // name, one with a byte past its key, RSA keys whose exponent is negative, even or
+        // below 3 or whose modulus is zero, a private key header and garbage
         let blob = ED25519.split_once(' ').map_or_default(|(_, b)| b);
         let bytes = STANDARD.decode(blob).unwrap_or_default();
         let mut longer = bytes.clone();
         longer.push(0);
+        let modulus: &[u8] = &[0, 0xc1, 0x23];
         let lines = [
+            "ssh-rsa AAAAB3NzaC1yc2EAAAABgAAAAAED".to_owned(),
+            line("ssh-rsa", &[&[0x80], modulus]),
+            line("ssh-rsa", &[&[1, 0, 0], modulus]),
+            line("ssh-rsa", &[&[1], modulus]),
+            line("ssh-rsa", &[&[1, 0, 1], &[0, 0]]),
             format!("ssh-rsa {blob}"),
             format!("ssh-dss {blob}"),
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5".to_owned(),

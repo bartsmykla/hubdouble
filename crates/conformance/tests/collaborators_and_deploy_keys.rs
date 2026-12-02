@@ -884,3 +884,125 @@ async fn an_installation_with_only_private_repository_invitations_lists_invitati
     assert_eq!(ids(&checked(&listed, 200)), ids(&json!([invitation])));
     assert_eq!(deleted.status.as_u16(), 403);
 }
+
+#[tokio::test]
+async fn a_public_repo_token_cannot_see_or_accept_an_invitation_to_a_private_repository() {
+    // Given carol's invitation to alice's private alice/notes, and two classic tokens of carol,
+    // one with only public_repo and one with repo:invite, the scope GitHub names for invitations
+    let server = start(vec![
+        json!({"kind": "token", "user": fixture::CAROL, "token": "ghp_carol_public_repo_only",
+               "scopes": ["public_repo"]}),
+        json!({"kind": "token", "user": fixture::CAROL, "token": "ghp_carol_repo_invite_only",
+               "scopes": ["repo:invite"]}),
+    ])
+    .await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let invitation = checked(
+        &put(&alice, &format!("{NOTES}/collaborators/carol"), &json!({})).await,
+        201,
+    );
+    let one = format!("user/repository_invitations/{}", invitation["id"]);
+    let public_only = user(&server, "ghp_carol_public_repo_only");
+    let invite_only = user(&server, "ghp_carol_repo_invite_only");
+
+    // When each token lists carol's invitations and accepts this one
+    let hidden = checked(&public_only.get("user/repository_invitations").await, 200);
+    let refused = public_only.call(Method::PATCH, &one).await;
+    let shown = checked(&invite_only.get("user/repository_invitations").await, 200);
+    let accepted = invite_only.call(Method::PATCH, &one).await;
+
+    // Then only the repo:invite token sees and accepts it
+    assert_eq!(ids(&hidden), Vec::<i64>::new());
+    checked(&refused, 404);
+    assert_eq!(ids(&shown), ids(&json!([invitation])));
+    checked(&accepted, 204);
+}
+
+#[tokio::test]
+async fn a_personal_repository_invitation_stays_a_write_invitation() {
+    // Given alice's invitation of bob to her personal alice/notes
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let invitation = checked(
+        &put(&alice, &format!("{NOTES}/collaborators/bob"), &json!({})).await,
+        201,
+    );
+
+    // When alice changes its role to read
+    let changed = alice
+        .call_json(
+            Method::PATCH,
+            &format!("{NOTES}/invitations/{}", invitation["id"]),
+            &json!({"permissions": "read"}),
+        )
+        .await;
+
+    // Then it stays write, the only role a personal repository grants a collaborator
+    assert_eq!(checked(&changed, 200)["permissions"], "write");
+}
+
+#[tokio::test]
+async fn accepting_an_invitation_keeps_a_role_given_directly_since() {
+    // Given carol's admin invitation to acme/public, after which the admin API makes her a reader
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let invitation = checked(
+        &put(
+            &alice,
+            &format!("{PUBLIC}/collaborators/carol"),
+            &json!({"permission": "admin"}),
+        )
+        .await,
+        201,
+    );
+    checked(
+        &server
+            .admin(
+                Method::PUT,
+                "repository/acme/public/collaborators/carol",
+                Some(&json!({"permission": "read"})),
+            )
+            .await,
+        204,
+    );
+
+    // When carol accepts the older invitation
+    let accepted = user(&server, fixture::CAROL_TOKEN)
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", invitation["id"]),
+        )
+        .await;
+
+    // Then the invitation is used up and carol keeps the newer read role
+    checked(&accepted, 204);
+    assert_eq!(role(&server, fixture::CAROL).await, "read");
+    assert_eq!(
+        ids(&checked(
+            &alice.get(&format!("{PUBLIC}/invitations")).await,
+            200
+        )),
+        Vec::<i64>::new()
+    );
+}
+
+#[tokio::test]
+async fn an_empty_list_past_its_first_page_has_no_link() {
+    // Given acme/public with no invitation and no deploy key
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+
+    // When alice reads page 2 of each list
+    let answers = [
+        alice
+            .get(&format!("{PUBLIC}/invitations?per_page=1&page=2"))
+            .await,
+        alice.get(&format!("{PUBLIC}/keys?per_page=1&page=2")).await,
+    ];
+
+    // Then each is an empty page without a Link header, as live GitHub answers
+    for answer in &answers {
+        assert_eq!(checked(answer, 200), json!([]));
+        assert_eq!(answer.header("link"), "");
+    }
+}

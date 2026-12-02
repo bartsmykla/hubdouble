@@ -733,7 +733,7 @@ An invitation older than 7 days is listed with `expired: true` and cannot be acc
 ```yaml
 - kind: repository_invitation
   repository: workshop/demo
-  invitee: bob
+  invitee: sam
   inviter: alice
   permission: triage
 ```
@@ -756,6 +756,7 @@ An invitation older than 7 days is listed with `expired: true` and cannot be acc
 - kind: deploy_key
   repository: workshop/demo
   key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHaSw601QLuAPAILOu5mzYiHEjI06gxucUPArdc/9DHt ci
+  added_by: alice
   read_only: true
   last_used: 2026-02-03T04:05:06Z
 ```
