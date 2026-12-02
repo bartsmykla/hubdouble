@@ -369,7 +369,14 @@ fn chains_of<I: Iterator<Item = usize> + Clone>(
         chain_ends.push(narrow(chains.len()));
     }
     drop(copies);
-    let Interned { owners, names, .. } = interned;
+    let Interned {
+        owners,
+        names,
+        heads,
+        earlier,
+        stamps,
+    } = interned;
+    drop((heads, earlier, stamps));
     room.checked_sub(names + list_bytes(&owners) + shrink_bytes(&owners) + shrink_bytes(&chains))?;
     Some((owners.into(), chains.into(), chain_ends.into()))
 }
