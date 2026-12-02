@@ -131,7 +131,7 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
     match deleted {
         Deleted::Repo(repo) => tx.table_mut::<Threads>().remove_in_repo(repo.id),
         Deleted::Account(account) => tx.table_mut::<Threads>().remove_children(account.id),
-        Deleted::Team(_) | Deleted::Environment(_) => {}
+        Deleted::Team(_) | Deleted::Environment(_) | Deleted::Installation(_) => {}
     }
     Ok(())
 }
