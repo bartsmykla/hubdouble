@@ -153,16 +153,39 @@ fn plan_of(tx: &Tx, app_id: i64, plan_id: i64) -> Result<Plan, ApiError> {
         .ok_or_else(|| ApiError::unprocessable("No such published plan of the App's listing"))
 }
 
-fn next_billing(now: Timestamp, cycle: &str) -> Result<Timestamp, ApiError> {
-    let (year, month, _) = hubdouble_model::civil_from_days(now.0.div_euclid(86_400));
-    let (year, month) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
-    };
-    let year = if cycle == "yearly" { year + 1 } else { year };
-    Timestamp::parse(&format!("{year:04}-{month:02}-01T00:00:00Z"))
-        .map_err(|e| ApiError::internal(e.to_string()))
+const FREE_TRIAL_SECONDS: i64 = 14 * 86_400;
+
+fn trial_end(on_trial: bool, given: Option<Timestamp>, now: Timestamp) -> Option<Timestamp> {
+    match given {
+        Some(date) => Some(date),
+        None => on_trial.then(|| now.plus_seconds(FREE_TRIAL_SECONDS)),
+    }
+}
+
+fn days_in(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn next_billing(anchor: Timestamp, now: Timestamp, cycle: &str) -> Result<Timestamp, ApiError> {
+    let (start_year, start_month, day) =
+        hubdouble_model::civil_from_days(anchor.0.div_euclid(86_400));
+    let step = if cycle == "yearly" { 12 } else { 1 };
+    let mut months = start_year * 12 + start_month - 1;
+    loop {
+        months += step;
+        let (year, month) = (months.div_euclid(12), months.rem_euclid(12) + 1);
+        let day = day.min(days_in(year, month));
+        let date = Timestamp::parse(&format!("{year:04}-{month:02}-{day:02}T00:00:00Z"))
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        if date > now {
+            return Ok(date);
+        }
+    }
 }
 
 fn sender(tx: &Tx, login: Option<&str>, account_id: i64) -> Result<i64, ApiError> {
@@ -201,11 +224,17 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
             "The account already bought a plan of this listing",
         ));
     }
+    if per_unit && s.unit_count.is_none_or(|count| count < 1) {
+        return Err(ApiError::unprocessable(
+            "A per-unit plan needs a unit_count of at least 1",
+        ));
+    }
     let now = ctx.clock.now();
     let next_billing_date = match s.next_billing_date {
         Some(date) => date,
-        None => next_billing(now, &billing_cycle)?,
+        None => next_billing(now, now, &billing_cycle)?,
     };
+    let free_trial_ends_on = trial_end(s.on_free_trial, s.free_trial_ends_on, now);
     let purchase = Purchase {
         id: ctx.tx.next_id(),
         app_id,
@@ -214,7 +243,7 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         billing_cycle,
         unit_count: s.unit_count.filter(|_| per_unit),
         on_free_trial: s.on_free_trial,
-        free_trial_ends_on: s.free_trial_ends_on,
+        free_trial_ends_on,
         next_billing_date: Some(next_billing_date),
         created_at: now,
         updated_at: now,
@@ -306,6 +335,11 @@ fn change(
         .or(due.and_then(|change| change.unit_count))
         .or(before.unit_count)
         .filter(|_| per_unit);
+    if per_unit && unit_count.is_none_or(|count| count < 1) {
+        return Err(ApiError::unprocessable(
+            "A per-unit plan needs a unit_count of at least 1",
+        ));
+    }
     let billing_cycle = billing_cycle.or(due.and_then(|change| change.billing_cycle.clone()));
     let previous = hook_purchase(tx, &before, before.plan_id, before.unit_count)?;
     if input.pending {
@@ -342,18 +376,22 @@ fn change(
         return Ok(json!({ "id": next.id }));
     }
     let cycle_now = billing_cycle.unwrap_or_else(|| before.billing_cycle.clone());
+    let on_free_trial = input.on_free_trial.unwrap_or(before.on_free_trial);
+    let free_trial_ends_on = trial_end(
+        on_free_trial,
+        input.free_trial_ends_on.or(before.free_trial_ends_on),
+        now,
+    );
     let next = Purchase {
         plan_id,
         unit_count,
         billing_cycle: cycle_now.clone(),
-        on_free_trial: input.on_free_trial.unwrap_or(before.on_free_trial),
-        free_trial_ends_on: input.free_trial_ends_on.or(before.free_trial_ends_on),
-        next_billing_date: match input.next_billing_date {
-            Some(date) => Some(date),
-            None => match before.next_billing_date {
-                Some(date) if date <= now => Some(next_billing(now, &cycle_now)?),
-                other => other,
-            },
+        on_free_trial,
+        free_trial_ends_on,
+        next_billing_date: match (input.next_billing_date, before.next_billing_date) {
+            (Some(date), _) => Some(date),
+            (None, Some(date)) if date <= now => Some(next_billing(date, now, &cycle_now)?),
+            (None, other) => other,
         },
         pending: None,
         updated_at: now,

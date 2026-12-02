@@ -100,6 +100,8 @@ fn hex(bytes: &[u8], len: usize) -> String {
 
 const KEY_BITS: usize = 2048;
 
+const NAME_CHARS: usize = 34;
+
 struct Keys {
     private_pem: String,
     public_pem: String,
@@ -136,7 +138,13 @@ fn convert(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let name_taken = apps
         .iter()
         .any(|a| a.name.eq_ignore_ascii_case(&manifest.name));
+    let account_named = tx
+        .table::<Accounts>()
+        .by_login(&slug)
+        .is_some_and(|a| a.id != manifest.owner_id);
     if slug.is_empty()
+        || manifest.name.chars().count() > NAME_CHARS
+        || account_named
         || slug.eq_ignore_ascii_case(ACTIONS_APP_SLUG)
         || name_taken
         || apps.by_slug(&slug).is_some()

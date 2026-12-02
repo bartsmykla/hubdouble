@@ -371,6 +371,43 @@ async fn a_manifest_whose_name_is_taken_does_not_convert() {
         .view(|tx| Ok(tx.table::<Manifests>().len()))
         .unwrap();
     assert_eq!(left, 1);
+
+    for (code, name) in [
+        ("namedbob", "Bob"),
+        ("toolong0", "An App Name That Has Thirty Five Ch"),
+    ] {
+        // When a manifest names another user's account, or has more than 34 characters
+        let mut body = manifest(code, name, fixture::ALICE, "https://example.com/hook");
+        body.as_object_mut().unwrap().remove("kind");
+        let seeded = server
+            .admin(Method::POST, "app_manifest", Some(&body))
+            .await;
+        assert_eq!(seeded.status, StatusCode::CREATED, "{:?}", seeded.body);
+
+        // Then the conversion refuses the name, as GitHub's registration rules do
+        assert_eq!(
+            convert(&server, code).await.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{name}"
+        );
+    }
+
+    // When a manifest takes the name of its own owner
+    let mut own = manifest(
+        "ownname0",
+        "Alice",
+        fixture::ALICE,
+        "https://example.com/hook",
+    );
+    own.as_object_mut().unwrap().remove("kind");
+    let seeded = server.admin(Method::POST, "app_manifest", Some(&own)).await;
+    assert_eq!(seeded.status, StatusCode::CREATED, "{:?}", seeded.body);
+
+    // Then it converts
+    assert_eq!(
+        convert(&server, "ownname0").await.status,
+        StatusCode::CREATED
+    );
 }
 
 #[tokio::test]
@@ -756,6 +793,47 @@ async fn an_app_without_a_listing_or_with_a_draft_plan_sells_nothing() {
 }
 
 #[tokio::test]
+async fn a_per_seat_purchase_needs_its_seats_and_a_trial_gets_its_end() {
+    // Given the listing with a per-seat plan of the other App
+    let server = market().start().await;
+
+    // When an account buys the per-seat plan without a seat count
+    let unseated = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": "other-app", "account": fixture::BOB, "plan": OTHER_PLAN_ID})),
+        )
+        .await;
+
+    // Then it is refused, as the list reports the seats bought
+    assert_eq!(unseated.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // When an account starts a free trial without an end
+    let trial = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
+                         "plan": PRO_PLAN_ID, "on_free_trial": true})),
+        )
+        .await;
+    assert_eq!(trial.status, StatusCode::CREATED, "{:?}", trial.body);
+
+    // Then the trial ends 14 days later, GitHub's trial length
+    let read = ok(&app(&server)
+        .get(&format!(
+            "marketplace_listing/accounts/{}",
+            fixture::CAROL_ID
+        ))
+        .await);
+    assert_eq!(
+        read["marketplace_purchase"]["free_trial_ends_on"],
+        "2026-01-15T00:00:00Z"
+    );
+}
+
+#[tokio::test]
 async fn the_stubbed_marketplace_reads_serve_githubs_fixed_data() {
     // Given an App without any listing data
     let server = builder().start().await;
@@ -897,6 +975,10 @@ async fn the_admin_api_buys_changes_and_cancels_a_plan_and_the_app_gets_each_eve
     );
     assert_eq!(events[0]["sender"]["login"], fixture::CAROL);
     assert_eq!(events[0]["effective_date"], "2026-01-01T00:00:00Z");
+    assert_eq!(
+        events[0]["marketplace_purchase"]["next_billing_date"],
+        "2026-02-01T00:00:00Z"
+    );
     assert_eq!(events[1]["marketplace_purchase"]["plan"]["id"], PRO_PLAN_ID);
     assert_eq!(
         events[1]["previous_marketplace_purchase"]["plan"]["id"],
@@ -959,7 +1041,7 @@ async fn a_change_at_once_without_a_plan_applies_the_pending_change() {
     assert_eq!(read["marketplace_purchase"]["billing_cycle"], "yearly");
     assert_eq!(
         read["marketplace_purchase"]["next_billing_date"],
-        "2027-03-01T00:00:00Z"
+        "2027-02-01T00:00:00Z"
     );
     let events = purchase_events(&server).await;
     assert_eq!(events.last().unwrap()["action"], "changed");
