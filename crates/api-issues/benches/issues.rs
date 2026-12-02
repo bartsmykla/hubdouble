@@ -1,5 +1,3 @@
-#![expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
-
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -108,6 +106,7 @@ fn issue() -> Issue {
     }
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn bench(c: &mut Criterion) {
     let store = StoreBuilder::new().build();
     store
@@ -186,6 +185,7 @@ fn personal(user: Arc<Account>) -> Actor {
     }
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn seed_pull(store: &Store, git: &Git) -> (Arc<Repo>, Arc<Account>) {
     store
         .update_quiet(|tx| {
@@ -235,6 +235,35 @@ fn seed_pull(store: &Store, git: &Git) -> (Arc<Repo>, Arc<Account>) {
         .unwrap()
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+fn seed_listed_repos(store: &Store, repo: &Repo) {
+    store
+        .update_quiet(|tx| {
+            for r in 0..10 {
+                let repo_id = 20_000 + r;
+                tx.table_mut::<Repos>().insert(Repo {
+                    id: repo_id,
+                    node_id: node_id::entity(node_id::REPOSITORY, repo_id),
+                    name: format!("listed-{r}"),
+                    ..repo.clone()
+                })?;
+                for n in 1..=10 {
+                    let id = repo_id * 100 + n;
+                    tx.table_mut::<Issues>().insert(Issue {
+                        id,
+                        node_id: node_id::entity(node_id::ISSUE, id),
+                        repo_id,
+                        number: n,
+                        ..issue()
+                    })?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn pull_label_edit(c: &mut Criterion) {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
@@ -294,10 +323,7 @@ fn pull_label_edit(c: &mut Criterion) {
             black_box(call(Method::PATCH, "/repos/alice/public/issues/1", body))
         });
     });
-    let new_issue = Bytes::from(r#"{"title":"listed"}"#);
-    for _ in 0..100 {
-        call(Method::POST, "/repos/alice/public/issues", &new_issue);
-    }
+    seed_listed_repos(&store, &repo);
     let everything = Query::parse("filter=all&per_page=100");
     let route = rest.route(&Method::GET, "/issues").unwrap();
     let handler = route.entry.unwrap().handler;
@@ -327,6 +353,7 @@ fn pull_label_edit(c: &mut Criterion) {
     });
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn closed_by_one_body(c: &mut Criterion) {
     const NAMED: i64 = 5_000;
     let mut builder = StoreBuilder::new();
@@ -427,6 +454,7 @@ fn closed_by_one_body(c: &mut Criterion) {
     );
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn repository_deletion_beside_closing_commits(c: &mut Criterion) {
     const COMMITS: usize = 10_000;
     let mut builder = StoreBuilder::new();
@@ -488,6 +516,7 @@ fn repository_deletion_beside_closing_commits(c: &mut Criterion) {
     );
 }
 
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn milestone_issue(c: &mut Criterion) {
     const MILESTONE: i64 = 900;
     const ISSUES: i64 = 100;
