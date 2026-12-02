@@ -65,6 +65,7 @@ pub(crate) fn new_files<'v>(
         if name.is_empty() {
             unnamed.push(file);
         } else {
+            flat(name)?;
             files.insert(name.to_owned(), file);
         }
     }
@@ -188,14 +189,26 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     render(ctx, gist, None)
 }
 
-fn already_exists() -> ApiError {
+fn files_error(code: &str) -> ApiError {
     ApiError::unprocessable("Validation Failed").with_error(FieldError {
         resource: "Gist".to_owned(),
         field: "files".to_owned(),
-        code: "already_exists".to_owned(),
+        code: code.to_owned(),
         message: None,
         value: None,
     })
+}
+
+fn already_exists() -> ApiError {
+    files_error("already_exists")
+}
+
+fn flat(name: &str) -> Result<(), ApiError> {
+    if name.contains('/') {
+        Err(files_error("invalid"))
+    } else {
+        Ok(())
+    }
 }
 
 fn invalid(field: &str, value: &Value) -> ApiError {
@@ -254,8 +267,11 @@ pub(crate) fn edit(old: &Files, changes: &Map<String, Value>) -> Result<Files, A
     for (name, file) in placed {
         if name.is_empty() {
             unnamed.push(file);
-        } else if files.insert(name.to_owned(), file).is_some() {
-            return Err(already_exists());
+        } else {
+            flat(name)?;
+            if files.insert(name.to_owned(), file).is_some() {
+                return Err(already_exists());
+            }
         }
     }
     name_unnamed(&mut files, unnamed);
@@ -318,11 +334,6 @@ pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Ok(Reply::empty())
 }
 
-enum Order {
-    Created,
-    Updated,
-}
-
 enum Paging {
     All,
     Public,
@@ -332,7 +343,6 @@ enum Paging {
 fn listing<'t>(
     ctx: &'t Ctx<'_>,
     mut gists: Vec<&'t Arc<Gist>>,
-    order: &Order,
     paging: &Paging,
 ) -> Result<Reply, ApiError> {
     if !matches!(paging, Paging::All) {
@@ -352,10 +362,7 @@ fn listing<'t>(
     if let Some(since) = since {
         gists.retain(|g| since.admits(g.updated_at));
     }
-    match order {
-        Order::Created => gists.sort_unstable_by_key(|g| std::cmp::Reverse((g.created_at, g.id))),
-        Order::Updated => gists.sort_unstable_by_key(|g| std::cmp::Reverse((g.updated_at, g.id))),
-    }
+    gists.sort_unstable_by_key(|g| std::cmp::Reverse((g.created_at, g.id)));
     let view = View {
         tx: ctx.tx(),
         urls: ctx.urls(),
@@ -374,12 +381,25 @@ fn listing<'t>(
             let end = start.saturating_add(page.per_page).min(shown.len());
             let rendered: Vec<_> = shown[start..end].iter().map(render).collect();
             let more = rendered.len() == page.per_page && end < PUBLIC.results;
-            full_page_links(ctx, Reply::json(&rendered)?, page, more)
+            full_page_links(ctx, Reply::json(&rendered)?, page, more, shown.len())
         }
     }
 }
 
-fn full_page_links(ctx: &Ctx<'_>, reply: Reply, page: Page, more: bool) -> Result<Reply, ApiError> {
+fn full_page_links(
+    ctx: &Ctx<'_>,
+    reply: Reply,
+    page: Page,
+    more: bool,
+    total: usize,
+) -> Result<Reply, ApiError> {
+    let last = total.div_ceil(page.per_page).max(1);
+    if page.page > last {
+        return match ctx.link_header(page.page, last) {
+            Some(link) => reply.header(LINK, &link),
+            None => Ok(reply),
+        };
+    }
     let mut rels = Vec::with_capacity(3);
     if page.page > 1 {
         rels.push((page.page - 1, "prev"));
@@ -404,7 +424,7 @@ fn public(ctx: &Ctx<'_>, paging: &Paging) -> Result<Reply, ApiError> {
         .iter()
         .filter(|g| g.public)
         .collect();
-    listing(ctx, gists, &Order::Updated, paging)
+    listing(ctx, gists, paging)
 }
 
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -418,7 +438,7 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .children(user)
         .filter(|g| secret || g.public)
         .collect();
-    listing(ctx, gists, &Order::Created, &Paging::All)
+    listing(ctx, gists, &Paging::All)
 }
 
 pub(crate) fn list_public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -438,7 +458,7 @@ pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .children(user)
         .filter(|g| secret || g.public)
         .collect();
-    listing(ctx, gists, &Order::Created, &Paging::All)
+    listing(ctx, gists, &Paging::All)
 }
 
 pub(crate) fn list_starred(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -452,7 +472,7 @@ pub(crate) fn list_starred(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter_map(|s| gists_table.get(s.gist_id))
         .filter(|g| secret || g.public)
         .collect();
-    listing(ctx, gists, &Order::Created, &Paging::All)
+    listing(ctx, gists, &Paging::All)
 }
 
 pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -464,8 +484,9 @@ pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         base64: false,
     };
     let page = ctx.page_params()?;
-    let rendered: Vec<_> = tx
-        .table::<Revisions>()
+    let revisions = tx.table::<Revisions>();
+    let total = revisions.children(gist.id).count();
+    let rendered: Vec<_> = revisions
         .children(gist.id)
         .rev()
         .enumerate()
@@ -475,7 +496,7 @@ pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .collect();
     let more = rendered.len() == page.per_page;
     let reply = Reply::json(&rendered)?.modified(gist.updated_at);
-    full_page_links(ctx, reply, page, more)
+    full_page_links(ctx, reply, page, more, total)
 }
 
 pub(crate) fn get_revision(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

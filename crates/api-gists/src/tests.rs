@@ -236,6 +236,25 @@ fn a_file_field_of_another_type_is_refused_and_deletes_nothing() {
 }
 
 #[test]
+fn a_file_name_with_a_slash_is_refused() {
+    // Given a create with a nested path and a gist with a.txt
+    let created = new_files([("dir/a.txt", Some("a"))])
+        .err()
+        .map(|e| e.status);
+    let before = files(&[("a.txt", "a")]);
+
+    // When an update renames a.txt into a directory
+    let change = json!({"a.txt": {"filename": "dir/a.txt"}});
+    let renamed = change
+        .as_object()
+        .and_then(|c| edit(&before, c).err())
+        .map(|e| e.status);
+
+    // Then both answer 422, as gist file names are flat
+    assert_eq!((created, renamed), (Some(422), Some(422)));
+}
+
+#[test]
 fn a_null_filename_keeps_the_file_and_its_name() -> Result<(), ApiError> {
     // Given a gist with a and b
     let before = files(&[("a.txt", "a"), ("b.txt", "b")]);

@@ -227,6 +227,19 @@ async fn the_lists_show_secret_gists_only_to_their_owner() {
     assert_eq!(ids(&everyone), [public.as_str(), SEEDED]);
     assert_eq!(ids(&listed), [public.as_str(), SEEDED]);
 
+    // And an edit of the older gist keeps the public lists newest created first, as live
+    // anonymous gists and gists/public pages are ordered
+    let edited = bob
+        .call_json(
+            Method::PATCH,
+            &format!("gists/{SEEDED}"),
+            &json!({"description": "edited"}),
+        )
+        .await;
+    body(&edited, 200, "edit");
+    let relisted = body(&anonymous.get("gists/public").await, 200, "public");
+    assert_eq!(ids(&relisted), [public.as_str(), SEEDED]);
+
     // And a list item has no content, forks or history
     let item = &own[0];
     assert!(item.get("history").is_none());
@@ -493,6 +506,15 @@ async fn a_gist_answers_its_30_newest_revisions_and_lists_every_one() {
     assert!(link.contains("page=3>; rel=\"next\""), "{link}");
     assert!(link.contains("page=1>; rel=\"prev\""), "{link}");
     assert!(!link.contains("rel=\"last\""), "{link}");
+
+    // And a page past the last links prev and last to the last page, as plan section 4.7 asks
+    let past = alice
+        .get(&format!("gists/{gist}/commits?per_page=16&page=9"))
+        .await;
+    let link = past.header("link").to_owned();
+    assert_eq!(body(&past, 200, "past"), json!([]));
+    assert!(link.contains("page=2>; rel=\"prev\""), "{link}");
+    assert!(link.contains("page=2>; rel=\"last\""), "{link}");
 
     // And a missing gist's commit list links the docs of that operation
     let missing = alice
