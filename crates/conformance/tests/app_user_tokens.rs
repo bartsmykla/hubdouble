@@ -1166,16 +1166,86 @@ async fn a_scoped_token_stars_only_inside_its_scope_and_with_its_own_permission(
         .with_token(&narrow)
         .call(Method::PUT, "user/starred/acme/public")
         .await;
-    let listed = ok(&GoGithub::new(&server)
+    let inside = GoGithub::new(&server)
+        .with_token(&narrow)
+        .call(Method::PUT, "user/starred/acme/private")
+        .await;
+    let names = |listed: &Value| -> Vec<String> {
+        listed.as_array().map_or_default(|all| {
+            all.iter()
+                .filter_map(|r| r["full_name"].as_str().map(str::to_owned))
+                .collect()
+        })
+    };
+    let of_narrow = names(&ok(&GoGithub::new(&server)
+        .with_token(&narrow)
+        .get("user/starred")
+        .await));
+    let of_bare = names(&ok(&GoGithub::new(&server)
         .with_token(&bare)
         .get("user/starred")
+        .await));
+
+    // Then the first stars inside its scope and lists the private star, but stars no public
+    // repository outside its scope, and the second lists no private star, as it holds no
+    // starring permission
+    assert_eq!(inside.status, StatusCode::NO_CONTENT);
+    assert_eq!(outside.status, StatusCode::FORBIDDEN);
+    assert!(
+        of_narrow.iter().any(|n| n == "acme/private"),
+        "{of_narrow:?}"
+    );
+    assert!(!of_bare.iter().any(|n| n == "acme/private"), "{of_bare:?}");
+}
+
+#[tokio::test]
+async fn a_scoped_token_without_permissions_keeps_the_apps_watching_grant() {
+    // Given an App that may write what its users watch, an installation that does not name the
+    // permission, and alice watching the private repository of acme
+    let server = started().await;
+    let granted = server
+        .admin(
+            Method::PATCH,
+            "app/fixture-app",
+            Some(&json!({"permissions": {
+                "contents": "write", "issues": "write", "pull_requests": "write",
+                "checks": "write", "metadata": "read", "watching": "write"
+            }})),
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
+    patch_installation(&server, &json!({"repositories": ["public", "private"]})).await;
+    let watched = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .call_json(
+            Method::PUT,
+            "repos/acme/private/subscription",
+            &json!({"subscribed": true}),
+        )
+        .await;
+    assert_eq!(watched.status, StatusCode::OK, "{:?}", watched.body);
+
+    // When her token is scoped to the private repository without permissions
+    let scoped = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+                "repositories": [fixture::PRIVATE_REPO]}),
+    )
+    .await;
+    let body = ok(&scoped);
+    let token = body["token"].as_str().unwrap_or_default();
+    let listed = ok(&GoGithub::new(&server)
+        .with_token(token)
+        .get("user/subscriptions")
         .await);
 
-    // Then the first stars no public repository outside its scope, and the second lists no
-    // private star, as it holds no starring permission
-    assert_eq!(outside.status, StatusCode::FORBIDDEN);
+    // Then the token holds the App's watching grant and lists the private repository
+    assert_eq!(
+        body["installation"]["permissions"]["watching"], "write",
+        "{body:?}"
+    );
     let names: Vec<&str> = listed
         .as_array()
         .map_or_default(|all| all.iter().filter_map(|r| r["full_name"].as_str()).collect());
-    assert!(!names.contains(&"acme/private"), "{names:?}");
+    assert!(names.contains(&"acme/private"), "{names:?}");
 }

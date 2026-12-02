@@ -315,6 +315,7 @@ const ACCOUNT_PERMISSIONS: &[&str] = &[
     "installation_repositories",
     "profile",
     "starring",
+    "watching",
 ];
 
 const SCOPE_FIELDS: &[&str] = &[
