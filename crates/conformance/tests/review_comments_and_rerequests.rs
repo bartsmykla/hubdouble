@@ -49,6 +49,17 @@ fn add_second_pull(server: &TestServer) {
 }
 
 fn push_other_file(server: &TestServer) -> String {
+    push(
+        server,
+        &[FileChange::Write {
+            path: "src/other.txt".to_owned(),
+            data: b"other\n".as_slice().into(),
+            mode: EntryMode::File,
+        }],
+    )
+}
+
+fn push(server: &TestServer, changes: &[FileChange]) -> String {
     let services = server.server.services();
     services
         .store
@@ -63,12 +74,8 @@ fn push_other_file(server: &TestServer) -> String {
                 fixture::ALICE_ID,
                 "feature",
                 Some(head),
-                &[FileChange::Write {
-                    path: "src/other.txt".to_owned(),
-                    data: b"other\n".as_slice().into(),
-                    mode: EntryMode::File,
-                }],
-                "Add another file",
+                changes,
+                "Change the files",
                 &signature,
                 &signature,
                 false,
@@ -93,7 +100,7 @@ fn push_other_file(server: &TestServer) -> String {
             )?;
             Ok(new.to_string())
         })
-        .unwrap_or_else(|error| panic!("push another file: {error}"))
+        .unwrap_or_else(|error| panic!("push to feature: {error}"))
 }
 
 fn fast_forward_main(server: &TestServer, to: &str) {
@@ -510,6 +517,79 @@ async fn a_push_that_leaves_the_commented_file_moves_its_comments_to_the_head() 
     assert_eq!(whole_file[0]["commit_id"], json!(head), "{whole_file}");
     assert_eq!(whole_file[0]["original_commit_id"], json!(created));
     assert_eq!(whole_file[0]["position"], 1);
+}
+
+async fn file_comment(alice: &GoGithub, sha: &str) -> i64 {
+    let file = json!({"body": "File", "commit_id": sha, "path": "src/feature.txt", "subject_type": "file"});
+    let created = api_call(
+        alice,
+        Method::POST,
+        &format!("{PULL}/comments"),
+        Some(&file),
+        ("pulls/create-review-comment", 201),
+    )
+    .await;
+    field_id(&created, "pull_request_review_id")
+}
+
+#[tokio::test]
+async fn a_file_comment_stays_on_the_head_before_a_push_that_removes_its_file() {
+    // Given a comment on the whole of src/feature.txt
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let created = head_sha(&server);
+    let review = file_comment(&alice, &created).await;
+
+    // When a push removes the file, a later push adds another file, and the comment's review is listed
+    push(
+        &server,
+        &[FileChange::Delete {
+            path: "src/feature.txt".to_owned(),
+        }],
+    );
+    push_other_file(&server);
+    let answer = alice
+        .get(&format!("{PULL}/reviews/{review}/comments"))
+        .await;
+
+    // Then the comment keeps its path and the head before the removal, as no later commit holds the file
+    let listed = check(&answer, 200, "pulls/list-comments-for-review");
+    assert_eq!(listed[0]["path"], "src/feature.txt", "{listed}");
+    assert_eq!(listed[0]["commit_id"], json!(created), "{listed}");
+    assert_eq!(listed[0]["position"], 1, "{listed}");
+}
+
+#[tokio::test]
+async fn a_file_comment_follows_a_push_that_renames_its_file() {
+    // Given a comment on the whole of src/feature.txt
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let created = head_sha(&server);
+    let review = file_comment(&alice, &created).await;
+
+    // When a push renames the file with its content unchanged, and the comment's review is listed
+    let renamed = push(
+        &server,
+        &[
+            FileChange::Delete {
+                path: "src/feature.txt".to_owned(),
+            },
+            FileChange::Write {
+                path: "src/renamed.txt".to_owned(),
+                data: b"first\nmiddle\nlast\n".as_slice().into(),
+                mode: EntryMode::File,
+            },
+        ],
+    );
+    let answer = alice
+        .get(&format!("{PULL}/reviews/{review}/comments"))
+        .await;
+
+    // Then the comment is on the new path at the new head
+    let listed = check(&answer, 200, "pulls/list-comments-for-review");
+    assert_eq!(listed[0]["path"], "src/renamed.txt", "{listed}");
+    assert_eq!(listed[0]["commit_id"], json!(renamed), "{listed}");
+    assert_eq!(listed[0]["original_commit_id"], json!(created), "{listed}");
 }
 
 #[tokio::test]

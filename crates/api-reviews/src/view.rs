@@ -122,7 +122,6 @@ pub struct ReviewCommentOfReview {
     pub diff_hunk: String,
     pub path: String,
     pub position: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub original_position: Option<i64>,
     pub commit_id: String,
     pub original_commit_id: String,
@@ -144,8 +143,8 @@ pub struct ReviewCommentOfReview {
 }
 
 impl ReviewCommentOfReview {
-    /// `outdated_at` is the commit the comment had when a push outdated it; an outdated line
-    /// comment without one gives its original commit.
+    /// `outdated_at` is the head before the push that outdated the comment's thread, a line or a
+    /// file thread; an outdated line comment without one gives its original commit.
     pub fn new(c: hubdouble_render::ReviewComment, outdated_at: Option<&str>) -> Self {
         let outdated = c.subject_type == SubjectType::Line.as_str() && c.line.is_none();
         Self {
@@ -157,10 +156,10 @@ impl ReviewCommentOfReview {
             path: c.path,
             position: if outdated { Some(1) } else { c.position },
             original_position: c.original_position,
-            commit_id: if outdated {
-                outdated_at.map_or_else(|| c.original_commit_id.clone(), str::to_owned)
-            } else {
-                c.commit_id
+            commit_id: match outdated_at {
+                Some(commit) => commit.to_owned(),
+                None if outdated => c.original_commit_id.clone(),
+                None => c.commit_id,
             },
             original_commit_id: c.original_commit_id,
             in_reply_to_id: c.in_reply_to_id,

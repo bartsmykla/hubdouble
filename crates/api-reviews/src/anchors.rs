@@ -460,7 +460,7 @@ fn move_threads(
         let file = changed.touching(&thread.path);
         if thread.subject_type == SubjectType::File {
             let comments = comments.get(&thread.id).map_or(&[][..], Vec::as_slice);
-            if old != new && rehead(comments) {
+            if old != new && (file.is_some() || rehead(comments)) {
                 move_file_thread(tx, thread, file, comments, (&old_sha, &new_sha))?;
             }
             continue;
@@ -690,10 +690,16 @@ fn move_file_thread(
     comments: &[Arc<ReviewComment>],
     (old, new): (&str, &str),
 ) -> Result<(), ApiError> {
-    if file.is_some_and(|(file, _)| file.status == FileStatus::Removed) {
-        return Ok(());
+    let mut updated = thread.clone();
+    let Some((file, _)) = file else {
+        return save(tx, (thread, &updated), (comments, None), (Some(new), old));
+    };
+    if file.status == FileStatus::Removed {
+        updated.is_outdated = true;
+        return save(tx, (thread, &updated), (comments, None), (None, old));
     }
-    save(tx, (thread, thread), (comments, None), (Some(new), old))
+    updated.path.clone_from(&file.path);
+    save(tx, (thread, &updated), (comments, None), (Some(new), old))
 }
 
 fn save(
