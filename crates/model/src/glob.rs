@@ -248,26 +248,56 @@ fn leading_dot_at<U: Unit>(text: &[U], at: usize, segment_start: bool) -> bool {
             .map_or(segment_start, |i| is(text[i], b'/'))
 }
 
+const BOUNDARY: u32 = 1 << 31;
+
+struct Tokens<'p, U> {
+    pattern: &'p [U],
+    sets: bool,
+    starts: Vec<u32>,
+}
+
+impl<'p, U: Unit> Tokens<'p, U> {
+    fn of(pattern: &'p [U], sets: bool, segment_start: bool) -> Option<Self> {
+        let mut starts = Vec::new();
+        let (mut at, mut boundary) = (0, segment_start);
+        while let Some((token, len)) =
+            next_token(pattern.get(at..).unwrap_or_default(), sets, boundary)
+        {
+            let start = u32::try_from(at).ok().filter(|&at| at < BOUNDARY)?;
+            starts.push(if boundary { start | BOUNDARY } else { start });
+            boundary =
+                matches!(token, Token::Segments) || matches!(token, Token::Unit(v) if is(v, b'/'));
+            at += len;
+        }
+        Some(Self {
+            pattern,
+            sets,
+            starts,
+        })
+    }
+
+    fn at(&self, start: u32) -> Token<'p, U> {
+        let rest = self.pattern.get((start & !BOUNDARY) as usize..);
+        next_token(rest.unwrap_or_default(), self.sets, start & BOUNDARY != 0)
+            .map_or(Token::Never, |(token, _)| token)
+    }
+}
+
 fn tokens_match<U: Unit, const HIDDEN: bool>(
     pattern: &[U],
     text: &[U],
     sets: bool,
     segment_start: bool,
 ) -> bool {
-    let mut tokens = Vec::new();
-    let mut rest = pattern;
-    let mut boundary = segment_start;
-    while let Some((token, len)) = next_token(rest, sets, boundary) {
-        boundary =
-            matches!(token, Token::Segments) || matches!(token, Token::Unit(v) if is(v, b'/'));
-        tokens.push(token);
-        rest = rest.get(len..).unwrap_or_default();
-    }
-    let mut tokens = &tokens[..];
+    let Some(tokens) = Tokens::of(pattern, sets, segment_start) else {
+        return false;
+    };
+    let mut starts = &tokens.starts[..];
     let mut text = text;
-    while let Some((&last, before)) = tokens.split_last() {
+    while let Some((&start, before)) = starts.split_last() {
+        let last = tokens.at(start);
         if matches!(last, Token::InSegment | Token::Anything | Token::Segments) {
-            return table::<_, HIDDEN>(tokens, text, segment_start);
+            return table::<_, HIDDEN>((&tokens, starts), text, segment_start);
         }
         let Some((&u, rest)) = text.split_last() else {
             return false;
@@ -276,15 +306,15 @@ fn tokens_match<U: Unit, const HIDDEN: bool>(
             return false;
         }
         if HIDDEN && leading_dot_at(text, rest.len(), segment_start) {
-            return table::<_, true>(tokens, text, segment_start);
+            return table::<_, true>((&tokens, starts), text, segment_start);
         }
-        (tokens, text) = (before, rest);
+        (starts, text) = (before, rest);
     }
     text.is_empty()
 }
 
 fn table<U: Unit, const HIDDEN: bool>(
-    tokens: &[Token<'_, U>],
+    (tokens, starts): (&Tokens<'_, U>, &[u32]),
     text: &[U],
     segment_start: bool,
 ) -> bool {
@@ -292,7 +322,7 @@ fn table<U: Unit, const HIDDEN: bool>(
     let mut later = vec![false; n + 1];
     let mut row = vec![false; n + 1];
     later[n] = true;
-    for &token in tokens.iter().rev() {
+    for token in starts.iter().rev().map(|&start| tokens.at(start)) {
         let mut slash_ahead = false;
         for j in (0..=n).rev() {
             let u = text.get(j).copied();
