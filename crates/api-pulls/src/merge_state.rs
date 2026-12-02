@@ -4811,9 +4811,12 @@ mod tests {
             &mut Default::default(),
         );
 
-        // Then it ends with the joined group of the entries and no later step
+        // Then it ends with the joined group of all 4096 entries for files and directories,
+        // which the rule both takes, and no later step
         let stepped = stepped.expect("the step fits in its room");
-        assert!(stepped.file.is_some() || stepped.dir.is_some());
+        let joined = stepped.file.and_then(|id| groups.get(id));
+        assert!(matches!(joined, Some(Group::Union(parts)) if parts.iter().copied().eq(0..4096)));
+        assert_eq!(stepped.dir, stepped.file);
         assert!(stepped.frame.is_none() && stepped.scope.is_none());
     }
 
