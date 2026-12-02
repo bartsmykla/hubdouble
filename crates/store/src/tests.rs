@@ -1328,6 +1328,37 @@ fn deleting_an_account_deletes_its_installations_before_it() {
 }
 
 #[test]
+fn deleting_the_owner_of_an_app_deletes_its_installations_on_other_accounts() {
+    // Given account 2, which owns the App installed on account 1 and on itself
+    let s = deleting(note_deletion);
+    installed(&s);
+
+    // When account 2 is deleted
+    s.update(|tx| {
+        let owner = tx.table::<Accounts>().get(2).cloned().unwrap();
+        tx.delete(&Deleted::Account(owner))
+    })
+    .unwrap();
+
+    // Then both installations of its App went with it, each as its own deletion before it, and
+    // only the token of the user is left
+    s.view(|tx| {
+        assert_eq!(
+            tx.table::<Notes>().0,
+            [
+                "repo 12 true",
+                "installation 31 true",
+                "installation 30 true",
+                "account 2 true"
+            ]
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(installations_and_tokens(&s), (vec![], vec![42]));
+}
+
+#[test]
 fn deleting_a_bot_account_deletes_the_installations_on_it() {
     // Given a bot account with an installation on it and a token of that installation
     let s = deleting(note_deletion);
