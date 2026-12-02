@@ -9,7 +9,7 @@ use hubdouble_store::{Accounts, IssueComments, Issues, Tx};
 use serde::Deserialize;
 
 use crate::issues::{Change, issue_by_number, view_reply};
-use crate::shared::{page_or_empty, who};
+use crate::shared::{invalid, page_or_empty, who};
 
 const UNASSIGNABLE: &str = "User cannot be assigned to this issue.";
 
@@ -82,11 +82,19 @@ struct Logins {
     assignees: Vec<Named>,
 }
 
-fn logins(ctx: &Ctx<'_>) -> Result<Vec<String>, ApiError> {
+fn logins(ctx: &Ctx<'_>, add: bool) -> Result<Vec<String>, ApiError> {
     if ctx.raw_body().is_empty() {
         return Ok(Vec::new());
     }
     let input: Logins = ctx.body()?;
+    if !add
+        && input
+            .assignees
+            .iter()
+            .any(|named| matches!(named, Named::Choice { .. }))
+    {
+        return Err(invalid("Issue", "assignees", "invalid"));
+    }
     Ok(input
         .assignees
         .into_iter()
@@ -102,7 +110,7 @@ fn logins(ctx: &Ctx<'_>) -> Result<Vec<String>, ApiError> {
 }
 
 fn change(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
-    let logins = logins(ctx)?;
+    let logins = logins(ctx, add)?;
     let repo = ctx.repo()?.clone();
     let number = ctx.param_i64("issue_number")?;
     let who = who(ctx, &repo)?;

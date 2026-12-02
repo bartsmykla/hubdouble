@@ -876,6 +876,13 @@ async fn assignees_are_listed_checked_added_and_removed() {
             &json!({"assignees": [ALICE, CAROL, "nobody"]}),
         )
         .await;
+    let as_objects = alice
+        .call_json(
+            Method::DELETE,
+            &assignees,
+            &json!({"assignees": [{"login": BOB}]}),
+        )
+        .await;
     let events = read(&alice, &format!("{TEAM}/issues/1/events")).await;
 
     // Then the assignable accounts are assigned, a suggestion and an unknown login are left
@@ -888,6 +895,11 @@ async fn assignees_are_listed_checked_added_and_removed() {
     assert_eq!(by_reader.status, StatusCode::CREATED);
     assert_eq!(by_reader.json()["assignees"], added.json()["assignees"]);
     assert_eq!(removed.status, StatusCode::OK);
+    assert_eq!(as_objects.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        error(&as_objects),
+        (json!("Issue"), json!("assignees"), json!("invalid"))
+    );
     assert_eq!(column(&removed.json()["assignees"], "login"), [json!(BOB)]);
     assert_eq!(
         column(&events, "event"),

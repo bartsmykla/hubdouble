@@ -299,7 +299,7 @@ pub(crate) fn list_for_org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let typed = match ctx.query().get("type") {
         None | Some("none") => false,
         Some(t) if t == "*" || DEFAULT_TYPES.iter().any(|d| d.eq_ignore_ascii_case(t)) => true,
-        Some(other) => return Err(invalid_value("Issue", "type", other).with_docs(FILTER_DOCS)),
+        Some(other) => return Err(invalid_value("Issue", "type", other).with_docs(ORG_DOCS)),
     };
     let repos: Vec<Arc<Repo>> = tx
         .table::<Repos>()
