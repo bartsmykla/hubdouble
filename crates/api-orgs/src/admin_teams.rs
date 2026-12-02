@@ -301,7 +301,10 @@ fn lookup(tx: &Tx, params: &Params) -> Result<(Arc<Account>, Arc<Team>), ApiErro
 
 fn get(tx: &Tx, params: &Params) -> Result<Value, ApiError> {
     let (_, team) = lookup(tx, params)?;
-    serde_json::to_value(team).map_err(|e| ApiError::internal(e.to_string()))
+    let mut stored = serde_json::to_value(&team).map_err(|e| ApiError::internal(e.to_string()))?;
+    let permission = tx.table::<team_state::TeamPermissions>().of(team.id);
+    stored["permission"] = json!(team_state::legacy_permission(permission));
+    Ok(stored)
 }
 
 #[derive(Deserialize)]

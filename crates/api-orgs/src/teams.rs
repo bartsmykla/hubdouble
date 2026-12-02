@@ -4,8 +4,8 @@ use std::sync::Arc;
 use http::{HeaderName, StatusCode};
 use hubdouble_auth::{self as auth, Actor, Target};
 use hubdouble_model::{
-    Access, Account, ApiError, FieldError, OrgRole, Repo, RepoRole, Team, TeamPrivacy, TeamRole,
-    TokenKind,
+    Access, Account, ApiError, FieldError, Installation, OrgRole, Repo, RepoRole, Team,
+    TeamPrivacy, TeamRole, Token, TokenKind,
 };
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Installations, Repos, Teams, Tx};
@@ -557,15 +557,25 @@ fn administers(ctx: &Ctx<'_>, org: &Account, repo: &Repo) -> Result<(), ApiError
     match ctx.actor() {
         Actor::User { user, token } => {
             if let Some(app) = token.app_id.filter(|_| token.kind == TokenKind::User) {
+                let scoped = token.installation_id.is_some();
                 let granted = tx
                     .table::<Installations>()
                     .of(app, repo.owner_id)
-                    .filter(|i| i.suspended_at.is_none())
+                    .filter(|i| i.suspended_at.is_none() && reaches(token, i))
                     .is_some_and(|i| {
+                        let level = i.permissions.get("administration").copied();
+                        let level = if scoped {
+                            level.min(token.permissions.get("administration").copied())
+                        } else {
+                            level
+                        };
                         auth::installation_selects(i, repo)
-                            && i.permissions
-                                .get("administration")
-                                .is_some_and(|level| *level >= Access::Write)
+                            && (!scoped
+                                || token
+                                    .repo_ids
+                                    .as_ref()
+                                    .is_none_or(|ids| ids.contains(&repo.id)))
+                            && level.is_some_and(|level| level >= Access::Write)
                     });
                 if !granted {
                     return Err(integration());
@@ -604,6 +614,10 @@ fn administers(ctx: &Ctx<'_>, org: &Account, repo: &Repo) -> Result<(), ApiError
         }
         Actor::Anonymous | Actor::App { .. } => Err(no_admin()),
     }
+}
+
+fn reaches(token: &Token, installation: &Installation) -> bool {
+    token.installation_id.is_none_or(|id| id == installation.id)
 }
 
 fn no_admin() -> ApiError {
@@ -708,7 +722,7 @@ fn list_own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             app.is_none_or(|app| {
                 tx.table::<Installations>()
                     .of(app, org.id)
-                    .is_some_and(|i| i.suspended_at.is_none())
+                    .is_some_and(|i| i.suspended_at.is_none() && reaches(token, i))
             })
         })
         .partition(|(_, org)| members::sso_passed(ctx, org));

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use hubdouble_api_orgs::{TeamInvitations, TeamPermissions};
-use hubdouble_model::{Timestamp, Token, TokenKind};
+use hubdouble_model::{Access, Timestamp, Token, TokenKind};
 use hubdouble_store::Tokens;
 use hubdouble_testkit::{Answer, Builder, GoGithub, TestServer, fixture, validate};
 use serde_json::{Value, json};
@@ -1461,6 +1461,22 @@ async fn a_team_create_refuses_an_archived_repository_and_one_behind_sso() {
 }
 
 fn user_token(server: &TestServer, token: &str, user_id: i64, app_id: i64) {
+    scoped_token(server, token, user_id, app_id, None);
+}
+
+struct Scope {
+    installation_id: i64,
+    repo_ids: Option<Vec<i64>>,
+    permissions: &'static [(&'static str, Access)],
+}
+
+fn scoped_token(
+    server: &TestServer,
+    token: &str,
+    user_id: i64,
+    app_id: i64,
+    scope: Option<&Scope>,
+) {
     server
         .server
         .services()
@@ -1473,9 +1489,14 @@ fn user_token(server: &TestServer, token: &str, user_id: i64, app_id: i64) {
                 kind: TokenKind::User,
                 user_id: Some(user_id),
                 app_id: Some(app_id),
-                installation_id: None,
-                repo_ids: None,
-                permissions: BTreeMap::new(),
+                installation_id: scope.map(|s| s.installation_id),
+                repo_ids: scope.and_then(|s| s.repo_ids.clone()),
+                permissions: scope.map_or_else(BTreeMap::new, |s| {
+                    s.permissions
+                        .iter()
+                        .map(|(name, access)| ((*name).to_owned(), *access))
+                        .collect()
+                }),
                 scopes: Vec::new(),
                 expires_at: None,
                 revoked: false,
@@ -1485,6 +1506,115 @@ fn user_token(server: &TestServer, token: &str, user_id: i64, app_id: i64) {
             Ok(())
         })
         .unwrap_or_else(|error| panic!("{error}"));
+}
+
+#[tokio::test]
+async fn a_scoped_app_user_token_reaches_only_its_repositories_permissions_and_organization() {
+    // Given an App installed on acme, with every repository, and on beta, where bob is in a
+    // secret team; alice's tokens scoped to acme's installation, one to acme/private with
+    // members and administration write and one with members write alone; and bob's token
+    // scoped to acme
+    let server = setup()
+        .entry(json!({
+            "kind": "org", "login": "beta", "members": [{"login": "bob", "role": "admin"}],
+        }))
+        .entry(json!({
+            "kind": "team", "org": "beta", "name": "Hidden", "privacy": "secret",
+            "members": [{"login": "bob"}],
+        }))
+        .entry(json!({
+            "kind": "app", "id": 4401, "slug": "scoped", "owner": "acme",
+            "public_key": fixture::APP_PUBLIC_KEY, "events": [],
+            "permissions": {"members": "write", "administration": "write", "metadata": "read"},
+        }))
+        .entry(json!({
+            "kind": "installation", "id": 5401, "app": "scoped", "account": "acme",
+            "repository_selection": "all",
+            "permissions": {"members": "write", "administration": "write", "metadata": "read"},
+        }))
+        .entry(json!({
+            "kind": "installation", "id": 5402, "app": "scoped", "account": "beta",
+            "repository_selection": "all",
+            "permissions": {"members": "write", "administration": "write", "metadata": "read"},
+        }))
+        .start()
+        .await;
+    let full = &[
+        ("members", Access::Write),
+        ("administration", Access::Write),
+    ];
+    scoped_token(
+        &server,
+        "ghu_a11ce_scoped_to_acme_private",
+        fixture::ALICE_ID,
+        4401,
+        Some(&Scope {
+            installation_id: 5401,
+            repo_ids: Some(vec![fixture::PRIVATE_REPO_ID]),
+            permissions: full,
+        }),
+    );
+    scoped_token(
+        &server,
+        "ghu_a11ce_scoped_to_members",
+        fixture::ALICE_ID,
+        4401,
+        Some(&Scope {
+            installation_id: 5401,
+            repo_ids: None,
+            permissions: &[("members", Access::Write)],
+        }),
+    );
+    scoped_token(
+        &server,
+        "ghu_b0b_scoped_to_acme",
+        fixture::BOB_ID,
+        4401,
+        Some(&Scope {
+            installation_id: 5401,
+            repo_ids: None,
+            permissions: full,
+        }),
+    );
+
+    // When alice creates teams with a repository outside her token's list, and without the
+    // token's administration permission, and bob lists his teams
+    let outside = client(&server, "ghu_a11ce_scoped_to_acme_private")
+        .post(
+            "orgs/acme/teams",
+            &json!({"name": "Outside", "repo_names": ["acme/public"]}),
+        )
+        .await;
+    let unpermitted = client(&server, "ghu_a11ce_scoped_to_members")
+        .post(
+            "orgs/acme/teams",
+            &json!({"name": "Unpermitted", "repo_names": ["acme/private"]}),
+        )
+        .await;
+    let teams = expect(
+        client(&server, "ghu_b0b_scoped_to_acme")
+            .get("user/teams")
+            .await,
+        200,
+    );
+
+    // Then both creates are refused, as a scoped token reaches only its repositories and
+    // permissions, and bob's list leaves out beta, which the token is not scoped to
+    for answer in [outside, unpermitted] {
+        let answer = expect(answer, 403);
+        assert_eq!(
+            answer.header("x-accepted-github-permissions"),
+            "administration=write,members=read"
+        );
+    }
+    let orgs: Vec<Value> = teams
+        .json()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| t["organization"]["login"].clone())
+        .collect();
+    assert_eq!(orgs, vec![json!("acme"); 3]);
 }
 
 #[tokio::test]
@@ -1576,6 +1706,8 @@ async fn deleting_a_user_or_a_team_leaves_no_pending_membership_or_default_permi
             .await,
         201,
     );
+    let stored = server.admin(Method::GET, "team/acme/child", None).await;
+    assert_eq!(stored.json()["permission"], "push");
 
     let rows = || {
         server
