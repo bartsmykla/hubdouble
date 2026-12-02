@@ -1429,9 +1429,14 @@ fn renamed_path(tx: &Tx, r: &RestRequest<'_>, repo: &Repo) -> Option<String> {
     let owner = tx.table::<Accounts>().get(repo.owner_id)?;
     let (old_owner, old_name) = (r.params.get("owner")?, r.params.get("repo")?);
     let mut segments: Vec<&str> = r.api_path.split('/').collect();
-    let at = segments.windows(2).rposition(|pair| {
-        pair[0].eq_ignore_ascii_case(old_owner) && pair[1].eq_ignore_ascii_case(old_name)
-    })?;
+    let names = |segment: &str, name: &str| {
+        percent_encoding::percent_decode_str(segment)
+            .decode_utf8()
+            .is_ok_and(|decoded| decoded.eq_ignore_ascii_case(name))
+    };
+    let at = segments
+        .windows(2)
+        .rposition(|pair| names(pair[0], old_owner) && names(pair[1], old_name))?;
     segments[at] = &owner.login;
     segments[at + 1] = &repo.name;
     Some(segments.join("/"))
