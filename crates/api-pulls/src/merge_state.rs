@@ -2090,17 +2090,6 @@ impl Matcher {
         (wide, fans)
     }
 
-    fn key_count(&self, len: usize) -> usize {
-        let ends = self.ends.iter().take_while(|&&end| end <= len).count();
-        let holds: usize = self
-            .holds
-            .iter()
-            .take_while(|&&hold| hold <= len)
-            .map(|&hold| len - hold + 1)
-            .sum();
-        (2 * (1 + ends + holds)).min(2 * self.known.len() + 4)
-    }
-
     fn segment<'p, 'k>(
         &self,
         at: &mut Stepper,
@@ -2108,38 +2097,41 @@ impl Matcher {
         keys: &'k mut Vec<u64>,
     ) -> Option<Segment<'p, 'k>> {
         let chars = narrow(text.chars().count());
-        keys.clear();
-        at.hold(keys, self.key_count(text.len()))?;
-        self.keys(text, chars, keys);
+        let before = list_bytes(keys);
+        let made = self.keys(text, chars, keys, &mut at.room()?);
+        at.outside += list_bytes(keys) - before;
+        made?;
         Some(Segment { text, chars, keys })
     }
 
-    fn keys(&self, segment: &str, chars: u32, out: &mut Vec<u64>) {
+    fn keys(&self, segment: &str, chars: u32, out: &mut Vec<u64>, room: &mut usize) -> Option<()> {
         out.clear();
         let bytes = segment.as_bytes();
         let most = 2 * self.known.len() + 2;
         let mut add = |kind: u8, part: &[u8]| {
             for key in [key_of(kind, part, 0), key_of(kind, part, chars)] {
                 if self.known.contains(&key) {
-                    out.push(key);
+                    push_within(out, key, room)?;
                 }
             }
             if out.len() > most {
                 out.sort_unstable();
                 out.dedup();
             }
+            Some(())
         };
-        add(LAST, bytes);
+        add(LAST, bytes)?;
         for &len in self.ends.iter().take_while(|&&len| len <= bytes.len()) {
-            add(ENDS, bytes.get(bytes.len() - len..).unwrap_or_default());
+            add(ENDS, bytes.get(bytes.len() - len..).unwrap_or_default())?;
         }
         for &len in self.holds.iter().take_while(|&&len| len <= bytes.len()) {
             for part in bytes.windows(len) {
-                add(HOLDS, part);
+                add(HOLDS, part)?;
             }
         }
         out.sort_unstable();
         out.dedup();
+        Some(())
     }
 
     fn index<'s>(&'s self, built: &'s Built, source: u32) -> Option<&'s Index> {
@@ -4731,9 +4723,10 @@ mod tests {
         let rules = Rules::of(text, LIMITS);
         let matcher = &whole(&rules).matcher;
         let mut keys = Vec::new();
-        matcher.keys(&name, narrow(name.len()), &mut keys);
+        let made = matcher.keys(&name, narrow(name.len()), &mut keys, &mut (1 << 30));
 
         // Then it holds only keys that the rules name, each once, in room for a few of them
+        assert!(made.is_some());
         assert!(keys.iter().all(|key| matcher.known.contains(key)));
         assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
         let room = 4 * matcher.known.len() + 8;
