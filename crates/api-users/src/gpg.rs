@@ -259,9 +259,14 @@ fn read(armored: &str) -> Option<Read> {
         let revoked = at(&[SignatureType::CertRevocation]);
         revoked.is_some() && revoked >= at(CERTIFICATIONS)
     };
+    let certified =
+        |signatures: &[Signature]| newest(signatures.iter().filter(own), CERTIFICATIONS).is_some();
     let mut emails: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for user in users.iter().filter(|u| !revoked_user(&u.signatures)) {
+    for user in users
+        .iter()
+        .filter(|u| certified(&u.signatures) && !revoked_user(&u.signatures))
+    {
         let Some(email) = user.id.as_str().and_then(address) else {
             continue;
         };
@@ -422,6 +427,13 @@ const WEB_FLOW: &str = "web-flow";
 const WEB_FLOW_KEY_ID: i64 = 3_040_729;
 const WEB_FLOW_KEY_ADDED: Timestamp = Timestamp(1_705_428_837);
 
+fn key_id(tx: &mut TxMut<'_>) -> i64 {
+    match tx.next_id() {
+        WEB_FLOW_KEY_ID => tx.next_id(),
+        id => id,
+    }
+}
+
 fn web_flow(ctx: &Ctx<'_>) -> Result<Reply, ApiError> {
     let raw_key = ctx
         .git()
@@ -550,14 +562,14 @@ pub(crate) fn add(
         return Ok(Arc::new(row));
     }
     let primary = Material {
-        id: tx.next_id(),
+        id: key_id(tx),
         ..read.primary
     };
     let subkeys = read
         .subkeys
         .into_iter()
         .map(|m| Material {
-            id: tx.next_id(),
+            id: key_id(tx),
             ..m
         })
         .collect();
@@ -788,6 +800,49 @@ mod tests {
             // Then it is no key
             assert_eq!(read(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_new_key_never_gets_the_id_of_the_web_flow_key() {
+        // Given a store whose next ID is the one that the web-flow key shows
+        let store = hubdouble_store::StoreBuilder::new().build();
+
+        // When a key ID is taken there
+        let id = store
+            .update(|tx| {
+                tx.table_mut::<hubdouble_store::Counters>()
+                    .bump(hubdouble_store::Sequence::Id, WEB_FLOW_KEY_ID - 1);
+                Ok(key_id(tx))
+            })
+            .expect("an ID");
+
+        // Then it is the one after
+        assert_eq!(id, WEB_FLOW_KEY_ID + 1);
+    }
+
+    #[test]
+    fn a_key_with_a_user_id_without_a_signature_is_refused() {
+        // Given bob's key with one more user ID, without a signature, before its subkey
+        let mut bytes = Vec::new();
+        Dearmor::new(EXPIRING.as_bytes())
+            .read_to_end(&mut bytes)
+            .expect("armor");
+        let subkey = bytes
+            .windows(2)
+            .rposition(|w| w[0] == 0xB8)
+            .expect("a subkey packet");
+        let user_id = b"X <x@example.com>";
+        let mut packet = vec![0xCD, u8::try_from(user_id.len()).expect("length")];
+        packet.extend_from_slice(user_id);
+        bytes.splice(subkey..subkey, packet);
+        let armored = format!("{ARMOR_START}\n\n{}\n{ARMOR_END}\n", STANDARD.encode(bytes));
+
+        // When it is read
+        let key = read(&armored);
+
+        // Then it is refused, as the reader leaves the user ID out of the key, so the address
+        // cannot reach `emails`
+        assert_eq!(key, None);
     }
 
     #[test]
