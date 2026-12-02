@@ -146,6 +146,37 @@ async fn a_tag_object_has_the_bytes_git_writes_and_reads_back() {
 }
 
 #[tokio::test]
+async fn an_empty_or_blank_message_keeps_the_line_git_writes_after_the_tagger() {
+    // Given a blob that git hashes as hello.txt
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    hello_tree(&client).await;
+    let tag = |message: &str| {
+        json!({
+            "tag": "empty",
+            "message": message,
+            "object": HELLO_BLOB,
+            "type": "blob",
+            "tagger": {"name": "Monalisa Octocat", "email": "octocat@github.com", "date": "2011-06-17T14:53:35-07:00"}
+        })
+    };
+
+    // When tag objects have an empty message and a message of one newline
+    let empty = client.post(TAGS, &tag("")).await;
+    let newline = client.post(TAGS, &tag("\n")).await;
+
+    // Then each SHA is the one git gives: `git tag -a -m ''` and `git hash-object -t tag`
+    assert_eq!(
+        created(&empty)["sha"],
+        "e2415fe7ca09abf7891ad5f557433cfa9e097c07"
+    );
+    assert_eq!(
+        created(&newline)["sha"],
+        "b7b6e4be73ae57785d9f0b3d8714dd6439b40fea"
+    );
+}
+
+#[tokio::test]
 async fn a_tag_without_a_tagger_names_the_caller_at_the_current_time() {
     // Given the commit at the tip of main
     let s = server().await;

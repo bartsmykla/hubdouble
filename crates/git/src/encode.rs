@@ -89,6 +89,21 @@ fn write(object: &gix_object::Object) -> Result<Vec<u8>, GitError> {
     Ok(out)
 }
 
+fn tag_bytes(t: &Tag) -> Result<Vec<u8>, GitError> {
+    let mut out = write(&gix_object::Object::Tag(gix_object::Tag {
+        message: BString::default(),
+        signature: None,
+        ..tag(t)
+    }))?;
+    out.push(b'\n');
+    out.extend_from_slice(t.message.as_bytes());
+    if let Some(signature) = &t.gpg_signature {
+        out.push(b'\n');
+        out.extend_from_slice(signature.as_bytes());
+    }
+    Ok(out)
+}
+
 pub(crate) fn commit_bytes(c: &Commit) -> Result<Vec<u8>, GitError> {
     write(&gix_object::Object::Commit(commit(c)))
 }
@@ -98,7 +113,7 @@ pub(crate) fn hash(data: &ObjectData) -> Result<ObjectId, GitError> {
         ObjectData::Blob(b) => return hash_bytes(Kind::Blob, b),
         ObjectData::Tree(t) => (Kind::Tree, write(&gix_object::Object::Tree(tree(t)))?),
         ObjectData::Commit(c) => (Kind::Commit, commit_bytes(c)?),
-        ObjectData::Tag(t) => (Kind::Tag, write(&gix_object::Object::Tag(tag(t)))?),
+        ObjectData::Tag(t) => (Kind::Tag, tag_bytes(t)?),
     };
     hash_bytes(k, &bytes)
 }
