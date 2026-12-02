@@ -311,7 +311,7 @@ pub fn list_runs(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     let view = rest_view(ctx)?;
     let app = view.app(suite.app_id);
-    let pulls = view.pulls(&suite.head_sha);
+    let pulls = view.pulls(&suite.head_sha, suite.head_branch.as_deref());
     page_object(ctx, "check_runs", &runs, |run| {
         view.run_with(run, app.clone(), pulls.clone())
     })

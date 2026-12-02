@@ -7,7 +7,7 @@ use hubdouble_render::{
     self as render, CommitPerson, Integration, PullRequestMinimal, PullRequestMinimalRef,
     PullRequestMinimalRepo, Repository, SimpleCommit, SimpleUser, Urls, escape,
 };
-use hubdouble_store::{Accounts, Apps, CheckRuns, Issues, Repos, Statuses, Tx};
+use hubdouble_store::{Accounts, Apps, CheckRuns, CheckSuites, Issues, Repos, Statuses, Tx};
 
 use crate::actions;
 
@@ -166,67 +166,76 @@ impl<'a> View<'a> {
         Some(Integration::new(self.urls, app, owner))
     }
 
-    /// The open pull requests whose head is `sha` on this repository: those of this repository
-    /// first, then those whose base is another repository of its fork network, by repository ID.
-    pub fn pulls(&self, sha: &str) -> Vec<PullRequestMinimal> {
+    /// The open pull requests whose head is on this repository at `sha` or, when given, on
+    /// `branch`, with this repository or another public repository as their base, newest first.
+    pub fn pulls(&self, sha: &str, branch: Option<&str>) -> Vec<PullRequestMinimal> {
         let head = PullRequestMinimalRepo {
             id: self.repo.id,
             url: format!("{}/repos/{}", self.urls.api, self.name),
             name: self.repo.name.clone(),
         };
         let repos = self.tx.table::<Repos>();
-        let root = repos.root(self.repo.id);
-        let others = repos
-            .iter()
-            .filter(|r| r.id != self.repo.id && (r.fork_of.is_some() || r.id == root))
-            .filter(|r| repos.root(r.id) == root);
-        let mut found = Vec::new();
-        for base in std::iter::once(self.repo).chain(others.map(AsRef::as_ref)) {
-            let mut open = self
-                .tx
-                .table::<Issues>()
-                .in_repo(base.id)
-                .filter(|issue| issue.state == IssueState::Open)
-                .filter_map(|issue| Some((issue, issue.pull.as_ref()?)))
-                .filter(|(_, pull)| pull.head.sha == sha && pull.head.repo_id == Some(self.repo.id))
-                .peekable();
-            if open.peek().is_none() {
-                continue;
-            }
-            let full = if base.id == self.repo.id {
-                self.name.clone()
-            } else {
-                let Some(owner) = self.tx.table::<Accounts>().get(base.owner_id) else {
-                    continue;
+        let mut found: Vec<PullRequestMinimal> = self
+            .tx
+            .table::<Issues>()
+            .pulls_with_head_repo(self.repo.id)
+            .filter(|issue| issue.state == IssueState::Open)
+            .filter_map(|issue| Some((issue, issue.pull.as_ref()?)))
+            .filter(|(_, pull)| {
+                pull.head.repo_id == Some(self.repo.id)
+                    && (pull.head.sha == sha || branch.is_some_and(|b| pull.head.ref_name == b))
+            })
+            .filter_map(|(issue, pull)| {
+                let base = repos.get(issue.repo_id)?;
+                let full = if base.id == self.repo.id {
+                    self.name.clone()
+                } else if base.is_private() {
+                    return None;
+                } else {
+                    let owner = self.tx.table::<Accounts>().get(base.owner_id)?;
+                    format!("{}/{}", escape(&owner.login), escape(&base.name))
                 };
-                format!("{}/{}", escape(&owner.login), escape(&base.name))
-            };
-            let base_repo = PullRequestMinimalRepo {
-                id: base.id,
-                url: format!("{}/repos/{full}", self.urls.api),
-                name: base.name.clone(),
-            };
-            found.extend(open.map(|(issue, pull)| PullRequestMinimal {
-                id: pull.id,
-                number: issue.number,
-                url: format!("{}/repos/{full}/pulls/{}", self.urls.api, issue.number),
-                head: PullRequestMinimalRef {
-                    ref_name: pull.head.ref_name.clone(),
-                    sha: pull.head.sha.clone(),
-                    repo: head.clone(),
-                },
-                base: PullRequestMinimalRef {
-                    ref_name: pull.base.ref_name.clone(),
-                    sha: pull.base.sha.clone(),
-                    repo: base_repo.clone(),
-                },
-            }));
-        }
+                Some(PullRequestMinimal {
+                    id: pull.id,
+                    number: issue.number,
+                    url: format!("{}/repos/{full}/pulls/{}", self.urls.api, issue.number),
+                    head: PullRequestMinimalRef {
+                        ref_name: pull.head.ref_name.clone(),
+                        sha: pull.head.sha.clone(),
+                        repo: head.clone(),
+                    },
+                    base: PullRequestMinimalRef {
+                        ref_name: pull.base.ref_name.clone(),
+                        sha: pull.base.sha.clone(),
+                        repo: PullRequestMinimalRepo {
+                            id: base.id,
+                            url: format!("{}/repos/{full}", self.urls.api),
+                            name: base.name.clone(),
+                        },
+                    },
+                })
+            })
+            .collect();
+        found.sort_unstable_by_key(|pull| std::cmp::Reverse(pull.id));
         found
     }
 
+    /// The pull requests of the suite `suite_id`, by `sha` and the suite's head branch.
+    pub fn suite_pulls(&self, suite_id: i64, sha: &str) -> Vec<PullRequestMinimal> {
+        let branch = self
+            .tx
+            .table::<CheckSuites>()
+            .get(suite_id)
+            .and_then(|suite| suite.head_branch.as_deref());
+        self.pulls(sha, branch)
+    }
+
     pub fn run(&self, run: &CheckRun) -> render::CheckRun {
-        self.run_with(run, self.app(run.app_id), self.pulls(&run.head_sha))
+        self.run_with(
+            run,
+            self.app(run.app_id),
+            self.suite_pulls(run.check_suite_id, &run.head_sha),
+        )
     }
 
     /// Renders runs of one head with the App and pull requests already rendered, so a list
@@ -269,7 +278,7 @@ impl<'a> View<'a> {
 
     pub fn suite(&self, suite: &CheckSuite) -> render::CheckSuite {
         let mut view = render::CheckSuite::new(suite, self.repository(), self.app(suite.app_id));
-        view.pull_requests = self.pulls(&suite.head_sha);
+        view.pull_requests = self.pulls(&suite.head_sha, suite.head_branch.as_deref());
         view.runs_rerequestable = runs_rerequestable(suite);
         view.latest_check_runs_count =
             i64::try_from(latest(self.tx.table::<CheckRuns>().children(suite.id)).len())

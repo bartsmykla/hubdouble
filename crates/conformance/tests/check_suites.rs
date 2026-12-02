@@ -497,16 +497,20 @@ async fn an_annotated_tag_id_names_no_commit_for_the_checks_api_only() {
 }
 
 #[tokio::test]
-async fn a_suite_lists_the_pull_requests_whose_base_is_a_fork() {
-    // Given bob's fork of acme/public with a pull request from acme:feature, as edisplay/githubcli pull request 1 has cli/cli:trunk as its head
+async fn a_suite_lists_the_pull_requests_whose_base_is_a_fork_newest_first() {
+    // Given two forks of acme/public, each with a pull request from acme:feature, the higher fork's opened last, as edisplay/githubcli pull request 1 has cli/cli:trunk as its head
     let mut seed = entries();
-    seed.push(
-        json!({"kind": "repository", "id": 3301, "owner": fixture::BOB,
-        "name": "public", "visibility": "public", "fork_of": "acme/public"}),
-    );
-    seed.push(json!({"kind": "pull_request", "repository": "bob/public",
-        "user": fixture::BOB, "title": "Take the feature", "head": "acme:feature",
-        "head_repo": "acme/public", "base": "main"}));
+    for (id, owner) in [(3301, fixture::BOB), (3302, fixture::CAROL)] {
+        seed.push(
+            json!({"kind": "repository", "id": id, "owner": owner, "name": "public",
+            "visibility": "public", "fork_of": "acme/public"}),
+        );
+    }
+    for (id, owner) in [(9002, fixture::BOB), (9003, fixture::CAROL)] {
+        seed.push(json!({"kind": "pull_request", "id": id,
+            "repository": format!("{owner}/public"), "user": owner, "title": "Take the feature",
+            "head": "acme:feature", "head_repo": "acme/public", "base": "main"}));
+    }
     let builder = TestServer::builder().register(hubdouble_api_pulls::register);
     let server = start_with(builder, seed).await;
     let client = app_client(&server);
@@ -527,15 +531,68 @@ async fn a_suite_lists_the_pull_requests_whose_base_is_a_fork() {
         200,
         "checks/get-suite",
     );
-    // Then the fork's pull request is listed with the fork as its base, as live cli/cli suite 126381771843 lists it
-    let pull = &got["pull_requests"][0];
+    // Then each fork's pull request is listed with the fork as its base, newest first, as live cli/cli suite 126381771843 lists its 27
+    let pulls = got["pull_requests"].as_array().cloned().unwrap_or_default();
+    let bases: Vec<&Value> = pulls.iter().map(|p| &p["base"]["repo"]["id"]).collect();
+    assert_eq!(bases, [&json!(3302), &json!(3301)]);
+    let ids: Vec<i64> = pulls.iter().filter_map(|p| p["id"].as_i64()).collect();
+    assert!(ids.windows(2).all(|w| w[0] > w[1]), "{ids:?}");
+    let pull = &pulls[0];
     assert_eq!(pull["number"], 1);
     assert_eq!(pull["head"]["repo"]["id"], fixture::PUBLIC_REPO_ID);
     assert_eq!(pull["head"]["sha"], head);
-    assert_eq!(pull["base"]["repo"]["id"], 3301);
     assert!(
         pull["url"]
             .as_str()
-            .is_some_and(|url| url.ends_with("/repos/bob/public/pulls/1"))
+            .is_some_and(|url| url.ends_with("/repos/carol/public/pulls/1"))
     );
+}
+
+#[tokio::test]
+async fn an_older_suite_keeps_the_pull_request_of_its_branch() {
+    // Given a pull request from feature and a check run on its head before a push, as microsoft/vscode suite 126637396714 lists pull request 351564 after its head moved on
+    let mut seed = entries();
+    seed.push(json!({"kind": "pull_request", "repository": "acme/public",
+        "user": fixture::ALICE, "title": "Ship the feature", "head": "feature", "base": "main"}));
+    let builder = TestServer::builder().register(hubdouble_api_pulls::register);
+    let server = start_with(builder, seed).await;
+    let client = app_client(&server);
+    let services = server.server.services();
+    let old = services
+        .store
+        .view(|tx| {
+            Ok(services
+                .git
+                .resolve_ref(tx, fixture::PUBLIC_REPO_ID, "refs/heads/feature")?
+                .to_string())
+        })
+        .unwrap_or_else(|e| panic!("resolve feature: {e}"));
+    let run = checked(
+        &client
+            .post(
+                "repos/acme/public/check-runs",
+                &json!({"name": "build", "head_sha": old}),
+            )
+            .await,
+        201,
+        "checks/create",
+    );
+    let suite = run["check_suite"]["id"].as_i64().unwrap_or_default();
+    // When feature moves on
+    let new = push_feature(&server);
+    let got = checked(
+        &client.get(&format!("{SUITES}/{suite}")).await,
+        200,
+        "checks/get-suite",
+    );
+    let runs = checked(
+        &client.get(&format!("{SUITES}/{suite}/check-runs")).await,
+        200,
+        "checks/list-for-suite",
+    );
+    // Then the old suite and its run still list the pull request at its new head
+    assert_eq!(got["head_sha"], old);
+    assert_eq!(got["pull_requests"][0]["number"], 1);
+    assert_eq!(got["pull_requests"][0]["head"]["sha"], new);
+    assert_eq!(runs["check_runs"][0]["pull_requests"][0]["number"], 1);
 }
