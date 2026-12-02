@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use http::{HeaderName, StatusCode};
-use hubdouble_auth::{self as auth, Actor};
+use hubdouble_auth::{self as auth, Actor, Target};
 use hubdouble_model::{
-    Account, ApiError, FieldError, Repo, RepoRole, Team, TeamPrivacy, TeamRole, node_id,
+    Access, Account, ApiError, FieldError, Repo, RepoRole, Team, TeamPrivacy, TeamRole, node_id,
 };
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Repos, Teams, Tx};
@@ -24,12 +24,12 @@ pub fn register(rest: &mut Registry) {
     rest.handle_by_role("teams/delete-in-org", MEMBER_WRITE, delete);
     rest.handle("teams/list-child-in-org", TEAMS, list_children);
     rest.handle("teams/list-repos-in-org", TEAM_MEMBERSHIP, list_repos);
-    rest.handle(
+    rest.handle_by_role(
         "teams/add-or-update-repo-permissions-in-org",
         TEAM_REPOSITORY_WRITE,
         add_repo,
     );
-    rest.handle(
+    rest.handle_by_role(
         "teams/remove-repo-in-org",
         TEAM_REPOSITORY_WRITE,
         remove_repo,
@@ -216,6 +216,11 @@ fn parent(
     if found.privacy == TeamPrivacy::Secret {
         return Err(team_invalid(field));
     }
+    if !manages(ctx, org, &found) {
+        return Err(ApiError::forbidden(
+            "You must be an organization owner or a maintainer of the parent team to nest a team under it.",
+        ));
+    }
     Ok(Patch::Set(found))
 }
 
@@ -247,20 +252,31 @@ fn maintainers(tx: &Tx, org: &Account, logins: &[String]) -> Result<Vec<Arc<Acco
         .collect()
 }
 
-fn repositories(ctx: &Ctx<'_>, names: &[String]) -> Result<Vec<Arc<Repo>>, ApiError> {
+/// The repositories that `repo_names` names, each one the organization owns or directly
+/// forked and that the caller administers, as a repository added to a team later needs.
+fn repositories(
+    ctx: &Ctx<'_>,
+    org: &Account,
+    names: &[String],
+) -> Result<Vec<Arc<Repo>>, ApiError> {
     let tx = ctx.tx();
     names
         .iter()
         .map(|full_name| {
-            full_name
+            let repo = full_name
                 .split_once('/')
                 .and_then(|(owner, name)| {
                     let owner = tx.table::<Accounts>().by_login(owner)?;
                     tx.table::<Repos>().by_name(owner.id, name)
                 })
                 .filter(|repo| auth::can_see(tx, ctx.actor(), repo))
+                .filter(|repo| admin_teams::org_owns(tx, org.id, repo))
                 .cloned()
-                .ok_or_else(|| team_invalid("repo_names"))
+                .ok_or_else(|| team_invalid("repo_names"))?;
+            if !administers(ctx, org, &repo) {
+                return Err(no_admin());
+            }
+            Ok(repo)
         })
         .collect()
 }
@@ -296,7 +312,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(team_invalid("privacy"));
     }
     let maintainers = maintainers(ctx.tx(), &org, &names(&body, "maintainers")?)?;
-    let repos = repositories(ctx, &names(&body, "repo_names")?)?;
+    let repos = repositories(ctx, &org, &names(&body, "repo_names")?)?;
     unique(ctx.tx(), org.id, 0, &name, &slug)?;
     let creator = match ctx.actor() {
         Actor::User { user, .. } => Some(user.clone()),
@@ -394,11 +410,18 @@ pub fn update_team(
     let now = ctx.now();
     let tx = ctx.tx_mut()?;
     let source = events::Source { org, sender };
-    let saved = admin_teams::save(tx, &source, old, changed, now)?;
+    let moved = permission.is_some_and(|p| tx.table::<TeamPermissions>().of(old.id) != p);
     if let Some(permission) = permission {
-        team_state::set_permission(tx, saved.id, permission);
+        team_state::set_permission(tx, old.id, permission);
     }
-    Reply::json(&view::full_team(ctx, org, &saved))
+    let edited = moved || changed != **old;
+    let saved = admin_teams::save(tx, &source, old, changed, now)?;
+    let status = if edited {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok(Reply::json(&view::full_team(ctx, org, &saved))?.status(status))
 }
 
 fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -475,18 +498,33 @@ pub fn repos(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
     })
 }
 
-fn administers(ctx: &Ctx<'_>, repo: &Repo) -> bool {
-    match ctx.actor() {
+/// Whether the caller administers the repository: a user with the admin role on it, or an
+/// installation that covers it, each with the App's `administration` write where an App acts.
+fn administers(ctx: &Ctx<'_>, org: &Account, repo: &Repo) -> bool {
+    let role = match ctx.actor() {
         Actor::User { user, .. } => {
             auth::repo_role(ctx.tx(), user.id, repo) == Some(RepoRole::Admin)
         }
         Actor::Installation { .. } => auth::installation_covers(ctx.actor(), repo),
         Actor::Anonymous | Actor::App { .. } => false,
-    }
+    };
+    role && members::app_holds(ctx, org, "administration", Access::Write)
 }
 
 fn no_admin() -> ApiError {
     ApiError::forbidden("Must have admin rights to Repository.")
+}
+
+/// The checks of a team repository write that the repository route does not make: the SSO of
+/// the team's organization, which a public repository does not ask, and that the organization
+/// owns the repository or its direct parent.
+fn team_repository(ctx: &Ctx<'_>, org: &Arc<Account>) -> Result<Arc<Repo>, ApiError> {
+    auth::authorize_operation(ctx.tx(), ctx.actor(), &TEAMS, Target::Org(org), false)?;
+    let repo = ctx.repo()?.clone();
+    if !admin_teams::org_owns(ctx.tx(), org.id, &repo) {
+        return Err(invalid("TeamRepository", "repository", "invalid"));
+    }
+    Ok(repo)
 }
 
 fn add_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -496,8 +534,8 @@ fn add_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 /// `PUT` of a repository on a team; without `permission`, the team's own default applies.
 pub fn add_team_repo(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Team) -> Result<Reply, ApiError> {
-    let repo = ctx.repo()?.clone();
-    if !administers(ctx, &repo) {
+    let repo = team_repository(ctx, org)?;
+    if !administers(ctx, org, &repo) {
         return Err(no_admin());
     }
     let body: Map<String, Value> = ctx.body()?;
@@ -526,8 +564,9 @@ pub fn remove_team_repo(
     org: &Arc<Account>,
     t: &Team,
 ) -> Result<Reply, ApiError> {
+    auth::authorize_operation(ctx.tx(), ctx.actor(), &TEAMS, Target::Org(org), false)?;
     let repo = ctx.repo()?.clone();
-    if !manages(ctx, org, t) && !administers(ctx, &repo) {
+    if !manages(ctx, org, t) && !administers(ctx, org, &repo) {
         return Err(no_admin());
     }
     if !t.repos.iter().any(|r| r.repo_id == repo.id) {

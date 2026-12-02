@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::admin::{self, Permission, Sender, decode, invalid, org, param, read, sender, write};
 use crate::team_state::{self, DefaultPermission};
-use crate::{events, hierarchy, rest};
+use crate::{changes, events, hierarchy, rest};
 
 pub fn register(admin: &mut Admin) {
     admin.kind("team", seed);
@@ -337,7 +337,8 @@ pub fn remove(
     for team in &gone {
         events::team(tx, source, "deleted", team, None, None);
     }
-    tx.delete(&Deleted::Team(gone[0].clone()))
+    tx.delete(&Deleted::Team(gone[0].clone()))?;
+    changes::revoke_forks(tx, org_id)
 }
 
 #[derive(Deserialize)]
@@ -422,7 +423,10 @@ pub fn change_member(
     tx.table_mut::<Teams>().replace(updated)?;
     match (old, role) {
         (None, Some(_)) => events::membership(tx, source, "added", team, user),
-        (Some(_), None) => events::membership(tx, source, "removed", team, user),
+        (Some(_), None) => {
+            events::membership(tx, source, "removed", team, user);
+            changes::revoke_forks(tx, team.org_id)?;
+        }
         _ => {}
     }
     Ok(())
@@ -470,6 +474,16 @@ fn repo_action(
     change_repo(tx, &source, &team, &repository, now, role)
 }
 
+/// Whether the organization owns the repository or its direct parent, which GitHub asks of a
+/// repository added to a team.
+pub fn org_owns(tx: &Tx, org_id: i64, repository: &Repo) -> bool {
+    repository.owner_id == org_id
+        || repository
+            .fork_of
+            .and_then(|id| tx.table::<Repos>().get(id))
+            .is_some_and(|parent| parent.owner_id == org_id)
+}
+
 pub fn change_repo(
     tx: &mut TxMut<'_>,
     source: &events::Source<'_>,
@@ -478,11 +492,7 @@ pub fn change_repo(
     now: Timestamp,
     role: Option<RepoRole>,
 ) -> Result<(), ApiError> {
-    let fork_owner = repository
-        .fork_of
-        .and_then(|id| tx.table::<Repos>().get(id))
-        .map(|repo| repo.owner_id);
-    if repository.owner_id != team.org_id && fork_owner != Some(team.org_id) {
+    if !org_owns(tx, team.org_id, repository) {
         return Err(invalid(
             "repository",
             "The organization must own the repository or its parent",
@@ -515,6 +525,9 @@ pub fn change_repo(
     events::team(tx, source, action, &updated, Some(repository.id), changes);
     if old.is_none() {
         events::team_add(tx, source, &updated, repository.id);
+    }
+    if role.is_none() {
+        changes::revoke_forks(tx, team.org_id)?;
     }
     Ok(())
 }

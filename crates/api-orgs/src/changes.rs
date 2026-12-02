@@ -42,11 +42,44 @@ fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Resu
         .filter(|fork| fork.is_private() && forked_from(tx, fork, org_id))
         .cloned()
         .collect();
+    delete_forks(tx, &doomed)
+}
+
+/// Deletes each private fork of the organization's private repositories whose owner no longer
+/// has a role on the repository it comes from, as GitHub deletes the private forks of a user
+/// whose team loses access to a repository. A fork that another organization owns, and what
+/// lies below it, stay.
+pub fn revoke_forks(tx: &mut TxMut<'_>, org_id: i64) -> Result<(), ApiError> {
+    let repos = tx.table::<Repos>();
+    let mut doomed = Vec::new();
+    for source in repos.children(org_id).filter(|r| r.is_private()) {
+        let mut below = vec![source.id];
+        while let Some(id) = below.pop() {
+            for fork in repos.forks(id) {
+                if owned_by_organization(tx, fork) {
+                    continue;
+                }
+                below.push(fork.id);
+                if fork.is_private()
+                    && hubdouble_auth::repo_role(tx, fork.owner_id, source).is_none()
+                {
+                    doomed.push(fork.clone());
+                }
+            }
+        }
+    }
+    if doomed.is_empty() {
+        return Ok(());
+    }
+    delete_forks(tx, &doomed)
+}
+
+fn delete_forks(tx: &mut TxMut<'_>, doomed: &[Arc<Repo>]) -> Result<(), ApiError> {
     let gone = |id: i64| doomed.iter().any(|fork| fork.id == id);
     let adopted: Vec<Repo> = doomed
         .iter()
         .flat_map(|fork| tx.table::<Repos>().forks(fork.id))
-        .filter(|r| r.owner_id != user.id)
+        .filter(|r| !gone(r.id))
         .map(|r| {
             let repos = tx.table::<Repos>();
             let parent = std::iter::successors(r.fork_of, |id| repos.get(*id)?.fork_of)
@@ -61,7 +94,7 @@ fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Resu
     for repo in adopted {
         tx.table_mut::<Repos>().replace(repo)?;
     }
-    for fork in &doomed {
+    for fork in doomed {
         if tx.table::<Repos>().get(fork.id).is_some() {
             tx.delete(&Deleted::Repo(fork.clone()))?;
         }

@@ -62,6 +62,10 @@ fn setup() -> Builder {
             "kind": "team", "id": SSO_TEAM, "org": "acme-sso", "name": "Guarded",
             "members": [{"login": "alice"}],
         }))
+        .entry(json!({
+            "kind": "repository", "owner": "acme-sso", "name": "open", "visibility": "public",
+            "files": {"README.md": "# open\n"},
+        }))
 }
 
 fn client(server: &TestServer, token: &str) -> GoGithub {
@@ -173,31 +177,34 @@ async fn an_owner_creates_edits_and_deletes_a_team_and_each_write_sends_its_webh
     assert_eq!(events[4].1["repository"]["id"], fixture::PRIVATE_REPO_ID);
     assert_eq!(events[4].1["team"]["slug"], "platform-crew");
 
-    // When alice renames it, moves it out of root and turns its notifications off
-    let edited = expect(
+    // When alice renames it, moves it out of root, turns its notifications off and its
+    // permission to admin, and then sends the same edit again
+    let edit = json!({"name": "Core", "parent_team_id": null, "permission": "admin",
+                      "notification_setting": "notifications_disabled"});
+    let path = "orgs/acme/teams/platform-crew";
+    let edited = expect(alice.call_json(Method::PATCH, path, &edit).await, 201).json();
+    expect(
         alice
-            .call_json(
-                Method::PATCH,
-                "orgs/acme/teams/platform-crew",
-                &json!({"name": "Core", "parent_team_id": null,
-                        "notification_setting": "notifications_disabled"}),
-            )
+            .call_json(Method::PATCH, "orgs/acme/teams/core", &edit)
             .await,
         200,
-    )
-    .json();
+    );
 
-    // Then the slug follows the name, the parent is gone and team edited names what changed
+    // Then the change answers 201 and the repeat 200, as the description gives 200 to "the
+    // updated information already exists"; the slug follows the name, the parent is gone, and
+    // team edited carries the new permission and names what changed
     assert_eq!(edited["slug"], "core");
     assert!(edited["parent"].is_null());
+    assert_eq!(edited["permission"], "admin");
     assert_eq!(edited["notification_setting"], "notifications_disabled");
-    expect(alice.get("orgs/acme/teams/platform-crew").await, 404);
+    expect(alice.get(path).await, 404);
     let events = deliveries(&server).await;
     assert_eq!(names(&events), ["team.edited"]);
     assert_eq!(
         events[0].1["changes"],
         json!({"name": {"from": "Platform Crew"}})
     );
+    assert_eq!(events[0].1["team"]["permission"], "admin");
 
     // When alice deletes root, which has a child
     expect(
@@ -222,11 +229,11 @@ async fn an_owner_creates_edits_and_deletes_a_team_and_each_write_sends_its_webh
 
 #[tokio::test]
 async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
-    // Given bob, a member of acme
+    // Given bob, a member of acme who maintains child and is a plain member of crew
     let server = setup().start().await;
     let bob = client(&server, BOB);
 
-    // When bob creates a team, and a child of crew
+    // When bob creates a team, a child of child, and a child of crew
     let alone = expect(
         bob.post("orgs/acme/teams", &json!({"name": "Solo"})).await,
         201,
@@ -235,18 +242,26 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
     let nested = expect(
         bob.post(
             "orgs/acme/teams",
-            &json!({"name": "Nested", "parent_team_slug": "crew"}),
+            &json!({"name": "Nested", "parent_team_slug": "child"}),
         )
         .await,
         201,
     )
     .json();
+    let refused = bob
+        .post(
+            "orgs/acme/teams",
+            &json!({"name": "Under Crew", "parent_team_slug": "crew"}),
+        )
+        .await;
 
-    // Then the first is secret, the child closed, and bob maintains both
+    // Then the first is secret, the child of child closed, and bob maintains both; he may not
+    // nest a team under crew, as only a maintainer of the parent team or an owner may
     assert_eq!(alone["privacy"], "secret");
     assert_eq!(alone["permission"], "pull");
     assert_eq!(nested["privacy"], "closed");
-    assert_eq!(nested["parent"]["id"], CREW);
+    assert_eq!(nested["parent"]["id"], CHILD);
+    expect(refused, 403);
     for slug in ["solo", "nested"] {
         let membership = bob
             .get(&format!("orgs/acme/teams/{slug}/memberships/bob"))
@@ -324,7 +339,8 @@ async fn only_an_owner_or_a_maintainer_changes_a_team_and_only_an_owner_deletes_
     let carol = client(&server, CAROL);
     let rename = json!({"name": "Renamed"});
 
-    // When bob edits crew, adds alice to it and deletes it
+    // When bob edits crew, adds alice to it, deletes it, edits root, moves child under crew,
+    // and creates a team with acme/public, where he is no admin
     let answers = [
         bob.call_json(Method::PATCH, "orgs/acme/teams/crew", &rename)
             .await,
@@ -337,12 +353,24 @@ async fn only_an_owner_or_a_maintainer_changes_a_team_and_only_an_owner_deletes_
         bob.call(Method::DELETE, "orgs/acme/teams/crew").await,
         bob.call_json(Method::PATCH, "orgs/acme/teams/root", &rename)
             .await,
+        bob.call_json(
+            Method::PATCH,
+            "orgs/acme/teams/child",
+            &json!({"parent_team_slug": "crew"}),
+        )
+        .await,
+        bob.post(
+            "orgs/acme/teams",
+            &json!({"name": "Pushers", "permission": "push", "repo_names": ["acme/public"]}),
+        )
+        .await,
     ];
 
-    // Then each is refused
+    // Then each is refused, and no webhook comes of them
     for answer in answers {
         expect(answer, 403);
     }
+    assert_eq!(names(&deliveries(&server).await), Vec::<&str>::new());
 
     // When carol, outside acme, creates a team
     expect(
@@ -360,7 +388,7 @@ async fn only_an_owner_or_a_maintainer_changes_a_team_and_only_an_owner_deletes_
             &json!({"description": "kept"}),
         )
         .await,
-        200,
+        201,
     );
     expect(
         bob.post(
@@ -628,6 +656,70 @@ async fn repository_writes_need_admin_on_the_repository_and_send_team_webhooks()
         expect(answer, 404);
     }
     expect(unknown, 422);
+
+    // When bob removes acme/public from child, which he maintains without admin on it
+    expect(
+        bob.call(Method::DELETE, "orgs/acme/teams/child/repos/acme/public")
+            .await,
+        204,
+    );
+
+    // Then the repository leaves child, as "a team maintainer ... can remove any repositories
+    // from the team"
+    let events = deliveries(&server).await;
+    assert_eq!(names(&events), ["team.removed_from_repository"]);
+    assert_eq!(events[0].1["team"]["id"], CHILD);
+}
+
+#[tokio::test]
+async fn a_team_repository_write_needs_the_sso_of_the_team_organization() {
+    // Given alice, an owner of acme-sso without SSO, its team guarded and its public repository
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+
+    // When alice adds acme-sso/open to guarded and removes it
+    let path = "orgs/acme-sso/teams/guarded/repos/acme-sso/open";
+    let answers = [
+        alice.call_json(Method::PUT, path, &json!({})).await,
+        alice.call(Method::DELETE, path).await,
+    ];
+
+    // Then both need SSO, as the organization's resources do
+    for answer in answers {
+        let answer = expect(answer, 403);
+        assert!(answer.header("x-github-sso").starts_with("required; url="));
+    }
+}
+
+#[tokio::test]
+async fn removing_a_team_repository_deletes_the_private_forks_of_members_who_lose_access() {
+    // Given bob, who reaches acme/private only through readers, and his private fork of it
+    let server = setup()
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Readers",
+            "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "private-fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
+        .start()
+        .await;
+    let alice = client(&server, OWNER);
+    let bob = client(&server, BOB);
+    expect(bob.get("repos/bob/private-fork").await, 200);
+
+    // When alice removes acme/private from readers
+    expect(
+        alice
+            .call(Method::DELETE, "orgs/acme/teams/readers/repos/acme/private")
+            .await,
+        204,
+    );
+
+    // Then bob's fork is gone, as GitHub deletes the private forks of a user who loses access
+    expect(bob.get("repos/bob/private-fork").await, 404);
 }
 
 #[tokio::test]
@@ -653,7 +745,7 @@ async fn deleting_a_user_or_a_team_leaves_no_pending_membership_or_default_permi
                 &json!({"permission": "push"}),
             )
             .await,
-        200,
+        201,
     );
 
     let rows = || {
