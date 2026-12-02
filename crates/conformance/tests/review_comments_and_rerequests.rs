@@ -593,6 +593,59 @@ async fn a_file_comment_follows_a_push_that_renames_its_file() {
 }
 
 #[tokio::test]
+async fn a_comment_that_a_rename_outdates_keeps_the_path_of_its_commit() {
+    // Given a base with a 20-line src/long.txt, a head that replaces it with src/moved.txt whose line 20 differs,
+    // and a comment on line 1 of src/moved.txt, which the diff shows as added
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let long = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n";
+    let changed = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\ntwenty\n";
+    let write = |path: &str, text: &str| FileChange::Write {
+        path: path.to_owned(),
+        data: text.as_bytes().into(),
+        mode: EntryMode::File,
+    };
+    let delete = |path: &str| FileChange::Delete {
+        path: path.to_owned(),
+    };
+    let base = push(&server, &[write("src/long.txt", long)]);
+    fast_forward_main(&server, &base);
+    let moved = push(
+        &server,
+        &[delete("src/long.txt"), write("src/moved.txt", changed)],
+    );
+    let comment = json!({"body": "First", "commit_id": moved, "path": "src/moved.txt", "line": 1, "side": "RIGHT"});
+    let created = api_call(
+        &alice,
+        Method::POST,
+        &format!("{PULL}/comments"),
+        Some(&comment),
+        ("pulls/create-review-comment", 201),
+    )
+    .await;
+
+    // When a push renames src/moved.txt back to src/long.txt unchanged, so the diff shows only the hunk around
+    // line 20, and the comment's review is listed
+    push(
+        &server,
+        &[delete("src/moved.txt"), write("src/long.txt", changed)],
+    );
+    let answer = alice
+        .get(&format!(
+            "{PULL}/reviews/{}/comments",
+            field_id(&created, "pull_request_review_id")
+        ))
+        .await;
+
+    // Then the outdated comment keeps the path that its commit holds, as the description makes path the file
+    // commented on and commit_id the commit of the comment
+    let listed = check(&answer, 200, "pulls/list-comments-for-review");
+    assert_eq!(listed[0]["position"], 1, "{listed}");
+    assert_eq!(listed[0]["commit_id"], json!(moved), "{listed}");
+    assert_eq!(listed[0]["path"], "src/moved.txt", "{listed}");
+}
+
+#[tokio::test]
 async fn a_review_with_no_comments_lists_an_empty_array() {
     // Given an approval without comments
     let server = fixture_server().await;

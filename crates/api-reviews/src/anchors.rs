@@ -497,6 +497,7 @@ fn move_threads(
             }
         }
         if updated.is_outdated {
+            updated.path.clone_from(&thread.path);
             tx.table_mut::<Starts>().remove(thread.id);
         } else if from.is_some() {
             tx.table_mut::<Starts>().replace(Start {
