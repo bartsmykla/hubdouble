@@ -4,7 +4,8 @@ use hubdouble_model::{AccountKind, ApiError, RepoRole};
 use hubdouble_render::{SimpleUser, Team};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Teams};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::{READ, WRITE, invalid, view};
 
@@ -49,10 +50,44 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
 }
 
-#[derive(Deserialize)]
 struct Request {
     reviewers: Option<Vec<String>>,
     team_reviewers: Option<Vec<String>>,
+}
+
+fn shape_error(message: &str) -> ApiError {
+    ApiError::unprocessable(format!("Invalid request.\n\n{message}"))
+}
+
+fn names(value: Option<Value>, field: &str) -> Result<Option<Vec<String>>, ApiError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Value::Array(items) = value else {
+        return Err(shape_error(&format!(
+            "For '{field}', {value} is not an array."
+        )));
+    };
+    items
+        .into_iter()
+        .map(|item| match item {
+            Value::String(name) => Ok(name),
+            other => Err(shape_error(&format!(
+                "For '{field}', {other} is not a string."
+            ))),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+fn parse(body: Value) -> Result<Request, ApiError> {
+    let Value::Object(mut fields) = body else {
+        return Err(shape_error(&format!("{body} is not an object.")));
+    };
+    Ok(Request {
+        reviewers: names(fields.remove("reviewers"), "reviewers")?,
+        team_reviewers: names(fields.remove("team_reviewers"), "team_reviewers")?,
+    })
 }
 
 fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -65,7 +100,7 @@ fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 fn change(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
     let issue = view::pull(ctx)?;
-    let request: Request = ctx.body()?;
+    let request = parse(ctx.body()?)?;
     let sent = !ctx.raw_body().iter().all(u8::is_ascii_whitespace);
     if add && sent && request.reviewers.is_none() && request.team_reviewers.is_none() {
         return Err(ApiError::unprocessable(

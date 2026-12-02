@@ -308,7 +308,7 @@ async fn a_rerequest_refuses_a_reviewer_without_write_access_and_changes_nothing
     let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
     let path = format!("{PULL}/requested_reviewers/rerequest");
 
-    // When bob rerequests carol beside alice, and an unknown team
+    // When bob rerequests carol beside alice, an unknown team, nobody, and alice in bodies of the wrong shape
     let carol = bob
         .call_json(
             Method::POST,
@@ -327,9 +327,31 @@ async fn a_rerequest_refuses_a_reviewer_without_write_access_and_changes_nothing
             &json!({}),
         )
         .await;
+    let array = bob
+        .call_json(Method::POST, &path, &json!([[fixture::ALICE], []]))
+        .await;
+    let null_teams = bob
+        .call_json(
+            Method::POST,
+            &path,
+            &json!({"reviewers": [fixture::ALICE], "team_reviewers": null}),
+        )
+        .await;
+    let number = bob
+        .call_json(Method::POST, &path, &json!({"reviewers": [7]}))
+        .await;
 
-    // Then each answers 422, as the description's anyOf needs reviewers or team_reviewers, and nobody is requested
-    for answer in [&carol, &team, &neither, &request] {
+    // Then each answers 422, as the description needs an object whose reviewers or team_reviewers is an array of
+    // strings, and nobody is requested
+    for answer in [
+        &carol,
+        &team,
+        &neither,
+        &request,
+        &array,
+        &null_teams,
+        &number,
+    ] {
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
     }
     let listed = api_call(
