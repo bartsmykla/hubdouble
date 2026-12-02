@@ -243,6 +243,7 @@ fn store() -> Store {
                         repo_id,
                         environment_id: id,
                         app_id,
+                        installation_id: app_id + 1000,
                     })?;
                 }
             }

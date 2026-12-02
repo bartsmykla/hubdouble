@@ -400,16 +400,23 @@ async fn custom_protection_rules_are_enabled_listed_read_and_disabled() {
     let absent_apps = client.get(&format!("{absent}/apps")).await;
     assert_eq!(absent_apps.status, StatusCode::NOT_FOUND);
 
+    // And the Apps list leaves out the App that protects the environment
+    let offered = checked(&client.get(&format!("{RULES}/apps")).await, 200);
+    assert_eq!(offered["total_count"], 1);
+    assert_eq!(offered[member], json!([available[member][1]]));
+
     // When the rule is disabled
     let disabled = client.call(Method::DELETE, &path).await;
     let gone = client.get(&path).await;
     let again = client.call(Method::DELETE, &path).await;
 
-    // Then it is gone, and the App can be enabled again
+    // Then it is gone, the App is offered again, and it can be enabled again
     assert_eq!(disabled.status, StatusCode::NO_CONTENT);
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
     assert_eq!(again.status, StatusCode::NOT_FOUND);
     assert_eq!(checked(&client.get(RULES).await, 200)["total_count"], 0);
+    let offered = checked(&client.get(&format!("{RULES}/apps")).await, 200);
+    assert_eq!(offered, available);
     checked(&client.post(RULES, &body).await, 201);
 }
 
@@ -521,6 +528,26 @@ async fn a_rule_goes_with_the_installation_of_its_app() {
     assert_eq!(client.get(&path).await.status, StatusCode::NOT_FOUND);
     let disabled = client.call(Method::DELETE, &path).await;
     assert_eq!(disabled.status, StatusCode::NOT_FOUND);
+
+    // When the App is installed again
+    let [_, mut again] = gate(0, &[GATE_EVENT]);
+    if let Some(entry) = again.as_object_mut() {
+        entry.remove("kind");
+        entry.remove("id");
+    }
+    let installed = server
+        .admin(Method::POST, "installation", Some(&again))
+        .await;
+    assert!(installed.status.is_success(), "{:?}", installed.body);
+
+    // Then the old rule stays gone, and the App is offered and enabled anew
+    assert_eq!(checked(&client.get(RULES).await, 200)["total_count"], 0);
+    assert_eq!(client.get(&path).await.status, StatusCode::NOT_FOUND);
+    let apps = checked(&client.get(&format!("{RULES}/apps")).await, 200);
+    assert_eq!(apps["total_count"], 1);
+    let enabled = checked(&client.post(RULES, &body).await, 201);
+    assert_ne!(enabled["id"], created["id"]);
+    assert_eq!(checked(&client.get(RULES).await, 200)["total_count"], 1);
 }
 
 #[tokio::test]
@@ -627,6 +654,10 @@ async fn an_id_is_read_as_its_leading_digits() {
     let id = rule["id"].as_i64().unwrap_or_default();
     let grouped = format!("{RULES}/{}_{}", id / 10, id % 10);
     let underscored = client.get(&grouped).await;
+    let with_nul = client
+        .call(Method::DELETE, &format!("{RULES}/{id}%00"))
+        .await;
+    let kept = client.get(&format!("{RULES}/{id}")).await;
     let removed = client.call(Method::DELETE, &format!("{grouped}_")).await;
 
     // Then the digits before the text name it, and text before the digits names nothing
@@ -635,11 +666,9 @@ async fn an_id_is_read_as_its_leading_digits() {
     assert_eq!(checked(&gate, 200), rule);
     assert_eq!(text_first.status, StatusCode::NOT_FOUND);
 
-    // And an ID with a NUL names nothing, so no write reaches the row
-    let with_nul = client
-        .call(Method::DELETE, &format!("{RULES}/{id}%00"))
-        .await;
+    // And an ID with a NUL names nothing, so the rule stays
     assert_eq!(with_nul.status, StatusCode::NOT_FOUND);
+    assert_eq!(checked(&kept, 200), rule);
 
     // And an underscore between digits is skipped, so no shorter ID is read
     assert_eq!(checked(&underscored, 200), rule);

@@ -4,7 +4,7 @@ use http::StatusCode;
 use hubdouble_auth::{Actor, installation_selects, repo_role};
 use hubdouble_model::{Access, ApiError, App, Environment, FieldError, Repo, RepoRole};
 use hubdouble_render::Urls;
-use hubdouble_rest::{Ctx, Reply};
+use hubdouble_rest::{Ctx, Page, Reply};
 use hubdouble_store::{Apps, Installations, Tx};
 use serde::{Deserialize, Serialize};
 
@@ -54,9 +54,9 @@ fn app_view<'a>(urls: &Urls, app: &'a App) -> AppView<'a> {
     }
 }
 
-fn available<'a>(tx: &'a Tx, repo: &'a Repo) -> Vec<&'a Arc<App>> {
+fn available<'a>(tx: &'a Tx, repo: &'a Repo) -> Vec<(i64, &'a Arc<App>)> {
     let apps = tx.table::<Apps>();
-    let mut apps: Vec<&Arc<App>> = tx
+    let mut apps: Vec<(i64, &Arc<App>)> = tx
         .table::<Installations>()
         .iter()
         .filter(|i| {
@@ -64,10 +64,10 @@ fn available<'a>(tx: &'a Tx, repo: &'a Repo) -> Vec<&'a Arc<App>> {
                 && i.suspended_at.is_none()
                 && i.permissions.get("deployments") >= Some(&Access::Read)
         })
-        .filter_map(|i| apps.get(i.app_id))
-        .filter(|app| app.events.iter().any(|e| e == EVENT))
+        .filter_map(|i| Some((i.id, apps.get(i.app_id)?)))
+        .filter(|(_, app)| app.events.iter().any(|e| e == EVENT))
         .collect();
-    apps.sort_unstable_by_key(|a| a.id);
+    apps.sort_unstable_by_key(|(_, a)| a.id);
     apps
 }
 
@@ -82,8 +82,8 @@ fn enabled<'a>(
         .children(environment.id)
         .filter_map(|rule| {
             installations
-                .of(rule.app_id, repo.owner_id)
-                .filter(|i| installation_selects(i, repo))?;
+                .get(rule.installation_id)
+                .filter(|i| i.app_id == rule.app_id && installation_selects(i, repo))?;
             Some((rule, apps.get(rule.app_id)?))
         })
         .collect()
@@ -108,8 +108,11 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             .map(|(rule, app)| rule_view(ctx.urls(), rule, app))
             .collect(),
     })?;
-    let page = ctx.page_params().map_or(usize::MAX, |p| p.page);
-    linked(ctx, page, rules.len(), reply)
+    let asked = ctx.page_params().unwrap_or_else(|_| Page {
+        page: usize::MAX,
+        per_page: ctx.per_page(),
+    });
+    linked(ctx, asked, rules.len(), reply)
 }
 
 fn administers(ctx: &Ctx<'_>) -> Result<(), ApiError> {
@@ -125,8 +128,17 @@ fn administers(ctx: &Ctx<'_>) -> Result<(), ApiError> {
 
 pub(crate) fn integrations(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     administers(ctx)?;
-    found(ctx)?;
-    let apps = available(ctx.tx(), ctx.repo()?);
+    let environment = found(ctx)?;
+    let repo = ctx.repo()?;
+    let protecting: Vec<i64> = enabled(ctx.tx(), repo, &environment)
+        .iter()
+        .map(|(_, app)| app.id)
+        .collect();
+    let apps: Vec<&Arc<App>> = available(ctx.tx(), repo)
+        .into_iter()
+        .map(|(_, app)| app)
+        .filter(|app| !protecting.contains(&app.id))
+        .collect();
     let (page, shown) = window(ctx, apps.len())?;
     let reply = Reply::json(&Integrations {
         total_count: apps.len(),
@@ -167,10 +179,10 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .integration_id
         .ok_or_else(|| invalid(RESOURCE, "integration_id", "missing_field"))?;
     let repo = ctx.repo()?.clone();
-    let app = available(ctx.tx(), &repo)
+    let (installation_id, app) = available(ctx.tx(), &repo)
         .into_iter()
-        .find(|a| a.id == integration)
-        .cloned()
+        .find(|(_, a)| a.id == integration)
+        .map(|(installation, app)| (installation, app.clone()))
         .ok_or_else(|| invalid(RESOURCE, "integration_id", "invalid"))?;
     let kept: Vec<i64> = enabled(ctx.tx(), &repo, &environment)
         .iter()
@@ -206,6 +218,7 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         repo_id: repo.id,
         environment_id: environment.id,
         app_id: app.id,
+        installation_id,
     })?;
     Ok(Reply::json(&rule_view(ctx.urls(), &created, &app))?.status(StatusCode::CREATED))
 }

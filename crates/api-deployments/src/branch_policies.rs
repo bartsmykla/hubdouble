@@ -38,22 +38,23 @@ struct Listed<'a> {
     branch_policies: Vec<PolicyView<'a>>,
 }
 
-pub(crate) fn window(ctx: &Ctx<'_>, len: usize) -> Result<(usize, Range<usize>), ApiError> {
-    let Page { page, per_page } = ctx.page_params()?;
-    let start = (page - 1).saturating_mul(per_page).min(len);
-    Ok((page, start..start.saturating_add(per_page).min(len)))
+pub(crate) fn window(ctx: &Ctx<'_>, len: usize) -> Result<(Page, Range<usize>), ApiError> {
+    let asked = ctx.page_params()?;
+    let start = (asked.page - 1).saturating_mul(asked.per_page).min(len);
+    Ok((asked, start..start.saturating_add(asked.per_page).min(len)))
 }
 
 pub(crate) fn linked(
     ctx: &Ctx<'_>,
-    page: usize,
+    asked: Page,
     len: usize,
     reply: Reply,
 ) -> Result<Reply, ApiError> {
+    let Page { page, per_page } = asked;
     if len == 0 {
         return Ok(reply);
     }
-    match ctx.link_header(page, len.div_ceil(ctx.per_page())) {
+    match ctx.link_header(page, len.div_ceil(per_page)) {
         Some(link) => reply.header(LINK, &link),
         None => Ok(reply),
     }

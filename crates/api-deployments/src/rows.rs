@@ -220,6 +220,7 @@ pub(crate) struct CustomRule {
     pub(crate) repo_id: i64,
     pub(crate) environment_id: i64,
     pub(crate) app_id: i64,
+    pub(crate) installation_id: i64,
 }
 
 impl Entity for CustomRule {
