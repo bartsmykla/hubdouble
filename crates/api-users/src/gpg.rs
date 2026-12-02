@@ -222,9 +222,13 @@ fn one_key(armored: &str) -> Option<SignedPublicKey> {
     Dearmor::new(armored.as_bytes())
         .read_to_end(&mut bytes)
         .ok()?;
-    let packets = PacketParser::new(bytes.as_slice())
-        .collect::<Result<Vec<Packet>, _>>()
-        .ok()?;
+    let mut packets: Vec<Packet> = Vec::new();
+    let mut rest = bytes.as_slice();
+    while !rest.is_empty() {
+        let mut parser = PacketParser::new(rest);
+        packets.push(parser.next()?.ok()?);
+        rest = parser.into_inner();
+    }
     let mut sent = packets
         .iter()
         .map(|p| p.to_bytes().ok())
@@ -431,14 +435,17 @@ fn render<'k>(verified: &dyn Fn(&str) -> bool, key: &'k GpgKey, named: bool) -> 
         },
         primary_key_id: None,
         raw_key: Some(&key.raw_key),
-        emails: key
-            .emails
-            .iter()
-            .map(|email| Email {
-                email,
-                verified: verified(email),
-            })
-            .collect(),
+        emails: {
+            let mut shown: HashSet<String> = HashSet::new();
+            key.emails
+                .iter()
+                .map(|email| Email {
+                    email,
+                    verified: verified(email),
+                })
+                .filter(|e| !e.verified || shown.insert(e.email.to_ascii_lowercase()))
+                .collect()
+        },
         subkeys: key.subkeys.iter().map(|m| part(key, m)).collect(),
         ..part(key, &key.primary)
     }
@@ -825,7 +832,8 @@ mod tests {
     #[test]
     fn a_text_that_is_not_one_armored_public_key_is_refused() {
         // Given two keys in one block, a cut key, a key with a second block or other text
-        // around it, a key followed by a data, a secret key or a trust packet in its block, a key
+        // around it, a key followed by a data, a secret key or a trust packet or a cut packet
+        // header in its block, a key
         // of a private-use algorithm, an SSH key and texts that are no key
         let cut = &RSA[..RSA.len() / 2];
         let two_blocks = format!("{RSA}{EXPIRING}");
@@ -834,6 +842,7 @@ mod tests {
         let with_data = with_packet(EXPIRING, &[0xCB, 8, b'b', 0, 0, 0, 0, 0, b'h', b'i']);
         let with_secret = with_packet(EXPIRING, &[0xC5, 1, 4]);
         let with_trust = with_packet(EXPIRING, &[0xCC, 1, 0]);
+        let cut_header = with_packet(EXPIRING, &[0xCD, 0xFF]);
         let private_algorithm = format!(
             "{ARMOR_START}\n\n{}\n{ARMOR_END}\n",
             STANDARD.encode([0xC6, 8, 4, 0, 0, 0, 0, 100, 1, 2])
@@ -848,6 +857,7 @@ mod tests {
             &with_secret,
             &with_trust,
             &private_algorithm,
+            &cut_header,
             "",
             "not a key",
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINWPivR3v4/VnGq7wcJwBo6H+QTNJB9Ko5d1bHZtrQCH",

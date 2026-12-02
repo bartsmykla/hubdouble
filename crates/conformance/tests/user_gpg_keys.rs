@@ -29,6 +29,10 @@ const REVOKED_SUBKEY: &str =
 /// FD9F66DB8DE98DAE.
 const SHARED_SUBKEY_FIRST: &str =
     include_str!("../../api-users/testdata/gpg/shared-subkey-first.asc");
+/// gpg lists this key as FAF48895AA5A5E45 with the user IDs `Hana <hana@example.com>` and
+/// `Hana (work) <hana@example.com>`.
+const SAME_ADDRESS: &str =
+    include_str!("../../api-users/testdata/gpg/two-user-ids-one-address.asc");
 const SHARED_SUBKEY_SECOND: &str =
     include_str!("../../api-users/testdata/gpg/shared-subkey-second.asc");
 
@@ -733,4 +737,39 @@ async fn a_key_with_a_subkey_that_another_key_holds_is_refused_with_422() {
 
     // Then it is refused too
     assert_eq!(seeded.status.as_u16(), 422);
+}
+
+#[tokio::test]
+async fn an_address_of_two_user_ids_is_listed_twice_until_it_is_verified() {
+    // Given bob adds a key whose two user IDs name one address that he does not hold
+    let server = start().await;
+    let bob = with(&server, BOB_ADMIN);
+    let key = add(&bob, SAME_ADDRESS).await;
+    let path = format!("{KEYS}/{}", key["id"]);
+
+    // Then the address is listed for each user ID, as live `users/jsha/gpg_keys` lists an
+    // address that is not verified (2026-12-02)
+    assert_eq!(
+        key["emails"],
+        json!([{"email": "hana@example.com", "verified": false},
+               {"email": "hana@example.com", "verified": false}])
+    );
+
+    // When GitHub verifies the address for bob
+    let verified = server
+        .admin(
+            Method::POST,
+            "user_email",
+            Some(&json!({"user": "bob", "email": "hana@example.com"})),
+        )
+        .await;
+    assert_eq!(verified.status.as_u16(), 201, "{:?}", verified.body);
+
+    // Then it is listed once, as live `users/drwetter/gpg_keys` lists a verified address of
+    // two user IDs (2026-12-02)
+    let read = body(&bob.get(&path).await, 200, "get");
+    assert_eq!(
+        read["emails"],
+        json!([{"email": "hana@example.com", "verified": true}])
+    );
 }
