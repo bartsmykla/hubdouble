@@ -1011,6 +1011,23 @@ async fn a_pull_request_sends_pull_request_events_for_its_assignees_and_mileston
     assert_eq!(sent(&all, "issues", "milestoned"), Vec::<Value>::new());
 }
 
+async fn titles(gh: &GoGithub, path: &str) -> String {
+    let list = read(gh, path).await;
+    let names: Vec<String> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            format!(
+                "{}#{}",
+                i["repository"]["full_name"].as_str().unwrap_or("?"),
+                i["number"]
+            )
+        })
+        .collect();
+    names.join(" ")
+}
+
 #[tokio::test]
 async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_repositories() {
     // Given issues in an organization's public and private repository and in a user's own
@@ -1059,22 +1076,6 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     .await;
 
     // When the user lists issues across every repository, their own, and the organization's
-    let titles = async |gh: &GoGithub, path: &str| {
-        let list = read(gh, path).await;
-        let names: Vec<String> = list
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|i| {
-                format!(
-                    "{}#{}",
-                    i["repository"]["full_name"].as_str().unwrap_or("?"),
-                    i["number"]
-                )
-            })
-            .collect();
-        names.join(" ")
-    };
     let everywhere = titles(&alice, "issues").await;
     let no_pulls = titles(&alice, "issues?pulls=0&direction=asc").await;
     let all_states = titles(&alice, "issues?state=all&owned=true").await;
@@ -1093,6 +1094,8 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     .await;
     let counted = read(&alice, "issues?per_page=1").await;
     let typed = titles(&alice, "orgs/acme/issues?filter=all&type=Bug").await;
+    let org_no_pulls = titles(&alice, "orgs/acme/issues?pulls=f").await;
+    let own_narrowed = titles(&alice, "user/issues?state=all&collab=0").await;
 
     // Then each list holds the issues of its repositories that the filter keeps, newest first
     assert_eq!(everywhere, "acme/public#3 acme/private#1 acme/public#1");
@@ -1118,6 +1121,8 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     assert_eq!(nowhere, "");
     assert_eq!(counted[0]["repository"]["open_issues_count"], json!(3));
     assert_eq!(typed, "");
+    assert_eq!(org_no_pulls, "acme/private#1 acme/public#1");
+    assert_eq!(own_narrowed, "");
 }
 
 #[tokio::test]

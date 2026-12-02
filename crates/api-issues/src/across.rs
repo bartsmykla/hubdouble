@@ -175,9 +175,13 @@ fn listed(
     ctx: &Ctx<'_>,
     user: &Account,
     repos: &[Arc<Repo>],
-    pulls: bool,
     docs: &str,
 ) -> Result<Reply, ApiError> {
+    let narrowed_away = ["collab", "orgs", "owned"]
+        .iter()
+        .any(|name| flag(ctx, name) == Some(false));
+    let repos = if narrowed_away { &[][..] } else { repos };
+    let pulls = flag(ctx, "pulls") != Some(false);
     let q = ctx.query();
     let filter = Filter::parse(q.get("filter"))?;
     let state = match q.get("state") {
@@ -256,17 +260,13 @@ fn listed(
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
     let tx = ctx.tx();
-    let (collab, orgs, owned) = (flag(ctx, "collab"), flag(ctx, "orgs"), flag(ctx, "owned"));
-    let narrowed_away = [collab, orgs, owned].contains(&Some(false));
     let repos: Vec<Arc<Repo>> = tx
         .table::<Repos>()
         .iter()
-        .filter(|_| !narrowed_away)
         .filter(|repo| repo_role(tx, user.id, repo).is_some())
         .cloned()
         .collect();
-    let pulls = flag(ctx, "pulls") != Some(false);
-    listed(ctx, &user, &repos, pulls, ALL_DOCS)
+    listed(ctx, &user, &repos, ALL_DOCS)
 }
 
 pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -278,7 +278,7 @@ pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter(|repo| repo.owner_id == user.id || collaborates(repo, user.id))
         .cloned()
         .collect();
-    listed(ctx, &user, &repos, true, USER_DOCS)
+    listed(ctx, &user, &repos, USER_DOCS)
 }
 
 pub(crate) fn list_for_org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -307,5 +307,5 @@ pub(crate) fn list_for_org(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter(|_| !typed)
         .cloned()
         .collect();
-    listed(ctx, &user, &repos, true, ORG_DOCS)
+    listed(ctx, &user, &repos, ORG_DOCS)
 }
