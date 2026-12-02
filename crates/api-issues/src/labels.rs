@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use hubdouble_model::{ApiError, Issue, Label, Repo, RepoRole, node_id};
+use hubdouble_model::{ApiError, Issue, Label, Repo, RepoRole, Timestamp, node_id};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Issues, Labels, TxMut};
 use serde::Deserialize;
@@ -151,6 +151,31 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Reply::json(&label_view(ctx.urls(), &full_name(tx, &repo), label))
 }
 
+/// Gives the issues that have `label` the time `now`, because their label list reads
+/// differently, and takes the label from them when `removed`.
+fn restamp(
+    tx: &mut TxMut<'_>,
+    label: &Label,
+    now: Timestamp,
+    removed: bool,
+) -> Result<(), ApiError> {
+    let labeled: Vec<Arc<Issue>> = tx
+        .table::<Issues>()
+        .in_repo(label.repo_id)
+        .filter(|i| i.label_ids.contains(&label.id))
+        .cloned()
+        .collect();
+    for old in labeled {
+        let mut issue = Issue::clone(&old);
+        if removed {
+            issue.label_ids.retain(|id| *id != label.id);
+        }
+        issue.updated_at = now;
+        tx.table_mut::<Issues>().replace(issue)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let name = ctx.param("name")?.to_owned();
@@ -158,23 +183,14 @@ pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if !who.can(RepoRole::Write) {
         return Err(ApiError::forbidden("Must have push access to repository"));
     }
+    let now = ctx.now();
     let tx = ctx.tx_mut()?;
     let label = tx
         .table::<Labels>()
         .by_name(repo.id, &name)
         .cloned()
         .ok_or_else(ApiError::not_found)?;
-    let labeled: Vec<Arc<Issue>> = tx
-        .table::<Issues>()
-        .in_repo(repo.id)
-        .filter(|i| i.label_ids.contains(&label.id))
-        .cloned()
-        .collect();
-    for old in labeled {
-        let mut issue = Issue::clone(&old);
-        issue.label_ids.retain(|id| *id != label.id);
-        tx.table_mut::<Issues>().replace(issue)?;
-    }
+    restamp(tx, &label, now, true)?;
     label_event(tx, &repo, &label, "deleted", who.account.id, None)?;
     tx.table_mut::<Labels>().remove(label.id);
     Ok(Reply::empty())
@@ -236,6 +252,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::forbidden("Must have push access to repository"));
     }
     let urls = ctx.urls().clone();
+    let now = ctx.now();
     let tx = ctx.tx_mut()?;
     let old = tx
         .table::<Labels>()
@@ -270,6 +287,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let label = Arc::new(label);
     if !changes.is_empty() {
         tx.table_mut::<Labels>().replace(label.clone())?;
+        restamp(tx, &label, now, false)?;
         label_event(
             tx,
             &repo,

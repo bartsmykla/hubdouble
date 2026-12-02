@@ -697,6 +697,61 @@ async fn an_issue_answers_304_until_its_milestone_changes() {
 }
 
 #[tokio::test]
+async fn an_issue_answers_200_after_its_label_or_milestone_is_changed_or_deleted() {
+    // Given an issue with a label and a milestone
+    let server = start().await;
+    let alice = as_alice(&server);
+    made(
+        &alice,
+        &format!("{REPO}/milestones"),
+        &json!({"title": "v1"}),
+    )
+    .await;
+    made(
+        &alice,
+        &format!("{REPO}/issues"),
+        &json!({"title": "a", "milestone": 1, "labels": ["one"]}),
+    )
+    .await;
+    let path = format!("{REPO}/issues/1");
+    let conditional = async || {
+        let read = alice.get(&path).await;
+        let mut since = HeaderMap::new();
+        since.insert(
+            IF_MODIFIED_SINCE,
+            HeaderValue::from_str(read.header("last-modified")).unwrap(),
+        );
+        server.clock.advance(60);
+        since
+    };
+
+    // When the label gets a new name, the label is deleted, and the milestone is deleted,
+    // each after a read whose time the next read sends
+    let since = conditional().await;
+    patch(
+        &alice,
+        &format!("{REPO}/labels/one"),
+        &json!({"new_name": "uno"}),
+    )
+    .await;
+    let renamed = alice.call_headers(Method::GET, &path, since).await;
+    let since = conditional().await;
+    delete(&alice, &format!("{REPO}/labels/uno")).await;
+    let unlabeled = alice.call_headers(Method::GET, &path, since).await;
+    let since = conditional().await;
+    delete(&alice, &format!("{REPO}/milestones/1")).await;
+    let demilestoned = alice.call_headers(Method::GET, &path, since).await;
+
+    // Then each read answers the issue as it is now
+    assert_eq!(renamed.status, StatusCode::OK);
+    assert_eq!(column(&renamed.json()["labels"], "name"), [json!("uno")]);
+    assert_eq!(unlabeled.status, StatusCode::OK);
+    assert_eq!(unlabeled.json()["labels"], json!([]));
+    assert_eq!(demilestoned.status, StatusCode::OK);
+    assert_eq!(demilestoned.json()["milestone"], Value::Null);
+}
+
+#[tokio::test]
 async fn a_reset_drops_the_milestones_and_keeps_their_numbers_counting() {
     // Given a milestone made after the seed
     let server = start().await;

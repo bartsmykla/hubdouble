@@ -545,8 +545,20 @@ pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if !who.can(RepoRole::Write) {
         return Err(ApiError::forbidden(PUSH_ACCESS));
     }
+    let now = ctx.now();
     let tx = ctx.tx_mut()?;
     send(tx, &repo, &m, "deleted", who.account.id, None)?;
+    let left: Vec<Arc<Issue>> = tx
+        .table::<IssueMilestones>()
+        .children(m.id)
+        .filter_map(|row| tx.table::<Issues>().get(row.issue_id))
+        .cloned()
+        .collect();
+    for old in left {
+        let mut issue = Issue::clone(&old);
+        issue.updated_at = now;
+        tx.table_mut::<Issues>().replace(issue)?;
+    }
     tx.table_mut::<IssueMilestones>().remove_children(m.id);
     tx.table_mut::<Milestones>().remove(m.id);
     Ok(Reply::empty())
