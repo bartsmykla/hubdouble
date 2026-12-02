@@ -504,6 +504,58 @@ async fn a_label_after_a_merge_in_the_same_second_lists_above_the_merge() {
 }
 
 #[tokio::test]
+async fn a_merge_records_its_own_events_with_new_ids_before_a_later_label() {
+    // Given the pull request of acme/public
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let pull = read(&alice, &format!("{REPO}/pulls/1")).await;
+    let issue = read(&alice, &format!("{REPO}/issues/1")).await;
+
+    // When it is merged and then labeled, in the same second
+    let merged = alice
+        .call_json(Method::PUT, &format!("{REPO}/pulls/1/merge"), &json!({}))
+        .await;
+    assert_eq!(merged.status, StatusCode::OK);
+    let labeled = alice
+        .post(
+            &format!("{REPO}/issues/1/labels"),
+            &json!({"labels": ["bug"]}),
+        )
+        .await;
+    assert_eq!(labeled.status, StatusCode::OK);
+    let events = read(&alice, &format!("{REPO}/issues/events")).await;
+    let on_pull = read(&alice, &format!("{REPO}/issues/1/events")).await;
+
+    // Then the label lists first, and merged and closed have event IDs of their own that grow
+    // in the order they happened, as GitHub's do
+    let all = events.as_array().unwrap();
+    let id_of = |name: &str| {
+        all.iter()
+            .find(|e| e["event"] == json!(name))
+            .map(|e| number_of(&e["id"]))
+            .unwrap()
+    };
+    assert_eq!(all[0]["event"], json!("labeled"));
+    assert!(id_of("merged") < id_of("closed"));
+    assert!(id_of("closed") < id_of("labeled"));
+    for name in ["merged", "closed"] {
+        assert_ne!(id_of(name), number_of(&pull["id"]));
+        assert_ne!(id_of(name), number_of(&issue["id"]));
+    }
+    let names: Vec<&Value> = on_pull
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["event"])
+        .filter(|e| *e != &json!("referenced"))
+        .collect();
+    assert_eq!(
+        names,
+        [&json!("merged"), &json!("closed"), &json!("labeled")]
+    );
+}
+
+#[tokio::test]
 async fn an_unchanged_event_answers_not_modified_since_its_creation() {
     // Given a labeled issue
     let server = start().await;
