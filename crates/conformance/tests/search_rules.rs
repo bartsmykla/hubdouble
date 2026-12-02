@@ -885,6 +885,10 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
         "q=bilby+repo:acme/public+sort:reactions-rocket-desc+sort:reactions-eyes-desc",
         "q=bilby+repo:acme/public+sort:reactions-eyes-desc+sort:reactions-rocket-desc",
         "q=bilby+repo:acme/public+sort:foo-desc+sort:reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:reactions-rocket-asc+sort:reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:reactions-rocket-desc+sort:reactions-rocket-asc+sort:reactions-eyes-desc",
+        "q=bilby+repo:acme/public+-sort:reactions-eyes-desc+sort:reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:reactions-rocket-desc+-sort:reactions-eyes-desc",
         "q=bilby+repo:acme/public+sort:reactions-rocket-desc&sort=reactions-eyes&order=desc",
         "q=bilby+repo:acme/public+sort:reactions-eyes-desc+sort:reactions-rocket-desc&sort=foo",
     ] {
@@ -900,14 +904,18 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
     }
 
     // Then the first valid qualifier orders the issues and the next one orders its ties, an
-    // unknown value adds no key, a valid REST `sort` replaces every qualifier and an unknown
-    // one keeps them, as live searches of jquery/jquery gave, and the ties left are newest
-    // first
+    // unknown value, a repeated key and a negated qualifier add no key, a valid REST `sort`
+    // replaces every qualifier and an unknown one keeps them, as live searches of
+    // jquery/jquery gave, and the ties left follow the first key's order
     assert_eq!(
         found,
         [
             vec![rocket, eyes, none],
             vec![eyes, rocket, none],
+            vec![rocket, none, eyes],
+            vec![rocket, eyes, none],
+            vec![rocket, eyes, none],
+            vec![rocket, none, eyes],
             vec![rocket, none, eyes],
             vec![eyes, none, rocket],
             vec![eyes, rocket, none],

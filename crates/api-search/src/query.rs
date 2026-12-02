@@ -2203,7 +2203,7 @@ impl<'q> Query<'q> {
                 v @ (Is::Open | Is::Closed) => Filter::Is(v),
                 _ => return None,
             },
-            "in" if negated => return Some(Parsed::Ignored),
+            "in" | "sort" if negated => return Some(Parsed::Ignored),
             "in" => return Some(Self::scope_in(value)),
             "sort" => {
                 return Some(match sort_key(value) {
