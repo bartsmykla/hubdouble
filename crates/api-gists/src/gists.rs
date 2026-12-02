@@ -16,7 +16,6 @@ use crate::view::View;
 const SINCE_DOCS: &str = "https://docs.github.com/v3/gists/#parameters";
 const USER_DOCS: &str = "https://docs.github.com/rest/gists/gists#list-gists-for-a-user";
 
-/// GitHub serves 3000 public gists: page 31 of 100 answers `422` (live `gists/public`, 2026-12-02).
 const PUBLIC: PageLimit = PageLimit {
     results: 3000,
     lookahead: 0,
@@ -39,8 +38,6 @@ fn blank(content: &str) -> bool {
     content.trim().is_empty()
 }
 
-/// The files of a create: an entry without content, or with blank content, carries no file
-/// (0xGosu/herdr-auto-pilot issue 338), and a file without a name gets `gistfileN.txt`.
 pub(crate) fn new_files<'v>(
     entries: impl IntoIterator<Item = (&'v str, Option<&'v str>)>,
 ) -> Result<Files, ApiError> {
@@ -73,7 +70,6 @@ pub(crate) struct NewGist {
     pub(crate) at: Timestamp,
 }
 
-/// Stores a gist with its first revision.
 pub(crate) fn insert(
     tx: &mut TxMut<'_>,
     key: Option<String>,
@@ -98,7 +94,6 @@ pub(crate) fn insert(
     Ok(gist)
 }
 
-/// `public` as the request description gives it: a boolean or the string `true` or `false`.
 fn public_flag(value: Option<&Value>) -> Result<bool, ApiError> {
     match value {
         None | Some(Value::Null) => Ok(false),
@@ -110,7 +105,6 @@ fn public_flag(value: Option<&Value>) -> Result<bool, ApiError> {
     }
 }
 
-/// `description` of a request: a string, `None` for `null`, and `422` for another type.
 fn description(value: Option<&Value>) -> Result<Option<String>, ApiError> {
     match value {
         None | Some(Value::Null) => Ok(None),
@@ -119,9 +113,6 @@ fn description(value: Option<&Value>) -> Result<Option<String>, ApiError> {
     }
 }
 
-/// Whether `Accept` names `application/vnd.github.base64+json`, which live GitHub answers with
-/// each file's content in base64 and `encoding: base64` (`gh api -H 'Accept:
-/// application/vnd.github.base64+json' gists/6cad326836d38bd3a7ae`, 2026-12-02).
 fn wants_base64(ctx: &Ctx<'_>) -> bool {
     accept_header(ctx.headers()).is_some_and(|accept| {
         GithubMedia::of(&accept, Vnd::of(ctx.operation_id()))
@@ -129,8 +120,6 @@ fn wants_base64(ctx: &Ctx<'_>) -> bool {
     })
 }
 
-/// A single gist with `Last-Modified` at its `updated_at`, so `If-Modified-Since` answers
-/// `304` as live reads of a gist, a revision and a commit list do (2026-12-02).
 fn render(ctx: &Ctx<'_>, gist: &Gist, revision: Option<&Revision>) -> Result<Reply, ApiError> {
     let view = View {
         tx: ctx.tx(),
@@ -189,8 +178,6 @@ fn invalid(field: &str, value: &Value) -> ApiError {
     ))
 }
 
-/// A string field of a file, `None` when it is absent or `null`, and `422` for another type, as
-/// the request description gives `content` and `filename` the type string.
 fn text<'v>(file: &'v Map<String, Value>, field: &str) -> Result<Option<&'v str>, ApiError> {
     match file.get(field) {
         None | Some(Value::Null) => Ok(None),
@@ -199,7 +186,6 @@ fn text<'v>(file: &'v Map<String, Value>, field: &str) -> Result<Option<&'v str>
     }
 }
 
-/// The `files` of a request as an object, `None` when absent.
 fn files_object(body: &Map<String, Value>) -> Result<Option<&Map<String, Value>>, ApiError> {
     match body.get("files") {
         None => Ok(None),
@@ -208,10 +194,6 @@ fn files_object(body: &Map<String, Value>) -> Result<Option<&Map<String, Value>>
     }
 }
 
-/// The files of `old` after the `files` of an update. Each key names a file of `old`, so one
-/// update renames a file onto the name of another that it deletes in any order: `null`, an
-/// object without `content` and `filename`, or blank content deletes a file, `filename`
-/// renames it, and a new name with content adds one.
 pub(crate) fn edit(old: &Files, changes: &Map<String, Value>) -> Result<Files, ApiError> {
     let mut files: Files = old
         .iter()
@@ -366,10 +348,6 @@ fn listing<'t>(
     }
 }
 
-/// The public gists. `GET /gists/public` links no `last` page, as live
-/// `gists/public?per_page=99&page=29` links only `prev`, `next` and `first`, while an anonymous
-/// `GET /gists?per_page=99` links `last` (2026-12-02); both link page 31 of 99, which answers
-/// `422`, as live GitHub does.
 fn public(ctx: &Ctx<'_>, paging: &Paging) -> Result<Reply, ApiError> {
     let gists: Vec<&Arc<Gist>> = ctx
         .tx()

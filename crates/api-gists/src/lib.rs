@@ -17,9 +17,6 @@ const GISTS_WRITE: Requirement = Requirement {
     scopes: &[],
 };
 
-/// A read of the signed-in user's own stars, which answers an anonymous caller `401` before it
-/// reads `Accept`, as live `GET /gists/starred` and `GET /gists/{gist_id}/star` with `Accept:
-/// image/png` do (2026-12-02).
 const SIGNED_IN: Requirement = Requirement {
     scope: Scope::User,
     any_of: &[],

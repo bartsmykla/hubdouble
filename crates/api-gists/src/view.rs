@@ -10,13 +10,8 @@ use serde::Serialize;
 
 use crate::rows::{File, Gist, Revision, Revisions};
 
-/// The most content that a single gist answers over all its files, in file order: live
-/// `gists/e0f05523842220e3f37ff61b1115532e` answers 921 600 bytes of a 1 090 069-byte first file
-/// and empty content for the two files after it, each `truncated` (2026-12-02).
 pub(crate) const CONTENT_BUDGET: usize = 900 * 1024;
 
-/// The part of `content` that fits what is left of `budget`, cut at a character boundary, and
-/// that much less budget.
 fn share<'c>(content: &'c str, budget: &mut usize) -> &'c str {
     let mut end = content.len().min(*budget);
     while !content.is_char_boundary(end) {
@@ -26,9 +21,6 @@ fn share<'c>(content: &'c str, budget: &mut usize) -> &'c str {
     &content[..end]
 }
 
-/// Base64 as Ruby's `Base64.encode64` writes it, which live GitHub answers for the base64 media
-/// type: lines of 60 characters, each ended by a newline (`gh api -H 'Accept:
-/// application/vnd.github.base64+json' gists/6cad326836d38bd3a7ae`, 2026-12-02).
 fn encode64(bytes: &[u8]) -> String {
     let flat = STANDARD.encode(bytes);
     let mut out = String::with_capacity(flat.len() + flat.len() / 60 + 1);
@@ -38,10 +30,7 @@ fn encode64(bytes: &[u8]) -> String {
     }
     out
 }
-/// The most files that a gist answers.
 pub(crate) const MAX_FILES: usize = 300;
-/// The most revisions in a single gist's `history`, as live
-/// `gists/968220c97e8da1d047a9a480fa432e54` answers 30 of more (2026-12-02).
 pub(crate) const MAX_HISTORY: usize = 30;
 
 const KINDS: &[(&str, &str, Option<&str>)] = &[
@@ -72,7 +61,6 @@ const KINDS: &[(&str, &str, Option<&str>)] = &[
     ("yml", "text/x-yaml", Some("YAML")),
 ];
 
-/// The `type` and `language` of a file name, as live gists give them for its extension.
 pub(crate) fn kind(name: &str) -> (&'static str, Option<&'static str>) {
     let extension = name.rsplit_once('.').map_or("", |(_, e)| e);
     let lower = extension.bytes().map(|b| b.to_ascii_lowercase());
@@ -152,7 +140,6 @@ pub(crate) struct ForkView {
 pub(crate) struct View<'a> {
     pub(crate) tx: &'a Tx,
     pub(crate) urls: &'a Urls,
-    /// Whether a single gist answers each file's content in base64.
     pub(crate) base64: bool,
 }
 
@@ -219,8 +206,6 @@ impl<'a> View<'a> {
         }
     }
 
-    /// A gist at `revision`, its latest revision when `None`. `full` adds the content of each
-    /// file, the forks and the history up to that revision, as a single gist answers them.
     pub(crate) fn gist<'g>(
         &self,
         gist: &'g Gist,

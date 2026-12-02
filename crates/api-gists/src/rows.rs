@@ -100,8 +100,6 @@ pub(crate) fn revision_key(gist_id: i64, version: &str) -> String {
 }
 
 impl Revision {
-    /// The revision of `files` on `parent`. Its `version` hashes only the parent's version, the
-    /// user, the time and the files, so the same seed gives the same versions on every start.
     pub(crate) fn new(
         id: i64,
         gist_id: i64,
@@ -183,8 +181,6 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// The 32 hex digits of a new gist's ID, from its row ID, so a seed gives the same IDs on
-/// every start.
 pub(crate) fn gist_key(id: i64) -> String {
     let mut hash = Sha1::new();
     hash.update(format!("gist {id}").as_bytes());
@@ -199,8 +195,6 @@ fn lines(before: &str, after: &str) -> (u32, u32) {
     (diff.count_additions(), diff.count_removals())
 }
 
-/// The lines added and removed from `before` to `after`; a file renamed with its content kept
-/// changes no line, as git's rename detection shows it.
 pub(crate) fn changes(before: &Files, after: &Files) -> (u32, u32) {
     let mut added: Vec<&File> = Vec::new();
     let mut removed: Vec<&File> = Vec::new();

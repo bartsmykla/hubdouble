@@ -37,8 +37,6 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The `gist` kind: a gist with its first revision at `created_at`, `2026-01-01T00:00:00Z`
-/// unless given, so the same seed gives the same IDs and versions on every start.
 pub(crate) fn gist(ctx: &mut SeedCtx<'_>, body: serde_json::Value) -> Result<(), ApiError> {
     let seed: GistSeed =
         serde_json::from_value(body).map_err(|e| ApiError::unprocessable(e.to_string()))?;
