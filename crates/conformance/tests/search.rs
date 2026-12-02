@@ -1661,6 +1661,60 @@ async fn an_issue_status_finds_the_items_of_its_state_in_a_repository_of_an_orga
 }
 
 #[tokio::test]
+async fn a_negated_commit_state_drops_the_same_positive_one_but_a_negated_issue_status_does_not() {
+    // Given Proposal alpha, whose head alone has a successful commit status, the pending pulls
+    // Proposal beta, Fix the parser and Old proposal, Write docs closed with no reason, and
+    // other issues in acme/public of the organization acme
+    let server = server_with_close_reasons().await;
+    succeed_head_of(&server, 1);
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    let (all, pending) = (titles("").await, titles("status:pending").await);
+    let (not_pending, not_success) = (
+        titles("-status:pending").await,
+        titles("-status:success").await,
+    );
+    let success = titles("status:success").await;
+    let cases: &[(&str, &[String])] = &[
+        ("status:pending+-status:pending", &not_pending),
+        ("-status:pending+status:pending", &not_pending),
+        ("status:success+-status:success", &not_success),
+        ("status:error+-status:error", &all),
+        ("status:SUCCESS+-status:SUCCESS", &all),
+        ("status:error+-status:ERROR", &[]),
+        ("status:pending+-status:PENDING", &pending),
+        ("status:pending+status:success+-status:pending", &success),
+        (
+            "status:pending+status:done+-status:pending",
+            &["Write docs".to_owned()],
+        ),
+        ("status:%22in+progress%22+-status:%22in+progress%22", &[]),
+    ];
+    assert!(![&all, &not_pending, &not_success].contains(&&pending));
+    assert_eq!(success, ["Proposal alpha"]);
+    for (query, expected) in cases {
+        // When a status and its negation are searched through REST
+        let found = titles(query).await;
+
+        // Then a negated commit state drops each positive one of the same value in the same
+        // case and still drops its items, while a negated issue status keeps the positive one,
+        // as live jquery/jquery searches found the 2592 of -status:pending for
+        // status:pending -status:pending in either order, the 5488 of -status:success for
+        // status:success -status:success, all 5664 items for status:error -status:error and
+        // status:SUCCESS -status:SUCCESS, none for status:error -status:ERROR, the 3072 of
+        // status:pending for status:pending -status:PENDING, the 176 of status:success for
+        // status:pending status:success -status:pending, 2373 of the 5434 of status:done for
+        // status:pending status:done -status:pending, and none for status:"in progress"
+        // -status:"in progress" and status:done -status:done
+        assert_eq!(found, *expected, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn an_issue_status_that_github_does_not_know_or_outside_an_organization_is_refused() {
     // Given acme/public of the organization acme, and erin/notes of the user erin
     let server = server().await;

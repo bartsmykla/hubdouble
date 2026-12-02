@@ -1332,6 +1332,13 @@ fn issue_status(value: &str) -> Option<Option<Filter<'static>>> {
     }))
 }
 
+fn rest_commit_state(value: &str) -> Option<Status> {
+    match rest_value("status", value).and_then(|v| Query::qualifier("status", v, false)) {
+        Some(Parsed::Filter(Filter::Status(state))) => Some(state),
+        _ => None,
+    }
+}
+
 fn commit_state(value: &str) -> bool {
     ["pending", "success", "failure", "error", "expected"]
         .iter()
@@ -1499,6 +1506,8 @@ struct Slots<'q> {
     not_states: Vec<Is>,
     unknown_states: Vec<&'q str>,
     not_unknown_states: Vec<&'q str>,
+    commit_states: Vec<&'q str>,
+    not_commit_states: Vec<&'q str>,
     is_kind: Option<Is>,
     type_kind: Option<Is>,
     merge: Option<Is>,
@@ -1548,10 +1557,6 @@ impl Slots<'_> {
                 self.archived.get_or_insert(v);
             }
             Parsed::Filter(Filter::Reason(v)) => self.reason_of(Reason::Known(v), negated),
-            Parsed::Filter(Filter::Status(v)) if !negated => self
-                .statuses
-                .get_or_insert_with(Vec::new)
-                .push(Filter::Status(v)),
             Parsed::Filter(Filter::Review(v)) if negated => self.not_reviews.push(v),
             Parsed::Filter(Filter::Review(v)) => self.review = Some(Reviewed::Known(v)),
             Parsed::Filter(Filter::Is(v @ (Is::Open | Is::Closed | Is::Pull | Is::Issue))) => {
@@ -1583,8 +1588,22 @@ impl Slots<'_> {
         }
     }
 
-    fn apply(self, q: &mut Query<'_>) {
-        match self.statuses {
+    fn apply_statuses(&mut self, q: &mut Query<'_>) {
+        let mut statuses = self.statuses.take();
+        for value in &self.commit_states {
+            if !self.not_commit_states.contains(value) {
+                let any = statuses.get_or_insert_with(Vec::new);
+                any.extend(rest_commit_state(value).map(Filter::Status));
+            }
+        }
+        for state in self
+            .not_commit_states
+            .iter()
+            .filter_map(|v| rest_commit_state(v))
+        {
+            q.add(true, Filter::Status(state));
+        }
+        match statuses {
             Some(any) if any.is_empty() => q.groups.push(Node::Any(Vec::new())),
             Some(any) => q.clauses.push(Clause {
                 negated: false,
@@ -1592,6 +1611,10 @@ impl Slots<'_> {
             }),
             None => {}
         }
+    }
+
+    fn apply(mut self, q: &mut Query<'_>) {
+        self.apply_statuses(q);
         match (self.reason, self.not_reason) {
             (Some(Reason::Known(v)), _) => q.add(false, Filter::Reason(v)),
             (Some(Reason::Unknown), _) => q.groups.push(Node::Any(Vec::new())),
@@ -1926,6 +1949,14 @@ impl<'q> Parser<'q> {
             return false;
         }
         let value = unquote(value);
+        if key == "status" && commit_state(value) {
+            if negated {
+                self.slots.not_commit_states.push(value);
+            } else {
+                self.slots.commit_states.push(value);
+            }
+            return true;
+        }
         let parsed = match rest_value(key, value).and_then(|v| Query::qualifier(key, v, negated)) {
             Some(parsed) => parsed,
             None => match key {
@@ -1971,15 +2002,10 @@ impl<'q> Parser<'q> {
                     return true;
                 }
                 "status" => {
-                    let status = if commit_state(value) {
-                        None
-                    } else {
-                        let Some(status) = issue_status(value) else {
-                            return self.refuse(Refusal::Status);
-                        };
-                        self.q.issue_status = true;
-                        status
+                    let Some(status) = issue_status(value) else {
+                        return self.refuse(Refusal::Status);
                     };
+                    self.q.issue_status = true;
                     match (status, negated) {
                         (Some(filter), true) => self.q.add(true, filter),
                         (_, true) => {}
@@ -2102,7 +2128,9 @@ impl<'q> Query<'q> {
     /// and so find nothing, as no item keeps one, and another value refuses the query. A
     /// commit state other than `pending`, `success` or `failure` in lower case finds nothing.
     /// The values of the `status:` qualifiers find any of their items, each negated one drops
-    /// its items, and [`Query::issue_status`] tells that the query names an issue status. The
+    /// its items, a negated commit state first drops each positive commit state of the same
+    /// value in the same case, which a negated issue status does not, and
+    /// [`Query::issue_status`] tells that the query names an issue status. The
     /// search finds nothing when an operator lacks a word on a side, also for `NOT` before
     /// `NOT`, when the first word left starts with an empty quoted text and another word
     /// follows, when an `is:` or `type:` value is unknown, or when a `state:` value is unknown
