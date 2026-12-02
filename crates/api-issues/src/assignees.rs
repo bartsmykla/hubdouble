@@ -88,6 +88,9 @@ fn logins(ctx: &Ctx<'_>, add: bool) -> Result<Vec<String>, ApiError> {
         return Ok(Vec::new());
     }
     let input: Logins = ctx.body::<Value>().and_then(|body| {
+        if !body.is_object() {
+            return Err(invalid("Issue", "assignees", "invalid"));
+        }
         serde_json::from_value(body).map_err(|_| invalid("Issue", "assignees", "invalid"))
     })?;
     if !add

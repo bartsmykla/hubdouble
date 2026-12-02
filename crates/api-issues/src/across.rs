@@ -4,12 +4,14 @@ use http::HeaderName;
 use hubdouble_api_pulls::{StateEvents, StateKind};
 use hubdouble_auth::{Actor, Target, authorize, repo_role};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Issue, IssueState, MembershipState, Repo, RepoRole,
-    Requirement, Scope, Timestamp,
+    Access, Account, AccountKind, ApiError, Issue, IssueState, MembershipState, Repo, RepoRole,
+    Requirement, Scope, Timestamp, TokenKind,
 };
 use hubdouble_render as r;
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Accounts, IssueComments, Issues, Labels, Memberships, Repos, Tx};
+use hubdouble_store::{
+    Accounts, Installations, IssueComments, Issues, Labels, Memberships, Repos, Tx,
+};
 use serde::Serialize;
 
 use crate::comments::REPOSITORY_COMMENTS;
@@ -98,6 +100,22 @@ fn me(ctx: &Ctx<'_>) -> Result<Arc<Account>, ApiError> {
 
 const SSO_HEADER: &str = "x-github-sso";
 
+fn app_reads_issues(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
+    let Actor::User { token, .. } = actor else {
+        return true;
+    };
+    let Some(app) = token.app_id.filter(|_| token.kind == TokenKind::User) else {
+        return true;
+    };
+    tx.table::<Installations>()
+        .of(app, repo.owner_id)
+        .is_some_and(|installation| {
+            ["issues", "pull_requests"]
+                .iter()
+                .any(|name| installation.permissions.get(*name) >= Some(&Access::Read))
+        })
+}
+
 fn readable<'r>(tx: &Tx, actor: &Actor, repos: &'r [Arc<Repo>]) -> (Vec<&'r Arc<Repo>>, Vec<i64>) {
     let mut withheld: Vec<i64> = Vec::new();
     let kept = repos
@@ -110,7 +128,10 @@ fn readable<'r>(tx: &Tx, actor: &Actor, repos: &'r [Arc<Repo>]) -> (Vec<&'r Arc<
                         .headers
                         .iter()
                         .any(|(name, _)| name.eq_ignore_ascii_case(SSO_HEADER));
-                    if sso && !withheld.contains(&repo.owner_id) {
+                    if sso
+                        && app_reads_issues(tx, actor, repo)
+                        && !withheld.contains(&repo.owner_id)
+                    {
                         withheld.push(repo.owner_id);
                     }
                     false

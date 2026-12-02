@@ -934,6 +934,9 @@ async fn assignees_are_listed_checked_added_and_removed() {
             &json!({"assignees": [ALICE, CAROL, "nobody"]}),
         )
         .await;
+    let not_an_object = alice
+        .call_json(Method::DELETE, &assignees, &json!([[BOB]]))
+        .await;
     let not_logins = alice
         .call_json(Method::DELETE, &assignees, &json!({"assignees": [17]}))
         .await;
@@ -956,6 +959,7 @@ async fn assignees_are_listed_checked_added_and_removed() {
     assert_eq!(by_reader.status, StatusCode::CREATED);
     assert_eq!(by_reader.json()["assignees"], added.json()["assignees"]);
     assert_eq!(removed.status, StatusCode::OK);
+    assert_eq!(not_an_object.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         error(&not_logins),
         (json!("Issue"), json!("assignees"), json!("invalid"))
