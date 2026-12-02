@@ -1483,12 +1483,6 @@ impl<'g> Groups<'g> {
         self.bytes + self.added.capacity() * size_of::<Group>() + table_bytes(&self.unions)
     }
 
-    fn most(&self, parts: usize) -> usize {
-        2 * parts * size_of::<u32>()
-            + vec_growth(&self.added, parts)
-            + table_growth(&self.unions, parts)
-    }
-
     fn push(&mut self, group: Group) -> u32 {
         if let Group::Heads(parts) | Group::Union(parts) = &group {
             self.bytes += parts.len() * size_of::<u32>();
@@ -1522,30 +1516,42 @@ impl<'g> Groups<'g> {
 
     fn union_of(
         &mut self,
-        same: &[(u32, u32)],
+        mut same: impl ExactSizeIterator<Item = u32>,
         (scratch, room): (&mut Vec<u32>, &mut usize),
     ) -> Option<u32> {
-        if let [(_, one)] = *same {
-            return Some(one);
+        if same.len() == 1 {
+            return same.next();
         }
         scratch.clear();
-        scratch.extend(same.iter().map(|&(_, group)| group));
+        reserve_within(scratch, same.len(), room)?;
+        scratch.extend(same);
         self.union(scratch, room)
     }
 }
 
-fn grouped(mut entries: Vec<(u32, u32)>, groups: &mut Groups<'_>) -> Vec<(u32, u32)> {
+fn grouped(mut entries: Steps, groups: &mut Groups<'_>, room: &mut usize) -> Option<Steps> {
+    let given = list_bytes(&entries);
     entries.sort_unstable();
-    entries
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter_map(|same| {
-            let group = match same {
-                [(_, head)] => Group::Head(*head),
-                _ => Group::Heads(same.iter().map(|&(_, head)| head).collect()),
-            };
-            Some((same.first()?.0, groups.push(group)))
-        })
-        .collect()
+    let heads = || entries.chunk_by(|a, b| a.0 == b.0);
+    let shared: usize = heads()
+        .filter(|same| same.len() > 1)
+        .map(|same| same.len() * size_of::<u32>())
+        .sum();
+    let mut out = Vec::new();
+    reserve_within(&mut out, heads().count(), room)?;
+    reserve_within(&mut groups.added, heads().count(), room)?;
+    *room = room.checked_sub(shared)?;
+    for same in heads() {
+        let group = match same {
+            [(_, head)] => Group::Head(*head),
+            _ => Group::Heads(same.iter().map(|&(_, head)| head).collect()),
+        };
+        if let Some(&(state, _)) = same.first() {
+            out.push((state, groups.push(group)));
+        }
+    }
+    *room += given;
+    Some(out)
 }
 
 struct Segment<'p, 'k> {
@@ -1710,17 +1716,11 @@ impl Index {
         groups: &mut Groups<'_>,
         (held, limit): (&mut usize, usize),
     ) -> Option<Self> {
-        let n = entries.len();
-        let unions = groups.most(2 * n) + list_growth(&groups.added, 2 * n);
-        let most = Index::most(n) + 3 * n * size_of::<(u32, u32)>() + unions;
-        if *held + groups.held() + most > limit {
-            return None;
-        }
-        let before = groups.held();
-        let entries = grouped(entries, groups);
-        let mut room = (unions + before).checked_sub(groups.held())?;
+        let given = list_bytes(&entries);
+        let mut room = limit.checked_sub(*held + groups.held())?;
+        let entries = grouped(entries, groups, &mut room)?;
         let index = Index::of(entries, states, (groups, &mut room))?;
-        *held += index.bytes();
+        *held = (*held + index.bytes()).checked_sub(given)?;
         Some(index)
     }
 
@@ -1729,17 +1729,32 @@ impl Index {
         states: &[State],
         (groups, room): (&mut Groups<'_>, &mut usize),
     ) -> Option<Self> {
-        let firsts = entries.iter().filter_map(|&(state, group)| {
+        let first = |&(state, group): &(u32, u32)| {
             let first = states.get(state as usize)?.first;
             (first != NONE).then_some((first, group))
-        });
-        let firsts: Steps = firsts.collect();
+        };
+        let mut firsts = Vec::new();
+        reserve_within(&mut firsts, entries.iter().filter_map(first).count(), room)?;
+        firsts.extend(entries.iter().filter_map(first));
+        let all = || {
+            let all = entries.iter().chain(&firsts);
+            all.filter_map(|&(state, group)| Some((states.get(state as usize)?, state, group)))
+        };
+        let count = |kind: fn(&State) -> bool| all().filter(|&(at, ..)| kind(at)).count();
         let mut index = Self::default();
         let (mut keyed, mut loose, mut spans) = (Vec::new(), Vec::new(), Vec::new());
-        for (state, group) in entries.into_iter().chain(firsts) {
-            let Some(at) = states.get(state as usize) else {
-                continue;
-            };
+        let plain = |at: &State| matches!(at.key, Key::Keyed(_)) && at.tokens.is_empty();
+        let spanned = |at: &State| matches!(at.key, Key::Keyed(_)) && !at.tokens.is_empty();
+        reserve_within(&mut keyed, count(plain), room)?;
+        reserve_within(&mut spans, count(spanned), room)?;
+        reserve_within(
+            &mut loose,
+            count(|at| matches!(at.key, Key::Loose(..))),
+            room,
+        )?;
+        let checked = count(|at| matches!(at.key, Key::Checked(_)));
+        reserve_within(&mut index.checked, checked, room)?;
+        for (at, state, group) in all() {
             match at.key {
                 Key::Keyed(key) if at.tokens.is_empty() => {
                     keyed.push((key, at.text, at.next, group, state));
@@ -1750,16 +1765,33 @@ impl Index {
                 Key::None => {}
             }
         }
+        *room += list_bytes(&entries) + list_bytes(&firsts);
+        drop((entries, firsts));
         keyed.sort_unstable();
-        index
-            .keyed
-            .reserve(keyed.chunk_by(|a, b| a.0 == b.0).count());
+        loose.sort_unstable();
+        spans.sort_unstable();
+        let fans = keyed.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).count();
+        let kinds = loose.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).count();
+        let steps = keyed
+            .chunk_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2))
+            .count()
+            + loose
+                .chunk_by(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2))
+                .count();
+        reserve_within(&mut index.fans, fans + kinds, room)?;
+        reserve_within(&mut index.steps, steps, room)?;
+        reserve_within(&mut index.loose, kinds, room)?;
+        reserve_within(&mut index.spans, spans.len(), room)?;
+        let keys = keyed.chunk_by(|a, b| a.0 == b.0).count();
+        reserve_table_within(&mut index.keyed, keys, room)?;
+        let keys = spans.chunk_by(|a, b| a.0 == b.0).count();
+        reserve_table_within(&mut index.span_keyed, keys, room)?;
         let mut scratch = Vec::new();
         for same in keyed.chunk_by(|a, b| a.0 == b.0) {
             let from = narrow(index.fans.len());
             for fan in same.chunk_by(|a, b| a.1 == b.1) {
-                let steps = fan.iter().map(|e| (e.2, e.3));
-                let steps = index.fan(steps, groups, (&mut scratch, &mut *room))?;
+                let to = (&mut scratch, &mut *room);
+                let steps = index.fan(fan, |e| (e.2, e.3), groups, to)?;
                 let glob = fan.first().and_then(|e| states.get(e.4 as usize));
                 let glob = glob.map_or(0..0, |at| at.glob.clone());
                 index.fans.push(Fan { glob, steps });
@@ -1768,19 +1800,14 @@ impl Index {
                 index.keyed.insert(key, (from, narrow(index.fans.len())));
             }
         }
-        loose.sort_unstable();
         for kind in loose.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            let steps = index.fan(
-                kind.iter().map(|e| (e.2, e.3)),
-                groups,
-                (&mut scratch, &mut *room),
-            )?;
+            let to = (&mut scratch, &mut *room);
+            let steps = index.fan(kind, |e| (e.2, e.3), groups, to)?;
             if let Some(&(count, star, ..)) = kind.first() {
                 index.loose.push((count, star, narrow(index.fans.len())));
                 index.fans.push(Fan { glob: 0..0, steps });
             }
         }
-        spans.sort_unstable();
         for same in spans.chunk_by(|a, b| a.0 == b.0) {
             let from = narrow(index.spans.len());
             index
@@ -1792,36 +1819,24 @@ impl Index {
                     .insert(key, (from, narrow(index.spans.len())));
             }
         }
-        index.fans.shrink_to_fit();
-        index.steps.shrink_to_fit();
-        index.loose.shrink_to_fit();
-        index.spans.shrink_to_fit();
-        index.checked.shrink_to_fit();
+        *room += list_bytes(&keyed) + list_bytes(&loose) + list_bytes(&spans);
+        *room += list_bytes(&scratch);
         Some(index)
     }
 
-    fn most(entries: usize) -> usize {
-        let items = 2 * entries;
-        2 * table_most(items, size_of::<(u64, (u32, u32))>())
-            + items
-                * (size_of::<Fan>()
-                    + 2 * size_of::<(u32, u32)>()
-                    + size_of::<(u32, bool, u32)>()
-                    + size_of::<(u32, u32, u32)>())
-    }
-
-    fn fan(
+    fn fan<T>(
         &mut self,
-        steps: impl Iterator<Item = (u32, u32)>,
+        fan: &[T],
+        step: impl Fn(&T) -> (u32, u32),
         groups: &mut Groups<'_>,
         (scratch, room): (&mut Vec<u32>, &mut usize),
     ) -> Option<Range<u32>> {
         let from = narrow(self.steps.len());
-        let steps: Steps = steps.collect();
-        for same in steps.chunk_by(|a, b| a.0 == b.0) {
-            if let Some(&(next, _)) = same.first() {
-                let group = groups.union_of(same, (&mut *scratch, &mut *room))?;
-                self.steps.push((next, group));
+        for same in fan.chunk_by(|a, b| step(a).0 == step(b).0) {
+            if let Some(first) = same.first() {
+                let parts = same.iter().map(|e| step(e).1);
+                let group = groups.union_of(parts, (&mut *scratch, &mut *room))?;
+                self.steps.push((step(first).0, group));
             }
         }
         Some(from..narrow(self.steps.len()))
@@ -1932,29 +1947,27 @@ impl Built {
         (states, room): (&[State], &mut usize),
         groups: &mut Groups<'_>,
     ) -> Option<u32> {
+        let given = list_bytes(&entries);
         if let Some(&id) = self.ids.get(entries.as_slice()) {
+            *room += given;
             return Some(id);
         }
-        let n = entries.len();
-        let mut unions = groups.most(2 * n);
-        let most = Index::most(n)
-            + 2 * n * size_of::<(u32, u32)>()
-            + vec_growth(&self.indexes, 1)
-            + vec_growth(&self.entries, 1)
-            + table_growth(&self.ids, 1)
-            + unions;
-        room.checked_sub(most)?;
         let before = self.held() + groups.held();
+        let mut left = *room;
+        reserve_within(&mut self.indexes, 1, &mut left)?;
+        reserve_within(&mut self.entries, 1, &mut left)?;
+        reserve_table_within(&mut self.ids, 1, &mut left)?;
+        let keys = 2 * size_of_val(entries.as_slice());
+        left = left.checked_sub(keys)?;
         let key: Box<[(u32, u32)]> = entries.as_slice().into();
-        let index = Index::of(entries, states, (groups, &mut unions))?;
-        self.bytes += index.bytes() + 2 * key.len() * size_of::<(u32, u32)>();
+        let copy = key.clone();
+        let index = Index::of(entries, states, (groups, &mut left))?;
+        self.bytes += index.bytes() + keys;
         let id = narrow(self.next());
         self.indexes.push(index);
-        self.entries.push(key.clone());
+        self.entries.push(copy);
         self.ids.insert(key, id);
-        let after = self.held() + groups.held();
-        debug_assert!(after <= before + most);
-        *room = (*room + before).checked_sub(after)?;
+        *room = (*room + before + given).checked_sub(self.held() + groups.held())?;
         Some(id)
     }
 
@@ -2556,8 +2569,12 @@ fn joined(at: &mut Stepper<'_, '_>, out: &mut Vec<Stepped>) -> Option<()> {
     if hits < 2 {
         return Some(());
     }
+    let alike = out.iter().all(|part| part.file == part.dir);
     let files = out.iter().filter(|part| part.file.is_some()).count();
-    let dirs = out.iter().filter(|part| part.dir.is_some()).count();
+    let dirs = out
+        .iter()
+        .filter(|part| part.dir.is_some() && !alike)
+        .count();
     let mut room = at.room()?;
     let [file, dir, _] = &mut at.scratch;
     file.clear();
@@ -2566,9 +2583,9 @@ fn joined(at: &mut Stepper<'_, '_>, out: &mut Vec<Stepped>) -> Option<()> {
     reserve_within(dir, dirs, &mut room)?;
     for part in out.iter_mut() {
         file.extend(part.file.take());
-        dir.extend(part.dir.take());
+        dir.extend(part.dir.take().filter(|_| !alike));
     }
-    let same = file == dir;
+    let same = alike || file == dir;
     let mut joined = Stepped::default();
     if !file.is_empty() {
         joined.file = Some(at.groups.union(file, &mut room)?);
@@ -2807,10 +2824,7 @@ impl Matcher {
             let Some(at) = self.states.get(state as usize) else {
                 continue;
             };
-            if same.len() > 1 {
-                parts.clear();
-                reserve_within(parts, same.len(), &mut room)?;
-            }
+            let same = same.iter().map(|&(_, group)| group);
             let group = groups.union_of(same, (parts, &mut room))?;
             match at.step {
                 Step::Done => {
@@ -3248,6 +3262,18 @@ fn put<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
     spare.checked_sub(map_growth(map, 1))?;
     map.insert(key, value);
     *spare = spare.checked_sub(table_bytes(map).saturating_sub(old))?;
+    Some(())
+}
+
+fn reserve_table_within<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
+    table: &mut HashMap<K, V, S>,
+    more: usize,
+    room: &mut usize,
+) -> Option<()> {
+    let before = table_bytes(table);
+    room.checked_sub(table_growth(table, more))?;
+    table.reserve(more);
+    *room = (*room + before).checked_sub(table_bytes(table))?;
     Some(())
 }
 
@@ -4905,8 +4931,9 @@ mod tests {
     }
 
     #[test]
-    fn an_index_build_takes_from_its_room_only_the_bytes_it_keeps() {
-        // Given a matcher of the rule `*.rs`, and 64 entries of one of its states
+    fn an_index_build_takes_from_its_room_only_the_bytes_it_keeps_and_gives_back_its_entries() {
+        // Given a matcher of the rule `*.rs`, and 64 entries of one of its states in a list
+        // whose bytes the room no longer holds
         let rules = Rules::of("*.rs @o\n".to_owned(), LIMITS);
         let matcher = &whole(&rules).matcher;
         let glob = matcher
@@ -4914,19 +4941,61 @@ mod tests {
             .iter()
             .position(|at| matches!(at.step, Step::Glob))
             .map_or(0, narrow);
-        let entries: Steps = (0..64).map(|group| (glob, group)).collect();
+        let entries = || -> Steps { (0..64).map(|group| (glob, group)).collect() };
+        let given = list_bytes(&entries());
 
-        // When the built indexes add an index of those entries in 1 MiB
+        // When the built indexes add an index of those entries in 1 MiB, and then add the
+        // same entries again
         let mut groups = Groups::new(&matcher.groups);
         let mut built = Built::after(matcher.wide.next());
         let before = built.held() + groups.held();
         let mut room = 1 << 20;
-        let added = built.add(entries, (&matcher.states, &mut room), &mut groups);
-
-        // Then the room left is 1 MiB less what the indexes and groups hold after the build
-        assert!(added.is_some());
+        let added = built.add(entries(), (&matcher.states, &mut room), &mut groups);
         let kept = built.held() + groups.held() - before;
-        assert_eq!(room, (1 << 20) - kept);
+        let built_room = room;
+        let again = built.add(entries(), (&matcher.states, &mut room), &mut groups);
+
+        // Then the first build leaves 1 MiB less what the indexes and groups hold after it,
+        // with the bytes of the entries back, and the second finds the same index, keeps
+        // nothing more and gives back the bytes of its entries
+        assert!(added.is_some());
+        assert_eq!(built_room, (1 << 20) - kept + given);
+        assert_eq!(again, added);
+        assert_eq!(built.held() + groups.held() - before, kept);
+        assert_eq!(room, built_room + given);
+    }
+
+    #[test]
+    fn an_index_build_fails_in_a_room_that_holds_what_it_keeps_but_not_its_work_lists() {
+        // Given a matcher of the rule `*.rs`, 64 entries of one of its states, and the bytes
+        // that the build of their index keeps beside the entries it gives back
+        let rules = Rules::of("*.rs @o\n".to_owned(), LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let glob = matcher
+            .states
+            .iter()
+            .position(|at| matches!(at.step, Step::Glob))
+            .map_or(0, narrow);
+        let entries = || -> Steps { (0..64).map(|group| (glob, group)).collect() };
+        let fresh = || {
+            (
+                Groups::new(&matcher.groups),
+                Built::after(matcher.wide.next()),
+            )
+        };
+        let (mut groups, mut built) = fresh();
+        let mut room = 1 << 20;
+        let fits = built.add(entries(), (&matcher.states, &mut room), &mut groups);
+        let kept = (1 << 20) - room + list_bytes(&entries());
+
+        // When a fresh build of the same entries gets only the room for what it keeps
+        let (mut groups, mut built) = fresh();
+        let mut room = kept;
+        let tight = built.add(entries(), (&matcher.states, &mut room), &mut groups);
+
+        // Then it fails rather than holds its work lists past its room
+        assert!(fits.is_some());
+        assert!(tight.is_none());
     }
 
     #[test]
@@ -4956,6 +5025,39 @@ mod tests {
             [Stepped {
                 file: Some(7),
                 dir: None,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_join_of_hits_that_end_files_and_directories_at_one_group_takes_room_for_one_list() {
+        // Given four steps that each end both a file and a directory at one group
+        let rules = Rules::of("a @o\n".to_owned(), LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let both = Stepped {
+            file: Some(7),
+            dir: Some(7),
+            ..Stepped::default()
+        };
+        let mut out = vec![both; 4];
+
+        // When they join in a walk with 16 bytes of room, room for one list of four groups
+        let fixed = (
+            Groups::new(&matcher.groups),
+            Built::after(matcher.wide.next()),
+        );
+        let mut at = Stepper::new(fixed, 0);
+        at.budget = at.held() + 16;
+        let made = super::joined(&mut at, &mut out);
+
+        // Then the join fits and ends both files and directories at that group
+        assert!(made.is_some());
+        assert!(matches!(
+            out.as_slice(),
+            [Stepped {
+                file: Some(7),
+                dir: Some(7),
                 ..
             }]
         ));
