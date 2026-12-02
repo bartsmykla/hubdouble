@@ -26,11 +26,15 @@ pub fn ancestors<'a>(teams: &'a Teams, team: &'a Team) -> impl Iterator<Item = &
 pub fn descendants<'a>(teams: &'a Teams, team: &Team) -> impl Iterator<Item = &'a Arc<Team>> {
     let org_id = team.org_id;
     let children = move |id| teams.child_teams(id).filter(move |t| t.org_id == org_id);
-    let mut stack: Vec<_> = children(team.id).collect();
+    let mut stack = vec![children(team.id)];
     std::iter::from_fn(move || {
-        let next = stack.pop()?;
-        stack.extend(children(next.id));
-        Some(next)
+        loop {
+            if let Some(next) = stack.last_mut()?.next() {
+                stack.push(children(next.id));
+                return Some(next);
+            }
+            stack.pop();
+        }
     })
     .take(teams.len())
 }
@@ -38,8 +42,11 @@ pub fn descendants<'a>(teams: &'a Teams, team: &Team) -> impl Iterator<Item = &'
 pub fn team_member(tx: &Tx, team: &Team, user_id: i64) -> Option<TeamRole> {
     let teams = tx.table::<Teams>();
     let direct = team.members.iter().find(|m| m.user_id == user_id);
-    let inherited =
-        || descendants(teams, team).any(|child| child.members.iter().any(|m| m.user_id == user_id));
+    let inherited = || {
+        teams.teams_of(user_id).any(|child| {
+            child.org_id == team.org_id && ancestors(teams, child).any(|up| up.id == team.id)
+        })
+    };
     let role = direct
         .map(|m| m.role)
         .or_else(|| inherited().then_some(TeamRole::Member))?;
