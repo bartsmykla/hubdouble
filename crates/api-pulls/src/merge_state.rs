@@ -8,7 +8,7 @@ use foldhash::fast::FixedState;
 use hubdouble_api_gitdata::branch_rules::{self, CheckResults, MergeMethod, RequiredChecks, Via};
 use hubdouble_api_gitdata::codeowners::{self, Shape};
 use hubdouble_git::{Ancestry, Git, GitError, ObjectId, RefChange};
-use hubdouble_model::{ApiError, Issue, IssueState, Pull, codeowners_glob};
+use hubdouble_model::{ApiError, Issue, IssueState, Pull, codeowners_glob, codeowners_glob_bytes};
 use hubdouble_store::{Entity, Repos, Rows, Tx, TxMut};
 use sha2::{Digest as _, Sha256};
 
@@ -413,6 +413,7 @@ impl Classes {
         paths: &[impl AsRef<str>],
         (limit, budget): (usize, usize),
     ) -> Option<Self> {
+        limit.checked_sub(paths.len() * size_of::<u32>())?;
         let mut merged = Merged::new(paths.len());
         rules.each_part(|part| {
             let room = limit.checked_sub(merged.bytes())?;
@@ -422,7 +423,7 @@ impl Classes {
             };
             merged.add(classes, &of_files, limit)
         })?;
-        Some(merged.into())
+        merged.into_classes(limit)
     }
 
     fn direct(rules: &Rules, found: &[u32], paths: &[String], limit: usize) -> Option<Self> {
@@ -435,20 +436,28 @@ impl Classes {
         paths: &[impl AsRef<str>],
         limit: usize,
     ) -> Option<(Self, Vec<u32>)> {
+        let mut bytes = paths.len() * (size_of::<Vec<usize>>() + 3 * size_of::<u32>())
+            + found.len() * size_of::<usize>();
+        if bytes > limit {
+            return None;
+        }
         let (mut sets, mut lists, mut list_ends) = (
             Vec::<Vec<usize>>::with_capacity(paths.len()),
             Vec::with_capacity(paths.len()),
             Vec::with_capacity(paths.len()),
         );
         let mut of_files = Vec::with_capacity(paths.len());
-        let (mut bytes, mut copies) = (0, 0);
+        let (mut covering, mut copies) = (Vec::with_capacity(found.len()), 0);
         for path in paths {
-            let covering: Vec<usize> = found
-                .iter()
-                .rev()
-                .map(|&i| i as usize)
-                .filter(|&i| codeowners::covers(rules.pattern(narrow(i)), path.as_ref()))
-                .collect();
+            let path = path.as_ref();
+            covering.clear();
+            for &i in found.iter().rev() {
+                let pattern = rules.pattern(i);
+                limit.checked_sub(bytes + codeowners_glob_bytes(pattern, path))?;
+                if codeowners::covers(pattern, path) {
+                    covering.push(i as usize);
+                }
+            }
             if covering.is_empty() {
                 of_files.push(NONE);
                 continue;
@@ -460,9 +469,12 @@ impl Classes {
             of_files.push(narrow(sets.len()));
             lists.push(narrow(sets.len()));
             list_ends.push(narrow(lists.len()));
-            bytes += 2 * size_of::<u32>();
+            bytes += 2 * size_of::<u32>() + covering.len() * size_of::<usize>();
+            if bytes > limit {
+                return None;
+            }
             copies += covering.len();
-            sets.push(covering);
+            sets.push(covering.clone());
         }
         let fill = |class: usize, out: &mut Vec<usize>| {
             out.extend_from_slice(sets.get(class).map_or(&[][..], Vec::as_slice));
@@ -622,8 +634,12 @@ struct Merged {
     names: usize,
     chains: Vec<(u32, u32)>,
     chain_ends: Vec<u32>,
-    files: Vec<Vec<u32>>,
-    listed: usize,
+    lists: Vec<u32>,
+    list_ends: Vec<u32>,
+    joins: Vec<(u32, u32, u32)>,
+    joined: HashMap<(u32, u32), u32, FixedState>,
+    files: Vec<u32>,
+    parts: usize,
 }
 
 impl Merged {
@@ -633,43 +649,42 @@ impl Merged {
             names: 0,
             chains: Vec::new(),
             chain_ends: Vec::new(),
-            files: vec![Vec::new(); files],
-            listed: 0,
+            lists: Vec::new(),
+            list_ends: Vec::new(),
+            joins: Vec::new(),
+            joined: HashMap::default(),
+            files: vec![NONE; files],
+            parts: 0,
         }
     }
 
     fn bytes(&self) -> usize {
-        let held = self.names
-            + self.owners.capacity() * (size_of::<(Box<[Box<str>]>, u32)>() + 1)
+        self.names
+            + table_bytes(&self.owners)
             + list_bytes(&self.chains)
             + list_bytes(&self.chain_ends)
+            + list_bytes(&self.lists)
+            + list_bytes(&self.list_ends)
+            + list_bytes(&self.joins)
+            + table_bytes(&self.joined)
             + list_bytes(&self.files)
-            + self.listed;
-        let converted = self.owners.capacity() * size_of::<Box<[Box<str>]>>()
-            + list_bytes(&self.chains)
-            + list_bytes(&self.chain_ends)
-            + self.listed
-            + self.files.len() * size_of::<u32>()
-            + table_most(self.files.len(), size_of::<&[u32]>());
-        held + converted
     }
 
     fn add(&mut self, classes: Classes, of_files: &[u32], limit: usize) -> Option<()> {
-        let mut growth = 2 * map_growth(&self.owners, classes.owners.len())
+        self.joined.clear();
+        let part_bytes = classes.bytes() + size_of_val(of_files);
+        let growth = map_growth(&self.owners, classes.owners.len())
             + classes
                 .owners
                 .iter()
                 .map(|names| names_bytes(names))
                 .sum::<usize>()
-            + 2 * list_growth(&self.chains, classes.chains.len())
-            + 2 * list_growth(&self.chain_ends, classes.chain_ends.len());
-        for (file, &list) in self.files.iter().zip(of_files) {
-            if list != NONE {
-                let more = run(&classes.lists, &classes.list_ends, list as usize).len();
-                growth += 2 * list_growth(file, more);
-            }
-        }
-        limit.checked_sub(self.bytes() + classes.bytes() + growth)?;
+            + list_growth(&self.chains, classes.chains.len())
+            + list_growth(&self.chain_ends, classes.chain_ends.len())
+            + list_growth(&self.lists, classes.lists.len())
+            + list_growth(&self.list_ends, classes.list_ends.len());
+        limit.checked_sub(self.bytes() + part_bytes + growth)?;
+        self.parts += 1;
         let offset = narrow(self.chain_ends.len());
         let ids: Vec<u32> = classes
             .owners
@@ -690,16 +705,91 @@ impl Merged {
             }
             self.chain_ends.push(narrow(self.chains.len()));
         }
-        for (file, &list) in self.files.iter_mut().zip(of_files) {
+        let (first, at) = (narrow(self.list_ends.len()), narrow(self.lists.len()));
+        self.lists
+            .extend(classes.lists.iter().map(|&class| class + offset));
+        self.list_ends
+            .extend(classes.list_ends.iter().map(|&end| end + at));
+        let rest = self.bytes() - list_bytes(&self.joins) - table_bytes(&self.joined) + part_bytes;
+        let Self {
+            joins,
+            joined,
+            files,
+            ..
+        } = self;
+        for (file, &list) in files.iter_mut().zip(of_files) {
             if list == NONE {
                 continue;
             }
-            let before = file.capacity();
-            let classes = run(&classes.lists, &classes.list_ends, list as usize);
-            file.extend(classes.iter().map(|&class| class + offset));
-            self.listed += (file.capacity() - before) * size_of::<u32>();
+            let (earlier, part) = (*file, first + list);
+            if let Some(&join) = joined.get(&(earlier, part)) {
+                *file = join;
+                continue;
+            }
+            let grown = vec_growth(joins, 1) + map_growth(joined, 1);
+            limit.checked_sub(rest + list_bytes(joins) + table_bytes(joined) + grown)?;
+            let length = joins.get(earlier as usize).map_or(0, |join| join.2)
+                + narrow(run(&classes.lists, &classes.list_ends, list as usize).len());
+            *file = narrow(joins.len());
+            joined.insert((earlier, part), *file);
+            joins.push((earlier, part, length));
         }
         Some(())
+    }
+
+    fn into_classes(self, limit: usize) -> Option<Classes> {
+        let mut seen = vec![false; self.joins.len()];
+        let (mut count, mut total) = (0, 0);
+        for &join in &self.files {
+            if let Some(shown) = seen.get_mut(join as usize)
+                && !*shown
+            {
+                *shown = true;
+                count += 1;
+                total += self
+                    .joins
+                    .get(join as usize)
+                    .map_or(0, |join| join.2 as usize);
+            }
+        }
+        let built = seen.len()
+            + (total + count + self.parts) * size_of::<u32>()
+            + self.owners.len() * size_of::<Box<[Box<str>]>>()
+            + list_bytes(&self.chains)
+            + list_bytes(&self.chain_ends);
+        limit.checked_sub(self.bytes() + built)?;
+        seen.fill(false);
+        let (mut lists, mut list_ends) = (Vec::with_capacity(total), Vec::with_capacity(count));
+        let mut parts = Vec::with_capacity(self.parts);
+        for &join in &self.files {
+            let Some(shown) = seen.get_mut(join as usize).filter(|shown| !**shown) else {
+                continue;
+            };
+            *shown = true;
+            parts.clear();
+            let mut next = join;
+            while let Some(&(earlier, part, _)) = self.joins.get(next as usize) {
+                parts.push(part);
+                next = earlier;
+            }
+            for &part in parts.iter().rev() {
+                lists.extend_from_slice(run(&self.lists, &self.list_ends, part as usize));
+            }
+            list_ends.push(narrow(lists.len()));
+        }
+        let mut owners: Vec<Box<[Box<str>]>> = vec![Box::default(); self.owners.len()];
+        for (names, id) in self.owners {
+            if let Some(at) = owners.get_mut(id as usize) {
+                *at = names;
+            }
+        }
+        Some(Classes {
+            owners: owners.into(),
+            chains: self.chains.into(),
+            chain_ends: self.chain_ends.into(),
+            lists: lists.into(),
+            list_ends: list_ends.into(),
+        })
     }
 }
 
@@ -709,33 +799,6 @@ fn names_bytes(names: &[Box<str>]) -> usize {
             .iter()
             .map(|name| name.len() + size_of::<Box<str>>())
             .sum::<usize>()
-}
-
-impl From<Merged> for Classes {
-    fn from(merged: Merged) -> Self {
-        let mut owners: Vec<Box<[Box<str>]>> = vec![Box::default(); merged.owners.len()];
-        for (names, id) in merged.owners {
-            if let Some(at) = owners.get_mut(id as usize) {
-                *at = names;
-            }
-        }
-        let mut seen: HashSet<&[u32], FixedState> = HashSet::default();
-        let (mut lists, mut list_ends) = (Vec::new(), Vec::new());
-        for list in &merged.files {
-            if list.is_empty() || !seen.insert(list) {
-                continue;
-            }
-            lists.extend_from_slice(list);
-            list_ends.push(narrow(lists.len()));
-        }
-        Self {
-            owners: owners.into(),
-            chains: merged.chains.into(),
-            chain_ends: merged.chain_ends.into(),
-            lists: lists.into(),
-            list_ends: list_ends.into(),
-        }
-    }
 }
 
 impl Entity for MergeFacts {
@@ -1608,8 +1671,9 @@ impl Index {
                         continue;
                     };
                     work += 1;
-                    if codeowners_glob(text.get(wide(&fan.glob)).unwrap_or_default(), segment.text)
-                    {
+                    let glob = text.get(wide(&fan.glob)).unwrap_or_default();
+                    room.checked_sub(codeowners_glob_bytes(glob, segment.text))?;
+                    if codeowners_glob(glob, segment.text) {
                         push_within(sig, i, room)?;
                     }
                 }
@@ -2432,7 +2496,9 @@ impl Matcher {
             return Some(());
         };
         if at.tokens.is_empty() {
-            if codeowners_glob(text.get(wide(&at.glob)).unwrap_or_default(), name) {
+            let glob = text.get(wide(&at.glob)).unwrap_or_default();
+            room.checked_sub(codeowners_glob_bytes(glob, name))?;
+            if codeowners_glob(glob, name) {
                 push_within(out, (at.next, group), room)?;
             }
             return Some(());
@@ -4457,23 +4523,81 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_of_a_class_list_that_many_files_share_stops_before_it_passes_its_limit() {
-        // Given a part of the rules whose 1000 files share one list of 1000 classes, each a
-        // chain of one rule of one owner, which takes 4 MB once each file holds the list
-        let part = Classes {
+    fn a_walk_that_checks_a_long_name_of_other_than_ascii_with_a_glob_stops_within_its_room() {
+        // Given a rule `*é*` that the walk checks with the glob, and a file whose name holds
+        // 512 KiB of `a` around an `é`, which the glob reads as 2 MiB of chars
+        let rules = Rules::of("*é* @o\n".to_owned(), LIMITS);
+        let half = "a".repeat(1 << 18);
+        let paths = [format!("{half}é{half}")];
+        let matcher = &whole(&rules).matcher;
+
+        // When the walk runs in 1 MiB past its tree of paths
+        let walked = matcher.walk(&rules.text, &paths, setup_bytes(&paths) + (1 << 20));
+
+        // Then it stops before the glob copies the name
+        assert!(walked.is_err());
+    }
+
+    fn part_of_lists(lists: &[&[u32]]) -> Classes {
+        let classes = lists
+            .iter()
+            .flat_map(|list| list.iter())
+            .max()
+            .map_or(0, |&c| c + 1);
+        Classes {
             owners: vec![vec![Box::from("@o")].into_boxed_slice()].into(),
-            chains: vec![(0, 0); 1000].into(),
-            chain_ends: (1..=1000).collect(),
-            lists: (0..1000).collect(),
-            list_ends: vec![1000].into(),
-        };
+            chains: vec![(0, 0); classes as usize].into(),
+            chain_ends: (1..=classes).collect(),
+            lists: lists.iter().flat_map(|list| list.iter().copied()).collect(),
+            list_ends: lists
+                .iter()
+                .scan(0, |end, list| {
+                    *end += narrow(list.len());
+                    Some(*end)
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_merge_keeps_once_a_class_list_that_many_files_share() {
+        // Given a part of the rules whose 110000 files share one list of 1000 classes, which
+        // takes 440 MB once each file holds a copy of the list
+        let shared: Vec<u32> = (0..1000).collect();
+        let part = part_of_lists(&[&shared]);
+        let mut merged = Merged::new(110_000);
+
+        // When the merge adds the part and builds the classes within the owner index limit
+        let added = merged.add(part, &vec![0; 110_000], OWNER_INDEX_BYTES);
+        let classes = merged.into_classes(OWNER_INDEX_BYTES);
+
+        // Then the classes hold the shared list once
+        assert!(added.is_some());
+        let classes = classes.unwrap_or_else(|| panic!("the classes fit"));
+        assert_eq!(
+            (&*classes.lists, &*classes.list_ends),
+            (&shared[..], &[1000][..])
+        );
+    }
+
+    #[test]
+    fn a_merge_whose_class_lists_pass_its_limit_stops_before_it_builds_them() {
+        // Given a part whose 1000 files share a list of 1000 classes and a part that gives each
+        // file a class of its own, so that the 1000 lists of the files hold about 4 MB
+        let shared: Vec<u32> = (0..1000).collect();
+        let own: Vec<[u32; 1]> = (0..1000).map(|class| [class]).collect();
+        let lists: Vec<&[u32]> = own.iter().map(<[u32; 1]>::as_slice).collect();
+        let files: Vec<u32> = (0..1000).collect();
         let mut merged = Merged::new(1000);
 
-        // When the merge adds the part within 1 MiB
-        let added = merged.add(part, &[0; 1000], 1 << 20);
+        // When the merge adds both parts and builds the classes within 1 MiB
+        let first = merged.add(part_of_lists(&[&shared]), &[0; 1000], 1 << 20);
+        let second = merged.add(part_of_lists(&lists), &files, 1 << 20);
+        let held = merged.bytes();
+        let classes = merged.into_classes(1 << 20);
 
-        // Then it refuses the part and holds no more than its limit
-        assert!(added.is_none());
-        assert!(merged.bytes() <= 1 << 20);
+        // Then both parts fit while they are shared, and the lists of the files do not
+        assert!(first.is_some() && second.is_some() && held <= 1 << 20);
+        assert!(classes.is_none());
     }
 }

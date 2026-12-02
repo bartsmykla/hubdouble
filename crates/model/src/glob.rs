@@ -17,6 +17,20 @@ pub fn codeowners_glob(pattern: &str, text: &str) -> bool {
     matches::<false>(pattern, text)
 }
 
+/// The most heap bytes that [`codeowners_glob`] holds at once for `pattern` and `text`: a
+/// copy of both as `char`s when either is not ASCII, 4 bytes for each pattern token, and two
+/// rows of one byte for each text character, each list up to twice its length.
+#[must_use]
+pub fn codeowners_glob_bytes(pattern: &str, text: &str) -> usize {
+    let (p, t) = (pattern.len(), text.len());
+    let chars = if pattern.is_ascii() && text.is_ascii() {
+        0
+    } else {
+        2 * size_of::<char>() * (p + t)
+    };
+    chars + 2 * size_of::<u32>() * p.max(4) + 2 * (t + 1)
+}
+
 const MAX_DEPTH: usize = 64;
 
 trait Unit: Copy + Ord + From<u8> {}
