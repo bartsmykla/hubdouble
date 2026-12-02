@@ -627,6 +627,12 @@ impl Git {
         refs::list(tx, repo, prefix)
     }
 
+    /// Whether the repository has any ref, without listing them.
+    #[must_use]
+    pub fn has_refs(&self, tx: &Tx, repo: i64) -> bool {
+        refs::any(tx, repo)
+    }
+
     /// Every ref change goes through here, and runs the subscribers in the same transaction.
     /// `sender` is the account ID of the actor. `old` is the value the caller expects, `None`
     /// meaning the ref must not exist; `new` `None` deletes the ref. Setting a ref to its

@@ -591,7 +591,7 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let object = supplied(body.object, "object")?;
     let kind = supplied(body.kind, "type")?;
     let repo = ctx.repo()?.id;
-    if ctx.git().refs(ctx.tx(), repo, "").is_empty() {
+    if !ctx.git().has_refs(ctx.tx(), repo) {
         return Err(ApiError::conflict("Git Repository is empty."));
     }
     let target_kind = match kind.as_str() {

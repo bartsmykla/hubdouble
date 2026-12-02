@@ -115,6 +115,13 @@ pub(crate) fn resolve(tx: &Tx, repo: i64, name: &str) -> Option<ObjectId> {
         .find_map(|prefix| map.get(&format!("{prefix}{name}")).copied())
 }
 
+pub(crate) fn any(tx: &Tx, repo: i64) -> bool {
+    tx.table::<Refs>()
+        .by_repo
+        .get(&repo)
+        .is_some_and(|map| !map.is_empty())
+}
+
 pub(crate) fn list(tx: &Tx, repo: i64, prefix: &str) -> Vec<Ref> {
     let Some(map) = tx.table::<Refs>().by_repo.get(&repo) else {
         return Vec::new();
