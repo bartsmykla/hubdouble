@@ -11,6 +11,7 @@ const NARROW: &str = "ghs_check_suites_without_checks";
 const OTHER_TOKEN: &str = "ghs_check_suites_other_app";
 const OTHER_APP_ID: i64 = 4002;
 const OTHER_INSTALLATION_ID: i64 = 5002;
+const SUITES: &str = "repos/acme/public/check-suites";
 const PREFERENCES: &str = "repos/acme/public/check-suites/preferences";
 
 fn entries() -> Vec<Value> {
@@ -156,6 +157,15 @@ fn suites_requested(all: &[Delivery]) -> Vec<Value> {
         .collect()
 }
 
+fn ids(list: &Value) -> Vec<i64> {
+    list["check_runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|run| run["id"].as_i64())
+        .collect()
+}
+
 #[tokio::test]
 async fn preferences_turn_off_the_suites_a_push_makes_for_an_app() {
     // Given the other App turns its automatic suites off, and the fixture App keeps them on
@@ -203,6 +213,140 @@ async fn preferences_turn_off_the_suites_a_push_makes_for_an_app() {
 }
 
 #[tokio::test]
+async fn an_app_creates_its_suite_once_and_github_sends_no_event_for_it() {
+    // Given the fixture App's automatic suites are off and the feature branch is pushed
+    let server = start().await;
+    let client = app_client(&server);
+    let off = json!({"auto_trigger_checks": [{"app_id": fixture::APP_ID, "setting": false}]});
+    checked(
+        &client.call_json(Method::PATCH, PREFERENCES, &off).await,
+        200,
+        "checks/set-suites-preferences",
+    );
+    let head = push_feature(&server);
+    drain(&server).await;
+    // When the App creates its suite on the head twice
+    let body = json!({"head_sha": head});
+    let created = checked(
+        &client.post(SUITES, &body).await,
+        201,
+        "checks/create-suite",
+    );
+    let again = checked(
+        &client.post(SUITES, &body).await,
+        200,
+        "checks/create-suite",
+    );
+    let all = drain(&server).await;
+    // Then the second call answers the first suite, as the docs describe, and no event goes out
+    assert_eq!(again["id"], created["id"]);
+    assert_eq!(created["app"]["id"], fixture::APP_ID);
+    assert_eq!(created["head_sha"], head);
+    assert_eq!(created["head_branch"], "feature");
+    assert_eq!(created["status"], "queued");
+    assert_eq!(created["conclusion"], Value::Null);
+    assert_eq!(created["after"], head);
+    assert_eq!(created["latest_check_runs_count"], 0);
+    assert!(
+        all.iter()
+            .all(|d| d.header("x-github-event") != "check_suite"),
+        "a created suite sends no check_suite event"
+    );
+}
+
+#[tokio::test]
+async fn a_suite_create_refuses_what_github_refuses() {
+    // Given
+    let server = start().await;
+    let unknown = json!({"head_sha": "0000000000000000000000000000000000000001"});
+    let branch = json!({"head_sha": "main"});
+    // When
+    let missing = app_client(&server).post(SUITES, &unknown).await;
+    let named = app_client(&server).post(SUITES, &branch).await;
+    let person = GoGithub::enterprise(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .post(SUITES, &json!({"head_sha": "main"}))
+        .await;
+    // Then a head that names no commit is 422, and a person's token is refused
+    assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(named.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(person.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_suite_reads_back_with_its_runs_as_github_orders_them() {
+    // Given three runs in one suite, two of them named build
+    let server = start().await;
+    let client = app_client(&server);
+    let head = push_feature(&server);
+    let run = |name: &str, conclusion: Option<&str>| {
+        let mut body = json!({"name": name, "head_sha": head});
+        if let Some(conclusion) = conclusion {
+            body["conclusion"] = json!(conclusion);
+        }
+        body
+    };
+    let mut made = Vec::new();
+    for (name, conclusion) in [("build", Some("failure")), ("lint", None), ("build", None)] {
+        let answer = client
+            .post("repos/acme/public/check-runs", &run(name, conclusion))
+            .await;
+        made.push(checked(&answer, 201, "checks/create"));
+    }
+    let suite = made[0]["check_suite"]["id"].as_i64().unwrap_or_default();
+    let runs = |query: &str| format!("{SUITES}/{suite}/check-runs?{query}");
+    // When
+    let got = checked(
+        &client.get(&format!("{SUITES}/{suite}")).await,
+        200,
+        "checks/get-suite",
+    );
+    let latest = checked(&client.get(&runs("")).await, 200, "checks/list-for-suite");
+    let all = checked(
+        &client.get(&runs("filter=all")).await,
+        200,
+        "checks/list-for-suite",
+    );
+    let named = checked(
+        &client.get(&runs("filter=all&check_name=build")).await,
+        200,
+        "checks/list-for-suite",
+    );
+    let queued = checked(
+        &client.get(&runs("status=queued")).await,
+        200,
+        "checks/list-for-suite",
+    );
+    let bogus = checked(
+        &client.get(&runs("status=bogus")).await,
+        200,
+        "checks/list-for-suite",
+    );
+    let paged = client.get(&runs("filter=all&per_page=1")).await;
+    let elsewhere = client
+        .get(&format!("repos/acme/private/check-suites/{suite}"))
+        .await;
+    let absent = client.get(&format!("{SUITES}/999999")).await;
+    // Then the latest runs list oldest first and every run newest first, as live cli/cli does
+    let id = |n: usize| made[n]["id"].as_i64().unwrap_or_default();
+    assert_eq!(got["id"], suite);
+    assert_eq!(got["head_sha"], head);
+    assert_eq!(got["latest_check_runs_count"], 2);
+    assert_eq!(got["status"], "queued");
+    assert_eq!(ids(&latest), [id(1), id(2)]);
+    assert_eq!(latest["total_count"], 2);
+    assert_eq!(ids(&all), [id(2), id(1), id(0)]);
+    assert_eq!(ids(&named), [id(2), id(0)]);
+    assert_eq!(ids(&queued), [id(1), id(2)]);
+    assert_eq!(bogus["total_count"], 0);
+    assert_eq!(ids(&checked(&paged, 200, "checks/list-for-suite")), [id(2)]);
+    assert!(paged.header("link").contains("rel=\"next\""));
+    assert_eq!(latest["check_runs"][0]["check_suite"]["id"], suite);
+    assert_eq!(elsewhere.status, StatusCode::NOT_FOUND);
+    assert_eq!(absent.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_person_needs_admin_rights_to_set_preferences() {
     // Given bob, a member of acme without admin rights on acme/public, and alice, its admin
     let server = start().await;
@@ -226,7 +370,10 @@ async fn every_suite_operation_hides_unseen_repositories_and_needs_its_permissio
     let server = start().await;
     let head = push_feature(&server);
     let operations = [
+        (Method::POST, "check-suites".to_owned()),
         (Method::PATCH, "check-suites/preferences".to_owned()),
+        (Method::GET, "check-suites/1".to_owned()),
+        (Method::GET, "check-suites/1/check-runs".to_owned()),
     ];
     let installed = app_client(&server);
     let narrow = GoGithub::enterprise(&server).with_token(NARROW);

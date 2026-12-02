@@ -55,6 +55,11 @@ pub fn register(r: &mut Registrar<'_>) {
     );
     r.rest
         .handle("checks/rerequest-suite", CHECKS_WRITE, suites::rerequest);
+    r.rest
+        .handle("checks/create-suite", CHECKS_WRITE, suites::create);
+    r.rest.handle("checks/get-suite", CHECKS_READ, suites::get);
+    r.rest
+        .handle("checks/list-for-suite", CHECKS_READ, suites::list_runs);
     r.rest.handle(
         "checks/set-suites-preferences",
         CHECKS_WRITE,

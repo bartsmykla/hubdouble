@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
 use http::StatusCode;
-use hubdouble_git::{Git, RefChange};
+use hubdouble_git::{Git, ObjectId, RefChange};
 use hubdouble_model::{
     Access, ApiError, CheckRun, CheckSuite, Conclusion, Repo, RepositorySelection, RunStatus,
     Timestamp, node_id,
 };
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Apps, CheckRuns, CheckSuites, Installations, Repos, Tx, TxMut};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::events::{self, To};
@@ -232,6 +233,77 @@ fn find(ctx: &Ctx<'_>) -> Result<Arc<CheckSuite>, ApiError> {
         .filter(|s| s.repo_id == repo)
         .cloned()
         .ok_or_else(ApiError::not_found)
+}
+
+#[derive(Deserialize)]
+struct SuiteInput {
+    head_sha: String,
+}
+
+/// Answers the App's newest suite on `head_sha` with `200`, or makes one with `201`. GitHub
+/// documents `check_suite.requested` only for the suites a push makes, so this sends no event.
+pub fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (app, _) = app_actor(ctx.actor())?;
+    let input: SuiteInput = ctx.body()?;
+    if input.head_sha.parse::<ObjectId>().is_err() {
+        return Err(no_commit(&input.head_sha));
+    }
+    let repo = ctx.repo()?.clone();
+    let sha = view::commit(ctx.tx(), ctx.git(), repo.id, &input.head_sha)
+        .ok_or_else(|| no_commit(&input.head_sha))?
+        .to_string();
+    let now = ctx.now();
+    let (tx, git) = ctx.tx_mut_and_git()?;
+    let status = if newest(tx, repo.id, app, &sha).is_some() {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    let id = for_run(tx, git, &repo, app, &sha, now)?;
+    let suite = ctx
+        .tx()
+        .table::<CheckSuites>()
+        .get(id)
+        .cloned()
+        .ok_or_else(ApiError::not_found)?;
+    Ok(Reply::json(&rest_view(ctx)?.suite(&suite))?.status(status))
+}
+
+pub fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let suite = find(ctx)?;
+    Reply::json(&rest_view(ctx)?.suite(&suite))
+}
+
+/// Lists a suite's runs: with `filter=latest`, the default, the newest run of each name, oldest
+/// first; with `filter=all`, every run, newest first, as live GitHub orders them.
+pub fn list_runs(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let suite = find(ctx)?;
+    let query = ctx.query();
+    let name = filter(query, "check_name");
+    let status = filter(query, "status");
+    let all = query.get("filter") == Some("all");
+    let matching = ctx
+        .tx()
+        .table::<CheckRuns>()
+        .children(suite.id)
+        .filter(|run| name.is_none_or(|n| run.name == n));
+    let mut runs: Vec<_> = if all {
+        matching.collect()
+    } else {
+        latest(matching)
+    };
+    runs.retain(|run| status.is_none_or(|s| run.status.as_str() == s));
+    if all {
+        runs.sort_unstable_by_key(|run| std::cmp::Reverse(run.id));
+    } else {
+        runs.sort_unstable_by_key(|run| run.id);
+    }
+    let view = rest_view(ctx)?;
+    let app = view.app(suite.app_id);
+    let pulls = view.pulls(&suite.head_sha);
+    page_object(ctx, "check_runs", &runs, |run| {
+        view.run_with(run, app.clone(), pulls.clone())
+    })
 }
 
 pub fn rerequest(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
