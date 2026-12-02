@@ -1327,7 +1327,7 @@ fn issue_status(value: &str) -> Option<Option<Filter<'static>>> {
         "not planned" => Filter::Reason(StateReason::NotPlanned),
         "duplicate" => Filter::Reason(StateReason::Duplicate),
         "in progress" => Filter::InProgress,
-        "backlog" | "todo" | "in_progress" | "cancelled" => return Some(None),
+        "backlog" | "todo" | "in review" | "in_progress" | "cancelled" => return Some(None),
         _ => return None,
     }))
 }
@@ -2079,12 +2079,13 @@ impl<'q> Query<'q> {
     /// `completed`, which is read only in lower case. A `status:` value is a commit state, or
     /// one of the issue statuses `Done`, `Not planned`, `Duplicate` and `In progress`, read in
     /// any case, which find the items closed as completed and the closed pulls, the issues
-    /// closed for that reason, and the open pulls, or `backlog`, `todo`, `in_progress` and
-    /// `cancelled`, which find nothing, and another value refuses the query. A commit state
-    /// other than `pending`, `success` or `failure` in lower case finds nothing. The values of
-    /// the `status:` qualifiers find any of their items, each negated one drops its items, and
-    /// [`Query::issue_status`] tells that the query names an issue status. The search finds
-    /// nothing when an operator lacks
+    /// closed for that reason, and the open pulls, or `backlog`, `todo`, `in review`,
+    /// `in_progress` and `cancelled`, read in any case, which only a stored issue status gives
+    /// and so find nothing, as no item keeps one, and another value refuses the query. A
+    /// commit state other than `pending`, `success` or `failure` in lower case finds nothing.
+    /// The values of the `status:` qualifiers find any of their items, each negated one drops
+    /// its items, and [`Query::issue_status`] tells that the query names an issue status. The
+    /// search finds nothing when an operator lacks
     /// a word on a side, also for `NOT` before `NOT`, when the first word left starts with an
     /// empty quoted text and another word follows, or when an `is:` value is unknown. An unknown
     /// `draft:` or `archived:` value reads as `false`. The first negated `archived:` decides,

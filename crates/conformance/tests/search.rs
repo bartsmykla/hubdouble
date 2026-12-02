@@ -1545,6 +1545,7 @@ async fn an_issue_status_finds_the_items_of_its_state_in_a_repository_of_an_orga
         ("status:%22In+Progress%22", in_progress.to_vec()),
         ("status:backlog", Vec::new()),
         ("status:todo", Vec::new()),
+        ("status:%22in+review%22", Vec::new()),
         ("status:IN_PROGRESS", Vec::new()),
         ("status:cancelled", Vec::new()),
         ("-status:done", but(&done)),
@@ -1578,14 +1579,16 @@ async fn an_issue_status_finds_the_items_of_its_state_in_a_repository_of_an_orga
 
         // Then Done finds closed pulls and the issues closed as completed, Not planned and
         // Duplicate the issues closed for them, and In progress open pulls, each in any case,
-        // while Backlog, Todo, in_progress and Cancelled find nothing; a commit state finds the
-        // pulls whose head has it; the issue statuses and commit states of a query find any of
-        // them, a commit state in another case or one that no pull has adds nothing, and each
-        // negated one drops its items, as live
-        // jquery/jquery searches found 5434 items for status:done and status:Done as for
-        // is:closed reason:completed, 130 for status:"not planned" and 2 for
-        // status:duplicate as for their reasons, 23 open pulls for status:"In Progress",
-        // none for status:backlog, status:todo, status:in_progress and status:cancelled,
+        // while Backlog, Todo, In review, in_progress and Cancelled, which only a stored status
+        // gives, find nothing; a commit state finds the pulls whose head has it; the issue
+        // statuses and commit states of a query find any of them, a commit state in another
+        // case or one that no pull has adds nothing, and each negated one drops its items, as
+        // live jquery/jquery searches, where every issue has the status null, found 5434 items
+        // for status:done and status:Done as for is:closed reason:completed, 130 for
+        // status:"not planned" and 2 for status:duplicate as for their reasons, 23 open pulls
+        // for status:"In Progress", all but the 3 opened since mid-November 2026, which alone
+        // status:"in review" found, none for status:backlog, status:todo, status:in_progress
+        // and status:cancelled,
         // 5436 for status:done status:duplicate, 5434 for status:backlog status:done,
         // status:done status:SUCCESS and status:done status:error, 5444 for status:done
         // status:success, as for the 5434 of status:done and the 10 of status:success
@@ -1606,6 +1609,9 @@ async fn an_issue_status_that_github_does_not_know_or_outside_an_organization_is
         "repo:acme/public+status:open",
         "repo:acme/public+status:completed",
         "repo:acme/public+status:in-progress",
+        "repo:acme/public+status:in_review",
+        "repo:acme/public+status:planned",
+        "repo:acme/public+status:started",
         "repo:acme/public+status:%22to+do%22",
         "repo:acme/public+status:done,duplicate",
         "repo:acme/public+status:done+status:zzz",
@@ -1626,7 +1632,9 @@ async fn an_issue_status_that_github_does_not_know_or_outside_an_organization_is
 
         // Then the query is refused, as live jquery/jquery searches refused status:canceled,
         // status:not_planned, status:open, status:completed, status:in-progress,
-        // status:"To do", status:done,duplicate and status:done status:zzz, and searches of
+        // status:"To do", status:done,duplicate and status:done status:zzz, cli/cli searches
+        // refused the planning status keys status:in_review, status:planned and
+        // status:started, and searches of
         // user:octocat and octocat/Hello-World refused status:done, status:backlog,
         // -status:done and status:done status:success
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
