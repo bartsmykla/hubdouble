@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use foldhash::fast::FixedState;
@@ -37,6 +37,23 @@ struct Gone {
     teams: HashSet<i64>,
     repos: HashSet<i64>,
     accounts: BTreeSet<i64>,
+    installed_on: Option<HashMap<i64, Vec<i64>>>,
+}
+
+impl Gone {
+    fn installed_on(&mut self, tx: &TxMut<'_>, account_id: i64) -> &[i64] {
+        let by_account = self.installed_on.get_or_insert_with(|| {
+            let mut by_account: HashMap<i64, Vec<i64>> = HashMap::new();
+            for installation in tx.table::<Installations>().iter() {
+                by_account
+                    .entry(installation.account_id)
+                    .or_default()
+                    .push(installation.id);
+            }
+            by_account
+        });
+        by_account.get(&account_id).map_or(&[], Vec::as_slice)
+    }
 }
 
 pub(crate) fn delete(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
@@ -125,7 +142,7 @@ fn delete_with(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result
             finish(tx, &deleted)?;
             continue;
         }
-        let children = children(tx, &deleted, step);
+        let children = children(tx, &deleted, step, gone);
         work.push(Work::Resume(deleted, step.next()));
         work.extend(children.into_iter().rev());
     }
@@ -143,7 +160,7 @@ impl Gone {
     }
 }
 
-fn children(tx: &TxMut<'_>, deleted: &Deleted, step: Step) -> Vec<Work> {
+fn children(tx: &TxMut<'_>, deleted: &Deleted, step: Step, gone: &mut Gone) -> Vec<Work> {
     match (step, deleted) {
         (Step::Start, Deleted::Account(account)) => tx
             .table::<Repos>()
@@ -164,7 +181,10 @@ fn children(tx: &TxMut<'_>, deleted: &Deleted, step: Step) -> Vec<Work> {
         (Step::Bots, Deleted::Account(account)) => {
             let apps = tx.table::<Apps>();
             let rows = tx.table::<Installations>();
-            let on_account = apps.iter().filter_map(|app| rows.of(app.id, account.id));
+            let on_account = gone
+                .installed_on(tx, account.id)
+                .iter()
+                .filter_map(|id| rows.get(*id));
             let of_apps = apps
                 .children(account.id)
                 .flat_map(|app| rows.children(app.id))
