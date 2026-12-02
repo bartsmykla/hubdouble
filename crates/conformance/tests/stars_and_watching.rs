@@ -585,11 +585,12 @@ async fn an_organization_login_has_empty_starred_and_watched_lists() {
 
 #[tokio::test]
 async fn the_star_history_groups_stars_by_weeks_that_start_on_sunday() {
-    // Given a repository created on Thursday 2026-01-01, and two stars on Sunday 2026-01-11 and
-    // one on Tuesday 2026-01-13
+    // Given a repository created on Thursday 2026-01-01, two stars at noon UTC of Sunday
+    // 2026-01-11, and one at 00:40 UTC of Wednesday 2026-01-14, which live GitHub counts on the
+    // Tuesday before, as it counted a star of 2017-10-11T00:40:42Z
     let server = start().await;
     let sunday = Timestamp::SEED.plus_seconds(10 * DAY);
-    server.clock.set(sunday.plus_seconds(3600));
+    server.clock.set(sunday.plus_seconds(12 * 3600));
     for token in [fixture::ALICE_TOKEN, fixture::BOB_TOKEN] {
         let user = as_user(&server, token);
         assert_eq!(
@@ -597,7 +598,7 @@ async fn the_star_history_groups_stars_by_weeks_that_start_on_sunday() {
             204
         );
     }
-    server.clock.set(sunday.plus_seconds(2 * DAY + 60));
+    server.clock.set(sunday.plus_seconds(3 * DAY + 2442));
     let carol = as_user(&server, fixture::CAROL_TOKEN);
     assert_eq!(
         status(&carol, Method::PUT, "user/starred/acme/public").await,

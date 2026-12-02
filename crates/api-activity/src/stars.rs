@@ -37,6 +37,7 @@ const WRITE_GRANT: AppGrant = AppGrant {
 const DAY: i64 = 24 * 60 * 60;
 const WEEK: i64 = 7 * DAY;
 const THURSDAY: i64 = 4;
+const DAY_OFFSET: i64 = -8 * 60 * 60;
 const HISTORY_PER_PAGE: usize = 30;
 const HISTORY_PAGES: usize = 100;
 const STARGAZERS_DOCS: &str = "https://docs.github.com/rest/activity/starring#list-stargazers";
@@ -184,9 +185,16 @@ struct Week {
     days: [u32; 7],
 }
 
+fn place(t: Timestamp) -> (i64, usize) {
+    let local = t.unix().saturating_add(DAY_OFFSET);
+    let day = local.div_euclid(DAY);
+    let week = (day - (day + THURSDAY).rem_euclid(7)).saturating_mul(DAY);
+    let weekday = usize::try_from(local.saturating_sub(week) / DAY).unwrap_or_default();
+    (week, weekday)
+}
+
 fn week_of(t: Timestamp) -> i64 {
-    let day = t.unix().div_euclid(DAY);
-    (day - (day + THURSDAY).rem_euclid(7)).saturating_mul(DAY)
+    place(t).0
 }
 
 pub(crate) fn history(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -202,9 +210,7 @@ pub(crate) fn history(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let weeks = usize::try_from(newest.saturating_sub(oldest) / WEEK + 1).unwrap_or(usize::MAX);
     let mut by_week: HashMap<i64, [u32; 7]> = HashMap::new();
     for star in ctx.tx().table::<Stars>().in_repo(repo.id) {
-        let week = week_of(star.starred_at);
-        let day =
-            usize::try_from(star.starred_at.unix().saturating_sub(week) / DAY).unwrap_or_default();
+        let (week, day) = place(star.starred_at);
         if let Some(count) = by_week.entry(week).or_default().get_mut(day) {
             *count += 1;
         }
@@ -397,17 +403,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_week_starts_on_sunday_at_midnight_utc() {
-        // Given the week that live GitHub answered for cli/cli on Tuesday 2026-12-01, which
-        // starts on Sunday 2026-11-29
+    fn a_star_counts_on_the_day_and_week_that_live_github_gives_it() {
+        // Given the star of 2017-10-11T00:40:42Z, which live GitHub counted on the Tuesday of
+        // the week 1507420800, and the week 1795910400 that it answered on 2026-12-01
+        let star = Timestamp(1_507_682_442);
         let sunday = 1_795_910_400;
 
-        // Then every second of that week belongs to it, and the second before to the week before
-        assert_eq!(week_of(Timestamp(sunday)), sunday);
-        assert_eq!(week_of(Timestamp(sunday + 2 * DAY + 3600)), sunday);
-        assert_eq!(week_of(Timestamp(sunday + WEEK - 1)), sunday);
-        assert_eq!(week_of(Timestamp(sunday - 1)), sunday - WEEK);
-        assert_eq!(week_of(Timestamp(-1)), -4 * DAY);
-        assert_eq!(week_of(Timestamp(i64::MIN)), i64::MIN);
+        // Then the star is on that Tuesday, and a week holds the seconds from 08:00 UTC of its
+        // Sunday to 08:00 UTC of the next Sunday
+        assert_eq!(place(star), (1_507_420_800, 2));
+        assert_eq!(week_of(Timestamp(sunday + 8 * 3600)), sunday);
+        assert_eq!(week_of(Timestamp(sunday + WEEK + 8 * 3600 - 1)), sunday);
+        assert_eq!(week_of(Timestamp(sunday + 8 * 3600 - 1)), sunday - WEEK);
+        assert_eq!(place(Timestamp(i64::MIN)).0, i64::MIN);
     }
 }
