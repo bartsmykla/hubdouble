@@ -1,8 +1,10 @@
 use hubdouble_admin::Registrar;
-use hubdouble_model::{ApiError, FieldError, Grant, Requirement, Scope};
+use hubdouble_model::{ApiError, DOCS, FieldError, Grant, Requirement, Scope};
+use hubdouble_rest::Reply;
 
 mod anchors;
 mod comments;
+mod copilot;
 mod events;
 mod graphql;
 mod reviewers;
@@ -10,6 +12,8 @@ mod reviews;
 mod seed;
 mod stale;
 mod view;
+
+pub use anchors::{Outdated, OutdatedAt};
 
 const READ: Requirement = Requirement {
     any_of: &[Grant::read("pull_requests")],
@@ -28,12 +32,14 @@ pub fn register(r: &mut Registrar<'_>) {
     reviews::register(r.rest);
     comments::register(r.rest);
     reviewers::register(r.rest);
+    copilot::register(r.rest);
     graphql::register(r.gql);
     r.store
         .register_table::<stale::Baselines>()
         .on_delete(stale::forget);
     r.store
         .register_table::<anchors::Starts>()
+        .register_table::<anchors::OutdatedAt>()
         .on_delete(anchors::forget);
     r.git.on_ref_update(anchors::ref_changed);
     r.git.on_ref_update(stale::ref_changed);
@@ -48,6 +54,20 @@ fn invalid(resource: &str, field: &str, message: &str) -> ApiError {
         message: None,
         value: None,
     })
+}
+
+fn documented(answer: Result<Reply, ApiError>, docs: &str) -> Result<Reply, ApiError> {
+    answer.map_err(|e| {
+        if e.documentation_url == DOCS {
+            e.with_docs(docs)
+        } else {
+            e
+        }
+    })
+}
+
+fn shape_error(message: &str) -> ApiError {
+    ApiError::unprocessable(format!("Invalid request.\n\n{message}"))
 }
 
 fn refuse_long_body(resource: &str, body: &str) -> Result<(), ApiError> {

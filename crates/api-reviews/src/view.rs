@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use hubdouble_auth::Actor;
-use hubdouble_model::{ApiError, Issue, Pull, Repo, Review, ReviewComment};
-use hubdouble_render::{ReactionRollup, SimpleUser, Team, Urls, escape};
+use hubdouble_model::{ApiError, Issue, Pull, Repo, Review, ReviewComment, SubjectType, Timestamp};
+use hubdouble_render::{ReactionRollup, ReviewCommentLinks, SimpleUser, Team, Urls, escape};
 use hubdouble_rest::Ctx;
 use hubdouble_store::{Accounts, Issues, Reactions, Teams, Tx};
+use serde::Serialize;
+use serde_json::Value;
 
 pub fn pull(ctx: &Ctx<'_>) -> Result<Arc<Issue>, ApiError> {
     ctx.tx()
@@ -104,6 +106,76 @@ impl<'a> View<'a> {
             );
         }
         view
+    }
+}
+
+/// A review comment as `pulls/list-comments-for-review` writes it: GitHub leaves out the line,
+/// side and subject fields that the other review comment answers carry, gives an outdated line
+/// comment `position` 1 and the commit it had when it became outdated, and marks every comment
+/// as not made by Copilot code review, which hubdouble does not have.
+#[derive(Serialize)]
+pub struct ReviewCommentOfReview {
+    pub url: String,
+    pub pull_request_review_id: Option<i64>,
+    pub id: i64,
+    pub node_id: String,
+    pub diff_hunk: String,
+    pub path: String,
+    pub position: Option<i64>,
+    pub original_position: Option<i64>,
+    pub commit_id: String,
+    pub original_commit_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_reply_to_id: Option<i64>,
+    pub user: Option<SimpleUser>,
+    pub body: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub html_url: String,
+    pub pull_request_url: String,
+    pub author_association: &'static str,
+    #[serde(rename = "_links")]
+    pub links: ReviewCommentLinks,
+    pub reactions: ReactionRollup,
+    pub is_copilot_code_review: bool,
+    pub copilot_code_review_sources: [Value; 0],
+    pub copilot_code_review_severity: Option<&'static str>,
+}
+
+impl ReviewCommentOfReview {
+    /// `outdated_at` is the head before the push that outdated the comment's thread, a line or a
+    /// file thread; an outdated line comment without one gives its original commit.
+    pub fn new(c: hubdouble_render::ReviewComment, outdated_at: Option<&str>) -> Self {
+        let outdated = c.subject_type == SubjectType::Line.as_str() && c.line.is_none();
+        Self {
+            url: c.url,
+            pull_request_review_id: c.pull_request_review_id,
+            id: c.id,
+            node_id: c.node_id,
+            diff_hunk: c.diff_hunk,
+            path: c.path,
+            position: if outdated { Some(1) } else { c.position },
+            original_position: c.original_position,
+            commit_id: match outdated_at {
+                Some(commit) => commit.to_owned(),
+                None if outdated => c.original_commit_id.clone(),
+                None => c.commit_id,
+            },
+            original_commit_id: c.original_commit_id,
+            in_reply_to_id: c.in_reply_to_id,
+            user: c.user,
+            body: c.body,
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+            html_url: c.html_url,
+            pull_request_url: c.pull_request_url,
+            author_association: c.author_association,
+            links: c.links,
+            reactions: c.reactions,
+            is_copilot_code_review: false,
+            copilot_code_review_sources: [],
+            copilot_code_review_severity: None,
+        }
     }
 }
 

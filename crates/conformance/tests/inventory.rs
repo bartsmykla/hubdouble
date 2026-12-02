@@ -70,6 +70,11 @@ const DESCRIBED_NOT_SENT: &[(&str, Case, &str)] = &[
         Case::Invalid,
         NO_GITHUB_422,
     ),
+    (
+        "POST /repos/{owner}/{repo}/pulls/{pull_number}/copilot-code-review",
+        Case::Success,
+        "hubdouble has no Copilot, so every repository is ineligible for Copilot code review (docs/fidelity.md)",
+    ),
 ];
 
 fn inventory() -> BTreeSet<String> {

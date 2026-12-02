@@ -127,6 +127,23 @@ impl Entity for Start {
     }
 }
 
+/// The head that each outdated thread was on when a push outdated it, keyed by thread ID; the
+/// rows of a repository go with it.
+pub type OutdatedAt = Rows<Outdated>;
+
+/// One row of [`OutdatedAt`]: `commit` is the head before the push that outdated the thread.
+#[derive(Clone)]
+pub struct Outdated {
+    thread_id: i64,
+    pub commit: ObjectId,
+}
+
+impl Entity for Outdated {
+    fn id(&self) -> i64 {
+        self.thread_id
+    }
+}
+
 #[expect(
     clippy::unnecessary_wraps,
     reason = "a deletion subscriber returns a Result"
@@ -140,7 +157,8 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
         .in_repo(repo.id)
         .map(|t| t.id)
         .collect();
-    tx.table_mut::<Starts>().remove_all(threads);
+    tx.table_mut::<Starts>().remove_all(threads.iter().copied());
+    tx.table_mut::<OutdatedAt>().remove_all(threads);
     Ok(())
 }
 
@@ -315,7 +333,7 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
                 || !tx
                     .table::<ReviewThreads>()
                     .children(issue.id)
-                    .any(|thread| follows_head(thread))
+                    .any(|thread| follows_head(thread) && thread.subject_type == SubjectType::Line)
             {
                 continue;
             }
@@ -364,7 +382,7 @@ fn followed(tx: &Tx, issue: &Issue) -> Vec<ReviewThread> {
 }
 
 fn follows_head(thread: &ReviewThread) -> bool {
-    !thread.is_outdated && thread.subject_type == SubjectType::Line
+    !thread.is_outdated
 }
 
 fn on_left(thread: &ReviewThread) -> bool {
@@ -434,11 +452,19 @@ fn move_threads(
     for file in &shown {
         shown_files.entry(&file.path).or_default().push(file);
     }
-    let mut shown_lines: HashMap<String, HashSet<(Side, i64)>> = HashMap::new();
+    let mut shown_lines: HashMap<String, HashMap<(Side, i64), i64>> = HashMap::new();
     let mut base_changes: Vec<(ObjectId, Changes)> = Vec::new();
     let new_sha = new.to_string();
+    let rehead = |comments: &[Arc<ReviewComment>]| comments.iter().any(|c| c.commit_id != new_sha);
     for thread in threads {
         let file = changed.touching(&thread.path);
+        if thread.subject_type == SubjectType::File {
+            let comments = comments.get(&thread.id).map_or(&[][..], Vec::as_slice);
+            if old != new && (file.is_some() || rehead(comments)) {
+                move_file_thread(tx, thread, file, comments, (old, &new_sha))?;
+            }
+            continue;
+        }
         let from = on_left(thread)
             .then(|| tx.table::<Starts>().get(thread.id).map(|s| s.commit))
             .flatten()
@@ -471,6 +497,7 @@ fn move_threads(
             }
         }
         if updated.is_outdated {
+            updated.path.clone_from(&thread.path);
             tx.table_mut::<Starts>().remove(thread.id);
         } else if from.is_some() {
             tx.table_mut::<Starts>().replace(Start {
@@ -478,14 +505,17 @@ fn move_threads(
                 commit: start,
             })?;
         }
-        if file.is_some() || updated != *thread {
-            let comments = comments.get(&thread.id).map_or(&[][..], Vec::as_slice);
-            save(
-                tx,
-                (thread, &updated),
-                comments,
-                file.map(|_| new_sha.as_str()),
-            )?;
+        let position = diff_position(&shown_lines, &updated);
+        let comments = comments.get(&thread.id).map_or(&[][..], Vec::as_slice);
+        let repositioned = comments.iter().any(|c| c.position != position);
+        let sha = if updated.is_outdated {
+            file.map(|_| new_sha.as_str())
+        } else {
+            (old != new).then_some(new_sha.as_str())
+        };
+        let moves_commit = sha.is_some() && rehead(comments);
+        if file.is_some() || updated != *thread || repositioned || moves_commit {
+            save(tx, (thread, &updated), (comments, position), (sha, old))?;
         }
     }
     Ok(())
@@ -503,7 +533,11 @@ impl Changes {
         let mut at = HashMap::new();
         for (i, file) in files.iter().enumerate() {
             for path in std::iter::once(&file.path).chain(&file.previous_path) {
-                at.entry(path.clone()).or_insert(i);
+                let slot = at.entry(path.clone()).or_insert(i);
+                if files[*slot].status == FileStatus::Removed && file.status != FileStatus::Removed
+                {
+                    *slot = i;
+                }
             }
         }
         let files = files.into_iter().map(|f| (f, OnceCell::new())).collect();
@@ -515,17 +549,22 @@ impl Changes {
     }
 }
 
-fn lines_of(files: &[&FileDiff]) -> HashSet<(Side, i64)> {
-    files
+fn lines_of(files: &[&FileDiff]) -> HashMap<(Side, i64), i64> {
+    let mut positions = HashMap::new();
+    for entry in files
         .iter()
         .filter_map(|file| file.patch.as_deref())
         .flat_map(lines)
-        .map(|entry| (entry.side, entry.line))
-        .collect()
+    {
+        positions
+            .entry((entry.side, entry.line))
+            .or_insert(entry.position);
+    }
+    positions
 }
 
-fn shows(lines: &HashSet<(Side, i64)>, thread: &ReviewThread) -> bool {
-    let has = |side: Side, line: i64| lines.contains(&(side, line));
+fn shows(lines: &HashMap<(Side, i64), i64>, thread: &ReviewThread) -> bool {
+    let has = |side: Side, line: i64| lines.contains_key(&(side, line));
     thread.line.is_some_and(|line| has(thread.diff_side, line))
         && thread
             .start_line
@@ -633,23 +672,61 @@ fn moved(
     updated
 }
 
+fn diff_position(
+    shown_lines: &HashMap<String, HashMap<(Side, i64), i64>>,
+    thread: &ReviewThread,
+) -> Option<i64> {
+    let line = thread.line.filter(|_| !thread.is_outdated)?;
+    shown_lines
+        .get(&thread.path)?
+        .get(&(thread.diff_side, line))
+        .copied()
+}
+
+fn move_file_thread(
+    tx: &mut TxMut<'_>,
+    thread: &ReviewThread,
+    file: Option<Touched<'_>>,
+    comments: &[Arc<ReviewComment>],
+    (old, new): (ObjectId, &str),
+) -> Result<(), ApiError> {
+    let mut updated = thread.clone();
+    let Some((file, _)) = file else {
+        return save(tx, (thread, &updated), (comments, None), (Some(new), old));
+    };
+    if file.status == FileStatus::Removed {
+        updated.is_outdated = true;
+        return save(tx, (thread, &updated), (comments, None), (None, old));
+    }
+    updated.path.clone_from(&file.path);
+    save(tx, (thread, &updated), (comments, None), (Some(new), old))
+}
+
 fn save(
     tx: &mut TxMut<'_>,
     (thread, updated): (&ReviewThread, &ReviewThread),
-    comments: &[Arc<ReviewComment>],
-    sha: Option<&str>,
+    (comments, position): (&[Arc<ReviewComment>], Option<i64>),
+    (sha, before): (Option<&str>, ObjectId),
 ) -> Result<(), ApiError> {
     if updated != thread {
         tx.table_mut::<ReviewThreads>()
             .replace(updated.clone())
             .map_err(|e| ApiError::internal(e.to_string()))?;
     }
+    if !updated.is_outdated {
+        tx.table_mut::<OutdatedAt>().remove(thread.id);
+    } else if !thread.is_outdated {
+        tx.table_mut::<OutdatedAt>().replace(Outdated {
+            thread_id: thread.id,
+            commit: before,
+        })?;
+    }
     for comment in comments {
         let mut comment = ReviewComment::clone(comment);
         comment.path.clone_from(&updated.path);
         comment.line = updated.line;
         comment.start_line = updated.start_line;
-        comment.position = None;
+        comment.position = position;
         if let Some(sha) = sha {
             sha.clone_into(&mut comment.commit_id);
         }

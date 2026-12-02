@@ -16,12 +16,14 @@ use hubdouble_git::{
 };
 use hubdouble_model::{
     Account, AccountKind, ApiError, Enforcement, Issue, IssueState, ManualClock, Pull, PullRef,
-    Repo, Review, ReviewState, Rule, Ruleset, RulesetSource, RulesetTarget, Timestamp, Token,
-    TokenKind, Visibility, node_id,
+    Repo, Review, ReviewComment, ReviewState, Rule, Ruleset, RulesetSource, RulesetTarget, Side,
+    SubjectType, Timestamp, Token, TokenKind, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, Issues, Repos, Reviews, Rulesets, Store, StoreBuilder, TxMut};
+use hubdouble_store::{
+    Accounts, Issues, Repos, ReviewComments, Reviews, Rulesets, Store, StoreBuilder, TxMut,
+};
 use serde_json::json;
 
 const NOW: Timestamp = Timestamp::SEED;
@@ -376,6 +378,78 @@ fn bench(c: &mut Criterion) {
     head_push(c);
     base_push(c);
     stale_base_push(c);
+    review_comments(c);
+}
+
+fn comment_rows(tx: &mut TxMut<'_>) -> Result<(), ApiError> {
+    populate(tx)?;
+    for id in 2000..3000 {
+        tx.table_mut::<ReviewComments>().insert(ReviewComment {
+            id,
+            node_id: node_id::entity(node_id::REVIEW_COMMENT, id),
+            repo_id: 2,
+            issue_id: 3,
+            user_id: 1,
+            review_id: Some(if id % 2 == 0 { 5 } else { 6 }),
+            thread_id: id,
+            in_reply_to_id: None,
+            body: "Please check this line".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            diff_hunk: "@@ -1,1 +1,1 @@\n-a\n+b".to_owned(),
+            commit_id: "1".repeat(40),
+            original_commit_id: "1".repeat(40),
+            line: Some(1),
+            original_line: Some(1),
+            start_line: None,
+            original_start_line: None,
+            side: Some(Side::Right),
+            start_side: None,
+            position: Some(2),
+            original_position: Some(2),
+            subject_type: SubjectType::Line,
+            via_app_id: None,
+            created_at: NOW,
+            updated_at: NOW,
+            last_edited_at: None,
+        })?;
+    }
+    Ok(())
+}
+
+fn review_comments(c: &mut Criterion) {
+    let (store, git, rest) = world();
+    store.update(comment_rows).unwrap();
+    let path = "/repos/owner/repo/pulls/1/reviews/5/comments";
+    let route = rest.route(&Method::GET, path).unwrap();
+    let handler = route.entry.unwrap().handler;
+    let clock = ManualClock::new(NOW);
+    let query = Query::parse("per_page=100&page=2");
+    let headers = HeaderMap::new();
+    let body = "".into();
+    c.bench_function("list_100_comments_of_a_review_from_1000", |b| {
+        b.iter(|| {
+            let reply = store
+                .view(|tx| {
+                    handler(&mut Ctx::new(Parts {
+                        operation_id: route.operation_id,
+                        path,
+                        params: &route.params,
+                        query: &query,
+                        headers: &headers,
+                        body: &body,
+                        actor: &Actor::Anonymous,
+                        repo: tx.table::<Repos>().get(2),
+                        git: &git,
+                        read_jobs: &ReadJobs::default(),
+                        access: Access::Read(tx),
+                        clock: &clock,
+                        urls: &Urls::new(tx.config(), ""),
+                    }))
+                })
+                .unwrap();
+            black_box(reply);
+        });
+    });
 }
 
 fn head_push(c: &mut Criterion) {
