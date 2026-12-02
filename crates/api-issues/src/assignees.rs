@@ -15,8 +15,6 @@ const UNASSIGNABLE: &str = "User cannot be assigned to this issue.";
 
 const MOST_ASSIGNEES: usize = 10;
 
-/// The ID of the account `login` when it is no organization and has a role in the
-/// repository, which lets it be assigned.
 pub(crate) fn assignable(tx: &Tx, repo: &Repo, login: &str) -> Option<i64> {
     let account = tx
         .table::<Accounts>()
@@ -25,8 +23,6 @@ pub(crate) fn assignable(tx: &Tx, repo: &Repo, login: &str) -> Option<i64> {
     repo_role(tx, account.id, repo).map(|_| account.id)
 }
 
-/// The ID of the account `login` when it can be assigned to `issue`: an account that
-/// [`assignable`] accepts, or one that commented on the issue.
 pub(crate) fn assignable_to(tx: &Tx, repo: &Repo, issue: &Issue, login: &str) -> Option<i64> {
     assignable(tx, repo, login).or_else(|| {
         let account = tx

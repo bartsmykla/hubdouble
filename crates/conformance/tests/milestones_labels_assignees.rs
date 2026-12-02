@@ -637,6 +637,14 @@ async fn a_milestone_answers_304_until_it_or_one_of_its_issues_changes() {
     );
     let unchanged = alice.call_headers(Method::GET, &path, since.clone()).await;
     server.clock.advance(60);
+    alice
+        .post(
+            &format!("{REPO}/issues/1/assignees"),
+            &json!({"assignees": [ALICE]}),
+        )
+        .await;
+    let assigned = alice.call_headers(Method::GET, &path, since.clone()).await;
+    server.clock.advance(60);
     patch(
         &alice,
         &format!("{REPO}/issues/1"),
@@ -645,9 +653,11 @@ async fn a_milestone_answers_304_until_it_or_one_of_its_issues_changes() {
     .await;
     let changed = alice.call_headers(Method::GET, &path, since).await;
 
-    // Then the unchanged milestone answers 304, and the close gives new counts and a new time
+    // Then the milestone answers 304 while it and the state of its issues are as they were,
+    // also after an assignee change, and the close gives new counts and a new time
     assert_eq!(first.status, StatusCode::OK);
     assert_eq!(unchanged.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(assigned.status, StatusCode::NOT_MODIFIED);
     assert_eq!(changed.status, StatusCode::OK);
     assert_eq!(changed.json()["closed_issues"], json!(1));
     assert_ne!(changed.json()["updated_at"], first.json()["updated_at"]);
@@ -1082,6 +1092,9 @@ async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outs
 
     // When a list gets a value it does not know, or a caller it does not serve
     let bad_type = alice.get("orgs/acme/issues?type=no-such-type").await;
+    let empty = alice
+        .get("issues?filter=all&labels=nothing&per_page=1&page=2")
+        .await;
     let bad_filter = alice.get("issues?filter=bogus").await;
     let bad_since = alice.get("user/issues?since=garbage").await;
     let outsider = carol.get("orgs/acme/issues").await;
@@ -1095,6 +1108,9 @@ async fn the_issue_lists_across_repositories_refuse_bad_filters_and_callers_outs
 
     // Then the value is a validation error, the organization is hidden, and the
     // installation is refused
+    assert_eq!(empty.status, StatusCode::OK);
+    assert_eq!(empty.json(), json!([]));
+    assert_eq!(empty.header("link"), "");
     assert_eq!(bad_type.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         error(&bad_type),

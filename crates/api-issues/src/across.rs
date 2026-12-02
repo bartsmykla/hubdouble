@@ -98,8 +98,6 @@ fn me(ctx: &Ctx<'_>) -> Result<Arc<Account>, ApiError> {
 
 const SSO_HEADER: &str = "x-github-sso";
 
-/// The repositories whose issues the token may read, and the organizations whose
-/// repositories are left out only because the token has no SSO for them.
 fn readable<'r>(tx: &Tx, actor: &Actor, repos: &'r [Arc<Repo>]) -> (Vec<&'r Arc<Repo>>, Vec<i64>) {
     let mut withheld: Vec<i64> = Vec::new();
     let kept = repos
@@ -242,10 +240,15 @@ fn listed(
     }
     let urls = ctx.urls();
     let mut counted = Vec::new();
-    let reply = ctx.page_within(&REPOSITORY_COMMENTS, &rows, |(_, repo, issue)| Listed {
-        issue: issue_view(tx, urls, repo, &full_name(tx, repo), issue),
-        repository: repository(tx, urls, user, repo, &mut counted),
-    })?;
+    let reply = if rows.is_empty() {
+        ctx.page_params_within(&REPOSITORY_COMMENTS)?;
+        Reply::json(&rows)?
+    } else {
+        ctx.page_within(&REPOSITORY_COMMENTS, &rows, |(_, repo, issue)| Listed {
+            issue: issue_view(tx, urls, repo, &full_name(tx, repo), issue),
+            repository: repository(tx, urls, user, repo, &mut counted),
+        })?
+    };
     if withheld.is_empty() {
         return Ok(reply);
     }

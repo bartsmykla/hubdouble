@@ -138,6 +138,22 @@ impl Entity for IssueEvent {
 
 pub(crate) type IssueEvents = Rows<IssueEvent>;
 
+pub(crate) fn last_state_change(tx: &Tx, issue: &Issue) -> Option<Timestamp> {
+    let recorded = tx
+        .try_table::<IssueEvents>()
+        .into_iter()
+        .flat_map(|t| t.children(issue.id))
+        .filter(|e| e.what.state().is_some())
+        .map(|e| e.created_at);
+    let pulled = tx
+        .try_table::<StateEvents>()
+        .into_iter()
+        .flat_map(|t| t.children(issue.id))
+        .filter(|e| matches!(e.kind, StateKind::Closed | StateKind::Reopened))
+        .map(|e| e.created_at);
+    recorded.chain(pulled).chain(issue.closed_at).max()
+}
+
 pub(crate) fn record(
     tx: &mut TxMut<'_>,
     issue: &Issue,

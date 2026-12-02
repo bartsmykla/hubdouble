@@ -108,8 +108,6 @@ pub(crate) fn ensure(
     Ok(out)
 }
 
-/// The labels that `who` may put on an issue by `names`: a writer creates the missing ones, as
-/// [`ensure`] does, and a caller below the write role gets only those that exist.
 pub(crate) fn applied(
     tx: &mut TxMut<'_>,
     repo: &Repo,
@@ -151,8 +149,6 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Reply::json(&label_view(ctx.urls(), &full_name(tx, &repo), label))
 }
 
-/// Gives the issues that have `label` the time `now`, because their label list reads
-/// differently, and takes the label from them when `removed`.
 fn restamp(
     tx: &mut TxMut<'_>,
     label: &Label,

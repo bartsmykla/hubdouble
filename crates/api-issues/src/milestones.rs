@@ -115,7 +115,6 @@ fn state_name(open: bool) -> &'static str {
     if open { "open" } else { "closed" }
 }
 
-/// The open and closed issues of a milestone, and the latest change of one of them.
 fn counts(tx: &Tx, milestone_id: i64) -> (usize, usize, Option<Timestamp>) {
     let issues = tx.table::<Issues>();
     let (mut open, mut closed, mut changed) = (0, 0, None);
@@ -127,7 +126,7 @@ fn counts(tx: &Tx, milestone_id: i64) -> (usize, usize, Option<Timestamp>) {
             IssueState::Open => open += 1,
             IssueState::Closed => closed += 1,
         }
-        changed = changed.max(Some(issue.updated_at));
+        changed = changed.max(crate::events::last_state_change(tx, issue));
     }
     (open, closed, changed)
 }
@@ -163,7 +162,6 @@ pub fn of_issue(tx: &Tx, issue_id: i64) -> Option<&Arc<Milestone>> {
     tx.try_table::<Milestones>()?.get(row.milestone_id)
 }
 
-/// The last change of the milestone of the issue `issue_id`, as the milestone shows it.
 pub(crate) fn changed(tx: &Tx, issue_id: i64) -> Option<Timestamp> {
     let milestone = of_issue(tx, issue_id)?;
     let (_, _, changed) = counts(tx, milestone.id);
@@ -179,7 +177,6 @@ pub(crate) fn by_number(tx: &Tx, repo: &Repo, number: i64) -> Option<Arc<Milesto
     tx.table::<Milestones>().by_number(repo.id, number).cloned()
 }
 
-/// The `milestone` filter of an issue list.
 pub(crate) enum Wanted {
     None,
     Any,
@@ -187,7 +184,6 @@ pub(crate) enum Wanted {
 }
 
 impl Wanted {
-    /// `None` for a value that is not `none`, `*` or the number of a milestone of `repo`.
     pub(crate) fn parse(tx: &Tx, repo: &Repo, value: &str) -> Option<Wanted> {
         match value {
             "none" => Some(Wanted::None),
@@ -209,7 +205,6 @@ impl Wanted {
     }
 }
 
-/// The milestone that a `milestone` member of an issue write names: `None` for `null`.
 pub(crate) fn named(
     tx: &Tx,
     repo: &Repo,
@@ -240,7 +235,6 @@ fn touch(tx: &mut TxMut<'_>, milestone_id: i64, now: Timestamp) -> Result<(), Ap
     Ok(())
 }
 
-/// Moves `issue` to the milestone `to`, or out of its milestone for `None`.
 pub(crate) fn assign(
     tx: &mut TxMut<'_>,
     issue: &Issue,
@@ -405,7 +399,7 @@ fn completeness(open: usize, closed: usize) -> u64 {
         return 0;
     }
     let closed = u64::try_from(closed).unwrap_or(u64::MAX);
-    closed.saturating_mul(1_000_000) / total
+    (closed.saturating_mul(20_000) + total) / total.saturating_mul(2)
 }
 
 pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -607,10 +601,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn completeness_is_the_closed_share_and_zero_without_issues() {
+    fn completeness_is_the_closed_percentage_at_two_decimals_and_zero_without_issues() {
         assert_eq!(completeness(0, 0), 0);
-        assert_eq!(completeness(1, 1), 500_000);
+        assert_eq!(completeness(1, 1), 5_000);
         assert!(completeness(48, 1103) < completeness(18, 706));
-        assert_eq!(completeness(0, 5), 1_000_000);
+        assert_eq!(completeness(3, 997), completeness(4, 1309));
+        assert_eq!(completeness(0, 5), 10_000);
     }
 }
