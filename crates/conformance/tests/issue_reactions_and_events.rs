@@ -614,12 +614,24 @@ async fn a_merge_that_leaves_the_base_where_it_was_keeps_the_ids_it_listed() {
     assert_eq!(merged.status, StatusCode::OK, "{}", merged.json());
     let before = read(&alice, &format!("{REPO}/issues/{number}/events")).await;
 
-    // When the base moves later
+    // When the head moves to the base's commit, which is the merge commit, and the base moves
+    // later
+    let base = read(&alice, &format!("{REPO}/git/ref/heads/main")).await;
+    let head_moved = alice
+        .call_json(
+            Method::PATCH,
+            &format!("{REPO}/git/refs/heads/develop"),
+            &json!({"sha": base["object"]["sha"], "force": true}),
+        )
+        .await;
+    assert_eq!(head_moved.status, StatusCode::OK);
+    let after_head = read(&alice, &format!("{REPO}/issues/{number}/events")).await;
     server.clock.advance(60);
     empty_commit_on(&alice, "main", "main").await;
     let after = read(&alice, &format!("{REPO}/issues/{number}/events")).await;
 
     // Then every event ID listed before still reads, and the list is unchanged
+    assert_eq!(after_head, before);
     assert_eq!(after, before);
     for event in before.as_array().unwrap() {
         let one = alice

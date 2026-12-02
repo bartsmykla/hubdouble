@@ -419,7 +419,9 @@ fn record_merge(
     let Some(p) = &pull.pull else {
         return Ok(());
     };
-    let lands = change.new.map(|n| n.to_string()) == p.merge_commit_sha;
+    let on_base = change.repo_id == pull.repo_id
+        && change.name.strip_prefix("refs/heads/") == Some(p.base.ref_name.as_str());
+    let lands = on_base && change.new.map(|n| n.to_string()) == p.merge_commit_sha;
     if !lands {
         return Ok(());
     }
