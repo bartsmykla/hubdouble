@@ -469,21 +469,38 @@ fn zone_minutes(date: &str) -> Option<i32> {
 }
 
 #[derive(Deserialize)]
+#[expect(
+    clippy::option_option,
+    reason = "an absent person, a null and a person are three requests"
+)]
 struct NewCommit {
     message: String,
     tree: String,
     #[serde(default)]
     parents: Vec<String>,
-    #[serde(default)]
-    author: Option<NewPerson>,
-    #[serde(default)]
-    committer: Option<NewPerson>,
+    #[serde(default, deserialize_with = "present")]
+    author: Option<Option<Object<NewPerson>>>,
+    #[serde(default, deserialize_with = "present")]
+    committer: Option<Option<Object<NewPerson>>>,
     #[serde(default)]
     signature: Option<String>,
 }
 
 pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let body: NewCommit = ctx.body()?;
+    let Object(body) = ctx.body::<Object<NewCommit>>()?;
+    let nulls: Vec<String> = [("author", &body.author), ("committer", &body.committer)]
+        .into_iter()
+        .filter(|(_, person)| matches!(person, Some(None)))
+        .map(|(name, _)| format!("For 'properties/{name}', nil is not an object."))
+        .collect();
+    if !nulls.is_empty() {
+        return Err(ApiError::unprocessable(format!(
+            "Invalid request.\n\n{}",
+            nulls.join("\n")
+        )));
+    }
+    let author = body.author.flatten().map(|Object(p)| p);
+    let committer = body.committer.flatten().map(|Object(p)| p);
     let repo = ctx.repo()?.id;
     let (git, tx) = (ctx.git(), ctx.tx());
     let kind_of = |sha: &str| {
@@ -509,8 +526,8 @@ pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let person = |p: Option<&NewPerson>, field: &str| {
         p.map(|p| p.signature(now, "Commit", field)).transpose()
     };
-    let given_author = person(body.author.as_ref(), "author")?;
-    let given_committer = person(body.committer.as_ref(), "committer")?;
+    let given_author = person(author.as_ref(), "author")?;
+    let given_committer = person(committer.as_ref(), "committer")?;
     let signature = body.signature.filter(|s| !s.is_empty());
     let web_flow = matches!(ctx.actor(), Actor::Installation { .. })
         && given_author.is_none()

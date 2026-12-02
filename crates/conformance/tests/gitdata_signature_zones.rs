@@ -106,11 +106,13 @@ async fn a_commit_signature_git_cannot_write_is_refused_on_its_field() {
             json!({"name": "C", "email": "c@example.com", "date": "2011-06-17T14:53:35+99:99"}),
         ),
         commit("committer", json!({"name": "C", "email": " "})),
+        commit("author", json!(null)),
+        commit("committer", json!(["C", "c@example.com"])),
     ] {
         refused.push(client.post("repos/acme/public/git/commits", &body).await);
     }
 
-    // Then each answers 422 with the error on the person's field
+    // Then each answers 422, with the error on the person's field, and a schema answer without one for a null or an array
     let fields: Vec<String> = refused
         .iter()
         .map(|a| {
@@ -121,5 +123,5 @@ async fn a_commit_signature_git_cannot_write_is_refused_on_its_field() {
                 .to_owned()
         })
         .collect();
-    assert_eq!(fields, ["author", "committer", "committer"]);
+    assert_eq!(fields, ["author", "committer", "committer", "", ""]);
 }
