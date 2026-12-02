@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hubdouble_model::{
@@ -49,18 +49,21 @@ pub fn members_of(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
         Some("maintainer") => Some(TeamRole::Maintainer),
         _ => None,
     };
-    let direct: BTreeSet<i64> = t.members.iter().map(|m| m.user_id).collect();
-    let mut ids = direct.clone();
-    ids.extend(
-        descendants(tx.table::<Teams>(), t)
-            .flat_map(|child| child.members.iter().map(|m| m.user_id)),
-    );
+    let mut roles: BTreeMap<i64, (TeamRole, bool)> = descendants(tx.table::<Teams>(), t)
+        .flat_map(|child| child.members.iter())
+        .map(|m| (m.user_id, (TeamRole::Member, true)))
+        .collect();
+    roles.extend(t.members.iter().map(|m| (m.user_id, (m.role, false))));
     let accounts = tx.table::<Accounts>();
-    let items: Vec<(&Arc<Account>, TeamRole, bool)> = ids
+    let items: Vec<(&Arc<Account>, TeamRole, bool)> = roles
         .into_iter()
-        .filter_map(|id| {
-            let role = hierarchy::team_member(tx, t, id)?;
-            Some((accounts.get(id)?, role, !direct.contains(&id)))
+        .filter_map(|(id, (role, inherited))| {
+            let role = if hierarchy::org_role(tx, t.org_id, id) == Some(OrgRole::Admin) {
+                TeamRole::Maintainer
+            } else {
+                role
+            };
+            Some((accounts.get(id)?, role, inherited))
         })
         .filter(|(_, role, _)| wanted.is_none_or(|wanted| *role == wanted))
         .collect();
@@ -158,21 +161,11 @@ pub fn remove_member(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Team) -> Result<
         return Err(not_manager());
     }
     let account = user(ctx.tx(), ctx.param("username")?)?.clone();
-    let pending = ctx
-        .tx()
-        .table::<TeamInvitations>()
-        .get(t.id, account.id)
-        .is_some();
     let sender = members::sender(ctx, org);
     let now = ctx.now();
     let tx = ctx.tx_mut()?;
-    if pending {
-        team_state::uninvite(tx, &[(t.id, account.id)]);
-    }
-    if t.members.iter().any(|m| m.user_id == account.id) {
-        let source = events::Source { org, sender };
-        admin_teams::change_member(tx, &source, t, &account, now, None)?;
-    }
+    let source = events::Source { org, sender };
+    admin_teams::change_member(tx, &source, t, &account, now, None)?;
     Ok(Reply::empty())
 }
 

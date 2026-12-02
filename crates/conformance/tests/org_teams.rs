@@ -2,9 +2,12 @@ use std::collections::BTreeMap;
 
 use http::{Method, StatusCode};
 use hubdouble_api_orgs::{TeamInvitations, TeamPermissions};
+use hubdouble_model::{Timestamp, Token, TokenKind};
+use hubdouble_store::Tokens;
 use hubdouble_testkit::{Answer, Builder, GoGithub, TestServer, fixture, validate};
 use serde_json::{Value, json};
 
+const NARROW_USER: &str = "ghu_a11ce_of_an_app_on_acme_public";
 const OWNER: &str = "ghp_a11ce_team_owner_conformance";
 const BOB: &str = "ghp_b0b_team_member_conformance";
 const CAROL: &str = "ghp_ca401_team_outsider_conformance";
@@ -274,6 +277,33 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
             .await;
         assert_eq!(expect(membership, 200).json()["role"], "maintainer");
     }
+    deliveries(&server).await;
+
+    // When bob names a team with marks, as the description's example, and then changes only
+    // the permission of solo
+    let marked = bob
+        .post("orgs/acme/teams", &json!({"name": "My TEam Näme"}))
+        .await;
+    let permission = bob
+        .call_json(
+            Method::PATCH,
+            "orgs/acme/teams/solo",
+            &json!({"permission": "push"}),
+        )
+        .await;
+
+    // Then the slug is the description's my-team-name, and the permission edit answers 201
+    // and sends team edited with it
+    assert_eq!(expect(marked, 201).json()["slug"], "my-team-name");
+    assert_eq!(expect(permission, 201).json()["permission"], "push");
+    let events = deliveries(&server).await;
+    let edited: Vec<&Value> = events
+        .iter()
+        .filter(|(name, _)| name == "team.edited")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(edited.len(), 1);
+    assert_eq!(edited[0]["team"]["permission"], "push");
 }
 
 #[tokio::test]
@@ -543,6 +573,16 @@ async fn a_withdrawn_pending_team_membership_leaves_the_org_invitation() {
     assert_eq!(ids(&invitations, "login"), Vec::<Value>::new());
     let org = expect(alice.get("orgs/acme/memberships/carol").await, 200);
     assert_eq!(org.json()["state"], "pending");
+
+    // When alice adds carol again, and the admin API removes her from crew
+    expect(alice.call_json(Method::PUT, path, &json!({})).await, 200);
+    let removed = server
+        .admin(Method::DELETE, "team/acme/crew/members/carol", None)
+        .await;
+
+    // Then the admin removal withdraws the pending membership too
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    expect(alice.get(path).await, 404);
 }
 
 #[tokio::test]
@@ -717,7 +757,8 @@ async fn a_team_repository_write_needs_the_sso_of_the_team_organization() {
 
 #[tokio::test]
 async fn removing_a_team_repository_deletes_the_private_forks_of_members_who_lose_access() {
-    // Given bob, who reaches acme/private only through readers, and his private fork of it
+    // Given bob, who reaches acme/private only through readers, his private fork of it, and
+    // his private fork of acme/vault, another private repository that no team of his reaches
     let server = setup()
         .entry(json!({
             "kind": "team", "org": "acme", "name": "Readers",
@@ -725,8 +766,16 @@ async fn removing_a_team_repository_deletes_the_private_forks_of_members_who_los
             "repositories": [{"repository": "acme/private", "permission": "read"}],
         }))
         .entry(json!({
+            "kind": "repository", "owner": "acme", "name": "vault", "visibility": "private",
+            "files": {"README.md": "# vault\n"},
+        }))
+        .entry(json!({
             "kind": "repository", "owner": "bob", "name": "private-fork",
             "fork_of": "acme/private", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "vault-fork",
+            "fork_of": "acme/vault", "visibility": "private",
         }))
         .start()
         .await;
@@ -742,8 +791,74 @@ async fn removing_a_team_repository_deletes_the_private_forks_of_members_who_los
         204,
     );
 
-    // Then bob's fork is gone, as GitHub deletes the private forks of a user who loses access
+    // Then bob's fork of acme/private is gone, as GitHub deletes the private forks of a user
+    // who loses access, and his fork of acme/vault, whose access did not change, stays
     expect(bob.get("repos/bob/private-fork").await, 404);
+    expect(bob.get("repos/bob/vault-fork").await, 200);
+}
+
+#[tokio::test]
+async fn an_app_user_token_adds_to_a_new_team_only_repositories_its_installation_selects() {
+    // Given an App on acme with members and administration write whose installation selects
+    // only acme/private, and alice's user token of it
+    let server = setup()
+        .entry(json!({
+            "kind": "app", "id": 4201, "slug": "narrow", "owner": "acme",
+            "public_key": fixture::APP_PUBLIC_KEY, "events": [],
+            "permissions": {"members": "write", "administration": "write", "metadata": "read"},
+        }))
+        .entry(json!({
+            "kind": "installation", "id": 5201, "app": "narrow", "account": "acme",
+            "repositories": ["private"],
+            "permissions": {"members": "write", "administration": "write", "metadata": "read"},
+        }))
+        .start()
+        .await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: NARROW_USER.into(),
+                kind: TokenKind::User,
+                user_id: Some(fixture::ALICE_ID),
+                app_id: Some(4201),
+                installation_id: None,
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: true,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{error}"));
+    let alice = client(&server, NARROW_USER);
+
+    // When alice creates a team with the public acme/public, which the installation does not
+    // select, and one with acme/private
+    let outside = alice
+        .post(
+            "orgs/acme/teams",
+            &json!({"name": "Outside", "repo_names": ["acme/public"]}),
+        )
+        .await;
+    let inside = alice
+        .post(
+            "orgs/acme/teams",
+            &json!({"name": "Inside", "repo_names": ["acme/private"]}),
+        )
+        .await;
+
+    // Then only the repository that the installation selects joins a team, as a user token
+    // reaches only what both the user and the App reach
+    expect(outside, 403);
+    assert_eq!(expect(inside, 201).json()["repos_count"], 1);
 }
 
 #[tokio::test]

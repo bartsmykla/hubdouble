@@ -4,10 +4,11 @@ use std::sync::Arc;
 use http::{HeaderName, StatusCode};
 use hubdouble_auth::{self as auth, Actor, Target};
 use hubdouble_model::{
-    Access, Account, ApiError, FieldError, Repo, RepoRole, Team, TeamPrivacy, TeamRole, node_id,
+    Access, Account, ApiError, FieldError, Repo, RepoRole, Team, TeamPrivacy, TeamRole, TokenKind,
+    node_id,
 };
 use hubdouble_rest::{Ctx, Registry, Reply};
-use hubdouble_store::{Accounts, Repos, Teams, Tx};
+use hubdouble_store::{Accounts, Installations, Repos, Teams, Tx};
 use serde_json::{Map, Value};
 
 use crate::hierarchy::{TeamViewer, ancestors};
@@ -412,12 +413,9 @@ pub fn update_team(
     let now = ctx.now();
     let tx = ctx.tx_mut()?;
     let source = events::Source { org, sender };
-    let moved = permission.is_some_and(|p| tx.table::<TeamPermissions>().of(old.id) != p);
-    if let Some(permission) = permission {
-        team_state::set_permission(tx, old.id, permission);
-    }
+    let moved = permission.is_some_and(|p| team_state::set_permission(tx, old.id, p));
     let edited = moved || changed != **old;
-    let saved = admin_teams::save(tx, &source, old, changed, now)?;
+    let saved = admin_teams::save(tx, &source, old, changed, now, moved)?;
     let status = if edited {
         StatusCode::CREATED
     } else {
@@ -503,9 +501,19 @@ pub fn repos(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
 /// Whether the caller administers the repository: a user with the admin role on it, or an
 /// installation that covers it, each with the App's `administration` write where an App acts.
 fn administers(ctx: &Ctx<'_>, org: &Account, repo: &Repo) -> bool {
+    let tx = ctx.tx();
     let role = match ctx.actor() {
-        Actor::User { user, .. } => {
-            auth::repo_role(ctx.tx(), user.id, repo) == Some(RepoRole::Admin)
+        Actor::User { user, token } => {
+            let selected = token
+                .app_id
+                .filter(|_| token.kind == TokenKind::User)
+                .is_none_or(|app| {
+                    tx.table::<Installations>()
+                        .of(app, repo.owner_id)
+                        .filter(|i| i.suspended_at.is_none())
+                        .is_some_and(|i| auth::installation_selects(i, repo))
+                });
+            selected && auth::repo_role(tx, user.id, repo) == Some(RepoRole::Admin)
         }
         Actor::Installation { .. } => auth::installation_covers(ctx.actor(), repo),
         Actor::Anonymous | Actor::App { .. } => false,

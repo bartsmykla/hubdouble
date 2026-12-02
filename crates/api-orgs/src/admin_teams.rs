@@ -132,12 +132,61 @@ fn seed(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+const FOLDS: [(&str, &str); 24] = [
+    ("àáâãäåāăą", "a"),
+    ("çćĉċč", "c"),
+    ("ďđð", "d"),
+    ("èéêëēĕėęě", "e"),
+    ("ĝğġģ", "g"),
+    ("ĥħ", "h"),
+    ("ìíîïĩīĭįı", "i"),
+    ("ĵ", "j"),
+    ("ķ", "k"),
+    ("ĺļľŀł", "l"),
+    ("ñńņňŉ", "n"),
+    ("òóôõöøōŏő", "o"),
+    ("ŕŗř", "r"),
+    ("śŝşš", "s"),
+    ("ţťŧ", "t"),
+    ("ùúûüũūŭůűų", "u"),
+    ("ŵ", "w"),
+    ("ýÿŷ", "y"),
+    ("źżž", "z"),
+    ("ß", "ss"),
+    ("æ", "ae"),
+    ("œ", "oe"),
+    ("þ", "th"),
+    ("ĳ", "ij"),
+];
+
+/// GitHub's slug of a team name: lowercase ASCII letters and digits, Latin letters with marks
+/// folded to their base letters, as the description's `My TEam Näme` gives `my-team-name`, and
+/// a hyphen for each run of anything else.
 pub fn slugify(name: &str) -> String {
-    name.split(|c: char| !c.is_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join("-")
+    let mut slug = String::with_capacity(name.len());
+    let mut gap = false;
+    for c in name.chars().flat_map(char::to_lowercase) {
+        let folded = FOLDS
+            .iter()
+            .find(|(from, _)| from.contains(c))
+            .map(|(_, to)| *to);
+        let mut push = |c: char| {
+            if c.is_ascii_alphanumeric() {
+                if gap && !slug.is_empty() {
+                    slug.push('-');
+                }
+                gap = false;
+                slug.push(c);
+            } else {
+                gap = true;
+            }
+        };
+        match folded {
+            Some(to) => to.chars().for_each(&mut push),
+            None => push(c),
+        }
+    }
+    slug
 }
 
 fn check_slug(slug: &str) -> Result<(), ApiError> {
@@ -257,10 +306,10 @@ fn edit(tx: &mut TxMut<'_>, params: &Params, now: Timestamp, body: Value) -> Res
     if nested_secret(tx, &team) {
         return Err(invalid("privacy", "A secret team cannot be nested"));
     }
-    if let Some(permission) = input.permission {
-        team_state::set_permission(tx, team.id, permission.role());
-    }
-    save(tx, &source, &old, team, now)?;
+    let moved = input
+        .permission
+        .is_some_and(|p| team_state::set_permission(tx, team.id, p.role()));
+    save(tx, &source, &old, team, now, moved)?;
     Ok(())
 }
 
@@ -275,15 +324,17 @@ pub fn nested_secret(tx: &Tx, team: &Team) -> bool {
                 .any(|child| child.org_id == team.org_id && child.id != team.id))
 }
 
-/// Stores an edited team and sends `team` `edited` with what changed, when anything did.
+/// Stores an edited team and sends `team` `edited` with what changed, when anything did;
+/// `permission_moved` tells that the team's `permission`, kept apart, changed with it.
 pub fn save(
     tx: &mut TxMut<'_>,
     source: &events::Source<'_>,
     old: &Team,
     mut team: Team,
     now: Timestamp,
+    permission_moved: bool,
 ) -> Result<Arc<Team>, ApiError> {
-    if team == *old {
+    if team == *old && !permission_moved {
         return current(tx, team.id);
     }
     let mut changes = Map::new();
@@ -337,8 +388,10 @@ pub fn remove(
     for team in &gone {
         events::team(tx, source, "deleted", team, None, None);
     }
+    let removed: Vec<Team> = gone.iter().map(|t| Team::clone(t)).collect();
+    let granted = granted_repos(tx, &removed);
     tx.delete(&Deleted::Team(gone[0].clone()))?;
-    changes::revoke_forks(tx, org_id)
+    changes::revoke_forks(tx, org_id, &granted)
 }
 
 #[derive(Deserialize)]
@@ -403,6 +456,9 @@ pub fn change_member(
             "A team member must be an active organization member",
         ));
     }
+    if role.is_none() {
+        team_state::uninvite(tx, &[(team.id, user.id)]);
+    }
     let mut updated = team.clone();
     let old = updated
         .members
@@ -425,11 +481,23 @@ pub fn change_member(
         (None, Some(_)) => events::membership(tx, source, "added", team, user),
         (Some(_), None) => {
             events::membership(tx, source, "removed", team, user);
-            changes::revoke_forks(tx, team.org_id)?;
+            let granted = granted_repos(tx, std::slice::from_ref(team));
+            changes::revoke_forks(tx, team.org_id, &granted)?;
         }
         _ => {}
     }
     Ok(())
+}
+
+/// The repositories that the teams and their ancestors give their members.
+fn granted_repos(tx: &Tx, teams: &[Team]) -> Vec<i64> {
+    let table = tx.table::<Teams>();
+    let ids: std::collections::BTreeSet<i64> = teams
+        .iter()
+        .flat_map(|t| std::iter::once(t).chain(hierarchy::ancestors(table, t).map(AsRef::as_ref)))
+        .flat_map(|t| t.repos.iter().map(|r| r.repo_id))
+        .collect();
+    ids.into_iter().collect()
 }
 
 fn put_repo(
@@ -527,7 +595,7 @@ pub fn change_repo(
         events::team_add(tx, source, &updated, repository.id);
     }
     if role.is_none() {
-        changes::revoke_forks(tx, team.org_id)?;
+        changes::revoke_forks(tx, team.org_id, &[repository.id])?;
     }
     Ok(())
 }

@@ -24,9 +24,10 @@ impl TeamPermissions {
     }
 }
 
-pub fn set_permission(tx: &mut TxMut<'_>, team_id: i64, role: RepoRole) {
+/// Sets the team's `permission`, and tells whether it changed.
+pub fn set_permission(tx: &mut TxMut<'_>, team_id: i64, role: RepoRole) -> bool {
     if tx.table::<TeamPermissions>().of(team_id) == role {
-        return;
+        return false;
     }
     let mut table = tx.table_mut::<TeamPermissions>();
     let rows = &mut table.get_mut().0;
@@ -35,6 +36,7 @@ pub fn set_permission(tx: &mut TxMut<'_>, team_id: i64, role: RepoRole) {
     } else {
         rows.insert(team_id, role);
     }
+    true
 }
 
 /// The `permission` of a team in the seed and the admin API, in GitHub's names.
