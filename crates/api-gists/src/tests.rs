@@ -230,3 +230,18 @@ fn a_file_without_a_name_takes_a_free_gistfile_name() {
     assert_eq!(content("gistfile1.txt").as_deref(), Some("named"));
     assert_eq!(content("gistfile2.txt").as_deref(), Some("unnamed"));
 }
+
+#[test]
+fn an_update_names_a_file_without_a_name_as_a_create_does() -> Result<(), ApiError> {
+    // Given a gist with gistfile1.txt and a.txt
+    let before = files(&[("gistfile1.txt", "one"), ("a.txt", "a")]);
+
+    // When an update adds a file under an empty name and renames a.txt to an empty name
+    let change = json!({"": {"content": "new"}, "a.txt": {"filename": ""}});
+    let after = edit(&before, change.as_object().ok_or_else(ApiError::not_found)?)?;
+
+    // Then no file has an empty name, and both take free gistfile names
+    let names: Vec<&str> = after.keys().map(String::as_str).collect();
+    assert_eq!(names, ["gistfile1.txt", "gistfile2.txt", "gistfile3.txt"]);
+    Ok(())
+}

@@ -38,6 +38,20 @@ fn blank(content: &str) -> bool {
     content.trim().is_empty()
 }
 
+fn name_unnamed(files: &mut Files, unnamed: Vec<Arc<File>>) {
+    let mut n = 0;
+    for file in unnamed {
+        let name = loop {
+            n += 1;
+            let name = format!("gistfile{n}.txt");
+            if !files.contains_key(&name) {
+                break name;
+            }
+        };
+        files.insert(name, file);
+    }
+}
+
 pub(crate) fn new_files<'v>(
     entries: impl IntoIterator<Item = (&'v str, Option<&'v str>)>,
 ) -> Result<Files, ApiError> {
@@ -54,17 +68,7 @@ pub(crate) fn new_files<'v>(
             files.insert(name.to_owned(), file);
         }
     }
-    let mut n = 0;
-    for file in unnamed {
-        let name = loop {
-            n += 1;
-            let name = format!("gistfile{n}.txt");
-            if !files.contains_key(&name) {
-                break name;
-            }
-        };
-        files.insert(name, file);
-    }
+    name_unnamed(&mut files, unnamed);
     if files.is_empty() {
         Err(missing_files())
     } else {
@@ -232,11 +236,15 @@ pub(crate) fn edit(old: &Files, changes: &Map<String, Value>) -> Result<Files, A
         };
         placed.push((filename.unwrap_or(name), file));
     }
+    let mut unnamed = Vec::new();
     for (name, file) in placed {
-        if files.insert(name.to_owned(), file).is_some() {
+        if name.is_empty() {
+            unnamed.push(file);
+        } else if files.insert(name.to_owned(), file).is_some() {
             return Err(already_exists());
         }
     }
+    name_unnamed(&mut files, unnamed);
     if files.is_empty() {
         Err(missing_files())
     } else {
@@ -313,7 +321,14 @@ fn listing<'t>(
     order: &Order,
     paging: &Paging,
 ) -> Result<Reply, ApiError> {
-    if let Some(since) = ctx.since(SINCE_DOCS)? {
+    let since = ctx.since(SINCE_DOCS).map_err(|_| {
+        let raw = ctx.query().get("since").unwrap_or_default();
+        ApiError::unprocessable(format!(
+            "Invalid since parameter: '{raw}'. Must be an ISO 8601 timestamp."
+        ))
+        .with_docs(SINCE_DOCS)
+    })?;
+    if let Some(since) = since {
         gists.retain(|g| since.admits(g.updated_at));
     }
     match order {

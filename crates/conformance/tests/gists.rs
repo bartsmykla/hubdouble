@@ -377,6 +377,12 @@ async fn invalid_input_answers_422() {
     for answer in [&blank, &emptied, &revision, &public, &users] {
         assert_eq!(answer.status.as_u16(), 422);
     }
+    for answer in [&public, &users] {
+        assert_eq!(
+            answer.json()["documentation_url"],
+            "https://docs.github.com/v3/gists/#parameters"
+        );
+    }
     assert_eq!(
         blank.json()["errors"],
         json!([{"resource": "Gist", "code": "missing_field", "field": "files"}])
