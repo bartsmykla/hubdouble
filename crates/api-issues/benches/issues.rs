@@ -12,8 +12,8 @@ use hubdouble_api_issues::{comment_view, issue_view};
 use hubdouble_auth::Actor;
 use hubdouble_git::{EntryMode, FileChange, Git, GitBuilder, ReadJobs, Signature};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Config, Issue, IssueComment, IssueState, ManualClock, Pull, PullRef,
-    Repo, Timestamp, Token, TokenKind, Visibility, node_id,
+    Account, AccountKind, ApiError, Config, Issue, IssueComment, IssueState, ManualClock, Pull,
+    PullRef, Repo, Timestamp, Token, TokenKind, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
@@ -425,7 +425,16 @@ fn repository_deletion_beside_closing_commits(c: &mut Criterion) {
             let mut parent = None;
             for _ in 0..COMMITS {
                 parent = Some(git.commit(
-                    tx, REPO, OWNER, "main", parent, &[], "Fixes #1", &sig, &sig, false,
+                    tx,
+                    REPO,
+                    OWNER,
+                    "main",
+                    parent,
+                    &[],
+                    "Fixes #1",
+                    &sig,
+                    &sig,
+                    false,
                 )?);
             }
             Ok(small)
