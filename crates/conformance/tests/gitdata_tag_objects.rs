@@ -177,6 +177,34 @@ async fn an_empty_or_blank_message_keeps_the_line_git_writes_after_the_tagger() 
 }
 
 #[tokio::test]
+async fn a_tagger_name_and_email_lose_their_outer_spaces_as_in_git() {
+    // Given a blob that git hashes as hello.txt
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    hello_tree(&client).await;
+
+    // When the tagger name and email have spaces around them
+    let padded = client
+        .post(
+            TAGS,
+            &json!({
+                "tag": "empty",
+                "message": "",
+                "object": HELLO_BLOB,
+                "type": "blob",
+                "tagger": {"name": " Monalisa Octocat ", "email": "\toctocat@github.com ", "date": "2011-06-17T14:53:35-07:00"}
+            }),
+        )
+        .await;
+
+    // Then the tag is the one `git tag -a -m ''` writes for the trimmed identity
+    let padded = created(&padded);
+    assert_eq!(padded["sha"], "e2415fe7ca09abf7891ad5f557433cfa9e097c07");
+    assert_eq!(padded["tagger"]["name"], "Monalisa Octocat");
+    assert_eq!(padded["tagger"]["email"], "octocat@github.com");
+}
+
+#[tokio::test]
 async fn a_tag_without_a_tagger_names_the_caller_at_the_current_time() {
     // Given the commit at the tip of main
     let s = server().await;

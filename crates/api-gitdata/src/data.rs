@@ -350,7 +350,7 @@ impl NewPerson {
         let (time, offset_minutes) = match &self.date {
             Some(d) => Timestamp::parse(d)
                 .ok()
-                .filter(|t| t.unix() >= 0 && real_day(d))
+                .filter(|_| real_day(d))
                 .zip(zone_minutes(d))
                 .ok_or_else(|| {
                     unprocessable(
@@ -361,7 +361,15 @@ impl NewPerson {
                 })?,
             None => (now, 0),
         };
-        if [&self.name, &self.email]
+        if time.unix() < 0 {
+            return Err(unprocessable(
+                resource,
+                field,
+                &format!("{field}.date is not a valid date"),
+            ));
+        }
+        let (name, email) = (self.name.trim(), self.email.trim());
+        if [name, email]
             .iter()
             .any(|s| s.contains(['<', '>', '\n', '\0']))
         {
@@ -372,8 +380,8 @@ impl NewPerson {
             ));
         }
         Ok(hubdouble_git::Signature {
-            name: self.name.clone(),
-            email: self.email.clone(),
+            name: name.to_owned(),
+            email: email.to_owned(),
             time,
             offset_minutes,
         })
