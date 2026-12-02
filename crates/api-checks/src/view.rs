@@ -7,7 +7,7 @@ use hubdouble_render::{
     self as render, CommitPerson, Integration, PullRequestMinimal, PullRequestMinimalRef,
     PullRequestMinimalRepo, Repository, SimpleCommit, SimpleUser, Urls, escape,
 };
-use hubdouble_store::{Accounts, Apps, CheckRuns, Issues, Repos, Statuses, Tx, WorkflowJobs};
+use hubdouble_store::{Accounts, Apps, CheckRuns, Issues, Repos, Statuses, Tx};
 
 use crate::actions;
 
@@ -32,29 +32,10 @@ pub fn no_commit(reference: &str) -> ApiError {
     ApiError::unprocessable(format!("No commit found for SHA: {reference}"))
 }
 
-/// The runs that GitHub's `filter=latest` and the rollup count: in a GitHub Actions suite, the
-/// check run of every job of its run's newest attempt, two jobs of one name included; in any
-/// other suite, the newest run per name.
-pub fn latest<'t>(
-    tx: &Tx,
-    runs: impl Iterator<Item = &'t Arc<CheckRun>>,
-) -> Vec<&'t Arc<CheckRun>> {
-    let jobs = tx.table::<WorkflowJobs>();
+/// The newest run per suite and name, as GitHub's `filter=latest` and the rollup count them.
+pub fn latest<'t>(runs: impl Iterator<Item = &'t Arc<CheckRun>>) -> Vec<&'t Arc<CheckRun>> {
     let mut newest: BTreeMap<(i64, &str), &Arc<CheckRun>> = BTreeMap::new();
-    let mut of_jobs: Vec<(&Arc<CheckRun>, i64)> = Vec::new();
-    let mut last_attempt: BTreeMap<i64, i64> = BTreeMap::new();
     for run in runs {
-        let job = (run.app_id == actions::APP_ID)
-            .then(|| jobs.get(run.id))
-            .flatten();
-        if let Some(job) = job {
-            let last = last_attempt
-                .entry(run.check_suite_id)
-                .or_insert(job.run_attempt);
-            *last = (*last).max(job.run_attempt);
-            of_jobs.push((run, job.run_attempt));
-            continue;
-        }
         newest
             .entry((run.check_suite_id, run.name.as_str()))
             .and_modify(|held| {
@@ -64,14 +45,7 @@ pub fn latest<'t>(
             })
             .or_insert(run);
     }
-    let mut kept: Vec<_> = newest.into_values().collect();
-    kept.extend(
-        of_jobs
-            .into_iter()
-            .filter(|(run, attempt)| last_attempt.get(&run.check_suite_id) == Some(attempt))
-            .map(|(run, _)| run),
-    );
-    kept
+    newest.into_values().collect()
 }
 
 /// GitHub Actions re-runs a job only through the Actions API, so its suites have no re-runnable
@@ -272,7 +246,7 @@ impl<'a> View<'a> {
         view.pull_requests = self.pulls(&suite.head_sha);
         view.runs_rerequestable = runs_rerequestable(suite);
         view.latest_check_runs_count =
-            i64::try_from(latest(self.tx, self.tx.table::<CheckRuns>().children(suite.id)).len())
+            i64::try_from(latest(self.tx.table::<CheckRuns>().children(suite.id)).len())
                 .unwrap_or(i64::MAX);
         view.head_commit = self.head_commit(&suite.head_sha);
         view

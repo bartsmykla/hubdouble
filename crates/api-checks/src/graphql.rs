@@ -33,7 +33,7 @@ pub fn register(registry: &mut Registry) {
 /// commit has neither, as GitHub answers `statusCheckRollup: null`.
 #[must_use]
 pub fn rollup_state(tx: &Tx, repo: i64, sha: &str) -> Option<RollupState> {
-    let runs = latest(tx, runs_on(tx, repo, sha)).into_iter().map(|run| {
+    let runs = latest(runs_on(tx, repo, sha)).into_iter().map(|run| {
         if run.status != RunStatus::Completed {
             RollupState::Pending
         } else if matches!(

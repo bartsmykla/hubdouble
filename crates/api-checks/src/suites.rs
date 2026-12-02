@@ -119,7 +119,7 @@ pub fn refresh(
         .get(suite)
         .cloned()
         .ok_or_else(ApiError::not_found)?;
-    let (status, conclusion) = summary(&latest(tx, tx.table::<CheckRuns>().children(suite)));
+    let (status, conclusion) = summary(&latest(tx.table::<CheckRuns>().children(suite)));
     if (status, conclusion) == (held.status, held.conclusion) {
         return Ok(());
     }
@@ -292,7 +292,7 @@ pub fn list_runs(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let mut runs: Vec<_> = if all {
         matching.collect()
     } else {
-        latest(ctx.tx(), matching)
+        latest(matching)
     };
     runs.retain(|run| status.is_none_or(|s| run.status.as_str() == s));
     if all {

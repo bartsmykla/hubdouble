@@ -391,7 +391,7 @@ pub fn list_for_ref(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let mut runs: Vec<_> = if all {
         matching.collect()
     } else {
-        latest(ctx.tx(), matching)
+        latest(matching)
     };
     runs.retain(|run| status.is_none_or(|s| run.status.as_str() == s));
     runs.sort_unstable_by_key(|run| std::cmp::Reverse(run.id));
