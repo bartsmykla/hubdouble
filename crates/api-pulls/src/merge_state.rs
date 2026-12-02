@@ -1678,6 +1678,14 @@ impl<'m> Stepper<'m, '_> {
     fn release<T>(&mut self, list: &Vec<T>) {
         self.outside = self.outside.saturating_sub(list_bytes(list));
     }
+
+    fn shrink_lent<T>(&mut self, list: &mut Vec<T>) -> Option<()> {
+        self.room_after(shrink_bytes(list))?;
+        self.release(list);
+        list.shrink_to_fit();
+        self.lend(list);
+        Some(())
+    }
 }
 
 fn buckets(capacity: usize) -> usize {
@@ -2360,10 +2368,12 @@ impl Matcher {
                 at.memo.insert((source, segment.text), (NONE, NONE));
                 return Some(());
             }
-            let memo_growth = if seen { 0 } else { table_growth(&at.memo, 1) };
-            at.room_after(memo_growth + vec_growth(&at.parts, out.len()))?;
+            at.room_after(vec_growth(&at.parts, out.len()))?;
             let from = narrow(at.parts.len());
             at.parts.extend_from_slice(out);
+            if !seen {
+                at.room_after(table_growth(&at.memo, 1))?;
+            }
             let span = (from, narrow(at.parts.len()));
             at.memo
                 .entry((source, segment.text))
@@ -2403,12 +2413,11 @@ impl Matcher {
         }
         joined(at, &mut joining)?;
         if cached && (joining.len() <= CHEAP || seen_before(at)?) {
-            let key_bytes = size_of_val(at.key.as_slice());
-            at.room_after(
-                table_growth(&at.sigs, 1) + key_bytes + vec_growth(&at.parts, joining.len()),
-            )?;
+            at.room_after(vec_growth(&at.parts, joining.len()))?;
             let from = narrow(at.parts.len());
             at.parts.extend_from_slice(&joining);
+            let key_bytes = size_of_val(at.key.as_slice());
+            at.room_after(table_growth(&at.sigs, 1) + key_bytes)?;
             at.keys += key_bytes;
             at.sigs
                 .insert(at.key.as_slice().into(), (from, narrow(at.parts.len())));
@@ -2550,10 +2559,7 @@ impl Matcher {
         if total > MERGE.saturating_mul(*uses).saturating_mul(block.len() - 1) {
             return Some(NONE);
         }
-        let key_bytes = size_of_val(block);
-        let mut room = at.room_after(
-            table_growth(&at.merged, 1) + key_bytes + total * size_of::<(u32, u32)>(),
-        )?;
+        let mut room = at.room_after(total * size_of::<(u32, u32)>())?;
         let mut entries = Vec::with_capacity(total);
         for &id in block {
             entries.extend_from_slice(self.entries_of(&at.built, id));
@@ -2563,6 +2569,8 @@ impl Matcher {
         let id = at
             .built
             .add(entries, (&self.states, &mut room), &mut at.groups)?;
+        let key_bytes = size_of_val(block);
+        at.room_after(table_growth(&at.merged, 1) + key_bytes)?;
         at.keys += key_bytes;
         at.merged.insert(block.into(), id);
         Some(id)
@@ -2661,10 +2669,7 @@ impl Matcher {
                     chains.push((scope, inner));
                     inner = narrow(chains.len() - 1);
                 }
-                at.room_after(size_of_val(frame.as_slice()))?;
-                at.release(&frame);
-                frame.shrink_to_fit();
-                at.lend(&frame);
+                at.shrink_lent(&mut frame)?;
                 if let Some(at) = frames.get_mut(c as usize) {
                     *at = frame;
                 }
@@ -5494,6 +5499,168 @@ mod tests {
         assert!(free.is_some());
         assert_eq!(full.map(|(room, _)| room), free.map(|(room, _)| room));
         assert_eq!(full.map(|(_, kept)| kept), Some(true));
+    }
+
+    #[test]
+    fn a_segment_step_needs_room_for_its_new_parts_and_its_memo_entry_one_at_a_time() {
+        // Given the rule `/p*/q*/r`, a walk that stepped from the start into the directory `p1`
+        // and holds 64 parts in a full list, and a memo of 3 slots with other segments in two
+        // or three of them
+        let rules = Rules::of("/p*/q*/r @o\n".to_owned(), LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let smallest = |others: &[&'static str]| {
+            (0..16 << 10).find_map(|room| {
+                let fixed = (
+                    Groups::new(&matcher.groups),
+                    Built::after(matcher.wide.next()),
+                );
+                let mut at = Stepper::new(fixed, 1 << 20);
+                let (mut first, mut next, mut out) = (Vec::new(), Vec::new(), Vec::new());
+                let p1 = matcher.segment(&mut at, "p1", &mut first)?;
+                matcher.step(&rules.text, &mut at, START, &p1, &mut out)?;
+                let frame = out.first()?.frame?;
+                at.parts = Vec::with_capacity(64);
+                at.parts.extend(std::iter::repeat_n(Stepped::default(), 64));
+                at.memo = HashMap::with_capacity_and_hasher(3, FixedState::default());
+                at.memo
+                    .extend(others.iter().map(|&text| ((frame, text), (NONE, NONE))));
+                let q1 = matcher.segment(&mut at, "q1", &mut next)?;
+                at.budget = at.held() + room;
+                matcher.step(&rules.text, &mut at, frame, &q1, &mut out)?;
+                Some(room)
+            })
+        };
+
+        // When the walk steps into `q1` in each room up to 16 KiB, with a free slot in the
+        // memo and with a full memo
+        let (free, full) = (smallest(&["x1", "x2"]), smallest(&["x1", "x2", "x3"]));
+
+        // Then the full memo needs no more room, since its growth comes after the parts gave
+        // back their old list, which is larger
+        assert!(free.is_some());
+        assert_eq!(full, free);
+    }
+
+    #[test]
+    fn a_signature_step_needs_room_for_its_new_parts_and_its_cache_entry_one_at_a_time() {
+        // Given 9 rules `/aN*/x`, whose 9 fans make a signature that the walk saw before, a walk
+        // that holds 64 parts in a full list, and a signature cache of 3 slots with other
+        // signatures in two or three of them
+        let text = (0..9).fold(String::new(), |text, n| text + &format!("/a{n}*/x @o\n"));
+        let rules = Rules::of(text, LIMITS);
+        let matcher = &whole(&rules).matcher;
+        assert_eq!((matcher.start.fans.len(), matcher.wide_fans.len()), (9, 0));
+        let sig: Vec<u32> = (0..9).collect();
+        let key: Vec<u32> = std::iter::once(START).chain(sig.iter().copied()).collect();
+        let smallest = |others: u32| {
+            (0..16 << 10).find(|&room| {
+                let fixed = (
+                    Groups::new(&matcher.groups),
+                    Built::after(matcher.wide.next()),
+                );
+                let mut at = Stepper::new(fixed, 0);
+                at.sig.extend_from_slice(&sig);
+                at.seen_sigs
+                    .insert(FixedState::default().hash_one(key.as_slice()));
+                at.parts = Vec::with_capacity(64);
+                at.parts.extend(std::iter::repeat_n(Stepped::default(), 64));
+                at.sigs = HashMap::with_capacity_and_hasher(3, FixedState::default());
+                at.sigs
+                    .extend((0..others).map(|n| (vec![NONE, n].into_boxed_slice(), (0, 0))));
+                at.budget = at.held() + room;
+                matcher.sig_steps(&mut at, START, &mut Vec::new()).is_some()
+            })
+        };
+
+        // When the walk makes the steps of the signature in each room up to 16 KiB, with a free
+        // slot in the cache and with a full cache
+        let (free, full) = (smallest(2), smallest(3));
+
+        // Then the full cache needs no more room, since its growth comes after the parts gave
+        // back their old list, which is larger
+        assert!(free.is_some());
+        assert_eq!(full, free);
+    }
+
+    #[test]
+    fn a_merged_block_needs_room_for_its_cache_entry_only_after_its_index() {
+        // Given a walk that built two indexes of the rule `*.rs`, and a merge cache of 3 slots
+        // with other blocks in two or three of them
+        let rules = Rules::of("*.rs @o\n".to_owned(), LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let glob = matcher
+            .states
+            .iter()
+            .position(|at| matches!(at.step, Step::Glob))
+            .map_or(0, narrow);
+        let cache = |others: u32| -> HashMap<Box<[u32]>, u32, FixedState> {
+            let mut cache = HashMap::with_capacity_and_hasher(3, FixedState::default());
+            cache.extend((0..others).map(|n| (vec![NONE, n].into_boxed_slice(), n)));
+            cache
+        };
+        let smallest = |others: u32| {
+            (0..16 << 10).find(|&room| {
+                let fixed = (
+                    Groups::new(&matcher.groups),
+                    Built::after(matcher.wide.next()),
+                );
+                let mut at = Stepper::new(fixed, 0);
+                let mut spare = 1 << 20;
+                let block: Vec<u32> = (0..2)
+                    .filter_map(|group| {
+                        let entries = vec![(glob, group)];
+                        at.built
+                            .add(entries, (&matcher.states, &mut spare), &mut at.groups)
+                    })
+                    .collect();
+                at.merged = cache(others);
+                at.budget = at.held() + room;
+                matcher
+                    .merged_block(&mut at, &block, 1)
+                    .is_some_and(|id| id != NONE)
+            })
+        };
+
+        // When the walk merges the block of both indexes for one reader in each room up to
+        // 16 KiB, with a free slot in the cache and with a full cache
+        let (free, full) = (smallest(2), smallest(3));
+
+        // Then the full cache needs less than one growth of the cache more, since the index
+        // build gives back its list of entries before the cache grows
+        let growth = table_growth(&cache(3), 1);
+        assert!(
+            free.zip(full)
+                .is_some_and(|(free, full)| full < free + growth)
+        );
+    }
+
+    #[test]
+    fn a_full_lent_list_shrinks_in_no_room_and_one_with_spare_slots_needs_room_for_its_items() {
+        // Given a walk with no room left that lent a list of 4 items in 4 slots and one of 4
+        // items in 8 slots
+        let mut at = Stepper::new((Groups::new(&[]), Built::after(2)), 0);
+        let (mut full, mut spare) = (Vec::<u32>::with_capacity(4), Vec::<u32>::with_capacity(8));
+        full.extend(0..4);
+        spare.extend(0..4);
+        at.lend(&full);
+        at.lend(&spare);
+        at.budget = at.held();
+
+        // When the walk shrinks each list
+        let shrunk = (at.shrink_lent(&mut full), at.shrink_lent(&mut spare));
+
+        // Then the full list keeps its slots, and the other does not fit
+        assert_eq!(shrunk, (Some(()), None));
+        assert_eq!((full.capacity(), spare.capacity()), (4, 8));
+
+        // When the walk has room for the 4 items of the list with spare slots
+        at.budget = at.held() + 16;
+        let held = at.held();
+        let shrunk = at.shrink_lent(&mut spare);
+
+        // Then that list shrinks to its items, and the walk holds its 4 spare slots less
+        assert!(shrunk.is_some());
+        assert_eq!((spare.capacity(), at.held()), (4, held - 16));
     }
 
     #[test]
