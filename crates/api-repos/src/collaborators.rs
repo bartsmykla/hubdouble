@@ -71,7 +71,7 @@ fn delete_private_forks(tx: &mut TxMut<'_>, repo_id: i64, user_id: i64) -> Resul
         }
         let children: Vec<Arc<Repo>> = tx.table::<Repos>().forks(fork.id).cloned().collect();
         pending.extend(children.iter().map(|c| c.id));
-        if fork.owner_id == user_id {
+        if fork.owner_id == user_id && fork.visibility == Visibility::Private {
             for child in children {
                 let mut adopted = Repo::clone(&child);
                 adopted.fork_of = fork.fork_of;

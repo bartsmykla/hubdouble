@@ -1932,11 +1932,15 @@ async fn a_direct_add_ignores_an_expired_invitation_and_takes_a_member_of_a_fork
 #[tokio::test]
 async fn removing_a_collaborator_deletes_their_forks_of_the_private_repository() {
     // Given dave and bob, direct writers of acme/private, bob also a member of acme, each with a
-    // private fork of it, alice's private forks of acme/private and of dave's fork, and dave's
-    // private fork of acme-sso's fork of acme/private
+    // private fork of it, and dave with a public one; alice's private forks of acme/private and
+    // of dave's fork; dave's private fork of acme-sso's fork of acme/private; and carol, a direct
+    // writer of alice's fork who also writes to it through an acme team, with her private fork
+    // of it
     let server = start(vec![
         json!({"kind": "repository", "owner": DAVE, "name": "private",
                "visibility": "private", "fork_of": "acme/private"}),
+        json!({"kind": "repository", "owner": DAVE, "name": "copy",
+               "visibility": "public", "fork_of": "acme/private"}),
         json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "private",
                "visibility": "private", "fork_of": "acme/private"}),
         json!({"kind": "repository", "owner": DAVE, "name": "sso",
@@ -1947,14 +1951,24 @@ async fn removing_a_collaborator_deletes_their_forks_of_the_private_repository()
                "visibility": "private", "fork_of": "acme/private"}),
         json!({"kind": "repository", "owner": fixture::ALICE, "name": "nested",
                "visibility": "private", "fork_of": "dave/private"}),
+        json!({"kind": "repository", "owner": fixture::CAROL, "name": "fork",
+               "visibility": "private", "fork_of": "alice/fork"}),
+        json!({"kind": "org_membership", "org": fixture::ORG, "login": fixture::CAROL}),
+        json!({"kind": "team", "org": fixture::ORG, "name": "Fork Writers",
+               "members": [{"login": fixture::CAROL}],
+               "repositories": [{"repository": "alice/fork", "permission": "write"}]}),
     ])
     .await;
-    for login in [DAVE, fixture::BOB] {
+    for path in [
+        "acme/private/collaborators/dave",
+        "acme/private/collaborators/bob",
+        "alice/fork/collaborators/carol",
+    ] {
         checked(
             &server
                 .admin(
                     Method::PUT,
-                    &format!("repository/acme/private/collaborators/{login}"),
+                    &format!("repository/{path}"),
                     Some(&json!({"permission": "write"})),
                 )
                 .await,
@@ -1964,25 +1978,35 @@ async fn removing_a_collaborator_deletes_their_forks_of_the_private_repository()
     let alice = user(&server, fixture::ALICE_TOKEN);
     let dave = user(&server, DAVE_TOKEN);
     let bob = user(&server, fixture::BOB_TOKEN);
+    let carol = user(&server, fixture::CAROL_TOKEN);
     checked(&dave.get("repos/dave/private").await, 200);
 
-    // When alice removes dave and bob from acme/private
+    // When alice removes dave and bob from acme/private, and carol from her fork
     let removed = alice
         .call(Method::DELETE, "repos/acme/private/collaborators/dave")
         .await;
     let left = alice
         .call(Method::DELETE, "repos/acme/private/collaborators/bob")
         .await;
+    let dropped = alice
+        .call(Method::DELETE, "repos/alice/fork/collaborators/carol")
+        .await;
 
     // Then dave's fork is gone, as GitHub deletes "any of their forks of that private
     // repository" when it removes a person's access, while his fork below acme-sso's fork stays,
     // as "Forks created in another organization will not be deleted when individual access is
     // removed from the upstream repository"; alice's forks stay, her fork of dave's fork now a
-    // fork of acme/private; bob, a member, keeps his fork, as "A user can still have access to
-    // the repository through organization permissions like base repository permissions"
+    // fork of acme/private; dave's public fork stays, as only "forks of private repositories are
+    // deleted"; bob, a member, keeps his fork, as "A user can still have access to the
+    // repository through organization permissions like base repository permissions"; and
+    // carol, who keeps access through her team, keeps hers, as GitHub deletes forks only for
+    // team members who "do not have access to the repository through another team"
     checked(&removed, 204);
     checked(&left, 204);
+    checked(&dropped, 204);
     checked(&dave.get("repos/dave/private").await, 404);
+    checked(&dave.get("repos/dave/copy").await, 200);
+    checked(&carol.get("repos/carol/fork").await, 200);
     checked(&dave.get("repos/dave/sso").await, 200);
     let nested = checked(&alice.get("repos/alice/nested").await, 200);
     assert_eq!(nested["parent"]["full_name"], "acme/private");
