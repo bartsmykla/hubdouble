@@ -1246,6 +1246,7 @@ fn installation_token(id: i64, installation_id: i64) -> Token {
 
 fn installed(s: &Store) {
     s.update(|tx| {
+        tx.table_mut::<Apps>().insert(app(90, 2, 91))?;
         let mut installations = tx.table_mut::<Installations>();
         installations.insert(installation(30, 90, 1))?;
         installations.insert(installation(31, 90, 2))?;
@@ -1324,6 +1325,35 @@ fn deleting_an_account_deletes_its_installations_before_it() {
     })
     .unwrap();
     assert_eq!(installations_and_tokens(&s), (vec![31], vec![41, 42]));
+}
+
+#[test]
+fn deleting_a_bot_account_deletes_the_installations_on_it() {
+    // Given a bot account with an installation on it and a token of that installation
+    let s = deleting(note_deletion);
+    s.update(|tx| {
+        tx.table_mut::<Accounts>().insert(Account {
+            kind: AccountKind::Bot,
+            ..account(3, "worker[bot]")
+        })?;
+        tx.table_mut::<Apps>().insert(app(90, 2, 91))?;
+        tx.table_mut::<Installations>()
+            .insert(installation(32, 90, 3))?;
+        tx.table_mut::<Tokens>()
+            .insert(installation_token(43, 32))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // When the bot account is deleted
+    s.update(|tx| {
+        let bot = tx.table::<Accounts>().get(3).cloned().unwrap();
+        tx.delete(&Deleted::Account(bot))
+    })
+    .unwrap();
+
+    // Then its installation and the token went with it
+    assert_eq!(installations_and_tokens(&s), (vec![], vec![]));
 }
 
 #[test]
