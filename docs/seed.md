@@ -176,6 +176,95 @@ Use `selected` to give an installation access to named repositories. The reposit
   repositories: [demo]
 ```
 
+## `app_manifest`
+
+A manifest that a user submitted through GitHub's web flow, with the temporary `code` that `POST /app-manifests/{code}/conversions` turns into an App. The code works once, for one hour from `created_at`. The App's secrets and private key derive from the code, so the same seed makes the same App on every server.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `id` | Integer | No | Allocated ID |
+| `code` | String of ASCII letters and digits | Yes | None |
+| `owner` | User or organization login string | Yes | None |
+| `created_at` | RFC 3339 timestamp | No | The server's time |
+| `manifest.name` | String with a letter or digit | Yes | None. The App's slug is its lowercase letters and digits, joined by `-` |
+| `manifest.url` | `http` or `https` URL string | Yes | None. The App's `external_url` |
+| `manifest.description` | String | No | None |
+| `manifest.hook_attributes.url` | `http` or `https` URL string | Yes, if `hook_attributes` is present | None. Without `hook_attributes` the App has no webhook |
+| `manifest.hook_attributes.active` | Boolean | No | `true` |
+| `manifest.default_events` | List of event names | No | `[]` |
+| `manifest.default_permissions` | Map from permission names to `read`, `write`, or `admin` | No | `{}` |
+| `manifest.redirect_url`, `manifest.callback_urls`, `manifest.setup_url`, `manifest.public`, `manifest.request_oauth_on_install`, `manifest.setup_on_update` | As GitHub's manifest | No | Taken and not kept |
+
+```yaml
+- kind: app_manifest
+  code: a1b2c3d4
+  owner: workshop
+  manifest:
+    name: Workshop Bot
+    url: https://example.com/bot
+    hook_attributes: {url: 'http://receiver/webhook'}
+    default_permissions: {issues: write}
+```
+
+## `installation_request`
+
+A user's request to install an App on an account. `GET /app/installation-requests` lists it while the App has no installation on that account.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `id` | Integer | No | Allocated ID |
+| `app` | Integer App ID or string App slug | Yes | None |
+| `account` | User or organization login string | Yes | None |
+| `requester` | User login string | Yes | None |
+| `created_at` | RFC 3339 timestamp | No | The server's time |
+
+## `marketplace_plan`
+
+A plan of an App's GitHub Marketplace listing.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `id` | Integer | No | Allocated ID |
+| `app` | Integer App ID or string App slug | Yes | None |
+| `number` | Integer | No | One more than the listing's highest number. Unique in the listing |
+| `name` | String | Yes | None |
+| `description` | String | No | `""` |
+| `price_model` | `FREE`, `FLAT_RATE`, or `PER_UNIT` | Yes | None |
+| `monthly_price_in_cents`, `yearly_price_in_cents` | Integer, not negative | No | `0` |
+| `has_free_trial` | Boolean | No | `false` |
+| `unit_name` | String | No | None |
+| `state` | String | No | `published` |
+| `bullets` | List of strings | No | `[]` |
+
+## `marketplace_purchase`
+
+An account's purchase of a plan of an App's listing; an account holds at most one per App. Created through the admin API, it sends `marketplace_purchase` `purchased` to the App.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `app` | Integer App ID or string App slug | Yes | None |
+| `account` | User or organization login string | Yes | None |
+| `plan` | Integer plan ID of the App's listing | Yes | None |
+| `billing_cycle` | `monthly` or `yearly` | No | `monthly` |
+| `unit_count` | Integer | No | None |
+| `on_free_trial` | Boolean | No | `false` |
+| `free_trial_ends_on` | RFC 3339 timestamp | No | None |
+| `next_billing_date` | RFC 3339 timestamp | No | The first day of the next month, a year later for `yearly` |
+| `sender` | User login string | No | The account |
+
+```yaml
+- kind: marketplace_plan
+  id: 7001
+  app: workshop-app
+  name: Pro
+  price_model: FLAT_RATE
+  monthly_price_in_cents: 1099
+- kind: marketplace_purchase
+  app: workshop-app
+  account: workshop
+  plan: 7001
+```
+
 ## `token`
 
 | Field | Type | Required | Default |

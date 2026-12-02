@@ -219,19 +219,6 @@ missing:
     agents/set-selected-repos-for-org-variable
     agents/update-org-variable
     agents/update-repo-variable
-  apps:
-    apps/create-from-manifest
-    apps/get-subscription-plan-for-account
-    apps/get-subscription-plan-for-account-stubbed
-    apps/get-webhook-config-for-app
-    apps/list-accounts-for-plan
-    apps/list-accounts-for-plan-stubbed
-    apps/list-installation-requests-for-authenticated-app
-    apps/list-plans
-    apps/list-plans-stubbed
-    apps/list-subscriptions-for-authenticated-user
-    apps/list-subscriptions-for-authenticated-user-stubbed
-    apps/update-webhook-config-for-app
   billing:
     billing/create-organization-budget
     billing/delete-budget-org

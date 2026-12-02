@@ -12,6 +12,8 @@ Use `POST /_hubdouble/{kind}` with one JSON object. Use the fields for that kind
 | --- | --- |
 | `user`, `org`, `repository` | [User](seed.md#user), [organization](seed.md#org), or [repository](seed.md#repository) fields |
 | `app`, `installation`, `token`, `oauth` | [App](seed.md#app), [installation](seed.md#installation), [token](seed.md#token), or [OAuth](seed.md#oauth) fields |
+| `app_manifest`, `installation_request` | [App manifest](seed.md#app_manifest) or [installation request](seed.md#installation_request) fields |
+| `marketplace_plan`, `marketplace_purchase` | [Marketplace plan](seed.md#marketplace_plan) or [purchase](seed.md#marketplace_purchase) fields. A purchase emits `marketplace_purchase` `purchased` to the App's webhook, and fails with `422` when the account already holds a purchase of the App |
 | `user_email` | [User email](seed.md#user_email) fields. A second request for the same address updates it |
 | `user_key`, `user_ssh_signing_key`, `user_gpg_key` | [SSH key](seed.md#user_key-and-user_ssh_signing_key) or [GPG key](seed.md#user_gpg_key) fields. A second request for a key of the same user updates its `title` and `last_used`, or the `name` of a GPG key, and nothing that is read from the key |
 | `user_block` | [User block](seed.md#user_block) fields |
@@ -62,12 +64,15 @@ A fault requires `status` from 100 through 599. Use optional `method` (case inse
 | `DELETE /_hubdouble/user/{login}` | None | `204`. Deletes the user or bot, its repositories, memberships, tokens, installations, and every row that other features keep for them. Returns `422` for the bot of an existing App. Delete the App to remove its bot. |
 | `GET /_hubdouble/app/{slug}` | None | `200` with `id`, `slug`, `node_id`, `client_id`, `client_secret`, `public_key`, `private_key`, `webhook`, and `bot` (object with `id` and `login`, or null). |
 | `PATCH /_hubdouble/app/{slug}` | Optional `name`, `permissions` map, `events` list, and `webhook` object. The webhook requires `url` and accepts `secret` and `active` (default true). | `200` with `{"id":number}`. |
-| `DELETE /_hubdouble/app/{slug}` | None | `204`. Removes the App and revokes its tokens. Returns `409` if the App still has installations. |
+| `DELETE /_hubdouble/app/{slug}` | None | `204`. Removes the App, its webhook configuration, installation requests and Marketplace plans and purchases, and revokes its tokens. Returns `409` if the App still has installations. |
 | `DELETE /_hubdouble/app/{slug}/authorizations/{login}` | None | `204`. Revokes the user's App user and refresh tokens and emits the authorization event. |
 | `GET /_hubdouble/installation/{id}` | None | `200` with the GitHub installation object, including the App, target account, selection, permissions, events, and suspension fields. |
 | `PATCH /_hubdouble/installation/{id}` | Optional `suspended` boolean, `repository_selection` (`all` or `selected`), `repositories` list of repository names, and `permissions` map. | `200` with the updated installation object. A repository list without an explicit selection implies `selected`. |
 | `DELETE /_hubdouble/installation/{id}` | None | `204`. Removes the installation, every token made for it, and every row that other features keep for it, and emits the `installation` `deleted` event. |
 | `PATCH /_hubdouble/installation-target/{login}` | Required new `login` | `200` with `id` and the new `login`. |
+| `PATCH /_hubdouble/marketplace_purchase/{slug}/{login}` | Optional `plan` ID of the App's listing, `billing_cycle`, `unit_count`, `on_free_trial`, `free_trial_ends_on`, `next_billing_date`, `sender` login, `pending` boolean (default false), and `effective_date`. | `200` with `{"id":number}`. Without `pending`, changes the purchase at once, drops a pending change, and emits `marketplace_purchase` `changed` with `previous_marketplace_purchase`. With `pending: true`, records a pending change to `plan` and `unit_count` that takes effect at `effective_date` (default `next_billing_date`), and emits `pending_change`, whose `marketplace_purchase` is the coming state. Returns `404` if the account holds no purchase of the App. |
+| `DELETE /_hubdouble/marketplace_purchase/{slug}/{login}` | None | `204`. Cancels the purchase and emits `marketplace_purchase` `cancelled`. |
+| `DELETE /_hubdouble/marketplace_purchase/{slug}/{login}/pending_change` | None | `204`. Drops the pending change and emits `marketplace_purchase` `pending_change_cancelled` with the pending change's `effective_date`. Returns `404` without a pending change. |
 | `POST /_hubdouble/oauth/device/{user_code}` | Optional `login` and `approve` (default true). If you omit `login`, approval uses the configured default OAuth user. | `204`. Approves or denies the device request. |
 
 The App routes accept a numeric App ID in place of the slug. App and user reads can return credentials.

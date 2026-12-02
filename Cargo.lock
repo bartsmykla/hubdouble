@@ -2474,6 +2474,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "chacha20",
  "criterion",
  "hmac 0.13.0",
  "http",
@@ -2487,6 +2488,7 @@ dependencies = [
  "hubdouble-rest",
  "hubdouble-store",
  "rand 0.8.8",
+ "rsa 0.10.0",
  "serde",
  "serde_json",
  "sha2 0.11.1",

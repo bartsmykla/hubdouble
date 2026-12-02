@@ -1,0 +1,844 @@
+use std::collections::BTreeMap;
+
+use http::{Method, StatusCode};
+use hubdouble_api_apps::{InstallationRequests, Manifests, Plans, Purchases};
+use hubdouble_hooks::AppHookConfigs;
+use hubdouble_model::{Clock, Token, TokenKind};
+use hubdouble_store::Tokens;
+use hubdouble_testkit::{Answer, Builder, GoGithub, TestServer, fixture};
+use serde_json::{Value, json};
+
+const JWT: &str = concat!(
+    "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOjQwMDEsImlhdCI6MTc2NzIyNTU0MCwiZXhwIjoxNzY3MjI2MjAwfQ.",
+    "Fb_Cv3LZFiOrzUD6Lno5Qf6-AANwusj3b1QaF1VaRQfOYIsKZGViN0GQFeGjdguShxI5K_LMgk1PIrCPCOSXqcP6-606bfAyxfZ4",
+    "Fy4ud8oR6GLiB3fpnGL4Nek6rVcnFA-WgRgjJzEIocsWRjfeZysfk2Wk3xo4kd2-cy5p7KJIiTYxl9EGWz91jd-_rsRJ1ChtmRZx",
+    "7D7uE6bxtphwoO8NfojSuCue9yrK1tyUwQFCeTH0FafdsF-TsWjQeC15nOdrhGU-QU9eYHge0Cd5v7Pke48VZcefC27B812TTExpB",
+    "RAAlwwQvlUrAxc_ss-RjTXEqvhU2UZCKyYLpreDhA"
+);
+const OTHER_JWT: &str = concat!(
+    "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOjQwMDIsImlhdCI6MTc2NzIyNTU0MCwiZXhwIjoxNzY3MjI2MjAwfQ.",
+    "gobO4qnik78K0sFVCrmbD6FG02vW0XMALsekmCW_PF0t0GZsJUx0isvZDY84Zp54-2zB9ciCUTM48qfwPNVeTsO9B_8jFncvfp6",
+    "f0uwi0SS8nQWyh7pZJs_7h_T2DlbIVHBjTTgXMtLvWpP5VIe9YjgYQp1TbepKztie1tg6DX61xly-vxhKH-nNZ6_D9zMFbgvEV",
+    "GvNYzQl4KSX0BwtEHs-CFj_DunR-bAuDDaKKeKB2kC99uqfPNpWnlp03z1KYEiH3B7d9zj7nVMCE4RHf9NmXifV0Emikpkqsx2",
+    "hWlO65sop7GoeCOQuKxK6QoYJjtCXQ14lIQyGZIpOOlEpDA"
+);
+const OTHER_APP_ID: i64 = 4002;
+const FREE_PLAN_ID: i64 = 7001;
+const PRO_PLAN_ID: i64 = 7002;
+const OTHER_PLAN_ID: i64 = 7003;
+const ALICE_USER_TOKEN: &str = "ghu_a11ce000000000000000000000000000000";
+const CODE: &str = "c0de0000manifest";
+
+fn builder() -> Builder {
+    TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(json!({
+            "kind": "app", "id": OTHER_APP_ID, "slug": "other-app", "owner": fixture::ALICE,
+            "public_key": fixture::APP_PUBLIC_KEY
+        }))
+}
+
+fn app(server: &TestServer) -> GoGithub {
+    GoGithub::new(server).with_token(JWT)
+}
+
+fn ok(answer: &Answer) -> Value {
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+    answer.json()
+}
+
+async fn inject(server: &TestServer) {
+    let answer = server
+        .admin(
+            Method::POST,
+            "events",
+            Some(
+                &json!({"event": "github_app_authorization", "action": "revoked",
+                         "app": fixture::APP_SLUG, "sender": fixture::ALICE}),
+            ),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{:?}", answer.body);
+}
+
+#[tokio::test]
+async fn an_app_reads_and_changes_the_webhook_configuration_that_its_deliveries_use() {
+    // Given the fixture App, whose webhook posts JSON to the receiver with the fixture secret
+    let server = builder().start().await;
+
+    // When the App reads its webhook configuration
+    let config = ok(&app(&server).get("app/hook/config").await);
+
+    // Then it holds the URL, the content type and SSL check, and hides the secret
+    assert_eq!(config["url"], server.receiver.url());
+    assert_eq!(config["content_type"], "json");
+    assert_eq!(config["insecure_ssl"], "0");
+    assert_eq!(config["secret"], "********");
+
+    // When the App sets a new secret, the form content type and no SSL check
+    let changed = ok(&app(&server)
+        .call_json(
+            Method::PATCH,
+            "app/hook/config",
+            &json!({"secret": "new-secret", "content_type": "form", "insecure_ssl": 1}),
+        )
+        .await);
+
+    // Then the answer and a later read show the change, the secret still hidden
+    assert_eq!(changed["content_type"], "form");
+    assert_eq!(changed["insecure_ssl"], "1");
+    assert_eq!(changed["secret"], "********");
+    assert_eq!(changed["url"], server.receiver.url());
+    assert_eq!(ok(&app(&server).get("app/hook/config").await), changed);
+
+    // When an event goes to the App
+    inject(&server).await;
+
+    // Then it is signed with the new secret and sent as a form
+    let deliveries = server.deliveries_in_queue_order().await;
+    let delivery = deliveries.last().unwrap();
+    assert!(delivery.signed_with("new-secret"));
+    assert!(!delivery.signed_with(fixture::WEBHOOK_SECRET));
+    assert_eq!(
+        delivery.header("content-type"),
+        "application/x-www-form-urlencoded"
+    );
+    assert_eq!(delivery.json()["action"], "revoked");
+
+    // When the App moves its webhook to another URL and an event goes out
+    let moved = "http://127.0.0.1:9/elsewhere";
+    let answer = app(&server)
+        .call_json(Method::PATCH, "app/hook/config", &json!({"url": moved}))
+        .await;
+    assert_eq!(ok(&answer)["url"], moved);
+    let before = server.deliveries_in_queue_order().await.len();
+    inject(&server).await;
+
+    // Then the receiver gets nothing more, and the delivery log shows the failed attempt
+    assert_eq!(server.deliveries_in_queue_order().await.len(), before);
+    let log = ok(&app(&server).get("app/hook/deliveries").await);
+    assert_eq!(log[0]["event"], "github_app_authorization");
+    assert_ne!(log[0]["status_code"], 200);
+}
+
+#[tokio::test]
+async fn a_webhook_configuration_change_with_an_invalid_value_changes_nothing() {
+    // Given the fixture App
+    let server = builder().start().await;
+    let before = ok(&app(&server).get("app/hook/config").await);
+
+    for body in [
+        json!({"url": "not a url"}),
+        json!({"url": "ftp://example.com/hook"}),
+        json!({"content_type": "xml"}),
+        json!({"insecure_ssl": "2"}),
+        json!({"insecure_ssl": true}),
+    ] {
+        // When the App sends the invalid value
+        let answer = app(&server)
+            .call_json(Method::PATCH, "app/hook/config", &body)
+            .await;
+
+        // Then it is refused and the configuration stays
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(ok(&app(&server).get("app/hook/config").await), before);
+    }
+
+    // When a user token reads the configuration
+    let answer = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .get("app/hook/config")
+        .await;
+
+    // Then only an App JWT passes
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn an_app_without_a_webhook_gets_one_through_the_configuration_inactive() {
+    // Given an App without a webhook
+    let server = builder().start().await;
+    let other = GoGithub::new(&server).with_token(OTHER_JWT);
+
+    // When it reads its configuration
+    let config = ok(&other.get("app/hook/config").await);
+
+    // Then it has no URL or secret
+    assert_eq!(config, json!({"content_type": "json", "insecure_ssl": "0"}));
+
+    // When it sets a URL and a secret
+    let url = server.receiver.url().to_owned();
+    let config = ok(&other
+        .call_json(
+            Method::PATCH,
+            "app/hook/config",
+            &json!({"url": url, "secret": "s"}),
+        )
+        .await);
+
+    // Then the configuration holds them, and no event goes out, as changing the configuration
+    // does not activate a webhook
+    assert_eq!(config["url"], url.as_str());
+    assert_eq!(config["secret"], "********");
+    assert_eq!(server.deliveries_in_queue_order().await.len(), 0);
+}
+
+fn manifest(code: &str, name: &str, owner: &str, hook: &str) -> Value {
+    json!({
+        "kind": "app_manifest", "code": code, "owner": owner,
+        "manifest": {
+            "name": name, "url": "https://example.com/octo",
+            "description": "Made from a manifest",
+            "hook_attributes": {"url": hook},
+            "redirect_url": "https://example.com/redirect",
+            "public": true,
+            "default_events": ["issues", "push"],
+            "default_permissions": {"issues": "write", "metadata": "read"}
+        }
+    })
+}
+
+async fn convert(server: &TestServer, code: &str) -> Answer {
+    GoGithub::new(server)
+        .call_json(
+            Method::POST,
+            &format!("app-manifests/{code}/conversions"),
+            &json!({}),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_manifest_code_converts_once_into_an_app_with_its_secrets_and_key() {
+    // Given a pending manifest of the org with its code
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .start()
+        .await;
+    let url = server.receiver.url().to_owned();
+    let mut body = manifest(CODE, "Octo App", fixture::ORG, &url);
+    body.as_object_mut().unwrap().remove("kind");
+    let seeded = server
+        .admin(Method::POST, "app_manifest", Some(&body))
+        .await;
+    assert_eq!(seeded.status, StatusCode::CREATED, "{:?}", seeded.body);
+
+    // When the code is converted without credentials
+    let answer = convert(&server, CODE).await;
+
+    // Then the App is made from the manifest and the answer holds its secrets and key
+    assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.body);
+    let made = answer.json();
+    assert_eq!(made["slug"], "octo-app");
+    assert_eq!(made["name"], "Octo App");
+    assert_eq!(made["description"], "Made from a manifest");
+    assert_eq!(made["external_url"], "https://example.com/octo");
+    assert_eq!(made["owner"]["login"], fixture::ORG);
+    assert_eq!(made["events"], json!(["issues", "push"]));
+    assert_eq!(made["permissions"]["issues"], "write");
+    assert_eq!(made["created_at"], "2026-01-01T00:00:00Z");
+    let client_secret = made["client_secret"].as_str().unwrap();
+    assert_eq!(client_secret.len(), 40);
+    let webhook_secret = made["webhook_secret"].as_str().unwrap();
+    assert_eq!(webhook_secret.len(), 40);
+    assert!(made["client_id"].as_str().unwrap().starts_with("Iv"));
+    let pem = made["pem"].as_str().unwrap();
+    assert!(
+        pem.starts_with("-----BEGIN RSA PRIVATE KEY-----\n"),
+        "{pem}"
+    );
+
+    // And the App is public by its slug and sent a ping signed with its webhook secret
+    let by_slug = ok(&GoGithub::new(&server).get("apps/octo-app").await);
+    assert_eq!(by_slug["id"], made["id"]);
+    let deliveries = server.deliveries_in_queue_order().await;
+    let ping = deliveries.last().unwrap();
+    assert_eq!(ping.header("x-github-event"), "ping");
+    assert!(ping.signed_with(webhook_secret));
+    assert_eq!(ping.json()["hook"]["app_id"], made["id"]);
+
+    // When the code is converted again
+    let again = convert(&server, CODE).await;
+
+    // Then it is used up, as an unknown code
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        convert(&server, "unknown0").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn a_manifest_code_expires_after_an_hour() {
+    // Given a pending manifest
+    let server = builder()
+        .entry(manifest(
+            CODE,
+            "Octo App",
+            fixture::ALICE,
+            "https://example.com/hook",
+        ))
+        .start()
+        .await;
+
+    // When an hour passes
+    server.clock.advance(3600);
+
+    // Then its code converts nothing
+    assert_eq!(convert(&server, CODE).await.status, StatusCode::NOT_FOUND);
+    let by_slug = GoGithub::new(&server).get("apps/octo-app").await;
+    assert_eq!(by_slug.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_manifest_whose_name_is_taken_does_not_convert() {
+    // Given a manifest that names the fixture App's name
+    let server = builder()
+        .entry(manifest(
+            CODE,
+            "Fixture App",
+            fixture::ALICE,
+            "https://example.com/hook",
+        ))
+        .start()
+        .await;
+
+    // When its code is converted
+    let answer = convert(&server, CODE).await;
+
+    // Then the name is refused and the code stays
+    assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let left = server
+        .server
+        .services()
+        .store
+        .view(|tx| Ok(tx.table::<Manifests>().len()))
+        .unwrap();
+    assert_eq!(left, 1);
+}
+
+#[tokio::test]
+async fn the_same_seed_converts_a_manifest_into_the_same_app_on_two_servers() {
+    // Given two fresh servers with the same pending manifest
+    let mut made = Vec::new();
+    for _ in 0..2 {
+        let server = builder()
+            .entry(manifest(
+                CODE,
+                "Octo App",
+                fixture::ALICE,
+                "https://example.com/hook",
+            ))
+            .start()
+            .await;
+
+        // When each converts the code
+        let answer = convert(&server, CODE).await;
+        assert_eq!(answer.status, StatusCode::CREATED);
+        made.push(answer.json());
+    }
+
+    // Then both answer the same App, secrets and key
+    for field in [
+        "id",
+        "node_id",
+        "slug",
+        "client_id",
+        "client_secret",
+        "webhook_secret",
+        "pem",
+        "created_at",
+    ] {
+        assert_eq!(made[0][field], made[1][field], "{field}");
+    }
+}
+
+#[tokio::test]
+async fn an_app_lists_the_pending_installation_requests_for_it() {
+    // Given requests to install the App on alice's account and on the org, where it is
+    // installed, and one for another App
+    let server = builder()
+        .entry(
+            json!({"kind": "installation_request", "id": 8001, "app": fixture::APP_SLUG,
+                      "account": fixture::ALICE, "requester": fixture::ALICE}),
+        )
+        .entry(
+            json!({"kind": "installation_request", "id": 8002, "app": fixture::APP_SLUG,
+                      "account": fixture::ORG, "requester": fixture::BOB}),
+        )
+        .entry(
+            json!({"kind": "installation_request", "id": 8003, "app": OTHER_APP_ID,
+                      "account": fixture::SSO_ORG, "requester": fixture::ALICE}),
+        )
+        .start()
+        .await;
+
+    // When the App lists its installation requests
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+
+    // Then only its pending one is listed, with the account and the requester
+    assert_eq!(requests.as_array().map(Vec::len), Some(1));
+    assert_eq!(requests[0]["id"], 8001);
+    assert_eq!(requests[0]["account"]["login"], fixture::ALICE);
+    assert_eq!(requests[0]["requester"]["login"], fixture::ALICE);
+    assert_eq!(requests[0]["created_at"], "2026-01-01T00:00:00Z");
+    assert!(requests[0]["node_id"].is_string());
+
+    // When the other App lists its own
+    let other = ok(&GoGithub::new(&server)
+        .with_token(OTHER_JWT)
+        .get("app/installation-requests?per_page=1")
+        .await);
+
+    // Then it sees only its request
+    assert_eq!(other[0]["id"], 8003);
+}
+
+fn market() -> Builder {
+    builder()
+        .entry(
+            json!({"kind": "marketplace_plan", "id": FREE_PLAN_ID, "app": fixture::APP_SLUG,
+                      "name": "Free", "description": "Try it", "price_model": "FREE"}),
+        )
+        .entry(
+            json!({"kind": "marketplace_plan", "id": PRO_PLAN_ID, "app": fixture::APP_SLUG,
+                      "name": "Pro", "description": "All of it", "price_model": "FLAT_RATE",
+                      "monthly_price_in_cents": 1099, "yearly_price_in_cents": 11870,
+                      "has_free_trial": true, "bullets": ["Fast", "Kind"]}),
+        )
+        .entry(
+            json!({"kind": "marketplace_plan", "id": OTHER_PLAN_ID, "app": "other-app",
+                      "name": "Seat", "price_model": "PER_UNIT", "unit_name": "seat",
+                      "monthly_price_in_cents": 100}),
+        )
+        .entry(
+            json!({"kind": "marketplace_purchase", "app": fixture::APP_SLUG,
+                      "account": fixture::ORG, "plan": PRO_PLAN_ID,
+                      "next_billing_date": "2026-02-01T00:00:00Z"}),
+        )
+        .entry(
+            json!({"kind": "marketplace_purchase", "app": fixture::APP_SLUG,
+                      "account": fixture::ALICE, "plan": FREE_PLAN_ID}),
+        )
+        .entry(
+            json!({"kind": "marketplace_purchase", "app": fixture::APP_SLUG,
+                      "account": fixture::BOB, "plan": PRO_PLAN_ID, "billing_cycle": "yearly"}),
+        )
+        .entry(json!({"kind": "marketplace_purchase", "app": "other-app",
+                      "account": fixture::CAROL, "plan": OTHER_PLAN_ID, "unit_count": 3}))
+}
+
+#[tokio::test]
+async fn an_app_reads_the_plans_and_purchases_of_its_marketplace_listing() {
+    // Given the App's listing with a free and a paid plan, and purchases of both
+    let server = market().start().await;
+
+    // When the App lists its plans
+    let plans = ok(&app(&server).get("marketplace_listing/plans").await);
+
+    // Then it sees its own plans, numbered in order
+    assert_eq!(plans.as_array().map(Vec::len), Some(2));
+    assert_eq!(plans[0]["id"], FREE_PLAN_ID);
+    assert_eq!(plans[0]["number"], 1);
+    assert_eq!(plans[0]["price_model"], "FREE");
+    assert_eq!(plans[1]["number"], 2);
+    assert_eq!(plans[1]["monthly_price_in_cents"], 1099);
+    assert_eq!(plans[1]["bullets"], json!(["Fast", "Kind"]));
+    assert_eq!(plans[1]["state"], "published");
+    assert!(
+        plans[1]["accounts_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(
+                "/marketplace_listing/plans/{PRO_PLAN_ID}/accounts"
+            ))
+    );
+
+    // When it lists the accounts on the paid plan, oldest first
+    let path = format!("marketplace_listing/plans/{PRO_PLAN_ID}/accounts");
+    let oldest = ok(&app(&server)
+        .get(&format!("{path}?sort=created&direction=asc"))
+        .await);
+
+    // Then each account shows its purchase and whether the App is installed on it
+    let logins: Vec<&str> = oldest
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["login"].as_str().unwrap())
+        .collect();
+    assert_eq!(logins, [fixture::ORG, fixture::BOB]);
+    assert_eq!(oldest[0]["type"], "Organization");
+    assert_eq!(oldest[0]["marketplace_purchase"]["is_installed"], true);
+    assert_eq!(oldest[0]["marketplace_purchase"]["plan"]["id"], PRO_PLAN_ID);
+    assert_eq!(
+        oldest[0]["marketplace_purchase"]["next_billing_date"],
+        "2026-02-01T00:00:00Z"
+    );
+    assert_eq!(oldest[0]["marketplace_pending_change"], Value::Null);
+    assert_eq!(oldest[1]["type"], "User");
+    assert_eq!(oldest[1]["marketplace_purchase"]["billing_cycle"], "yearly");
+    assert_eq!(oldest[1]["marketplace_purchase"]["is_installed"], false);
+
+    // When it lists them without a direction
+    let newest = ok(&app(&server).get(&path).await);
+
+    // Then the newest comes first
+    assert_eq!(newest[0]["login"], fixture::BOB);
+
+    // When it reads one account's purchase
+    let alice = ok(&app(&server)
+        .get(&format!(
+            "marketplace_listing/accounts/{}",
+            fixture::ALICE_ID
+        ))
+        .await);
+
+    // Then it shows the free plan
+    assert_eq!(alice["login"], fixture::ALICE);
+    assert_eq!(alice["marketplace_purchase"]["plan"]["name"], "Free");
+}
+
+#[tokio::test]
+async fn a_marketplace_read_outside_the_apps_listing_finds_nothing() {
+    // Given two Apps, each with its own plan and purchases
+    let server = market().start().await;
+
+    // When the App reads the other App's plan and an account that bought only from the other
+    let plan = app(&server)
+        .get(&format!(
+            "marketplace_listing/plans/{OTHER_PLAN_ID}/accounts"
+        ))
+        .await;
+    let carol = app(&server)
+        .get(&format!(
+            "marketplace_listing/accounts/{}",
+            fixture::CAROL_ID
+        ))
+        .await;
+
+    // Then neither is found
+    assert_eq!(plan.status, StatusCode::NOT_FOUND);
+    assert_eq!(carol.status, StatusCode::NOT_FOUND);
+
+    // When the sort or the direction is not one GitHub knows
+    for query in ["sort=price", "sort=created&direction=up"] {
+        let answer = app(&server)
+            .get(&format!(
+                "marketplace_listing/plans/{PRO_PLAN_ID}/accounts?{query}"
+            ))
+            .await;
+
+        // Then the list is refused
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+    }
+
+    // When a user token lists plans
+    let answer = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .get("marketplace_listing/plans")
+        .await;
+
+    // Then only an App JWT passes
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+}
+
+fn user_token(server: &TestServer, value: &str, app_id: i64, user_id: i64) -> GoGithub {
+    let now = server.clock.now();
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: value.to_owned(),
+                kind: TokenKind::User,
+                app_id: Some(app_id),
+                installation_id: None,
+                user_id: Some(user_id),
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: Some(now.plus_seconds(8 * 3600)),
+                revoked: false,
+                owner_seeded: false,
+                created_at: now,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("add the token {value}: {e:?}"));
+    GoGithub::new(server).with_token(value)
+}
+
+#[tokio::test]
+async fn a_user_lists_the_purchases_of_the_app_for_their_accounts() {
+    // Given purchases on alice's account and on the org she owns, and alice's user token of
+    // the App
+    let server = market().start().await;
+    let alice = user_token(
+        &server,
+        ALICE_USER_TOKEN,
+        fixture::APP_ID,
+        fixture::ALICE_ID,
+    );
+
+    // When she lists her subscriptions
+    let mine = ok(&alice.get("user/marketplace_purchases").await);
+
+    // Then she sees both, with the account and the plan
+    let logins: Vec<&str> = mine
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["account"]["login"].as_str().unwrap())
+        .collect();
+    assert_eq!(logins, [fixture::ALICE, fixture::ORG]);
+    assert_eq!(mine[0]["plan"]["id"], FREE_PLAN_ID);
+    assert_eq!(mine[1]["account"]["type"], "Organization");
+    assert_eq!(mine[1]["billing_cycle"], "monthly");
+
+    // When she lists them with her personal token, which no App issued
+    let personal = ok(&GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .get("user/marketplace_purchases")
+        .await);
+
+    // Then there is nothing to list, as live GitHub answers an OAuth App's token
+    assert_eq!(personal, json!([]));
+}
+
+#[tokio::test]
+async fn the_stubbed_marketplace_reads_serve_githubs_fixed_data() {
+    // Given an App without any listing data
+    let server = builder().start().await;
+
+    // When a user lists the stubbed subscriptions
+    let mine = ok(&GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .get("user/marketplace_purchases/stubbed")
+        .await);
+
+    // Then they are the fixed purchases that live GitHub answers (gh api
+    // user/marketplace_purchases/stubbed, 2026-12-02)
+    assert_eq!(mine[0]["account"]["login"], "github");
+    assert_eq!(mine[0]["account"]["id"], 4);
+    assert_eq!(
+        mine[0]["account"]["organization_billing_email"],
+        "billing@github.com"
+    );
+    assert_eq!(mine[0]["plan"]["id"], 9);
+    assert_eq!(mine[0]["plan"]["name"], "Pro");
+    assert_eq!(mine[1]["account"]["login"], "test");
+    assert_eq!(mine[1]["account"]["email"], "test@example.com");
+    assert_eq!(mine[1]["plan"]["price_model"], "FREE");
+
+    // When the App reads the stubbed plans, accounts and one account
+    let plans = ok(&app(&server).get("marketplace_listing/stubbed/plans").await);
+    let accounts = ok(&app(&server)
+        .get("marketplace_listing/stubbed/plans/9/accounts")
+        .await);
+    let github = ok(&app(&server)
+        .get("marketplace_listing/stubbed/accounts/4")
+        .await);
+    let unknown = app(&server)
+        .get("marketplace_listing/stubbed/accounts/5")
+        .await;
+
+    // Then they serve the same fixed data
+    assert_eq!(plans.as_array().map(Vec::len), Some(2));
+    assert_eq!(accounts[0]["login"], "github");
+    assert_eq!(github["marketplace_purchase"]["plan"]["id"], 9);
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
+
+async fn purchase_events(server: &TestServer) -> Vec<Value> {
+    server
+        .deliveries_in_queue_order()
+        .await
+        .iter()
+        .filter(|d| d.header("x-github-event") == "marketplace_purchase")
+        .map(|d| {
+            assert!(d.signed_with(fixture::WEBHOOK_SECRET));
+            d.json()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_admin_api_buys_changes_and_cancels_a_plan_and_the_app_gets_each_event() {
+    // Given the App's listing
+    let server = market().start().await;
+    let carol = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::CAROL
+    );
+
+    // When carol buys the free plan
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
+                         "plan": FREE_PLAN_ID})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // And upgrades to the paid plan at once
+    let changed = server
+        .admin(Method::PATCH, &carol, Some(&json!({"plan": PRO_PLAN_ID})))
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    // And asks to go back to the free plan at the end of the cycle
+    let pending = server
+        .admin(
+            Method::PATCH,
+            &carol,
+            Some(&json!({"plan": FREE_PLAN_ID, "pending": true,
+                         "effective_date": "2026-02-01T00:00:00Z"})),
+        )
+        .await;
+    assert_eq!(pending.status, StatusCode::OK, "{:?}", pending.body);
+    let listed = ok(&app(&server)
+        .get(&format!(
+            "marketplace_listing/accounts/{}",
+            fixture::CAROL_ID
+        ))
+        .await);
+    assert_eq!(
+        listed["marketplace_pending_change"]["plan"]["id"],
+        FREE_PLAN_ID
+    );
+    assert_eq!(listed["marketplace_purchase"]["plan"]["id"], PRO_PLAN_ID);
+
+    // And takes the request back, and then cancels
+    let kept = server
+        .admin(Method::DELETE, &format!("{carol}/pending_change"), None)
+        .await;
+    assert_eq!(kept.status, StatusCode::NO_CONTENT);
+    let cancelled = server.admin(Method::DELETE, &carol, None).await;
+    assert_eq!(cancelled.status, StatusCode::NO_CONTENT);
+
+    // Then the App got one signed event for each step, in order
+    let events = purchase_events(&server).await;
+    let actions: Vec<&str> = events
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "purchased",
+            "changed",
+            "pending_change",
+            "pending_change_cancelled",
+            "cancelled"
+        ]
+    );
+    assert_eq!(
+        events[0]["marketplace_purchase"]["plan"]["id"],
+        FREE_PLAN_ID
+    );
+    assert_eq!(
+        events[0]["marketplace_purchase"]["account"]["login"],
+        fixture::CAROL
+    );
+    assert_eq!(events[0]["sender"]["login"], fixture::CAROL);
+    assert_eq!(events[0]["effective_date"], "2026-01-01T00:00:00Z");
+    assert_eq!(events[1]["marketplace_purchase"]["plan"]["id"], PRO_PLAN_ID);
+    assert_eq!(
+        events[1]["previous_marketplace_purchase"]["plan"]["id"],
+        FREE_PLAN_ID
+    );
+    assert_eq!(events[2]["effective_date"], "2026-02-01T00:00:00Z");
+    assert_eq!(
+        events[2]["marketplace_purchase"]["plan"]["id"],
+        FREE_PLAN_ID
+    );
+    assert_eq!(
+        events[2]["previous_marketplace_purchase"]["plan"]["id"],
+        PRO_PLAN_ID
+    );
+    assert_eq!(events[4]["marketplace_purchase"]["plan"]["id"], PRO_PLAN_ID);
+
+    // And carol has no purchase left
+    let gone = app(&server)
+        .get(&format!(
+            "marketplace_listing/accounts/{}",
+            fixture::CAROL_ID
+        ))
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+fn rows(server: &TestServer) -> [usize; 5] {
+    server
+        .server
+        .services()
+        .store
+        .view(|tx| {
+            Ok([
+                tx.table::<Plans>().len(),
+                tx.table::<Purchases>().len(),
+                tx.table::<InstallationRequests>().len(),
+                tx.table::<Manifests>().len(),
+                tx.table::<AppHookConfigs>().len(),
+            ])
+        })
+        .unwrap_or_else(|e| panic!("count the rows: {e:?}"))
+}
+
+#[tokio::test]
+async fn deleting_the_owner_of_an_app_or_an_account_leaves_none_of_their_rows() {
+    // Given the org's App with a listing, a changed webhook configuration and an installation
+    // request, and alice's manifest, purchase and request
+    let server = market()
+        .entry(json!({"kind": "installation_request", "app": "other-app",
+                      "account": fixture::BOB, "requester": fixture::ALICE}))
+        .entry(
+            json!({"kind": "installation_request", "app": fixture::APP_SLUG,
+                      "account": fixture::CAROL, "requester": fixture::CAROL}),
+        )
+        .entry(manifest(
+            CODE,
+            "Octo App",
+            fixture::ALICE,
+            "https://example.com/hook",
+        ))
+        .start()
+        .await;
+    let answer = app(&server)
+        .call_json(
+            Method::PATCH,
+            "app/hook/config",
+            &json!({"content_type": "form"}),
+        )
+        .await;
+    ok(&answer);
+    assert_eq!(rows(&server), [3, 4, 2, 1, 1]);
+
+    // When alice is deleted
+    let deleted = server
+        .admin(Method::DELETE, &format!("user/{}", fixture::ALICE), None)
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{:?}", deleted.body);
+
+    // Then her App's plan and purchase, her purchase, her manifest and the request she made
+    // are gone
+    assert_eq!(rows(&server), [2, 2, 1, 0, 1]);
+
+    // When the org that owns the fixture App is deleted
+    let deleted = server
+        .admin(Method::DELETE, &format!("org/{}", fixture::ORG), None)
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{:?}", deleted.body);
+
+    // Then nothing of the App is left
+    assert_eq!(rows(&server), [0, 0, 0, 0, 0]);
+}
