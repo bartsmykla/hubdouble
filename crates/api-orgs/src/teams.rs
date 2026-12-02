@@ -178,7 +178,8 @@ fn name(body: &Map<String, Value>) -> Result<Option<(String, String)>, ApiError>
 
 fn unique(tx: &Tx, org_id: i64, team_id: i64, name: &str, slug: &str) -> Result<(), ApiError> {
     let taken = tx.table::<Teams>().children(org_id).any(|t| {
-        t.id != team_id && (t.slug == slug || t.name.to_lowercase() == name.to_lowercase())
+        t.id != team_id
+            && (t.slug.eq_ignore_ascii_case(slug) || t.name.to_lowercase() == name.to_lowercase())
     });
     if taken {
         return Err(invalid("Team", "name", "already_exists"));
@@ -252,6 +253,28 @@ fn maintainers(tx: &Tx, org: &Account, logins: &[String]) -> Result<Vec<Arc<Acco
         .collect()
 }
 
+const TEAM_FIELDS: [&str; 9] = [
+    "name",
+    "description",
+    "privacy",
+    "notification_setting",
+    "permission",
+    "maintainers",
+    "repo_names",
+    "parent_team_id",
+    "parent_team_slug",
+];
+
+fn no_nulls(body: &Map<String, Value>, nullable: &[&str]) -> Result<(), ApiError> {
+    match TEAM_FIELDS
+        .iter()
+        .find(|field| !nullable.contains(field) && body.get(**field).is_some_and(Value::is_null))
+    {
+        Some(field) => Err(team_invalid(field)),
+        None => Ok(()),
+    }
+}
+
 fn sees(ctx: &Ctx<'_>, repo: &Repo) -> bool {
     auth::can_see(ctx.tx(), ctx.actor(), repo)
         && (!repo.is_private()
@@ -281,9 +304,7 @@ fn repositories(
                 .filter(|repo| admin_teams::org_owns(tx, org.id, repo))
                 .cloned()
                 .ok_or_else(|| team_invalid("repo_names"))?;
-            if !administers(ctx, org, &repo) {
-                return Err(no_admin());
-            }
+            administers(ctx, org, &repo)?;
             if repo.archived {
                 return Err(ApiError::new(403, auth::ARCHIVED_REST)
                     .with_docs("https://docs.github.com/rest/teams/teams#create-a-team"));
@@ -310,6 +331,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         )));
     }
     let body: Map<String, Value> = ctx.body()?;
+    no_nulls(&body, &[])?;
     let (name, slug) = name(&body)?.ok_or_else(|| invalid("Team", "name", "missing_field"))?;
     let description = text(&body, "description")?.value();
     let notifications = choice(&body, "notification_setting", &NOTIFICATIONS)?.unwrap_or(true);
@@ -377,6 +399,7 @@ pub fn update_team(
         return Err(not_manager());
     }
     let body: Map<String, Value> = ctx.body()?;
+    no_nulls(&body, &["parent_team_id", "parent_team_slug"])?;
     let mut changed = Team::clone(old);
     let same_name = body.get("name").and_then(Value::as_str) == Some(old.name.as_str());
     if !same_name && let Some((name, slug)) = name(&body)? {
@@ -514,12 +537,18 @@ pub fn repos(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
     })
 }
 
-fn administers(ctx: &Ctx<'_>, org: &Account, repo: &Repo) -> bool {
+fn administers(ctx: &Ctx<'_>, org: &Account, repo: &Repo) -> Result<(), ApiError> {
     let tx = ctx.tx();
+    let integration = || {
+        ApiError::forbidden("Resource not accessible by integration").with_header(
+            "X-Accepted-GitHub-Permissions",
+            "administration=write,members=read",
+        )
+    };
     match ctx.actor() {
         Actor::User { user, token } => {
-            let app = match token.app_id.filter(|_| token.kind == TokenKind::User) {
-                Some(app) => tx
+            if let Some(app) = token.app_id.filter(|_| token.kind == TokenKind::User) {
+                let granted = tx
                     .table::<Installations>()
                     .of(app, repo.owner_id)
                     .filter(|i| i.suspended_at.is_none())
@@ -528,21 +557,43 @@ fn administers(ctx: &Ctx<'_>, org: &Account, repo: &Repo) -> bool {
                             && i.permissions
                                 .get("administration")
                                 .is_some_and(|level| *level >= Access::Write)
-                    }),
-                None => true,
-            };
+                    });
+                if !granted {
+                    return Err(integration());
+                }
+            }
             let scoped = token.kind != TokenKind::Personal
                 || token
                     .scopes
                     .iter()
                     .any(|scope| scope == "repo" || scope == "public_repo" && !repo.is_private());
-            app && scoped && auth::repo_role(tx, user.id, repo) == Some(RepoRole::Admin)
+            if !scoped {
+                let wanted = if repo.is_private() {
+                    "repo"
+                } else {
+                    "public_repo, repo"
+                };
+                return Err(ApiError::forbidden(
+                    "Resource not accessible by personal access token",
+                )
+                .with_header("X-Accepted-OAuth-Scopes", wanted));
+            }
+            if auth::repo_role(tx, user.id, repo) == Some(RepoRole::Admin) {
+                Ok(())
+            } else {
+                Err(no_admin())
+            }
         }
         Actor::Installation { .. } => {
-            auth::installation_covers(ctx.actor(), repo)
-                && members::app_holds(ctx, org, "administration", Access::Write)
+            if !auth::installation_covers(ctx.actor(), repo) {
+                Err(no_admin())
+            } else if members::app_holds(ctx, org, "administration", Access::Write) {
+                Ok(())
+            } else {
+                Err(integration())
+            }
         }
-        Actor::Anonymous | Actor::App { .. } => false,
+        Actor::Anonymous | Actor::App { .. } => Err(no_admin()),
     }
 }
 
@@ -573,9 +624,7 @@ fn add_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 /// `PUT` of a repository on a team; without `permission`, the team's own default applies.
 pub fn add_team_repo(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Team) -> Result<Reply, ApiError> {
     let repo = team_repository(ctx, org)?;
-    if !administers(ctx, org, &repo) {
-        return Err(no_admin());
-    }
+    administers(ctx, org, &repo)?;
     let body: Map<String, Value> = ctx.body()?;
     if body.get("permission").is_some_and(Value::is_null) {
         return Err(invalid("TeamRepository", "permission", "invalid"));
@@ -613,8 +662,8 @@ pub fn remove_team_repo(
         false,
     )?;
     let repo = ctx.repo()?.clone();
-    if !manages(ctx, org, t) && !administers(ctx, org, &repo) {
-        return Err(no_admin());
+    if !manages(ctx, org, t) {
+        administers(ctx, org, &repo)?;
     }
     if !t.repos.iter().any(|r| r.repo_id == repo.id) {
         return Ok(Reply::empty());

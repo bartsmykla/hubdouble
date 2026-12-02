@@ -242,6 +242,25 @@ async fn an_owner_creates_edits_and_deletes_a_team_and_each_write_sends_its_webh
 }
 
 #[tokio::test]
+async fn a_new_team_whose_slug_matches_a_seeded_slug_in_another_case_is_refused_as_a_team() {
+    // Given a seeded team platform under the slug OPS
+    let server = setup()
+        .entry(json!({"kind": "team", "org": "acme", "name": "Platform", "slug": "OPS"}))
+        .start()
+        .await;
+
+    // When alice creates a team named Ops, whose slug is ops
+    let answer = client(&server, OWNER)
+        .post("orgs/acme/teams", &json!({"name": "Ops"}))
+        .await;
+
+    // Then the name is taken, as slugs match without case
+    let error = &expect(answer, 422).json()["errors"][0];
+    assert_eq!(error["resource"], "Team");
+    assert_eq!(error["code"], "already_exists");
+}
+
+#[tokio::test]
 async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
     // Given bob, a member of acme who maintains child and is a plain member of crew
     let server = setup().start().await;
@@ -360,6 +379,24 @@ async fn invalid_team_writes_answer_422_and_change_nothing() {
             "orgs/acme/teams/root",
             json!({"privacy": "secret"}),
             "privacy",
+        ),
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"name": "Nulls", "repo_names": null}),
+            "repo_names",
+        ),
+        (
+            Method::PATCH,
+            "orgs/acme/teams/root",
+            json!({"description": "new", "permission": null}),
+            "permission",
+        ),
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"name": "ROOT"}),
+            "name",
         ),
     ] {
         let answer = expect(alice.call_json(method, path, &body).await, 422);
@@ -842,7 +879,11 @@ async fn a_team_create_with_repositories_needs_a_repository_scope_on_a_classic_t
 
     // Then the first is refused, as a repository write needs repo or public_repo, and the
     // second needs only admin:org
-    expect(with_repo, 403);
+    let with_repo = expect(with_repo, 403);
+    assert_eq!(
+        with_repo.header("x-accepted-oauth-scopes"),
+        "public_repo, repo"
+    );
     expect(without, 201);
 }
 
@@ -953,8 +994,12 @@ async fn a_team_repository_write_to_an_old_repository_name_redirects_to_the_new_
     }
     let alice = client(&server, OWNER);
 
-    // When alice adds and removes each under its old name
-    for (old, new) in [("public", "shiny"), ("teams", "team-docs")] {
+    // When alice adds and removes each under its old name, once with an escaped letter
+    for (old, new) in [
+        ("public", "shiny"),
+        ("teams", "team-docs"),
+        ("%70ublic", "shiny"),
+    ] {
         let path = format!("orgs/acme/teams/crew/repos/acme/{old}");
         let answers = [
             alice.call_json(Method::PUT, &path, &json!({})).await,
