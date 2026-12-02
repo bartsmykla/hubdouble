@@ -38,6 +38,16 @@ pub(crate) fn repository_change(
         .collect::<BTreeSet<_>>();
     let narrowed = prior.repository_selection == RepositorySelection::All
         && current.repository_selection == RepositorySelection::Selected;
+    let requester = match sender {
+        Some(id) => {
+            let account = tx
+                .table::<Accounts>()
+                .get(id)
+                .ok_or_else(ApiError::not_found)?;
+            user(&Urls::new(tx.config(), ""), account)?
+        }
+        None => Value::Null,
+    };
     for (holder, action, field, other, excluded) in [
         (
             prior,
@@ -70,7 +80,7 @@ pub(crate) fn repository_change(
                 "repository_selection".into(),
                 json!(current.repository_selection.as_str()),
             ),
-            ("requester".into(), Value::Null),
+            ("requester".into(), requester.clone()),
             (field.into(), json!(changed)),
             (other.into(), json!([])),
         ]);

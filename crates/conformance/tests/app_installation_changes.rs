@@ -600,6 +600,7 @@ async fn a_repository_admin_adds_and_removes_a_repository_of_an_installation() {
     assert_eq!(payload["repositories_removed"], json!([]));
     assert_eq!(payload["repository_selection"], "selected");
     assert_eq!(payload["sender"]["login"], fixture::ALICE);
+    assert_eq!(payload["requester"]["login"], fixture::ALICE);
     assert_eq!(ok(&reader.get(&listed).await)["total_count"], 2);
 
     // When she adds it again
@@ -768,6 +769,7 @@ async fn an_admin_change_of_repositories_and_suspension_sends_each_event_with_it
     };
     assert_eq!(added["event"], "installation_repositories");
     assert_eq!(added["payload"]["action"], "added");
+    assert_eq!(added["payload"]["requester"], Value::Null);
     assert_eq!(
         added["payload"]["installation"]["suspended_at"],
         "2026-01-01T00:00:00Z"
