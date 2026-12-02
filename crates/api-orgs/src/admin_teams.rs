@@ -409,9 +409,8 @@ pub fn save(
     if team.name != old.name {
         changes.insert("name".into(), json!({ "from": old.name }));
     }
-    if team.description != old.description
-        && let Some(before) = &old.description
-    {
+    if team.description != old.description {
+        let before = old.description.as_deref().unwrap_or_default();
         changes.insert("description".into(), json!({ "from": before }));
     }
     if team.privacy != old.privacy {

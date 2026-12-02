@@ -274,12 +274,33 @@ fn no_nulls(body: &Map<String, Value>, fields: &[&str]) -> Result<(), ApiError> 
 
 fn sees(ctx: &Ctx<'_>, repo: &Repo) -> bool {
     auth::can_see(ctx.tx(), ctx.actor(), repo)
+        && within_token_scope(ctx, repo)
         && (!repo.is_private()
             || ctx
                 .tx()
                 .table::<Accounts>()
                 .get(repo.owner_id)
                 .is_none_or(|owner| members::sso_passed(ctx, owner)))
+}
+
+fn within_token_scope(ctx: &Ctx<'_>, repo: &Repo) -> bool {
+    let Actor::User { token, .. } = ctx.actor() else {
+        return true;
+    };
+    let Some(id) = token
+        .installation_id
+        .filter(|_| token.kind == TokenKind::User)
+    else {
+        return true;
+    };
+    ctx.tx()
+        .table::<Installations>()
+        .get(id)
+        .is_some_and(|i| auth::installation_selects(i, repo))
+        && token
+            .repo_ids
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&repo.id))
 }
 
 fn repositories(

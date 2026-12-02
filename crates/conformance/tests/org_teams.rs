@@ -1508,12 +1508,7 @@ fn scoped_token(
         .unwrap_or_else(|error| panic!("{error}"));
 }
 
-#[tokio::test]
-async fn a_scoped_app_user_token_reaches_only_its_repositories_permissions_and_organization() {
-    // Given an App installed on acme, with every repository, and on beta, where bob is in a
-    // secret team; alice's tokens scoped to acme's installation, one to acme/private with
-    // members and administration write and one with members write alone; and bob's token
-    // scoped to acme
+async fn scoped_server() -> TestServer {
     let server = setup()
         .entry(json!({
             "kind": "org", "login": "beta", "members": [{"login": "bob", "role": "admin"}],
@@ -1576,6 +1571,16 @@ async fn a_scoped_app_user_token_reaches_only_its_repositories_permissions_and_o
             permissions: full,
         }),
     );
+    server
+}
+
+#[tokio::test]
+async fn a_scoped_app_user_token_reaches_only_its_repositories_permissions_and_organization() {
+    // Given an App installed on acme, with every repository, and on beta, where bob is in a
+    // secret team; alice's tokens scoped to acme's installation, one to acme/private with
+    // members and administration write and one with members write alone; and bob's token
+    // scoped to acme
+    let server = scoped_server().await;
 
     // When alice creates teams with a repository outside her token's list, and without the
     // token's administration permission, and bob lists his teams
@@ -1598,15 +1603,15 @@ async fn a_scoped_app_user_token_reaches_only_its_repositories_permissions_and_o
         200,
     );
 
-    // Then both creates are refused, as a scoped token reaches only its repositories and
-    // permissions, and bob's list leaves out beta, which the token is not scoped to
-    for answer in [outside, unpermitted] {
-        let answer = expect(answer, 403);
-        assert_eq!(
-            answer.header("x-accepted-github-permissions"),
-            "administration=write,members=read"
-        );
-    }
+    // Then both creates are refused, as a scoped token reaches only its repositories, which
+    // makes acme/public one the caller cannot name, and its permissions; and bob's list leaves
+    // out beta, which the token is not scoped to
+    let outside = &expect(outside, 422).json()["errors"][0];
+    assert_eq!(outside["field"], "repo_names");
+    assert_eq!(
+        expect(unpermitted, 403).header("x-accepted-github-permissions"),
+        "administration=write,members=read"
+    );
     let orgs: Vec<Value> = teams
         .json()
         .as_array()
@@ -1615,6 +1620,40 @@ async fn a_scoped_app_user_token_reaches_only_its_repositories_permissions_and_o
         .map(|t| t["organization"]["login"].clone())
         .collect();
     assert_eq!(orgs, vec![json!("acme"); 3]);
+
+    // When alice lists root's repositories with the token scoped to acme/private
+    let repos = expect(
+        client(&server, "ghu_a11ce_scoped_to_acme_private")
+            .get("orgs/acme/teams/root/repos")
+            .await,
+        200,
+    );
+
+    // Then the public acme/public, outside the token's repositories, is left out
+    assert_eq!(ids(&repos, "full_name"), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn a_first_description_names_the_empty_one_it_replaces_in_team_edited() {
+    // Given root, seeded without a description
+    let server = setup().start().await;
+
+    // When alice gives it one
+    expect(
+        client(&server, OWNER)
+            .call_json(
+                Method::PATCH,
+                "orgs/acme/teams/root",
+                &json!({"description": "Owns releases"}),
+            )
+            .await,
+        201,
+    );
+
+    // Then team edited names the change, from the empty description
+    let events = deliveries(&server).await;
+    assert_eq!(names(&events), ["team.edited"]);
+    assert_eq!(events[0].1["changes"], json!({"description": {"from": ""}}));
 }
 
 #[tokio::test]
