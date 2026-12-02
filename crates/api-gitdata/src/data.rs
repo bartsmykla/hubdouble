@@ -347,25 +347,25 @@ struct NewPerson {
 }
 
 impl NewPerson {
+    fn validate(&self, outer: &mut Schema) {
+        let mut schema = Schema::default();
+        schema.string(self.name.as_ref().map(Option::as_ref), "name");
+        schema.string(self.email.as_ref().map(Option::as_ref), "email");
+        schema.optional(self.date.as_ref().map(Option::as_ref), "date", "a string");
+        outer.nest(schema);
+    }
+
     fn signature(
         &self,
         now: Timestamp,
         resource: &str,
         field: &str,
     ) -> Result<hubdouble_git::Signature, ApiError> {
-        let mut schema = Schema::default();
-        let given_name = schema.string(self.name.as_ref().map(Option::as_deref), "name");
-        let given_email = schema.string(self.email.as_ref().map(Option::as_deref), "email");
-        let date = match self.date.as_ref().map(Option::as_deref) {
-            Some(None) => {
-                schema.null("date", "a string");
-                None
-            }
-            Some(Some(d)) => Some(d),
-            None => None,
+        let (Some(Some(given_name)), Some(Some(given_email))) = (&self.name, &self.email) else {
+            return Err(ApiError::internal("a person was not validated"));
         };
-        schema.check()?;
-        let (given_name, given_email) = (checked(given_name)?, checked(given_email)?);
+        let (given_name, given_email) = (given_name.as_str(), given_email.as_str());
+        let date = self.date.as_ref().and_then(Option::as_deref);
         let (time, offset_minutes) = match date {
             Some(d) => Timestamp::parse(d)
                 .ok()
@@ -482,14 +482,14 @@ struct NewCommit {
     message: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     tree: Option<Option<String>>,
-    #[serde(default)]
-    parents: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    parents: Option<Option<Vec<String>>>,
     #[serde(default, deserialize_with = "present")]
     author: Option<Option<Object<NewPerson>>>,
     #[serde(default, deserialize_with = "present")]
     committer: Option<Option<Object<NewPerson>>>,
-    #[serde(default)]
-    signature: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    signature: Option<Option<String>>,
 }
 
 pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -501,8 +501,14 @@ pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let committer = schema
         .object(body.committer, "committer")
         .map(|Object(p)| p);
+    let given_parents = schema.optional(body.parents, "parents", "an array");
+    let given_signature = schema.optional(body.signature, "signature", "a string");
+    for p in [&author, &committer].into_iter().flatten() {
+        p.validate(&mut schema);
+    }
     schema.check()?;
     let (message, tree_sha) = (checked(message)?, checked(tree_sha)?);
+    let given_parents = given_parents.unwrap_or_default();
     let repo = ctx.repo()?.id;
     let (git, tx) = (ctx.git(), ctx.tx());
     let kind_of = |sha: &str| {
@@ -511,8 +517,8 @@ pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let Some((tree, ObjectKind::Tree)) = kind_of(&tree_sha) else {
         return Err(unprocessable("Commit", "tree", "Tree SHA does not exist"));
     };
-    let mut parents = Vec::with_capacity(body.parents.len());
-    for p in &body.parents {
+    let mut parents = Vec::with_capacity(given_parents.len());
+    for p in &given_parents {
         match kind_of(p) {
             Some((id, ObjectKind::Commit)) => parents.push(id),
             _ => {
@@ -530,7 +536,7 @@ pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     let given_author = person(author.as_ref(), "author")?;
     let given_committer = person(committer.as_ref(), "committer")?;
-    let signature = body.signature.filter(|s| !s.is_empty());
+    let signature = given_signature.filter(|s| !s.is_empty());
     let web_flow = matches!(ctx.actor(), Actor::Installation { .. })
         && given_author.is_none()
         && given_committer.is_none()
@@ -679,6 +685,7 @@ struct NewTag {
 struct Schema {
     missing: Vec<&'static str>,
     nulls: Vec<String>,
+    nested: Vec<String>,
 }
 
 #[expect(
@@ -691,9 +698,13 @@ impl Schema {
     }
 
     fn object<T>(&mut self, value: Option<Option<T>>, name: &'static str) -> Option<T> {
+        self.optional(value, name, "an object")
+    }
+
+    fn optional<T>(&mut self, value: Option<Option<T>>, name: &str, kind: &str) -> Option<T> {
         match value {
             Some(None) => {
-                self.null(name, "an object");
+                self.null(name, kind);
                 None
             }
             Some(Some(value)) => Some(value),
@@ -720,8 +731,22 @@ impl Schema {
             .push(format!("For 'properties/{name}', nil is not {kind}."));
     }
 
-    fn check(mut self) -> Result<(), ApiError> {
-        let mut lines = Vec::with_capacity(self.nulls.len() + 1);
+    fn member(&mut self, value: &str, members: &[&str]) {
+        if !members.contains(&value) {
+            let names: Vec<String> = members.iter().map(|m| format!("\"{m}\"")).collect();
+            self.nulls.push(format!(
+                "{value} is not a member of [{}].",
+                names.join(", ")
+            ));
+        }
+    }
+
+    fn nest(&mut self, inner: Schema) {
+        self.nested.extend(inner.lines());
+    }
+
+    fn lines(mut self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(self.nulls.len() + self.nested.len() + 1);
         if !self.missing.is_empty() {
             self.missing.sort_unstable();
             let verb = if self.missing.len() == 1 {
@@ -735,6 +760,12 @@ impl Schema {
             ));
         }
         lines.append(&mut self.nulls);
+        lines.append(&mut self.nested);
+        lines
+    }
+
+    fn check(self) -> Result<(), ApiError> {
+        let lines = self.lines();
         if lines.is_empty() {
             return Ok(());
         }
@@ -757,6 +788,12 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let object = schema.string(body.object, "object");
     let kind = schema.string(body.kind, "type");
     let given = schema.object(body.tagger, "tagger").map(|Object(p)| p);
+    if let Some(kind) = &kind {
+        schema.member(kind, &["commit", "tree", "blob"]);
+    }
+    if let Some(p) = &given {
+        p.validate(&mut schema);
+    }
     schema.check()?;
     let (name, message, object, kind) = (
         checked(name)?,
@@ -771,14 +808,7 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let target_kind = match kind.as_str() {
         "commit" => ObjectKind::Commit,
         "tree" => ObjectKind::Tree,
-        "blob" => ObjectKind::Blob,
-        _ => {
-            return Err(unprocessable(
-                "Tag",
-                "type",
-                "type must be one of commit, tree or blob",
-            ));
-        }
+        _ => ObjectKind::Blob,
     };
     let missing = || unprocessable("Tag", "object", "Object does not exist");
     let target = parse_oid(&object).ok_or_else(missing)?;

@@ -389,7 +389,7 @@ async fn a_tag_object_is_refused_for_a_bad_type_object_or_name() {
     assert_eq!(
         fields,
         [
-            named("type"),
+            None,
             named("object"),
             named("object"),
             named("type"),
