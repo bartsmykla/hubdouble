@@ -493,8 +493,9 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
     deliveries(&server).await;
 
     // When bob names a team with marks, as the description's example, names two teams that
-    // differ by an underscore and a hyphen, names teams with a comma below, a dotted capital I
-    // and a separate combining mark, and then changes only the permission of solo
+    // differ by an underscore and a hyphen, names teams with a comma below, a dotted capital I,
+    // a separate combining mark, and a stacked Vietnamese letter written both precomposed and
+    // decomposed, and then changes only the permission of solo
     let marked = bob
         .post("orgs/acme/teams", &json!({"name": "My TEam Näme"}))
         .await;
@@ -505,7 +506,13 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
         .post("orgs/acme/teams", &json!({"name": "release-managers"}))
         .await;
     let mut marks = Vec::new();
-    for name in ["Echipa Ștefan", "İzmir", "Na\u{308}me"] {
+    for name in [
+        "Echipa Ștefan",
+        "İzmir",
+        "Na\u{308}me",
+        "Việt Nam",
+        "Vie\u{323}\u{302}t Team",
+    ] {
         marks.push(bob.post("orgs/acme/teams", &json!({"name": name})).await);
     }
     let permission = bob
@@ -528,7 +535,13 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
         .collect();
     assert_eq!(
         slugs,
-        [json!("echipa-stefan"), json!("izmir"), json!("name")]
+        [
+            json!("echipa-stefan"),
+            json!("izmir"),
+            json!("name"),
+            json!("viet-nam"),
+            json!("viet-team")
+        ]
     );
     assert_eq!(expect(permission, 201).json()["permission"], "push");
     let events = deliveries(&server).await;

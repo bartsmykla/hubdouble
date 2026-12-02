@@ -11,6 +11,8 @@ use hubdouble_rest::Params;
 use hubdouble_store::{Deleted, Memberships, Repos, Teams, Tx, TxMut};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::admin::{self, Permission, Sender, decode, invalid, org, param, read, sender, write};
 use crate::team_state::{self, DefaultPermission};
@@ -132,34 +134,21 @@ fn seed(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-const FOLDS: [(&str, &str); 24] = [
-    ("àáâãäåāăą", "a"),
-    ("çćĉċč", "c"),
-    ("ďđð", "d"),
-    ("èéêëēĕėęě", "e"),
-    ("ĝğġģ", "g"),
-    ("ĥħ", "h"),
-    ("ìíîïĩīĭįı", "i"),
-    ("ĵ", "j"),
-    ("ķ", "k"),
-    ("ĺļľŀł", "l"),
-    ("ñńņňŉ", "n"),
-    ("òóôõöøōŏő", "o"),
-    ("ŕŗř", "r"),
-    ("śŝşšș", "s"),
-    ("ţťŧț", "t"),
-    ("ùúûüũūŭůűų", "u"),
-    ("ŵ", "w"),
-    ("ýÿŷ", "y"),
-    ("źżž", "z"),
+const FOLDS: [(&str, &str); 13] = [
+    ("đð", "d"),
+    ("ħ", "h"),
+    ("ı", "i"),
+    ("ŀł", "l"),
+    ("ŉ", "n"),
+    ("ø", "o"),
+    ("ŧ", "t"),
     ("ß", "ss"),
     ("æ", "ae"),
     ("œ", "oe"),
     ("þ", "th"),
     ("ĳ", "ij"),
+    ("ƒ", "f"),
 ];
-
-const COMBINING_MARKS: std::ops::RangeInclusive<char> = '\u{300}'..='\u{36f}';
 
 /// Refuses a team name or slug that another team of the organization has, without case, with
 /// GitHub's answer to a duplicate name.
@@ -230,8 +219,8 @@ pub fn insert(
 pub fn slugify(name: &str) -> String {
     let mut slug = String::with_capacity(name.len());
     let mut gap = false;
-    for c in name.chars().flat_map(char::to_lowercase) {
-        if COMBINING_MARKS.contains(&c) {
+    for c in name.nfd().flat_map(char::to_lowercase) {
+        if is_combining_mark(c) {
             continue;
         }
         let folded = FOLDS
