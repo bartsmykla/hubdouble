@@ -1295,6 +1295,26 @@ fn is_state(value: &str) -> Option<Is> {
     })
 }
 
+fn rest_value<'q>(key: &str, value: &'q str) -> Option<&'q str> {
+    match key {
+        "state" | "status" | "linked" if value.bytes().any(|b| b.is_ascii_uppercase()) => None,
+        "reason" if value == "completed" => Some(value),
+        "reason" => match value.to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
+            "not_planned" => Some("not_planned"),
+            "duplicate" => Some("duplicate"),
+            "reopened" => Some("reopened"),
+            _ => None,
+        },
+        _ => Some(value),
+    }
+}
+
+fn commit_state(value: &str) -> bool {
+    ["pending", "success", "failure", "error", "expected"]
+        .iter()
+        .any(|state| value.eq_ignore_ascii_case(state))
+}
+
 fn boolean(value: &str) -> Option<bool> {
     match value.to_ascii_lowercase().as_str() {
         "true" => Some(true),
@@ -1859,7 +1879,7 @@ impl<'q> Parser<'q> {
             return false;
         }
         let value = unquote(value);
-        let parsed = match Query::qualifier(key, value, negated) {
+        let parsed = match rest_value(key, value).and_then(|v| Query::qualifier(key, v, negated)) {
             Some(parsed) => parsed,
             None => match key {
                 "draft" => Parsed::Filter(Filter::Draft(false)),
@@ -1874,7 +1894,7 @@ impl<'q> Parser<'q> {
                     }
                     return true;
                 }
-                "is" | "type" | "state" => {
+                "is" | "type" | "state" | "status" if key != "status" || commit_state(value) => {
                     if !negated {
                         self.q.groups.push(Node::Any(Vec::new()));
                     }
@@ -1998,7 +2018,11 @@ impl<'q> Query<'q> {
     /// The query as REST `search/issues` reads it. A word that is a known qualifier, and does
     /// not start with a parenthesis, applies to the whole search wherever it stands, and `AND`,
     /// `OR` and `NOT` join only the words left. A qualifier name with a capital letter is no
-    /// qualifier but text. The search finds nothing when an operator lacks
+    /// qualifier but text. A `state:`, `status:` or `linked:` value with a capital letter is
+    /// an unknown value. A `reason:` value is read in any case, with `-` or a space for `_`,
+    /// except `completed`, which is read only in lower case. A `status:` value that is a
+    /// commit state other than `pending`, `success` or `failure` in lower case finds
+    /// nothing, and another one refuses the query. The search finds nothing when an operator lacks
     /// a word on a side, also for `NOT` before `NOT`, when the first word left starts with an
     /// empty quoted text and another word follows, or when an `is:` value is unknown. An unknown
     /// `draft:` or `archived:` value reads as `false`. The first negated `archived:` decides,
@@ -2257,6 +2281,82 @@ mod tests {
         }
         let lower = Query::parse_rest("sort:created-asc");
         assert_eq!((lower.sort, lower.ascending), (SortKey::Created, true));
+    }
+
+    #[test]
+    fn a_rest_value_that_github_reads_only_in_lower_case_finds_nothing_in_another_case() {
+        // Given values that GitHub REST finds no issue or pull of `jquery/jquery` for, and
+        // whose negation keeps every one, though their lower case forms or `status:failure`
+        // find some
+        for value in [
+            "state:CLOSED",
+            "state:Open",
+            "reason:COMPLETED",
+            "reason:Completed",
+            "status:SUCCESS",
+            "status:Failure",
+            "status:error",
+            "status:expected",
+        ] {
+            // When the value and its negation are read for REST
+            let q = Query::parse_rest(value);
+            let negated = format!("-{value}");
+            let not = Query::parse_rest(&negated);
+
+            // Then the value finds nothing, and its negation drops nothing
+            assert_eq!(
+                (q.groups, q.clauses, q.refusal),
+                (vec![Node::Any(Vec::new())], Vec::new(), None),
+                "{value}"
+            );
+            assert_eq!(
+                (not.groups, not.clauses, not.refusal),
+                (Vec::new(), Vec::new(), None),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rest_value_of_linked_or_status_that_github_does_not_know_refuses_the_query() {
+        // Given values that GitHub REST answers with a validation error
+        for (value, refusal) in [
+            ("linked:PR", Refusal::Linked),
+            ("linked:Pr", Refusal::Linked),
+            ("linked:ISSUE", Refusal::Linked),
+            ("-linked:PR", Refusal::Linked),
+            ("status:Zzz", Refusal::Status),
+        ] {
+            // When the value is read for REST
+            let q = Query::parse_rest(value);
+
+            // Then the query is refused
+            assert_eq!(q.refusal, Some(refusal), "{value}");
+        }
+        assert_eq!(Query::parse_rest("linked:pr").refusal, None);
+    }
+
+    #[test]
+    fn a_rest_reason_other_than_completed_is_read_in_any_case_and_with_any_word_join() {
+        // Given `reason:` values that GitHub REST finds the same issues of `jquery/jquery`, or
+        // of all repositories for `reopened`, for as the lower case value, and the negation of
+        // one
+        for (value, lower) in [
+            ("reason:NOT_PLANNED", "reason:not_planned"),
+            ("reason:Not_Planned", "reason:not_planned"),
+            ("reason:\"NOT PLANNED\"", "reason:not_planned"),
+            ("reason:not-planned", "reason:not_planned"),
+            ("reason:DUPLICATE", "reason:duplicate"),
+            ("reason:REOPENED", "reason:reopened"),
+            ("-reason:NOT_PLANNED", "-reason:not_planned"),
+        ] {
+            // When both are read for REST
+            let (q, want) = (Query::parse_rest(value), Query::parse_rest(lower));
+
+            // Then they filter alike
+            assert!(!want.clauses.is_empty(), "{lower}");
+            assert_eq!(q.clauses, want.clauses, "{value}");
+        }
     }
 
     #[test]
