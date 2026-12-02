@@ -1455,6 +1455,7 @@ struct Groups<'g> {
     fixed: &'g [Group],
     added: Vec<Group>,
     unions: HashMap<Box<[u32]>, u32, FixedState>,
+    full: usize,
     bytes: usize,
 }
 
@@ -1464,7 +1465,23 @@ impl<'g> Groups<'g> {
             fixed,
             added: Vec::new(),
             unions: HashMap::default(),
+            full: 0,
             bytes: 0,
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        let keep = len.saturating_sub(self.fixed.len()).min(self.added.len());
+        self.full = self.full.max(self.unions.capacity());
+        for group in self.added.drain(keep..) {
+            match group {
+                Group::Head(_) => {}
+                Group::Heads(parts) => self.bytes -= size_of_val(&*parts),
+                Group::Union(parts) => {
+                    self.bytes -= 2 * size_of_val(&*parts);
+                    self.unions.remove(&parts);
+                }
+            }
         }
     }
 
@@ -1480,7 +1497,9 @@ impl<'g> Groups<'g> {
     }
 
     fn held(&self) -> usize {
-        self.bytes + self.added.capacity() * size_of::<Group>() + table_bytes(&self.unions)
+        self.bytes
+            + self.added.capacity() * size_of::<Group>()
+            + kept_bytes(&self.unions, self.full)
     }
 
     fn push(&mut self, group: Group) -> u32 {
@@ -1504,7 +1523,7 @@ impl<'g> Groups<'g> {
         room.checked_sub(
             2 * size_of_val(parts.as_slice())
                 + vec_growth(&self.added, 1)
-                + table_growth(&self.unions, 1),
+                + kept_growth(&self.unions, 1, self.full),
         )?;
         let parts: Box<[u32]> = parts.as_slice().into();
         self.bytes += parts.len() * size_of::<u32>();
@@ -1650,38 +1669,54 @@ impl<'m> Stepper<'m, '_> {
     }
 }
 
-fn slot_bytes(capacity: usize, entry: usize) -> usize {
+fn buckets(capacity: usize) -> usize {
     match capacity {
         0 => 0,
-        capacity => (capacity * 8 / 7 + 1) * (entry + 1) + 16,
+        1..4 => 4,
+        4..8 => 8,
+        8..15 => 16,
+        _ => (capacity * 8 / 7).next_power_of_two(),
     }
 }
 
-fn slot_growth((len, capacity): (usize, usize), more: usize, entry: usize) -> usize {
-    if len + more <= capacity {
+fn slot_bytes(capacity: usize, entry: usize) -> usize {
+    match buckets(capacity) {
+        0 => 0,
+        buckets => buckets * (entry + 1) + 16,
+    }
+}
+
+fn slot_growth((len, capacity, full): (usize, usize, usize), more: usize, entry: usize) -> usize {
+    let full = full.max(capacity);
+    if len + more <= capacity || len + more <= full / 2 {
         return 0;
     }
-    table_most((len + more).max(capacity + 1), entry)
+    slot_bytes((len + more).max(full + 1), entry)
 }
 
 fn table_bytes<K, V, S>(table: &HashMap<K, V, S>) -> usize {
-    slot_bytes(table.capacity(), size_of::<(K, V)>())
+    kept_bytes(table, 0)
+}
+
+fn kept_bytes<K, V, S>(table: &HashMap<K, V, S>, full: usize) -> usize {
+    slot_bytes(table.capacity().max(full), size_of::<(K, V)>())
 }
 
 fn set_bytes<K, S>(set: &HashSet<K, S>) -> usize {
     slot_bytes(set.capacity(), size_of::<K>())
 }
 
-fn table_most(items: usize, entry: usize) -> usize {
-    ((2 * items + 8) * 8 / 7 + 2) * (entry + 1) + 16
+fn table_growth<K, V, S>(table: &HashMap<K, V, S>, more: usize) -> usize {
+    kept_growth(table, more, 0)
 }
 
-fn table_growth<K, V, S>(table: &HashMap<K, V, S>, more: usize) -> usize {
-    slot_growth((table.len(), table.capacity()), more, size_of::<(K, V)>())
+fn kept_growth<K, V, S>(table: &HashMap<K, V, S>, more: usize, full: usize) -> usize {
+    let slots = (table.len(), table.capacity(), full);
+    slot_growth(slots, more, size_of::<(K, V)>())
 }
 
 fn set_growth<K, S>(set: &HashSet<K, S>, more: usize) -> usize {
-    slot_growth((set.len(), set.capacity()), more, size_of::<K>())
+    slot_growth((set.len(), set.capacity(), 0), more, size_of::<K>())
 }
 
 fn vec_growth<T>(list: &Vec<T>, more: usize) -> usize {
@@ -1783,9 +1818,9 @@ impl Index {
         reserve_within(&mut index.loose, kinds, room)?;
         reserve_within(&mut index.spans, spans.len(), room)?;
         let keys = keyed.chunk_by(|a, b| a.0 == b.0).count();
-        reserve_table_within(&mut index.keyed, keys, room)?;
+        reserve_table_within(&mut index.keyed, keys, (room, 0))?;
         let keys = spans.chunk_by(|a, b| a.0 == b.0).count();
-        reserve_table_within(&mut index.span_keyed, keys, room)?;
+        reserve_table_within(&mut index.span_keyed, keys, (room, 0))?;
         let mut scratch = Vec::new();
         for same in keyed.chunk_by(|a, b| a.0 == b.0) {
             let from = narrow(index.fans.len());
@@ -1912,6 +1947,7 @@ struct Built {
     indexes: Vec<Index>,
     entries: Vec<Box<[(u32, u32)]>>,
     ids: HashMap<Box<[(u32, u32)]>, u32, FixedState>,
+    full: usize,
     bytes: usize,
 }
 
@@ -1922,7 +1958,17 @@ impl Built {
             indexes: Vec::new(),
             entries: Vec::new(),
             ids: HashMap::default(),
+            full: 0,
             bytes: 0,
+        }
+    }
+
+    fn truncate(&mut self, next: usize) {
+        let keep = next.saturating_sub(self.first).min(self.indexes.len());
+        self.full = self.full.max(self.ids.capacity());
+        for (index, key) in self.indexes.drain(keep..).zip(self.entries.drain(keep..)) {
+            self.bytes -= index.bytes() + 2 * size_of_val(&*key);
+            self.ids.remove(&key);
         }
     }
 
@@ -1938,7 +1984,7 @@ impl Built {
         self.bytes
             + self.indexes.capacity() * size_of::<Index>()
             + self.entries.capacity() * size_of::<Box<[(u32, u32)]>>()
-            + table_bytes(&self.ids)
+            + kept_bytes(&self.ids, self.full)
     }
 
     fn add(
@@ -1956,7 +2002,7 @@ impl Built {
         let mut left = *room;
         reserve_within(&mut self.indexes, 1, &mut left)?;
         reserve_within(&mut self.entries, 1, &mut left)?;
-        reserve_table_within(&mut self.ids, 1, &mut left)?;
+        reserve_table_within(&mut self.ids, 1, (&mut left, self.full))?;
         let keys = 2 * size_of_val(entries.as_slice());
         left = left.checked_sub(keys)?;
         let key: Box<[(u32, u32)]> = entries.as_slice().into();
@@ -2064,7 +2110,7 @@ impl Matcher {
             .iter()
             .filter(|at| matches!(at.key, Key::Keyed(_)))
             .count();
-        if held + table_most(keyed, size_of::<u64>()) > limit {
+        if held + slot_bytes(keyed, size_of::<u64>()) > limit {
             return None;
         }
         let mut known = HashSet::with_capacity_and_hasher(keyed, FixedState::default());
@@ -2122,8 +2168,12 @@ impl Matcher {
                     continue;
                 }
                 let found = (found.as_mut_slice(), room);
+                let marks = (groups.len(), wide.next());
                 if let Some(stepped) = self.stepped(found, (groups, &mut wide), &mut scratch) {
                     fans.insert((source, fan), stepped);
+                } else {
+                    groups.truncate(marks.0);
+                    wide.truncate(marks.1);
                 }
             }
         }
@@ -2159,7 +2209,7 @@ impl Matcher {
                     out.dedup();
                     sorted = out.len();
                     if 4 * out.len() > 3 * out.capacity() {
-                        reserve_within(out, out.capacity(), room)?;
+                        _ = reserve_within(out, out.capacity(), room);
                     }
                     if seen(out.as_slice()) {
                         continue;
@@ -2967,7 +3017,7 @@ impl<'t> Build<'t> {
     }
 
     fn first_bytes(patterns: usize) -> usize {
-        patterns * size_of::<State>() + table_most(patterns, size_of::<(&str, (u32, u32, u32))>())
+        patterns * size_of::<State>() + slot_bytes(patterns, size_of::<(&str, (u32, u32, u32))>())
     }
 
     fn held(&self) -> usize {
@@ -3219,7 +3269,7 @@ fn parts(core: &[u8]) -> (usize, usize, usize) {
 }
 
 fn view_bytes(found: usize) -> usize {
-    table_most(found, size_of::<(&str, u32)>())
+    slot_bytes(found, size_of::<(&str, u32)>())
         + 2 * table_most(found, size_of::<&str>())
         + 14 * found * size_of::<u32>()
 }
@@ -3268,12 +3318,12 @@ fn put<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
 fn reserve_table_within<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
     table: &mut HashMap<K, V, S>,
     more: usize,
-    room: &mut usize,
+    (room, full): (&mut usize, usize),
 ) -> Option<()> {
-    let before = table_bytes(table);
-    room.checked_sub(table_growth(table, more))?;
+    let before = kept_bytes(table, full);
+    room.checked_sub(kept_growth(table, more, full))?;
     table.reserve(more);
-    *room = (*room + before).checked_sub(table_bytes(table))?;
+    *room = (*room + before).checked_sub(kept_bytes(table, full))?;
     Some(())
 }
 
@@ -3304,13 +3354,21 @@ fn list_growth<T>(list: &Vec<T>, more: usize) -> usize {
     most * size_of::<T>()
 }
 
+fn table_most(items: usize, entry: usize) -> usize {
+    let before = match buckets(items) {
+        0..=4 => 0,
+        last => last / 2 * (entry + 1) + 16,
+    };
+    slot_bytes(items, entry) + before
+}
+
 fn map_growth<K, V, S>(table: &HashMap<K, V, S>, more: usize) -> usize {
     let (need, capacity) = (table.len() + more, table.capacity());
-    let most = table_most(need.max(capacity + 1), size_of::<(K, V)>());
+    let entry = size_of::<(K, V)>();
     match need {
         need if need <= capacity => 0,
-        need if need <= 2 * capacity => most,
-        _ => most + most / 2,
+        need if need <= 2 * capacity => slot_bytes(need.max(capacity + 1), entry),
+        need => table_most(need, entry).saturating_sub(table_bytes(table)),
     }
 }
 
@@ -4827,22 +4885,26 @@ mod tests {
 
     #[test]
     fn the_keys_of_a_name_that_repeats_a_word_take_room_only_for_its_distinct_keys() {
-        // Given four rules of a five-letter word each, and a name that holds the four words and
-        // the first of them a second time before the last
+        // Given four rules of a five-letter word each, and names that hold the four words and
+        // one of them a second time, before the last word or after it
         let text = ["apple", "berry", "cocoa", "dates"]
             .iter()
             .fold(String::new(), |text, word| text + &format!("*{word}* @o\n"));
         let rules = Rules::of(text, LIMITS);
         let matcher = &whole(&rules).matcher;
-        let name = "apple-berry-cocoa-apple-dates";
 
-        // When the matcher makes the keys of the name in 32 bytes, room for 4 keys
-        let mut keys = Vec::new();
-        let made = matcher.keys(name, narrow(name.len()), &mut keys, &mut 32);
+        for name in [
+            "apple-berry-cocoa-apple-dates",
+            "apple-berry-cocoa-dates-dates",
+        ] {
+            // When the matcher makes the keys of the name in 32 bytes, room for 4 keys
+            let mut keys = Vec::new();
+            let made = matcher.keys(name, narrow(name.len()), &mut keys, &mut 32);
 
-        // Then the four keys of the four words fit
-        assert!(made.is_some());
-        assert_eq!(keys.len(), 4);
+            // Then the four keys of the four words fit
+            assert!(made.is_some(), "{name}");
+            assert_eq!(keys.len(), 4, "{name}");
+        }
     }
 
     #[test]
@@ -5061,6 +5123,119 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn a_wide_fan_that_does_not_fit_its_room_leaves_no_group_or_index_behind() {
+        // Given 16 rules `/p*/qN` and 16 rules `/p*/**/zN`, so that the step of the wide glob
+        // `p*` builds an index of the 16 globs and then one of the 16 double stars
+        let text = (0..16).fold(String::new(), |text, n| {
+            text + &format!("/p*/q{n} @w{n}\n/p*/**/z{n} @v{n}\n")
+        });
+        let rules = Rules::of(text, LIMITS);
+        let matcher = &whole(&rules).matcher;
+
+        // When the wide steps are made again in each room up to 8 KiB
+        let rooms: Vec<_> = (0..8 << 10)
+            .step_by(4)
+            .map(|budget| {
+                let mut groups = Groups::new(&matcher.groups);
+                let (wide, fans) = matcher.wide_steps(&mut groups, budget);
+                (budget, groups.len(), wide.next(), fans.len())
+            })
+            .collect();
+
+        // Then each room keeps the fan, or ends with no group and no index past those of the
+        // matcher, and the largest room keeps it
+        for &(budget, groups, next, fans) in &rooms {
+            assert!(
+                fans > 0 || (groups, next) == (matcher.groups.len(), 2),
+                "room {budget}"
+            );
+        }
+        assert!(rooms.last().is_some_and(|&(.., fans)| fans > 0));
+    }
+
+    #[test]
+    fn the_table_model_gives_the_capacity_and_the_growth_of_a_table_that_gives_items_back() {
+        type Table = HashMap<u64, (u32, u32), FixedState>;
+        let entry = size_of::<(u64, (u32, u32))>();
+        let capacity_of = |items: usize| match buckets(items) {
+            0 => 0,
+            buckets if buckets < 8 => buckets - 1,
+            buckets => buckets / 8 * 7,
+        };
+
+        // Given tables made for each count of items up to 4096
+        for items in 0..=4096 {
+            let table = Table::with_capacity_and_hasher(items, FixedState::default());
+
+            // Then each has the capacity of the bucket count of the model
+            assert_eq!(table.capacity(), capacity_of(items), "{items}");
+        }
+
+        // Given a table that gives back its older half of more than 16 items each time it has
+        // one free slot left, so that it rehashes some times in place
+        let (mut table, mut full, mut oldest) = (Table::default(), 0, 0);
+        let (mut grown, mut rehashed) = (0, 0);
+        for key in 0..20_000_u64 {
+            // When it takes one more item
+            let (len, capacity) = (table.len(), table.capacity());
+            let growth = kept_growth(&table, 1, full);
+            let slots = capacity.max(full);
+            table.insert(key, (0, 0));
+
+            // Then it takes new slots of the size of the model, or keeps its slots
+            if growth > 0 {
+                assert_eq!(slot_bytes(table.capacity(), entry), growth, "{key}");
+                grown += 1;
+            } else {
+                assert!(table.capacity() <= slots, "{key}");
+                rehashed += usize::from(len == capacity);
+            }
+            if table.capacity() - table.len() == 1 && table.len() > 16 {
+                full = full.max(table.capacity());
+                let keep = table.len() / 2;
+                while table.len() > keep {
+                    table.remove(&oldest);
+                    oldest += 1;
+                }
+            }
+        }
+        assert!(grown > 0 && rehashed > 0);
+    }
+
+    #[test]
+    fn a_group_list_and_an_index_cache_that_drop_their_newer_half_keep_the_slots_of_their_tables() {
+        // Given a group list and an index cache that each drop their newer half of more than 16
+        // entries each time their table has one free slot left
+        let (mut groups, mut built, mut room) = (Groups::new(&[]), Built::after(2), 1 << 30);
+        let cost = 2 * size_of::<(u32, u32)>() + Index::default().bytes();
+        for n in 0..20_000_u32 {
+            assert!(groups.union(&mut vec![n, n + 1], &mut room).is_some());
+            let key: Box<[(u32, u32)]> = [(n, n)].into();
+            built.bytes += cost;
+            built.entries.push(key.clone());
+            built.indexes.push(Index::default());
+            built.ids.insert(key, narrow(built.next() - 1));
+
+            // When the entries past the older half are dropped
+            if groups.unions.capacity() - groups.unions.len() == 1 && groups.unions.len() > 16 {
+                let (held, len) = (groups.held(), groups.len());
+                groups.truncate(len / 2);
+
+                // Then the group list holds its bytes less the two copies of each dropped union
+                assert_eq!(groups.held(), held - 16 * (len - len / 2), "{n}");
+            }
+            if built.ids.capacity() - built.ids.len() == 1 && built.ids.len() > 16 {
+                let (held, len) = (built.held(), built.indexes.len());
+                built.truncate(2 + len / 2);
+
+                // Then the index cache holds its bytes less the index and key copies of each
+                // dropped entry
+                assert_eq!(built.held(), held - cost * (len - len / 2), "{n}");
+            }
+        }
     }
 
     #[test]
