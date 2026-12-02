@@ -852,10 +852,20 @@ async fn only_the_author_or_a_collaborator_rerequests_and_only_a_team_with_acces
 
 #[tokio::test]
 async fn a_copilot_review_request_answers_repository_ineligible_and_changes_nothing() {
-    // Given a server without Copilot
+    // Given a server without Copilot, and a pull request on which alice and the review team are requested
     let server = fixture_server().await;
     let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
     let path = format!("{PULL}/copilot-code-review");
+    let requested = api_call(
+        &bob,
+        Method::POST,
+        &format!("{PULL}/requested_reviewers"),
+        Some(&json!({"reviewers": [fixture::ALICE], "team_reviewers": ["review-team"]})),
+        ("pulls/request-reviewers", 201),
+    )
+    .await;
+    assert_eq!(requested["requested_reviewers"][0]["login"], fixture::ALICE);
+    drain(&server).await;
 
     // When bob asks for a Copilot review without a body, with a null body, with the description's example effort, with
     // an unknown effort, with malformed bodies, and on an absent pull request
@@ -881,7 +891,8 @@ async fn a_copilot_review_request_answers_repository_ineligible_and_changes_noth
         .await;
 
     // Then a request without an effort answers 422 REPOSITORY_INELIGIBLE, any effort INVALID_REVIEW_EFFORT, as no
-    // effort level is available without Copilot, a malformed body 422 without a reason, and nothing changes
+    // effort level is available without Copilot, a malformed body 422 without a reason, and the requested reviewers
+    // stay, as the description says "Existing human and team review requests on the pull request are left unchanged"
     for answer in [&plain, &null] {
         let body = check(answer, 422, "pulls/request-copilot-code-review");
         assert_eq!(body["failure_reason"], "REPOSITORY_INELIGIBLE");
@@ -903,7 +914,8 @@ async fn a_copilot_review_request_answers_repository_ineligible_and_changes_noth
         ("pulls/list-requested-reviewers", 200),
     )
     .await;
-    assert_eq!(pull, json!({"users": [], "teams": []}));
+    assert_eq!(pull["users"][0]["login"], fixture::ALICE, "{pull}");
+    assert_eq!(pull["teams"][0]["slug"], "review-team", "{pull}");
     assert!(drain(&server).await.is_empty());
 }
 
