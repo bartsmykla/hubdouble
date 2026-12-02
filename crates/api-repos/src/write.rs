@@ -260,12 +260,16 @@ fn app_grant(tx: &Tx, actor: &Actor) -> Result<(), ApiError> {
     let granted = tx
         .table::<Installations>()
         .of(app, user.id)
-        .filter(|i| i.suspended_at.is_none())
+        .filter(|i| i.suspended_at.is_none() && token.installation_id.is_none_or(|id| id == i.id))
         .is_some_and(|i| {
             CREATE_GRANTS.iter().any(|g| {
-                i.permissions
-                    .get(g.permission)
-                    .is_some_and(|a| *a >= g.access)
+                let held = i.permissions.get(g.permission);
+                let held = if token.installation_id.is_some() {
+                    held.min(token.permissions.get(g.permission))
+                } else {
+                    held
+                };
+                held.is_some_and(|a| *a >= g.access)
             })
         });
     if granted {

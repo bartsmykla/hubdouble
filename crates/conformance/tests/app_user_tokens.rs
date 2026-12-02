@@ -1249,3 +1249,54 @@ async fn a_scoped_token_without_permissions_keeps_the_apps_watching_grant() {
         .map_or_default(|all| all.iter().filter_map(|r| r["full_name"].as_str()).collect());
     assert!(names.contains(&"acme/private"), "{names:?}");
 }
+
+#[tokio::test]
+async fn a_token_scoped_to_an_organization_creates_no_repository_for_its_user() {
+    // Given an App that may administer repositories, installed with that permission on acme and
+    // on alice's own account, and her token scoped to acme
+    let server = started().await;
+    let granted = server
+        .admin(
+            Method::PATCH,
+            "app/fixture-app",
+            Some(&json!({"permissions": {
+                "contents": "write", "issues": "write", "pull_requests": "write",
+                "checks": "write", "metadata": "read", "administration": "write"
+            }})),
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
+    patch_installation(
+        &server,
+        &json!({"permissions": {"administration": "write", "metadata": "read"}}),
+    )
+    .await;
+    let created = server
+        .admin(
+            Method::POST,
+            "installation",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::ALICE})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let scoped = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG}),
+    )
+    .await;
+    let scoped = ok(&scoped)["token"].as_str().unwrap_or_default().to_owned();
+
+    // When the scoped token and her whole token each create a repository for her
+    let narrow = GoGithub::new(&server)
+        .with_token(&scoped)
+        .post("user/repos", &json!({"name": "narrow"}))
+        .await;
+    let whole = GoGithub::new(&server)
+        .with_token(ALICE_ACCESS)
+        .post("user/repos", &json!({"name": "whole"}))
+        .await;
+
+    // Then only the whole token reaches the installation on her account
+    assert_eq!(narrow.status, StatusCode::FORBIDDEN, "{:?}", narrow.body);
+    assert_eq!(whole.status, StatusCode::CREATED, "{:?}", whole.body);
+}
