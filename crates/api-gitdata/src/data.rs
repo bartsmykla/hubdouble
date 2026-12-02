@@ -635,6 +635,9 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         Some(p) => p.signature(now, "Tag", "tagger")?,
         None => caller(sender(ctx.actor())?, now),
     };
+    if name == "HEAD" {
+        return Err(unprocessable("Tag", "tag", "tag is not a valid tag name"));
+    }
     let mut message = message;
     let gpg_signature = signature_start(&message).map(|i| message.split_off(i));
     let tag = Tag {
