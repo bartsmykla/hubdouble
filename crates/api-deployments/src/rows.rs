@@ -302,6 +302,11 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
             }
             drop_reviewer(tx, Reviewer::User(account.id))
         }
-        Deleted::Installation(_) => Ok(()),
+        Deleted::Installation(installation) => {
+            let id = installation.id;
+            tx.table_mut::<CustomRules>()
+                .remove_where(|r| r.installation_id == id);
+            Ok(())
+        }
     }
 }
