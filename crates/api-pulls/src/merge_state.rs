@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher as _;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use foldhash::fast::FixedState;
 
@@ -30,6 +30,7 @@ pub(crate) struct MergeFacts {
 
 const OWNER_INDEX_BYTES: usize = 4 << 20;
 const WALK_BYTES: usize = 32 << 20;
+const DIRECT: usize = 64;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Owners {
@@ -282,8 +283,8 @@ impl Partition {
         (finals, final_ends)
     }
 
-    fn classes(&self) -> impl Iterator<Item = &[u32]> {
-        self.runs.iter().map(|&(start, end)| {
+    fn class(&self, class: usize) -> &[u32] {
+        self.runs.get(class).map_or(&[], |&(start, end)| {
             self.heads
                 .get(start as usize..end as usize)
                 .unwrap_or_default()
@@ -300,6 +301,62 @@ struct Classes {
     list_ends: Box<[u32]>,
 }
 
+type Chains = (Box<[Box<[Box<str>]>]>, Box<[(u32, u32)]>, Box<[u32]>);
+
+fn chains_of(
+    rules: &Rules,
+    (classes, copies_hint, mut fill): (usize, usize, impl FnMut(usize, &mut Vec<usize>)),
+    (mut bytes, limit): (usize, usize),
+) -> Option<Chains> {
+    let mut interned: HashMap<Vec<&str>, u32, FixedState> = HashMap::default();
+    let mut owners: Vec<Box<[Box<str>]>> = Vec::with_capacity(copies_hint);
+    let (mut chains, mut chain_ends, mut stamps, mut copies) = (
+        Vec::with_capacity(copies_hint),
+        Vec::with_capacity(classes),
+        Vec::new(),
+        Vec::new(),
+    );
+    for (class, stamp) in (0..classes).zip(1_u32..) {
+        copies.clear();
+        fill(class, &mut copies);
+        copies.sort_unstable_by(|a, b| b.cmp(a));
+        for &i in &copies {
+            let Some(line) = rules.line(i).filter(codeowners::Line::has_valid_pattern) else {
+                continue;
+            };
+            let names: Vec<&str> = line.owners.iter().map(|&(_, name)| name).collect();
+            let always = names.is_empty();
+            let id = *interned.entry(names).or_insert_with_key(|names| {
+                bytes += size_of::<Box<[Box<str>]>>()
+                    + names
+                        .iter()
+                        .map(|name| name.len() + size_of::<Box<str>>())
+                        .sum::<usize>();
+                owners.push(names.iter().map(|&name| name.into()).collect());
+                narrow(owners.len() - 1)
+            });
+            stamps.resize(owners.len(), 0);
+            if stamps.get(id as usize) == Some(&stamp) {
+                continue;
+            }
+            if let Some(at) = stamps.get_mut(id as usize) {
+                *at = stamp;
+            }
+            chains.push((narrow(i), id));
+            bytes += size_of::<(u32, u32)>();
+            if always {
+                break;
+            }
+        }
+        chain_ends.push(narrow(chains.len()));
+        bytes += size_of::<u32>();
+        if bytes > limit {
+            return None;
+        }
+    }
+    Some((owners.into(), chains.into(), chain_ends.into()))
+}
+
 fn run<'i, T>(items: &'i [T], ends: &[u32], i: usize) -> &'i [T] {
     let start = i
         .checked_sub(1)
@@ -310,9 +367,66 @@ fn run<'i, T>(items: &'i [T], ends: &[u32], i: usize) -> &'i [T] {
 }
 
 impl Classes {
-    fn of(rules: &Rules, paths: &[String], (limit, budget): (usize, usize)) -> Option<Self> {
-        let walk = rules.matcher.walk(&rules.text, paths, budget).ok()?;
-        let mut parts = Partition::new(rules.all.len());
+    fn of(
+        rules: &Rules,
+        paths: &[String],
+        limits: (usize, usize),
+        room: &mut usize,
+    ) -> Option<Self> {
+        let Some(found) = rules.reachable(paths, room) else {
+            return Self::by(rules, rules.whole(), paths, limits);
+        };
+        if found.len().saturating_mul(paths.len()) <= DIRECT {
+            return Self::direct(rules, &found, paths, limits.0);
+        }
+        Self::by(rules, &View::of(rules, &found), paths, limits)
+    }
+
+    fn direct(rules: &Rules, found: &[u32], paths: &[String], limit: usize) -> Option<Self> {
+        let (mut sets, mut lists, mut list_ends) = (
+            Vec::<Vec<usize>>::with_capacity(paths.len()),
+            Vec::with_capacity(paths.len()),
+            Vec::with_capacity(paths.len()),
+        );
+        let (mut bytes, mut copies) = (0, 0);
+        for path in paths {
+            let covering: Vec<usize> = found
+                .iter()
+                .rev()
+                .map(|&i| i as usize)
+                .filter(|&i| codeowners::covers(rules.pattern(narrow(i)), path))
+                .collect();
+            if covering.is_empty() || sets.contains(&covering) {
+                continue;
+            }
+            lists.push(narrow(sets.len()));
+            list_ends.push(narrow(lists.len()));
+            bytes += 2 * size_of::<u32>();
+            copies += covering.len();
+            sets.push(covering);
+        }
+        let fill = |class: usize, out: &mut Vec<usize>| {
+            out.extend_from_slice(sets.get(class).map_or(&[][..], Vec::as_slice));
+        };
+        let (owners, chains, chain_ends) =
+            chains_of(rules, (sets.len(), copies, fill), (bytes, limit))?;
+        Some(Self {
+            owners,
+            chains,
+            chain_ends,
+            lists: lists.into(),
+            list_ends: list_ends.into(),
+        })
+    }
+
+    fn by(
+        rules: &Rules,
+        view: &View,
+        paths: &[String],
+        (limit, budget): (usize, usize),
+    ) -> Option<Self> {
+        let walk = view.matcher.walk(&rules.text, paths, budget).ok()?;
+        let mut parts = Partition::new(view.heads.len());
         let (mut records, mut record_ends, mut times, mut list) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut slot = vec![NONE; walk.groups.len()];
@@ -358,56 +472,20 @@ impl Classes {
             list_ends.push(narrow(lists.len()));
         }
         drop((known, finals, final_ends, items, item_ends, slot, walk));
-        let mut interned: HashMap<Vec<&str>, u32, FixedState> = HashMap::default();
-        let mut owners: Vec<Box<[Box<str>]>> = Vec::new();
-        let (mut chains, mut chain_ends, mut stamps, mut copies) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for (class, heads) in (1_u32..).zip(parts.classes()) {
-            copies.clear();
-            copies.extend(
-                heads
-                    .iter()
-                    .flat_map(|&head| rules.newest_first(head as usize)),
+        let fill = |class: usize, out: &mut Vec<usize>| {
+            let ids = parts.class(class);
+            out.extend(
+                ids.iter()
+                    .flat_map(|&id| view.copies_of(id))
+                    .map(|&i| i as usize),
             );
-            copies.sort_unstable_by(|a, b| b.cmp(a));
-            for &i in &copies {
-                let Some(line) = rules.line(i).filter(codeowners::Line::has_valid_pattern) else {
-                    continue;
-                };
-                let names: Vec<&str> = line.owners.iter().map(|&(_, name)| name).collect();
-                let always = names.is_empty();
-                let id = *interned.entry(names).or_insert_with_key(|names| {
-                    bytes += size_of::<Box<[Box<str>]>>()
-                        + names
-                            .iter()
-                            .map(|name| name.len() + size_of::<Box<str>>())
-                            .sum::<usize>();
-                    owners.push(names.iter().map(|&name| name.into()).collect());
-                    narrow(owners.len() - 1)
-                });
-                stamps.resize(owners.len(), 0);
-                if stamps.get(id as usize) == Some(&class) {
-                    continue;
-                }
-                if let Some(stamp) = stamps.get_mut(id as usize) {
-                    *stamp = class;
-                }
-                chains.push((narrow(i), id));
-                bytes += size_of::<(u32, u32)>();
-                if always {
-                    break;
-                }
-            }
-            chain_ends.push(narrow(chains.len()));
-            bytes += size_of::<u32>();
-            if bytes > limit {
-                return None;
-            }
-        }
+        };
+        let (owners, chains, chain_ends) =
+            chains_of(rules, (parts.runs.len(), 0, fill), (bytes, limit))?;
         Some(Self {
-            owners: owners.into(),
-            chains: chains.into(),
-            chain_ends: chain_ends.into(),
+            owners,
+            chains,
+            chain_ends,
             lists: lists.into(),
             list_ends: list_ends.into(),
         })
@@ -510,6 +588,7 @@ pub(crate) struct PushMemo {
     at: Option<(i64, ObjectId)>,
     blob: Option<ObjectId>,
     rules: Option<(ObjectId, Arc<Rules>)>,
+    room: usize,
     histories: HashMap<(i64, ObjectId), Ancestry>,
     push: Option<BasePush>,
 }
@@ -518,14 +597,88 @@ struct Rule {
     number: u32,
     raw: Range<u32>,
     pattern: Range<u32>,
-    before: Option<u32>,
-    last: u32,
 }
 
 struct Rules {
     text: String,
     all: Vec<Rule>,
+    reach: Reach,
+    budget: usize,
+    whole: OnceLock<View>,
+}
+
+struct Reach {
+    first: HashMap<u64, u32, FixedState>,
+    next: Vec<u32>,
+    loose: Vec<u32>,
+}
+
+struct View {
     matcher: Matcher,
+    heads: Vec<u32>,
+    copies: Vec<u32>,
+    copy_ends: Vec<u32>,
+}
+
+impl View {
+    fn of(rules: &Rules, found: &[u32]) -> Self {
+        let mut head_of: HashMap<&str, u32, FixedState> =
+            HashMap::with_capacity_and_hasher(found.len(), FixedState::default());
+        let (mut heads, mut counts, mut ids) = (Vec::new(), Vec::new(), Vec::new());
+        for &i in found {
+            let id = *head_of.entry(rules.pattern(i)).or_insert_with(|| {
+                heads.push(i);
+                counts.push(0_u32);
+                narrow(heads.len() - 1)
+            });
+            if let Some(count) = counts.get_mut(id as usize) {
+                *count += 1;
+            }
+            ids.push(id);
+        }
+        drop(head_of);
+        let mut cursor = Vec::with_capacity(counts.len());
+        let mut total = 0;
+        for &count in &counts {
+            cursor.push(total);
+            total += count;
+        }
+        let mut copies = vec![NONE; total as usize];
+        for (&i, &id) in found.iter().zip(&ids).rev() {
+            if let Some(at) = cursor.get_mut(id as usize) {
+                if let Some(copy) = copies.get_mut(*at as usize) {
+                    *copy = i;
+                }
+                *at += 1;
+            }
+        }
+        let mut kept = Vec::with_capacity(copies.len());
+        let mut copy_ends = Vec::with_capacity(cursor.len());
+        let mut seen: HashSet<&str, FixedState> = HashSet::default();
+        let mut from = 0;
+        for &end in &cursor {
+            let run = copies.get(from as usize..end as usize).unwrap_or_default();
+            from = end;
+            if let [one] = run {
+                kept.push(*one);
+            } else {
+                seen.clear();
+                kept.extend(run.iter().copied().filter(|&i| seen.insert(rules.raw(i))));
+            }
+            copy_ends.push(narrow(kept.len()));
+        }
+        let matcher = Matcher::of(&rules.text, &rules.all, &heads, rules.budget);
+        Self {
+            matcher,
+            heads,
+            copies: kept,
+            copy_ends,
+        }
+    }
+
+    fn copies_of(&self, id: u32) -> &[u32] {
+        run(&self.copies, &self.copy_ends, id as usize)
+    }
 }
 
 impl PartialEq for Rules {
@@ -538,41 +691,104 @@ impl Eq for Rules {}
 
 impl Rules {
     fn of(text: String, budget: usize) -> Self {
-        let kept = newest_copies(&text);
-        let rules = kept.iter().filter(|&&keep| keep).count();
-        let mut all: Vec<Rule> = Vec::with_capacity(rules);
-        let mut heads = Vec::new();
-        let mut head_of: HashMap<&str, u32, FixedState> =
-            HashMap::with_capacity_and_hasher(rules, FixedState::default());
-        let spans = codeowners::spans(&text)
-            .zip(kept)
-            .filter_map(|(span, keep)| keep.then_some(span));
-        for (number, raw, pattern) in spans {
+        let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
+        let mut all: Vec<Rule> = Vec::with_capacity(lines);
+        let mut reach = Reach {
+            first: HashMap::with_capacity_and_hasher(lines, FixedState::default()),
+            next: Vec::with_capacity(lines),
+            loose: Vec::new(),
+        };
+        let mut wild = memchr::memchr2_iter(b'*', b'?', text.as_bytes()).peekable();
+        for (number, raw, pattern) in codeowners::spans(&text) {
             let i = narrow(all.len());
-            let rule = Rule {
+            while wild.next_if(|&at| at < pattern.start).is_some() {}
+            let plain = wild.peek().is_none_or(|&at| at >= pattern.end);
+            let key = reach_of(text.get(pattern.clone()).unwrap_or_default(), plain);
+            let next = key.and_then(|key| reach.first.insert(key, i));
+            reach.next.push(next.unwrap_or(NONE));
+            if key.is_none() {
+                reach.loose.push(i);
+            }
+            all.push(Rule {
                 number: narrow(number),
                 raw: narrow(raw.start)..narrow(raw.end),
                 pattern: narrow(pattern.start)..narrow(pattern.end),
-                before: None,
-                last: i,
-            };
-            let same = text.get(pattern).unwrap_or_default();
-            if let Some(head) = head_of
-                .get(same)
-                .and_then(|&head| all.get_mut(head as usize))
-            {
-                let before = Some(head.last);
-                head.last = i;
-                all.push(Rule { before, ..rule });
-                continue;
-            }
-            head_of.insert(same, i);
-            heads.push(i);
-            all.push(rule);
+            });
         }
-        drop(head_of);
-        let matcher = Matcher::of(&text, &all, &heads, budget);
-        Self { text, all, matcher }
+        Self {
+            text,
+            all,
+            reach,
+            budget,
+            whole: OnceLock::new(),
+        }
+    }
+
+    fn whole(&self) -> &View {
+        self.whole.get_or_init(|| {
+            let all: Vec<u32> = (0..narrow(self.all.len())).collect();
+            View::of(self, &all)
+        })
+    }
+
+    fn pattern(&self, i: u32) -> &str {
+        let rule = self.all.get(i as usize);
+        rule.and_then(|rule| self.text.get(wide(&rule.pattern)))
+            .unwrap_or_default()
+    }
+
+    fn raw(&self, i: u32) -> &str {
+        let rule = self.all.get(i as usize);
+        rule.and_then(|rule| self.text.get(wide(&rule.raw)))
+            .unwrap_or_default()
+    }
+
+    fn reachable(&self, paths: &[impl AsRef<str>], room: &mut usize) -> Option<Vec<u32>> {
+        if self.whole.get().is_some() || self.reach.loose.len() > *room {
+            return None;
+        }
+        let mut keys = Vec::new();
+        for path in paths {
+            let path = path.as_ref();
+            let mut end = 0;
+            for segment in path.split('/') {
+                end += segment.len();
+                keys.push(reach_key(ROOT, path.as_bytes().get(..end)?));
+                keys.push(reach_key(NAME, segment.as_bytes()));
+                end += 1;
+            }
+            if keys.len() > room.saturating_mul(4) {
+                keys.sort_unstable();
+                keys.dedup();
+                if keys.len() > room.saturating_mul(2) {
+                    return None;
+                }
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() > room.saturating_mul(2) {
+            return None;
+        }
+        let mut found = self.reach.loose.clone();
+        for key in keys {
+            let mut at = self.reach.first.get(&key).copied();
+            while let Some(i) = at {
+                found.push(i);
+                if found.len() > *room {
+                    return None;
+                }
+                at = self
+                    .reach
+                    .next
+                    .get(i as usize)
+                    .copied()
+                    .filter(|&n| n != NONE);
+            }
+        }
+        *room -= found.len();
+        found.sort_unstable();
+        Some(found)
     }
 
     fn line(&self, i: usize) -> Option<codeowners::Line<'_>> {
@@ -584,21 +800,10 @@ impl Rules {
         })
     }
 
-    fn newest_first(&self, head: usize) -> impl Iterator<Item = usize> + '_ {
-        let mut at = self.all.get(head).map(|rule| rule.last as usize);
-        std::iter::from_fn(move || {
-            let i = at?;
-            at = self
-                .all
-                .get(i)
-                .and_then(|rule| rule.before)
-                .map(|before| before as usize);
-            Some(i)
-        })
-    }
-
-    fn last_valid(&self, head: usize, who: &impl codeowners::Owners) -> Option<usize> {
-        self.newest_first(head)
+    fn last_valid(&self, copies: &[u32], who: &impl codeowners::Owners) -> Option<usize> {
+        copies
+            .iter()
+            .map(|&i| i as usize)
             .find(|&i| self.line(i).is_some_and(|line| line.is_valid(who)))
     }
 
@@ -613,8 +818,9 @@ impl Rules {
         let mut parts = vec![paths];
         while let Some(part) = parts.pop() {
             let budget = if part.len() > 1 { budget } else { usize::MAX };
-            if let Ok(walk) = self.matcher.walk(&self.text, part, budget) {
-                self.best_lines(&walk, who, &mut valid, &mut lines);
+            let whole = self.whole();
+            if let Ok(walk) = whole.matcher.walk(&self.text, part, budget) {
+                self.best_lines((whole, &walk), who, &mut valid, &mut lines);
             } else {
                 let (left, right) = part.split_at(part.len() / 2);
                 parts.extend([right, left]);
@@ -640,15 +846,15 @@ impl Rules {
 
     fn best_lines(
         &self,
-        walk: &Walk<'_>,
+        (view, walk): (&View, &Walk<'_>),
         who: &impl codeowners::Owners,
         valid: &mut HashMap<u32, Option<usize>, FixedState>,
         out: &mut Vec<Option<usize>>,
     ) {
-        let mut head = |head: u32| {
+        let mut head = |id: u32| {
             *valid
-                .entry(head)
-                .or_insert_with(|| self.last_valid(head as usize, who))
+                .entry(id)
+                .or_insert_with(|| self.last_valid(view.copies_of(id), who))
         };
         let mut memo: HashMap<u32, Option<usize>, FixedState> = HashMap::default();
         let mut best: Vec<Option<usize>> = vec![None; walk.parent.len()];
@@ -677,6 +883,8 @@ impl Rules {
 const LAST: u8 = 0;
 const ENDS: u8 = 1;
 const HOLDS: u8 = 2;
+const ROOT: u8 = 3;
+const NAME: u8 = 4;
 const FRAGMENT: usize = 8;
 const NONE: u32 = u32::MAX;
 
@@ -1231,7 +1439,7 @@ impl Matcher {
     fn of(text: &str, all: &[Rule], heads: &[u32], budget: usize) -> Self {
         let mut build = Build::new(text, heads.len());
         let (mut start, mut anywhere) = (Vec::new(), Vec::new());
-        for &head in heads {
+        for (id, &head) in (0_u32..).zip(heads) {
             let Some(rule) = all.get(head as usize) else {
                 continue;
             };
@@ -1244,9 +1452,9 @@ impl Matcher {
             let core = from..from + shape.core.len();
             let state = build.pattern(core, shape.anchored, Takes::of(&shape));
             match build.states.get(state as usize) {
-                Some(at) if at.step == Step::Segments => anywhere.push((at.next, head)),
-                Some(_) if shape.anchored => start.push((state, head)),
-                Some(_) => anywhere.push((state, head)),
+                Some(at) if at.step == Step::Segments => anywhere.push((at.next, id)),
+                Some(_) if shape.anchored => start.push((state, id)),
+                Some(_) => anywhere.push((state, id)),
                 None => {}
             }
         }
@@ -2487,20 +2695,28 @@ impl Walk<'_> {
     }
 }
 
-fn newest_copies(text: &str) -> Vec<bool> {
-    let mut newest: HashMap<&str, usize, FixedState> = HashMap::default();
-    let mut spans = 0;
-    for (i, (_, raw, ..)) in codeowners::spans(text).enumerate() {
-        newest.insert(text.get(raw).unwrap_or_default(), i);
-        spans = i + 1;
+fn reach_of(pattern: &str, plain: bool) -> Option<u64> {
+    let bytes = pattern.as_bytes();
+    let start = bytes.iter().position(|&b| b != b'/')?;
+    let end = bytes.iter().rposition(|&b| b != b'/')? + 1;
+    let core = bytes.get(start..end)?;
+    let wild = if plain {
+        None
+    } else {
+        memchr::memchr2(b'*', b'?', core)
+    };
+    if start == 0 && memchr::memchr(b'/', core).is_none() {
+        return wild.is_none().then(|| reach_key(NAME, core));
     }
-    let mut kept = vec![false; spans];
-    for i in newest.into_values() {
-        if let Some(keep) = kept.get_mut(i) {
-            *keep = true;
-        }
-    }
-    kept
+    let literal = match wild {
+        None => core.len(),
+        Some(at) => memchr::memrchr(b'/', core.get(..at)?)?,
+    };
+    Some(reach_key(ROOT, core.get(..literal)?))
+}
+
+fn reach_key(kind: u8, part: &[u8]) -> u64 {
+    FixedState::default().hash_one((kind, part))
 }
 
 fn narrow(n: usize) -> u32 {
@@ -2577,6 +2793,7 @@ impl PushMemo {
                 WALK_BYTES,
             )),
         };
+        self.room = rules.all.len() / 2;
         self.rules = Some((blob, rules.clone()));
         Ok(rules)
     }
@@ -2686,7 +2903,8 @@ fn owners(
         });
     }
     let rules = memo.rules(tx, git, repo, blob)?;
-    let index = match Classes::of(&rules, &paths, (OWNER_INDEX_BYTES, WALK_BYTES)) {
+    let limits = (OWNER_INDEX_BYTES, WALK_BYTES);
+    let index = match Classes::of(&rules, &paths, limits, &mut memo.room) {
         Some(classes) => OwnerIndex::Classes(classes),
         None => OwnerIndex::Paths(paths.into_iter().map(String::into_boxed_str).collect()),
     };
@@ -2741,7 +2959,18 @@ mod tests {
     use super::*;
 
     fn covering(rules: &Rules, paths: &[&str]) -> Vec<Vec<usize>> {
-        let walk = rules
+        let all = covering_by(rules, rules.whole(), paths);
+        let fresh = Rules::of(rules.text.clone(), rules.budget);
+        let mut unbounded = usize::MAX;
+        let Some(found) = fresh.reachable(paths, &mut unbounded) else {
+            panic!("no reachable rules without a room");
+        };
+        assert_eq!(covering_by(&fresh, &View::of(&fresh, &found), paths), all);
+        all
+    }
+
+    fn covering_by(rules: &Rules, view: &View, paths: &[&str]) -> Vec<Vec<usize>> {
+        let walk = view
             .matcher
             .walk(&rules.text, paths, usize::MAX)
             .expect("a walk without a budget ends");
@@ -2755,8 +2984,12 @@ mod tests {
                 for &group in walk.hits_of(node as usize) {
                     walk.fill(group, &mut sets, &mut spare)
                         .expect("a test index has no limit");
-                    let heads = walk.members(group, &sets);
-                    lines.extend(heads.iter().flat_map(|&h| rules.newest_first(h as usize)));
+                    let ids = walk.members(group, &sets);
+                    lines.extend(
+                        ids.iter()
+                            .flat_map(|&id| view.copies_of(id))
+                            .map(|&i| i as usize),
+                    );
                 }
                 node = walk.parent[node as usize];
             }
@@ -3123,11 +3356,32 @@ mod tests {
     }
 
     fn index_groups(rules: &Rules, paths: &[String], who: &Writers<'_>) -> [Vec<Vec<String>>; 2] {
-        let Some(classes) = Classes::of(rules, paths, (OWNER_INDEX_BYTES, WALK_BYTES)) else {
+        let limits = (OWNER_INDEX_BYTES, WALK_BYTES);
+        let Some(classes) = Classes::of(rules, paths, limits, &mut 0) else {
             panic!("the index passed its limit");
         };
-        assert!(Classes::of(rules, paths, (0, WALK_BYTES)).is_none());
-        assert!(Classes::of(rules, paths, (OWNER_INDEX_BYTES, 0)).is_none());
+        let groups = classes.groups(who);
+        let fresh = Rules::of(rules.text.clone(), rules.budget);
+        let mut unbounded = usize::MAX;
+        let Some(found) = fresh.reachable(paths, &mut unbounded) else {
+            panic!("no reachable rules without a room");
+        };
+        let view = View::of(&fresh, &found);
+        for reached in [
+            Classes::by(&fresh, &view, paths, limits),
+            Classes::direct(&fresh, &found, paths, OWNER_INDEX_BYTES),
+        ] {
+            assert_eq!(
+                reached.map(|reached| reached.groups(who)),
+                Some(groups.clone())
+            );
+        }
+        assert!(fresh.whole.get().is_none());
+        if !groups.is_empty() {
+            assert!(Classes::direct(&fresh, &found, paths, 0).is_none());
+        }
+        assert!(Classes::of(rules, paths, (0, WALK_BYTES), &mut 0).is_none());
+        assert!(Classes::of(rules, paths, (OWNER_INDEX_BYTES, 0), &mut 0).is_none());
         let paths = OwnerIndex::Paths(paths.iter().map(|path| path.as_str().into()).collect());
         let split = paths.groups(Some(rules), who, 0);
         let whole = paths.groups(Some(rules), who, WALK_BYTES);
@@ -3209,7 +3463,7 @@ mod tests {
             // When the index of the changed files is built in a room that holds the shared
             // rules a few times but not once for each file
             let rules = Rules::of(text.clone(), WALK_BYTES);
-            let Some(classes) = Classes::of(&rules, &paths, (one_copy, WALK_BYTES)) else {
+            let Some(classes) = Classes::of(&rules, &paths, (one_copy, WALK_BYTES), &mut 0) else {
                 panic!("the index passed its limit");
             };
 
@@ -3235,7 +3489,7 @@ mod tests {
         let paths: Vec<String> = (0..256).map(|m| format!("p{m}/own")).collect();
 
         // When the index of the files is built in the walk room of the server
-        let classes = Classes::of(&rules, &paths, (OWNER_INDEX_BYTES, WALK_BYTES));
+        let classes = Classes::of(&rules, &paths, (OWNER_INDEX_BYTES, WALK_BYTES), &mut 0);
 
         // Then it fits, and each file takes the owner of its own directory
         let Some(classes) = classes else {
@@ -3257,10 +3511,11 @@ mod tests {
         let shared = Rules::of(text.clone(), WALK_BYTES);
         let unshared = Rules::of(text.clone(), 0);
 
-        // When a walk whose room cannot index the 4096 rules reads the owners of a change
+        // When a walk of all rules, in a room that cannot index the 4096 rules, reads the
+        // owners of a change
         let room = 256 << 10;
-        let classes = Classes::of(&shared, &paths, (OWNER_INDEX_BYTES, room));
-        let without = Classes::of(&unshared, &paths, (OWNER_INDEX_BYTES, room));
+        let classes = Classes::of(&shared, &paths, (OWNER_INDEX_BYTES, room), &mut 0);
+        let without = Classes::of(&unshared, &paths, (OWNER_INDEX_BYTES, room), &mut 0);
 
         // Then only the rules with a shared index fit, and the change takes its rule's owner
         let Some(classes) = classes else {
@@ -3268,6 +3523,38 @@ mod tests {
         };
         assert!(without.is_none());
         let who = Writers(&["*"]);
+        assert_eq!(classes.groups(&who), last_valid_owners(&text, &paths, &who));
+    }
+
+    #[test]
+    fn a_change_beside_many_rules_of_other_directories_reads_only_the_rules_that_can_cover_it() {
+        // Given 4096 rules `/shared/areaN/`, the rules `/shared/changes/`, `changes` and
+        // `*.txt`, and rules that reach below the changed file, cut the name of its directory
+        // short or name that directory at the root, parsed without a budget for shared steps
+        let areas = (0..4096).fold(String::new(), |text, n| {
+            text + &format!("/shared/area{n}/ @w{n}\n")
+        });
+        let text = format!(
+            "{areas}/shared/changes/ @c\nchanges @n\n*.txt @t\n/shared/changes/1.txt/x @x\n\
+             /shared/change @y\n/changes/ @z\n"
+        );
+        let paths = vec!["shared/changes/1.txt".to_owned()];
+        let rules = Rules::of(text.clone(), 0);
+
+        // When a walk of the rules that the change can reach, in a room that cannot index the
+        // 4096 rules, reads the owners of the change
+        let mut room = 3;
+        let classes = Classes::of(&rules, &paths, (OWNER_INDEX_BYTES, 256 << 10), &mut room);
+
+        // Then it fits without the matcher of all rules, takes the room of the 3 rules that
+        // can cover the change, and the change takes the owner of its last covering rule
+        let Some(classes) = classes else {
+            panic!("the walk passed its limit");
+        };
+        assert!(rules.whole.get().is_none());
+        assert_eq!(room, 0);
+        let who = Writers(&["*"]);
+        assert_eq!(classes.groups(&who), [vec!["@t".to_owned()]]);
         assert_eq!(classes.groups(&who), last_valid_owners(&text, &paths, &who));
     }
 
@@ -3299,7 +3586,7 @@ mod tests {
         let paths: Vec<String> = names.iter().map(|name| format!("{name}/own")).collect();
 
         // When the index of the files is built in the walk room of the server
-        let classes = Classes::of(&rules, &paths, (OWNER_INDEX_BYTES, WALK_BYTES));
+        let classes = Classes::of(&rules, &paths, (OWNER_INDEX_BYTES, WALK_BYTES), &mut 0);
 
         // Then it fits, and each file takes the owner of its own directory
         let Some(classes) = classes else {
@@ -3333,7 +3620,7 @@ mod tests {
 
             // When the index of the files is built in a walk room of 4 MiB, which holds the
             // steps of every glob for some of the directories but not for each
-            let classes = Classes::of(&rules, &paths, (OWNER_INDEX_BYTES, 4 << 20));
+            let classes = Classes::of(&rules, &paths, (OWNER_INDEX_BYTES, 4 << 20), &mut 0);
 
             // Then it fits, and each file takes the owner of its own directory
             let Some(classes) = classes else {
@@ -3391,7 +3678,7 @@ mod tests {
         let tree = setup_bytes(&paths);
         for extra in [8 << 10, 16 << 10, 32 << 10, 64 << 10] {
             let room = tree + extra;
-            let walked = rules.matcher.walk(&rules.text, &paths, room);
+            let walked = rules.whole().matcher.walk(&rules.text, &paths, room);
 
             // Then it stops before it holds more than its room
             let Err(held) = walked else {
