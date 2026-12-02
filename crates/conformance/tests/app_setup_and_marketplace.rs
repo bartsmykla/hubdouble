@@ -106,8 +106,11 @@ async fn an_app_reads_and_changes_the_webhook_configuration_that_its_deliveries_
     );
     assert_eq!(delivery.json()["action"], "revoked");
 
-    // When the App moves its webhook to another URL and an event goes out
-    let moved = "http://127.0.0.1:9/elsewhere";
+    // When the App moves its webhook to a port that no one listens on and an event goes out
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let moved = format!("http://{}/elsewhere", closed.local_addr().unwrap());
+    drop(closed);
+    let moved = moved.as_str();
     let answer = app(&server)
         .call_json(Method::PATCH, "app/hook/config", &json!({"url": moved}))
         .await;
@@ -817,11 +820,12 @@ async fn a_change_at_once_without_a_plan_applies_the_pending_change() {
         .await;
     assert_eq!(pending.status, StatusCode::OK, "{:?}", pending.body);
 
-    // When the change takes effect, without naming the plan again
+    // When the change takes effect, without naming the plan again or a sender
     let applied = server.admin(Method::PATCH, &acme, Some(&json!({}))).await;
     assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.body);
 
-    // Then the org is on the free plan, nothing is pending, and the App got changed
+    // Then the org is on the free plan, nothing is pending, and the App got changed from the
+    // org's admin, as a sender is a user
     let read = ok(&app(&server)
         .get(&format!("marketplace_listing/accounts/{}", fixture::ORG_ID))
         .await);
@@ -833,6 +837,37 @@ async fn a_change_at_once_without_a_plan_applies_the_pending_change() {
         events.last().unwrap()["previous_marketplace_purchase"]["plan"]["id"],
         PRO_PLAN_ID
     );
+    assert_eq!(events.last().unwrap()["sender"]["login"], fixture::ALICE);
+}
+
+#[tokio::test]
+async fn a_new_marketplace_or_manifest_object_takes_only_a_free_id() {
+    // Given the listing, whose plans hold given IDs
+    let server = market().start().await;
+
+    for (kind, body) in [
+        (
+            "marketplace_plan",
+            json!({"id": fixture::APP_ID, "app": fixture::APP_SLUG, "name": "Taken",
+                   "price_model": "FREE"}),
+        ),
+        (
+            "installation_request",
+            json!({"id": PRO_PLAN_ID, "app": fixture::APP_SLUG, "account": fixture::BOB,
+                   "requester": fixture::BOB}),
+        ),
+        (
+            "marketplace_plan",
+            json!({"id": -1, "app": fixture::APP_SLUG, "name": "Negative",
+                   "price_model": "FREE"}),
+        ),
+    ] {
+        // When the admin API creates an object with a taken or non-positive ID
+        let answer = server.admin(Method::POST, kind, Some(&body)).await;
+
+        // Then it is refused, as every given ID must be above the ID sequence
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
 }
 
 fn rows(server: &TestServer) -> [usize; 5] {

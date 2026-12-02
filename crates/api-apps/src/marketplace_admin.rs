@@ -1,10 +1,10 @@
 use http::Method;
 use hubdouble_admin::{Admin, SeedCtx};
 use hubdouble_hooks::{HooksError, Injection};
-use hubdouble_model::{Account, AccountKind, ApiError, Timestamp};
+use hubdouble_model::{Account, AccountKind, ApiError, MembershipState, OrgRole, Timestamp};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::Params;
-use hubdouble_store::{Accounts, Tx, TxMut};
+use hubdouble_store::{Accounts, Memberships, Tx, TxMut};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -169,8 +169,17 @@ fn sender(tx: &Tx, login: Option<&str>, account_id: i64) -> Result<i64, ApiError
             .filter(|a| a.kind == AccountKind::User)
             .map(|a| a.id)
             .ok_or_else(|| ApiError::unprocessable("No such user")),
-        None => Ok(account_id),
+        None => Ok(billing_user(tx, account_id)),
     }
+}
+
+/// The user who acts for an account's purchase: the user, or an organization's first admin,
+/// since a webhook's `sender` is a user. An organization without an admin falls back to itself.
+fn billing_user(tx: &Tx, account_id: i64) -> i64 {
+    tx.table::<Memberships>()
+        .children(account_id)
+        .find(|m| m.role == OrgRole::Admin && m.state == MembershipState::Active)
+        .map_or(account_id, |m| m.user_id)
 }
 
 fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
@@ -272,6 +281,16 @@ fn change(
 ) -> Result<Value, ApiError> {
     let before = find(tx, params)?;
     let sender_id = sender(tx, input.sender.as_deref(), before.account_id)?;
+    let billing_cycle = cycle(input.billing_cycle)?;
+    let other = billing_cycle.is_some()
+        || input.on_free_trial.is_some()
+        || input.free_trial_ends_on.is_some()
+        || input.next_billing_date.is_some();
+    if input.pending && other {
+        return Err(ApiError::unprocessable(
+            "A pending change takes a plan and a unit count only",
+        ));
+    }
     let due = before.pending.as_ref().filter(|_| !input.pending);
     let plan_id = input
         .plan
@@ -314,7 +333,7 @@ fn change(
     let next = Purchase {
         plan_id,
         unit_count,
-        billing_cycle: cycle(input.billing_cycle)?.unwrap_or_else(|| before.billing_cycle.clone()),
+        billing_cycle: billing_cycle.unwrap_or_else(|| before.billing_cycle.clone()),
         on_free_trial: input.on_free_trial.unwrap_or(before.on_free_trial),
         free_trial_ends_on: input.free_trial_ends_on.or(before.free_trial_ends_on),
         next_billing_date: input.next_billing_date.or(before.next_billing_date),
@@ -343,7 +362,7 @@ fn cancel(tx: &mut TxMut<'_>, params: &Params, now: Timestamp) -> Result<(), Api
     send(
         tx,
         &purchase,
-        purchase.account_id,
+        billing_user(tx, purchase.account_id),
         "cancelled",
         now,
         current,
@@ -363,7 +382,7 @@ fn cancel_pending(tx: &mut TxMut<'_>, params: &Params, _now: Timestamp) -> Resul
     send(
         tx,
         &next,
-        next.account_id,
+        billing_user(tx, next.account_id),
         "pending_change_cancelled",
         change.effective_date,
         current,

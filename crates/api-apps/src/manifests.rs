@@ -36,6 +36,10 @@ pub struct Manifest {
     pub events: Vec<String>,
     pub permissions: BTreeMap<String, Access>,
     pub created_at: Timestamp,
+    /// The App's key, made from the code when the manifest is seeded, so a conversion does no
+    /// key generation while it holds the store.
+    pub private_key_pem: String,
+    pub public_key_pem: String,
 }
 
 impl Entity for Manifest {
@@ -150,7 +154,10 @@ fn convert(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .get(manifest.owner_id)
         .cloned()
         .ok_or_else(ApiError::not_found)?;
-    let keys = keys(&manifest.code)?;
+    let keys = Keys {
+        private_pem: manifest.private_key_pem.clone(),
+        public_pem: manifest.public_key_pem.clone(),
+    };
     let client_secret = hex(&derived(&manifest.code, "client_secret"), 40);
     let webhook_secret = hex(&derived(&manifest.code, "webhook_secret"), 40);
     let urls = ctx.urls().clone();
@@ -337,7 +344,10 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         .id;
     let id = s.id.unwrap_or_else(|| ctx.tx.next_id());
     let created_at = s.created_at.unwrap_or_else(|| ctx.clock.now());
+    let keys = keys(&s.code)?;
     ctx.tx.table_mut::<Manifests>().insert(Manifest {
+        private_key_pem: keys.private_pem,
+        public_key_pem: keys.public_pem,
         id,
         code: s.code,
         owner_id: owner,
