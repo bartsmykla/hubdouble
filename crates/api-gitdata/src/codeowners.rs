@@ -2,7 +2,10 @@ use std::fmt::Display;
 
 use hubdouble_auth::repo_role;
 use hubdouble_git::{Git, GitError, ObjectData, ObjectId};
-use hubdouble_model::{AccountKind, ApiError, Repo, RepoRole, Team, TeamPrivacy, codeowners_glob};
+use hubdouble_model::{
+    AccountKind, ApiError, Repo, RepoRole, Team, TeamPrivacy, codeowners_glob,
+    codeowners_glob_bytes,
+};
 use hubdouble_store::{Accounts, Teams, Tx};
 use serde::Serialize;
 
@@ -103,8 +106,28 @@ fn tokens(line: &str) -> impl Iterator<Item = (usize, &str)> {
 /// `docs/b/c.md`, and `docs/*/` owns `docs/b/c.md` but not `docs/a.md`).
 #[must_use]
 pub fn covers(pattern: &str, path: &str) -> bool {
+    covers_by(pattern, path, |glob, text| {
+        Some(codeowners_glob(glob, text))
+    }) == Some(true)
+}
+
+/// [`covers`], or `None` when one of its globs would hold more than `room` heap bytes, as
+/// [`codeowners_glob_bytes`] counts them.
+#[must_use]
+pub fn covers_within(pattern: &str, path: &str, room: usize) -> Option<bool> {
+    covers_by(pattern, path, |glob, text| {
+        room.checked_sub(codeowners_glob_bytes(glob, text))?;
+        Some(codeowners_glob(glob, text))
+    })
+}
+
+fn covers_by(
+    pattern: &str,
+    path: &str,
+    mut glob: impl FnMut(&str, &str) -> Option<bool>,
+) -> Option<bool> {
     let Some(shape) = Shape::of(pattern) else {
-        return false;
+        return Some(false);
     };
     let mut start = 0;
     for segment in path.split('/') {
@@ -114,16 +137,16 @@ pub fn covers(pattern: &str, path: &str) -> bool {
         if !shape.takes(is_file) {
             continue;
         }
-        let hit = if shape.anchored {
-            codeowners_glob(shape.core, &path[..end])
+        let text = if shape.anchored {
+            &path[..end]
         } else {
-            codeowners_glob(shape.core, segment)
+            segment
         };
-        if hit {
-            return true;
+        if glob(shape.core, text)? {
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 /// How [`covers`] reads a pattern. [`covers`] is true when `core` matches, with
@@ -426,6 +449,22 @@ mod tests {
         ] {
             assert_eq!(covers(pattern, path), want, "{pattern} against {path}");
         }
+    }
+
+    #[test]
+    fn a_cover_check_within_a_room_stops_only_at_a_glob_that_needs_more() {
+        // Given a file with a long name that is not ASCII
+        let path = format!("docs/{}", "é".repeat(100_000));
+        // When rules check it within a room of 1 KiB, and one without a bound
+        let answers = [
+            covers_within("docs/*é*", &path, 1024),
+            covers_within("src/*é*", &path, 1024),
+            covers_within("docs/", &path, 1024),
+            covers_within("docs/*é*", &path, usize::MAX),
+        ];
+        // Then only the glob that matches the whole long name stops, and the others answer as
+        // `covers` does
+        assert_eq!(answers, [None, Some(false), Some(true), Some(true)]);
     }
 
     #[test]

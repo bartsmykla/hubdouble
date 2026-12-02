@@ -452,9 +452,7 @@ impl Classes {
             let path = path.as_ref();
             covering.clear();
             for &i in found.iter().rev() {
-                let pattern = rules.pattern(i);
-                limit.checked_sub(bytes + codeowners_glob_bytes(pattern, path))?;
-                if codeowners::covers(pattern, path) {
+                if codeowners::covers_within(rules.pattern(i), path, limit.checked_sub(bytes)?)? {
                     covering.push(i as usize);
                 }
             }

@@ -17,18 +17,37 @@ pub fn codeowners_glob(pattern: &str, text: &str) -> bool {
     matches::<false>(pattern, text)
 }
 
-/// The most heap bytes that [`codeowners_glob`] holds at once for `pattern` and `text`: a
-/// copy of both as `char`s when either is not ASCII, 4 bytes for each pattern token, and two
-/// rows of one byte for each text character, each list up to twice its length.
+/// The most heap bytes that [`codeowners_glob`] holds at once for `pattern` and `text`. It is
+/// 0 when the literal head of the pattern decides the match, or its rest is `*`, `**` or
+/// `**/*`. Otherwise it is a copy of both rests as `char`s when either is not ASCII, 4 bytes
+/// for each pattern token, and two rows of one byte for each text character, each list up to
+/// twice its length. It reads no more of the two than [`codeowners_glob`] reads.
 #[must_use]
 pub fn codeowners_glob_bytes(pattern: &str, text: &str) -> usize {
-    let (p, t) = (pattern.len(), text.len());
-    let chars = if pattern.is_ascii() && text.is_ascii() {
+    let (head, tail) = split::<false>(pattern.as_bytes());
+    let Some(path) = text.as_bytes().strip_prefix(head) else {
+        return 0;
+    };
+    if matches!(tail, b"" | b"*" | b"**" | b"**/*") {
+        return 0;
+    }
+    let (p, t) = (tail.len(), path.len());
+    let chars = if tail.is_ascii() && path.is_ascii() {
         0
     } else {
         2 * size_of::<char>() * (p + t)
     };
     chars + 2 * size_of::<u32>() * p.max(4) + 2 * (t + 1)
+}
+
+fn split<const SETS: bool>(pattern: &[u8]) -> (&[u8], &[u8]) {
+    let literal = if SETS {
+        memchr::memchr3(b'*', b'?', b'[', pattern)
+    } else {
+        memchr::memchr2(b'*', b'?', pattern)
+    }
+    .unwrap_or(pattern.len());
+    pattern.split_at(literal)
 }
 
 const MAX_DEPTH: usize = 64;
@@ -44,14 +63,8 @@ fn is<U: Unit>(unit: U, byte: u8) -> bool {
 }
 
 fn matches<const SETS: bool>(pattern: &str, text: &str) -> bool {
-    let bytes = pattern.as_bytes();
-    let literal = if SETS {
-        memchr::memchr3(b'*', b'?', b'[', bytes)
-    } else {
-        memchr::memchr2(b'*', b'?', bytes)
-    }
-    .unwrap_or(bytes.len());
-    let (head, tail) = bytes.split_at(literal);
+    let (head, tail) = split::<SETS>(pattern.as_bytes());
+    let literal = head.len();
     let Some(path) = text.as_bytes().strip_prefix(head) else {
         return false;
     };
@@ -465,5 +478,22 @@ mod tests {
             .unwrap();
         // Then they answer without overflowing it
         assert_eq!(answers, (false, true, true));
+    }
+
+    #[test]
+    fn a_glob_that_its_literal_head_or_a_plain_star_decides_holds_no_heap() {
+        // Given a long text that is not ASCII
+        let text = format!("b{}", "é".repeat(100_000));
+        // When globs that their literal head or a plain star rest decide are counted, and one
+        // that needs the full match
+        let counted = [
+            codeowners_glob_bytes("a*é*", &text),
+            codeowners_glob_bytes("b*", &text),
+            codeowners_glob_bytes("b**/*", &text),
+            codeowners_glob_bytes("b*é*", &text),
+        ];
+        // Then only the full match holds memory, at least a `char` for each character
+        assert_eq!(counted[..3], [0, 0, 0]);
+        assert!(counted[3] >= size_of::<char>() * 100_000, "{counted:?}");
     }
 }
