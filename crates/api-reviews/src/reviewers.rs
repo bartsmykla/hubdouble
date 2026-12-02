@@ -11,6 +11,7 @@ use crate::{READ, WRITE, invalid, view};
 pub fn register(registry: &mut Registry) {
     registry.handle("pulls/list-requested-reviewers", READ, list);
     registry.handle("pulls/request-reviewers", WRITE, add);
+    registry.handle("pulls/rerequest-reviewers", WRITE, add);
     registry.handle("pulls/remove-requested-reviewers", WRITE, remove);
 }
 

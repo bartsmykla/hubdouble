@@ -842,7 +842,6 @@ missing:
     pulls/get-merge-async-result
     pulls/merge-async
     pulls/request-copilot-code-review
-    pulls/rerequest-reviewers
     pulls/update-branch
   reactions:
     reactions/create-for-commit-comment

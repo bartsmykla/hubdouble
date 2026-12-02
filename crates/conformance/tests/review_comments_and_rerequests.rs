@@ -5,7 +5,7 @@ mod support;
 use http::{Method, StatusCode};
 use hubdouble_testkit::{GoGithub, fixture};
 use serde_json::{Value, json};
-use support::{PULL, TOKEN, api_call, check, field_id, fixture_server, head_sha};
+use support::{PULL, TOKEN, api_call, check, drain, field_id, fixture_server, head_sha, webhook};
 
 const LINE_FIELDS: [&str; 7] = [
     "line",
@@ -156,6 +156,109 @@ async fn a_review_with_no_comments_lists_an_empty_array() {
 }
 
 #[tokio::test]
+async fn a_rerequest_asks_a_reviewer_again_and_sends_review_requested() {
+    // Given alice reviewed the pull request, which took her off its requested reviewers
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let requested = format!("{PULL}/requested_reviewers");
+    api_call(
+        &bob,
+        Method::POST,
+        &requested,
+        Some(&json!({"reviewers": [fixture::ALICE]})),
+        ("pulls/request-reviewers", 201),
+    )
+    .await;
+    api_call(
+        &alice,
+        Method::POST,
+        &format!("{PULL}/reviews"),
+        Some(&json!({"event": "APPROVE"})),
+        ("pulls/create-review", 200),
+    )
+    .await;
+    drain(&server).await;
+
+    // When bob rerequests her review and the review team's
+    let body = json!({"reviewers": [fixture::ALICE], "team_reviewers": ["review-team"]});
+    let pull = api_call(
+        &bob,
+        Method::POST,
+        &format!("{requested}/rerequest"),
+        Some(&body),
+        ("pulls/rerequest-reviewers", 201),
+    )
+    .await;
+
+    // Then both are requested again, and each request sends pull_request review_requested
+    assert_eq!(pull["requested_reviewers"][0]["login"], fixture::ALICE);
+    assert_eq!(pull["requested_teams"][0]["slug"], "review-team");
+    let listed = api_call(
+        &bob,
+        Method::GET,
+        &requested,
+        None,
+        ("pulls/list-requested-reviewers", 200),
+    )
+    .await;
+    assert_eq!(listed["users"][0]["login"], fixture::ALICE);
+    let deliveries = drain(&server).await;
+    let payload = webhook(&deliveries, "pull_request", "review_requested");
+    assert_eq!(payload["sender"]["login"], fixture::BOB);
+    let reviewers: Vec<Value> = deliveries
+        .iter()
+        .map(hubdouble_testkit::Delivery::json)
+        .filter(|p| p["action"] == "review_requested")
+        .map(|p| {
+            p.get("requested_reviewer").map_or_else(
+                || p["requested_team"]["slug"].clone(),
+                |u| u["login"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(reviewers, [json!(fixture::ALICE), json!("review-team")]);
+}
+
+#[tokio::test]
+async fn a_rerequest_refuses_a_reviewer_without_write_access_and_changes_nothing() {
+    // Given carol, who can only read the repository
+    let server = fixture_server().await;
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let path = format!("{PULL}/requested_reviewers/rerequest");
+
+    // When bob rerequests carol beside alice, and an unknown team
+    let carol = bob
+        .call_json(
+            Method::POST,
+            &path,
+            &json!({"reviewers": [fixture::ALICE, fixture::CAROL]}),
+        )
+        .await;
+    let team = bob
+        .call_json(Method::POST, &path, &json!({"team_reviewers": ["absent"]}))
+        .await;
+
+    // Then both answer 422 and nobody is requested
+    for (answer, field) in [(&carol, "reviewers"), (&team, "team_reviewers")] {
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+        let body = answer.json();
+        assert_eq!(body["errors"][0]["resource"], "PullRequest");
+        assert_eq!(body["errors"][0]["field"], field);
+    }
+    let listed = api_call(
+        &bob,
+        Method::GET,
+        &format!("{PULL}/requested_reviewers"),
+        None,
+        ("pulls/list-requested-reviewers", 200),
+    )
+    .await;
+    assert_eq!(listed, json!({"users": [], "teams": []}));
+    assert!(drain(&server).await.is_empty());
+}
+
+#[tokio::test]
 async fn the_operations_hide_an_unseen_repository_and_ask_for_pull_requests_permission() {
     // Given an installation token with metadata read only
     let server = fixture_server().await;
@@ -163,6 +266,7 @@ async fn the_operations_hide_an_unseen_repository_and_ask_for_pull_requests_perm
 
     for (method, route) in [
         (Method::GET, "1/reviews/8/comments"),
+        (Method::POST, "1/requested_reviewers/rerequest"),
     ] {
         // When it calls each operation on the public and on the private repository
         let denied = client
