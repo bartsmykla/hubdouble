@@ -1635,6 +1635,30 @@ impl Matcher {
         (wide, fans)
     }
 
+    fn key_count(&self, len: usize) -> usize {
+        let ends = self.ends.iter().take_while(|&&end| end <= len).count();
+        let holds: usize = self
+            .holds
+            .iter()
+            .take_while(|&&hold| hold <= len)
+            .map(|&hold| len - hold + 1)
+            .sum();
+        (2 * (1 + ends + holds)).min(2 * self.known.len() + 4)
+    }
+
+    fn segment<'p, 'k>(
+        &self,
+        at: &Stepper,
+        text: &'p str,
+        keys: &'k mut Vec<u64>,
+    ) -> Option<Segment<'p, 'k>> {
+        let chars = narrow(text.chars().count());
+        keys.clear();
+        at.room_after(list_growth(keys, self.key_count(text.len())))?;
+        self.keys(text, chars, keys);
+        Some(Segment { text, chars, keys })
+    }
+
     fn keys(&self, segment: &str, chars: u32, out: &mut Vec<u64>) {
         out.clear();
         let bytes = segment.as_bytes();
@@ -1932,13 +1956,8 @@ impl Matcher {
                 let Some(node) = nodes.get(c as usize) else {
                     continue;
                 };
-                let name = name_of(paths, node);
-                let chars = narrow(name.chars().count());
-                self.keys(name, chars, &mut keys);
-                let segment = Segment {
-                    text: name,
-                    chars,
-                    keys: &keys,
+                let Some(segment) = self.segment(&at, name_of(paths, node), &mut keys) else {
+                    return Err(at.held());
                 };
                 let (mut frame, mut inner) = (Vec::new(), outer);
                 scopes.clear();
@@ -1985,8 +2004,10 @@ impl Matcher {
                 if let Some(at) = link.get_mut(c as usize) {
                     *at = inner;
                 }
-                at.outside =
-                    setup + spent + (hits.capacity() + chains.capacity()) * size_of::<(u32, u32)>();
+                at.outside = setup
+                    + spent
+                    + (hits.capacity() + chains.capacity()) * size_of::<(u32, u32)>()
+                    + list_bytes(&keys);
                 if at.room().is_none() {
                     return Err(at.held());
                 }
@@ -4073,5 +4094,31 @@ mod tests {
 
         // And each rule covers the file
         assert_covering(&patterns, &[&name]);
+    }
+
+    #[test]
+    fn a_walk_over_a_long_name_holds_the_keys_of_the_name_within_its_room() {
+        // Given 4096 rules that each take a word of 8 digits inside a name, and a file whose
+        // name holds every word
+        let words: Vec<String> = (0..4096_u32).map(|n| format!("{:08}", n * 7919)).collect();
+        let text = words
+            .iter()
+            .fold(String::new(), |text, word| text + &format!("*{word}* @o\n"));
+        let rules = Rules::of(text, LIMITS);
+        let paths = [words.concat()];
+        let matcher = &whole(&rules).matcher;
+
+        // When the walk runs in 16 KiB past its tree of paths, less than the keys of the name
+        // may take, and in 2 MiB past it
+        let tree = setup_bytes(&paths);
+        let small = matcher.walk(&rules.text, &paths, tree + (16 << 10));
+        let large = matcher.walk(&rules.text, &paths, tree + (2 << 20));
+
+        // Then the first stops before it holds more than its room, and the second ends
+        let Err(held) = small else {
+            panic!("the walk fitted in 16 KiB past its tree");
+        };
+        assert!(held <= tree + (16 << 10), "held {held} bytes");
+        assert!(large.is_ok());
     }
 }
