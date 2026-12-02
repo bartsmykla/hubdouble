@@ -8,8 +8,10 @@ use crate::error::AuthError;
 /// GitHub's REST reference gives the schema's `email_addresses`, `watching`, which the REST
 /// access data of `spec/github-apps/access.json` asks of a user token for the watched
 /// repositories, `repository_creation`, which the access data of the docs names for the two
-/// repository create operations, and the names of GitHub's REST reference that the schema lacks:
-/// `keys` for its `git_ssh_keys`, `git_signing_ssh_public_keys`, `blocking`, and
+/// repository create operations, `private_repository_invitations`, which GitHub's access data
+/// accepts for every token family on `repos/list-invitations` beside `administration` but leaves
+/// out of that schema, and the names of GitHub's REST reference that the schema lacks: `keys`
+/// for its `git_ssh_keys`, `git_signing_ssh_public_keys`, `blocking`, and
 /// `installation_repositories` for a change of an installation's repositories.
 pub const APP_PERMISSIONS: &[&str] = &[
     "actions",
@@ -62,6 +64,7 @@ pub const APP_PERMISSIONS: &[&str] = &[
     "organization_user_blocking",
     "packages",
     "pages",
+    "private_repository_invitations",
     "profile",
     "pull_requests",
     "repository_creation",
