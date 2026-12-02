@@ -2142,8 +2142,14 @@ impl Matcher {
             mut states,
             tokens,
             exits,
+            texts,
+            globs,
+            regions,
+            scopes,
+            done,
             ..
         } = build;
+        drop((texts, globs, regions, scopes, done));
         let mut held = states.capacity() * size_of::<State>()
             + tokens.capacity() * size_of::<u32>()
             + exits.capacity() * size_of::<(u32, u32)>()
@@ -2254,16 +2260,27 @@ impl Matcher {
     fn keys(&self, segment: &str, chars: u32, out: &mut Vec<u64>, room: &mut usize) -> Option<()> {
         out.clear();
         let bytes = segment.as_bytes();
-        let mut sorted = 0;
+        let (mut sorted, mut cramped) = (0, false);
         let mut add = |kind: u8, part: &[u8]| {
             for key in [key_of(kind, part, 0), key_of(kind, part, chars)] {
                 let seen = |keys: &[u64]| keys.binary_search(&key).is_ok();
                 if !self.known.contains(&key) || seen(out.get(..sorted).unwrap_or_default()) {
                     continue;
                 }
+                if cramped {
+                    let tail = out.get(sorted..).unwrap_or_default();
+                    if let Err(at) = tail.binary_search(&key) {
+                        if out.len() == out.capacity() {
+                            return None;
+                        }
+                        out.insert(sorted + at, key);
+                    }
+                    continue;
+                }
                 if out.len() == out.capacity() {
                     let recent = 4 * (out.len() - sorted) < out.capacity();
                     if !recent || reserve_within(out, out.capacity(), room).is_none() {
+                        cramped = recent;
                         out.sort_unstable();
                         out.dedup();
                         sorted = out.len();
@@ -2374,13 +2391,10 @@ impl Matcher {
             out.extend_from_slice(at.parts.get(from as usize..to as usize)?);
             return Some(());
         }
-        let more = at.sig.len();
-        at.room_after(table_growth(&at.fans, more))?;
-        at.fans.reserve(more);
         let mut joining = std::mem::take(&mut at.joining);
         joining.clear();
         at.lend(&joining);
-        at.hold(&mut joining, more)?;
+        at.hold(&mut joining, at.sig.len())?;
         for i in 0..at.sig.len() {
             let fan = *at.sig.get(i)?;
             joining.push(self.fan_step(at, source, fan)?);
@@ -5239,6 +5253,62 @@ mod tests {
             );
         }
         assert!(rooms.last().is_some_and(|&(.., fans)| fans > 0));
+    }
+
+    #[test]
+    fn a_signature_whose_fans_are_all_cached_takes_no_room_for_the_fan_cache_of_the_walk() {
+        // Given a matcher that cached the step of its wide fan `p*`, and a walk whose signature
+        // holds only that fan
+        let text = (0..16).fold(String::new(), |text, n| {
+            text + &format!("/p*/q{n} @w{n}\n/p*/**/z{n} @v{n}\n")
+        });
+        let rules = Rules::of(text, LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let (&(source, fan), _) = matcher.wide_fans.iter().next().expect("a cached fan");
+        let fixed = (
+            Groups::new(&matcher.groups),
+            Built::after(matcher.wide.next()),
+        );
+        let mut at = Stepper::new(fixed, 1 << 20);
+        at.sig.push(fan);
+
+        // When the walk makes the steps of the signature
+        let mut out = Vec::new();
+        let made = matcher.sig_steps(&mut at, source, &mut out);
+
+        // Then it gives the cached step and holds no fan cache of its own
+        assert!(made.is_some());
+        assert_eq!(out.len(), 1);
+        assert_eq!(at.fans.capacity(), 0);
+    }
+
+    #[test]
+    fn a_key_list_that_cannot_grow_keeps_repeated_keys_out_and_takes_new_ones_while_it_has_slots() {
+        // Given 16 rules of a word each, and a name whose words come once, then the 13th four
+        // times, the 14th three times, the 15th twice and the 16th twice
+        let words: Vec<String> = (0..16).map(|n| format!("k{n:02}qz")).collect();
+        let text = words
+            .iter()
+            .fold(String::new(), |text, word| text + &format!("*{word}* @o\n"));
+        let rules = Rules::of(text, LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let repeats = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 3, 2, 2];
+        let name = words
+            .iter()
+            .zip(repeats)
+            .flat_map(|(word, times)| std::iter::repeat_n(word.as_str(), times))
+            .collect::<Vec<_>>()
+            .join("-");
+
+        // When the matcher makes the keys of the name in 192 bytes, room for a list of 16 keys
+        // and its growth from 8, but not for a growth to 32
+        let mut keys = Vec::new();
+        let made = matcher.keys(&name, narrow(name.len()), &mut keys, &mut 192);
+
+        // Then the 16 keys of the 16 words fit, each once and in order, in the list of 16
+        assert!(made.is_some());
+        assert_eq!((keys.len(), keys.capacity()), (16, 16));
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
