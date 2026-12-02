@@ -902,6 +902,26 @@ async fn the_teams_of_the_authenticated_user_include_parent_teams_and_skip_orgs_
 }
 
 #[tokio::test]
+async fn a_team_of_an_organization_without_a_name_leaves_the_name_out() {
+    // Given beta, an organization without a display name, where alice is an owner
+    let server = setup()
+        .entry(json!({"kind": "org", "login": "beta", "members": [{"login": "alice", "role": "admin"}]}))
+        .start()
+        .await;
+
+    // When alice creates a team in beta
+    let created = client(&server, OWNER)
+        .post("orgs/beta/teams", &json!({"name": "Ops"}))
+        .await;
+
+    // Then the team's organization has no name, which GitHub's team-organization schema
+    // leaves out rather than null
+    let created = expect(created, 201).json();
+    assert_eq!(created["organization"]["login"], "beta");
+    assert!(created["organization"].get("name").is_none());
+}
+
+#[tokio::test]
 async fn team_removals_keep_the_forks_of_members_who_had_no_access_to_lose() {
     for path in [
         "orgs/acme/teams/far/repos/acme/private",

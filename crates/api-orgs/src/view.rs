@@ -44,6 +44,7 @@ pub struct FullTeam<'a> {
 struct TeamOrganization<'a> {
     #[serde(flatten)]
     org: OrganizationSimple,
+    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<&'a str>,
     company: Option<&'a str>,
     blog: Option<&'a str>,
