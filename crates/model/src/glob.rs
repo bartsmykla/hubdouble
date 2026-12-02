@@ -8,46 +8,23 @@
 /// stack depth is bounded whatever the pattern.
 #[must_use]
 pub fn glob(pattern: &str, text: &str) -> bool {
-    matches::<true>(pattern, text)
+    matches::<true>(pattern, text, usize::MAX) == Some(true)
 }
 
 /// The CODEOWNERS form of [`glob`], whose docs do not support `[ ]` ranges: a `[` is itself.
 #[must_use]
 pub fn codeowners_glob(pattern: &str, text: &str) -> bool {
-    matches::<false>(pattern, text)
+    codeowners_glob_within(pattern, text, usize::MAX) == Some(true)
 }
 
-/// The most heap bytes that [`codeowners_glob`] holds at once for `pattern` and `text`. It is
-/// 0 when the literal head of the pattern decides the match, or its rest is `*`, `**` or
-/// `**/*`. Otherwise it is a copy of both rests as `char`s when either is not ASCII, 4 bytes
-/// for each pattern token, and two rows of one byte for each text character, each list up to
-/// twice its length. It reads no more of the two than [`codeowners_glob`] reads.
+/// [`codeowners_glob`], or `None` when the match would hold more than `room` heap bytes at
+/// once. A match that the literal head of the pattern decides, or whose rest is `*`, `**` or
+/// `**/*`, holds none. Any other holds 4 bytes for each pattern token, two rows of one byte for
+/// each text character, and a copy of both rests as `char`s when either is not ASCII, each
+/// list up to twice its length.
 #[must_use]
-pub fn codeowners_glob_bytes(pattern: &str, text: &str) -> usize {
-    let (head, tail) = split::<false>(pattern.as_bytes());
-    let Some(path) = text.as_bytes().strip_prefix(head) else {
-        return 0;
-    };
-    if matches!(tail, b"" | b"*" | b"**" | b"**/*") {
-        return 0;
-    }
-    let (p, t) = (tail.len(), path.len());
-    let chars = if tail.is_ascii() && path.is_ascii() {
-        0
-    } else {
-        2 * size_of::<char>() * (p + t)
-    };
-    chars + 2 * size_of::<u32>() * p.max(4) + 2 * (t + 1)
-}
-
-fn split<const SETS: bool>(pattern: &[u8]) -> (&[u8], &[u8]) {
-    let literal = if SETS {
-        memchr::memchr3(b'*', b'?', b'[', pattern)
-    } else {
-        memchr::memchr2(b'*', b'?', pattern)
-    }
-    .unwrap_or(pattern.len());
-    pattern.split_at(literal)
+pub fn codeowners_glob_within(pattern: &str, text: &str, room: usize) -> Option<bool> {
+    matches::<false>(pattern, text, room)
 }
 
 const MAX_DEPTH: usize = 64;
@@ -62,30 +39,44 @@ fn is<U: Unit>(unit: U, byte: u8) -> bool {
     unit == U::from(byte)
 }
 
-fn matches<const SETS: bool>(pattern: &str, text: &str) -> bool {
-    let (head, tail) = split::<SETS>(pattern.as_bytes());
-    let literal = head.len();
+fn matches<const SETS: bool>(pattern: &str, text: &str, room: usize) -> Option<bool> {
+    let bytes = pattern.as_bytes();
+    let literal = if SETS {
+        memchr::memchr3(b'*', b'?', b'[', bytes)
+    } else {
+        memchr::memchr2(b'*', b'?', bytes)
+    }
+    .unwrap_or(bytes.len());
+    let (head, tail) = bytes.split_at(literal);
     let Some(path) = text.as_bytes().strip_prefix(head) else {
-        return false;
+        return Some(false);
     };
     let segment_start = head.is_empty() || head.ends_with(b"/");
     let leading_dot = SETS && segment_start && path.starts_with(b".");
     match tail {
-        b"" => return path.is_empty(),
-        b"*" => return !leading_dot && !path.contains(&b'/'),
-        b"**" => return !SETS || (!leading_dot && !path.contains(&b'/')),
-        b"**/*" if !SETS => return true,
-        b"**/*" if segment_start => return !leading_dot && !has_hidden_child(path),
+        b"" => return Some(path.is_empty()),
+        b"*" => return Some(!leading_dot && !path.contains(&b'/')),
+        b"**" => return Some(!SETS || (!leading_dot && !path.contains(&b'/'))),
+        b"**/*" if !SETS => return Some(true),
+        b"**/*" if segment_start => return Some(!leading_dot && !has_hidden_child(path)),
         _ => {}
     }
     let hidden = leading_dot || (SETS && has_hidden_child(path));
-    if tail.is_ascii() && path.is_ascii() {
+    let ascii = tail.is_ascii() && path.is_ascii();
+    let (p, t) = (tail.len(), path.len());
+    let chars = if ascii {
+        0
+    } else {
+        2 * size_of::<char>() * (p + t)
+    };
+    room.checked_sub(chars + 2 * size_of::<u32>() * p.max(4) + 2 * (t + 1))?;
+    Some(if ascii {
         run(tail, path, SETS, segment_start, hidden)
     } else {
         let pattern: Vec<char> = pattern[literal..].chars().collect();
         let text: Vec<char> = text[literal..].chars().collect();
         run(&pattern, &text, SETS, segment_start, hidden)
-    }
+    })
 }
 
 fn has_hidden_child(path: &[u8]) -> bool {
@@ -481,19 +472,22 @@ mod tests {
     }
 
     #[test]
-    fn a_glob_that_its_literal_head_or_a_plain_star_decides_holds_no_heap() {
-        // Given a long text that is not ASCII
+    fn a_glob_answers_within_no_room_unless_it_needs_the_full_match() {
+        // Given a long text that is not ASCII, whose 100000 characters take 400 KB as `char`s
         let text = format!("b{}", "é".repeat(100_000));
-        // When globs that their literal head or a plain star rest decide are counted, and one
-        // that needs the full match
-        let counted = [
-            codeowners_glob_bytes("a*é*", &text),
-            codeowners_glob_bytes("b*", &text),
-            codeowners_glob_bytes("b**/*", &text),
-            codeowners_glob_bytes("b*é*", &text),
+        // When globs that their literal head or a plain star rest decide run without room, and
+        // one that needs the full match runs within 400 KB and without a bound
+        let answers = [
+            codeowners_glob_within("a*é*", &text, 0),
+            codeowners_glob_within("b*", &text, 0),
+            codeowners_glob_within("b**/*", &text, 0),
+            codeowners_glob_within("b*é*", &text, size_of::<char>() * 100_000),
+            codeowners_glob_within("b*é*", &text, usize::MAX),
         ];
-        // Then only the full match holds memory, at least a `char` for each character
-        assert_eq!(counted[..3], [0, 0, 0]);
-        assert!(counted[3] >= size_of::<char>() * 100_000, "{counted:?}");
+        // Then only the full match needs more room than that
+        assert_eq!(
+            answers,
+            [Some(false), Some(true), Some(true), None, Some(true)]
+        );
     }
 }

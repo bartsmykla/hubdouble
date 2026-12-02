@@ -18,7 +18,7 @@ pub use config::Config;
 pub use entity::*;
 pub use error::{ApiError, DOCS, FieldError, MAX_BODY_CHARS, body_too_long, body_too_long_message};
 pub use event::Event;
-pub use glob::{codeowners_glob, codeowners_glob_bytes, glob};
+pub use glob::{codeowners_glob, codeowners_glob_within, glob};
 pub use repo_access::RepoAccess;
 pub use ruleset::{RepositoryPropertyValues, RulesetRepository, ref_matches};
 pub use secret::{SEAL_SEED, SealKey, SecretFamily, SecretOwner};

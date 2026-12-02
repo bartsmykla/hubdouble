@@ -3,8 +3,7 @@ use std::fmt::Display;
 use hubdouble_auth::repo_role;
 use hubdouble_git::{Git, GitError, ObjectData, ObjectId};
 use hubdouble_model::{
-    AccountKind, ApiError, Repo, RepoRole, Team, TeamPrivacy, codeowners_glob,
-    codeowners_glob_bytes,
+    AccountKind, ApiError, Repo, RepoRole, Team, TeamPrivacy, codeowners_glob_within,
 };
 use hubdouble_store::{Accounts, Teams, Tx};
 use serde::Serialize;
@@ -115,26 +114,13 @@ fn tokens(line: &str) -> impl Iterator<Item = (usize, &str)> + Clone {
 /// `docs/b/c.md`, and `docs/*/` owns `docs/b/c.md` but not `docs/a.md`).
 #[must_use]
 pub fn covers(pattern: &str, path: &str) -> bool {
-    covers_by(pattern, path, |glob, text| {
-        Some(codeowners_glob(glob, text))
-    }) == Some(true)
+    covers_within(pattern, path, usize::MAX) == Some(true)
 }
 
 /// [`covers`], or `None` when one of its globs would hold more than `room` heap bytes, as
-/// [`codeowners_glob_bytes`] counts them.
+/// [`codeowners_glob_within`] counts them.
 #[must_use]
 pub fn covers_within(pattern: &str, path: &str, room: usize) -> Option<bool> {
-    covers_by(pattern, path, |glob, text| {
-        room.checked_sub(codeowners_glob_bytes(glob, text))?;
-        Some(codeowners_glob(glob, text))
-    })
-}
-
-fn covers_by(
-    pattern: &str,
-    path: &str,
-    mut glob: impl FnMut(&str, &str) -> Option<bool>,
-) -> Option<bool> {
     let Some(shape) = Shape::of(pattern) else {
         return Some(false);
     };
@@ -151,7 +137,7 @@ fn covers_by(
         } else {
             segment
         };
-        if glob(shape.core, text)? {
+        if codeowners_glob_within(shape.core, text, room)? {
             return Some(true);
         }
     }

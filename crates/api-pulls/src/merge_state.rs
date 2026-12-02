@@ -8,7 +8,7 @@ use foldhash::fast::FixedState;
 use hubdouble_api_gitdata::branch_rules::{self, CheckResults, MergeMethod, RequiredChecks, Via};
 use hubdouble_api_gitdata::codeowners::{self, Shape};
 use hubdouble_git::{Ancestry, Git, GitError, ObjectId, RefChange};
-use hubdouble_model::{ApiError, Issue, IssueState, Pull, codeowners_glob, codeowners_glob_bytes};
+use hubdouble_model::{ApiError, Issue, IssueState, Pull, codeowners_glob_within};
 use hubdouble_store::{Entity, Repos, Rows, Tx, TxMut};
 use sha2::{Digest as _, Sha256};
 
@@ -1733,8 +1733,7 @@ impl Index {
                     };
                     work += 1;
                     let glob = text.get(wide(&fan.glob)).unwrap_or_default();
-                    room.checked_sub(codeowners_glob_bytes(glob, segment.text))?;
-                    if codeowners_glob(glob, segment.text) {
+                    if codeowners_glob_within(glob, segment.text, *room)? {
                         push_within(sig, i, room)?;
                     }
                 }
@@ -2558,8 +2557,7 @@ impl Matcher {
         };
         if at.tokens.is_empty() {
             let glob = text.get(wide(&at.glob)).unwrap_or_default();
-            room.checked_sub(codeowners_glob_bytes(glob, name))?;
-            if codeowners_glob(glob, name) {
+            if codeowners_glob_within(glob, name, *room)? {
                 push_within(out, (at.next, group), room)?;
             }
             return Some(());
