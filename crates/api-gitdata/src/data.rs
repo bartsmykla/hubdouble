@@ -350,7 +350,7 @@ impl NewPerson {
         let (time, offset_minutes) = match &self.date {
             Some(d) => Timestamp::parse(d)
                 .ok()
-                .filter(|_| real_day(d))
+                .filter(|t| real_day(d) && d.get(17..19) != Some("60") && t.unix() <= LAST_SECOND)
                 .zip(zone_minutes(d))
                 .ok_or_else(|| {
                     unprocessable(
@@ -393,6 +393,27 @@ impl NewPerson {
 
 fn crud(c: char) -> bool {
     c <= ' ' || matches!(c, ',' | ':' | ';' | '<' | '>' | '"' | '\\' | '\'')
+}
+
+const LAST_SECOND: i64 = 253_402_300_799;
+
+fn caller(account: &hubdouble_model::Account, now: Timestamp) -> hubdouble_git::Signature {
+    let clean = |text: &str| -> String {
+        text.trim_matches(crud)
+            .chars()
+            .filter(|c| !matches!(c, '\n' | '<' | '>' | '\0'))
+            .collect()
+    };
+    let mut signature = signature_of(account, now);
+    signature.name = clean(&signature.name);
+    if signature.name.is_empty() {
+        signature.name.clone_from(&account.login);
+    }
+    signature.email = clean(&signature.email);
+    if signature.email.is_empty() {
+        signature.email = format!("{}+{}@users.noreply.github.com", account.id, account.login);
+    }
+    signature
 }
 
 fn real_day(date: &str) -> bool {
@@ -478,7 +499,7 @@ pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         && signature.is_none();
     let author = match given_author {
         Some(a) => a,
-        None => signature_of(sender(ctx.actor())?, now),
+        None => caller(sender(ctx.actor())?, now),
     };
     let committer = given_committer.unwrap_or_else(|| author.clone());
     let mut commit = Commit {
@@ -611,7 +632,7 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let now = ctx.now();
     let tagger = match &body.tagger {
         Some(p) => p.signature(now, "Tag", "tagger")?,
-        None => signature_of(sender(ctx.actor())?, now),
+        None => caller(sender(ctx.actor())?, now),
     };
     let (message, gpg_signature) = split_signature(message);
     let tag = Tag {

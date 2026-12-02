@@ -347,6 +347,10 @@ async fn a_tag_object_is_refused_for_a_bad_type_object_or_name() {
                "tagger": {"name": "A", "email": "a@example.com", "date": "2011-02-29T12:00:00Z"}}),
         json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
                "tagger": {"name": "A", "email": "a@example.com", "date": "1970-01-01T00:00:00+00:01"}}),
+        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
+               "tagger": {"name": "A", "email": "a@example.com", "date": "2011-06-17T14:53:60Z"}}),
+        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
+               "tagger": {"name": "A", "email": "a@example.com", "date": "9999-12-31T23:59:59-01:00"}}),
     ] {
         refused.push(client.post(TAGS, &body).await);
     }
@@ -378,8 +382,50 @@ async fn a_tag_object_is_refused_for_a_bad_type_object_or_name() {
             named("tagger"),
             named("tagger"),
             named("tagger"),
+            named("tagger"),
+            named("tagger"),
         ]
     );
+}
+
+#[tokio::test]
+async fn a_caller_name_with_brackets_tags_as_git_writes_the_name() {
+    // Given a user whose display name holds angle brackets, with a repository of their own
+    let s = TestServer::builder()
+        .fixture()
+        .entry(
+            json!({"kind": "user", "id": 1090, "login": "dana", "name": "Dana <Ops>",
+                      "email": "dana@example.com", "tokens": [{"token": "ghp_dana_tag_objects"}]}),
+        )
+        .entry(
+            json!({"kind": "repository", "owner": "dana", "name": "notes", "visibility": "public",
+                      "files": {"README.md": "# notes\n"}}),
+        )
+        .register(hubdouble_api_gitdata::register)
+        .start()
+        .await;
+    let client = GoGithub::new(&s).with_token("ghp_dana_tag_objects");
+    let main = client
+        .get("repos/dana/notes/git/ref/heads/main")
+        .await
+        .json()["object"]["sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // When the user creates a tag object without a tagger
+    let answer = client
+        .post(
+            "repos/dana/notes/git/tags",
+            &json!({"tag": "v1", "message": "v1", "object": main, "type": "commit"}),
+        )
+        .await;
+
+    // Then the tag is made with the name git writes for that identity, without the brackets
+    let body = created(&answer);
+    assert_eq!(body["tag"], "v1");
+    assert_eq!(body["tagger"]["name"], "Dana Ops");
+    assert_eq!(body["tagger"]["email"], "dana@example.com");
 }
 
 #[tokio::test]
