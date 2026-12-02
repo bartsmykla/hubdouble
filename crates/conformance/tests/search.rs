@@ -1869,6 +1869,49 @@ async fn a_negated_rest_qualifier_drops_the_same_positive_one_where_github_does(
 }
 
 #[tokio::test]
+async fn an_anonymous_rest_search_ignores_a_team_qualifier() {
+    // Given the items of acme/public, and acme with no team zzz
+    let server = server().await;
+    let titles = async |token: Option<&str>, query: &str| {
+        let query = format!("q=repo:acme/public+{query}");
+        let answer = rest(&server, token, &query, "application/vnd.github+json").await;
+        assert_eq!(answer.status, StatusCode::OK, "{query}: {}", answer.json());
+        let mut titles: Vec<String> = item_titles(&answer.json())
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        titles.sort_unstable();
+        titles
+    };
+    let all = titles(None, "").await;
+    assert_ne!(all, Vec::<String>::new());
+
+    for query in [
+        "team:acme/zzz",
+        "-team:acme/zzz",
+        "team:zzz",
+        "team-review-requested:acme/zzz",
+        "-team-review-requested:acme/zzz",
+    ] {
+        // When an anonymous searcher and alice search by a team through REST
+        let anonymous = titles(None, query).await;
+        let alice = titles(Some(fixture::ALICE_TOKEN), query).await;
+
+        // Then the anonymous search finds every item, as live jquery/jquery searches without a
+        // token found all 2394 issues or 3270 pulls for team:jquery/zzz, -team:jquery/zzz,
+        // team:zzz, team:jquery/core and team-review-requested: with those teams, negated or
+        // not, while alice's finds what a team that no searcher can see gives
+        assert_eq!(anonymous, all, "{query}");
+        let expected = if query.starts_with('-') {
+            &all
+        } else {
+            &Vec::new()
+        };
+        assert_eq!(alice, *expected, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn an_issue_status_that_github_does_not_know_or_outside_an_organization_is_refused() {
     // Given acme/public of the organization acme, and erin/notes of the user erin
     let server = server().await;

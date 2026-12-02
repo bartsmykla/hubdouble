@@ -62,6 +62,14 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if q.text_chars > TEXT_CHARS {
         return Err(invalid("invalid", Some(TOO_LONG), LIMIT_DOCS));
     }
+    if matches!(ctx.actor(), Actor::Anonymous) {
+        q.clauses.retain(|clause| {
+            !matches!(
+                clause.any[..],
+                [Filter::Team(_) | Filter::TeamReviewRequested(_)]
+            )
+        });
+    }
     let semantic = match ctx.query().get("search_type") {
         Some("semantic") => Some("semantic"),
         Some("hybrid") => Some("hybrid"),
