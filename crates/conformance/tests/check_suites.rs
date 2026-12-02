@@ -330,6 +330,10 @@ async fn a_suite_reads_back_with_its_runs_as_github_orders_them() {
         .get(&format!("repos/acme/private/check-suites/{suite}"))
         .await;
     let absent = client.get(&format!("{SUITES}/999999")).await;
+    let suffixed = client.get(&format!("{SUITES}/{suite}oops")).await;
+    let suffixed_runs = client
+        .get(&format!("{SUITES}/{suite}oops/check-runs"))
+        .await;
     // Then the latest runs list oldest first and every run newest first, as live cli/cli does
     let id = |n: usize| made[n]["id"].as_i64().unwrap_or_default();
     assert_eq!(got["id"], suite);
@@ -347,6 +351,9 @@ async fn a_suite_reads_back_with_its_runs_as_github_orders_them() {
     assert_eq!(latest["check_runs"][0]["check_suite"]["id"], suite);
     assert_eq!(elsewhere.status, StatusCode::NOT_FOUND);
     assert_eq!(absent.status, StatusCode::NOT_FOUND);
+    // Then a suite read takes the leading digits of its ID and the run list does not, as live cli/cli answers
+    assert_eq!(checked(&suffixed, 200, "checks/get-suite")["id"], suite);
+    assert_eq!(suffixed_runs.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

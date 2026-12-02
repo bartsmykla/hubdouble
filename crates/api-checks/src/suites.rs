@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::events::{self, To};
 use crate::runs::app_actor;
 use crate::view::{self, View, latest, no_commit};
-use crate::{app_filter, filter, page_object};
+use crate::{app_filter, filter, leading_integer, page_object};
 use crate::{preferences, pushes};
 
 const PRIORITY: [Conclusion; 9] = [
@@ -225,7 +225,10 @@ pub fn list_for_ref(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 fn find(ctx: &Ctx<'_>) -> Result<Arc<CheckSuite>, ApiError> {
-    let id = ctx.param_i64("check_suite_id")?;
+    find_id(ctx, ctx.param_i64("check_suite_id")?)
+}
+
+fn find_id(ctx: &Ctx<'_>, id: i64) -> Result<Arc<CheckSuite>, ApiError> {
     let repo = ctx.repo()?.id;
     ctx.tx()
         .table::<CheckSuites>()
@@ -271,8 +274,9 @@ pub fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Ok(Reply::json(&rest_view(ctx)?.suite(&suite))?.status(status))
 }
 
+/// Reads the suite whose ID leads the path segment, such as `12` in `12oops`.
 pub fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let suite = find(ctx)?;
+    let suite = find_id(ctx, leading_integer(ctx.param("check_suite_id")?))?;
     Reply::json(&rest_view(ctx)?.suite(&suite))
 }
 
