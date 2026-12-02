@@ -444,26 +444,29 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let id = ctx.param_i64("event_id")?;
     let tx = ctx.tx();
     let issues = tx.table::<Issues>();
-    let issue_id = tx
+    let stored = tx
         .table::<IssueEvents>()
         .get(id)
-        .map(|e| e.issue_id)
-        .or_else(|| tx.table::<StateEvents>().get(id).map(|e| e.issue_id))
-        .or_else(|| {
-            issues
-                .get(id)
-                .or_else(|| issues.by_alt_id(id))
-                .map(|i| i.id)
-        });
+        .map(|e| IssueEvent::clone(e))
+        .or_else(|| tx.table::<StateEvents>().get(id).map(pull_event));
+    let issue_id = stored.as_ref().map(|e| e.issue_id).or_else(|| {
+        issues
+            .get(id)
+            .or_else(|| issues.by_alt_id(id))
+            .map(|i| i.id)
+    });
     let issue = issue_id
         .and_then(|i| issues.get(i))
         .filter(|i| i.repo_id == repo.id)
         .cloned()
         .ok_or_else(ApiError::not_found)?;
-    let event = events_of(tx, &issue)
-        .into_iter()
-        .find(|e| e.id == id)
-        .ok_or_else(ApiError::not_found)?;
+    let event = match stored {
+        Some(e) => e,
+        None => events_of(tx, &issue)
+            .into_iter()
+            .find(|e| e.id == id)
+            .ok_or_else(ApiError::not_found)?,
+    };
     Ok(
         Reply::json(&Render::new(ctx, &repo).event(&event, Some(&issue)))?
             .modified(event.created_at),
