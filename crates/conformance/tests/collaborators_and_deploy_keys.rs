@@ -157,6 +157,7 @@ async fn an_outside_user_is_invited_and_becomes_a_collaborator_only_on_accepting
     .await;
     let invitation = checked(&invited, 201);
     let before = role(&server, fixture::CAROL).await;
+    let sent_before = deliveries(&server, "member").await;
     let pending = checked(&carol.get("user/repository_invitations").await, 200);
     let accepted = carol
         .call(
@@ -194,6 +195,7 @@ async fn an_outside_user_is_invited_and_becomes_a_collaborator_only_on_accepting
 
     // And carol had no role until she accepted, and has the triage role after
     assert_eq!(before, "");
+    assert_eq!(sent_before.len(), 0, "{sent_before:?}");
     assert_eq!(ids(&pending), vec![id]);
     checked(&accepted, 204);
     assert_eq!(after, "triage");
@@ -1077,4 +1079,178 @@ async fn a_deploy_key_names_its_adder_by_the_current_login() {
     // Then the key names the account by its new login
     assert_eq!(key["added_by"], "alice");
     assert_eq!(read["added_by"], "alice-renamed");
+}
+
+fn rsa_line(modulus_bytes: usize) -> String {
+    use base64::Engine as _;
+    let mut modulus = vec![0, 0xc5];
+    modulus.extend(vec![0x3b; modulus_bytes - 1]);
+    let mut blob = Vec::new();
+    for field in [&b"ssh-rsa"[..], &[1, 0, 1], &modulus] {
+        let length = u32::try_from(field.len()).unwrap_or_default();
+        blob.extend_from_slice(&length.to_be_bytes());
+        blob.extend_from_slice(field);
+    }
+    format!(
+        "ssh-rsa {}",
+        base64::engine::general_purpose::STANDARD.encode(blob)
+    )
+}
+
+#[tokio::test]
+async fn an_rsa_deploy_key_needs_at_least_3072_bits() {
+    // Given alice, an owner of acme, and RSA public keys of 2048 and 3072 bits with exponent 65537
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let keys = format!("{PUBLIC}/keys");
+
+    // When alice adds each
+    let short = alice.post(&keys, &json!({"key": rsa_line(256)})).await;
+    let long = alice.post(&keys, &json!({"key": rsa_line(384)})).await;
+
+    // Then GitHub's PublicKey key error refuses the 2048-bit key, as GitHub refuses RSA keys under
+    // 3072 bits uploaded after 2026-10-14, and the 3072-bit key is added
+    let refused = checked(&short, 422);
+    assert_eq!(refused["errors"][0]["resource"], "PublicKey");
+    assert_eq!(refused["errors"][0]["field"], "key");
+    assert_eq!(refused["errors"][0]["code"], "custom");
+    checked(&long, 201);
+}
+
+#[tokio::test]
+async fn an_app_user_token_reaches_only_invitations_where_its_app_is_installed() {
+    // Given carol's invitation to acme/public, and her user token of an App with administration
+    // that is installed on carol's own account only
+    let server = start(vec![
+        json!({"kind": "app", "id": 4040, "slug": "personal-app", "owner": fixture::CAROL,
+               "public_key": fixture::APP_PUBLIC_KEY,
+               "permissions": {"administration": "write", "metadata": "read"}, "events": []}),
+        json!({"kind": "installation", "id": 5040, "app": "personal-app",
+               "account": fixture::CAROL}),
+    ])
+    .await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: "ghu_carol_of_a_personal_app".to_owned(),
+                kind: TokenKind::User,
+                app_id: Some(4040),
+                installation_id: None,
+                user_id: Some(fixture::CAROL_ID),
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the user token: {e}"));
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let to_carol = checked(
+        &put(&alice, &format!("{PUBLIC}/collaborators/carol"), &json!({})).await,
+        201,
+    );
+    let app_user = user(&server, "ghu_carol_of_a_personal_app");
+
+    // When the App's token lists carol's invitations and accepts the one to acme/public
+    let listed = checked(&app_user.get("user/repository_invitations").await, 200);
+    let accepted = app_user
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", to_carol["id"]),
+        )
+        .await;
+
+    // Then it sees and accepts nothing in acme, where its App is not installed
+    assert_eq!(ids(&listed), Vec::<i64>::new());
+    checked(&accepted, 404);
+    assert_eq!(role(&server, fixture::CAROL).await, "");
+}
+
+#[tokio::test]
+async fn an_invitation_to_an_archived_repository_cannot_be_declined() {
+    // Given carol's invitation to acme/public, which is then archived
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let invitation = checked(
+        &put(&alice, &format!("{PUBLIC}/collaborators/carol"), &json!({})).await,
+        201,
+    );
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let repo = tx
+                .table::<Repos>()
+                .get(fixture::PUBLIC_REPO_ID)
+                .cloned()
+                .ok_or_else(hubdouble_model::ApiError::not_found)?;
+            let mut archived = (*repo).clone();
+            archived.archived = true;
+            tx.table_mut::<Repos>().replace(archived)?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("archive the repository: {e}"));
+
+    // When carol declines it
+    let carol = user(&server, fixture::CAROL_TOKEN);
+    let declined = carol
+        .call(
+            Method::DELETE,
+            &format!("user/repository_invitations/{}", invitation["id"]),
+        )
+        .await;
+    let left = checked(&carol.get("user/repository_invitations").await, 200);
+
+    // Then the archived repository refuses the write and keeps the invitation
+    checked(&declined, 403);
+    assert_eq!(ids(&left), ids(&json!([invitation])));
+}
+
+#[tokio::test]
+async fn a_seeded_invitation_to_a_personal_repository_is_a_write_invitation() {
+    // Given alice's personal repository alice/notes
+    let server = start(vec![]).await;
+
+    // When the admin API invites bob there as an admin, and as a writer
+    let admin = server
+        .admin(
+            Method::POST,
+            "repository_invitation",
+            Some(
+                &json!({"repository": "alice/notes", "invitee": fixture::BOB,
+                         "permission": "admin"}),
+            ),
+        )
+        .await;
+    let write = server
+        .admin(
+            Method::POST,
+            "repository_invitation",
+            Some(
+                &json!({"repository": "alice/notes", "invitee": fixture::BOB,
+                         "permission": "write"}),
+            ),
+        )
+        .await;
+
+    // Then only the write invitation is made, the one role of a personal repository's collaborator
+    assert_eq!(admin.status.as_u16(), 422);
+    assert_eq!(write.status.as_u16(), 201);
+    let listed = checked(
+        &user(&server, fixture::BOB_TOKEN)
+            .get("user/repository_invitations")
+            .await,
+        200,
+    );
+    assert_eq!(listed[0]["permissions"], "write");
 }

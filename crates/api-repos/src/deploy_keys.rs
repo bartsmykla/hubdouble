@@ -27,6 +27,7 @@ const WRITE: Requirement = Requirement {
     scopes: &[],
 };
 
+const MIN_RSA_BITS: usize = 3072;
 const KEY_TYPES: [&str; 7] = [
     "ssh-ed25519",
     "ssh-rsa",
@@ -193,6 +194,23 @@ fn parse_key(text: &str) -> Option<(String, Option<String>)> {
     Some((format!("{kind} {blob}"), comment))
 }
 
+fn short_rsa(key: &str) -> bool {
+    let Some(blob) = key.strip_prefix("ssh-rsa ") else {
+        return false;
+    };
+    let bytes = STANDARD.decode(blob).unwrap_or_default();
+    let Some(fields) = wire_strings(&bytes) else {
+        return true;
+    };
+    let modulus: Vec<u8> = fields
+        .get(2)
+        .map_or_default(|m| m.iter().copied().skip_while(|b| *b == 0).collect());
+    let bits = modulus.first().map_or(0, |top| {
+        (modulus.len() - 1) * 8 + (8 - usize::try_from(top.leading_zeros()).unwrap_or(8))
+    });
+    bits < MIN_RSA_BITS
+}
+
 struct NewKey {
     repo_id: i64,
     text: String,
@@ -207,6 +225,11 @@ fn insert(tx: &mut TxMut<'_>, new: NewKey, sender_id: i64) -> Result<Arc<DeployK
     let (key, comment) = parse_key(&new.text).ok_or_else(|| {
         invalid_key("key is invalid. You must supply a key in OpenSSH public key format")
     })?;
+    if short_rsa(&key) {
+        return Err(invalid_key(
+            "key is too short. GitHub recommends using ssh-keygen to generate a RSA key of at least 3072 bits.",
+        ));
+    }
     if tx.table::<DeployKeys>().by_key(&key).is_some() {
         return Err(invalid_key("key is already in use"));
     }
@@ -389,7 +412,31 @@ fn seed_key(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
 mod tests {
     use base64::Engine as _;
 
-    use super::{STANDARD, parse_key};
+    use super::{STANDARD, parse_key, short_rsa};
+
+    #[test]
+    fn an_rsa_key_needs_a_modulus_of_at_least_3072_bits() {
+        // Given RSA keys whose modulus has 2048, 3071 and 3072 bits, and an ed25519 key
+        let modulus = |bits: usize| {
+            let mut m = vec![0, 0x80];
+            m.extend(vec![1; bits / 8 - 1]);
+            m
+        };
+        let mut just_short = vec![0x7f];
+        just_short.extend(vec![1; 383]);
+        let lines = [
+            line("ssh-rsa", &[&[1, 0, 1], &modulus(2048)]),
+            line("ssh-rsa", &[&[1, 0, 1], &just_short]),
+            line("ssh-rsa", &[&[1, 0, 1], &modulus(3072)]),
+            ED25519.to_owned(),
+        ];
+
+        // When each is checked for its size
+        let short: Vec<bool> = lines.iter().map(|l| short_rsa(l)).collect();
+
+        // Then only the two RSA keys under 3072 bits are too short
+        assert_eq!(short, [true, true, false, false]);
+    }
 
     fn line(kind: &str, fields: &[&[u8]]) -> String {
         let mut blob = Vec::new();

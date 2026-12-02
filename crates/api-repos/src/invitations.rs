@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use http::header::LINK;
 use hubdouble_admin::{Admin, Registrar, SeedCtx};
-use hubdouble_auth::{Actor, repo_role};
+use hubdouble_auth::{Actor, installation_selects, repo_role};
 use hubdouble_model::{
     Account, AccountKind, ApiError, Grant, Repo, RepoRole, Requirement, Scope, Timestamp, node_id,
 };
 use hubdouble_render::{Repository, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Page, Reply};
-use hubdouble_store::{Accounts, Deleted, Entity, Repos, Rows, Tx, TxMut};
+use hubdouble_store::{Accounts, Deleted, Entity, Installations, Repos, Rows, Tx, TxMut};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -20,6 +20,8 @@ const LIST_DOCS: &str =
     "https://docs.github.com/rest/collaborators/invitations#list-repository-invitations";
 const ACCEPT_DOCS: &str =
     "https://docs.github.com/rest/collaborators/invitations#accept-a-repository-invitation";
+const DECLINE_DOCS: &str =
+    "https://docs.github.com/rest/collaborators/invitations#decline-a-repository-invitation";
 const INVITE_SCOPES: &[&str] = &["public_repo", "repo", "repo:invite"];
 
 const REPO_READ: Requirement = Requirement {
@@ -328,13 +330,16 @@ fn token_reaches(tx: &Tx, actor: &Actor, invitation: &Invitation) -> bool {
     let Actor::User { token, .. } = actor else {
         return false;
     };
-    if token.app_id.is_some() {
-        return true;
+    let Some(repo) = tx.table::<Repos>().get(invitation.repo_id) else {
+        return false;
+    };
+    if let Some(app_id) = token.app_id {
+        return tx
+            .table::<Installations>()
+            .of(app_id, repo.owner_id)
+            .is_some_and(|i| installation_selects(i, repo));
     }
-    let private = tx
-        .table::<Repos>()
-        .get(invitation.repo_id)
-        .is_none_or(|r| r.is_private());
+    let private = repo.is_private();
     token
         .scopes
         .iter()
@@ -464,15 +469,7 @@ fn accept(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if invitation.expired(ctx.now()) {
         return Err(ApiError::not_found());
     }
-    let repo = ctx
-        .tx()
-        .table::<Repos>()
-        .get(invitation.repo_id)
-        .cloned()
-        .ok_or_else(ApiError::not_found)?;
-    if repo.archived {
-        return Err(ApiError::new(403, hubdouble_auth::ARCHIVED_REST).with_docs(ACCEPT_DOCS));
-    }
+    let repo = writable(ctx, &invitation, ACCEPT_DOCS)?;
     let tx = ctx.tx_mut()?;
     tx.table_mut::<Invitations>().remove(invitation.id);
     if !repo.collaborators.iter().any(|c| c.user_id == user.id) {
@@ -481,8 +478,26 @@ fn accept(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Ok(Reply::empty())
 }
 
+fn writable(
+    ctx: &Ctx<'_>,
+    invitation: &Invitation,
+    docs: &'static str,
+) -> Result<Arc<Repo>, ApiError> {
+    let repo = ctx
+        .tx()
+        .table::<Repos>()
+        .get(invitation.repo_id)
+        .cloned()
+        .ok_or_else(ApiError::not_found)?;
+    if repo.archived {
+        return Err(ApiError::new(403, hubdouble_auth::ARCHIVED_REST).with_docs(docs));
+    }
+    Ok(repo)
+}
+
 fn decline(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (_, invitation) = own(ctx)?;
+    writable(ctx, &invitation, DECLINE_DOCS)?;
     ctx.tx_mut()?
         .table_mut::<Invitations>()
         .remove(invitation.id);
@@ -544,6 +559,12 @@ fn seed_invitation(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
         None => ctx.clock.now(),
     };
     let role = seed.permission.map_or(RepoRole::Write, Permissions::role);
+    let org_owned = crate::owner(&ctx.tx, &repo)?.kind == AccountKind::Organization;
+    if !org_owned && role != RepoRole::Write {
+        return Err(ApiError::unprocessable(
+            "a personal repository invites collaborators with write only",
+        ));
+    }
     invite(&mut ctx.tx, repo.id, person.id, sent_by, role, created_at)?;
     Ok(())
 }

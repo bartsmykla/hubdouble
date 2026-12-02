@@ -725,7 +725,7 @@ A pending invitation to a repository. The invitee becomes a collaborator only by
 | `repository` | `owner/repo` string | Yes | None |
 | `invitee` | User login string, not the repository owner | Yes | None |
 | `inviter` | User login string | Yes for a repository of an organization | The owner of a personal repository |
-| `permission` | `read`, `triage`, `write`, `maintain`, or `admin` | No | `write` |
+| `permission` | `read`, `triage`, `write`, `maintain`, or `admin`; only `write` on a personal repository | No | `write` |
 | `created_at` | RFC 3339 time string | No | The server's current time |
 
 An invitation older than 7 days is listed with `expired: true` and cannot be accepted. The ID is allocated. A second invitation of the same user to the same repository changes the role of the first.
