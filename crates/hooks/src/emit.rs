@@ -72,7 +72,7 @@ fn needs(event: &str, action: Option<&str>) -> Option<Need> {
             Need::Permission("deployments", Access::Read)
         }
         "workflow_run" | "workflow_job" => Need::Permission("actions", Access::Read),
-        "organization" | "membership" | "member" | "team" => {
+        "organization" | "membership" | "member" | "team" | "team_add" => {
             Need::Permission("members", Access::Read)
         }
         _ => return None,
