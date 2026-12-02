@@ -69,6 +69,15 @@ pub(crate) fn accessible(tx: &Tx, user_id: i64, installation: &Installation) -> 
         || repos(tx, installation, None).any(|repo| repo_role(tx, user_id, repo).is_some())
 }
 
+fn within_scope(tx: &Tx, token: &Token, user_id: i64, installation: &Installation) -> bool {
+    match token.repo_ids.as_deref() {
+        Some(ids) => {
+            repos(tx, installation, Some(ids)).any(|repo| repo_role(tx, user_id, repo).is_some())
+        }
+        None => accessible(tx, user_id, installation),
+    }
+}
+
 fn app_of(token: &Token) -> Option<i64> {
     token.app_id.filter(|_| token.kind == TokenKind::User)
 }
@@ -98,7 +107,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let items = tx
         .table::<Installations>()
         .children(app_id)
-        .filter(|i| reaches(token, i) && accessible(tx, user.id, i));
+        .filter(|i| reaches(token, i) && within_scope(tx, token, user.id, i));
     let params = ctx.page_params()?;
     let (installations, total_count) =
         page(params, items, |i| render_installation(tx, ctx.urls(), i))?;
@@ -131,7 +140,7 @@ fn repositories(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let installation = tx
         .table::<Installations>()
         .get(ctx.param_i64("installation_id")?)
-        .filter(|i| i.app_id == app_id && reaches(token, i) && accessible(tx, user.id, i))
+        .filter(|i| i.app_id == app_id && reaches(token, i) && within_scope(tx, token, user.id, i))
         .ok_or_else(missing)?;
     if installation.suspended_at.is_some() {
         return Err(ApiError::forbidden("This installation has been suspended")

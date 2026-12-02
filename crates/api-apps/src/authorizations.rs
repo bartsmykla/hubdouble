@@ -174,7 +174,7 @@ fn scoped(
     let selection = selection(installation, token.repo_ids.as_deref());
     let account = SimpleUser::new(ctx.urls(), account);
     Ok(ScopedInstallation {
-        permissions: token.permissions.clone(),
+        permissions: effective(token, installation),
         repository_selection: selection.as_str(),
         single_file_name: None,
         has_multiple_single_files: false,
@@ -182,6 +182,20 @@ fn scoped(
         repositories_url: format!("{}/user/repos", ctx.urls().api),
         account,
     })
+}
+
+fn effective(token: &Token, installation: &Installation) -> BTreeMap<String, Access> {
+    token
+        .permissions
+        .iter()
+        .filter_map(|(name, level)| {
+            if name == "metadata" || ACCOUNT_PERMISSIONS.contains(&name.as_str()) {
+                return Some((name.clone(), *level));
+            }
+            let held = installation.permissions.get(name)?;
+            Some((name.clone(), (*level).min(*held)))
+        })
+        .collect()
 }
 
 fn authorization(
@@ -251,9 +265,17 @@ fn issue(tx: &mut TxMut<'_>, like: &Token, now: Timestamp) -> Result<Token, ApiE
 fn reset(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (app, old, user) = subject(ctx)?;
     let now = ctx.now();
+    let permissions = old
+        .installation_id
+        .and_then(|id| ctx.tx().table::<Installations>().get(id))
+        .map_or_else(|| old.permissions.clone(), |i| effective(&old, i));
+    let like = Token {
+        permissions,
+        ..old.clone()
+    };
     let tx = ctx.tx_mut()?;
     tx.table_mut::<Tokens>().replace(revoked(&old))?;
-    let token = issue(tx, &old, now)?;
+    let token = issue(tx, &like, now)?;
     Reply::json(&authorization(ctx, &app, &token, &user)?)
 }
 

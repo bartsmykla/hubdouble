@@ -904,3 +904,88 @@ async fn a_scoped_token_shows_no_permission_that_its_app_gave_up() {
         None
     );
 }
+
+async fn patch_installation(server: &TestServer, body: &Value) {
+    let path = format!("installation/{}", fixture::INSTALLATION_ID);
+    let answer = server.admin(Method::PATCH, &path, Some(body)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+}
+
+#[tokio::test]
+async fn a_scoped_token_follows_its_installation_as_it_changes() {
+    // Given alice's token scoped to acme, whose installation may write issues
+    let server = started().await;
+    let scoped = ok(&scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG}),
+    )
+    .await)["token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+
+    // When the installation alone is lowered to read issues
+    patch_installation(
+        &server,
+        &json!({"permissions": {"contents": "read", "issues": "read", "metadata": "read",
+                                "pull_requests": "read"}}),
+    )
+    .await;
+
+    // Then a check of the token, and the token that a reset gives, show the lower level
+    let checked = ok(&check(&server, &scoped).await);
+    assert_eq!(checked["installation"]["permissions"]["issues"], "read");
+    let reset = as_app(
+        &server,
+        Method::PATCH,
+        "token",
+        &json!({"access_token": scoped}),
+    )
+    .await;
+    let reset = ok(&reset);
+    assert_eq!(reset["installation"]["permissions"]["issues"], "read");
+    let fresh = reset["token"].as_str().unwrap_or_default().to_owned();
+    let narrow = GoGithub::new(&server).with_token(&fresh);
+
+    // When the installation is suspended
+    patch_installation(&server, &json!({"suspended": true})).await;
+
+    // Then the token still lists it, with its suspension, as the list shows a suspended one
+    let listed = ok(&narrow.get("user/installations").await);
+    assert_eq!(listed["total_count"], 1);
+    assert_eq!(
+        listed["installations"][0]["suspended_at"],
+        "2026-01-01T00:00:00Z"
+    );
+}
+
+#[tokio::test]
+async fn a_scoped_token_sees_no_installation_that_dropped_its_repositories() {
+    // Given the installation on acme with both repositories, and alice's token scoped to the
+    // public one
+    let server = started().await;
+    patch_installation(&server, &json!({"repositories": ["public", "private"]})).await;
+    let scoped = ok(&scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+                "repositories": [fixture::PUBLIC_REPO]}),
+    )
+    .await)["token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let narrow = GoGithub::new(&server).with_token(&scoped);
+
+    // When the installation drops the public repository
+    patch_installation(&server, &json!({"repositories": ["private"]})).await;
+
+    // Then the token reaches nothing there: the installation leaves its list, and its
+    // repositories answer 404
+    let listed = ok(&narrow.get("user/installations").await);
+    assert_eq!(listed["total_count"], 0);
+    let path = format!(
+        "user/installations/{}/repositories",
+        fixture::INSTALLATION_ID
+    );
+    assert_eq!(narrow.get(&path).await.status, StatusCode::NOT_FOUND);
+}
