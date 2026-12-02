@@ -5,10 +5,10 @@ use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
 use http::header::LOCATION;
 use hubdouble_admin::{Admin, Registrar, SeedCtx};
-use hubdouble_model::{ApiError, FieldError, Grant, Requirement, Scope, Timestamp};
+use hubdouble_model::{AccountKind, ApiError, FieldError, Grant, Requirement, Scope, Timestamp};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Accounts, Deleted, Entity, Repos, Rows, Tx, TxMut};
+use hubdouble_store::{Deleted, Entity, Repos, Rows, Tx, TxMut};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -346,18 +346,19 @@ fn seed_key(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
     let seed: KeySeed =
         serde_json::from_value(body).map_err(|e| ApiError::unprocessable(e.to_string()))?;
     let repo = seeded_repository(&ctx.tx, &seed.repository)?;
-    let sender_id = match seed.added_by.as_deref() {
-        Some(login) => seeded_person(&ctx.tx, login)?.id,
-        None => repo.owner_id,
+    let adder = if let Some(login) = seed.added_by.as_deref() {
+        seeded_person(&ctx.tx, login)?
+    } else {
+        let owner = crate::owner(&ctx.tx, &repo)?;
+        if owner.kind == AccountKind::Organization {
+            return Err(ApiError::unprocessable(
+                "added_by is required for a repository of an organization",
+            ));
+        }
+        owner.clone()
     };
-    let added_by = match seed.added_by {
-        Some(login) => Some(login),
-        None => ctx
-            .tx
-            .table::<Accounts>()
-            .get(repo.owner_id)
-            .map(|a| a.login.clone()),
-    };
+    let sender_id = adder.id;
+    let added_by = Some(adder.login.clone());
     let new = NewKey {
         repo_id: repo.id,
         text: seed.key,

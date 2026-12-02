@@ -822,3 +822,65 @@ async fn adding_again_after_an_invitation_expired_makes_a_new_invitation() {
     checked(&accepted, 204);
     assert_eq!(role(&server, DAVE).await, "write");
 }
+
+#[tokio::test]
+async fn an_installation_with_only_private_repository_invitations_lists_invitations() {
+    // Given an App installed on acme/public with private_repository_invitations read and no
+    // administration, which GitHub's access data accepts for listing invitations, and an invitation
+    let permissions = json!({"private_repository_invitations": "read", "metadata": "read"});
+    let server = start(vec![
+        json!({"kind": "app", "id": 4030, "slug": "invitations-app", "owner": fixture::ORG,
+               "public_key": fixture::APP_PUBLIC_KEY, "permissions": permissions, "events": []}),
+        json!({"kind": "installation", "id": 5030, "app": "invitations-app",
+               "account": fixture::ORG, "repositories": [fixture::PUBLIC_REPO],
+               "permissions": permissions}),
+    ])
+    .await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: "ghs_invitations_reader".to_owned(),
+                kind: TokenKind::Installation,
+                app_id: Some(4030),
+                installation_id: Some(5030),
+                user_id: None,
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the installation token: {e}"));
+    let invitation = checked(
+        &put(
+            &user(&server, fixture::ALICE_TOKEN),
+            &format!("{PUBLIC}/collaborators/carol"),
+            &json!({}),
+        )
+        .await,
+        201,
+    );
+
+    // When the installation lists the invitations and tries to delete one
+    let reader = user(&server, "ghs_invitations_reader");
+    let listed = reader.get(&format!("{PUBLIC}/invitations")).await;
+    let deleted = reader
+        .call(
+            Method::DELETE,
+            &format!("{PUBLIC}/invitations/{}", invitation["id"]),
+        )
+        .await;
+
+    // Then the list answers and the write, which needs administration, is refused
+    assert_eq!(ids(&checked(&listed, 200)), ids(&json!([invitation])));
+    assert_eq!(deleted.status.as_u16(), 403);
+}
