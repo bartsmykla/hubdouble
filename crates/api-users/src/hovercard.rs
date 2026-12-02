@@ -1,12 +1,16 @@
 use std::sync::Arc;
 
 use hubdouble_auth::{Actor, can_see, require_sso};
-use hubdouble_model::{AccountKind, ApiError, Issue, Repo, Requirement, Scope};
+use hubdouble_model::{
+    AccountKind, ApiError, FieldError, Issue, Repo, Requirement, Scope, Timestamp,
+};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Issues, Repos, Tx};
 use serde::Serialize;
 
 use crate::users::{builtin, leading_integer};
+
+const NEW_ACCOUNT_SECONDS: i64 = 31 * 24 * 60 * 60;
 
 const CONTEXT: Requirement = Requirement {
     scope: Scope::User,
@@ -36,16 +40,26 @@ enum Subject<'t> {
     Issue(&'t Issue),
 }
 
-fn person(tx: &Tx, login: &str) -> Result<i64, ApiError> {
+fn person(tx: &Tx, login: &str) -> Result<(i64, Timestamp), ApiError> {
     match tx.table::<Accounts>().by_login(login) {
-        Some(account) if account.kind == AccountKind::User => Ok(account.id),
+        Some(account) if account.kind == AccountKind::User => Ok((account.id, account.created_at)),
         Some(_) => Err(ApiError::not_found()),
         None => builtin(tx, |a| {
             a.kind == AccountKind::User && a.login.eq_ignore_ascii_case(login)
         })
-        .map(|a| a.id)
+        .map(|a| (a.id, a.created_at))
         .ok_or_else(ApiError::not_found),
     }
+}
+
+fn no_primary_subject() -> ApiError {
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: "User".to_owned(),
+        field: "data".to_owned(),
+        code: "unprocessable".to_owned(),
+        message: Some("Could not find the primary subject".to_owned()),
+        value: None,
+    })
 }
 
 fn shown(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
@@ -76,7 +90,13 @@ fn subject<'t>(tx: &'t Tx, actor: &Actor, kind: &str, id: i64) -> Result<Subject
             .map(|_| Subject::Organization)
             .ok_or_else(ApiError::not_found),
         "repository" => reachable(tx, actor, id).map(Subject::Repository),
-        "issue" => issue(tx.table::<Issues>().get(id)),
+        "issue" => match tx.table::<Issues>().by_alt_id(id) {
+            Some(pull) if tx.table::<Issues>().get(id).is_none() => {
+                reachable(tx, actor, pull.repo_id)?;
+                Err(no_primary_subject())
+            }
+            _ => issue(tx.table::<Issues>().get(id)),
+        },
         "pull_request" => issue(tx.table::<Issues>().by_alt_id(id)),
         _ => Err(ApiError::not_found()),
     }
@@ -138,28 +158,37 @@ fn opened(tx: &Tx, actor: &Actor, issue: &Issue) -> Option<Context> {
 fn hovercard(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let actor = ctx.actor();
-    let user_id = person(tx, ctx.param("username")?)?;
+    let (user_id, joined) = person(tx, ctx.param("username")?)?;
     let query = ctx.query();
     let mut contexts = Vec::new();
+    let owns = |repo_id: i64| {
+        tx.table::<Repos>()
+            .get(repo_id)
+            .filter(|r| r.owner_id == user_id)
+            .map(|_| Context {
+                message: "Owns this repository".to_owned(),
+                octicon: "repo",
+            })
+    };
     match (query.get("subject_type"), query.get("subject_id")) {
         (_, None) => {}
         (None, Some(_)) => return Err(ApiError::not_found()),
         (Some(kind), Some(text)) => match subject(tx, actor, kind, leading_integer(text))? {
             Subject::Organization => {}
-            Subject::Repository(repo) => {
-                if repo.owner_id == user_id {
-                    contexts.push(Context {
-                        message: "Owns this repository".to_owned(),
-                        octicon: "repo",
-                    });
-                }
-            }
+            Subject::Repository(repo) => contexts.extend(owns(repo.id)),
             Subject::Issue(issue) => {
                 if issue.user_id == user_id {
                     contexts.extend(opened(tx, actor, issue));
                 }
+                contexts.extend(owns(issue.repo_id));
             }
         },
+    }
+    if joined.plus_seconds(NEW_ACCOUNT_SECONDS) > ctx.now() {
+        contexts.push(Context {
+            message: "Joined GitHub this month".to_owned(),
+            octicon: "rocket",
+        });
     }
     Reply::json(&Hovercard { contexts })
 }

@@ -1,3 +1,5 @@
+use http::Method;
+use hubdouble_model::{Clock, Timestamp};
 use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 
@@ -6,7 +8,15 @@ const ALICE_PUBLIC_ID: i64 = 3101;
 const ALICE_SECRET_ID: i64 = 3102;
 const SSO_SECRET_ID: i64 = 3103;
 
+const DAY: i64 = 24 * 60 * 60;
+
 async fn start() -> TestServer {
+    let server = settled().await;
+    server.clock.set(Timestamp::SEED.plus_seconds(40 * DAY));
+    server
+}
+
+async fn settled() -> TestServer {
     TestServer::builder()
         .frame(hubdouble_api::register_all)
         .fixture()
@@ -103,6 +113,82 @@ async fn the_hovercard_names_the_owner_of_a_repository() {
         ))
         .await;
     assert_eq!(contexts(&other), []);
+
+    // When bob opens an issue in her public repository and reads her card for it
+    let bobs = open_issue(&bob, "alice/notes", "bob's").await;
+    let on_bobs = bob
+        .get(&format!(
+            "users/alice/hovercard?subject_type=issue&subject_id={bobs}"
+        ))
+        .await;
+
+    // Then the card names her as the owner, as live `users/octocat/hovercard` answers on
+    // Hello-World pull request 11842 that another user opened (2026-12-03)
+    assert_eq!(
+        contexts(&on_bobs),
+        [context("Owns this repository", "repo")]
+    );
+}
+
+#[tokio::test]
+async fn the_hovercard_of_an_account_made_in_the_last_month_says_so() {
+    // Given an account made now, and alice, made 40 days ago
+    let server = start().await;
+    let bob = with(&server, fixture::BOB_TOKEN);
+    let made = server
+        .admin(Method::POST, "user", Some(&json!({"login": "newcomer"})))
+        .await;
+    assert_eq!(made.status.as_u16(), 201, "{:?}", made.body);
+    let joined = [context("Joined GitHub this month", "rocket")];
+
+    // When bob reads both cards
+    let new = bob.get("users/newcomer/hovercard").await;
+    let old = bob.get("users/alice/hovercard").await;
+
+    // Then only the new account's card says it joined, as live `users/fx-shyla/hovercard`
+    // (made 2026-11-01T04:22Z) answers on 2026-12-02, and accounts made on 2026-11-02 do and
+    // on 2026-11-01 do not on 2026-12-02T23:23Z (`users/byttrade`, `users/khorne-hub`)
+    assert_eq!(contexts(&new), joined);
+    assert_eq!(contexts(&old), []);
+
+    // When 31 days pass
+    server.clock.set(server.clock.now().plus_seconds(31 * DAY));
+
+    // Then the new account's card no longer says so
+    assert_eq!(contexts(&bob.get("users/newcomer/hovercard").await), []);
+}
+
+#[tokio::test]
+async fn a_pull_request_id_sent_as_an_issue_is_422() {
+    // Given alice opens a pull request in acme/public
+    let server = start().await;
+    let bob = with(&server, fixture::BOB_TOKEN);
+    let alice = with(&server, fixture::ALICE_TOKEN);
+    let opened = alice
+        .post(
+            "repos/acme/public/pulls",
+            &json!({"title": "feature", "head": "feature", "base": "main"}),
+        )
+        .await;
+    let pull_id = body(&opened, 201, "pull")["id"]
+        .as_i64()
+        .unwrap_or_default();
+
+    // When bob sends the pull request's own ID with the type `issue`
+    let answer = bob
+        .get(&format!(
+            "users/alice/hovercard?subject_type=issue&subject_id={pull_id}"
+        ))
+        .await;
+
+    // Then GitHub cannot find the primary subject, as live
+    // `users/ArianPashae/hovercard?subject_type=issue&subject_id=5383003950` answers
+    // (2026-12-02)
+    assert_eq!(answer.status.as_u16(), 422);
+    let error = &answer.json()["errors"][0];
+    assert_eq!(error["resource"], "User");
+    assert_eq!(error["field"], "data");
+    assert_eq!(error["code"], "unprocessable");
 }
 
 #[tokio::test]
@@ -128,17 +214,19 @@ async fn the_hovercard_names_the_author_of_an_issue_and_their_first_one() {
     let on_bobs = bob.get(&card("alice", bobs)).await;
     let on_repo = bob.get(&card("bob", in_repo)).await;
 
-    // Then each carries the suffix that live GitHub writes (2026-12-02): `their first ever`
+    // Then each carries the suffix that live GitHub writes (2026-12-02), and her own
+    // repository adds that she owns it after it, as live `users/octocat/hovercard` answers on
+    // Hello-World issue 231391551 (2026-12-03): `their first ever`
     // (`users/oscarmd26` on issue subject 6752077085), `their first in @cli` for an
     // organization (`users/sodahsu` on cli/cli issue 15217), `their first in
     // octocat/Spoon-Knife` for a repository of a user (`users/samsak123` on 6752191672), and
     // none for a later one (`users/babakks` on cli/cli issue 15070); another's issue has none
     assert_eq!(
         contexts(&on_ever),
-        [context(
-            "Opened this issue (their first ever)",
-            "issue-opened"
-        )]
+        [
+            context("Opened this issue (their first ever)", "issue-opened"),
+            context("Owns this repository", "repo")
+        ]
     );
     assert_eq!(
         contexts(&on_org),
