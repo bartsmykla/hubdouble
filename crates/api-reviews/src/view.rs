@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use hubdouble_auth::Actor;
-use hubdouble_model::{ApiError, Issue, Pull, Repo, Review, ReviewComment, Timestamp};
+use hubdouble_model::{ApiError, Issue, Pull, Repo, Review, ReviewComment, SubjectType, Timestamp};
 use hubdouble_render::{ReactionRollup, ReviewCommentLinks, SimpleUser, Team, Urls, escape};
 use hubdouble_rest::Ctx;
 use hubdouble_store::{Accounts, Issues, Reactions, Teams, Tx};
@@ -97,6 +97,9 @@ impl<'a> View<'a> {
         );
         view.author_association =
             hubdouble_api_pulls::association(self.tx, self.repo, comment.user_id);
+        if comment.subject_type == SubjectType::Line && comment.line.is_none() {
+            view.position = Some(1);
+        }
         let mut reactions = self.tx.table::<Reactions>().children(comment.id);
         if let Some(first) = reactions.next() {
             view.reactions = ReactionRollup::new(

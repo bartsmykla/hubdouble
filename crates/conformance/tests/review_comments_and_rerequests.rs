@@ -163,24 +163,51 @@ async fn a_review_lists_comments_only_on_its_pull_request_and_to_who_may_see_it(
 }
 
 #[tokio::test]
-async fn a_comment_moved_by_a_push_lists_with_a_null_position() {
-    // Given a review whose comments a later push to the head moved
+async fn outdated_and_file_comments_list_at_position_one() {
+    // Given a review whose two line comments a later push outdates, and a comment on a whole file
     let server = fixture_server().await;
     let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
-    let review = review_with_two_comments(&alice, &head_sha(&server)).await;
-    update_feature(&server, "insert\nfirst\nmiddle\nlast\n");
+    let sha = head_sha(&server);
+    let review = review_with_two_comments(&alice, &sha).await;
+    let file = json!({"body": "File", "commit_id": sha, "path": "src/feature.txt", "subject_type": "file"});
+    let on_file = api_call(
+        &alice,
+        Method::POST,
+        &format!("{PULL}/comments"),
+        Some(&file),
+        ("pulls/create-review-comment", 201),
+    )
+    .await;
+    update_feature(&server, "other\nmiddle\nend\n");
 
-    // When the review's comments are listed
-    let answer = alice
+    // When both reviews' comments are listed
+    let outdated = alice
         .get(&format!("{PULL}/reviews/{review}/comments"))
         .await;
+    let whole_file = alice
+        .get(&format!(
+            "{PULL}/reviews/{}/comments",
+            field_id(&on_file, "pull_request_review_id")
+        ))
+        .await;
 
-    // Then each comment has the position key, null, as the review-comment schema requires it
-    let listed = check(&answer, 200, "pulls/list-comments-for-review");
-    for comment in listed.as_array().unwrap() {
-        assert_eq!(comment.get("position"), Some(&Value::Null), "{comment}");
-        assert!(comment["original_position"].is_i64(), "{comment}");
+    // Then each outdated comment has position 1 and keeps its original position, and the file comment has 1 for
+    // both, as live GitHub answers (33 outdated line comments and 7 file comments of rust-lang/rust, 2026-12-02)
+    let outdated = check(&outdated, 200, "pulls/list-comments-for-review");
+    let originals: Vec<&Value> = outdated
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| &c["original_position"])
+        .collect();
+    assert_eq!(originals.len(), 2);
+    for comment in outdated.as_array().unwrap() {
+        assert_eq!(comment["position"], 1, "{comment}");
     }
+    assert_ne!(originals[0], originals[1]);
+    let whole_file = check(&whole_file, 200, "pulls/list-comments-for-review");
+    assert_eq!(whole_file[0]["position"], 1);
+    assert_eq!(whole_file[0]["original_position"], 1);
 }
 
 #[tokio::test]
