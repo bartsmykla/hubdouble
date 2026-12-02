@@ -1897,3 +1897,36 @@ async fn a_direct_add_without_a_permission_keeps_the_role_of_a_pending_invitatio
     checked(&added, 204);
     assert_eq!(role(&server, fixture::CAROL).await, "triage");
 }
+
+#[tokio::test]
+async fn a_direct_add_ignores_an_expired_invitation_and_checks_an_internal_root() {
+    // Given carol's admin invitation to acme/public from 2020, which has expired, after which
+    // carol joins acme; and acme-sso's private fork of the internal acme/root, with dave a member
+    // of acme-sso who has no access to acme/root
+    let server = start(vec![
+        json!({"kind": "repository_invitation", "repository": "acme/public",
+               "invitee": fixture::CAROL, "inviter": fixture::ALICE, "permission": "admin",
+               "created_at": "2020-01-01T00:00:00Z"}),
+        json!({"kind": "org_membership", "org": fixture::ORG, "login": fixture::CAROL}),
+        json!({"kind": "org_membership", "org": fixture::SSO_ORG, "login": DAVE}),
+        json!({"kind": "repository", "owner": fixture::ORG, "name": "root",
+               "visibility": "internal", "files": {"README.md": "# root\n"}}),
+        json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "fork",
+               "visibility": "private", "fork_of": "acme/root"}),
+    ])
+    .await;
+    sso(&server, fixture::ALICE_ID);
+    let alice = user(&server, fixture::ALICE_TOKEN);
+
+    // When alice adds carol to acme/public without a permission, and dave to acme-sso/fork
+    let carol = put(&alice, &format!("{PUBLIC}/collaborators/carol"), &json!({})).await;
+    let dave = put(&alice, "repos/acme-sso/fork/collaborators/dave", &json!({})).await;
+
+    // Then carol gets the add's write default, not the expired invitation's admin, and dave,
+    // who has no access to the internal root, is refused though he is a member of the fork's
+    // organization
+    checked(&carol, 204);
+    assert_eq!(role(&server, fixture::CAROL).await, "write");
+    let refused = checked(&dave, 422);
+    assert_eq!(refused["errors"][0]["resource"], "Repository");
+}

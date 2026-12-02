@@ -186,9 +186,13 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         }
         return Ok(Reply::empty());
     }
+    if outside_of_internal_root(ctx.tx(), &repo, user.id) {
+        return Err(outside_fork_refused());
+    }
+    let now = ctx.now();
     let has_access = hubdouble_auth::repo_role(ctx.tx(), user.id, &repo).is_some();
     if has_access || org_owned && org_member(ctx.tx(), &repo, user.id) {
-        let pending = invitations::pending_role(ctx.tx(), repo.id, user.id);
+        let pending = invitations::pending_role(ctx.tx(), &repo, user.id, now)?;
         let mut updated = (*repo).clone();
         updated.collaborators.push(Collaborator {
             user_id: user.id,
@@ -199,10 +203,6 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         tx.table_mut::<Repos>().replace(updated)?;
         return Ok(Reply::empty());
     }
-    if outside_of_internal_root(ctx.tx(), &repo, user.id) {
-        return Err(outside_fork_refused());
-    }
-    let now = ctx.now();
     let invitation = invitations::invite(ctx.tx_mut()?, repo.id, user.id, by.id, asked, now)?;
     let rendered: Value = render(ctx.tx(), ctx.urls(), &invitation, now)?;
     Ok(Reply::json(&rendered)?.status(StatusCode::CREATED))

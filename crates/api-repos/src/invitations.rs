@@ -243,11 +243,18 @@ pub(crate) fn invite(
     Ok(tx.table_mut::<Invitations>().insert(invitation)?)
 }
 
-pub(crate) fn pending_role(tx: &Tx, repo_id: i64, user_id: i64) -> Option<RepoRole> {
-    tx.table::<Invitations>()
+pub(crate) fn pending_role(
+    tx: &Tx,
+    repo: &Repo,
+    user_id: i64,
+    now: Timestamp,
+) -> Result<Option<RepoRole>, ApiError> {
+    let owner = crate::owner(tx, repo)?;
+    Ok(tx
+        .table::<Invitations>()
         .children(user_id)
-        .find(|i| i.repo_id == repo_id)
-        .map(|i| i.role)
+        .find(|i| i.repo_id == repo.id && !i.expired(now))
+        .map(|i| granted_role(owner, i)))
 }
 
 pub(crate) fn withdraw(tx: &mut TxMut<'_>, repo_id: i64, user_id: i64) {
