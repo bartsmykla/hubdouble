@@ -28,12 +28,11 @@ pub fn descendants<'a>(teams: &'a Teams, team: &Team) -> impl Iterator<Item = &'
     let org_id = team.org_id;
     let children = move |id| teams.child_teams(id).filter(move |t| t.org_id == org_id);
     let root = team.id;
-    let mut seen = HashSet::new();
     let mut stack = vec![children(root)];
     std::iter::from_fn(move || {
         loop {
             match stack.last_mut()?.next() {
-                Some(next) if next.id != root && seen.insert(next.id) => {
+                Some(next) if next.id != root => {
                     stack.push(children(next.id));
                     return Some(next);
                 }
