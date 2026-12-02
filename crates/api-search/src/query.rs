@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::LazyLock;
 
 use hubdouble_model::{ReactionContent, StateReason, Timestamp, civil_from_days};
 use num_bigint::{BigInt, BigUint, Sign};
@@ -110,7 +111,7 @@ pub(crate) enum Filter<'q> {
     Milestone,
     Project,
     Status(Status),
-    Language(&'q str),
+    Language(&'static str),
     Count(Count, Bounds<i64>),
     Date(When, Bounds<Timestamp>),
     Draft(bool),
@@ -936,6 +937,19 @@ fn issue_number(word: &[u8]) -> Option<i64> {
 
 fn list(value: &str) -> impl Iterator<Item = &str> {
     value.split(',').map(unquote).filter(|v| !v.is_empty())
+}
+
+static LANGUAGES: LazyLock<HashMap<&str, &str>> = LazyLock::new(|| {
+    include_str!("languages.tsv")
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .collect()
+});
+
+fn language(value: &str) -> Option<&'static str> {
+    LANGUAGES
+        .get(unquote(value).to_lowercase().as_str())
+        .copied()
 }
 
 fn bounds<T: Copy>(
@@ -2116,7 +2130,10 @@ impl<'q> Query<'q> {
             "label" => Filter::Label(list(value).collect()),
             "milestone" => Filter::Milestone,
             "project" => Filter::Project,
-            "language" => Filter::Language(value),
+            "language" => match language(value) {
+                Some(name) => Filter::Language(name),
+                None => return Some(Parsed::Ignored),
+            },
             "comments" => Filter::Count(Count::Comments, count(value, int_end)?),
             "reactions" => Filter::Count(Count::Reactions, count(value, int_end)?),
             "interactions" => Filter::Count(Count::Interactions, count(value, long_end)?),

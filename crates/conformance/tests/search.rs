@@ -1583,6 +1583,73 @@ async fn rest_search_reads_repeated_and_bad_archived_qualifiers_as_github_does()
 }
 
 #[tokio::test]
+async fn rest_search_reads_a_language_by_its_linguist_name_or_alias_and_drops_an_unknown_one() {
+    // Given the search records with acme/public in Vim Script and erin's notes in JavaScript,
+    // and the searches of each repository and of both that each case must equal
+    let server = server().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            for (id, language) in [(PUBLIC, "Vim Script"), (NOTES, "JavaScript")] {
+                let repo = tx
+                    .table::<Repos>()
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(ApiError::not_found)?;
+                tx.table_mut::<Repos>().replace(Repo {
+                    language: Some(language.to_owned()),
+                    ..(*repo).clone()
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("set the languages: {e:?}"));
+    let titles = async |query: &str| {
+        let found = rest_json(
+            &server,
+            &format!("q=repo:acme/public+repo:erin/notes+{query}"),
+        )
+        .await;
+        item_titles(&found)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let both = titles("").await;
+    let public = titles("-repo:erin/notes").await;
+    let notes = titles("-repo:acme/public").await;
+    assert!(!public.is_empty() && !notes.is_empty());
+    let cases: &[(&str, &[String])] = &[
+        ("language:javascript", &notes),
+        ("language:js", &notes),
+        ("language:node", &notes),
+        ("-language:js", &public),
+        ("language:vim-script", &public),
+        ("language:%22vim+script%22", &public),
+        ("language:vimscript", &public),
+        ("language:VIM", &public),
+        ("language:py", &[]),
+        ("language:rusthon", &[]),
+        ("language:pypy", &both),
+        ("language:pyde", &both),
+        ("language:foobarbaz", &both),
+        ("-language:foobarbaz", &both),
+    ];
+    for (query, expected) in cases {
+        // When both repositories are searched through REST with a language qualifier
+        let found = titles(query).await;
+
+        // Then a Linguist name, with a dash or a space, or an alias picks the repository of
+        // that language, and a value that names no language, such as an interpreter or an
+        // extension, drops the qualifier, also when negated, as live searches of jquery/jquery,
+        // vim/vim and psf/requests gave
+        assert_eq!(found, *expected, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn rest_search_reads_only_the_first_4000_repositories_of_its_scope() {
     // Given erin's notes and 4000 more public repositories of erin, with an issue about a comet
     // in the first and in the last of them, and the sixth of them archived
