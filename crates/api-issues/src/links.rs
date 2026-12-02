@@ -229,7 +229,7 @@ pub(crate) fn ref_updated(
             .as_ref()
             .and_then(|p| p.merged_by)
             .unwrap_or(change.sender);
-        record_merge(tx, git, &pull, sender)?;
+        record_merge(tx, git, change, &pull, sender)?;
         for issue in closed_by_merge(tx, &pull, sender) {
             close(tx, git, &issue, sender, None)?;
         }
@@ -409,10 +409,20 @@ fn named_issue<'a>(
     tx.table::<Issues>().by_number(repo, number)
 }
 
-fn record_merge(tx: &mut TxMut<'_>, git: &Git, pull: &Issue, sender: i64) -> Result<(), ApiError> {
+fn record_merge(
+    tx: &mut TxMut<'_>,
+    git: &Git,
+    change: &RefChange,
+    pull: &Issue,
+    sender: i64,
+) -> Result<(), ApiError> {
     let Some(p) = &pull.pull else {
         return Ok(());
     };
+    let lands = change.new.map(|n| n.to_string()) == p.merge_commit_sha;
+    if !lands {
+        return Ok(());
+    }
     let at = p.merged_at.unwrap_or_else(|| git.now());
     let via_app = tx.table::<Accounts>().get(sender).and_then(|a| a.app_id);
     let merged = What::Merged(p.merge_commit_sha.clone());

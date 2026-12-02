@@ -555,6 +555,70 @@ async fn a_merge_records_its_own_events_with_new_ids_before_a_later_label() {
     );
 }
 
+async fn empty_commit_on(gh: &GoGithub, branch: &str, onto: &str) -> Value {
+    let base = read(gh, &format!("{REPO}/git/ref/heads/{onto}")).await;
+    let sha = base["object"]["sha"].clone();
+    let commit = read(
+        gh,
+        &format!("{REPO}/git/commits/{}", sha.as_str().unwrap_or_default()),
+    )
+    .await;
+    let made = made(
+        gh,
+        &format!("{REPO}/git/commits"),
+        &json!({"message": "empty", "tree": commit["tree"]["sha"], "parents": [sha]}),
+    )
+    .await;
+    let moved = gh
+        .call_json(
+            Method::PATCH,
+            &format!("{REPO}/git/refs/heads/{branch}"),
+            &json!({"sha": made["sha"], "force": true}),
+        )
+        .await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.json());
+    made["sha"].clone()
+}
+
+#[tokio::test]
+async fn a_merge_that_leaves_the_base_where_it_was_keeps_the_ids_it_listed() {
+    // Given a pull request whose head adds only an empty commit, merged by rebase, which
+    // leaves the base where it was
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    empty_commit_on(&alice, "develop", "main").await;
+    let pull = made(
+        &alice,
+        &format!("{REPO}/pulls"),
+        &json!({"title": "empty", "head": "develop", "base": "main"}),
+    )
+    .await;
+    let number = number_of(&pull["number"]);
+    let merged = alice
+        .call_json(
+            Method::PUT,
+            &format!("{REPO}/pulls/{number}/merge"),
+            &json!({"merge_method": "rebase"}),
+        )
+        .await;
+    assert_eq!(merged.status, StatusCode::OK, "{}", merged.json());
+    let before = read(&alice, &format!("{REPO}/issues/{number}/events")).await;
+
+    // When the base moves later
+    server.clock.advance(60);
+    empty_commit_on(&alice, "main", "main").await;
+    let after = read(&alice, &format!("{REPO}/issues/{number}/events")).await;
+
+    // Then every event ID listed before still reads, and the list is unchanged
+    assert_eq!(after, before);
+    for event in before.as_array().unwrap() {
+        let one = alice
+            .get(&format!("{REPO}/issues/events/{}", event["id"]))
+            .await;
+        assert_eq!(one.status, StatusCode::OK, "{}", event["event"]);
+    }
+}
+
 #[tokio::test]
 async fn an_unchanged_event_answers_not_modified_since_its_creation() {
     // Given a labeled issue
