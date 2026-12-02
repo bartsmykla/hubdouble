@@ -737,6 +737,58 @@ async fn a_rerequest_asks_a_reviewer_again_and_sends_review_requested() {
 }
 
 #[tokio::test]
+async fn a_rerequest_of_a_pending_reviewer_renews_the_request() {
+    // Given alice and the review team, both requested and not yet reviewing
+    let server = fixture_server().await;
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let requested = format!("{PULL}/requested_reviewers");
+    let both = json!({"reviewers": [fixture::ALICE], "team_reviewers": ["review-team"]});
+    api_call(
+        &bob,
+        Method::POST,
+        &requested,
+        Some(&both),
+        ("pulls/request-reviewers", 201),
+    )
+    .await;
+    drain(&server).await;
+
+    // When bob rerequests both
+    let pull = api_call(
+        &bob,
+        Method::POST,
+        &format!("{requested}/rerequest"),
+        Some(&both),
+        ("pulls/rerequest-reviewers", 201),
+    )
+    .await;
+
+    // Then both stay requested, and each request is removed and sent again, as the description says the reviews
+    // "will be rerequested" and the endpoint "triggers notifications", and as the cli/cli pull 15100 timeline shows a
+    // pending request to babakks removed and requested again one second apart (gh api GET, 2026-12-02)
+    assert_eq!(pull["requested_reviewers"][0]["login"], fixture::ALICE);
+    assert_eq!(pull["requested_teams"][0]["slug"], "review-team");
+    let deliveries = drain(&server).await;
+    let actions: Vec<Value> = deliveries
+        .iter()
+        .map(hubdouble_testkit::Delivery::json)
+        .filter(|p| p.get("requested_reviewer").is_some() || p.get("requested_team").is_some())
+        .map(|p| p["action"].clone())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            json!("review_request_removed"),
+            json!("review_request_removed"),
+            json!("review_requested"),
+            json!("review_requested")
+        ]
+    );
+    webhook(&deliveries, "pull_request", "review_request_removed");
+    webhook(&deliveries, "pull_request", "review_requested");
+}
+
+#[tokio::test]
 async fn a_rerequest_refuses_a_reviewer_without_write_access_and_changes_nothing() {
     // Given carol, who can only read the repository
     let server = fixture_server().await;
@@ -819,6 +871,9 @@ async fn only_the_author_or_a_collaborator_rerequests_and_only_a_team_with_acces
     let copilot = carol
         .call(Method::POST, &format!("{PULL}/copilot-code-review"))
         .await;
+    let requested = format!("{PULL}/requested_reviewers");
+    let alice = json!({"reviewers": [fixture::ALICE]});
+    let request = carol.call_json(Method::POST, &requested, &alice).await;
     let team = bob
         .call_json(
             Method::POST,
@@ -837,6 +892,10 @@ async fn only_the_author_or_a_collaborator_rerequests_and_only_a_team_with_acces
     );
     let body = check(&copilot, 403, "pulls/request-copilot-code-review");
     assert!(body.get("failure_reason").is_none(), "{body}");
+    assert_eq!(
+        check(&request, 403, "pulls/request-reviewers")["documentation_url"],
+        "https://docs.github.com/rest/pulls/review-requests#request-reviewers-for-a-pull-request"
+    );
     assert_eq!(team.status, StatusCode::UNPROCESSABLE_ENTITY);
     let listed = api_call(
         &bob,
