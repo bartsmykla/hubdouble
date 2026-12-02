@@ -436,7 +436,7 @@ fn listed(
         .collect();
     let mut reply = Reply::json(&views)?;
     if let Some((_, newest, _)) = threads.get(start) {
-        reply = reply.modified(newest.updated_at);
+        reply = reply.header(http::header::LAST_MODIFIED, &newest.updated_at.http_date())?;
     }
     let last = threads.len().div_ceil(page.per_page).max(1);
     if let Some(link) = ctx

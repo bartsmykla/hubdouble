@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use http::header::{HeaderValue, IF_MODIFIED_SINCE};
+use http::header::{HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH};
 use http::{HeaderMap, Method};
 use hubdouble_model::{Clock, Timestamp, Token, TokenKind};
 use hubdouble_store::Tokens;
@@ -791,7 +791,7 @@ async fn the_filters_read_participation_times_and_booleans_as_github_does() {
 }
 
 #[tokio::test]
-async fn a_list_holds_at_most_fifty_threads_a_page_and_answers_304_when_nothing_is_newer() {
+async fn a_list_holds_at_most_fifty_threads_a_page_and_answers_304_only_to_its_etag() {
     // Given bob with 51 seeded threads in the public repository
     let entries = (0..51)
         .map(|n| {
@@ -825,17 +825,72 @@ async fn a_list_holds_at_most_fifty_threads_a_page_and_answers_304_when_nothing_
         assert_eq!(default.len(), 50, "{path}");
     }
 
-    // When bob polls with the time of the newest thread
-    let mut headers = HeaderMap::new();
+    // When bob polls with the time of the newest thread, and with the list's ETag
+    let first = bob.get("notifications").await;
+    let mut by_time = HeaderMap::new();
     let newest =
-        HeaderValue::from_str(&server.clock.now().http_date()).unwrap_or_else(|e| panic!("{e}"));
-    headers.insert(IF_MODIFIED_SINCE, newest);
+        HeaderValue::from_str(first.header("last-modified")).unwrap_or_else(|e| panic!("{e}"));
+    by_time.insert(IF_MODIFIED_SINCE, newest);
     let polled = bob
-        .call_headers(Method::GET, "notifications", headers)
+        .call_headers(Method::GET, "notifications", by_time)
         .await;
+    let mut by_tag = HeaderMap::new();
+    let tag = HeaderValue::from_str(first.header("etag")).unwrap_or_else(|e| panic!("{e}"));
+    by_tag.insert(IF_NONE_MATCH, tag);
+    let tagged = bob.call_headers(Method::GET, "notifications", by_tag).await;
 
-    // Then nothing is newer
-    assert_eq!(polled.status.as_u16(), 304, "{:?}", polled.body);
+    // Then the time answers the list, as live GitHub does, and only the ETag answers 304
+    assert_eq!(polled.status.as_u16(), 200, "{:?}", polled.body);
+    assert_eq!(tagged.status.as_u16(), 304, "{:?}", tagged.body);
+}
+
+#[tokio::test]
+async fn a_poll_by_etag_sees_an_older_thread_marked_unread() {
+    // Given carol's read thread and, ten minutes later, her unread one
+    let server = start().await;
+    let alice = as_user(&server, fixture::ALICE_TOKEN);
+    let carol = as_user(&server, fixture::CAROL_TOKEN);
+    open_issue(&alice, "acme/public", "Older", "@carol").await;
+    let between = json!(server.clock.now().plus_seconds(300));
+    assert_eq!(status(&carol, Method::PUT, "notifications").await, 205);
+    server.clock.advance(600);
+    open_issue(&alice, "acme/public", "Newer", "@carol").await;
+    let first = carol.get("notifications").await;
+    assert_eq!(
+        titles(&ok(&first, "first").as_array().cloned().unwrap_or_default()),
+        ["Newer"]
+    );
+
+    // When she marks the older thread unread
+    let marked = carol
+        .call_json(
+            Method::PUT,
+            "notifications",
+            &json!({"read": false, "last_read_at": between}),
+        )
+        .await;
+    assert_eq!(marked.status.as_u16(), 205, "{:?}", marked.body);
+
+    // Then a poll with the earlier time or the earlier ETag answers both threads
+    for (name, value) in [
+        (IF_MODIFIED_SINCE, first.header("last-modified")),
+        (IF_NONE_MATCH, first.header("etag")),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            name.clone(),
+            HeaderValue::from_str(value).unwrap_or_else(|e| panic!("{e}")),
+        );
+        let polled = carol
+            .call_headers(Method::GET, "notifications", headers)
+            .await;
+        assert_eq!(polled.status.as_u16(), 200, "{name}");
+        let threads = ok(&polled, "polled")
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(titles(&threads), ["Newer", "Older"], "{name}");
+    }
 }
 
 #[tokio::test]

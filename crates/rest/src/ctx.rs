@@ -200,7 +200,7 @@ impl<'a> Ctx<'a> {
     ///
     /// # Errors
     ///
-    /// `500` inside a `GET` or `HEAD` request.
+    /// As [`Ctx::tx_mut`]: `500` inside a `GET` or `HEAD` request not registered as writing.
     pub fn tx_mut_and_git(&mut self) -> Result<(&mut TxMut<'a>, &'a Git), ApiError> {
         let git = self.p.git;
         Ok((self.tx_mut()?, git))
