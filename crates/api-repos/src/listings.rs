@@ -52,59 +52,75 @@ struct Tag {
     node_id: String,
 }
 
-fn runs(name: &str) -> impl Iterator<Item = &str> {
-    let mut rest = name;
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Number(&'a str),
+    Word(&'a str),
+}
+
+fn parts(name: &str) -> impl Iterator<Item = Part<'_>> {
+    let bytes = name.as_bytes();
+    let mut at = 0;
     std::iter::from_fn(move || {
-        let first = rest.chars().next()?;
-        let digits = first.is_ascii_digit();
-        let end = rest
-            .find(|c: char| c.is_ascii_digit() != digits)
-            .unwrap_or(rest.len());
-        let (run, tail) = rest.split_at(end);
-        rest = tail;
-        Some(run)
+        while let Some(&first) = bytes.get(at) {
+            let start = at;
+            let rest = bytes.get(at + 1..).unwrap_or_default();
+            if first.is_ascii_digit() {
+                at += 1 + rest.iter().take_while(|b| b.is_ascii_digit()).count();
+                return name
+                    .get(start..at)
+                    .map(|digits| Part::Number(digits.trim_start_matches('0')));
+            }
+            if first == b'-' || first.is_ascii_alphabetic() {
+                at += 1 + rest
+                    .iter()
+                    .take_while(|b| **b == b'-' || b.is_ascii_alphabetic())
+                    .count();
+                return name.get(start..at).map(Part::Word);
+            }
+            at += 1;
+        }
+        None
     })
 }
 
-fn number(run: &str) -> Option<&str> {
-    run.starts_with(|c: char| c.is_ascii_digit())
-        .then(|| run.trim_start_matches('0'))
-}
-
-fn rank(run: Option<&str>) -> u8 {
-    match run {
-        Some(run) if run.starts_with(|c: char| c == '-' || c.is_ascii_alphabetic()) => 0,
-        None => 1,
-        Some(run) if number(run).is_none() => 2,
-        Some(_) => 3,
+fn rank(part: Option<Part<'_>>, first: bool) -> u8 {
+    match (part, first) {
+        (None, true) | (Some(Part::Word(_)), false) => 0,
+        (Some(Part::Number(_)), true) | (None, false) => 1,
+        (Some(Part::Word(_)), true) | (Some(Part::Number(_)), false) => 2,
     }
 }
 
-/// Orders tag names as versions: runs of digits compare as numbers, the rest as text, so
-/// `v1.9.0` comes before `v1.10.0`. A part that starts with `-` or with a letter comes before
-/// the end of a name and before any other part in its place, so `v1.10.0-rc1`,
-/// `v1.10.0-rc1+b1` and `v1.10.0rc1` come before `v1.10.0` and `v1.10.0+b1`, which come
-/// before `v1.10.0.1`. In one place such a part ranks lowest, then the end of the name, then
-/// other text, then a number, so the order is total.
-/// Names that differ only in leading zeros order as text.
+/// Orders tag names as versions, as GitHub lists them. A name reads as numbers (runs of digits)
+/// and words (runs of letters and `-`, also one that starts with `-`); other characters only
+/// separate them. Numbers compare as numbers and words as bytes. Where the first parts differ in
+/// kind, a word comes after a number; in any later place a number comes after the end of a name,
+/// which comes after a word. So `v1.10.0` comes after `v1.9.0`, `go1.20` after `go1.20rc3`,
+/// `v1.37.2+k3s1` after `v1.37.2-rc2+k3s1`, and `0_9_6d-beta1` after `0_9_6d`. Names that read
+/// the same order as bytes.
 #[must_use]
 pub fn version_order(a: &str, b: &str) -> Ordering {
-    let mut left = runs(a);
-    let mut right = runs(b);
+    let mut left = parts(a);
+    let mut right = parts(b);
+    let mut first = true;
     loop {
         let order = match (left.next(), right.next()) {
             (None, None) => return a.cmp(b),
-            (x, y) => rank(x).cmp(&rank(y)).then_with(|| {
-                let (x, y) = (x.unwrap_or_default(), y.unwrap_or_default());
-                match (number(x), number(y)) {
-                    (Some(x), Some(y)) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
-                    _ => x.cmp(y),
-                }
-            }),
+            (x, y) => rank(x, first)
+                .cmp(&rank(y, first))
+                .then_with(|| match (x, y) {
+                    (Some(Part::Number(x)), Some(Part::Number(y))) => {
+                        x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+                    }
+                    (Some(Part::Word(x)), Some(Part::Word(y))) => x.cmp(y),
+                    _ => Ordering::Equal,
+                }),
         };
         if order != Ordering::Equal {
             return order;
         }
+        first = false;
     }
 }
 

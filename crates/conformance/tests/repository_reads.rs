@@ -643,7 +643,8 @@ async fn access_through_a_team_of_the_upstream_org_counts_for_a_fork() {
 
 #[tokio::test]
 async fn a_pre_release_tag_named_without_a_hyphen_comes_after_its_releases() {
-    // Given tags as Go names them: releases, and candidates and a beta without a hyphen
+    // Given tags as Go names them: releases, and candidates and a beta without a hyphen, and
+    // tags of several families as OpenSSL names them
     let server = start(vec![
         json!({
             "kind": "repository", "owner": "alice", "name": "lang", "visibility": "public",
@@ -653,19 +654,23 @@ async fn a_pre_release_tag_named_without_a_hyphen_comes_after_its_releases() {
                      {"name": "go1.21rc4"}, {"name": "go1.19"}]
         }),
         json!({
-            "kind": "repository", "owner": "alice", "name": "mixed", "visibility": "public",
-            "files": {"README.md": "# mixed\n"},
-            "tags": [{"name": "nightly"}, {"name": "+build"}, {"name": "1.0.0"}]
+            "kind": "repository", "owner": "alice", "name": "ssl", "visibility": "public",
+            "files": {"README.md": "# ssl\n"},
+            "tags": [{"name": "OpenSSL_FIPS_1_0"}, {"name": "3.0-POST-CLANG-FORMAT-WEBKIT"},
+                     {"name": "OpenSSL-engine-0_9_6-beta1"}, {"name": "openssl-3.0.0-beta2"},
+                     {"name": "OpenSSL_1_1_1"}, {"name": "AFTER_COMPAQ_PATCH"},
+                     {"name": "OpenSSL-engine-0_9_6d"}, {"name": "rsaref"},
+                     {"name": "OpenSSL_0_9_1c"}, {"name": "OpenSSL-engine-0_9_6d-beta1"},
+                     {"name": "openssl-3.0.0"}]
         }),
     ])
     .await;
 
     // When
     let tags = GoGithub::new(&server).get("repos/alice/lang/tags").await;
-    let mixed = GoGithub::new(&server).get("repos/alice/mixed/tags").await;
+    let families = GoGithub::new(&server).get("repos/alice/ssl/tags").await;
 
-    // Then the order is the one that live golang/go lists, and a number comes before other
-    // text and a word last
+    // Then the orders are those that live golang/go and openssl/openssl list
     assert_eq!(
         names(&tags, "name"),
         [
@@ -679,7 +684,22 @@ async fn a_pre_release_tag_named_without_a_hyphen_comes_after_its_releases() {
             "go1.19beta1"
         ]
     );
-    assert_eq!(names(&mixed, "name"), ["1.0.0", "+build", "nightly"]);
+    assert_eq!(
+        names(&families, "name"),
+        [
+            "rsaref",
+            "openssl-3.0.0",
+            "openssl-3.0.0-beta2",
+            "OpenSSL-engine-0_9_6d-beta1",
+            "OpenSSL-engine-0_9_6d",
+            "OpenSSL-engine-0_9_6-beta1",
+            "OpenSSL_1_1_1",
+            "OpenSSL_0_9_1c",
+            "OpenSSL_FIPS_1_0",
+            "AFTER_COMPAQ_PATCH",
+            "3.0-POST-CLANG-FORMAT-WEBKIT"
+        ]
+    );
 }
 
 #[tokio::test]
