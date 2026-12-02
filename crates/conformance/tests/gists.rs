@@ -254,6 +254,11 @@ async fn the_lists_show_secret_gists_only_to_their_owner() {
         "since",
     );
     assert_eq!(later, json!([]));
+
+    // And the ghost user, who stands for deleted users, has an empty list, as live
+    // users/ghost/gists answers
+    let ghost = body(&anonymous.get("users/ghost/gists").await, 200, "ghost");
+    assert_eq!(ghost, json!([]));
 }
 
 #[tokio::test]

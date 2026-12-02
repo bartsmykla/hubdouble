@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use http::header::{LINK, LOCATION};
-use hubdouble_model::{ApiError, FieldError, Timestamp};
+use hubdouble_model::{Account, ApiError, FieldError, Timestamp};
 use hubdouble_rest::{Ctx, GithubMedia, Page, PageLimit, Reply, Vnd, accept_header};
 use hubdouble_store::{Accounts, TxMut};
 use serde_json::{Map, Value};
@@ -463,10 +463,12 @@ pub(crate) fn list_public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
+    let login = ctx.param("username")?;
     let user = tx
         .table::<Accounts>()
-        .by_login(ctx.param("username")?)
+        .by_login(login)
         .map(|a| a.id)
+        .or_else(|| Account::is_ghost(0, login).then(|| Account::ghost().id))
         .ok_or_else(|| ApiError::not_found().with_docs(USER_DOCS))?;
     let secret = reads_secret_of(ctx, user);
     let gists: Vec<&Arc<Gist>> = tx
