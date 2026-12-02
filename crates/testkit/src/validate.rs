@@ -658,6 +658,24 @@ pub fn openapi_response(operation_id: &str, status: u16, body: &Value) -> Result
     check(&schema, &OPENAPI.registry, Draft::Draft4, body)
 }
 
+/// The payload schema reference (`#/components/schemas/...`) of the description's webhook
+/// operation for `event` and `action`, whose `X-Github-Event` header is `event` itself.
+fn described_webhook(event: &str, action: &str) -> Option<&'static str> {
+    let key = format!("{event}-{action}").replace('_', "-");
+    let operation = OPENAPI.doc.get("x-webhooks")?.get(key)?.get("post")?;
+    let header = operation.get("parameters")?.as_array()?.iter().find(|p| {
+        p.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.eq_ignore_ascii_case("x-github-event"))
+    })?;
+    if header.get("example").and_then(Value::as_str) != Some(event) {
+        return None;
+    }
+    operation
+        .pointer("/requestBody/content/application~1json/schema/$ref")?
+        .as_str()
+}
+
 /// Validates a webhook payload against octokit's schema for `event` and `action`
 /// (`issue_comment$created`, or `push$event` for an event without actions), or, for an action
 /// that octokit's last release predates, against the pinned description's own
@@ -680,18 +698,12 @@ pub fn webhook_payload(
         ))
         .is_none()
     {
-        let described = action.map(|a| format!("webhook-{event}-{a}").replace('_', "-"));
-        return match described {
-            Some(d)
-                if OPENAPI
-                    .doc
-                    .pointer(&format!("/components/schemas/{d}"))
-                    .is_some() =>
-            {
-                let target = json!({ "$ref": format!("{OPENAPI_URI}#/components/schemas/{d}") });
+        return match action.and_then(|a| described_webhook(event, a)) {
+            Some(schema) => {
+                let target = json!({ "$ref": format!("{OPENAPI_URI}{schema}") });
                 check(&target, &OPENAPI.registry, Draft::Draft4, payload)
             }
-            _ => Err(vec![format!("octokit has no schema {name}")]),
+            None => Err(vec![format!("octokit has no schema {name}")]),
         };
     }
     let target = json!({ "$ref": format!("{OCTOKIT_URI}#/definitions/{name}") });
@@ -1093,8 +1105,10 @@ mod tests {
         // Then the description's webhook-issue-comment-pinned schema finds each of its four
         // missing required members, where an action that no source describes has one error
         let undescribed = webhook_payload("issue_comment", Some("nope"), &incomplete).unwrap_err();
+        let misnamed = webhook_payload("issue-comment", Some("pinned"), &incomplete).unwrap_err();
         assert_eq!(errors.len(), 4, "{errors:?}");
         assert_eq!(undescribed.len(), 1, "{undescribed:?}");
+        assert_eq!(misnamed.len(), 1, "{misnamed:?}");
     }
 
     #[test]
