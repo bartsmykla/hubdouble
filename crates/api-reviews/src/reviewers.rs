@@ -98,7 +98,7 @@ fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     change(ctx, false)
 }
 
-fn may_request(ctx: &Ctx<'_>, issue: &Issue) -> Result<(), ApiError> {
+pub(crate) fn may_request(ctx: &Ctx<'_>, issue: &Issue) -> Result<(), ApiError> {
     let Actor::User { user, .. } = ctx.actor() else {
         return Ok(());
     };

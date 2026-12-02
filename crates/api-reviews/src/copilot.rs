@@ -4,7 +4,7 @@ use hubdouble_rest::{Ctx, Registry, Reply};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{WRITE, shape_error, view};
+use crate::{WRITE, reviewers, shape_error, view};
 
 const DOCS: &str = "https://docs.github.com/rest/pulls/copilot-code-review#request-a-copilot-code-review-for-a-pull-request";
 
@@ -35,7 +35,8 @@ fn effort(body: Option<Value>) -> Result<Option<String>, ApiError> {
 }
 
 fn request(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    view::pull(ctx)?;
+    let issue = view::pull(ctx)?;
+    reviewers::may_request(ctx, &issue)?;
     let effort = effort(ctx.body()?)?;
     let denied = if effort.is_some() {
         Denied {

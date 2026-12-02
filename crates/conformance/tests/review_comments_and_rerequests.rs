@@ -500,9 +500,13 @@ async fn only_the_author_or_a_collaborator_rerequests_and_only_a_team_with_acces
     let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
     let path = format!("{PULL}/requested_reviewers/rerequest");
 
-    // When carol rerequests alice, and bob, the author, rerequests the team without access
+    // When carol rerequests alice and asks for a Copilot review, and bob, the author, rerequests the team without
+    // access
     let stranger = carol
         .call_json(Method::POST, &path, &json!({"reviewers": [fixture::ALICE]}))
+        .await;
+    let copilot = carol
+        .call(Method::POST, &format!("{PULL}/copilot-code-review"))
         .await;
     let team = bob
         .call_json(
@@ -512,9 +516,12 @@ async fn only_the_author_or_a_collaborator_rerequests_and_only_a_team_with_acces
         )
         .await;
 
-    // Then carol is forbidden, the team is refused as GitHub refuses a team without repository access, and
-    // nobody is requested
+    // Then carol is forbidden for both, without a Copilot failure_reason, as the description leaves it out for an
+    // authorization failure other than a flagged actor, the team is refused as GitHub refuses a team without
+    // repository access, and nobody is requested
     check(&stranger, 403, "pulls/rerequest-reviewers");
+    let body = check(&copilot, 403, "pulls/request-copilot-code-review");
+    assert!(body.get("failure_reason").is_none(), "{body}");
     assert_eq!(team.status, StatusCode::UNPROCESSABLE_ENTITY);
     let listed = api_call(
         &bob,
