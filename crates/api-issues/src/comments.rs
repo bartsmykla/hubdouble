@@ -276,6 +276,7 @@ pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     for r in reactions {
         table.remove(r);
     }
+    crate::pins::drop_pin(tx, comment.id);
     tx.table_mut::<IssueComments>().remove(comment.id);
     Ok(Reply::empty())
 }

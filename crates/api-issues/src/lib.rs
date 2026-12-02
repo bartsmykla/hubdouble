@@ -9,6 +9,7 @@ mod issues;
 mod labels;
 mod links;
 mod milestones;
+mod pins;
 mod reactions;
 mod shared;
 
@@ -18,13 +19,14 @@ pub use links::{closing_issues, closing_pull_candidates};
 pub use milestones::{
     IssueMilestone, IssueMilestones, Milestone, MilestoneNumber, MilestoneNumbers, Milestones,
 };
+pub use pins::{PinnedComment, PinnedComments};
 pub use shared::{comment_view, issue_view};
 
 use crate::shared::{ISSUES_READ, ISSUES_WRITE, READ, WRITE};
 
-/// Registers what this crate owns: the issue event and manual link side tables, the `issue_link` kind,
+/// Registers what this crate owns: the issue event, comment pin and manual link side tables, the `issue_link` kind,
 /// the ref subscriber that closes issues from commits and pull requests on the default branch,
-/// the issue, label, comment and reaction operations, and the `Issue`,
+/// the issue, label, comment, comment pin and reaction operations, and the `Issue`,
 /// `IssueComment` and `Repository.issue` GraphQL types and fields.
 pub fn register(r: &mut Registrar<'_>) {
     r.store.register_table::<events::IssueEvents>();
@@ -38,6 +40,9 @@ pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<milestones::IssueMilestones>()
         .on_delete(milestones::forget);
+    r.store
+        .register_table::<pins::PinnedComments>()
+        .on_delete(pins::forget);
     r.git.on_ref_update(links::ref_updated);
     r.admin.kind("issue_link", links::seed);
 
@@ -101,6 +106,8 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("issues/get-comment", READ, comments::get);
     rest.handle("issues/update-comment", WRITE, comments::update);
     rest.handle("issues/delete-comment", WRITE, comments::delete);
+    rest.handle("issues/pin-comment", ISSUES_WRITE, pins::pin);
+    rest.handle("issues/unpin-comment", ISSUES_WRITE, pins::unpin);
     register_reactions(rest);
 
     graphql::register(r.gql);

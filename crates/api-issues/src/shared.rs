@@ -175,6 +175,11 @@ pub fn issue_view(tx: &Tx, urls: &Urls, repo: &Repo, full: &str, i: &Issue) -> r
         ReactionSubjectKind::Issue,
         i.id,
     );
+    if v.pinned_comment.is_some()
+        && let Some(c) = crate::pins::pinned_on(tx, i.id)
+    {
+        v.pinned_comment = Some(serde_json::json!(comment_view(tx, urls, repo, full, i, &c)));
+    }
     v
 }
 
@@ -204,6 +209,9 @@ pub fn comment_view(
         ReactionSubjectKind::IssueComment,
         c.id,
     );
+    if v.pin.is_some() {
+        v.pin = Some(crate::pins::pin_of(tx, urls, c.id));
+    }
     v
 }
 
