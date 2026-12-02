@@ -16,8 +16,8 @@ use crate::kstem::kstem;
 use crate::plain::{Indents, plain_text};
 use crate::query::{Filter, Is, Query, Refusal, YEARS, is_operator, sort_key, tokens};
 use crate::search::{
-    PHRASE_SLOP, TEXT_CHARS, TOO_LONG, Token, analyzed, each_word, folded, people_known,
-    review_bodies, review_comments, run, targets, words,
+    PHRASE_SLOP, TEXT_CHARS, TOO_LONG, Token, analyzed, each_word, folded, organization_scope,
+    people_known, review_bodies, review_comments, run, targets, words,
 };
 
 const OPERATION_DOCS: &str =
@@ -73,7 +73,10 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         );
     }
     if let Some(refusal) = q.refusal {
-        return Err(refused(refusal));
+        return Err(refused(
+            refusal,
+            organization_scope(ctx.tx(), ctx.actor(), &q),
+        ));
     }
     if user_to_server(ctx.actor()) && !q.is_kind {
         return Err(
@@ -171,7 +174,7 @@ fn user_to_server(actor: &Actor) -> bool {
     matches!(actor, Actor::User { token, .. } if token.kind == TokenKind::User && token.app_id.is_some())
 }
 
-fn refused(refusal: Refusal<'_>) -> ApiError {
+fn refused(refusal: Refusal<'_>, organizations: bool) -> ApiError {
     let message = match refusal {
         Refusal::OnlyOperators => "The search contains only logical operators (AND / OR / NOT) \
                                    without any search terms. Logical operators only apply to \
@@ -194,6 +197,9 @@ fn refused(refusal: Refusal<'_>) -> ApiError {
             YEARS.start(),
             YEARS.end()
         ),
+        Refusal::Status if organizations => {
+            "Unknown issue status. Use an exact status name or category key.".to_owned()
+        }
         Refusal::Status => "Issue status search is not available for this query.".to_owned(),
         Refusal::Linked => "Unsupported type for the closing reference filter.".to_owned(),
     };
