@@ -2206,21 +2206,31 @@ impl Matcher {
                 else {
                     continue;
                 };
+                let marks = (groups.mark(), wide.mark());
+                let lists_marks = (found.capacity(), scratch.each_ref().map(Vec::capacity));
                 found.clear();
-                if index.expand(&[fan], &mut found, &mut room).is_none() {
+                let stepped = match index.expand(&[fan], &mut found, &mut room) {
+                    Some(()) => {
+                        let fanned = (found.as_mut_slice(), room);
+                        self.stepped(fanned, (groups, &mut wide), &mut scratch)
+                    }
+                    None => None,
+                };
+                if let Some(stepped) = stepped {
+                    fans.insert((source, fan), stepped);
                     continue;
                 }
-                let marks = (groups.mark(), wide.mark());
-                let fanned = (found.as_mut_slice(), room);
-                if let Some(stepped) = self.stepped(fanned, (groups, &mut wide), &mut scratch) {
-                    fans.insert((source, fan), stepped);
-                } else {
-                    groups.truncate(marks.0.0);
-                    wide.truncate(marks.1.0);
-                    let lists = list_bytes(&found) + scratch.iter().map(list_bytes).sum::<usize>();
-                    let mut room = budget.saturating_sub(held(&wide, groups, &fans, lists));
-                    groups.shrink(marks.0, &mut room);
-                    wide.shrink(marks.1, &mut room);
+                groups.truncate(marks.0.0);
+                wide.truncate(marks.1.0);
+                found.clear();
+                scratch.iter_mut().for_each(Vec::clear);
+                let lists = list_bytes(&found) + scratch.iter().map(list_bytes).sum::<usize>();
+                let mut room = budget.saturating_sub(held(&wide, groups, &fans, lists));
+                groups.shrink(marks.0, &mut room);
+                wide.shrink(marks.1, &mut room);
+                shrink_list_within(&mut found, lists_marks.0, &mut room);
+                for (list, capacity) in scratch.iter_mut().zip(lists_marks.1) {
+                    shrink_list_within(list, capacity, &mut room);
                 }
             }
         }
@@ -4974,7 +4984,7 @@ mod tests {
                 let mut keys = Vec::new();
                 let made = matcher.keys(name, narrow(name.len()), &mut keys, &mut { room });
 
-                // Then the four keys of the four words fit in a list of 4 keys
+                // Then the four keys of the four words fit in a list of 4 keys in both rooms
                 assert!(made.is_some(), "{name} {room}");
                 assert_eq!((keys.len(), keys.capacity()), (4, 4), "{name} {room}");
             }
