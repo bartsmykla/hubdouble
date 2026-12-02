@@ -272,9 +272,16 @@ fn change(
 ) -> Result<Value, ApiError> {
     let before = find(tx, params)?;
     let sender_id = sender(tx, input.sender.as_deref(), before.account_id)?;
-    let plan_id = input.plan.unwrap_or(before.plan_id);
+    let due = before.pending.as_ref().filter(|_| !input.pending);
+    let plan_id = input
+        .plan
+        .or(due.map(|change| change.plan_id))
+        .unwrap_or(before.plan_id);
     plan_of(tx, before.app_id, plan_id)?;
-    let unit_count = input.unit_count.or(before.unit_count);
+    let unit_count = input
+        .unit_count
+        .or(due.and_then(|change| change.unit_count))
+        .or(before.unit_count);
     let previous = hook_purchase(tx, &before, before.plan_id, before.unit_count)?;
     if input.pending {
         let effective_date = input

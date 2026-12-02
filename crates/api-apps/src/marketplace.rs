@@ -191,40 +191,90 @@ impl Holder {
     }
 }
 
-/// A listing's plans and purchases: an App's own, or GitHub's fixed stub data.
-struct Listing<'a> {
-    stubbed: bool,
-    plans: Vec<&'a Plan>,
-    purchases: Vec<(&'a Purchase, Holder)>,
+/// A listing's plans and purchases: an App's own, or GitHub's fixed stub data. Accounts are
+/// looked up only for the purchases a request renders.
+enum Listing<'a> {
+    Live { tx: &'a Tx, app_id: i64 },
+    Stub,
 }
 
-impl Listing<'_> {
-    fn plan(&self, id: i64) -> Option<&Plan> {
-        self.plans.iter().copied().find(|p| p.id == id)
+impl<'a> Listing<'a> {
+    fn stubbed(&self) -> bool {
+        matches!(self, Listing::Stub)
+    }
+
+    fn plans(&self) -> Vec<&'a Plan> {
+        match self {
+            Listing::Live { tx, app_id } => tx
+                .table::<Plans>()
+                .children(*app_id)
+                .map(AsRef::as_ref)
+                .collect(),
+            Listing::Stub => STUB.plans.iter().collect(),
+        }
+    }
+
+    fn plan(&self, id: i64) -> Option<&'a Plan> {
+        match self {
+            Listing::Live { tx, app_id } => tx
+                .table::<Plans>()
+                .get(id)
+                .filter(|p| p.app_id == *app_id)
+                .map(AsRef::as_ref),
+            Listing::Stub => STUB.plans.iter().find(|p| p.id == id),
+        }
+    }
+
+    fn on_plan(&self, plan_id: i64) -> Vec<&'a Purchase> {
+        match self {
+            Listing::Live { tx, app_id } => tx
+                .table::<Purchases>()
+                .children(*app_id)
+                .filter(|p| p.plan_id == plan_id)
+                .map(AsRef::as_ref)
+                .collect(),
+            Listing::Stub => STUB
+                .purchases
+                .iter()
+                .map(|(p, _)| p)
+                .filter(|p| p.plan_id == plan_id)
+                .collect(),
+        }
+    }
+
+    fn of_account(&self, account_id: i64) -> Option<&'a Purchase> {
+        match self {
+            Listing::Live { tx, app_id } => tx
+                .table::<Purchases>()
+                .by_key(&purchase_key(*app_id, account_id))
+                .map(AsRef::as_ref),
+            Listing::Stub => STUB
+                .purchases
+                .iter()
+                .map(|(p, _)| p)
+                .find(|p| p.account_id == account_id),
+        }
+    }
+
+    fn holder(&self, purchase: &Purchase) -> Option<Holder> {
+        match self {
+            Listing::Live { tx, app_id } => {
+                let account = tx.table::<Accounts>().get(purchase.account_id)?;
+                Some(Holder::of(tx, *app_id, account))
+            }
+            Listing::Stub => STUB
+                .purchases
+                .iter()
+                .find(|(p, _)| p.id == purchase.id)
+                .map(|(_, h)| h.clone()),
+        }
     }
 }
 
 fn live<'a>(ctx: &'a Ctx<'_>) -> Result<Listing<'a>, ApiError> {
-    let app_id = app(ctx)?.id;
-    let tx = ctx.tx();
-    let accounts = tx.table::<Accounts>();
-    Ok(Listing {
-        stubbed: false,
-        plans: tx
-            .table::<Plans>()
-            .children(app_id)
-            .map(AsRef::as_ref)
-            .collect(),
-        purchases: tx
-            .table::<Purchases>()
-            .children(app_id)
-            .filter_map(|p| {
-                Some((
-                    p.as_ref(),
-                    Holder::of(tx, app_id, accounts.get(p.account_id)?),
-                ))
-            })
-            .collect(),
+    Ok(Listing::Live {
+        tx: ctx.tx(),
+        app_id: app(ctx)?.id,
     })
 }
 
@@ -312,15 +362,7 @@ const STUB_BILLING_EMAIL: &str = "billing@github.com";
 
 fn stub<'a>(ctx: &Ctx<'_>) -> Result<Listing<'a>, ApiError> {
     app(ctx)?;
-    Ok(stub_listing())
-}
-
-fn stub_listing() -> Listing<'static> {
-    Listing {
-        stubbed: true,
-        plans: STUB.plans.iter().collect(),
-        purchases: STUB.purchases.iter().map(|(p, h)| (p, h.clone())).collect(),
-    }
+    Ok(Listing::Stub)
 }
 
 fn holder_rest(holder: &Holder, stubbed: bool, urls: &Urls) -> Value {
@@ -371,35 +413,24 @@ impl<'a> PlanView<'a> {
 
 fn plans(ctx: &Ctx<'_>, listing: &Listing<'_>) -> Result<Reply, ApiError> {
     let urls = ctx.urls();
-    ctx.page(&listing.plans, |plan| PlanView::new(urls, plan))
+    ctx.page(&listing.plans(), |plan| PlanView::new(urls, plan))
 }
 
-fn purchase_rest(
-    urls: &Urls,
-    listing: &Listing<'_>,
-    purchase: &Purchase,
-    holder: &Holder,
-) -> Result<Value, ApiError> {
-    let plan = |id| {
-        listing
-            .plan(id)
-            .map(|p| PlanView::new(urls, p))
-            .ok_or_else(ApiError::not_found)
+fn purchase_rest(urls: &Urls, listing: &Listing<'_>, purchase: &Purchase) -> Value {
+    let Some(holder) = listing.holder(purchase) else {
+        return Value::Null;
     };
-    let pending = purchase
-        .pending
-        .as_ref()
-        .map(|change| {
-            Ok::<_, ApiError>(json!({
-                "effective_date": change.effective_date,
-                "unit_count": change.unit_count,
-                "id": change.id,
-                "plan": plan(change.plan_id)?,
-                "is_installed": holder.installed,
-            }))
+    let plan = |id| listing.plan(id).map(|p| PlanView::new(urls, p));
+    let pending = purchase.pending.as_ref().map(|change| {
+        json!({
+            "effective_date": change.effective_date,
+            "unit_count": change.unit_count,
+            "id": change.id,
+            "plan": plan(change.plan_id),
+            "is_installed": holder.installed,
         })
-        .transpose()?;
-    let mut out = holder_rest(holder, listing.stubbed, urls);
+    });
+    let mut out = holder_rest(&holder, listing.stubbed(), urls);
     out["marketplace_pending_change"] = json!(pending);
     out["marketplace_purchase"] = json!({
         "billing_cycle": purchase.billing_cycle,
@@ -409,9 +440,9 @@ fn purchase_rest(
         "on_free_trial": purchase.on_free_trial,
         "free_trial_ends_on": purchase.free_trial_ends_on,
         "updated_at": purchase.updated_at,
-        "plan": plan(purchase.plan_id)?,
+        "plan": plan(purchase.plan_id),
     });
-    Ok(out)
+    out
 }
 
 fn invalid_field(field: &str) -> ApiError {
@@ -436,15 +467,11 @@ fn accounts(ctx: &Ctx<'_>, listing: &Listing<'_>) -> Result<Reply, ApiError> {
         Some(_) => return Err(invalid_field("direction")),
     } && ctx.query().get("sort").is_some();
     let plan_id = ctx.param_i64("plan_id")?;
-    if !listing.stubbed && listing.plan(plan_id).is_none() {
+    if !listing.stubbed() && listing.plan(plan_id).is_none() {
         return Err(ApiError::not_found());
     }
-    let mut on_plan: Vec<&(&Purchase, Holder)> = listing
-        .purchases
-        .iter()
-        .filter(|(p, _)| p.plan_id == plan_id)
-        .collect();
-    on_plan.sort_by_key(|(p, _)| {
+    let mut on_plan = listing.on_plan(plan_id);
+    on_plan.sort_by_key(|p| {
         let at = if updated { p.updated_at } else { p.created_at };
         (at, p.id)
     });
@@ -452,29 +479,22 @@ fn accounts(ctx: &Ctx<'_>, listing: &Listing<'_>) -> Result<Reply, ApiError> {
         on_plan.reverse();
     }
     let urls = ctx.urls();
-    let rendered = on_plan
-        .iter()
-        .map(|(p, h)| purchase_rest(urls, listing, p, h))
-        .collect::<Result<Vec<_>, _>>()?;
-    ctx.page(&rendered, Clone::clone)
+    ctx.page(&on_plan, |p| purchase_rest(urls, listing, p))
 }
 
 fn account(ctx: &Ctx<'_>, listing: &Listing<'_>) -> Result<Reply, ApiError> {
     let id = ctx.param_i64("account_id")?;
-    let (purchase, holder) = listing
-        .purchases
-        .iter()
-        .find(|(_, h)| h.id == id)
+    let purchase = listing
+        .of_account(id)
+        .filter(|p| listing.holder(p).is_some())
         .ok_or_else(ApiError::not_found)?;
-    Reply::json(&purchase_rest(ctx.urls(), listing, purchase, holder)?)
+    Reply::json(&purchase_rest(ctx.urls(), listing, purchase))
 }
 
-fn user_purchase(
-    urls: &Urls,
-    listing: &Listing<'_>,
-    purchase: &Purchase,
-    holder: &Holder,
-) -> Value {
+fn user_purchase(urls: &Urls, listing: &Listing<'_>, purchase: &Purchase) -> Value {
+    let account = listing
+        .holder(purchase)
+        .map(|h| holder_rest(&h, listing.stubbed(), urls));
     json!({
         "billing_cycle": purchase.billing_cycle,
         "next_billing_date": purchase.next_billing_date,
@@ -482,7 +502,7 @@ fn user_purchase(
         "free_trial_ends_on": purchase.free_trial_ends_on,
         "unit_count": purchase.unit_count,
         "updated_at": purchase.updated_at,
-        "account": holder_rest(holder, listing.stubbed, urls),
+        "account": account,
         "plan": listing.plan(purchase.plan_id).map(|p| PlanView::new(urls, p)),
     })
 }
@@ -508,32 +528,26 @@ fn mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let Some(app_id) = app_id else {
         return ctx.page(&Vec::<Value>::new(), Clone::clone);
     };
+    let listing = Listing::Live { tx, app_id };
     let accounts = tx.table::<Accounts>();
-    let purchases = tx.table::<Purchases>();
-    let rows: Vec<(&Purchase, Holder)> = billed(tx, user_id)
+    let rows: Vec<&Purchase> = billed(tx, user_id)
         .into_iter()
-        .filter_map(|id| {
-            let purchase = purchases.by_key(&purchase_key(app_id, id))?;
-            Some((purchase.as_ref(), Holder::of(tx, app_id, accounts.get(id)?)))
-        })
+        .filter(|id| accounts.get(*id).is_some())
+        .filter_map(|id| listing.of_account(id))
         .collect();
-    let listing = Listing {
-        stubbed: false,
-        plans: tx
-            .table::<Plans>()
-            .children(app_id)
-            .map(AsRef::as_ref)
-            .collect(),
-        purchases: Vec::new(),
-    };
     let urls = ctx.urls();
-    ctx.page(&rows, |(p, h)| user_purchase(urls, &listing, p, h))
+    ctx.page(&rows, |p| user_purchase(urls, &listing, p))
 }
 
+/// Every stub purchase on one page, without a `Link` header, as live GitHub answered
+/// `user/marketplace_purchases/stubbed?per_page=1&page=2` on 2026-12-02.
 fn stubbed_mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let listing = stub_listing();
+    let listing = Listing::Stub;
     let urls = ctx.urls();
-    ctx.page(&listing.purchases, |(p, h)| {
-        user_purchase(urls, &listing, p, h)
-    })
+    let all: Vec<Value> = STUB
+        .purchases
+        .iter()
+        .map(|(p, _)| user_purchase(urls, &listing, p))
+        .collect();
+    Reply::json(&all)
 }

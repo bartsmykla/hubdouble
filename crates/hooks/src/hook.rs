@@ -308,7 +308,9 @@ impl AppHookConfig {
             "insecure_ssl": if self.insecure_ssl { "1" } else { "0" },
         });
         if let Some(hook) = webhook {
-            config["url"] = json!(hook.url);
+            if !hook.url.is_empty() {
+                config["url"] = json!(hook.url);
+            }
             if hook.secret.as_deref().is_some_and(|s| !s.is_empty()) {
                 config["secret"] = json!("********");
             }

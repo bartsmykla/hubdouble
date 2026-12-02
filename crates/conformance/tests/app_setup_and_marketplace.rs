@@ -167,14 +167,20 @@ async fn an_app_without_a_webhook_gets_one_through_the_configuration_inactive() 
     // Then it has no URL or secret
     assert_eq!(config, json!({"content_type": "json", "insecure_ssl": "0"}));
 
-    // When it sets a URL and a secret
+    // When it sets only a secret
+    let config = ok(&other
+        .call_json(Method::PATCH, "app/hook/config", &json!({"secret": "s"}))
+        .await);
+
+    // Then the configuration keeps it, still without a URL
+    assert_eq!(config["secret"], "********");
+    assert_eq!(config.get("url"), None);
+    assert_eq!(ok(&other.get("app/hook/config").await), config);
+
+    // When it then sets a URL
     let url = server.receiver.url().to_owned();
     let config = ok(&other
-        .call_json(
-            Method::PATCH,
-            "app/hook/config",
-            &json!({"url": url, "secret": "s"}),
-        )
+        .call_json(Method::PATCH, "app/hook/config", &json!({"url": url}))
         .await);
 
     // Then the configuration holds them, and no event goes out, as changing the configuration
@@ -394,6 +400,21 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
 
     // Then it sees only its request
     assert_eq!(other[0]["id"], 8003);
+
+    // When the installation on the org, which fulfilled the org's request, is deleted
+    let deleted = server
+        .admin(
+            Method::DELETE,
+            &format!("installation/{}", fixture::INSTALLATION_ID),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+
+    // Then the fulfilled request does not come back
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(requests.as_array().map(Vec::len), Some(1));
+    assert_eq!(requests[0]["id"], 8001);
 }
 
 fn market() -> Builder {
@@ -619,11 +640,12 @@ async fn the_stubbed_marketplace_reads_serve_githubs_fixed_data() {
     // When a user lists the stubbed subscriptions
     let mine = ok(&GoGithub::new(&server)
         .with_token(fixture::ALICE_TOKEN)
-        .get("user/marketplace_purchases/stubbed")
+        .get("user/marketplace_purchases/stubbed?per_page=1&page=2")
         .await);
+    assert_eq!(mine.as_array().map(Vec::len), Some(2));
 
-    // Then they are the fixed purchases that live GitHub answers (gh api
-    // user/marketplace_purchases/stubbed, 2026-12-02)
+    // Then they are the fixed purchases that live GitHub answers, both on one page whatever the
+    // page asked (gh api 'user/marketplace_purchases/stubbed?per_page=1&page=2', 2026-12-02)
     assert_eq!(mine[0]["account"]["login"], "github");
     assert_eq!(mine[0]["account"]["id"], 4);
     assert_eq!(
@@ -775,6 +797,42 @@ async fn the_admin_api_buys_changes_and_cancels_a_plan_and_the_app_gets_each_eve
         ))
         .await;
     assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_change_at_once_without_a_plan_applies_the_pending_change() {
+    // Given the org's paid plan with a pending downgrade to the free plan
+    let server = market().start().await;
+    let acme = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::ORG
+    );
+    let pending = server
+        .admin(
+            Method::PATCH,
+            &acme,
+            Some(&json!({"plan": FREE_PLAN_ID, "pending": true})),
+        )
+        .await;
+    assert_eq!(pending.status, StatusCode::OK, "{:?}", pending.body);
+
+    // When the change takes effect, without naming the plan again
+    let applied = server.admin(Method::PATCH, &acme, Some(&json!({}))).await;
+    assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.body);
+
+    // Then the org is on the free plan, nothing is pending, and the App got changed
+    let read = ok(&app(&server)
+        .get(&format!("marketplace_listing/accounts/{}", fixture::ORG_ID))
+        .await);
+    assert_eq!(read["marketplace_purchase"]["plan"]["id"], FREE_PLAN_ID);
+    assert_eq!(read["marketplace_pending_change"], Value::Null);
+    let events = purchase_events(&server).await;
+    assert_eq!(events.last().unwrap()["action"], "changed");
+    assert_eq!(
+        events.last().unwrap()["previous_marketplace_purchase"]["plan"]["id"],
+        PRO_PLAN_ID
+    );
 }
 
 fn rows(server: &TestServer) -> [usize; 5] {

@@ -78,7 +78,8 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             }
         };
     }
-    let webhook = (!hook.url.is_empty() || app.webhook.is_some()).then_some(hook);
+    let webhook =
+        (!hook.url.is_empty() || hook.secret.is_some() || app.webhook.is_some()).then_some(hook);
     let tx = ctx.tx_mut()?;
     if webhook != app.webhook {
         app.webhook = webhook;

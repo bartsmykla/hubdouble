@@ -74,8 +74,15 @@ pub(crate) fn forget_app(tx: &mut TxMut<'_>, app_id: i64) {
     reason = "a deletion subscriber returns a Result"
 )]
 fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
-    let Deleted::Account(account) = deleted else {
-        return Ok(());
+    let account = match deleted {
+        Deleted::Account(account) => account,
+        Deleted::Installation(installation) => {
+            let (app, account) = (installation.app_id, installation.account_id);
+            tx.table_mut::<InstallationRequests>()
+                .remove_where(|r| r.app_id == app && r.account_id == account);
+            return Ok(());
+        }
+        Deleted::Repo(_) | Deleted::Team(_) | Deleted::Environment(_) => return Ok(()),
     };
     let id = account.id;
     let apps: Vec<i64> = tx.table::<Apps>().children(id).map(|a| a.id).collect();
