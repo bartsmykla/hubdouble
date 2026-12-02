@@ -579,6 +579,7 @@ impl Classes {
             sets.push(covering.clone());
         }
         drop(covering);
+        bytes -= size_of_val(found);
         bytes += 2 * sets.len() * size_of::<u32>();
         if bytes > limit {
             return None;
@@ -2207,7 +2208,7 @@ impl Matcher {
             for (fan, at) in (0_u32..).zip(&index.fans) {
                 let lists = list_bytes(&found) + scratch.iter().map(list_bytes).sum::<usize>();
                 let Some(mut room) = budget
-                    .checked_sub(held(&wide, groups, &fans, lists) + table_growth(&fans, 1))
+                    .checked_sub(held(&wide, groups, &fans, lists))
                     .filter(|_| at.steps.len() > CHEAP)
                 else {
                     continue;
@@ -2222,7 +2223,9 @@ impl Matcher {
                     }
                     None => None,
                 };
-                if let Some(stepped) = stepped {
+                let lists = list_bytes(&found) + scratch.iter().map(list_bytes).sum::<usize>();
+                let kept = held(&wide, groups, &fans, lists) + table_growth(&fans, 1);
+                if let Some(stepped) = stepped.filter(|_| kept <= budget) {
                     fans.insert((source, fan), stepped);
                     continue;
                 }
@@ -2357,7 +2360,8 @@ impl Matcher {
                 at.memo.insert((source, segment.text), (NONE, NONE));
                 return Some(());
             }
-            at.room_after(table_growth(&at.memo, 1) + vec_growth(&at.parts, out.len()))?;
+            let memo_growth = if seen { 0 } else { table_growth(&at.memo, 1) };
+            at.room_after(memo_growth + vec_growth(&at.parts, out.len()))?;
             let from = narrow(at.parts.len());
             at.parts.extend_from_slice(out);
             at.memo
@@ -2426,12 +2430,13 @@ impl Matcher {
         if let Some(index) = self.index(&at.built, source) {
             index.expand(&[fan], &mut at.found, &mut room)?;
         }
-        let room = at.room_after(table_growth(&at.fans, 1))?;
+        let room = at.room()?;
         let stepped = self.stepped(
             (&mut at.found, room),
             (&mut at.groups, &mut at.built),
             &mut at.scratch,
         )?;
+        at.room_after(table_growth(&at.fans, 1))?;
         at.fans.insert((source, fan), stepped);
         Some(stepped)
     }
@@ -2439,14 +2444,22 @@ impl Matcher {
     fn found_step(&self, at: &mut Stepper<'_, '_>, source: u32) -> Option<Stepped> {
         at.found.sort_unstable();
         at.found.dedup();
-        at.key.clear();
-        let mut room = at.room()?;
-        reserve_within(&mut at.key, 1 + 2 * at.found.len(), &mut room)?;
-        at.key.push(source);
-        at.key
-            .extend(at.found.iter().flat_map(|&(state, group)| [state, group]));
-        if let Some(&stepped) = at.known.get(at.key.as_slice()) {
-            return Some(stepped);
+        let cached = at.found.len() > CHEAP
+            || at.found.iter().any(|&(state, _)| {
+                self.states
+                    .get(state as usize)
+                    .is_some_and(|state| !matches!(state.step, Step::Done))
+            });
+        if cached {
+            at.key.clear();
+            let mut room = at.room()?;
+            reserve_within(&mut at.key, 1 + 2 * at.found.len(), &mut room)?;
+            at.key.push(source);
+            at.key
+                .extend(at.found.iter().flat_map(|&(state, group)| [state, group]));
+            if let Some(&stepped) = at.known.get(at.key.as_slice()) {
+                return Some(stepped);
+            }
         }
         let room = at.room()?;
         let stepped = self.stepped(
@@ -2454,7 +2467,7 @@ impl Matcher {
             (&mut at.groups, &mut at.built),
             &mut at.scratch,
         )?;
-        if at.found.len() > CHEAP || stepped.frame.is_some() || stepped.scope.is_some() {
+        if cached {
             let key_bytes = at.key.len() * size_of::<u32>();
             at.room_after(table_growth(&at.known, 1) + key_bytes)?;
             at.keys += key_bytes;
@@ -2521,11 +2534,11 @@ impl Matcher {
         if let Some(&id) = at.merged.get(block) {
             return Some(id);
         }
-        at.room_after(table_growth(&at.uses, 1))?;
-        let uses = at
-            .uses
-            .entry(FixedState::default().hash_one(block))
-            .or_insert(0);
+        let hash = FixedState::default().hash_one(block);
+        if !at.uses.contains_key(&hash) {
+            at.room_after(table_growth(&at.uses, 1))?;
+        }
+        let uses = at.uses.entry(hash).or_insert(0);
         *uses = uses.saturating_add(readers);
         let total: usize = block
             .iter()
@@ -2674,8 +2687,12 @@ impl Matcher {
 
 fn seen_before(at: &mut Stepper<'_, '_>) -> Option<bool> {
     let hash = FixedState::default().hash_one(at.key.as_slice());
+    if at.seen_sigs.contains(&hash) {
+        return Some(true);
+    }
     at.room_after(set_growth(&at.seen_sigs, 1))?;
-    Some(!at.seen_sigs.insert(hash))
+    at.seen_sigs.insert(hash);
+    Some(false)
 }
 
 fn joined(at: &mut Stepper<'_, '_>, out: &mut Vec<Stepped>) -> Option<()> {
@@ -5309,7 +5326,7 @@ mod tests {
     }
 
     #[test]
-    fn a_step_that_the_walk_does_not_cache_takes_no_room_for_the_step_cache() {
+    fn a_step_that_the_walk_does_not_cache_takes_no_room_for_the_step_cache_or_its_key() {
         // Given a matcher whose rule ends in one finished state, and a walk that found one
         // entry of that state, a step with no later index that the walk does not cache
         let rules = Rules::of("a @o\n".to_owned(), LIMITS);
@@ -5333,15 +5350,208 @@ mod tests {
             Some((stepped, at))
         });
 
-        // Then the step ends files and directories, caches nothing, and the smallest room it
-        // fits leaves less than one entry of the step cache
+        // Then the step ends files and directories, caches nothing, holds no key, and the
+        // smallest room it fits leaves less than one entry of the step cache
         let (stepped, at) = fit.expect("the step fits in 1 KiB");
         assert!(stepped.file.is_some() && stepped.dir.is_some());
         assert!(at.known.is_empty());
+        assert_eq!(at.key.capacity(), 0);
         assert!(
             at.room()
                 .is_some_and(|left| left < table_growth(&at.known, 1))
         );
+    }
+
+    #[test]
+    fn a_signature_that_a_full_set_of_seen_signatures_holds_is_seen_with_no_room_left() {
+        // Given a walk with no room left whose set of seen signatures is full and holds the
+        // hash of its signature key
+        let mut at = Stepper::new((Groups::new(&[]), Built::after(2)), 0);
+        at.key.extend([START, 7, 9]);
+        let hash = FixedState::default().hash_one(at.key.as_slice());
+        at.seen_sigs = HashSet::with_capacity_and_hasher(3, FixedState::default());
+        at.seen_sigs.extend([hash, hash ^ 1, hash ^ 2]);
+        assert_eq!(at.seen_sigs.len(), at.seen_sigs.capacity());
+        at.budget = at.held();
+
+        // When the walk asks whether it saw the signature before
+        let seen = super::seen_before(&mut at);
+
+        // Then it did
+        assert_eq!(seen, Some(true));
+    }
+
+    #[test]
+    fn a_block_whose_use_count_a_full_table_holds_is_counted_with_no_room_left() {
+        // Given a walk that built two indexes of the rule `*.rs`, with no room left and a full
+        // table of use counts that holds a count of 0 for the block of both indexes
+        let rules = Rules::of("*.rs @o\n".to_owned(), LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let glob = matcher
+            .states
+            .iter()
+            .position(|at| matches!(at.step, Step::Glob))
+            .map_or(0, narrow);
+        let fixed = (
+            Groups::new(&matcher.groups),
+            Built::after(matcher.wide.next()),
+        );
+        let mut at = Stepper::new(fixed, 0);
+        let mut room = 1 << 20;
+        let block: Vec<u32> = (0..2)
+            .filter_map(|group| {
+                let entries = vec![(glob, group)];
+                at.built
+                    .add(entries, (&matcher.states, &mut room), &mut at.groups)
+            })
+            .collect();
+        let hash = FixedState::default().hash_one(block.as_slice());
+        at.uses = HashMap::with_capacity_and_hasher(3, FixedState::default());
+        at.uses.extend([(hash, 0), (hash ^ 1, 0), (hash ^ 2, 0)]);
+        assert_eq!(at.uses.len(), at.uses.capacity());
+        at.budget = at.held();
+
+        // When the walk counts the block for no reader
+        let merged = matcher.merged_block(&mut at, &block, 0);
+
+        // Then the block, used by no reader, is left unmerged
+        assert_eq!(block.len(), 2);
+        assert_eq!(merged, Some(NONE));
+    }
+
+    #[test]
+    fn a_segment_that_its_full_memo_marked_takes_no_room_for_a_new_memo_entry() {
+        // Given the rule `/p*/q*/r`, a walk that stepped from the start into the directory `p1`,
+        // and a memo of 3 slots that marked the segment `q1` from that directory, with one more
+        // segment or two
+        let rules = Rules::of("/p*/q*/r @o\n".to_owned(), LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let smallest = |others: &[&'static str]| {
+            (0..4 << 10).find(|&room| {
+                let fixed = (
+                    Groups::new(&matcher.groups),
+                    Built::after(matcher.wide.next()),
+                );
+                let mut at = Stepper::new(fixed, 1 << 20);
+                let (mut first, mut next, mut out) = (Vec::new(), Vec::new(), Vec::new());
+                let Some(frame) = matcher.segment(&mut at, "p1", &mut first).and_then(|p1| {
+                    matcher.step(&rules.text, &mut at, START, &p1, &mut out)?;
+                    out.first()?.frame
+                }) else {
+                    return false;
+                };
+                at.memo = HashMap::with_capacity_and_hasher(3, FixedState::default());
+                at.memo.insert((frame, "q1"), (NONE, NONE));
+                at.memo
+                    .extend(others.iter().map(|&text| ((frame, text), (NONE, NONE))));
+                let Some(q1) = matcher.segment(&mut at, "q1", &mut next) else {
+                    return false;
+                };
+                at.budget = at.held() + room;
+                matcher
+                    .step(&rules.text, &mut at, frame, &q1, &mut out)
+                    .is_some()
+            })
+        };
+
+        // When the walk steps into `q1` in each room up to 4 KiB, with a free slot in the memo
+        // and with a full memo
+        let (free, full) = (smallest(&["x1"]), smallest(&["x1", "x2"]));
+
+        // Then the full memo needs no more room, since the entry of `q1` is already there
+        assert!(free.is_some());
+        assert_eq!(full, free);
+    }
+
+    #[test]
+    fn a_fan_step_needs_room_for_its_cache_entry_only_after_its_step() {
+        // Given 6 rules `/p*/qN`, whose fan `p*` leads to 6 steps that the matcher does not cache
+        let text = (0..6).fold(String::new(), |text, n| text + &format!("/p*/q{n} @w{n}\n"));
+        let rules = Rules::of(text, LIMITS);
+        let matcher = &whole(&rules).matcher;
+        assert!(matcher.wide_fans.is_empty());
+        let smallest = |slots: usize| {
+            (0..4 << 10).find(|&room| {
+                let fixed = (
+                    Groups::new(&matcher.groups),
+                    Built::after(matcher.wide.next()),
+                );
+                let mut at = Stepper::new(fixed, 0);
+                at.fans = HashMap::with_capacity_and_hasher(slots, FixedState::default());
+                at.budget = at.held() + room;
+                matcher.fan_step(&mut at, START, 0).is_some()
+            })
+        };
+
+        // When the fan step is made in each room up to 4 KiB, by a walk whose fan cache has
+        // free slots and by one whose fan cache must grow
+        let (free, grown) = (smallest(3), smallest(0));
+
+        // Then the walk whose cache must grow needs less than one growth of the cache more,
+        // since the step gives back its temporary lists before the cache grows
+        let growth = table_growth(&HashMap::<(u32, u32), Stepped, FixedState>::default(), 1);
+        assert!(
+            free.zip(grown)
+                .is_some_and(|(free, grown)| grown < free + growth)
+        );
+    }
+
+    #[test]
+    fn a_wide_fan_needs_room_for_its_cache_entry_only_after_its_step() {
+        // Given 16 rules `/p*/qN` and 16 rules `/p*/**/zN`, whose wide fan `p*` leads to 32 steps
+        let text = (0..16).fold(String::new(), |text, n| {
+            text + &format!("/p*/q{n} @w{n}\n/p*/**/z{n} @v{n}\n")
+        });
+        let rules = Rules::of(text, LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let ((source, fan), _) = matcher.wide_fans.iter().next().expect("a cached fan");
+        assert_eq!((*source, matcher.wide_fans.len()), (START, 1));
+        let step = |budget: usize| {
+            let mut groups = Groups::new(&matcher.groups);
+            let base = groups.held();
+            let mut wide = Built::after(2);
+            let (mut found, mut scratch) = (Vec::new(), [Vec::new(), Vec::new(), Vec::new()]);
+            let mut room = budget;
+            matcher.start.expand(&[*fan], &mut found, &mut room)?;
+            let fanned = (found.as_mut_slice(), room);
+            matcher.stepped(fanned, (&mut groups, &mut wide), &mut scratch)?;
+            let lists = list_bytes(&found) + scratch.iter().map(list_bytes).sum::<usize>();
+            Some(wide.held() + groups.held() - base + lists)
+        };
+
+        // When the step of the fan alone, and the wide steps, are made in each room up to 16 KiB
+        let alone = (0..16 << 10).find(|&budget| step(budget).is_some());
+        let cached = (0..16 << 10).find(|&budget| {
+            let mut groups = Groups::new(&matcher.groups);
+            !matcher.wide_steps(&mut groups, budget).1.is_empty()
+        });
+
+        // Then the wide steps cache the fan in the larger of the room of its step alone and
+        // the room of what the step keeps with one growth of the fan cache
+        let growth = table_growth(&HashMap::<(u32, u32), Stepped, FixedState>::default(), 1);
+        let kept = step(1 << 30).map(|kept| kept + growth);
+        assert!(alone.is_some() && kept.is_some());
+        assert_eq!(cached, alone.zip(kept).map(|(alone, kept)| alone.max(kept)));
+    }
+
+    #[test]
+    fn a_direct_build_gives_back_the_list_of_its_scan_before_it_builds_its_chains() {
+        // Given the rule `a`, 4 rules `zN` that cover no path, and the path `a`
+        let text = (0..4).fold("a @o\n".to_owned(), |text, n| text + &format!("z{n} @o\n"));
+        let rules = Rules::of(text, LIMITS);
+        let paths = ["a".to_owned()];
+        let smallest = |found: &[u32]| {
+            (0..4 << 10).find(|&limit| Classes::direct(&rules, found, &paths, limit).is_some())
+        };
+
+        // When a direct build of the rule `a` alone, and of all 5 rules, is made in each limit
+        // up to 4 KiB
+        let (alone, all) = (smallest(&[0]), smallest(&[0, 1, 2, 3, 4]));
+
+        // Then the rules that cover no path need no more room, since the list that scanned
+        // them is gone before the chains are built
+        assert!(alone.is_some());
+        assert_eq!(all, alone);
     }
 
     #[test]
