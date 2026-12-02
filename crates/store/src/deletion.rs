@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
+use foldhash::fast::FixedState;
 use hubdouble_model::{Account, ApiError, Environment, Repo, RulesetSource, Team};
 
 use crate::blobs::Blobs;
@@ -70,57 +71,127 @@ fn drop_issue_references(tx: &mut TxMut<'_>, gone: &Gone) {
     });
 }
 
-fn delete_with(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result<(), ApiError> {
-    let started = match deleted {
-        Deleted::Repo(repo) => gone.repos.insert(repo.id),
-        Deleted::Team(team) => gone.teams.insert(team.id),
-        Deleted::Account(account) => gone.accounts.insert(account.id),
-        Deleted::Environment(_) => true,
-    };
-    if !started {
-        return Ok(());
+enum Work {
+    Start(Deleted),
+    Repo(i64),
+    Team(i64),
+    Resume(Deleted, Step),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Start,
+    Teams,
+    Bots,
+    Nested,
+    Environments,
+    Finish,
+}
+
+impl Step {
+    fn next(self) -> Self {
+        match self {
+            Self::Start => Self::Teams,
+            Self::Teams => Self::Bots,
+            Self::Bots => Self::Nested,
+            Self::Nested => Self::Environments,
+            Self::Environments | Self::Finish => Self::Finish,
+        }
     }
-    if let Deleted::Account(account) = deleted {
-        let repos: Vec<i64> = tx
+}
+
+fn delete_with(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result<(), ApiError> {
+    let mut work = vec![Work::Start(deleted.clone())];
+    while let Some(next) = work.pop() {
+        let (deleted, step) = match next {
+            Work::Resume(deleted, step) => (deleted, step),
+            Work::Start(deleted) => (deleted, Step::Start),
+            Work::Repo(id) => match tx.table::<Repos>().get(id) {
+                Some(repo) => (Deleted::Repo(repo.clone()), Step::Start),
+                None => continue,
+            },
+            Work::Team(id) => match tx.table::<Teams>().get(id) {
+                Some(team) => (Deleted::Team(team.clone()), Step::Start),
+                None => continue,
+            },
+        };
+        if step == Step::Start && !gone.start(&deleted) {
+            continue;
+        }
+        if step == Step::Finish {
+            finish(tx, &deleted)?;
+            continue;
+        }
+        let children = children(tx, &deleted, step);
+        work.push(Work::Resume(deleted, step.next()));
+        work.extend(children.into_iter().rev());
+    }
+    Ok(())
+}
+
+impl Gone {
+    fn start(&mut self, deleted: &Deleted) -> bool {
+        match deleted {
+            Deleted::Repo(repo) => self.repos.insert(repo.id),
+            Deleted::Team(team) => self.teams.insert(team.id),
+            Deleted::Account(account) => self.accounts.insert(account.id),
+            Deleted::Environment(_) => true,
+        }
+    }
+}
+
+fn children(tx: &TxMut<'_>, deleted: &Deleted, step: Step) -> Vec<Work> {
+    match (step, deleted) {
+        (Step::Start, Deleted::Account(account)) => tx
             .table::<Repos>()
             .children(account.id)
-            .map(|r| r.id)
-            .collect();
-        for id in repos {
-            if let Some(repo) = tx.table::<Repos>().get(id).cloned() {
-                delete_with(tx, &Deleted::Repo(repo), gone)?;
-            }
+            .map(|r| Work::Repo(r.id))
+            .collect(),
+        (Step::Teams, Deleted::Account(account)) => {
+            let table = tx.table::<Teams>();
+            let (roots, nested): (Vec<_>, Vec<_>) = table
+                .children(account.id)
+                .partition(|t| t.parent_id.is_none_or(|p| table.get(p).is_none()));
+            roots
+                .into_iter()
+                .chain(nested)
+                .map(|t| Work::Team(t.id))
+                .collect()
         }
-        let table = tx.table::<Teams>();
-        let (roots, nested): (Vec<_>, Vec<_>) = table
-            .children(account.id)
-            .partition(|t| t.parent_id.is_none_or(|p| table.get(p).is_none()));
-        let teams: Vec<i64> = roots.into_iter().chain(nested).map(|t| t.id).collect();
-        for id in teams {
-            if let Some(team) = tx.table::<Teams>().get(id).cloned() {
-                delete_with(tx, &Deleted::Team(team), gone)?;
-            }
-        }
-        let bots: Vec<_> = tx
+        (Step::Bots, Deleted::Account(account)) => tx
             .table::<Apps>()
             .children(account.id)
             .filter_map(|a| tx.table::<Accounts>().get(a.bot_id).cloned())
-            .collect();
-        for bot in bots {
-            delete_with(tx, &Deleted::Account(bot), gone)?;
+            .map(|bot| Work::Start(Deleted::Account(bot)))
+            .collect(),
+        (Step::Nested, Deleted::Team(team)) => descendants(tx, team.id, |tx, id| {
+            tx.table::<Teams>().child_teams(id).map(|t| t.id).collect()
+        })
+        .into_iter()
+        .map(Work::Team)
+        .collect(),
+        (Step::Nested, Deleted::Repo(repo)) if repo.is_private() => {
+            descendants(tx, repo.id, |tx, id| {
+                tx.table::<Repos>()
+                    .forks(id)
+                    .filter(|r| r.is_private())
+                    .map(|r| r.id)
+                    .collect()
+            })
+            .into_iter()
+            .map(Work::Repo)
+            .collect()
         }
-    }
-    delete_nested(tx, deleted, gone)?;
-    if let Deleted::Repo(repo) = deleted {
-        let environments: Vec<_> = tx
+        (Step::Environments, Deleted::Repo(repo)) => tx
             .table::<Environments>()
             .in_repo(repo.id)
-            .cloned()
-            .collect();
-        for environment in environments {
-            delete_with(tx, &Deleted::Environment(environment), gone)?;
-        }
+            .map(|e| Work::Start(Deleted::Environment(e.clone())))
+            .collect(),
+        _ => Vec::new(),
     }
+}
+
+fn finish(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
     for subscriber in tx.deletion_subscribers().iter() {
         subscriber(tx, deleted)?;
     }
@@ -140,53 +211,21 @@ fn delete_with(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result
     Ok(())
 }
 
-fn delete_nested(tx: &mut TxMut<'_>, deleted: &Deleted, gone: &mut Gone) -> Result<(), ApiError> {
-    if let Deleted::Team(team) = deleted {
-        let rows = tx.table::<Teams>().len();
-        let children = descendants(tx, (team.id, rows), |tx, id| {
-            tx.table::<Teams>().child_teams(id).map(|t| t.id).collect()
-        });
-        for id in children {
-            if let Some(child) = tx.table::<Teams>().get(id).cloned() {
-                delete_with(tx, &Deleted::Team(child), gone)?;
-            }
-        }
-    }
-    if let Deleted::Repo(repo) = deleted
-        && repo.is_private()
-    {
-        let rows = tx.table::<Repos>().len();
-        let forks = descendants(tx, (repo.id, rows), |tx, id| {
-            tx.table::<Repos>()
-                .forks(id)
-                .filter(|r| r.is_private())
-                .map(|r| r.id)
-                .collect()
-        });
-        for id in forks {
-            if let Some(fork) = tx.table::<Repos>().get(id).cloned() {
-                delete_with(tx, &Deleted::Repo(fork), gone)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn descendants(
     tx: &TxMut<'_>,
-    (root, rows): (i64, usize),
+    root: i64,
     children: impl Fn(&TxMut<'_>, i64) -> Vec<i64>,
 ) -> Vec<i64> {
-    let mut stack = vec![root];
+    let mut seen: HashSet<i64, FixedState> = HashSet::default();
+    let mut stack = children(tx, root);
     let mut order = Vec::new();
-    while let Some(id) = stack.pop()
-        && order.len() <= rows
-    {
-        order.push(id);
-        stack.extend(children(tx, id));
+    while let Some(id) = stack.pop() {
+        if id != root && seen.insert(id) {
+            order.push(id);
+            stack.extend(children(tx, id));
+        }
     }
     order.reverse();
-    order.pop();
     order
 }
 

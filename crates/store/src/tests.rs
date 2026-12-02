@@ -916,6 +916,82 @@ fn deleting_an_account_whose_forks_teams_and_app_bots_form_cycles_deletes_each_o
     .unwrap();
 }
 
+#[test]
+fn deleting_a_team_of_a_parent_cycle_deletes_the_cycle_and_the_teams_under_it() {
+    // Given two teams that are parents of each other, and a third team under the first
+    let s = deleting(note_deletion);
+    s.update(|tx| {
+        tx.table_mut::<Teams>().insert(team(29, 1, Some(30)))?;
+        tx.table_mut::<Teams>().insert(team(30, 1, Some(31)))?;
+        tx.table_mut::<Teams>().insert(team(31, 1, Some(30)))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // When the first team of the cycle is deleted
+    s.update(|tx| {
+        let first = tx.table::<Teams>().get(30).cloned().unwrap();
+        tx.delete(&Deleted::Team(first))
+    })
+    .unwrap();
+
+    // Then each of the three teams went once
+    s.view(|tx| {
+        let mut notes = tx.table::<Notes>().0.clone();
+        notes.sort();
+        assert_eq!(notes, ["team 29 true", "team 30 true", "team 31 true"]);
+        assert_eq!(tx.table::<Teams>().iter().count(), 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn deleting_an_account_deletes_a_deep_chain_of_app_bots_deepest_first() {
+    // Given an app of the account whose bot owns an app whose bot owns an app, and so on,
+    // deeper than a call per bot fits in a stack
+    const DEPTH: i64 = 10_000;
+    let s = deleting(note_deletion);
+    s.update(|tx| {
+        for level in 1..=DEPTH {
+            let bot = 1_000 + level;
+            let owner = if level == 1 { 1 } else { bot - 1 };
+            tx.table_mut::<Accounts>()
+                .insert(account(bot, &format!("bot-{level}")))?;
+            tx.table_mut::<Apps>()
+                .insert(app(100_000 + level, owner, bot))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // When the account is deleted
+    s.update(|tx| {
+        let octo = tx.table::<Accounts>().get(1).cloned().unwrap();
+        tx.delete(&Deleted::Account(octo))
+    })
+    .unwrap();
+
+    // Then the account's repositories went first, then each bot before the owner of its app,
+    // and only the other account stays
+    let bots = (1_001..=1_000 + DEPTH)
+        .rev()
+        .map(|id| format!("account {id} true"));
+    let expected: Vec<String> = ["repo 10 true".to_owned(), "repo 11 true".to_owned()]
+        .into_iter()
+        .chain(bots)
+        .chain(["account 1 true".to_owned()])
+        .collect();
+    s.view(|tx| {
+        assert_eq!(tx.table::<Notes>().0, expected);
+        let accounts: Vec<i64> = tx.table::<Accounts>().iter().map(|a| a.id).collect();
+        assert_eq!(accounts, [2]);
+        assert_eq!(tx.table::<Apps>().iter().count(), 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
 fn app(id: i64, owner_id: i64, bot_id: i64) -> App {
     App {
         id,
