@@ -818,7 +818,6 @@ impl Merged {
     fn add(&mut self, classes: Classes, of_files: &[u32], limit: usize) -> Option<()> {
         self.joined.clear();
         let part_bytes = classes.bytes() + size_of_val(of_files);
-        let owner_bytes: usize = classes.owners.iter().map(|names| names_bytes(names)).sum();
         let ids_bytes = classes.owners.len() * size_of::<u32>();
         let new = if self.owners.len() + classes.owners.len() <= self.owners.capacity() {
             0
@@ -880,10 +879,22 @@ impl Merged {
             .extend(classes.lists.iter().map(|&class| class + offset));
         self.list_ends
             .extend(classes.list_ends.iter().map(|&end| end + at));
-        let rest = self.bytes() - list_bytes(&self.joins) - table_bytes(&self.joined) + part_bytes
-            - owner_bytes
-            + ids_bytes;
+        drop((
+            ids,
+            classes.chains,
+            classes.chain_ends,
+            classes.lists,
+            classes.list_ends,
+        ));
+        self.join(first, of_files, limit)
+    }
+
+    fn join(&mut self, first: u32, of_files: &[u32], limit: usize) -> Option<()> {
+        let rest = self.bytes() - list_bytes(&self.joins) - table_bytes(&self.joined)
+            + size_of_val(of_files);
         let Self {
+            lists,
+            list_ends,
             joins,
             joined,
             files,
@@ -898,10 +909,16 @@ impl Merged {
                 *file = join;
                 continue;
             }
-            let grown = vec_growth(joins, 1) + map_growth(joined, 1);
-            limit.checked_sub(rest + list_bytes(joins) + table_bytes(joined) + grown)?;
+            held_after(
+                rest + list_bytes(joins) + table_bytes(joined),
+                &[
+                    (map_growth(joined, 1), table_bytes(joined)),
+                    (vec_growth(joins, 1), list_bytes(joins)),
+                ],
+                limit,
+            )?;
             let length = joins.get(earlier as usize).map_or(0, |join| join.2)
-                + narrow(run(&classes.lists, &classes.list_ends, list as usize).len());
+                + narrow(run(lists, list_ends, part as usize).len());
             *file = narrow(joins.len());
             joined.insert((earlier, part), *file);
             joins.push((earlier, part, length));
@@ -2999,6 +3016,8 @@ impl Matcher {
             }
             close(&next, &mut active, &mut crossed)?;
         }
+        drop(next);
+        spare += positions * size_of::<u32>();
         for &p in &active {
             let Some(&token) = tokens.get(p as usize) else {
                 continue;
@@ -3010,8 +3029,8 @@ impl Matcher {
         crossed.sort_unstable();
         crossed.dedup();
         let accept = active.last() == Some(&narrow(tokens.len()));
-        drop((active, next));
-        spare += 2 * positions * size_of::<u32>();
+        drop(active);
+        spare += positions * size_of::<u32>();
         let more = usize::from(accept) + crossed.len();
         spare.checked_sub(vec_growth(out, more))?;
         let before = list_bytes(out);
@@ -3841,7 +3860,7 @@ impl Walk<'_> {
         let (mut items, mut ends) = (Vec::new(), Vec::new());
         let mut interned: HashMap<Box<[u32]>, u32, FixedState> = HashMap::default();
         let mut memo: HashMap<Box<[u32]>, u32, FixedState> = HashMap::default();
-        *spare = spare.checked_sub((self.parent.len() + self.files.len()) * size_of::<u32>())?;
+        *spare = spare.checked_sub(self.parent.len() * size_of::<u32>())?;
         let mut acc = vec![NONE; self.parent.len()];
         let (mut key, mut list) = (Vec::new(), Vec::new());
         for node in 1..self.parent.len() {
@@ -3901,6 +3920,11 @@ impl Walk<'_> {
                 *at = id;
             }
         }
+        free(key, spare);
+        free(list, spare);
+        free_lists(interned, spare);
+        free_lists(memo, spare);
+        *spare = spare.checked_sub(self.files.len() * size_of::<u32>())?;
         let mut of_files = Vec::with_capacity(self.files.len());
         of_files.extend(
             self.files
@@ -3908,10 +3932,6 @@ impl Walk<'_> {
                 .map(|&file| acc.get(file as usize).copied().unwrap_or(NONE)),
         );
         free(acc, spare);
-        free(key, spare);
-        free(list, spare);
-        free_lists(interned, spare);
-        free_lists(memo, spare);
         Some((items, ends, of_files))
     }
 }
@@ -6342,47 +6362,212 @@ mod tests {
     }
 
     #[test]
-    fn a_step_takes_room_for_its_output_after_it_gives_back_its_position_lists() {
-        // Given the state of the rule `/**a` and 20 times `**/a` and then `y`, that reads its
-        // rule token by token and whose later `**/` can leave a name after an `a`, and an output
-        // list of 64 steps in 64 slots
-        let rules = Rules::of(format!("/**a{}y @o\n", "**/a".repeat(20)), LIMITS);
-        let matcher = &whole(&rules).matcher;
-        let (state, positions) = matcher
-            .states
-            .iter()
-            .enumerate()
-            .find(|(_, at)| !at.tokens.is_empty())
-            .map(|(state, at)| (narrow(state), at.tokens.len() + 1))
-            .expect("a state that reads tokens");
-        let step = |room: usize| {
-            let (mut out, mut room): (Steps, _) = ((0..64).map(|n| (n, n)).collect(), room);
-            let stepped = matcher.step_on(&rules.text, (state, 0), "aa", (&mut out, &mut room));
-            stepped.map(|()| out.len())
+    fn a_part_that_grows_the_full_lists_and_owner_table_of_a_merge_takes_room_for_the_table_last() {
+        // Given a merge of a part of 3 owner lists and 4 classes in 4 lists of one class, whose
+        // owner table and chain, chain end, list and list end slots are all full, and a part of
+        // one new owner list and one class in one list
+        let part = |names: &[&str], classes: u32| Classes {
+            owners: names
+                .iter()
+                .map(|&name| vec![Box::from(name)].into_boxed_slice())
+                .collect(),
+            chains: vec![(0, 0); classes as usize].into(),
+            chain_ends: (1..=classes).collect(),
+            lists: (0..classes).collect(),
+            list_ends: (1..=classes).collect(),
         };
+        let merge = || {
+            let mut merged = Merged::new(1);
+            merged
+                .add(part(&["@a", "@b", "@c"], 4), &[NONE], usize::MAX)
+                .expect("no bound");
+            merged
+        };
+        let next = || part(&["@d"], 1);
+        let merged = merge();
+        let full = [&merged.chain_ends, &merged.lists, &merged.list_ends].map(Vec::capacity);
+        assert_eq!((merged.chains.capacity(), full), (4, [4; 3]));
+        assert_eq!((merged.owners.len(), merged.owners.capacity()), (3, 3));
+        let mut grown = merge();
+        grown.add(next(), &[NONE], usize::MAX).expect("no bound");
+        let room = merged.bytes()
+            + next().bytes()
+            + size_of::<u32>()
+            + list_bytes(&merged.chains)
+            + list_bytes(&merged.chain_ends)
+            + list_bytes(&merged.lists)
+            + list_bytes(&merged.list_ends)
+            + table_bytes(&grown.owners);
 
-        // When the state steps through the name `aa`, which crosses a later exit of the rule,
-        // without a bound, and in the least room it fits
-        let unbound = step(1 << 20);
+        // When the part is added in one byte less than the merge, the part with its file, the
+        // doubled chain, chain end, list and list end slots and the new owner table that grows
+        // last hold, and then in that room
+        let tight = merge().add(next(), &[NONE], room - 1);
+        let added = merge().add(next(), &[NONE], room);
+
+        // Then the first refuses and the second fits, as the owner table grows after the four
+        // lists give back their old slots
+        assert_eq!((tight, added), (None, Some(())));
+    }
+
+    #[test]
+    fn a_part_joins_its_files_after_it_gives_back_its_chains_and_lists() {
+        // Given a new merge of one file and a part of one class in one list for that file
+        let part = || Classes {
+            owners: Box::default(),
+            chains: Box::new([(0, NONE)]),
+            chain_ends: Box::new([1]),
+            lists: Box::new([0]),
+            list_ends: Box::new([1]),
+        };
+        let mut joined = Merged::new(1);
+        joined.add(part(), &[0], usize::MAX).expect("no bound");
+        let room = joined.bytes() + size_of::<u32>();
+
+        // When the part is added in one byte less than the merge with its lists, its join and
+        // its join table, and the list of the file hold, and then in that room
+        let tight = Merged::new(1).add(part(), &[0], room - 1);
+        let added = Merged::new(1).add(part(), &[0], room);
+
+        // Then the first refuses and the second fits, as the part gives back its chains and
+        // lists once the merge holds them, before the file joins its list
+        assert_eq!((tight, added), (None, Some(())));
+        assert_eq!(joined.joins, [(NONE, 0, 1)]);
+    }
+
+    #[test]
+    fn a_join_that_grows_the_join_table_and_list_takes_room_for_one_at_a_time() {
+        // Given a merge of one join of the first of 5 files, whose join list has 4 slots and
+        // whose join table has 3, and a part of 4 lists of one class for the other 4 files
+        let part = |lists: u32| Classes {
+            owners: Box::default(),
+            chains: Box::new([(0, NONE)]),
+            chain_ends: Box::new([1]),
+            lists: vec![0; lists as usize].into(),
+            list_ends: (1..=lists).collect(),
+        };
+        let files = [NONE, 0, 1, 2, 3];
+        let merge = || {
+            let mut merged = Merged::new(5);
+            merged
+                .add(part(1), &[0, NONE, NONE, NONE, NONE], usize::MAX)
+                .expect("no bound");
+            merged
+        };
+        let merged = merge();
+        assert_eq!(merged.joins.capacity(), 4);
+        assert_eq!(merged.joined.capacity(), 3);
+        let mut grown = merge();
+        grown.add(part(4), &files, usize::MAX).expect("no bound");
+        let room = grown.bytes() + size_of_val(&files) + list_bytes(&merged.joins);
+
+        // When the part is added in one byte less than the merge with its 5 joins, the files
+        // and the old join list that the fourth new join grows after the join table, and then
+        // in that room
+        let tight = merge().add(part(4), &files, room - 1);
+        let added = merge().add(part(4), &files, room);
+
+        // Then the first refuses and the second fits, as the join table gives back its old
+        // slots before the join list grows
+        assert_eq!((tight, added), (None, Some(())));
+        assert_eq!(grown.joins.len(), 5);
+    }
+
+    #[test]
+    fn a_walk_takes_room_for_its_file_map_after_it_gives_back_its_lookup_tables() {
+        // Given a walk of one directory with one hit of one class, which holds 1024 files
+        let walk = Walk {
+            groups: Groups::new(&[]),
+            parent: vec![NONE, 0],
+            hit_ends: vec![0, 1],
+            hits: vec![0],
+            files: vec![1; 1024],
+        };
+        let lists = |spare: usize| walk.lists(|_| &[0][..], &mut { spare });
+        let (items, ends, _) = lists(1 << 20).expect("no bound");
+        let room = (walk.parent.len() + walk.files.len()) * size_of::<u32>()
+            + list_bytes(&items)
+            + list_bytes(&ends);
+
+        // When the class lists are built in one byte less than the map of nodes, the map of
+        // files and the lists of classes, and then in that room
+        let tight = lists(room - 1);
+        let fitted = lists(room);
+
+        // Then the first refuses, and the second gives each file the list of its directory, as
+        // the walk gives back its key, its list and its lookup tables before it maps the files
+        assert!(tight.is_none());
+        let (_, _, of_files) = fitted.unwrap_or_else(|| panic!("the lists fit"));
+        assert_eq!(of_files, [0; 1024]);
+    }
+
+    fn least_room(fits: impl Fn(usize) -> bool) -> usize {
         let (mut least, mut most) = (0, 1 << 20);
         while least < most {
             let room = usize::midpoint(least, most);
-            if step(room).is_some() {
+            if fits(room) {
                 most = room;
             } else {
                 least = room + 1;
             }
         }
+        least
+    }
 
-        // Then it adds the exits it crosses to the output, and it needs room for its 128 new
-        // output slots, but less than for those slots and its two lists of positions together
-        let slots = 128 * size_of::<(u32, u32)>();
-        let lists = 2 * positions * size_of::<u32>();
-        assert!(unbound.is_some_and(|len| len > 64));
-        assert!(
-            least >= slots && least < slots + lists,
-            "{least} of {slots} and {lists}"
+    fn steps_of_six_exits(out: impl Fn() -> Steps) -> (usize, usize, usize) {
+        let rules = Rules::of("/**a**a**a**a**a**a**z @o\n".to_owned(), LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let (state, positions) = matcher
+            .states
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, at)| at.tokens.len())
+            .map(|(state, at)| (narrow(state), at.tokens.len() + 1))
+            .expect("a state that reads tokens");
+        let step = |room: usize| {
+            let (mut out, mut room) = (out(), room);
+            let name = "aaaaaa";
+            let stepped = matcher.step_on(&rules.text, (state, 0), name, (&mut out, &mut room));
+            stepped.map(|()| out.len())
+        };
+        let added = step(1 << 20).expect("no bound") - out().len();
+        (added, least_room(|room| step(room).is_some()), positions)
+    }
+
+    #[test]
+    fn a_step_takes_room_for_its_output_after_it_gives_back_its_position_lists() {
+        // Given the state that reads the whole rule `/**a**a**a**a**a**a**z` token by token, whose
+        // 6 later `**` can each leave a name of `a`s, and an output list of 64 steps in 64 slots
+        let full = || (0..64).map(|n| (n, n)).collect();
+
+        // When the state steps through the name `aaaaaa`, without a bound and in the least room
+        // it fits
+        let (added, least, _) = steps_of_six_exits(full);
+
+        // Then it adds the 6 exits it crosses to the output, and it needs room for the 128 new
+        // output slots and the 8 slots of its 6 exits only, not for its two lists of positions
+        assert_eq!(added, 6);
+        assert_eq!(
+            least,
+            size_of::<[(u32, u32); 128]>() + size_of::<[u32; 8]>()
         );
+    }
+
+    #[test]
+    fn a_step_takes_room_for_its_exits_after_it_gives_back_its_next_positions() {
+        // Given the state that reads the whole rule `/**a**a**a**a**a**a**z` token by token, whose
+        // 6 later `**` can each leave a name of `a`s, and an empty output list of 6 slots
+        let roomy = || Vec::with_capacity(6);
+
+        // When the state steps through the name `aaaaaa`, without a bound and in the least room
+        // it fits
+        let (added, least, positions) = steps_of_six_exits(roomy);
+
+        // Then it adds the 6 exits it crosses, and it needs room for its two lists of positions
+        // only, as its 6 exits grow into 4 and then 8 slots in the room its next positions give
+        // back
+        assert_eq!(added, 6);
+        assert_eq!(least, 2 * positions * size_of::<u32>());
     }
 
     #[test]
