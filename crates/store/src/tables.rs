@@ -279,19 +279,16 @@ impl Rows<Repo> {
     }
 
     /// `repo_id` and every fork below it, at any depth, in ID order: for a root, its whole
-    /// network.
+    /// network. A repository of a fork cycle is listed once.
     #[must_use]
     pub fn network_below(&self, repo_id: i64) -> Vec<i64> {
         let mut found = vec![repo_id];
         let mut at = 0;
-        while let Some(&id) = found.get(at)
-            && found.len() <= self.len()
-        {
-            found.extend(self.ids_in_repo(id));
+        while let Some(&id) = found.get(at) {
+            found.extend(self.ids_in_repo(id).filter(|&fork| fork != repo_id));
             at += 1;
         }
         found.sort_unstable();
-        found.dedup();
         found
     }
 
@@ -301,15 +298,13 @@ impl Rows<Repo> {
     pub fn fork_count_below(&self, repo_id: i64) -> usize {
         let mut below = vec![repo_id];
         let mut count = 0;
-        while let Some(id) = below.pop()
-            && count < self.len()
-        {
-            for fork in self.ids_in_repo(id) {
+        while let Some(id) = below.pop() {
+            for fork in self.ids_in_repo(id).filter(|&fork| fork != repo_id) {
                 count += 1;
                 below.push(fork);
             }
         }
-        count.min(self.len().saturating_sub(1))
+        count
     }
 
     /// The fork of `repo_id` that becomes the network's new upstream when `repo_id` is a

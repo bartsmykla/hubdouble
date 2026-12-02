@@ -917,6 +917,41 @@ fn deleting_an_account_whose_forks_teams_and_app_bots_form_cycles_deletes_each_o
 }
 
 #[test]
+fn a_fork_cycle_lists_and_counts_each_repository_below_it_once() {
+    // Given two repositories that are forks of each other, a fork of the second, and a
+    // repository outside their network
+    let s = store();
+    s.update(|tx| {
+        tx.table_mut::<Accounts>().insert(account(1, "octo"))?;
+        let mut x = repo(20, 1, "x");
+        x.fork_of = Some(21);
+        let mut y = repo(21, 1, "y");
+        y.fork_of = Some(20);
+        let mut z = repo(22, 1, "z");
+        z.fork_of = Some(21);
+        for repo in [x, y, z, repo(23, 1, "other")] {
+            tx.table_mut::<Repos>().insert(repo)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // When the network below each repository of the cycle and its fork count are read
+    // Then each lists the three repositories of the network once and counts the other two
+    s.view(|tx| {
+        let repos = tx.table::<Repos>();
+        for id in [20, 21] {
+            assert_eq!(repos.network_below(id), [20, 21, 22], "below {id}");
+            assert_eq!(repos.fork_count_below(id), 2, "below {id}");
+        }
+        assert_eq!(repos.network_below(22), [22]);
+        assert_eq!(repos.fork_count_below(22), 0);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn deleting_a_team_of_a_parent_cycle_deletes_the_cycle_and_the_teams_under_it() {
     // Given two teams that are parents of each other, and a third team under the first
     let s = deleting(note_deletion);
