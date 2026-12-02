@@ -387,9 +387,26 @@ fn token_reaches(tx: &Tx, actor: &Actor, invitation: &Invitation, needed: Access
             .table::<Installations>()
             .of(app_id, repo.owner_id)
             .is_some_and(|i| {
+                let granted = i.permissions.get("administration").copied();
+                let held = if token.permissions.is_empty() {
+                    granted
+                } else {
+                    token
+                        .permissions
+                        .get("administration")
+                        .copied()
+                        .min(granted)
+                };
+                let scoped = token.installation_id.is_some();
                 i.suspended_at.is_none()
+                    && token.installation_id.is_none_or(|id| id == i.id)
                     && installation_selects(i, repo)
-                    && i.permissions.get("administration") >= Some(&needed)
+                    && (!scoped
+                        || token
+                            .repo_ids
+                            .as_ref()
+                            .is_none_or(|ids| ids.contains(&repo.id)))
+                    && held >= Some(needed)
             });
     }
     let private = repo.is_private();

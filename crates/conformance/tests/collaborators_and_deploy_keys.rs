@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use http::Method;
-use hubdouble_model::{Timestamp, Token, TokenKind};
+use hubdouble_model::{Access, Timestamp, Token, TokenKind};
 use hubdouble_store::{Repos, Tokens};
 use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer, fixture, validate};
 use serde_json::{Value, json};
@@ -1385,6 +1385,103 @@ async fn an_app_user_token_needs_its_installation_to_grant_administration_and_be
     assert_eq!(ids(&suspended_list), Vec::<i64>::new());
     checked(&suspended_accept, 404);
     assert_eq!(role(&server, fixture::CAROL).await, "");
+}
+
+#[tokio::test]
+async fn a_scoped_app_user_token_reaches_only_the_invitations_of_its_repositories() {
+    // Given dave's invitations to acme/public and acme/other, an App with administration write
+    // installed on all of acme and on dave's own account, and two of dave's user tokens of it:
+    // one scoped to the acme installation and acme/public, one scoped to dave's account
+    let server = start(vec![
+        json!({"kind": "app", "id": 4070, "slug": "scoped-app", "owner": fixture::CAROL,
+               "public_key": fixture::APP_PUBLIC_KEY,
+               "permissions": {"administration": "write", "metadata": "read"}, "events": []}),
+        json!({"kind": "installation", "id": 5070, "app": "scoped-app", "account": fixture::ORG,
+               "permissions": {"administration": "write", "metadata": "read"}}),
+        json!({"kind": "installation", "id": 5071, "app": "scoped-app", "account": DAVE,
+               "permissions": {"administration": "write", "metadata": "read"}}),
+        json!({"kind": "repository", "owner": fixture::ORG, "name": "other",
+               "visibility": "private", "files": {"README.md": "# other\n"}}),
+    ])
+    .await;
+    let scoped_token = |token: &str, installation_id: i64, repo_ids: Option<Vec<i64>>| Token {
+        id: 0,
+        token: token.to_owned(),
+        kind: TokenKind::User,
+        app_id: Some(4070),
+        installation_id: Some(installation_id),
+        user_id: Some(1004),
+        repo_ids,
+        permissions: BTreeMap::from([("administration".to_owned(), Access::Write)]),
+        scopes: Vec::new(),
+        expires_at: None,
+        revoked: false,
+        owner_seeded: false,
+        created_at: Timestamp::SEED,
+    };
+    for token in [
+        scoped_token(
+            "ghu_dave_scoped_to_public",
+            5070,
+            Some(vec![fixture::PUBLIC_REPO_ID]),
+        ),
+        scoped_token("ghu_dave_scoped_to_himself", 5071, None),
+    ] {
+        server
+            .server
+            .services()
+            .store
+            .update_quiet(|tx| {
+                let id = tx.next_id();
+                tx.table_mut::<Tokens>().insert(Token { id, ..token })?;
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("insert the scoped user token: {e}"));
+    }
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let to_public = checked(
+        &put(&alice, &format!("{PUBLIC}/collaborators/dave"), &json!({})).await,
+        201,
+    );
+    let to_other = checked(
+        &put(&alice, "repos/acme/other/collaborators/dave", &json!({})).await,
+        201,
+    );
+    let scoped = user(&server, "ghu_dave_scoped_to_public");
+    let elsewhere = user(&server, "ghu_dave_scoped_to_himself");
+
+    // When the token scoped to dave's account lists dave's invitations and accepts the one to
+    // acme/public, and the token scoped to acme/public lists them and accepts each
+    let elsewhere_listed = checked(&elsewhere.get("user/repository_invitations").await, 200);
+    let elsewhere_accepted = elsewhere
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", to_public["id"]),
+        )
+        .await;
+    let listed = checked(&scoped.get("user/repository_invitations").await, 200);
+    let outside = scoped
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", to_other["id"]),
+        )
+        .await;
+    let inside = scoped
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", to_public["id"]),
+        )
+        .await;
+
+    // Then the token scoped to dave's account sees and accepts nothing in acme, as a scoped
+    // token is limited to "the user or organization to scope the user access token to", and the
+    // other sees and accepts only the invitation to acme/public, as a scoped token names "which
+    // repositories the token can access"
+    assert_eq!(ids(&elsewhere_listed), Vec::<i64>::new());
+    checked(&elsewhere_accepted, 404);
+    assert_eq!(ids(&listed), ids(&json!([to_public])));
+    checked(&outside, 404);
+    checked(&inside, 204);
 }
 
 #[tokio::test]
