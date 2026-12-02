@@ -389,6 +389,22 @@ async fn invalid_input_answers_422() {
     );
     assert_eq!(emptied.json()["errors"], blank.json()["errors"]);
 
+    // And a since of spaces is no filter, and a page past the public limit is refused before
+    // a since that is no time, as live GitHub answers both
+    let spaces = anonymous.get("gists/public?since=%20").await;
+    assert_eq!(
+        body(&spaces, 200, "spaces").as_array().map(Vec::len),
+        Some(2)
+    );
+    let past = anonymous
+        .get("gists/public?per_page=100&page=31&since=bad")
+        .await;
+    assert_eq!(past.status.as_u16(), 422);
+    assert_eq!(
+        past.json()["documentation_url"],
+        "https://docs.github.com/v3/#pagination"
+    );
+
     // And content that is not a string answers 422 and deletes nothing
     let typed = alice
         .call_json(

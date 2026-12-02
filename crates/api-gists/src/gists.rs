@@ -335,13 +335,20 @@ fn listing<'t>(
     order: &Order,
     paging: &Paging,
 ) -> Result<Reply, ApiError> {
-    let since = ctx.since(SINCE_DOCS).map_err(|_| {
-        let raw = ctx.query().get("since").unwrap_or_default();
-        ApiError::unprocessable(format!(
-            "Invalid since parameter: '{raw}'. Must be an ISO 8601 timestamp."
-        ))
-        .with_docs(SINCE_DOCS)
-    })?;
+    if !matches!(paging, Paging::All) {
+        ctx.page_params_within(&PUBLIC)?;
+    }
+    let raw = ctx.query().get("since").unwrap_or_default();
+    let since = if raw.trim().is_empty() {
+        None
+    } else {
+        ctx.since(SINCE_DOCS).map_err(|_| {
+            ApiError::unprocessable(format!(
+                "Invalid since parameter: '{raw}'. Must be an ISO 8601 timestamp."
+            ))
+            .with_docs(SINCE_DOCS)
+        })?
+    };
     if let Some(since) = since {
         gists.retain(|g| since.admits(g.updated_at));
     }
