@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use http::StatusCode;
-use http::header::LOCATION;
+use http::header::{LINK, LOCATION};
 use hubdouble_model::{ApiError, FieldError, Timestamp};
 use hubdouble_rest::{Ctx, GithubMedia, PageLimit, Reply, Vnd, accept_header};
 use hubdouble_store::{Accounts, TxMut};
@@ -98,16 +98,25 @@ pub(crate) fn insert(
     Ok(gist)
 }
 
-fn public_flag(value: Option<&Value>) -> bool {
+/// `public` as the request description gives it: a boolean or the string `true` or `false`.
+fn public_flag(value: Option<&Value>) -> Result<bool, ApiError> {
     match value {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => s == "true",
-        _ => false,
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(Value::String(s)) if s == "true" || s == "false" => Ok(s == "true"),
+        Some(other) => Err(ApiError::unprocessable(format!(
+            "Invalid request.\n\nFor 'properties/public', {other} is not one of the allowed values."
+        ))),
     }
 }
 
-fn description(value: Option<&Value>) -> Option<String> {
-    value.and_then(Value::as_str).map(str::to_owned)
+/// `description` of a request: a string, `None` for `null`, and `422` for another type.
+fn description(value: Option<&Value>) -> Result<Option<String>, ApiError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(other) => Err(invalid("description", other)),
+    }
 }
 
 /// Whether `Accept` names `application/vnd.github.base64+json`, which live GitHub answers with
@@ -139,13 +148,16 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let mut entries = Vec::new();
     for (name, file) in files {
         let file = file.as_object().ok_or_else(|| invalid("files", file))?;
-        entries.push((name.as_str(), text(file, "content")?));
+        let content = text(file, "content")?.ok_or_else(|| {
+            ApiError::unprocessable("Invalid request.\n\n\"content\" wasn't supplied.")
+        })?;
+        entries.push((name.as_str(), Some(content)));
     }
     let files = new_files(entries)?;
     let new = NewGist {
         owner_id,
-        public: public_flag(body.get("public")),
-        description: description(body.get("description")),
+        public: public_flag(body.get("public"))?,
+        description: description(body.get("description"))?,
         files,
         at: ctx.now(),
     };
@@ -213,7 +225,10 @@ pub(crate) fn edit(old: &Files, changes: &Map<String, Value>) -> Result<Files, A
             Value::Object(change) => change,
             other => return Err(invalid("files", other)),
         };
-        let content = text(change, "content")?;
+        let content = match change.get("content") {
+            Some(Value::Null) => return Err(invalid("content", &Value::Null)),
+            _ => text(change, "content")?,
+        };
         let filename = text(change, "filename")?;
         if (content.is_none() && filename.is_none()) || content.is_some_and(blank) {
             continue;
@@ -248,6 +263,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let gist = own(ctx)?;
     let body: Map<String, Value> = ctx.body()?;
     let changes = files_object(&body)?;
+    let new_description = description(body.get("description"))?;
     if !body.contains_key("description") && changes.is_none() {
         return Err(missing_files());
     }
@@ -265,7 +281,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let now = ctx.now();
     let mut updated = Gist::clone(&gist);
     if body.contains_key("description") {
-        updated.description = description(body.get("description"));
+        updated.description = new_description;
     }
     updated.updated_at = now;
     let tx = ctx.tx_mut()?;
@@ -293,11 +309,17 @@ enum Order {
     Updated,
 }
 
+enum Paging {
+    All,
+    Public,
+    PublicWithoutLast,
+}
+
 fn listing<'t>(
     ctx: &'t Ctx<'_>,
     mut gists: Vec<&'t Arc<Gist>>,
     order: &Order,
-    limit: Option<&PageLimit>,
+    paging: &Paging,
 ) -> Result<Reply, ApiError> {
     if let Some(since) = ctx.since(SINCE_DOCS)? {
         gists.retain(|g| since.admits(g.updated_at));
@@ -312,25 +334,55 @@ fn listing<'t>(
         base64: false,
     };
     let render = |g: &&'t Arc<Gist>| view.gist(g, None, false);
-    match limit {
-        Some(limit) => ctx.page_within(limit, &gists, render),
-        None => ctx.page(&gists, render),
+    match paging {
+        Paging::All => ctx.page(&gists, render),
+        Paging::Public => ctx.page_within(&PUBLIC, &gists, render),
+        Paging::PublicWithoutLast => {
+            let page = ctx.page_params_within(&PUBLIC)?;
+            let shown = &gists[..gists.len().min(PUBLIC.results)];
+            let start = (page.page - 1)
+                .saturating_mul(page.per_page)
+                .min(shown.len());
+            let end = start.saturating_add(page.per_page).min(shown.len());
+            let rendered: Vec<_> = shown[start..end].iter().map(render).collect();
+            let reply = Reply::json(&rendered)?;
+            let last = shown.len().div_ceil(page.per_page).max(1);
+            let mut rels = Vec::with_capacity(3);
+            if page.page > 1 {
+                rels.push(((page.page - 1).min(last), "prev"));
+            }
+            if page.page < last {
+                rels.push((page.page + 1, "next"));
+            }
+            if page.page > 1 {
+                rels.push((1, "first"));
+            }
+            if rels.is_empty() {
+                Ok(reply)
+            } else {
+                reply.header(LINK, &ctx.links(&rels))
+            }
+        }
     }
 }
 
-fn public(ctx: &Ctx<'_>) -> Result<Reply, ApiError> {
+/// The public gists. `GET /gists/public` links no `last` page, as live
+/// `gists/public?per_page=99&page=29` links only `prev`, `next` and `first`, while an anonymous
+/// `GET /gists?per_page=99` links `last` (2026-12-02); both link page 31 of 99, which answers
+/// `422`, as live GitHub does.
+fn public(ctx: &Ctx<'_>, paging: &Paging) -> Result<Reply, ApiError> {
     let gists: Vec<&Arc<Gist>> = ctx
         .tx()
         .table::<Gists>()
         .iter()
         .filter(|g| g.public)
         .collect();
-    listing(ctx, gists, &Order::Updated, Some(&PUBLIC))
+    listing(ctx, gists, &Order::Updated, paging)
 }
 
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let Some(user) = caller(ctx).map(|u| u.id) else {
-        return public(ctx);
+        return public(ctx, &Paging::Public);
     };
     let secret = reads_secret_of(ctx, user);
     let gists: Vec<&Arc<Gist>> = ctx
@@ -339,11 +391,11 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .children(user)
         .filter(|g| secret || g.public)
         .collect();
-    listing(ctx, gists, &Order::Created, None)
+    listing(ctx, gists, &Order::Created, &Paging::All)
 }
 
 pub(crate) fn list_public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    public(ctx)
+    public(ctx, &Paging::PublicWithoutLast)
 }
 
 pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -359,7 +411,7 @@ pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .children(user)
         .filter(|g| secret || g.public)
         .collect();
-    listing(ctx, gists, &Order::Created, None)
+    listing(ctx, gists, &Order::Created, &Paging::All)
 }
 
 pub(crate) fn list_starred(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -371,7 +423,7 @@ pub(crate) fn list_starred(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .children(user)
         .filter_map(|s| gists_table.get(s.gist_id))
         .collect();
-    listing(ctx, gists, &Order::Created, None)
+    listing(ctx, gists, &Order::Created, &Paging::All)
 }
 
 pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

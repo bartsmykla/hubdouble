@@ -278,6 +278,14 @@ async fn a_user_stars_and_unstars_a_gist() {
         anonymous.call(Method::GET, &star).await.status.as_u16(),
         401
     );
+
+    // And an anonymous caller with an Accept that GitHub does not serve must sign in first
+    for path in ["gists/starred", star.as_str()] {
+        let answer = anonymous
+            .call_headers(Method::GET, path, headers(header::ACCEPT, "image/png"))
+            .await;
+        assert_eq!(answer.status.as_u16(), 401, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -392,6 +400,20 @@ async fn invalid_input_answers_422() {
     let unsupplied = alice.post("gists", &json!({"description": "x"})).await;
     assert_eq!(unsupplied.status.as_u16(), 422);
     assert!(unsupplied.json().get("errors").is_none());
+
+    // And a description or content of another type answers 422 and changes nothing
+    for change in [
+        json!({"description": 42}),
+        json!({"files": {"a.txt": {"content": null}}}),
+    ] {
+        let refused = alice
+            .call_json(Method::PATCH, &format!("gists/{gist}"), &change)
+            .await;
+        assert_eq!(refused.status.as_u16(), 422, "{change}");
+    }
+    let kept = body(&alice.get(&format!("gists/{gist}")).await, 200, "get");
+    assert_eq!(kept["description"], "example");
+    assert_eq!(kept["history"].as_array().map(Vec::len), Some(1));
 }
 
 #[tokio::test]
@@ -475,7 +497,7 @@ async fn a_read_takes_any_case_base64_and_if_modified_since() {
     assert_eq!(body(&read, 200, "upper")["id"], SEEDED);
     let file = &body(&encoded, 200, "base64")["files"]["notes.md"];
     assert_eq!(file["encoding"], "base64");
-    assert_eq!(file["content"], "IyBOb3Rlcwo=");
+    assert_eq!(file["content"], "IyBOb3Rlcwo=\n");
     assert_eq!(unchanged.status.as_u16(), 304);
 }
 

@@ -10,8 +10,34 @@ use serde::Serialize;
 
 use crate::rows::{File, Gist, Revision, Revisions};
 
-/// The most content of one file that a single gist answers.
-pub(crate) const MAX_CONTENT: usize = 1024 * 1024;
+/// The most content that a single gist answers over all its files, in file order: live
+/// `gists/e0f05523842220e3f37ff61b1115532e` answers 921 600 bytes of a 1 090 069-byte first file
+/// and empty content for the two files after it, each `truncated` (2026-12-02).
+pub(crate) const CONTENT_BUDGET: usize = 900 * 1024;
+
+/// The part of `content` that fits what is left of `budget`, cut at a character boundary, and
+/// that much less budget.
+fn share<'c>(content: &'c str, budget: &mut usize) -> &'c str {
+    let mut end = content.len().min(*budget);
+    while !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    *budget -= end;
+    &content[..end]
+}
+
+/// Base64 as Ruby's `Base64.encode64` writes it, which live GitHub answers for the base64 media
+/// type: lines of 60 characters, each ended by a newline (`gh api -H 'Accept:
+/// application/vnd.github.base64+json' gists/6cad326836d38bd3a7ae`, 2026-12-02).
+fn encode64(bytes: &[u8]) -> String {
+    let flat = STANDARD.encode(bytes);
+    let mut out = String::with_capacity(flat.len() + flat.len() / 60 + 1);
+    for line in flat.as_bytes().chunks(60) {
+        out.push_str(std::str::from_utf8(line).unwrap_or_default());
+        out.push('\n');
+    }
+    out
+}
 /// The most files that a gist answers.
 pub(crate) const MAX_FILES: usize = 300;
 /// The most revisions in a single gist's `history`, as live
@@ -159,17 +185,15 @@ impl<'a> View<'a> {
         login: &str,
         name: &'g str,
         f: &'g File,
-        full: bool,
+        budget: Option<&mut usize>,
     ) -> FileView<'g> {
         let (kind, language) = kind(name);
-        let (content, truncated) = if full {
-            let mut end = f.content.len().min(MAX_CONTENT);
-            while !f.content.is_char_boundary(end) {
-                end -= 1;
-            }
-            let shown = &f.content[..end];
+        let full = budget.is_some();
+        let (content, truncated) = if let Some(budget) = budget {
+            let shown = share(&f.content, budget);
+            let end = shown.len();
             let content = if self.base64 {
-                Cow::Owned(STANDARD.encode(shown))
+                Cow::Owned(encode64(shown.as_bytes()))
             } else {
                 Cow::Borrowed(shown)
             };
@@ -210,13 +234,12 @@ impl<'a> View<'a> {
         let at = revision.or_else(|| revisions.children(gist.id).next_back().map(AsRef::as_ref));
         let owner = self.tx.table::<Accounts>().author(gist.owner_id);
         let api = self.api(gist);
-        let files: BTreeMap<&str, FileView<'_>> = at.map_or_else(BTreeMap::new, |r| {
-            r.files
-                .iter()
-                .take(MAX_FILES)
-                .map(|(name, f)| (name.as_str(), self.file(gist, &owner.login, name, f, full)))
-                .collect()
-        });
+        let mut files: BTreeMap<&str, FileView<'_>> = BTreeMap::new();
+        let mut budget = CONTENT_BUDGET;
+        for (name, f) in at.into_iter().flat_map(|r| r.files.iter()).take(MAX_FILES) {
+            let budget = full.then_some(&mut budget);
+            files.insert(name, self.file(gist, &owner.login, name, f, budget));
+        }
         let truncated = at.is_some_and(|r| r.files.len() > MAX_FILES);
         let history = full.then(|| {
             revisions
@@ -281,5 +304,38 @@ mod tests {
         assert_eq!(kind("README.MD"), ("text/markdown", Some("Markdown")));
         assert_eq!(kind("run.log"), ("text/plain", None));
         assert_eq!(kind("Makefile"), ("text/plain", None));
+    }
+
+    #[test]
+    fn the_content_budget_is_shared_by_the_files_in_order() {
+        // Given the live gist's sizes: a first file of 1 090 069 bytes and two smaller ones
+        let first = "a".repeat(1_090_069);
+        let mut budget = CONTENT_BUDGET;
+
+        // When the files take their share in order
+        let shares = [
+            share(&first, &mut budget).len(),
+            share(&"b".repeat(7_976), &mut budget).len(),
+            share(&"c".repeat(11_171), &mut budget).len(),
+        ];
+
+        // Then the first file gets 921 600 bytes and the others nothing, as live GitHub answers
+        assert_eq!(shares, [921_600, 0, 0]);
+
+        // And a character is never cut
+        let mut budget = 2;
+        assert_eq!(share("aé", &mut budget), "a");
+    }
+
+    #[test]
+    fn base64_comes_in_lines_of_60_characters_as_ruby_writes_it() {
+        // Given 50 bytes, whose base64 is 68 characters
+        let encoded = encode64(&[0; 50]);
+
+        // Then it is a line of 60, a line of 8, each ended by a newline
+        let lines: Vec<usize> = encoded.split_terminator('\n').map(str::len).collect();
+        assert_eq!(lines, [60, 8]);
+        assert!(encoded.ends_with('\n'));
+        assert_eq!(encode64(b""), "");
     }
 }
