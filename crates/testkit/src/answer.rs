@@ -646,9 +646,7 @@ fn check_operation(
     }
     let doc = &OPENAPI.doc;
     let responses = op.op.get("responses");
-    let documented = responses
-        .and_then(|r| r.get(x.status.to_string()))
-        .map(|r| resolve(doc, r));
+    let documented = documented_response(x, op.op, responses).map(|r| resolve(doc, r));
     match documented {
         Some(response) => {
             errors.extend(documented_answer(x, op.id, response));
@@ -685,6 +683,33 @@ fn check_operation(
         Ok(x.status)
     } else {
         Err(errors)
+    }
+}
+
+/// The response of the answer's status, as the breaking change of the requested API version
+/// patches the description: a patch of `null` removes the status, any other patch replaces it.
+fn documented_response<'v>(
+    x: &Exchange<'_>,
+    op: &'v Value,
+    responses: Option<&'v Value>,
+) -> Option<&'v Value> {
+    let status = x.status.to_string();
+    let version = x
+        .request_headers
+        .get("x-github-api-version")
+        .and_then(|v| v.to_str().ok());
+    let patched = op
+        .get("x-github-breaking-changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|change| {
+            version.is_some() && change.get("version").and_then(Value::as_str) == version
+        })
+        .find_map(|change| change.pointer("/patch/responses")?.get(&status));
+    match patched {
+        Some(patch) => Some(patch).filter(|p| !p.is_null()),
+        None => responses.and_then(|r| r.get(&status)),
     }
 }
 
@@ -1550,6 +1575,35 @@ mod tests {
             ..exchange("GET", "/repos/o/r/labels", 200, &headers, b"[]")
         };
         assert!(check(&right, &yes).is_ok());
+    }
+
+    #[test]
+    fn a_status_follows_the_breaking_changes_of_the_requested_api_version() {
+        // Given the uninstall, whose description answers 204 and, from 2026-03-10, 202 instead
+        let yes = |_: &str| true;
+        let older = HeaderMap::new();
+        let newer = HeaderMap::from_iter([(
+            http::HeaderName::from_static("x-github-api-version"),
+            "2026-03-10".parse().unwrap(),
+        )]);
+        for (request_headers, selected, status, passes) in [
+            (&newer, "2026-03-10", 202, true),
+            (&newer, "2026-03-10", 204, false),
+            (&older, "2022-11-28", 204, true),
+            (&older, "2022-11-28", 202, false),
+        ] {
+            // When the version answers the status
+            let mut headers = github_headers();
+            headers.remove("content-type");
+            headers.insert("x-github-api-version-selected", selected.parse().unwrap());
+            let x = Exchange {
+                request_headers,
+                ..exchange("DELETE", "/app/installations/1", status, &headers, b"")
+            };
+
+            // Then only the status that the version documents passes
+            assert_eq!(check(&x, &yes).is_ok(), passes, "{selected} {status}");
+        }
     }
 
     #[test]
