@@ -659,7 +659,9 @@ pub fn openapi_response(operation_id: &str, status: u16, body: &Value) -> Result
 }
 
 /// Validates a webhook payload against octokit's schema for `event` and `action`
-/// (`issue_comment$created`, or `push$event` for an event without actions).
+/// (`issue_comment$created`, or `push$event` for an event without actions), or, for an action
+/// that octokit's last release predates, against the pinned description's own
+/// `webhook-<event>-<action>` schema (`webhook-issue-comment-pinned`).
 ///
 /// # Errors
 ///
@@ -678,7 +680,19 @@ pub fn webhook_payload(
         ))
         .is_none()
     {
-        return Err(vec![format!("octokit has no schema {name}")]);
+        let described = action.map(|a| format!("webhook-{event}-{a}").replace('_', "-"));
+        return match described {
+            Some(d)
+                if OPENAPI
+                    .doc
+                    .pointer(&format!("/components/schemas/{d}"))
+                    .is_some() =>
+            {
+                let target = json!({ "$ref": format!("{OPENAPI_URI}#/components/schemas/{d}") });
+                check(&target, &OPENAPI.registry, Draft::Draft4, payload)
+            }
+            _ => Err(vec![format!("octokit has no schema {name}")]),
+        };
     }
     let target = json!({ "$ref": format!("{OCTOKIT_URI}#/definitions/{name}") });
     check(&target, registry, Draft::Draft7, payload)
@@ -1065,6 +1079,19 @@ mod tests {
     fn an_unknown_operation_or_event_has_no_schema() {
         assert!(openapi_response("nope/nope", 200, &json!({})).is_err());
         assert!(webhook_payload("nope", None, &json!({})).is_err());
+        assert!(webhook_payload("issue_comment", Some("nope"), &json!({})).is_err());
+    }
+
+    #[test]
+    fn an_action_newer_than_octokit_is_checked_against_the_description() {
+        // Given an issue_comment action that octokit 7.6.1 has no schema for
+        let incomplete = json!({"action": "pinned"});
+
+        // When its payload is checked
+        let errors = webhook_payload("issue_comment", Some("pinned"), &incomplete).unwrap_err();
+
+        // Then the description's webhook-issue-comment-pinned schema names its missing members
+        assert!(errors.iter().any(|e| e.contains("comment")), "{errors:?}");
     }
 
     #[test]
