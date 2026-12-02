@@ -3,8 +3,8 @@
 mod support;
 
 use http::{Method, StatusCode};
-use hubdouble_model::{ApiError, Issue, node_id};
-use hubdouble_store::Issues;
+use hubdouble_model::{ApiError, Issue, Team, node_id};
+use hubdouble_store::{Issues, Teams};
 use hubdouble_testkit::{GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 use support::{
@@ -44,6 +44,28 @@ fn add_second_pull(server: &TestServer) {
             Ok(())
         })
         .unwrap_or_else(|error| panic!("add a second pull request: {error}"));
+}
+
+fn add_team_without_access(server: &TestServer, slug: &str) {
+    let services = server.server.services();
+    services
+        .store
+        .update_quiet(|tx| {
+            let reviewers = tx
+                .table::<Teams>()
+                .by_slug(fixture::ORG_ID, "review-team")
+                .cloned()
+                .ok_or_else(ApiError::not_found)?;
+            let mut team = Team::clone(&reviewers);
+            team.id = tx.next_id();
+            team.node_id = node_id::entity(node_id::TEAM, team.id);
+            slug.clone_into(&mut team.name);
+            slug.clone_into(&mut team.slug);
+            team.repos = Vec::new();
+            tx.table_mut::<Teams>().insert(team)?;
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("add a team: {error}"));
 }
 
 async fn review_with_two_comments(client: &GoGithub, sha: &str) -> i64 {
@@ -386,6 +408,44 @@ async fn a_rerequest_refuses_a_reviewer_without_write_access_and_changes_nothing
     ] {
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
     }
+    let listed = api_call(
+        &bob,
+        Method::GET,
+        &format!("{PULL}/requested_reviewers"),
+        None,
+        ("pulls/list-requested-reviewers", 200),
+    )
+    .await;
+    assert_eq!(listed, json!({"users": [], "teams": []}));
+    assert!(drain(&server).await.is_empty());
+}
+
+#[tokio::test]
+async fn only_the_author_or_a_collaborator_rerequests_and_only_a_team_with_access_is_requested() {
+    // Given carol, who has no role on the public repository and did not open its pull request, and a team of the
+    // organization without access to the repository
+    let server = fixture_server().await;
+    add_team_without_access(&server, "elsewhere");
+    let carol = GoGithub::new(&server).with_token(fixture::CAROL_TOKEN);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let path = format!("{PULL}/requested_reviewers/rerequest");
+
+    // When carol rerequests alice, and bob, the author, rerequests the team without access
+    let stranger = carol
+        .call_json(Method::POST, &path, &json!({"reviewers": [fixture::ALICE]}))
+        .await;
+    let team = bob
+        .call_json(
+            Method::POST,
+            &path,
+            &json!({"team_reviewers": ["elsewhere"]}),
+        )
+        .await;
+
+    // Then carol is forbidden, the team is refused as GitHub refuses a team without repository access, and
+    // nobody is requested
+    check(&stranger, 403, "pulls/rerequest-reviewers");
+    assert_eq!(team.status, StatusCode::UNPROCESSABLE_ENTITY);
     let listed = api_call(
         &bob,
         Method::GET,

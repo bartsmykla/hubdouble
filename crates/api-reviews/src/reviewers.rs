@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use http::{StatusCode, header::LINK};
 use hubdouble_api_pulls::Reviewer;
-use hubdouble_model::{AccountKind, ApiError, RepoRole};
+use hubdouble_auth::Actor;
+use hubdouble_model::{AccountKind, ApiError, Issue, RepoRole, Team as TeamRow};
 use hubdouble_render::{SimpleUser, Team};
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Teams};
@@ -8,6 +11,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{READ, WRITE, invalid, shape_error, view};
+
+const MAX_TEAM_DEPTH: usize = 32;
 
 pub fn register(registry: &mut Registry) {
     registry.handle("pulls/list-requested-reviewers", READ, list);
@@ -94,8 +99,41 @@ fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     change(ctx, false)
 }
 
+fn may_request(ctx: &Ctx<'_>, issue: &Issue) -> Result<(), ApiError> {
+    let Actor::User { user, .. } = ctx.actor() else {
+        return Ok(());
+    };
+    if user.id == issue.user_id
+        || hubdouble_auth::repo_role(ctx.tx(), user.id, ctx.repo()?) >= Some(RepoRole::Triage)
+    {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "Must be the author or a collaborator to request reviews",
+        ))
+    }
+}
+
+fn team_role(teams: &Teams, team: &TeamRow, repo_id: i64) -> Option<RepoRole> {
+    let mut best = None;
+    let mut current = Some(team);
+    for _ in 0..MAX_TEAM_DEPTH {
+        let Some(team) = current else { break };
+        let held = team
+            .repos
+            .iter()
+            .filter(|r| r.repo_id == repo_id)
+            .map(|r| r.role)
+            .max();
+        best = best.max(held);
+        current = team.parent_id.and_then(|id| teams.get(id)).map(Arc::as_ref);
+    }
+    best
+}
+
 fn change(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
     let issue = view::pull(ctx)?;
+    may_request(ctx, &issue)?;
     let request = parse(ctx.body()?)?;
     let sent = !ctx.raw_body().iter().all(u8::is_ascii_whitespace);
     if add && sent && request.reviewers.is_none() && request.team_reviewers.is_none() {
@@ -134,10 +172,10 @@ fn change(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
         ids.push(Reviewer::User(user.id));
     }
     for slug in request.team_reviewers.unwrap_or_default() {
-        let team = ctx
-            .tx()
-            .table::<Teams>()
+        let teams = ctx.tx().table::<Teams>();
+        let team = teams
             .by_slug(repo.owner_id, &slug)
+            .filter(|team| !add || team_role(teams, team, repo.id) >= Some(RepoRole::Write))
             .ok_or_else(|| {
                 invalid(
                     "PullRequest",
