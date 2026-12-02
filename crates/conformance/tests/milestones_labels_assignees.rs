@@ -1112,6 +1112,35 @@ async fn titles(gh: &GoGithub, path: &str) -> String {
 }
 
 #[tokio::test]
+async fn the_issue_lists_split_the_label_filter_at_commas_without_trimming() {
+    // Given an open issue with the label bug
+    let server = start().await;
+    let alice = as_alice(&server);
+    made(
+        &alice,
+        &format!("{REPO}/issues"),
+        &json!({"title": "mine", "labels": ["bug"]}),
+    )
+    .await;
+
+    // When the user lists issues with label filters of commas and spaces
+    let plain = titles(&alice, "issues?filter=all&labels=bug").await;
+    let trailing_comma = titles(&alice, "issues?filter=all&labels=bug,").await;
+    let spaced = titles(&alice, "issues?filter=all&labels=%20bug").await;
+    let blank_between = titles(&alice, "issues?filter=all&labels=bug,,bug").await;
+    let in_repo = read(&alice, &format!("{REPO}/issues?labels=bug,")).await;
+    let in_repo_spaced = read(&alice, &format!("{REPO}/issues?labels=bug,%20bug")).await;
+
+    // Then a trailing comma drops out, and a space or an empty name between commas finds nothing
+    assert_eq!(plain, "acme/public#1");
+    assert_eq!(trailing_comma, plain);
+    assert_eq!(spaced, "");
+    assert_eq!(blank_between, "");
+    assert_eq!(in_repo[0]["number"], json!(1));
+    assert_eq!(in_repo_spaced, json!([]));
+}
+
+#[tokio::test]
 async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_repositories() {
     // Given issues in an organization's public and private repository and in a user's own
     // repository, some assigned to the user
@@ -1165,9 +1194,6 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     let created = titles(&alice, "issues?filter=created&orgs=true").await;
     let mentioned = titles(&alice, "issues?filter=mentioned").await;
     let everything = titles(&alice, "issues?filter=all&labels=bug").await;
-    let trailing_comma = titles(&alice, "issues?filter=all&labels=bug,").await;
-    let spaced = titles(&alice, "issues?filter=all&labels=%20bug").await;
-    let blank_between = titles(&alice, "issues?filter=all&labels=bug,,bug").await;
     let own = titles(&alice, "user/issues?state=all").await;
     let org = titles(&alice, "orgs/acme/issues").await;
     let org_all = titles(&alice, "orgs/acme/issues?filter=repos&state=bogus").await;
@@ -1198,9 +1224,6 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     );
     assert_eq!(mentioned, "alice/own#2");
     assert_eq!(everything, "acme/private#1 acme/public#1");
-    assert_eq!(trailing_comma, everything);
-    assert_eq!(spaced, "");
-    assert_eq!(blank_between, "");
     assert_eq!(own, "alice/own#1");
     assert_eq!(org, "acme/public#3 acme/private#1 acme/public#1");
     assert_eq!(

@@ -15,7 +15,8 @@ use crate::events::{self, What};
 use crate::milestones::{self, IssueMilestones, Milestone, Milestones};
 use crate::shared::{
     Subject, Who, changed_from, created, emit_issue, emit_subject, full_name, invalid,
-    invalid_value, issue_view, label_view, labels_of, payload_urls, subject, to_value, user, who,
+    invalid_value, issue_view, label_filter, label_view, labels_of, payload_urls, subject,
+    to_value, user, who,
 };
 
 const LIST_DOCS: &str = "https://docs.github.com/v3/issues/#list-issues";
@@ -396,13 +397,7 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     let mut wanted_labels = Vec::new();
     let mut unknown = false;
-    for name in q
-        .get("labels")
-        .into_iter()
-        .flat_map(|l| l.split(','))
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-    {
+    for name in label_filter(q.get("labels")) {
         match tx.table::<Labels>().by_name(repo.id, name) {
             Some(l) => wanted_labels.push(l.id),
             None => unknown = true,

@@ -67,6 +67,14 @@ pub(crate) fn created(body: &impl Serialize, location: &str) -> Result<Reply, Ap
         .header(http::header::LOCATION, location)
 }
 
+pub(crate) fn label_filter(labels: Option<&str>) -> impl Iterator<Item = &str> {
+    labels
+        .map(|l| l.trim_end_matches(','))
+        .filter(|l| !l.is_empty())
+        .into_iter()
+        .flat_map(|l| l.split(','))
+}
+
 pub(crate) fn page_or_empty<T, R: Serialize>(
     ctx: &Ctx<'_>,
     items: &[T],

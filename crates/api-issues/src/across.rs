@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::comments::REPOSITORY_COMMENTS;
 use crate::issues::DEFAULT_TYPES;
-use crate::shared::{ISSUES_READ, full_name, invalid_value, issue_view};
+use crate::shared::{ISSUES_READ, full_name, invalid_value, issue_view, label_filter};
 
 pub(crate) const SIGNED_IN: Requirement = Requirement {
     any_of: &[],
@@ -210,13 +210,7 @@ fn listed(
         _ => Some(IssueState::Open),
     };
     let since = ctx.since(docs)?;
-    let wanted: Vec<&str> = q
-        .get("labels")
-        .map(|l| l.trim_end_matches(','))
-        .filter(|l| !l.is_empty())
-        .into_iter()
-        .flat_map(|l| l.split(','))
-        .collect();
+    let wanted: Vec<&str> = label_filter(q.get("labels")).collect();
     let tx = ctx.tx();
     let (repos, withheld) = readable(tx, ctx.actor(), repos);
     let labels = tx.table::<Labels>();
