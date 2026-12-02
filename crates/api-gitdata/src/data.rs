@@ -7,7 +7,7 @@ use hubdouble_git::{
     Commit, EntryMode, Git, GitError, ObjectData, ObjectId, ObjectKind, Tag, TreeEntry,
     check_tree_depth,
 };
-use hubdouble_model::ApiError;
+use hubdouble_model::{ApiError, Timestamp};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::Tx;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -340,6 +340,50 @@ struct NewPerson {
     date: Option<String>,
 }
 
+impl NewPerson {
+    fn signature(
+        &self,
+        now: Timestamp,
+        resource: &str,
+        field: &str,
+    ) -> Result<hubdouble_git::Signature, ApiError> {
+        let (time, offset_minutes) = match &self.date {
+            Some(d) => Timestamp::parse(d)
+                .ok()
+                .zip(zone_minutes(d))
+                .ok_or_else(|| {
+                    unprocessable(
+                        resource,
+                        field,
+                        &format!("{field}.date is not a valid date"),
+                    )
+                })?,
+            None => (now, 0),
+        };
+        Ok(hubdouble_git::Signature {
+            name: self.name.clone(),
+            email: self.email.clone(),
+            time,
+            offset_minutes,
+        })
+    }
+}
+
+fn zone_minutes(date: &str) -> Option<i32> {
+    if date.ends_with(['Z', 'z']) {
+        return Some(0);
+    }
+    let zone = date.get(date.len().checked_sub(6)?..)?;
+    let sign = match zone.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let hours: i32 = zone.get(1..3)?.parse().ok()?;
+    let minutes: i32 = zone.get(4..6)?.parse().ok()?;
+    Some(sign * (hours * 60 + minutes))
+}
+
 #[derive(Deserialize)]
 struct NewCommit {
     message: String,
@@ -378,30 +422,8 @@ pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         }
     }
     let now = ctx.now();
-    let person = |p: Option<&NewPerson>,
-                  field: &str|
-     -> Result<Option<hubdouble_git::Signature>, ApiError> {
-        match p {
-            Some(p) => {
-                let time = match &p.date {
-                    Some(d) => hubdouble_model::Timestamp::parse(d).map_err(|_| {
-                        unprocessable(
-                            "Commit",
-                            field,
-                            &format!("{field}.date is not a valid date"),
-                        )
-                    })?,
-                    None => now,
-                };
-                Ok(Some(hubdouble_git::Signature {
-                    name: p.name.clone(),
-                    email: p.email.clone(),
-                    time,
-                    offset_minutes: 0,
-                }))
-            }
-            None => Ok(None),
-        }
+    let person = |p: Option<&NewPerson>, field: &str| {
+        p.map(|p| p.signature(now, "Commit", field)).transpose()
     };
     let given_author = person(body.author.as_ref(), "author")?;
     let given_committer = person(body.committer.as_ref(), "committer")?;
