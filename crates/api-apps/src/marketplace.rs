@@ -193,8 +193,6 @@ impl Holder {
     }
 }
 
-/// A listing's plans and purchases: an App's own, or GitHub's fixed stub data. Accounts are
-/// looked up only for the purchases a request renders.
 enum Listing<'a> {
     Live { tx: &'a Tx, app_id: i64 },
     Stub,
@@ -285,8 +283,6 @@ struct Stub {
     purchases: [(Purchase, Holder); 2],
 }
 
-/// GitHub's hard-coded stub data, as live `GET /user/marketplace_purchases/stubbed` answered
-/// on 2026-12-02.
 static STUB: LazyLock<Stub> = LazyLock::new(|| {
     let plan = |id, number, name: &str, description: &str, cents: [i64; 2], model, bullet| Plan {
         id,
@@ -509,7 +505,6 @@ fn user_purchase(urls: &Urls, listing: &Listing<'_>, purchase: &Purchase) -> Val
     })
 }
 
-/// The accounts whose purchases the user sees: their own, and each organization they own.
 fn billed(tx: &Tx, user_id: i64) -> Vec<i64> {
     let mut ids = vec![user_id];
     ids.extend(
@@ -541,8 +536,6 @@ fn mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     ctx.page(&rows, |p| user_purchase(urls, &listing, p))
 }
 
-/// Every stub purchase on one page, without a `Link` header, as live GitHub answered
-/// `user/marketplace_purchases/stubbed?per_page=1&page=2` on 2026-12-02.
 fn stubbed_mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let listing = Listing::Stub;
     let urls = ctx.urls();

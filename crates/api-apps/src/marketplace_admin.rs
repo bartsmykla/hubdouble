@@ -153,8 +153,6 @@ fn plan_of(tx: &Tx, app_id: i64, plan_id: i64) -> Result<Plan, ApiError> {
         .ok_or_else(|| ApiError::unprocessable("No such plan of the App's listing"))
 }
 
-/// The first day of the next month, or of that month a year later for a yearly cycle, as
-/// GitHub's stub purchases bill on 2027-01-01 when read on 2026-12-02.
 fn next_billing(now: Timestamp, cycle: &str) -> Result<Timestamp, ApiError> {
     let (year, month, _) = hubdouble_model::civil_from_days(now.0.div_euclid(86_400));
     let (year, month) = if month == 12 {
@@ -179,8 +177,6 @@ fn sender(tx: &Tx, login: Option<&str>, account_id: i64) -> Result<i64, ApiError
     }
 }
 
-/// The user who acts for an account's purchase: the user, or an organization's first admin,
-/// since a webhook's `sender` is a user. An organization without an admin falls back to itself.
 fn billing_user(tx: &Tx, account_id: i64) -> i64 {
     tx.table::<Memberships>()
         .children(account_id)
@@ -192,7 +188,7 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     let s: PurchaseSeed = decode(v)?;
     let app_id = seeded_app(&ctx.tx, &s.app)?.id;
     let account_id = holder(&ctx.tx, &s.account)?.id;
-    plan_of(&ctx.tx, app_id, s.plan)?;
+    let per_unit = plan_of(&ctx.tx, app_id, s.plan)?.price_model == PriceModel::PerUnit;
     let sender_id = sender(&ctx.tx, s.sender.as_deref(), account_id)?;
     let billing_cycle = cycle(s.billing_cycle)?.unwrap_or_else(|| "monthly".to_owned());
     if ctx
@@ -216,7 +212,7 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         account_id,
         plan_id: s.plan,
         billing_cycle,
-        unit_count: s.unit_count,
+        unit_count: s.unit_count.filter(|_| per_unit),
         on_free_trial: s.on_free_trial,
         free_trial_ends_on: s.free_trial_ends_on,
         next_billing_date: Some(next_billing_date),
@@ -301,11 +297,12 @@ fn change(
         .plan
         .or(due.map(|change| change.plan_id))
         .unwrap_or(before.plan_id);
-    plan_of(tx, before.app_id, plan_id)?;
+    let per_unit = plan_of(tx, before.app_id, plan_id)?.price_model == PriceModel::PerUnit;
     let unit_count = input
         .unit_count
         .or(due.and_then(|change| change.unit_count))
-        .or(before.unit_count);
+        .or(before.unit_count)
+        .filter(|_| per_unit);
     let billing_cycle = billing_cycle.or(due.and_then(|change| change.billing_cycle.clone()));
     let previous = hook_purchase(tx, &before, before.plan_id, before.unit_count)?;
     if input.pending {
@@ -381,11 +378,12 @@ fn cancel(tx: &mut TxMut<'_>, params: &Params, now: Timestamp) -> Result<(), Api
     )
 }
 
-fn cancel_pending(tx: &mut TxMut<'_>, params: &Params, _now: Timestamp) -> Result<(), ApiError> {
+fn cancel_pending(tx: &mut TxMut<'_>, params: &Params, now: Timestamp) -> Result<(), ApiError> {
     let purchase = find(tx, params)?;
     let change = purchase.pending.clone().ok_or_else(ApiError::not_found)?;
     let next = Purchase {
         pending: None,
+        updated_at: now,
         ..purchase.clone()
     };
     tx.table_mut::<Purchases>().replace(next.clone())?;
@@ -401,8 +399,6 @@ fn cancel_pending(tx: &mut TxMut<'_>, params: &Params, _now: Timestamp) -> Resul
     )
 }
 
-/// The `marketplace_purchase` object of the webhook, with `plan_id` and `unit_count` in place
-/// of the purchase's own for a pending change.
 fn hook_purchase(
     tx: &Tx,
     purchase: &Purchase,
@@ -424,7 +420,11 @@ fn hook_purchase(
             "id": account.id,
             "node_id": account.node_id,
             "login": account.login,
-            "organization_billing_email": account.email.clone().unwrap_or_default(),
+            "organization_billing_email": account
+                .email
+                .clone()
+                .filter(|_| organization)
+                .unwrap_or_default(),
         },
         "billing_cycle": purchase.billing_cycle,
         "unit_count": unit_count.unwrap_or(1),
@@ -445,9 +445,6 @@ fn hook_purchase(
     }))
 }
 
-/// Queues the `marketplace_purchase` event to the App's webhook, whatever events the App
-/// subscribes to, as GitHub sends it to the listing's webhook. An App without an active webhook
-/// gets nothing.
 fn send(
     tx: &mut TxMut<'_>,
     purchase: &Purchase,

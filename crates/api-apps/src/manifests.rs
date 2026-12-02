@@ -19,7 +19,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// How long GitHub takes the code of a manifest: the whole flow must end within one hour.
 pub(crate) const CODE_SECONDS: i64 = 3600;
 
 /// A manifest that a user submitted through GitHub's web flow, waiting for its App to be made
@@ -36,8 +35,7 @@ pub struct Manifest {
     pub events: Vec<String>,
     pub permissions: BTreeMap<String, Access>,
     pub created_at: Timestamp,
-    /// The App's key, made from the code when the manifest is seeded, so a conversion does no
-    /// key generation while it holds the store.
+    /// The PEM private key of the App the conversion makes.
     pub private_key_pem: String,
     pub public_key_pem: String,
 }
@@ -60,8 +58,6 @@ pub(crate) fn register(registry: &mut Registry) {
     registry.handle("apps/create-from-manifest", Requirement::public(), convert);
 }
 
-/// GitHub's slug of an App name: lowercase letters and digits, each other run of characters a
-/// single `-`, none at either end.
 fn slug(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
@@ -81,9 +77,6 @@ fn taken() -> ApiError {
     ApiError::unprocessable("Validation Failed")
 }
 
-/// The bytes that every secret of the App made from manifest `id` with `code` derive from, so
-/// one seed makes the same App on every server, and two manifests, even with a reused code,
-/// never share a secret.
 fn derived(id: i64, code: &str, purpose: &str) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"hubdouble:app-manifest:");
@@ -103,7 +96,6 @@ fn hex(bytes: &[u8], len: usize) -> String {
     out
 }
 
-/// The size of the private keys GitHub makes for an App.
 const KEY_BITS: usize = 2048;
 
 struct Keys {

@@ -8,7 +8,6 @@ use serde_json::Value;
 
 use crate::{APP, app, seeded_app};
 
-/// The node ID prefix of an installation request.
 const NODE_PREFIX: &str = "IR";
 
 /// A request of a user to install an App on an account, which only GitHub's web flow makes.

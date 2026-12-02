@@ -745,7 +745,7 @@ async fn the_admin_api_buys_changes_and_cancels_a_plan_and_the_app_gets_each_eve
             Method::POST,
             "marketplace_purchase",
             Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
-                         "plan": FREE_PLAN_ID})),
+                         "plan": FREE_PLAN_ID, "unit_count": 2})),
         )
         .await;
     assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
@@ -777,6 +777,7 @@ async fn the_admin_api_buys_changes_and_cancels_a_plan_and_the_app_gets_each_eve
         FREE_PLAN_ID
     );
     assert_eq!(listed["marketplace_purchase"]["plan"]["id"], PRO_PLAN_ID);
+    assert_eq!(listed["marketplace_purchase"]["unit_count"], Value::Null);
 
     // And takes the request back, and then cancels
     let kept = server

@@ -60,7 +60,6 @@ pub fn register(r: &mut Registrar<'_>) {
     marketplace_admin::register(r.admin);
 }
 
-/// Removes the rows this crate keeps for an App that goes away.
 pub(crate) fn forget_app(tx: &mut TxMut<'_>, app_id: i64) {
     tx.table_mut::<AppHookConfigs>().remove(app_id);
     tx.table_mut::<InstallationRequests>()
@@ -97,7 +96,6 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The App a seed or admin object names by its ID or its slug.
 pub(crate) fn seeded_app<'a>(tx: &'a Tx, app: &Value) -> Result<&'a App, ApiError> {
     let apps = tx.table::<Apps>();
     match app {

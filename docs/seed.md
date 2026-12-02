@@ -246,11 +246,11 @@ An account's purchase of a plan of an App's listing; an account holds at most on
 | `account` | User or organization login string | Yes | None |
 | `plan` | Integer plan ID of the App's listing | Yes | None |
 | `billing_cycle` | `monthly` or `yearly` | No | `monthly` |
-| `unit_count` | Integer | No | None |
+| `unit_count` | Integer | No | None. Kept only for a `PER_UNIT` plan |
 | `on_free_trial` | Boolean | No | `false` |
 | `free_trial_ends_on` | RFC 3339 timestamp | No | None |
 | `next_billing_date` | RFC 3339 timestamp | No | The first day of the next month, a year later for `yearly` |
-| `sender` | User login string | No | The account if it is a user, else the organization's first admin |
+| `sender` | User login string | No | The account if it is a user, else the organization's first admin, else the organization |
 
 ```yaml
 - kind: marketplace_plan
