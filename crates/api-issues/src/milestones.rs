@@ -420,7 +420,8 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         _ => Some(true),
     };
     let sort = q.get("sort");
-    let descending = q.get("direction").is_some_and(|d| d != "asc");
+    let blank = sort.is_some_and(|s| s.trim().is_empty());
+    let descending = blank || q.get("direction").is_some_and(|d| d != "asc");
     let tx = ctx.tx();
     let mut rows: Vec<(SortKey<'_>, &Arc<Milestone>)> = tx
         .table::<Milestones>()

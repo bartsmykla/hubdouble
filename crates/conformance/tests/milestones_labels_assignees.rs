@@ -468,6 +468,7 @@ async fn milestones_list_by_state_due_date_and_completeness() {
     let by_title = numbers("?sort=title&direction=desc").await;
     let by_update = numbers("?sort=updated&direction=asc").await;
     let by_other = numbers("?sort=bogus&direction=asc").await;
+    let by_blank = numbers("?sort=&direction=asc").await;
     let paged = alice.get(&format!("{path}?per_page=1")).await;
 
     // Then open milestones come by default, those without a due date first, completeness
@@ -483,6 +484,7 @@ async fn milestones_list_by_state_due_date_and_completeness() {
     assert_eq!(by_title, [json!(2), json!(3), json!(1)]);
     assert_eq!(by_update, [json!(1), json!(3), json!(2)]);
     assert_eq!(by_other, by_update);
+    assert_eq!(by_blank, [json!(2), json!(3), json!(1)]);
     assert_eq!(column(&paged.json(), "number"), [json!(2)]);
     assert!(paged.header("link").contains("rel=\"next\""));
 }
