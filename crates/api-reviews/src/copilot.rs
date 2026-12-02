@@ -4,7 +4,7 @@ use hubdouble_rest::{Ctx, Registry, Reply};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{WRITE, view};
+use crate::{WRITE, shape_error, view};
 
 const DOCS: &str = "https://docs.github.com/rest/pulls/copilot-code-review#request-a-copilot-code-review-for-a-pull-request";
 
@@ -21,17 +21,16 @@ struct Denied {
 }
 
 fn effort(body: Option<Value>) -> Result<Option<String>, ApiError> {
-    let invalid = |message: &str| ApiError::unprocessable(format!("Invalid request.\n\n{message}"));
     match body {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Object(mut fields)) => match fields.remove("review_effort") {
             None => Ok(None),
             Some(Value::String(effort)) => Ok(Some(effort)),
-            Some(other) => Err(invalid(&format!(
+            Some(other) => Err(shape_error(&format!(
                 "For 'review_effort', {other} is not a string."
             ))),
         },
-        Some(other) => Err(invalid(&format!("{other} is not an object."))),
+        Some(other) => Err(shape_error(&format!("{other} is not an object."))),
     }
 }
 

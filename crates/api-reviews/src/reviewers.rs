@@ -7,7 +7,7 @@ use hubdouble_store::{Accounts, Teams};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::{READ, WRITE, invalid, view};
+use crate::{READ, WRITE, invalid, shape_error, view};
 
 pub fn register(registry: &mut Registry) {
     registry.handle("pulls/list-requested-reviewers", READ, list);
@@ -53,10 +53,6 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 struct Request {
     reviewers: Option<Vec<String>>,
     team_reviewers: Option<Vec<String>>,
-}
-
-fn shape_error(message: &str) -> ApiError {
-    ApiError::unprocessable(format!("Invalid request.\n\n{message}"))
 }
 
 fn names(value: Option<Value>, field: &str) -> Result<Option<Vec<String>>, ApiError> {

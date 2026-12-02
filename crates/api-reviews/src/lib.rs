@@ -52,6 +52,10 @@ fn invalid(resource: &str, field: &str, message: &str) -> ApiError {
     })
 }
 
+fn shape_error(message: &str) -> ApiError {
+    ApiError::unprocessable(format!("Invalid request.\n\n{message}"))
+}
+
 fn refuse_long_body(resource: &str, body: &str) -> Result<(), ApiError> {
     if hubdouble_model::body_too_long(body) {
         return Err(invalid(
