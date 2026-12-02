@@ -289,12 +289,29 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
         .await;
 
     // Then the first is secret, the child of child closed, and bob maintains both; he may not
-    // nest a team under crew, as only a maintainer of the parent team or an owner may
+    // nest a team under crew, as only a maintainer of the parent team or an owner may, nor move
+    // child from root, which he does not maintain, under side, which he does
     assert_eq!(alone["privacy"], "secret");
     assert_eq!(alone["permission"], "pull");
     assert_eq!(nested["privacy"], "closed");
     assert_eq!(nested["parent"]["id"], CHILD);
     expect(refused, 403);
+    expect(
+        bob.post(
+            "orgs/acme/teams",
+            &json!({"name": "Side", "privacy": "closed"}),
+        )
+        .await,
+        201,
+    );
+    let moved = bob
+        .call_json(
+            Method::PATCH,
+            "orgs/acme/teams/child",
+            &json!({"parent_team_slug": "side"}),
+        )
+        .await;
+    expect(moved, 403);
     for slug in ["solo", "nested"] {
         let membership = bob
             .get(&format!("orgs/acme/teams/{slug}/memberships/bob"))
