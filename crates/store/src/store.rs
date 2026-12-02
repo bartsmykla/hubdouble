@@ -156,9 +156,10 @@ impl TxMut<'_> {
         self.work.quiet
     }
 
-    /// Deletes a repository, a team or an account with every row that names it, in this
-    /// transaction. An account's repositories, an organization's teams, the bot accounts of an
-    /// account's Apps, a team's child teams and a private repository's private forks are
+    /// Deletes a repository, a team, an account, an environment or an App installation with
+    /// every row that names it, in this transaction. An account's repositories, an
+    /// organization's teams, an account's installations and those of its Apps, the bot accounts
+    /// of an account's Apps, a team's child teams and a private repository's private forks are
     /// deleted first, each as a deletion of its own. Then every [`DeletionSubscriber`] runs, in
     /// registration order, and last the store drops its own rows: the entity, the rows in a
     /// deleted repository, and the references other rows hold, such as a team's repository

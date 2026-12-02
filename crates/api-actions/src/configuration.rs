@@ -55,7 +55,7 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
     let (id, org) = match deleted {
         Deleted::Repo(repo) => (repo.id, false),
         Deleted::Account(account) => (account.id, true),
-        Deleted::Team(_) | Deleted::Environment(_) => return Ok(()),
+        Deleted::Team(_) | Deleted::Environment(_) | Deleted::Installation(_) => return Ok(()),
     };
     tx.table_mut::<Entries>()
         .remove_where(|e| e.scope == id && e.org() == org);

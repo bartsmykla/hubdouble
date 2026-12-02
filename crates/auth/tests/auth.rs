@@ -6,10 +6,11 @@ use hubdouble_auth::{
     Actor, AuthError, NarrowRequest, Target, accepts_token, authenticate, authenticate_admin,
     authorize, can_see, narrow, record_sso, repo_role, verify_app_jwt, write_repos,
 };
+use hubdouble_model::Token;
 use hubdouble_model::{
     Access, ApiError, App, Grant, ManualClock, RepoRole, Requirement, Scope, TeamRepo, Timestamp,
 };
-use hubdouble_store::{Accounts, Apps, Installations, Repos, Store, Teams, Tx};
+use hubdouble_store::{Accounts, Apps, Installations, Repos, Store, Teams, Tokens, Tx};
 use serde_json::json;
 
 const READ_CONTENTS: Requirement = Requirement {
@@ -707,6 +708,153 @@ fn a_user_token_reaches_a_private_repository_only_where_its_app_is_installed() {
     );
 }
 
+const EMAILS_OR_PROFILE: Requirement = Requirement {
+    any_of: &[Grant::read("email_addresses"), Grant::write("profile")],
+    all_of: &[],
+    scope: Scope::User,
+    scopes: &[],
+};
+
+const ORG_ISSUES_WRITE: Requirement = Requirement {
+    any_of: &[Grant::write("issues")],
+    all_of: &[],
+    scope: Scope::Org,
+    scopes: &[],
+};
+
+#[test]
+fn a_scoped_user_token_reaches_only_its_installation_repositories_and_permissions() {
+    // Given alice's user token and one scoped to the installation on acme, its private
+    // repository and read access to contents, and the same two for dave, an owner of acme,
+    // scoped to the installation on the other organization
+    let store = store();
+    store
+        .update(|tx| {
+            let mut tokens = tx.table_mut::<Tokens>();
+            tokens.insert(Token {
+                installation_id: Some(INSTALLATION),
+                repo_ids: Some(vec![PRIVATE]),
+                permissions: perms(&[("contents", Access::Read)]),
+                ..user_token(230, "ghu_alice_scoped", ALICE)
+            })?;
+            tokens.insert(user_token(231, "ghu_dave", DAVE))?;
+            tokens.insert(Token {
+                installation_id: Some(SSO_INSTALLATION),
+                ..user_token(232, "ghu_dave_scoped", DAVE)
+            })?;
+            record_sso(tx, ALICE, SSO_ORG)
+        })
+        .expect("add the tokens");
+    let whole = actor(&store, "ghu_alice");
+    let scoped = actor(&store, "ghu_alice_scoped");
+    let check = |actor: &Actor, req: &Requirement, repo| status(on_repo(&store, actor, req, repo));
+
+    // When each reads and writes the repository of the scope
+    // Then the scoped token holds only the permission it was given
+    assert_eq!(check(&whole, &WRITE_CONTENTS, PRIVATE), 200);
+    assert_eq!(check(&scoped, &READ_CONTENTS, PRIVATE), 200);
+    let denied = on_repo(&store, &scoped, &WRITE_CONTENTS, PRIVATE).expect_err("read only");
+    assert_eq!(denied.status, 403);
+    assert_eq!(
+        header(&denied, "X-Accepted-GitHub-Permissions"),
+        Some("contents=write")
+    );
+
+    // When each reaches a repository of the same installation that the scope leaves out
+    // Then the scoped token reads the public one as anyone does, and writes nothing there
+    assert_eq!(check(&whole, &CREATE_COMMENT, PUBLIC), 200);
+    assert_eq!(check(&scoped, &READ_CONTENTS, PUBLIC), 200);
+    assert_eq!(check(&scoped, &CREATE_COMMENT, PUBLIC), 403);
+
+    // When each reads a private repository of another installation of the App
+    // Then the scoped token does not see it
+    assert_eq!(check(&whole, &READ_CONTENTS, SSO_PRIVATE), 200);
+    assert_eq!(check(&scoped, &READ_CONTENTS, SSO_PRIVATE), 404);
+
+    // When an owner's tokens write to an organization outside the scope
+    // Then the scoped token counts as a token of an App that is not installed there
+    let on_acme = |credential| {
+        let dave = actor(&store, credential);
+        status(on_org(&store, &dave, &ORG_ISSUES_WRITE, ACME))
+    };
+    assert_eq!(on_acme("ghu_dave"), 200);
+    assert_eq!(on_acme("ghu_dave_scoped"), 403);
+
+    // When the App holds an account permission and each token asks for an operation of the
+    // signed-in user that needs it
+    store
+        .update(|tx| {
+            let app = tx.table::<Apps>().get(APP).cloned().expect("the App");
+            tx.table_mut::<Apps>().replace(App {
+                permissions: perms(&[("emails", Access::Read)]),
+                ..(*app).clone()
+            })?;
+            Ok(())
+        })
+        .expect("update the App");
+    let on_account =
+        |actor: &Actor| status(store.view(|tx| authorize(tx, actor, &USER_EMAILS, Target::None)));
+
+    // Then the scoped token, which was not given that permission, is refused
+    assert_eq!(on_account(&whole), 200);
+    assert_eq!(on_account(&scoped), 403);
+
+    // When a scoped token was given the permission
+    store
+        .update(|tx| {
+            tx.table_mut::<Tokens>().insert(Token {
+                installation_id: Some(INSTALLATION),
+                permissions: perms(&[("emails", Access::Read)]),
+                ..user_token(233, "ghu_alice_emails", ALICE)
+            })?;
+            Ok(())
+        })
+        .expect("add the token");
+    let given = actor(&store, "ghu_alice_emails");
+    let active = on_account(&given);
+
+    // When an operation takes either of two permissions, the App holds one and the scoped
+    // token the other
+    let either = |app_holds: &[(&str, Access)]| {
+        store
+            .update(|tx| {
+                let app = tx.table::<Apps>().get(APP).cloned().expect("the App");
+                tx.table_mut::<Apps>().replace(App {
+                    permissions: perms(app_holds),
+                    ..(*app).clone()
+                })?;
+                Ok(())
+            })
+            .expect("update the App");
+        status(store.view(|tx| authorize(tx, &given, &EMAILS_OR_PROFILE, Target::None)))
+    };
+    let split = either(&[("profile", Access::Write)]);
+    let shared = either(&[("emails", Access::Read)]);
+
+    // Then one permission must be held by both
+    assert_eq!(split, 403);
+    assert_eq!(shared, 200);
+
+    // When the installation of that token is suspended
+    store
+        .update(|tx| {
+            let i = tx.table::<Installations>().get(INSTALLATION).cloned();
+            let i = i.expect("the installation");
+            tx.table_mut::<Installations>()
+                .replace(hubdouble_model::Installation {
+                    suspended_at: Some(NOW),
+                    ..(*i).clone()
+                })?;
+            Ok(())
+        })
+        .expect("suspend the installation");
+
+    // Then the suspension closes the account to the scoped token, and not to the whole one
+    assert_eq!(active, 200);
+    assert_eq!(on_account(&given), 403);
+    assert_eq!(on_account(&whole), 200);
+}
+
 #[test]
 fn a_user_or_personal_token_without_sso_gets_403_with_the_sso_link_until_sso_is_recorded() {
     // Given alice's user token, her personal token and the SSO-enforced org
@@ -871,6 +1019,43 @@ fn a_key_operation_hides_from_a_token_without_its_scope_and_takes_either_permiss
 
     // Then its user token passes
     assert_eq!(status(on(&user, &USER_KEYS_WRITE)), 200);
+}
+
+#[test]
+fn narrowing_reads_the_emails_permission_under_either_name() {
+    // Given an installation that holds the emails permission under the name `emails`
+    let store = store();
+    let installation = store
+        .view(|tx| {
+            let i = tx.table::<Installations>().get(INSTALLATION).cloned();
+            Ok(hubdouble_model::Installation {
+                permissions: perms(&[("emails", Access::Read)]),
+                ..(*i.expect("the installation")).clone()
+            })
+        })
+        .expect("read the installation");
+    let narrowed = |name: &str, level: Access| {
+        let asked = perms(&[(name, level)]);
+        let request = NarrowRequest {
+            repositories: &[],
+            repository_ids: &[],
+            permissions: Some(&asked),
+        };
+        store
+            .view(|tx| Ok(narrow(tx, &installation, &request).map(|n| n.permissions)))
+            .expect("view")
+    };
+
+    // When a token asks for it under the name of the permission schema
+    // Then it is granted at the level held, and no higher
+    assert_eq!(
+        narrowed("email_addresses", Access::Read),
+        Ok(perms(&[("email_addresses", Access::Read)]))
+    );
+    assert_eq!(
+        narrowed("email_addresses", Access::Write),
+        Err(AuthError::PermissionNotGranted)
+    );
 }
 
 #[test]

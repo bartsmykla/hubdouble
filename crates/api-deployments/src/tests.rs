@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
 use hubdouble_model::{
-    Account, AccountKind, ApiError, App, Environment, Repo, SquashMergeCommitMessage,
-    SquashMergeCommitTitle, Team, TeamPrivacy, Timestamp, Visibility, node_id,
+    Account, AccountKind, ApiError, App, Environment, Installation, Repo, RepositorySelection,
+    SquashMergeCommitMessage, SquashMergeCommitTitle, Team, TeamPrivacy, Timestamp, Visibility,
+    node_id,
 };
 use hubdouble_store::{
-    Accounts, Apps, Deleted, Environments, Repos, Store, StoreBuilder, Teams, Tx,
+    Accounts, Apps, Deleted, Environments, Installations, Repos, Store, StoreBuilder, Teams, Tx,
 };
 use serde_json::json;
 
@@ -359,6 +360,78 @@ fn deleting_the_owner_of_an_app_drops_the_custom_rules_of_that_app() {
 
     // Then only the rules of the other App are left
     assert_eq!(left, [OWN_APP, OWN_APP, OWN_APP]);
+}
+
+fn gate_installation() -> Installation {
+    Installation {
+        id: GATE_APP + 1000,
+        node_id: node_id::entity(node_id::INSTALLATION, GATE_APP + 1000),
+        app_id: GATE_APP,
+        account_id: OWNER,
+        repository_selection: RepositorySelection::All,
+        repo_ids: Vec::new(),
+        permissions: BTreeMap::new(),
+        events: Vec::new(),
+        suspended_at: None,
+        suspended_by: None,
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
+}
+
+#[test]
+fn uninstalling_an_app_drops_the_custom_rules_of_that_installation() {
+    // Given three environments, each with the rule of a vendor's App and of the organization's own App
+    let store = store();
+
+    // When the installation of the vendor's App is deleted
+    let left = store
+        .update(|tx| {
+            let installation = tx
+                .table_mut::<Installations>()
+                .insert(gate_installation())?;
+            tx.delete(&Deleted::Installation(installation))?;
+            Ok(tx
+                .table::<CustomRules>()
+                .iter()
+                .map(|r| r.app_id)
+                .collect::<Vec<_>>())
+        })
+        .unwrap_or_else(|e| panic!("delete the installation: {e}"));
+
+    // Then only the rules of the other App are left
+    assert_eq!(left, [OWN_APP, OWN_APP, OWN_APP]);
+}
+
+#[test]
+fn uninstalling_an_app_drops_its_rules_of_a_repository_moved_to_another_owner() {
+    // Given the rules of a vendor's App, and one of the repositories moved to bob since
+    let store = store();
+
+    // When the installation of the vendor's App on the first owner is deleted
+    let left = store
+        .update(|tx| {
+            let moved = tx.table::<Repos>().get(OTHER_REPO).map(|r| Repo::clone(r));
+            let moved = moved.unwrap_or_else(|| panic!("the other repository"));
+            tx.table_mut::<Repos>().replace(Repo {
+                owner_id: BOB,
+                ..moved
+            })?;
+            let installation = tx
+                .table_mut::<Installations>()
+                .insert(gate_installation())?;
+            tx.delete(&Deleted::Installation(installation))?;
+            Ok(tx
+                .table::<CustomRules>()
+                .iter()
+                .map(|r| (r.repo_id, r.app_id))
+                .collect::<Vec<_>>())
+        })
+        .unwrap_or_else(|e| panic!("delete the installation: {e}"));
+
+    // Then its rule of the moved repository goes too
+    assert!(left.iter().all(|(_, app)| *app == OWN_APP), "{left:?}");
+    assert!(left.contains(&(OTHER_REPO, OWN_APP)), "{left:?}");
 }
 
 #[test]

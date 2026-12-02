@@ -7,7 +7,7 @@ use hubdouble_admin::{
 };
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, App, Installation, RepositorySelection, Timestamp,
-    Token, TokenKind, Webhook,
+    Token, Webhook,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::Params;
@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::{events, installations};
+use crate::{authorizations, events, installations};
 
 pub(crate) fn register(admin: &mut Admin) {
     admin.route(Method::PATCH, "/app/{slug}", patch(update_app));
@@ -171,11 +171,62 @@ fn update_app(
     };
     app.updated_at = now;
     let id = app.id;
+    let granted = app.permissions.clone();
     tx.table_mut::<Apps>().replace(app)?;
+    let narrowed: Vec<Installation> = tx
+        .table::<Installations>()
+        .children(id)
+        .filter_map(|installation| {
+            let kept = within(&installation.permissions, &granted);
+            (kept != installation.permissions).then(|| Installation {
+                permissions: kept,
+                updated_at: now,
+                ..Installation::clone(installation)
+            })
+        })
+        .collect();
+    for installation in narrowed {
+        tx.table_mut::<Installations>().replace(installation)?;
+    }
+    let scoped: Vec<Token> = tx
+        .table::<Tokens>()
+        .iter()
+        .filter(|t| t.app_id == Some(id) && t.installation_id.is_some())
+        .filter_map(|token| {
+            let mut kept = within(&token.permissions, &granted);
+            if kept.is_empty() && !token.permissions.is_empty() {
+                kept.insert("metadata".to_owned(), Access::Read);
+            }
+            (kept != token.permissions).then(|| Token {
+                permissions: kept,
+                ..Token::clone(token)
+            })
+        })
+        .collect();
+    for token in scoped {
+        tx.table_mut::<Tokens>().replace(token)?;
+    }
     if ping {
         hubdouble_hooks::ping(tx, id);
     }
     Ok(json!({ "id": id }))
+}
+
+fn within(
+    held: &BTreeMap<String, Access>,
+    granted: &BTreeMap<String, Access>,
+) -> BTreeMap<String, Access> {
+    held.iter()
+        .filter_map(|(name, level)| {
+            if name == "metadata" {
+                let most = granted.get(name).copied().unwrap_or(Access::Read);
+                return Some((name.clone(), (*level).min(most)));
+            }
+            let other = hubdouble_auth::other_name(name);
+            let most = granted.get(name.as_str()).max(granted.get(other))?;
+            Some((name.clone(), (*level).min(*most)))
+        })
+        .collect()
 }
 
 fn delete_app(tx: &mut TxMut<'_>, params: &Params) -> Result<(), ApiError> {
@@ -222,27 +273,32 @@ fn update_installation(
     )?;
     if let Some(permissions) = input.permissions {
         if permissions
+            .keys()
+            .any(|p| hubdouble_auth::USER_TOKEN_PERMISSIONS.contains(&p.as_str()))
+        {
+            return Err(ApiError::unprocessable(
+                "Not a permission of an installation",
+            ));
+        }
+        let granted = |name: &str| {
+            let other = hubdouble_auth::other_name(name);
+            app.permissions.get(name).max(app.permissions.get(other))
+        };
+        if permissions
             .iter()
-            .any(|(p, v)| app.permissions.get(p).is_none_or(|g| g < v))
+            .any(|(p, v)| granted(p).is_none_or(|g| g < v))
         {
             return Err(ApiError::unprocessable(
                 "Permission is beyond the App's grant",
             ));
         }
-        next.permissions = permissions;
+        if folded(&permissions) != folded(&before.permissions) {
+            next.permissions = permissions;
+        }
     }
-    let suspension = match (input.suspended, before.suspended_at) {
-        (Some(true), None) => {
-            next.suspended_at = Some(now);
-            next.suspended_by = Some(app.bot_id);
-            Some("suspend")
-        }
-        (Some(false), Some(_)) => {
-            next.suspended_at = None;
-            next.suspended_by = None;
-            Some("unsuspend")
-        }
-        _ => None,
+    let suspension = match input.suspended {
+        Some(suspended) => installations::suspension(tx, &mut next, suspended, now)?,
+        None => None,
     };
     if next != before {
         next.updated_at = now;
@@ -250,7 +306,7 @@ fn update_installation(
         if next.repo_ids != before.repo_ids
             || next.repository_selection != before.repository_selection
         {
-            events::repository_change(tx, &before, &next)?;
+            events::repository_change(tx, &before, &next, None)?;
         }
         if next.permissions != before.permissions {
             events::installation(tx, &next, "new_permissions_accepted")?;
@@ -261,6 +317,12 @@ fn update_installation(
     }
     let rendered = installations::render(tx, &Urls::new(tx.config(), ""), &next)?;
     Ok(json!(rendered))
+}
+
+fn folded(permissions: &BTreeMap<String, Access>) -> BTreeMap<String, Access> {
+    let mut one = permissions.clone();
+    crate::installations::schema_names(&mut one);
+    one
 }
 
 fn apply_repositories(
@@ -306,10 +368,7 @@ fn apply_repositories(
 
 fn delete_installation(tx: &mut TxMut<'_>, params: &Params) -> Result<(), ApiError> {
     let installation = find_installation(tx, params)?.clone();
-    events::installation(tx, &installation, "deleted")?;
-    revoke_tokens(tx, |token| token.installation_id == Some(installation.id))?;
-    tx.table_mut::<Installations>().remove(installation.id);
-    Ok(())
+    installations::remove(tx, &installation)
 }
 
 #[derive(Deserialize)]
@@ -375,15 +434,13 @@ fn revoke_authorization(tx: &mut TxMut<'_>, params: &Params) -> Result<(), ApiEr
         .filter(|a| a.kind == AccountKind::User)
         .ok_or_else(ApiError::not_found)?
         .clone();
-    revoke_tokens(tx, |token| {
-        token.app_id == Some(app_id)
-            && token.user_id == Some(account.id)
-            && matches!(token.kind, TokenKind::User | TokenKind::Refresh)
-    })?;
-    events::authorization_revoked(tx, app_id, &account)
+    authorizations::revoke(tx, app_id, &account)
 }
 
-fn revoke_tokens(tx: &mut TxMut<'_>, matches: impl Fn(&Token) -> bool) -> Result<(), ApiError> {
+pub(crate) fn revoke_tokens(
+    tx: &mut TxMut<'_>,
+    matches: impl Fn(&Token) -> bool,
+) -> Result<(), ApiError> {
     let tokens: Vec<_> = tx
         .table::<Tokens>()
         .iter()

@@ -200,6 +200,42 @@ async fn admin_installation_create_sends_its_repositories() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_installation_created_event_names_the_key_permission_as_its_schema_does() {
+    // Given an App that holds the key permission under the name of GitHub's REST reference
+    let fixture = fixture(false).await;
+    let mut app = app();
+    app["permissions"] = json!({"contents": "read", "keys": "read"});
+    assert_eq!(post(&fixture, "app", &app).await, StatusCode::CREATED);
+
+    // When an installation of it is made through the admin API
+    let mut installation = installation();
+    installation["id"] = json!(101);
+    assert_eq!(
+        post(&fixture, "installation", &installation).await,
+        StatusCode::CREATED
+    );
+
+    // Then the created event names the permission as the permission schema does
+    let permissions = fixture
+        .services
+        .store
+        .view(|tx| {
+            let delivery = tx
+                .table::<Deliveries>()
+                .children(APP_ID)
+                .next_back()
+                .unwrap();
+            let payload: Value = serde_json::from_slice(&delivery.request.payload).unwrap();
+            Ok(payload["installation"]["permissions"].clone())
+        })
+        .unwrap();
+    assert_eq!(
+        permissions,
+        json!({"contents": "read", "git_ssh_keys": "read"})
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn app_and_installation_seeds_send_no_events() {
     let fixture = fixture(true).await;
     fixture

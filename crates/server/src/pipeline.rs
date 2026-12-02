@@ -31,7 +31,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 const VERSIONS: [&str; 2] = hubdouble_rest::API_VERSIONS;
-const ARCHIVED_WRITES: [&str; 11] = [
+const ARCHIVED_WRITES: [&str; 13] = [
+    "apps/add-repo-to-installation-for-authenticated-user",
+    "apps/remove-repo-from-installation-for-authenticated-user",
     "repos/update",
     "repos/delete",
     "repos/update-by-id",

@@ -237,31 +237,17 @@ missing:
     agents/update-org-variable
     agents/update-repo-variable
   apps:
-    apps/add-repo-to-installation-for-authenticated-user
-    apps/check-token
     apps/create-from-manifest
-    apps/delete-authorization
-    apps/delete-installation
-    apps/delete-token
-    apps/get-installation
     apps/get-subscription-plan-for-account
     apps/get-subscription-plan-for-account-stubbed
-    apps/get-user-installation
     apps/get-webhook-config-for-app
     apps/list-accounts-for-plan
     apps/list-accounts-for-plan-stubbed
-    apps/list-installation-repos-for-authenticated-user
     apps/list-installation-requests-for-authenticated-app
-    apps/list-installations-for-authenticated-user
     apps/list-plans
     apps/list-plans-stubbed
     apps/list-subscriptions-for-authenticated-user
     apps/list-subscriptions-for-authenticated-user-stubbed
-    apps/remove-repo-from-installation-for-authenticated-user
-    apps/reset-token
-    apps/scope-token
-    apps/suspend-installation
-    apps/unsuspend-installation
     apps/update-webhook-config-for-app
   billing:
     billing/create-organization-budget

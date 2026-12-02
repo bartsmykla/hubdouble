@@ -4,14 +4,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use bytes::Bytes;
 use hubdouble_model::{
     Account, AccountKind, ApiError, App, Collaborator, Delivery, DeliveryRequest, DeliveryResponse,
-    Environment, Issue, IssueState, Membership, MembershipState, OrgRole, Repo, RepoRole, Team,
-    TeamMember, TeamPrivacy, TeamRepo, TeamRole, Timestamp, Visibility, node_id,
+    Environment, Installation, Issue, IssueState, Membership, MembershipState, OrgRole, Repo,
+    RepoRole, RepositorySelection, Team, TeamMember, TeamPrivacy, TeamRepo, TeamRole, Timestamp,
+    Token, TokenKind, Visibility, node_id,
 };
 
 use crate::{
     Accounts, ActivityEvent, ActivityEvents, Apps, Blob, Blobs, Committed, Counters, Deleted,
-    DeletionSubscriber, Deliveries, Environments, EventList, Issues, Memberships, OutboxEntry,
-    OutboxUse, Repos, Sequence, Store, StoreBuilder, Table, Teams, TxMut,
+    DeletionSubscriber, Deliveries, Environments, EventList, Installations, Issues, Memberships,
+    OutboxEntry, OutboxUse, Repos, Sequence, Store, StoreBuilder, Table, Teams, Tokens, TxMut,
 };
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -657,12 +658,14 @@ fn note_deletion(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> 
         Deleted::Team(t) => format!("team {}", t.id),
         Deleted::Account(a) => format!("account {}", a.id),
         Deleted::Environment(e) => format!("environment {}", e.id),
+        Deleted::Installation(i) => format!("installation {}", i.id),
     };
     let still_there = match deleted {
         Deleted::Repo(r) => tx.table::<Repos>().get(r.id).is_some(),
         Deleted::Team(_) => true,
         Deleted::Account(a) => tx.table::<Accounts>().get(a.id).is_some(),
         Deleted::Environment(e) => tx.table::<Environments>().get(e.id).is_some(),
+        Deleted::Installation(i) => tx.table::<Installations>().get(i.id).is_some(),
     };
     tx.table_mut::<Notes>()
         .get_mut()
@@ -1204,6 +1207,184 @@ fn deleting_an_environment_drops_its_row_and_keeps_other_environments() {
         Ok(())
     })
     .unwrap();
+}
+
+fn installation(id: i64, app_id: i64, account_id: i64) -> Installation {
+    Installation {
+        id,
+        node_id: format!("I_{id}"),
+        app_id,
+        account_id,
+        repository_selection: RepositorySelection::All,
+        repo_ids: Vec::new(),
+        permissions: BTreeMap::new(),
+        events: Vec::new(),
+        suspended_at: None,
+        suspended_by: None,
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
+}
+
+fn installation_token(id: i64, installation_id: i64) -> Token {
+    Token {
+        id,
+        token: format!("ghs_{id}"),
+        kind: TokenKind::Installation,
+        app_id: None,
+        installation_id: Some(installation_id),
+        user_id: None,
+        repo_ids: None,
+        permissions: BTreeMap::new(),
+        scopes: Vec::new(),
+        expires_at: None,
+        revoked: false,
+        owner_seeded: false,
+        created_at: Timestamp::SEED,
+    }
+}
+
+fn installed(s: &Store) {
+    s.update(|tx| {
+        tx.table_mut::<Apps>().insert(app(90, 2, 91))?;
+        let mut installations = tx.table_mut::<Installations>();
+        installations.insert(installation(30, 90, 1))?;
+        installations.insert(installation(31, 90, 2))?;
+        let mut tokens = tx.table_mut::<Tokens>();
+        tokens.insert(installation_token(40, 30))?;
+        tokens.insert(installation_token(41, 31))?;
+        tokens.insert(Token {
+            installation_id: None,
+            user_id: Some(30),
+            ..installation_token(42, 30)
+        })?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn installations_and_tokens(s: &Store) -> (Vec<i64>, Vec<i64>) {
+    s.view(|tx| {
+        Ok((
+            tx.table::<Installations>().iter().map(|i| i.id).collect(),
+            tx.table::<Tokens>().iter().map(|t| t.id).collect(),
+        ))
+    })
+    .unwrap()
+}
+
+#[test]
+fn deleting_an_installation_drops_its_row_and_tokens_and_keeps_other_installations() {
+    // Given two installations of one App, each with a token, and a token of a user whose ID
+    // is the ID of the first installation
+    let s = deleting(note_deletion);
+    installed(&s);
+
+    // When one is deleted
+    s.update(|tx| {
+        let doomed = tx.table::<Installations>().get(30).cloned().unwrap();
+        tx.delete(&Deleted::Installation(doomed))
+    })
+    .unwrap();
+
+    // Then the subscriber saw its row, and it went with its token while the other installation
+    // and the user's token stay
+    s.view(|tx| {
+        assert_eq!(tx.table::<Notes>().0, ["installation 30 true"]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(installations_and_tokens(&s), (vec![31], vec![41, 42]));
+}
+
+#[test]
+fn deleting_an_account_deletes_its_installations_before_it() {
+    // Given two accounts, each with an installation and a token of it
+    let s = deleting(note_deletion);
+    installed(&s);
+
+    // When the first account is deleted
+    s.update(|tx| {
+        let octo = tx.table::<Accounts>().get(1).cloned().unwrap();
+        tx.delete(&Deleted::Account(octo))
+    })
+    .unwrap();
+
+    // Then its installation went as its own deletion before the account
+    s.view(|tx| {
+        assert_eq!(
+            tx.table::<Notes>().0,
+            [
+                "repo 10 true",
+                "repo 11 true",
+                "installation 30 true",
+                "account 1 true"
+            ]
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(installations_and_tokens(&s), (vec![31], vec![41, 42]));
+}
+
+#[test]
+fn deleting_the_owner_of_an_app_deletes_its_installations_on_other_accounts() {
+    // Given account 2, which owns the App installed on account 1 and on itself
+    let s = deleting(note_deletion);
+    installed(&s);
+
+    // When account 2 is deleted
+    s.update(|tx| {
+        let owner = tx.table::<Accounts>().get(2).cloned().unwrap();
+        tx.delete(&Deleted::Account(owner))
+    })
+    .unwrap();
+
+    // Then both installations of its App went with it, each as its own deletion before it, and
+    // only the token of the user is left
+    s.view(|tx| {
+        assert_eq!(
+            tx.table::<Notes>().0,
+            [
+                "repo 12 true",
+                "installation 31 true",
+                "installation 30 true",
+                "account 2 true"
+            ]
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(installations_and_tokens(&s), (vec![], vec![42]));
+}
+
+#[test]
+fn deleting_a_bot_account_deletes_the_installations_on_it() {
+    // Given a bot account with an installation on it and a token of that installation
+    let s = deleting(note_deletion);
+    s.update(|tx| {
+        tx.table_mut::<Accounts>().insert(Account {
+            kind: AccountKind::Bot,
+            ..account(3, "worker[bot]")
+        })?;
+        tx.table_mut::<Apps>().insert(app(90, 2, 91))?;
+        tx.table_mut::<Installations>()
+            .insert(installation(32, 90, 3))?;
+        tx.table_mut::<Tokens>()
+            .insert(installation_token(43, 32))?;
+        Ok(())
+    })
+    .unwrap();
+
+    // When the bot account is deleted
+    s.update(|tx| {
+        let bot = tx.table::<Accounts>().get(3).cloned().unwrap();
+        tx.delete(&Deleted::Account(bot))
+    })
+    .unwrap();
+
+    // Then its installation and the token went with it
+    assert_eq!(installations_and_tokens(&s), (vec![], vec![]));
 }
 
 #[test]

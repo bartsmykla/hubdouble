@@ -191,7 +191,9 @@ fn app_reaches(tx: &Tx, token: &Token, org_id: i64) -> bool {
     };
     tx.table::<Installations>()
         .of(app, org_id)
-        .is_some_and(|i| i.suspended_at.is_none())
+        .is_some_and(|i| {
+            i.suspended_at.is_none() && token.installation_id.is_none_or(|id| id == i.id)
+        })
 }
 
 pub(crate) enum Viewer {

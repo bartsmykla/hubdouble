@@ -231,7 +231,7 @@ impl Entity for CustomRule {
         Some(self.repo_id)
     }
     fn parent_id(&self) -> Option<i64> {
-        Some(self.environment_id)
+        Some(self.installation_id)
     }
 }
 
@@ -284,8 +284,13 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
             tx.table_mut::<Protections>().remove(environment.id);
             tx.table_mut::<BranchPatterns>()
                 .remove_children(environment.id);
-            tx.table_mut::<CustomRules>()
-                .remove_children(environment.id);
+            let rules: Vec<i64> = tx
+                .table::<CustomRules>()
+                .in_repo(environment.repo_id)
+                .filter(|r| r.environment_id == environment.id)
+                .map(|r| r.id)
+                .collect();
+            tx.table_mut::<CustomRules>().remove_all(rules);
             Ok(())
         }
         Deleted::Team(team) => drop_reviewer(tx, Reviewer::Team(team.id)),
@@ -301,6 +306,11 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
                     .remove_where(|r| apps.contains(&r.app_id));
             }
             drop_reviewer(tx, Reviewer::User(account.id))
+        }
+        Deleted::Installation(installation) => {
+            tx.table_mut::<CustomRules>()
+                .remove_children(installation.id);
+            Ok(())
         }
     }
 }

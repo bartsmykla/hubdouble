@@ -50,17 +50,27 @@ pub(crate) struct AppGrant {
     pub(crate) accepted: &'static str,
 }
 
-fn installed_on(tx: &Tx, app_id: i64, repo: &Repo) -> bool {
-    tx.table::<Installations>()
-        .of(app_id, repo.owner_id)
-        .is_some_and(|i| i.suspended_at.is_none() && installation_selects(i, repo))
+fn installed_on(tx: &Tx, token: &Token, app_id: i64, repo: &Repo) -> bool {
+    let in_scope = token
+        .repo_ids
+        .as_ref()
+        .is_none_or(|ids| ids.contains(&repo.id));
+    in_scope
+        && tx
+            .table::<Installations>()
+            .of(app_id, repo.owner_id)
+            .is_some_and(|i| {
+                i.suspended_at.is_none()
+                    && installation_selects(i, repo)
+                    && token.installation_id.is_none_or(|id| id == i.id)
+            })
 }
 
 fn app_reaches(tx: &Tx, token: &Token, repo: &Repo) -> bool {
     token
         .app_id
         .filter(|_| token.kind == TokenKind::User)
-        .is_none_or(|app_id| installed_on(tx, app_id, repo))
+        .is_none_or(|app_id| installed_on(tx, token, app_id, repo))
 }
 
 pub(crate) fn account_id(tx: &Tx, login: &str, docs: &'static str) -> Result<i64, ApiError> {
@@ -93,11 +103,16 @@ pub(crate) fn app_grant_on(
         return Ok(());
     };
     let tx = ctx.tx();
-    let held = tx
+    let of_app = tx
         .table::<Apps>()
         .get(app_id)
         .and_then(|app| app.permissions.get(permission).copied());
-    let installed = repo.is_none_or(|repo| installed_on(tx, app_id, repo));
+    let held = if token.installation_id.is_some() {
+        of_app.min(token.permissions.get(permission).copied())
+    } else {
+        of_app
+    };
+    let installed = repo.is_none_or(|repo| installed_on(tx, token, app_id, repo));
     if installed && held >= Some(access) {
         Ok(())
     } else {

@@ -765,11 +765,22 @@ pub(crate) fn installation_kind(
         }
         repo_ids.push(repo.id);
     }
-    let permissions = s.permissions.unwrap_or_else(|| app.permissions.clone());
+    let permissions = s.permissions.unwrap_or_else(|| {
+        let mut held = app.permissions.clone();
+        held.retain(|name, _| !hubdouble_auth::USER_TOKEN_PERMISSIONS.contains(&name.as_str()));
+        held
+    });
     for (name, access) in &permissions {
+        if hubdouble_auth::USER_TOKEN_PERMISSIONS.contains(&name.as_str()) {
+            return Err(ApiError::unprocessable(format!(
+                "permission {name} is not a permission of an installation"
+            )));
+        }
+        let other = hubdouble_auth::other_name(name);
         if app
             .permissions
             .get(name)
+            .max(app.permissions.get(other))
             .is_none_or(|granted| granted < access)
         {
             return Err(ApiError::unprocessable(format!(

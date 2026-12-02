@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use hubdouble_model::{Account, ApiError, Event, Installation, Repo};
+use hubdouble_model::{Account, ApiError, Event, Installation, Repo, RepositorySelection};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_store::{Accounts, Apps, Tx, TxMut};
 use serde_json::{Map, Value, json};
@@ -12,27 +12,23 @@ pub(crate) fn installation(
     installation: &Installation,
     action: &'static str,
 ) -> Result<(), ApiError> {
-    let account = owner(tx, installation)?;
-    let repos = repos(tx, installation, None)
-        .map(|repo| minimal_repo(repo, account))
-        .collect::<Vec<_>>();
     let rendered = installation_value(tx, installation)?;
-    emit(
-        tx,
-        installation,
-        "installation",
-        action,
-        Map::from_iter([
-            ("installation".into(), rendered),
-            ("repositories".into(), json!(repos)),
-        ]),
-    )
+    let mut payload = Map::from_iter([("installation".into(), rendered)]);
+    if !matches!(action, "suspend" | "unsuspend") {
+        let account = owner(tx, installation)?;
+        let repos = repos(tx, installation, None)
+            .map(|repo| minimal_repo(repo, account))
+            .collect::<Vec<_>>();
+        payload.insert("repositories".into(), json!(repos));
+    }
+    emit(tx, installation, None, "installation", action, payload)
 }
 
 pub(crate) fn repository_change(
     tx: &mut TxMut<'_>,
     prior: &Installation,
     current: &Installation,
+    sender: Option<i64>,
 ) -> Result<(), ApiError> {
     let before = repos(tx, prior, None)
         .map(|repo| repo.id)
@@ -40,7 +36,19 @@ pub(crate) fn repository_change(
     let after = repos(tx, current, None)
         .map(|repo| repo.id)
         .collect::<BTreeSet<_>>();
-    for (installation, action, field, other, excluded) in [
+    let narrowed = prior.repository_selection == RepositorySelection::All
+        && current.repository_selection == RepositorySelection::Selected;
+    let requester = match sender {
+        Some(id) => {
+            let account = tx
+                .table::<Accounts>()
+                .get(id)
+                .ok_or_else(ApiError::not_found)?;
+            user(&Urls::new(tx.config(), ""), account)?
+        }
+        None => Value::Null,
+    };
+    for (holder, action, field, other, excluded) in [
         (
             prior,
             "removed",
@@ -56,28 +64,37 @@ pub(crate) fn repository_change(
             &before,
         ),
     ] {
-        let account = owner(tx, installation)?;
-        let changed = repos(tx, installation, None)
-            .filter(|repo| !excluded.contains(&repo.id))
+        let listed = !(narrowed && action == "removed");
+        let account = owner(tx, holder)?;
+        let changed = repos(tx, holder, None)
+            .filter(|repo| listed && !excluded.contains(&repo.id))
             .map(|repo| minimal_repo(repo, account))
             .collect::<Vec<_>>();
-        if changed.is_empty() {
+        if listed && changed.is_empty() {
             continue;
         }
-        let rendered = installation_value(tx, installation)?;
+        let rendered = installation_value(tx, holder)?;
         let payload = Map::from_iter([
             ("installation".into(), rendered),
             (
                 "repository_selection".into(),
-                json!(installation.repository_selection.as_str()),
+                json!(current.repository_selection.as_str()),
             ),
-            ("requester".into(), Value::Null),
+            (
+                "requester".into(),
+                if action == "added" {
+                    requester.clone()
+                } else {
+                    Value::Null
+                },
+            ),
             (field.into(), json!(changed)),
             (other.into(), json!([])),
         ]);
         emit(
             tx,
-            installation,
+            holder,
+            sender,
             "installation_repositories",
             action,
             payload,
@@ -102,7 +119,14 @@ pub(crate) fn target_renamed(
         ("account".into(), account_value),
         ("changes".into(), json!({ "login": { "from": old_login } })),
     ]);
-    emit(tx, installation, "installation_target", "renamed", payload)
+    emit(
+        tx,
+        installation,
+        None,
+        "installation_target",
+        "renamed",
+        payload,
+    )
 }
 
 pub(crate) fn authorization_revoked(
@@ -130,15 +154,20 @@ pub(crate) fn authorization_revoked(
 fn emit(
     tx: &mut TxMut<'_>,
     installation: &Installation,
+    sender: Option<i64>,
     name: &'static str,
     action: &'static str,
     mut payload: Map<String, Value>,
 ) -> Result<(), ApiError> {
-    let sender_id = tx
-        .table::<Apps>()
-        .get(installation.app_id)
-        .ok_or_else(ApiError::not_found)?
-        .bot_id;
+    let sender_id = match sender {
+        Some(id) => id,
+        None => {
+            tx.table::<Apps>()
+                .get(installation.app_id)
+                .ok_or_else(ApiError::not_found)?
+                .bot_id
+        }
+    };
     let sender = tx
         .table::<Accounts>()
         .get(sender_id)
@@ -185,6 +214,11 @@ fn installation_value(tx: &Tx, installation: &Installation) -> Result<Value, Api
         serde_json::to_value(rendered).map_err(|e| ApiError::internal(e.to_string()))?;
     if let Some(installation) = value.as_object_mut() {
         installation.remove("client_id");
+    }
+    if let Some(permissions) = value.get_mut("permissions").and_then(Value::as_object_mut)
+        && let Some(level) = permissions.remove("email_addresses")
+    {
+        permissions.entry("emails").or_insert(level);
     }
     for key in ["account", "suspended_by"] {
         if let Some(account) = value.get_mut(key).and_then(Value::as_object_mut) {

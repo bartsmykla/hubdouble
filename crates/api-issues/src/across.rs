@@ -118,9 +118,24 @@ fn app_reads_issues(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
     let Some(app) = token.app_id.filter(|_| token.kind == TokenKind::User) else {
         return true;
     };
-    tx.table::<Installations>()
-        .of(app, repo.owner_id)
-        .is_some_and(|installation| installation.permissions.get("issues") >= Some(&Access::Read))
+    let in_scope = token
+        .repo_ids
+        .as_ref()
+        .is_none_or(|ids| ids.contains(&repo.id));
+    in_scope
+        && tx
+            .table::<Installations>()
+            .of(app, repo.owner_id)
+            .filter(|i| token.installation_id.is_none_or(|id| id == i.id))
+            .is_some_and(|installation| {
+                let granted = installation.permissions.get("issues");
+                let held = if token.installation_id.is_some() {
+                    granted.min(token.permissions.get("issues"))
+                } else {
+                    granted
+                };
+                held >= Some(&Access::Read)
+            })
 }
 
 fn readable<'r>(tx: &Tx, actor: &Actor, repos: &'r [Arc<Repo>]) -> (Vec<&'r Arc<Repo>>, Vec<i64>) {

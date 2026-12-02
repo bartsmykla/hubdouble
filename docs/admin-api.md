@@ -63,7 +63,7 @@ A fault requires `status` from 100 through 599. Use optional `method` (case inse
 | `DELETE /_hubdouble/app/{slug}/authorizations/{login}` | None | `204`. Revokes the user's App user and refresh tokens and emits the authorization event. |
 | `GET /_hubdouble/installation/{id}` | None | `200` with the GitHub installation object, including the App, target account, selection, permissions, events, and suspension fields. |
 | `PATCH /_hubdouble/installation/{id}` | Optional `suspended` boolean, `repository_selection` (`all` or `selected`), `repositories` list of repository names, and `permissions` map. | `200` with the updated installation object. A repository list without an explicit selection implies `selected`. |
-| `DELETE /_hubdouble/installation/{id}` | None | `204`. Removes the installation and revokes its tokens. |
+| `DELETE /_hubdouble/installation/{id}` | None | `204`. Removes the installation, every token made for it, and every row that other features keep for it, and emits the `installation` `deleted` event. |
 | `PATCH /_hubdouble/installation-target/{login}` | Required new `login` | `200` with `id` and the new `login`. |
 | `POST /_hubdouble/oauth/device/{user_code}` | Optional `login` and `approve` (default true). If you omit `login`, approval uses the configured default OAuth user. | `204`. Approves or denies the device request. |
 
