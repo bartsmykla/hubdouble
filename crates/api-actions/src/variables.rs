@@ -5,11 +5,12 @@ use hubdouble_model::{ApiError, FieldError, Grant, Requirement, Scope};
 use hubdouble_render::Repository;
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Repos, Tx};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 use crate::configuration::{
-    Entries, Entry, EntryValue, Owner, Visibility, collaborator, entries_of, entry_page,
+    Entries, Entry, EntryValue, Owner, Visibility, admin, collaborator, entries_of, entry_page,
     find_environment, find_org, key, valid_name,
 };
 
@@ -36,7 +37,6 @@ const ORG_WRITE: Requirement = Requirement {
     ..ORG_READ
 };
 
-/// GitHub's largest variable value, 48 KB.
 const MOST_BYTES: usize = 48 * 1024;
 
 #[derive(Clone, Copy)]
@@ -118,23 +118,24 @@ pub(crate) fn register(rest: &mut Registry) {
     );
 }
 
-fn owner(ctx: &Ctx<'_>, place: Place) -> Result<Owner, ApiError> {
+fn owner(ctx: &Ctx<'_>, place: Place, write: bool) -> Result<Owner, ApiError> {
+    let permission = match place {
+        Place::Repo => "actions_variables",
+        Place::Environment => "environments",
+        Place::Org => return Ok(Owner::Org(find_org(ctx.tx(), ctx.param("org")?)?)),
+    };
+    let repo = ctx.repo()?;
+    collaborator(ctx, repo, permission, write)?;
+    if write {
+        admin(ctx, repo, permission)?;
+    }
     match place {
-        Place::Repo => {
-            let repo = ctx.repo()?;
-            collaborator(ctx, repo, "actions_variables")?;
-            Ok(Owner::Repo(repo.id))
-        }
-        Place::Environment => {
-            let repo = ctx.repo()?;
-            collaborator(ctx, repo, "environments")?;
-            find_environment(ctx.tx(), repo.id, ctx.param("environment_name")?)
-        }
-        Place::Org => Ok(Owner::Org(find_org(ctx.tx(), ctx.param("org")?)?)),
+        Place::Environment => find_environment(ctx.tx(), repo.id, ctx.param("environment_name")?),
+        Place::Repo | Place::Org => Ok(Owner::Repo(repo.id)),
     }
 }
 
-fn found(ctx: &Ctx<'_>, owner: Owner) -> Result<Arc<Entry>, ApiError> {
+fn found(ctx: &Ctx<'_>, owner: &Owner) -> Result<Arc<Entry>, ApiError> {
     ctx.tx()
         .table::<Entries>()
         .by_key(&key(owner, true, ctx.param("name")?))
@@ -166,7 +167,7 @@ fn org_variable<'a>(ctx: &Ctx<'_>, org: &str, entry: &'a Entry) -> OrgVariable<'
     }
 }
 
-fn org_login(tx: &Tx, owner: Owner) -> Result<String, ApiError> {
+fn org_login(tx: &Tx, owner: &Owner) -> Result<String, ApiError> {
     tx.table::<Accounts>()
         .get(owner.id())
         .map(|a| a.login.clone())
@@ -174,11 +175,11 @@ fn org_login(tx: &Tx, owner: Owner) -> Result<String, ApiError> {
 }
 
 fn get(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
-    let owner = owner(ctx, place)?;
-    let entry = found(ctx, owner)?;
+    let owner = owner(ctx, place, false)?;
+    let entry = found(ctx, &owner)?;
     match place {
         Place::Org => {
-            let org = org_login(ctx.tx(), owner)?;
+            let org = org_login(ctx.tx(), &owner)?;
             Reply::json(&org_variable(ctx, &org, &entry))
         }
         Place::Repo | Place::Environment => Reply::json(&entry.value),
@@ -186,18 +187,14 @@ fn get(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
 }
 
 fn list(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
-    let owner = owner(ctx, place)?;
-    let entries = entries_of(ctx.tx(), owner, true, |_| true);
+    let owner = owner(ctx, place, false)?;
+    let entries = entries_of(ctx.tx(), &owner, true, |_| true);
     match place {
         Place::Org => {
-            let org = org_login(ctx.tx(), owner)?;
-            let items: Vec<_> = entries.iter().map(|e| org_variable(ctx, &org, e)).collect();
-            entry_page(ctx, true, &items)
+            let org = org_login(ctx.tx(), &owner)?;
+            entry_page(ctx, true, &entries, |e| org_variable(ctx, &org, e))
         }
-        Place::Repo | Place::Environment => {
-            let items: Vec<_> = entries.iter().map(|e| &e.value).collect();
-            entry_page(ctx, true, &items)
-        }
+        Place::Repo | Place::Environment => entry_page(ctx, true, &entries, |e| &e.value),
     }
 }
 
@@ -207,6 +204,25 @@ struct Body {
     value: Option<String>,
     visibility: Option<Visibility>,
     selected_repository_ids: Option<Vec<i64>>,
+}
+
+#[derive(Deserialize)]
+struct Selection {
+    selected_repository_ids: Vec<i64>,
+}
+
+fn invalid_request(detail: impl std::fmt::Display) -> ApiError {
+    ApiError::unprocessable(format!("Invalid request.\n\n{detail}"))
+}
+
+fn object_body<T: DeserializeOwned>(ctx: &Ctx<'_>) -> Result<T, ApiError> {
+    let fields: Map<String, Value> = ctx.body()?;
+    if let Some((name, _)) = fields.iter().find(|(_, v)| v.is_null()) {
+        return Err(invalid_request(format!(
+            "For '{name}', nil is not allowed."
+        )));
+    }
+    serde_json::from_value(Value::Object(fields)).map_err(invalid_request)
 }
 
 fn field_error(field: &str, code: &str, message: Option<String>) -> ApiError {
@@ -238,8 +254,6 @@ fn checked_value(value: String) -> Result<String, ApiError> {
     Ok(value)
 }
 
-/// The repositories of a `selected` organization variable: each ID must name a repository of
-/// the organization.
 fn checked_repos(tx: &Tx, org: i64, ids: &[i64]) -> Result<Vec<i64>, ApiError> {
     let mut checked = Vec::with_capacity(ids.len());
     for id in ids {
@@ -257,9 +271,6 @@ fn checked_repos(tx: &Tx, org: i64, ids: &[i64]) -> Result<Vec<i64>, ApiError> {
     Ok(checked)
 }
 
-/// The visibility and repositories that an organization variable takes from `body`, on top of
-/// what it had: repositories only with `selected`, and none left when the visibility changes
-/// away from it.
 fn org_access(
     tx: &Tx,
     org: i64,
@@ -282,8 +293,8 @@ fn org_access(
 }
 
 fn create(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
-    let owner = owner(ctx, place)?;
-    let body: Body = ctx.body()?;
+    let owner = owner(ctx, place, true)?;
+    let body: Body = object_body(ctx)?;
     let name = body
         .name
         .as_deref()
@@ -304,12 +315,18 @@ fn create(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
     if ctx
         .tx()
         .table::<Entries>()
-        .by_key(&key(owner, true, &name))
+        .by_key(&key(&owner, true, &name))
         .is_some()
     {
         return Err(ApiError::conflict("Already exists"));
     }
-    if entries_of(ctx.tx(), owner, true, |_| true).len() >= owner.most() {
+    let held = ctx
+        .tx()
+        .table::<Entries>()
+        .children(owner.id())
+        .filter(|e| e.owner == owner && e.variable)
+        .count();
+    if held >= owner.most() {
         return Err(field_error(
             "name",
             "custom",
@@ -336,9 +353,9 @@ fn create(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
 }
 
 fn update(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
-    let owner = owner(ctx, place)?;
-    let entry = found(ctx, owner)?;
-    let body: Body = ctx.body()?;
+    let owner = owner(ctx, place, true)?;
+    let entry = found(ctx, &owner)?;
+    let body: Body = object_body(ctx)?;
     let mut changed = (*entry).clone();
     if let Some(name) = body.name.as_deref() {
         let name = checked_name(name)?;
@@ -346,7 +363,7 @@ fn update(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
             && ctx
                 .tx()
                 .table::<Entries>()
-                .by_key(&key(owner, true, &name))
+                .by_key(&key(&owner, true, &name))
                 .is_some()
         {
             return Err(field_error("name", "already_exists", None));
@@ -368,16 +385,15 @@ fn update(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
 }
 
 fn delete(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
-    let owner = owner(ctx, place)?;
-    let entry = found(ctx, owner)?;
+    let owner = owner(ctx, place, true)?;
+    let entry = found(ctx, &owner)?;
     ctx.tx_mut()?.table_mut::<Entries>().remove(entry.id);
     Ok(Reply::empty())
 }
 
-/// The organization variable of the path, which must have `selected` visibility, else `409`.
 fn selecting(ctx: &Ctx<'_>) -> Result<(Owner, Arc<Entry>), ApiError> {
-    let owner = owner(ctx, Place::Org)?;
-    let entry = found(ctx, owner)?;
+    let owner = owner(ctx, Place::Org, true)?;
+    let entry = found(ctx, &owner)?;
     if entry.visibility != Some(Visibility::Selected) {
         return Err(ApiError::conflict(
             "The visibility of the variable is not selected",
@@ -387,32 +403,23 @@ fn selecting(ctx: &Ctx<'_>) -> Result<(Owner, Arc<Entry>), ApiError> {
 }
 
 fn selected_repos(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let (_, entry) = selecting(ctx)?;
+    let (owner, entry) = selecting(ctx)?;
     let tx = ctx.tx();
     let mut repos: Vec<_> = entry
         .selected
         .iter()
         .filter_map(|id| tx.table::<Repos>().get(*id))
+        .filter(|r| r.owner_id == owner.id())
         .collect();
     repos.sort_unstable_by_key(|r| r.id);
-    let items = repos
-        .into_iter()
-        .map(|r| {
-            let owner = tx.table::<Accounts>().author(r.owner_id);
-            Repository::new(ctx.urls(), r, owner)
-        })
-        .collect::<Vec<_>>();
-    crate::page_of(ctx, "repositories", ctx.page_params()?, &items)
-}
-
-#[derive(Deserialize)]
-struct Selection {
-    selected_repository_ids: Vec<i64>,
+    crate::page_of(ctx, "repositories", ctx.page_params()?, &repos, |r| {
+        Repository::new(ctx.urls(), r, tx.table::<Accounts>().author(r.owner_id))
+    })
 }
 
 fn set_selected(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (owner, entry) = selecting(ctx)?;
-    let body: Selection = ctx.body()?;
+    let body: Selection = object_body(ctx)?;
     let selected = checked_repos(ctx.tx(), owner.id(), &body.selected_repository_ids)?;
     let mut changed = (*entry).clone();
     changed.selected = selected;
@@ -423,12 +430,9 @@ fn set_selected(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn change_selected(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
     let (owner, entry) = selecting(ctx)?;
     let repo = ctx.param_i64("repository_id")?;
-    if ctx
-        .tx()
-        .table::<Repos>()
-        .get(repo)
-        .is_none_or(|r| r.owner_id != owner.id())
-    {
+    if ctx.tx().table::<Repos>().get(repo).is_none_or(|r| {
+        r.owner_id != owner.id() || !hubdouble_auth::can_see(ctx.tx(), ctx.actor(), r)
+    }) {
         return Err(ApiError::not_found());
     }
     let mut changed = (*entry).clone();

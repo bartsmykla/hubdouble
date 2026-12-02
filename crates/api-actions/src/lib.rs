@@ -163,16 +163,16 @@ fn window(ctx: &Ctx<'_>) -> Result<(usize, usize), ApiError> {
     Ok(((page - 1).saturating_mul(per_page), per_page))
 }
 
-/// One page of `items` under `key`, with `total_count` and the `Link` header, from the
-/// `page` and `per_page` that `params` read.
-fn page_of<T: Serialize>(
+fn page_of<T, R: Serialize>(
     ctx: &Ctx<'_>,
     key: &str,
     params: Page,
     items: &[T],
+    render: impl Fn(&T) -> R,
 ) -> Result<Reply, ApiError> {
     let count = items.len();
     let start = (params.page - 1).saturating_mul(params.per_page).min(count);
     let end = start.saturating_add(params.per_page).min(count);
-    page_sized(ctx, key, count, params, &items[start..end])
+    let shown: Vec<R> = items[start..end].iter().map(render).collect();
+    page_sized(ctx, key, count, params, &shown)
 }

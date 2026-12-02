@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use http::{Method, StatusCode};
 use hubdouble_model::{Access, Timestamp, Token, TokenKind};
-use hubdouble_store::Tokens;
+use hubdouble_store::{Repos, Tokens};
 use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 
@@ -20,6 +20,7 @@ const INSTALLATION_ID: i64 = 5010;
 const OUTSIDE_REPO_ID: i64 = 3010;
 const WRITER: &str = "ghs_variables_writer";
 const METADATA: &str = "ghs_variables_metadata_only";
+const ORG_ONLY: &str = "ghp_variables_admin_org_only_000000000000";
 
 async fn start(extra: Vec<Value>) -> TestServer {
     let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
@@ -217,7 +218,8 @@ async fn a_repository_variable_is_created_renamed_and_deleted_by_name_without_ca
     )
     .await;
 
-    // Then that is refused and nothing changes
+    // Then that is refused with the 422 that docs/fidelity.md records, no live sample being
+    // possible without a write, and nothing changes
     assert_eq!(taken.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(client.get(VARIABLES).await.json()["total_count"], 2);
 
@@ -491,7 +493,8 @@ async fn an_organization_variable_reaches_the_repositories_it_selects() {
     assert_eq!(org_names(&client, "public").await, ["SHARED"]);
     assert_eq!(org_names(&client, "private").await, NONE);
 
-    // When a repository outside acme is selected
+    // When a repository outside acme is selected, which the docs allow only for repositories
+    // of the organization, with the statuses that docs/fidelity.md records
     for (method, path, body) in [
         (
             Method::PUT,
@@ -778,19 +781,221 @@ async fn the_admin_api_reads_and_deletes_an_environment_variable() {
     // When it is deleted through the admin API
     let deleted = server.admin(Method::DELETE, path, None).await;
 
-    // Then REST no longer finds it, and an unknown environment fails the seed kind
+    // Then REST no longer finds it
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
     assert_eq!(
         writer(&server).get(&format!("{STAGE}/mode")).await.status,
         StatusCode::NOT_FOUND
     );
-    let unknown = json!({"repository": "acme/public", "environment": "missing",
-                         "name": "mode", "value": "env"});
+}
+
+#[tokio::test]
+async fn a_startup_seed_holds_an_environment_and_its_variables_in_any_order() {
+    // Given a seed file that lists an environment variable before its environment, as the
+    // actions kinds apply before the environment kind
+    let server = start(vec![
+        json!({"kind": "actions_variable", "repository": "acme/public",
+               "environment": "Production", "name": "target", "value": "eu"}),
+        json!({"kind": "environment", "repository": "acme/public", "name": "production"}),
+    ])
+    .await;
+
+    // When the variable is read through the environment, in another case
+    let read = alice(&server)
+        .get("repos/acme/public/environments/PRODUCTION/variables/TARGET")
+        .await;
+
+    // Then the server started and answers it
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(read.json()["value"], "eu");
+}
+
+#[tokio::test]
+async fn a_repository_that_leaves_the_organization_leaves_its_selection() {
+    // Given an organization variable that selects acme/public
+    let server = server().await;
+    let client = writer(&server);
+    created(
+        &client,
+        ORG_VARIABLES,
+        &json!({"name": "shared", "value": "1", "visibility": "selected",
+                "selected_repository_ids": [fixture::PUBLIC_REPO_ID]}),
+    )
+    .await;
+
+    // When acme/public is transferred to bob
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let mut repo = (**tx.table::<Repos>().get(fixture::PUBLIC_REPO_ID).unwrap()).clone();
+            repo.owner_id = fixture::BOB_ID;
+            tx.table_mut::<Repos>().replace(repo)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Then the organization no longer lists it under the variable
+    assert_eq!(selected(&client, "shared").await, Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn selecting_a_private_repository_needs_a_token_that_reaches_it() {
+    // Given an organization variable for selected repositories, and alice's token with only
+    // admin:org, which the docs extend with repo for a private repository
+    let server = server().await;
+    created(
+        &writer(&server),
+        ORG_VARIABLES,
+        &json!({"name": "shared", "value": "1", "visibility": "selected"}),
+    )
+    .await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: ORG_ONLY.to_owned(),
+                kind: TokenKind::Personal,
+                app_id: None,
+                installation_id: None,
+                user_id: Some(fixture::ALICE_ID),
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: vec!["admin:org".to_owned()],
+                expires_at: None,
+                revoked: false,
+                owner_seeded: true,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let client = GoGithub::new(&server).with_token(ORG_ONLY);
+    let path = |id: i64| format!("{ORG_VARIABLES}/shared/repositories/{id}");
+
+    // When the token adds the private and the public repository
+    let private = send(
+        &client,
+        Method::PUT,
+        &path(fixture::PRIVATE_REPO_ID),
+        &json!(null),
+    )
+    .await;
+    let public = send(
+        &client,
+        Method::PUT,
+        &path(fixture::PUBLIC_REPO_ID),
+        &json!(null),
+    )
+    .await;
+
+    // Then only the public one is added
+    assert_eq!(private.status, StatusCode::NOT_FOUND);
+    assert_eq!(public.status, StatusCode::NO_CONTENT);
     assert_eq!(
-        server
-            .admin(Method::POST, "actions_variable", Some(&unknown))
-            .await
-            .status,
-        StatusCode::UNPROCESSABLE_ENTITY
+        selected(&writer(&server), "shared").await,
+        [fixture::PUBLIC_REPO_ID]
+    );
+}
+
+#[tokio::test]
+async fn only_a_repository_admin_writes_its_variables() {
+    // Given carol with write access to acme/team, which has an environment
+    let server = start(vec![
+        json!({"kind": "repository", "owner": fixture::ORG, "name": "team",
+               "collaborators": [{"login": fixture::CAROL, "permission": "write"}]}),
+        json!({"kind": "environment", "repository": "acme/team", "name": "prod"}),
+        json!({"kind": "actions_variable", "repository": "acme/team", "name": "mode", "value": "1"}),
+    ])
+    .await;
+    let carol = GoGithub::new(&server).with_token(fixture::CAROL_TOKEN);
+    let body = json!({"name": "NEW", "value": "1"});
+
+    for path in [
+        "repos/acme/team/actions/variables",
+        "repos/acme/team/environments/prod/variables",
+    ] {
+        // When she lists and creates variables
+        let listed = carol.get(path).await;
+        let made = send(&carol, Method::POST, path, &body).await;
+
+        // Then she reads them, and her write is refused with the write permission named, as
+        // GitHub's guide asks for admin access to an organization repository
+        assert_eq!(listed.status, StatusCode::OK, "{path}");
+        assert_eq!(made.status, StatusCode::FORBIDDEN, "{path}");
+        assert!(
+            made.header("x-accepted-github-permissions")
+                .ends_with("=write"),
+            "{path}"
+        );
+    }
+    for method in [Method::PATCH, Method::DELETE] {
+        let answer = send(
+            &carol,
+            method.clone(),
+            "repos/acme/team/actions/variables/MODE",
+            &json!({"value": "2"}),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method}");
+    }
+
+    // When alice, an owner of acme, creates one
+    let made = send(
+        &alice(&server),
+        Method::POST,
+        "repos/acme/team/environments/prod/variables",
+        &body,
+    )
+    .await;
+
+    // Then it is created
+    assert_eq!(made.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_body_that_is_no_object_or_holds_null_changes_nothing() {
+    // Given an organization variable for selected repositories and a repository variable
+    let server = server().await;
+    let client = writer(&server);
+    created(
+        &client,
+        ORG_VARIABLES,
+        &json!({"name": "shared", "value": "1", "visibility": "selected",
+                "selected_repository_ids": [fixture::PUBLIC_REPO_ID]}),
+    )
+    .await;
+    created(&client, VARIABLES, &json!({"name": "mode", "value": "1"})).await;
+    let before = client.get(&format!("{VARIABLES}/MODE")).await.json();
+    server.clock.advance(60);
+
+    // When the selection is sent as an array, and a value and a name as null
+    let array = send(
+        &client,
+        Method::PUT,
+        &format!("{ORG_VARIABLES}/shared/repositories"),
+        &json!([[fixture::PRIVATE_REPO_ID]]),
+    )
+    .await;
+    let nulls = [json!({"value": null}), json!({"name": null, "value": "2"})];
+    let mut answers = Vec::new();
+    for body in &nulls {
+        answers.push(send(&client, Method::PATCH, &format!("{VARIABLES}/mode"), body).await);
+    }
+
+    // Then each is refused, and nothing changed
+    assert_eq!(array.status, StatusCode::UNPROCESSABLE_ENTITY);
+    for answer in answers {
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(selected(&client, "shared").await, [fixture::PUBLIC_REPO_ID]);
+    assert_eq!(
+        client.get(&format!("{VARIABLES}/MODE")).await.json(),
+        before
     );
 }

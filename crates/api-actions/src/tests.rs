@@ -82,11 +82,12 @@ fn environment(id: i64, repo_id: i64, name: &str) -> Environment {
 }
 
 fn entry(id: i64, owner: Owner, variable: bool, selected: Vec<i64>) -> Entry {
+    let visibility = matches!(owner, Owner::Org(_)).then_some(Visibility::Selected);
     Entry {
         id,
         owner,
         variable,
-        visibility: matches!(owner, Owner::Org(_)).then_some(Visibility::Selected),
+        visibility,
         selected,
         value: EntryValue {
             name: format!("ENTRY_{id}"),
@@ -116,10 +117,10 @@ fn store() -> Store {
             let entries = [
                 entry(100, Owner::Repo(REPO), true, Vec::new()),
                 entry(101, Owner::Repo(REPO), false, Vec::new()),
-                entry(102, Owner::Environment(STAGING), true, Vec::new()),
+                entry(102, Owner::environment(REPO, "Staging"), true, Vec::new()),
                 entry(103, Owner::Org(ORG), true, vec![REPO]),
                 entry(104, Owner::Repo(OTHER_REPO), true, Vec::new()),
-                entry(105, Owner::Environment(QA), true, Vec::new()),
+                entry(105, Owner::environment(OTHER_REPO, "qa"), true, Vec::new()),
                 entry(106, Owner::Org(OTHER_ORG), true, vec![OTHER_REPO]),
             ];
             for e in entries {

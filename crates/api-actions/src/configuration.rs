@@ -4,7 +4,8 @@ use http::Method;
 use hubdouble_admin::{AdminRequest, Registrar, SeedCtx, error_response, json_response};
 use hubdouble_auth::Actor;
 use hubdouble_model::{
-    AccountKind, ApiError, Conclusion, Grant, Repo, RepositorySelection, Requirement, Timestamp,
+    AccountKind, ApiError, Conclusion, Grant, Repo, RepoRole, RepositorySelection, Requirement,
+    Timestamp,
 };
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, Deleted, Entity, Environments, Repos, Rows, Table, Tx, TxMut};
@@ -52,16 +53,24 @@ struct Policy {
 pub(crate) type Entries = Rows<Entry>;
 
 pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
-    let owner = match deleted {
-        Deleted::Repo(repo) => Owner::Repo(repo.id),
-        Deleted::Account(account) => Owner::Org(account.id),
-        Deleted::Environment(environment) => Owner::Environment(environment.id),
+    let id = match deleted {
+        Deleted::Repo(repo) => repo.id,
+        Deleted::Account(account) => {
+            let org = Owner::Org(account.id);
+            tx.table_mut::<Entries>().remove_where(|e| e.owner == org);
+            return Ok(());
+        }
+        Deleted::Environment(environment) => {
+            let owner = Owner::environment(environment.repo_id, &environment.name);
+            tx.table_mut::<Entries>().remove_where(|e| e.owner == owner);
+            return Ok(());
+        }
         Deleted::Team(_) | Deleted::Installation(_) => return Ok(()),
     };
-    tx.table_mut::<Entries>().remove_where(|e| e.owner == owner);
-    let Owner::Repo(id) = owner else {
-        return Ok(());
-    };
+    tx.table_mut::<Entries>().remove_where(|e| match &e.owner {
+        Owner::Repo(repo) | Owner::Environment(repo, _) => *repo == id,
+        Owner::Org(_) => false,
+    });
     let selecting: Vec<_> = tx
         .table::<Entries>()
         .iter()
@@ -76,35 +85,29 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
     Ok(())
 }
 
-/// What an Actions secret or variable belongs to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Owner {
     Repo(i64),
     Org(i64),
-    Environment(i64),
+    Environment(i64, Arc<str>),
 }
 
 impl Owner {
-    pub(crate) fn id(self) -> i64 {
+    pub(crate) fn environment(repo_id: i64, name: &str) -> Owner {
+        Owner::Environment(repo_id, name.to_lowercase().into())
+    }
+
+    pub(crate) fn id(&self) -> i64 {
         match self {
-            Self::Repo(id) | Self::Org(id) | Self::Environment(id) => id,
+            Self::Repo(id) | Self::Org(id) | Self::Environment(id, _) => *id,
         }
     }
 
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Repo(_) => "repo",
-            Self::Org(_) => "org",
-            Self::Environment(_) => "environment",
-        }
-    }
-
-    /// The most entries of one kind that GitHub keeps for an owner.
-    pub(crate) fn most(self) -> usize {
+    pub(crate) fn most(&self) -> usize {
         match self {
             Self::Repo(_) => 500,
             Self::Org(_) => 1000,
-            Self::Environment(_) => 100,
+            Self::Environment(..) => 100,
         }
     }
 }
@@ -129,7 +132,7 @@ impl Entity for Entry {
     }
 
     fn keys(&self) -> Vec<String> {
-        vec![key(self.owner, self.variable, &self.value.name)]
+        vec![key(&self.owner, self.variable, &self.value.name)]
     }
 }
 
@@ -266,12 +269,10 @@ fn find_repo<'a>(tx: &'a Tx, owner: &str, repo: &str) -> Result<&'a Repo, ApiErr
         .ok_or_else(ApiError::not_found)
 }
 
-/// The environment `name` of a repository, found without case as the environment routes find
-/// it, or `404`.
 pub(crate) fn find_environment(tx: &Tx, repo_id: i64, name: &str) -> Result<Owner, ApiError> {
     tx.table::<Environments>()
         .by_name(repo_id, name)
-        .map(|e| Owner::Environment(e.id))
+        .map(|e| Owner::environment(repo_id, &e.name))
         .ok_or_else(ApiError::not_found)
 }
 
@@ -282,8 +283,6 @@ fn resolve_repo<'a>(tx: &'a Tx, full_name: &str) -> Result<&'a Repo, ApiError> {
     find_repo(tx, owner, repo)
 }
 
-/// GitHub's rule for the name of a secret or a variable: ASCII letters, digits and `_`, not
-/// starting with a digit or with `GITHUB_` in any case.
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && !name
@@ -309,9 +308,10 @@ fn seed_entry(
         (Some(repo), environment, None) if input.visibility.is_none() => {
             let repo = resolve_repo(&ctx.tx, &repo)?.id;
             let owner = match environment {
-                Some(name) => find_environment(&ctx.tx, repo, &name).map_err(|_| {
-                    ApiError::unprocessable("The repository has no such environment")
-                })?,
+                Some(name) if name.is_empty() => {
+                    return Err(ApiError::unprocessable("An environment name is not empty"));
+                }
+                Some(name) => Owner::environment(repo, &name),
                 None => Owner::Repo(repo),
             };
             (owner, None)
@@ -348,7 +348,7 @@ fn seed_entry(
     let existing = ctx
         .tx
         .table::<Entries>()
-        .by_key(&key(owner, variable, &input.name))
+        .by_key(&key(&owner, variable, &input.name))
         .map(|entry| (entry.id, entry.value.created_at));
     let (id, created_at) = existing.unwrap_or_else(|| (ctx.tx.next_id(), now));
     let value = EntryValue {
@@ -368,14 +368,15 @@ fn seed_entry(
     Ok(())
 }
 
-/// The index key of an entry: names match without case.
-pub(crate) fn key(owner: Owner, variable: bool, name: &str) -> String {
-    format!(
-        "{}:{}:{variable}:{}",
-        owner.tag(),
-        owner.id(),
-        name.to_ascii_uppercase()
-    )
+pub(crate) fn key(owner: &Owner, variable: bool, name: &str) -> String {
+    let name = name.to_ascii_uppercase();
+    match owner {
+        Owner::Repo(id) => format!("repo:{id}:{variable}:{name}"),
+        Owner::Org(id) => format!("org:{id}:{variable}:{name}"),
+        Owner::Environment(id, environment) => {
+            format!("environment:{id}:{environment}:{variable}:{name}")
+        }
+    }
 }
 
 fn admin_entry(
@@ -398,7 +399,7 @@ fn admin_entry(
         };
         let found = tx
             .table::<Entries>()
-            .by_key(&key(owner, variable, param("name")?))
+            .by_key(&key(&owner, variable, param("name")?))
             .ok_or_else(ApiError::not_found)?;
         Ok(Arc::clone(found))
     };
@@ -422,11 +423,11 @@ fn admin_entry(
     }
 }
 
-/// Refuses a caller without access to the repository, with the permission GitHub names.
 pub(crate) fn collaborator(
     ctx: &Ctx<'_>,
     repo: &Repo,
     permission: &'static str,
+    write: bool,
 ) -> Result<(), ApiError> {
     let has_access = match ctx.actor() {
         Actor::Anonymous => return Err(ApiError::unauthorized()),
@@ -450,7 +451,7 @@ pub(crate) fn collaborator(
         return Err(
             ApiError::forbidden("Repository collaborator access required").with_header(
                 "X-Accepted-GitHub-Permissions",
-                format!("{permission}=read"),
+                format!("{permission}={}", if write { "write" } else { "read" }),
             ),
         );
     }
@@ -467,60 +468,69 @@ fn permission(variable: bool) -> &'static str {
 
 fn get(ctx: &Ctx<'_>, variable: bool) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
-    collaborator(ctx, repo, permission(variable))?;
+    collaborator(ctx, repo, permission(variable), false)?;
     let name = ctx.param(if variable { "name" } else { "secret_name" })?;
     let entry = ctx
         .tx()
         .table::<Entries>()
-        .by_key(&key(Owner::Repo(repo.id), variable, name))
+        .by_key(&key(&Owner::Repo(repo.id), variable, name))
         .ok_or_else(ApiError::not_found)?;
     Reply::json(&entry.value)
 }
 
-/// The entries of one kind of an owner that `shown` keeps, in GitHub's name order.
-pub(crate) fn entries_of(
-    tx: &Tx,
-    owner: Owner,
+pub(crate) fn admin(ctx: &Ctx<'_>, repo: &Repo, permission: &'static str) -> Result<(), ApiError> {
+    if let Actor::User { user, .. } = ctx.actor()
+        && hubdouble_auth::repo_role(ctx.tx(), user.id, repo) < Some(RepoRole::Admin)
+    {
+        return Err(
+            ApiError::forbidden("Must have admin rights to Repository.").with_header(
+                "X-Accepted-GitHub-Permissions",
+                format!("{permission}=write"),
+            ),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn entries_of<'t>(
+    tx: &'t Tx,
+    owner: &Owner,
     variable: bool,
     shown: impl Fn(&Entry) -> bool,
-) -> Vec<&Arc<Entry>> {
+) -> Vec<&'t Arc<Entry>> {
     let mut items: Vec<_> = tx
         .table::<Entries>()
         .children(owner.id())
-        .filter(|entry| entry.owner == owner && entry.variable == variable && shown(entry))
+        .filter(|entry| entry.owner == *owner && entry.variable == variable && shown(entry))
         .collect();
     items.sort_unstable_by(|a, b| a.value.name.cmp(&b.value.name));
     items
 }
 
-/// One page of `items`, with `total_count` and the `Link` header: GitHub pages variables by
-/// 10, at most 30, and secrets by 30, at most 100.
-pub(crate) fn entry_page<T: Serialize>(
+pub(crate) fn entry_page<T, R: Serialize>(
     ctx: &Ctx<'_>,
     variable: bool,
     items: &[T],
+    render: impl Fn(&T) -> R,
 ) -> Result<Reply, ApiError> {
     let (params, key) = if variable {
         (ctx.page_params_sized(10, 30)?, "variables")
     } else {
         (ctx.page_params()?, "secrets")
     };
-    crate::page_of(ctx, key, params, items)
+    crate::page_of(ctx, key, params, items, render)
 }
 
 fn list(ctx: &Ctx<'_>, variable: bool, org: bool) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
-    collaborator(ctx, repo, permission(variable))?;
+    collaborator(ctx, repo, permission(variable), false)?;
     let owner = if org {
         Owner::Org(repo.owner_id)
     } else {
         Owner::Repo(repo.id)
     };
-    let items: Vec<_> = entries_of(ctx.tx(), owner, variable, |e| applies(e, repo))
-        .into_iter()
-        .map(|entry| &entry.value)
-        .collect();
-    entry_page(ctx, variable, &items)
+    let items = entries_of(ctx.tx(), &owner, variable, |e| applies(e, repo));
+    entry_page(ctx, variable, &items, |entry| &entry.value)
 }
 
 fn applies(entry: &Entry, repo: &Repo) -> bool {
