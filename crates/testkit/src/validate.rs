@@ -659,27 +659,46 @@ pub fn openapi_response(operation_id: &str, status: u16, body: &Value) -> Result
 }
 
 /// The payload schema reference (`#/components/schemas/...`) of the description's webhook
-/// operation for `event` and `action`, whose `X-Github-Event` header is `event` itself.
+/// operation whose `X-Github-Event` header is `event` and whose payload `action` takes `action`,
+/// whatever the operation's key is (`custom-property-promoted-to-enterprise` takes
+/// `promote_to_enterprise`).
 fn described_webhook(event: &str, action: &str) -> Option<&'static str> {
-    let key = format!("{event}-{action}").replace('_', "-");
-    let operation = OPENAPI.doc.get("x-webhooks")?.get(key)?.get("post")?;
-    let header = operation.get("parameters")?.as_array()?.iter().find(|p| {
-        p.get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|n| n.eq_ignore_ascii_case("x-github-event"))
-    })?;
-    if header.get("example").and_then(Value::as_str) != Some(event) {
-        return None;
-    }
-    operation
-        .pointer("/requestBody/content/application~1json/schema/$ref")?
-        .as_str()
+    let doc = &OPENAPI.doc;
+    doc.get("x-webhooks")?
+        .as_object()?
+        .values()
+        .filter_map(|w| w.get("post"))
+        .filter(|operation| {
+            operation
+                .get("parameters")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|p| {
+                    p.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| n.eq_ignore_ascii_case("x-github-event"))
+                        && p.get("example").and_then(Value::as_str) == Some(event)
+                })
+        })
+        .filter_map(|operation| {
+            operation
+                .pointer("/requestBody/content/application~1json/schema/$ref")?
+                .as_str()
+        })
+        .find(|schema| {
+            schema
+                .strip_prefix('#')
+                .and_then(|pointer| doc.pointer(&format!("{pointer}/properties/action/enum")))
+                .and_then(Value::as_array)
+                .is_some_and(|actions| actions.iter().any(|a| a.as_str() == Some(action)))
+        })
 }
 
 /// Validates a webhook payload against octokit's schema for `event` and `action`
 /// (`issue_comment$created`, or `push$event` for an event without actions), or, for an action
-/// that octokit's last release predates, against the pinned description's own
-/// `webhook-<event>-<action>` schema (`webhook-issue-comment-pinned`).
+/// that octokit's last release predates, against the payload schema of the pinned
+/// description's webhook operation for that event and action (`webhook-issue-comment-pinned`).
 ///
 /// # Errors
 ///
@@ -1109,6 +1128,12 @@ mod tests {
         assert_eq!(errors.len(), 4, "{errors:?}");
         assert_eq!(undescribed.len(), 1, "{undescribed:?}");
         assert_eq!(misnamed.len(), 1, "{misnamed:?}");
+        let promoted = json!({"action": "promote_to_enterprise",
+                              "definition": {"property_name": "team", "value_type": "string"}});
+        assert_eq!(
+            webhook_payload("custom_property", Some("promote_to_enterprise"), &promoted),
+            Ok(())
+        );
     }
 
     #[test]
