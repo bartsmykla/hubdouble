@@ -9,13 +9,13 @@ use hubdouble_auth::Actor;
 use hubdouble_git::{Git, GitBuilder, ReadJobs};
 use hubdouble_gql::{Args, Ctx as GqlCtx, GqlError, Obj, Request, Resolved, Target};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, ManualClock, Membership, MembershipState, OrgRole, Repo,
-    RepoRole, Team, TeamMember, TeamPrivacy, TeamRepo, TeamRole, Timestamp, Token, TokenKind,
-    Visibility, node_id,
+    Account, AccountKind, ApiError, Issue, IssueState, ManualClock, Membership, MembershipState,
+    OrgRole, Repo, RepoRole, Team, TeamMember, TeamPrivacy, TeamRepo, TeamRole, Timestamp, Token,
+    TokenKind, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, Memberships, Repos, Store, StoreBuilder, Teams, TxMut};
+use hubdouble_store::{Accounts, Issues, Memberships, Repos, Store, StoreBuilder, Teams, TxMut};
 use serde_json::{Value, json};
 
 const TEAMS: &str = include_str!("../../../docs/inventory/graphql/teams.graphql");
@@ -146,6 +146,7 @@ fn prepare(store: &Store) -> Result<(Actor, Arc<Repo>), ApiError> {
                 updated_at: Timestamp::SEED,
             })?;
         }
+        load(tx)?;
         let token = Arc::new(Token {
             id: 105,
             token: "benchmark".into(),
@@ -163,6 +164,51 @@ fn prepare(store: &Store) -> Result<(Actor, Arc<Repo>), ApiError> {
         });
         Ok((Actor::User { token, user }, repo))
     })
+}
+
+fn load(tx: &mut TxMut<'_>) -> Result<(), ApiError> {
+    for id in 10_000..10_200 {
+        tx.table_mut::<Repos>().insert(Repo {
+            id,
+            node_id: node_id::entity(node_id::REPOSITORY, id),
+            name: format!("repo-{id}"),
+            visibility: if id % 2 == 0 {
+                Visibility::Public
+            } else {
+                Visibility::Private
+            },
+            ..repository()
+        })?;
+    }
+    for number in 1..=500 {
+        let id = 20_000 + number;
+        tx.table_mut::<Issues>().insert(Issue {
+            id,
+            node_id: node_id::entity(node_id::ISSUE, id),
+            repo_id: 3,
+            number,
+            title: format!("Issue {number}"),
+            body: None,
+            user_id: 2,
+            state: if number % 2 == 0 {
+                IssueState::Open
+            } else {
+                IssueState::Closed
+            },
+            state_reason: None,
+            locked: false,
+            active_lock_reason: None,
+            label_ids: Vec::new(),
+            assignee_ids: Vec::new(),
+            closed_by: None,
+            created_at: Timestamp::SEED,
+            updated_at: Timestamp::SEED,
+            closed_at: None,
+            last_edited_at: None,
+            pull: None,
+        })?;
+    }
+    Ok(())
 }
 
 fn chain(tx: &mut TxMut<'_>) -> Result<(), ApiError> {
