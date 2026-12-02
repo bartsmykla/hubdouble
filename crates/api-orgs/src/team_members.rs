@@ -124,16 +124,16 @@ pub fn put_member(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Arc<Team>) -> Resul
     if member {
         admin_teams::change_member(tx, &source, t, &account, now, Some(role))?;
     } else {
-        team_state::invite(
-            tx,
-            t.id,
-            account.id,
-            Invitation {
+        let first = tx
+            .table::<TeamInvitations>()
+            .get(t.id, account.id)
+            .copied()
+            .unwrap_or(Invitation {
                 role,
                 inviter: sender,
                 created_at: now,
-            },
-        );
+            });
+        team_state::invite(tx, t.id, account.id, Invitation { role, ..first });
         if !invited {
             changes::put(
                 tx,

@@ -377,9 +377,8 @@ pub fn update_team(
     }
     let body: Map<String, Value> = ctx.body()?;
     let mut changed = Team::clone(old);
-    if let Some((name, slug)) = name(&body)?
-        && name != changed.name
-    {
+    let same_name = body.get("name").and_then(Value::as_str) == Some(old.name.as_str());
+    if !same_name && let Some((name, slug)) = name(&body)? {
         unique(ctx.tx(), org.id, old.id, &name, &slug)?;
         changed.name = name;
         changed.slug = slug;
@@ -567,6 +566,9 @@ pub fn add_team_repo(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Team) -> Result<
         return Err(no_admin());
     }
     let body: Map<String, Value> = ctx.body()?;
+    if body.get("permission").is_some_and(Value::is_null) {
+        return Err(invalid("TeamRepository", "permission", "invalid"));
+    }
     let role = match choice(&body, "permission", &REPO_PERMISSIONS)
         .map_err(|_| invalid("TeamRepository", "permission", "invalid"))?
     {

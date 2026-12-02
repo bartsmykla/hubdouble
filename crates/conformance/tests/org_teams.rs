@@ -921,6 +921,109 @@ async fn deleting_a_parent_team_deletes_only_the_forks_of_members_of_the_child_t
 }
 
 #[tokio::test]
+async fn a_team_repository_write_to_an_old_repository_name_redirects_to_the_new_one() {
+    // Given acme/public renamed to acme/shiny
+    let server = setup().start().await;
+    let renamed = server
+        .admin(
+            Method::PATCH,
+            "repos/acme/public",
+            Some(&json!({"name": "shiny"})),
+        )
+        .await;
+    assert!(renamed.status.is_success(), "{:?}", renamed.body);
+    let alice = client(&server, OWNER);
+
+    // When alice adds and removes it under the old name
+    let path = "orgs/acme/teams/crew/repos/acme/public";
+    let answers = [
+        alice.call_json(Method::PUT, path, &json!({})).await,
+        alice.call(Method::DELETE, path).await,
+    ];
+
+    // Then each is a 307 to the route under the new name, as a write to an old name is
+    for answer in answers {
+        assert_eq!(
+            answer.status,
+            StatusCode::TEMPORARY_REDIRECT,
+            "{:?}",
+            answer.body
+        );
+        assert!(
+            answer
+                .header("location")
+                .ends_with("/orgs/acme/teams/crew/repos/acme/shiny"),
+            "{}",
+            answer.header("location")
+        );
+    }
+}
+
+#[tokio::test]
+async fn edits_keep_a_name_sent_unchanged_and_refuse_a_null_repository_permission() {
+    // Given a team named in another script under the slug dev, and crew on acme/private
+    let server = setup()
+        .entry(json!({"kind": "team", "org": "acme", "name": "开发", "slug": "dev"}))
+        .start()
+        .await;
+    let alice = client(&server, OWNER);
+    let repo = "orgs/acme/teams/crew/repos/acme/private";
+    expect(
+        alice
+            .call_json(Method::PUT, repo, &json!({"permission": "pull"}))
+            .await,
+        204,
+    );
+
+    // When alice resends the name with a new description, and sends a null permission
+    let edited = alice
+        .call_json(
+            Method::PATCH,
+            "orgs/acme/teams/dev",
+            &json!({"name": "开发", "description": "Builds releases"}),
+        )
+        .await;
+    let null = alice
+        .call_json(Method::PUT, repo, &json!({"permission": null}))
+        .await;
+
+    // Then the edit keeps the name and slug, and the null permission, which the description
+    // gives no null, is refused without a change
+    let edited = expect(edited, 201).json();
+    assert_eq!(edited["slug"], "dev");
+    assert_eq!(edited["description"], "Builds releases");
+    expect(null, 422);
+    let repos = expect(alice.get("orgs/acme/teams/crew/repos").await, 200);
+    assert_eq!(repos.json()[0]["role_name"], "read");
+}
+
+#[tokio::test]
+async fn a_repeated_team_invitation_keeps_its_time_and_inviter() {
+    // Given carol invited to crew
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+    let path = "orgs/acme/teams/crew/memberships/carol";
+    expect(alice.call_json(Method::PUT, path, &json!({})).await, 200);
+    let first = expect(alice.get("orgs/acme/teams/crew/invitations").await, 200).json();
+
+    // When alice sends the same invitation a minute later as a maintainer role
+    server.clock.advance(60);
+    expect(
+        alice
+            .call_json(Method::PUT, path, &json!({"role": "maintainer"}))
+            .await,
+        200,
+    );
+
+    // Then the invitation keeps its first time, and the membership takes the new role
+    let again = expect(alice.get("orgs/acme/teams/crew/invitations").await, 200).json();
+    assert_eq!(again[0]["created_at"], first[0]["created_at"]);
+    assert_eq!(again[0]["id"], first[0]["id"]);
+    let membership = expect(alice.get(path).await, 200).json();
+    assert_eq!(membership["role"], "maintainer");
+}
+
+#[tokio::test]
 async fn moving_a_team_from_its_parent_deletes_the_forks_of_members_who_lose_inherited_access() {
     // Given upper, which gives acme/private, lower under it with bob, and bob's private fork
     let server = setup()
