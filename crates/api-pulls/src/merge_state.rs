@@ -5193,7 +5193,8 @@ mod tests {
     #[test]
     fn a_read_leaves_unbuilt_the_index_that_its_push_found_past_its_limit() {
         // Given rules that a push reaches within its room, and a limit of the push that no
-        // index of the files fits
+        // index of the files fits, below the limit of a read on purpose, as a read with the
+        // same limit would find the index past it too
         let text = "* @a\n/src/ @b\n*.md @c\n";
         let rules = Rules::of(text.to_owned(), LIMITS);
         let paths = vec!["README.md".to_owned(), "src/a.rs".to_owned()];
