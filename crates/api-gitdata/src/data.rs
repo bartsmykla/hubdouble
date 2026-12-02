@@ -808,7 +808,7 @@ fn object_body<T: serde::de::DeserializeOwned>(ctx: &Ctx<'_>) -> Result<T, ApiEr
         object @ Value::Object(_) => serde_json::from_value(object)
             .map_err(|e| ApiError::unprocessable(format!("Invalid request.\n\n{e}"))),
         other => Err(ApiError::unprocessable(format!(
-            "Invalid request.\n\n{} is not an object.",
+            "Invalid request.\n\nFor 'links/0/schema', {} is not an object.",
             inspect(&other)
         ))),
     }
