@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use hubdouble_auth::{Actor, Target};
@@ -26,17 +27,22 @@ pub fn ancestors<'a>(teams: &'a Teams, team: &'a Team) -> impl Iterator<Item = &
 pub fn descendants<'a>(teams: &'a Teams, team: &Team) -> impl Iterator<Item = &'a Arc<Team>> {
     let org_id = team.org_id;
     let children = move |id| teams.child_teams(id).filter(move |t| t.org_id == org_id);
+    let mut seen = HashSet::from([team.id]);
     let mut stack = vec![children(team.id)];
     std::iter::from_fn(move || {
         loop {
-            if let Some(next) = stack.last_mut()?.next() {
-                stack.push(children(next.id));
-                return Some(next);
+            match stack.last_mut()?.next() {
+                Some(next) if seen.insert(next.id) => {
+                    stack.push(children(next.id));
+                    return Some(next);
+                }
+                Some(_) => {}
+                None => {
+                    stack.pop();
+                }
             }
-            stack.pop();
         }
     })
-    .take(teams.len())
 }
 
 pub fn team_member(tx: &Tx, team: &Team, user_id: i64) -> Option<TeamRole> {
@@ -149,6 +155,8 @@ pub fn repo_role(tx: &Tx, team: &Team, repo_id: i64) -> Option<RepoRole> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use hubdouble_model::{Timestamp, node_id};
     use hubdouble_store::StoreBuilder;
 
@@ -173,13 +181,15 @@ mod tests {
     }
 
     #[test]
-    fn a_walk_of_teams_whose_parents_form_a_cycle_ends() {
-        // Given two teams of one organization that are each the parent of the other
+    fn a_walk_of_teams_whose_parents_form_a_cycle_ends_and_reaches_the_teams_under_it() {
+        // Given two teams of one organization that are each the parent of the other, and a
+        // third team under the first
         let store = StoreBuilder::new().build();
         store
             .update(|tx| {
                 tx.table_mut::<Teams>().insert(team(2, 3))?;
                 tx.table_mut::<Teams>().insert(team(3, 2))?;
+                tx.table_mut::<Teams>().insert(team(4, 2))?;
                 Ok(())
             })
             .unwrap();
@@ -187,11 +197,12 @@ mod tests {
             .view(|tx| {
                 let teams = tx.table::<Teams>();
                 let first = teams.get(2).unwrap();
-                // When the walks go up and down from one of them
-                let up = ancestors(teams, first).count();
-                let down = descendants(teams, first).count();
-                // Then each ends after at most one step per team
-                assert_eq!((up, down), (2, 2));
+                // When the walks go up and down from the first
+                let up: BTreeSet<i64> = ancestors(teams, first).map(|t| t.id).collect();
+                let down: Vec<i64> = descendants(teams, first).map(|t| t.id).collect();
+                // Then both end, and the walk down lists each other team once
+                assert_eq!(up, BTreeSet::from([2, 3]));
+                assert_eq!(down, [3, 4]);
                 Ok(())
             })
             .unwrap();
