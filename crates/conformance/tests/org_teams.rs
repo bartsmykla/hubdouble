@@ -242,22 +242,36 @@ async fn an_owner_creates_edits_and_deletes_a_team_and_each_write_sends_its_webh
 }
 
 #[tokio::test]
-async fn a_new_team_whose_slug_matches_a_seeded_slug_in_another_case_is_refused_as_a_team() {
-    // Given a seeded team platform under the slug OPS
+async fn a_seeded_slug_is_lowercase_ascii_and_a_new_team_on_it_is_refused_as_a_team() {
+    // Given a seeded team platform under the slug ops
     let server = setup()
-        .entry(json!({"kind": "team", "org": "acme", "name": "Platform", "slug": "OPS"}))
+        .entry(json!({"kind": "team", "org": "acme", "name": "Platform", "slug": "ops"}))
         .start()
         .await;
 
-    // When alice creates a team named Ops, whose slug is ops
+    // When alice creates a team named Ops, whose slug is ops, and the admin API creates teams
+    // under the slugs OPS and 开发
     let answer = client(&server, OWNER)
         .post("orgs/acme/teams", &json!({"name": "Ops"}))
         .await;
+    let mut refused = Vec::new();
+    for slug in ["OPS", "开发"] {
+        let created = server
+            .admin(
+                Method::POST,
+                "team",
+                Some(&json!({"org": "acme", "name": "Other", "slug": slug})),
+            )
+            .await;
+        refused.push(created.status);
+    }
 
-    // Then the name is taken, as slugs match without case
+    // Then the name is taken, and the admin API takes neither slug, as a slug that is not
+    // lowercase ASCII makes an html_url that GitHub's team schema refuses
     let error = &expect(answer, 422).json()["errors"][0];
     assert_eq!(error["resource"], "Team");
     assert_eq!(error["code"], "already_exists");
+    assert_eq!(refused, [StatusCode::UNPROCESSABLE_ENTITY; 2]);
 }
 
 #[tokio::test]
