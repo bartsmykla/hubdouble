@@ -47,12 +47,12 @@ struct Owners {
 #[derive(PartialEq, Eq)]
 enum OwnerIndex {
     Fixed(Box<[Vec<String>]>),
-    Classes(Classes),
+    Classes(Arc<Classes>),
     Paths(Box<[Box<str>]>, PartIndex),
 }
 
 #[derive(Default)]
-struct PartIndex(OnceLock<Option<Classes>>);
+struct PartIndex(OnceLock<Option<Arc<Classes>>>);
 
 impl PartialEq for PartIndex {
     fn eq(&self, _: &Self) -> bool {
@@ -80,19 +80,13 @@ impl Owners {
     }
 
     fn closed(self, tx: &Tx, repo: i64) -> Self {
-        match *self.index {
-            OwnerIndex::Fixed(_) => self,
-            _ if self
-                .index
-                .classes(self.rules.as_deref(), WALK_BYTES)
-                .is_some() =>
-            {
-                Owners {
-                    rules: None,
-                    ..self
-                }
-            }
-            _ => Owners {
+        match OwnerIndex::closed(&self.index, self.rules.as_deref()) {
+            Some(index) => Owners {
+                rules: None,
+                index,
+                ..self
+            },
+            None => Owners {
                 index: Arc::new(OwnerIndex::Fixed(groups_of(tx, repo, &self).into())),
                 ..Owners::default()
             },
@@ -142,11 +136,20 @@ fn groups_of(tx: &Tx, repo: i64, owners: &Owners) -> Vec<Vec<String>> {
 impl OwnerIndex {
     fn of(rules: &Rules, paths: Vec<String>, limits: (usize, usize), room: &mut usize) -> Self {
         match Classes::of(rules, &paths, limits, room) {
-            Some(Some(classes)) => Self::Classes(classes),
+            Some(Some(classes)) => Self::Classes(Arc::new(classes)),
             tried => Self::Paths(
                 paths.into_iter().map(String::into_boxed_str).collect(),
-                PartIndex(tried.map_or_else(OnceLock::new, OnceLock::from)),
+                PartIndex(tried.map_or_else(OnceLock::new, |_| OnceLock::from(None))),
             ),
+        }
+    }
+
+    fn closed(index: &Arc<Self>, rules: Option<&Rules>) -> Option<Arc<Self>> {
+        match &**index {
+            Self::Fixed(_) | Self::Classes(_) => Some(Arc::clone(index)),
+            Self::Paths(..) => index
+                .classes(rules, WALK_BYTES)
+                .map(|classes| Arc::new(Self::Classes(Arc::clone(classes)))),
         }
     }
 
@@ -164,7 +167,7 @@ impl OwnerIndex {
         }
     }
 
-    fn classes(&self, rules: Option<&Rules>, budget: usize) -> Option<&Classes> {
+    fn classes(&self, rules: Option<&Rules>, budget: usize) -> Option<&Arc<Classes>> {
         match self {
             Self::Fixed(_) => None,
             Self::Classes(classes) => Some(classes),
@@ -173,10 +176,13 @@ impl OwnerIndex {
                 .get_or_init(|| {
                     let rules = rules?;
                     let limits = (OWNER_INDEX_BYTES, budget);
-                    rules.whole().map_or_else(
-                        || Classes::in_parts(rules, paths, limits),
-                        |view| Classes::by(rules, view, paths, limits),
-                    )
+                    rules
+                        .whole()
+                        .map_or_else(
+                            || Classes::in_parts(rules, paths, limits),
+                            |view| Classes::by(rules, view, paths, limits),
+                        )
+                        .map(Arc::new)
                 })
                 .as_ref(),
         }
@@ -5204,6 +5210,32 @@ mod tests {
             panic!("not an index of paths");
         };
         assert!(parts.0.get().is_some_and(Option::is_none));
+    }
+
+    #[test]
+    fn a_closed_pull_keeps_the_index_of_its_files_without_their_paths() {
+        // Given the paths of two files that a push with no room left to the first read
+        let text = "* @a\n*.md @b\n";
+        let rules = Rules::of(text.to_owned(), LIMITS);
+        let paths = vec!["README.md".to_owned(), "src/a.rs".to_owned()];
+        let limits = (OWNER_INDEX_BYTES, WALK_BYTES);
+        let index = Arc::new(OwnerIndex::of(&rules, paths.clone(), limits, &mut 0));
+        assert!(matches!(*index, OwnerIndex::Paths(..)));
+
+        // When the pull closes
+        let closed = OwnerIndex::closed(&index, Some(&rules));
+
+        // Then it keeps only an index of the files, which gives each file the owners of its
+        // last valid line without the rules
+        let Some(closed) = closed else {
+            panic!("the index of the files passed its limit");
+        };
+        let who = Writers(&["*"]);
+        assert!(matches!(*closed, OwnerIndex::Classes(_)));
+        assert_eq!(
+            closed.groups(None, &who, WALK_BYTES),
+            last_valid_owners(text, &paths, &who)
+        );
     }
 
     #[test]
