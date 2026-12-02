@@ -268,10 +268,10 @@ pub fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (id, status) = if let Some(id) = newest(tx, repo.id, app, &sha) {
         (id, StatusCode::OK)
     } else {
-        (
-            for_run(tx, git, &repo, app, &sha, now)?,
-            StatusCode::CREATED,
-        )
+        let branch = branch_at(tx, git, &repo, &sha);
+        let pushed = pushes::of_commit(tx, repo.id, &sha);
+        let made = insert(tx, (repo.id, app), (branch, &sha), pushed, now)?;
+        (made.id, StatusCode::CREATED)
     };
     let suite = ctx
         .tx()
