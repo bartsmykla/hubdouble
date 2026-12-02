@@ -157,9 +157,6 @@ const FOLDS: [(&str, &str); 24] = [
     ("ĳ", "ij"),
 ];
 
-/// GitHub's slug of a team name: lowercase ASCII letters and digits, Latin letters with marks
-/// folded to their base letters, as the description's `My TEam Näme` gives `my-team-name`, and
-/// a hyphen for each run of anything else, so the slug fits the team's `html_url`.
 /// A team to create, without members and repositories, which join it after.
 pub struct NewTeam {
     pub id: i64,
@@ -200,6 +197,9 @@ pub fn insert(
     Ok(team)
 }
 
+/// GitHub's slug of a team name: lowercase ASCII letters and digits, Latin letters with marks
+/// folded to their base letters, as the description's `My TEam Näme` gives `my-team-name`, and
+/// a hyphen for each run of anything else, so the slug fits the team's `html_url`.
 pub fn slugify(name: &str) -> String {
     let mut slug = String::with_capacity(name.len());
     let mut gap = false;
@@ -396,9 +396,18 @@ pub fn save(
         changes.insert("notification_setting".into(), json!({ "from": from }));
     }
     team.updated_at = now;
+    let moved = (team.parent_id != old.parent_id).then(|| {
+        (
+            granted_repos(tx, std::slice::from_ref(old)),
+            members_below(tx, std::slice::from_ref(old)),
+        )
+    });
     let saved = Arc::new(team);
     tx.table_mut::<Teams>().replace(saved.clone())?;
     events::team(tx, source, "edited", &saved, None, Some(changes));
+    if let Some((granted, members)) = moved {
+        changes::revoke_forks(tx, saved.org_id, &granted, &members)?;
+    }
     Ok(saved)
 }
 

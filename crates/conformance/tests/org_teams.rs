@@ -921,6 +921,43 @@ async fn deleting_a_parent_team_deletes_only_the_forks_of_members_of_the_child_t
 }
 
 #[tokio::test]
+async fn moving_a_team_from_its_parent_deletes_the_forks_of_members_who_lose_inherited_access() {
+    // Given upper, which gives acme/private, lower under it with bob, and bob's private fork
+    let server = setup()
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Upper",
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Lower", "parent": "upper",
+            "members": [{"login": "bob"}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "private-fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
+        .start()
+        .await;
+    let bob = client(&server, BOB);
+    expect(bob.get("repos/bob/private-fork").await, 200);
+
+    // When alice takes lower out of upper
+    expect(
+        client(&server, OWNER)
+            .call_json(
+                Method::PATCH,
+                "orgs/acme/teams/lower",
+                &json!({"parent_team_id": null}),
+            )
+            .await,
+        201,
+    );
+
+    // Then bob, who reached acme/private only through upper, loses his fork
+    expect(bob.get("repos/bob/private-fork").await, 404);
+}
+
+#[tokio::test]
 async fn a_team_create_refuses_an_archived_repository_and_one_behind_sso() {
     // Given acme's archived repository and a private fork of acme/private in the SSO-enforced
     // acme-sso, where alice, an owner of both, has no SSO
