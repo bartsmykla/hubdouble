@@ -489,7 +489,8 @@ fn account_permissions(
             of_app
         }
     };
-    if active && satisfies(req, held) {
+    let asks = !req.any_of.is_empty() || !req.all_of.is_empty();
+    if (active || !asks) && satisfies(req, held) {
         Ok(())
     } else {
         Err(integration_denied(req))
