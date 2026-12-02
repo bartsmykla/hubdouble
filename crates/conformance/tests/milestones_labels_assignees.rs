@@ -1015,7 +1015,7 @@ async fn titles(gh: &GoGithub, path: &str) -> String {
     let list = read(gh, path).await;
     let names: Vec<String> = list
         .as_array()
-        .unwrap()
+        .unwrap_or_else(|| panic!("not a list: {list}"))
         .iter()
         .map(|i| {
             format!(
