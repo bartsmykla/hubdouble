@@ -1477,3 +1477,81 @@ async fn a_scoped_token_keeps_the_apps_key_and_block_grants_under_either_name() 
     assert_eq!(blocks.status, StatusCode::OK, "{:?}", blocks.body);
     assert_eq!(schema_name.status, StatusCode::OK, "{:?}", schema_name.body);
 }
+
+#[tokio::test]
+async fn the_issue_list_names_sso_only_where_a_scoped_token_could_read_the_issues() {
+    // Given a private repository of the organization that enforces SSO, whose installation
+    // of the App may read issues, and alice, who has not passed its SSO
+    let server = setup()
+        .entry(
+            json!({"kind": "repository", "id": 3901, "owner": fixture::SSO_ORG,
+                      "name": "sealed", "visibility": "private", "has_issues": true}),
+        )
+        .start()
+        .await;
+    insert(
+        &server,
+        ALICE_ACCESS,
+        TokenKind::User,
+        fixture::APP_ID,
+        fixture::ALICE_ID,
+    );
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let held = tx
+                .table::<hubdouble_store::Installations>()
+                .get(SSO_INSTALLATION_ID);
+            let held = held
+                .cloned()
+                .unwrap_or_else(|| panic!("the SSO installation"));
+            tx.table_mut::<hubdouble_store::Installations>().replace(
+                hubdouble_model::Installation {
+                    suspended_at: None,
+                    suspended_by: None,
+                    permissions: BTreeMap::from([
+                        ("issues".to_owned(), hubdouble_model::Access::Read),
+                        ("metadata".to_owned(), hubdouble_model::Access::Read),
+                    ]),
+                    ..(*held).clone()
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("open the SSO installation: {e:?}"));
+    let scoped = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::SSO_ORG,
+                "permissions": {"metadata": "read"}}),
+    )
+    .await;
+    let scoped = ok(&scoped)["token"].as_str().unwrap_or_default().to_owned();
+
+    // When her whole token and the scoped one, which holds no issues permission, list issues
+    let whole = GoGithub::new(&server)
+        .with_token(ALICE_ACCESS)
+        .get("issues?filter=all")
+        .await;
+    let narrow = GoGithub::new(&server)
+        .with_token(&scoped)
+        .get("issues?filter=all")
+        .await;
+
+    // Then only the whole token is told that SSO withholds the organization, as the scoped
+    // one could not read its issues after SSO either
+    let sso = fixture::SSO_ORG_ID.to_string();
+    assert_eq!(whole.status, StatusCode::OK, "{:?}", whole.body);
+    assert!(
+        whole.header("x-github-sso").contains(&sso),
+        "{:?}",
+        whole.header("x-github-sso")
+    );
+    assert_eq!(narrow.status, StatusCode::OK, "{:?}", narrow.body);
+    assert!(
+        !narrow.header("x-github-sso").contains(&sso),
+        "{:?}",
+        narrow.header("x-github-sso")
+    );
+}
