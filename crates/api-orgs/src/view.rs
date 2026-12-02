@@ -8,6 +8,7 @@ use hubdouble_rest::Ctx;
 use hubdouble_store::{Repos, Teams, Tx};
 use serde::Serialize;
 
+use crate::OrgSettings;
 use crate::hierarchy::{TeamViewer, ancestors, descendants};
 use crate::team_state::{TeamPermissions, legacy_permission};
 
@@ -82,6 +83,8 @@ pub fn full_team_as<'a>(
         .chain(ancestors(teams, t).map(AsRef::as_ref))
         .flat_map(|other| other.repos.iter().map(|r| r.repo_id))
         .collect();
+    let (organization_projects, repository_projects) =
+        ctx.tx().table::<OrgSettings>().projects(org.id);
     FullTeam {
         team: team(ctx, org, t, viewer),
         created_at: t.created_at,
@@ -96,8 +99,8 @@ pub fn full_team_as<'a>(
             location: org.location.as_deref(),
             email: org.email.as_deref(),
             html_url: format!("{}/{}", ctx.urls().web, org.login),
-            has_organization_projects: false,
-            has_repository_projects: false,
+            has_organization_projects: organization_projects,
+            has_repository_projects: repository_projects,
             public_repos: ctx
                 .tx()
                 .table::<Repos>()

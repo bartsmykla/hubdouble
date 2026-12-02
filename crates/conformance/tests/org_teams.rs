@@ -261,6 +261,107 @@ async fn a_new_team_whose_slug_matches_a_seeded_slug_in_another_case_is_refused_
 }
 
 #[tokio::test]
+async fn a_fork_that_outlives_its_upstream_can_still_leave_a_team() {
+    // Given bob's public fork of acme/upstream on crew, and acme/upstream deleted, which makes
+    // the fork the root of its network
+    let server = setup()
+        .entry(json!({
+            "kind": "repository", "owner": "acme", "name": "upstream", "visibility": "public",
+            "files": {"README.md": "# upstream\n"},
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "fork",
+            "fork_of": "acme/upstream", "visibility": "public",
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Forkers",
+            "repositories": [{"repository": "bob/fork", "permission": "read"}],
+        }))
+        .start()
+        .await;
+    let deleted = server
+        .admin(Method::DELETE, "repos/acme/upstream", None)
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{:?}", deleted.body);
+
+    // When alice removes the fork from the team
+    let removed = client(&server, OWNER)
+        .call(Method::DELETE, "orgs/acme/teams/forkers/repos/bob/fork")
+        .await;
+
+    // Then it leaves, as an owner "can remove any repositories from the team"
+    expect(removed, 204);
+    let repos = expect(
+        client(&server, OWNER)
+            .get("orgs/acme/teams/forkers/repos")
+            .await,
+        200,
+    );
+    assert_eq!(ids(&repos, "full_name"), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn a_team_shows_its_organization_project_settings() {
+    // Given acme with repository projects turned off
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+    expect(
+        alice
+            .call_json(
+                Method::PATCH,
+                "orgs/acme",
+                &json!({"has_repository_projects": false}),
+            )
+            .await,
+        200,
+    );
+
+    // When alice reads a team
+    let team = expect(alice.get("orgs/acme/teams/crew").await, 200).json();
+
+    // Then its organization carries the settings that GET /orgs/{org} answers
+    assert_eq!(team["organization"]["has_organization_projects"], true);
+    assert_eq!(team["organization"]["has_repository_projects"], false);
+}
+
+#[tokio::test]
+async fn an_invitation_through_two_teams_lists_the_same_time_in_both() {
+    // Given carol invited to crew, and a minute later to root
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+    expect(
+        alice
+            .call_json(
+                Method::PUT,
+                "orgs/acme/teams/crew/memberships/carol",
+                &json!({}),
+            )
+            .await,
+        200,
+    );
+    server.clock.advance(60);
+    expect(
+        alice
+            .call_json(
+                Method::PUT,
+                "orgs/acme/teams/root/memberships/carol",
+                &json!({}),
+            )
+            .await,
+        200,
+    );
+
+    // When alice lists the invitations of both teams
+    let crew = expect(alice.get("orgs/acme/teams/crew/invitations").await, 200).json();
+    let root = expect(alice.get("orgs/acme/teams/root/invitations").await, 200).json();
+
+    // Then both name the one organization invitation with one time and two teams
+    assert_eq!(crew[0]["id"], root[0]["id"]);
+    assert_eq!(crew[0]["created_at"], root[0]["created_at"]);
+    assert_eq!(root[0]["team_count"], 2);
+}
+
+#[tokio::test]
 async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
     // Given bob, a member of acme who maintains child and is a plain member of crew
     let server = setup().start().await;

@@ -137,6 +137,18 @@ impl OrgSettings {
         self.0.remove(&org_id);
     }
 
+    pub(crate) fn projects(&self, org_id: i64) -> (bool, bool) {
+        let flag = |name| {
+            self.value(org_id, name, Kind::Flag(true))
+                .as_bool()
+                .unwrap_or(true)
+        };
+        (
+            flag("has_organization_projects"),
+            flag("has_repository_projects"),
+        )
+    }
+
     fn value(&self, org_id: i64, name: &str, kind: Kind) -> Value {
         match self.0.get(&org_id).and_then(|changed| changed.get(name)) {
             Some(value) => value.clone(),

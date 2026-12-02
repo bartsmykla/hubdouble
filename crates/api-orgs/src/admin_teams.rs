@@ -632,7 +632,7 @@ pub fn change_repo(
     now: Timestamp,
     role: Option<RepoRole>,
 ) -> Result<(), ApiError> {
-    if !org_owns(tx, team.org_id, repository) {
+    if role.is_some() && !org_owns(tx, team.org_id, repository) {
         return Err(invalid(
             "repository",
             "The organization must own the repository or its parent",

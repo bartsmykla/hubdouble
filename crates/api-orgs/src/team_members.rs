@@ -183,14 +183,22 @@ pub fn invitations(ctx: &Ctx<'_>, org: &Account, t: &Team) -> Result<Reply, ApiE
     let tx = ctx.tx();
     let accounts = tx.table::<Accounts>();
     let memberships = tx.table::<Memberships>();
-    let mut items: Vec<(&Arc<Membership>, &Arc<Account>, &Invitation)> = tx
-        .table::<TeamInvitations>()
+    let invitations = tx.table::<TeamInvitations>();
+    let teams = tx.table::<Teams>();
+    let first = |user_id: i64| {
+        invitations
+            .of_user(user_id)
+            .filter(|(team, _)| teams.get(*team).is_some_and(|t| t.org_id == org.id))
+            .map(|(_, invitation)| invitation)
+            .min_by_key(|invitation| invitation.created_at)
+    };
+    let mut items: Vec<(&Arc<Membership>, &Arc<Account>, &Invitation)> = invitations
         .of_team(t.id)
-        .filter_map(|(user_id, invitation)| {
+        .filter_map(|(user_id, _)| {
             let membership = memberships
                 .of(org.id, user_id)
                 .filter(|m| m.state == MembershipState::Pending)?;
-            Some((membership, accounts.get(user_id)?, invitation))
+            Some((membership, accounts.get(user_id)?, first(user_id)?))
         })
         .collect();
     items.sort_by_key(|(membership, _, _)| membership.id);
