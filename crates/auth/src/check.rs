@@ -446,9 +446,10 @@ fn user_to_server<'t>(
         return Ok(());
     };
     let allowed = match installation(app) {
-        Some(i) if token.installation_id.is_some() => {
-            satisfies(req, |p| installation_level(token, i, p))
-        }
+        Some(i) if token.installation_id.is_some() => satisfies(req, |p| {
+            let granted = i.permissions.get(p).copied();
+            implicit_metadata(p, token.permissions.get(p).copied().min(granted))
+        }),
         Some(i) => satisfies(req, |p| implicit_metadata(p, i.permissions.get(p).copied())),
         None => allow_uninstalled,
     };

@@ -1308,3 +1308,28 @@ async fn an_sso_blocked_repository_counts_toward_the_installations_only_after_ss
     assert!(!before.contains(&SSO_INSTALLATION_ID), "{before:?}");
     assert!(after.contains(&SSO_INSTALLATION_ID), "{after:?}");
 }
+
+#[tokio::test]
+async fn a_scoped_user_token_holds_only_the_permissions_of_its_own() {
+    // Given the installation on acme, which may write issues, and alice's user access tokens
+    // scoped to its public repository: one without permissions of its own, one with issues
+    let server = setup().start().await;
+    let body = json!({"title": "Scoped"});
+
+    // When each opens an issue on the public repository
+    let without = scoped(&server, "ghu_a11ce_scoped_with_no_permissions00", &[])
+        .call_json(Method::POST, "repos/acme/public/issues", &body)
+        .await;
+    let with = scoped(
+        &server,
+        "ghu_a11ce_scoped_with_the_issues_write0",
+        &["issues"],
+    )
+    .call_json(Method::POST, "repos/acme/public/issues", &body)
+    .await;
+
+    // Then only the token that holds the permission opens it, as a scoped token takes the
+    // lower of its own level and the installation's
+    assert_eq!(without.status, StatusCode::FORBIDDEN, "{:?}", without.body);
+    assert_eq!(with.status, StatusCode::CREATED, "{:?}", with.body);
+}
