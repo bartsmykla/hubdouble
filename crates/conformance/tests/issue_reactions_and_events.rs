@@ -225,6 +225,41 @@ async fn a_reaction_is_deleted_by_its_author_through_its_own_subject_and_leaves_
 }
 
 #[tokio::test]
+async fn a_locked_conversation_takes_no_reaction_from_anyone() {
+    // Given a reaction of a writer on an issue and on its comment
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let (number, comments) = issue_with_comments(&alice, 1).await;
+    let on_issue = format!("{REPO}/issues/{number}/reactions");
+    let on_comment = format!("{REPO}/issues/comments/{}/reactions", comments[0]);
+    let issue_heart = made(&alice, &on_issue, &json!({"content": "heart"})).await["id"].clone();
+    let comment_heart = made(&alice, &on_comment, &json!({"content": "heart"})).await["id"].clone();
+
+    // When the writer locks the issue, reacts, removes a reaction, and reacts after the unlock
+    let lock = format!("{REPO}/issues/{number}/lock");
+    assert_eq!(put(&alice, &lock).await.status, StatusCode::NO_CONTENT);
+    let on_locked = alice.post(&on_issue, &json!({"content": "+1"})).await;
+    let on_locked_comment = alice.post(&on_comment, &json!({"content": "+1"})).await;
+    let removed = delete(&alice, &format!("{on_issue}/{issue_heart}")).await;
+    let removed_comment = delete(&alice, &format!("{on_comment}/{comment_heart}")).await;
+    assert_eq!(delete(&alice, &lock).await.status, StatusCode::NO_CONTENT);
+    let unlocked = alice.post(&on_issue, &json!({"content": "+1"})).await;
+
+    // Then every reaction write of the locked conversation is refused and changes nothing
+    assert_eq!(on_locked.status, StatusCode::FORBIDDEN);
+    assert_eq!(on_locked_comment.status, StatusCode::FORBIDDEN);
+    assert_eq!(removed.status, StatusCode::FORBIDDEN);
+    assert_eq!(removed_comment.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        ids(&read(&alice, &on_comment).await),
+        [number_of(&comment_heart)]
+    );
+    assert_eq!(unlocked.status, StatusCode::CREATED);
+    let issue = read(&alice, &format!("{REPO}/issues/{number}")).await;
+    assert_eq!(counts(&issue), (json!(2), json!(1), json!(1)));
+}
+
+#[tokio::test]
 async fn every_route_hides_an_unseen_repository_and_needs_an_issues_grant() {
     // Given an issue with a comment, a pin and a reaction on each
     let server = start().await;

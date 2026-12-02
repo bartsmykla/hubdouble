@@ -14,6 +14,20 @@ use crate::shared::{author, invalid, who};
 struct Subject {
     kind: ReactionSubjectKind,
     id: i64,
+    locked: bool,
+}
+
+impl Subject {
+    fn refuse_locked(self) -> Result<(), ApiError> {
+        if self.locked {
+            Err(
+                ApiError::forbidden("Unable to react because issue is locked.")
+                    .with_docs("https://docs.github.com/articles/locking-conversations/"),
+            )
+        } else {
+            Ok(())
+        }
+    }
 }
 
 fn subject(
@@ -22,17 +36,17 @@ fn subject(
     repo: &Repo,
     kind: ReactionSubjectKind,
 ) -> Result<Subject, ApiError> {
-    let id = if kind == ReactionSubjectKind::Issue {
-        tx.table::<Issues>()
+    let (id, locked) = if kind == ReactionSubjectKind::Issue {
+        let issue = tx
+            .table::<Issues>()
             .by_number(repo.id, ctx.param_i64("issue_number")?)
-            .ok_or_else(ApiError::not_found)?
-            .id
+            .ok_or_else(ApiError::not_found)?;
+        (issue.id, issue.locked)
     } else {
-        comment_and_issue(tx, repo, ctx.param_i64("comment_id")?)?
-            .0
-            .id
+        let (comment, issue) = comment_and_issue(tx, repo, ctx.param_i64("comment_id")?)?;
+        (comment.id, issue.locked)
     };
-    Ok(Subject { kind, id })
+    Ok(Subject { kind, id, locked })
 }
 
 fn of(tx: &Tx, s: Subject) -> impl Iterator<Item = &Arc<Reaction>> {
@@ -77,6 +91,7 @@ fn create(ctx: &mut Ctx<'_>, kind: ReactionSubjectKind) -> Result<Reply, ApiErro
     let repo = ctx.repo()?.clone();
     let who = who(ctx, &repo)?;
     let s = subject(ctx, ctx.tx(), &repo, kind)?;
+    s.refuse_locked()?;
     let urls = ctx.urls().clone();
     let now = ctx.now();
     let tx = ctx.tx_mut()?;
@@ -107,6 +122,7 @@ fn delete(ctx: &mut Ctx<'_>, kind: ReactionSubjectKind) -> Result<Reply, ApiErro
     let repo = ctx.repo()?.clone();
     let who = who(ctx, &repo)?;
     let s = subject(ctx, ctx.tx(), &repo, kind)?;
+    s.refuse_locked()?;
     let id = ctx.param_i64("reaction_id")?;
     let tx = ctx.tx_mut()?;
     let reaction = of(tx, s)
