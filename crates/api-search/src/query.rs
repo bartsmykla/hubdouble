@@ -1529,7 +1529,7 @@ struct Slots<'q> {
     linked: Vec<Filter<'static>>,
     not_linked: Vec<Filter<'static>>,
     held: Vec<(&'q str, &'q str, Filter<'q>)>,
-    cancels: HashSet<String>,
+    cancels: Option<HashSet<String>>,
 }
 
 fn push_new(list: &mut Vec<Is>, value: Is) {
@@ -1634,6 +1634,9 @@ impl<'q> Slots<'q> {
         value: &'q str,
         negated: bool,
     ) -> Option<Parsed<'q>> {
+        let Some(cancels) = self.cancels.as_mut() else {
+            return Some(parsed);
+        };
         match parsed {
             Parsed::Filter(filter)
                 if !negated
@@ -1644,7 +1647,7 @@ impl<'q> Slots<'q> {
                 None
             }
             Parsed::Filter(filter) if negated && cancellable(&filter) => {
-                self.cancels.extend(cancel_keys(key, value, &filter));
+                cancels.extend(cancel_keys(key, value, &filter));
                 Some(Parsed::Filter(filter))
             }
             parsed => Some(parsed),
@@ -1660,9 +1663,9 @@ impl<'q> Slots<'q> {
     }
 
     fn apply_held(&mut self, q: &mut Query<'q>) {
+        let cancels = self.cancels.take().unwrap_or_default();
         for (key, value, filter) in std::mem::take(&mut self.held) {
-            if self.cancels.is_empty()
-                || !cancel_keys(key, value, &filter).all(|k| self.cancels.contains(&k))
+            if cancels.is_empty() || !cancel_keys(key, value, &filter).all(|k| cancels.contains(&k))
             {
                 q.add(false, filter);
             }
@@ -2247,6 +2250,9 @@ impl<'q> Query<'q> {
     /// text.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
+        if token_spans(text).any(|span| negation(&text[span]).0) {
+            parser.slots.cancels = Some(HashSet::new());
+        }
         let (mut left, mut spans) = (Vec::new(), Vec::new());
         for span in token_spans(text) {
             let token = &text[span.clone()];

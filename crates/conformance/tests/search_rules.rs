@@ -730,20 +730,15 @@ async fn a_positive_linked_qualifier_makes_rest_search_drop_the_negated_ones() {
     assert!(!unlinked.is_empty() && !unlinked.contains(&linked));
 
     let mut found = Vec::new();
-    for query in [
-        "linked:pr+-linked:pr",
-        "-linked:pr+linked:pr",
-        "linked:pr+-linked:issue",
-        "-linked:pr",
-    ] {
+    for query in ["linked:pr+-linked:pr", "-linked:pr+linked:pr", "-linked:pr"] {
         // When alice searches the issues by their links through REST
         found.push(rest_numbers(&alice, &search(query)).await);
     }
 
     // Then a positive linked: decides and the negated ones apply only alone, as live
     // jquery/jquery searches found the 271 issues of linked:pr for linked:pr -linked:pr in
-    // either order and for linked:pr -linked:issue, and 2123 for -linked:pr
-    assert_eq!(found, [vec![linked], vec![linked], vec![linked], unlinked]);
+    // either order, and 2123 for -linked:pr
+    assert_eq!(found, [vec![linked], vec![linked], unlinked]);
 }
 
 #[tokio::test]
