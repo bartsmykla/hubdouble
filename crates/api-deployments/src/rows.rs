@@ -1,0 +1,213 @@
+use std::sync::Arc;
+
+use hubdouble_model::{ApiError, Timestamp};
+use hubdouble_store::{Deleted, Entity, Rows, TxMut};
+use serde_json::Value;
+
+pub(crate) const DEPLOYMENT: &str = "DE";
+pub(crate) const DEPLOYMENT_STATUS: &str = "DES";
+pub(crate) const PROTECTION_RULE: &str = "GA";
+
+pub(crate) type Deployments = Rows<Deployment>;
+pub(crate) type DeploymentStatuses = Rows<DeploymentStatus>;
+pub(crate) type Protections = Rows<Protection>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Deployment {
+    pub(crate) id: i64,
+    pub(crate) node_id: String,
+    pub(crate) repo_id: i64,
+    pub(crate) sha: String,
+    pub(crate) reference: String,
+    pub(crate) task: String,
+    pub(crate) payload: Value,
+    pub(crate) original_environment: String,
+    pub(crate) environment: String,
+    pub(crate) description: Option<String>,
+    pub(crate) creator_id: i64,
+    pub(crate) app_id: Option<i64>,
+    pub(crate) transient_environment: bool,
+    pub(crate) production_environment: bool,
+    pub(crate) created_at: Timestamp,
+    pub(crate) updated_at: Timestamp,
+}
+
+impl Entity for Deployment {
+    fn id(&self) -> i64 {
+        self.id
+    }
+    fn node_id(&self) -> Option<&str> {
+        Some(&self.node_id)
+    }
+    fn repo_id(&self) -> Option<i64> {
+        Some(self.repo_id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    Error,
+    Failure,
+    Inactive,
+    InProgress,
+    Queued,
+    Pending,
+    Success,
+    Waiting,
+}
+
+impl State {
+    pub(crate) const ALL: [State; 7] = [
+        State::Error,
+        State::Failure,
+        State::Inactive,
+        State::InProgress,
+        State::Queued,
+        State::Pending,
+        State::Success,
+    ];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            State::Error => "error",
+            State::Failure => "failure",
+            State::Inactive => "inactive",
+            State::InProgress => "in_progress",
+            State::Queued => "queued",
+            State::Pending => "pending",
+            State::Success => "success",
+            State::Waiting => "waiting",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<State> {
+        State::ALL.into_iter().find(|s| s.as_str() == text)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DeploymentStatus {
+    pub(crate) id: i64,
+    pub(crate) node_id: String,
+    pub(crate) repo_id: i64,
+    pub(crate) deployment_id: i64,
+    pub(crate) state: State,
+    pub(crate) creator_id: i64,
+    pub(crate) app_id: Option<i64>,
+    pub(crate) description: String,
+    pub(crate) environment: String,
+    pub(crate) target_url: String,
+    pub(crate) log_url: String,
+    pub(crate) environment_url: String,
+    pub(crate) created_at: Timestamp,
+}
+
+impl Entity for DeploymentStatus {
+    fn id(&self) -> i64 {
+        self.id
+    }
+    fn node_id(&self) -> Option<&str> {
+        Some(&self.node_id)
+    }
+    fn repo_id(&self) -> Option<i64> {
+        Some(self.repo_id)
+    }
+    fn parent_id(&self) -> Option<i64> {
+        Some(self.deployment_id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reviewer {
+    User(i64),
+    Team(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequiredReviewers {
+    pub(crate) rule_id: i64,
+    pub(crate) prevent_self_review: bool,
+    pub(crate) reviewers: Vec<Reviewer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WaitTimer {
+    pub(crate) rule_id: i64,
+    pub(crate) minutes: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BranchPolicy {
+    pub(crate) rule_id: i64,
+    pub(crate) protected_branches: bool,
+    pub(crate) custom_branch_policies: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Protection {
+    pub(crate) environment_id: i64,
+    pub(crate) repo_id: i64,
+    pub(crate) can_admins_bypass: bool,
+    pub(crate) wait_timer: Option<WaitTimer>,
+    pub(crate) reviewers: Option<RequiredReviewers>,
+    pub(crate) branch_policy: Option<BranchPolicy>,
+}
+
+impl Entity for Protection {
+    fn id(&self) -> i64 {
+        self.environment_id
+    }
+    fn repo_id(&self) -> Option<i64> {
+        Some(self.repo_id)
+    }
+}
+pub(crate) fn latest(
+    statuses: &DeploymentStatuses,
+    deployment: i64,
+) -> Option<&Arc<DeploymentStatus>> {
+    statuses.children(deployment).next_back()
+}
+
+fn drop_reviewer(tx: &mut TxMut<'_>, gone: Reviewer) -> Result<(), ApiError> {
+    let holding: Vec<Arc<Protection>> = tx
+        .table::<Protections>()
+        .iter()
+        .filter(|p| {
+            p.reviewers
+                .as_ref()
+                .is_some_and(|r| r.reviewers.contains(&gone))
+        })
+        .cloned()
+        .collect();
+    for protection in holding {
+        let mut protection = Protection::clone(&protection);
+        if let Some(rule) = protection.reviewers.as_mut() {
+            rule.reviewers.retain(|r| *r != gone);
+        }
+        if protection
+            .reviewers
+            .as_ref()
+            .is_some_and(|r| r.reviewers.is_empty())
+        {
+            protection.reviewers = None;
+        }
+        tx.table_mut::<Protections>().replace(protection)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    match deleted {
+        Deleted::Repo(repo) => {
+            tx.table_mut::<DeploymentStatuses>().remove_in_repo(repo.id);
+            tx.table_mut::<Deployments>().remove_in_repo(repo.id);
+            tx.table_mut::<Protections>().remove_in_repo(repo.id);
+            Ok(())
+        }
+        Deleted::Environment(environment) => {
+            tx.table_mut::<Protections>().remove(environment.id);
+            Ok(())
+        }
+        Deleted::Team(team) => drop_reviewer(tx, Reviewer::Team(team.id)),
+        Deleted::Account(account) => drop_reviewer(tx, Reviewer::User(account.id)),
+    }
+}

@@ -128,6 +128,7 @@ Events the client consumes (its `internal/metrics/metrics.go` `knownEvents`, plu
 | `repository` (created, edited, renamed, archived, transferred, privatized, publicized, deleted) | repository changes; rename, transfer and visibility through the admin API | T10 |
 | `installation` (created, deleted, suspend, unsuspend, new_permissions_accepted), `installation_repositories` (added, removed), `installation_target` (renamed), `github_app_authorization` (revoked) | admin API | T1 |
 | `organization` (member_added, member_removed, member_invited; `membership.user.id`), `membership` (added, removed; `member.id`), `member` (added, removed, edited; `member.id`), `team` (created, deleted, edited, added_to_repository, removed_from_repository) | admin API calls for org members, invitations, team membership and team repositories (the client's `internal/webhook/handler.go:2419-2440`) | T3 |
+| `deployment` (created), `deployment_status` (created) | a deployment and each deployment status in a state other than `inactive`, through REST or the admin API; an App needs `deployments` read | T13 |
 
 A track that sends an event or an action that this table does not list adds it to the table in the change that sends it, with itself as owner, also when the client does not consume it. The conformance gate then needs a signed delivery for it.
 

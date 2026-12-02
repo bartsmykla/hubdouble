@@ -21,6 +21,7 @@ Use `POST /_hubdouble/{kind}` with one JSON object. Use the fields for that kind
 | `actions_runner` | [Self-hosted runner](seed.md#actions_runner) fields |
 | `release`, `ruleset` | [Release](seed.md#release) or [ruleset](seed.md#ruleset) fields |
 | `environment` | [Environment](seed.md#environment) fields |
+| `deployment` | [Deployment](seed.md#deployment) fields. Emits `deployment` `created`, and `deployment_status` `created` for each status that is not `inactive` |
 
 An explicit ID must exceed the current ID sequence, except an `actions_runner` `id`, which is kept as given, and an `org_membership` `id`, which is ignored. An explicit `id` or `bot_id` below 1 fails with `422`, in an admin request and in the startup seed, except an `org_membership` `id`. Replace startup environment templates with their values in admin requests. Some creates emit webhook events. Startup seed application emits none.
 

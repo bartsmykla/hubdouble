@@ -218,6 +218,15 @@ fn allow_github_conclusions(mut schema: Value) -> Value {
     schema
 }
 
+fn allow_string_deployment_payload(mut schema: Value) -> Value {
+    let payload = "/definitions/deployment/properties/payload";
+    let object = schema
+        .pointer_mut(payload)
+        .unwrap_or_else(|| panic!("octokit has no {payload}"));
+    *object = json!({"anyOf": [object.take(), {"type": "string"}]});
+    schema
+}
+
 fn allow_deleted_head_forks(mut schema: Value) -> Value {
     let names: Vec<String> = schema["definitions"]
         .as_object()
@@ -255,9 +264,12 @@ fn allow_deleted_head_forks(mut schema: Value) -> Value {
 }
 
 static OCTOKIT_REGISTRY: LazyLock<(Value, Registry<'static>)> = LazyLock::new(|| {
-    let schema: Value = allow_deleted_head_forks(allow_github_conclusions(allow_newer_fields(
-        serde_json::from_str(OCTOKIT).unwrap_or_else(|e| panic!("parse the octokit schema: {e}")),
-    )));
+    let schema: Value = allow_string_deployment_payload(allow_deleted_head_forks(
+        allow_github_conclusions(allow_newer_fields(
+            serde_json::from_str(OCTOKIT)
+                .unwrap_or_else(|e| panic!("parse the octokit schema: {e}")),
+        )),
+    ));
     let registry = Registry::new()
         .draft(Draft::Draft7)
         .retrieve_known_draft_meta_schemas(false)
@@ -352,12 +364,40 @@ fn event_with_typed_payload() -> Value {
     })
 }
 
+const DEPLOYMENT_STATUS: &str = "#/components/schemas/deployment-status";
+
+fn deployment_status_with_empty_urls() -> Value {
+    let mut status = OPENAPI
+        .doc
+        .pointer(&DEPLOYMENT_STATUS[1..])
+        .cloned()
+        .unwrap_or_else(|| panic!("the description has no deployment-status"));
+    for name in ["target_url", "log_url", "environment_url"] {
+        if let Some(url) = status.pointer_mut(&format!("/properties/{name}")) {
+            *url = json!({"anyOf": [url.take(), {"type": "string", "enum": [""]}]});
+        }
+    }
+    if let Some(states) = status
+        .pointer_mut("/properties/state/enum")
+        .and_then(Value::as_array_mut)
+    {
+        states.push(json!("waiting"));
+    }
+    status
+}
+
 pub(crate) fn read_around_description_defects(
     operation_id: &str,
     status: u16,
     schema: &Value,
 ) -> Value {
     let mut schema = schema.clone();
+    let names_status = |v: &Value| v.get("$ref") == Some(&json!(DEPLOYMENT_STATUS));
+    if names_status(&schema) {
+        schema = deployment_status_with_empty_urls();
+    } else if let Some(items) = schema.get_mut("items").filter(|items| names_status(items)) {
+        *items = deployment_status_with_empty_urls();
+    }
     if ONE_OF_READ_AS_ANY_OF.contains(&(operation_id, status))
         && let Some(object) = schema.as_object_mut()
         && let Some(one_of) = object.remove("oneOf")

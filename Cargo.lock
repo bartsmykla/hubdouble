@@ -2533,7 +2533,17 @@ dependencies = [
 name = "hubdouble-api-deployments"
 version = "0.1.0"
 dependencies = [
+ "http",
  "hubdouble-admin",
+ "hubdouble-auth",
+ "hubdouble-git",
+ "hubdouble-hooks",
+ "hubdouble-model",
+ "hubdouble-render",
+ "hubdouble-rest",
+ "hubdouble-store",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
