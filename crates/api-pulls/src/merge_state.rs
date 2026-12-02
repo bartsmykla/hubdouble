@@ -30,6 +30,7 @@ pub(crate) struct MergeFacts {
 
 const OWNER_INDEX_BYTES: usize = 4 << 20;
 const WALK_BYTES: usize = 32 << 20;
+const COPY_LINES: usize = 1 << 16;
 const DIRECT: usize = 64;
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -690,16 +691,24 @@ impl PartialEq for Rules {
 impl Eq for Rules {}
 
 impl Rules {
-    fn of(text: String, budget: usize) -> Self {
-        let lines = text.bytes().filter(|&b| b == b'\n').count() + 1;
-        let mut all: Vec<Rule> = Vec::with_capacity(lines);
+    fn of(text: String, (budget, copy_lines): (usize, usize)) -> Self {
+        let lines = memchr::memchr_iter(b'\n', text.as_bytes()).count() + 1;
+        let kept = (lines > copy_lines).then(|| newest_copies(&text));
+        let rules = kept
+            .as_ref()
+            .map_or(lines, |kept| kept.iter().filter(|&&keep| keep).count());
+        let mut all: Vec<Rule> = Vec::with_capacity(rules);
         let mut reach = Reach {
-            first: HashMap::with_capacity_and_hasher(lines, FixedState::default()),
-            next: Vec::with_capacity(lines),
+            first: HashMap::with_capacity_and_hasher(rules, FixedState::default()),
+            next: Vec::with_capacity(rules),
             loose: Vec::new(),
         };
         let mut wild = memchr::memchr2_iter(b'*', b'?', text.as_bytes()).peekable();
-        for (number, raw, pattern) in codeowners::spans(&text) {
+        let spans = codeowners::spans(&text)
+            .enumerate()
+            .filter(|(i, _)| kept.as_ref().is_none_or(|kept| kept.get(*i) == Some(&true)))
+            .map(|(_, span)| span);
+        for (number, raw, pattern) in spans {
             let i = narrow(all.len());
             while wild.next_if(|&at| at < pattern.start).is_some() {}
             let plain = wild.peek().is_none_or(|&at| at >= pattern.end);
@@ -2719,6 +2728,22 @@ fn reach_key(kind: u8, part: &[u8]) -> u64 {
     FixedState::default().hash_one((kind, part))
 }
 
+fn newest_copies(text: &str) -> Vec<bool> {
+    let mut newest: HashMap<&str, usize, FixedState> = HashMap::default();
+    let mut spans = 0;
+    for (i, (_, raw, _)) in codeowners::spans(text).enumerate() {
+        newest.insert(text.get(raw).unwrap_or_default(), i);
+        spans = i + 1;
+    }
+    let mut kept = vec![false; spans];
+    for i in newest.into_values() {
+        if let Some(keep) = kept.get_mut(i) {
+            *keep = true;
+        }
+    }
+    kept
+}
+
 fn narrow(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
@@ -2790,7 +2815,7 @@ impl PushMemo {
             Some(rules) => rules,
             None => Arc::new(Rules::of(
                 codeowners::text_of(tx, git, repo, blob)?,
-                WALK_BYTES,
+                (WALK_BYTES, COPY_LINES),
             )),
         };
         self.room = rules.all.len() / 2;
@@ -2960,7 +2985,7 @@ mod tests {
 
     fn covering(rules: &Rules, paths: &[&str]) -> Vec<Vec<usize>> {
         let all = covering_by(rules, rules.whole(), paths);
-        let fresh = Rules::of(rules.text.clone(), rules.budget);
+        let fresh = Rules::of(rules.text.clone(), (rules.budget, COPY_LINES));
         let mut unbounded = usize::MAX;
         let Some(found) = fresh.reachable(paths, &mut unbounded) else {
             panic!("no reachable rules without a room");
@@ -3018,7 +3043,7 @@ mod tests {
             .iter()
             .enumerate()
             .fold(String::new(), |text, (i, p)| text + &format!("{p} @o{i}\n"));
-        let rules = Rules::of(text.clone(), WALK_BYTES);
+        let rules = Rules::of(text.clone(), (WALK_BYTES, COPY_LINES));
         let want: Vec<Vec<usize>> = paths
             .iter()
             .map(|path| {
@@ -3271,7 +3296,10 @@ mod tests {
         // Given a rule of 200001 segments of literals and wildcards that ends with `?`, the
         // path that it names, and the same path with a longer last segment
         let segments: Vec<&str> = ["a", "*", "?"].into_iter().cycle().take(200_001).collect();
-        let rules = Rules::of(format!("/{} @o\n", segments.join("/")), WALK_BYTES);
+        let rules = Rules::of(
+            format!("/{} @o\n", segments.join("/")),
+            (WALK_BYTES, COPY_LINES),
+        );
         let named: Vec<&str> = ["a", "bc", "d"].into_iter().cycle().take(200_001).collect();
         let named = named.join("/");
         let other = format!("{named}d");
@@ -3288,7 +3316,10 @@ mod tests {
         // Given a rule of one segment that puts 100000 times `a**/` before `b`, where each
         // `**/` takes nothing or the rest of a name and a slash, and paths that give it
         // 100000 times `a` in one name or over two names, or one `a` less
-        let rules = Rules::of(format!("/{}b @o\n", "a**/".repeat(100_000)), WALK_BYTES);
+        let rules = Rules::of(
+            format!("/{}b @o\n", "a**/".repeat(100_000)),
+            (WALK_BYTES, COPY_LINES),
+        );
         let whole = format!("{}b", "a".repeat(100_000));
         let split = format!("a/{}b", "a".repeat(99_999));
         let short = format!("{}b", "a".repeat(99_999));
@@ -3301,10 +3332,34 @@ mod tests {
     }
 
     #[test]
+    fn a_text_of_copies_of_one_line_between_blank_lines_and_comments_holds_one_rule() {
+        // Given a text of 300000 copies of one line, each followed by a blank line and a
+        // comment
+        let text = "* @a\n\n#\n".repeat(300_000);
+
+        // When its rules are read
+        let rules = Rules::of(text, (WALK_BYTES, COPY_LINES));
+
+        // Then the rules hold the last copy of the line, and room for a few rules at most
+        let numbers: Vec<usize> = (0..rules.all.len())
+            .filter_map(|i| rules.line(i).map(|line| line.number))
+            .collect();
+        assert_eq!(numbers, [899_998]);
+        let room = rules.all.capacity()
+            + rules.reach.first.capacity()
+            + rules.reach.next.capacity()
+            + rules.reach.loose.capacity();
+        assert!(room < 16, "room for {room} rules");
+    }
+
+    #[test]
     fn only_the_last_copy_of_a_line_stays_in_the_index() {
         // Given copies of one line, beside a line of its pattern with other owners and a line
         // of another pattern
-        let rules = Rules::of("* @a\n* @b\n* @a\ndocs/ @c\n* @a\n".to_owned(), WALK_BYTES);
+        let rules = Rules::of(
+            "* @a\n* @b\n* @a\ndocs/ @c\n* @a\n".to_owned(),
+            (WALK_BYTES, COPY_LINES),
+        );
 
         // When the index finds the rules of a path that every pattern covers
         let lines: Vec<usize> = covering(&rules, &["docs/x.md"])[0]
@@ -3361,7 +3416,7 @@ mod tests {
             panic!("the index passed its limit");
         };
         let groups = classes.groups(who);
-        let fresh = Rules::of(rules.text.clone(), rules.budget);
+        let fresh = Rules::of(rules.text.clone(), (rules.budget, COPY_LINES));
         let mut unbounded = usize::MAX;
         let Some(found) = fresh.reachable(paths, &mut unbounded) else {
             panic!("no reachable rules without a room");
@@ -3416,7 +3471,7 @@ mod tests {
         );
         let split_before = ("b @dave\n/a/ @bob\n", &["a/b", "a/c", "d/b"][..]);
         for (text, paths) in [mixed, shared_later, split_before] {
-            let rules = Rules::of(text.to_owned(), WALK_BYTES);
+            let rules = Rules::of(text.to_owned(), (WALK_BYTES, COPY_LINES));
             let paths: Vec<String> = paths.iter().map(|&path| path.to_owned()).collect();
             for writers in [
                 &["carol", "acme/owners", "bob", "dave", "erin"][..],
@@ -3462,7 +3517,7 @@ mod tests {
         for text in [format!("{shared}{own}"), format!("{own}{shared}")] {
             // When the index of the changed files is built in a room that holds the shared
             // rules a few times but not once for each file
-            let rules = Rules::of(text.clone(), WALK_BYTES);
+            let rules = Rules::of(text.clone(), (WALK_BYTES, COPY_LINES));
             let Some(classes) = Classes::of(&rules, &paths, (one_copy, WALK_BYTES), &mut 0) else {
                 panic!("the index passed its limit");
             };
@@ -3485,7 +3540,7 @@ mod tests {
             text + &format!("/p{m}/own @o{m}\n")
         });
         let text = format!("{wide}{own}");
-        let rules = Rules::of(text.clone(), WALK_BYTES);
+        let rules = Rules::of(text.clone(), (WALK_BYTES, COPY_LINES));
         let paths: Vec<String> = (0..256).map(|m| format!("p{m}/own")).collect();
 
         // When the index of the files is built in the walk room of the server
@@ -3508,8 +3563,8 @@ mod tests {
         });
         let text = format!("{areas}/shared/changes/ @c\n");
         let paths = vec!["shared/changes/1.txt".to_owned()];
-        let shared = Rules::of(text.clone(), WALK_BYTES);
-        let unshared = Rules::of(text.clone(), 0);
+        let shared = Rules::of(text.clone(), (WALK_BYTES, COPY_LINES));
+        let unshared = Rules::of(text.clone(), (0, COPY_LINES));
 
         // When a walk of all rules, in a room that cannot index the 4096 rules, reads the
         // owners of a change
@@ -3539,7 +3594,7 @@ mod tests {
              /shared/change @y\n/changes/ @z\n"
         );
         let paths = vec!["shared/changes/1.txt".to_owned()];
-        let rules = Rules::of(text.clone(), 0);
+        let rules = Rules::of(text.clone(), (0, COPY_LINES));
 
         // When a walk of the rules that the change can reach, in a room that cannot index the
         // 4096 rules, reads the owners of the change
@@ -3582,7 +3637,7 @@ mod tests {
                 text + &format!("/{name}/own @o{m}\n")
             });
         let text = format!("{shared}{own}");
-        let rules = Rules::of(text.clone(), WALK_BYTES);
+        let rules = Rules::of(text.clone(), (WALK_BYTES, COPY_LINES));
         let paths: Vec<String> = names.iter().map(|name| format!("{name}/own")).collect();
 
         // When the index of the files is built in the walk room of the server
@@ -3612,7 +3667,7 @@ mod tests {
             let text = names.iter().enumerate().fold(shared, |text, (m, name)| {
                 text + &format!("/{parent}{name}/own @o{m}\n")
             });
-            let rules = Rules::of(text.clone(), WALK_BYTES);
+            let rules = Rules::of(text.clone(), (WALK_BYTES, COPY_LINES));
             let paths: Vec<String> = names
                 .iter()
                 .map(|name| format!("{parent}{name}/own"))
@@ -3664,7 +3719,7 @@ mod tests {
             .fold(String::new(), |text, (k, c)| {
                 text + &format!("{}{c}* @o{k}{c}\n", "?".repeat(k))
             });
-        let rules = Rules::of(text.clone(), WALK_BYTES);
+        let rules = Rules::of(text.clone(), (WALK_BYTES, COPY_LINES));
         let paths: Vec<String> = (0..2000_u32)
             .map(|n| {
                 let name: String = (0..16)
