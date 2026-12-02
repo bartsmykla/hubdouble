@@ -38,6 +38,7 @@ const KINDS: &[(&str, &str, Option<&str>)] = &[
     ("cpp", "text/plain", Some("C++")),
     ("css", "text/css", Some("CSS")),
     ("csv", "text/csv", Some("CSV")),
+    ("go", "text/plain", Some("Go")),
     ("h", "text/plain", Some("C++")),
     ("html", "text/html", Some("HTML")),
     ("jpg", "image/jpeg", None),
@@ -57,6 +58,7 @@ const KINDS: &[(&str, &str, Option<&str>)] = &[
     ("svg", "image/svg+xml", Some("SVG")),
     ("toml", "text/plain", Some("TOML")),
     ("ts", "video/MP2T", Some("TypeScript")),
+    ("tsv", "text/tab-separated-values", Some("TSV")),
     ("txt", "text/plain", Some("Text")),
     ("xml", "application/xml", Some("XML")),
     ("yaml", "text/x-yaml", Some("YAML")),
@@ -307,6 +309,11 @@ mod tests {
         assert_eq!(kind("run.log"), ("text/plain", None));
         assert_eq!(kind("Makefile"), ("text/plain", None));
         assert_eq!(kind("hide.css"), ("text/css", Some("CSS")));
+        assert_eq!(kind("main_test.go"), ("text/plain", Some("Go")));
+        assert_eq!(
+            kind("results.tsv"),
+            ("text/tab-separated-values", Some("TSV"))
+        );
     }
 
     #[test]

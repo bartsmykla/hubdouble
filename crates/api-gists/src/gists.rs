@@ -1,8 +1,10 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use http::StatusCode;
 use http::header::{LINK, LOCATION};
-use hubdouble_model::{Account, ApiError, FieldError, Timestamp};
+use hubdouble_model::{Account, ApiError, FieldError, QueryTime, Timestamp};
 use hubdouble_rest::{Ctx, GithubMedia, Page, PageLimit, Reply, Vnd, accept_header};
 use hubdouble_store::{Accounts, TxMut};
 use serde_json::{Map, Value};
@@ -340,62 +342,30 @@ enum RelOrder {
     FirstPrev,
 }
 
-enum Paging {
-    All,
-    Public,
-    PublicWithoutLast,
+fn since_of(ctx: &Ctx<'_>) -> Result<Option<QueryTime>, ApiError> {
+    let raw = ctx.query().get("since").unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    ctx.since(SINCE_DOCS).map_err(|_| {
+        ApiError::unprocessable(format!(
+            "Invalid since parameter: '{raw}'. Must be an ISO 8601 timestamp."
+        ))
+        .with_docs(SINCE_DOCS)
+    })
 }
 
-fn listing<'t>(
-    ctx: &'t Ctx<'_>,
-    mut gists: Vec<&'t Arc<Gist>>,
-    paging: &Paging,
-) -> Result<Reply, ApiError> {
-    if !matches!(paging, Paging::All) {
-        ctx.page_params_within(&PUBLIC)?;
-    }
-    let raw = ctx.query().get("since").unwrap_or_default();
-    let since = if raw.trim().is_empty() {
-        None
-    } else {
-        ctx.since(SINCE_DOCS).map_err(|_| {
-            ApiError::unprocessable(format!(
-                "Invalid since parameter: '{raw}'. Must be an ISO 8601 timestamp."
-            ))
-            .with_docs(SINCE_DOCS)
-        })?
-    };
-    if let Some(since) = since {
+fn listing<'t>(ctx: &'t Ctx<'_>, mut gists: Vec<&'t Arc<Gist>>) -> Result<Reply, ApiError> {
+    if let Some(since) = since_of(ctx)? {
         gists.retain(|g| since.admits(g.updated_at));
     }
-    gists.sort_unstable_by_key(|g| std::cmp::Reverse((g.created_at, g.id)));
+    gists.sort_unstable_by_key(|g| Reverse((g.created_at, g.id)));
     let view = View {
         tx: ctx.tx(),
         urls: ctx.urls(),
         base64: false,
     };
-    let render = |g: &&'t Arc<Gist>| view.gist(g, None, false);
-    match paging {
-        Paging::All => ctx.page(&gists, render),
-        Paging::Public => ctx.page_within(&PUBLIC, &gists, render),
-        Paging::PublicWithoutLast => {
-            let page = ctx.page_params_within(&PUBLIC)?;
-            let shown = &gists[..gists.len().min(PUBLIC.results)];
-            let start = (page.page - 1)
-                .saturating_mul(page.per_page)
-                .min(shown.len());
-            let end = start.saturating_add(page.per_page).min(shown.len());
-            let rendered: Vec<_> = shown[start..end].iter().map(render).collect();
-            let more = rendered.len() == page.per_page && end < PUBLIC.results;
-            full_page_links(
-                ctx,
-                Reply::json(&rendered)?,
-                page,
-                (more, shown.len()),
-                RelOrder::PrevFirst,
-            )
-        }
-    }
+    ctx.page(&gists, |g| view.gist(g, None, false))
 }
 
 fn full_page_links(
@@ -433,19 +403,55 @@ fn full_page_links(
     }
 }
 
-fn public(ctx: &Ctx<'_>, paging: &Paging) -> Result<Reply, ApiError> {
-    let gists: Vec<&Arc<Gist>> = ctx
-        .tx()
-        .table::<Gists>()
+fn public(ctx: &Ctx<'_>, with_last: bool) -> Result<Reply, ApiError> {
+    let page = ctx.page_params_within(&PUBLIC)?;
+    let since = since_of(ctx)?;
+    let keep = page.page.saturating_mul(page.per_page).min(PUBLIC.results);
+    let gists = ctx.tx().table::<Gists>();
+    let mut newest: BinaryHeap<Reverse<(Timestamp, i64)>> = BinaryHeap::with_capacity(keep + 1);
+    let mut total = 0;
+    for g in gists
         .iter()
-        .filter(|g| g.public)
+        .filter(|g| g.public && since.is_none_or(|s| s.admits(g.updated_at)))
+    {
+        total += 1;
+        newest.push(Reverse((g.created_at, g.id)));
+        if newest.len() > keep {
+            newest.pop();
+        }
+    }
+    let mut newest: Vec<(Timestamp, i64)> = newest.into_iter().map(|Reverse(k)| k).collect();
+    newest.sort_unstable_by(|a, b| b.cmp(a));
+    let shown = total.min(PUBLIC.results);
+    let start = (page.page - 1)
+        .saturating_mul(page.per_page)
+        .min(newest.len());
+    let view = View {
+        tx: ctx.tx(),
+        urls: ctx.urls(),
+        base64: false,
+    };
+    let rendered: Vec<_> = newest[start..]
+        .iter()
+        .filter_map(|(_, id)| gists.get(*id))
+        .map(|g| view.gist(g, None, false))
         .collect();
-    listing(ctx, gists, paging)
+    let reply = Reply::json(&rendered)?;
+    if with_last {
+        let last = shown.div_ceil(page.per_page).max(1);
+        return match ctx.link_header(page.page, last) {
+            Some(link) => reply.header(LINK, &link),
+            None => Ok(reply),
+        };
+    }
+    let end = start + rendered.len();
+    let more = rendered.len() == page.per_page && end < PUBLIC.results;
+    full_page_links(ctx, reply, page, (more, shown), RelOrder::PrevFirst)
 }
 
 pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let Some(user) = caller(ctx).map(|u| u.id) else {
-        return public(ctx, &Paging::Public);
+        return public(ctx, true);
     };
     let secret = reads_secret_of(ctx, user);
     let gists: Vec<&Arc<Gist>> = ctx
@@ -454,11 +460,11 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .children(user)
         .filter(|g| secret || g.public)
         .collect();
-    listing(ctx, gists, &Paging::All)
+    listing(ctx, gists)
 }
 
 pub(crate) fn list_public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    public(ctx, &Paging::PublicWithoutLast)
+    public(ctx, false)
 }
 
 pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -476,7 +482,7 @@ pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .children(user)
         .filter(|g| secret || g.public)
         .collect();
-    listing(ctx, gists, &Paging::All)
+    listing(ctx, gists)
 }
 
 pub(crate) fn list_starred(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -490,7 +496,7 @@ pub(crate) fn list_starred(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter_map(|s| gists_table.get(s.gist_id))
         .filter(|g| secret || g.public)
         .collect();
-    listing(ctx, gists, &Paging::All)
+    listing(ctx, gists)
 }
 
 pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
