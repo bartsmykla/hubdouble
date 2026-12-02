@@ -517,7 +517,10 @@ fn hides_a_missing_scope(req: &Requirement) -> bool {
     })
 }
 
-fn other_name(permission: &str) -> &str {
+/// The other name of a permission that GitHub names twice (`emails` and `email_addresses`,
+/// `keys` and `git_ssh_keys`), or the name itself.
+#[must_use]
+pub fn other_name(permission: &str) -> &str {
     match permission {
         "emails" => "email_addresses",
         "email_addresses" => "emails",

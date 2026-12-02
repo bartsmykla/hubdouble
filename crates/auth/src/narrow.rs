@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use hubdouble_model::{Access, Installation, RepositorySelection};
 use hubdouble_store::{Repos, Tx};
 
-use crate::check::implicit_metadata;
+use crate::check::{implicit_metadata, other_name};
 use crate::error::AuthError;
 
 /// The most repositories one installation token may name, as GitHub limits it.
@@ -74,11 +74,7 @@ pub fn narrow(
     let permissions = match req.permissions {
         Some(asked) if !asked.is_empty() => {
             for (name, level) in asked {
-                let other = match name.as_str() {
-                    "emails" => "email_addresses",
-                    "email_addresses" => "emails",
-                    same => same,
-                };
+                let other = other_name(name);
                 let held = |name: &str| installation.permissions.get(name).copied();
                 let granted = implicit_metadata(name, held(name).max(held(other)));
                 if granted.is_none_or(|g| g < *level) {

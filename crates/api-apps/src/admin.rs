@@ -219,11 +219,7 @@ fn within(
                 let most = granted.get(name).copied().unwrap_or(Access::Read);
                 return Some((name.clone(), (*level).min(most)));
             }
-            let other = match name.as_str() {
-                "emails" => "email_addresses",
-                "email_addresses" => "emails",
-                same => same,
-            };
+            let other = hubdouble_auth::other_name(name);
             let most = granted.get(name.as_str()).max(granted.get(other))?;
             Some((name.clone(), (*level).min(*most)))
         })
@@ -282,11 +278,7 @@ fn update_installation(
             ));
         }
         let granted = |name: &str| {
-            let other = match name {
-                "emails" => "email_addresses",
-                "email_addresses" => "emails",
-                same => same,
-            };
+            let other = hubdouble_auth::other_name(name);
             app.permissions.get(name).max(app.permissions.get(other))
         };
         if permissions

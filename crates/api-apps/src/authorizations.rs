@@ -3,7 +3,9 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hubdouble_auth::{AuthError, NarrowRequest, USER_TOKEN_TTL, equal_in_constant_time, narrow};
+use hubdouble_auth::{
+    AuthError, NarrowRequest, USER_TOKEN_TTL, equal_in_constant_time, narrow, other_name,
+};
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, App, Installation, Requirement, Timestamp, Token,
     TokenKind,
@@ -197,11 +199,7 @@ fn effective(token: &Token, installation: &Installation, app: &App) -> BTreeMap<
                 return Some((name.clone(), (*level).min(most)));
             }
             let held = if ACCOUNT_PERMISSIONS.contains(&name.as_str()) {
-                let other = match name.as_str() {
-                    "emails" => "email_addresses",
-                    "email_addresses" => "emails",
-                    same => same,
-                };
+                let other = other_name(name);
                 app.permissions.get(name).max(app.permissions.get(other))?
             } else {
                 installation.permissions.get(name)?
@@ -307,12 +305,15 @@ fn delete_authorization(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 const ACCOUNT_PERMISSIONS: &[&str] = &[
+    "blocking",
     "email_addresses",
     "emails",
     "followers",
+    "git_signing_ssh_public_keys",
     "git_ssh_keys",
     "gpg_keys",
     "installation_repositories",
+    "keys",
     "profile",
     "starring",
     "watching",

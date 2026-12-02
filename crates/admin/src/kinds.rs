@@ -776,11 +776,7 @@ pub(crate) fn installation_kind(
                 "permission {name} is not a permission of an installation"
             )));
         }
-        let other = match name.as_str() {
-            "emails" => "email_addresses",
-            "email_addresses" => "emails",
-            same => same,
-        };
+        let other = hubdouble_auth::other_name(name);
         if app
             .permissions
             .get(name)
