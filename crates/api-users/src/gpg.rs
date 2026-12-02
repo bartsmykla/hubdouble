@@ -291,7 +291,7 @@ fn read(armored: &str) -> Option<Read> {
     let certified =
         |signatures: &[Signature]| newest(signatures.iter().filter(own), CERTIFICATIONS).is_some();
     let mut emails: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<&[u8]> = HashSet::new();
     for user in users
         .iter()
         .filter(|u| certified(&u.signatures) && !revoked_user(&u.signatures))
@@ -299,7 +299,7 @@ fn read(armored: &str) -> Option<Read> {
         let Some(email) = user.id.as_str().and_then(address) else {
             continue;
         };
-        if seen.insert(email.to_ascii_lowercase()) {
+        if seen.insert(user.id.id()) {
             emails.push(email.to_owned());
         }
     }
@@ -673,6 +673,7 @@ mod tests {
     const CERTIFY_ONLY: &str = include_str!("../testdata/gpg/certify-only-with-signing-subkey.asc");
     const TWO_KEYS: &str = include_str!("../testdata/gpg/two-keys.asc");
     const PHOTO: &str = include_str!("../testdata/gpg/photo-between-user-ids.asc");
+    const SAME_ADDRESS: &str = include_str!("../testdata/gpg/two-user-ids-one-address.asc");
     const REVOKED_SUBKEY: &str = include_str!("../testdata/gpg/revoked-encryption-subkey.asc");
 
     fn capabilities(m: &Material) -> [bool; 4] {
@@ -778,6 +779,19 @@ mod tests {
             subkeys,
             [("1EA463CD6EA37C86", true), ("DC12173E403E0973", false)]
         );
+    }
+
+    #[test]
+    fn each_user_id_with_an_address_gives_its_own_entry() {
+        // Given a key that gpg lists as FAF48895AA5A5E45 with the user IDs
+        // `Hana <hana@example.com>` and `Hana (work) <hana@example.com>`
+        // When it is read
+        let key = read(SAME_ADDRESS).expect("a key");
+
+        // Then the address is listed once for each user ID, as live `users/jsha/gpg_keys`
+        // lists five entries for four addresses (2026-12-02)
+        assert_eq!(key.primary.key_id, "FAF48895AA5A5E45");
+        assert_eq!(key.emails, ["hana@example.com", "hana@example.com"]);
     }
 
     #[test]
