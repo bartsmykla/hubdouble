@@ -77,6 +77,28 @@ fn repository(id: i64) -> Repo {
 
 const PLAIN_FEED: (i64, i64, i64, bool) = (1, 1_000, 1_000, true);
 
+fn plain(store: &Store) -> Result<(), ApiError> {
+    store.update(|tx| {
+        tx.table_mut::<Accounts>().insert(user(1, "octocat"))?;
+        let mut events = tx.table_mut::<ActivityEvents>();
+        for id in 0..PLAIN_FEED.1 {
+            events.insert(ActivityEvent {
+                id: 100 + id,
+                kind: "IssuesEvent",
+                actor_id: 1,
+                repo_id: 2,
+                repo_name: "octocat/hello".into(),
+                org_id: None,
+                payload: json!({"action": "opened", "issue": {"number": id}}),
+                public: id % 4 != 0,
+                created_at: Timestamp::SEED,
+                newest_so_far: Timestamp::SEED,
+            })?;
+        }
+        Ok(())
+    })
+}
+
 fn prepare(
     store: &Store,
     (repos, count, recent, public): (i64, i64, i64, bool),
@@ -138,7 +160,7 @@ fn prepare(
                 actor_id: 1,
                 repo_id,
                 repo_name: format!("hubot/repo-{repo_id}"),
-                org_id: ((repos, count, recent, public) != PLAIN_FEED).then_some(3),
+                org_id: Some(3),
                 payload: json!({"action": "opened", "issue": {"number": id}}),
                 public: public && id % 4 != 0,
                 created_at,
@@ -246,7 +268,13 @@ fn feeds_with(
     git.clock(clock.clone());
     let git = git.build();
     let store = builder.build();
-    prepare(&store, (repos, count, recent, public), team).unwrap_or_else(|e| panic!("{e}"));
+    let world = (repos, count, recent, public);
+    if world == PLAIN_FEED {
+        plain(&store)
+    } else {
+        prepare(&store, world, team)
+    }
+    .unwrap_or_else(|e| panic!("{e}"));
     let headers = HeaderMap::new();
     let body = Bytes::new();
     let query = Query::parse("per_page=100");
