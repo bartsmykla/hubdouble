@@ -149,8 +149,10 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     let by = sender(ctx)?;
     if let Some(held) = direct_role(&repo, user.id) {
+        let tx = ctx.tx_mut()?;
+        invitations::withdraw(tx, repo.id, user.id);
         if let Some(role) = asked.filter(|r| *r != held) {
-            grant(ctx.tx_mut()?, &repo, &user, Some(role), by.id)?;
+            grant(tx, &repo, &user, Some(role), by.id)?;
         }
         return Ok(Reply::empty());
     }
@@ -161,7 +163,9 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             user_id: user.id,
             role,
         });
-        ctx.tx_mut()?.table_mut::<Repos>().replace(updated)?;
+        let tx = ctx.tx_mut()?;
+        invitations::withdraw(tx, repo.id, user.id);
+        tx.table_mut::<Repos>().replace(updated)?;
         return Ok(Reply::empty());
     }
     let now = ctx.now();

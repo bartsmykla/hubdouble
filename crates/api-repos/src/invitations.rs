@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
+use http::header::LINK;
 use hubdouble_admin::{Admin, Registrar, SeedCtx};
 use hubdouble_auth::{Actor, repo_role};
 use hubdouble_model::{
     Account, AccountKind, ApiError, Grant, Repo, RepoRole, Requirement, Scope, Timestamp, node_id,
 };
 use hubdouble_render::{Repository, SimpleUser, Urls};
-use hubdouble_rest::{Ctx, Reply};
+use hubdouble_rest::{Ctx, Page, Reply};
 use hubdouble_store::{Accounts, Deleted, Entity, Repos, Rows, Tx, TxMut};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -17,6 +18,8 @@ const NODE_TYPE: &str = "RepositoryInvitation";
 const LIFETIME_SECONDS: i64 = 7 * 24 * 60 * 60;
 const LIST_DOCS: &str =
     "https://docs.github.com/rest/collaborators/invitations#list-repository-invitations";
+const ACCEPT_DOCS: &str =
+    "https://docs.github.com/rest/collaborators/invitations#accept-a-repository-invitation";
 const INVITE_SCOPES: &[&str] = &["public_repo", "repo", "repo:invite"];
 
 const REPO_READ: Requirement = Requirement {
@@ -157,7 +160,9 @@ pub(crate) fn register(r: &mut Registrar<'_>) {
 pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
     match deleted {
         Deleted::Repo(repo) => tx.table_mut::<Invitations>().remove_in_repo(repo.id),
-        Deleted::Account(account) => tx.table_mut::<Invitations>().remove_children(account.id),
+        Deleted::Account(account) => tx
+            .table_mut::<Invitations>()
+            .remove_where(|i| i.invitee_id == account.id || i.inviter_id == account.id),
         Deleted::Team(_) | Deleted::Environment(_) => {}
     }
     Ok(())
@@ -192,15 +197,18 @@ pub(crate) fn invite(
         .find(|i| i.repo_id == repo_id)
         .cloned();
     if let Some(held) = pending {
-        if held.role == role {
+        if held.expired(created_at) {
+            tx.table_mut::<Invitations>().remove(held.id);
+        } else if held.role == role {
             return Ok(held);
+        } else {
+            let changed = Invitation {
+                role,
+                ..(*held).clone()
+            };
+            tx.table_mut::<Invitations>().replace(changed.clone())?;
+            return Ok(Arc::new(changed));
         }
-        let changed = Invitation {
-            role,
-            ..(*held).clone()
-        };
-        tx.table_mut::<Invitations>().replace(changed.clone())?;
-        return Ok(Arc::new(changed));
     }
     let invitation = Invitation {
         id: tx.next_id(),
@@ -211,6 +219,16 @@ pub(crate) fn invite(
         created_at,
     };
     Ok(tx.table_mut::<Invitations>().insert(invitation)?)
+}
+
+pub(crate) fn withdraw(tx: &mut TxMut<'_>, repo_id: i64, user_id: i64) {
+    let pending: Vec<i64> = tx
+        .table::<Invitations>()
+        .children(user_id)
+        .filter(|i| i.repo_id == repo_id)
+        .map(|i| i.id)
+        .collect();
+    tx.table_mut::<Invitations>().remove_all(pending);
 }
 
 pub(crate) fn cancel_sent_by(tx: &mut TxMut<'_>, repo_id: i64, inviter_id: i64) {
@@ -280,12 +298,19 @@ pub(crate) fn render(
 }
 
 fn page(ctx: &Ctx<'_>, rows: &[Arc<Invitation>]) -> Result<Reply, ApiError> {
+    let Page { page, per_page } = ctx.page_params()?;
+    let start = (page - 1).saturating_mul(per_page).min(rows.len());
+    let end = start.saturating_add(per_page).min(rows.len());
     let now = ctx.now();
-    let rendered = rows
+    let rendered = rows[start..end]
         .iter()
         .map(|i| render(ctx.tx(), ctx.urls(), i, now))
         .collect::<Result<Vec<Value>, ApiError>>()?;
-    ctx.page(&rendered, Value::clone)
+    let reply = Reply::json(&rendered)?;
+    match ctx.link_header(page, rows.len().div_ceil(per_page).max(1)) {
+        Some(link) => reply.header(LINK, &link),
+        None => Ok(reply),
+    }
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -405,13 +430,17 @@ fn accept(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if invitation.expired(ctx.now()) {
         return Err(ApiError::not_found());
     }
-    let tx = ctx.tx_mut()?;
-    tx.table_mut::<Invitations>().remove(invitation.id);
-    let repo = tx
+    let repo = ctx
+        .tx()
         .table::<Repos>()
         .get(invitation.repo_id)
         .cloned()
         .ok_or_else(ApiError::not_found)?;
+    if repo.archived {
+        return Err(ApiError::new(403, hubdouble_auth::ARCHIVED_REST).with_docs(ACCEPT_DOCS));
+    }
+    let tx = ctx.tx_mut()?;
+    tx.table_mut::<Invitations>().remove(invitation.id);
     collaborators::grant(tx, &repo, &user, Some(invitation.role), user.id)?;
     Ok(Reply::empty())
 }
@@ -552,9 +581,9 @@ mod tests {
     }
 
     #[test]
-    fn deleting_an_owner_or_an_invitee_leaves_no_invitation_or_deploy_key() {
-        // Given two repositories of one owner and one of another, an invitation and a deploy
-        // key on each, and the invitation to the third sent to a user who is deleted on their own
+    fn deleting_an_owner_an_invitee_or_an_inviter_leaves_no_invitation_or_deploy_key() {
+        // Given two repositories of one owner and one of another, a deploy key on each, and
+        // invitations on each, one of them to and one from a user deleted on their own
         let mut builder = StoreBuilder::new();
         builder
             .register_table::<Invitations>()
@@ -575,12 +604,18 @@ mod tests {
                 tx.table_mut::<Repos>().insert(repo(10, 1, "one"))?;
                 tx.table_mut::<Repos>().insert(repo(11, 1, "two"))?;
                 tx.table_mut::<Repos>().insert(repo(12, 4, "kept"))?;
-                for (id, repo_id, invitee_id) in [(20, 10, 2), (21, 11, 3), (22, 12, 3)] {
+                for (id, repo_id, invitee_id, inviter_id) in [
+                    (20, 10, 2, 1),
+                    (21, 11, 3, 1),
+                    (22, 12, 3, 4),
+                    (23, 12, 2, 3),
+                    (24, 12, 2, 4),
+                ] {
                     tx.table_mut::<Invitations>().insert(Invitation {
                         id,
                         repo_id,
                         invitee_id,
-                        inviter_id: 1,
+                        inviter_id,
                         role: RepoRole::Write,
                         created_at: Timestamp::SEED,
                     })?;
@@ -601,8 +636,8 @@ mod tests {
             })
             .unwrap_or_else(|e| panic!("seed the rows: {e}"));
 
-        // When the owner of the first two repositories is deleted, and then the user invited
-        // to the third
+        // When the owner of the first two repositories is deleted, and then the user who was
+        // invited to the third and sent one invitation there
         store
             .update(|tx| {
                 for id in [1, 3] {
@@ -617,8 +652,8 @@ mod tests {
             })
             .unwrap_or_else(|e| panic!("delete the accounts: {e}"));
 
-        // Then no invitation or deploy key of the deleted repositories or the deleted invitee
-        // is left, and the other repository keeps its deploy key
+        // Then no invitation or deploy key of the deleted repositories, to the deleted invitee or
+        // from the deleted inviter is left, and the other repository keeps the rest
         let (invitations, keys) = store
             .view(|tx| {
                 let invitations: Vec<i64> =
@@ -627,7 +662,7 @@ mod tests {
                 Ok((invitations, keys))
             })
             .unwrap_or_else(|e| panic!("read the rows: {e}"));
-        assert_eq!(invitations, Vec::<i64>::new());
+        assert_eq!(invitations, vec![24]);
         assert_eq!(keys, vec![32]);
     }
 }

@@ -123,6 +123,47 @@ fn invalid_key(message: &str) -> ApiError {
     })
 }
 
+fn wire_strings(mut bytes: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut fields = Vec::with_capacity(4);
+    while !bytes.is_empty() {
+        let length = usize::try_from(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
+        let end = 4usize.checked_add(length)?;
+        fields.push(bytes.get(4..end)?);
+        bytes = &bytes[end..];
+    }
+    Some(fields)
+}
+
+fn ecdsa_point(curve: &[u8], point: &[u8]) -> bool {
+    let size = match curve {
+        b"nistp256" => 32,
+        b"nistp384" => 48,
+        b"nistp521" => 66,
+        _ => return false,
+    };
+    point.len() == 1 + 2 * size && point[0] == 4
+}
+
+fn well_formed(kind: &str, fields: &[&[u8]]) -> bool {
+    match (kind, fields) {
+        ("ssh-ed25519", [_, key]) => key.len() == 32,
+        ("ssh-rsa", [_, exponent, modulus]) => !exponent.is_empty() && !modulus.is_empty(),
+        ("sk-ssh-ed25519@openssh.com", [_, key, application]) => {
+            key.len() == 32 && !application.is_empty()
+        }
+        ("sk-ecdsa-sha2-nistp256@openssh.com", [_, curve, point, application]) => {
+            *curve == b"nistp256" && ecdsa_point(curve, point) && !application.is_empty()
+        }
+        (ecdsa, [_, curve, point]) => {
+            ecdsa
+                .strip_prefix("ecdsa-sha2-")
+                .is_some_and(|named| named.as_bytes() == *curve)
+                && ecdsa_point(curve, point)
+        }
+        _ => false,
+    }
+}
+
 fn parse_key(text: &str) -> Option<(String, Option<String>)> {
     let mut parts = text.split_ascii_whitespace();
     let kind = parts.next()?;
@@ -131,8 +172,8 @@ fn parse_key(text: &str) -> Option<(String, Option<String>)> {
         return None;
     }
     let bytes = STANDARD.decode(blob).ok()?;
-    let length = usize::try_from(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
-    if bytes.get(4..4usize.checked_add(length)?)? != kind.as_bytes() {
+    let fields = wire_strings(&bytes)?;
+    if fields.first() != Some(&kind.as_bytes()) || !well_formed(kind, &fields) {
         return None;
     }
     let comment: Vec<&str> = parts.collect();
@@ -254,7 +295,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         repo_id,
         text,
         title: body.title,
-        read_only: body.read_only.unwrap_or(false),
+        read_only: body.read_only.unwrap_or(true),
         added_by,
         created_at: ctx.now(),
         last_used: None,
@@ -321,7 +362,7 @@ fn seed_key(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
         repo_id: repo.id,
         text: seed.key,
         title: seed.title,
-        read_only: seed.read_only.unwrap_or(false),
+        read_only: seed.read_only.unwrap_or(true),
         added_by,
         created_at: time(seed.created_at.as_deref(), "created_at")?
             .unwrap_or_else(|| ctx.clock.now()),
@@ -333,7 +374,43 @@ fn seed_key(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_key;
+    use base64::Engine as _;
+
+    use super::{STANDARD, parse_key};
+
+    fn line(kind: &str, fields: &[&[u8]]) -> String {
+        let mut blob = Vec::new();
+        for field in std::iter::once(kind.as_bytes()).chain(fields.iter().copied()) {
+            let length = u32::try_from(field.len()).unwrap_or_default();
+            blob.extend_from_slice(&length.to_be_bytes());
+            blob.extend_from_slice(field);
+        }
+        format!("{kind} {}", STANDARD.encode(blob))
+    }
+
+    #[test]
+    fn rsa_ecdsa_and_security_key_lines_with_their_full_fields_parse() {
+        // Given an RSA key, an ECDSA P-384 key and a security key, each with every field of its
+        // wire format
+        let mut point = vec![4];
+        point.extend([7; 96]);
+        let mut point256 = vec![4];
+        point256.extend([9; 64]);
+        let lines = [
+            line("ssh-rsa", &[&[1, 0, 1], &[0, 0xc1, 0x22, 0x33]]),
+            line("ecdsa-sha2-nistp384", &[b"nistp384", &point]),
+            line(
+                "sk-ecdsa-sha2-nistp256@openssh.com",
+                &[b"nistp256", &point256, b"ssh:"],
+            ),
+        ];
+
+        // When each is parsed
+        let parsed: Vec<bool> = lines.iter().map(|l| parse_key(l).is_some()).collect();
+
+        // Then each is a key
+        assert_eq!(parsed, [true, true, true]);
+    }
 
     const ED25519: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
@@ -355,11 +432,17 @@ mod tests {
 
     #[test]
     fn a_key_whose_blob_names_another_type_or_an_unknown_type_is_refused() {
-        // Given an ed25519 blob labelled as RSA, a DSA line, a private key header and garbage
+        // Given an ed25519 blob labelled as RSA, a DSA line, a blob that ends after its type
+        // name, one with a byte past its key, a private key header and garbage
         let blob = ED25519.split_once(' ').map_or_default(|(_, b)| b);
+        let bytes = STANDARD.decode(blob).unwrap_or_default();
+        let mut longer = bytes.clone();
+        longer.push(0);
         let lines = [
             format!("ssh-rsa {blob}"),
             format!("ssh-dss {blob}"),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5".to_owned(),
+            format!("ssh-ed25519 {}", STANDARD.encode(&longer)),
             "-----BEGIN OPENSSH PRIVATE KEY-----".to_owned(),
             "ssh-ed25519 not-base64!".to_owned(),
             "ssh-ed25519".to_owned(),

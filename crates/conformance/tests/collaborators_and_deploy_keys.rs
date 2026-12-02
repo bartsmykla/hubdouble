@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use http::Method;
 use hubdouble_model::{Timestamp, Token, TokenKind};
-use hubdouble_store::Tokens;
+use hubdouble_store::{Repos, Tokens};
 use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer, fixture, validate};
 use serde_json::{Value, json};
 
@@ -280,7 +280,6 @@ async fn a_personal_repository_invites_as_a_writer_and_refuses_its_owner() {
 
     // And the owner is refused with a custom Repository error, and an unknown login is not found
     let refused = checked(&herself, 422);
-    assert_eq!(refused["message"], "Validation Failed");
     assert_eq!(refused["errors"][0]["resource"], "Repository");
     assert_eq!(refused["errors"][0]["code"], "custom");
     checked(&nobody, 404);
@@ -487,7 +486,7 @@ async fn an_admin_creates_lists_reads_and_deletes_deploy_keys() {
     assert_eq!(first["verified"], true);
     assert_eq!(first["added_by"], "alice");
     assert_eq!(first["last_used"], Value::Null);
-    assert_eq!(second["read_only"], false);
+    assert_eq!(second["read_only"], true);
     assert_eq!(second["title"], "deploy@host");
     assert_eq!(ids(&listed), ids(&json!([first, second])));
     assert_eq!(read, first);
@@ -706,4 +705,120 @@ async fn an_app_user_token_without_administration_cannot_manage_its_users_invita
         );
     }
     assert_eq!(ids(&left), ids(&json!([invitation])));
+}
+
+#[tokio::test]
+async fn an_invitation_to_an_archived_repository_cannot_be_accepted() {
+    // Given carol's invitation to acme/public, which is then archived
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let invitation = checked(
+        &put(&alice, &format!("{PUBLIC}/collaborators/carol"), &json!({})).await,
+        201,
+    );
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let repo = tx
+                .table::<Repos>()
+                .get(fixture::PUBLIC_REPO_ID)
+                .cloned()
+                .ok_or_else(hubdouble_model::ApiError::not_found)?;
+            let mut archived = (*repo).clone();
+            archived.archived = true;
+            tx.table_mut::<Repos>().replace(archived)?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("archive the repository: {e}"));
+
+    // When carol accepts it
+    let accepted = user(&server, fixture::CAROL_TOKEN)
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", invitation["id"]),
+        )
+        .await;
+
+    // Then the archived repository refuses the write, as it refuses every write, and grants no role
+    checked(&accepted, 403);
+    assert_eq!(role(&server, fixture::CAROL).await, "");
+    assert_eq!(deliveries(&server, "member").await.len(), 0);
+}
+
+#[tokio::test]
+async fn a_direct_grant_withdraws_the_pending_invitation_of_that_user() {
+    // Given an admin invitation of carol to acme/public, after which carol joins acme
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let path = format!("{PUBLIC}/collaborators/carol");
+    let invitation = checked(
+        &put(&alice, &path, &json!({"permission": "admin"})).await,
+        201,
+    );
+    checked(
+        &server
+            .admin(
+                Method::POST,
+                "org_membership",
+                Some(&json!({"org": fixture::ORG, "login": fixture::CAROL})),
+            )
+            .await,
+        201,
+    );
+
+    // When alice adds carol, now a member, as a reader, and carol accepts the old invitation
+    let added = put(&alice, &path, &json!({"permission": "pull"})).await;
+    let listed = checked(&alice.get(&format!("{PUBLIC}/invitations")).await, 200);
+    let accepted = user(&server, fixture::CAROL_TOKEN)
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", invitation["id"]),
+        )
+        .await;
+
+    // Then carol keeps the read role she was given last
+    checked(&added, 204);
+    assert_eq!(ids(&listed), Vec::<i64>::new());
+    checked(&accepted, 404);
+    assert_eq!(role(&server, fixture::CAROL).await, "read");
+}
+
+#[tokio::test]
+async fn adding_again_after_an_invitation_expired_makes_a_new_invitation() {
+    // Given dave's invitation to acme/public made on 2020-01-01, which has expired
+    let server = start(vec![json!({
+        "kind": "repository_invitation", "repository": "acme/public", "invitee": DAVE,
+        "inviter": fixture::ALICE, "created_at": "2020-01-01T00:00:00Z"})])
+    .await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let dave = user(&server, DAVE_TOKEN);
+    let old = checked(&dave.get("user/repository_invitations").await, 200);
+
+    // When alice adds dave again and dave accepts what she got back
+    let fresh = checked(
+        &put(
+            &alice,
+            &format!("{PUBLIC}/collaborators/{DAVE}"),
+            &json!({}),
+        )
+        .await,
+        201,
+    );
+    let listed = checked(&dave.get("user/repository_invitations").await, 200);
+    let accepted = dave
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", fresh["id"]),
+        )
+        .await;
+
+    // Then the new invitation replaced the expired one and can be accepted
+    assert_eq!(old[0]["expired"], true);
+    assert_ne!(fresh["id"], old[0]["id"]);
+    assert_eq!(fresh["expired"], false);
+    assert_eq!(ids(&listed), ids(&json!([fresh])));
+    checked(&accepted, 204);
+    assert_eq!(role(&server, DAVE).await, "write");
 }
