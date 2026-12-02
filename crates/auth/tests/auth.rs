@@ -90,6 +90,24 @@ const USER_EMAILS: Requirement = Requirement {
     scope: Scope::User,
     scopes: &["user", "user:email"],
 };
+const USER_KEYS_WRITE: Requirement = Requirement {
+    any_of: &[Grant::write("keys")],
+    all_of: &[],
+    scope: Scope::User,
+    scopes: &["admin:public_key", "write:public_key"],
+};
+const USER_BLOCKS_READ: Requirement = Requirement {
+    any_of: &[Grant::read("blocking")],
+    all_of: &[],
+    scope: Scope::User,
+    scopes: &["user"],
+};
+const USER_BLOCKS_WRITE: Requirement = Requirement {
+    any_of: &[Grant::write("blocking")],
+    all_of: &[],
+    scope: Scope::User,
+    scopes: &["user"],
+};
 
 fn actor(store: &Store, credential: &str) -> Actor {
     let clock = ManualClock::new(NOW);
@@ -812,6 +830,47 @@ fn an_app_user_token_needs_the_account_permission_of_its_app() {
 
     // Then the token passes
     assert_eq!(status(check(&USER_EMAILS)), 200);
+}
+
+#[test]
+fn a_key_operation_hides_from_a_token_without_its_scope_and_takes_either_permission_name() {
+    // Given bob's classic token without a key scope, and alice's user token of an App
+    let store = store();
+    let classic = actor(&store, "ghp_bob");
+    let user = actor(&store, "ghu_alice");
+    let on = |a: &Actor, req: &Requirement| store.view(|tx| authorize(tx, a, req, Target::None));
+
+    // When the classic token writes a key, reads the blocks and writes a block
+    let key = on(&classic, &USER_KEYS_WRITE).expect_err("no key scope");
+    let blocks = on(&classic, &USER_BLOCKS_READ).expect_err("no user scope");
+    let block = on(&classic, &USER_BLOCKS_WRITE).expect_err("no user scope");
+
+    // Then the key write and the block read are hidden with the scopes that GitHub accepts,
+    // and the block write is refused
+    assert_eq!(key.status, 404);
+    assert_eq!(
+        header(&key, "X-Accepted-OAuth-Scopes"),
+        Some("admin:public_key, write:public_key")
+    );
+    assert_eq!(blocks.status, 404);
+    assert_eq!(header(&blocks, "X-Accepted-OAuth-Scopes"), Some("user"));
+    assert_eq!(block.status, 403);
+
+    // When the App holds the key permission under the name of the permissions schema
+    assert_eq!(status(on(&user, &USER_KEYS_WRITE)), 403);
+    store
+        .update(|tx| {
+            let app = tx.table::<Apps>().get(APP).cloned().expect("the App");
+            tx.table_mut::<Apps>().replace(App {
+                permissions: perms(&[("git_ssh_keys", Access::Write)]),
+                ..(*app).clone()
+            })?;
+            Ok(())
+        })
+        .expect("update the App");
+
+    // Then its user token passes
+    assert_eq!(status(on(&user, &USER_KEYS_WRITE)), 200);
 }
 
 #[test]

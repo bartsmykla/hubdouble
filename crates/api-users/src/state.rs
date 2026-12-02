@@ -6,8 +6,11 @@ use hubdouble_model::{Account, AccountKind, ApiError, Timestamp, Token, TokenKin
 use hubdouble_store::{Accounts, Counters, Deleted, Entity, Rows, StoreBuilder, Tokens, Tx, TxMut};
 use rand::{RngCore, rngs::OsRng};
 
+use crate::blocks::{self, Blocks};
 use crate::emails::{self, Emails};
 use crate::followers::{self, Follows};
+use crate::gpg::{self, GpgKeys};
+use crate::keys::{self, SshKeys};
 use crate::users::Profiles;
 
 pub(crate) const DEVICE_CODE_TTL: i64 = 900;
@@ -98,6 +101,9 @@ pub(crate) fn register_tables(b: &mut StoreBuilder) {
         .register_table::<Emails>()
         .register_table::<Profiles>()
         .register_table::<Follows>()
+        .register_table::<SshKeys>()
+        .register_table::<GpgKeys>()
+        .register_table::<Blocks>()
         .on_delete(forget);
 }
 
@@ -115,6 +121,9 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
             .remove_where(|c| c.decision == Some(Decision::Approved(id)) || Some(c.app_id) == app);
         emails::forget(tx, id);
         followers::forget(tx, id);
+        keys::forget(tx, id);
+        gpg::forget(tx, id);
+        blocks::forget(tx, id);
         tx.table_mut::<Profiles>().remove(id);
     }
     Ok(())

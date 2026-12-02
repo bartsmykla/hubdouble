@@ -1038,39 +1038,20 @@ missing:
     teams/update-legacy
   users:
     users/add-social-account-for-authenticated-user
-    users/block
-    users/check-blocked
-    users/create-gpg-key-for-authenticated-user
     users/create-issue-field-for-authenticated-user
     users/create-issue-type-for-authenticated-user
-    users/create-public-ssh-key-for-authenticated-user
-    users/create-ssh-signing-key-for-authenticated-user
     users/delete-attestations-bulk
     users/delete-attestations-by-id
     users/delete-attestations-by-subject-digest
-    users/delete-gpg-key-for-authenticated-user
     users/delete-issue-field-for-authenticated-user
     users/delete-issue-type-for-authenticated-user
-    users/delete-public-ssh-key-for-authenticated-user
     users/delete-social-account-for-authenticated-user
-    users/delete-ssh-signing-key-for-authenticated-user
     users/get-context-for-user
-    users/get-gpg-key-for-authenticated-user
-    users/get-public-ssh-key-for-authenticated-user
-    users/get-ssh-signing-key-for-authenticated-user
     users/list-attestations
     users/list-attestations-bulk
-    users/list-blocked-by-authenticated-user
-    users/list-gpg-keys-for-authenticated-user
-    users/list-gpg-keys-for-user
     users/list-issue-fields-for-authenticated-user
     users/list-issue-types-for-authenticated-user
-    users/list-public-keys-for-user
-    users/list-public-ssh-keys-for-authenticated-user
     users/list-social-accounts-for-authenticated-user
     users/list-social-accounts-for-user
-    users/list-ssh-signing-keys-for-authenticated-user
-    users/list-ssh-signing-keys-for-user
-    users/unblock
     users/update-issue-field-for-authenticated-user
     users/update-issue-type-for-authenticated-user

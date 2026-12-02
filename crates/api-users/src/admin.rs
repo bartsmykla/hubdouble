@@ -2,15 +2,25 @@ use std::sync::Arc;
 
 use http::{Method, StatusCode};
 use hubdouble_admin::{Admin, AdminRequest, AdminResponse, SeedCtx, error_response, read_json};
-use hubdouble_model::ApiError;
+use hubdouble_model::{ApiError, Timestamp};
+use hubdouble_store::Accounts;
 use serde::Deserialize;
 
+use crate::blocks;
 use crate::emails::{self, Seeded};
+use crate::gpg;
+use crate::keys::{self, Use};
 use crate::state::{self, Decision};
 
 pub(crate) fn register(admin: &mut Admin) {
     admin.kind("oauth", oauth_kind);
     admin.kind("user_email", email_kind);
+    admin.kind("user_key", |ctx, v| key_kind(ctx, v, Use::Access));
+    admin.kind("user_ssh_signing_key", |ctx, v| {
+        key_kind(ctx, v, Use::Signing)
+    });
+    admin.kind("user_gpg_key", gpg_key_kind);
+    admin.kind("user_block", block_kind);
     admin.route(
         Method::POST,
         "/oauth/device/{user_code}",
@@ -66,6 +76,81 @@ fn email_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(), ApiErro
         },
         now,
     )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeySeed {
+    user: String,
+    key: String,
+    title: Option<String>,
+    last_used: Option<Timestamp>,
+}
+
+fn key_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value, used_for: Use) -> Result<(), ApiError> {
+    let s: KeySeed =
+        serde_json::from_value(v).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    if used_for == Use::Signing && s.last_used.is_some() {
+        return Err(ApiError::unprocessable(
+            "a signing key has no time of last use",
+        ));
+    }
+    let user = state::person(&ctx.tx, &s.user)?.id;
+    let now = ctx.clock.now();
+    let added = keys::Added {
+        title: s.title,
+        key: s.key,
+        last_used: s.last_used,
+    };
+    keys::add(&mut ctx.tx, user, used_for, added, true, now)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GpgKeySeed {
+    user: String,
+    armored_public_key: String,
+    name: Option<String>,
+}
+
+fn gpg_key_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(), ApiError> {
+    let s: GpgKeySeed =
+        serde_json::from_value(v).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let user = state::person(&ctx.tx, &s.user)?.id;
+    let now = ctx.clock.now();
+    let added = gpg::Added {
+        name: s.name,
+        armored_public_key: s.armored_public_key,
+        web_flow: Some(
+            ctx.git
+                .web_flow_public_key()
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+        ),
+    };
+    gpg::add(&mut ctx.tx, user, added, true, now)?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlockSeed {
+    user: String,
+    blocked: String,
+}
+
+fn block_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(), ApiError> {
+    let s: BlockSeed =
+        serde_json::from_value(v).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let user = state::person(&ctx.tx, &s.user)?.id;
+    let blocked = ctx
+        .tx
+        .table::<Accounts>()
+        .by_login(&s.blocked)
+        .ok_or_else(|| ApiError::unprocessable(format!("no account {}", s.blocked)))?
+        .id;
+    let now = ctx.clock.now();
+    blocks::add(&mut ctx.tx, user, blocked, now)
 }
 
 #[derive(Deserialize)]

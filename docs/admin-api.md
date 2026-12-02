@@ -13,6 +13,8 @@ Use `POST /_hubdouble/{kind}` with one JSON object. Use the fields for that kind
 | `user`, `org`, `repository` | [User](seed.md#user), [organization](seed.md#org), or [repository](seed.md#repository) fields |
 | `app`, `installation`, `token`, `oauth` | [App](seed.md#app), [installation](seed.md#installation), [token](seed.md#token), or [OAuth](seed.md#oauth) fields |
 | `user_email` | [User email](seed.md#user_email) fields. A second request for the same address updates it |
+| `user_key`, `user_ssh_signing_key`, `user_gpg_key` | [SSH key](seed.md#user_key-and-user_ssh_signing_key) or [GPG key](seed.md#user_gpg_key) fields. A second request for a key of the same user updates its `title` and `last_used`, or the `name` of a GPG key, and nothing that is read from the key |
+| `user_block` | [User block](seed.md#user_block) fields |
 | `org_membership`, `team` | [Membership](seed.md#org_membership) or [team](seed.md#team) fields |
 | `pull_request`, `review`, `review_thread` | [Pull request](seed.md#pull_request), [review](seed.md#review), or [thread](seed.md#review_thread) fields |
 | `mergeability` | [Mergeability](seed.md#mergeability) fields. A second request for the same repository replaces its `reads` |

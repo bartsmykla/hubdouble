@@ -7,14 +7,16 @@ use crate::error::AuthError;
 /// `X-Accepted-GitHub-Permissions` but leaves out of that schema, `emails`, the name that
 /// GitHub's REST reference gives the schema's `email_addresses`, `watching`, which the REST
 /// access data of `spec/github-apps/access.json` asks of a user token for the watched
-/// repositories, and `repository_creation`, which the access data of the docs names for the two
-/// repository create operations.
+/// repositories, `repository_creation`, which the access data of the docs names for the two
+/// repository create operations, and the names of GitHub's REST reference that the schema lacks:
+/// `keys` for its `git_ssh_keys`, `git_signing_ssh_public_keys` and `blocking`.
 pub const APP_PERMISSIONS: &[&str] = &[
     "actions",
     "actions_variables",
     "administration",
     "artifact_metadata",
     "attestations",
+    "blocking",
     "checks",
     "code_quality",
     "codespaces",
@@ -28,10 +30,12 @@ pub const APP_PERMISSIONS: &[&str] = &[
     "enterprise_custom_properties_for_organizations",
     "environments",
     "followers",
+    "git_signing_ssh_public_keys",
     "git_ssh_keys",
     "gpg_keys",
     "interaction_limits",
     "issues",
+    "keys",
     "members",
     "merge_queues",
     "metadata",

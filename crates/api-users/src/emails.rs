@@ -216,6 +216,41 @@ fn show(
     Ok(())
 }
 
+/// The addresses that GitHub counts as verified ones of an account: those that the account
+/// holds verified, and its `users.noreply.github.com` addresses.
+pub(crate) struct Verified<'a> {
+    account: &'a Account,
+    held: HashSet<String>,
+}
+
+impl<'a> Verified<'a> {
+    pub(crate) fn of(tx: &Tx, account: &'a Account) -> Verified<'a> {
+        Verified {
+            account,
+            held: held(tx, account)
+                .iter()
+                .filter(|e| e.verified)
+                .map(|e| folded(&e.email))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn holds(&self, email: &str) -> bool {
+        let noreply = email
+            .rsplit_once('@')
+            .filter(|(_, domain)| domain.eq_ignore_ascii_case("users.noreply.github.com"))
+            .is_some_and(|(local, _)| {
+                let login = match local.split_once('+') {
+                    Some((id, login)) if id.parse() == Ok(self.account.id) => login,
+                    Some(_) => return false,
+                    None => local,
+                };
+                login.eq_ignore_ascii_case(&self.account.login)
+            });
+        noreply || self.held.contains(&folded(email))
+    }
+}
+
 fn invalid_request(detail: &str) -> ApiError {
     ApiError::unprocessable(format!("Invalid request.\n\n{detail}"))
 }
