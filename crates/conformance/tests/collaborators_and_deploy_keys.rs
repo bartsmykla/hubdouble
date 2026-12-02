@@ -1374,10 +1374,14 @@ async fn an_app_user_token_needs_its_installation_to_grant_administration_and_be
     let suspended_list = checked(&suspended.get("user/repository_invitations").await, 200);
     let suspended_accept = suspended.call(Method::PATCH, &one).await;
 
-    // Then the reading installation lists it but cannot accept it, the suspended one does
-    // neither, and carol has no role
+    // Then the reading installation lists it but its acceptance is the 403 of a missing grant,
+    // naming administration write, the suspended one does neither, and carol has no role
     assert_eq!(ids(&read_list), ids(&json!([invitation])));
-    checked(&read_accept, 404);
+    checked(&read_accept, 403);
+    assert_eq!(
+        read_accept.header("x-accepted-github-permissions"),
+        "administration=write"
+    );
     assert_eq!(ids(&suspended_list), Vec::<i64>::new());
     checked(&suspended_accept, 404);
     assert_eq!(role(&server, fixture::CAROL).await, "");
@@ -1753,19 +1757,29 @@ async fn a_member_of_a_team_with_access_to_a_fork_is_added_without_an_invitation
 }
 
 #[tokio::test]
-async fn the_users_invitation_list_names_the_scopes_it_accepts() {
+async fn the_users_invitation_list_names_its_scopes_and_answers_a_matching_etag_with_304() {
     // Given carol with a classic token
     let server = start(vec![]).await;
+    let carol = user(&server, fixture::CAROL_TOKEN);
 
-    // When carol lists her invitations
-    let listed = user(&server, fixture::CAROL_TOKEN)
-        .get("user/repository_invitations")
+    // When carol lists her invitations, then lists them again with the answer's ETag
+    let listed = carol.get("user/repository_invitations").await;
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::IF_NONE_MATCH,
+        http::HeaderValue::from_str(listed.header("etag"))
+            .unwrap_or_else(|e| panic!("an ETag header value: {e}")),
+    );
+    let again = carol
+        .call_headers(Method::GET, "user/repository_invitations", headers)
         .await;
 
-    // Then the answer names the scopes live GitHub names for it
+    // Then the answer names the scopes live GitHub names for it, and the repeat is a 304, as
+    // live GitHub answered the same list with its ETag (2026-12-02)
     checked(&listed, 200);
     assert_eq!(
         listed.header("x-accepted-oauth-scopes"),
         "public_repo, repo, repo:invite"
     );
+    assert_eq!(again.status.as_u16(), 304);
 }

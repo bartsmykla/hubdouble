@@ -544,10 +544,16 @@ fn own(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<Invitation>), ApiError> {
         .table::<Invitations>()
         .get(id)
         .filter(|i| {
-            i.invitee_id == user.id && token_reaches(ctx.tx(), ctx.actor(), i, Access::Write)
+            i.invitee_id == user.id && token_reaches(ctx.tx(), ctx.actor(), i, Access::Read)
         })
         .cloned()
         .ok_or_else(ApiError::not_found)?;
+    if !token_reaches(ctx.tx(), ctx.actor(), &invitation, Access::Write) {
+        return Err(
+            ApiError::forbidden("Resource not accessible by integration")
+                .with_header("X-Accepted-GitHub-Permissions", "administration=write"),
+        );
+    }
     Ok((user, invitation))
 }
 

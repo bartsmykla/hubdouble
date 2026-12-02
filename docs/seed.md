@@ -728,7 +728,7 @@ A pending invitation to a repository. The invitee becomes a collaborator only by
 | `permission` | `read`, `triage`, `write`, `maintain`, or `admin`; only `write` on a personal repository | No | `write` |
 | `created_at` | RFC 3339 time string | No | The server's current time |
 
-An invitation older than 7 days is listed with `expired: true` and cannot be accepted. The ID is allocated. A second invitation of the same user to the same repository changes the role of the first.
+An invitation older than 7 days is listed with `expired: true` and cannot be accepted. The ID is allocated. A second invitation of the same user to the same repository changes the role of the first while the first is still pending at the second's `created_at`; once the first has expired, the second replaces it with a new ID.
 
 ```yaml
 - kind: repository_invitation
