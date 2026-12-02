@@ -177,18 +177,19 @@ fn update_app(
         .table::<Installations>()
         .children(id)
         .filter_map(|installation| {
-            let mut kept = installation.permissions.clone();
-            kept.retain(|name, level| {
-                let other = match name.as_str() {
-                    "emails" => "email_addresses",
-                    "email_addresses" => "emails",
-                    same => same,
-                };
-                granted
-                    .get(name.as_str())
-                    .max(granted.get(other))
-                    .is_some_and(|held| held >= level)
-            });
+            let kept: BTreeMap<String, Access> = installation
+                .permissions
+                .iter()
+                .filter_map(|(name, level)| {
+                    let other = match name.as_str() {
+                        "emails" => "email_addresses",
+                        "email_addresses" => "emails",
+                        same => same,
+                    };
+                    let held = granted.get(name.as_str()).max(granted.get(other))?;
+                    Some((name.clone(), (*level).min(*held)))
+                })
+                .collect();
             (kept != installation.permissions).then(|| Installation {
                 permissions: kept,
                 updated_at: now,
