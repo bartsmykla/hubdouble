@@ -557,7 +557,6 @@ async fn a_merge_records_its_own_events_with_new_ids_before_a_later_label() {
         .unwrap()
         .iter()
         .map(|e| &e["event"])
-        .filter(|e| *e != &json!("referenced"))
         .collect();
     assert_eq!(
         names,

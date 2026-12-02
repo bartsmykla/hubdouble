@@ -250,6 +250,7 @@ fn from_commits(
     let web = tx.config().web_url.clone();
     for (sha, commit) in git.newly_reachable_commits(tx, change)? {
         let message = (commit.message.as_str(), web.as_str());
+        let hex = sha.to_string();
         let closed = if default {
             let Some(closed) = close_from(tx, git, (source, sender), sha, message)? else {
                 continue;
@@ -261,6 +262,9 @@ fn from_commits(
         let mut named: Vec<Arc<Issue>> = references(message.0, message.1)
             .filter_map(|(qualifier, number)| named_issue(tx, source, qualifier, number))
             .filter(|i| !closed.contains(&i.id))
+            .filter(|i| {
+                i.pull.as_ref().and_then(|p| p.merge_commit_sha.as_deref()) != Some(hex.as_str())
+            })
             .filter(|i| writable(tx, i.repo_id))
             .filter(|i| i.repo_id == source || can_read(tx, sender, i.repo_id))
             .cloned()
