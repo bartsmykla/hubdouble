@@ -319,6 +319,23 @@ fn the_id_of_a_footnote_reference_is_in_lower_case_in_gfm_mode() {
 }
 
 #[test]
+fn raw_code_in_a_heading_is_part_of_its_anchor() {
+    // Given headings with raw `code`, `b` and `kbd` elements, whose live answer of 2026-12-01
+    // is below
+    let text =
+        "## Build <code>cargo</code> projects\n\n## A <b>bold</b> &amp; <kbd>k&amp;y</kbd> x";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then the text of each element is in the anchor and in its label
+    assert_eq!(
+        html,
+        "<div class=\"markdown-heading\"><h2 class=\"heading-element\">Build <code>cargo</code> projects</h2><a id=\"user-content-build-cargo-projects\" class=\"anchor\" aria-label=\"Permalink: Build cargo projects\" href=\"#build-cargo-projects\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n<div class=\"markdown-heading\"><h2 class=\"heading-element\">A <b>bold</b> &amp; <kbd>k&amp;y</kbd> x</h2><a id=\"user-content-a-bold--ky-x\" class=\"anchor\" aria-label=\"Permalink: A bold &amp; k&amp;y x\" href=\"#a-bold--ky-x\"><span aria-hidden=\"true\" class=\"octicon octicon-link\"></span></a></div>\n"
+    );
+}
+
+#[test]
 fn links_keep_only_the_schemes_that_github_keeps() {
     // Given live samples of links: to GitHub, relative, to an anchor, to a mail address, with
     // a script, FTP, IRC and data scheme, with characters to escape and with a title

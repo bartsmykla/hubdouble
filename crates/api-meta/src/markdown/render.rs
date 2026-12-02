@@ -424,7 +424,7 @@ impl<'a> Writer<'_, 'a> {
             picture.alt.push_str(text);
             return;
         }
-        if self.code.is_some() || self.raw.in_code() {
+        if self.code.is_some() {
             html::text(&mut self.out, text);
             return;
         }
@@ -433,6 +433,10 @@ impl<'a> Writer<'_, 'a> {
             if !text.trim().is_empty() {
                 heading.label.push_str(text);
             }
+        }
+        if self.raw.in_code() {
+            html::text(&mut self.out, text);
+            return;
         }
         self.child(false);
         let linked = self.linked();
