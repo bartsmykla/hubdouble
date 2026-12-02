@@ -626,6 +626,14 @@ async fn a_thread_subscription_is_absent_for_a_watcher_then_set_ignored_and_dele
 
     // Then it is gone, and a wrong body type is refused
     assert_eq!(status(&bob, Method::GET, &path).await, 404);
+
+    // And he still gets the thread's notifications as a watcher of the repository, as the
+    // docs of the delete say
+    assert_eq!(status(&bob, Method::PATCH, &thread).await, 205);
+    server.clock.advance(30);
+    comment(&alice, "acme/public", number, "Still open").await;
+    let watched = list(&bob, "notifications").await;
+    assert_eq!(watched[0]["reason"], "subscribed");
     let refused = bob
         .call_json(Method::PUT, &path, &json!({"ignored": "yes"}))
         .await;
@@ -989,6 +997,10 @@ async fn a_seeded_thread_needs_a_user_a_repository_a_known_reason_and_one_subjec
         json!({"user": "bob", "repository": "acme/public", "number": 99}),
         json!({"user": "bob", "repository": "acme/public", "number": 1, "subject": subject}),
         json!({"user": "bob", "repository": "acme/public"}),
+        json!({"user": "bob", "repository": "acme/public", "subject": subject,
+               "updated_at": "2026-02-30T00:00:00Z"}),
+        json!({"user": "bob", "repository": "acme/public", "subject": subject,
+               "updated_at": "2099-01-01T00:00:00Z"}),
     ] {
         let refused = server
             .admin(Method::POST, "notification", Some(&thread))

@@ -479,7 +479,7 @@ fn given<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(d).map(Some)
 }
 
-fn real_day(text: &str) -> bool {
+pub(crate) fn real_day(text: &str) -> bool {
     let part = |from: usize, to: usize| text.get(from..to).and_then(|n| n.parse::<u32>().ok());
     let (Some(year), Some(month), Some(day)) = (part(0, 4), part(5, 7), part(8, 10)) else {
         return false;
@@ -535,8 +535,7 @@ fn marked(
                     .with_docs(docs)
                 })
         })
-        .transpose()?
-        .unwrap_or(now);
+        .transpose()?;
     let read = match body.read.filter(|_| takes_read) {
         None => true,
         Some(Value::Bool(read)) => read,
@@ -549,7 +548,9 @@ fn marked(
     };
     let changed: Vec<Thread> = shown(ctx, user_id, repo_id)
         .into_iter()
-        .filter(|(_, n, _)| n.updated_at <= until && n.unread == read && (read || !n.done))
+        .filter(|(_, n, _)| {
+            until.is_none_or(|until| n.updated_at <= until) && n.unread == read && (read || !n.done)
+        })
         .map(|(thread, notice, _)| Thread {
             notice: Some(Notice {
                 unread: !read,

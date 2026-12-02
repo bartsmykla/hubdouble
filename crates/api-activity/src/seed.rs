@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::inbox::sync;
+use crate::notifications::real_day;
 use crate::threads::{
     Following, Notice, SUBSCRIBED, Subject, Thread, Threads, reason, subject_key,
 };
@@ -28,8 +29,18 @@ struct NotificationSeed {
     subject: Option<SubjectSeed>,
     reason: Option<String>,
     unread: Option<bool>,
-    updated_at: Option<Timestamp>,
-    last_read_at: Option<Timestamp>,
+    updated_at: Option<String>,
+    last_read_at: Option<String>,
+}
+
+fn seed_time(text: Option<&str>, now: Timestamp) -> Result<Option<Timestamp>, ApiError> {
+    text.map(|text| {
+        Timestamp::parse(text)
+            .ok()
+            .filter(|at| real_day(text) && *at <= now)
+            .ok_or_else(|| invalid("A time is no RFC 3339 time of a real day up to now"))
+    })
+    .transpose()
 }
 
 fn invalid(message: &str) -> ApiError {
@@ -92,7 +103,8 @@ pub(crate) fn notification(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), Api
         ),
         _ => return Err(invalid("Give either number or subject")),
     };
-    let updated_at = seed.updated_at.unwrap_or(now);
+    let updated_at = seed_time(seed.updated_at.as_deref(), now)?.unwrap_or(now);
+    let last_read_at = seed_time(seed.last_read_at.as_deref(), now)?;
     let unread = seed.unread.unwrap_or(true);
     let before = held.as_ref().and_then(|t| t.notice);
     let followed = held.as_ref().and_then(|t| t.following);
@@ -120,7 +132,7 @@ pub(crate) fn notification(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), Api
             reason,
             updated_at,
             unread,
-            last_read_at: seed.last_read_at,
+            last_read_at,
             done: false,
             latest: before.and_then(|n| n.latest),
         }),
