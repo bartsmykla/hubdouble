@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use http::StatusCode;
-use hubdouble_git::{Git, ObjectId, RefChange};
+use hubdouble_git::{Git, ObjectData, ObjectId, RefChange};
 use hubdouble_model::{
     Access, ApiError, CheckRun, CheckSuite, Conclusion, Repo, RepositorySelection, RunStatus,
     Timestamp, node_id,
@@ -248,13 +248,18 @@ struct SuiteInput {
 pub fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (app, _) = app_actor(ctx.actor())?;
     let input: SuiteInput = ctx.body()?;
-    if input.head_sha.parse::<ObjectId>().is_err() {
-        return Err(no_commit(&input.head_sha));
-    }
     let repo = ctx.repo()?.clone();
-    let sha = view::checked_commit(ctx.tx(), ctx.git(), repo.id, &input.head_sha)
-        .ok_or_else(|| no_commit(&input.head_sha))?
-        .to_string();
+    let head = input
+        .head_sha
+        .parse::<ObjectId>()
+        .ok()
+        .filter(|id| {
+            ctx.git()
+                .object(ctx.tx(), repo.id, *id)
+                .is_ok_and(|o| matches!(o.data, ObjectData::Commit(_)))
+        })
+        .ok_or_else(|| no_commit(&input.head_sha))?;
+    let sha = head.to_string();
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;
     let (id, status) = if let Some(id) = newest(tx, repo.id, app, &sha) {
