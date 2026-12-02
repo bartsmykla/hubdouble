@@ -92,10 +92,7 @@ pub fn invitation_body(
     inviter: i64,
     created_at: Timestamp,
 ) -> Value {
-    let inviter = tx
-        .table::<Accounts>()
-        .get(inviter)
-        .map_or(org, AsRef::as_ref);
+    let inviter = tx.table::<Accounts>().author(inviter);
     let id = membership.id;
     let role = match membership.role {
         hubdouble_model::OrgRole::Admin => "admin",

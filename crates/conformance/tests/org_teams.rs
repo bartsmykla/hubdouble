@@ -1428,6 +1428,37 @@ async fn moving_a_team_under_a_grant_beyond_the_access_depth_deletes_the_lost_fo
 }
 
 #[tokio::test]
+async fn an_invitation_whose_inviter_was_deleted_names_the_ghost() {
+    // Given alice's invitation of carol to child, which bob maintains
+    let server = setup().start().await;
+    expect(
+        client(&server, OWNER)
+            .call_json(
+                Method::PUT,
+                "orgs/acme/teams/child/memberships/carol",
+                &json!({}),
+            )
+            .await,
+        200,
+    );
+
+    // When the admin API deletes alice, and bob lists child's invitations
+    let deleted = server.admin(Method::DELETE, "user/alice", None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    let invitations = expect(
+        client(&server, BOB)
+            .get("orgs/acme/teams/child/invitations")
+            .await,
+        200,
+    )
+    .json();
+
+    // Then the invitation names GitHub's ghost as its inviter, as every deleted actor
+    assert_eq!(invitations[0]["login"], "carol");
+    assert_eq!(invitations[0]["inviter"]["login"], "ghost");
+}
+
+#[tokio::test]
 async fn removing_an_org_member_from_two_teams_keeps_the_grant_of_a_deleted_fork_gone() {
     // Given bob in gate, his only way to acme/private, and in holders, which holds his private
     // fork of it
