@@ -1084,6 +1084,17 @@ async fn a_team_create_with_repositories_needs_a_repository_scope_on_a_classic_t
         "public_repo, repo"
     );
     expect(without, 201);
+
+    // When she removes acme/public from root, which she manages as an owner
+    let removed = alice
+        .call(Method::DELETE, "orgs/acme/teams/root/repos/acme/public")
+        .await;
+
+    // Then the repository write needs the repository scope too
+    assert_eq!(
+        expect(removed, 403).header("x-accepted-oauth-scopes"),
+        "repo, public_repo"
+    );
 }
 
 #[tokio::test]
