@@ -76,7 +76,7 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
             tx.table_mut::<Stars>().remove_children(account.id);
             tx.table_mut::<Subscriptions>().remove_children(account.id);
         }
-        Deleted::Team(_) | Deleted::Environment(_) => {}
+        Deleted::Team(_) | Deleted::Environment(_) | Deleted::Installation(_) => {}
     }
     Ok(())
 }
