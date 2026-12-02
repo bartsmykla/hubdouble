@@ -89,7 +89,9 @@ fn client_undescribed(id: &str, status: u16) -> bool {
 }
 
 /// The only answers whose error body is the empty object `{}`, which their documented schema
-/// also gives, in place of a message.
+/// also gives, in place of a message. The same status of a missing resource answers the usual
+/// error body, as live `gh api -i gists/00000000000000000000000000000000/star` did, and that
+/// body is checked as an error body only.
 const EMPTY_OBJECT_ON_LIVE_GITHUB: [LiveEvidence; 1] = [LiveEvidence {
     operation_id: "gists/check-is-starred",
     status: 404,
@@ -949,7 +951,10 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
             Some(_) if x.method == "HEAD" => {}
             Some(media) => match serde_json::from_slice::<Value>(x.body) {
                 Ok(body) => {
+                    let error_in_place_of_empty = live_empty_object(id, x.status)
+                        && !body.as_object().is_some_and(serde_json::Map::is_empty);
                     if let Some(schema) = media.get("schema")
+                        && !error_in_place_of_empty
                         && let Err(e) = versioned_schema(x, id, schema, &body)
                     {
                         errors.extend(e.into_iter().map(|e| format!("{id} {}: {e}", x.status)));
@@ -1574,6 +1579,11 @@ mod tests {
         let empty = |path| check(&exchange("GET", path, 404, &h, b"{}"), &yes);
         assert!(empty("/gists/abc/star").is_ok());
         assert!(empty("/gists/abc").is_err());
+        let error = br#"{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}"#;
+        let missing = check(&exchange("GET", "/gists/abc/star", 404, &h, error), &yes);
+        assert!(missing.is_ok());
+        let half = br#"{"message":"Not Found"}"#;
+        assert!(check(&exchange("GET", "/gists/abc/star", 404, &h, half), &yes).is_err());
         for e in EMPTY_OBJECT_ON_LIVE_GITHUB {
             assert!(e.command.starts_with("gh api") && !e.date.is_empty());
         }
