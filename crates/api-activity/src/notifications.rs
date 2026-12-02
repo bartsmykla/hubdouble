@@ -336,10 +336,10 @@ fn inbox(ctx: &mut Ctx<'_>) -> Result<i64, ApiError> {
 
 fn repo_inbox(ctx: &mut Ctx<'_>) -> Result<(i64, Arc<Repo>), ApiError> {
     let user = signed_in(ctx)?.id;
-    let repo = visible_repo(ctx)?.clone();
-    if !oauth_reaches(ctx.actor(), &repo) {
+    if !oauth_reaches(ctx.actor(), ctx.repo()?) {
         return Err(ApiError::not_found());
     }
+    let repo = visible_repo(ctx)?.clone();
     classic_scope(ctx, &WATCH_SCOPES)?;
     sync(ctx.tx_mut()?)?;
     Ok((user, repo))
