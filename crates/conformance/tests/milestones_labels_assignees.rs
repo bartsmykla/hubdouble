@@ -23,6 +23,8 @@ const OWN: &str = "repos/alice/own";
 const TEAM_REPO_ID: i64 = 3004;
 const GUARDED_REPO_ID: i64 = 3005;
 const TEAM: &str = "repos/acme/team";
+const REVIEWED_REPO_ID: i64 = 3006;
+const REVIEWED: &str = "repos/acme/reviewed";
 
 async fn start() -> TestServer {
     let permissions = json!({"issues": "write", "pull_requests": "write", "metadata": "read"});
@@ -46,6 +48,14 @@ async fn start() -> TestServer {
                       "files": {"README.md": "# team\n"},
                       "collaborators": [{"login": BOB, "permission": "read"},
                                         {"login": CAROL, "permission": "triage"}]}),
+        )
+        .entry(
+            json!({"kind": "repository", "id": REVIEWED_REPO_ID, "owner": ORG, "name": "reviewed",
+                      "visibility": "public", "has_issues": true,
+                      "files": {"README.md": "# reviewed\n"},
+                      "commits": [{"branch": "feature", "message": "add the feature",
+                                   "files": {"feature.txt": "feature\n"}}],
+                      "collaborators": [{"login": BOB, "permission": "write"}]}),
         )
         .entry(
             json!({"kind": "app", "id": EVENTS_APP_ID, "slug": "events-app", "owner": ORG,
@@ -1117,7 +1127,7 @@ async fn closing_an_issue_subscribes_the_user_to_it() {
     let server = start().await;
     let alice = as_alice(&server);
     let carol = client(&server, CAROL_TOKEN);
-    made(
+    let theirs = made(
         &carol,
         &format!("{OWN}/issues"),
         &json!({"title": "theirs"}),
@@ -1128,7 +1138,7 @@ async fn closing_an_issue_subscribes_the_user_to_it() {
     // When the user closes it
     patch(
         &alice,
-        &format!("{OWN}/issues/1"),
+        &format!("{OWN}/issues/{}", theirs["number"]),
         &json!({"state": "closed"}),
     )
     .await;
@@ -1136,7 +1146,35 @@ async fn closing_an_issue_subscribes_the_user_to_it() {
     // Then the subscribed filter lists it, as GitHub's default subscriptions say
     let after = titles(&alice, "user/issues?filter=subscribed&state=all").await;
     assert_eq!(before, "");
-    assert_eq!(after, "alice/own#1");
+    assert_eq!(after, format!("alice/own#{}", theirs["number"]));
+}
+
+#[tokio::test]
+async fn a_review_request_subscribes_the_requested_user_to_the_pull_request() {
+    // Given a pull request that an organization member did not take part in
+    let server = start().await;
+    let alice = as_alice(&server);
+    let bob = client(&server, BOB_TOKEN);
+    let pull = made(
+        &alice,
+        &format!("{REVIEWED}/pulls"),
+        &json!({"title": "feature", "head": "feature", "base": "main"}),
+    )
+    .await;
+    let before = titles(&bob, "orgs/acme/issues?filter=subscribed&state=all").await;
+
+    // When the author asks the member for a review
+    made(
+        &alice,
+        &format!("{REVIEWED}/pulls/{}/requested_reviewers", pull["number"]),
+        &json!({"reviewers": [BOB]}),
+    )
+    .await;
+
+    // Then the subscribed filter lists the pull request for the member
+    let after = titles(&bob, "orgs/acme/issues?filter=subscribed&state=all").await;
+    assert_eq!(before, "");
+    assert_eq!(after, format!("acme/reviewed#{}", pull["number"]));
 }
 
 #[tokio::test]

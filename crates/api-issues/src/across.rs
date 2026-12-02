@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use http::HeaderName;
-use hubdouble_api_pulls::{StateEvents, StateKind};
+use hubdouble_api_pulls::{Reviewer, StateEvents, StateKind};
 use hubdouble_auth::{Actor, Target, authorize, repo_role};
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, Issue, IssueState, MembershipState, Repo, RepoRole,
@@ -10,7 +10,7 @@ use hubdouble_model::{
 use hubdouble_render as r;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{
-    Accounts, Installations, IssueComments, Issues, Labels, Memberships, Repos, Tx,
+    Accounts, Installations, IssueComments, Issues, Labels, Memberships, Repos, Reviews, Tx,
 };
 use serde::Serialize;
 
@@ -69,12 +69,21 @@ impl Filter {
                 .any(|e| e.actor_id == user && e.kind == kind)
         };
         let mentioned = || recorded(StateKind::Mentioned);
+        let asked = || {
+            tx.table::<StateEvents>().children(issue.id).any(|e| {
+                matches!(&e.kind, StateKind::ReviewRequested(Reviewer::User(id)) if *id == user)
+            })
+        };
         let subscribed =
-            || recorded(StateKind::Subscribed) || events::changed_state(tx, issue, user);
+            || recorded(StateKind::Subscribed) || asked() || events::changed_state(tx, issue, user);
         let commented = || {
             tx.table::<IssueComments>()
                 .children(issue.id)
                 .any(|c| c.user_id == user)
+                || tx
+                    .table::<Reviews>()
+                    .children(issue.id)
+                    .any(|r| r.user_id == user && r.submitted_at.is_some())
         };
         match self {
             Filter::Assigned => assigned(),
