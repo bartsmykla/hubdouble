@@ -153,9 +153,9 @@ static FILE_NAMES: LazyLock<Vec<(Regex, u32)>> = LazyLock::new(|| {
     const COPYING: &str = "copying";
     const COPYRIGHT: &str = "copyright";
     const PREFERRED: &str = r"(?-i:\.(md|markdown|txt|html))";
-    const LICENSE_EXT: &str = r"\.(?!spdx|header)([^./]|\.\d)+";
-    const OTHER_EXT: &str = r"\.(?!xml|sh|go|gemspec)([^./]|\.\d)+";
-    const ANY_EXT: &str = r"\.([^./]|\.\d)+";
+    const LICENSE_EXT: &str = r"\.(?!spdx|header)([^./]|\.[0-9])+";
+    const OTHER_EXT: &str = r"\.(?!xml|sh|go|gemspec)([^./]|\.[0-9])+";
+    const ANY_EXT: &str = r"\.([^./]|\.[0-9])+";
     [
         (format!(r"\A{LICENSE}\z"), 100),
         (format!(r"\A{LICENSE}{PREFERRED}\z"), 95),
@@ -165,8 +165,14 @@ static FILE_NAMES: LazyLock<Vec<(Regex, u32)>> = LazyLock::new(|| {
         (format!(r"\A{COPYING}{ANY_EXT}\z"), 75),
         (format!(r"\A{LICENSE}[-_][^.]*({OTHER_EXT})?\z"), 70),
         (format!(r"\A{COPYING}[-_][^.]*({OTHER_EXT})?\z"), 65),
-        (format!(r"\A\w+[-_]{LICENSE}[^.]*({OTHER_EXT})?\z"), 60),
-        (format!(r"\A\w+[-_]{COPYING}[^.]*({OTHER_EXT})?\z"), 55),
+        (
+            format!(r"\A[0-9A-Za-z_]+[-_]{LICENSE}[^.]*({OTHER_EXT})?\z"),
+            60,
+        ),
+        (
+            format!(r"\A[0-9A-Za-z_]+[-_]{COPYING}[^.]*({OTHER_EXT})?\z"),
+            55,
+        ),
         (format!(r"\Aofl{PREFERRED}\z"), 50),
         (format!(r"\Aofl{OTHER_EXT}\z"), 45),
         (r"\Aofl\z".to_owned(), 40),

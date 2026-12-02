@@ -161,6 +161,9 @@ fn license_file_names_score_as_licensee_scores_them() {
         (".license", 0),
         ("my.LICENSE.md", 0),
         ("relicense", 0),
+        ("ÄBC-LICENSE", 0),
+        ("LICENSE.v.٣", 0),
+        ("LICENSE.v.3", 80),
     ];
 
     // When each is scored
