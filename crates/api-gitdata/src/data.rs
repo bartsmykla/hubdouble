@@ -11,6 +11,7 @@ use hubdouble_model::{ApiError, Timestamp};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::Tx;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::common::{
     GitPerson, Links, ObjectLink, ParentLink, Verification, accepts, decode_base64, kind_name,
@@ -333,38 +334,48 @@ pub(crate) fn get_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 #[derive(Deserialize)]
-#[expect(
-    clippy::option_option,
-    reason = "an absent field, a null and a value are three requests"
-)]
 struct NewPerson {
     #[serde(default, deserialize_with = "present")]
-    name: Option<Option<String>>,
+    name: Option<Value>,
     #[serde(default, deserialize_with = "present")]
-    email: Option<Option<String>>,
+    email: Option<Value>,
     #[serde(default, deserialize_with = "present")]
-    date: Option<Option<String>>,
+    date: Option<Value>,
+}
+
+struct Person {
+    name: Option<String>,
+    email: Option<String>,
+    date: Option<String>,
 }
 
 impl NewPerson {
-    fn validate(&self, outer: &mut Schema, required: bool) {
+    fn validate(self, outer: &mut Schema, required: bool) -> Person {
         let mut schema = Schema::default();
-        for (value, name) in [(&self.name, "name"), (&self.email, "email")] {
-            let value = value.as_ref().map(Option::as_ref);
-            if required {
-                schema.string(value, name);
-            } else {
-                schema.optional(value, name, "a string");
-            }
-        }
-        if let Some(d) = schema.optional(self.date.as_ref().map(Option::as_ref), "date", "a string")
-            && (Timestamp::parse(d).is_err() || zone_minutes(d).is_none())
+        let (name, email) = if required {
+            (
+                schema.string(self.name, "name"),
+                schema.string(self.email, "email"),
+            )
+        } else {
+            (
+                schema.optional_string(self.name, "name"),
+                schema.optional_string(self.email, "email"),
+            )
+        };
+        let mut date = schema.optional_string(self.date, "date");
+        if let Some(d) = &date
+            && !date_time(d)
         {
-            schema.nulls.push(format!("{d} is not a valid date-time."));
+            schema.lines.push(format!("{d} is not a valid date-time."));
+            date = None;
         }
         outer.nest(schema);
+        Person { name, email, date }
     }
+}
 
+impl Person {
     fn signature(
         &self,
         now: Timestamp,
@@ -372,9 +383,9 @@ impl NewPerson {
         field: &str,
         fallback: Option<&hubdouble_git::Signature>,
     ) -> Result<hubdouble_git::Signature, ApiError> {
-        let given_name = given_or(self.name.as_ref(), fallback.map(|f| f.name.as_str()))?;
-        let given_email = given_or(self.email.as_ref(), fallback.map(|f| f.email.as_str()))?;
-        let date = self.date.as_ref().and_then(Option::as_deref);
+        let given_name = given_or(self.name.as_deref(), fallback.map(|f| f.name.as_str()))?;
+        let given_email = given_or(self.email.as_deref(), fallback.map(|f| f.email.as_str()))?;
+        let date = self.date.as_deref();
         let (time, offset_minutes) = match date {
             Some(d) => Timestamp::parse(d)
                 .ok()
@@ -422,13 +433,82 @@ impl NewPerson {
     }
 }
 
-fn given_or<'a>(
-    value: Option<&'a Option<String>>,
-    other: Option<&'a str>,
-) -> Result<&'a str, ApiError> {
+fn date_time(date: &str) -> bool {
+    let b = date.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    let digit = |i: usize| b[i].is_ascii_digit();
+    let fixed = (0..4).all(digit)
+        && b[4] == b'-'
+        && digit(5)
+        && digit(6)
+        && b[7] == b'-'
+        && digit(8)
+        && digit(9)
+        && b[10] == b'T'
+        && matches!(b[11], b'0'..=b'2')
+        && digit(12)
+        && b[13] == b':'
+        && matches!(b[14], b'0'..=b'5')
+        && digit(15)
+        && b[16] == b':'
+        && matches!(b[17], b'0'..=b'5')
+        && digit(18);
+    if !fixed {
+        return false;
+    }
+    let mut rest = &b[19..];
+    if let Some(fraction) = rest.strip_prefix(b".") {
+        let digits = fraction.iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            return false;
+        }
+        rest = &fraction[digits..];
+    }
+    match rest {
+        b"Z" => true,
+        [sign, h1, h2, b':', m1, m2] => {
+            matches!(sign, b'+' | b'-')
+                && h1.is_ascii_digit()
+                && h2.is_ascii_digit()
+                && matches!(m1, b'0'..=b'5')
+                && m2.is_ascii_digit()
+        }
+        _ => false,
+    }
+}
+
+fn given_or<'a>(value: Option<&'a str>, other: Option<&'a str>) -> Result<&'a str, ApiError> {
+    value
+        .or(other)
+        .ok_or_else(|| ApiError::internal("a person was not validated"))
+}
+
+fn inspect(value: &Value) -> String {
     match value {
-        Some(Some(value)) => Ok(value),
-        _ => other.ok_or_else(|| ApiError::internal("a person was not validated")),
+        Value::Null => "nil".to_owned(),
+        Value::String(s) => format!("{s:?}"),
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(inspect).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Object(fields) => {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("{k:?}=>{}", inspect(v)))
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn as_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => inspect(other),
     }
 }
 
@@ -492,23 +572,19 @@ fn zone_minutes(date: &str) -> Option<i32> {
 }
 
 #[derive(Deserialize)]
-#[expect(
-    clippy::option_option,
-    reason = "an absent person, a null and a person are three requests"
-)]
 struct NewCommit {
     #[serde(default, deserialize_with = "present")]
-    message: Option<Option<String>>,
+    message: Option<Value>,
     #[serde(default, deserialize_with = "present")]
-    tree: Option<Option<String>>,
+    tree: Option<Value>,
     #[serde(default, deserialize_with = "present")]
-    parents: Option<Option<Vec<String>>>,
+    parents: Option<Value>,
     #[serde(default, deserialize_with = "present")]
-    author: Option<Option<Object<NewPerson>>>,
+    author: Option<Value>,
     #[serde(default, deserialize_with = "present")]
-    committer: Option<Option<Object<NewPerson>>>,
+    committer: Option<Value>,
     #[serde(default, deserialize_with = "present")]
-    signature: Option<Option<String>>,
+    signature: Option<Value>,
 }
 
 pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -516,17 +592,14 @@ pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let mut schema = Schema::default();
     let message = schema.string(body.message, "message");
     let tree_sha = schema.string(body.tree, "tree");
-    let author = schema.object(body.author, "author").map(|Object(p)| p);
+    let given_parents = schema.optional_strings(body.parents, "parents");
+    let author = schema
+        .optional_object::<NewPerson>(body.author, "author")
+        .map(|p| p.validate(&mut schema, true));
     let committer = schema
-        .object(body.committer, "committer")
-        .map(|Object(p)| p);
-    let given_parents = schema.optional(body.parents, "parents", "an array");
-    let given_signature = schema.optional(body.signature, "signature", "a string");
-    for (p, required) in [(&author, true), (&committer, false)] {
-        if let Some(p) = p {
-            p.validate(&mut schema, required);
-        }
-    }
+        .optional_object::<NewPerson>(body.committer, "committer")
+        .map(|p| p.validate(&mut schema, false));
+    let given_signature = schema.optional_string(body.signature, "signature");
     schema.check()?;
     let (message, tree_sha) = (checked(message)?, checked(tree_sha)?);
     let given_parents = given_parents.unwrap_or_default();
@@ -683,77 +756,86 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 }
 
 #[derive(Deserialize)]
-#[expect(
-    clippy::option_option,
-    reason = "an absent field, a null and a value are three requests"
-)]
 struct NewTag {
     #[serde(default, deserialize_with = "present")]
-    tag: Option<Option<String>>,
+    tag: Option<Value>,
     #[serde(default, deserialize_with = "present")]
-    message: Option<Option<String>>,
+    message: Option<Value>,
     #[serde(default, deserialize_with = "present")]
-    object: Option<Option<String>>,
+    object: Option<Value>,
     #[serde(default, rename = "type", deserialize_with = "present")]
-    kind: Option<Option<String>>,
+    kind: Option<Value>,
     #[serde(default, deserialize_with = "present")]
-    tagger: Option<Option<Object<NewPerson>>>,
+    tagger: Option<Value>,
 }
 
 #[derive(Default)]
 struct Schema {
     missing: Vec<&'static str>,
-    nulls: Vec<String>,
-    nested: Vec<String>,
+    lines: Vec<String>,
 }
 
-#[expect(
-    clippy::option_option,
-    reason = "an absent field, a null and a value are three requests"
-)]
 impl Schema {
-    fn string<T>(&mut self, value: Option<Option<T>>, name: &'static str) -> Option<T> {
-        self.field(value, name, "a string")
-    }
-
-    fn object<T>(&mut self, value: Option<Option<T>>, name: &'static str) -> Option<T> {
-        self.optional(value, name, "an object")
-    }
-
-    fn optional<T>(&mut self, value: Option<Option<T>>, name: &str, kind: &str) -> Option<T> {
-        match value {
-            Some(None) => {
-                self.null(name, kind);
-                None
-            }
-            Some(Some(value)) => Some(value),
-            None => None,
+    fn string(&mut self, value: Option<Value>, name: &'static str) -> Option<String> {
+        if value.is_none() {
+            self.missing.push(name);
         }
+        self.optional_string(value, name)
     }
 
-    fn field<T>(&mut self, value: Option<Option<T>>, name: &'static str, kind: &str) -> Option<T> {
-        match value {
-            Some(Some(value)) => Some(value),
-            Some(None) => {
-                self.null(name, kind);
-                None
-            }
-            None => {
-                self.missing.push(name);
+    fn optional_string(&mut self, value: Option<Value>, name: &str) -> Option<String> {
+        match value? {
+            Value::String(text) => Some(text),
+            other => {
+                self.wrong(name, &other, "a string");
                 None
             }
         }
     }
 
-    fn null(&mut self, name: &str, kind: &str) {
-        self.nulls
-            .push(format!("For 'properties/{name}', nil is not {kind}."));
+    fn optional_strings(&mut self, value: Option<Value>, name: &str) -> Option<Vec<String>> {
+        let items = match value? {
+            Value::Array(items) => items,
+            other => {
+                self.wrong(name, &other, "an array");
+                return None;
+            }
+        };
+        let mut texts = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                Value::String(text) => texts.push(text),
+                other => self.wrong(name, &other, "a string"),
+            }
+        }
+        Some(texts)
+    }
+
+    fn optional_object<T: serde::de::DeserializeOwned>(
+        &mut self,
+        value: Option<Value>,
+        name: &str,
+    ) -> Option<T> {
+        match value? {
+            object @ Value::Object(_) => serde_json::from_value(object).ok(),
+            other => {
+                self.wrong(name, &other, "an object");
+                None
+            }
+        }
+    }
+
+    fn wrong(&mut self, name: &str, value: &Value, kind: &str) {
+        self.lines.push(format!(
+            "For 'properties/{name}', {} is not {kind}.",
+            inspect(value)
+        ));
     }
 
     fn member(&mut self, value: &str, members: &[&str]) {
         if !members.contains(&value) {
             let names: Vec<String> = members.iter().map(|m| format!("\"{m}\"")).collect();
-            self.nulls.push(format!(
+            self.lines.push(format!(
                 "{value} is not a member of [{}].",
                 names.join(", ")
             ));
@@ -761,11 +843,10 @@ impl Schema {
     }
 
     fn nest(&mut self, inner: Schema) {
-        self.nested.extend(inner.lines());
+        self.lines.extend(inner.lines());
     }
 
     fn lines(mut self) -> Vec<String> {
-        let mut lines = Vec::with_capacity(self.nulls.len() + self.nested.len() + 1);
         if !self.missing.is_empty() {
             self.missing.sort_unstable();
             let verb = if self.missing.len() == 1 {
@@ -773,14 +854,12 @@ impl Schema {
             } else {
                 "weren't"
             };
-            lines.push(format!(
+            self.lines.push(format!(
                 "\"{}\" {verb} supplied.",
                 self.missing.join("\", \"")
             ));
         }
-        lines.append(&mut self.nulls);
-        lines.append(&mut self.nested);
-        lines
+        self.lines
     }
 
     fn check(self) -> Result<(), ApiError> {
@@ -806,17 +885,13 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let message = schema.string(body.message, "message");
     let object = schema.string(body.object, "object");
     let types = ["commit", "tree", "blob"];
-    if matches!(body.kind, Some(None)) {
-        schema.member("", &types);
+    if let Some(kind) = &body.kind {
+        schema.member(&as_text(kind), &types);
     }
     let kind = schema.string(body.kind, "type");
-    let given = schema.object(body.tagger, "tagger").map(|Object(p)| p);
-    if let Some(kind) = &kind {
-        schema.member(kind, &types);
-    }
-    if let Some(p) = &given {
-        p.validate(&mut schema, true);
-    }
+    let given = schema
+        .optional_object::<NewPerson>(body.tagger, "tagger")
+        .map(|p| p.validate(&mut schema, true));
     schema.check()?;
     let (name, message, object, kind) = (
         checked(name)?,

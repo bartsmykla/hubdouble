@@ -112,6 +112,7 @@ async fn a_commit_signature_git_cannot_write_is_refused_on_its_field() {
         json!({"message": "m", "tree": null}),
         json!({"message": "m", "tree": HELLO_TREE, "parents": null}),
         json!({"message": "m", "tree": HELLO_TREE, "signature": null}),
+        json!({"message": 42, "tree": HELLO_TREE, "parents": [7]}),
         json!({"tree": HELLO_TREE, "author": {"name": null}, "committer": {"name": "C", "email": "c@example.com", "date": null}}),
     ] {
         refused.push(client.post("repos/acme/public/git/commits", &body).await);
@@ -130,7 +131,7 @@ async fn a_commit_signature_git_cannot_write_is_refused_on_its_field() {
         .collect();
     assert_eq!(
         fields,
-        ["author", "", "committer", "", "", "", "", "", "", ""]
+        ["author", "", "committer", "", "", "", "", "", "", "", ""]
     );
 }
 
