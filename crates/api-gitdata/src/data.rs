@@ -474,8 +474,10 @@ fn zone_minutes(date: &str) -> Option<i32> {
     reason = "an absent person, a null and a person are three requests"
 )]
 struct NewCommit {
-    message: String,
-    tree: String,
+    #[serde(default, deserialize_with = "present")]
+    message: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    tree: Option<Option<String>>,
     #[serde(default)]
     parents: Vec<String>,
     #[serde(default, deserialize_with = "present")]
@@ -488,6 +490,8 @@ struct NewCommit {
 
 pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let Object(body) = ctx.body::<Object<NewCommit>>()?;
+    let message = supplied(body.message, "message")?;
+    let tree_sha = supplied(body.tree, "tree")?;
     let nulls: Vec<String> = [("author", &body.author), ("committer", &body.committer)]
         .into_iter()
         .filter(|(_, person)| matches!(person, Some(None)))
@@ -506,7 +510,7 @@ pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let kind_of = |sha: &str| {
         parse_oid(sha).and_then(|id| Some((id, git.object(tx, repo, id).ok()?.data.kind())))
     };
-    let Some((tree, ObjectKind::Tree)) = kind_of(&body.tree) else {
+    let Some((tree, ObjectKind::Tree)) = kind_of(&tree_sha) else {
         return Err(unprocessable("Commit", "tree", "Tree SHA does not exist"));
     };
     let mut parents = Vec::with_capacity(body.parents.len());
@@ -543,7 +547,7 @@ pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         parents,
         author,
         committer,
-        message: body.message,
+        message,
         gpg_signature: signature,
     };
     if web_flow {
