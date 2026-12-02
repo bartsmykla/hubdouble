@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use hubdouble_model::{Access, ApiError, Event, Grant, Repo, Requirement, Scope, Timestamp};
+use hubdouble_model::{
+    Access, ApiError, Event, Grant, Repo, Requirement, Scope, Timestamp, civil_from_days,
+};
 use hubdouble_render::{Repository, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, GithubMedia, PageLimit, Registry, Reply, Vnd, accept_header};
 use hubdouble_store::{Accounts, Repos, TxMut};
@@ -37,7 +39,8 @@ const WRITE_GRANT: AppGrant = AppGrant {
 const DAY: i64 = 24 * 60 * 60;
 const WEEK: i64 = 7 * DAY;
 const THURSDAY: i64 = 4;
-const DAY_OFFSET: i64 = -8 * 60 * 60;
+const HOUR: i64 = 60 * 60;
+const PACIFIC_STANDARD: i64 = -8 * HOUR;
 const HISTORY_PER_PAGE: usize = 30;
 const HISTORY_PAGES: usize = 100;
 const STARGAZERS_DOCS: &str = "https://docs.github.com/rest/activity/starring#list-stargazers";
@@ -185,8 +188,43 @@ struct Week {
     days: [u32; 7],
 }
 
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn sunday_from(days: i64) -> i64 {
+    days + (7 - (days + THURSDAY).rem_euclid(7)) % 7
+}
+
+fn pacific_offset(t: i64) -> i64 {
+    let (year, _, _) = civil_from_days(t.div_euclid(DAY));
+    let (begin, end) = if year >= 2007 {
+        (
+            sunday_from(days_from_civil(year, 3, 8)),
+            sunday_from(days_from_civil(year, 11, 1)),
+        )
+    } else {
+        (
+            sunday_from(days_from_civil(year, 4, 1)),
+            sunday_from(days_from_civil(year, 10, 25)),
+        )
+    };
+    let begin = begin.saturating_mul(DAY).saturating_add(10 * HOUR);
+    let end = end.saturating_mul(DAY).saturating_add(9 * HOUR);
+    if (begin..end).contains(&t) {
+        PACIFIC_STANDARD + HOUR
+    } else {
+        PACIFIC_STANDARD
+    }
+}
+
 fn place(t: Timestamp) -> (i64, usize) {
-    let local = t.unix().saturating_add(DAY_OFFSET);
+    let local = t.unix().saturating_add(pacific_offset(t.unix()));
     let day = local.div_euclid(DAY);
     let week = (day - (day + THURSDAY).rem_euclid(7)).saturating_mul(DAY);
     let weekday = usize::try_from(local.saturating_sub(week) / DAY).unwrap_or_default();
@@ -404,14 +442,17 @@ mod tests {
 
     #[test]
     fn a_star_counts_on_the_day_and_week_that_live_github_gives_it() {
-        // Given the star of 2017-10-11T00:40:42Z, which live GitHub counted on the Tuesday of
-        // the week 1507420800, and the week 1795910400 that it answered on 2026-12-01
-        let star = Timestamp(1_507_682_442);
+        // Given the stars of 2017-10-11T00:40:42Z and 2026-03-10T07:15:41Z, which live GitHub
+        // counted on the Tuesdays of the weeks 1507420800 and 1772928000, and the week 1795910400
+        // that it answered on 2026-12-01
+        let autumn = Timestamp(1_507_682_442);
+        let spring = Timestamp(1_773_126_941);
         let sunday = 1_795_910_400;
 
-        // Then the star is on that Tuesday, and a week holds the seconds from 08:00 UTC of its
-        // Sunday to 08:00 UTC of the next Sunday
-        assert_eq!(place(star), (1_507_420_800, 2));
+        // Then both stars are on those Tuesdays, and a winter week holds the seconds from 08:00
+        // UTC of its Sunday to 08:00 UTC of the next Sunday
+        assert_eq!(place(autumn), (1_507_420_800, 2));
+        assert_eq!(place(spring), (1_772_928_000, 2));
         assert_eq!(week_of(Timestamp(sunday + 8 * 3600)), sunday);
         assert_eq!(week_of(Timestamp(sunday + WEEK + 8 * 3600 - 1)), sunday);
         assert_eq!(week_of(Timestamp(sunday + 8 * 3600 - 1)), sunday - WEEK);
