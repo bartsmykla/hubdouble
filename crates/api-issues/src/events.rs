@@ -449,22 +449,24 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .get(id)
         .map(|e| IssueEvent::clone(e))
         .or_else(|| tx.table::<StateEvents>().get(id).map(pull_event));
-    let issue_id = stored.as_ref().map(|e| e.issue_id).or_else(|| {
-        issues
-            .get(id)
-            .or_else(|| issues.by_alt_id(id))
-            .map(|i| i.id)
-    });
-    let issue = issue_id
-        .and_then(|i| issues.get(i))
-        .filter(|i| i.repo_id == repo.id)
-        .cloned()
-        .ok_or_else(ApiError::not_found)?;
-    let event = match stored {
-        Some(e) => e,
-        None => events_of(tx, &issue)
+    let in_repo = |i: &&Arc<Issue>| i.repo_id == repo.id;
+    let (event, issue) = match stored {
+        Some(e) => {
+            let issue = issues
+                .get(e.issue_id)
+                .filter(in_repo)
+                .cloned()
+                .ok_or_else(ApiError::not_found)?;
+            (e, issue)
+        }
+        None => [issues.get(id), issues.by_alt_id(id)]
             .into_iter()
-            .find(|e| e.id == id)
+            .flatten()
+            .filter(in_repo)
+            .find_map(|issue| {
+                let e = events_of(tx, issue).into_iter().find(|e| e.id == id)?;
+                Some((e, Arc::clone(issue)))
+            })
             .ok_or_else(ApiError::not_found)?,
     };
     Ok(
