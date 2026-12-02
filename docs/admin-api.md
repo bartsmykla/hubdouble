@@ -27,6 +27,8 @@ Use `POST /_hubdouble/{kind}` with one JSON object. Use the fields for that kind
 | `notification` | [Notification thread](seed.md#notification) fields. The response does not hold the thread ID: list the user's notifications with `all=true` to read it |
 | `repository_languages` | [Repository languages](seed.md#repository_languages) fields. A second request for the same repository replaces its languages |
 | `meta` | [Meta information](seed.md#meta) fields. A request sets the fields that it gives, and a `null` value puts a field back to its default |
+| `repository_invitation` | [Repository invitation](seed.md#repository_invitation) fields. Emits nothing |
+| `deploy_key` | [Deploy key](seed.md#deploy_key) fields. Emits `deploy_key` `created` |
 
 An explicit ID must exceed the current ID sequence, except an `actions_runner` `id`, which is kept as given, and an `org_membership` `id`, which is ignored. An explicit `id` or `bot_id` below 1 fails with `422`, in an admin request and in the startup seed, except an `org_membership` `id`. Replace startup environment templates with their values in admin requests. Some creates emit webhook events. Startup seed application emits none.
 

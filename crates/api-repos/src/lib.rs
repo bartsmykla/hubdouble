@@ -1,9 +1,12 @@
 mod activity;
 mod admin;
 mod codeowners;
+mod collaborators;
+mod deploy_keys;
 mod edit;
 mod graphql;
 mod hooks;
+mod invitations;
 mod languages;
 mod listings;
 mod markdown;
@@ -72,6 +75,9 @@ pub fn register(r: &mut Registrar<'_>) {
     rules::register(r);
     releases::register(r);
     hooks::register(r);
+    invitations::register(r);
+    collaborators::register(r);
+    deploy_keys::register(r);
     graphql::register(r);
     admin::register(r);
 }

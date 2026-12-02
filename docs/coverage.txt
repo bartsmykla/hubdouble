@@ -415,16 +415,8 @@ missing:
     codespaces/stop-in-organization
     codespaces/update-for-authenticated-user
   collaborators:
-    repos/accept-invitation-for-authenticated-user
-    repos/add-collaborator
     repos/check-collaborator
-    repos/decline-invitation-for-authenticated-user
-    repos/delete-invitation
     repos/list-collaborators
-    repos/list-invitations
-    repos/list-invitations-for-authenticated-user
-    repos/remove-collaborator
-    repos/update-invitation
   commits:
     repos/create-commit-comment
     repos/delete-commit-comment
@@ -543,11 +535,6 @@ missing:
     dependency-graph/export-sbom
     dependency-graph/fetch-sbom-report
     dependency-graph/generate-sbom-report
-  deploy-keys:
-    repos/create-deploy-key
-    repos/delete-deploy-key
-    repos/get-deploy-key
-    repos/list-deploy-keys
   gists:
     gists/check-is-starred
     gists/create
