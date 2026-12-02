@@ -75,6 +75,8 @@ fn repository(id: i64) -> Repo {
     }
 }
 
+const PLAIN_FEED: (i64, i64, i64, bool) = (1, 1_000, 1_000, true);
+
 fn prepare(
     store: &Store,
     (repos, count, recent, public): (i64, i64, i64, bool),
@@ -136,7 +138,7 @@ fn prepare(
                 actor_id: 1,
                 repo_id,
                 repo_name: format!("hubot/repo-{repo_id}"),
-                org_id: Some(3),
+                org_id: ((repos, count, recent, public) != PLAIN_FEED).then_some(3),
                 payload: json!({"action": "opened", "issue": {"number": id}}),
                 public: public && id % 4 != 0,
                 created_at,
@@ -171,7 +173,7 @@ fn octocat() -> Actor {
 fn bench(c: &mut Criterion) {
     let anonymous = Actor::Anonymous;
     let own = ["/events", "/users/octocat/events/public"];
-    feeds(c, (1, 1_000, 1_000, true), &anonymous, &own);
+    feeds(c, PLAIN_FEED, &anonymous, &own);
     feeds(c, (1, 100_000, 100_000, true), &anonymous, &own);
     feeds(
         c,
@@ -257,7 +259,7 @@ fn feeds_with(
             .unwrap_or_else(|| panic!("{path}"));
         let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
         let events = if public { "events" } else { "private events" };
-        let name = if (repos, count, recent, public) == (1, 1_000, 1_000, true) {
+        let name = if (repos, count, recent, public) == PLAIN_FEED {
             path.to_owned()
         } else if recent == 0 {
             format!("{path} of {count} expired {events}")
