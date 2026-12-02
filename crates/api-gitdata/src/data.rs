@@ -360,6 +360,16 @@ impl NewPerson {
                 })?,
             None => (now, 0),
         };
+        if [&self.name, &self.email]
+            .iter()
+            .any(|s| s.contains(['<', '>', '\n']))
+        {
+            return Err(unprocessable(
+                resource,
+                field,
+                &format!("{field} name and email cannot hold <, > or a newline"),
+            ));
+        }
         Ok(hubdouble_git::Signature {
             name: self.name.clone(),
             email: self.email.clone(),
@@ -381,6 +391,9 @@ fn zone_minutes(date: &str) -> Option<i32> {
     };
     let hours: i32 = zone.get(1..3)?.parse().ok()?;
     let minutes: i32 = zone.get(4..6)?.parse().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
     Some(sign * (hours * 60 + minutes))
 }
 
