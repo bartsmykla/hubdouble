@@ -662,7 +662,7 @@ struct NewCommit {
 }
 
 pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let Object(body) = ctx.body::<Object<NewCommit>>()?;
+    let body: NewCommit = object_body(ctx)?;
     let mut schema = Schema::default();
     let message = schema.string(body.message, "message");
     let tree_sha = schema.string(body.tree, "tree");
@@ -758,20 +758,15 @@ fn render_tag(ctx: &Ctx<'_>, id: ObjectId, t: &Tag, scanned: bool) -> Result<Git
     let verification = match start {
         None => Verification::unsigned(),
         Some(i) => {
-            let signed = Tag {
-                target: t.target,
-                target_kind: t.target_kind,
-                name: t.name.clone(),
-                tagger: t.tagger.clone(),
-                message: message[..i].to_owned(),
-                gpg_signature: None,
-            };
-            let payload = ctx.git().tag_payload(&signed)?;
+            let payload = ctx.git().tag_payload(t, &message[..i])?;
             Verification {
                 verified: false,
                 reason: hubdouble_git::SignatureState::UnknownKey.as_str(),
                 signature: Some(message[i..].to_owned()),
-                payload: Some(String::from_utf8_lossy(&payload).into_owned()),
+                payload: Some(
+                    String::from_utf8(payload)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+                ),
                 verified_at: None,
             }
         }
@@ -808,24 +803,14 @@ pub fn signature_start(message: &str) -> Option<usize> {
         .rfind(|&i| SIGNATURE_STARTS.iter().any(|s| message[i..].starts_with(s)))
 }
 
-struct Object<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Fields<T> {
-            type Value = Object<T>;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<Object<T>, A::Error> {
-                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
-            }
-        }
-        d.deserialize_map(Fields(std::marker::PhantomData))
+fn object_body<T: serde::de::DeserializeOwned>(ctx: &Ctx<'_>) -> Result<T, ApiError> {
+    match ctx.body::<Value>()? {
+        object @ Value::Object(_) => serde_json::from_value(object)
+            .map_err(|e| ApiError::unprocessable(format!("Invalid request.\n\n{e}"))),
+        other => Err(ApiError::unprocessable(format!(
+            "Invalid request.\n\n{} is not an object.",
+            inspect(&other)
+        ))),
     }
 }
 
@@ -955,7 +940,7 @@ fn checked<T>(value: Option<T>) -> Result<T, ApiError> {
 }
 
 pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let Object(body) = ctx.body::<Object<NewTag>>()?;
+    let body: NewTag = object_body(ctx)?;
     let mut schema = Schema::default();
     let name = schema.string(body.tag, "tag");
     let message = schema.string(body.message, "message");

@@ -634,14 +634,14 @@ impl Git {
         refs::any(tx, repo)
     }
 
-    /// The bytes a tag's signature signs: the tag object up to the signature, with `message`
-    /// taken as the text before it and `gpg_signature` left out.
+    /// The bytes a tag's signature signs: the headers of `tag`, a blank line and `message`, the
+    /// text before the signature; `tag.message` and `tag.gpg_signature` are not read.
     ///
     /// # Errors
     ///
     /// [`GitError::Invalid`] when the tag cannot be written.
-    pub fn tag_payload(&self, tag: &Tag) -> Result<Vec<u8>, GitError> {
-        crate::encode::unsigned_tag_bytes(tag)
+    pub fn tag_payload(&self, tag: &Tag, message: &str) -> Result<Vec<u8>, GitError> {
+        crate::encode::unsigned_tag_bytes(tag, message)
     }
 
     /// Every ref change goes through here, and runs the subscribers in the same transaction.

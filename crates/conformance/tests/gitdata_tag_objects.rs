@@ -536,6 +536,29 @@ async fn a_seeded_tag_whose_message_ends_in_a_signature_reads_as_signed() {
 }
 
 #[tokio::test]
+async fn a_body_that_is_not_json_is_a_bad_request() {
+    // Given a repository the caller can write
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When a tag object and a commit are created with a body that ends inside an array
+    let tag = client
+        .call_bytes(http::Method::POST, TAGS, b"[".to_vec())
+        .await;
+    let commit = client
+        .call_bytes(
+            http::Method::POST,
+            "repos/acme/public/git/commits",
+            b"[".to_vec(),
+        )
+        .await;
+
+    // Then both answer 400, as GitHub answers JSON it cannot parse
+    assert_eq!(tag.status, StatusCode::BAD_REQUEST);
+    assert_eq!(commit.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn a_tag_object_in_an_empty_repository_is_a_conflict() {
     // Given a repository of alice with no commit and no ref
     let s = TestServer::builder()
