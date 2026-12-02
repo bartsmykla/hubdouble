@@ -126,7 +126,7 @@ fn fast_forward_main(server: &TestServer, to: &str) {
         .unwrap_or_else(|error| panic!("fast-forward main: {error}"));
 }
 
-fn add_team_without_access(server: &TestServer, slug: &str) {
+fn add_team_without_access(server: &TestServer, slug: &str, child_of_reviewers: bool) {
     let services = server.server.services();
     services
         .store
@@ -142,6 +142,7 @@ fn add_team_without_access(server: &TestServer, slug: &str) {
             slug.clone_into(&mut team.name);
             slug.clone_into(&mut team.slug);
             team.repos = Vec::new();
+            team.parent_id = child_of_reviewers.then_some(reviewers.id);
             tx.table_mut::<Teams>().insert(team)?;
             Ok(())
         })
@@ -560,6 +561,58 @@ async fn a_file_comment_stays_on_the_head_before_a_push_that_removes_its_file() 
 }
 
 #[tokio::test]
+async fn a_file_comment_follows_a_push_that_turns_its_file_into_a_symlink() {
+    // Given a comment on the whole of src/feature.txt
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let created = head_sha(&server);
+    let review = file_comment(&alice, &created).await;
+
+    // When a push replaces the file with a symlink at the same path, and the comment's review is listed
+    let linked = push(
+        &server,
+        &[FileChange::Write {
+            path: "src/feature.txt".to_owned(),
+            data: b"other.txt".as_slice().into(),
+            mode: EntryMode::Symlink,
+        }],
+    );
+    let answer = alice
+        .get(&format!("{PULL}/reviews/{review}/comments"))
+        .await;
+
+    // Then the path still exists, so the comment is on the new head
+    let listed = check(&answer, 200, "pulls/list-comments-for-review");
+    assert_eq!(listed[0]["path"], "src/feature.txt", "{listed}");
+    assert_eq!(listed[0]["commit_id"], json!(linked), "{listed}");
+}
+
+#[tokio::test]
+async fn a_rerequest_takes_a_team_that_reaches_the_repository_through_its_parent() {
+    // Given a child of the review team, which has write access to the repository, without access of its own
+    let server = fixture_server().await;
+    add_team_without_access(&server, "child-reviewers", true);
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+
+    // When bob rerequests the child team
+    let pull = api_call(
+        &bob,
+        Method::POST,
+        &format!("{PULL}/requested_reviewers/rerequest"),
+        Some(&json!({"team_reviewers": ["child-reviewers"]})),
+        ("pulls/rerequest-reviewers", 201),
+    )
+    .await;
+
+    // Then it is requested, as GitHub gives a nested team the repository access of its parents
+    // (https://docs.github.com/en/organizations/organizing-members-into-teams/about-teams#nested-teams)
+    assert_eq!(
+        pull["requested_teams"][0]["slug"], "child-reviewers",
+        "{pull}"
+    );
+}
+
+#[tokio::test]
 async fn a_file_comment_follows_a_push_that_renames_its_file() {
     // Given a comment on the whole of src/feature.txt
     let server = fixture_server().await;
@@ -858,7 +911,7 @@ async fn only_the_author_or_a_collaborator_rerequests_and_only_a_team_with_acces
     // Given carol, who has no role on the public repository and did not open its pull request, and a team of the
     // organization without access to the repository
     let server = fixture_server().await;
-    add_team_without_access(&server, "elsewhere");
+    add_team_without_access(&server, "elsewhere", false);
     let carol = GoGithub::new(&server).with_token(fixture::CAROL_TOKEN);
     let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
     let path = format!("{PULL}/requested_reviewers/rerequest");

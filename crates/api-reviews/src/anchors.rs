@@ -333,7 +333,7 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
                 || !tx
                     .table::<ReviewThreads>()
                     .children(issue.id)
-                    .any(|thread| follows_head(thread))
+                    .any(|thread| follows_head(thread) && thread.subject_type == SubjectType::Line)
             {
                 continue;
             }
@@ -533,7 +533,11 @@ impl Changes {
         let mut at = HashMap::new();
         for (i, file) in files.iter().enumerate() {
             for path in std::iter::once(&file.path).chain(&file.previous_path) {
-                at.entry(path.clone()).or_insert(i);
+                let slot = at.entry(path.clone()).or_insert(i);
+                if files[*slot].status == FileStatus::Removed && file.status != FileStatus::Removed
+                {
+                    *slot = i;
+                }
             }
         }
         let files = files.into_iter().map(|f| (f, OnceCell::new())).collect();
