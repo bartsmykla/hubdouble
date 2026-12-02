@@ -148,12 +148,16 @@ impl<'p> Shape<'p> {
         if core.is_empty() {
             return None;
         }
-        let last = core.rsplit('/').next().unwrap_or(core);
+        let slash = core.bytes().rposition(|b| b == b'/');
+        let last = slash
+            .and_then(|at| core.get(at + 1..))
+            .unwrap_or(core)
+            .as_bytes();
         Some(Self {
             core,
-            anchored: trimmed.starts_with('/') || trimmed.contains('/'),
+            anchored: trimmed.len() != core.len() || slash.is_some(),
             dir_only: pattern.ends_with('/'),
-            into_dirs: last == "**" || !last.contains('*'),
+            into_dirs: last == b"**" || !last.contains(&b'*'),
         })
     }
 
