@@ -179,7 +179,9 @@ fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = person(ctx.tx(), ctx.param("username")?)?.clone();
     let by = sender(ctx)?;
     let tx = ctx.tx_mut()?;
-    invitations::cancel_sent_by(tx, repo.id, user.id);
-    grant(tx, &repo, &user, None, by.id)?;
+    if direct_role(&repo, user.id).is_some() {
+        invitations::cancel_sent_by(tx, repo.id, user.id);
+        grant(tx, &repo, &user, None, by.id)?;
+    }
     Ok(Reply::empty())
 }

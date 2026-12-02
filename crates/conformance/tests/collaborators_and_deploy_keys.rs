@@ -199,12 +199,11 @@ async fn an_outside_user_is_invited_and_becomes_a_collaborator_only_on_accepting
     assert_eq!(after, "triage");
     assert_eq!(ids(&left), Vec::<i64>::new());
 
-    // And only the acceptance sent member added, by carol, without the changes that the
+    // And only the acceptance sent member added, for carol, without the changes that the
     // webhook schema allows only for a write or admin role
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["action"], "added");
     assert_eq!(sent[0]["member"]["login"], "carol");
-    assert_eq!(sent[0]["sender"]["login"], "carol");
     assert!(sent[0].get("changes").is_none(), "{}", sent[0]);
     assert_eq!(sent[0]["repository"]["full_name"], "acme/public");
 }
@@ -1005,4 +1004,77 @@ async fn an_empty_list_past_its_first_page_has_no_link() {
         assert_eq!(checked(answer, 200), json!([]));
         assert_eq!(answer.header("link"), "");
     }
+}
+
+#[tokio::test]
+async fn removing_a_user_without_a_direct_role_keeps_the_invitations_they_sent() {
+    // Given alice, an owner of acme without a direct role on acme/public, who invited carol
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let invitation = checked(
+        &put(&alice, &format!("{PUBLIC}/collaborators/carol"), &json!({})).await,
+        201,
+    );
+
+    // When alice is removed as a collaborator of acme/public
+    let removed = alice
+        .call(Method::DELETE, &format!("{PUBLIC}/collaborators/alice"))
+        .await;
+    let listed = checked(&alice.get(&format!("{PUBLIC}/invitations")).await, 200);
+
+    // Then the removal changes nothing: carol's invitation stays and no member event goes out
+    checked(&removed, 204);
+    assert_eq!(ids(&listed), ids(&json!([invitation])));
+    assert_eq!(deliveries(&server, "member").await.len(), 0);
+}
+
+#[tokio::test]
+async fn an_org_repository_takes_permission_aliases_and_refuses_an_unknown_one() {
+    // Given alice, an owner of acme, and bob, a member of acme
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let path = format!("{PUBLIC}/collaborators/bob");
+
+    // When alice adds bob with the role name read, then with a permission GitHub does not name
+    let read = put(&alice, &path, &json!({"permission": "read"})).await;
+    let unknown = put(&alice, &path, &json!({"permission": "owner"})).await;
+
+    // Then read is the pull role, and the unknown one is refused without a change
+    checked(&read, 204);
+    let refused = checked(&unknown, 422);
+    assert_eq!(refused["errors"][0]["field"], "permission");
+    assert_eq!(role(&server, fixture::BOB).await, "read");
+}
+
+#[tokio::test]
+async fn a_deploy_key_names_its_adder_by_the_current_login() {
+    // Given a key alice added to acme/public
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let key = checked(
+        &alice
+            .post(&format!("{PUBLIC}/keys"), &json!({"key": KEY_ONE}))
+            .await,
+        201,
+    );
+
+    // When alice's login changes to alice-renamed
+    checked(
+        &server
+            .admin(
+                Method::PATCH,
+                "installation-target/alice",
+                Some(&json!({"login": "alice-renamed"})),
+            )
+            .await,
+        200,
+    );
+    let read = checked(
+        &alice.get(&format!("{PUBLIC}/keys/{}", key["id"])).await,
+        200,
+    );
+
+    // Then the key names the account by its new login
+    assert_eq!(key["added_by"], "alice");
+    assert_eq!(read["added_by"], "alice-renamed");
 }

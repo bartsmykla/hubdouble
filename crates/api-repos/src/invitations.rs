@@ -663,7 +663,7 @@ mod tests {
                         key: format!("ssh-ed25519 key{id}"),
                         title: String::new(),
                         read_only: true,
-                        added_by: None,
+                        added_by_id: None,
                         created_at: Timestamp::SEED,
                         last_used: None,
                     })?;

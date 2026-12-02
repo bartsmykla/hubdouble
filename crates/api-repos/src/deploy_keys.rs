@@ -8,7 +8,7 @@ use hubdouble_admin::{Admin, Registrar, SeedCtx};
 use hubdouble_model::{AccountKind, ApiError, FieldError, Grant, Requirement, Scope, Timestamp};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Deleted, Entity, Repos, Rows, Tx, TxMut};
+use hubdouble_store::{Accounts, Deleted, Entity, Repos, Rows, Tx, TxMut};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -46,7 +46,7 @@ pub(crate) struct DeployKey {
     pub(crate) key: String,
     pub(crate) title: String,
     pub(crate) read_only: bool,
-    pub(crate) added_by: Option<String>,
+    pub(crate) added_by_id: Option<i64>,
     pub(crate) created_at: Timestamp,
     pub(crate) last_used: Option<Timestamp>,
 }
@@ -98,7 +98,8 @@ struct View<'a> {
     enabled: bool,
 }
 
-fn view<'a>(urls: &Urls, full_name: &str, key: &'a DeployKey) -> View<'a> {
+fn view<'a>(tx: &'a Tx, urls: &Urls, full_name: &str, key: &'a DeployKey) -> View<'a> {
+    let accounts = tx.table::<Accounts>();
     View {
         id: key.id,
         key: &key.key,
@@ -107,7 +108,7 @@ fn view<'a>(urls: &Urls, full_name: &str, key: &'a DeployKey) -> View<'a> {
         verified: true,
         created_at: key.created_at,
         read_only: key.read_only,
-        added_by: key.added_by.as_deref(),
+        added_by: key.added_by_id.map(|id| accounts.author(id).login.as_str()),
         last_used: key.last_used,
         enabled: true,
     }
@@ -197,7 +198,7 @@ struct NewKey {
     text: String,
     title: Option<String>,
     read_only: bool,
-    added_by: Option<String>,
+    added_by_id: Option<i64>,
     created_at: Timestamp,
     last_used: Option<Timestamp>,
 }
@@ -215,7 +216,7 @@ fn insert(tx: &mut TxMut<'_>, new: NewKey, sender_id: i64) -> Result<Arc<DeployK
         key,
         title: new.title.or(comment).unwrap_or_default(),
         read_only: new.read_only,
-        added_by: new.added_by,
+        added_by_id: new.added_by_id,
         created_at: new.created_at,
         last_used: new.last_used,
     };
@@ -232,7 +233,7 @@ fn send(
 ) -> Result<(), ApiError> {
     let full_name = full_name_of(tx, key.repo_id)?;
     let urls = Urls::new(tx.config(), "");
-    let mut rendered = json!(view(&urls, &full_name, key));
+    let mut rendered = json!(view(tx, &urls, &full_name, key));
     if let Some(fields) = rendered.as_object_mut() {
         for rest_only in ["added_by", "enabled", "last_used"] {
             fields.remove(rest_only);
@@ -276,14 +277,16 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let full_name = crate::full_name(ctx.tx(), repo)?;
     let rows: Vec<&Arc<DeployKey>> = ctx.tx().table::<DeployKeys>().in_repo(repo.id).collect();
-    paged(ctx, &rows, |k| Ok(view(ctx.urls(), &full_name, k)))
+    paged(ctx, &rows, |k| {
+        Ok(view(ctx.tx(), ctx.urls(), &full_name, k))
+    })
 }
 
 fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     visible(ctx)?;
     let key = held(ctx)?;
     let full_name = crate::full_name(ctx.tx(), ctx.repo()?)?;
-    Reply::json(&view(ctx.urls(), &full_name, &key))
+    Reply::json(&view(ctx.tx(), ctx.urls(), &full_name, &key))
 }
 
 #[derive(Deserialize)]
@@ -300,20 +303,19 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .ok_or_else(|| ApiError::unprocessable("Invalid request.\n\n\"key\" wasn't supplied."))?;
     let repo_id = ctx.repo()?.id;
     let by = sender(ctx)?;
-    let added_by =
-        matches!(ctx.actor(), hubdouble_auth::Actor::User { .. }).then(|| by.login.clone());
+    let added_by_id = matches!(ctx.actor(), hubdouble_auth::Actor::User { .. }).then_some(by.id);
     let new = NewKey {
         repo_id,
         text,
         title: body.title,
         read_only: body.read_only.unwrap_or(true),
-        added_by,
+        added_by_id,
         created_at: ctx.now(),
         last_used: None,
     };
     let key = insert(ctx.tx_mut()?, new, by.id)?;
     let full_name = crate::full_name(ctx.tx(), ctx.repo()?)?;
-    let rendered = view(ctx.urls(), &full_name, &key);
+    let rendered = view(ctx.tx(), ctx.urls(), &full_name, &key);
     let location = rendered.url.clone();
     Reply::json(&rendered)?
         .status(StatusCode::CREATED)
@@ -369,13 +371,12 @@ fn seed_key(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
         owner.clone()
     };
     let sender_id = adder.id;
-    let added_by = Some(adder.login.clone());
     let new = NewKey {
         repo_id: repo.id,
         text: seed.key,
         title: seed.title,
         read_only: seed.read_only.unwrap_or(true),
-        added_by,
+        added_by_id: Some(adder.id),
         created_at: time(seed.created_at.as_deref(), "created_at")?
             .unwrap_or_else(|| ctx.clock.now()),
         last_used: time(seed.last_used.as_deref(), "last_used")?,
