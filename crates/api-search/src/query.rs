@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -1504,10 +1504,10 @@ struct Slots<'q> {
     is_state: Option<Is>,
     states: Vec<Is>,
     not_states: Vec<Is>,
-    unknown_states: Vec<&'q str>,
-    not_unknown_states: Vec<&'q str>,
-    commit_states: Vec<&'q str>,
-    not_commit_states: Vec<&'q str>,
+    unknown_states: BTreeSet<&'q str>,
+    not_unknown_states: BTreeSet<&'q str>,
+    commit_states: BTreeSet<&'q str>,
+    not_commit_states: BTreeSet<&'q str>,
     is_kind: Option<Is>,
     type_kind: Option<Is>,
     merge: Option<Is>,
@@ -1526,6 +1526,12 @@ struct Slots<'q> {
     review: Option<Reviewed>,
     not_reviews: Vec<Review>,
     statuses: Option<Vec<Filter<'static>>>,
+}
+
+fn push_new(list: &mut Vec<Is>, value: Is) {
+    if !list.contains(&value) {
+        list.push(value);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1563,10 +1569,10 @@ impl Slots<'_> {
                 let by_is = key.eq_ignore_ascii_case("is");
                 let state = matches!(v, Is::Open | Is::Closed);
                 match (state, by_is, negated) {
-                    (true, false, true) => self.not_states.push(v),
+                    (true, false, true) => push_new(&mut self.not_states, v),
                     (_, _, true) => {}
                     (true, true, false) => self.is_state = Some(v),
-                    (true, false, false) => self.states.push(v),
+                    (true, false, false) => push_new(&mut self.states, v),
                     (false, true, false) => self.is_kind = Some(v),
                     (false, false, false) => self.type_kind = Some(v),
                 }
@@ -1590,11 +1596,9 @@ impl Slots<'_> {
 
     fn apply_statuses(&mut self, q: &mut Query<'_>) {
         let mut statuses = self.statuses.take();
-        for value in &self.commit_states {
-            if !self.not_commit_states.contains(value) {
-                let any = statuses.get_or_insert_with(Vec::new);
-                any.extend(rest_commit_state(value).map(Filter::Status));
-            }
+        for value in self.commit_states.difference(&self.not_commit_states) {
+            let any = statuses.get_or_insert_with(Vec::new);
+            any.extend(rest_commit_state(value).map(Filter::Status));
         }
         for state in self
             .not_commit_states
@@ -1677,10 +1681,7 @@ impl Slots<'_> {
             q.add(false, Filter::Is(state));
             return;
         }
-        let unknown = self
-            .unknown_states
-            .iter()
-            .any(|v| !self.not_unknown_states.contains(v));
+        let unknown = !self.unknown_states.is_subset(&self.not_unknown_states);
         if unknown && self.states.iter().all(|s| self.not_states.contains(s)) {
             q.groups.push(Node::Any(Vec::new()));
             return;
@@ -1951,9 +1952,9 @@ impl<'q> Parser<'q> {
         let value = unquote(value);
         if key == "status" && commit_state(value) {
             if negated {
-                self.slots.not_commit_states.push(value);
+                self.slots.not_commit_states.insert(value);
             } else {
-                self.slots.commit_states.push(value);
+                self.slots.commit_states.insert(value);
             }
             return true;
         }
@@ -1974,9 +1975,9 @@ impl<'q> Parser<'q> {
                 }
                 "state" => {
                     if negated {
-                        self.slots.not_unknown_states.push(value);
+                        self.slots.not_unknown_states.insert(value);
                     } else {
-                        self.slots.unknown_states.push(value);
+                        self.slots.unknown_states.insert(value);
                     }
                     return true;
                 }
