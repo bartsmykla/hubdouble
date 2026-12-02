@@ -82,11 +82,17 @@ impl Owners {
     fn closed(self, tx: &Tx, repo: i64) -> Self {
         match *self.index {
             OwnerIndex::Fixed(_) => self,
-            OwnerIndex::Classes(_) => Owners {
-                rules: None,
-                ..self
-            },
-            OwnerIndex::Paths(..) => Owners {
+            _ if self
+                .index
+                .classes(self.rules.as_deref(), WALK_BYTES)
+                .is_some() =>
+            {
+                Owners {
+                    rules: None,
+                    ..self
+                }
+            }
+            _ => Owners {
                 index: Arc::new(OwnerIndex::Fixed(groups_of(tx, repo, &self).into())),
                 ..Owners::default()
             },
@@ -140,22 +146,29 @@ impl OwnerIndex {
         who: &impl codeowners::Owners,
         budget: usize,
     ) -> Vec<Vec<String>> {
-        match (self, rules) {
-            (Self::Fixed(groups), _) => groups.to_vec(),
-            (Self::Classes(classes), _) => classes.groups(who),
-            (Self::Paths(paths, parts), Some(rules)) => {
-                let classes = parts.0.get_or_init(|| {
+        match (self, self.classes(rules, budget), rules) {
+            (Self::Fixed(groups), ..) => groups.to_vec(),
+            (_, Some(classes), _) => classes.groups(who),
+            (Self::Paths(paths, _), None, Some(rules)) => rules.groups(paths, who, budget),
+            _ => Vec::new(),
+        }
+    }
+
+    fn classes(&self, rules: Option<&Rules>, budget: usize) -> Option<&Classes> {
+        match self {
+            Self::Fixed(_) => None,
+            Self::Classes(classes) => Some(classes),
+            Self::Paths(paths, parts) => parts
+                .0
+                .get_or_init(|| {
+                    let rules = rules?;
                     let limits = (OWNER_INDEX_BYTES, budget);
-                    rules
-                        .whole()
-                        .map_or_else(|| Classes::in_parts(rules, paths, limits), |_| None)
-                });
-                match classes {
-                    Some(classes) => classes.groups(who),
-                    None => rules.groups(paths, who, budget),
-                }
-            }
-            (Self::Paths(..), None) => Vec::new(),
+                    rules.whole().map_or_else(
+                        || Classes::in_parts(rules, paths, limits),
+                        |view| Classes::by(rules, view, paths, limits),
+                    )
+                })
+                .as_ref(),
         }
     }
 }
@@ -537,7 +550,7 @@ impl Classes {
         room: &mut usize,
     ) -> Option<Self> {
         let Some(found) = rules.reachable(paths, room) else {
-            return Self::by(rules, rules.whole()?, paths, limits);
+            return Self::by(rules, rules.whole.get()?.as_ref()?, paths, limits);
         };
         if found.len().saturating_mul(paths.len()) <= DIRECT {
             return Self::direct(rules, &found, paths, limits.0);
@@ -631,7 +644,12 @@ impl Classes {
         Some((classes, of_files))
     }
 
-    fn by(rules: &Rules, view: &View, paths: &[String], limits: (usize, usize)) -> Option<Self> {
+    fn by(
+        rules: &Rules,
+        view: &View,
+        paths: &[impl AsRef<str>],
+        limits: (usize, usize),
+    ) -> Option<Self> {
         Self::by_files(rules, view, paths, limits).map(|(classes, _)| classes)
     }
 
@@ -4200,7 +4218,10 @@ fn owners(
         Some(classes) => OwnerIndex::Classes(classes),
         None => OwnerIndex::Paths(
             paths.into_iter().map(String::into_boxed_str).collect(),
-            PartIndex::default(),
+            match rules.whole.get() {
+                Some(Some(_)) => PartIndex(OnceLock::from(None)),
+                _ => PartIndex::default(),
+            },
         ),
     };
     Ok(Owners {
@@ -4668,9 +4689,13 @@ mod tests {
         groups
     }
 
+    fn whole_index(rules: &Rules, paths: &[String], limits: (usize, usize)) -> Option<Classes> {
+        Classes::by(rules, rules.whole()?, paths, limits)
+    }
+
     fn index_groups(rules: &Rules, paths: &[String], who: &Writers<'_>) -> [Vec<Vec<String>>; 2] {
         let limits = (OWNER_INDEX_BYTES, WALK_BYTES);
-        let Some(classes) = Classes::of(rules, paths, limits, &mut 0) else {
+        let Some(classes) = whole_index(rules, paths, limits) else {
             panic!("the index passed its limit");
         };
         let groups = classes.groups(who);
@@ -4693,8 +4718,8 @@ mod tests {
         if !groups.is_empty() {
             assert!(Classes::direct(&fresh, &found, paths, 0).is_none());
         }
-        assert!(Classes::of(rules, paths, (0, WALK_BYTES), &mut 0).is_none());
-        assert!(Classes::of(rules, paths, (OWNER_INDEX_BYTES, 0), &mut 0).is_none());
+        assert!(whole_index(rules, paths, (0, WALK_BYTES)).is_none());
+        assert!(whole_index(rules, paths, (OWNER_INDEX_BYTES, 0)).is_none());
         let split: Box<[Box<str>]> = paths.iter().map(|path| path.as_str().into()).collect();
         let paths = OwnerIndex::Paths(split, PartIndex::default());
         let split = paths.groups(Some(rules), who, 0);
@@ -4778,7 +4803,7 @@ mod tests {
             // rule, which holds the owners of each rule a few times, but not a chain of the
             // shared rules for each file, which takes 400 KB
             let rules = Rules::of(text.clone(), LIMITS);
-            let Some(classes) = Classes::of(&rules, &paths, (room, WALK_BYTES), &mut 0) else {
+            let Some(classes) = whole_index(&rules, &paths, (room, WALK_BYTES)) else {
                 panic!("the index passed its limit");
             };
 
@@ -4804,7 +4829,7 @@ mod tests {
         let paths: Vec<String> = (0..256).map(|m| format!("p{m}/own")).collect();
 
         // When the index of the files is built in the walk room of the server
-        let classes = Classes::of(&rules, &paths, (OWNER_INDEX_BYTES, WALK_BYTES), &mut 0);
+        let classes = whole_index(&rules, &paths, (OWNER_INDEX_BYTES, WALK_BYTES));
 
         // Then it fits, and each file takes the owner of its own directory
         let Some(classes) = classes else {
@@ -4829,8 +4854,8 @@ mod tests {
         // When a walk of all rules, in a room that cannot index the 4096 rules, reads the
         // owners of a change
         let room = 256 << 10;
-        let classes = Classes::of(&shared, &paths, (OWNER_INDEX_BYTES, room), &mut 0);
-        let without = Classes::of(&unshared, &paths, (OWNER_INDEX_BYTES, room), &mut 0);
+        let classes = whole_index(&shared, &paths, (OWNER_INDEX_BYTES, room));
+        let without = whole_index(&unshared, &paths, (OWNER_INDEX_BYTES, room));
 
         // Then only the rules with a shared index fit, and the change takes its rule's owner
         let Some(classes) = classes else {
@@ -4901,7 +4926,7 @@ mod tests {
         let paths: Vec<String> = names.iter().map(|name| format!("{name}/own")).collect();
 
         // When the index of the files is built in the walk room of the server
-        let classes = Classes::of(&rules, &paths, (OWNER_INDEX_BYTES, WALK_BYTES), &mut 0);
+        let classes = whole_index(&rules, &paths, (OWNER_INDEX_BYTES, WALK_BYTES));
 
         // Then it fits, and each file takes the owner of its own directory
         let Some(classes) = classes else {
@@ -4935,7 +4960,7 @@ mod tests {
 
             // When the index of the files is built in a walk room of 4 MiB, which holds the
             // steps of every glob for some of the directories but not for each
-            let classes = Classes::of(&rules, &paths, (OWNER_INDEX_BYTES, 4 << 20), &mut 0);
+            let classes = whole_index(&rules, &paths, (OWNER_INDEX_BYTES, 4 << 20));
 
             // Then it fits, and each file takes the owner of its own directory
             let Some(classes) = classes else {
@@ -5072,11 +5097,7 @@ mod tests {
             let OwnerIndex::Paths(_, parts) = &index else {
                 panic!("not an index of paths");
             };
-            assert_eq!(
-                parts.0.get().is_some_and(Option::is_some),
-                rules.whole().is_none(),
-                "limit {limit}"
-            );
+            assert!(parts.0.get().is_some_and(Option::is_some), "limit {limit}");
             let all = narrow(rules.all.len());
             let Some(heavy) = (0..all).find(|&i| rules.pattern(i) == heavy) else {
                 panic!("no rule of the pattern {heavy}");
@@ -5132,6 +5153,30 @@ mod tests {
 
         // Then the second takes the room of its 1024 spare slots more
         assert_eq!(spacious - exact, 1024 * size_of::<u32>());
+    }
+
+    #[test]
+    fn a_push_that_reaches_more_rules_than_its_room_leaves_the_whole_view_to_the_first_read() {
+        // Given two rules that cover any path, and a push that has room for none of them
+        let text = "* @a\n*.md @b\n";
+        let rules = Rules::of(text.to_owned(), LIMITS);
+        let paths = vec!["README.md".to_owned(), "src/a.rs".to_owned()];
+        let limits = (OWNER_INDEX_BYTES, WALK_BYTES);
+        let who = Writers(&["*"]);
+
+        // When the push indexes the files before and after a read builds the whole view
+        let before = Classes::of(&rules, &paths, limits, &mut 0);
+        let unbuilt = rules.whole.get().is_none();
+        let built = rules.whole().is_some();
+        let after = Classes::of(&rules, &paths, limits, &mut 0);
+
+        // Then the first push leaves the view to the read, and a later push indexes the files
+        // from the view that the read built
+        assert!(before.is_none() && unbuilt && built);
+        assert_eq!(
+            after.map(|classes| classes.groups(&who)),
+            Some(last_valid_owners(text, &paths, &who))
+        );
     }
 
     #[test]
