@@ -10,7 +10,7 @@ use hubdouble_model::{Account, ApiError, FieldError, Grant, Requirement, Scope, 
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Entity, Rows, Tx, TxMut};
 use pgp::armor::Dearmor;
-use pgp::composed::{SignedPublicKey, SignedPublicKeyParser};
+use pgp::composed::{SignedPublicKey, SignedPublicKeyParser, SignedPublicSubKey};
 use pgp::packet::{Packet, PacketParser, PacketTrait, Signature, SignatureType, SignatureVersion};
 use pgp::ser::Serialize as _;
 use pgp::types::{KeyDetails, PacketHeaderVersion, PublicParams, Tag};
@@ -265,6 +265,28 @@ fn written(key: &SignedPublicKey) -> Option<Vec<Vec<u8>>> {
         .collect()
 }
 
+struct Refused;
+
+fn subkey(
+    sub: &SignedPublicSubKey,
+    own: &dyn Fn(&&Signature) -> bool,
+) -> Result<Option<Material>, Refused> {
+    let ours = || sub.signatures.iter().filter(|s| own(s));
+    newest(ours(), &[SignatureType::SubkeyBinding]).ok_or(Refused)?;
+    let current = |s: &&Signature| {
+        matches!(
+            s.version(),
+            SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6
+        )
+    };
+    let Some(binding) = newest(ours().filter(current), &[SignatureType::SubkeyBinding]) else {
+        return Ok(None);
+    };
+    let revoked = newest(ours(), &[SignatureType::SubkeyRevocation]).is_some();
+    let m = material(Tag::PublicSubkey, &sub.key, Some(binding), revoked).ok_or(Refused)?;
+    Ok((!(m.revoked && m.can_sign)).then_some(m))
+}
+
 fn read(armored: &str) -> Option<Read> {
     let key = one_key(armored)?;
     let own_key_id = key.primary_key.legacy_key_id();
@@ -320,33 +342,12 @@ fn read(armored: &str) -> Option<Read> {
             )
         });
     let primary = material(Tag::PublicKey, &key.primary_key, binding, false)?;
-    let current = |s: &&Signature| {
-        matches!(
-            s.version(),
-            SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6
-        )
-    };
     let subkeys: Vec<Material> = key
         .public_subkeys
         .iter()
-        .map(|sub| {
-            let binding = newest(
-                sub.signatures.iter().filter(own).filter(current),
-                &[SignatureType::SubkeyBinding],
-            );
-            let revoked = newest(
-                sub.signatures.iter().filter(own),
-                &[SignatureType::SubkeyRevocation],
-            )
-            .is_some();
-            match binding {
-                Some(binding) => {
-                    material(Tag::PublicSubkey, &sub.key, Some(binding), revoked).map(Some)
-                }
-                None => Some(None),
-            }
-        })
-        .collect::<Option<Vec<_>>>()?
+        .map(|sub| subkey(sub, &own))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?
         .into_iter()
         .flatten()
         .collect();
@@ -666,6 +667,7 @@ mod tests {
     const TWO_KEYS: &str = include_str!("../testdata/gpg/two-keys.asc");
     const PHOTO: &str = include_str!("../testdata/gpg/photo-between-user-ids.asc");
     const SAME_ADDRESS: &str = include_str!("../testdata/gpg/two-user-ids-one-address.asc");
+    const REVOKED_SIGNING: &str = include_str!("../testdata/gpg/revoked-signing-subkey.asc");
     const REVOKED_SUBKEY: &str = include_str!("../testdata/gpg/revoked-encryption-subkey.asc");
 
     fn capabilities(m: &Material) -> [bool; 4] {
@@ -771,6 +773,54 @@ mod tests {
             subkeys,
             [("1EA463CD6EA37C86", true), ("DC12173E403E0973", false)]
         );
+    }
+
+    #[test]
+    fn a_signing_subkey_that_the_key_revoked_is_not_listed() {
+        // Given a key that gpg lists as 050B686AEEEAC970 with the revoked signing subkey
+        // 57D9EB5FC8478C54 (`sub:r`, usage `s`) and the encryption subkey F652A76A9F6412AB
+        // When it is read
+        let key = read(REVOKED_SIGNING).expect("a key");
+
+        // Then only the encryption subkey is listed, as live `users/grahamc/gpg_keys` leaves
+        // out a revoked signing subkey (2026-12-02)
+        let ids: Vec<&str> = key.subkeys.iter().map(|m| m.key_id.as_str()).collect();
+        assert_eq!(ids, ["F652A76A9F6412AB"]);
+    }
+
+    #[test]
+    fn a_subkey_with_only_a_revocation_is_refused() {
+        // Given the key with the revoked encryption subkey, without that subkey's binding
+        let mut bytes = Vec::new();
+        Dearmor::new(REVOKED_SUBKEY.as_bytes())
+            .read_to_end(&mut bytes)
+            .expect("armor");
+        let packets: Vec<Packet> = PacketParser::new(bytes.as_slice())
+            .collect::<Result<_, _>>()
+            .expect("packets");
+        let subkey = packets
+            .iter()
+            .position(|p| p.tag() == Tag::PublicSubkey)
+            .expect("a subkey packet");
+        let mut kept = Vec::new();
+        let mut in_first_subkey = false;
+        for (i, packet) in packets.iter().enumerate() {
+            if i == subkey {
+                in_first_subkey = true;
+            } else if packet.tag() != Tag::Signature {
+                in_first_subkey = false;
+            }
+            let binding = matches!(packet, Packet::Signature(s)
+                if s.typ() == Some(SignatureType::SubkeyBinding));
+            if !(in_first_subkey && binding) {
+                kept.extend(packet.to_bytes().expect("a packet"));
+            }
+        }
+        let armored = format!("{ARMOR_START}\n\n{}\n{ARMOR_END}\n", STANDARD.encode(kept));
+
+        // When it is read
+        // Then it is refused, as the subkey has no binding signature
+        assert_eq!(read(&armored), None);
     }
 
     #[test]
