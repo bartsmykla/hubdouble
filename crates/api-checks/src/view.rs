@@ -166,37 +166,63 @@ impl<'a> View<'a> {
         Some(Integration::new(self.urls, app, owner))
     }
 
+    /// The open pull requests whose head is `sha` on this repository: those of this repository
+    /// first, then those whose base is another repository of its fork network, by repository ID.
     pub fn pulls(&self, sha: &str) -> Vec<PullRequestMinimal> {
-        let repo = PullRequestMinimalRepo {
+        let head = PullRequestMinimalRepo {
             id: self.repo.id,
             url: format!("{}/repos/{}", self.urls.api, self.name),
             name: self.repo.name.clone(),
         };
-        self.tx
-            .table::<Issues>()
-            .in_repo(self.repo.id)
-            .filter(|issue| issue.state == IssueState::Open)
-            .filter_map(|issue| Some((issue, issue.pull.as_ref()?)))
-            .filter(|(_, pull)| pull.head.sha == sha && pull.head.repo_id == Some(self.repo.id))
-            .map(|(issue, pull)| PullRequestMinimal {
+        let repos = self.tx.table::<Repos>();
+        let root = repos.root(self.repo.id);
+        let others = repos
+            .iter()
+            .filter(|r| r.id != self.repo.id && (r.fork_of.is_some() || r.id == root))
+            .filter(|r| repos.root(r.id) == root);
+        let mut found = Vec::new();
+        for base in std::iter::once(self.repo).chain(others.map(AsRef::as_ref)) {
+            let mut open = self
+                .tx
+                .table::<Issues>()
+                .in_repo(base.id)
+                .filter(|issue| issue.state == IssueState::Open)
+                .filter_map(|issue| Some((issue, issue.pull.as_ref()?)))
+                .filter(|(_, pull)| pull.head.sha == sha && pull.head.repo_id == Some(self.repo.id))
+                .peekable();
+            if open.peek().is_none() {
+                continue;
+            }
+            let full = if base.id == self.repo.id {
+                self.name.clone()
+            } else {
+                let Some(owner) = self.tx.table::<Accounts>().get(base.owner_id) else {
+                    continue;
+                };
+                format!("{}/{}", escape(&owner.login), escape(&base.name))
+            };
+            let base_repo = PullRequestMinimalRepo {
+                id: base.id,
+                url: format!("{}/repos/{full}", self.urls.api),
+                name: base.name.clone(),
+            };
+            found.extend(open.map(|(issue, pull)| PullRequestMinimal {
                 id: pull.id,
                 number: issue.number,
-                url: format!(
-                    "{}/repos/{}/pulls/{}",
-                    self.urls.api, self.name, issue.number
-                ),
+                url: format!("{}/repos/{full}/pulls/{}", self.urls.api, issue.number),
                 head: PullRequestMinimalRef {
                     ref_name: pull.head.ref_name.clone(),
                     sha: pull.head.sha.clone(),
-                    repo: repo.clone(),
+                    repo: head.clone(),
                 },
                 base: PullRequestMinimalRef {
                     ref_name: pull.base.ref_name.clone(),
                     sha: pull.base.sha.clone(),
-                    repo: repo.clone(),
+                    repo: base_repo.clone(),
                 },
-            })
-            .collect()
+            }));
+        }
+        found
     }
 
     pub fn run(&self, run: &CheckRun) -> render::CheckRun {

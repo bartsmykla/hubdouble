@@ -68,8 +68,12 @@ fn token(
 }
 
 async fn start() -> TestServer {
-    let mut builder = TestServer::builder().register(hubdouble_api_checks::register);
-    for entry in entries() {
+    start_with(TestServer::builder(), entries()).await
+}
+
+async fn start_with(builder: hubdouble_testkit::Builder, entries: Vec<Value>) -> TestServer {
+    let mut builder = builder.register(hubdouble_api_checks::register);
+    for entry in entries {
         builder = builder.entry(entry);
     }
     let server = builder.start().await;
@@ -490,4 +494,48 @@ async fn an_annotated_tag_id_names_no_commit_for_the_checks_api_only() {
     assert_eq!(by_name.status, StatusCode::OK);
     assert_eq!(combined.status, StatusCode::OK);
     assert_eq!(statuses.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_suite_lists_the_pull_requests_whose_base_is_a_fork() {
+    // Given bob's fork of acme/public with a pull request from acme:feature, as edisplay/githubcli pull request 1 has cli/cli:trunk as its head
+    let mut seed = entries();
+    seed.push(
+        json!({"kind": "repository", "id": 3301, "owner": fixture::BOB,
+        "name": "public", "visibility": "public", "fork_of": "acme/public"}),
+    );
+    seed.push(json!({"kind": "pull_request", "repository": "bob/public",
+        "user": fixture::BOB, "title": "Take the feature", "head": "acme:feature",
+        "head_repo": "acme/public", "base": "main"}));
+    let builder = TestServer::builder().register(hubdouble_api_pulls::register);
+    let server = start_with(builder, seed).await;
+    let client = app_client(&server);
+    let head = push_feature(&server);
+    let suites = format!(
+        "repos/acme/public/commits/{head}/check-suites?app_id={}",
+        fixture::APP_ID
+    );
+    // When
+    let listed = checked(
+        &client.get(&suites).await,
+        200,
+        "checks/list-suites-for-ref",
+    );
+    let suite = listed["check_suites"][0]["id"].as_i64().unwrap_or_default();
+    let got = checked(
+        &client.get(&format!("{SUITES}/{suite}")).await,
+        200,
+        "checks/get-suite",
+    );
+    // Then the fork's pull request is listed with the fork as its base, as live cli/cli suite 126381771843 lists it
+    let pull = &got["pull_requests"][0];
+    assert_eq!(pull["number"], 1);
+    assert_eq!(pull["head"]["repo"]["id"], fixture::PUBLIC_REPO_ID);
+    assert_eq!(pull["head"]["sha"], head);
+    assert_eq!(pull["base"]["repo"]["id"], 3301);
+    assert!(
+        pull["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/repos/bob/public/pulls/1"))
+    );
 }
