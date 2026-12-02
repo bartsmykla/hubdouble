@@ -800,12 +800,10 @@ impl Merged {
     fn add(&mut self, classes: Classes, of_files: &[u32], limit: usize) -> Option<()> {
         self.joined.clear();
         let part_bytes = classes.bytes() + size_of_val(of_files);
+        let owner_bytes: usize = classes.owners.iter().map(|names| names_bytes(names)).sum();
+        let ids_bytes = classes.owners.len() * size_of::<u32>();
         let growth = map_growth(&self.owners, classes.owners.len())
-            + classes
-                .owners
-                .iter()
-                .map(|names| names_bytes(names))
-                .sum::<usize>()
+            + ids_bytes
             + list_growth(&self.chains, classes.chains.len())
             + list_growth(&self.chain_ends, classes.chain_ends.len())
             + list_growth(&self.lists, classes.lists.len())
@@ -837,7 +835,9 @@ impl Merged {
             .extend(classes.lists.iter().map(|&class| class + offset));
         self.list_ends
             .extend(classes.list_ends.iter().map(|&end| end + at));
-        let rest = self.bytes() - list_bytes(&self.joins) - table_bytes(&self.joined) + part_bytes;
+        let rest = self.bytes() - list_bytes(&self.joins) - table_bytes(&self.joined) + part_bytes
+            - owner_bytes
+            + ids_bytes;
         let Self {
             joins,
             joined,
@@ -1494,29 +1494,40 @@ impl<'g> Groups<'g> {
         narrow(self.fixed.len() + self.added.len() - 1)
     }
 
-    fn union(&mut self, parts: &mut Vec<u32>) -> u32 {
+    fn union(&mut self, parts: &mut Vec<u32>, room: &mut usize) -> Option<u32> {
         parts.sort_unstable();
         parts.dedup();
         if let [one] = *parts.as_slice() {
-            return one;
+            return Some(one);
         }
         if let Some(&id) = self.unions.get(parts.as_slice()) {
-            return id;
+            return Some(id);
         }
+        let before = self.held();
+        room.checked_sub(
+            2 * size_of_val(parts.as_slice())
+                + vec_growth(&self.added, 1)
+                + table_growth(&self.unions, 1),
+        )?;
         let parts: Box<[u32]> = parts.as_slice().into();
         self.bytes += parts.len() * size_of::<u32>();
         let id = self.push(Group::Union(parts.clone()));
         self.unions.insert(parts, id);
-        id
+        *room = (*room + before).checked_sub(self.held())?;
+        Some(id)
     }
 
-    fn union_of(&mut self, same: &[(u32, u32)], scratch: &mut Vec<u32>) -> u32 {
+    fn union_of(
+        &mut self,
+        same: &[(u32, u32)],
+        (scratch, room): (&mut Vec<u32>, &mut usize),
+    ) -> Option<u32> {
         if let [(_, one)] = *same {
-            return one;
+            return Some(one);
         }
         scratch.clear();
         scratch.extend(same.iter().map(|&(_, group)| group));
-        self.union(scratch)
+        self.union(scratch, room)
     }
 }
 
@@ -1697,19 +1708,24 @@ impl Index {
         (held, limit): (&mut usize, usize),
     ) -> Option<Self> {
         let n = entries.len();
+        let mut unions = groups.most(2 * n);
         let most = Index::most(n)
             + 3 * n * size_of::<(u32, u32)>()
-            + groups.most(2 * n)
+            + unions
             + list_growth(&groups.added, 2 * n);
         if *held + groups.held() + most > limit {
             return None;
         }
-        let index = Index::of(grouped(entries, groups), states, groups);
+        let index = Index::of(grouped(entries, groups), states, (groups, &mut unions))?;
         *held += index.bytes();
         Some(index)
     }
 
-    fn of(entries: Steps, states: &[State], groups: &mut Groups<'_>) -> Self {
+    fn of(
+        entries: Steps,
+        states: &[State],
+        (groups, room): (&mut Groups<'_>, &mut usize),
+    ) -> Option<Self> {
         let firsts = entries.iter().filter_map(|&(state, group)| {
             let first = states.get(state as usize)?.first;
             (first != NONE).then_some((first, group))
@@ -1740,7 +1756,7 @@ impl Index {
             let from = narrow(index.fans.len());
             for fan in same.chunk_by(|a, b| a.1 == b.1) {
                 let steps = fan.iter().map(|e| (e.2, e.3));
-                let steps = index.fan(steps, groups, &mut scratch);
+                let steps = index.fan(steps, groups, (&mut scratch, &mut *room))?;
                 let glob = fan.first().and_then(|e| states.get(e.4 as usize));
                 let glob = glob.map_or(0..0, |at| at.glob.clone());
                 index.fans.push(Fan { glob, steps });
@@ -1751,7 +1767,11 @@ impl Index {
         }
         loose.sort_unstable();
         for kind in loose.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            let steps = index.fan(kind.iter().map(|e| (e.2, e.3)), groups, &mut scratch);
+            let steps = index.fan(
+                kind.iter().map(|e| (e.2, e.3)),
+                groups,
+                (&mut scratch, &mut *room),
+            )?;
             if let Some(&(count, star, ..)) = kind.first() {
                 index.loose.push((count, star, narrow(index.fans.len())));
                 index.fans.push(Fan { glob: 0..0, steps });
@@ -1774,7 +1794,7 @@ impl Index {
         index.loose.shrink_to_fit();
         index.spans.shrink_to_fit();
         index.checked.shrink_to_fit();
-        index
+        Some(index)
     }
 
     fn most(entries: usize) -> usize {
@@ -1791,16 +1811,17 @@ impl Index {
         &mut self,
         steps: impl Iterator<Item = (u32, u32)>,
         groups: &mut Groups<'_>,
-        scratch: &mut Vec<u32>,
-    ) -> Range<u32> {
+        (scratch, room): (&mut Vec<u32>, &mut usize),
+    ) -> Option<Range<u32>> {
         let from = narrow(self.steps.len());
         let steps: Steps = steps.collect();
         for same in steps.chunk_by(|a, b| a.0 == b.0) {
             if let Some(&(next, _)) = same.first() {
-                self.steps.push((next, groups.union_of(same, scratch)));
+                let group = groups.union_of(same, (&mut *scratch, &mut *room))?;
+                self.steps.push((next, group));
             }
         }
-        from..narrow(self.steps.len())
+        Some(from..narrow(self.steps.len()))
     }
 
     fn find(
@@ -1912,16 +1933,17 @@ impl Built {
             return Some(id);
         }
         let n = entries.len();
+        let mut unions = groups.most(2 * n);
         let most = Index::most(n)
             + 2 * n * size_of::<(u32, u32)>()
             + vec_growth(&self.indexes, 1)
             + vec_growth(&self.entries, 1)
             + table_growth(&self.ids, 1)
-            + groups.most(2 * n);
+            + unions;
         *room = room.checked_sub(most)?;
         let before = self.held() + groups.held();
         let key: Box<[(u32, u32)]> = entries.as_slice().into();
-        let index = Index::of(entries, states, groups);
+        let index = Index::of(entries, states, (groups, &mut unions))?;
         self.bytes += index.bytes() + 2 * key.len() * size_of::<(u32, u32)>();
         let id = narrow(self.next());
         self.indexes.push(index);
@@ -2107,16 +2129,19 @@ impl Matcher {
     fn keys(&self, segment: &str, chars: u32, out: &mut Vec<u64>, room: &mut usize) -> Option<()> {
         out.clear();
         let bytes = segment.as_bytes();
-        let most = 2 * self.known.len() + 2;
         let mut add = |kind: u8, part: &[u8]| {
             for key in [key_of(kind, part, 0), key_of(kind, part, chars)] {
-                if self.known.contains(&key) {
-                    push_within(out, key, room)?;
+                if !self.known.contains(&key) {
+                    continue;
                 }
-            }
-            if out.len() > most {
-                out.sort_unstable();
-                out.dedup();
+                if out.len() == out.capacity() {
+                    out.sort_unstable();
+                    out.dedup();
+                    if 2 * out.len() > out.capacity() {
+                        reserve_within(out, out.capacity(), room)?;
+                    }
+                }
+                push_within(out, key, room)?;
             }
             Some(())
         };
@@ -2520,7 +2545,7 @@ fn joined(at: &mut Stepper<'_, '_>, out: &mut Vec<Stepped>) -> Option<()> {
     if hits < 2 {
         return Some(());
     }
-    let mut room = at.room_after(at.groups.most(2 * hits))?;
+    let mut room = at.room()?;
     let [file, dir, _] = &mut at.scratch;
     file.clear();
     dir.clear();
@@ -2531,16 +2556,15 @@ fn joined(at: &mut Stepper<'_, '_>, out: &mut Vec<Stepped>) -> Option<()> {
         dir.extend(part.dir.take());
     }
     let same = file == dir;
-    let file = (!file.is_empty()).then(|| at.groups.union(file));
-    let joined = Stepped {
-        file,
-        dir: if same {
-            file
-        } else {
-            (!dir.is_empty()).then(|| at.groups.union(dir))
-        },
-        ..Stepped::default()
-    };
+    let mut joined = Stepped::default();
+    if !file.is_empty() {
+        joined.file = Some(at.groups.union(file, &mut room)?);
+    }
+    if same {
+        joined.dir = joined.file;
+    } else if !dir.is_empty() {
+        joined.dir = Some(at.groups.union(dir, &mut room)?);
+    }
     out.retain(|part| part.frame.is_some() || part.scope.is_some());
     at.hold(out, 1)?;
     out.push(joined);
@@ -2750,7 +2774,7 @@ impl Matcher {
 
     fn stepped(
         &self,
-        (found, room): (&mut [(u32, u32)], usize),
+        (found, mut room): (&mut [(u32, u32)], usize),
         (groups, built): (&mut Groups<'_>, &mut Built),
         scratch: &mut [Vec<u32>; 3],
     ) -> Option<Stepped> {
@@ -2758,7 +2782,6 @@ impl Matcher {
         if found.is_empty() {
             return Some(stepped);
         }
-        let mut room = room.checked_sub(groups.most(3 * found.len()))?;
         found.sort_unstable();
         let [file, dir, parts] = scratch;
         file.clear();
@@ -2775,7 +2798,7 @@ impl Matcher {
                 parts.clear();
                 reserve_within(parts, same.len(), &mut room)?;
             }
-            let group = groups.union_of(same, parts);
+            let group = groups.union_of(same, (parts, &mut room))?;
             match at.step {
                 Step::Done => {
                     if at.takes.file {
@@ -2790,6 +2813,12 @@ impl Matcher {
             }
         }
         enclosed.sort_unstable();
+        if !file.is_empty() {
+            stepped.file = Some(groups.union(file, &mut room)?);
+        }
+        if !dir.is_empty() {
+            stepped.dir = Some(groups.union(dir, &mut room)?);
+        }
         let mut index = |entries: Steps, groups: &mut Groups<'_>| {
             if entries.is_empty() {
                 return Some(None);
@@ -2798,8 +2827,6 @@ impl Matcher {
                 .add(entries, (&self.states, &mut room), groups)
                 .map(Some)
         };
-        stepped.file = (!file.is_empty()).then(|| groups.union(file));
-        stepped.dir = (!dir.is_empty()).then(|| groups.union(dir));
         stepped.frame = index(plain, groups)?;
         stepped.scope = index(enclosed, groups)?;
         Some(stepped)
@@ -4736,6 +4763,30 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_of_a_name_that_repeats_one_word_take_room_only_for_its_own_keys() {
+        // Given 4096 rules that each take a word of 8 digits inside a name, the first of them
+        // 00000000, and a name that repeats 00000000 1000 times
+        let words: Vec<String> = (0..4096_u32).map(|n| format!("{:08}", n * 7919)).collect();
+        let text = words
+            .iter()
+            .fold(String::new(), |text, word| text + &format!("*{word}* @o\n"));
+        let rules = Rules::of(text, LIMITS);
+        let matcher = &whole(&rules).matcher;
+        let name = "00000000".repeat(1000);
+
+        // When the matcher makes the keys of the name in 1 KiB, room for 128 keys
+        let mut keys = Vec::new();
+        let made = matcher.keys(&name, narrow(name.len()), &mut keys, &mut (1 << 10));
+
+        // Then the keys fit, each once, as the name holds only the keys of one rule of the
+        // 4096
+        assert!(made.is_some());
+        assert!(!keys.is_empty() && keys.len() <= 2);
+        assert!(keys.iter().all(|key| matcher.known.contains(key)));
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
     fn a_walk_over_a_long_name_holds_the_keys_of_the_name_within_its_room() {
         // Given 4096 rules that each take a word of 8 digits inside a name, and a file whose
         // name holds every word
@@ -4789,7 +4840,7 @@ mod tests {
     }
 
     #[test]
-    fn a_step_of_finished_rules_holds_no_room_for_the_steps_after_them() {
+    fn a_step_of_finished_rules_takes_room_only_for_the_union_it_makes() {
         // Given a matcher whose rule ends in one finished state, and 4096 entries of that state
         let rules = Rules::of("a @o\n".to_owned(), LIMITS);
         let matcher = &whole(&rules).matcher;
@@ -4800,11 +4851,11 @@ mod tests {
             .map_or(0, narrow);
         let mut found: Vec<(u32, u32)> = (0..4096).map(|group| (done, group)).collect();
 
-        // When the step runs in the room of its groups, of the list of the groups it joins, and
-        // of 64 bytes more
+        // When the step runs in 64 KiB, more than the 48 KiB of the list of the 4096 groups it
+        // joins and of the union that keeps them twice
         let mut groups = Groups::new(&matcher.groups);
         let mut built = Built::after(matcher.wide.next());
-        let room = groups.most(3 * found.len()) + 4 * found.len() + 64;
+        let room = 64 << 10;
         let stepped = matcher.stepped(
             (&mut found, room),
             (&mut groups, &mut built),
@@ -4903,6 +4954,27 @@ mod tests {
             (&*classes.lists, &*classes.list_ends),
             (&shared[..], &[1000][..])
         );
+    }
+
+    #[test]
+    fn a_merge_holds_the_owner_lists_of_a_part_once_as_it_takes_them() {
+        // Given a part whose one owner list holds 25000 names of 12 bytes, 700 KB with their
+        // pointers, and a merge of 1000 files
+        let names: Box<[Box<str>]> = (0..25_000)
+            .map(|n| format!("@owner-{n:05}").into())
+            .collect();
+        let part = Classes {
+            owners: vec![names].into(),
+            ..part_of_lists(&[&[0]])
+        };
+        let mut merged = Merged::new(1000);
+
+        // When the merge adds the part within 1 MiB
+        let added = merged.add(part, &[0; 1000], 1 << 20);
+
+        // Then the part fits, as the merge takes the names without a copy
+        assert!(added.is_some());
+        assert!(merged.bytes() <= 1 << 20);
     }
 
     #[test]
