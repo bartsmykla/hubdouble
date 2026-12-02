@@ -448,6 +448,7 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
     // child from root, which he does not maintain, under side, which he does
     assert_eq!(alone["privacy"], "secret");
     assert_eq!(alone["permission"], "pull");
+    assert_eq!(alone["description"], "");
     assert_eq!(nested["privacy"], "closed");
     assert_eq!(nested["parent"]["id"], CHILD);
     expect(refused, 403);
@@ -1300,7 +1301,8 @@ async fn removing_a_direct_fork_from_a_team_deletes_the_private_forks_of_it_that
 
 #[tokio::test]
 async fn moving_a_team_from_its_parent_deletes_the_forks_of_members_who_lose_inherited_access() {
-    // Given upper, which gives acme/private, lower under it with bob, and bob's private fork
+    // Given upper, which gives acme/private, lower under it with bob and a grant on bob's
+    // private fork of acme/private
     let server = setup()
         .entry(json!({
             "kind": "team", "org": "acme", "name": "Upper",
@@ -1309,6 +1311,7 @@ async fn moving_a_team_from_its_parent_deletes_the_forks_of_members_who_lose_inh
         .entry(json!({
             "kind": "team", "org": "acme", "name": "Lower", "parent": "upper",
             "members": [{"login": "bob"}],
+            "repositories": [{"repository": "bob/private-fork", "permission": "read"}],
         }))
         .entry(json!({
             "kind": "repository", "owner": "bob", "name": "private-fork",
@@ -1320,19 +1323,81 @@ async fn moving_a_team_from_its_parent_deletes_the_forks_of_members_who_lose_inh
     expect(bob.get("repos/bob/private-fork").await, 200);
 
     // When alice takes lower out of upper
+    let edited = client(&server, OWNER)
+        .call_json(
+            Method::PATCH,
+            "orgs/acme/teams/lower",
+            &json!({"parent_team_id": null}),
+        )
+        .await;
+
+    // Then bob, who reached acme/private only through upper, loses his fork, and the answer
+    // counts lower's repositories as they are after that
+    let edited = expect(edited, 201).json();
+    expect(bob.get("repos/bob/private-fork").await, 404);
+    assert_eq!(edited["repos_count"], 0);
+}
+
+#[tokio::test]
+async fn removing_an_org_member_from_two_teams_keeps_the_grant_of_a_deleted_fork_gone() {
+    // Given bob in gate, his only way to acme/private, and in holders, which holds his private
+    // fork of it
+    let server = setup()
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Gate", "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Holders", "members": [{"login": "bob"}],
+            "repositories": [{"repository": "bob/private-fork", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "private-fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
+        .start()
+        .await;
+    let alice = client(&server, OWNER);
+
+    // When alice removes bob from acme
     expect(
-        client(&server, OWNER)
-            .call_json(
-                Method::PATCH,
-                "orgs/acme/teams/lower",
-                &json!({"parent_team_id": null}),
-            )
-            .await,
-        201,
+        alice.call(Method::DELETE, "orgs/acme/members/bob").await,
+        204,
     );
 
-    // Then bob, who reached acme/private only through upper, loses his fork
-    expect(bob.get("repos/bob/private-fork").await, 404);
+    // Then holders keeps no grant on the deleted fork
+    let holders = expect(alice.get("orgs/acme/teams/holders").await, 200).json();
+    assert_eq!(holders["repos_count"], 0);
+}
+
+#[tokio::test]
+async fn the_admin_api_adds_an_invited_user_to_a_team_as_pending_as_rest_does() {
+    // Given carol with a pending invitation to acme
+    let server = setup().start().await;
+    let invited = server
+        .admin(
+            Method::PUT,
+            "org/acme/members/carol",
+            Some(&json!({"state": "pending"})),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::NO_CONTENT);
+
+    // When the admin API adds her to crew
+    let added = server
+        .admin(
+            Method::PUT,
+            "team/acme/crew/members/carol",
+            Some(&json!({})),
+        )
+        .await;
+
+    // Then her crew membership waits for her, as the REST route makes it
+    assert_eq!(added.status, StatusCode::NO_CONTENT, "{:?}", added.body);
+    let membership = client(&server, OWNER)
+        .get("orgs/acme/teams/crew/memberships/carol")
+        .await;
+    assert_eq!(expect(membership, 200).json()["state"], "pending");
 }
 
 #[tokio::test]

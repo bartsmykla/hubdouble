@@ -208,13 +208,16 @@ pub fn remove(
     team_state::close_invitation(tx, org.id, user.id);
     if membership.state == MembershipState::Active {
         events::organization(tx, source, "member_removed", &membership, user);
-        let teams: Vec<_> = tx
+        let teams: Vec<i64> = tx
             .table::<Teams>()
             .teams_of(user.id)
             .filter(|t| t.org_id == org.id)
-            .cloned()
+            .map(|t| t.id)
             .collect();
-        for team in teams {
+        for id in teams {
+            let Some(team) = tx.table::<Teams>().get(id).cloned() else {
+                continue;
+            };
             admin_teams::change_member(tx, source, &team, user, now, None)?;
         }
         let repos: Vec<_> = tx

@@ -11,10 +11,10 @@ use serde_json::{Map, Value};
 
 use crate::hierarchy::{self, descendants};
 use crate::rest::{team_membership, user};
-use crate::team_state::{self, Invitation, OrgInvitations, Sent, TeamInvitations};
+use crate::team_state::{OrgInvitations, Sent, TeamInvitations};
 use crate::teams::{invalid, manages, named, not_manager, owns};
 use crate::view::TeamMemberView;
-use crate::{MEMBER_WRITE, TEAM_INVITATIONS, TEAMS, admin_teams, changes, events, members};
+use crate::{MEMBER_WRITE, TEAM_INVITATIONS, TEAMS, admin_teams, events, members};
 
 pub fn register(rest: &mut Registry) {
     rest.handle("teams/list-members-in-org", TEAMS, list_members);
@@ -112,39 +112,11 @@ pub fn put_member(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Arc<Team>) -> Resul
             "Only organization owners can add a user outside the organization to a team.",
         ));
     }
-    let invited = ctx
-        .tx()
-        .table::<Memberships>()
-        .of(org.id, account.id)
-        .is_some();
     let sender = members::sender(ctx, org);
     let now = ctx.now();
     let tx = ctx.tx_mut()?;
     let source = events::Source { org, sender };
-    if member {
-        admin_teams::change_member(tx, &source, t, &account, now, Some(role))?;
-    } else {
-        let first = tx
-            .table::<TeamInvitations>()
-            .get(t.id, account.id)
-            .copied()
-            .unwrap_or(Invitation {
-                role,
-                inviter: sender,
-                created_at: now,
-            });
-        team_state::invite(tx, t.id, account.id, Invitation { role, ..first });
-        if !invited {
-            changes::put(
-                tx,
-                &source,
-                &account,
-                OrgRole::Member,
-                MembershipState::Pending,
-                now,
-            )?;
-        }
-    }
+    admin_teams::join_or_invite(tx, &source, t, &account, role, now)?;
     let t = admin_teams::current(ctx.tx(), t.id)?;
     Reply::json(&team_membership(ctx, &t, &account).ok_or_else(ApiError::not_found)?)
 }

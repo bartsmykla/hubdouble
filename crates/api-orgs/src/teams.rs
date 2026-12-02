@@ -344,7 +344,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     no_nulls(&body, &[])?;
     let (name, slug) = name(&body)?.ok_or_else(|| invalid("Team", "name", "missing_field"))?;
-    let description = text(&body, "description")?.value();
+    let description = Some(text(&body, "description")?.value().unwrap_or_default());
     let notifications = choice(&body, "notification_setting", &NOTIFICATIONS)?.unwrap_or(true);
     let permission = choice(&body, "permission", &CREATE_PERMISSIONS)?.unwrap_or(RepoRole::Read);
     let parent = parent(ctx, &org, &body, None)?.value();

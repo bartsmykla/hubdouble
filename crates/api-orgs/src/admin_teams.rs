@@ -4,11 +4,11 @@ use std::sync::Arc;
 use http::Method;
 use hubdouble_admin::{Admin, SeedCtx};
 use hubdouble_model::{
-    Account, ApiError, Repo, RepoRole, Team, TeamMember, TeamPrivacy, TeamRepo, TeamRole,
-    Timestamp, node_id,
+    Account, ApiError, MembershipState, OrgRole, Repo, RepoRole, Team, TeamMember, TeamPrivacy,
+    TeamRepo, TeamRole, Timestamp, node_id,
 };
 use hubdouble_rest::Params;
-use hubdouble_store::{Deleted, Repos, Teams, Tx, TxMut};
+use hubdouble_store::{Deleted, Memberships, Repos, Teams, Tx, TxMut};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
@@ -407,6 +407,7 @@ pub fn save(
     events::team(tx, source, "edited", &saved, None, Some(changes));
     if let Some((granted, members)) = moved {
         changes::revoke_forks(tx, &granted, &members)?;
+        return current(tx, saved.id);
     }
     Ok(saved)
 }
@@ -512,7 +513,53 @@ fn member_action(
         org: &org,
         sender: sender(tx, &org, author)?,
     };
-    change_member(tx, &source, &team, &user, now, role)
+    match role {
+        Some(role) => join_or_invite(tx, &source, &team, &user, role, now),
+        None => change_member(tx, &source, &team, &user, now, None),
+    }
+}
+
+/// Adds a user to a team: an active member of the organization joins at once, and anyone else
+/// gets a pending team membership and, without one yet, an organization invitation, as the
+/// description of `PUT .../memberships/{username}` says. The REST route and the admin API both
+/// add through it; who may add someone outside the organization is the caller's check.
+pub fn join_or_invite(
+    tx: &mut TxMut<'_>,
+    source: &events::Source<'_>,
+    team: &Team,
+    user: &Account,
+    role: TeamRole,
+    now: Timestamp,
+) -> Result<(), ApiError> {
+    if hierarchy::org_role(tx, team.org_id, user.id).is_some() {
+        return change_member(tx, source, team, user, now, Some(role));
+    }
+    let first = tx
+        .table::<team_state::TeamInvitations>()
+        .get(team.id, user.id)
+        .copied()
+        .unwrap_or(team_state::Invitation {
+            role,
+            inviter: source.sender,
+            created_at: now,
+        });
+    team_state::invite(
+        tx,
+        team.id,
+        user.id,
+        team_state::Invitation { role, ..first },
+    );
+    if tx.table::<Memberships>().of(team.org_id, user.id).is_none() {
+        changes::put(
+            tx,
+            source,
+            user,
+            OrgRole::Member,
+            MembershipState::Pending,
+            now,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn change_member(
