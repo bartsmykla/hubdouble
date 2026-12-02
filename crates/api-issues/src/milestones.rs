@@ -330,7 +330,10 @@ impl Input {
             Sent::Absent => Sent::Absent,
             Sent::Null => Sent::Null,
             Sent::Value(s) => Sent::Value(
-                Timestamp::parse(&s).map_err(|_| invalid_value("Milestone", "due_on", &s))?,
+                Timestamp::parse(&s)
+                    .ok()
+                    .filter(|_| real_date(&s))
+                    .ok_or_else(|| invalid_value("Milestone", "due_on", &s))?,
             ),
         };
         Ok(Input {
@@ -346,6 +349,21 @@ fn title_taken(tx: &Tx, repo_id: i64, title: &str, except: Option<i64>) -> bool 
     tx.table::<Milestones>()
         .in_repo(repo_id)
         .any(|m| m.title == title && Some(m.id) != except)
+}
+
+fn real_date(text: &str) -> bool {
+    let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<u32>().ok();
+    let (Some(year), Some(month), Some(day)) = (number(0..4), number(5..7), number(8..10)) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=days).contains(&day)
 }
 
 fn leading_number(text: &str) -> Option<i64> {
@@ -616,6 +634,16 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_due_date_names_a_day_of_its_month() {
+        assert!(real_date("2027-01-31T00:00:00Z"));
+        assert!(real_date("2028-02-29T00:00:00Z"));
+        assert!(!real_date("2027-02-29T00:00:00Z"));
+        assert!(!real_date("2027-02-31T00:00:00Z"));
+        assert!(!real_date("2027-04-31T00:00:00Z"));
+        assert!(!real_date("2100-02-29T00:00:00Z"));
+    }
 
     #[test]
     fn a_milestone_number_is_read_as_ruby_reads_a_leading_integer() {

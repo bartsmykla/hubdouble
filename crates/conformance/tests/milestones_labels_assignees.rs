@@ -267,6 +267,31 @@ async fn a_milestone_is_created_edited_closed_reopened_and_deleted_with_a_webhoo
 }
 
 #[tokio::test]
+async fn a_milestone_refuses_a_due_date_that_names_no_day_of_its_month() {
+    // Given a writer of acme/public and a milestone
+    let server = start().await;
+    let alice = as_alice(&server);
+    let path = format!("{REPO}/milestones");
+    made(&alice, &path, &json!({"title": "v1"})).await;
+
+    // When a milestone is written with the 31st of February
+    let due_on = json!("2027-02-31T00:00:00Z");
+    let created = alice
+        .post(&path, &json!({"title": "v2", "due_on": due_on}))
+        .await;
+    let edited = patch(&alice, &format!("{path}/1"), &json!({"due_on": due_on})).await;
+
+    // Then both writes are refused on `due_on`
+    for answer in [&created, &edited] {
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            error(answer),
+            (json!("Milestone"), json!("due_on"), json!("invalid"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_milestone_counts_its_issues_and_a_deleted_milestone_leaves_them() {
     // Given a milestone with one issue opened in it and one moved into it
     let server = start().await;
