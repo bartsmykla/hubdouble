@@ -1932,12 +1932,12 @@ async fn a_direct_add_ignores_an_expired_invitation_and_takes_a_member_of_a_fork
 #[tokio::test]
 async fn removing_a_collaborator_deletes_their_forks_of_the_private_repository() {
     // Given dave, a direct reader of acme/private, with his private fork of it, and alice's
-    // private fork of it
+    // private fork of dave's fork
     let server = start(vec![
         json!({"kind": "repository", "owner": DAVE, "name": "private",
                "visibility": "private", "fork_of": "acme/private"}),
         json!({"kind": "repository", "owner": fixture::ALICE, "name": "fork",
-               "visibility": "private", "fork_of": "acme/private"}),
+               "visibility": "private", "fork_of": "dave/private"}),
     ])
     .await;
     checked(
@@ -1960,10 +1960,11 @@ async fn removing_a_collaborator_deletes_their_forks_of_the_private_repository()
         .await;
 
     // Then dave's fork is gone, as GitHub deletes a removed collaborator's forks of a private
-    // repository, and alice's fork stays
+    // repository, and alice's fork stays in the network as a fork of acme/private
     checked(&removed, 204);
     checked(&dave.get("repos/dave/private").await, 404);
-    checked(&alice.get("repos/alice/fork").await, 200);
+    let kept = checked(&alice.get("repos/alice/fork").await, 200);
+    assert_eq!(kept["parent"]["full_name"], "acme/private");
 }
 
 #[tokio::test]
