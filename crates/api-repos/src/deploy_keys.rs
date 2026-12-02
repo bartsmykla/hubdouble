@@ -355,6 +355,7 @@ fn not_found(ctx: &Ctx<'_>) -> ApiError {
 }
 
 fn visible(ctx: &Ctx<'_>) -> Result<(), ApiError> {
+    crate::require_org_sso(ctx.tx(), ctx.actor(), ctx.repo()?)?;
     if administers(ctx.tx(), ctx.actor(), ctx.repo()?) {
         Ok(())
     } else {
@@ -413,6 +414,7 @@ where
 }
 
 fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    crate::require_org_sso(ctx.tx(), ctx.actor(), ctx.repo()?)?;
     crate::invitations::object_body(ctx)?;
     let body: Create = ctx.body()?;
     let text = body
@@ -445,6 +447,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    crate::require_org_sso(ctx.tx(), ctx.actor(), ctx.repo()?)?;
     let key = held(ctx)?;
     let by = sender(ctx)?;
     let tx = ctx.tx_mut()?;

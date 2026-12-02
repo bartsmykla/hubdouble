@@ -52,6 +52,7 @@ fn delete_private_forks(tx: &mut TxMut<'_>, repo_id: i64, user_id: i64) -> Resul
         return Ok(());
     };
     if repo.visibility != Visibility::Private
+        || org_member(tx, &repo, user_id)
         || hubdouble_auth::repo_role(tx, user_id, &repo).is_some()
     {
         return Ok(());
@@ -197,6 +198,7 @@ struct Add {
 
 fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
+    crate::require_org_sso(ctx.tx(), ctx.actor(), &repo)?;
     let user = person(ctx.tx(), ctx.param("username")?)?.clone();
     invitations::object_body(ctx)?;
     let body: Add = ctx.body()?;
@@ -241,6 +243,7 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
+    crate::require_org_sso(ctx.tx(), ctx.actor(), &repo)?;
     let user = person(ctx.tx(), ctx.param("username")?)?.clone();
     let by = sender(ctx)?;
     let tx = ctx.tx_mut()?;

@@ -1931,9 +1931,9 @@ async fn a_direct_add_ignores_an_expired_invitation_and_takes_a_member_of_a_fork
 
 #[tokio::test]
 async fn removing_a_collaborator_deletes_their_forks_of_the_private_repository() {
-    // Given dave and carol, direct writers of acme/private, carol also a reader through an acme
-    // team, each with a private fork of it, alice's private forks of acme/private and of
-    // dave's fork, and dave's private fork of acme-sso's fork of acme/private
+    // Given dave and bob, direct writers of acme/private, bob also a member of acme, each with a
+    // private fork of it, alice's private forks of acme/private and of dave's fork, and dave's
+    // private fork of acme-sso's fork of acme/private
     let server = start(vec![
         json!({"kind": "repository", "owner": DAVE, "name": "private",
                "visibility": "private", "fork_of": "acme/private"}),
@@ -1941,19 +1941,15 @@ async fn removing_a_collaborator_deletes_their_forks_of_the_private_repository()
                "visibility": "private", "fork_of": "acme/private"}),
         json!({"kind": "repository", "owner": DAVE, "name": "sso",
                "visibility": "private", "fork_of": "acme-sso/private"}),
-        json!({"kind": "repository", "owner": fixture::CAROL, "name": "private",
+        json!({"kind": "repository", "owner": fixture::BOB, "name": "private",
                "visibility": "private", "fork_of": "acme/private"}),
         json!({"kind": "repository", "owner": fixture::ALICE, "name": "fork",
                "visibility": "private", "fork_of": "acme/private"}),
         json!({"kind": "repository", "owner": fixture::ALICE, "name": "nested",
                "visibility": "private", "fork_of": "dave/private"}),
-        json!({"kind": "org_membership", "org": fixture::ORG, "login": fixture::CAROL}),
-        json!({"kind": "team", "org": fixture::ORG, "name": "Private Readers",
-               "members": [{"login": fixture::CAROL}],
-               "repositories": [{"repository": "acme/private", "permission": "read"}]}),
     ])
     .await;
-    for login in [DAVE, fixture::CAROL] {
+    for login in [DAVE, fixture::BOB] {
         checked(
             &server
                 .admin(
@@ -1967,24 +1963,23 @@ async fn removing_a_collaborator_deletes_their_forks_of_the_private_repository()
     }
     let alice = user(&server, fixture::ALICE_TOKEN);
     let dave = user(&server, DAVE_TOKEN);
-    let carol = user(&server, fixture::CAROL_TOKEN);
+    let bob = user(&server, fixture::BOB_TOKEN);
     checked(&dave.get("repos/dave/private").await, 200);
 
-    // When alice removes dave and carol from acme/private
+    // When alice removes dave and bob from acme/private
     let removed = alice
         .call(Method::DELETE, "repos/acme/private/collaborators/dave")
         .await;
     let left = alice
-        .call(Method::DELETE, "repos/acme/private/collaborators/carol")
+        .call(Method::DELETE, "repos/acme/private/collaborators/bob")
         .await;
 
     // Then dave's fork is gone, as GitHub deletes "any of their forks of that private
     // repository" when it removes a person's access, while his fork below acme-sso's fork stays,
     // as "Forks created in another organization will not be deleted when individual access is
     // removed from the upstream repository"; alice's forks stay, her fork of dave's fork now a
-    // fork of acme/private; carol, who keeps access through her team, keeps her fork, as GitHub
-    // deletes forks only for team members who "do not have access to the repository through
-    // another team"
+    // fork of acme/private; bob, a member, keeps his fork, as "A user can still have access to
+    // the repository through organization permissions like base repository permissions"
     checked(&removed, 204);
     checked(&left, 204);
     checked(&dave.get("repos/dave/private").await, 404);
@@ -1992,7 +1987,7 @@ async fn removing_a_collaborator_deletes_their_forks_of_the_private_repository()
     let nested = checked(&alice.get("repos/alice/nested").await, 200);
     assert_eq!(nested["parent"]["full_name"], "acme/private");
     checked(&alice.get("repos/alice/fork").await, 200);
-    checked(&carol.get("repos/carol/private").await, 200);
+    checked(&bob.get("repos/bob/private").await, 200);
 }
 
 #[tokio::test]
@@ -2026,4 +2021,47 @@ async fn a_fork_far_below_an_internal_root_takes_no_outside_collaborator() {
     // they're added to the root" of an internal repository
     let refused = checked(&added, 422);
     assert_eq!(refused["errors"][0]["resource"], "Repository");
+}
+
+#[tokio::test]
+async fn a_public_repository_of_an_sso_organization_takes_no_administration_without_sso() {
+    // Given a public repository of acme-sso with a deploy key and an invitation of dave, and
+    // alice, an owner of acme-sso whose token has no SSO for it
+    let server = start(vec![
+        json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "open",
+               "visibility": "public", "files": {"README.md": "# open\n"}}),
+        json!({"kind": "deploy_key", "repository": "acme-sso/open", "key": KEY_ONE,
+               "added_by": fixture::ALICE}),
+        json!({"kind": "repository_invitation", "repository": "acme-sso/open",
+               "invitee": DAVE, "inviter": fixture::ALICE}),
+    ])
+    .await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let base = "repos/acme-sso/open";
+
+    // When alice administers its collaborators, invitations and deploy keys, and reads it
+    let answers = [
+        put(&alice, &format!("{base}/collaborators/dave"), &json!({})).await,
+        alice
+            .call(Method::DELETE, &format!("{base}/collaborators/dave"))
+            .await,
+        alice.get(&format!("{base}/invitations")).await,
+        alice.get(&format!("{base}/keys")).await,
+        alice
+            .post(&format!("{base}/keys"), &json!({"key": KEY_TWO}))
+            .await,
+    ];
+    let read = alice.get(base).await;
+
+    // Then each administration call answers GitHub's SSO 403, as an SSO-enforced organization's
+    // resources need SSO, while the read of the public repository passes
+    for answer in &answers {
+        assert_eq!(answer.status.as_u16(), 403, "{:?}", answer.body);
+        assert!(
+            answer.header("x-github-sso").starts_with("required"),
+            "{}",
+            answer.header("x-github-sso")
+        );
+    }
+    checked(&read, 200);
 }

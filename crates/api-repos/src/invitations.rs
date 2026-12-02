@@ -401,6 +401,7 @@ fn token_reaches(tx: &Tx, actor: &Actor, invitation: &Invitation, needed: Access
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
+    crate::require_org_sso(ctx.tx(), ctx.actor(), repo)?;
     if !administers(ctx.tx(), ctx.actor(), repo) {
         return Err(
             ApiError::forbidden("Must have admin rights to Repository.").with_docs(LIST_DOCS)
@@ -411,6 +412,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 fn in_repo(ctx: &Ctx<'_>) -> Result<Arc<Invitation>, ApiError> {
+    crate::require_org_sso(ctx.tx(), ctx.actor(), ctx.repo()?)?;
     let id = ctx.param_i64("invitation_id")?;
     let repo_id = ctx.repo()?.id;
     ctx.tx()
@@ -504,7 +506,8 @@ fn sso(ctx: &Ctx<'_>, repo: &Repo) -> Result<(), ApiError> {
         .of(repo.owner_id, user.id)
         .is_some_and(|m| m.state == MembershipState::Active);
     if member {
-        hubdouble_auth::require_sso(ctx.tx(), ctx.actor(), repo)
+        hubdouble_auth::require_sso(ctx.tx(), ctx.actor(), repo)?;
+        crate::require_org_sso(ctx.tx(), ctx.actor(), repo)
     } else {
         Ok(())
     }
