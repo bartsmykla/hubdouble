@@ -1861,7 +1861,7 @@ impl<'q> Parser<'q> {
         let value = unquote(value);
         let parsed = match Query::qualifier(key, value, negated) {
             Some(parsed) => parsed,
-            None => match key.to_ascii_lowercase().as_str() {
+            None => match key {
                 "draft" => Parsed::Filter(Filter::Draft(false)),
                 "archived" => Parsed::Filter(Filter::Archived(false)),
                 "reason" => {
