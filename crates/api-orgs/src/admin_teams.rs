@@ -4,8 +4,8 @@ use std::sync::Arc;
 use http::Method;
 use hubdouble_admin::{Admin, SeedCtx};
 use hubdouble_model::{
-    Account, ApiError, MembershipState, OrgRole, Repo, RepoRole, Team, TeamMember, TeamPrivacy,
-    TeamRepo, TeamRole, Timestamp, node_id,
+    Account, ApiError, FieldError, MembershipState, OrgRole, Repo, RepoRole, Team, TeamMember,
+    TeamPrivacy, TeamRepo, TeamRole, Timestamp, node_id,
 };
 use hubdouble_rest::Params;
 use hubdouble_store::{Deleted, Memberships, Repos, Teams, Tx, TxMut};
@@ -72,7 +72,9 @@ fn seed(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
     };
     let id = seed.id.unwrap_or_else(|| tx.next_id());
     let now = ctx.clock.now();
-    let slug = seed.slug.unwrap_or_else(|| slugify(&seed.name));
+    let slug = seed
+        .slug
+        .map_or_else(|| slugify(&seed.name), |slug| slug.to_ascii_lowercase());
     check_slug(&slug)?;
     let privacy = seed.privacy.unwrap_or(TeamPrivacy::Closed);
     let parent_id = parent(
@@ -157,6 +159,27 @@ const FOLDS: [(&str, &str); 24] = [
     ("ĳ", "ij"),
 ];
 
+/// Refuses a team name or slug that another team of the organization has, without case, with
+/// GitHub's answer to a duplicate name.
+pub fn unique(tx: &Tx, org_id: i64, team_id: i64, name: &str, slug: &str) -> Result<(), ApiError> {
+    let taken = tx.table::<Teams>().children(org_id).any(|t| {
+        t.id != team_id
+            && (t.slug.eq_ignore_ascii_case(slug) || t.name.to_lowercase() == name.to_lowercase())
+    });
+    if taken {
+        return Err(
+            ApiError::unprocessable("Validation Failed").with_error(FieldError {
+                resource: "Team".to_owned(),
+                field: "data".to_owned(),
+                code: "unprocessable".to_owned(),
+                message: Some("Name must be unique for this org".to_owned()),
+                value: None,
+            }),
+        );
+    }
+    Ok(())
+}
+
 /// A team to create, without members and repositories, which join it after.
 pub struct NewTeam {
     pub id: i64,
@@ -177,6 +200,7 @@ pub fn insert(
     new: NewTeam,
     now: Timestamp,
 ) -> Result<Arc<Team>, ApiError> {
+    unique(tx, source.org.id, new.id, &new.name, &new.slug)?;
     let team = tx.table_mut::<Teams>().insert(Team {
         id: new.id,
         node_id: node_id::entity(node_id::TEAM, new.id),
@@ -320,7 +344,7 @@ fn edit(tx: &mut TxMut<'_>, params: &Params, now: Timestamp, body: Value) -> Res
         team.name = name;
     }
     if let Some(slug) = input.slug {
-        team.slug = slug;
+        team.slug = slug.to_ascii_lowercase();
     }
     check_slug(&team.slug)?;
     if let PatchText::Set(description) = input.description {
@@ -374,6 +398,9 @@ pub fn save(
 ) -> Result<Arc<Team>, ApiError> {
     if team == *old && !permission_moved {
         return current(tx, team.id);
+    }
+    if team.name != old.name || team.slug != old.slug {
+        unique(tx, team.org_id, team.id, &team.name, &team.slug)?;
     }
     let mut changes = Map::new();
     if team.name != old.name {

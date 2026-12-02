@@ -176,25 +176,6 @@ fn name(body: &Map<String, Value>) -> Result<Option<(String, String)>, ApiError>
     }
 }
 
-fn unique(tx: &Tx, org_id: i64, team_id: i64, name: &str, slug: &str) -> Result<(), ApiError> {
-    let taken = tx.table::<Teams>().children(org_id).any(|t| {
-        t.id != team_id
-            && (t.slug.eq_ignore_ascii_case(slug) || t.name.to_lowercase() == name.to_lowercase())
-    });
-    if taken {
-        return Err(
-            ApiError::unprocessable("Validation Failed").with_error(FieldError {
-                resource: "Team".to_owned(),
-                field: "data".to_owned(),
-                code: "unprocessable".to_owned(),
-                message: Some("Name must be unique for this org".to_owned()),
-                value: None,
-            }),
-        );
-    }
-    Ok(())
-}
-
 fn parent(
     ctx: &Ctx<'_>,
     org: &Account,
@@ -366,7 +347,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     let maintainers = maintainers(ctx.tx(), &org, &names(&body, "maintainers")?)?;
     let repos = repositories(ctx, &org, &names(&body, "repo_names")?)?;
-    unique(ctx.tx(), org.id, 0, &name, &slug)?;
+    admin_teams::unique(ctx.tx(), org.id, 0, &name, &slug)?;
     let creator = match ctx.actor() {
         Actor::User { user, .. } => Some(user.clone()),
         _ => None,
@@ -422,7 +403,7 @@ pub fn update_team(
     let mut changed = Team::clone(old);
     let same_name = body.get("name").and_then(Value::as_str) == Some(old.name.as_str());
     if !same_name && let Some((name, slug)) = name(&body)? {
-        unique(ctx.tx(), org.id, old.id, &name, &slug)?;
+        admin_teams::unique(ctx.tx(), org.id, old.id, &name, &slug)?;
         changed.name = name;
         changed.slug = slug;
     }

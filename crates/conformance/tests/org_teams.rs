@@ -296,6 +296,22 @@ async fn a_seeded_slug_is_ascii_and_a_new_team_on_it_in_another_case_is_refused_
         (&json!("Team"), &json!("data"), &json!("unprocessable"))
     );
     assert_eq!(other.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // When alice reads the seeded team by its slug in another case, and the admin API renames
+    // root onto the seeded team's name
+    let seeded = client(&server, OWNER).get("orgs/acme/teams/Ops").await;
+    let renamed = server
+        .admin(
+            Method::PATCH,
+            "team/acme/root",
+            Some(&json!({"name": "Platform", "slug": "platform-two"})),
+        )
+        .await;
+
+    // Then the seed's slug is stored in lowercase, as GitHub stores slugs, and the admin API
+    // refuses the name another team has, as the REST update does
+    assert_eq!(expect(seeded, 200).json()["slug"], "ops");
+    assert_eq!(renamed.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
