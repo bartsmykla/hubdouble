@@ -130,6 +130,7 @@ impl Filter<'_> {
             Filter::Base(_) => Some(1),
             Filter::Person(Person::Author, _) => Some(2),
             Filter::Person(Person::Involves, _) => Some(3),
+            Filter::Language(_) => Some(4),
             _ => None,
         }
     }
@@ -217,7 +218,7 @@ pub(crate) struct Query<'q> {
     /// Whether a REST `is:` qualifier, not `type:`, names issues or pull requests.
     pub(crate) is_kind: bool,
     pub(crate) clauses: Vec<Clause<'q>>,
-    joined: [Option<usize>; 4],
+    joined: [Option<usize>; 5],
     pub(crate) scope: Scope,
     in_named: bool,
     pub(crate) terms: Vec<Word>,
@@ -1621,7 +1622,7 @@ impl<'q> Parser<'q> {
                 dropped_owners: Vec::new(),
                 is_kind: false,
                 clauses: Vec::new(),
-                joined: [None; 4],
+                joined: [None; 5],
                 scope: Scope::default(),
                 in_named: false,
                 terms: Vec::new(),

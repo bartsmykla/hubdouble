@@ -1636,15 +1636,22 @@ async fn rest_search_reads_a_language_by_its_linguist_name_or_alias_and_drops_an
         ("language:pyde", &both),
         ("language:foobarbaz", &both),
         ("-language:foobarbaz", &both),
+        ("language:js+language:vim", &both),
+        ("language:java+language:javascript", &notes),
+        ("language:java+language:python", &[]),
+        ("language:java+language:foobarbaz", &[]),
+        ("language:js+language:vim+-language:js", &public),
+        ("-language:java+-language:js", &public),
     ];
     for (query, expected) in cases {
-        // When both repositories are searched through REST with a language qualifier
+        // When both repositories are searched through REST with language qualifiers
         let found = titles(query).await;
 
         // Then a Linguist name, with a dash or a space, or an alias picks the repository of
         // that language, and a value that names no language, such as an interpreter or an
-        // extension, drops the qualifier, also when negated, as live searches of jquery/jquery,
-        // vim/vim and psf/requests gave
+        // extension, drops the qualifier, also when negated. Two languages pick the
+        // repositories of either, and a negated one leaves out its repositories, as live
+        // searches of jquery/jquery, vim/vim and psf/requests gave
         assert_eq!(found, *expected, "{query}");
     }
 }
