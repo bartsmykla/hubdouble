@@ -658,11 +658,6 @@ pub fn openapi_response(operation_id: &str, status: u16, body: &Value) -> Result
     check(&schema, &OPENAPI.registry, Draft::Draft4, body)
 }
 
-/// The payload schema reference (`#/components/schemas/...`) of the description's webhook
-/// operation for `event`, named by its operation ID (`discussion/closed`, whose header example
-/// says `discussions`) or by its `X-Github-Event` header, and whose payload `action` takes
-/// `action`, whatever the operation's key is (`custom-property-promoted-to-enterprise` takes
-/// `promote_to_enterprise`).
 fn described_webhook(event: &str, action: &str) -> Option<&'static str> {
     let doc = &OPENAPI.doc;
     doc.get("x-webhooks")?
@@ -670,23 +665,11 @@ fn described_webhook(event: &str, action: &str) -> Option<&'static str> {
         .values()
         .filter_map(|w| w.get("post"))
         .filter(|operation| {
-            let by_id = operation
+            operation
                 .get("operationId")
                 .and_then(Value::as_str)
                 .and_then(|id| id.split_once('/'))
-                .is_some_and(|(name, _)| name.replace('-', "_") == event);
-            let by_header = operation
-                .get("parameters")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .any(|p| {
-                    p.get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|n| n.eq_ignore_ascii_case("x-github-event"))
-                        && p.get("example").and_then(Value::as_str) == Some(event)
-                });
-            by_id || by_header
+                .is_some_and(|(name, _)| name.replace('-', "_") == event)
         })
         .filter_map(|operation| {
             operation
@@ -1144,6 +1127,9 @@ mod tests {
         let closed = webhook_payload("discussion", Some("closed"), &json!({"action": "closed"}))
             .unwrap_err();
         assert_eq!(closed.len(), 3, "{closed:?}");
+        let plural = webhook_payload("discussions", Some("closed"), &json!({"action": "closed"}))
+            .unwrap_err();
+        assert_eq!(plural.len(), 1, "{plural:?}");
     }
 
     #[test]

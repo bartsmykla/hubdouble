@@ -392,9 +392,6 @@ fn is_synthesized(e: &IssueEvent, issue: &Issue) -> bool {
     e.id == issue.id || issue.pull.as_ref().is_some_and(|p| p.id == e.id)
 }
 
-/// Where an event stands among the events of its second: its own ID, or, for a merge or state
-/// change that no recorded event holds, the ID of the last recorded event of its issue in that
-/// second (`0` without one) and its place after it.
 type Rank = (i64, usize);
 
 fn ranked<'t>(tx: &Tx, issue: &'t Arc<Issue>) -> Vec<(Arc<IssueEvent>, Rank, &'t Arc<Issue>)> {
