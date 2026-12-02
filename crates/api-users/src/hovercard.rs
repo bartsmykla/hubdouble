@@ -82,20 +82,34 @@ fn subject<'t>(tx: &'t Tx, actor: &Actor, kind: &str, id: i64) -> Result<Subject
     }
 }
 
-fn earlier(tx: &Tx, actor: &Actor, opened: &Issue, within: impl Fn(&Repo) -> bool) -> bool {
+#[derive(Default)]
+struct Earlier {
+    anywhere: bool,
+    in_owner: bool,
+    in_repo: bool,
+}
+
+fn earlier(tx: &Tx, actor: &Actor, opened: &Issue, repo: &Repo) -> Earlier {
     let repos = tx.table::<Repos>();
-    tx.table::<Issues>()
-        .iter()
-        .filter(|i| {
-            i.user_id == opened.user_id
-                && i.id < opened.id
-                && i.pull.is_some() == opened.pull.is_some()
-        })
-        .any(|i| {
-            repos
-                .get(i.repo_id)
-                .is_some_and(|r| within(r) && shown(tx, actor, r))
-        })
+    let mut found = Earlier::default();
+    let candidates = tx.table::<Issues>().iter().filter(|i| {
+        i.user_id == opened.user_id && i.id < opened.id && i.pull.is_some() == opened.pull.is_some()
+    });
+    for issue in candidates {
+        let Some(other) = repos.get(issue.repo_id) else {
+            continue;
+        };
+        if !shown(tx, actor, other) {
+            continue;
+        }
+        found.anywhere = true;
+        found.in_owner |= other.owner_id == repo.owner_id;
+        found.in_repo |= other.id == repo.id;
+        if found.in_owner && found.in_repo {
+            break;
+        }
+    }
+    found
 }
 
 fn opened(tx: &Tx, actor: &Actor, issue: &Issue) -> Option<Context> {
@@ -106,14 +120,13 @@ fn opened(tx: &Tx, actor: &Actor, issue: &Issue) -> Option<Context> {
     } else {
         ("issue", "issue-opened")
     };
-    let first = if !earlier(tx, actor, issue, |_| true) {
+    let found = earlier(tx, actor, issue, repo);
+    let first = if !found.anywhere {
         Some("ever".to_owned())
     } else if owner.kind == AccountKind::Organization {
-        (!earlier(tx, actor, issue, |r| r.owner_id == owner.id))
-            .then(|| format!("in @{}", owner.login))
+        (!found.in_owner).then(|| format!("in @{}", owner.login))
     } else {
-        (!earlier(tx, actor, issue, |r| r.id == repo.id))
-            .then(|| format!("in {}/{}", owner.login, repo.name))
+        (!found.in_repo).then(|| format!("in {}/{}", owner.login, repo.name))
     };
     let message = match first {
         Some(first) => format!("Opened this {what} (their first {first})"),

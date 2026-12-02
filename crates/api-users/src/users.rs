@@ -316,8 +316,6 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Reply::json(&rendered)?.header(LINK, &link)
 }
 
-/// Ruby's `String#to_i`: the leading number after white space and a sign, `0` without one, and
-/// `0` for a negative number, which no ID is.
 pub(crate) fn leading_integer(text: &str) -> i64 {
     let text = text.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
     let (negative, digits) = match text.strip_prefix('-') {

@@ -85,6 +85,8 @@ fn bench(c: &mut Criterion) {
         "/user/1",
         "/users",
         "/users/octocat/followers",
+        "/users/octocat/social_accounts",
+        "/users/octocat/hovercard",
     ] {
         let route = rest
             .route(&Method::GET, path)
