@@ -6253,9 +6253,10 @@ mod tests {
             list_bytes(&nodes) + list_bytes(&children) + kids + list_bytes(&files)
         );
 
-        // And a build in only the room of its lists stops, as the table also holds room while
-        // the tree grows
-        assert!(trie(&paths, tree).is_none());
+        // And a build in the room of its lists and of one more list of its nodes, more than the
+        // old list that any of its growths holds beside them, stops, as the table of 4096 paths
+        // also holds room while the tree grows
+        assert!(trie(&paths, tree + list_bytes(&nodes)).is_none());
     }
 
     #[test]
