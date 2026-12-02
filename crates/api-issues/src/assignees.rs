@@ -13,7 +13,7 @@ use crate::shared::{page_or_empty, who};
 
 const UNASSIGNABLE: &str = "User cannot be assigned to this issue.";
 
-const MOST_ASSIGNEES: usize = 10;
+pub(crate) const MOST_ASSIGNEES: usize = 10;
 
 pub(crate) fn assignable(tx: &Tx, repo: &Repo, login: &str) -> Option<i64> {
     let account = tx

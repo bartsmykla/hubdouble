@@ -154,10 +154,7 @@ pub(crate) fn view(tx: &Tx, urls: &Urls, full: &str, m: &Milestone) -> View {
     }
 }
 
-/// The milestone of the issue or pull request `issue_id`, when the tables of this crate are
-/// registered and the issue has one.
-#[must_use]
-pub fn of_issue(tx: &Tx, issue_id: i64) -> Option<&Arc<Milestone>> {
+pub(crate) fn of_issue(tx: &Tx, issue_id: i64) -> Option<&Arc<Milestone>> {
     let row = tx.try_table::<IssueMilestones>()?.get(issue_id)?;
     tx.try_table::<Milestones>()?.get(row.milestone_id)
 }

@@ -122,6 +122,7 @@ fn assignee_ids(
             ids.push(id);
         }
     }
+    ids.truncate(crate::assignees::MOST_ASSIGNEES);
     Ok(ids)
 }
 

@@ -17,7 +17,6 @@ use hubdouble_admin::Registrar;
 pub use links::{closing_issues, closing_pull_candidates};
 pub use milestones::{
     IssueMilestone, IssueMilestones, Milestone, MilestoneNumber, MilestoneNumbers, Milestones,
-    of_issue as milestone_of_issue,
 };
 pub use shared::{comment_view, issue_view};
 
