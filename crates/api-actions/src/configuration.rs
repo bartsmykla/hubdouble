@@ -4,8 +4,8 @@ use http::Method;
 use hubdouble_admin::{AdminRequest, Registrar, SeedCtx, error_response, json_response};
 use hubdouble_auth::Actor;
 use hubdouble_model::{
-    AccountKind, ApiError, Conclusion, Grant, Repo, RepoRole, RepositorySelection, Requirement,
-    Timestamp,
+    AccountKind, ApiError, Conclusion, Grant, Installation, Repo, RepoRole, RepositorySelection,
+    Requirement, Timestamp, Token,
 };
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, Deleted, Entity, Environments, Repos, Rows, Table, Tx, TxMut};
@@ -284,14 +284,28 @@ fn resolve_repo<'a>(tx: &'a Tx, full_name: &str) -> Result<&'a Repo, ApiError> {
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
-    !name.is_empty()
+    valid_characters(name)
         && !name
             .get(..7)
             .is_some_and(|start| start.eq_ignore_ascii_case("GITHUB_"))
+}
+
+fn valid_characters(name: &str) -> bool {
+    !name.is_empty()
         && name
             .bytes()
             .enumerate()
             .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || i > 0 && c.is_ascii_digit())
+}
+
+pub(crate) fn covers(installation: &Installation, token: &Token, repo: &Repo) -> bool {
+    installation.account_id == repo.owner_id
+        && (installation.repository_selection == RepositorySelection::All
+            || installation.repo_ids.contains(&repo.id))
+        && token
+            .repo_ids
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&repo.id))
 }
 
 fn seed_entry(
@@ -301,7 +315,7 @@ fn seed_entry(
 ) -> Result<(), ApiError> {
     let input: EntryInput =
         serde_json::from_value(body).map_err(|e| ApiError::unprocessable(e.to_string()))?;
-    if !valid_name(&input.name) || variable != input.value.is_some() {
+    if !valid_characters(&input.name) || variable != input.value.is_some() {
         return Err(ApiError::unprocessable("Invalid Actions name or value"));
     }
     let (owner, visibility) = match (input.repository, input.environment, input.organization) {
@@ -435,15 +449,7 @@ pub(crate) fn collaborator(
             installation,
             token,
             ..
-        } => {
-            installation.account_id == repo.owner_id
-                && (installation.repository_selection == RepositorySelection::All
-                    || installation.repo_ids.contains(&repo.id))
-                && token
-                    .repo_ids
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(&repo.id))
-        }
+        } => covers(installation, token, repo),
         Actor::App { .. } => false,
     };
     if !has_access {

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_auth::{Actor, can_see};
-use hubdouble_model::{ApiError, FieldError, Grant, Requirement, Scope};
+use hubdouble_model::{ApiError, FieldError, Grant, Repo, Requirement, Scope};
 use hubdouble_render::Repository;
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Repos, Tx};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::configuration::{
-    Entries, Entry, EntryValue, Owner, Place, Visibility, admin, collaborator, entries_of,
+    Entries, Entry, EntryValue, Owner, Place, Visibility, admin, collaborator, covers, entries_of,
     entry_page, find_environment, find_org, key, valid_name,
 };
 
@@ -120,13 +120,25 @@ fn owner(ctx: &Ctx<'_>, place: Place, write: bool) -> Result<Owner, ApiError> {
     };
     let repo = ctx.repo()?;
     collaborator(ctx, repo, permission, write)?;
-    if write {
+    if write && matches!(place, Place::Environment) {
         admin(ctx, repo, permission)?;
     }
     match place {
         Place::Environment => find_environment(ctx.tx(), repo.id, ctx.param("environment_name")?),
         Place::Repo | Place::Org => Ok(Owner::Repo(repo.id)),
     }
+}
+
+fn reaches(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
+    can_see(tx, actor, repo)
+        && match actor {
+            Actor::Installation {
+                installation,
+                token,
+                ..
+            } => covers(installation, token, repo),
+            Actor::Anonymous | Actor::App { .. } | Actor::User { .. } => true,
+        }
 }
 
 fn found(ctx: &Ctx<'_>, owner: &Owner) -> Result<Arc<Entry>, ApiError> {
@@ -254,7 +266,7 @@ fn checked_repos(tx: &Tx, actor: &Actor, org: i64, ids: &[i64]) -> Result<Vec<i6
         if tx
             .table::<Repos>()
             .get(*id)
-            .is_none_or(|r| r.owner_id != org || !can_see(tx, actor, r))
+            .is_none_or(|r| r.owner_id != org || !reaches(tx, actor, r))
         {
             return Err(field_error("selected_repository_ids", "invalid", None));
         }
@@ -403,7 +415,7 @@ fn selected_repos(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .selected
         .iter()
         .filter_map(|id| tx.table::<Repos>().get(*id))
-        .filter(|r| r.owner_id == owner.id() && can_see(tx, ctx.actor(), r))
+        .filter(|r| r.owner_id == owner.id() && reaches(tx, ctx.actor(), r))
         .collect();
     repos.sort_unstable_by_key(|r| r.id);
     crate::page_of(ctx, "repositories", ctx.page_params()?, &repos, |r| {
@@ -433,7 +445,7 @@ fn change_selected(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
         .tx()
         .table::<Repos>()
         .get(repo)
-        .is_none_or(|r| r.owner_id != owner.id() || !can_see(ctx.tx(), ctx.actor(), r))
+        .is_none_or(|r| r.owner_id != owner.id() || !reaches(ctx.tx(), ctx.actor(), r))
     {
         return Err(ApiError::not_found());
     }

@@ -20,6 +20,7 @@ const INSTALLATION_ID: i64 = 5010;
 const OUTSIDE_REPO_ID: i64 = 3010;
 const WRITER: &str = "ghs_variables_writer";
 const METADATA: &str = "ghs_variables_metadata_only";
+const NARROWED: &str = "ghs_variables_narrowed_to_private";
 const ORG_ONLY: &str = "ghp_variables_admin_org_only_000000000000";
 
 async fn start(extra: Vec<Value>) -> TestServer {
@@ -31,9 +32,13 @@ async fn start(extra: Vec<Value>) -> TestServer {
 }
 
 async fn server() -> TestServer {
+    server_with(Vec::new()).await
+}
+
+async fn server_with(extra: Vec<Value>) -> TestServer {
     let permissions = json!({"actions_variables": "write", "environments": "write",
         "organization_actions_variables": "write", "metadata": "read"});
-    let server = start(vec![
+    let mut entries = vec![
         json!({"kind": "app", "id": APP_ID, "slug": "variables", "owner": fixture::ORG,
                "public_key": fixture::APP_PUBLIC_KEY, "permissions": permissions, "events": []}),
         json!({"kind": "installation", "id": INSTALLATION_ID, "app": "variables",
@@ -41,8 +46,9 @@ async fn server() -> TestServer {
         json!({"kind": "environment", "repository": "acme/public", "name": "stage/one"}),
         json!({"kind": "environment", "repository": "acme/private", "name": "stage/one"}),
         json!({"kind": "repository", "id": OUTSIDE_REPO_ID, "owner": fixture::BOB, "name": "own"}),
-    ])
-    .await;
+    ];
+    entries.extend(extra);
+    let server = start(entries).await;
     server
         .server
         .services()
@@ -121,19 +127,26 @@ fn names(list: &Value) -> Vec<&str> {
 
 #[tokio::test]
 async fn variable_lists_page_by_ten_and_at_most_thirty() {
-    // Given 31 variables of acme/public and of acme, for every repository
+    // Given 31 variables of acme/public, of its environment stage/one and of acme, for every
+    // repository
     let mut extra = Vec::new();
     for i in 0..31 {
         let name = format!("V{i:02}");
         extra.push(json!({"kind": "actions_variable", "repository": "acme/public", "name": name, "value": "x"}));
+        extra.push(
+            json!({"kind": "actions_variable", "repository": "acme/public",
+                          "environment": "stage/one", "name": name, "value": "x"}),
+        );
         extra.push(json!({"kind": "actions_variable", "organization": "acme", "name": name, "value": "x", "visibility": "all"}));
     }
-    let server = start(extra).await;
-    let client = alice(&server);
+    let server = server_with(extra).await;
+    let client = writer(&server);
 
     for path in [
         VARIABLES.to_owned(),
         "repos/acme/public/actions/organization-variables".to_owned(),
+        STAGE.to_owned(),
+        ORG_VARIABLES.to_owned(),
     ] {
         // When each list is read without per_page, and with per_page above 30
         let first = client.get(&path).await;
@@ -974,45 +987,60 @@ async fn a_seeded_selection_names_each_repository_once() {
 }
 
 #[tokio::test]
-async fn only_a_repository_admin_writes_its_variables() {
-    // Given carol with write access to acme/team, which has an environment
+async fn repository_variables_need_write_access_and_environment_variables_admin() {
+    // Given carol with write access to acme/team, which has a variable and an environment with
+    // a variable
     let server = start(vec![
         json!({"kind": "repository", "owner": fixture::ORG, "name": "team",
                "collaborators": [{"login": fixture::CAROL, "permission": "write"}]}),
         json!({"kind": "environment", "repository": "acme/team", "name": "prod"}),
         json!({"kind": "actions_variable", "repository": "acme/team", "name": "mode", "value": "1"}),
+        json!({"kind": "actions_variable", "repository": "acme/team", "environment": "prod",
+               "name": "mode", "value": "1"}),
     ])
     .await;
     let carol = GoGithub::new(&server).with_token(fixture::CAROL_TOKEN);
     let body = json!({"name": "NEW", "value": "1"});
+    let repo = "repos/acme/team/actions/variables";
+    let env = "repos/acme/team/environments/prod/variables";
 
-    for path in [
-        "repos/acme/team/actions/variables",
-        "repos/acme/team/environments/prod/variables",
-    ] {
-        // When she lists and creates variables
-        let listed = carol.get(path).await;
-        let made = send(&carol, Method::POST, path, &body).await;
+    // When she creates, updates and deletes a repository variable
+    created(&carol, repo, &body).await;
+    no_content(
+        &carol,
+        Method::PATCH,
+        &format!("{repo}/MODE"),
+        &json!({"value": "2"}),
+    )
+    .await;
+    no_content(&carol, Method::DELETE, &format!("{repo}/NEW"), &json!(null)).await;
 
-        // Then she reads them, and her write is refused with the write permission named, as
-        // GitHub's guide asks for admin access to an organization repository
-        assert_eq!(listed.status, StatusCode::OK, "{path}");
-        assert_eq!(made.status, StatusCode::FORBIDDEN, "{path}");
-        assert!(
-            made.header("x-accepted-github-permissions")
-                .ends_with("=write"),
-            "{path}"
-        );
-    }
-    for method in [Method::PATCH, Method::DELETE] {
-        let answer = send(
+    // Then each is done, as GitHub's guide asks write access for a repository variable
+    assert_eq!(carol.get(repo).await.json()["variables"][0]["value"], "2");
+
+    // When she reads, creates, updates and deletes an environment variable
+    let listed = carol.get(env).await;
+    let writes = [
+        send(&carol, Method::POST, env, &body).await,
+        send(
             &carol,
-            method.clone(),
-            "repos/acme/team/actions/variables/MODE",
+            Method::PATCH,
+            &format!("{env}/MODE"),
             &json!({"value": "2"}),
         )
-        .await;
-        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method}");
+        .await,
+        send(&carol, Method::DELETE, &format!("{env}/MODE"), &json!(null)).await,
+    ];
+
+    // Then she reads it, and each write is refused with the write permission named, as the
+    // guide asks admin access for an environment of an organization repository
+    assert_eq!(listed.status, StatusCode::OK);
+    for answer in writes {
+        assert_eq!(answer.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            answer.header("x-accepted-github-permissions"),
+            "environments=write"
+        );
     }
 
     // When alice, an owner of acme, creates one
@@ -1114,4 +1142,89 @@ async fn environments_that_the_store_tells_apart_keep_their_own_variables() {
         client.get(&format!("{lower}/MODE")).await.json()["value"],
         "lower"
     );
+}
+
+#[tokio::test]
+async fn an_installation_token_selects_only_the_repositories_it_covers() {
+    // Given an organization variable for selected repositories, and a token of the
+    // installation narrowed to acme/private
+    let server = server().await;
+    created(
+        &writer(&server),
+        ORG_VARIABLES,
+        &json!({"name": "shared", "value": "1", "visibility": "selected"}),
+    )
+    .await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: NARROWED.to_owned(),
+                kind: TokenKind::Installation,
+                app_id: Some(APP_ID),
+                installation_id: Some(INSTALLATION_ID),
+                user_id: None,
+                repo_ids: Some(vec![fixture::PRIVATE_REPO_ID]),
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: true,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let client = GoGithub::new(&server).with_token(NARROWED);
+    let path = |id: i64| format!("{ORG_VARIABLES}/shared/repositories/{id}");
+
+    // When it adds the public repository it does not cover, then the private one it covers
+    let public = send(
+        &client,
+        Method::PUT,
+        &path(fixture::PUBLIC_REPO_ID),
+        &json!(null),
+    )
+    .await;
+    let private = send(
+        &client,
+        Method::PUT,
+        &path(fixture::PRIVATE_REPO_ID),
+        &json!(null),
+    )
+    .await;
+
+    // Then only the covered one is added, as an installation token reaches only its repositories
+    assert_eq!(public.status, StatusCode::NOT_FOUND);
+    assert_eq!(private.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        selected(&writer(&server), "shared").await,
+        [fixture::PRIVATE_REPO_ID]
+    );
+}
+
+#[tokio::test]
+async fn a_seeded_secret_keeps_the_names_it_took_before() {
+    // Given a seed with a secret whose name starts with GITHUB_, which the seed always took
+    let server = start(vec![
+        json!({"kind": "actions_secret", "repository": "acme/public",
+        "name": "GITHUB_DEPLOY_TOKEN"}),
+    ])
+    .await;
+
+    // When the admin API reads it
+    let read = server
+        .admin(
+            Method::GET,
+            "actions/repos/acme/public/secrets/GITHUB_DEPLOY_TOKEN",
+            None,
+        )
+        .await;
+
+    // Then the server started with it
+    assert_eq!(read.status, StatusCode::OK);
 }
