@@ -406,7 +406,7 @@ pub fn save(
     tx.table_mut::<Teams>().replace(saved.clone())?;
     events::team(tx, source, "edited", &saved, None, Some(changes));
     if let Some((granted, members)) = moved {
-        changes::revoke_forks(tx, saved.org_id, &granted, &members)?;
+        changes::revoke_forks(tx, &granted, &members)?;
     }
     Ok(saved)
 }
@@ -452,7 +452,7 @@ pub fn remove(
         .collect();
     tx.delete(&Deleted::Team(gone[0].clone()))?;
     for (granted, members) in lost {
-        changes::revoke_forks(tx, org_id, &granted, &members)?;
+        changes::revoke_forks(tx, &granted, &members)?;
     }
     Ok(())
 }
@@ -555,7 +555,7 @@ pub fn change_member(
         (Some(_), None) => {
             events::membership(tx, source, "removed", team, user);
             let granted = granted_repos(tx, std::slice::from_ref(team));
-            changes::revoke_forks(tx, team.org_id, &granted, &[user.id])?;
+            changes::revoke_forks(tx, &granted, &[user.id])?;
         }
         _ => {}
     }
@@ -668,7 +668,7 @@ pub fn change_repo(
     }
     if role.is_none() {
         let members = members_below(tx, std::slice::from_ref(team));
-        changes::revoke_forks(tx, team.org_id, &[repository.id], &members)?;
+        changes::revoke_forks(tx, &[repository.id], &members)?;
     }
     Ok(())
 }

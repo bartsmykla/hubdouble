@@ -101,7 +101,7 @@ pub fn put_member(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Arc<Team>) -> Resul
     }
     let body: Map<String, Value> = ctx.body()?;
     let role = match body.get("role") {
-        None | Some(Value::Null) => TeamRole::Member,
+        None => TeamRole::Member,
         Some(Value::String(role)) if role == "member" => TeamRole::Member,
         Some(Value::String(role)) if role == "maintainer" => TeamRole::Maintainer,
         Some(_) => return Err(membership_invalid("role")),

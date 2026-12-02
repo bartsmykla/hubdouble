@@ -285,7 +285,8 @@ fn repositories(
                 return Err(no_admin());
             }
             if repo.archived {
-                return Err(ApiError::new(403, auth::ARCHIVED_REST));
+                return Err(ApiError::new(403, auth::ARCHIVED_REST)
+                    .with_docs("https://docs.github.com/rest/teams/teams#create-a-team"));
             }
             Ok(repo)
         })
@@ -397,7 +398,17 @@ pub fn update_team(
     let permission = choice(&body, "permission", &UPDATE_PERMISSIONS)?;
     match parent(ctx, org, &body, old.parent_id)? {
         Patch::Keep => {}
-        Patch::Clear => changed.parent_id = None,
+        Patch::Clear => {
+            let current = old
+                .parent_id
+                .and_then(|id| ctx.tx().table::<Teams>().get(id));
+            if current.is_some_and(|parent| !manages(ctx, org, parent)) {
+                return Err(ApiError::forbidden(
+                    "You must be an organization owner or a maintainer of the parent team to take a team out of it.",
+                ));
+            }
+            changed.parent_id = None;
+        }
         Patch::Set(parent) => {
             let teams = ctx.tx().table::<Teams>();
             if parent.id == old.id || ancestors(teams, &parent).any(|up| up.id == old.id) {

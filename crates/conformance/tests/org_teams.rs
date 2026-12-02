@@ -400,6 +400,12 @@ async fn only_an_owner_or_a_maintainer_changes_a_team_and_only_an_owner_deletes_
             &json!({"parent_team_slug": "crew"}),
         )
         .await,
+        bob.call_json(
+            Method::PATCH,
+            "orgs/acme/teams/child",
+            &json!({"parent_team_id": null}),
+        )
+        .await,
         bob.post(
             "orgs/acme/teams",
             &json!({"name": "Pushers", "permission": "push", "repo_names": ["acme/public"]}),
@@ -489,10 +495,14 @@ async fn team_memberships_add_change_and_remove_members_through_one_path() {
     let role = alice
         .call_json(Method::PUT, path, &json!({"role": "owner"}))
         .await;
+    let null = alice
+        .call_json(Method::PUT, path, &json!({"role": null}))
+        .await;
 
-    // Then both are refused
+    // Then each is refused, a null role too, as the description gives role no null
     expect(org, 422);
     expect(role, 422);
+    expect(null, 422);
 }
 
 #[tokio::test]
@@ -922,40 +932,51 @@ async fn deleting_a_parent_team_deletes_only_the_forks_of_members_of_the_child_t
 
 #[tokio::test]
 async fn a_team_repository_write_to_an_old_repository_name_redirects_to_the_new_one() {
-    // Given acme/public renamed to acme/shiny
-    let server = setup().start().await;
-    let renamed = server
-        .admin(
-            Method::PATCH,
-            "repos/acme/public",
-            Some(&json!({"name": "shiny"})),
-        )
+    // Given acme/public renamed to acme/shiny, and acme/teams, whose name is also a segment of
+    // the route, renamed to acme/team-docs
+    let server = setup()
+        .entry(json!({
+            "kind": "repository", "owner": "acme", "name": "teams", "visibility": "public",
+            "files": {"README.md": "# teams\n"},
+        }))
+        .start()
         .await;
-    assert!(renamed.status.is_success(), "{:?}", renamed.body);
+    for (old, new) in [("public", "shiny"), ("teams", "team-docs")] {
+        let renamed = server
+            .admin(
+                Method::PATCH,
+                &format!("repos/acme/{old}"),
+                Some(&json!({"name": new})),
+            )
+            .await;
+        assert!(renamed.status.is_success(), "{:?}", renamed.body);
+    }
     let alice = client(&server, OWNER);
 
-    // When alice adds and removes it under the old name
-    let path = "orgs/acme/teams/crew/repos/acme/public";
-    let answers = [
-        alice.call_json(Method::PUT, path, &json!({})).await,
-        alice.call(Method::DELETE, path).await,
-    ];
+    // When alice adds and removes each under its old name
+    for (old, new) in [("public", "shiny"), ("teams", "team-docs")] {
+        let path = format!("orgs/acme/teams/crew/repos/acme/{old}");
+        let answers = [
+            alice.call_json(Method::PUT, &path, &json!({})).await,
+            alice.call(Method::DELETE, &path).await,
+        ];
 
-    // Then each is a 307 to the route under the new name, as a write to an old name is
-    for answer in answers {
-        assert_eq!(
-            answer.status,
-            StatusCode::TEMPORARY_REDIRECT,
-            "{:?}",
-            answer.body
-        );
-        assert!(
-            answer
-                .header("location")
-                .ends_with("/orgs/acme/teams/crew/repos/acme/shiny"),
-            "{}",
-            answer.header("location")
-        );
+        // Then each is a 307 to the route under the new name, as a write to an old name is
+        for answer in answers {
+            assert_eq!(
+                answer.status,
+                StatusCode::TEMPORARY_REDIRECT,
+                "{:?}",
+                answer.body
+            );
+            assert!(
+                answer
+                    .header("location")
+                    .ends_with(&format!("/orgs/acme/teams/crew/repos/acme/{new}")),
+                "{}",
+                answer.header("location")
+            );
+        }
     }
 }
 
@@ -1021,6 +1042,43 @@ async fn a_repeated_team_invitation_keeps_its_time_and_inviter() {
     assert_eq!(again[0]["id"], first[0]["id"]);
     let membership = expect(alice.get(path).await, 200).json();
     assert_eq!(membership["role"], "maintainer");
+}
+
+#[tokio::test]
+async fn removing_a_direct_fork_from_a_team_deletes_the_private_forks_of_it_that_lose_access() {
+    // Given other's private direct fork of acme/private on readers, bob's only way to it, and
+    // bob's private fork of that fork
+    let server = setup()
+        .entry(json!({
+            "kind": "org", "login": "other", "members": [{"login": "alice", "role": "admin"}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "other", "name": "fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Readers", "members": [{"login": "bob"}],
+            "repositories": [{"repository": "other/fork", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "copy",
+            "fork_of": "other/fork", "visibility": "private",
+        }))
+        .start()
+        .await;
+    let bob = client(&server, BOB);
+    expect(bob.get("repos/bob/copy").await, 200);
+
+    // When alice removes other/fork from readers
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/readers/repos/other/fork")
+            .await,
+        204,
+    );
+
+    // Then bob's fork of it is gone, as he lost the access the team gave
+    expect(bob.get("repos/bob/copy").await, 404);
 }
 
 #[tokio::test]

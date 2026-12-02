@@ -45,23 +45,19 @@ fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Resu
     delete_forks(tx, &doomed)
 }
 
-/// Deletes each private fork of the named private repositories of the organization that one of
-/// `users`, whose access to them a change just took away, owns and no longer has a role on the
+/// Deletes each private fork of the named private repositories, which a team gave and a change
+/// just took away from `users`, that one of them owns and no longer has a role on the
 /// repository it comes from, as GitHub deletes the private forks of a user whose team loses
-/// access to a repository. Forks of other users, a fork that another organization owns, and
+/// access to a repository. The named repositories are the organization's own or direct forks of
+/// them that another account owns. Forks of other users, a fork that an organization owns, and
 /// what lies below it, stay.
-pub fn revoke_forks(
-    tx: &mut TxMut<'_>,
-    org_id: i64,
-    repo_ids: &[i64],
-    users: &[i64],
-) -> Result<(), ApiError> {
+pub fn revoke_forks(tx: &mut TxMut<'_>, repo_ids: &[i64], users: &[i64]) -> Result<(), ApiError> {
     let repos = tx.table::<Repos>();
     let mut doomed = Vec::new();
     let sources = repo_ids
         .iter()
         .filter_map(|id| repos.get(*id))
-        .filter(|r| r.owner_id == org_id && r.is_private());
+        .filter(|r| r.is_private());
     for source in sources {
         let mut below = vec![source.id];
         while let Some(id) = below.pop() {
