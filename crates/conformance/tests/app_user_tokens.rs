@@ -1088,3 +1088,37 @@ async fn a_scope_names_only_repositories_on_which_the_user_holds_a_role() {
         .await);
     assert_eq!(listed["total_count"], 1);
 }
+
+#[tokio::test]
+async fn a_scope_names_a_public_repository_of_an_sso_organization_before_sso() {
+    // Given the App active on a public repository of an organization that enforces SSO, and
+    // alice, an owner there who has not passed its SSO
+    let server = started().await;
+    let created = server
+        .admin(
+            Method::POST,
+            "repository",
+            Some(&json!({"owner": fixture::SSO_ORG, "name": "open", "visibility": "public"})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let active = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{SSO_INSTALLATION_ID}"),
+            Some(&json!({"suspended": false, "repositories": ["open"]})),
+        )
+        .await;
+    assert_eq!(active.status, StatusCode::OK, "{:?}", active.body);
+
+    // When the App scopes her token to that repository
+    let answer = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::SSO_ORG,
+                "repositories": ["open"]}),
+    )
+    .await;
+
+    // Then a public repository needs no SSO, as the views of her installations show it
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.body);
+}

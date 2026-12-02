@@ -69,7 +69,7 @@ pub(crate) fn accessible(tx: &Tx, user_id: i64, installation: &Installation) -> 
         || repos(tx, installation, None).any(|repo| reads(tx, user_id, repo))
 }
 
-fn reads(tx: &Tx, user_id: i64, repo: &Repo) -> bool {
+pub(crate) fn reads(tx: &Tx, user_id: i64, repo: &Repo) -> bool {
     let enforced = tx
         .table::<Accounts>()
         .get(repo.owner_id)

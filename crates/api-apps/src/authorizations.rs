@@ -3,11 +3,9 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hubdouble_auth::{
-    AuthError, NarrowRequest, USER_TOKEN_TTL, equal_in_constant_time, has_sso, narrow, repo_role,
-};
+use hubdouble_auth::{AuthError, NarrowRequest, USER_TOKEN_TTL, equal_in_constant_time, narrow};
 use hubdouble_model::{
-    Access, Account, AccountKind, ApiError, App, Installation, Repo, Requirement, Timestamp, Token,
+    Access, Account, AccountKind, ApiError, App, Installation, Requirement, Timestamp, Token,
     TokenKind,
 };
 use hubdouble_render::SimpleUser;
@@ -21,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::admin::revoke_tokens;
 use crate::events;
 use crate::installations::{secret, selection};
-use crate::user_installations::accessible;
+use crate::user_installations::{accessible, reads};
 
 pub(crate) fn register(registry: &mut Registry) {
     let operations: [(&str, Handler); 5] = [
@@ -331,14 +329,6 @@ struct ScopeBody {
     repositories: Option<Vec<String>>,
     repository_ids: Option<Vec<i64>>,
     permissions: Option<BTreeMap<String, Access>>,
-}
-
-fn reads(tx: &Tx, user_id: i64, repo: &Repo) -> bool {
-    let enforced = tx
-        .table::<Accounts>()
-        .get(repo.owner_id)
-        .is_some_and(|owner| owner.sso_enforced);
-    repo_role(tx, user_id, repo).is_some() && (!enforced || has_sso(tx, user_id, repo.owner_id))
 }
 
 fn target<'t>(tx: &'t Tx, body: &ScopeBody) -> Result<&'t Arc<Account>, ApiError> {
