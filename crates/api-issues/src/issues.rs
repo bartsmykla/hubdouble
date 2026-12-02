@@ -702,6 +702,7 @@ fn sort_out(
     who: &Who,
     issue: &mut Issue,
     (names, logins, milestone): (Option<Vec<String>>, Option<Vec<String>>, Option<Value>),
+    refused: bool,
 ) -> Result<Sorted, ApiError> {
     let mut out = Sorted::default();
     if let Some(names) = names {
@@ -718,7 +719,11 @@ fn sort_out(
         issue.assignee_ids = ids;
     }
     if let Some(value) = milestone {
-        out.moved = moved(tx, issue.id, milestones::named(tx, repo, &value)?);
+        match milestones::named(tx, repo, &value) {
+            Ok(to) => out.moved = moved(tx, issue.id, to),
+            Err(_) if refused => {}
+            Err(unknown) => return Err(unknown),
+        }
     }
     Ok(out)
 }
@@ -755,7 +760,14 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         assignees: (added_assignees, removed_assignees),
         moved,
     } = if who.can(RepoRole::Write) {
-        sort_out(tx, &repo, &who, &mut issue, (names, logins, milestone))?
+        sort_out(
+            tx,
+            &repo,
+            &who,
+            &mut issue,
+            (names, logins, milestone),
+            refusal.is_some(),
+        )?
     } else {
         Sorted::default()
     };

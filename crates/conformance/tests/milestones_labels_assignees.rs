@@ -903,6 +903,38 @@ async fn assignees_are_listed_checked_added_and_removed() {
 }
 
 #[tokio::test]
+async fn a_refused_reopen_keeps_its_answer_and_the_body_beside_an_unknown_milestone() {
+    // Given a merged pull request
+    let server = start().await;
+    let alice = as_alice(&server);
+    let pull = made(
+        &alice,
+        &format!("{REPO}/pulls"),
+        &json!({"title": "feature", "head": "feature", "base": "main"}),
+    )
+    .await;
+    let number = pull["number"].clone();
+    let merged = put(&alice, &format!("{REPO}/pulls/{number}/merge"), &json!({})).await;
+    assert_eq!(merged.status, StatusCode::OK, "{}", merged.json());
+
+    // When an edit reopens it, sets a body and names a milestone that does not exist
+    let path = format!("{REPO}/issues/{number}");
+    let edited = patch(
+        &alice,
+        &path,
+        &json!({"state": "open", "body": "new body", "milestone": 999}),
+    )
+    .await;
+    let after = read(&alice, &path).await;
+
+    // Then the answer is the refused reopen, and the body is kept
+    assert_eq!(edited.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(edited.json()["errors"][0]["field"], json!("state"));
+    assert_eq!(after["body"], json!("new body"));
+    assert_eq!(after["milestone"], Value::Null);
+}
+
+#[tokio::test]
 async fn a_pull_request_sends_pull_request_events_for_its_assignees_and_milestone() {
     // Given a pull request and a milestone in acme/public
     let server = start().await;
