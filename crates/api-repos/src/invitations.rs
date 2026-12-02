@@ -5,7 +5,8 @@ use hubdouble_admin::{Admin, Registrar, SeedCtx};
 use hubdouble_auth::{Actor, installation_selects, repo_role};
 use hubdouble_model::node_id::Part;
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Grant, Repo, RepoRole, Requirement, Scope, Timestamp, node_id,
+    Access, Account, AccountKind, ApiError, Grant, Repo, RepoRole, Requirement, Scope, Timestamp,
+    node_id,
 };
 use hubdouble_render::{Repository, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Page, Reply};
@@ -191,7 +192,7 @@ pub(crate) fn invite(
     repo_id: i64,
     user_id: i64,
     sender_id: i64,
-    role: RepoRole,
+    asked: Option<RepoRole>,
     created_at: Timestamp,
 ) -> Result<Arc<Invitation>, ApiError> {
     let pending = tx
@@ -202,9 +203,9 @@ pub(crate) fn invite(
     if let Some(held) = pending {
         if held.expired(created_at) {
             tx.table_mut::<Invitations>().remove(held.id);
-        } else if held.role == role {
+        } else if asked.is_none_or(|role| role == held.role) {
             return Ok(held);
-        } else {
+        } else if let Some(role) = asked {
             let changed = Invitation {
                 role,
                 ..(*held).clone()
@@ -218,7 +219,7 @@ pub(crate) fn invite(
         repo_id,
         invitee_id: user_id,
         inviter_id: sender_id,
-        role,
+        role: asked.unwrap_or(RepoRole::Write),
         created_at,
     };
     Ok(tx.table_mut::<Invitations>().insert(invitation)?)
@@ -334,7 +335,7 @@ fn page(ctx: &Ctx<'_>, rows: &[Arc<Invitation>]) -> Result<Reply, ApiError> {
     paged(ctx, rows, |i| render(ctx.tx(), ctx.urls(), i, now))
 }
 
-fn token_reaches(tx: &Tx, actor: &Actor, invitation: &Invitation) -> bool {
+fn token_reaches(tx: &Tx, actor: &Actor, invitation: &Invitation, needed: Access) -> bool {
     let Actor::User { token, .. } = actor else {
         return false;
     };
@@ -345,7 +346,11 @@ fn token_reaches(tx: &Tx, actor: &Actor, invitation: &Invitation) -> bool {
         return tx
             .table::<Installations>()
             .of(app_id, repo.owner_id)
-            .is_some_and(|i| installation_selects(i, repo));
+            .is_some_and(|i| {
+                i.suspended_at.is_none()
+                    && installation_selects(i, repo)
+                    && i.permissions.get("administration") >= Some(&needed)
+            });
     }
     let private = repo.is_private();
     token
@@ -453,7 +458,7 @@ fn mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .tx()
         .table::<Invitations>()
         .children(user.id)
-        .filter(|i| token_reaches(ctx.tx(), ctx.actor(), i))
+        .filter(|i| token_reaches(ctx.tx(), ctx.actor(), i, Access::Read))
         .cloned()
         .collect();
     page(ctx, &rows)
@@ -466,7 +471,9 @@ fn own(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<Invitation>), ApiError> {
         .tx()
         .table::<Invitations>()
         .get(id)
-        .filter(|i| i.invitee_id == user.id && token_reaches(ctx.tx(), ctx.actor(), i))
+        .filter(|i| {
+            i.invitee_id == user.id && token_reaches(ctx.tx(), ctx.actor(), i, Access::Write)
+        })
         .cloned()
         .ok_or_else(ApiError::not_found)?;
     Ok((user, invitation))
@@ -478,10 +485,15 @@ fn accept(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::not_found());
     }
     let repo = writable(ctx, &invitation, ACCEPT_DOCS)?;
+    let role = if crate::owner(ctx.tx(), &repo)?.kind == AccountKind::Organization {
+        invitation.role
+    } else {
+        RepoRole::Write
+    };
     let tx = ctx.tx_mut()?;
     tx.table_mut::<Invitations>().remove(invitation.id);
     if !repo.collaborators.iter().any(|c| c.user_id == user.id) {
-        collaborators::grant(tx, &repo, &user, Some(invitation.role), user.id)?;
+        collaborators::grant(tx, &repo, &user, Some(role), user.id)?;
     }
     Ok(Reply::empty())
 }
@@ -497,6 +509,7 @@ fn writable(
         .get(invitation.repo_id)
         .cloned()
         .ok_or_else(ApiError::not_found)?;
+    hubdouble_auth::require_sso(ctx.tx(), ctx.actor(), &repo)?;
     if repo.archived {
         return Err(ApiError::new(403, hubdouble_auth::ARCHIVED_REST).with_docs(docs));
     }
@@ -573,7 +586,14 @@ fn seed_invitation(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
             "a personal repository invites collaborators with write only",
         ));
     }
-    invite(&mut ctx.tx, repo.id, person.id, sent_by, role, created_at)?;
+    invite(
+        &mut ctx.tx,
+        repo.id,
+        person.id,
+        sent_by,
+        Some(role),
+        created_at,
+    )?;
     Ok(())
 }
 

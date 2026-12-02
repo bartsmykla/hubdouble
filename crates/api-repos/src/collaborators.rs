@@ -156,12 +156,11 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         }
         return Ok(Reply::empty());
     }
-    let role = asked.unwrap_or(RepoRole::Write);
     if org_owned && org_member(ctx.tx(), &repo, user.id) {
         let mut updated = (*repo).clone();
         updated.collaborators.push(Collaborator {
             user_id: user.id,
-            role,
+            role: asked.unwrap_or(RepoRole::Write),
         });
         let tx = ctx.tx_mut()?;
         invitations::withdraw(tx, repo.id, user.id);
@@ -169,7 +168,7 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Ok(Reply::empty());
     }
     let now = ctx.now();
-    let invitation = invitations::invite(ctx.tx_mut()?, repo.id, user.id, by.id, role, now)?;
+    let invitation = invitations::invite(ctx.tx_mut()?, repo.id, user.id, by.id, asked, now)?;
     let rendered: Value = render(ctx.tx(), ctx.urls(), &invitation, now)?;
     Ok(Reply::json(&rendered)?.status(StatusCode::CREATED))
 }

@@ -1261,3 +1261,184 @@ async fn a_seeded_invitation_to_a_personal_repository_is_a_write_invitation() {
     );
     assert_eq!(listed[0]["permissions"], "write");
 }
+
+fn app_user_token(server: &TestServer, token: &str, app_id: i64) {
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: token.to_owned(),
+                kind: TokenKind::User,
+                app_id: Some(app_id),
+                installation_id: None,
+                user_id: Some(fixture::CAROL_ID),
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the user token: {e}"));
+}
+
+#[tokio::test]
+async fn an_app_user_token_needs_its_installation_to_grant_administration_and_be_active() {
+    // Given carol's invitation to acme/public, and two Apps with administration write: one
+    // installed on acme with administration read only, one installed with write but suspended
+    let app = |id: i64, slug: &str| {
+        json!({"kind": "app", "id": id, "slug": slug, "owner": fixture::CAROL,
+               "public_key": fixture::APP_PUBLIC_KEY,
+               "permissions": {"administration": "write", "metadata": "read"}, "events": []})
+    };
+    let server = start(vec![
+        app(4050, "reader-app"),
+        app(4060, "suspended-app"),
+        json!({"kind": "installation", "id": 5050, "app": "reader-app", "account": fixture::ORG,
+               "permissions": {"administration": "read", "metadata": "read"}}),
+        json!({"kind": "installation", "id": 5060, "app": "suspended-app",
+               "account": fixture::ORG, "suspended": true}),
+    ])
+    .await;
+    app_user_token(&server, "ghu_carol_of_a_reading_app", 4050);
+    app_user_token(&server, "ghu_carol_of_a_suspended_app", 4060);
+    let invitation = checked(
+        &put(
+            &user(&server, fixture::ALICE_TOKEN),
+            &format!("{PUBLIC}/collaborators/carol"),
+            &json!({}),
+        )
+        .await,
+        201,
+    );
+    let one = format!("user/repository_invitations/{}", invitation["id"]);
+    let reader = user(&server, "ghu_carol_of_a_reading_app");
+    let suspended = user(&server, "ghu_carol_of_a_suspended_app");
+
+    // When each token lists carol's invitations and accepts the one to acme/public
+    let read_list = checked(&reader.get("user/repository_invitations").await, 200);
+    let read_accept = reader.call(Method::PATCH, &one).await;
+    let suspended_list = checked(&suspended.get("user/repository_invitations").await, 200);
+    let suspended_accept = suspended.call(Method::PATCH, &one).await;
+
+    // Then the reading installation lists it but cannot accept it, the suspended one does
+    // neither, and carol has no role
+    assert_eq!(ids(&read_list), ids(&json!([invitation])));
+    checked(&read_accept, 404);
+    assert_eq!(ids(&suspended_list), Vec::<i64>::new());
+    checked(&suspended_accept, 404);
+    assert_eq!(role(&server, fixture::CAROL).await, "");
+}
+
+#[tokio::test]
+async fn an_admin_invitation_to_a_repository_moved_to_a_person_grants_write() {
+    // Given dave's admin invitation to acme/public, after which the repository moves to alice
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let invitation = checked(
+        &put(
+            &alice,
+            &format!("{PUBLIC}/collaborators/{DAVE}"),
+            &json!({"permission": "admin"}),
+        )
+        .await,
+        201,
+    );
+    let moved = server
+        .admin(
+            Method::PATCH,
+            "repos/acme/public",
+            Some(&json!({"owner": fixture::ALICE})),
+        )
+        .await;
+    assert!(
+        moved.status.is_success(),
+        "{}",
+        String::from_utf8_lossy(&moved.body)
+    );
+
+    // When dave accepts the invitation
+    let accepted = user(&server, DAVE_TOKEN)
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", invitation["id"]),
+        )
+        .await;
+    let permission = checked(
+        &alice
+            .get(&format!(
+                "repos/alice/public/collaborators/{DAVE}/permission"
+            ))
+            .await,
+        200,
+    );
+
+    // Then dave is a writer, the one role of a personal repository's collaborator
+    checked(&accepted, 204);
+    assert_eq!(permission["role_name"], "write");
+}
+
+#[tokio::test]
+async fn accepting_or_declining_needs_sso_for_an_sso_enforced_organization() {
+    // Given carol's invitation to a private repository of the SSO-enforced acme-sso, and carol,
+    // who has no SSO session for it
+    let server = start(vec![
+        json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "secured",
+               "visibility": "private", "files": {"README.md": "# secured\n"}}),
+        json!({"kind": "repository_invitation", "repository": "acme-sso/secured",
+               "invitee": fixture::CAROL, "inviter": fixture::ALICE}),
+    ])
+    .await;
+    let carol = user(&server, fixture::CAROL_TOKEN);
+    let listed = checked(&carol.get("user/repository_invitations").await, 200);
+    let one = format!("user/repository_invitations/{}", listed[0]["id"]);
+
+    // When carol accepts it and declines it
+    let accepted = carol.call(Method::PATCH, &one).await;
+    let declined = carol.call(Method::DELETE, &one).await;
+    let left = checked(&carol.get("user/repository_invitations").await, 200);
+
+    // Then both answer GitHub's SSO 403 and the invitation stays
+    for answer in [&accepted, &declined] {
+        assert_eq!(answer.status.as_u16(), 403);
+        assert!(
+            answer.header("x-github-sso").starts_with("required"),
+            "{}",
+            answer.header("x-github-sso")
+        );
+    }
+    assert_eq!(ids(&left), ids(&listed));
+}
+
+#[tokio::test]
+async fn an_add_without_a_permission_keeps_the_role_of_a_pending_invitation() {
+    // Given carol's admin invitation to acme/public
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let path = format!("{PUBLIC}/collaborators/carol");
+    let first = checked(
+        &put(&alice, &path, &json!({"permission": "admin"})).await,
+        201,
+    );
+
+    // When alice adds carol again without a permission, and then with triage
+    let again = checked(&put(&alice, &path, &json!({})).await, 201);
+    let changed = checked(
+        &put(&alice, &path, &json!({"permission": "triage"})).await,
+        201,
+    );
+
+    // Then the add without a permission keeps admin, as it keeps a collaborator's role, and
+    // the one with triage changes the same invitation
+    assert_eq!(again["id"], first["id"]);
+    assert_eq!(again["permissions"], "admin");
+    assert_eq!(changed["id"], first["id"]);
+    assert_eq!(changed["permissions"], "triage");
+}

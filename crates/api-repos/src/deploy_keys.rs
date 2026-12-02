@@ -9,6 +9,7 @@ use hubdouble_model::{AccountKind, ApiError, FieldError, Grant, Requirement, Sco
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, Deleted, Entity, Repos, Rows, Tx, TxMut};
+use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -28,6 +29,11 @@ const WRITE: Requirement = Requirement {
 };
 
 const MIN_RSA_BITS: usize = 3072;
+const P256: &str = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff";
+const B256: &str = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b";
+const P384: &str = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff";
+const B384: &str = "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef";
+const B521: &str = "51953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00";
 const KEY_TYPES: [&str; 7] = [
     "ssh-ed25519",
     "ssh-rsa",
@@ -137,7 +143,29 @@ fn wire_strings(mut bytes: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 fn positive(mpint: &[u8]) -> bool {
-    mpint.first().is_some_and(|b| b & 0x80 == 0) && mpint.iter().any(|b| *b != 0)
+    let redundant_zero = mpint.len() > 1 && mpint[0] == 0 && mpint[1] & 0x80 == 0;
+    mpint.first().is_some_and(|b| b & 0x80 == 0) && mpint.iter().any(|b| *b != 0) && !redundant_zero
+}
+
+fn on_curve(curve: &[u8], x: &[u8], y: &[u8]) -> bool {
+    let hex = |text: &str| BigUint::parse_bytes(text.as_bytes(), 16);
+    let (p, b) = match curve {
+        b"nistp256" => (hex(P256), hex(B256)),
+        b"nistp384" => (hex(P384), hex(B384)),
+        b"nistp521" => (Some((BigUint::from(1u8) << 521u32) - 1u8), hex(B521)),
+        _ => return false,
+    };
+    let (Some(p), Some(b)) = (p, b) else {
+        return false;
+    };
+    let x = BigUint::from_bytes_be(x);
+    let y = BigUint::from_bytes_be(y);
+    if x >= p || y >= p {
+        return false;
+    }
+    let three = BigUint::from(3u8);
+    let right = (x.modpow(&three, &p) + &b + &p * &three - (&x * &three) % &p) % &p;
+    y.modpow(&BigUint::from(2u8), &p) == right
 }
 
 fn rsa_exponent(mpint: &[u8]) -> bool {
@@ -154,7 +182,9 @@ fn ecdsa_point(curve: &[u8], point: &[u8]) -> bool {
         b"nistp521" => 66,
         _ => return false,
     };
-    point.len() == 1 + 2 * size && point[0] == 4
+    point.len() == 1 + 2 * size
+        && point[0] == 4
+        && on_curve(curve, &point[1..=size], &point[1 + size..])
 }
 
 fn well_formed(kind: &str, fields: &[&[u8]]) -> bool {
@@ -177,7 +207,14 @@ fn well_formed(kind: &str, fields: &[&[u8]]) -> bool {
     }
 }
 
-fn parse_key(text: &str) -> Option<(String, Option<String>)> {
+#[derive(Debug, PartialEq)]
+struct ParsedKey {
+    key: String,
+    comment: Option<String>,
+    short_rsa: bool,
+}
+
+fn parse_key(text: &str) -> Option<ParsedKey> {
     let mut parts = text.split_ascii_whitespace();
     let kind = parts.next()?;
     let blob = parts.next()?;
@@ -189,26 +226,23 @@ fn parse_key(text: &str) -> Option<(String, Option<String>)> {
     if fields.first() != Some(&kind.as_bytes()) || !well_formed(kind, &fields) {
         return None;
     }
+    let short_rsa = kind == "ssh-rsa" && fields.get(2).is_some_and(|m| bits(m) < MIN_RSA_BITS);
     let comment: Vec<&str> = parts.collect();
-    let comment = (!comment.is_empty()).then(|| comment.join(" "));
-    Some((format!("{kind} {blob}"), comment))
+    Some(ParsedKey {
+        key: format!("{kind} {}", STANDARD.encode(&bytes)),
+        comment: (!comment.is_empty()).then(|| comment.join(" ")),
+        short_rsa,
+    })
 }
 
-fn short_rsa(key: &str) -> bool {
-    let Some(blob) = key.strip_prefix("ssh-rsa ") else {
-        return false;
-    };
-    let bytes = STANDARD.decode(blob).unwrap_or_default();
-    let Some(fields) = wire_strings(&bytes) else {
-        return true;
-    };
-    let modulus: Vec<u8> = fields
-        .get(2)
-        .map_or_default(|m| m.iter().copied().skip_while(|b| *b == 0).collect());
-    let bits = modulus.first().map_or(0, |top| {
-        (modulus.len() - 1) * 8 + (8 - usize::try_from(top.leading_zeros()).unwrap_or(8))
-    });
-    bits < MIN_RSA_BITS
+fn bits(mpint: &[u8]) -> usize {
+    let digits: &[u8] = mpint
+        .iter()
+        .position(|b| *b != 0)
+        .map_or(&[], |first| &mpint[first..]);
+    digits.first().map_or(0, |top| {
+        (digits.len() - 1) * 8 + (8 - usize::try_from(top.leading_zeros()).unwrap_or(8))
+    })
 }
 
 struct NewKey {
@@ -222,10 +256,14 @@ struct NewKey {
 }
 
 fn insert(tx: &mut TxMut<'_>, new: NewKey, sender_id: i64) -> Result<Arc<DeployKey>, ApiError> {
-    let (key, comment) = parse_key(&new.text).ok_or_else(|| {
+    let ParsedKey {
+        key,
+        comment,
+        short_rsa,
+    } = parse_key(&new.text).ok_or_else(|| {
         invalid_key("key is invalid. You must supply a key in OpenSSH public key format")
     })?;
-    if short_rsa(&key) {
+    if short_rsa {
         return Err(invalid_key(
             "key is too short. GitHub recommends using ssh-keygen to generate a RSA key of at least 3072 bits.",
         ));
@@ -412,7 +450,11 @@ fn seed_key(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
 mod tests {
     use base64::Engine as _;
 
-    use super::{STANDARD, parse_key, short_rsa};
+    use super::{ParsedKey, STANDARD, parse_key};
+
+    fn short_rsa(line: &str) -> bool {
+        parse_key(line).is_some_and(|p| p.short_rsa)
+    }
 
     #[test]
     fn an_rsa_key_needs_a_modulus_of_at_least_3072_bits() {
@@ -450,15 +492,14 @@ mod tests {
 
     #[test]
     fn rsa_ecdsa_and_security_key_lines_with_their_full_fields_parse() {
-        // Given an RSA key, an ECDSA P-384 key and a security key, each with every field of its
-        // wire format
-        let mut point = vec![4];
-        point.extend([7; 96]);
-        let mut point256 = vec![4];
-        point256.extend([9; 64]);
+        // Given an RSA key, ECDSA keys that ssh-keygen made on each NIST curve, and a security
+        // key on the P-256 key's point, each with every field of its wire format
+        let point256 = wire_point(P256_KEY);
         let lines = [
             line("ssh-rsa", &[&[1, 0, 1], &[0, 0xc1, 0x22, 0x33]]),
-            line("ecdsa-sha2-nistp384", &[b"nistp384", &point]),
+            P256_KEY.to_owned(),
+            P384_KEY.to_owned(),
+            P521_KEY.to_owned(),
             line(
                 "sk-ecdsa-sha2-nistp256@openssh.com",
                 &[b"nistp256", &point256, b"ssh:"],
@@ -469,7 +510,41 @@ mod tests {
         let parsed: Vec<bool> = lines.iter().map(|l| parse_key(l).is_some()).collect();
 
         // Then each is a key
-        assert_eq!(parsed, [true, true, true]);
+        assert_eq!(parsed, [true; 5]);
+    }
+
+    const P256_KEY: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBJ/hNfdGUKryOgRsRfQJAD3oc/SDWYmEEttC/qs3rP3ilmJAsqLQxd5rVtDaE1odTWQ/ow04TNoooqg7BEsABuE=";
+    const P384_KEY: &str = "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBDhwWvWWJTXI+liiOFpbms1jwcdWCNYOFu+rZi/nP9tRTrh//gohbKsMS8Q6uvTFiozAAwdrFK2YEc6QEFQhOrtWyvWvz8o2uVily1sRTAMBxYNOOmR09ESH6Gs6LUZ8HQ==";
+    const P521_KEY: &str = "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBABoXU4PiGOcmD92KwOIUioIxziZq77YXrY+Pj0w0/QXWxhKxNoeowZRI5Iiu8sdaOONPcR9xPotTiEWQMzP8ioGmQHti3Fr9rEE+aXrj7oxxLok0R3JME2ER0SsRhwErA9SkvKAINczak3JfLboyBnWuxzCfJROMlFDwXgnpS+J/La3DA==";
+
+    fn wire_point(key: &str) -> Vec<u8> {
+        let blob = key.split_once(' ').map_or_default(|(_, b)| b);
+        let bytes = STANDARD.decode(blob).unwrap_or_default();
+        super::wire_strings(&bytes)
+            .and_then(|f| f.get(2).map(|p| p.to_vec()))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_off_curve_point_a_padded_integer_and_another_encoding_of_a_key_are_caught() {
+        // Given the P-256 key with its point moved off the curve, an RSA exponent with a
+        // redundant leading zero, and the ed25519 key's blob encoded with trailing padding bits
+        let mut moved = wire_point(P256_KEY);
+        if let Some(last) = moved.last_mut() {
+            *last ^= 1;
+        }
+        let off_curve = line("ecdsa-sha2-nistp256", &[b"nistp256", &moved]);
+        let padded = line("ssh-rsa", &[&[0, 1, 0, 1], &[0, 0xc1, 0x22, 0x33]]);
+        let canonical = parse_key(ED25519).map(|p| p.key);
+
+        // When each is parsed
+        let refused = [parse_key(&off_curve), parse_key(&padded)];
+        let reparsed = parse_key(&format!("{ED25519} comment")).map(|p| p.key);
+
+        // Then the first two are refused, and a key's stored form is its canonical encoding
+        assert!(refused.iter().all(Option::is_none), "{refused:?}");
+        assert_eq!(reparsed, canonical);
+        assert_eq!(canonical.as_deref(), Some(ED25519));
     }
 
     const ED25519: &str =
@@ -486,7 +561,11 @@ mod tests {
         // Then the stored form drops the comment, which is returned apart
         assert_eq!(
             parsed,
-            Some((ED25519.to_owned(), Some("deploy at example".to_owned())))
+            Some(ParsedKey {
+                key: ED25519.to_owned(),
+                comment: Some("deploy at example".to_owned()),
+                short_rsa: false,
+            })
         );
     }
 
