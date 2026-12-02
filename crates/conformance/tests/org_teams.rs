@@ -828,8 +828,15 @@ async fn a_withdrawn_pending_team_membership_leaves_the_org_invitation() {
 
 #[tokio::test]
 async fn team_lists_show_child_teams_and_inherited_members_and_repositories() {
-    // Given root with child, whose maintainer is bob, and both teams on acme/public
-    let server = setup().start().await;
+    // Given root with child, whose maintainer is bob, both teams on acme/public, and bob's
+    // public fork of acme/public
+    let server = setup()
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "public-fork",
+            "fork_of": "acme/public", "visibility": "public",
+        }))
+        .start()
+        .await;
     let bob = client(&server, BOB);
 
     // When bob lists root's child teams, members, maintainers and repositories
@@ -861,6 +868,9 @@ async fn team_lists_show_child_teams_and_inherited_members_and_repositories() {
     assert_eq!(repo["id"], fixture::PUBLIC_REPO_ID);
     assert_eq!(repo["role_name"], "maintain");
     assert_eq!(repo["permissions"]["maintain"], true);
+    let direct = expect(bob.get("repos/acme/public").await, 200).json();
+    assert_eq!(repo["forks_count"], 1);
+    assert_eq!(repo["open_issues_count"], direct["open_issues_count"]);
 }
 
 #[tokio::test]
@@ -1715,9 +1725,16 @@ async fn an_app_user_token_adds_to_a_new_team_only_repositories_its_installation
         .await;
 
     // Then only the repository that the installation selects joins a team, as a user token
-    // reaches only what both the user and the App reach
-    expect(outside, 403);
+    // reaches only what both the user and the App reach, so acme/public is one it cannot name
+    let outside = &expect(outside, 422).json()["errors"][0];
+    assert_eq!(outside["field"], "repo_names");
     assert_eq!(expect(inside, 201).json()["repos_count"], 1);
+
+    // When alice lists root's repositories with the same token
+    let repos = expect(alice.get("orgs/acme/teams/root/repos").await, 200);
+
+    // Then acme/public, which the installation does not select, is left out
+    assert_eq!(ids(&repos, "full_name"), Vec::<Value>::new());
 }
 
 #[tokio::test]

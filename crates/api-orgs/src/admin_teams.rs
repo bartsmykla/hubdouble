@@ -426,10 +426,12 @@ pub fn save(
     }
     team.updated_at = now;
     let moved = (team.parent_id != old.parent_id).then(|| {
-        (
-            granted_repos(tx, std::slice::from_ref(old)),
-            members_below(tx, std::slice::from_ref(old)),
-        )
+        let kept = granted_repos(tx, std::slice::from_ref(&team));
+        let lost: Vec<i64> = granted_repos(tx, std::slice::from_ref(old))
+            .into_iter()
+            .filter(|id| !kept.contains(id))
+            .collect();
+        (lost, members_below(tx, std::slice::from_ref(old)))
     });
     let saved = Arc::new(team);
     tx.table_mut::<Teams>().replace(saved.clone())?;

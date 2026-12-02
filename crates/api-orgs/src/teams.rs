@@ -284,23 +284,25 @@ fn sees(ctx: &Ctx<'_>, repo: &Repo) -> bool {
 }
 
 fn within_token_scope(ctx: &Ctx<'_>, repo: &Repo) -> bool {
-    let Actor::User { token, .. } = ctx.actor() else {
-        return true;
-    };
-    let Some(id) = token
-        .installation_id
-        .filter(|_| token.kind == TokenKind::User)
-    else {
-        return true;
-    };
-    ctx.tx()
-        .table::<Installations>()
-        .get(id)
-        .is_some_and(|i| auth::installation_selects(i, repo))
-        && token
-            .repo_ids
-            .as_ref()
-            .is_none_or(|ids| ids.contains(&repo.id))
+    match ctx.actor() {
+        Actor::Installation { .. } => auth::installation_covers(ctx.actor(), repo),
+        Actor::User { token, .. } => {
+            let Some(app) = token.app_id.filter(|_| token.kind == TokenKind::User) else {
+                return true;
+            };
+            ctx.tx()
+                .table::<Installations>()
+                .of(app, repo.owner_id)
+                .filter(|i| i.suspended_at.is_none() && reaches(token, i))
+                .is_some_and(|i| auth::installation_selects(i, repo))
+                && (token.installation_id.is_none()
+                    || token
+                        .repo_ids
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&repo.id)))
+        }
+        Actor::Anonymous | Actor::App { .. } => true,
+    }
 }
 
 fn repositories(
@@ -563,7 +565,7 @@ pub fn repos(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
         .filter(|(repo, _, _)| sees(ctx, repo))
         .collect();
     ctx.page(&items, |(repo, owner, role)| {
-        view::team_repository(ctx.urls(), repo, owner, *role)
+        view::team_repository(ctx.tx(), ctx.urls(), repo, owner, *role)
     })
 }
 

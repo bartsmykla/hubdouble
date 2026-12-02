@@ -194,7 +194,13 @@ fn team_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Ok(Reply::empty());
     }
     let owner = repository_owner(ctx.tx(), repo)?;
-    Reply::json(&view::team_repository(ctx.urls(), repo, owner, role))
+    Reply::json(&view::team_repository(
+        ctx.tx(),
+        ctx.urls(),
+        repo,
+        owner,
+        role,
+    ))
 }
 
 fn repository_owner<'a>(tx: &'a Tx, repo: &Repo) -> Result<&'a Account, ApiError> {

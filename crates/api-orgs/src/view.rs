@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
-use hubdouble_model::{Account, Repo, RepoRole, Team as ModelTeam, Timestamp};
+use hubdouble_model::{Account, IssueState, Repo, RepoRole, Team as ModelTeam, Timestamp};
 use hubdouble_render::{
     OrganizationSimple, RepoPermissions, Repository, SimpleUser, Team, TeamSimple, Urls,
 };
 use hubdouble_rest::Ctx;
-use hubdouble_store::{Repos, Teams, Tx};
+use hubdouble_store::{Issues, Repos, Teams, Tx};
 use serde::Serialize;
 
 use crate::OrgSettings;
@@ -131,12 +131,25 @@ pub struct TeamRepository {
 
 /// A repository with the permissions that a team gives on it.
 pub fn team_repository(
+    tx: &Tx,
     urls: &Urls,
     repo: &Repo,
     owner: &Account,
     role: RepoRole,
 ) -> TeamRepository {
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
     let mut rendered = Repository::new(urls, repo, owner);
+    let forks = count(tx.table::<Repos>().fork_count(repo.id));
+    let open = count(
+        tx.table::<Issues>()
+            .in_repo(repo.id)
+            .filter(|i| i.state == IssueState::Open)
+            .count(),
+    );
+    rendered.forks_count = forks;
+    rendered.forks = forks;
+    rendered.open_issues_count = open;
+    rendered.open_issues = open;
     rendered.permissions = Some(RepoPermissions::of(role));
     TeamRepository {
         rendered,
