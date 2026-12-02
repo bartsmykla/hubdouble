@@ -15,6 +15,7 @@ use hubdouble_store::{
 use serde::Serialize;
 
 use crate::comments::REPOSITORY_COMMENTS;
+use crate::events;
 use crate::issues::DEFAULT_TYPES;
 use crate::shared::{ISSUES_READ, full_name, invalid_value, issue_view, label_filter};
 
@@ -68,7 +69,8 @@ impl Filter {
                 .any(|e| e.actor_id == user && e.kind == kind)
         };
         let mentioned = || recorded(StateKind::Mentioned);
-        let subscribed = || recorded(StateKind::Subscribed);
+        let subscribed =
+            || recorded(StateKind::Subscribed) || events::changed_state(tx, issue, user);
         let commented = || {
             tx.table::<IssueComments>()
                 .children(issue.id)

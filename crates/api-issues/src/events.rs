@@ -154,6 +154,24 @@ pub(crate) fn last_state_change(tx: &Tx, issue: &Issue) -> Option<Timestamp> {
     recorded.chain(pulled).chain(issue.closed_at).max()
 }
 
+pub(crate) fn changed_state(tx: &Tx, issue: &Issue, user: i64) -> bool {
+    let recorded = tx
+        .try_table::<IssueEvents>()
+        .into_iter()
+        .flat_map(|t| t.children(issue.id))
+        .any(|e| e.actor_id == user && e.what.state().is_some());
+    let pulled = || {
+        tx.try_table::<StateEvents>()
+            .into_iter()
+            .flat_map(|t| t.children(issue.id))
+            .any(|e| {
+                e.actor_id == user && matches!(e.kind, StateKind::Closed | StateKind::Reopened)
+            })
+    };
+    let merged = || issue.pull.as_ref().and_then(|p| p.merged_by) == Some(user);
+    recorded || pulled() || merged()
+}
+
 pub(crate) fn record(
     tx: &mut TxMut<'_>,
     issue: &Issue,

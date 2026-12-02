@@ -1112,6 +1112,34 @@ async fn titles(gh: &GoGithub, path: &str) -> String {
 }
 
 #[tokio::test]
+async fn closing_an_issue_subscribes_the_user_to_it() {
+    // Given an issue that another user opened in the user's repository
+    let server = start().await;
+    let alice = as_alice(&server);
+    let carol = client(&server, CAROL_TOKEN);
+    made(
+        &carol,
+        &format!("{OWN}/issues"),
+        &json!({"title": "theirs"}),
+    )
+    .await;
+    let before = titles(&alice, "user/issues?filter=subscribed&state=all").await;
+
+    // When the user closes it
+    patch(
+        &alice,
+        &format!("{OWN}/issues/1"),
+        &json!({"state": "closed"}),
+    )
+    .await;
+
+    // Then the subscribed filter lists it, as GitHub's default subscriptions say
+    let after = titles(&alice, "user/issues?filter=subscribed&state=all").await;
+    assert_eq!(before, "");
+    assert_eq!(after, "alice/own#1");
+}
+
+#[tokio::test]
 async fn the_issue_lists_split_the_label_filter_at_commas_without_trimming() {
     // Given an open issue with the label bug
     let server = start().await;
