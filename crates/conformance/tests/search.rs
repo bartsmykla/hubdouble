@@ -1628,6 +1628,8 @@ async fn rest_search_reads_a_language_by_its_linguist_name_or_alias_and_drops_an
         ("-language:js", &public),
         ("language:vim-script", &public),
         ("language:%22vim+script%22", &public),
+        ("language:%22%20javascript%22", &both),
+        ("language:%22javascript%20%22", &both),
         ("language:vimscript", &public),
         ("language:VIM", &public),
         ("language:py", &[]),
@@ -1658,8 +1660,9 @@ async fn rest_search_reads_a_language_by_its_linguist_name_or_alias_and_drops_an
         let found = titles(query).await;
 
         // Then a Linguist name, with a dash or a space, or an alias picks the repository of
-        // that language, and a value that names no language, such as an interpreter or an
-        // extension, drops the qualifier, also when negated. Two languages pick the
+        // that language, and a value that names no language, such as an interpreter, an
+        // extension or a name with a space before or after it, drops the qualifier, also when
+        // negated. Two languages pick the
         // repositories of either, a negated one leaves out its repositories, and a list of
         // values reads only its first value that is not empty, as live searches of
         // jquery/jquery, vim/vim and psf/requests gave
