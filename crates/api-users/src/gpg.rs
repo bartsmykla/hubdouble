@@ -371,26 +371,6 @@ struct Email<'k> {
     verified: bool,
 }
 
-enum Name<'k> {
-    Omitted,
-    Shown(Option<&'k str>),
-}
-
-impl Name<'_> {
-    fn is_omitted(&self) -> bool {
-        matches!(self, Name::Omitted)
-    }
-}
-
-impl Serialize for Name<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Name::Omitted | Name::Shown(None) => s.serialize_none(),
-            Name::Shown(Some(name)) => s.serialize_str(name),
-        }
-    }
-}
-
 #[expect(
     clippy::struct_excessive_bools,
     reason = "the fields of GitHub's GPG key schema"
@@ -398,8 +378,8 @@ impl Serialize for Name<'_> {
 #[derive(Serialize)]
 struct Rendered<'k> {
     id: i64,
-    #[serde(skip_serializing_if = "Name::is_omitted")]
-    name: Name<'k>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'k str>,
     primary_key_id: Option<i64>,
     key_id: &'k str,
     raw_key: Option<&'k str>,
@@ -418,7 +398,7 @@ struct Rendered<'k> {
 fn part<'k>(key: &'k GpgKey, m: &'k Material) -> Rendered<'k> {
     Rendered {
         id: m.id,
-        name: Name::Omitted,
+        name: None,
         primary_key_id: Some(key.primary.id),
         key_id: &m.key_id,
         raw_key: None,
@@ -435,13 +415,9 @@ fn part<'k>(key: &'k GpgKey, m: &'k Material) -> Rendered<'k> {
     }
 }
 
-fn render<'k>(verified: &dyn Fn(&str) -> bool, key: &'k GpgKey, named: bool) -> Rendered<'k> {
+fn render<'k>(verified: &dyn Fn(&str) -> bool, key: &'k GpgKey) -> Rendered<'k> {
     Rendered {
-        name: if named || key.name.is_some() {
-            Name::Shown(key.name.as_deref())
-        } else {
-            Name::Omitted
-        },
+        name: key.name.as_deref(),
         primary_key_id: None,
         raw_key: Some(&key.raw_key),
         emails: {
@@ -460,7 +436,7 @@ fn render<'k>(verified: &dyn Fn(&str) -> bool, key: &'k GpgKey, named: bool) -> 
     }
 }
 
-fn page(ctx: &Ctx<'_>, user_id: i64, named: bool) -> Result<Reply, ApiError> {
+fn page(ctx: &Ctx<'_>, user_id: i64) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let owner = tx
         .table::<Accounts>()
@@ -468,7 +444,7 @@ fn page(ctx: &Ctx<'_>, user_id: i64, named: bool) -> Result<Reply, ApiError> {
         .map(|account| Verified::of(tx, account));
     let keys: Vec<&Arc<GpgKey>> = tx.table::<GpgKeys>().children(user_id).collect();
     let verified = |email: &str| owner.as_ref().is_some_and(|o| o.holds(email));
-    ctx.page(&keys, |key| render(&verified, key, named))
+    ctx.page(&keys, |key| render(&verified, key))
 }
 
 const WEB_FLOW: &str = "web-flow";
@@ -502,7 +478,7 @@ fn web_flow(ctx: &Ctx<'_>) -> Result<Reply, ApiError> {
     };
     let keys = [&key];
     let verified = |_: &str| true;
-    ctx.page(&keys, |key| render(&verified, key, false))
+    ctx.page(&keys, |key| render(&verified, key))
 }
 
 /// Whether a login names the `web-flow` user that hubdouble answers without a stored account.
@@ -516,12 +492,12 @@ fn of_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return web_flow(ctx);
     }
     let id = listed(ctx.tx(), login)?;
-    page(ctx, id, false)
+    page(ctx, id)
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let id = me(ctx)?.id;
-    page(ctx, id, true)
+    page(ctx, id)
 }
 
 fn refused(errors: &[(Option<&str>, &str)]) -> ApiError {
@@ -648,7 +624,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let now = ctx.now();
     let row = add(ctx.tx_mut()?, user.id, added, false, now)?;
     let owner = Verified::of(ctx.tx(), &user);
-    Ok(Reply::json(&render(&|email| owner.holds(email), &row, true))?.status(StatusCode::CREATED))
+    Ok(Reply::json(&render(&|email| owner.holds(email), &row))?.status(StatusCode::CREATED))
 }
 
 fn mine(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<GpgKey>), ApiError> {
@@ -667,7 +643,7 @@ fn mine(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<GpgKey>), ApiError> {
 fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (user, key) = mine(ctx)?;
     let owner = Verified::of(ctx.tx(), &user);
-    Reply::json(&render(&|email| owner.holds(email), &key, true))
+    Reply::json(&render(&|email| owner.holds(email), &key))
 }
 
 fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

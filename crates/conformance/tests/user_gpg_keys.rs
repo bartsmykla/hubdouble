@@ -265,7 +265,9 @@ async fn a_key_shows_its_expiry_and_which_of_its_keys_signs() {
     let expiring = add(&bob, EXPIRING).await;
 
     // Then the key and its subkey expire when gpg says, the address is not verified, and a
-    // key without a name has a null one
+    // key without a name has no `name`, as recorded answers of `GET /user/gpg_keys` and
+    // `GET /user/gpg_keys/{gpg_key_id}` leave it out (pulpogato/pulpogato tapes
+    // `testListGpgKeysForAuthenticatedUser` and `testGetGpgKeyForAuthenticatedUser`)
     assert_eq!(expiring["key_id"], "D975ACFA85F452CD");
     assert_eq!(expiring["expires_at"], "2028-01-01T00:00:00.000Z");
     assert_eq!(
@@ -273,7 +275,9 @@ async fn a_key_shows_its_expiry_and_which_of_its_keys_signs() {
         "2028-01-01T00:00:00.000Z"
     );
     assert_eq!(email(&expiring, "bob@example.com")["verified"], false);
-    assert_eq!(expiring["name"], Value::Null);
+    assert!(expiring.get("name").is_none(), "{expiring}");
+    let mine = body(&bob.get(KEYS).await, 200, "list");
+    assert!(mine[0].get("name").is_none(), "{mine}");
 
     // And his public list leaves the name out, as live `users/web-flow/gpg_keys` has no `name`
     // for a key without one (2026-12-01)
