@@ -177,19 +177,7 @@ fn update_app(
         .table::<Installations>()
         .children(id)
         .filter_map(|installation| {
-            let kept: BTreeMap<String, Access> = installation
-                .permissions
-                .iter()
-                .filter_map(|(name, level)| {
-                    let other = match name.as_str() {
-                        "emails" => "email_addresses",
-                        "email_addresses" => "emails",
-                        same => same,
-                    };
-                    let held = granted.get(name.as_str()).max(granted.get(other))?;
-                    Some((name.clone(), (*level).min(*held)))
-                })
-                .collect();
+            let kept = within(&installation.permissions, &granted);
             (kept != installation.permissions).then(|| Installation {
                 permissions: kept,
                 updated_at: now,
@@ -200,10 +188,45 @@ fn update_app(
     for installation in narrowed {
         tx.table_mut::<Installations>().replace(installation)?;
     }
+    let scoped: Vec<Token> = tx
+        .table::<Tokens>()
+        .iter()
+        .filter(|t| t.app_id == Some(id) && t.installation_id.is_some())
+        .filter_map(|token| {
+            let kept = within(&token.permissions, &granted);
+            (kept != token.permissions).then(|| Token {
+                permissions: kept,
+                ..Token::clone(token)
+            })
+        })
+        .collect();
+    for token in scoped {
+        tx.table_mut::<Tokens>().replace(token)?;
+    }
     if ping {
         hubdouble_hooks::ping(tx, id);
     }
     Ok(json!({ "id": id }))
+}
+
+fn within(
+    held: &BTreeMap<String, Access>,
+    granted: &BTreeMap<String, Access>,
+) -> BTreeMap<String, Access> {
+    held.iter()
+        .filter_map(|(name, level)| {
+            if name == "metadata" {
+                return Some((name.clone(), *level));
+            }
+            let other = match name.as_str() {
+                "emails" => "email_addresses",
+                "email_addresses" => "emails",
+                same => same,
+            };
+            let most = granted.get(name.as_str()).max(granted.get(other))?;
+            Some((name.clone(), (*level).min(*most)))
+        })
+        .collect()
 }
 
 fn delete_app(tx: &mut TxMut<'_>, params: &Params) -> Result<(), ApiError> {

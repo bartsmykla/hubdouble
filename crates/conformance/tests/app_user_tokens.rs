@@ -857,3 +857,50 @@ async fn a_scope_takes_an_account_permission_from_the_app() {
     // Then the App's level counts, as the user grants an account permission to the App
     assert_eq!(raised.status, StatusCode::OK, "{:?}", raised.body);
 }
+
+#[tokio::test]
+async fn a_scoped_token_shows_no_permission_that_its_app_gave_up() {
+    // Given alice's token scoped to acme with the installation's permissions
+    let server = started().await;
+    let scoped = ok(&scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG}),
+    )
+    .await)["token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(
+        ok(&check(&server, &scoped).await)["installation"]["permissions"]["issues"],
+        "write"
+    );
+
+    // When the App's registration drops the issues permission
+    let changed = server
+        .admin(
+            Method::PATCH,
+            "app/fixture-app",
+            Some(&json!({"permissions": {
+                "contents": "write", "pull_requests": "write", "checks": "write",
+                "metadata": "read"
+            }})),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    // Then a check of the token, and the token that a reset gives, no longer list it
+    let checked = ok(&check(&server, &scoped).await);
+    assert_eq!(checked["installation"]["permissions"].get("issues"), None);
+    assert_eq!(checked["installation"]["permissions"]["metadata"], "read");
+    let reset = as_app(
+        &server,
+        Method::PATCH,
+        "token",
+        &json!({"access_token": scoped}),
+    )
+    .await;
+    assert_eq!(
+        ok(&reset)["installation"]["permissions"].get("issues"),
+        None
+    );
+}
