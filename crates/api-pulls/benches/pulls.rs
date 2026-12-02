@@ -704,9 +704,9 @@ fn codeowners_change_of_a_name_that_repeats_words(c: &mut Criterion) {
         .fold(once.join("-"), |name, word| name + "-" + word);
     codeowners_change_push(
         c,
-        "push_a_codeowners_change_to_the_base_of_a_pull_of_a_file_whose_name_holds_the_words_of_4096_rules_of_another_directory_and_fewer_copies_of_each_later_word",
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_a_file_in_a_directory_of_4096_rules_and_a_file_elsewhere_whose_name_holds_their_words_and_fewer_copies_of_each_later_word",
         &rules,
-        &[format!("src/{name}")],
+        &["other/trigger.txt".to_owned(), format!("src/{name}")],
         1,
     );
 }
