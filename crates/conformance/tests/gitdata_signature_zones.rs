@@ -78,3 +78,47 @@ async fn a_commit_keeps_the_time_zone_of_each_given_date() {
     assert_eq!(fetched.status, StatusCode::OK);
     assert_eq!(fetched.json()["author"]["date"], "2008-07-09T04:13:30Z");
 }
+
+#[tokio::test]
+async fn a_commit_signature_git_cannot_write_is_refused_on_its_field() {
+    // Given a commit body on a tree that git hashes as hello.txt
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    let tree = client
+        .post(
+            "repos/acme/public/git/trees",
+            &json!({"tree": [{"path": "hello.txt", "mode": "100644", "type": "blob", "content": "hello\n"}]}),
+        )
+        .await;
+    assert_eq!(tree.json()["sha"], HELLO_TREE);
+    let commit = |field: &str, person: serde_json::Value| {
+        let mut body = json!({"message": "m", "tree": HELLO_TREE});
+        body[field] = person;
+        body
+    };
+
+    // When the author or committer has a bracket in its name or an offset out of range
+    let mut refused = Vec::new();
+    for body in [
+        commit("author", json!({"name": "A <B>", "email": "a@example.com"})),
+        commit(
+            "committer",
+            json!({"name": "C", "email": "c@example.com", "date": "2011-06-17T14:53:35+99:99"}),
+        ),
+    ] {
+        refused.push(client.post("repos/acme/public/git/commits", &body).await);
+    }
+
+    // Then each answers 422 with the error on the person's field
+    let fields: Vec<String> = refused
+        .iter()
+        .map(|a| {
+            assert_eq!(a.status, StatusCode::UNPROCESSABLE_ENTITY);
+            a.json()["errors"][0]["field"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(fields, ["author", "committer"]);
+}
