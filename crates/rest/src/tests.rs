@@ -34,6 +34,29 @@ fn routes_to(
     assert!(route.entry.is_some());
 }
 
+#[test]
+fn only_a_described_get_registered_as_writing_runs_in_a_write() {
+    // Given one described GET registered as writing and one registered plainly
+    let mut r = Registry::new();
+    r.handle_writing(
+        "activity/list-notifications-for-authenticated-user",
+        Requirement::public(),
+        ok,
+    );
+    r.handle("activity/get-feeds", Requirement::public(), ok);
+
+    // When both are routed
+    let writes = |path: &str| {
+        r.route(&Method::GET, path)
+            .and_then(|route| route.entry)
+            .map(|entry| entry.writes)
+    };
+
+    // Then only the first asks for a write transaction
+    assert_eq!(writes("/notifications"), Some(true));
+    assert_eq!(writes("/feeds"), Some(false));
+}
+
 const O: (&str, &str) = ("owner", "o");
 const R: (&str, &str) = ("repo", "r");
 

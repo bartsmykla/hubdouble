@@ -114,6 +114,24 @@ impl Registry {
         });
     }
 
+    /// [`Registry::handle`] for a `GET` whose answer the server first has to store, such as a
+    /// notification list that gives each new thread its ID. The server runs it in a write
+    /// transaction.
+    ///
+    /// # Panics
+    ///
+    /// As [`Registry::handle`].
+    pub fn handle_writing(&mut self, operation_id: &str, req: Requirement, h: Handler) {
+        self.handle(operation_id, req, h);
+        if let Some(entry) = self
+            .by_id
+            .get(operation_id)
+            .and_then(|&i| self.handlers[i].as_mut())
+        {
+            entry.writes = true;
+        }
+    }
+
     /// [`Registry::extra`] for a `GET` that GitHub answers with a state change, such as
     /// `/orgs/{org}/sso`, which records SSO and redirects.
     ///

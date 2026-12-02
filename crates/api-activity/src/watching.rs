@@ -12,6 +12,7 @@ use crate::access::{
     AppGrant, WATCH_SCOPES, absent, account_id, app_grant, classic_scope, collaborators_only,
     repository, scoped, sees, signed_in, visible_repo,
 };
+use crate::inbox::sync;
 use crate::tables::{Subscription, Subscriptions, pair};
 
 const WATCHERS_DOCS: &str = "https://docs.github.com/rest/activity/watching#list-watchers";
@@ -125,6 +126,7 @@ pub(crate) fn set(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let fields: Map<String, Value> = ctx.body()?;
     let body: SubscriptionBody = serde_json::from_value(Value::Object(fields))
         .map_err(|e| ApiError::unprocessable(format!("Invalid request.\n\n{e}")))?;
+    sync(ctx.tx_mut()?)?;
     let before = ctx
         .tx()
         .table::<Subscriptions>()
@@ -160,7 +162,9 @@ pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .by_key(&pair(repo, user))
         .map(|s| s.id);
     if let Some(id) = subscription {
-        ctx.tx_mut()?.table_mut::<Subscriptions>().remove(id);
+        let tx = ctx.tx_mut()?;
+        sync(tx)?;
+        tx.table_mut::<Subscriptions>().remove(id);
     }
     scoped(ctx, Reply::empty(), &WATCH_SCOPES)
 }

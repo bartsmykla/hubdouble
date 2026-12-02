@@ -184,11 +184,11 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// The write transaction of a non-`GET` request.
+    /// The write transaction of a non-`GET` request, or of a `GET` registered as writing.
     ///
     /// # Errors
     ///
-    /// `500` inside a `GET` or `HEAD` request, which only reads.
+    /// `500` inside any other `GET` or `HEAD` request, which only reads.
     pub fn tx_mut(&mut self) -> Result<&mut TxMut<'a>, ApiError> {
         match &mut self.p.access {
             Access::Write(tx) => Ok(tx),
@@ -200,7 +200,7 @@ impl<'a> Ctx<'a> {
     ///
     /// # Errors
     ///
-    /// `500` inside a `GET` or `HEAD` request.
+    /// As [`Ctx::tx_mut`]: `500` inside a `GET` or `HEAD` request not registered as writing.
     pub fn tx_mut_and_git(&mut self) -> Result<(&mut TxMut<'a>, &'a Git), ApiError> {
         let git = self.p.git;
         Ok((self.tx_mut()?, git))

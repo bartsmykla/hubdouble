@@ -662,6 +662,43 @@ A deployment with a larger ID is the newer one: the list is newest first by ID, 
       environment_url: https://staging.example.com
 ```
 
+## `notification`
+
+Makes one notification thread of one user, for a subject that only GitHub can make, such as a release, a discussion or a security alert, or for a state that a test needs at once. The API makes the other threads from activity, see the [fidelity table](fidelity.md). Give either `number` or `subject`.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `user` | User login string | Yes | None |
+| `repository` | `owner/repo` string | Yes | None |
+| `number` | Integer | Without `subject` | None. The number of an issue or a pull request of the repository, which gives the subject |
+| `subject` | Object | Without `number` | None |
+| `subject.type` | String | Yes, if `subject` is present | None. GitHub's subject type, such as `Release`, `Discussion`, `Commit`, `CheckSuite` or `RepositoryVulnerabilityAlert` |
+| `subject.title` | String | Yes, if `subject` is present | None |
+| `subject.url` | URL string | Yes, if `subject` is present | None |
+| `subject.latest_comment_url` | URL string | No | `subject.url` |
+| `reason` | One of GitHub's [reasons](https://docs.github.com/en/rest/activity/notifications#about-notification-reasons) | No | `subscribed` |
+| `unread` | Boolean | No | `true` |
+| `updated_at` | RFC 3339 timestamp of a real day, not after the server time | No | Server time when the thread is made |
+| `last_read_at` | RFC 3339 timestamp of a real day, not after the server time | No | None |
+
+A thread with a `number` is the one thread of that user and that issue or pull request: a second object for the same pair replaces its notification, and later activity on the subject moves it while the user watches the repository or has a subscription to the thread. A `reason` other than `subscribed` also gives the thread a subscription with that reason, or sets the reason of the one it has. The user sees the thread only while that user can see the repository, and only while `updated_at` is within the last 90 days of the server's clock.
+
+```yaml
+- kind: notification
+  user: sam
+  repository: workshop/demo
+  reason: security_alert
+  subject:
+    type: RepositoryVulnerabilityAlert
+    title: Potential security vulnerability found in the lodash dependency
+    url: https://api.github.com/repos/workshop/demo/dependabot/alerts/1
+- kind: notification
+  user: sam
+  repository: workshop/demo
+  number: 1
+  reason: review_requested
+```
+
 ## `repository_languages`
 
 GitHub computes the languages of a repository from its files. hubdouble stores what this kind gives and answers it from `GET /repos/{owner}/{repo}/languages`, most bytes first. The kind also sets the repository's `language` to the language with the most bytes. A second object for the same repository replaces the first, and an empty map removes the languages.

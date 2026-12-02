@@ -22,6 +22,15 @@ pub(crate) fn signed_in<'c>(ctx: &'c Ctx<'_>) -> Result<&'c Arc<Account>, ApiErr
     }
 }
 
+pub(crate) fn oauth_reaches(actor: &Actor, repo: &Repo) -> bool {
+    match actor {
+        Actor::User { token, .. } if token.kind == TokenKind::User && token.app_id.is_none() => {
+            !repo.is_private() || token.scopes.iter().any(|s| s == "repo")
+        }
+        _ => true,
+    }
+}
+
 pub(crate) fn sees(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
     can_see(tx, actor, repo) && require_sso(tx, actor, repo).is_ok()
 }
@@ -127,7 +136,10 @@ fn classic(ctx: &Ctx<'_>) -> bool {
 }
 
 pub(crate) fn absent(ctx: &Ctx<'_>, docs: &'static str, accepted: &[&str]) -> ApiError {
-    let e = ApiError::not_found().with_docs(docs);
+    naming_scopes(ctx, ApiError::not_found().with_docs(docs), accepted)
+}
+
+pub(crate) fn naming_scopes(ctx: &Ctx<'_>, e: ApiError, accepted: &[&str]) -> ApiError {
     if classic(ctx) {
         e.with_header("X-Accepted-OAuth-Scopes", accepted.join(", "))
     } else {

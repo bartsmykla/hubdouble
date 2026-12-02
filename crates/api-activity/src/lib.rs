@@ -3,8 +3,13 @@ use hubdouble_model::{Grant, Requirement, Scope};
 
 mod access;
 mod events;
+mod feeds;
+mod inbox;
+mod notifications;
+mod seed;
 mod stars;
 mod tables;
+mod threads;
 mod watching;
 
 const REPO_METADATA: Requirement = Requirement {
@@ -34,11 +39,17 @@ pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<tables::Stars>()
         .register_table::<tables::Subscriptions>()
-        .on_delete(tables::forget);
+        .on_delete(tables::forget)
+        .register_table::<threads::Threads>()
+        .register_table::<threads::Cursors>()
+        .on_delete(threads::forget);
+    r.admin.kind("notification", seed::notification);
     let rest = &mut *r.rest;
     let public = Requirement::public();
     stars::register(rest);
     watching::register(rest);
+    notifications::register(rest);
+    rest.handle("activity/get-feeds", public, feeds::get);
     rest.handle("activity/list-public-events", public, events::public);
     rest.handle(
         "activity/list-public-events-for-repo-network",
