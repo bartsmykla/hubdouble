@@ -347,11 +347,21 @@ struct NewPerson {
 }
 
 impl NewPerson {
-    fn validate(&self, outer: &mut Schema) {
+    fn validate(&self, outer: &mut Schema, required: bool) {
         let mut schema = Schema::default();
-        schema.string(self.name.as_ref().map(Option::as_ref), "name");
-        schema.string(self.email.as_ref().map(Option::as_ref), "email");
-        schema.optional(self.date.as_ref().map(Option::as_ref), "date", "a string");
+        for (value, name) in [(&self.name, "name"), (&self.email, "email")] {
+            let value = value.as_ref().map(Option::as_ref);
+            if required {
+                schema.string(value, name);
+            } else {
+                schema.optional(value, name, "a string");
+            }
+        }
+        if let Some(d) = schema.optional(self.date.as_ref().map(Option::as_ref), "date", "a string")
+            && (Timestamp::parse(d).is_err() || zone_minutes(d).is_none())
+        {
+            schema.nulls.push(format!("{d} is not a valid date-time."));
+        }
         outer.nest(schema);
     }
 
@@ -360,11 +370,10 @@ impl NewPerson {
         now: Timestamp,
         resource: &str,
         field: &str,
+        fallback: Option<&hubdouble_git::Signature>,
     ) -> Result<hubdouble_git::Signature, ApiError> {
-        let (Some(Some(given_name)), Some(Some(given_email))) = (&self.name, &self.email) else {
-            return Err(ApiError::internal("a person was not validated"));
-        };
-        let (given_name, given_email) = (given_name.as_str(), given_email.as_str());
+        let given_name = given_or(self.name.as_ref(), fallback.map(|f| f.name.as_str()))?;
+        let given_email = given_or(self.email.as_ref(), fallback.map(|f| f.email.as_str()))?;
         let date = self.date.as_ref().and_then(Option::as_deref);
         let (time, offset_minutes) = match date {
             Some(d) => Timestamp::parse(d)
@@ -410,6 +419,16 @@ impl NewPerson {
             time,
             offset_minutes,
         })
+    }
+}
+
+fn given_or<'a>(
+    value: Option<&'a Option<String>>,
+    other: Option<&'a str>,
+) -> Result<&'a str, ApiError> {
+    match value {
+        Some(Some(value)) => Ok(value),
+        _ => other.ok_or_else(|| ApiError::internal("a person was not validated")),
     }
 }
 
@@ -503,8 +522,10 @@ pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .map(|Object(p)| p);
     let given_parents = schema.optional(body.parents, "parents", "an array");
     let given_signature = schema.optional(body.signature, "signature", "a string");
-    for p in [&author, &committer].into_iter().flatten() {
-        p.validate(&mut schema);
+    for (p, required) in [(&author, true), (&committer, false)] {
+        if let Some(p) = p {
+            p.validate(&mut schema, required);
+        }
     }
     schema.check()?;
     let (message, tree_sha) = (checked(message)?, checked(tree_sha)?);
@@ -531,21 +552,19 @@ pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         }
     }
     let now = ctx.now();
-    let person = |p: Option<&NewPerson>, field: &str| {
-        p.map(|p| p.signature(now, "Commit", field)).transpose()
-    };
-    let given_author = person(author.as_ref(), "author")?;
-    let given_committer = person(committer.as_ref(), "committer")?;
     let signature = given_signature.filter(|s| !s.is_empty());
     let web_flow = matches!(ctx.actor(), Actor::Installation { .. })
-        && given_author.is_none()
-        && given_committer.is_none()
+        && author.is_none()
+        && committer.is_none()
         && signature.is_none();
-    let author = match given_author {
-        Some(a) => a,
+    let author = match &author {
+        Some(p) => p.signature(now, "Commit", "author", None)?,
         None => caller(sender(ctx.actor())?, now),
     };
-    let committer = given_committer.unwrap_or_else(|| author.clone());
+    let committer = match &committer {
+        Some(p) => p.signature(now, "Commit", "committer", Some(&author))?,
+        None => author.clone(),
+    };
     let mut commit = Commit {
         tree,
         parents,
@@ -786,13 +805,17 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let name = schema.string(body.tag, "tag");
     let message = schema.string(body.message, "message");
     let object = schema.string(body.object, "object");
+    let types = ["commit", "tree", "blob"];
+    if matches!(body.kind, Some(None)) {
+        schema.member("", &types);
+    }
     let kind = schema.string(body.kind, "type");
     let given = schema.object(body.tagger, "tagger").map(|Object(p)| p);
     if let Some(kind) = &kind {
-        schema.member(kind, &["commit", "tree", "blob"]);
+        schema.member(kind, &types);
     }
     if let Some(p) = &given {
-        p.validate(&mut schema);
+        p.validate(&mut schema, true);
     }
     schema.check()?;
     let (name, message, object, kind) = (
@@ -814,12 +837,9 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let target = parse_oid(&object).ok_or_else(missing)?;
     let now = ctx.now();
     let tagger = match &given {
-        Some(p) => p.signature(now, "Tag", "tagger")?,
+        Some(p) => p.signature(now, "Tag", "tagger", None)?,
         None => caller(sender(ctx.actor())?, now),
     };
-    if name == "HEAD" || name.starts_with('-') {
-        return Err(unprocessable("Tag", "tag", "tag is not a valid tag name"));
-    }
     let mut message = message;
     let gpg_signature = signature_start(&message).map(|i| message.split_off(i));
     let tag = Tag {
@@ -841,6 +861,9 @@ pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             GitError::Invalid(_) => unprocessable("Tag", "tag", "tag is not a valid tag name"),
             other => other.into(),
         })?;
+    if tag.name == "HEAD" || tag.name.starts_with('-') {
+        return Err(unprocessable("Tag", "tag", "tag is not a valid tag name"));
+    }
     let tag = render_tag(ctx, id, &tag, true)?;
     Reply::json(&tag)?
         .status(StatusCode::CREATED)

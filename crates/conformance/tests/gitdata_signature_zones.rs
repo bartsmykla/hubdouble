@@ -130,17 +130,40 @@ async fn a_commit_signature_git_cannot_write_is_refused_on_its_field() {
         .collect();
     assert_eq!(
         fields,
-        [
-            "author",
-            "committer",
-            "committer",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "",
-            ""
-        ]
+        ["author", "", "committer", "", "", "", "", "", "", ""]
     );
+}
+
+#[tokio::test]
+async fn a_committer_with_only_a_date_takes_the_name_and_email_of_the_author() {
+    // Given a tree that git hashes as hello.txt
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    let tree = client
+        .post(
+            "repos/acme/public/git/trees",
+            &json!({"tree": [{"path": "hello.txt", "mode": "100644", "type": "blob", "content": "hello\n"}]}),
+        )
+        .await;
+    assert_eq!(tree.json()["sha"], HELLO_TREE);
+
+    // When a commit names a committer by its date only, which the description does not require more of
+    let made = client
+        .post(
+            "repos/acme/public/git/commits",
+            &json!({
+                "message": "m",
+                "tree": HELLO_TREE,
+                "author": {"name": "Monalisa Octocat", "email": "octocat@github.com", "date": "2008-07-09T04:13:30Z"},
+                "committer": {"date": "2011-06-17T21:53:35Z"}
+            }),
+        )
+        .await;
+
+    // Then the committer is the author at its own date, which git hashes as the commit with both
+    assert_eq!(made.status, StatusCode::CREATED);
+    let made = made.json();
+    assert_eq!(made["committer"]["name"], "Monalisa Octocat");
+    assert_eq!(made["committer"]["email"], "octocat@github.com");
+    assert_eq!(made["committer"]["date"], "2011-06-17T21:53:35Z");
 }
