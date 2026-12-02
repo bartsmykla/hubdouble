@@ -404,6 +404,37 @@ async fn the_repository_lists_its_issue_events_newest_first_each_with_its_issue(
 }
 
 #[tokio::test]
+async fn events_of_one_second_on_two_issues_list_the_later_event_first() {
+    // Given two issues at one clock time
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let (older, _) = issue_with_comments(&alice, 0).await;
+    let (newer, _) = issue_with_comments(&alice, 0).await;
+
+    // When the newer issue is labeled first and then the older one, in the same second
+    for number in [newer, older] {
+        let labeled = alice
+            .post(
+                &format!("{REPO}/issues/{number}/labels"),
+                &json!({"labels": ["bug"]}),
+            )
+            .await;
+        assert_eq!(labeled.status, StatusCode::OK);
+    }
+    let events = read(&alice, &format!("{REPO}/issues/events")).await;
+
+    // Then the later event, on the older issue, comes first, and the IDs fall down the list
+    let numbers: Vec<&Value> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["issue"]["number"])
+        .collect();
+    assert_eq!(numbers, [&json!(older), &json!(newer)]);
+    assert!(number_of(&events[0]["id"]) > number_of(&events[1]["id"]));
+}
+
+#[tokio::test]
 async fn one_comment_of_an_issue_is_pinned_and_each_pin_and_unpin_sends_a_webhook() {
     // Given an issue with two comments
     let server = start().await;

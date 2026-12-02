@@ -384,24 +384,31 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 const REPOSITORY_EVENTS: PageLimit = REPOSITORY_COMMENTS;
 
+fn is_synthesized(e: &IssueEvent, issue: &Issue) -> bool {
+    e.id == issue.id || issue.pull.as_ref().is_some_and(|p| p.id == e.id)
+}
+
 /// The events of every issue and pull request of the repository, newest first. Events of one
-/// issue at the same second keep the order of that issue's own list, reversed.
+/// second follow their IDs, which grow in creation order; the merge and state change that no
+/// recorded event holds come after them, in the order of their issue's own list.
 pub(crate) fn list_for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let page = ctx.page_params_within(&REPOSITORY_EVENTS)?;
     let tx = ctx.tx();
-    let mut events: Vec<(IssueEvent, usize, &Arc<Issue>)> = tx
+    let mut events: Vec<(IssueEvent, i64, &Arc<Issue>)> = tx
         .table::<Issues>()
         .in_repo(repo.id)
         .flat_map(|issue| {
             events_of(tx, issue)
                 .into_iter()
                 .enumerate()
-                .map(move |(at, e)| (e, at, issue))
+                .map(move |(at, e)| (e, i64::try_from(at).unwrap_or(i64::MAX), issue))
         })
         .collect();
-    let newest_first = |(e, at, issue): &(IssueEvent, usize, &Arc<Issue>)| {
-        std::cmp::Reverse((e.created_at, issue.id, *at))
+    let newest_first = |(e, at, issue): &(IssueEvent, i64, &Arc<Issue>)| {
+        let synthesized = is_synthesized(e, issue);
+        let rank = if synthesized { *at } else { e.id };
+        std::cmp::Reverse((e.created_at, synthesized, rank, issue.id))
     };
     let shown = page.page.saturating_mul(page.per_page).min(events.len());
     if shown < events.len() {
