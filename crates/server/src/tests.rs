@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http::header::{self, HeaderMap};
+use http::header::{self, HeaderMap, HeaderName};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hubdouble_admin::Registrar;
@@ -43,7 +43,18 @@ fn bearer(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     ))
 }
 
+fn own_reset(_: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    Reply::raw("text/plain", "reset").header(HeaderName::from_static("x-ratelimit-reset"), "42")
+}
+
 fn register(r: &mut Registrar<'_>) {
+    r.rest.extra(
+        Method::GET,
+        "/_test/own-reset",
+        "test/own-reset",
+        Requirement::public(),
+        own_reset,
+    );
     r.rest.extra_authenticating(
         Method::GET,
         "/_test/own-bearer",
@@ -344,6 +355,25 @@ async fn a_matching_if_none_match_answers_304() {
     .await;
     assert_eq!(raw.status, StatusCode::OK);
     assert_ne!(raw.header("etag"), tag);
+}
+
+#[tokio::test]
+async fn an_answer_that_reports_its_own_rate_limit_reset_keeps_it() {
+    // Given a handler that reads the clock once and sets the reset of the counters in its body
+    let s = start().await;
+
+    // When that route and another one answer
+    let own = get(s.addr, "/_test/own-reset", &[]).await;
+    let other = get(s.addr, "/zen", &[]).await;
+
+    // Then the first keeps its reset, with the other counters, and the second gets the server's
+    assert_eq!(own.status, StatusCode::OK);
+    assert_eq!(own.header("x-ratelimit-reset"), "42");
+    assert_eq!(own.header("x-ratelimit-limit"), "60");
+    assert_eq!(
+        other.header("x-ratelimit-reset"),
+        (Timestamp::SEED.unix() + 3600).to_string()
+    );
 }
 
 #[tokio::test]

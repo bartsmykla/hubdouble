@@ -1,6 +1,7 @@
 mod ctx;
 mod media;
 mod params;
+mod rate;
 mod registry;
 mod reply;
 mod selected;
@@ -11,6 +12,7 @@ pub use media::{
     unsupported_ranges,
 };
 pub use params::{Params, Query};
+pub use rate::{API_VERSIONS, RateLimit};
 pub use registry::{Entry, OperationInfo, Registry, Route};
 pub use reply::{JSON, Reply};
 pub use selected::selected_repositories;

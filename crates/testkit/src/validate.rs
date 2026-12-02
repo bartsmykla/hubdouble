@@ -437,6 +437,132 @@ pub(crate) fn read_around_description_defects(
     schema
 }
 
+const READ_AT_ITS_API_VERSION: [(&str, &str); 1] = [("meta/root", "2026-03-10")];
+const READ_AT_ITS_API_VERSION_WHEN_SIGNED_IN: [(&str, &str); 1] =
+    [("rate-limit/get", "2026-03-10")];
+
+fn merge_patch(target: &mut Value, patch: &Value) {
+    let Some(fields) = patch.as_object() else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = json!({});
+    }
+    let Some(object) = target.as_object_mut() else {
+        return;
+    };
+    for (name, value) in fields {
+        if value.is_null() {
+            object.remove(name);
+        } else {
+            merge_patch(object.entry(name.clone()).or_insert(Value::Null), value);
+        }
+    }
+}
+
+fn array_index(token: &str) -> Option<usize> {
+    let written_as_an_index =
+        token.bytes().all(|b| b.is_ascii_digit()) && (token == "0" || !token.starts_with('0'));
+    written_as_an_index.then(|| token.parse().ok()).flatten()
+}
+
+fn patch_operation(target: &mut Value, operation: &Value) {
+    let text = |name| operation.get(name).and_then(Value::as_str);
+    let place = text("path")
+        .and_then(|path| path.rsplit_once('/'))
+        .and_then(|(parent, last)| {
+            let last = last.replace("~1", "/").replace("~0", "~");
+            Some((target.pointer_mut(parent)?, last))
+        });
+    let value = operation.get("value").cloned();
+    let applied = match (text("op"), place, value) {
+        (Some("remove"), Some((Value::Object(object), last)), _) => object.remove(&last).is_some(),
+        (Some("remove"), Some((Value::Array(items), last)), _) => array_index(&last)
+            .filter(|&at| at < items.len())
+            .map(|at| items.remove(at))
+            .is_some(),
+        (Some("replace"), Some((Value::Object(object), last)), Some(value)) => object
+            .get_mut(&last)
+            .map(|target| *target = value)
+            .is_some(),
+        (Some("replace"), Some((Value::Array(items), last)), Some(value)) => array_index(&last)
+            .and_then(|at| items.get_mut(at))
+            .map(|target| *target = value)
+            .is_some(),
+        (Some("add"), Some((Value::Object(object), last)), Some(value)) => {
+            object.insert(last, value);
+            true
+        }
+        (Some("add"), Some((Value::Array(items), last)), Some(value)) => {
+            let end = items.len();
+            let at = if last == "-" {
+                Some(end)
+            } else {
+                array_index(&last).filter(|&at| at <= end)
+            };
+            at.map(|at| items.insert(at, value)).is_some()
+        }
+        _ => false,
+    };
+    assert!(
+        applied,
+        "a version change that the test kit cannot apply: {operation}"
+    );
+}
+
+/// The schema of an answer of `operation_id` as the description changes it for API `version`
+/// (`x-github-breaking-changes`, a JSON merge patch or a list of JSON patch operations), for
+/// the operations whose answers follow their version; any other schema is returned as it is.
+/// A property that the version removes is refused, not only left out of the schema.
+pub(crate) fn at_api_version(
+    operation_id: &str,
+    (version, signed_in): (&str, bool),
+    schema: &Value,
+) -> Value {
+    let asked = (operation_id, version);
+    let follows = READ_AT_ITS_API_VERSION.contains(&asked)
+        || signed_in && READ_AT_ITS_API_VERSION_WHEN_SIGNED_IN.contains(&asked);
+    if !follows {
+        return schema.clone();
+    }
+    let described = resolve(&OPENAPI.doc, schema);
+    let mut versioned = described.clone();
+    let changes = described
+        .get("x-github-breaking-changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|change| change.get("version").and_then(Value::as_str) == Some(version));
+    for change in changes {
+        match change.get("patch") {
+            Some(Value::Array(operations)) => {
+                for operation in operations {
+                    patch_operation(&mut versioned, operation);
+                }
+            }
+            Some(patch) => merge_patch(&mut versioned, patch),
+            None => {}
+        }
+    }
+    let removed: Vec<&String> = described
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|properties| properties.keys())
+        .filter(|name| versioned.pointer(&format!("/properties/{name}")).is_none())
+        .collect();
+    if let Some(properties) = versioned
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        for name in removed {
+            properties.insert(name.clone(), json!({"not": {}}));
+        }
+    }
+    versioned
+}
+
 pub(crate) fn resolve<'a>(doc: &'a Value, v: &'a Value) -> &'a Value {
     match v
         .get("$ref")
@@ -709,6 +835,144 @@ mod tests {
         assert_eq!(ok, Ok(()));
         let errors = bad.unwrap_err();
         assert!(errors.iter().any(|e| e.starts_with("/0/id")), "{errors:?}");
+    }
+
+    fn checked_at(
+        operation_id: &str,
+        asked: (&str, bool),
+        schema: &str,
+        body: &Value,
+    ) -> Result<(), Vec<String>> {
+        let schema = json!({ "$ref": format!("#/components/schemas/{schema}") });
+        let versioned = at_api_version(operation_id, asked, &schema);
+        openapi_schema(operation_id, 200, &versioned, body)
+    }
+
+    #[test]
+    fn a_root_answer_is_checked_against_the_links_of_its_api_version() {
+        // Given the root example of the description, and the same without the links that
+        // version 2026-03-10 removes
+        let older = OPENAPI
+            .doc
+            .pointer("/components/examples/root/value")
+            .unwrap()
+            .clone();
+        let mut newer = older.clone();
+        for removed in ["authorizations_url", "hub_url"] {
+            newer.as_object_mut().unwrap().remove(removed);
+        }
+        let mut with_one_removed_link = newer.clone();
+        with_one_removed_link["hub_url"] = older["hub_url"].clone();
+        let mut without_a_kept_link = newer.clone();
+        without_a_kept_link
+            .as_object_mut()
+            .unwrap()
+            .remove("current_user_url");
+        let at = |version, body: &Value| checked_at("meta/root", (version, false), "root", body);
+
+        // When each is checked as an answer of each version
+        let older_at_default = at("2022-11-28", &older);
+        let newer_at_default = at("2022-11-28", &newer);
+        let newer_at_newer = at("2026-03-10", &newer);
+        let older_at_newer = at("2026-03-10", &older);
+        let removed_link_at_newer = at("2026-03-10", &with_one_removed_link);
+        let missing_link_at_newer = at("2026-03-10", &without_a_kept_link);
+
+        // Then each version takes only its own links, and still needs the links it keeps
+        assert_eq!(older_at_default, Ok(()));
+        assert!(newer_at_default.is_err());
+        assert_eq!(newer_at_newer, Ok(()));
+        assert!(older_at_newer.is_err());
+        assert!(removed_link_at_newer.is_err());
+        assert!(missing_link_at_newer.is_err());
+    }
+
+    #[test]
+    fn a_rate_limit_answer_loses_rate_only_for_a_signed_in_caller_of_the_newer_version() {
+        // Given a rate limit body with `rate`, and one without it
+        let rate = json!({"limit": 60, "remaining": 59, "reset": 1, "used": 1});
+        let with_rate = json!({"resources": {"core": rate, "search": rate}, "rate": rate});
+        let mut without_rate = with_rate.clone();
+        without_rate.as_object_mut().unwrap().remove("rate");
+        let at = |signed_in, body: &Value| {
+            checked_at(
+                "rate-limit/get",
+                ("2026-03-10", signed_in),
+                "rate-limit-overview",
+                body,
+            )
+        };
+
+        // When each is checked as a 2026-03-10 answer to a signed-in and to an anonymous caller
+        let signed_in_without = at(true, &without_rate);
+        let signed_in_with = at(true, &with_rate);
+        let anonymous_with = at(false, &with_rate);
+        let anonymous_without = at(false, &without_rate);
+
+        // Then a signed-in answer must leave `rate` out and an anonymous one must keep it
+        assert_eq!(signed_in_without, Ok(()));
+        assert!(signed_in_with.is_err());
+        assert_eq!(anonymous_with, Ok(()));
+        assert!(anonymous_without.is_err());
+    }
+
+    #[test]
+    fn a_version_change_is_applied_or_the_check_fails() {
+        // Given a schema, changes that fit it, and changes that do not
+        let schema = json!({"properties": {"a": {}, "b": {}}, "required": ["a", "b"]});
+        let fitting = [
+            json!({"op": "remove", "path": "/properties/a"}),
+            json!({"op": "remove", "path": "/required/0"}),
+            json!({"op": "replace", "path": "/properties/b", "value": {"type": "string"}}),
+            json!({"op": "add", "path": "/properties/d", "value": {}}),
+            json!({"op": "add", "path": "/required/-", "value": "d"}),
+            json!({"op": "add", "path": "/required/0", "value": "e"}),
+            json!({"op": "replace", "path": "/required/2", "value": "f"}),
+        ];
+        let unfit = [
+            json!({"op": "remove", "path": "/properties/c"}),
+            json!({"op": "replace", "path": "/properties/c", "value": {}}),
+            json!({"op": "replace", "path": "/properties/a"}),
+            json!({"op": "replace", "path": "/required/2", "value": "c"}),
+            json!({"op": "remove", "path": "/required/2"}),
+            json!({"op": "remove", "path": "/required/01"}),
+            json!({"op": "remove", "path": "/required/+1"}),
+            json!({"op": "remove", "path": "/absent/a"}),
+            json!({"op": "remove", "path": "a"}),
+            json!({"op": "add", "path": "a", "value": {}}),
+            json!({"op": "add", "path": "/properties/c"}),
+            json!({"op": "add", "path": "/required/3", "value": "c"}),
+            json!({"op": "move", "path": "/properties/a", "from": "/properties/b"}),
+        ];
+
+        // When the fitting ones are applied in turn, and each unfit one alone
+        let mut changed = schema.clone();
+        for operation in &fitting {
+            patch_operation(&mut changed, operation);
+        }
+        let refused = unfit.map(|operation| {
+            let mut target = schema.clone();
+            std::panic::catch_unwind(move || patch_operation(&mut target, &operation)).is_err()
+        });
+
+        // Then the schema has every fitting change, and no unfit change passes in silence
+        assert_eq!(
+            changed,
+            json!({"properties": {"b": {"type": "string"}, "d": {}}, "required": ["e", "b", "f"]})
+        );
+        assert_eq!(refused, [true; 13]);
+    }
+
+    #[test]
+    fn an_operation_outside_the_list_is_checked_against_the_unchanged_schema() {
+        // Given a schema that version 2026-03-10 changes, of an operation the list does not hold
+        let schema = json!({ "$ref": "#/components/schemas/root" });
+
+        // When it is read at that version
+        let read = at_api_version("repos/get", ("2026-03-10", true), &schema);
+
+        // Then it is the schema as given
+        assert_eq!(read, schema);
     }
 
     #[test]

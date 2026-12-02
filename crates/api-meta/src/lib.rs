@@ -1,5 +1,33 @@
 use hubdouble_admin::Registrar;
+use hubdouble_model::Requirement;
+
+mod conduct;
+mod emojis;
+mod octocat;
+mod overview;
+mod rate;
+mod root;
+
+#[cfg(test)]
+mod tests;
 
 /// Registers what this crate owns: the meta, rate limit, emoji, gitignore, license, markdown and
 /// code of conduct operations.
-pub fn register(_: &mut Registrar<'_>) {}
+pub fn register(r: &mut Registrar<'_>) {
+    overview::register(r);
+    let rest = &mut *r.rest;
+    let public = Requirement::public();
+    rest.handle("meta/root", public, root::root);
+    rest.handle("meta/get", public, overview::get);
+    rest.handle("meta/get-octocat", public, octocat::octocat);
+    rest.handle("meta/get-zen", public, octocat::zen);
+    rest.handle("meta/get-all-versions", public, root::versions);
+    rest.handle("rate-limit/get", public, rate::get);
+    rest.handle("emojis/get", public, emojis::get);
+    rest.handle(
+        "codes-of-conduct/get-all-codes-of-conduct",
+        public,
+        conduct::list,
+    );
+    rest.handle("codes-of-conduct/get-conduct-code", public, conduct::get);
+}

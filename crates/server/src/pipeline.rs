@@ -22,7 +22,7 @@ use hubdouble_git::ReadJobs;
 use hubdouble_model::{Account, AccountKind, ApiError, FieldError, Repo, Scope, Timestamp};
 use hubdouble_render::Urls;
 use hubdouble_rest::{
-    Access, Ctx, Entry, Params, Parts, Query, Reply, Vnd, accept_header, media_type,
+    Access, Ctx, Entry, Params, Parts, Query, RateLimit, Reply, Vnd, accept_header, media_type,
     unsupported_ranges,
 };
 use hubdouble_store::{Accounts, RepoRedirects, Repos, Tx};
@@ -30,7 +30,7 @@ use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-const VERSIONS: [&str; 2] = ["2022-11-28", "2026-03-10"];
+const VERSIONS: [&str; 2] = hubdouble_rest::API_VERSIONS;
 const ARCHIVED_WRITES: [&str; 9] = [
     "repos/update",
     "repos/delete",
@@ -43,10 +43,6 @@ const ARCHIVED_WRITES: [&str; 9] = [
     "activity/unstar-repo-for-authenticated-user",
 ];
 const NAMED_REPO_PREFIXES: [&str; 2] = ["/networks/", "/user/starred/"];
-const RATE_LIMIT: u32 = 5000;
-const ANONYMOUS_RATE_LIMIT: u32 = 60;
-const SEARCH_RATE_LIMIT: u32 = 30;
-const ANONYMOUS_SEARCH_RATE_LIMIT: u32 = 10;
 const WITHOUT_A_BODY_TO_A_TOKEN: [&str; 4] = [
     "link",
     "x-oauth-scopes",
@@ -528,13 +524,6 @@ impl Inner {
             "x-github-media-type",
             "github.v3; format=json",
         );
-        for name in [
-            "x-ratelimit-limit",
-            "x-ratelimit-remaining",
-            "x-ratelimit-used",
-        ] {
-            set(&mut reply.headers, name, "0");
-        }
         self.record(parts, "graphql", None, reply.status);
         to_response(reply, parts.method == Method::HEAD)
     }
@@ -699,16 +688,17 @@ impl Inner {
         }
         set(out, "x-github-media-type", &media);
         let signed_in = request.contains_key(header::AUTHORIZATION);
-        let (limit, window) = match resource {
-            "search" if signed_in && !semantic => (SEARCH_RATE_LIMIT, 60),
-            "search" => (ANONYMOUS_SEARCH_RATE_LIMIT, 60),
-            _ if signed_in => (RATE_LIMIT, 3600),
-            _ => (ANONYMOUS_RATE_LIMIT, 3600),
-        };
-        set(out, "x-ratelimit-limit", &limit.to_string());
-        set(out, "x-ratelimit-remaining", &(limit - 1).to_string());
-        set(out, "x-ratelimit-reset", &(now.unix() + window).to_string());
-        set(out, "x-ratelimit-used", "1");
+        let rate = RateLimit::after_request(resource, signed_in, semantic, now);
+        set(out, "x-ratelimit-limit", &rate.limit.to_string());
+        set(out, "x-ratelimit-remaining", &rate.remaining.to_string());
+        if !out.contains_key("x-ratelimit-reset") {
+            set(out, "x-ratelimit-reset", &rate.reset.to_string());
+        }
+        set(
+            out,
+            "x-ratelimit-used",
+            if rate.used == 0 { "0" } else { "1" },
+        );
         set(out, "x-ratelimit-resource", resource);
         if let Some(v) = selected {
             set(out, "x-github-api-version-selected", v);

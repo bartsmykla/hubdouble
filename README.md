@@ -55,4 +55,4 @@ Run the `hubdouble` commands from your PATH or use `target/release/hubdouble` fr
 
 ## License
 
-MIT. The files under `spec/` keep their own licenses.
+MIT. The files under `spec/` keep their own licenses, and so does the third-party material that the files under `notices/` name, such as the codes of conduct under `crates/api-meta/data/`, which have Creative Commons and BSD licenses.

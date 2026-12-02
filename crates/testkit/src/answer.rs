@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use http::HeaderMap;
 use serde_json::Value;
 
-use crate::validate::{OPENAPI, openapi_schema, resolve};
+use crate::validate::{OPENAPI, at_api_version, openapi_schema, resolve};
 
 const MANY: [&str; 6] = ["ref", "path", "branch", "basehead", "tag", "tree_sha"];
 
@@ -797,6 +797,19 @@ fn precondition_failed(x: &Exchange<'_>, id: &str) -> Vec<String> {
     errors
 }
 
+fn versioned_schema(
+    x: &Exchange<'_>,
+    id: &str,
+    schema: &Value,
+    body: &Value,
+) -> Result<(), Vec<String>> {
+    let asked = (
+        header(x.request_headers, "x-github-api-version"),
+        x.request_headers.contains_key("authorization"),
+    );
+    openapi_schema(id, x.status, &at_api_version(id, asked, schema), body)
+}
+
 fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String> {
     let mut errors = Vec::new();
     if response.pointer("/headers/Location").is_some() && header(x.headers, "location").is_empty() {
@@ -858,7 +871,7 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
             Some(media) => match serde_json::from_slice::<Value>(x.body) {
                 Ok(body) => {
                     if let Some(schema) = media.get("schema")
-                        && let Err(e) = openapi_schema(id, x.status, schema, &body)
+                        && let Err(e) = versioned_schema(x, id, schema, &body)
                     {
                         errors.extend(e.into_iter().map(|e| format!("{id} {}: {e}", x.status)));
                     }

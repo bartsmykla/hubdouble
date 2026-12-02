@@ -1,0 +1,68 @@
+The codes of conduct of hubdouble-api-meta
+(crates/api-meta/data/codes_of_conduct) are the unchanged bodies that
+GET https://api.github.com/codes_of_conduct/{key} answered on 2026-12-01.
+hubdouble serves them as data and does not adopt them.
+
+contributor_covenant.md
+    Contributor Covenant, version 2.0,
+    https://www.contributor-covenant.org/version/2/0/code_of_conduct.html
+    Copyright the Contributor Covenant authors. Licensed under the Creative
+    Commons Attribution 4.0 International license,
+    https://creativecommons.org/licenses/by/4.0/
+
+citizen_code_of_conduct.md
+    Citizen Code of Conduct, revision 2.3, http://citizencodeofconduct.org/
+    Distributed by Stumptown Syndicate under the Creative Commons
+    Attribution-ShareAlike 3.0 Unported license,
+    http://creativecommons.org/licenses/by-sa/3.0/
+    Portions of text derived from the Django Code of Conduct and the Geek
+    Feminism Anti-Harassment Policy.
+
+django.md
+    GitHub's template of the Django Code of Conduct, with placeholders
+    such as [COMMUNITY_NAME] in place of Django's name.
+
+    Its original text is courtesy of the Speak Up! project,
+    http://web.archive.org/web/20141109123859/http://speakup.io/coc.html,
+    whose content is licensed under the Creative Commons Attribution 3.0
+    Unported license, https://creativecommons.org/licenses/by/3.0/
+
+    The wording is that of an earlier Django Code of Conduct, as in
+    djangoproject/templates/conduct/index.html of
+    https://github.com/django/djangoproject.com at commit
+    1b936f8b4d7fe45bd7e122770b7e30f47b6bd09c, a repository under the
+    licence below. The page of today, https://www.djangoproject.com/conduct/,
+    has another text and states the Creative Commons
+    Attribution-ShareAlike 4.0 International license,
+    https://creativecommons.org/licenses/by-sa/4.0/
+
+    Copyright (c) Django Software Foundation and individual contributors.
+    All rights reserved.
+
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions are
+    met:
+
+        1. Redistributions of source code must retain the above copyright
+           notice, this list of conditions and the following disclaimer.
+
+        2. Redistributions in binary form must reproduce the above copyright
+           notice, this list of conditions and the following disclaimer in
+           the documentation and/or other materials provided with the
+           distribution.
+
+        3. Neither the name of Django nor the names of its contributors may
+           be used to endorse or promote products derived from this software
+           without specific prior written permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+    IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+    THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+    PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+    CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+    EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+    PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+    PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+    LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+    NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+    SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
