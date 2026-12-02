@@ -1337,3 +1337,52 @@ async fn a_scoped_token_lists_only_its_repositories_among_the_users_repositories
     assert!(whole.iter().any(|n| n == "acme/private"), "{whole:?}");
     assert_eq!(narrow, ["acme/private"]);
 }
+
+#[tokio::test]
+async fn a_scoped_token_lists_no_repository_of_another_installation_of_its_app() {
+    // Given a repository of alice's own, an installation of the App on her account as well as
+    // on acme, and her token scoped to acme without naming repositories
+    let server = started().await;
+    let own = GoGithub::new(&server)
+        .with_token(fixture::ALICE_TOKEN)
+        .post("user/repos", &json!({"name": "own"}))
+        .await;
+    assert_eq!(own.status, StatusCode::CREATED, "{:?}", own.body);
+    let created = server
+        .admin(
+            Method::POST,
+            "installation",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::ALICE})),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let scoped = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG}),
+    )
+    .await;
+    let scoped = ok(&scoped)["token"].as_str().unwrap_or_default().to_owned();
+
+    // When her whole token and the scoped one list her repositories
+    let names = |listed: &Value| -> Vec<String> {
+        listed.as_array().map_or_default(|all| {
+            all.iter()
+                .filter_map(|r| r["full_name"].as_str().map(str::to_owned))
+                .collect()
+        })
+    };
+    let whole = names(&ok(&GoGithub::new(&server)
+        .with_token(ALICE_ACCESS)
+        .get("user/repos")
+        .await));
+    let narrow = names(&ok(&GoGithub::new(&server)
+        .with_token(&scoped)
+        .get("user/repos")
+        .await));
+
+    // Then only the whole token lists her own repository, as the scoped one reaches only the
+    // installation on acme
+    assert!(whole.iter().any(|n| n == "alice/own"), "{whole:?}");
+    assert!(!narrow.iter().any(|n| n == "alice/own"), "{narrow:?}");
+    assert!(narrow.iter().any(|n| n.starts_with("acme/")), "{narrow:?}");
+}
