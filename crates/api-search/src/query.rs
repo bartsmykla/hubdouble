@@ -1261,10 +1261,7 @@ pub(crate) fn sort_key(value: &str) -> Option<(SortKey, bool)> {
         "reactions-tada" => SortKey::Reactions(Some(ReactionContent::Hooray)),
         _ => return None,
     };
-    Some((
-        key,
-        ascending && !matches!(key, SortKey::Reactions(Some(_))),
-    ))
+    Some((key, ascending))
 }
 
 fn is(value: &str) -> Option<Is> {
@@ -2925,7 +2922,7 @@ mod tests {
         assert_eq!(q.terms, []);
         assert_eq!(
             (q.sort, q.ascending),
-            (SortKey::Reactions(Some(ReactionContent::ThumbsDown)), false)
+            (SortKey::Reactions(Some(ReactionContent::ThumbsDown)), true)
         );
         assert_eq!(
             sort_key("reactions-asc"),

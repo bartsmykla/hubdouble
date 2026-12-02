@@ -248,7 +248,11 @@ pub(crate) fn run<'t>(
         SortKey::Updated => found.sort_unstable_by_key(|(i, _)| (i.updated_at, i.id)),
         SortKey::Comments => found.sort_by_cached_key(|(i, _)| (comments(tx, i), i.id)),
         SortKey::Reactions(content) => {
-            found.sort_by_cached_key(|(i, _)| (reactions(tx, i, content), i.id));
+            let none_last = q.ascending && content.is_some();
+            found.sort_by_cached_key(|(i, _)| {
+                let count = reactions(tx, i, content);
+                (none_last && count == 0, count, i.id)
+            });
         }
         SortKey::Interactions => {
             found.sort_by_cached_key(|(i, _)| (comments(tx, i) + reactions(tx, i, None), i.id));
