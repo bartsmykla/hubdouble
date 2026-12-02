@@ -4,6 +4,7 @@ mod support;
 
 use http::{Method, StatusCode};
 use hubdouble_api_reviews::OutdatedAt;
+use hubdouble_git::{EntryMode, FileChange, Signature};
 use hubdouble_model::{ApiError, Issue, Team, node_id};
 use hubdouble_store::{Deleted, Issues, Repos, Teams};
 use hubdouble_testkit::{GoGithub, TestServer, fixture};
@@ -45,6 +46,54 @@ fn add_second_pull(server: &TestServer) {
             Ok(())
         })
         .unwrap_or_else(|error| panic!("add a second pull request: {error}"));
+}
+
+fn push_other_file(server: &TestServer) -> String {
+    let services = server.server.services();
+    services
+        .store
+        .update(|tx| {
+            let git = &services.git;
+            let repo = fixture::PUBLIC_REPO_ID;
+            let head = git.resolve_ref(tx, repo, "refs/heads/feature")?;
+            let signature = Signature::seed();
+            let new = git.commit(
+                tx,
+                repo,
+                fixture::ALICE_ID,
+                "feature",
+                Some(head),
+                &[FileChange::Write {
+                    path: "src/other.txt".to_owned(),
+                    data: b"other\n".as_slice().into(),
+                    mode: EntryMode::File,
+                }],
+                "Add another file",
+                &signature,
+                &signature,
+                false,
+            )?;
+            let mut issue = tx
+                .table::<Issues>()
+                .by_number(repo, 1)
+                .map(|issue| Issue::clone(issue))
+                .ok_or_else(ApiError::not_found)?;
+            if let Some(pull) = issue.pull.as_mut() {
+                pull.head.sha = new.to_string();
+            }
+            tx.table_mut::<Issues>().replace(issue)?;
+            git.update_ref(
+                tx,
+                repo,
+                fixture::ALICE_ID,
+                "refs/pull/1/head",
+                Some(head),
+                Some(new),
+                true,
+            )?;
+            Ok(new.to_string())
+        })
+        .unwrap_or_else(|error| panic!("push another file: {error}"))
 }
 
 fn fast_forward_main(server: &TestServer, to: &str) {
@@ -406,6 +455,61 @@ async fn deleting_the_repository_drops_the_commits_of_its_outdated_threads() {
 
     // Then no row is left
     assert_eq!(rows(store), 0);
+}
+
+#[tokio::test]
+async fn a_push_that_leaves_the_commented_file_moves_its_comments_to_the_head() {
+    // Given line comments on the first and last line of src/feature.txt, and a comment on the whole file
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let created = head_sha(&server);
+    let review = review_with_two_comments(&alice, &created).await;
+    let file = json!({"body": "File", "commit_id": created, "path": "src/feature.txt", "subject_type": "file"});
+    let on_file = api_call(
+        &alice,
+        Method::POST,
+        &format!("{PULL}/comments"),
+        Some(&file),
+        ("pulls/create-review-comment", 201),
+    )
+    .await;
+
+    // When a push adds another file, a later push changes the first line, and the reviews' comments are listed
+    let other = push_other_file(&server);
+    let file_review = field_id(&on_file, "pull_request_review_id");
+    let after_other = alice
+        .get(&format!("{PULL}/reviews/{file_review}/comments"))
+        .await;
+    update_feature(&server, "changed\nmiddle\nlast\n");
+    let head = head_sha(&server);
+    let lines = alice
+        .get(&format!("{PULL}/reviews/{review}/comments"))
+        .await;
+    let whole_file = alice
+        .get(&format!("{PULL}/reviews/{file_review}/comments"))
+        .await;
+
+    // Then each push moves every comment it keeps to its head, as GitHub moved cli/cli comment 4633186860 to a head
+    // that did not change its file (pull 15100, gh api GET, 2026-12-02), and the comment that the second push
+    // outdates keeps the head of the first
+    let after_other = check(&after_other, 200, "pulls/list-comments-for-review");
+    assert_eq!(after_other[0]["commit_id"], json!(other), "{after_other}");
+    let lines = check(&lines, 200, "pulls/list-comments-for-review");
+    let commits: Vec<(&Value, &Value)> = lines
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (&c["position"], &c["commit_id"]))
+        .collect();
+    assert_eq!(
+        commits,
+        [(&json!(1), &json!(other)), (&json!(3), &json!(head))],
+        "{lines}"
+    );
+    let whole_file = check(&whole_file, 200, "pulls/list-comments-for-review");
+    assert_eq!(whole_file[0]["commit_id"], json!(head), "{whole_file}");
+    assert_eq!(whole_file[0]["original_commit_id"], json!(created));
+    assert_eq!(whole_file[0]["position"], 1);
 }
 
 #[tokio::test]
