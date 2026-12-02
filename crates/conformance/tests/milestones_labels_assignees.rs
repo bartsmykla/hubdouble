@@ -299,6 +299,8 @@ async fn a_milestone_counts_its_issues_and_a_deleted_milestone_leaves_them() {
     patch(&alice, &format!("{issues}/1"), &json!({"state": "closed"})).await;
     let counted = read(&alice, &format!("{REPO}/milestones/1")).await;
     let inside = read(&alice, &format!("{issues}?milestone=1&state=all")).await;
+    let prefixed = read(&alice, &format!("{issues}?milestone=1x&state=all")).await;
+    let by_prefix = read(&alice, &format!("{REPO}/milestones/1x")).await;
     let without = read(&alice, &format!("{issues}?milestone=none&state=all")).await;
     let with_any = read(&alice, &format!("{issues}?milestone=*&state=all")).await;
     let absent = alice.get(&format!("{issues}?milestone=9")).await;
@@ -313,6 +315,8 @@ async fn a_milestone_counts_its_issues_and_a_deleted_milestone_leaves_them() {
     assert_eq!(counted["open_issues"], json!(1));
     assert_eq!(counted["closed_issues"], json!(1));
     assert_eq!(column(&inside, "number"), [json!(2), json!(1)]);
+    assert_eq!(prefixed, inside);
+    assert_eq!(by_prefix["number"], json!(1));
     assert_eq!(column(&without, "number"), [json!(4), json!(3)]);
     assert_eq!(column(&with_any, "number"), [json!(2), json!(1)]);
     assert_eq!(absent.status, StatusCode::UNPROCESSABLE_ENTITY);

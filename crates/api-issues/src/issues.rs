@@ -199,6 +199,7 @@ impl<'a> Change<'a> {
             return hubdouble_api_pulls::reopened(tx, self.git, issue, sender, self.who.via_app);
         }
         events::record(tx, issue, sender, self.who.via_app, what, self.now)?;
+        self.subject = None;
         self.emit(tx, issue, action, Vec::new())
     }
 

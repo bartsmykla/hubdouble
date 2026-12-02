@@ -189,7 +189,7 @@ impl Wanted {
             "none" => Some(Wanted::None),
             "*" => Some(Wanted::Any),
             number => {
-                let milestone = by_number(tx, repo, number.parse().ok()?)?;
+                let milestone = by_number(tx, repo, leading_number(number)?)?;
                 Some(Wanted::Exactly(milestone.id))
             }
         }
@@ -351,10 +351,18 @@ fn title_taken(tx: &Tx, repo_id: i64, title: &str, except: Option<i64>) -> bool 
         .any(|m| m.title == title && Some(m.id) != except)
 }
 
+fn leading_number(text: &str) -> Option<i64> {
+    let text = text.trim_start();
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+    digits.get(..len)?.parse::<i64>().ok().map(|n| sign * n)
+}
+
 fn found(ctx: &Ctx<'_>, repo: &Repo) -> Result<Arc<Milestone>, ApiError> {
-    ctx.param("milestone_number")?
-        .parse()
-        .ok()
+    leading_number(ctx.param("milestone_number")?)
         .and_then(|n| by_number(ctx.tx(), repo, n))
         .ok_or_else(ApiError::not_found)
 }
@@ -599,6 +607,15 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_milestone_number_is_read_as_ruby_reads_a_leading_integer() {
+        assert_eq!(leading_number("155"), Some(155));
+        assert_eq!(leading_number("155suffix"), Some(155));
+        assert_eq!(leading_number(" 155"), Some(155));
+        assert_eq!(leading_number("abc"), None);
+        assert_eq!(leading_number(""), None);
+    }
 
     #[test]
     fn completeness_is_the_closed_percentage_at_two_decimals_and_zero_without_issues() {
