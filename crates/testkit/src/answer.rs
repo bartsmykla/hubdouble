@@ -88,6 +88,21 @@ fn client_undescribed(id: &str, status: u16) -> bool {
         .any(|e| e.operation_id == id && e.status == status && !e.command.is_empty())
 }
 
+/// The only answers whose error body is the empty object `{}`, which their documented schema
+/// also gives, in place of a message.
+const EMPTY_OBJECT_ON_LIVE_GITHUB: [LiveEvidence; 1] = [LiveEvidence {
+    operation_id: "gists/check-is-starred",
+    status: 404,
+    command: "gh api -i gists/6cad326836d38bd3a7ae/star",
+    date: "2026-12-02",
+}];
+
+fn live_empty_object(id: &str, status: u16) -> bool {
+    EMPTY_OBJECT_ON_LIVE_GITHUB
+        .iter()
+        .any(|e| e.operation_id == id && e.status == status && !e.command.is_empty())
+}
+
 fn live_without_docs(id: &str, status: u16) -> bool {
     NO_DOCS_ON_LIVE_GITHUB
         .iter()
@@ -1153,6 +1168,9 @@ fn error_body_with(x: &Exchange<'_>, id: &str, schema_checked: bool) -> Vec<Stri
         Ok(b) => b,
         Err(e) => return vec![format!("{id} {s}: the error body is not JSON: {e}")],
     };
+    if body.as_object().is_some_and(serde_json::Map::is_empty) && live_empty_object(id, s) {
+        return Vec::new();
+    }
     let mut errors = Vec::new();
     for field in ["message", "documentation_url"] {
         if field == "documentation_url" && body.get(field).is_none() && live_without_docs(id, s) {
@@ -1545,6 +1563,18 @@ mod tests {
             .is_err()
         );
         for e in EMPTY_BODY_ON_LIVE_GITHUB {
+            assert!(e.command.starts_with("gh api") && !e.date.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_live_evidence_key_takes_an_empty_object_as_its_error_body() {
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let empty = |path| check(&exchange("GET", path, 404, &h, b"{}"), &yes);
+        assert!(empty("/gists/abc/star").is_ok());
+        assert!(empty("/gists/abc").is_err());
+        for e in EMPTY_OBJECT_ON_LIVE_GITHUB {
             assert!(e.command.starts_with("gh api") && !e.date.is_empty());
         }
     }
