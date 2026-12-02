@@ -175,7 +175,7 @@ fn change(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
         let teams = ctx.tx().table::<Teams>();
         let team = teams
             .by_slug(repo.owner_id, &slug)
-            .filter(|team| !add || team_role(teams, team, repo.id) >= Some(RepoRole::Write))
+            .filter(|team| !add || team_role(teams, team, repo.id).is_some())
             .ok_or_else(|| {
                 invalid(
                     "PullRequest",
