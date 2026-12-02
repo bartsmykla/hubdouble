@@ -104,6 +104,11 @@ const TEAM_MEMBERSHIP: Requirement = Requirement {
     ..MEMBERS
 };
 
+const TEAM_ORG_SSO: Requirement = Requirement {
+    scopes: &[],
+    ..MEMBERS
+};
+
 const TEAM_INVITATIONS: Requirement = Requirement {
     scopes: &["admin:org", "repo"],
     ..MEMBERS

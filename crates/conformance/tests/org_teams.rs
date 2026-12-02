@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 const OWNER: &str = "ghp_a11ce_team_owner_conformance";
 const BOB: &str = "ghp_b0b_team_member_conformance";
 const CAROL: &str = "ghp_ca401_team_outsider_conformance";
+const PUBLIC_REPO: &str = "ghp_a11ce_public_repo_only_conformance";
 const ROOT: i64 = 6101;
 const CHILD: i64 = 6102;
 const CREW: i64 = 6103;
@@ -37,7 +38,12 @@ fn setup() -> Builder {
                     Some(fixture::BOB) => (BOB, json!(WRITER)),
                     _ => (CAROL, json!(WRITER)),
                 };
-                entry["tokens"] = json!([{"token": token, "scopes": scopes}]);
+                entry["tokens"] = if entry["login"] == fixture::ALICE {
+                    json!([{"token": token, "scopes": scopes},
+                           {"token": PUBLIC_REPO, "scopes": ["public_repo"]}])
+                } else {
+                    json!([{"token": token, "scopes": scopes}])
+                };
             }
             _ => {}
         }
@@ -380,12 +386,13 @@ async fn only_an_owner_or_a_maintainer_changes_a_team_and_only_an_owner_deletes_
         403,
     );
 
-    // When bob edits child, which he maintains, and creates a team under it
+    // When bob edits child, which he maintains, naming its current parent root, which he does
+    // not maintain, and creates a team under child
     expect(
         bob.call_json(
             Method::PATCH,
             "orgs/acme/teams/child",
-            &json!({"description": "kept"}),
+            &json!({"description": "kept", "parent_team_id": ROOT}),
         )
         .await,
         201,
@@ -656,6 +663,23 @@ async fn repository_writes_need_admin_on_the_repository_and_send_team_webhooks()
         expect(answer, 404);
     }
     expect(unknown, 422);
+
+    // When alice, with a classic token that holds only public_repo, adds the public acme/public
+    let public = client(&server, PUBLIC_REPO);
+    expect(
+        public
+            .call_json(
+                Method::PUT,
+                "orgs/acme/teams/crew/repos/acme/public",
+                &json!({}),
+            )
+            .await,
+        204,
+    );
+    assert_eq!(
+        names(&deliveries(&server).await),
+        ["team.added_to_repository", "team_add"]
+    );
 
     // When bob removes acme/public from child, which he maintains without admin on it
     expect(

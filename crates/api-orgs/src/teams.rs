@@ -14,8 +14,8 @@ use crate::hierarchy::{TeamViewer, ancestors};
 use crate::rest::{organization, signed_in, team};
 use crate::team_state::{self, TeamPermissions};
 use crate::{
-    MEMBER_WRITE, OWN_MEMBERSHIPS, TEAM_MEMBERSHIP, TEAM_REPOSITORY_WRITE, TEAMS, admin_teams,
-    events, members, view,
+    MEMBER_WRITE, OWN_MEMBERSHIPS, TEAM_MEMBERSHIP, TEAM_ORG_SSO, TEAM_REPOSITORY_WRITE, TEAMS,
+    admin_teams, events, members, view,
 };
 
 pub fn register(rest: &mut Registry) {
@@ -186,11 +186,13 @@ fn unique(tx: &Tx, org_id: i64, team_id: i64, name: &str, slug: &str) -> Result<
     Ok(())
 }
 
-/// The parent that `parent_team_id`, or else `parent_team_slug`, names.
+/// The parent that `parent_team_id`, or else `parent_team_slug`, names; a parent other than
+/// `current` needs an owner or a maintainer of it.
 fn parent(
     ctx: &Ctx<'_>,
     org: &Account,
     body: &Map<String, Value>,
+    current: Option<i64>,
 ) -> Result<Patch<Arc<Team>>, ApiError> {
     let tx = ctx.tx();
     let teams = tx.table::<Teams>();
@@ -216,7 +218,7 @@ fn parent(
     if found.privacy == TeamPrivacy::Secret {
         return Err(team_invalid(field));
     }
-    if !manages(ctx, org, &found) {
+    if current != Some(found.id) && !manages(ctx, org, &found) {
         return Err(ApiError::forbidden(
             "You must be an organization owner or a maintainer of the parent team to nest a team under it.",
         ));
@@ -302,7 +304,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let description = text(&body, "description")?.value();
     let notifications = choice(&body, "notification_setting", &NOTIFICATIONS)?.unwrap_or(true);
     let permission = choice(&body, "permission", &CREATE_PERMISSIONS)?.unwrap_or(RepoRole::Read);
-    let parent = parent(ctx, &org, &body)?.value();
+    let parent = parent(ctx, &org, &body, None)?.value();
     let privacy = choice(&body, "privacy", &PRIVACY)?.unwrap_or(if parent.is_some() {
         TeamPrivacy::Closed
     } else {
@@ -387,7 +389,7 @@ pub fn update_team(
         changed.notifications_enabled = notifications;
     }
     let permission = choice(&body, "permission", &UPDATE_PERMISSIONS)?;
-    match parent(ctx, org, &body)? {
+    match parent(ctx, org, &body, old.parent_id)? {
         Patch::Keep => {}
         Patch::Clear => changed.parent_id = None,
         Patch::Set(parent) => {
@@ -519,7 +521,13 @@ fn no_admin() -> ApiError {
 /// the team's organization, which a public repository does not ask, and that the organization
 /// owns the repository or its direct parent.
 fn team_repository(ctx: &Ctx<'_>, org: &Arc<Account>) -> Result<Arc<Repo>, ApiError> {
-    auth::authorize_operation(ctx.tx(), ctx.actor(), &TEAMS, Target::Org(org), false)?;
+    auth::authorize_operation(
+        ctx.tx(),
+        ctx.actor(),
+        &TEAM_ORG_SSO,
+        Target::Org(org),
+        false,
+    )?;
     let repo = ctx.repo()?.clone();
     if !admin_teams::org_owns(ctx.tx(), org.id, &repo) {
         return Err(invalid("TeamRepository", "repository", "invalid"));
@@ -564,7 +572,13 @@ pub fn remove_team_repo(
     org: &Arc<Account>,
     t: &Team,
 ) -> Result<Reply, ApiError> {
-    auth::authorize_operation(ctx.tx(), ctx.actor(), &TEAMS, Target::Org(org), false)?;
+    auth::authorize_operation(
+        ctx.tx(),
+        ctx.actor(),
+        &TEAM_ORG_SSO,
+        Target::Org(org),
+        false,
+    )?;
     let repo = ctx.repo()?.clone();
     if !manages(ctx, org, t) && !administers(ctx, org, &repo) {
         return Err(no_admin());
