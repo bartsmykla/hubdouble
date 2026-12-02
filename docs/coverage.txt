@@ -556,8 +556,6 @@ missing:
     gists/unstar
     gists/update
     gists/update-comment
-  git:
-    git/create-tag
   interactions:
     interactions/get-pull-request-bypass-list-for-repo
     interactions/get-pull-request-creation-cap-for-org

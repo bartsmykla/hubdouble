@@ -500,6 +500,64 @@ fn render_tag(ctx: &Ctx<'_>, id: ObjectId, t: &Tag) -> Result<GitTag, ApiError> 
     })
 }
 
+#[derive(Deserialize)]
+struct NewTag {
+    tag: String,
+    message: String,
+    object: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    tagger: Option<NewPerson>,
+}
+
+pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let body: NewTag = ctx.body()?;
+    let target_kind = match body.kind.as_str() {
+        "commit" => ObjectKind::Commit,
+        "tree" => ObjectKind::Tree,
+        "blob" => ObjectKind::Blob,
+        _ => {
+            return Err(unprocessable(
+                "Tag",
+                "type",
+                "type must be one of commit, tree or blob",
+            ));
+        }
+    };
+    let missing = || unprocessable("Tag", "object", "Object does not exist");
+    let target = parse_oid(&body.object).ok_or_else(missing)?;
+    let now = ctx.now();
+    let tagger = match &body.tagger {
+        Some(p) => p.signature(now, "Tag", "tagger")?,
+        None => signature_of(sender(ctx.actor())?, now),
+    };
+    let tag = Tag {
+        target,
+        target_kind,
+        name: body.tag,
+        tagger: Some(tagger),
+        message: body.message,
+        gpg_signature: None,
+    };
+    let repo = ctx.repo()?.id;
+    let id = ctx
+        .git()
+        .write_tag(ctx.tx(), repo, &tag)
+        .map_err(|e| match e {
+            GitError::NotFound | GitError::BadObjectId => missing(),
+            GitError::WrongKind => {
+                unprocessable("Tag", "type", "type does not match the kind of the object")
+            }
+            GitError::Invalid(_) => unprocessable("Tag", "tag", "tag is not a valid tag name"),
+            other => other.into(),
+        })?;
+    let tag = render_tag(ctx, id, &tag)?;
+    Reply::json(&tag)?
+        .status(StatusCode::CREATED)
+        .header(LOCATION, &tag.url)
+}
+
 pub(crate) fn get_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (id, ObjectData::Tag(t)) = object_param(ctx, "tag_sha")? else {
         return Err(ApiError::not_found());

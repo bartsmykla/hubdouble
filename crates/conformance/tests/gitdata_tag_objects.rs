@@ -1,0 +1,258 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "a test helper fails loudly on a broken fixture"
+)]
+
+use std::collections::BTreeMap;
+
+use http::StatusCode;
+use hubdouble_model::{Access, Clock, Token, TokenKind};
+use hubdouble_store::{Installations, Tokens};
+use hubdouble_testkit::fixture::{ALICE_TOKEN, APP_ID, INSTALLATION_ID};
+use hubdouble_testkit::{Answer, GoGithub, TestServer};
+use serde_json::{Value, json};
+
+const TAGS: &str = "repos/acme/public/git/tags";
+const HELLO_BLOB: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
+const HELLO_TREE: &str = "aaa96ced2d9a1c8e72c56b253a0e2fe78393feb7";
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+const READ_TOKEN: &str = "ghs_tag_objects_contents_read";
+const WRITE_TOKEN: &str = "ghs_tag_objects_contents_write";
+
+async fn server() -> TestServer {
+    let s = TestServer::builder()
+        .fixture()
+        .register(hubdouble_api_gitdata::register)
+        .start()
+        .await;
+    let now = s.clock.now();
+    s.server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let mut installation =
+                (**tx.table::<Installations>().get(INSTALLATION_ID).unwrap()).clone();
+            installation
+                .permissions
+                .insert("contents".to_owned(), Access::Write);
+            tx.table_mut::<Installations>().replace(installation)?;
+            for (token, access) in [(READ_TOKEN, Access::Read), (WRITE_TOKEN, Access::Write)] {
+                let id = tx.next_id();
+                tx.table_mut::<Tokens>().insert(Token {
+                    id,
+                    token: token.into(),
+                    kind: TokenKind::Installation,
+                    app_id: Some(APP_ID),
+                    installation_id: Some(INSTALLATION_ID),
+                    user_id: None,
+                    repo_ids: None,
+                    permissions: BTreeMap::from([("contents".to_owned(), access)]),
+                    scopes: vec![],
+                    expires_at: None,
+                    revoked: false,
+                    owner_seeded: false,
+                    created_at: now,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    s
+}
+
+async fn hello_tree(client: &GoGithub) {
+    let tree = client
+        .post(
+            "repos/acme/public/git/trees",
+            &json!({"tree": [{"path": "hello.txt", "mode": "100644", "type": "blob", "content": "hello\n"}]}),
+        )
+        .await;
+    assert_eq!(tree.json()["sha"], HELLO_TREE);
+}
+
+fn created(answer: &Answer) -> Value {
+    assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.json());
+    let body = answer.json();
+    assert_eq!(answer.header("location"), body["url"].as_str().unwrap());
+    body
+}
+
+#[tokio::test]
+async fn a_tag_object_has_the_bytes_git_writes_and_reads_back() {
+    // Given a blob and a tree that git hashes as hello.txt
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    hello_tree(&client).await;
+
+    // When a tag object of each kind is created with a tagger, as the docs example does
+    let blob_tag = client
+        .post(
+            TAGS,
+            &json!({
+                "tag": "v0.0.1",
+                "message": "initial version",
+                "object": HELLO_BLOB,
+                "type": "blob",
+                "tagger": {"name": "Monalisa Octocat", "email": "octocat@github.com", "date": "2011-06-17T14:53:35-07:00"}
+            }),
+        )
+        .await;
+    let tree_tag = client
+        .post(
+            TAGS,
+            &json!({
+                "tag": "tree-v1",
+                "message": "the tree\n",
+                "object": HELLO_TREE,
+                "type": "tree",
+                "tagger": {"name": "Monalisa Octocat", "email": "octocat@github.com", "date": "2011-06-17T21:53:35Z"}
+            }),
+        )
+        .await;
+
+    // Then each SHA is the one git hash-object gives for the same object, type, tag, tagger and message
+    let blob_tag = created(&blob_tag);
+    assert_eq!(blob_tag["sha"], "63db99e5a8248b0227d899a437736f598e2f3b1b");
+    assert_eq!(blob_tag["tag"], "v0.0.1");
+    assert_eq!(blob_tag["message"], "initial version");
+    assert_eq!(
+        blob_tag["tagger"],
+        json!({"name": "Monalisa Octocat", "email": "octocat@github.com", "date": "2011-06-17T21:53:35Z"})
+    );
+    assert_eq!(blob_tag["object"]["type"], "blob");
+    assert_eq!(blob_tag["object"]["sha"], HELLO_BLOB);
+    assert!(
+        blob_tag["object"]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/git/blobs/{HELLO_BLOB}"))
+    );
+    assert_eq!(
+        blob_tag["verification"],
+        json!({"verified": false, "reason": "unsigned", "signature": null, "payload": null, "verified_at": null})
+    );
+    let tree_tag = created(&tree_tag);
+    assert_eq!(tree_tag["sha"], "6f5dd20b9c5a60a7da3f10782b47a4a71d6ad5dd");
+    assert_eq!(tree_tag["object"]["type"], "tree");
+
+    // And the tag reads back unchanged, without a ref that names it
+    let read = client
+        .get(&format!("{TAGS}/63db99e5a8248b0227d899a437736f598e2f3b1b"))
+        .await;
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(read.json(), blob_tag);
+    let no_ref = client.get("repos/acme/public/git/ref/tags/v0.0.1").await;
+    assert_eq!(no_ref.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_tag_without_a_tagger_names_the_caller_at_the_current_time() {
+    // Given the commit at the tip of main
+    let s = server().await;
+    let user = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    let app = GoGithub::new(&s).with_token(WRITE_TOKEN);
+    let main = user
+        .get("repos/acme/public/git/ref/heads/main")
+        .await
+        .json()["object"]["sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let body = json!({"tag": "v2.0.0", "message": "v2.0.0", "object": main, "type": "commit"});
+
+    // When a user and an installation create a tag object without a tagger
+    let by_user = user.post(TAGS, &body).await;
+    let by_app = app.post(TAGS, &body).await;
+
+    // Then the tagger is the caller, dated now, as GitHub names the bot of an App
+    let now = s.clock.now().to_string();
+    let by_user = created(&by_user);
+    assert_eq!(by_user["tagger"]["name"], "Alice");
+    assert_eq!(by_user["tagger"]["email"], "alice@example.com");
+    assert_eq!(by_user["tagger"]["date"], now);
+    assert_eq!(by_user["object"]["type"], "commit");
+    assert_eq!(by_user["object"]["sha"], main.as_str());
+    let by_app = created(&by_app);
+    assert_eq!(by_app["tagger"]["name"], "fixture-app[bot]");
+    assert!(
+        by_app["tagger"]["email"]
+            .as_str()
+            .unwrap()
+            .ends_with("+fixture-app[bot]@users.noreply.github.com")
+    );
+    assert_eq!(by_app["tagger"]["date"], now);
+    assert_eq!(by_app["verification"]["reason"], "unsigned");
+    assert_ne!(by_app["sha"], by_user["sha"]);
+}
+
+#[tokio::test]
+async fn a_tag_object_is_refused_for_a_bad_type_object_or_name() {
+    // Given a blob that git hashes as hello.txt
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    hello_tree(&client).await;
+    let tag = |object: &str, kind: &str, name: &str| json!({"tag": name, "message": "m", "object": object, "type": kind});
+
+    // When a tag object names a type outside the enum, an absent object, a wrong kind or a bad name
+    let mut refused = Vec::new();
+    for body in [
+        tag(HELLO_BLOB, "tag", "t"),
+        tag(ZERO_OID, "commit", "t"),
+        tag("not-a-sha", "commit", "t"),
+        tag(HELLO_BLOB, "commit", "t"),
+        tag(HELLO_BLOB, "blob", "a..b"),
+        tag(HELLO_BLOB, "blob", ""),
+        json!({"tag": "t", "message": "m", "object": HELLO_BLOB}),
+        json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob",
+               "tagger": {"name": "A", "email": "a@example.com", "date": "yesterday"}}),
+    ] {
+        refused.push(client.post(TAGS, &body).await);
+    }
+
+    // Then each answers 422 and the error names the field
+    let fields: Vec<Option<String>> = refused
+        .iter()
+        .map(|a| {
+            assert_eq!(a.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", a.json());
+            a.json()["errors"][0]["field"].as_str().map(str::to_owned)
+        })
+        .collect();
+    let named = |f: &str| Some(f.to_owned());
+    assert_eq!(
+        fields,
+        [
+            named("type"),
+            named("object"),
+            named("object"),
+            named("type"),
+            named("tag"),
+            named("tag"),
+            None,
+            named("tagger"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_tag_object_needs_contents_write_on_a_repository_the_caller_sees() {
+    // Given a blob that git hashes as hello.txt
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    hello_tree(&client).await;
+    let body = json!({"tag": "t", "message": "m", "object": HELLO_BLOB, "type": "blob"});
+
+    // When a token with contents read creates one, and a caller names a missing repository
+    let read_only = GoGithub::new(&s)
+        .with_token(READ_TOKEN)
+        .post(TAGS, &body)
+        .await;
+    let unseen = client.post("repos/acme/absent/git/tags", &body).await;
+
+    // Then the first is 403 with the accepted permission and the second 404
+    assert_eq!(read_only.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        read_only.header("x-accepted-github-permissions"),
+        "contents=write"
+    );
+    assert_eq!(unseen.status, StatusCode::NOT_FOUND);
+}
