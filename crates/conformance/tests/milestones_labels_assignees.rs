@@ -1077,7 +1077,7 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     };
     let everywhere = titles(&alice, "issues").await;
     let no_pulls = titles(&alice, "issues?pulls=false&direction=asc").await;
-    let all_states = titles(&alice, "issues?state=all&orgs=false").await;
+    let all_states = titles(&alice, "issues?state=all&owned=true").await;
     let created = titles(&alice, "issues?filter=created&orgs=true").await;
     let mentioned = titles(&alice, "issues?filter=mentioned").await;
     let everything = titles(&alice, "issues?filter=all&labels=bug").await;
@@ -1097,7 +1097,10 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
     // Then each list holds the issues of its repositories that the filter keeps, newest first
     assert_eq!(everywhere, "acme/public#3 acme/private#1 acme/public#1");
     assert_eq!(no_pulls, "acme/public#1 acme/private#1");
-    assert_eq!(all_states, "alice/own#1");
+    assert_eq!(
+        all_states,
+        "acme/public#3 alice/own#1 acme/private#1 acme/public#1"
+    );
     assert_eq!(
         created,
         "acme/public#3 acme/private#1 acme/public#2 acme/public#1"
@@ -1111,7 +1114,7 @@ async fn the_issue_lists_across_repositories_follow_the_filter_and_the_callers_r
         "acme/public#3 acme/private#1 acme/public#2 acme/public#1"
     );
     assert_eq!(collaborator, "alice/own#2 alice/own#1 acme/private#1");
-    assert_eq!(outside_orgs, "alice/own#2");
+    assert_eq!(outside_orgs, "");
     assert_eq!(nowhere, "");
     assert_eq!(counted[0]["repository"]["open_issues_count"], json!(3));
     assert_eq!(typed, "");

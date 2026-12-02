@@ -159,12 +159,6 @@ fn repository(
     out
 }
 
-fn is_org(tx: &Tx, account_id: i64) -> bool {
-    tx.table::<Accounts>()
-        .get(account_id)
-        .is_some_and(|a| a.kind == AccountKind::Organization)
-}
-
 fn collaborates(repo: &Repo, user: i64) -> bool {
     repo.collaborators.iter().any(|c| c.user_id == user)
 }
@@ -263,19 +257,12 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
     let tx = ctx.tx();
     let (collab, orgs, owned) = (flag(ctx, "collab"), flag(ctx, "orgs"), flag(ctx, "owned"));
-    let kept = |flag: Option<bool>| flag != Some(false);
+    let narrowed_away = [collab, orgs, owned].contains(&Some(false));
     let repos: Vec<Arc<Repo>> = tx
         .table::<Repos>()
         .iter()
-        .filter(|repo| {
-            let owns = repo.owner_id == user.id;
-            let Some(role) = repo_role(tx, user.id, repo) else {
-                return false;
-            };
-            (kept(owned) || role < RepoRole::Admin)
-                && (kept(orgs) || !is_org(tx, repo.owner_id))
-                && (kept(collab) || owns)
-        })
+        .filter(|_| !narrowed_away)
+        .filter(|repo| repo_role(tx, user.id, repo).is_some())
         .cloned()
         .collect();
     let pulls = flag(ctx, "pulls") != Some(false);

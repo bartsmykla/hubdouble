@@ -354,8 +354,20 @@ fn leading_number(text: &str) -> Option<i64> {
         Some(rest) => (-1, rest),
         None => (1, text.strip_prefix('+').unwrap_or(text)),
     };
-    let len = digits.bytes().take_while(u8::is_ascii_digit).count();
-    digits.get(..len)?.parse::<i64>().ok().map(|n| sign * n)
+    let bytes = digits.as_bytes();
+    let mut kept = String::new();
+    for (at, b) in bytes.iter().enumerate() {
+        let joins = *b == b'_'
+            && at > 0
+            && bytes[at - 1].is_ascii_digit()
+            && bytes.get(at + 1).is_some_and(u8::is_ascii_digit);
+        if b.is_ascii_digit() {
+            kept.push(char::from(*b));
+        } else if !joins {
+            break;
+        }
+    }
+    kept.parse::<i64>().ok().map(|n| sign * n)
 }
 
 fn found(ctx: &Ctx<'_>, repo: &Repo) -> Result<Arc<Milestone>, ApiError> {
@@ -610,6 +622,10 @@ mod tests {
         assert_eq!(leading_number("155"), Some(155));
         assert_eq!(leading_number("155suffix"), Some(155));
         assert_eq!(leading_number(" 155"), Some(155));
+        assert_eq!(leading_number("1_55"), Some(155));
+        assert_eq!(leading_number("1__55"), Some(1));
+        assert_eq!(leading_number("155_"), Some(155));
+        assert_eq!(leading_number("_155"), None);
         assert_eq!(leading_number("abc"), None);
         assert_eq!(leading_number(""), None);
     }
