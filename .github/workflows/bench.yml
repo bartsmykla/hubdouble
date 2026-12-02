@@ -167,12 +167,17 @@ jobs:
                   x = parent[x]
               return x
 
+          owners = {}
           for path in sorted(pathlib.Path(sys.argv[1]).glob("lists-*/*.txt")):
+              side = path.parent.name.removeprefix("lists-")
               binary = ("binary", path.stem)
               find(binary)
               for line in path.read_text().splitlines():
                   title = line.removesuffix(": benchmark")
                   if title != line:
+                      owner = owners.setdefault((side, title), path.stem)
+                      if owner != path.stem:
+                          sys.exit(f"{side}: {title!r} is a benchmark of {owner} and {path.stem}")
                       parent[find(binary)] = find(("title", title))
           groups = {}
           for kind, name in list(parent):
