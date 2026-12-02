@@ -1493,10 +1493,15 @@ struct Parser<'q> {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag records one qualifier of the query until the parse applies them"
+)]
 struct Slots {
     is_state: Option<Is>,
     states: Vec<Is>,
     not_states: Vec<Is>,
+    unknown_state: bool,
     is_kind: Option<Is>,
     type_kind: Option<Is>,
     merge: Option<Is>,
@@ -1650,6 +1655,10 @@ impl Slots {
         }
         if let Some(state) = self.is_state {
             q.add(false, Filter::Is(state));
+            return;
+        }
+        if self.unknown_state && self.states.is_empty() {
+            q.groups.push(Node::Any(Vec::new()));
             return;
         }
         let allowed: Vec<Is> = [Is::Open, Is::Closed]
@@ -1931,7 +1940,11 @@ impl<'q> Parser<'q> {
                     }
                     return true;
                 }
-                "is" | "type" | "state" => {
+                "state" => {
+                    self.slots.unknown_state |= !negated;
+                    return true;
+                }
+                "is" | "type" => {
                     if !negated {
                         self.q.groups.push(Node::Any(Vec::new()));
                     }
@@ -2085,10 +2098,12 @@ impl<'q> Query<'q> {
     /// commit state other than `pending`, `success` or `failure` in lower case finds nothing.
     /// The values of the `status:` qualifiers find any of their items, each negated one drops
     /// its items, and [`Query::issue_status`] tells that the query names an issue status. The
-    /// search finds nothing when an operator lacks
-    /// a word on a side, also for `NOT` before `NOT`, when the first word left starts with an
-    /// empty quoted text and another word follows, or when an `is:` value is unknown. An unknown
-    /// `draft:` or `archived:` value reads as `false`. The first negated `archived:` decides,
+    /// search finds nothing when an operator lacks a word on a side, also for `NOT` before
+    /// `NOT`, when the first word left starts with an empty quoted text and another word
+    /// follows, when an `is:` or `type:` value is unknown, or when a `state:` value is unknown
+    /// and neither a `state:` with a known value nor `is:open` or `is:closed` gives the state,
+    /// while a negated `state:` alone does not. An unknown `draft:` or `archived:` value reads
+    /// as `false`. The first negated `archived:` decides,
     /// else the first `archived:`, and either one replaces `is:archived`. The first `reason:`
     /// decides, also when its value is unknown, which finds nothing, else the first negated
     /// `reason:` with a known value. The last `review:` with a known value decides, else a

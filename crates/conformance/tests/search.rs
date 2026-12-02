@@ -1357,6 +1357,50 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
     assert!(assigned["total_count"].is_u64(), "{assigned}");
 }
 
+#[tokio::test]
+async fn an_unknown_state_value_finds_nothing_unless_a_known_state_gives_the_state() {
+    // Given the open, closed and all items of acme/public
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        item_titles(&found)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let (open, all) = (titles("is:open").await, titles("").await);
+    let cases: &[(&str, &[String])] = &[
+        ("state:CLOSED+state:open", &open),
+        ("state:open+state:CLOSED", &open),
+        ("state:zzz+state:open", &open),
+        ("state:CLOSED+is:open", &open),
+        ("state:zzz+is:open", &open),
+        ("state:CLOSED+state:closed+state:open", &all),
+        ("state:CLOSED", &[]),
+        ("state:CLOSED+-state:closed", &[]),
+        ("is:zzz+is:open", &[]),
+        ("is:open+is:zzz", &[]),
+        ("type:zzz+type:issue", &[]),
+        ("type:issue+type:zzz", &[]),
+        ("is:zzz+state:open", &[]),
+    ];
+    assert!(!open.is_empty() && open != all);
+    for (query, expected) in cases {
+        // When a query with an unknown state:, is: or type: value runs through REST
+        let found = titles(query).await;
+
+        // Then an unknown state: value gives way to a positive state: with a known value or
+        // to is:open, in any order, but not to a negated state:, while an unknown is: or type:
+        // value finds nothing beside any other, as live jquery/jquery searches found the 72
+        // issues of is:issue state:open for state:CLOSED state:open, state:open state:CLOSED,
+        // state:zzz state:open and state:CLOSED is:open, the 98 items of is:open for
+        // state:zzz is:open, all 2394 issues for state:CLOSED state:closed state:open, and
+        // none for state:CLOSED, state:CLOSED -state:closed, is:zzz is:open, is:open is:zzz,
+        // type:zzz type:issue, type:issue type:zzz and is:zzz state:open
+        assert_eq!(found, *expected, "{query}");
+    }
+}
+
 async fn server_with_close_reasons() -> TestServer {
     let server = server().await;
     server
