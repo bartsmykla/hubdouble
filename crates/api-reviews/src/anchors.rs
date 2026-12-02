@@ -326,7 +326,7 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
                 continue;
             }
             let threads = followed(tx, &issue);
-            move_threads(tx, git, &issue, &threads, (head, head), false)?;
+            move_threads(tx, git, &issue, &threads, (head, head), false, true)?;
         }
         return Ok(());
     }
@@ -341,7 +341,7 @@ pub fn ref_changed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<
         return Ok(());
     };
     let threads = followed(tx, &issue);
-    move_threads(tx, git, &issue, &threads, (old, new), change.forced)
+    move_threads(tx, git, &issue, &threads, (old, new), change.forced, true)
 }
 
 fn open_for_threads(tx: &Tx, issue: &Issue) -> bool {
@@ -400,6 +400,7 @@ pub(crate) fn follow_head(
         std::slice::from_ref(thread),
         (at, head),
         forced,
+        false,
     )
 }
 
@@ -410,6 +411,7 @@ fn move_threads(
     threads: &[ReviewThread],
     (old, new): (ObjectId, ObjectId),
     forced: bool,
+    pushed: bool,
 ) -> Result<(), ApiError> {
     if threads.is_empty() {
         return Ok(());
@@ -478,22 +480,24 @@ fn move_threads(
                 commit: start,
             })?;
         }
-        if file.is_some() || updated != *thread {
-            let position = updated
-                .line
-                .filter(|_| !updated.is_outdated)
-                .and_then(|line| {
-                    shown_lines
-                        .get(&updated.path)
-                        .and_then(|lines| lines.get(&(updated.diff_side, line)))
-                        .copied()
-                });
-            let comments = comments.get(&thread.id).map_or(&[][..], Vec::as_slice);
+        let position = updated
+            .line
+            .filter(|_| !updated.is_outdated)
+            .and_then(|line| {
+                shown_lines
+                    .get(&updated.path)
+                    .and_then(|lines| lines.get(&(updated.diff_side, line)))
+                    .copied()
+            });
+        let comments = comments.get(&thread.id).map_or(&[][..], Vec::as_slice);
+        let repositioned = comments.iter().any(|c| c.position != position);
+        if file.is_some() || updated != *thread || repositioned {
             save(
                 tx,
                 (thread, &updated),
                 (comments, position),
-                file.map(|_| new_sha.as_str()),
+                file.filter(|_| !(pushed && updated.is_outdated))
+                    .map(|_| new_sha.as_str()),
             )?;
         }
     }

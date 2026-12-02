@@ -46,6 +46,29 @@ fn add_second_pull(server: &TestServer) {
         .unwrap_or_else(|error| panic!("add a second pull request: {error}"));
 }
 
+fn fast_forward_main(server: &TestServer, to: &str) {
+    let services = server.server.services();
+    services
+        .store
+        .update(|tx| {
+            let git = &services.git;
+            let repo = fixture::PUBLIC_REPO_ID;
+            let main = git.resolve_ref(tx, repo, "refs/heads/main")?;
+            let to = to.parse()?;
+            git.update_ref(
+                tx,
+                repo,
+                fixture::ALICE_ID,
+                "refs/heads/main",
+                Some(main),
+                Some(to),
+                false,
+            )?;
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("fast-forward main: {error}"));
+}
+
 fn add_team_without_access(server: &TestServer, slug: &str) {
     let services = server.server.services();
     services
@@ -220,8 +243,9 @@ async fn outdated_and_file_comments_list_at_position_one() {
         ))
         .await;
 
-    // Then each outdated comment has position 1 and keeps its original position, and the file comment has 1 for
-    // both, as live GitHub answers (33 outdated line comments and 7 file comments of rust-lang/rust, 2026-12-02)
+    // Then each outdated comment has position 1 and keeps its original position and its commit, and the file
+    // comment has 1 for both, as live GitHub answers (33 outdated line comments and 7 file comments of
+    // rust-lang/rust, and the outdated comment 4633186866 of cli/cli review 5980848725, 2026-12-02)
     let outdated = check(&outdated, 200, "pulls/list-comments-for-review");
     let originals: Vec<&Value> = outdated
         .as_array()
@@ -232,6 +256,7 @@ async fn outdated_and_file_comments_list_at_position_one() {
     assert_eq!(originals.len(), 2);
     for comment in outdated.as_array().unwrap() {
         assert_eq!(comment["position"], 1, "{comment}");
+        assert_eq!(comment["commit_id"], json!(sha), "{comment}");
     }
     assert_ne!(originals[0], originals[1]);
     let whole_file = check(&whole_file, 200, "pulls/list-comments-for-review");
@@ -253,7 +278,8 @@ async fn comments_that_a_push_moves_and_keeps_list_their_new_diff_position() {
         .get(&format!("{PULL}/reviews/{review}/comments"))
         .await;
 
-    // Then each comment has the position of its moved line in the new diff, and keeps its original position
+    // Then each comment has the position of its moved line in the new diff and the new head as its commit, and
+    // keeps its original position, as the comment 4633186860 of cli/cli review 5980848725 moved to the new head
     let listed = check(&answer, 200, "pulls/list-comments-for-review");
     let positions: Vec<(&Value, &Value)> = listed
         .as_array()
@@ -266,6 +292,46 @@ async fn comments_that_a_push_moves_and_keeps_list_their_new_diff_position() {
         [(&json!(2), &json!(1)), (&json!(4), &json!(3))],
         "{listed}"
     );
+    for comment in listed.as_array().unwrap() {
+        assert_eq!(comment["commit_id"], json!(head_sha(&server)), "{comment}");
+    }
+}
+
+#[tokio::test]
+async fn a_base_push_that_shortens_the_diff_moves_the_position_of_a_comment() {
+    // Given a pull request that adds a file of ten lines in one commit and an eleventh line in the next, and a
+    // comment on line 11, which the diff of the whole added file shows at position 11
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let ten = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    update_feature(&server, ten);
+    let first = head_sha(&server);
+    update_feature(&server, &format!("{ten}11\n"));
+    let comment = json!({"body": "Last", "commit_id": head_sha(&server), "path": "src/feature.txt", "line": 11, "side": "RIGHT"});
+    let created = api_call(
+        &alice,
+        Method::POST,
+        &format!("{PULL}/comments"),
+        Some(&comment),
+        ("pulls/create-review-comment", 201),
+    )
+    .await;
+    assert_eq!(created["position"], 11);
+
+    // When the base fast-forwards to the first commit, and the comment's review is listed
+    fast_forward_main(&server, &first);
+    let answer = alice
+        .get(&format!(
+            "{PULL}/reviews/{}/comments",
+            field_id(&created, "pull_request_review_id")
+        ))
+        .await;
+
+    // Then the diff is one hunk with lines 8 to 10 as context, and the comment is at position 4, the fourth line
+    // below the hunk header, as GitHub defines position
+    let listed = check(&answer, 200, "pulls/list-comments-for-review");
+    assert_eq!(listed[0]["position"], 4, "{listed}");
+    assert_eq!(listed[0]["original_position"], 11, "{listed}");
 }
 
 #[tokio::test]
