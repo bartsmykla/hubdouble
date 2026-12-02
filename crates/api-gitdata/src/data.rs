@@ -371,12 +371,12 @@ impl NewPerson {
         let (name, email) = (self.name.trim(), self.email.trim());
         if [name, email]
             .iter()
-            .any(|s| s.contains(['<', '>', '\n', '\0']))
+            .any(|s| s.is_empty() || s.contains(['<', '>', '\n', '\0']))
         {
             return Err(unprocessable(
                 resource,
                 field,
-                &format!("{field} name and email cannot hold <, >, a newline or a NUL"),
+                &format!("{field} name and email cannot be empty or hold <, >, a newline or a NUL"),
             ));
         }
         Ok(hubdouble_git::Signature {

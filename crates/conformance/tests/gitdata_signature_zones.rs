@@ -105,6 +105,7 @@ async fn a_commit_signature_git_cannot_write_is_refused_on_its_field() {
             "committer",
             json!({"name": "C", "email": "c@example.com", "date": "2011-06-17T14:53:35+99:99"}),
         ),
+        commit("committer", json!({"name": "C", "email": " "})),
     ] {
         refused.push(client.post("repos/acme/public/git/commits", &body).await);
     }
@@ -120,5 +121,5 @@ async fn a_commit_signature_git_cannot_write_is_refused_on_its_field() {
                 .to_owned()
         })
         .collect();
-    assert_eq!(fields, ["author", "committer"]);
+    assert_eq!(fields, ["author", "committer", "committer"]);
 }
