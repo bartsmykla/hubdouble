@@ -11,9 +11,16 @@ use hubdouble_store::{Accounts, Apps, CheckRuns, Issues, Repos, Statuses, Tx, Wo
 
 use crate::actions;
 
-/// The commit that `reference` names: a ref name peels to its commit, and a full object ID
-/// names a commit only when it is that commit's ID, so an annotated tag's ID names none.
+/// The commit that `reference` names, peeling a tag, also one named by its object ID.
 pub fn commit(tx: &Tx, git: &Git, repo: i64, reference: &str) -> Option<ObjectId> {
+    let object = git.expression(tx, repo, reference).ok()?;
+    git.peel_to_commit(tx, repo, object.id).ok()
+}
+
+/// The commit that `reference` names for the Checks API: a ref name peels to its commit, and a
+/// full object ID names a commit only when it is that commit's ID, so an annotated tag's ID
+/// names none.
+pub fn checked_commit(tx: &Tx, git: &Git, repo: i64, reference: &str) -> Option<ObjectId> {
     let object = git.expression(tx, repo, reference).ok()?;
     if reference.parse::<ObjectId>().is_ok() && !matches!(object.data, ObjectData::Commit(_)) {
         return None;

@@ -207,7 +207,7 @@ fn rest_view<'c>(ctx: &'c Ctx<'_>) -> Result<View<'c>, ApiError> {
 pub fn list_for_ref(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.id;
     let reference = ctx.param("ref")?;
-    let sha = view::commit(ctx.tx(), ctx.git(), repo, reference)
+    let sha = view::checked_commit(ctx.tx(), ctx.git(), repo, reference)
         .ok_or_else(|| no_commit(reference))?
         .to_string();
     let app = app_filter(ctx.query());
@@ -249,7 +249,7 @@ pub fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(no_commit(&input.head_sha));
     }
     let repo = ctx.repo()?.clone();
-    let sha = view::commit(ctx.tx(), ctx.git(), repo.id, &input.head_sha)
+    let sha = view::checked_commit(ctx.tx(), ctx.git(), repo.id, &input.head_sha)
         .ok_or_else(|| no_commit(&input.head_sha))?
         .to_string();
     let now = ctx.now();

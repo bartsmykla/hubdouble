@@ -249,7 +249,7 @@ pub fn create_run(
         .filter(|name| !name.is_empty())
         .ok_or_else(|| missing("name"))?;
     let head = input.head_sha.take().ok_or_else(|| missing("head_sha"))?;
-    let sha = view::commit(tx, git, repo.id, &head)
+    let sha = view::checked_commit(tx, git, repo.id, &head)
         .ok_or_else(|| no_commit(&head))?
         .to_string();
     let homepage = tx
@@ -366,7 +366,7 @@ pub fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 pub fn list_for_ref(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.id;
     let reference = ctx.param("ref")?;
-    let sha = view::commit(ctx.tx(), ctx.git(), repo, reference)
+    let sha = view::checked_commit(ctx.tx(), ctx.git(), repo, reference)
         .ok_or_else(|| no_commit(reference))?
         .to_string();
     let query = ctx.query();

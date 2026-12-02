@@ -508,7 +508,7 @@ async fn the_latest_runs_of_an_actions_suite_are_every_job_of_its_newest_attempt
 }
 
 #[tokio::test]
-async fn an_annotated_tag_id_names_no_commit_for_the_checks_api() {
+async fn an_annotated_tag_id_names_no_commit_for_the_checks_api_only() {
     // Given the ID of the annotated tag v1.0.0 and the commit it peels to
     let server = start().await;
     let services = server.server.services();
@@ -539,10 +539,19 @@ async fn an_annotated_tag_id_names_no_commit_for_the_checks_api() {
     let by_name = client
         .get("repos/acme/public/commits/v1.0.0/check-runs")
         .await;
-    // Then each answers 422, as live GitHub answers for git/git's annotated tag v2.47.0, and the tag's name still peels
+    let reader = GoGithub::enterprise(&server).with_token(fixture::ALICE_TOKEN);
+    let combined = reader
+        .get(&format!("repos/acme/public/commits/{tag}/status"))
+        .await;
+    let statuses = reader
+        .get(&format!("repos/acme/public/commits/{tag}/statuses"))
+        .await;
+    // Then each checks call answers 422 and the status reads 200, as live GitHub answers for git/git's annotated tag v2.47.0, and the tag's name still peels
     assert_ne!(tag, commit);
     assert_eq!(suite.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(run.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(listed.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(by_name.status, StatusCode::OK);
+    assert_eq!(combined.status, StatusCode::OK);
+    assert_eq!(statuses.status, StatusCode::OK);
 }
