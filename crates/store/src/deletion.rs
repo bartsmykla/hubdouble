@@ -2,7 +2,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use foldhash::fast::FixedState;
-use hubdouble_model::{Account, ApiError, Environment, Installation, Repo, RulesetSource, Team};
+use hubdouble_model::{
+    Account, AccountKind, ApiError, Environment, Installation, Repo, RulesetSource, Team,
+};
 
 use crate::blobs::Blobs;
 use crate::rows::{Entity, Rows};
@@ -163,9 +165,11 @@ fn children(tx: &TxMut<'_>, deleted: &Deleted, step: Step) -> Vec<Work> {
         }
         (Step::Bots, Deleted::Account(account)) => {
             let apps = tx.table::<Apps>();
-            let installations = tx
-                .table::<Installations>()
-                .iter()
+            let rows = tx.table::<Installations>();
+            let all = (account.kind != AccountKind::Bot).then(|| rows.iter());
+            let installations = all
+                .into_iter()
+                .flatten()
                 .filter(|i| {
                     i.account_id == account.id
                         || apps.get(i.app_id).is_some_and(|a| a.owner_id == account.id)
