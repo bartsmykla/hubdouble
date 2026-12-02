@@ -189,11 +189,12 @@ fn material(
 
 fn address(user_id: &str) -> Option<&str> {
     let text = user_id.trim();
-    let address = match text.rsplit_once('<') {
-        Some((_, rest)) => rest.split_once('>')?.0.trim(),
-        None => text,
+    let (address, bracketed) = match text.rsplit_once('<') {
+        Some((_, rest)) => (rest.split_once('>')?.0.trim(), true),
+        None => (text, false),
     };
-    (address.contains('@') && !address.contains(char::is_whitespace)).then_some(address)
+    let named = !address.is_empty() && (bracketed || address.contains('@'));
+    (named && !address.contains(char::is_whitespace)).then_some(address)
 }
 
 const CERTIFICATIONS: &[SignatureType] = &[
@@ -949,5 +950,7 @@ mod tests {
         assert_eq!(address("sam@example.com"), Some("sam@example.com"));
         assert_eq!(address("Sam"), None);
         assert_eq!(address("Sam <not an address>"), None);
+        assert_eq!(address("Sam <>"), None);
+        assert_eq!(address("Sam <sam-at-home>"), Some("sam-at-home"));
     }
 }
