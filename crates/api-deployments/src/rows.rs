@@ -1,16 +1,27 @@
 use std::sync::Arc;
 
+use hubdouble_model::node_id::{self, Part};
 use hubdouble_model::{ApiError, Timestamp};
-use hubdouble_store::{Deleted, Entity, Rows, TxMut};
+use hubdouble_store::{Apps, Deleted, Entity, Rows, TxMut};
 use serde_json::Value;
 
 pub(crate) const DEPLOYMENT: &str = "DE";
 pub(crate) const DEPLOYMENT_STATUS: &str = "DES";
-pub(crate) const PROTECTION_RULE: &str = "GA";
+const PROTECTION_RULE: &str = "GA";
+pub(crate) const BRANCH_POLICY: &str = "GateBranchPolicy";
+
+pub(crate) fn rule_node_id(repo_id: i64, id: i64) -> String {
+    node_id::encode(
+        PROTECTION_RULE,
+        &[Part::Int(0), Part::Int(repo_id), Part::Int(id)],
+    )
+}
 
 pub(crate) type Deployments = Rows<Deployment>;
 pub(crate) type DeploymentStatuses = Rows<DeploymentStatus>;
 pub(crate) type Protections = Rows<Protection>;
+pub(crate) type BranchPatterns = Rows<BranchPattern>;
+pub(crate) type CustomRules = Rows<CustomRule>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Deployment {
@@ -160,6 +171,70 @@ impl Entity for Protection {
         Some(self.repo_id)
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefKind {
+    Branch,
+    Tag,
+}
+
+impl RefKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            RefKind::Branch => "branch",
+            RefKind::Tag => "tag",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<RefKind> {
+        [RefKind::Branch, RefKind::Tag]
+            .into_iter()
+            .find(|k| k.as_str() == text)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BranchPattern {
+    pub(crate) id: i64,
+    pub(crate) repo_id: i64,
+    pub(crate) environment_id: i64,
+    pub(crate) name: String,
+    pub(crate) kind: RefKind,
+}
+
+impl Entity for BranchPattern {
+    fn id(&self) -> i64 {
+        self.id
+    }
+    fn repo_id(&self) -> Option<i64> {
+        Some(self.repo_id)
+    }
+    fn parent_id(&self) -> Option<i64> {
+        Some(self.environment_id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CustomRule {
+    pub(crate) id: i64,
+    pub(crate) repo_id: i64,
+    pub(crate) environment_id: i64,
+    pub(crate) app_id: i64,
+    pub(crate) installation_id: i64,
+}
+
+impl Entity for CustomRule {
+    fn id(&self) -> i64 {
+        self.id
+    }
+    fn repo_id(&self) -> Option<i64> {
+        Some(self.repo_id)
+    }
+    fn parent_id(&self) -> Option<i64> {
+        Some(self.environment_id)
+    }
+}
+
 pub(crate) fn latest(
     statuses: &DeploymentStatuses,
     deployment: i64,
@@ -201,13 +276,31 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
             tx.table_mut::<DeploymentStatuses>().remove_in_repo(repo.id);
             tx.table_mut::<Deployments>().remove_in_repo(repo.id);
             tx.table_mut::<Protections>().remove_in_repo(repo.id);
+            tx.table_mut::<BranchPatterns>().remove_in_repo(repo.id);
+            tx.table_mut::<CustomRules>().remove_in_repo(repo.id);
             Ok(())
         }
         Deleted::Environment(environment) => {
             tx.table_mut::<Protections>().remove(environment.id);
+            tx.table_mut::<BranchPatterns>()
+                .remove_children(environment.id);
+            tx.table_mut::<CustomRules>()
+                .remove_children(environment.id);
             Ok(())
         }
         Deleted::Team(team) => drop_reviewer(tx, Reviewer::Team(team.id)),
-        Deleted::Account(account) => drop_reviewer(tx, Reviewer::User(account.id)),
+        Deleted::Account(account) => {
+            let apps: Vec<i64> = tx
+                .table::<Apps>()
+                .iter()
+                .filter(|a| a.owner_id == account.id)
+                .map(|a| a.id)
+                .collect();
+            if !apps.is_empty() {
+                tx.table_mut::<CustomRules>()
+                    .remove_where(|r| apps.contains(&r.app_id));
+            }
+            drop_reviewer(tx, Reviewer::User(account.id))
+        }
     }
 }

@@ -596,17 +596,6 @@ missing:
     repos/delete-deploy-key
     repos/get-deploy-key
     repos/list-deploy-keys
-  deployments:
-    repos/create-deployment-branch-policy
-    repos/create-deployment-protection-rule
-    repos/delete-deployment-branch-policy
-    repos/disable-deployment-protection-rule
-    repos/get-all-deployment-protection-rules
-    repos/get-custom-deployment-protection-rule
-    repos/get-deployment-branch-policy
-    repos/list-custom-deployment-rule-integrations
-    repos/list-deployment-branch-policies
-    repos/update-deployment-branch-policy
   emojis:
     emojis/get
   gists:

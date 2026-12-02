@@ -9,13 +9,15 @@ use serde::{Deserialize, Deserializer};
 use serde_json::json;
 
 use crate::deployments::{ensure_environment, object_body, present};
-use crate::rows::{BranchPolicy, Protection, Protections, RequiredReviewers, Reviewer, WaitTimer};
+use crate::rows::{
+    BranchPatterns, BranchPolicy, Protection, Protections, RequiredReviewers, Reviewer, WaitTimer,
+};
 use crate::view::View;
 
 const MAX_WAIT_MINUTES: i64 = 43_200;
 const MAX_REVIEWERS: usize = 6;
 
-fn found(ctx: &Ctx<'_>) -> Result<Arc<Environment>, ApiError> {
+pub(crate) fn found(ctx: &Ctx<'_>) -> Result<Arc<Environment>, ApiError> {
     ctx.tx()
         .table::<Environments>()
         .by_name(ctx.repo()?.id, ctx.param("environment_name")?)
@@ -210,6 +212,10 @@ pub(crate) fn put(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             custom_branch_policies: policy.custom_branch_policies,
         }),
     };
+    if branch_policy.is_none() {
+        tx.table_mut::<BranchPatterns>()
+            .remove_children(environment.id);
+    }
     tx.table_mut::<Protections>().replace(Protection {
         environment_id: environment.id,
         repo_id: repo.id,
