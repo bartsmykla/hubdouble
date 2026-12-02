@@ -168,9 +168,12 @@ pub(crate) fn collaborators_only<'c>(
     require_sso(tx, actor, repo)?;
     match actor {
         Actor::Anonymous => Err(ApiError::new(401, "Requires authentication").with_docs(docs)),
-        Actor::App { .. } => Err(ApiError::forbidden(
-            "Resource not accessible by integration",
-        )),
+        Actor::App { .. } => Err(
+            ApiError::forbidden("Resource not accessible by integration").with_header(
+                "X-Accepted-GitHub-Permissions",
+                "metadata=read; contents=write",
+            ),
+        ),
         Actor::User { user, token }
             if granted_role(tx, user.id, repo) && app_reaches(tx, token, repo) =>
         {
