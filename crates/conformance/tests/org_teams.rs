@@ -1214,12 +1214,13 @@ async fn edits_keep_a_name_sent_unchanged_and_refuse_a_null_repository_permissio
         204,
     );
 
-    // When alice resends the name with a new description, and sends a null permission
+    // When alice resends the name with a new description and a null repo_names, a member of the
+    // create only, and sends a null permission
     let edited = alice
         .call_json(
             Method::PATCH,
             "orgs/acme/teams/dev",
-            &json!({"name": "开发", "description": "Builds releases"}),
+            &json!({"name": "开发", "description": "Builds releases", "repo_names": null}),
         )
         .await;
     let null = alice

@@ -261,7 +261,7 @@ fn maintainers(tx: &Tx, org: &Account, logins: &[String]) -> Result<Vec<Arc<Acco
         .collect()
 }
 
-const TEAM_FIELDS: [&str; 9] = [
+const CREATE_FIELDS: [&str; 9] = [
     "name",
     "description",
     "privacy",
@@ -273,10 +273,18 @@ const TEAM_FIELDS: [&str; 9] = [
     "parent_team_slug",
 ];
 
-fn no_nulls(body: &Map<String, Value>, nullable: &[&str]) -> Result<(), ApiError> {
-    match TEAM_FIELDS
+const UPDATE_FIELDS: [&str; 5] = [
+    "name",
+    "description",
+    "privacy",
+    "notification_setting",
+    "permission",
+];
+
+fn no_nulls(body: &Map<String, Value>, fields: &[&str]) -> Result<(), ApiError> {
+    match fields
         .iter()
-        .find(|field| !nullable.contains(field) && body.get(**field).is_some_and(Value::is_null))
+        .find(|field| body.get(**field).is_some_and(Value::is_null))
     {
         Some(field) => Err(team_invalid(field)),
         None => Ok(()),
@@ -342,7 +350,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if ctx.header("x-github-api-version") == Some("2026-03-10") {
         body.remove("permission");
     }
-    no_nulls(&body, &[])?;
+    no_nulls(&body, &CREATE_FIELDS)?;
     let (name, slug) = name(&body)?.ok_or_else(|| invalid("Team", "name", "missing_field"))?;
     let description = Some(text(&body, "description")?.value().unwrap_or_default());
     let notifications = choice(&body, "notification_setting", &NOTIFICATIONS)?.unwrap_or(true);
@@ -410,7 +418,7 @@ pub fn update_team(
         return Err(not_manager());
     }
     let body: Map<String, Value> = ctx.body()?;
-    no_nulls(&body, &["parent_team_id", "parent_team_slug"])?;
+    no_nulls(&body, &UPDATE_FIELDS)?;
     let mut changed = Team::clone(old);
     let same_name = body.get("name").and_then(Value::as_str) == Some(old.name.as_str());
     if !same_name && let Some((name, slug)) = name(&body)? {
