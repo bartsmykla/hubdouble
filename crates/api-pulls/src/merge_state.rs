@@ -140,6 +140,16 @@ fn groups_of(tx: &Tx, repo: i64, owners: &Owners) -> Vec<Vec<String>> {
 }
 
 impl OwnerIndex {
+    fn of(rules: &Rules, paths: Vec<String>, limits: (usize, usize), room: &mut usize) -> Self {
+        match Classes::of(rules, &paths, limits, room) {
+            Some(Some(classes)) => Self::Classes(classes),
+            tried => Self::Paths(
+                paths.into_iter().map(String::into_boxed_str).collect(),
+                PartIndex(tried.map_or_else(OnceLock::new, OnceLock::from)),
+            ),
+        }
+    }
+
     fn groups(
         &self,
         rules: Option<&Rules>,
@@ -543,19 +553,23 @@ fn run<'i, T>(items: &'i [T], ends: &[u32], i: usize) -> &'i [T] {
 }
 
 impl Classes {
+    #[expect(
+        clippy::option_option,
+        reason = "as in `PartIndex`, none is an index not tried, and some none one past its limit"
+    )]
     fn of(
         rules: &Rules,
         paths: &[String],
         limits: (usize, usize),
         room: &mut usize,
-    ) -> Option<Self> {
+    ) -> Option<Option<Self>> {
         let Some(found) = rules.reachable(paths, room) else {
-            return Self::by(rules, rules.whole.get()?.as_ref()?, paths, limits);
+            return Some(Self::by(rules, rules.whole.get()?.as_ref()?, paths, limits));
         };
         if found.len().saturating_mul(paths.len()) <= DIRECT {
-            return Self::direct(rules, &found, paths, limits.0);
+            return Some(Self::direct(rules, &found, paths, limits.0));
         }
-        Self::by(rules, &View::of(rules, &found)?, paths, limits)
+        Some(Self::by(rules, &View::of(rules, &found)?, paths, limits))
     }
 
     fn in_parts(
@@ -4214,16 +4228,7 @@ fn owners(
     }
     let rules = memo.rules(tx, git, repo, blob)?;
     let limits = (OWNER_INDEX_BYTES, WALK_BYTES);
-    let index = match Classes::of(&rules, &paths, limits, &mut memo.room) {
-        Some(classes) => OwnerIndex::Classes(classes),
-        None => OwnerIndex::Paths(
-            paths.into_iter().map(String::into_boxed_str).collect(),
-            match rules.whole.get() {
-                Some(Some(_)) => PartIndex(OnceLock::from(None)),
-                _ => PartIndex::default(),
-            },
-        ),
-    };
+    let index = OwnerIndex::of(&rules, paths, limits, &mut memo.room);
     Ok(Owners {
         at: Some(at),
         read,
@@ -4888,7 +4893,7 @@ mod tests {
 
         // Then it fits without the matcher of all rules, takes the room of the 3 rules that
         // can cover the change, and the change takes the owner of its last covering rule
-        let Some(classes) = classes else {
+        let Some(Some(classes)) = classes else {
             panic!("the walk passed its limit");
         };
         assert!(rules.whole.get().is_none());
@@ -5174,9 +5179,31 @@ mod tests {
         // from the view that the read built
         assert!(before.is_none() && unbuilt && built);
         assert_eq!(
-            after.map(|classes| classes.groups(&who)),
+            after.flatten().map(|classes| classes.groups(&who)),
             Some(last_valid_owners(text, &paths, &who))
         );
+    }
+
+    #[test]
+    fn a_read_leaves_unbuilt_the_index_that_its_push_found_past_its_limit() {
+        // Given rules that a push reaches within its room, and a limit of the push that no
+        // index of the files fits
+        let text = "* @a\n/src/ @b\n*.md @c\n";
+        let rules = Rules::of(text.to_owned(), LIMITS);
+        let paths = vec!["README.md".to_owned(), "src/a.rs".to_owned()];
+        let who = Writers(&["*"]);
+
+        // When the push indexes the files and a read takes their owners
+        let index = OwnerIndex::of(&rules, paths.clone(), (0, WALK_BYTES), &mut 3);
+        let read = index.groups(Some(&rules), &who, WALK_BYTES);
+
+        // Then each file has the owners of its last valid covering line, and the read builds
+        // no index of the files in the larger room it has
+        assert_eq!(read, last_valid_owners(text, &paths, &who));
+        let OwnerIndex::Paths(_, parts) = &index else {
+            panic!("not an index of paths");
+        };
+        assert!(parts.0.get().is_some_and(Option::is_none));
     }
 
     #[test]
