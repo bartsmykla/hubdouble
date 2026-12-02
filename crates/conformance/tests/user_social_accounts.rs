@@ -405,3 +405,40 @@ async fn deleting_a_user_drops_their_social_accounts() {
     let added = add(&again, &["https://twitter.com/carol"]).await;
     assert_eq!(added.status.as_u16(), 201);
 }
+
+#[tokio::test]
+async fn the_admin_api_adds_a_social_account_to_a_profile() {
+    // Given bob without links
+    let server = start().await;
+    let anonymous = GoGithub::new(&server);
+    let send = |entry: Value| {
+        let server = &server;
+        async move {
+            server
+                .admin(Method::POST, "user_social_account", Some(&entry))
+                .await
+                .status
+                .as_u16()
+        }
+    };
+
+    // When the admin API adds a link to his profile, and the same link again
+    let link = json!({"user": "bob", "url": "https://bsky.app/profile/bob.example"});
+    assert_eq!(send(link.clone()).await, 201);
+    assert_eq!(send(link).await, 201);
+
+    // Then his public list holds it once, with the provider read from the link
+    let public = anonymous.get("users/bob/social_accounts").await;
+    assert_eq!(
+        body(&public, 200, "public"),
+        json!([{"provider": "bluesky", "url": "https://bsky.app/profile/bob.example"}])
+    );
+
+    // When it names a malformed link or an unknown user
+    // Then both are refused
+    assert_eq!(send(json!({"user": "bob", "url": "not a link"})).await, 422);
+    assert_eq!(
+        send(json!({"user": "nobody", "url": "https://x.com/n"})).await,
+        422
+    );
+}

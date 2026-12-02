@@ -258,6 +258,18 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, user_id: i64) {
     tx.table_mut::<SocialAccounts>().remove_children(user_id);
 }
 
+pub(crate) fn seed(tx: &mut TxMut<'_>, user_id: i64, url: &str) -> Result<(), ApiError> {
+    let url = url.trim();
+    if tx
+        .table::<SocialAccounts>()
+        .by_key(&key(user_id, url))
+        .is_some()
+    {
+        return Ok(());
+    }
+    add_links(tx, user_id, vec![url.to_owned()]).map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
