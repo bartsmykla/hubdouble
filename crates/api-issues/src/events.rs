@@ -385,13 +385,19 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 /// The events of every issue and pull request of the repository, newest first.
 pub(crate) fn list_for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
+    let page = ctx.page_params_within(&REPOSITORY_COMMENTS)?;
     let tx = ctx.tx();
     let mut events: Vec<(IssueEvent, &Arc<Issue>)> = tx
         .table::<Issues>()
         .in_repo(repo.id)
         .flat_map(|issue| events_of(tx, issue).into_iter().map(move |e| (e, issue)))
         .collect();
-    events.sort_by_key(|(e, _)| std::cmp::Reverse((e.created_at, e.id)));
+    let newest_first = |(e, _): &(IssueEvent, &Arc<Issue>)| std::cmp::Reverse((e.created_at, e.id));
+    let shown = page.page.saturating_mul(page.per_page).min(events.len());
+    if shown < events.len() {
+        events.select_nth_unstable_by_key(shown, newest_first);
+    }
+    events[..shown].sort_unstable_by_key(newest_first);
     let render = Render::new(ctx, &repo);
     ctx.page_within(&REPOSITORY_COMMENTS, &events, |(e, issue)| {
         render.event(e, Some(issue))
