@@ -231,8 +231,29 @@ fn invalid_request(detail: impl std::fmt::Display) -> ApiError {
     ApiError::unprocessable(format!("Invalid request.\n\n{detail}"))
 }
 
-fn object_body<T: DeserializeOwned>(ctx: &Ctx<'_>) -> Result<T, ApiError> {
-    let fields: Map<String, Value> = ctx.body()?;
+fn fields(place: Place) -> &'static [&'static str] {
+    match place {
+        Place::Org => &["name", "value", "visibility", "selected_repository_ids"],
+        Place::Repo | Place::Environment => &["name", "value"],
+    }
+}
+
+fn beyond_reach_kept(tx: &Tx, actor: &Actor, mut selected: Vec<i64>, had: &[i64]) -> Vec<i64> {
+    for id in had {
+        let out_of_reach = tx
+            .table::<Repos>()
+            .get(*id)
+            .is_some_and(|r| !reaches(tx, actor, r));
+        if out_of_reach && !selected.contains(id) {
+            selected.push(*id);
+        }
+    }
+    selected
+}
+
+fn object_body<T: DeserializeOwned>(ctx: &Ctx<'_>, known: &[&str]) -> Result<T, ApiError> {
+    let mut fields: Map<String, Value> = ctx.body()?;
+    fields.retain(|name, _| known.contains(&name.as_str()));
     if let Some((name, _)) = fields.iter().find(|(_, v)| v.is_null()) {
         return Err(invalid_request(format!(
             "For '{name}', nil is not allowed."
@@ -300,7 +321,12 @@ fn org_access(
         .or(had.map(|(v, _)| v))
         .ok_or_else(|| field_error("visibility", "missing_field", None))?;
     let selected = match (visibility, &body.selected_repository_ids) {
-        (Visibility::Selected, Some(ids)) => checked_repos(ctx.tx(), ctx.actor(), org, ids)?,
+        (Visibility::Selected, Some(ids)) => beyond_reach_kept(
+            ctx.tx(),
+            ctx.actor(),
+            checked_repos(ctx.tx(), ctx.actor(), org, ids)?,
+            had.map_or(&[], |(_, ids)| ids),
+        ),
         (Visibility::Selected, None) => had.map_or_else(Vec::new, |(_, ids)| ids.to_vec()),
         (_, Some(_)) => {
             return Err(field_error("selected_repository_ids", "invalid", None));
@@ -312,7 +338,7 @@ fn org_access(
 
 fn create(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
     let owner = owner(ctx, place, true)?;
-    let mut body: Body = object_body(ctx)?;
+    let mut body: Body = object_body(ctx, fields(place))?;
     let name = body
         .name
         .as_deref()
@@ -373,7 +399,7 @@ fn create(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
 fn update(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
     let owner = owner(ctx, place, true)?;
     let entry = found(ctx, &owner)?;
-    let mut body: Body = object_body(ctx)?;
+    let mut body: Body = object_body(ctx, fields(place))?;
     let mut changed = (*entry).clone();
     if let Some(name) = body.name.as_deref() {
         let name = checked_name(name)?;
@@ -437,7 +463,7 @@ fn selected_repos(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 fn set_selected(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (owner, entry) = selecting(ctx)?;
-    let body: Selection = object_body(ctx)?;
+    let body: Selection = object_body(ctx, &["selected_repository_ids"])?;
     let selected = checked_repos(
         ctx.tx(),
         ctx.actor(),
@@ -445,7 +471,7 @@ fn set_selected(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         &body.selected_repository_ids,
     )?;
     let mut changed = (*entry).clone();
-    changed.selected = selected;
+    changed.selected = beyond_reach_kept(ctx.tx(), ctx.actor(), selected, &entry.selected);
     ctx.tx_mut()?.table_mut::<Entries>().replace(changed)?;
     Ok(Reply::empty())
 }

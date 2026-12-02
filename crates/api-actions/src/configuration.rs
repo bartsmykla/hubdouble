@@ -407,7 +407,7 @@ fn admin_entry(
             Place::Repo => Owner::Repo(find_repo(tx, param("owner")?, param("repo")?)?.id),
             Place::Environment => {
                 let repo = find_repo(tx, param("owner")?, param("repo")?)?.id;
-                find_environment(tx, repo, param("environment")?)?
+                Owner::environment(repo, param("environment")?)
             }
         };
         let found = tx

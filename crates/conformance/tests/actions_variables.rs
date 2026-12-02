@@ -21,6 +21,7 @@ const OUTSIDE_REPO_ID: i64 = 3010;
 const WRITER: &str = "ghs_variables_writer";
 const METADATA: &str = "ghs_variables_metadata_only";
 const NARROWED: &str = "ghs_variables_narrowed_to_private";
+const MEMBER_ORG: &str = "ghp_variables_bob_admin_org_0000000000000";
 const USER_TOKEN: &str = "ghu_variables_alice_of_the_narrow_app";
 const NARROW_APP_ID: i64 = 4011;
 const NARROW_INSTALLATION_ID: i64 = 5011;
@@ -85,6 +86,34 @@ async fn server_with(extra: Vec<Value>) -> TestServer {
         })
         .unwrap();
     server
+}
+
+fn personal(server: &TestServer, token: &str, user: i64, scopes: &[&str]) -> GoGithub {
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: token.to_owned(),
+                kind: TokenKind::Personal,
+                app_id: None,
+                installation_id: None,
+                user_id: Some(user),
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: true,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    GoGithub::new(server).with_token(token)
 }
 
 fn alice(server: &TestServer) -> GoGithub {
@@ -873,31 +902,7 @@ async fn selecting_a_private_repository_needs_a_token_that_reaches_it() {
         &json!({"name": "shared", "value": "1", "visibility": "selected"}),
     )
     .await;
-    server
-        .server
-        .services()
-        .store
-        .update(|tx| {
-            let id = tx.next_id();
-            tx.table_mut::<Tokens>().insert(Token {
-                id,
-                token: ORG_ONLY.to_owned(),
-                kind: TokenKind::Personal,
-                app_id: None,
-                installation_id: None,
-                user_id: Some(fixture::ALICE_ID),
-                repo_ids: None,
-                permissions: BTreeMap::new(),
-                scopes: vec!["admin:org".to_owned()],
-                expires_at: None,
-                revoked: false,
-                owner_seeded: true,
-                created_at: Timestamp::SEED,
-            })?;
-            Ok(())
-        })
-        .unwrap();
-    let client = GoGithub::new(&server).with_token(ORG_ONLY);
+    let client = personal(&server, ORG_ONLY, fixture::ALICE_ID, &["admin:org"]);
     let path = |id: i64| format!("{ORG_VARIABLES}/shared/repositories/{id}");
 
     // When the token adds the private and the public repository
@@ -966,6 +971,91 @@ async fn selecting_a_private_repository_needs_a_token_that_reaches_it() {
     assert_eq!(
         selected(&writer(&server), "shared").await,
         [fixture::PUBLIC_REPO_ID, fixture::PRIVATE_REPO_ID]
+    );
+
+    // When the admin:org token replaces the selection with none
+    no_content(
+        &client,
+        Method::PUT,
+        &format!("{ORG_VARIABLES}/shared/repositories"),
+        &json!({"selected_repository_ids": []}),
+    )
+    .await;
+
+    // Then only what it reaches is replaced, as it may not remove the private repository
+    assert_eq!(
+        selected(&writer(&server), "shared").await,
+        [fixture::PRIVATE_REPO_ID]
+    );
+}
+
+#[tokio::test]
+async fn an_organization_member_who_is_no_owner_reads_no_organization_variable() {
+    // Given bob, a member of acme who is no owner, with a token that holds admin:org
+    let server = server().await;
+    let client = personal(&server, MEMBER_ORG, fixture::BOB_ID, &["admin:org", "repo"]);
+
+    // When he lists and creates organization variables
+    let listed = client.get(ORG_VARIABLES).await;
+    let made = send(
+        &client,
+        Method::POST,
+        ORG_VARIABLES,
+        &json!({"name": "X", "value": "1", "visibility": "all"}),
+    )
+    .await;
+
+    // Then both are refused, as GitHub serves them to organization admins
+    assert_eq!(listed.status, StatusCode::FORBIDDEN);
+    assert_eq!(made.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_repository_or_environment_variable_reads_only_its_own_fields() {
+    // Given a repository and an environment
+    let server = server().await;
+    let client = writer(&server);
+
+    for path in [VARIABLES, STAGE] {
+        // When a create holds an organization visibility no repository has, and an unknown null
+        let body = json!({"name": "MODE", "value": "on", "visibility": "internal", "note": null});
+        let answer = send(&client, Method::POST, path, &body).await;
+
+        // Then the fields the operation defines are read and the rest is left alone
+        assert_eq!(answer.status, StatusCode::CREATED, "{path}");
+        assert_eq!(
+            client.get(&format!("{path}/MODE")).await.json()["value"],
+            "on"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_admin_api_manages_a_variable_seeded_for_an_environment_not_made_yet() {
+    // Given an environment variable seeded through the admin API before its environment exists
+    let server = server().await;
+    let entry = json!({"repository": "acme/public", "environment": "later",
+                       "name": "mode", "value": "1"});
+    assert_eq!(
+        server
+            .admin(Method::POST, "actions_variable", Some(&entry))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    let path = "actions/repos/acme/public/environments/later/variables/MODE";
+
+    // When the admin API reads and deletes it
+    let read = server.admin(Method::GET, path, None).await;
+    let deleted = server.admin(Method::DELETE, path, None).await;
+
+    // Then both find it
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(read.json()["value"], "1");
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        server.admin(Method::GET, path, None).await.status,
+        StatusCode::NOT_FOUND
     );
 }
 
