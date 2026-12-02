@@ -1,20 +1,21 @@
 use std::sync::Arc;
 
 use http::StatusCode;
-use hubdouble_git::{Git, RefChange};
+use hubdouble_git::{Git, ObjectData, ObjectId, RefChange};
 use hubdouble_model::{
     Access, ApiError, CheckRun, CheckSuite, Conclusion, Repo, RepositorySelection, RunStatus,
     Timestamp, node_id,
 };
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Apps, CheckRuns, CheckSuites, Installations, Repos, Tx, TxMut};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::events::{self, To};
-use crate::pushes;
 use crate::runs::app_actor;
 use crate::view::{self, View, latest, no_commit};
-use crate::{app_filter, filter, page_object};
+use crate::{app_filter, filter, leading_integer, page_object};
+use crate::{preferences, pushes};
 
 const PRIORITY: [Conclusion; 9] = [
     Conclusion::ActionRequired,
@@ -151,10 +152,39 @@ pub fn reset(tx: &mut TxMut<'_>, suite: i64, now: Timestamp) -> Result<Arc<Check
     Ok(changed)
 }
 
+fn first_push(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), ApiError> {
+    let Some(new) = change
+        .new
+        .and_then(|id| git.peel_to_commit(tx, change.repo_id, id).ok())
+    else {
+        return Ok(());
+    };
+    let sha = new.to_string();
+    let (Some(before), Some(after)) = pushes::of_commit(tx, change.repo_id, &sha) else {
+        return Ok(());
+    };
+    let stale: Vec<Arc<CheckSuite>> = tx
+        .table::<CheckSuites>()
+        .in_repo(change.repo_id)
+        .filter(|s| s.head_sha == sha && s.before.is_none())
+        .cloned()
+        .collect();
+    for suite in stale {
+        tx.table_mut::<CheckSuites>().replace(CheckSuite {
+            before: Some(before.clone()),
+            after: Some(after.clone()),
+            ..(*suite).clone()
+        })?;
+    }
+    Ok(())
+}
+
 /// GitHub makes a suite for every App with `checks: write` on the repository when a branch is
-/// pushed, and asks that App alone to run its checks.
+/// pushed, and asks that App alone to run its checks, unless the repository's check suite
+/// preferences turn that App's automatic suites off.
 pub fn pushed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), ApiError> {
     pushes::record(tx, git, change)?;
+    first_push(tx, git, change)?;
     let (Some(branch), Some(new)) = (change.name.strip_prefix("refs/heads/"), change.new) else {
         return Ok(());
     };
@@ -175,6 +205,7 @@ pub fn pushed(tx: &mut TxMut<'_>, git: &Git, change: &RefChange) -> Result<(), A
                 && apps.get(i.app_id).is_some()
         })
         .map(|i| i.app_id)
+        .filter(|&app| preferences::auto_trigger(tx, repo.id, app))
         .filter(|&app| newest(tx, repo.id, app, &sha).is_none())
         .collect();
     let now = git.now();
@@ -204,7 +235,7 @@ fn rest_view<'c>(ctx: &'c Ctx<'_>) -> Result<View<'c>, ApiError> {
 pub fn list_for_ref(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.id;
     let reference = ctx.param("ref")?;
-    let sha = view::commit(ctx.tx(), ctx.git(), repo, reference)
+    let sha = view::checked_commit(ctx.tx(), ctx.git(), repo, reference)
         .ok_or_else(|| no_commit(reference))?
         .to_string();
     let app = app_filter(ctx.query());
@@ -221,16 +252,122 @@ pub fn list_for_ref(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     page_object(ctx, "check_suites", &suites, |suite| view.suite(suite))
 }
 
-pub fn rerequest(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let id = ctx.param_i64("check_suite_id")?;
+const GET_DOCS: &str = "https://docs.github.com/rest/checks/suites#get-a-check-suite";
+const LIST_RUNS_DOCS: &str =
+    "https://docs.github.com/rest/checks/runs#list-check-runs-in-a-check-suite";
+
+fn find(ctx: &Ctx<'_>, docs: Option<&str>) -> Result<Arc<CheckSuite>, ApiError> {
+    let segment = ctx.param("check_suite_id")?;
+    if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::not_found());
+    }
+    find_id(ctx, segment.parse().unwrap_or(-1), docs)
+}
+
+fn find_id(ctx: &Ctx<'_>, id: i64, docs: Option<&str>) -> Result<Arc<CheckSuite>, ApiError> {
     let repo = ctx.repo()?.id;
-    let suite = ctx
-        .tx()
+    ctx.tx()
         .table::<CheckSuites>()
         .get(id)
         .filter(|s| s.repo_id == repo)
         .cloned()
+        .ok_or_else(|| match docs {
+            Some(docs) => ApiError::not_found().with_docs(docs),
+            None => ApiError::not_found(),
+        })
+}
+
+fn leading_id(segment: &str) -> i64 {
+    let rest = segment.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    if rest.starts_with(char::is_whitespace) {
+        0
+    } else {
+        leading_integer(rest)
+    }
+}
+
+#[derive(Deserialize)]
+struct SuiteInput {
+    head_sha: String,
+}
+
+/// Answers the App's newest suite on `head_sha` with `200`, or makes one with `201`. It sends
+/// no event.
+pub fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let (app, _) = app_actor(ctx.actor())?;
+    let input: SuiteInput = ctx.body()?;
+    let repo = ctx.repo()?.clone();
+    let head = input
+        .head_sha
+        .parse::<ObjectId>()
+        .ok()
+        .filter(|id| {
+            ctx.git()
+                .object(ctx.tx(), repo.id, *id)
+                .is_ok_and(|o| matches!(o.data, ObjectData::Commit(_)))
+        })
+        .ok_or_else(|| no_commit(&input.head_sha))?;
+    let sha = head.to_string();
+    let now = ctx.now();
+    let (tx, git) = ctx.tx_mut_and_git()?;
+    let (id, status) = if let Some(id) = newest(tx, repo.id, app, &sha) {
+        (id, StatusCode::OK)
+    } else {
+        let branch = branch_at(tx, git, &repo, &sha);
+        let pushed = pushes::of_commit(tx, repo.id, &sha);
+        let made = insert(tx, (repo.id, app), (branch, &sha), pushed, now)?;
+        (made.id, StatusCode::CREATED)
+    };
+    let suite = ctx
+        .tx()
+        .table::<CheckSuites>()
+        .get(id)
+        .cloned()
         .ok_or_else(ApiError::not_found)?;
+    Ok(Reply::json(&rest_view(ctx)?.suite(&suite))?.status(status))
+}
+
+/// Reads the suite whose ID leads the path segment after ASCII spaces, such as `12` in `12oops`.
+pub fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let id = leading_id(ctx.param("check_suite_id")?);
+    let suite = find_id(ctx, id, Some(GET_DOCS))?;
+    Reply::json(&rest_view(ctx)?.suite(&suite))
+}
+
+/// Lists a suite's runs: with `filter=latest`, the default, the newest run of each name, oldest
+/// first; with `filter=all`, every run, newest first.
+pub fn list_runs(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let suite = find(ctx, Some(LIST_RUNS_DOCS))?;
+    let query = ctx.query();
+    let name = filter(query, "check_name");
+    let status = filter(query, "status");
+    let all = query.get("filter") == Some("all");
+    let matching = ctx
+        .tx()
+        .table::<CheckRuns>()
+        .children(suite.id)
+        .filter(|run| name.is_none_or(|n| run.name == n));
+    let mut runs: Vec<_> = if all {
+        matching.collect()
+    } else {
+        latest(matching)
+    };
+    runs.retain(|run| status.is_none_or(|s| run.status.as_str() == s));
+    if all {
+        runs.sort_unstable_by_key(|run| std::cmp::Reverse(run.id));
+    } else {
+        runs.sort_unstable_by_key(|run| run.id);
+    }
+    let view = rest_view(ctx)?;
+    let app = view.app(suite.app_id);
+    let pulls = view.pulls(&suite.head_sha, suite.head_branch.as_deref());
+    page_object(ctx, "check_runs", &runs, |run| {
+        view.run_with(run, app.clone(), pulls.clone())
+    })
+}
+
+pub fn rerequest(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let suite = find(ctx, None)?;
     let (app, sender) = app_actor(ctx.actor())?;
     if app != suite.app_id {
         return Err(ApiError::forbidden("Invalid app_id"));

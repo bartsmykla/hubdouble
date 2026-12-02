@@ -332,11 +332,6 @@ missing:
     campaigns/get-campaign-summary
     campaigns/list-org-campaigns
     campaigns/update-campaign
-  checks:
-    checks/create-suite
-    checks/get-suite
-    checks/list-for-suite
-    checks/set-suites-preferences
   classroom:
     classroom/get-a-classroom
     classroom/get-an-assignment
