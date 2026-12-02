@@ -249,6 +249,27 @@ async fn a_signature_at_the_end_of_the_message_is_the_tag_signature() {
         .get(&format!("{TAGS}/7bfe4ee1f10cf6b172273f7f9ff66c46c3d3d9e4"))
         .await;
     assert_eq!(read.json(), signed);
+
+    // And a blank line before the signature keeps its byte
+    let blank = format!("\n{signature}");
+    let blank_line = client
+        .post(
+            TAGS,
+            &json!({
+                "tag": "t",
+                "message": blank,
+                "object": HELLO_BLOB,
+                "type": "blob",
+                "tagger": {"name": "Monalisa Octocat", "email": "octocat@github.com", "date": "2011-06-17T14:53:35-07:00"}
+            }),
+        )
+        .await;
+    let blank_line = created(&blank_line);
+    assert_eq!(
+        blank_line["sha"],
+        "b004acc25636b6765548c8e3385762bd865c2bfd"
+    );
+    assert_eq!(blank_line["message"], blank.as_str());
 }
 
 #[tokio::test]

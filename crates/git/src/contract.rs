@@ -168,7 +168,9 @@ pub struct Tag {
     pub target_kind: ObjectKind,
     pub name: String,
     pub tagger: Option<Signature>,
+    /// The message as git stores it before the signature, its last newline included.
     pub message: String,
+    /// The armored signature that git appends to the message, when the tag is signed.
     pub gpg_signature: Option<String>,
 }
 

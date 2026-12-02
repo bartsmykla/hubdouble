@@ -3068,16 +3068,15 @@ fn a_signed_tag_has_the_bytes_git_writes_with_and_without_a_message() {
         ),
     };
 
-    // When both are written
+    // When tags with an empty message, a blank line and a message are written
     let write = |tag: &Tag| fx.store.view(|tx| Ok(fx.git.write_tag(tx, REPO, tag)?));
 
-    // Then the signature follows the blank line, or the message and its newline
-    assert_eq!(
-        write(&signed("")).unwrap().to_string(),
-        "1936875bb1975b1d114f2ce6ed2b3ae6fcf21405"
-    );
-    assert_eq!(
-        write(&signed("m")).unwrap().to_string(),
-        "156c1a49ef3a1b2ca68057117b48bbcb88427850"
-    );
+    // Then the signature follows the message as it is, right after the blank line for none
+    for (message, sha) in [
+        ("", "1936875bb1975b1d114f2ce6ed2b3ae6fcf21405"),
+        ("\n", "bec4e760e4650d319b9b1e571e17f41295865e9c"),
+        ("m\n", "156c1a49ef3a1b2ca68057117b48bbcb88427850"),
+    ] {
+        assert_eq!(write(&signed(message)).unwrap().to_string(), sha);
+    }
 }

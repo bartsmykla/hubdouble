@@ -525,8 +525,7 @@ fn render_tag(ctx: &Ctx<'_>, id: ObjectId, t: &Tag) -> Result<GitTag, ApiError> 
         sha: id,
         url: links.object(ObjectKind::Tag, id),
         message: match &t.gpg_signature {
-            Some(s) if t.message.is_empty() => s.clone(),
-            Some(s) => format!("{}\n{s}", t.message),
+            Some(s) => format!("{}{s}", t.message),
             None => t.message.clone(),
         },
         tagger: (&tagger).into(),
@@ -563,7 +562,6 @@ fn split_signature(mut message: String) -> (String, Option<String>) {
         return (message, None);
     };
     let signature = message.split_off(start);
-    message.pop();
     (message, Some(signature))
 }
 
