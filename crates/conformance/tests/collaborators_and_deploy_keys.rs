@@ -2025,11 +2025,13 @@ async fn a_fork_far_below_an_internal_root_takes_no_outside_collaborator() {
 
 #[tokio::test]
 async fn a_public_repository_of_an_sso_organization_takes_no_administration_without_sso() {
-    // Given a public repository of acme-sso with a deploy key and an invitation of dave, and
-    // alice, an owner of acme-sso whose token has no SSO for it
+    // Given a public repository of acme-sso with a deploy key and an invitation of dave, alice,
+    // an owner of acme-sso whose token has no SSO for it, and carol, an outside collaborator
+    // with admin on it
     let server = start(vec![
         json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "open",
-               "visibility": "public", "files": {"README.md": "# open\n"}}),
+               "visibility": "public", "files": {"README.md": "# open\n"},
+               "collaborators": [{"login": fixture::CAROL, "permission": "admin"}]}),
         json!({"kind": "deploy_key", "repository": "acme-sso/open", "key": KEY_ONE,
                "added_by": fixture::ALICE}),
         json!({"kind": "repository_invitation", "repository": "acme-sso/open",
@@ -2052,9 +2054,15 @@ async fn a_public_repository_of_an_sso_organization_takes_no_administration_with
             .await,
     ];
     let read = alice.get(base).await;
+    let carol = user(&server, fixture::CAROL_TOKEN);
+    let outside_keys = carol.get(&format!("{base}/keys")).await;
+    let outside_invitations = carol.get(&format!("{base}/invitations")).await;
 
-    // Then each administration call answers GitHub's SSO 403, as an SSO-enforced organization's
-    // resources need SSO, while the read of the public repository passes
+    // Then each of alice's administration calls answers GitHub's SSO 403, as an SSO-enforced
+    // organization's resources need SSO, while the read of the public repository passes, and
+    // carol's calls pass, as "SSO authentication is not required for outside collaborators"
+    checked(&outside_keys, 200);
+    checked(&outside_invitations, 200);
     for answer in &answers {
         assert_eq!(answer.status.as_u16(), 403, "{:?}", answer.body);
         assert!(

@@ -198,7 +198,7 @@ struct Add {
 
 fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
-    crate::require_org_sso(ctx.tx(), ctx.actor(), &repo)?;
+    invitations::sso(ctx, &repo)?;
     let user = person(ctx.tx(), ctx.param("username")?)?.clone();
     invitations::object_body(ctx)?;
     let body: Add = ctx.body()?;
@@ -243,7 +243,7 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
-    crate::require_org_sso(ctx.tx(), ctx.actor(), &repo)?;
+    invitations::sso(ctx, &repo)?;
     let user = person(ctx.tx(), ctx.param("username")?)?.clone();
     let by = sender(ctx)?;
     let tx = ctx.tx_mut()?;

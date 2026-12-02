@@ -401,7 +401,7 @@ fn token_reaches(tx: &Tx, actor: &Actor, invitation: &Invitation, needed: Access
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
-    crate::require_org_sso(ctx.tx(), ctx.actor(), repo)?;
+    sso(ctx, repo)?;
     if !administers(ctx.tx(), ctx.actor(), repo) {
         return Err(
             ApiError::forbidden("Must have admin rights to Repository.").with_docs(LIST_DOCS)
@@ -412,7 +412,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 fn in_repo(ctx: &Ctx<'_>) -> Result<Arc<Invitation>, ApiError> {
-    crate::require_org_sso(ctx.tx(), ctx.actor(), ctx.repo()?)?;
+    sso(ctx, ctx.repo()?)?;
     let id = ctx.param_i64("invitation_id")?;
     let repo_id = ctx.repo()?.id;
     ctx.tx()
@@ -496,7 +496,7 @@ fn signed_in_user(ctx: &Ctx<'_>) -> Result<Arc<Account>, ApiError> {
     }
 }
 
-fn sso(ctx: &Ctx<'_>, repo: &Repo) -> Result<(), ApiError> {
+pub(crate) fn sso(ctx: &Ctx<'_>, repo: &Repo) -> Result<(), ApiError> {
     let Actor::User { user, .. } = ctx.actor() else {
         return Ok(());
     };
