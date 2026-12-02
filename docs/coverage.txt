@@ -571,9 +571,6 @@ missing:
     gists/update-comment
   git:
     git/create-tag
-  gitignore:
-    gitignore/get-all-templates
-    gitignore/get-template
   interactions:
     interactions/get-pull-request-bypass-list-for-repo
     interactions/get-pull-request-creation-cap-for-org
@@ -621,13 +618,6 @@ missing:
     issues/set-issue-field-values
     issues/unpin-comment
     issues/update-issue-artifact
-  licenses:
-    licenses/get
-    licenses/get-all-commonly-used
-    licenses/get-for-repo
-  markdown:
-    markdown/render
-    markdown/render-raw
   metrics:
     repos/get-clones
     repos/get-code-frequency-stats

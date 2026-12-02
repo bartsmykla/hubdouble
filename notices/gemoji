@@ -6,6 +6,11 @@ below. The other 23, such as octocat, shipit and copilot, are GitHub's
 own names from that answer and are not in gemoji. The values are the
 addresses of GitHub's own images, which hubdouble does not hold.
 
+The emoji characters (crates/api-meta/data/emoji_characters.json), which
+the Markdown renderer writes for an emoji name, are the emoji of each
+alias in db/emoji.json of github/gemoji at commit
+fadaeaf1f1a9be82b321316a6c5502e43138b2f6, under the same licence.
+
 Copyright (c) 2019 GitHub, Inc.
 
 Permission is hereby granted, free of charge, to any person

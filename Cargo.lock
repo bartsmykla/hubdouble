@@ -2603,7 +2603,10 @@ dependencies = [
 name = "hubdouble-api-meta"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
+ "criterion",
+ "fancy-regex",
  "http",
  "hubdouble-admin",
  "hubdouble-auth",
@@ -2613,8 +2616,11 @@ dependencies = [
  "hubdouble-render",
  "hubdouble-rest",
  "hubdouble-store",
+ "percent-encoding",
+ "pulldown-cmark",
  "serde",
  "serde_json",
+ "unicase",
 ]
 
 [[package]]
