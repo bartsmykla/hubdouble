@@ -1195,3 +1195,32 @@ async fn the_uninstall_answers_202_to_the_api_version_that_documents_it() {
         assert_eq!(read.status, StatusCode::NOT_FOUND, "{id}");
     }
 }
+
+#[tokio::test]
+async fn a_permission_that_the_app_gives_up_leaves_its_installations_at_once() {
+    // Given the fixture App and its installation on acme, which may write issues
+    let server = setup().start().await;
+    let path = format!("installation/{}", fixture::INSTALLATION_ID);
+    let before = server.admin(Method::GET, &path, None).await.json();
+    assert_eq!(before["permissions"]["issues"], "write");
+
+    // When the App's registration drops the issues permission and lowers contents to read
+    let changed = server
+        .admin(
+            Method::PATCH,
+            "app/fixture-app",
+            Some(&json!({"permissions": {
+                "contents": "read", "pull_requests": "write", "checks": "write",
+                "metadata": "read"
+            }})),
+        )
+        .await;
+
+    // Then the installation no longer holds what the App gave up, and keeps the rest
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+    let after = server.admin(Method::GET, &path, None).await.json();
+    let permissions = &after["permissions"];
+    assert_eq!(permissions.get("issues"), None);
+    assert_eq!(permissions["contents"], "read");
+    assert_eq!(permissions["pull_requests"], "read");
+}

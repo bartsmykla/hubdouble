@@ -171,7 +171,34 @@ fn update_app(
     };
     app.updated_at = now;
     let id = app.id;
+    let granted = app.permissions.clone();
     tx.table_mut::<Apps>().replace(app)?;
+    let narrowed: Vec<Installation> = tx
+        .table::<Installations>()
+        .children(id)
+        .filter_map(|installation| {
+            let mut kept = installation.permissions.clone();
+            kept.retain(|name, level| {
+                let other = match name.as_str() {
+                    "emails" => "email_addresses",
+                    "email_addresses" => "emails",
+                    same => same,
+                };
+                granted
+                    .get(name.as_str())
+                    .max(granted.get(other))
+                    .is_some_and(|held| held >= level)
+            });
+            (kept != installation.permissions).then(|| Installation {
+                permissions: kept,
+                updated_at: now,
+                ..Installation::clone(installation)
+            })
+        })
+        .collect();
+    for installation in narrowed {
+        tx.table_mut::<Installations>().replace(installation)?;
+    }
     if ping {
         hubdouble_hooks::ping(tx, id);
     }
