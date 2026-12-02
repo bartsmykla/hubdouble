@@ -10,8 +10,8 @@ use hubdouble_model::{Account, ApiError, FieldError, Grant, Requirement, Scope, 
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Entity, Rows, Tx, TxMut};
 use pgp::armor::Dearmor;
-use pgp::composed::{Deserializable, SignedPublicKey};
-use pgp::packet::{PacketParser, Signature, SignatureType, SubpacketData};
+use pgp::composed::{SignedPublicKey, SignedPublicKeyParser};
+use pgp::packet::{Packet, PacketParser, PacketTrait, Signature, SignatureType, SubpacketData};
 use pgp::ser::Serialize as _;
 use pgp::types::{KeyDetails, PacketHeaderVersion, PublicParams, Tag};
 use serde::Serialize;
@@ -222,21 +222,50 @@ fn one_key(armored: &str) -> Option<SignedPublicKey> {
     Dearmor::new(armored.as_bytes())
         .read_to_end(&mut bytes)
         .ok()?;
-    let mut keys = SignedPublicKey::from_bytes_many(bytes.as_slice()).ok()?;
+    let packets = PacketParser::new(bytes.as_slice())
+        .collect::<Result<Vec<Packet>, _>>()
+        .ok()?;
+    let mut sent = packets
+        .iter()
+        .map(|p| p.to_bytes().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let mut keys = SignedPublicKeyParser::from_packets(packets.into_iter().map(Ok).peekable());
     let key = keys.next()?.ok()?;
     if keys.next().is_some() {
         return None;
     }
-    drop(keys);
-    (packets(&key.to_bytes().ok()?)? == packets(&bytes)?).then_some(key)
+    let mut kept = written(&key)?;
+    sent.sort_unstable();
+    kept.sort_unstable();
+    (sent == kept).then_some(key)
 }
 
-fn packets(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut packets = PacketParser::new(bytes)
-        .map(|packet| packet.ok()?.to_bytes().ok())
-        .collect::<Option<Vec<_>>>()?;
-    packets.sort_unstable();
-    Some(packets)
+fn written(key: &SignedPublicKey) -> Option<Vec<Vec<u8>>> {
+    fn one(packet: &impl PacketTrait) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        packet.to_writer_with_header(&mut out).ok()?;
+        Some(out)
+    }
+    let details = &key.details;
+    let users = details
+        .users
+        .iter()
+        .flat_map(|u| std::iter::once(one(&u.id)).chain(u.signatures.iter().map(one)));
+    let attributes = details
+        .user_attributes
+        .iter()
+        .flat_map(|a| std::iter::once(one(&a.attr)).chain(a.signatures.iter().map(one)));
+    let subkeys = key
+        .public_subkeys
+        .iter()
+        .flat_map(|s| std::iter::once(one(&s.key)).chain(s.signatures.iter().map(one)));
+    std::iter::once(one(&key.primary_key))
+        .chain(details.revocation_signatures.iter().map(one))
+        .chain(details.direct_signatures.iter().map(one))
+        .chain(users)
+        .chain(attributes)
+        .chain(subkeys)
+        .collect()
 }
 
 fn read(armored: &str) -> Option<Read> {
@@ -308,11 +337,14 @@ fn read(armored: &str) -> Option<Read> {
             )
         })
         .collect::<Option<Vec<_>>>()?;
-    let mut ids: HashSet<&str> = HashSet::from([primary.key_id.as_str()]);
-    let repeated = !subkeys.iter().all(|m| ids.insert(&m.key_id));
-    if repeated {
+    if subkeys.iter().any(|m| m.key_id == primary.key_id) {
         return None;
     }
+    let mut ids: HashSet<String> = HashSet::new();
+    let subkeys: Vec<Material> = subkeys
+        .into_iter()
+        .filter(|m| ids.insert(m.key_id.clone()))
+        .collect();
     Some(Read {
         emails,
         primary,
@@ -749,11 +781,38 @@ mod tests {
     }
 
     #[test]
+    fn a_subkey_held_twice_is_listed_once() {
+        // Given carol's key with its subkey and binding signature written twice, as live
+        // `users/brianmario/gpg_keys` holds a key (2026-12-02)
+        let mut bytes = Vec::new();
+        Dearmor::new(CERTIFY_ONLY.as_bytes())
+            .read_to_end(&mut bytes)
+            .expect("armor");
+        let packets: Vec<Packet> = PacketParser::new(bytes.as_slice())
+            .collect::<Result<_, _>>()
+            .expect("packets");
+        let subkey = packets
+            .iter()
+            .position(|p| p.tag() == Tag::PublicSubkey)
+            .expect("a subkey packet");
+        for packet in &packets[subkey..] {
+            bytes.extend(packet.to_bytes().expect("a packet"));
+        }
+        let armored = format!("{ARMOR_START}\n\n{}\n{ARMOR_END}\n", STANDARD.encode(bytes));
+
+        // When it is read
+        let key = read(&armored).expect("a key");
+
+        // Then the subkey is listed once, as GitHub lists it
+        let ids: Vec<&str> = key.subkeys.iter().map(|m| m.key_id.as_str()).collect();
+        assert_eq!(ids, ["F757692A8DBABE93"]);
+    }
+
+    #[test]
     fn a_text_that_is_not_one_armored_public_key_is_refused() {
         // Given two keys in one block, a cut key, a key with a second block or other text
         // around it, a key followed by a data, a secret key or a trust packet in its block, a key
-        // of a private-use algorithm, a key with one subkey twice, an
-        // SSH key and texts that are no key
+        // of a private-use algorithm, an SSH key and texts that are no key
         let cut = &RSA[..RSA.len() / 2];
         let two_blocks = format!("{RSA}{EXPIRING}");
         let trailing = format!("{RSA}more text");
@@ -765,19 +824,6 @@ mod tests {
             "{ARMOR_START}\n\n{}\n{ARMOR_END}\n",
             STANDARD.encode([0xC6, 8, 4, 0, 0, 0, 0, 100, 1, 2])
         );
-        let twice = {
-            let mut bytes = Vec::new();
-            Dearmor::new(CERTIFY_ONLY.as_bytes())
-                .read_to_end(&mut bytes)
-                .expect("armor");
-            let subkey = bytes
-                .windows(2)
-                .rposition(|w| w[0] == 0xB8)
-                .expect("a subkey packet");
-            let again = bytes[subkey..].to_vec();
-            bytes.extend_from_slice(&again);
-            format!("{ARMOR_START}\n\n{}\n{ARMOR_END}\n", STANDARD.encode(bytes))
-        };
         let refused = [
             TWO_KEYS,
             cut,
@@ -788,7 +834,6 @@ mod tests {
             &with_secret,
             &with_trust,
             &private_algorithm,
-            &twice,
             "",
             "not a key",
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINWPivR3v4/VnGq7wcJwBo6H+QTNJB9Ko5d1bHZtrQCH",
@@ -827,15 +872,34 @@ mod tests {
         Dearmor::new(EXPIRING.as_bytes())
             .read_to_end(&mut bytes)
             .expect("armor");
-        let subkey = bytes
-            .windows(2)
-            .rposition(|w| w[0] == 0xB8)
+        let packets: Vec<Packet> = PacketParser::new(bytes.as_slice())
+            .collect::<Result<_, _>>()
+            .expect("packets");
+        let subkey = packets
+            .iter()
+            .position(|p| p.tag() == Tag::PublicSubkey)
             .expect("a subkey packet");
         let user_id = b"X <x@example.com>";
-        let mut packet = vec![0xCD, u8::try_from(user_id.len()).expect("length")];
-        packet.extend_from_slice(user_id);
-        bytes.splice(subkey..subkey, packet);
-        let armored = format!("{ARMOR_START}\n\n{}\n{ARMOR_END}\n", STANDARD.encode(bytes));
+        let mut unsigned = vec![0xCD, u8::try_from(user_id.len()).expect("length")];
+        unsigned.extend_from_slice(user_id);
+        let mut written = Vec::new();
+        for (i, packet) in packets.iter().enumerate() {
+            if i == subkey {
+                written.extend_from_slice(&unsigned);
+            }
+            written.extend(packet.to_bytes().expect("a packet"));
+        }
+        assert!(
+            read(&format!(
+                "{ARMOR_START}\n\n{}\n{ARMOR_END}\n",
+                STANDARD.encode(&bytes)
+            ))
+            .is_some()
+        );
+        let armored = format!(
+            "{ARMOR_START}\n\n{}\n{ARMOR_END}\n",
+            STANDARD.encode(written)
+        );
 
         // When it is read
         let key = read(&armored);
