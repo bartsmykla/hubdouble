@@ -400,6 +400,14 @@ async fn a_caller_name_with_brackets_tags_as_git_writes_the_name() {
                       "email": "dana@example.com", "tokens": [{"token": "ghp_dana_tag_objects"}]}),
         )
         .entry(
+            json!({"kind": "user", "id": 1091, "login": "erin", "name": "Erin\u{0}Ops",
+                      "email": "erin@example.com", "tokens": [{"token": "ghp_erin_tag_objects"}]}),
+        )
+        .entry(
+            json!({"kind": "repository", "owner": "erin", "name": "notes", "visibility": "public",
+                      "files": {"README.md": "# notes\n"}}),
+        )
+        .entry(
             json!({"kind": "repository", "owner": "dana", "name": "notes", "visibility": "public",
                       "files": {"README.md": "# notes\n"}}),
         )
@@ -428,6 +436,20 @@ async fn a_caller_name_with_brackets_tags_as_git_writes_the_name() {
     assert_eq!(body["tag"], "v1");
     assert_eq!(body["tagger"]["name"], "Dana Ops");
     assert_eq!(body["tagger"]["email"], "dana@example.com");
+
+    // And a name with a NUL ends there, as git reads it as a C string
+    let erin = GoGithub::new(&s).with_token("ghp_erin_tag_objects");
+    let erin_main = erin.get("repos/erin/notes/git/ref/heads/main").await.json()["object"]["sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let answer = erin
+        .post(
+            "repos/erin/notes/git/tags",
+            &json!({"tag": "v1", "message": "v1", "object": erin_main, "type": "commit"}),
+        )
+        .await;
+    assert_eq!(created(&answer)["tagger"]["name"], "Erin");
 }
 
 #[tokio::test]

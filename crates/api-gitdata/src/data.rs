@@ -399,6 +399,7 @@ const LAST_SECOND: i64 = 253_402_300_799;
 
 fn caller(account: &hubdouble_model::Account, now: Timestamp) -> hubdouble_git::Signature {
     let clean = |text: &str| -> String {
+        let text = text.split('\0').next().unwrap_or_default();
         text.trim_matches(crud)
             .chars()
             .filter(|c| !matches!(c, '\n' | '<' | '>' | '\0'))
