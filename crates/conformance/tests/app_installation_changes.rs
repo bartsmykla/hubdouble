@@ -1080,7 +1080,7 @@ async fn an_installation_never_holds_the_permission_of_user_access_tokens() {
             Some(&json!({"permissions": read.json()["permissions"]})),
         )
         .await;
-    events(&server).await;
+    assert_eq!(events(&server).await, Vec::<Value>::new());
     let made = server
         .admin(
             Method::POST,
@@ -1090,8 +1090,9 @@ async fn an_installation_never_holds_the_permission_of_user_access_tokens() {
         )
         .await;
 
-    // Then the answered name is taken as the App's grant, and the new installation's event
-    // names the permission as the other installation events do
+    // Then the answered name is taken as the App's grant and as no change, so no event is
+    // sent, and the new installation's event names the permission as the other installation
+    // events do
     assert_eq!(same.status, StatusCode::OK, "{:?}", same.body);
     assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
     let created = event(&server, "installation", "created").await;

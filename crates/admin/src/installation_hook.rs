@@ -13,23 +13,19 @@ pub(crate) fn created(
         return Ok(());
     }
     let urls = Urls::new(tx.config(), "");
-    let mut rendered = serde_json::to_value(hubdouble_render::Installation::new(
-        &urls,
-        installation,
-        app,
-        account,
-        None,
-    ))
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut installed =
+        hubdouble_render::Installation::new(&urls, installation, app, account, None);
+    if let Some(level) = installed.permissions.remove("email_addresses") {
+        let held = installed
+            .permissions
+            .entry("emails".to_owned())
+            .or_insert(level);
+        *held = (*held).max(level);
+    }
+    let mut rendered =
+        serde_json::to_value(installed).map_err(|e| ApiError::internal(e.to_string()))?;
     if let Some(fields) = rendered.as_object_mut() {
         fields.remove("client_id");
-    }
-    if let Some(permissions) = rendered
-        .get_mut("permissions")
-        .and_then(serde_json::Value::as_object_mut)
-        && let Some(level) = permissions.remove("email_addresses")
-    {
-        permissions.entry("emails").or_insert(level);
     }
     let repositories = tx
         .table::<Repos>()

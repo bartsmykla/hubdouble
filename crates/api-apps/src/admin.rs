@@ -245,7 +245,9 @@ fn update_installation(
                 "Permission is beyond the App's grant",
             ));
         }
-        next.permissions = permissions;
+        if folded(&permissions) != folded(&before.permissions) {
+            next.permissions = permissions;
+        }
     }
     let suspension = match input.suspended {
         Some(suspended) => installations::suspension(tx, &mut next, suspended, now)?,
@@ -268,6 +270,15 @@ fn update_installation(
     }
     let rendered = installations::render(tx, &Urls::new(tx.config(), ""), &next)?;
     Ok(json!(rendered))
+}
+
+fn folded(permissions: &BTreeMap<String, Access>) -> BTreeMap<String, Access> {
+    let mut one = permissions.clone();
+    if let Some(level) = one.remove("emails") {
+        let held = one.entry("email_addresses".to_owned()).or_insert(level);
+        *held = (*held).max(level);
+    }
+    one
 }
 
 fn apply_repositories(
