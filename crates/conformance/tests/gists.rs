@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use http::Method;
+use http::{HeaderMap, HeaderValue, Method, header};
 use hubdouble_model::{Timestamp, Token, TokenKind};
 use hubdouble_store::Tokens;
 use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
@@ -374,4 +374,78 @@ async fn invalid_input_answers_422() {
         json!([{"resource": "Gist", "code": "missing_field", "field": "files"}])
     );
     assert_eq!(emptied.json()["errors"], blank.json()["errors"]);
+
+    // And content that is not a string answers 422 and deletes nothing
+    let typed = alice
+        .call_json(
+            Method::PATCH,
+            &format!("gists/{gist}"),
+            &json!({"files": {"a.txt": {"content": 42}}}),
+        )
+        .await;
+    assert_eq!(typed.status.as_u16(), 422);
+    let kept = body(&alice.get(&format!("gists/{gist}")).await, 200, "get");
+    assert_eq!(kept["files"]["a.txt"]["content"], "a");
+}
+
+fn headers(name: header::HeaderName, value: &'static str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(name, HeaderValue::from_static(value));
+    headers
+}
+
+#[tokio::test]
+async fn a_read_takes_any_case_base64_and_if_modified_since() {
+    // Given bob's seeded gist, last updated at the seed time
+    let server = start().await;
+    let anonymous = GoGithub::new(&server);
+    let upper = SEEDED.to_ascii_uppercase();
+
+    // When it is read by its ID in upper case, in base64, and with a later If-Modified-Since
+    let read = anonymous.get(&format!("gists/{upper}")).await;
+    let encoded = anonymous
+        .call_headers(
+            Method::GET,
+            &format!("gists/{SEEDED}"),
+            headers(header::ACCEPT, "application/vnd.github.base64+json"),
+        )
+        .await;
+    let unchanged = anonymous
+        .call_headers(
+            Method::GET,
+            &format!("gists/{SEEDED}"),
+            headers(header::IF_MODIFIED_SINCE, "Fri, 01 Jan 2027 00:00:00 GMT"),
+        )
+        .await;
+
+    // Then the ID is the canonical one, the content comes in base64, and the read answers 304
+    assert_eq!(body(&read, 200, "upper")["id"], SEEDED);
+    let file = &body(&encoded, 200, "base64")["files"]["notes.md"];
+    assert_eq!(file["encoding"], "base64");
+    assert_eq!(file["content"], "IyBOb3Rlcwo=");
+    assert_eq!(unchanged.status.as_u16(), 304);
+}
+
+#[tokio::test]
+async fn a_token_without_the_gist_scope_lists_no_secret_gist_and_a_missing_gist_has_no_star() {
+    // Given alice with a secret gist, and her fixture token without the gist scope
+    let server = start().await;
+    let alice = with(&server, ALICE_GIST);
+    let secret = id(&create(&alice, false, json!({"b.txt": {"content": "b"}})).await);
+    let scopeless = with(&server, fixture::ALICE_TOKEN);
+
+    // When that token lists her gists, and checks the star of a gist that does not exist
+    let own = body(&scopeless.get("gists").await, 200, "own");
+    let hers = body(&scopeless.get("users/alice/gists").await, 200, "hers");
+    let missing = scopeless
+        .call(Method::GET, "gists/00000000000000000000000000000000/star")
+        .await;
+
+    // Then neither list holds the secret gist, the gist reads by its ID, and the check is 404
+    assert_eq!(own, json!([]));
+    assert_eq!(hers, json!([]));
+    let read = scopeless.get(&format!("gists/{secret}")).await;
+    assert_eq!(body(&read, 200, "get")["id"], secret.as_str());
+    assert_eq!(missing.status.as_u16(), 404);
+    assert!(missing.json()["message"].is_string());
 }

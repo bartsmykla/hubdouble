@@ -137,7 +137,6 @@ fn a_blob_id_is_the_git_blob_id_of_the_content() {
 fn an_update_changes_renames_and_deletes_files_and_counts_lines() -> Result<(), ApiError> {
     // Given a gist with three files
     let before = files(&[("a.txt", "1\n2\n"), ("b.txt", "b\n"), ("c.txt", "c\n")]);
-    let mut after = before.clone();
 
     // When an update changes a line of a, renames b, deletes c with null and adds d
     let change = json!({
@@ -146,10 +145,7 @@ fn an_update_changes_renames_and_deletes_files_and_counts_lines() -> Result<(), 
         "c.txt": null,
         "d.txt": {"content": "d\ne\n"},
     });
-    edit(
-        &mut after,
-        change.as_object().ok_or_else(ApiError::not_found)?,
-    )?;
+    let after = edit(&before, change.as_object().ok_or_else(ApiError::not_found)?)?;
 
     // Then the files are a, d and renamed, and the rename counts no line
     let names: Vec<&str> = after.keys().map(String::as_str).collect();
@@ -161,12 +157,64 @@ fn an_update_changes_renames_and_deletes_files_and_counts_lines() -> Result<(), 
 #[test]
 fn an_update_that_leaves_no_file_is_refused() {
     // Given a gist with one file
-    let mut kept = files(&[("a.txt", "a")]);
+    let kept = files(&[("a.txt", "a")]);
 
     // When an update blanks it
     let change = json!({"a.txt": {"content": "  "}});
-    let refused = change.as_object().map(|c| edit(&mut kept, c));
+    let refused = change.as_object().map(|c| edit(&kept, c));
 
     // Then it answers 422
     assert_eq!(refused.and_then(Result::err).map(|e| e.status), Some(422));
+}
+
+#[test]
+fn a_rename_onto_a_deleted_name_passes_in_either_order() -> Result<(), ApiError> {
+    // Given a gist with a and b
+    let before = files(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+
+    // When one update renames a onto b and deletes b, and another renames b onto a and
+    // deletes a
+    let forward = json!({"a.txt": {"filename": "b.txt"}, "b.txt": null});
+    let backward = json!({"a.txt": null, "b.txt": {"filename": "a.txt"}});
+    let forward = edit(
+        &before,
+        forward.as_object().ok_or_else(ApiError::not_found)?,
+    )?;
+    let backward = edit(
+        &before,
+        backward.as_object().ok_or_else(ApiError::not_found)?,
+    )?;
+
+    // Then each leaves one file with the content that moved
+    let content = |f: &Files, name: &str| f.get(name).map(|f| f.content.to_string());
+    assert_eq!(forward.len(), 1);
+    assert_eq!(content(&forward, "b.txt").as_deref(), Some("a\n"));
+    assert_eq!(backward.len(), 1);
+    assert_eq!(content(&backward, "a.txt").as_deref(), Some("b\n"));
+    Ok(())
+}
+
+#[test]
+fn a_file_field_of_another_type_is_refused_and_deletes_nothing() {
+    // Given a gist with a and b
+    let before = files(&[("a.txt", "a"), ("b.txt", "b")]);
+
+    // When an update sends a number as content, an array as a file, and a rename onto a kept
+    // name
+    let refusals: Vec<Option<u16>> = [
+        json!({"a.txt": {"content": 42}}),
+        json!({"a.txt": {"filename": false}}),
+        json!({"a.txt": []}),
+        json!({"a.txt": {"filename": "b.txt"}}),
+    ]
+    .iter()
+    .map(|c| {
+        c.as_object()
+            .and_then(|c| edit(&before, c).err())
+            .map(|e| e.status)
+    })
+    .collect();
+
+    // Then each answers 422
+    assert_eq!(refusals, [Some(422); 4]);
 }

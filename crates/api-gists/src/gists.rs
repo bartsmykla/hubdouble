@@ -3,11 +3,11 @@ use std::sync::Arc;
 use http::StatusCode;
 use http::header::LOCATION;
 use hubdouble_model::{ApiError, FieldError, Timestamp};
-use hubdouble_rest::{Ctx, PageLimit, Reply};
+use hubdouble_rest::{Ctx, GithubMedia, PageLimit, Reply, Vnd, accept_header};
 use hubdouble_store::{Accounts, TxMut};
 use serde_json::{Map, Value};
 
-use crate::access::{caller, find, own, writer};
+use crate::access::{caller, find, own, reads_secret_of, writer};
 use crate::rows::{
     File, Files, Gist, GistStars, Gists, Revision, Revisions, gist_key, remove_gist,
 };
@@ -110,23 +110,35 @@ fn description(value: Option<&Value>) -> Option<String> {
     value.and_then(Value::as_str).map(str::to_owned)
 }
 
+/// Whether `Accept` names `application/vnd.github.base64+json`, which live GitHub answers with
+/// each file's content in base64 and `encoding: base64` (`gh api -H 'Accept:
+/// application/vnd.github.base64+json' gists/6cad326836d38bd3a7ae`, 2026-12-02).
+fn wants_base64(ctx: &Ctx<'_>) -> bool {
+    accept_header(ctx.headers()).is_some_and(|accept| {
+        GithubMedia::of(&accept, Vnd::of(ctx.operation_id()))
+            .is_some_and(|media| media.params().any(|name| name == "base64"))
+    })
+}
+
+/// A single gist with `Last-Modified` at its `updated_at`, so `If-Modified-Since` answers
+/// `304` as live reads of a gist, a revision and a commit list do (2026-12-02).
 fn render(ctx: &Ctx<'_>, gist: &Gist, revision: Option<&Revision>) -> Result<Reply, ApiError> {
     let view = View {
         tx: ctx.tx(),
         urls: ctx.urls(),
+        base64: wants_base64(ctx),
     };
-    Reply::json(&view.gist(gist, revision, true))
+    Ok(Reply::json(&view.gist(gist, revision, true))?.modified(gist.updated_at))
 }
 
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let owner_id = writer(ctx)?.id;
     let body: Map<String, Value> = ctx.body()?;
-    let entries = body
-        .get("files")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .map(|(name, file)| (name.as_str(), file.get("content").and_then(Value::as_str)));
+    let mut entries = Vec::new();
+    for (name, file) in files_object(&body)?.into_iter().flatten() {
+        let file = file.as_object().ok_or_else(|| invalid("files", file))?;
+        entries.push((name.as_str(), text(file, "content")?));
+    }
     let files = new_files(entries)?;
     let new = NewGist {
         owner_id,
@@ -146,47 +158,80 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     render(ctx, gist, None)
 }
 
-fn rename(files: &mut Files, from: &str, to: &str, file: Arc<File>) -> Result<(), ApiError> {
-    if from != to && files.contains_key(to) {
-        return Err(
-            ApiError::unprocessable("Validation Failed").with_error(FieldError {
-                resource: "Gist".to_owned(),
-                field: "files".to_owned(),
-                code: "already_exists".to_owned(),
-                message: None,
-                value: None,
-            }),
-        );
-    }
-    files.insert(to.to_owned(), file);
-    Ok(())
+fn already_exists() -> ApiError {
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: "Gist".to_owned(),
+        field: "files".to_owned(),
+        code: "already_exists".to_owned(),
+        message: None,
+        value: None,
+    })
 }
 
-/// Applies the `files` of an update to `files`: `null`, an object without `content` and
-/// `filename`, or blank content deletes a file, `filename` renames it, and a new name adds one.
-pub(crate) fn edit(files: &mut Files, changes: &Map<String, Value>) -> Result<(), ApiError> {
+fn invalid(field: &str, value: &Value) -> ApiError {
+    ApiError::unprocessable(format!(
+        "Invalid request.\n\nFor 'properties/{field}', {value} is not a {}.",
+        if field == "files" { "object" } else { "string" }
+    ))
+}
+
+/// A string field of a file, `None` when it is absent or `null`, and `422` for another type, as
+/// the request description gives `content` and `filename` the type string.
+fn text<'v>(file: &'v Map<String, Value>, field: &str) -> Result<Option<&'v str>, ApiError> {
+    match file.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(other) => Err(invalid(field, other)),
+    }
+}
+
+/// The `files` of a request as an object, `None` when absent.
+fn files_object(body: &Map<String, Value>) -> Result<Option<&Map<String, Value>>, ApiError> {
+    match body.get("files") {
+        None => Ok(None),
+        Some(Value::Object(files)) => Ok(Some(files)),
+        Some(other) => Err(invalid("files", other)),
+    }
+}
+
+/// The files of `old` after the `files` of an update. Each key names a file of `old`, so one
+/// update renames a file onto the name of another that it deletes in any order: `null`, an
+/// object without `content` and `filename`, or blank content deletes a file, `filename`
+/// renames it, and a new name with content adds one.
+pub(crate) fn edit(old: &Files, changes: &Map<String, Value>) -> Result<Files, ApiError> {
+    let mut files: Files = old
+        .iter()
+        .filter(|(name, _)| !changes.contains_key(*name))
+        .map(|(name, file)| (name.clone(), Arc::clone(file)))
+        .collect();
+    let mut placed = Vec::new();
     for (name, change) in changes {
-        let Some(change) = change.as_object() else {
-            files.remove(name);
-            continue;
+        let change = match change {
+            Value::Null => continue,
+            Value::Object(change) => change,
+            other => return Err(invalid("files", other)),
         };
-        let content = change.get("content").and_then(Value::as_str);
-        let filename = change.get("filename").and_then(Value::as_str);
-        let old = files.remove(name);
+        let content = text(change, "content")?;
+        let filename = text(change, "filename")?;
         if (content.is_none() && filename.is_none()) || content.is_some_and(blank) {
             continue;
         }
-        let file = match (content, old) {
+        let file = match (content, old.get(name)) {
             (Some(c), _) => Arc::new(File::new(c)),
-            (None, Some(old)) => old,
+            (None, Some(file)) => Arc::clone(file),
             (None, None) => continue,
         };
-        rename(files, name, filename.unwrap_or(name), file)?;
+        placed.push((filename.unwrap_or(name), file));
+    }
+    for (name, file) in placed {
+        if files.insert(name.to_owned(), file).is_some() {
+            return Err(already_exists());
+        }
     }
     if files.is_empty() {
         Err(missing_files())
     } else {
-        Ok(())
+        Ok(files)
     }
 }
 
@@ -200,7 +245,7 @@ fn same(a: &Files, b: &Files) -> bool {
 pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let gist = own(ctx, ctx.param("gist_id")?)?;
     let body: Map<String, Value> = ctx.body()?;
-    let changes = body.get("files").and_then(Value::as_object);
+    let changes = files_object(&body)?;
     if !body.contains_key("description") && changes.is_none() {
         return Err(missing_files());
     }
@@ -211,10 +256,10 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .next_back()
         .cloned()
         .ok_or_else(|| ApiError::internal("a gist without a revision"))?;
-    let mut files = Files::clone(&latest.files);
-    if let Some(changes) = changes {
-        edit(&mut files, changes)?;
-    }
+    let files = match changes {
+        Some(changes) => edit(&latest.files, changes)?,
+        None => Files::clone(&latest.files),
+    };
     let now = ctx.now();
     let mut updated = Gist::clone(&gist);
     if body.contains_key("description") {
@@ -262,6 +307,7 @@ fn listing<'t>(
     let view = View {
         tx: ctx.tx(),
         urls: ctx.urls(),
+        base64: false,
     };
     let render = |g: &&'t Arc<Gist>| view.gist(g, None, false);
     match limit {
@@ -284,7 +330,13 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let Some(user) = caller(ctx).map(|u| u.id) else {
         return public(ctx);
     };
-    let gists: Vec<&Arc<Gist>> = ctx.tx().table::<Gists>().children(user).collect();
+    let secret = reads_secret_of(ctx, user);
+    let gists: Vec<&Arc<Gist>> = ctx
+        .tx()
+        .table::<Gists>()
+        .children(user)
+        .filter(|g| secret || g.public)
+        .collect();
     listing(ctx, gists, &Order::Created, None)
 }
 
@@ -299,11 +351,11 @@ pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .by_login(ctx.param("username")?)
         .map(|a| a.id)
         .ok_or_else(|| ApiError::not_found().with_docs(USER_DOCS))?;
-    let own = caller(ctx).is_some_and(|c| c.id == user);
+    let secret = reads_secret_of(ctx, user);
     let gists: Vec<&Arc<Gist>> = tx
         .table::<Gists>()
         .children(user)
-        .filter(|g| own || g.public)
+        .filter(|g| secret || g.public)
         .collect();
     listing(ctx, gists, &Order::Created, None)
 }
@@ -327,8 +379,11 @@ pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let view = View {
         tx,
         urls: ctx.urls(),
+        base64: false,
     };
-    ctx.page(&revisions, |r| view.commit(gist, r))
+    Ok(ctx
+        .page(&revisions, |r| view.commit(gist, r))?
+        .modified(gist.updated_at))
 }
 
 pub(crate) fn get_revision(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

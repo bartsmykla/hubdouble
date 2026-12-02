@@ -1,5 +1,8 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use hubdouble_model::Timestamp;
 use hubdouble_render::{SimpleUser, Urls, escape};
 use hubdouble_store::{Accounts, Tx};
@@ -61,7 +64,7 @@ pub(crate) struct FileView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<&'a str>,
+    content: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     encoding: Option<&'static str>,
 }
@@ -121,6 +124,8 @@ pub(crate) struct ForkView {
 pub(crate) struct View<'a> {
     pub(crate) tx: &'a Tx,
     pub(crate) urls: &'a Urls,
+    /// Whether a single gist answers each file's content in base64.
+    pub(crate) base64: bool,
 }
 
 impl<'a> View<'a> {
@@ -160,7 +165,13 @@ impl<'a> View<'a> {
             while !f.content.is_char_boundary(end) {
                 end -= 1;
             }
-            (Some(&f.content[..end]), Some(end < f.content.len()))
+            let shown = &f.content[..end];
+            let content = if self.base64 {
+                Cow::Owned(STANDARD.encode(shown))
+            } else {
+                Cow::Borrowed(shown)
+            };
+            (Some(content), Some(end < f.content.len()))
         } else {
             (None, None)
         };
@@ -178,7 +189,7 @@ impl<'a> View<'a> {
             size: f.content.len(),
             truncated,
             content,
-            encoding: full.then_some("utf-8"),
+            encoding: full.then_some(if self.base64 { "base64" } else { "utf-8" }),
         }
     }
 

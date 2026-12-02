@@ -2,7 +2,9 @@ use hubdouble_model::{ApiError, Timestamp};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::TxMut;
 
-use crate::access::{find, signed_in, writer};
+use crate::access::{find, find_with, signed_in, writer};
+
+const CHECK_DOCS: &str = "https://docs.github.com/rest/gists/gists#check-if-a-gist-is-starred";
 use crate::rows::{GistStar, GistStars, star_key};
 
 /// Stars `gist_id` for `user_id` once; a second star keeps the first.
@@ -32,10 +34,12 @@ pub(crate) fn add(
 }
 
 /// `204` when the caller starred the gist, else `404` with the empty object that the
-/// description gives and live `GET /gists/{gist_id}/star` answers (2026-12-02).
+/// description gives and live `GET /gists/{gist_id}/star` answers (2026-12-02); a missing gist
+/// answers the usual `404` with this operation's docs, as live
+/// `gists/00000000000000000000000000000000/star` does.
 pub(crate) fn check(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = signed_in(ctx)?.id;
-    let gist = find(ctx.tx(), ctx.param("gist_id")?)?;
+    let gist = find_with(ctx.tx(), ctx.param("gist_id")?, CHECK_DOCS)?;
     if ctx
         .tx()
         .table::<GistStars>()
