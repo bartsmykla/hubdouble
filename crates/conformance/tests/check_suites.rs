@@ -682,3 +682,27 @@ async fn a_suite_made_before_its_commit_is_pushed_takes_the_first_push() {
     assert_eq!(got["before"], tip.to_string());
     assert_eq!(got["after"], commit.to_string());
 }
+
+#[tokio::test]
+async fn an_app_turned_back_on_gets_the_suites_of_pushes_again() {
+    // Given the fixture App turned off and then on again
+    let server = start().await;
+    let client = app_client(&server);
+    for setting in [false, true] {
+        let body =
+            json!({"auto_trigger_checks": [{"app_id": fixture::APP_ID, "setting": setting}]});
+        checked(
+            &client.call_json(Method::PATCH, PREFERENCES, &body).await,
+            200,
+            "checks/set-suites-preferences",
+        );
+    }
+    drain(&server).await;
+    // When the feature branch is pushed
+    push_feature(&server);
+    let all = drain(&server).await;
+    // Then the App is asked for its suite again, as setting true enables it
+    let requested = suites_requested(&all);
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0]["installation"]["id"], fixture::INSTALLATION_ID);
+}
