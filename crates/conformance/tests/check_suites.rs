@@ -24,6 +24,9 @@ fn entries() -> Vec<Value> {
             entry["permissions"] = json!({"checks": "write", "contents": "read",
                 "metadata": "read"});
         }
+        if entry["kind"] == "repository" && entry["name"] == fixture::PUBLIC_REPO {
+            entry["collaborators"] = json!([{"login": fixture::CAROL, "permission": "write"}]);
+        }
     }
     entries.push(
         json!({"kind": "app", "id": OTHER_APP_ID, "slug": "other-checks",
@@ -213,7 +216,7 @@ async fn preferences_turn_off_the_suites_a_push_makes_for_an_app() {
 }
 
 #[tokio::test]
-async fn an_app_creates_its_suite_once_and_github_sends_no_event_for_it() {
+async fn an_app_creates_its_suite_once_and_no_event_goes_out() {
     // Given the fixture App's automatic suites are off and the feature branch is pushed
     let server = start().await;
     let client = app_client(&server);
@@ -348,7 +351,7 @@ async fn a_suite_reads_back_with_its_runs_as_github_orders_them() {
 
 #[tokio::test]
 async fn a_person_needs_admin_rights_to_set_preferences() {
-    // Given bob, a member of acme without admin rights on acme/public, and alice, its admin
+    // Given carol, who may write to acme/public but not administer it, and alice, its admin
     let server = start().await;
     let body = json!({"auto_trigger_checks": [{"app_id": fixture::APP_ID, "setting": false}]});
     let set = |token: &'static str| {
@@ -357,10 +360,10 @@ async fn a_person_needs_admin_rights_to_set_preferences() {
         async move { client.call_json(Method::PATCH, PREFERENCES, &body).await }
     };
     // When
-    let bob = set(fixture::BOB_TOKEN).await;
+    let carol = set(fixture::CAROL_TOKEN).await;
     let alice = set(fixture::ALICE_TOKEN).await;
     // Then
-    assert_eq!(bob.status, StatusCode::FORBIDDEN);
+    assert_eq!(carol.status, StatusCode::FORBIDDEN);
     assert_eq!(alice.status, StatusCode::OK);
 }
 

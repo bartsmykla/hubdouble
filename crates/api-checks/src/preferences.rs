@@ -25,8 +25,6 @@ impl Entity for SuitePreference {
     }
 }
 
-/// Whether a push makes a suite for `app` in `repo`: on, unless the repository's preferences
-/// turned it off.
 pub(crate) fn auto_trigger(tx: &Tx, repo: i64, app: i64) -> bool {
     tx.table::<SuitePreferences>()
         .get(repo)

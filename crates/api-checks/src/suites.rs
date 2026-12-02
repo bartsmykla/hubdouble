@@ -240,8 +240,8 @@ struct SuiteInput {
     head_sha: String,
 }
 
-/// Answers the App's newest suite on `head_sha` with `200`, or makes one with `201`. GitHub
-/// documents `check_suite.requested` only for the suites a push makes, so this sends no event.
+/// Answers the App's newest suite on `head_sha` with `200`, or makes one with `201`. It sends
+/// no event.
 pub fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (app, _) = app_actor(ctx.actor())?;
     let input: SuiteInput = ctx.body()?;
@@ -254,12 +254,14 @@ pub fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .to_string();
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;
-    let status = if newest(tx, repo.id, app, &sha).is_some() {
-        StatusCode::OK
+    let (id, status) = if let Some(id) = newest(tx, repo.id, app, &sha) {
+        (id, StatusCode::OK)
     } else {
-        StatusCode::CREATED
+        (
+            for_run(tx, git, &repo, app, &sha, now)?,
+            StatusCode::CREATED,
+        )
     };
-    let id = for_run(tx, git, &repo, app, &sha, now)?;
     let suite = ctx
         .tx()
         .table::<CheckSuites>()
@@ -275,7 +277,7 @@ pub fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 /// Lists a suite's runs: with `filter=latest`, the default, the newest run of each name, oldest
-/// first; with `filter=all`, every run, newest first, as live GitHub orders them.
+/// first; with `filter=all`, every run, newest first.
 pub fn list_runs(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let suite = find(ctx)?;
     let query = ctx.query();
