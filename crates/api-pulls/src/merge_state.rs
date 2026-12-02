@@ -1,4 +1,3 @@
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
 use std::ops::Range;
@@ -1117,22 +1116,26 @@ struct View {
 }
 
 impl View {
-    fn of(rules: &Rules, found: &[u32]) -> Option<Self> {
-        let mut spare = rules.limit.checked_sub(2 * size_of_val(found))?;
+    fn of(rules: &Rules, found: &Vec<u32>) -> Option<Self> {
+        let mut spare = rules
+            .limit
+            .checked_sub(list_bytes(found) + size_of_val(found.as_slice()))?;
         let mut head_of: HashMap<&str, u32, FixedState> = HashMap::default();
         let (mut heads, mut counts) = (Vec::new(), Vec::new());
         let mut ids = Vec::with_capacity(found.len());
         for &i in found {
-            reserve_table_within(&mut head_of, 1, (&mut spare, 0))?;
-            let id = match head_of.entry(rules.pattern(i)) {
-                Entry::Occupied(at) => *at.get(),
-                Entry::Vacant(at) => {
-                    grow(&mut heads, 1, &mut spare)?;
-                    grow(&mut counts, 1, &mut spare)?;
-                    heads.push(i);
-                    counts.push(0_u32);
-                    *at.insert(narrow(heads.len() - 1))
-                }
+            let pattern = rules.pattern(i);
+            let id = if let Some(&id) = head_of.get(pattern) {
+                id
+            } else {
+                reserve_table_within(&mut head_of, 1, (&mut spare, 0))?;
+                grow(&mut heads, 1, &mut spare)?;
+                grow(&mut counts, 1, &mut spare)?;
+                heads.push(i);
+                counts.push(0_u32);
+                let id = narrow(heads.len() - 1);
+                head_of.insert(pattern, id);
+                id
             };
             if let Some(count) = counts.get_mut(id as usize) {
                 *count += 1;
@@ -1174,13 +1177,16 @@ impl View {
             } else {
                 seen.clear();
                 for &i in run {
+                    let raw = rules.raw(i);
+                    if seen.contains(raw) {
+                        continue;
+                    }
                     let old = set_bytes(&seen);
                     spare.checked_sub(set_growth(&seen, 1))?;
                     seen.reserve(1);
                     spare = (spare + old).checked_sub(set_bytes(&seen))?;
-                    if seen.insert(rules.raw(i)) {
-                        kept.push(i);
-                    }
+                    seen.insert(raw);
+                    kept.push(i);
                 }
             }
             copy_ends.push(narrow(kept.len()));
@@ -4254,7 +4260,7 @@ mod tests {
     }
 
     fn view(rules: &Rules, found: &[u32]) -> View {
-        View::of(rules, found).expect("the matcher of the rules fits its limit")
+        View::of(rules, &found.to_vec()).expect("the matcher of the rules fits its limit")
     }
 
     fn covering(rules: &Rules, paths: &[&str]) -> Vec<Vec<usize>> {
@@ -5076,8 +5082,8 @@ mod tests {
                 panic!("no rule of the pattern {heavy}");
             };
             views_beside_single_rules |= rules.whole().is_none()
-                && View::of(&rules, &[0]).is_some()
-                && View::of(&rules, &[heavy]).is_none();
+                && View::of(&rules, &vec![0]).is_some()
+                && View::of(&rules, &vec![heavy]).is_none();
         }
 
         // And some limit reads the light rules through a matcher and the heavy rule alone
@@ -5103,6 +5109,53 @@ mod tests {
         // Then the first holds every line as a copy of the one pattern, and the second does
         // not fit
         assert_eq!((fitted, tight), (Some(262_144), None));
+    }
+
+    #[test]
+    fn a_view_takes_room_for_the_spare_slots_of_its_list_of_found_rules() {
+        // Given 16 rules, a list of them all that holds no spare slot, and one with 1024
+        let text: String = (0..16)
+            .flat_map(|n: u32| ["/d".to_owned(), n.to_string(), " @a\n".to_owned()])
+            .collect();
+        let exact: Vec<u32> = (0..16).collect();
+        let mut spacious = Vec::with_capacity(16 + 1024);
+        spacious.extend(0..16_u32);
+        let least = |found: &Vec<u32>| {
+            least_room(1 << 20, |limit| {
+                let rules = Rules::of(text.clone(), (WALK_BYTES, COPY_LINES, limit));
+                View::of(&rules, found).is_some()
+            })
+        };
+
+        // When the least room of a view of each list is found
+        let (exact, spacious) = (least(&exact), least(&spacious));
+
+        // Then the second takes the room of its 1024 spare slots more
+        assert_eq!(spacious - exact, 1024 * size_of::<u32>());
+    }
+
+    #[test]
+    fn a_copy_of_a_line_takes_no_room_for_the_set_of_seen_lines() {
+        // Given 57344 lines of `* @a` that differ only in their comment, as many as a set of
+        // 65536 slots holds, and the same lines after an older copy of the newest one
+        let lines = |from| {
+            (from..57_344)
+                .flat_map(|n: u32| ["* @a #".to_owned(), n.to_string(), "\n".to_owned()])
+                .collect::<String>()
+        };
+        let (plain, copied) = (lines(0), lines(57_343) + &lines(0));
+        let fits = |text: &String, limit| {
+            Rules::of(text.clone(), (WALK_BYTES, COPY_LINES, limit))
+                .whole()
+                .is_some()
+        };
+
+        // When the copied lines are read as one view in the least room of the plain lines and
+        // the room of four more ids
+        let room = least_room(1 << 24, |limit| fits(&plain, limit)) + 4 * size_of::<u32>();
+
+        // Then the view fits, as the older copy, read when the set is full, grows no set
+        assert!(fits(&copied, room));
     }
 
     #[test]
@@ -6610,8 +6663,8 @@ mod tests {
         assert_eq!(of_files, [0; 1024]);
     }
 
-    fn least_room(fits: impl Fn(usize) -> bool) -> usize {
-        let (mut least, mut most) = (0, 1 << 20);
+    fn least_room(mut most: usize, fits: impl Fn(usize) -> bool) -> usize {
+        let mut least = 0;
         while least < most {
             let room = usize::midpoint(least, most);
             if fits(room) {
@@ -6640,7 +6693,11 @@ mod tests {
             stepped.map(|()| out.len())
         };
         let added = step(1 << 20).expect("no bound") - out().len();
-        (added, least_room(|room| step(room).is_some()), positions)
+        (
+            added,
+            least_room(1 << 20, |room| step(room).is_some()),
+            positions,
+        )
     }
 
     #[test]
