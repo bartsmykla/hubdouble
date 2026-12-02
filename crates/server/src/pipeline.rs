@@ -1344,6 +1344,9 @@ fn moved(tx: &Tx, r: &RestRequest<'_>, resolved: &Resolved) -> Result<Reply, Api
                 None => format!("{prefix}{}/{}", owner.login, repo.name),
             }
         }
+        (Resolved::Moved(repo), None) => link_path(r.api_path, resolved)
+            .or_else(|| renamed_path(tx, r, repo))
+            .ok_or_else(ApiError::not_found)?,
         _ => link_path(r.api_path, resolved).ok_or_else(ApiError::not_found)?,
     };
     let mut url = format!("{}{path}", r.urls.api);
@@ -1420,6 +1423,18 @@ fn aliased(tx: &Tx, (alias, id): (Alias, i64), r: &RestRequest<'_>) -> Option<(S
         })
         .collect();
     Some((path, Params::new(params)))
+}
+
+fn renamed_path(tx: &Tx, r: &RestRequest<'_>, repo: &Repo) -> Option<String> {
+    let owner = tx.table::<Accounts>().get(repo.owner_id)?;
+    let (old_owner, old_name) = (r.params.get("owner")?, r.params.get("repo")?);
+    let mut segments: Vec<&str> = r.api_path.split('/').collect();
+    let at = segments.windows(2).position(|pair| {
+        pair[0].eq_ignore_ascii_case(old_owner) && pair[1].eq_ignore_ascii_case(old_name)
+    })?;
+    segments[at] = &owner.login;
+    segments[at + 1] = &repo.name;
+    Some(segments.join("/"))
 }
 
 fn link_path(api_path: &str, resolved: &Resolved) -> Option<String> {
