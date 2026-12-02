@@ -30,8 +30,9 @@ pub struct Entry {
     /// The operation's [`hubdouble_spec::Operation::public_read`]; `true` for a route outside
     /// the bundle, whose grants alone decide.
     pub public_read: bool,
-    /// The handler decides the role a user needs in the target organization, so the choke point
-    /// checks only the grant, the scopes and SSO there. See [`Registry::handle_by_role`].
+    /// The handler decides the role a user needs in the target organization or repository, so
+    /// the choke point checks only the grant, the scopes, SSO and, for a repository, that the
+    /// user sees it. See [`Registry::handle_by_role`].
     pub role_by_handler: bool,
 }
 
@@ -158,9 +159,10 @@ impl Registry {
         }
     }
 
-    /// [`Registry::handle`] for an organization operation whose handler decides the role a
-    /// user needs, such as a team write that a team maintainer may make where an owner is
-    /// needed for other `members` writes.
+    /// [`Registry::handle`] for an organization or repository operation whose handler decides
+    /// the role a user needs, such as a team write that a team maintainer may make where an
+    /// owner is needed for other `members` writes, or the removal of a repository from a team
+    /// that a maintainer may make without admin on the repository.
     ///
     /// # Panics
     ///
