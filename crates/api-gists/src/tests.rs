@@ -1,0 +1,172 @@
+use std::sync::Arc;
+
+use hubdouble_model::{Account, AccountKind, ApiError, Timestamp, node_id};
+use hubdouble_store::{Deleted, Store, StoreBuilder};
+use serde_json::json;
+
+use crate::gists::{NewGist, edit, insert, new_files};
+use crate::rows::{Files, GistStars, Gists, Revisions, changes, forget};
+use crate::stars;
+
+const ALICE: i64 = 1;
+const BOB: i64 = 2;
+
+fn account(id: i64, login: &str) -> Account {
+    Account {
+        id,
+        node_id: node_id::entity(node_id::USER, id),
+        login: login.to_owned(),
+        kind: AccountKind::User,
+        name: None,
+        email: None,
+        company: None,
+        blog: None,
+        location: None,
+        bio: None,
+        twitter_username: None,
+        description: None,
+        site_admin: false,
+        verified_email: true,
+        sso_enforced: false,
+        app_id: None,
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
+}
+
+fn store() -> Store {
+    let mut builder = StoreBuilder::new();
+    builder
+        .register_table::<Gists>()
+        .register_table::<Revisions>()
+        .register_table::<GistStars>();
+    builder.build()
+}
+
+fn files(entries: &[(&str, &str)]) -> Files {
+    new_files(entries.iter().map(|(n, c)| (*n, Some(*c))))
+        .unwrap_or_else(|e| panic!("{}", e.status))
+}
+
+fn gist(owner_id: i64, entries: &[(&str, &str)]) -> NewGist {
+    NewGist {
+        owner_id,
+        public: true,
+        description: None,
+        files: files(entries),
+        at: Timestamp::SEED,
+    }
+}
+
+#[test]
+fn a_deleted_user_leaves_no_gist_revision_or_star_and_the_others_stay() -> Result<(), ApiError> {
+    // Given a gist of alice and one of bob, each starred by both
+    let store = store();
+    let (alices, bobs) = store.update(|tx| {
+        let a = insert(tx, None, gist(ALICE, &[("a.txt", "a")]))?.id;
+        let b = insert(tx, None, gist(BOB, &[("b.txt", "b")]))?.id;
+        for (g, u) in [(a, ALICE), (a, BOB), (b, ALICE), (b, BOB)] {
+            stars::add(tx, g, u, Timestamp::SEED)?;
+        }
+        Ok((a, b))
+    })?;
+
+    // When alice is deleted
+    store.update(|tx| forget(tx, &Deleted::Account(Arc::new(account(ALICE, "alice")))))?;
+
+    // Then only bob's gist, its revision and bob's star of it are left
+    store.view(|tx| {
+        let gists: Vec<i64> = tx.table::<Gists>().iter().map(|g| g.id).collect();
+        assert_eq!(gists, [bobs]);
+        assert_eq!(tx.table::<Revisions>().children(alices).count(), 0);
+        assert_eq!(tx.table::<Revisions>().children(bobs).count(), 1);
+        let stars: Vec<(i64, i64)> = tx
+            .table::<GistStars>()
+            .iter()
+            .map(|s| (s.gist_id, s.user_id))
+            .collect();
+        assert_eq!(stars, [(bobs, BOB)]);
+        Ok(())
+    })
+}
+
+#[test]
+fn the_same_seed_gives_the_same_ids_and_versions_on_two_stores() -> Result<(), ApiError> {
+    // Given two fresh stores
+    let make = || {
+        store().update(|tx| {
+            let g = insert(tx, None, gist(ALICE, &[("hello.rb", "puts 1\n")]))?;
+            let r = tx
+                .table::<Revisions>()
+                .children(g.id)
+                .next_back()
+                .map(|r| r.version.clone());
+            Ok((g.key.clone(), g.node_id.clone(), r))
+        })
+    };
+
+    // When each stores the same gist
+    let (first, second) = (make()?, make()?);
+
+    // Then the gist ID, node ID and version match, and the ID has GitHub's 32 hex digits
+    assert_eq!(first, second);
+    assert_eq!(first.0.len(), 32);
+    assert!(first.1.starts_with("G_"));
+    assert_eq!(first.2.as_ref().map(String::len), Some(40));
+    Ok(())
+}
+
+#[test]
+fn a_blob_id_is_the_git_blob_id_of_the_content() {
+    // Given a file with content "x" and an empty content, as a live raw_url names the git blob
+    // of a file (gh api gists/6cad326836d38bd3a7ae, 2026-12-02)
+    let stored = files(&[("e", "x")]);
+
+    // Then their blob IDs are those that `git hash-object` gives
+    assert_eq!(
+        crate::rows::File::new("").blob,
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    );
+    assert_eq!(
+        stored.get("e").map(|f| f.blob.as_str()),
+        Some("c1b0730e0133447badcfd47fd144e254807b06e1")
+    );
+}
+
+#[test]
+fn an_update_changes_renames_and_deletes_files_and_counts_lines() -> Result<(), ApiError> {
+    // Given a gist with three files
+    let before = files(&[("a.txt", "1\n2\n"), ("b.txt", "b\n"), ("c.txt", "c\n")]);
+    let mut after = before.clone();
+
+    // When an update changes a line of a, renames b, deletes c with null and adds d
+    let change = json!({
+        "a.txt": {"content": "1\n3\n"},
+        "b.txt": {"filename": "renamed.txt"},
+        "c.txt": null,
+        "d.txt": {"content": "d\ne\n"},
+    });
+    edit(
+        &mut after,
+        change.as_object().ok_or_else(ApiError::not_found)?,
+    )?;
+
+    // Then the files are a, d and renamed, and the rename counts no line
+    let names: Vec<&str> = after.keys().map(String::as_str).collect();
+    assert_eq!(names, ["a.txt", "d.txt", "renamed.txt"]);
+    assert_eq!(changes(&before, &after), (3, 2));
+    Ok(())
+}
+
+#[test]
+fn an_update_that_leaves_no_file_is_refused() {
+    // Given a gist with one file
+    let mut kept = files(&[("a.txt", "a")]);
+
+    // When an update blanks it
+    let change = json!({"a.txt": {"content": "  "}});
+    let refused = change.as_object().map(|c| edit(&mut kept, c));
+
+    // Then it answers 422
+    assert_eq!(refused.and_then(Result::err).map(|e| e.status), Some(422));
+}
