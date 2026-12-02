@@ -865,6 +865,7 @@ impl Merged {
     }
 
     fn into_classes(self, limit: usize) -> Option<Classes> {
+        limit.checked_sub(self.bytes() + self.joins.len())?;
         let mut seen = vec![false; self.joins.len()];
         let (mut count, mut total) = (0, 0);
         for &join in &self.files {
