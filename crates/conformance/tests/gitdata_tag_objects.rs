@@ -177,31 +177,42 @@ async fn an_empty_or_blank_message_keeps_the_line_git_writes_after_the_tagger() 
 }
 
 #[tokio::test]
-async fn a_tagger_name_and_email_lose_their_outer_spaces_as_in_git() {
+async fn a_tagger_name_and_email_lose_the_outer_characters_git_drops() {
     // Given a blob that git hashes as hello.txt
     let s = server().await;
     let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
     hello_tree(&client).await;
+    let tag = |name: &str, email: &str| {
+        json!({
+            "tag": "empty",
+            "message": "",
+            "object": HELLO_BLOB,
+            "type": "blob",
+            "tagger": {"name": name, "email": email, "date": "2011-06-17T14:53:35-07:00"}
+        })
+    };
 
-    // When the tagger name and email have spaces around them
+    // When the tagger name and email have spaces, quotes or punctuation around them, or a no-break space
     let padded = client
-        .post(
-            TAGS,
-            &json!({
-                "tag": "empty",
-                "message": "",
-                "object": HELLO_BLOB,
-                "type": "blob",
-                "tagger": {"name": " Monalisa Octocat ", "email": "\toctocat@github.com ", "date": "2011-06-17T14:53:35-07:00"}
-            }),
-        )
+        .post(TAGS, &tag(" Monalisa Octocat ", "\toctocat@github.com "))
+        .await;
+    let quoted = client
+        .post(TAGS, &tag("\"Monalisa Octocat\",", "'octocat@github.com;"))
+        .await;
+    let no_break = client
+        .post(TAGS, &tag("Monalisa Octocat\u{a0}", "octocat@github.com"))
         .await;
 
-    // Then the tag is the one `git tag -a -m ''` writes for the trimmed identity
-    let padded = created(&padded);
-    assert_eq!(padded["sha"], "e2415fe7ca09abf7891ad5f557433cfa9e097c07");
-    assert_eq!(padded["tagger"]["name"], "Monalisa Octocat");
-    assert_eq!(padded["tagger"]["email"], "octocat@github.com");
+    // Then each tag is the one `git tag -a -m ''` writes for the same tagger
+    for answer in [&padded, &quoted] {
+        let body = created(answer);
+        assert_eq!(body["sha"], "e2415fe7ca09abf7891ad5f557433cfa9e097c07");
+        assert_eq!(body["tagger"]["name"], "Monalisa Octocat");
+        assert_eq!(body["tagger"]["email"], "octocat@github.com");
+    }
+    let no_break = created(&no_break);
+    assert_eq!(no_break["sha"], "aabb241759472ef702272357747e5e5f8f6b156d");
+    assert_eq!(no_break["tagger"]["name"], "Monalisa Octocat\u{a0}");
 }
 
 #[tokio::test]

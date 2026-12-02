@@ -368,10 +368,13 @@ impl NewPerson {
                 &format!("{field}.date is not a valid date"),
             ));
         }
-        let (name, email) = (self.name.trim(), self.email.trim());
-        if [name, email]
+        let (name, email) = (self.name.trim_matches(crud), self.email.trim_matches(crud));
+        if [&self.name, &self.email]
             .iter()
-            .any(|s| s.is_empty() || s.contains(['<', '>', '\n', '\0']))
+            .any(|s| s.contains(['<', '>']))
+            || [name, email]
+                .iter()
+                .any(|s| s.is_empty() || s.contains(['\n', '\0']))
         {
             return Err(unprocessable(
                 resource,
@@ -386,6 +389,10 @@ impl NewPerson {
             offset_minutes,
         })
     }
+}
+
+fn crud(c: char) -> bool {
+    c <= ' ' || matches!(c, ',' | ':' | ';' | '<' | '>' | '"' | '\\' | '\'')
 }
 
 fn real_day(date: &str) -> bool {
