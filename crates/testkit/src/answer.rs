@@ -803,7 +803,27 @@ fn needs_sign_in(method: &str, op: &Operation) -> bool {
         || under("/installation")
         || jwt
         || SIGNED_IN_READS.contains(&op.id)
+        || SIGNED_IN_ON_LIVE_GITHUB
+            .iter()
+            .any(|e| e.operation_id == op.id && !e.command.is_empty())
 }
+
+/// Reads that the table marks permissionless, where live GitHub still asks an anonymous caller
+/// to sign in before it reads `Accept`.
+const SIGNED_IN_ON_LIVE_GITHUB: [LiveEvidence; 2] = [
+    LiveEvidence {
+        operation_id: "gists/list-starred",
+        status: 401,
+        command: "curl -i -H 'Accept: image/png' https://api.github.com/gists/starred",
+        date: "2026-12-02",
+    },
+    LiveEvidence {
+        operation_id: "gists/check-is-starred",
+        status: 401,
+        command: "curl -i -H 'Accept: image/png' https://api.github.com/gists/6cad326836d38bd3a7ae/star",
+        date: "2026-12-02",
+    },
+];
 
 fn unsupported_accept(id: &str, asked: &str) -> bool {
     let served = |range: &str| {
