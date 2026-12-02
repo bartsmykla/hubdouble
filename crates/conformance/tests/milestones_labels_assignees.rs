@@ -267,14 +267,14 @@ async fn a_milestone_is_created_edited_closed_reopened_and_deleted_with_a_webhoo
 }
 
 #[tokio::test]
-async fn a_milestone_refuses_a_due_date_that_names_no_day_or_passes_year_9999() {
+async fn a_milestone_refuses_a_due_date_that_names_no_day_or_leaves_years_0_to_9999() {
     // Given a writer of acme/public and a milestone
     let server = start().await;
     let alice = as_alice(&server);
     let path = format!("{REPO}/milestones");
     made(&alice, &path, &json!({"title": "v1"})).await;
 
-    // When a milestone is written with the 31st of February or a time after year 9999
+    // When a milestone is written with the 31st of February or a time outside years 0 to 9999
     let due_on = json!("2027-02-31T00:00:00Z");
     let created = alice
         .post(&path, &json!({"title": "v2", "due_on": due_on}))
@@ -286,9 +286,15 @@ async fn a_milestone_refuses_a_due_date_that_names_no_day_or_passes_year_9999() 
             &json!({"title": "v3", "due_on": "9999-12-31T23:59:59-01:00"}),
         )
         .await;
+    let before_0000 = alice
+        .post(
+            &path,
+            &json!({"title": "v4", "due_on": "0000-01-01T00:00:00+01:00"}),
+        )
+        .await;
 
     // Then each write is refused on `due_on`
-    for answer in [&created, &edited, &past_9999] {
+    for answer in [&created, &edited, &past_9999, &before_0000] {
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
             error(answer),
@@ -922,6 +928,9 @@ async fn assignees_are_listed_checked_added_and_removed() {
             &json!({"assignees": [ALICE, CAROL, "nobody"]}),
         )
         .await;
+    let not_logins = alice
+        .call_json(Method::DELETE, &assignees, &json!({"assignees": [17]}))
+        .await;
     let as_objects = alice
         .call_json(
             Method::DELETE,
@@ -941,6 +950,10 @@ async fn assignees_are_listed_checked_added_and_removed() {
     assert_eq!(by_reader.status, StatusCode::CREATED);
     assert_eq!(by_reader.json()["assignees"], added.json()["assignees"]);
     assert_eq!(removed.status, StatusCode::OK);
+    assert_eq!(
+        error(&not_logins),
+        (json!("Issue"), json!("assignees"), json!("invalid"))
+    );
     assert_eq!(as_objects.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         error(&as_objects),

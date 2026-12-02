@@ -7,6 +7,7 @@ use hubdouble_render as r;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, IssueComments, Issues, Tx};
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::issues::{Change, issue_by_number, view_reply};
 use crate::shared::{invalid, page_or_empty, who};
@@ -86,7 +87,9 @@ fn logins(ctx: &Ctx<'_>, add: bool) -> Result<Vec<String>, ApiError> {
     if ctx.raw_body().is_empty() {
         return Ok(Vec::new());
     }
-    let input: Logins = ctx.body()?;
+    let input: Logins = ctx.body::<Value>().and_then(|body| {
+        serde_json::from_value(body).map_err(|_| invalid("Issue", "assignees", "invalid"))
+    })?;
     if !add
         && input
             .assignees

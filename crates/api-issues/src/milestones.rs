@@ -332,7 +332,10 @@ impl Input {
             Sent::Value(s) => Sent::Value(
                 Timestamp::parse(&s)
                     .ok()
-                    .filter(|t| real_date(&s) && t.unix() <= LAST_SECOND_OF_9999)
+                    .filter(|t| {
+                        real_date(&s)
+                            && (FIRST_SECOND_OF_0000..=LAST_SECOND_OF_9999).contains(&t.unix())
+                    })
                     .ok_or_else(|| invalid_value("Milestone", "due_on", &s))?,
             ),
         };
@@ -351,6 +354,7 @@ fn title_taken(tx: &Tx, repo_id: i64, title: &str, except: Option<i64>) -> bool 
         .any(|m| m.title == title && Some(m.id) != except)
 }
 
+const FIRST_SECOND_OF_0000: i64 = -62_167_219_200;
 const LAST_SECOND_OF_9999: i64 = 253_402_300_799;
 
 fn real_date(text: &str) -> bool {
@@ -369,7 +373,7 @@ fn real_date(text: &str) -> bool {
 }
 
 fn leading_number(text: &str) -> Option<i64> {
-    let text = text.trim_start();
+    let text = text.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let (sign, digits) = match text.strip_prefix('-') {
         Some(rest) => (-1, rest),
         None => (1, text.strip_prefix('+').unwrap_or(text)),
@@ -666,6 +670,7 @@ mod tests {
         assert_eq!(leading_number("1__55"), Some(1));
         assert_eq!(leading_number("155_"), Some(155));
         assert_eq!(leading_number("_155"), None);
+        assert_eq!(leading_number("\u{a0}155"), None);
         assert_eq!(leading_number("abc"), None);
         assert_eq!(leading_number(""), None);
     }
