@@ -88,7 +88,16 @@ fn rule_of(raw: &str) -> Option<&str> {
     (!line.trim_start().starts_with('#')).then_some(line)
 }
 
-fn tokens(line: &str) -> impl Iterator<Item = (usize, &str)> {
+/// The owners of one line as [`lines`] reads them, without collecting them. `None` for a
+/// comment, a blank line or a pattern that [`Line::has_valid_pattern`] refuses.
+#[must_use]
+pub fn valid_owners(raw: &str) -> Option<impl Iterator<Item = &str> + Clone> {
+    let mut tokens = tokens(rule_of(raw)?);
+    let (_, pattern) = tokens.next()?;
+    (!bad_pattern(pattern)).then_some(tokens.map(|(_, name)| name))
+}
+
+fn tokens(line: &str) -> impl Iterator<Item = (usize, &str)> + Clone {
     line.split(' ')
         .scan(1, |column, token| {
             let at = *column;

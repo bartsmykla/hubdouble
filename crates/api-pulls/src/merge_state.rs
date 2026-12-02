@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::hash::BuildHasher as _;
+use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -329,58 +329,103 @@ struct Classes {
 
 type Chains = (Box<[Box<[Box<str>]>]>, Box<[(u32, u32)]>, Box<[u32]>);
 
-fn chains_of(
+fn chains_of<I: Iterator<Item = usize> + Clone>(
     rules: &Rules,
-    (classes, copies_hint, mut fill): (usize, usize, impl FnMut(usize, &mut Vec<usize>)),
-    (mut bytes, limit): (usize, usize),
+    (classes, copies_of): (usize, impl Fn(usize) -> I),
+    (bytes, limit): (usize, usize),
 ) -> Option<Chains> {
-    let mut interned: HashMap<Vec<&str>, u32, FixedState> = HashMap::default();
-    let mut owners: Vec<Box<[Box<str>]>> = Vec::with_capacity(copies_hint);
-    let (mut chains, mut chain_ends, mut stamps, mut copies) = (
-        Vec::with_capacity(copies_hint),
-        Vec::with_capacity(classes),
-        Vec::new(),
-        Vec::new(),
-    );
+    let most = (0..classes)
+        .map(|class| copies_of(class).count())
+        .sum::<usize>();
+    let room =
+        limit.checked_sub(bytes + classes * size_of::<u32>() + most * size_of::<(u32, u32)>())?;
+    let (mut chains, mut chain_ends) = (Vec::with_capacity(most), Vec::with_capacity(classes));
+    let (mut interned, mut copies) = (Interned::default(), Vec::new());
     for (class, stamp) in (0..classes).zip(1_u32..) {
+        let all = copies_of(class);
+        let count = all.clone().count();
         copies.clear();
-        fill(class, &mut copies);
+        room.checked_sub(interned.bytes() + list_bytes(&copies) + vec_growth(&copies, count))?;
+        copies.reserve(count);
+        copies.extend(all);
         copies.sort_unstable_by(|a, b| b.cmp(a));
         for &i in &copies {
-            let Some(line) = rules.line(i).filter(codeowners::Line::has_valid_pattern) else {
+            let Some(names) = rules.owners(i) else {
                 continue;
             };
-            let names: Vec<&str> = line.owners.iter().map(|&(_, name)| name).collect();
-            let always = names.is_empty();
-            let id = *interned.entry(names).or_insert_with_key(|names| {
-                bytes += size_of::<Box<[Box<str>]>>()
-                    + names
-                        .iter()
-                        .map(|name| name.len() + size_of::<Box<str>>())
-                        .sum::<usize>();
-                owners.push(names.iter().map(|&name| name.into()).collect());
-                narrow(owners.len() - 1)
-            });
-            stamps.resize(owners.len(), 0);
-            if stamps.get(id as usize) == Some(&stamp) {
+            let always = names.clone().next().is_none();
+            let id = interned.id(names, room.checked_sub(list_bytes(&copies))?)?;
+            if interned.stamps.get(id as usize) == Some(&stamp) {
                 continue;
             }
-            if let Some(at) = stamps.get_mut(id as usize) {
+            if let Some(at) = interned.stamps.get_mut(id as usize) {
                 *at = stamp;
             }
             chains.push((narrow(i), id));
-            bytes += size_of::<(u32, u32)>();
             if always {
                 break;
             }
         }
         chain_ends.push(narrow(chains.len()));
-        bytes += size_of::<u32>();
-        if bytes > limit {
-            return None;
-        }
     }
+    drop(copies);
+    let Interned { owners, names, .. } = interned;
+    room.checked_sub(names + list_bytes(&owners) + shrink_bytes(&owners) + shrink_bytes(&chains))?;
     Some((owners.into(), chains.into(), chain_ends.into()))
+}
+
+#[derive(Default)]
+struct Interned {
+    heads: HashMap<u64, u32, FixedState>,
+    earlier: Vec<u32>,
+    owners: Vec<Box<[Box<str>]>>,
+    stamps: Vec<u32>,
+    names: usize,
+}
+
+impl Interned {
+    fn bytes(&self) -> usize {
+        self.names
+            + table_bytes(&self.heads)
+            + list_bytes(&self.earlier)
+            + list_bytes(&self.owners)
+            + list_bytes(&self.stamps)
+    }
+
+    fn id<'n>(&mut self, names: impl Iterator<Item = &'n str> + Clone, room: usize) -> Option<u32> {
+        let mut hasher = self.heads.hasher().build_hasher();
+        let mut count = 0;
+        for name in names.clone() {
+            name.hash(&mut hasher);
+            count += 1;
+        }
+        let hash = hasher.finish();
+        let mut at = self.heads.get(&hash).copied().unwrap_or(NONE);
+        while let Some(list) = self.owners.get(at as usize) {
+            if list.len() == count && list.iter().map(|name| &**name).eq(names.clone()) {
+                return Some(at);
+            }
+            at = self.earlier.get(at as usize).copied().unwrap_or(NONE);
+        }
+        let copy = count * size_of::<Box<str>>() + names.clone().map(str::len).sum::<usize>();
+        room.checked_sub(
+            self.bytes()
+                + copy
+                + map_growth(&self.heads, 1)
+                + vec_growth(&self.earlier, 1)
+                + vec_growth(&self.owners, 1)
+                + vec_growth(&self.stamps, 1),
+        )?;
+        let id = narrow(self.owners.len());
+        let mut list = Vec::with_capacity(count);
+        list.extend(names.map(Box::<str>::from));
+        self.owners.push(list.into_boxed_slice());
+        self.earlier
+            .push(self.heads.insert(hash, id).unwrap_or(NONE));
+        self.stamps.push(0);
+        self.names += copy;
+        Some(id)
+    }
 }
 
 fn run<'i, T>(items: &'i [T], ends: &[u32], i: usize) -> &'i [T] {
@@ -436,24 +481,20 @@ impl Classes {
         paths: &[impl AsRef<str>],
         limit: usize,
     ) -> Option<(Self, Vec<u32>)> {
-        let mut bytes = paths.len() * (size_of::<Vec<usize>>() + 3 * size_of::<u32>())
-            + found.len() * size_of::<usize>();
+        let mut bytes =
+            paths.len() * (size_of::<Vec<u32>>() + size_of::<u32>()) + size_of_val(found);
         if bytes > limit {
             return None;
         }
-        let (mut sets, mut lists, mut list_ends) = (
-            Vec::<Vec<usize>>::with_capacity(paths.len()),
-            Vec::with_capacity(paths.len()),
-            Vec::with_capacity(paths.len()),
-        );
+        let mut sets = Vec::<Vec<u32>>::with_capacity(paths.len());
         let mut of_files = Vec::with_capacity(paths.len());
-        let (mut covering, mut copies) = (Vec::with_capacity(found.len()), 0);
+        let mut covering = Vec::with_capacity(found.len());
         for path in paths {
             let path = path.as_ref();
             covering.clear();
             for &i in found.iter().rev() {
                 if codeowners::covers_within(rules.pattern(i), path, limit.checked_sub(bytes)?)? {
-                    covering.push(i as usize);
+                    covering.push(i);
                 }
             }
             if covering.is_empty() {
@@ -465,26 +506,34 @@ impl Classes {
                 continue;
             }
             of_files.push(narrow(sets.len()));
-            lists.push(narrow(sets.len()));
-            list_ends.push(narrow(lists.len()));
-            bytes += covering.len() * size_of::<usize>();
+            bytes += size_of_val(covering.as_slice());
             if bytes > limit {
                 return None;
             }
-            copies += covering.len();
             sets.push(covering.clone());
         }
-        let fill = |class: usize, out: &mut Vec<usize>| {
-            out.extend_from_slice(sets.get(class).map_or(&[][..], Vec::as_slice));
+        drop(covering);
+        bytes += 2 * sets.len() * size_of::<u32>();
+        if bytes > limit {
+            return None;
+        }
+        let lists = (0..sets.len()).map(narrow).collect();
+        let list_ends = (1..=sets.len()).map(narrow).collect();
+        let sets = &sets;
+        let copies_of = move |class: usize| {
+            sets.get(class)
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .map(|&i| i as usize)
         };
         let (owners, chains, chain_ends) =
-            chains_of(rules, (sets.len(), copies, fill), (bytes, limit))?;
+            chains_of(rules, (sets.len(), copies_of), (bytes, limit))?;
         let classes = Self {
             owners,
             chains,
             chain_ends,
-            lists: lists.into(),
-            list_ends: list_ends.into(),
+            lists,
+            list_ends,
         };
         Some((classes, of_files))
     }
@@ -524,43 +573,53 @@ impl Classes {
         drop(sets);
         let (finals, final_ends) = parts.expand((&records, &record_ends), &times);
         drop((records, record_ends, times));
-        let (items, item_ends, of_files) = walk.lists(
+        let (items, item_ends, mut of_files) = walk.lists(
             |group| {
                 slot.get(group as usize)
                     .map_or(&[][..], |&i| run(&finals, &final_ends, i as usize))
             },
             &mut spare,
         )?;
-        let (mut lists, mut list_ends) = (Vec::new(), Vec::new());
         let mut known: HashMap<u32, u32, FixedState> = HashMap::default();
+        let mut total = 0;
         for &list in &of_files {
             if list == NONE || known.contains_key(&list) {
                 continue;
             }
-            let classes = run(&items, &item_ends, list as usize);
-            bytes += (classes.len() + 1) * size_of::<u32>();
-            if bytes > limit {
-                return None;
-            }
-            known.insert(list, narrow(list_ends.len()));
-            lists.extend_from_slice(classes);
-            list_ends.push(narrow(lists.len()));
+            total += run(&items, &item_ends, list as usize).len();
+            limit.checked_sub(
+                bytes
+                    + table_bytes(&known)
+                    + map_growth(&known, 1)
+                    + (total + known.len() + 1) * size_of::<u32>(),
+            )?;
+            known.insert(list, narrow(known.len()));
         }
-        let of_files: Vec<u32> = of_files
-            .iter()
-            .map(|list| known.get(list).copied().unwrap_or(NONE))
-            .collect();
+        let (mut lists, mut list_ends) =
+            (Vec::with_capacity(total), Vec::with_capacity(known.len()));
+        for list in &mut of_files {
+            let Some(&at) = known.get(list) else {
+                *list = NONE;
+                continue;
+            };
+            if at as usize == list_ends.len() {
+                lists.extend_from_slice(run(&items, &item_ends, *list as usize));
+                list_ends.push(narrow(lists.len()));
+            }
+            *list = at;
+        }
+        bytes += (lists.len() + list_ends.len()) * size_of::<u32>();
         drop((known, finals, final_ends, items, item_ends, slot, walk));
-        let fill = |class: usize, out: &mut Vec<usize>| {
-            let ids = parts.class(class);
-            out.extend(
-                ids.iter()
-                    .flat_map(|&id| view.copies_of(id))
-                    .map(|&i| i as usize),
-            );
+        let parts = &parts;
+        let copies_of = move |class: usize| {
+            parts
+                .class(class)
+                .iter()
+                .flat_map(move |&id| view.copies_of(id))
+                .map(|&i| i as usize)
         };
         let (owners, chains, chain_ends) =
-            chains_of(rules, (parts.runs.len(), 0, fill), (bytes, limit))?;
+            chains_of(rules, (parts.runs.len(), copies_of), (bytes, limit))?;
         let classes = Self {
             owners,
             chains,
@@ -1108,6 +1167,10 @@ impl Rules {
         *room -= found.len();
         found.sort_unstable();
         Some(found)
+    }
+
+    fn owners(&self, i: usize) -> Option<impl Iterator<Item = &str> + Clone> {
+        codeowners::valid_owners(self.text.get(wide(&self.all.get(i)?.raw))?)
     }
 
     fn line(&self, i: usize) -> Option<codeowners::Line<'_>> {
@@ -2984,6 +3047,14 @@ fn list_bytes<T>(list: &Vec<T>) -> usize {
     list.capacity() * size_of::<T>()
 }
 
+fn shrink_bytes<T>(list: &Vec<T>) -> usize {
+    if list.len() < list.capacity() {
+        size_of_val(list.as_slice())
+    } else {
+        0
+    }
+}
+
 fn list_growth<T>(list: &Vec<T>, more: usize) -> usize {
     let (need, capacity) = (list.len() + more, list.capacity());
     let most = match need {
@@ -4110,12 +4181,13 @@ mod tests {
             .fold(String::new(), |text, (n, path)| {
                 text + &format!("/{path} @o{n}\n")
             });
-        let one_copy = 16 * (256 + paths.len()) * size_of::<u32>();
+        let room = 256 * (256 + paths.len());
         for text in [format!("{shared}{own}"), format!("{own}{shared}")] {
-            // When the index of the changed files is built in a room that holds the shared
-            // rules a few times but not once for each file
+            // When the index of the changed files is built in a room of 256 bytes for each
+            // rule, which holds the owners of each rule a few times, but not a chain of the
+            // shared rules for each file, which takes 400 KB
             let rules = Rules::of(text.clone(), LIMITS);
-            let Some(classes) = Classes::of(&rules, &paths, (one_copy, WALK_BYTES), &mut 0) else {
+            let Some(classes) = Classes::of(&rules, &paths, (room, WALK_BYTES), &mut 0) else {
                 panic!("the index passed its limit");
             };
 
@@ -4597,5 +4669,32 @@ mod tests {
         // Then both parts fit while they are shared, and the lists of the files do not
         assert!(first.is_some() && second.is_some() && held <= 1 << 20);
         assert!(classes.is_none());
+    }
+
+    #[test]
+    fn an_owner_list_is_held_once_and_only_within_its_room() {
+        // Given a rule of 300000 owners of two bytes, whose names copy to 5.4 MB
+        let line = format!("*{}", " @a".repeat(300_000));
+        let names = || codeowners::valid_owners(&line).into_iter().flatten();
+        let mut interned = Interned::default();
+
+        // When its owners are interned within the owner index limit, then within no limit
+        // twice, and then a list of one other owner
+        let tight = interned.id(names(), OWNER_INDEX_BYTES);
+        let held_after_tight = (interned.owners.len(), interned.bytes());
+        let first = interned.id(names(), usize::MAX);
+        let again = interned.id(names(), usize::MAX);
+        let other = interned.id(["@b"].into_iter(), usize::MAX);
+
+        // Then the limit refuses the list before it holds any of it, and the list is held
+        // once, apart from the other one
+        assert_eq!(tight, None);
+        assert_eq!(held_after_tight, (0, 0));
+        assert_eq!((first, again, other), (Some(0), Some(0), Some(1)));
+        assert_eq!(
+            interned.owners.first().map(|list| list.len()),
+            Some(300_000)
+        );
+        assert!(interned.bytes() >= 300_000 * (size_of::<Box<str>>() + 2));
     }
 }
