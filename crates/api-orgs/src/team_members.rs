@@ -186,7 +186,7 @@ pub fn invitations(ctx: &Ctx<'_>, org: &Account, t: &Team) -> Result<Reply, ApiE
         .collect();
     items.sort_by_key(|(membership, _, _, _)| membership.id);
     ctx.page(&items, |(membership, account, sent, count)| {
-        events::invitation_body(
+        let mut body = events::invitation_body(
             tx,
             ctx.urls(),
             org,
@@ -194,6 +194,10 @@ pub fn invitations(ctx: &Ctx<'_>, org: &Account, t: &Team) -> Result<Reply, ApiE
             account,
             (sent.inviter, sent.created_at),
             *count,
-        )
+        );
+        if let Some(fields) = body.as_object_mut() {
+            fields.insert("invitation_source".into(), "member".into());
+        }
+        body
     })
 }

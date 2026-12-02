@@ -119,7 +119,7 @@ pub fn invitation_body(
         "email": user.email, "role": role, "created_at": created_at,
         "failed_at": null, "failed_reason": null,
         "inviter": SimpleUser::new(urls, inviter), "team_count": team_count,
-        "invitation_teams_url": format!("{}/orgs/{}/invitations/{id}/teams", urls.api, org.login),
+        "invitation_teams_url": format!("{}/organizations/{}/invitations/{id}/teams", urls.api, org.id),
     })
 }
 

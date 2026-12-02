@@ -1660,9 +1660,22 @@ async fn an_invitation_whose_inviter_was_deleted_names_the_ghost() {
     )
     .json();
 
-    // Then the invitation names GitHub's ghost as its inviter, as every deleted actor
+    // Then the invitation names GitHub's ghost as its inviter, as every deleted actor, and
+    // carries the source and the teams link of the description's example
     assert_eq!(invitations[0]["login"], "carol");
     assert_eq!(invitations[0]["inviter"]["login"], "ghost");
+    assert_eq!(invitations[0]["invitation_source"], "member");
+    let teams_url = invitations[0]["invitation_teams_url"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        teams_url.ends_with(&format!(
+            "/organizations/{}/invitations/{}/teams",
+            fixture::ORG_ID,
+            invitations[0]["id"]
+        )),
+        "{teams_url}"
+    );
 }
 
 #[tokio::test]
