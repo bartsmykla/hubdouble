@@ -70,7 +70,7 @@ pub(crate) fn authorize(
             Target::Org(_) | Target::None => Err(no_target()),
         },
         Scope::Org => match target {
-            Target::Org(org) => org_access(tx, actor, req, org, base_url, operation_public),
+            Target::Org(org) => org_access(tx, actor, req, org, base_url, operation_public, true),
             Target::Repo(_) | Target::None => Err(no_target()),
         },
     }
@@ -364,6 +364,19 @@ pub(crate) fn repo_sso(
     }
 }
 
+/// The org check of [`authorize`] without the role a user needs in the organization, for an
+/// operation whose handler decides the role.
+pub(crate) fn org_grant(
+    tx: &Tx,
+    actor: &Actor,
+    req: &Requirement,
+    org: &Account,
+    base_url: &str,
+    operation_public: bool,
+) -> Result<(), ApiError> {
+    org_access(tx, actor, req, org, base_url, operation_public, false)
+}
+
 fn org_access(
     tx: &Tx,
     actor: &Actor,
@@ -371,6 +384,7 @@ fn org_access(
     org: &Account,
     base_url: &str,
     operation_public: bool,
+    user_role: bool,
 ) -> Result<(), ApiError> {
     let public_data = public_read(req);
     let public_read = public_data && operation_public;
@@ -405,7 +419,7 @@ fn org_access(
                     .map(AsRef::as_ref)
             })?;
             classic_scopes(token, req)?;
-            if public_data || signed_in_read(req) {
+            if public_data || signed_in_read(req) || !user_role {
                 return Ok(());
             }
             let role = tx

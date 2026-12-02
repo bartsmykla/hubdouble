@@ -9,6 +9,10 @@ use crate::params::Params;
 
 /// A registered operation.
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent property of a registered route"
+)]
 pub struct Entry {
     pub operation_id: &'static str,
     pub requirement: Requirement,
@@ -26,6 +30,9 @@ pub struct Entry {
     /// The operation's [`hubdouble_spec::Operation::public_read`]; `true` for a route outside
     /// the bundle, whose grants alone decide.
     pub public_read: bool,
+    /// The handler decides the role a user needs in the target organization, so the choke point
+    /// checks only the grant, the scopes and SSO there. See [`Registry::handle_by_role`].
+    pub role_by_handler: bool,
 }
 
 enum Segment {
@@ -111,6 +118,7 @@ impl Registry {
             documentation_url: OPERATIONS[i].docs,
             tokens: OPERATIONS[i].tokens,
             public_read: OPERATIONS[i].public_read,
+            role_by_handler: false,
         });
     }
 
@@ -147,6 +155,24 @@ impl Registry {
             .and_then(|&i| self.handlers[i].as_mut())
         {
             entry.authenticates = true;
+        }
+    }
+
+    /// [`Registry::handle`] for an organization operation whose handler decides the role a
+    /// user needs, such as a team write that a team maintainer may make where an owner is
+    /// needed for other `members` writes.
+    ///
+    /// # Panics
+    ///
+    /// As [`Registry::handle`].
+    pub fn handle_by_role(&mut self, operation_id: &str, req: Requirement, h: Handler) {
+        self.handle(operation_id, req, h);
+        if let Some(Some(entry)) = self
+            .by_id
+            .get(operation_id)
+            .and_then(|&i| self.handlers.get_mut(i))
+        {
+            entry.role_by_handler = true;
         }
     }
 
@@ -241,6 +267,7 @@ impl Registry {
             documentation_url: "",
             tokens: Tokens::ALL,
             public_read: true,
+            role_by_handler: false,
         };
         self.extras.push(Extra {
             method: m,

@@ -380,7 +380,12 @@ impl Inner {
             Resolved::Org(org) => (Target::Org(org), None),
             Resolved::None => (Target::None, None),
         };
-        hubdouble_auth::authorize_operation(
+        let authorize = if r.entry.role_by_handler {
+            hubdouble_auth::authorize_operation_by_handler_role
+        } else {
+            hubdouble_auth::authorize_operation
+        };
+        authorize(
             tx,
             &actor,
             &r.entry.requirement,

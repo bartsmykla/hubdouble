@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use http::HeaderMap;
 use hubdouble_model::{
-    Account, ApiError, App, Clock, Installation, Repo, RepositorySelection, Requirement, Token,
-    TokenKind,
+    Account, ApiError, App, Clock, Installation, Repo, RepositorySelection, Requirement, Scope,
+    Token, TokenKind,
 };
 use hubdouble_store::Tx;
 
@@ -137,6 +137,29 @@ pub fn authorize_operation(
     public_read: bool,
 ) -> Result<(), ApiError> {
     crate::check::authorize(tx, actor, req, target, &tx.config().base_url, public_read)
+}
+
+/// [`authorize_operation`] for an operation whose handler decides the role that a user needs in
+/// the target organization, as a team write that a team maintainer or, for a create, any member
+/// may make. On an org target the grant, the classic scopes and SSO are checked and the owner
+/// role is not; every other target is checked as [`authorize_operation`] checks it.
+///
+/// # Errors
+///
+/// As [`authorize`].
+pub fn authorize_operation_by_handler_role(
+    tx: &Tx,
+    actor: &Actor,
+    req: &Requirement,
+    target: Target<'_>,
+    public_read: bool,
+) -> Result<(), ApiError> {
+    match (req.scope, target) {
+        (Scope::Org, Target::Org(org)) => {
+            crate::check::org_grant(tx, actor, req, org, &tx.config().base_url, public_read)
+        }
+        _ => authorize_operation(tx, actor, req, target, public_read),
+    }
 }
 
 /// Refuses an anonymous caller of a REST operation that needs sign-in, before its target is
