@@ -1996,8 +1996,9 @@ async fn removing_a_collaborator_deletes_their_forks_of_the_private_repository()
     // repository" when it removes a person's access, while his fork below acme-sso's fork stays,
     // as "Forks created in another organization will not be deleted when individual access is
     // removed from the upstream repository"; alice's forks stay, her fork of dave's fork now a
-    // fork of acme/private; dave's public fork stays, as only "forks of private repositories are
-    // deleted"; bob, a member, keeps his fork, as "A user can still have access to the
+    // fork of acme/private; dave's public fork, a state only a seed makes, as GitHub's "private
+    // repository forks are private", stays as the store keeps a public fork of a deleted private
+    // repository; bob, a member, keeps his fork, as "A user can still have access to the
     // repository through organization permissions like base repository permissions"; and
     // carol, who keeps access through her team, keeps hers, as GitHub deletes forks only for
     // team members who "do not have access to the repository through another team"
