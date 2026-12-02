@@ -1432,8 +1432,9 @@ async fn a_scoped_token_lists_no_membership_outside_its_installation() {
 
 #[tokio::test]
 async fn a_scoped_token_keeps_the_apps_key_and_block_grants_under_either_name() {
-    // Given an App that may read the keys and the blocks of its users, under the names of
-    // GitHub's REST reference
+    // Given an App that may read the keys, the blocks, the interaction limits and the
+    // organization events of its users, the first two under the names of GitHub's REST
+    // reference
     let server = started().await;
     let granted = server
         .admin(
@@ -1441,14 +1442,16 @@ async fn a_scoped_token_keeps_the_apps_key_and_block_grants_under_either_name() 
             "app/fixture-app",
             Some(&json!({"permissions": {
                 "contents": "write", "issues": "write", "pull_requests": "write",
-                "checks": "write", "metadata": "read", "keys": "read", "blocking": "read"
+                "checks": "write", "metadata": "read", "keys": "read", "blocking": "read",
+                "interaction_limits": "read", "organization_events": "read"
             }})),
         )
         .await;
     assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
 
-    // When alice's token is scoped to acme without permissions, and again with the key
-    // permission under the name of the permission schema
+    // When alice's token is scoped to acme without permissions, again with the key
+    // permission under the name of the permission schema, and again with the interaction
+    // limits
     let whole = scope(
         &server,
         &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG}),
@@ -1460,22 +1463,34 @@ async fn a_scoped_token_keeps_the_apps_key_and_block_grants_under_either_name() 
                 "permissions": {"git_ssh_keys": "read"}}),
     )
     .await;
+    let limits = scope(
+        &server,
+        &json!({"access_token": ALICE_ACCESS, "target": fixture::ORG,
+                "permissions": {"interaction_limits": "read"}}),
+    )
+    .await;
     let whole = ok(&whole);
     let token = whole["token"].as_str().unwrap_or_default();
     let narrow = GoGithub::new(&server).with_token(token);
     let keys = narrow.get("user/keys").await;
     let blocks = narrow.get("user/blocks").await;
 
-    // Then the first holds both grants of the App, under the names of the permission schema,
-    // and reads the keys and the blocks, and the second is given, as both names name one
-    // permission
+    // Then the first holds every user grant of the App, under the names of the permission
+    // schema, and reads the keys and the blocks, the second is given, as both names name one
+    // permission, and the third is given from the App's grant, as no installation holds it
     let permissions = &whole["installation"]["permissions"];
     assert_eq!(permissions["git_ssh_keys"], "read", "{permissions:?}");
     assert_eq!(permissions.get("keys"), None, "{permissions:?}");
     assert_eq!(permissions["blocking"], "read", "{permissions:?}");
+    assert_eq!(permissions["interaction_limits"], "read", "{permissions:?}");
+    assert_eq!(
+        permissions["organization_events"], "read",
+        "{permissions:?}"
+    );
     assert_eq!(keys.status, StatusCode::OK, "{:?}", keys.body);
     assert_eq!(blocks.status, StatusCode::OK, "{:?}", blocks.body);
     assert_eq!(schema_name.status, StatusCode::OK, "{:?}", schema_name.body);
+    assert_eq!(limits.status, StatusCode::OK, "{:?}", limits.body);
 }
 
 #[tokio::test]
