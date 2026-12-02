@@ -145,8 +145,9 @@ pub fn covers_within(pattern: &str, path: &str, room: usize) -> Option<bool> {
 }
 
 /// How [`covers`] reads a pattern. [`covers`] is true when `core` matches, with
-/// [`codeowners_glob`], the path or one of its parent directories that [`Shape::takes`]: the
-/// whole path up to that point when `anchored`, or else its last segment.
+/// [`codeowners_glob`](hubdouble_model::codeowners_glob), the path or one of its
+/// parent directories that [`Shape::takes`]: the whole path up to that point when
+/// `anchored`, or else its last segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape<'p> {
     /// The pattern without its leading and trailing slashes.
