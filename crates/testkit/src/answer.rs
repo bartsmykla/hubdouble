@@ -826,7 +826,7 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
             errors.extend(error_body_with(x, id, false));
         }
         Some(content) if is_json => match content.get(
-            asked_json_variant(id, asked, content)
+            asked_json_variant(id, x.request_headers, content)
                 .filter(|_| x.status < 400)
                 .unwrap_or(schema_type),
         ) {
@@ -929,14 +929,15 @@ fn any_first(asked: &str) -> bool {
 
 fn asked_json_variant<'c>(
     id: &str,
-    asked: &str,
+    request_headers: &HeaderMap,
     content: &'c serde_json::Map<String, Value>,
 ) -> Option<&'c str> {
     let vnd = hubdouble_rest::Vnd::of(id);
     let params = |accept| {
         hubdouble_rest::GithubMedia::of(accept, vnd).map(hubdouble_rest::GithubMedia::params)
     };
-    let asked_for: Vec<&str> = params(asked)?.collect();
+    let asked = hubdouble_rest::accept_header(request_headers)?;
+    let asked_for: Vec<&str> = params(&asked)?.collect();
     content.keys().map(String::as_str).find(|documented| {
         is_json(documented)
             && params(documented)
