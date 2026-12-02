@@ -2,16 +2,16 @@ use std::sync::Arc;
 
 use hubdouble_auth::{self as auth, Actor, Target};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, MembershipState, Repo, Requirement, Team, TeamMember, TokenKind,
+    Account, AccountKind, ApiError, MembershipState, Repo, Requirement, Team, TeamMember,
 };
 use hubdouble_render::{RepoPermissions, Repository, TeamMembership};
 use hubdouble_rest::{Ctx, GithubMedia, Registry, Reply, Vnd, accept_header};
-use hubdouble_store::{Accounts, Installations, Memberships, Teams, Tx};
+use hubdouble_store::{Accounts, Memberships, Teams, Tx};
 
 use crate::hierarchy::{TeamViewer, pushes};
 use crate::{
     COLLABORATOR_PERMISSION, ORG_MEMBER, PublicMemberships, TEAM_MEMBERSHIP, TEAM_REPOSITORY,
-    TEAMS, hierarchy, view,
+    TEAMS, hierarchy, members, view,
 };
 
 pub fn register(rest: &mut Registry) {
@@ -71,24 +71,8 @@ pub fn user<'a>(tx: &'a Tx, login: &str) -> Result<&'a Arc<Account>, ApiError> {
 
 fn check_member(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let org = organization(ctx.tx(), ctx.param("org")?)?;
-    let requester_is_member = match ctx.actor() {
-        Actor::Installation { installation, .. } => installation.account_id == org.id,
-        Actor::User { user, token } => {
-            let app_reaches = token
-                .app_id
-                .filter(|_| token.kind == TokenKind::User)
-                .is_none_or(|app| {
-                    ctx.tx()
-                        .table::<Installations>()
-                        .of(app, org.id)
-                        .is_some_and(|i| i.suspended_at.is_none())
-                });
-            app_reaches && hierarchy::org_role(ctx.tx(), org.id, user.id).is_some()
-        }
-        Actor::Anonymous | Actor::App { .. } => false,
-    };
     let login = ctx.param("username")?;
-    if !requester_is_member {
+    if members::viewer(ctx, org) == members::Viewer::Outside {
         return Reply::redirect(&format!(
             "{}/organizations/{}/public_members/{}",
             ctx.urls().api,

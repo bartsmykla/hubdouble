@@ -1,14 +1,18 @@
 mod admin;
 mod admin_teams;
+mod changes;
 mod events;
 mod graphql;
 mod hierarchy;
+mod members;
+mod organization;
 mod rest;
 mod view;
 
 use std::collections::BTreeSet;
 
 pub use hierarchy::TeamViewer;
+pub use organization::OrgSettings;
 
 use hubdouble_admin::Registrar;
 use hubdouble_model::{ApiError, Grant, Requirement, Scope};
@@ -36,6 +40,54 @@ const METADATA: Requirement = Requirement {
 const ORG_MEMBER: Requirement = Requirement {
     scopes: &["read:org", "repo", "user"],
     ..MEMBERS
+};
+
+const MEMBER_LIST: Requirement = Requirement {
+    scopes: &[],
+    ..MEMBERS
+};
+
+const MEMBERSHIP_SCOPES: &[&str] = &["admin:org", "read:org", "repo", "user", "write:org"];
+
+const MEMBERSHIP_READ: Requirement = Requirement {
+    scopes: MEMBERSHIP_SCOPES,
+    ..MEMBERS
+};
+
+const OWN_MEMBERSHIP_READ: Requirement = Requirement {
+    scope: Scope::User,
+    ..MEMBERSHIP_READ
+};
+
+const MEMBER_WRITE: Requirement = Requirement {
+    any_of: &[Grant::write("members")],
+    all_of: &[],
+    scope: Scope::Org,
+    scopes: &["admin:org", "write:org"],
+};
+
+const OWN_MEMBERSHIP: Requirement = Requirement {
+    scope: Scope::User,
+    ..MEMBER_WRITE
+};
+
+const OWN_MEMBERSHIPS: Requirement = Requirement {
+    any_of: &[],
+    all_of: &[],
+    scope: Scope::User,
+    scopes: MEMBERSHIP_SCOPES,
+};
+
+const ORGANIZATION: Requirement = Requirement {
+    scopes: &["admin:org"],
+    ..Requirement::public()
+};
+
+const ORGANIZATION_WRITE: Requirement = Requirement {
+    any_of: &[Grant::write("organization_administration")],
+    all_of: &[],
+    scope: Scope::Org,
+    scopes: &["admin:org", "repo"],
 };
 
 const TEAMS: Requirement = Requirement {
@@ -68,6 +120,9 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
     let Deleted::Account(account) = deleted else {
         return Ok(());
     };
+    if tx.table::<OrgSettings>().holds(account.id) {
+        tx.table_mut::<OrgSettings>().get_mut().forget(account.id);
+    }
     let memberships = tx.table::<Memberships>();
     let public = tx.table::<PublicMemberships>();
     let gone: Vec<i64> = memberships
@@ -88,8 +143,11 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
 pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<PublicMemberships>()
+        .register_table::<OrgSettings>()
         .on_delete(forget);
     rest::register(r.rest);
+    members::register(r.rest);
+    organization::register(r.rest);
     graphql::register(r.gql);
     admin::register(r.admin);
 }

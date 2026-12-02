@@ -775,16 +775,12 @@ missing:
     orgs/external-properties-for-repos-get-organization-app-installations
     orgs/external-properties-for-repos-get-organization-definitions
     orgs/external-properties-for-repos-register-organization-app-installation
-    orgs/get
     orgs/get-cluster-deployment-records-job
     orgs/get-immutable-releases-settings
     orgs/get-immutable-releases-settings-repositories
-    orgs/get-membership-for-authenticated-user
-    orgs/get-membership-for-user
     orgs/get-org-role
     orgs/get-org-ruleset-history
     orgs/get-org-ruleset-version
-    orgs/list
     orgs/list-app-installations
     orgs/list-artifact-deployment-records
     orgs/list-artifact-storage-records
@@ -794,12 +790,9 @@ missing:
     orgs/list-blocked-users
     orgs/list-failed-invitations
     orgs/list-for-authenticated-user
-    orgs/list-for-user
     orgs/list-invitation-teams
     orgs/list-issue-fields
     orgs/list-issue-types
-    orgs/list-members
-    orgs/list-memberships-for-authenticated-user
     orgs/list-org-role-teams
     orgs/list-org-role-users
     orgs/list-org-roles
@@ -809,12 +802,8 @@ missing:
     orgs/list-pat-grant-requests
     orgs/list-pat-grants
     orgs/list-pending-invitations
-    orgs/list-public-members
     orgs/list-security-manager-teams
-    orgs/remove-member
-    orgs/remove-membership-for-user
     orgs/remove-outside-collaborator
-    orgs/remove-public-membership-for-authenticated-user
     orgs/remove-security-manager-team
     orgs/review-pat-grant-request
     orgs/review-pat-grant-requests-in-bulk
@@ -825,13 +814,9 @@ missing:
     orgs/set-cluster-deployment-records
     orgs/set-immutable-releases-settings
     orgs/set-immutable-releases-settings-repositories
-    orgs/set-membership-for-user
-    orgs/set-public-membership-for-authenticated-user
     orgs/unblock-user
-    orgs/update
     orgs/update-issue-field
     orgs/update-issue-type
-    orgs/update-membership-for-authenticated-user
     orgs/update-pat-access
     orgs/update-pat-accesses
     repos/create-org-ruleset

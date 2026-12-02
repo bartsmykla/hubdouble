@@ -5,15 +5,15 @@ use hubdouble_admin::{
     Admin, AdminHandler, AdminResponse, SeedCtx, error_response, json_response, read_json,
 };
 use hubdouble_model::{
-    Account, ApiError, Collaborator, FieldError, Membership, MembershipState, OrgRole, Repo,
-    RepoRole, Timestamp,
+    Account, ApiError, Collaborator, FieldError, MembershipState, OrgRole, Repo, RepoRole,
+    Timestamp,
 };
 use hubdouble_rest::Params;
-use hubdouble_store::{Accounts, Apps, Deleted, Memberships, Repos, Teams, Tx, TxMut};
+use hubdouble_store::{Accounts, Apps, Deleted, Memberships, Repos, Tx, TxMut};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use crate::{PublicMemberships, admin_teams, events, rest};
+use crate::{PublicMemberships, admin_teams, changes, events, rest};
 
 pub fn register(admin: &mut Admin) {
     admin.kind("org_membership", seed_membership);
@@ -194,15 +194,7 @@ fn set_membership(
     if old_state == Some(MembershipState::Active) && state == MembershipState::Pending {
         return Err(invalid("state", "An active member cannot be invited again"));
     }
-    let id = previous.as_ref().map_or_else(|| tx.next_id(), |m| m.id);
-    let membership = Membership {
-        id,
-        user_id: user.id,
-        org_id: org.id,
-        role,
-        state,
-    };
-    tx.table_mut::<Memberships>().replace(membership.clone())?;
+    let id = changes::put(tx, &source, &user, role, state, now)?.id;
     if let Some(public) = input.public {
         let mut table = tx.table_mut::<PublicMemberships>();
         let ids = &mut table.get_mut().0;
@@ -211,15 +203,6 @@ fn set_membership(
         } else {
             ids.remove(&id);
         }
-    }
-    match (old_state, state) {
-        (None, MembershipState::Pending) => {
-            events::invitation(tx, &source, &membership, &user, now);
-        }
-        (None | Some(MembershipState::Pending), MembershipState::Active) => {
-            events::organization(tx, &source, "member_added", &membership, &user);
-        }
-        _ => {}
     }
     Ok(())
 }
@@ -256,31 +239,7 @@ fn remove_membership(
         org: &org,
         sender: sender(tx, &org, input.sender.as_deref())?,
     };
-    let id = tx
-        .table::<Memberships>()
-        .of(org.id, user.id)
-        .ok_or_else(ApiError::not_found)?
-        .id;
-    let membership = tx
-        .table_mut::<Memberships>()
-        .remove(id)
-        .ok_or_else(ApiError::not_found)?;
-    if tx.table::<PublicMemberships>().0.contains(&id) {
-        tx.table_mut::<PublicMemberships>().get_mut().0.remove(&id);
-    }
-    if membership.state == MembershipState::Active {
-        events::organization(tx, &source, "member_removed", &membership, &user);
-        let teams: Vec<_> = tx
-            .table::<Teams>()
-            .teams_of(user.id)
-            .filter(|t| t.org_id == org.id)
-            .cloned()
-            .collect();
-        for team in teams {
-            admin_teams::change_member(tx, &source, &team, &user, now, None)?;
-        }
-    }
-    Ok(())
+    changes::remove(tx, &source, &user, now)
 }
 
 #[derive(Deserialize)]
