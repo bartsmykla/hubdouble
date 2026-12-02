@@ -18,80 +18,201 @@ env:
   ROUNDS: 5
 
 jobs:
-  bench:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 10
+    outputs:
+      base: ${{ steps.plan.outputs.base }}
+      head: ${{ steps.plan.outputs.head }}
+      benches: ${{ steps.plan.outputs.benches }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: the base, the head and the criterion bench binaries that either has
+        id: plan
+        run: |
+          base=$(git rev-parse "$BASE_REF")
+          head=$(git rev-parse HEAD)
+          benches=$(
+            for sha in "$base" "$head"; do
+              git grep -h -A1 '^\[\[bench\]\]' "$sha" -- 'crates/*/Cargo.toml'
+            done | sed -n 's/^name = "\(.*\)"$/\1/p' | grep -vx targets | sort -u | jq -Rnc '[inputs]'
+          )
+          echo "base $base, head $head, criterion bench binaries $benches"
+          {
+            echo "base=$base"
+            echo "head=$head"
+            echo "benches=$benches"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        side: [base, head]
+    env:
+      SIDE: ${{ matrix.side }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs[matrix.side] }}
+          persist-credentials: false
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: 2026.11.12
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: the runner, the base and the head
+        with:
+          key: ${{ matrix.side }}
+      - name: build the benchmarks
         run: |
-          lscpu | grep -E '^(Model name|CPU\(s\)|Hypervisor vendor):'
-          {
-            echo "HEAD_SHA=$(git rev-parse HEAD)"
-            echo "BASE_SHA=$(git rev-parse "$BASE_REF")"
-            echo "CRITERION_HOME=$GITHUB_WORKSPACE/target/criterion"
-            echo "HUBDOUBLE_BENCH_CPU=$(lscpu | sed -n 's/^Model name: *//p')"
-          } >> "$GITHUB_ENV"
-          rm -rf target/criterion
-      - name: build the benchmarks and the image of the base and the head
-        shell: bash
-        run: |
-          for side in base head; do
-            if [ "$side" = base ]; then sha=$BASE_SHA; else sha=$HEAD_SHA; fi
-            git checkout -q --detach "$sha"
-            mkdir -p "$RUNNER_TEMP/$side"
-            cargo bench --workspace --bench '*' --locked --no-run --message-format=json \
-              | jq -r 'select(.reason == "compiler-artifact" and .executable != null
-                        and (.target.kind | index("bench"))) | "\(.target.name) \(.executable)"' \
-              | while read -r name exe; do cp "$exe" "$RUNNER_TEMP/$side/$name"; done
-            test -x "$RUNNER_TEMP/$side/targets"
-            echo "Build the $side image"
-            df -h .
-            log="$RUNNER_TEMP/$side-image.log"
-            docker build --progress=plain -t "hubdouble:bench-$side" . >"$log" 2>&1 || {
-              status=$?
-              cat "$log"
-              df -h / "$(docker info --format '{{.DockerRootDir}}')" || true
-              exit "$status"
-            }
-          done
-      - name: the criterion benchmarks that the base and the head have
-        run: |
-          mkdir -p "$CRITERION_HOME"
-          for side in base head; do
-            for exe in "$RUNNER_TEMP/$side"/*; do
-              [ "$(basename "$exe")" = targets ] && continue
-              "$exe" --bench --list --format terse
-            done > "$CRITERION_HOME/expected-$side.txt"
-            wc -l "$CRITERION_HOME/expected-$side.txt"
-          done
-      - name: criterion benchmarks, base and head rounds interleaved
-        run: |
-          names=$(find "$RUNNER_TEMP/base" "$RUNNER_TEMP/head" -type f -printf '%f\n' | sort -u)
-          for name in $names; do
-            [ "$name" = targets ] && continue
-            for round in $(seq 1 "$ROUNDS"); do
-              order="base head"
-              if [ $((round % 2)) -eq 0 ]; then order="head base"; fi
-              for side in $order; do
-                if [ -x "$RUNNER_TEMP/$side/$name" ]; then
-                  "$RUNNER_TEMP/$side/$name" --bench --warm-up-time 1 --measurement-time 1 \
-                    --save-baseline "$side-$round"
+          out="$RUNNER_TEMP/out"
+          mkdir -p "$out/benches-$SIDE" "$out/targets-$SIDE" "$out/expected-$SIDE"
+          cargo bench --workspace --bench '*' --locked --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .executable != null
+                      and (.target.kind | index("bench"))) | "\(.target.name) \(.executable)"' \
+            | while read -r name exe; do
+                if [ "$name" = targets ]; then
+                  cp "$exe" "$out/targets-$SIDE/targets"
+                else
+                  cp "$exe" "$out/benches-$SIDE/$name"
                 fi
               done
+          test -x "$out/targets-$SIDE/targets"
+          for exe in "$out/benches-$SIDE"/*; do
+            "$exe" --bench --list --format terse
+          done > "$out/expected-$SIDE/expected-$SIDE.txt"
+          wc -l "$out/expected-$SIDE/expected-$SIDE.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benches-${{ matrix.side }}
+          path: ${{ runner.temp }}/out/benches-${{ matrix.side }}
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: targets-${{ matrix.side }}
+          path: ${{ runner.temp }}/out/targets-${{ matrix.side }}
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: expected-${{ matrix.side }}
+          path: ${{ runner.temp }}/out/expected-${{ matrix.side }}
+          if-no-files-found: error
+          retention-days: 1
+
+  image:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        side: [base, head]
+    env:
+      SIDE: ${{ matrix.side }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs[matrix.side] }}
+          persist-credentials: false
+      - name: build the image
+        run: |
+          df -h .
+          log="$RUNNER_TEMP/image.log"
+          docker build --progress=plain -t "hubdouble:bench-$SIDE" . >"$log" 2>&1 || {
+            status=$?
+            cat "$log"
+            df -h / "$(docker info --format '{{.DockerRootDir}}')" || true
+            exit "$status"
+          }
+          mkdir -p "$RUNNER_TEMP/image"
+          docker save -o "$RUNNER_TEMP/image/image-$SIDE.tar" "hubdouble:bench-$SIDE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.side }}
+          path: ${{ runner.temp }}/image
+          if-no-files-found: error
+          retention-days: 1
+
+  criterion:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        bench: ${{ fromJSON(needs.plan.outputs.benches) }}
+    env:
+      BENCH: ${{ matrix.bench }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.head }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: benches-*
+          path: ${{ runner.temp }}
+      - name: criterion benchmarks, base and head rounds interleaved
+        run: |
+          lscpu | grep -E '^(Model name|CPU\(s\)|Hypervisor vendor):'
+          export CRITERION_HOME="$GITHUB_WORKSPACE/target/criterion"
+          for round in $(seq 1 "$ROUNDS"); do
+            order="base head"
+            if [ $((round % 2)) -eq 0 ]; then order="head base"; fi
+            for side in $order; do
+              exe="$RUNNER_TEMP/benches-$side/$BENCH"
+              if [ -f "$exe" ]; then
+                chmod +x "$exe"
+                "$exe" --bench --warm-up-time 1 --measurement-time 1 --save-baseline "$side-$round"
+              fi
             done
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: criterion-${{ matrix.bench }}
+          path: |
+            target/criterion
+            !target/criterion/**/report
+          if-no-files-found: error
+          retention-days: 1
+
+  targets:
+    needs: [plan, build, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      BASE_SHA: ${{ needs.plan.outputs.base }}
+      HEAD_SHA: ${{ needs.plan.outputs.head }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: targets-*
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}
+      - name: the runner and the images
+        run: |
+          lscpu | grep -E '^(Model name|CPU\(s\)|Hypervisor vendor):'
+          mkdir -p "$RUNNER_TEMP/rounds"
+          lscpu | sed -n 's/^Model name: *//p' > "$RUNNER_TEMP/rounds/cpu.txt"
+          for side in base head; do
+            docker load -i "$RUNNER_TEMP/image-$side/image-$side.tar"
+            chmod +x "$RUNNER_TEMP/targets-$side/targets"
           done
       - name: performance targets, base and head rounds interleaved
         run: |
           dir="$RUNNER_TEMP/rounds"
-          mkdir -p "$dir"
           for round in $(seq 1 "$ROUNDS"); do
             order="base head"
             if [ $((round % 2)) -eq 0 ]; then order="head base"; fi
@@ -101,7 +222,7 @@ jobs:
               echo "::group::round $round, $side"
               HUBDOUBLE_BENCH_IMAGE="hubdouble:bench-$side" \
                 HUBDOUBLE_BENCH_OUT="$dir/$side-$round.json" \
-                "$RUNNER_TEMP/$side/targets" || true
+                "$RUNNER_TEMP/targets-$side/targets" || true
               echo "::endgroup::"
               if [ ! -f "$dir/$side-$round.json" ]; then
                 echo "::error::round $round of the $side wrote no report"
@@ -110,5 +231,55 @@ jobs:
             done
           done
           git checkout -q --detach "$HEAD_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rounds
+          path: ${{ runner.temp }}/rounds
+          if-no-files-found: error
+          retention-days: 1
+
+  bench:
+    needs: [plan, build, image, criterion, targets]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: every bench job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "the bench jobs: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "::error::a bench job ended with $result"
+              exit 1
+            fi
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.head }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: targets-head
+          path: ${{ runner.temp }}/targets-head
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rounds
+          path: ${{ runner.temp }}/rounds
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: expected-*
+          path: target/criterion
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: criterion-*
+          path: target/criterion
+          merge-multiple: true
       - name: the gate against the base and the targets
-        run: HUBDOUBLE_BENCH_ROUNDS="$RUNNER_TEMP/rounds" "$RUNNER_TEMP/head/targets" --gate
+        run: |
+          chmod +x "$RUNNER_TEMP/targets-head/targets"
+          HUBDOUBLE_BENCH_CPU="$(cat "$RUNNER_TEMP/rounds/cpu.txt")" \
+            HUBDOUBLE_BENCH_ROUNDS="$RUNNER_TEMP/rounds" \
+            "$RUNNER_TEMP/targets-head/targets" --gate
