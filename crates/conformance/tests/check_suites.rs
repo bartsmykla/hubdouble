@@ -506,3 +506,43 @@ async fn the_latest_runs_of_an_actions_suite_are_every_job_of_its_newest_attempt
     assert_eq!(ids(&latest), newest);
     assert_eq!(suites["check_suites"][0]["latest_check_runs_count"], 2);
 }
+
+#[tokio::test]
+async fn an_annotated_tag_id_names_no_commit_for_the_checks_api() {
+    // Given the ID of the annotated tag v1.0.0 and the commit it peels to
+    let server = start().await;
+    let services = server.server.services();
+    let (tag, commit) = services
+        .store
+        .view(|tx| {
+            let tag = services
+                .git
+                .resolve_ref(tx, fixture::PUBLIC_REPO_ID, "refs/tags/v1.0.0")?;
+            let commit = services
+                .git
+                .peel_to_commit(tx, fixture::PUBLIC_REPO_ID, tag)?;
+            Ok::<_, ApiError>((tag.to_string(), commit.to_string()))
+        })
+        .unwrap_or_else(|e| panic!("resolve v1.0.0: {e}"));
+    let client = app_client(&server);
+    // When a suite and a run are created on the tag's ID, and the commit's runs are listed by it
+    let suite = client.post(SUITES, &json!({"head_sha": tag})).await;
+    let run = client
+        .post(
+            "repos/acme/public/check-runs",
+            &json!({"name": "build", "head_sha": tag}),
+        )
+        .await;
+    let listed = client
+        .get(&format!("repos/acme/public/commits/{tag}/check-runs"))
+        .await;
+    let by_name = client
+        .get("repos/acme/public/commits/v1.0.0/check-runs")
+        .await;
+    // Then each answers 422, as live GitHub answers for git/git's annotated tag v2.47.0, and the tag's name still peels
+    assert_ne!(tag, commit);
+    assert_eq!(suite.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(run.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(listed.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(by_name.status, StatusCode::OK);
+}
