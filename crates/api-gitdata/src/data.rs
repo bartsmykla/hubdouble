@@ -333,11 +333,17 @@ pub(crate) fn get_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 #[derive(Deserialize)]
+#[expect(
+    clippy::option_option,
+    reason = "an absent field, a null and a value are three requests"
+)]
 struct NewPerson {
-    name: String,
-    email: String,
-    #[serde(default)]
-    date: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    email: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    date: Option<Option<String>>,
 }
 
 impl NewPerson {
@@ -347,7 +353,16 @@ impl NewPerson {
         resource: &str,
         field: &str,
     ) -> Result<hubdouble_git::Signature, ApiError> {
-        let (time, offset_minutes) = match &self.date {
+        let (given_name, given_email) = (
+            required(self.name.as_ref(), "name")?,
+            required(self.email.as_ref(), "email")?,
+        );
+        let date = match &self.date {
+            Some(None) => return Err(null_string("date")),
+            Some(Some(d)) => Some(d.as_str()),
+            None => None,
+        };
+        let (time, offset_minutes) = match date {
             Some(d) => Timestamp::parse(d)
                 .ok()
                 .filter(|_| real_day(d) && d.get(17..19) != Some("60"))
@@ -368,8 +383,11 @@ impl NewPerson {
                 &format!("{field}.date is not a valid date"),
             ));
         }
-        let (name, email) = (self.name.trim_matches(crud), self.email.trim_matches(crud));
-        if [&self.name, &self.email]
+        let (name, email) = (
+            given_name.trim_matches(crud),
+            given_email.trim_matches(crud),
+        );
+        if [given_name, given_email]
             .iter()
             .any(|s| s.contains(['<', '>', '\0']))
             || [name, email]
@@ -636,13 +654,27 @@ struct NewTag {
 fn supplied(value: Option<Option<String>>, name: &str) -> Result<String, ApiError> {
     match value {
         Some(Some(value)) => Ok(value),
-        Some(None) => Err(ApiError::unprocessable(format!(
-            "Invalid request.\n\nFor 'properties/{name}', nil is not a string."
-        ))),
-        None => Err(ApiError::unprocessable(format!(
-            "Invalid request.\n\n\"{name}\" wasn't supplied."
-        ))),
+        Some(None) => Err(null_string(name)),
+        None => Err(not_supplied(name)),
     }
+}
+
+fn required<'a>(value: Option<&'a Option<String>>, name: &str) -> Result<&'a str, ApiError> {
+    match value {
+        Some(Some(value)) => Ok(value),
+        Some(None) => Err(null_string(name)),
+        None => Err(not_supplied(name)),
+    }
+}
+
+fn null_string(name: &str) -> ApiError {
+    ApiError::unprocessable(format!(
+        "Invalid request.\n\nFor 'properties/{name}', nil is not a string."
+    ))
+}
+
+fn not_supplied(name: &str) -> ApiError {
+    ApiError::unprocessable(format!("Invalid request.\n\n\"{name}\" wasn't supplied."))
 }
 
 pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
