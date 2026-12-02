@@ -812,7 +812,12 @@ impl Merged {
         let part_bytes = classes.bytes() + size_of_val(of_files);
         let owner_bytes: usize = classes.owners.iter().map(|names| names_bytes(names)).sum();
         let ids_bytes = classes.owners.len() * size_of::<u32>();
-        let growth = map_growth(&self.owners, classes.owners.len())
+        let new = classes
+            .owners
+            .iter()
+            .filter(|names| !self.owners.contains_key(*names))
+            .count();
+        let growth = map_growth(&self.owners, new)
             + ids_bytes
             + list_growth(&self.chains, classes.chains.len())
             + list_growth(&self.chain_ends, classes.chain_ends.len())
@@ -875,56 +880,72 @@ impl Merged {
     }
 
     fn into_classes(self, limit: usize) -> Option<Classes> {
-        let mut spare = limit.checked_sub(self.bytes() + self.joins.len())?;
-        let mut seen = vec![false; self.joins.len()];
+        let mut spare = limit.checked_sub(self.bytes())?;
+        let Self {
+            owners: table,
+            chains,
+            chain_ends,
+            lists: sources,
+            list_ends: source_ends,
+            joins,
+            joined,
+            files,
+            parts: part_count,
+            ..
+        } = self;
+        spare += table_bytes(&joined);
+        drop(joined);
+        spare = spare.checked_sub(joins.len())?;
+        let mut seen = vec![false; joins.len()];
         let (mut count, mut total) = (0, 0);
-        for &join in &self.files {
+        for &join in &files {
             if let Some(shown) = seen.get_mut(join as usize)
                 && !*shown
             {
                 *shown = true;
                 count += 1;
-                total += self
-                    .joins
-                    .get(join as usize)
-                    .map_or(0, |join| join.2 as usize);
+                total += joins.get(join as usize).map_or(0, |join| join.2 as usize);
             }
         }
-        spare = spare.checked_sub((total + count + self.parts) * size_of::<u32>())?;
+        spare = spare.checked_sub((total + count + part_count) * size_of::<u32>())?;
         seen.fill(false);
         let (mut lists, mut list_ends) = (Vec::with_capacity(total), Vec::with_capacity(count));
-        let mut parts = Vec::with_capacity(self.parts);
-        for &join in &self.files {
+        let mut parts = Vec::with_capacity(part_count);
+        for &join in &files {
             let Some(shown) = seen.get_mut(join as usize).filter(|shown| !**shown) else {
                 continue;
             };
             *shown = true;
             parts.clear();
             let mut next = join;
-            while let Some(&(earlier, part, _)) = self.joins.get(next as usize) {
+            while let Some(&(earlier, part, _)) = joins.get(next as usize) {
                 parts.push(part);
                 next = earlier;
             }
             for &part in parts.iter().rev() {
-                lists.extend_from_slice(run(&self.lists, &self.list_ends, part as usize));
+                lists.extend_from_slice(run(&sources, &source_ends, part as usize));
             }
             list_ends.push(narrow(lists.len()));
         }
         free(parts, &mut spare);
         free(seen, &mut spare);
-        spare = spare.checked_sub(self.owners.len() * size_of::<Box<[Box<str>]>>())?;
-        let mut owners: Vec<Box<[Box<str>]>> = vec![Box::default(); self.owners.len()];
-        let table = table_bytes(&self.owners);
-        for (names, id) in self.owners {
+        free(files, &mut spare);
+        free(joins, &mut spare);
+        free(sources, &mut spare);
+        free(source_ends, &mut spare);
+        spare = spare.checked_sub(table.len() * size_of::<Box<[Box<str>]>>())?;
+        let mut owners: Vec<Box<[Box<str>]>> = vec![Box::default(); table.len()];
+        let held = table_bytes(&table);
+        for (names, id) in table {
             if let Some(at) = owners.get_mut(id as usize) {
                 *at = names;
             }
         }
-        spare += table;
+        spare += held;
         Some(Classes {
             owners: boxed(owners, &mut spare)?,
-            chains: boxed(self.chains, &mut spare)?,
-            chain_ends: boxed(self.chain_ends, &mut spare)?,
+            chains: boxed(chains, &mut spare)?,
+            chain_ends: boxed(chain_ends, &mut spare)?,
             lists: boxed(lists, &mut spare)?,
             list_ends: boxed(list_ends, &mut spare)?,
         })
@@ -4876,19 +4897,25 @@ mod tests {
             })
             .collect();
 
-        // When the walk runs in 8 to 64 KiB of room past what its tree of paths takes
-        let tree = tree_bytes(&paths);
+        // When the walk of their tree runs in 8 to 64 KiB of room past what the tree and its
+        // lists for each node take
+        let ((nodes, children, _), tree) = trie(&paths, usize::MAX).expect("no bound");
+        let matcher = &whole(&rules).matcher;
         for extra in [8 << 10, 16 << 10, 32 << 10, 64 << 10] {
-            let room = tree + extra;
-            let walked = whole(&rules).matcher.walk(&rules.text, &paths, room);
+            let room = tree + nodes.len() * WALK_NODE + extra;
+            let fixed = (
+                Groups::new(&matcher.groups),
+                Built::after(matcher.wide.next()),
+            );
+            let mut at = Stepper::new(fixed, room);
+            at.outside = tree;
+            let hits = matcher.hits(&rules.text, &paths, (&nodes, &children), &mut at);
 
             // Then it stops before it holds more than its room
-            let Err(held) = walked else {
-                panic!("the walk fitted in {room} bytes");
-            };
-            assert!(held <= room, "held {held} of {room} bytes");
+            assert!(hits.is_none(), "the walk fitted in {room} bytes");
+            assert!(at.held() <= room, "held {} of {room} bytes", at.held());
         }
-        let room = tree + (32 << 10);
+        let room = tree_bytes(&paths) + (32 << 10);
 
         // And a read that splits the files gives each file the owners of its last rule
         let who = Writers(&["*"]);
@@ -6172,29 +6199,72 @@ mod tests {
     }
 
     #[test]
-    fn classes_whose_chain_lists_are_full_take_room_only_for_the_lists_they_build() {
-        // Given a merge of one file in a part of one list of 4 classes, whose chain lists of 4
-        // slots are full
+    fn classes_take_room_for_their_owner_slots_after_the_merge_gives_back_its_joins() {
+        // Given a merge of one file in a part of 1024 owner lists and 1024 classes of one chain
+        // each, whose chain lists of 1024 slots are full, and one list of 4 of the classes
         let merge = || {
+            let part = Classes {
+                owners: (0..1024)
+                    .map(|n| vec![Box::from(format!("@o{n}"))].into_boxed_slice())
+                    .collect(),
+                chains: (0..1024).map(|class| (class, class)).collect(),
+                chain_ends: (1..=1024).collect(),
+                lists: Box::new([0, 1, 2, 3]),
+                list_ends: Box::new([4]),
+            };
             let mut merged = Merged::new(1);
-            merged
-                .add(part_of_lists(&[&[0, 1, 2, 3]]), &[0], usize::MAX)
-                .expect("no bound");
+            merged.add(part, &[0], usize::MAX).expect("no bound");
             merged
         };
-        let room = merge().bytes() + (4 + 1) * size_of::<u32>() + size_of::<Box<[Box<str>]>>();
+        let merged = merge();
+        let given = table_bytes(&merged.joined)
+            + list_bytes(&merged.joins)
+            + list_bytes(&merged.files)
+            + list_bytes(&merged.lists)
+            + list_bytes(&merged.list_ends);
+        let room = merged.bytes() - given
+            + (4 + 1) * size_of::<u32>()
+            + 1024 * size_of::<Box<[Box<str>]>>();
 
-        // When the classes are built in one byte less than the merge, the new list of 4
-        // classes, its end and one owner slot hold, and then in that room
+        // When the classes are built in one byte less than the merge without its joins, its
+        // file map and its source lists, and with the new list of 4 classes, its end and 1024
+        // owner slots, and then in that room
         let tight = merge().into_classes(room - 1);
         let fitted = merge().into_classes(room);
 
         // Then the first refuses, and the second ends with the list, as the build gives back
-        // its flags and its stack of parts before it takes the owner slots, and the full chain
-        // lists move without a copy
+        // its joins, its file map, its source lists, its flags and its stack of parts before it
+        // takes the owner slots, and the full chain lists move without a copy
         assert!(tight.is_none());
         let classes = fitted.unwrap_or_else(|| panic!("the classes fit"));
         assert_eq!(&*classes.lists, &[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_part_of_owner_lists_that_the_merge_holds_takes_no_room_for_new_owner_slots() {
+        // Given a merge whose table of 3 owner lists is full, and a part of the same 3 lists
+        // and no classes for one file
+        let part = || Classes {
+            owners: ["@a", "@b", "@c"]
+                .map(|name| vec![Box::from(name)].into_boxed_slice())
+                .into(),
+            chains: Box::default(),
+            chain_ends: Box::default(),
+            lists: Box::default(),
+            list_ends: Box::default(),
+        };
+        let mut merged = Merged::new(1);
+        merged.add(part(), &[NONE], usize::MAX).expect("no bound");
+        let room = merged.bytes() + part().bytes() + size_of::<u32>() + 3 * size_of::<u32>();
+
+        // When the part is added in one byte less than the merge, the part with its file and
+        // its 3 owner ids hold, and then in that room
+        let tight = merged.add(part(), &[NONE], room - 1);
+        let added = merged.add(part(), &[NONE], room);
+
+        // Then the first refuses and the second fits, with the 3 owner lists held once
+        assert_eq!((tight, added), (None, Some(())));
+        assert_eq!(merged.owners.len(), 3);
     }
 
     #[test]
