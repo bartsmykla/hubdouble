@@ -18,7 +18,7 @@ use hubdouble_model::{
     Visibility, node_id,
 };
 use hubdouble_render::Urls;
-use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
+use hubdouble_rest::{Access, Ctx, Parts, Query, Registry, Reply};
 use hubdouble_store::{
     Accounts, Deleted, IssueComments, Issues, Reactions, Repos, Store, StoreBuilder,
 };
@@ -663,6 +663,44 @@ fn seed_issue_reactions(store: &Store, users: i64) {
 }
 
 #[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+fn relationship_lists(
+    c: &mut Criterion,
+    issues: usize,
+    query: &Query,
+    read: &dyn Fn(&str, &Query) -> Reply,
+    call: &dyn Fn(Method, &str, &Query, &Bytes) -> Reply,
+) {
+    for n in 2..=issues {
+        let path = format!("/repos/alice/public/issues/{n}");
+        let issue: serde_json::Value = serde_json::from_slice(&read(&path, query).body).unwrap();
+        let sub = Bytes::from(format!(r#"{{"sub_issue_id":{}}}"#, issue["id"]));
+        let related = Bytes::from(format!(r#"{{"issue_id":{}}}"#, issue["id"]));
+        call(
+            Method::POST,
+            "/repos/alice/public/issues/1/sub_issues",
+            query,
+            &sub,
+        );
+        call(
+            Method::POST,
+            "/repos/alice/public/issues/1/relates_to",
+            query,
+            &related,
+        );
+    }
+    c.bench_function("issues_list_page_of_30_sub_issues_of_99", |b| {
+        b.iter(|| black_box(read("/repos/alice/public/issues/1/sub_issues", query)));
+    });
+    c.bench_function("issues_list_page_of_30_related_issues_of_99", |b| {
+        b.iter(|| black_box(read("/repos/alice/public/issues/1/relates_to", query)));
+    });
+}
+
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one setup of the whole issue routes serves every list benchmark"
+)]
 fn repository_events(c: &mut Criterion) {
     const ISSUES: usize = 100;
     let mut builder = StoreBuilder::new();
@@ -764,6 +802,7 @@ fn repository_events(c: &mut Criterion) {
             b.iter(|| black_box(read("/repos/alice/public/issues/1/reactions", &query)));
         },
     );
+    relationship_lists(c, ISSUES, &query, &read, &call);
 }
 
 criterion_group!(
