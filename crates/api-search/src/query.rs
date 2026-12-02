@@ -1258,6 +1258,8 @@ pub(crate) fn sort_key(value: &str) -> Option<(SortKey, bool)> {
         "reactions-thinking_face" => SortKey::Reactions(Some(ReactionContent::Confused)),
         "reactions-heart" => SortKey::Reactions(Some(ReactionContent::Heart)),
         "reactions-tada" => SortKey::Reactions(Some(ReactionContent::Hooray)),
+        "reactions-rocket" => SortKey::Reactions(Some(ReactionContent::Rocket)),
+        "reactions-eyes" => SortKey::Reactions(Some(ReactionContent::Eyes)),
         _ => return None,
     };
     Some((key, ascending))

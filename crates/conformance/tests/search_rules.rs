@@ -748,81 +748,86 @@ async fn a_sha_finds_a_pull_request_by_an_older_commit_of_its_own_but_not_by_a_b
 
 #[tokio::test]
 async fn a_sort_by_one_reaction_kind_follows_its_order_and_puts_issues_without_it_last() {
-    // Given three quokka issues in acme/public with two, one and no thumbs up
     let server = server().await;
     let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
-    let mut issues = Vec::new();
-    for title in ["Quokka two", "Quokka one", "Quokka none"] {
-        let issue = created(
-            &alice
-                .post("repos/acme/public/issues", &json!({"title": title}))
-                .await,
-        );
-        issues.push(issue["number"].as_i64().unwrap_or_default());
-    }
-    let [two, one, none] = issues[..] else {
-        panic!("three issues: {issues:?}");
-    };
-    server
-        .server
-        .services()
-        .store
-        .update_quiet(|tx| {
-            for (user_id, number) in [(ALICE_ID, two), (fixture::BOB_ID, two), (ALICE_ID, one)] {
-                let issue = tx
-                    .table::<Issues>()
-                    .in_repo(fixture::PUBLIC_REPO_ID)
-                    .find(|i| i.number == number)
-                    .map_or(0, |i| i.id);
-                let id = tx.next_id();
-                tx.table_mut::<Reactions>().insert(Reaction {
-                    id,
-                    node_id: node_id::entity(node_id::REACTION, id),
-                    repo_id: fixture::PUBLIC_REPO_ID,
-                    subject_kind: ReactionSubjectKind::Issue,
-                    subject_id: issue,
-                    user_id,
-                    content: ReactionContent::ThumbsUp,
-                    created_at: Timestamp::SEED,
-                })?;
-            }
-            Ok(())
-        })
-        .unwrap_or_else(|e| panic!("seed the reactions: {e}"));
-
-    let mut found = Vec::new();
-    for search in [
-        "sort=reactions-%2B1&order=asc",
-        "sort=reactions-%2B1&order=desc",
-        "sort=reactions&order=asc",
-        "q=quokka+sort:reactions-%2B1-asc",
+    for (word, content, key) in [
+        ("quokka", ReactionContent::ThumbsUp, "reactions-%2B1"),
+        ("wombat", ReactionContent::Rocket, "reactions-rocket"),
+        ("numbat", ReactionContent::Eyes, "reactions-eyes"),
     ] {
-        // When alice searches the quokka issues through REST with that sort
-        let query = if search.starts_with("q=") {
-            format!("{search}+repo:acme/public")
-        } else {
-            format!("q=quokka+repo:acme/public&{search}")
+        // Given three issues of the word in acme/public with two, one and no reactions of
+        // the kind
+        let mut issues = Vec::new();
+        for count in ["two", "one", "none"] {
+            let title = format!("{word} {count}");
+            let issue = created(
+                &alice
+                    .post("repos/acme/public/issues", &json!({"title": title}))
+                    .await,
+            );
+            issues.push(issue["number"].as_i64().unwrap_or_default());
+        }
+        let [two, one, none] = issues[..] else {
+            panic!("three issues: {issues:?}");
         };
-        let answer = alice.get(&format!("search/issues?{query}")).await;
-        let numbers: Vec<i64> = created(&answer)["items"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{search}: items"))
-            .iter()
-            .filter_map(|item| item["number"].as_i64())
-            .collect();
-        found.push(numbers);
-    }
+        server
+            .server
+            .services()
+            .store
+            .update_quiet(|tx| {
+                for (user_id, number) in [(ALICE_ID, two), (fixture::BOB_ID, two), (ALICE_ID, one)]
+                {
+                    let issue = tx
+                        .table::<Issues>()
+                        .in_repo(fixture::PUBLIC_REPO_ID)
+                        .find(|i| i.number == number)
+                        .map_or(0, |i| i.id);
+                    let id = tx.next_id();
+                    tx.table_mut::<Reactions>().insert(Reaction {
+                        id,
+                        node_id: node_id::entity(node_id::REACTION, id),
+                        repo_id: fixture::PUBLIC_REPO_ID,
+                        subject_kind: ReactionSubjectKind::Issue,
+                        subject_id: issue,
+                        user_id,
+                        content,
+                        created_at: Timestamp::SEED,
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("seed the reactions: {e}"));
 
-    // Then a sort by thumbs up follows the asked order and puts the issue without one last,
-    // and a sort by all reactions puts it first in ascending order, as live searches of
-    // jquery/jquery gave
-    assert_eq!(
-        found,
-        [
-            vec![one, two, none],
-            vec![two, one, none],
-            vec![none, one, two],
-            vec![one, two, none],
-        ]
-    );
+        let mut found = Vec::new();
+        for search in [
+            format!("q={word}+repo:acme/public&sort={key}&order=asc"),
+            format!("q={word}+repo:acme/public&sort={key}&order=desc"),
+            format!("q={word}+repo:acme/public&sort=reactions&order=asc"),
+            format!("q={word}+repo:acme/public+sort:{key}-asc"),
+        ] {
+            // When alice searches those issues through REST with that sort
+            let answer = alice.get(&format!("search/issues?{search}")).await;
+            let numbers: Vec<i64> = created(&answer)["items"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{search}: items"))
+                .iter()
+                .filter_map(|item| item["number"].as_i64())
+                .collect();
+            found.push(numbers);
+        }
+
+        // Then a sort by the kind follows the asked order and puts the issue without it last,
+        // and a sort by all reactions puts it first in ascending order, as live searches of
+        // jquery/jquery gave
+        assert_eq!(
+            found,
+            [
+                vec![one, two, none],
+                vec![two, one, none],
+                vec![none, one, two],
+                vec![one, two, none],
+            ],
+            "{key}"
+        );
+    }
 }
