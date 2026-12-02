@@ -13,11 +13,14 @@ use hubdouble_auth::Actor;
 use hubdouble_git::{EntryMode, FileChange, Git, GitBuilder, ReadJobs, Signature};
 use hubdouble_model::{
     Account, AccountKind, ApiError, Config, Issue, IssueComment, IssueState, ManualClock, Pull,
-    PullRef, Repo, Timestamp, Token, TokenKind, Visibility, node_id,
+    PullRef, Reaction, ReactionContent, ReactionSubjectKind, Repo, Timestamp, Token, TokenKind,
+    Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, Deleted, IssueComments, Issues, Repos, Store, StoreBuilder};
+use hubdouble_store::{
+    Accounts, Deleted, IssueComments, Issues, Reactions, Repos, Store, StoreBuilder,
+};
 
 const OWNER: i64 = 1;
 const REPO: i64 = 2;
@@ -575,6 +578,29 @@ fn milestone_issue(c: &mut Criterion) {
 }
 
 #[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+fn seed_issue_reactions(store: &Store, users: i64) {
+    store
+        .update_quiet(|tx| {
+            let subject = tx.table::<Issues>().by_number(REPO, 1).unwrap().id;
+            for user in 0..users {
+                let id = tx.next_id();
+                tx.table_mut::<Reactions>().insert(Reaction {
+                    id,
+                    node_id: node_id::entity(node_id::REACTION, id),
+                    repo_id: REPO,
+                    subject_kind: ReactionSubjectKind::Issue,
+                    subject_id: subject,
+                    user_id: if user == 0 { OWNER } else { 100_000 + user },
+                    content: ReactionContent::Heart,
+                    created_at: Timestamp::SEED,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn repository_events(c: &mut Criterion) {
     const ISSUES: usize = 100;
     let mut builder = StoreBuilder::new();
@@ -669,6 +695,13 @@ fn repository_events(c: &mut Criterion) {
     c.bench_function("issues_read_one_event_of_500_repository_events", |b| {
         b.iter(|| black_box(read(&one, &query)));
     });
+    seed_issue_reactions(&store, 500);
+    c.bench_function(
+        "issues_list_page_of_30_reactions_of_an_issue_with_500",
+        |b| {
+            b.iter(|| black_box(read("/repos/alice/public/issues/1/reactions", &query)));
+        },
+    );
 }
 
 criterion_group!(
