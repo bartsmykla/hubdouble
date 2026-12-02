@@ -5,7 +5,7 @@ use hubdouble_store::Apps;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{APP, app};
+use crate::{APP, app, web_url};
 
 pub(crate) fn register(registry: &mut Registry) {
     registry.handle("apps/get-webhook-config-for-app", APP, get);
@@ -33,12 +33,6 @@ fn invalid(field: &str, message: &str) -> ApiError {
         code: "custom".to_owned(),
         message: Some(message.to_owned()),
         value: None,
-    })
-}
-
-fn web_url(url: &str) -> bool {
-    url.parse::<http::Uri>().is_ok_and(|u| {
-        matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some_and(|h| !h.is_empty())
     })
 }
 

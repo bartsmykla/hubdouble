@@ -96,6 +96,12 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
     Ok(())
 }
 
+pub(crate) fn web_url(url: &str) -> bool {
+    url.parse::<http::Uri>().is_ok_and(|u| {
+        matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some_and(|h| !h.is_empty())
+    })
+}
+
 pub(crate) fn seeded_app<'a>(tx: &'a Tx, app: &Value) -> Result<&'a App, ApiError> {
     let apps = tx.table::<Apps>();
     match app {

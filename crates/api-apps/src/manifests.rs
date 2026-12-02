@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::SeedableRng as _;
-use http::{StatusCode, Uri};
+use http::StatusCode;
 use hubdouble_admin::SeedCtx;
 use hubdouble_model::{
     ACTIONS_APP_ID, ACTIONS_APP_SLUG, Access, Account, AccountKind, ApiError, App, Requirement,
@@ -18,6 +18,8 @@ use rsa::pkcs8::{EncodePublicKey as _, LineEnding};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+use crate::web_url;
 
 pub(crate) const CODE_SECONDS: i64 = 3600;
 
@@ -303,12 +305,6 @@ struct Seed {
     created_at: Option<Timestamp>,
 }
 
-fn web_url(url: &str) -> bool {
-    url.parse::<Uri>().is_ok_and(|u| {
-        matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some_and(|h| !h.is_empty())
-    })
-}
-
 pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     let s: Seed = serde_json::from_value(v).map_err(|e| ApiError::unprocessable(e.to_string()))?;
     let m = s.manifest;
@@ -336,8 +332,18 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         .filter(|a| a.kind != AccountKind::Bot)
         .ok_or_else(|| ApiError::unprocessable("No such account"))?
         .id;
+    let now = ctx.clock.now();
+    let expired = ctx
+        .tx
+        .table::<Manifests>()
+        .by_key(&s.code)
+        .filter(|m| now >= m.created_at.plus_seconds(CODE_SECONDS))
+        .map(|m| m.id);
+    if let Some(expired) = expired {
+        ctx.tx.table_mut::<Manifests>().remove(expired);
+    }
     let id = s.id.unwrap_or_else(|| ctx.tx.next_id());
-    let created_at = s.created_at.unwrap_or_else(|| ctx.clock.now());
+    let created_at = s.created_at.unwrap_or(now);
     let keys = keys(id, &s.code)?;
     ctx.tx.table_mut::<Manifests>().insert(Manifest {
         private_key_pem: keys.private_pem,

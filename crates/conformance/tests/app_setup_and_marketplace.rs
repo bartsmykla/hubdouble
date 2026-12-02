@@ -297,6 +297,17 @@ async fn a_manifest_code_expires_after_an_hour() {
     assert_eq!(convert(&server, CODE).await.status, StatusCode::NOT_FOUND);
     let by_slug = GoGithub::new(&server).get("apps/octo-app").await;
     assert_eq!(by_slug.status, StatusCode::NOT_FOUND);
+
+    // When a new manifest takes the expired code
+    let mut again = manifest(CODE, "Octo App", fixture::ALICE, "https://example.com/hook");
+    again.as_object_mut().unwrap().remove("kind");
+    let seeded = server
+        .admin(Method::POST, "app_manifest", Some(&again))
+        .await;
+
+    // Then the code works again for it
+    assert_eq!(seeded.status, StatusCode::CREATED, "{:?}", seeded.body);
+    assert_eq!(convert(&server, CODE).await.status, StatusCode::CREATED);
 }
 
 #[tokio::test]
@@ -592,6 +603,16 @@ async fn a_marketplace_read_outside_the_apps_listing_finds_nothing() {
         // Then the list is refused
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
     }
+
+    // When a direction comes without a sort
+    let answer = app(&server)
+        .get(&format!(
+            "marketplace_listing/plans/{PRO_PLAN_ID}/accounts?direction=sideways"
+        ))
+        .await;
+
+    // Then it is ignored, as the description says
+    assert_eq!(answer.status, StatusCode::OK);
 
     // When a user token lists plans
     let answer = GoGithub::new(&server)

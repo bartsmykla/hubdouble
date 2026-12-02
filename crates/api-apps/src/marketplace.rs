@@ -463,11 +463,15 @@ fn accounts(ctx: &Ctx<'_>, listing: &Listing<'_>) -> Result<Reply, ApiError> {
         Some("updated") => true,
         Some(_) => return Err(invalid_field("sort")),
     };
-    let ascending = match ctx.query().get("direction") {
+    let direction = ctx
+        .query()
+        .get("sort")
+        .and_then(|_| ctx.query().get("direction"));
+    let ascending = match direction {
         None | Some("desc") => false,
         Some("asc") => true,
         Some(_) => return Err(invalid_field("direction")),
-    } && ctx.query().get("sort").is_some();
+    };
     let plan_id = ctx.param_i64("plan_id")?;
     if !listing.stubbed() && listing.plan(plan_id).is_none() {
         return Err(ApiError::not_found());

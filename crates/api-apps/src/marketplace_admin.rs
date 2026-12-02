@@ -292,7 +292,10 @@ fn change(
             "A pending change takes a plan, a unit count and a billing cycle only",
         ));
     }
-    let due = before.pending.as_ref().filter(|_| !input.pending);
+    let due = before
+        .pending
+        .as_ref()
+        .filter(|change| !input.pending && input.plan.is_none_or(|plan| plan == change.plan_id));
     let plan_id = input
         .plan
         .or(due.map(|change| change.plan_id))
