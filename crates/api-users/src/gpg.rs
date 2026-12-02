@@ -11,7 +11,7 @@ use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Entity, Rows, Tx, TxMut};
 use pgp::armor::Dearmor;
 use pgp::composed::{SignedPublicKey, SignedPublicKeyParser};
-use pgp::packet::{Packet, PacketParser, PacketTrait, Signature, SignatureType};
+use pgp::packet::{Packet, PacketParser, PacketTrait, Signature, SignatureType, SignatureVersion};
 use pgp::ser::Serialize as _;
 use pgp::types::{KeyDetails, PacketHeaderVersion, PublicParams, Tag};
 use serde::Serialize;
@@ -320,25 +320,36 @@ fn read(armored: &str) -> Option<Read> {
             )
         });
     let primary = material(Tag::PublicKey, &key.primary_key, binding, false)?;
-    let subkeys = key
+    let current = |s: &&Signature| {
+        matches!(
+            s.version(),
+            SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6
+        )
+    };
+    let subkeys: Vec<Material> = key
         .public_subkeys
         .iter()
         .map(|sub| {
-            material(
-                Tag::PublicSubkey,
-                &sub.key,
-                newest(
-                    sub.signatures.iter().filter(own),
-                    &[SignatureType::SubkeyBinding],
-                ),
-                newest(
-                    sub.signatures.iter().filter(own),
-                    &[SignatureType::SubkeyRevocation],
-                )
-                .is_some(),
+            let binding = newest(
+                sub.signatures.iter().filter(own).filter(current),
+                &[SignatureType::SubkeyBinding],
+            );
+            let revoked = newest(
+                sub.signatures.iter().filter(own),
+                &[SignatureType::SubkeyRevocation],
             )
+            .is_some();
+            match binding {
+                Some(binding) => {
+                    material(Tag::PublicSubkey, &sub.key, Some(binding), revoked).map(Some)
+                }
+                None => Some(None),
+            }
         })
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
     if subkeys.iter().any(|m| m.key_id == primary.key_id) {
         return None;
     }
