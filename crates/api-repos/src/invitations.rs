@@ -3,6 +3,7 @@ use std::sync::Arc;
 use http::header::LINK;
 use hubdouble_admin::{Admin, Registrar, SeedCtx};
 use hubdouble_auth::{Actor, installation_selects, repo_role};
+use hubdouble_model::node_id::Part;
 use hubdouble_model::{
     Account, AccountKind, ApiError, Grant, Repo, RepoRole, Requirement, Scope, Timestamp, node_id,
 };
@@ -14,7 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::collaborators;
 
-const NODE_TYPE: &str = "RepositoryInvitation";
+const NODE_PREFIX: &str = "RI";
 const LIFETIME_SECONDS: i64 = 7 * 24 * 60 * 60;
 const LIST_DOCS: &str =
     "https://docs.github.com/rest/collaborators/invitations#list-repository-invitations";
@@ -286,7 +287,14 @@ pub(crate) fn render(
     let accounts = tx.table::<Accounts>();
     let view = View {
         id: invitation.id,
-        node_id: node_id::encode_legacy(NODE_TYPE, invitation.id),
+        node_id: node_id::encode(
+            NODE_PREFIX,
+            &[
+                Part::Int(0),
+                Part::Int(invitation.repo_id),
+                Part::Int(invitation.id),
+            ],
+        ),
         repository: minimal_repository(urls, repo, owner)?,
         invitee: SimpleUser::new(urls, accounts.author(invitation.invitee_id)),
         inviter: SimpleUser::new(urls, accounts.author(invitation.inviter_id)),

@@ -174,6 +174,12 @@ async fn an_outside_user_is_invited_and_becomes_a_collaborator_only_on_accepting
     assert_eq!(invitation["invitee"]["login"], "carol");
     assert_eq!(invitation["inviter"]["login"], "alice");
     assert_eq!(invitation["permissions"], "triage");
+    assert!(
+        invitation["node_id"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("RI_")),
+        "{invitation}"
+    );
     assert_eq!(invitation["expired"], false);
     assert_eq!(invitation["repository"]["full_name"], "acme/public");
     assert!(
@@ -206,6 +212,7 @@ async fn an_outside_user_is_invited_and_becomes_a_collaborator_only_on_accepting
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["action"], "added");
     assert_eq!(sent[0]["member"]["login"], "carol");
+    assert_eq!(sent[0]["sender"]["login"], "carol");
     assert!(sent[0].get("changes").is_none(), "{}", sent[0]);
     assert_eq!(sent[0]["repository"]["full_name"], "acme/public");
 }
