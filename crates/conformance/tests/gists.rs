@@ -458,6 +458,15 @@ async fn a_gist_answers_its_30_newest_revisions_and_lists_every_one() {
     assert_eq!(commits.len(), 32);
     assert_eq!(history[..], commits[..30]);
 
+    // And only the 10 newest revisions count their lines, as live
+    // gists/968220c97e8da1d047a9a480fa432e54/commits answers
+    assert_eq!(
+        commits[9]["change_status"],
+        json!({"total": 2, "additions": 1, "deletions": 1})
+    );
+    assert_eq!(commits[10]["change_status"], json!({}));
+    assert_eq!(commits[31]["change_status"], json!({}));
+
     // And a full page links the next one and no last, as live
     // gists/6cad326836d38bd3a7ae/commits?per_page=1 links page 2 after its only commit
     let full = alice
@@ -517,6 +526,37 @@ async fn a_read_takes_any_case_base64_and_if_modified_since() {
     assert_eq!(file["encoding"], "base64");
     assert_eq!(file["content"], "IyBOb3Rlcwo=\n");
     assert_eq!(unchanged.status.as_u16(), 304);
+}
+
+#[tokio::test]
+async fn the_newer_api_version_leaves_out_forks_and_history_and_an_unknown_kind_has_no_language() {
+    // Given alice's gist with a log file, a kind that names no language
+    let server = start().await;
+    let alice = with(&server, ALICE_GIST);
+    let gist = id(&create(&alice, true, json!({"run.log": {"content": "ok\n"}})).await);
+
+    // When it is read under each API version and listed
+    let older = alice.get(&format!("gists/{gist}")).await;
+    let newer = alice
+        .call_headers(
+            Method::GET,
+            &format!("gists/{gist}"),
+            headers(
+                header::HeaderName::from_static("x-github-api-version"),
+                "2026-03-10",
+            ),
+        )
+        .await;
+    let listed = body(&alice.get("gists").await, 200, "list");
+
+    // Then 2026-03-10 has no forks and no history, as live answers that version, and the log
+    // file has a null language in each form
+    let older = body(&older, 200, "older");
+    let newer = body(&newer, 200, "newer");
+    assert!(older.get("history").is_some() && older.get("forks").is_some());
+    assert!(newer.get("history").is_none() && newer.get("forks").is_none());
+    assert_eq!(older["files"]["run.log"]["language"], Value::Null);
+    assert_eq!(listed[0]["files"]["run.log"]["language"], Value::Null);
 }
 
 #[tokio::test]

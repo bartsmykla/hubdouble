@@ -91,6 +91,22 @@ fn a_deleted_user_leaves_no_gist_revision_or_star_and_the_others_stay() -> Resul
 }
 
 #[test]
+fn a_new_gist_skips_a_generated_id_that_a_seeded_gist_holds() -> Result<(), ApiError> {
+    // Given a seeded gist with the ID that the row after its own gist and revision rows makes
+    let store = store();
+    let n = store.update(|tx| Ok(tx.next_id()))?;
+    let taken = crate::rows::gist_key(n + 3);
+    store.update(|tx| insert(tx, Some(taken.clone()), gist(ALICE, &[("a.txt", "a")])))?;
+
+    // When a gist without a given ID is created
+    let created = store.update(|tx| insert(tx, None, gist(BOB, &[("b.txt", "b")])))?;
+
+    // Then it takes the ID of the next row instead
+    assert_eq!(created.key, crate::rows::gist_key(n + 4));
+    Ok(())
+}
+
+#[test]
 fn the_same_seed_gives_the_same_ids_and_versions_on_two_stores() -> Result<(), ApiError> {
     // Given two fresh stores
     let make = || {

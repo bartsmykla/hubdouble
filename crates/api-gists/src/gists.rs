@@ -89,11 +89,20 @@ pub(crate) fn insert(
     key: Option<String>,
     new: NewGist,
 ) -> Result<Arc<Gist>, ApiError> {
-    let id = tx.next_id();
-    let key = key.unwrap_or_else(|| gist_key(id));
-    if tx.table::<Gists>().by_key(&key).is_some() {
-        return Err(ApiError::unprocessable("A gist with this ID exists"));
-    }
+    let mut id = tx.next_id();
+    let key = match key {
+        Some(key) if tx.table::<Gists>().by_key(&key).is_some() => {
+            return Err(ApiError::unprocessable("A gist with this ID exists"));
+        }
+        Some(key) => key,
+        None => loop {
+            let key = gist_key(id);
+            if tx.table::<Gists>().by_key(&key).is_none() {
+                break key;
+            }
+            id = tx.next_id();
+        },
+    };
     let mut gist = Gist::new(id, key, new.owner_id, new.at);
     gist.public = new.public;
     gist.description = new.description;
@@ -140,7 +149,11 @@ fn render(ctx: &Ctx<'_>, gist: &Gist, revision: Option<&Revision>) -> Result<Rep
         urls: ctx.urls(),
         base64: wants_base64(ctx),
     };
-    Ok(Reply::json(&view.gist(gist, revision, true))?.modified(gist.updated_at))
+    let mut rendered = view.gist(gist, revision, true);
+    if ctx.header("x-github-api-version") == Some("2026-03-10") {
+        rendered = rendered.without_forks_and_history();
+    }
+    Ok(Reply::json(&rendered)?.modified(gist.updated_at))
 }
 
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -448,9 +461,10 @@ pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .table::<Revisions>()
         .children(gist.id)
         .rev()
+        .enumerate()
         .skip((page.page - 1).saturating_mul(page.per_page))
         .take(page.per_page)
-        .map(|r| view.commit(gist, r))
+        .map(|(rank, r)| view.commit(gist, r, rank))
         .collect();
     let more = rendered.len() == page.per_page;
     let reply = Reply::json(&rendered)?.modified(gist.updated_at);

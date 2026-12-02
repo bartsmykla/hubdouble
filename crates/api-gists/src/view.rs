@@ -32,6 +32,7 @@ fn encode64(bytes: &[u8]) -> String {
 }
 pub(crate) const MAX_FILES: usize = 300;
 pub(crate) const MAX_HISTORY: usize = 30;
+pub(crate) const COUNTED_REVISIONS: usize = 10;
 
 const KINDS: &[(&str, &str, Option<&str>)] = &[
     ("cpp", "text/plain", Some("C++")),
@@ -87,9 +88,12 @@ pub(crate) struct FileView<'a> {
 
 #[derive(Serialize)]
 pub(crate) struct ChangeStatus {
-    total: u32,
-    additions: u32,
-    deletions: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    additions: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deletions: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -137,6 +141,14 @@ pub(crate) struct ForkView {
     updated_at: Timestamp,
 }
 
+impl GistView<'_> {
+    pub(crate) fn without_forks_and_history(mut self) -> Self {
+        self.forks = None;
+        self.history = None;
+        self
+    }
+}
+
 pub(crate) struct View<'a> {
     pub(crate) tx: &'a Tx,
     pub(crate) urls: &'a Urls,
@@ -152,15 +164,16 @@ impl<'a> View<'a> {
         format!("{}/gists/{}", self.urls.api, gist.key)
     }
 
-    pub(crate) fn commit(&self, gist: &Gist, r: &Revision) -> CommitView {
+    pub(crate) fn commit(&self, gist: &Gist, r: &Revision, rank: usize) -> CommitView {
+        let counted = rank < COUNTED_REVISIONS;
         CommitView {
             user: self.user(r.user_id),
             version: r.version.clone(),
             committed_at: r.committed_at,
             change_status: ChangeStatus {
-                total: r.additions + r.deletions,
-                additions: r.additions,
-                deletions: r.deletions,
+                total: counted.then_some(r.additions + r.deletions),
+                additions: counted.then_some(r.additions),
+                deletions: counted.then_some(r.deletions),
             },
             url: format!("{}/{}", self.api(gist), r.version),
         }
@@ -230,9 +243,10 @@ impl<'a> View<'a> {
             revisions
                 .children(gist.id)
                 .rev()
-                .skip_while(|r| at.is_some_and(|at| r.id > at.id))
+                .enumerate()
+                .skip_while(|(_, r)| at.is_some_and(|at| r.id > at.id))
                 .take(MAX_HISTORY)
-                .map(|r| self.commit(gist, r))
+                .map(|(rank, r)| self.commit(gist, r, rank))
                 .collect()
         });
         let forks = full.then(|| {
