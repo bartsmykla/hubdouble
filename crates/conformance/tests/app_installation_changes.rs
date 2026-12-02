@@ -1201,18 +1201,30 @@ async fn a_permission_that_the_app_gives_up_leaves_its_installations_at_once() {
     // Given the fixture App and its installation on acme, which may write issues and contents
     let server = setup().start().await;
     let path = format!("installation/{}", fixture::INSTALLATION_ID);
+    let raised = server
+        .admin(
+            Method::PATCH,
+            "app/fixture-app",
+            Some(&json!({"permissions": {
+                "contents": "write", "issues": "write", "pull_requests": "write",
+                "checks": "write", "metadata": "write"
+            }})),
+        )
+        .await;
+    assert_eq!(raised.status, StatusCode::OK, "{:?}", raised.body);
     patch_installation(
         &server,
         fixture::INSTALLATION_ID,
         &json!({"permissions": {"contents": "write", "issues": "write",
-                                "metadata": "read", "pull_requests": "read"}}),
+                                "metadata": "write", "pull_requests": "read"}}),
     )
     .await;
     let before = server.admin(Method::GET, &path, None).await.json();
     assert_eq!(before["permissions"]["issues"], "write");
     assert_eq!(before["permissions"]["contents"], "write");
 
-    // When the App's registration drops the issues permission and lowers contents to read
+    // When the App's registration drops the issues permission and lowers contents and metadata
+    // to read
     let changed = server
         .admin(
             Method::PATCH,
@@ -1224,12 +1236,13 @@ async fn a_permission_that_the_app_gives_up_leaves_its_installations_at_once() {
         )
         .await;
 
-    // Then the installation no longer holds what the App gave up, holds contents at the App's
-    // lower level, and keeps the rest
+    // Then the installation no longer holds what the App gave up, holds contents and metadata
+    // at the App's lower level, and keeps the rest
     assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
     let after = server.admin(Method::GET, &path, None).await.json();
     let permissions = &after["permissions"];
     assert_eq!(permissions.get("issues"), None);
+    assert_eq!(permissions["metadata"], "read");
     assert_eq!(permissions["contents"], "read");
     assert_eq!(permissions["pull_requests"], "read");
 }

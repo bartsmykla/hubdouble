@@ -216,7 +216,8 @@ fn within(
     held.iter()
         .filter_map(|(name, level)| {
             if name == "metadata" {
-                return Some((name.clone(), *level));
+                let most = granted.get(name).copied().unwrap_or(Access::Read);
+                return Some((name.clone(), (*level).min(most)));
             }
             let other = match name.as_str() {
                 "emails" => "email_addresses",
