@@ -168,9 +168,10 @@ pub struct Tag {
     pub target_kind: ObjectKind,
     pub name: String,
     pub tagger: Option<Signature>,
-    /// The message as git stores it before the signature, its last newline included.
+    /// The message as git stores it before `gpg_signature`, its last newline included. With
+    /// `gpg_signature` unset it may still end in a signature, as a seeded message can.
     pub message: String,
-    /// The armored signature that git appends to the message, when the tag is signed.
+    /// The armored signature that git appends to `message`, when it was split off.
     pub gpg_signature: Option<String>,
 }
 
