@@ -353,15 +353,19 @@ impl NewPerson {
         resource: &str,
         field: &str,
     ) -> Result<hubdouble_git::Signature, ApiError> {
-        let (given_name, given_email) = (
-            required(self.name.as_ref(), "name")?,
-            required(self.email.as_ref(), "email")?,
-        );
-        let date = match &self.date {
-            Some(None) => return Err(null_string("date")),
-            Some(Some(d)) => Some(d.as_str()),
+        let mut schema = Schema::default();
+        let given_name = schema.string(self.name.as_ref().map(Option::as_deref), "name");
+        let given_email = schema.string(self.email.as_ref().map(Option::as_deref), "email");
+        let date = match self.date.as_ref().map(Option::as_deref) {
+            Some(None) => {
+                schema.null("date", "a string");
+                None
+            }
+            Some(Some(d)) => Some(d),
             None => None,
         };
+        schema.check()?;
+        let (given_name, given_email) = (checked(given_name)?, checked(given_email)?);
         let (time, offset_minutes) = match date {
             Some(d) => Timestamp::parse(d)
                 .ok()
@@ -490,21 +494,15 @@ struct NewCommit {
 
 pub(crate) fn create_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let Object(body) = ctx.body::<Object<NewCommit>>()?;
-    let message = supplied(body.message, "message")?;
-    let tree_sha = supplied(body.tree, "tree")?;
-    let nulls: Vec<String> = [("author", &body.author), ("committer", &body.committer)]
-        .into_iter()
-        .filter(|(_, person)| matches!(person, Some(None)))
-        .map(|(name, _)| format!("For 'properties/{name}', nil is not an object."))
-        .collect();
-    if !nulls.is_empty() {
-        return Err(ApiError::unprocessable(format!(
-            "Invalid request.\n\n{}",
-            nulls.join("\n")
-        )));
-    }
-    let author = body.author.flatten().map(|Object(p)| p);
-    let committer = body.committer.flatten().map(|Object(p)| p);
+    let mut schema = Schema::default();
+    let message = schema.string(body.message, "message");
+    let tree_sha = schema.string(body.tree, "tree");
+    let author = schema.object(body.author, "author").map(|Object(p)| p);
+    let committer = schema
+        .object(body.committer, "committer")
+        .map(|Object(p)| p);
+    schema.check()?;
+    let (message, tree_sha) = (checked(message)?, checked(tree_sha)?);
     let repo = ctx.repo()?.id;
     let (git, tx) = (ctx.git(), ctx.tx());
     let kind_of = |sha: &str| {
@@ -677,51 +675,95 @@ struct NewTag {
     tagger: Option<Option<Object<NewPerson>>>,
 }
 
+#[derive(Default)]
+struct Schema {
+    missing: Vec<&'static str>,
+    nulls: Vec<String>,
+}
+
 #[expect(
     clippy::option_option,
     reason = "an absent field, a null and a value are three requests"
 )]
-fn supplied(value: Option<Option<String>>, name: &str) -> Result<String, ApiError> {
-    match value {
-        Some(Some(value)) => Ok(value),
-        Some(None) => Err(null_string(name)),
-        None => Err(not_supplied(name)),
+impl Schema {
+    fn string<T>(&mut self, value: Option<Option<T>>, name: &'static str) -> Option<T> {
+        self.field(value, name, "a string")
+    }
+
+    fn object<T>(&mut self, value: Option<Option<T>>, name: &'static str) -> Option<T> {
+        match value {
+            Some(None) => {
+                self.null(name, "an object");
+                None
+            }
+            Some(Some(value)) => Some(value),
+            None => None,
+        }
+    }
+
+    fn field<T>(&mut self, value: Option<Option<T>>, name: &'static str, kind: &str) -> Option<T> {
+        match value {
+            Some(Some(value)) => Some(value),
+            Some(None) => {
+                self.null(name, kind);
+                None
+            }
+            None => {
+                self.missing.push(name);
+                None
+            }
+        }
+    }
+
+    fn null(&mut self, name: &str, kind: &str) {
+        self.nulls
+            .push(format!("For 'properties/{name}', nil is not {kind}."));
+    }
+
+    fn check(mut self) -> Result<(), ApiError> {
+        let mut lines = Vec::with_capacity(self.nulls.len() + 1);
+        if !self.missing.is_empty() {
+            self.missing.sort_unstable();
+            let verb = if self.missing.len() == 1 {
+                "wasn't"
+            } else {
+                "weren't"
+            };
+            lines.push(format!(
+                "\"{}\" {verb} supplied.",
+                self.missing.join("\", \"")
+            ));
+        }
+        lines.append(&mut self.nulls);
+        if lines.is_empty() {
+            return Ok(());
+        }
+        Err(ApiError::unprocessable(format!(
+            "Invalid request.\n\n{}",
+            lines.join("\n")
+        )))
     }
 }
 
-fn required<'a>(value: Option<&'a Option<String>>, name: &str) -> Result<&'a str, ApiError> {
-    match value {
-        Some(Some(value)) => Ok(value),
-        Some(None) => Err(null_string(name)),
-        None => Err(not_supplied(name)),
-    }
-}
-
-fn null_string(name: &str) -> ApiError {
-    ApiError::unprocessable(format!(
-        "Invalid request.\n\nFor 'properties/{name}', nil is not a string."
-    ))
-}
-
-fn not_supplied(name: &str) -> ApiError {
-    ApiError::unprocessable(format!("Invalid request.\n\n\"{name}\" wasn't supplied."))
+fn checked<T>(value: Option<T>) -> Result<T, ApiError> {
+    value.ok_or_else(|| ApiError::internal("a checked field is absent"))
 }
 
 pub(crate) fn create_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let Object(body) = ctx.body::<Object<NewTag>>()?;
-    let name = supplied(body.tag, "tag")?;
-    let message = supplied(body.message, "message")?;
-    let object = supplied(body.object, "object")?;
-    let kind = supplied(body.kind, "type")?;
-    let given = match body.tagger {
-        Some(None) => {
-            return Err(ApiError::unprocessable(
-                "Invalid request.\n\nFor 'properties/tagger', nil is not an object.",
-            ));
-        }
-        Some(Some(Object(p))) => Some(p),
-        None => None,
-    };
+    let mut schema = Schema::default();
+    let name = schema.string(body.tag, "tag");
+    let message = schema.string(body.message, "message");
+    let object = schema.string(body.object, "object");
+    let kind = schema.string(body.kind, "type");
+    let given = schema.object(body.tagger, "tagger").map(|Object(p)| p);
+    schema.check()?;
+    let (name, message, object, kind) = (
+        checked(name)?,
+        checked(message)?,
+        checked(object)?,
+        checked(kind)?,
+    );
     let repo = ctx.repo()?.id;
     if !ctx.git().has_refs(ctx.tx(), repo) {
         return Err(ApiError::conflict("Git Repository is empty."));
