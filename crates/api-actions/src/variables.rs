@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::configuration::{
-    Entries, Entry, EntryValue, Owner, Visibility, admin, collaborator, entries_of, entry_page,
-    find_environment, find_org, key, valid_name,
+    Entries, Entry, EntryValue, Owner, Place, Visibility, admin, collaborator, entries_of,
+    entry_page, find_environment, find_org, key, valid_name,
 };
 
 const REPO_WRITE: Requirement = Requirement {
@@ -39,13 +39,6 @@ const ORG_WRITE: Requirement = Requirement {
 };
 
 const MOST_BYTES: usize = 48 * 1024;
-
-#[derive(Clone, Copy)]
-enum Place {
-    Repo,
-    Environment,
-    Org,
-}
 
 pub(crate) fn register(rest: &mut Registry) {
     rest.handle("actions/create-repo-variable", REPO_WRITE, |ctx| {

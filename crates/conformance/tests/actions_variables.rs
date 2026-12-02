@@ -1081,3 +1081,37 @@ async fn a_body_that_is_no_object_or_holds_null_changes_nothing() {
         before
     );
 }
+
+#[tokio::test]
+async fn environments_that_the_store_tells_apart_keep_their_own_variables() {
+    // Given two environments whose names differ only in the case of a letter outside ASCII,
+    // which the environment table keeps apart
+    let server = server().await;
+    for name in ["Äpfel", "äpfel"] {
+        let entry = json!({"repository": "acme/public", "name": name});
+        assert_eq!(
+            server
+                .admin(Method::POST, "environment", Some(&entry))
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+    }
+    let client = writer(&server);
+    let upper = "repos/acme/public/environments/%C3%84pfel/variables";
+    let lower = "repos/acme/public/environments/%C3%A4pfel/variables";
+
+    // When each gets a variable of the same name
+    created(&client, upper, &json!({"name": "MODE", "value": "upper"})).await;
+    created(&client, lower, &json!({"name": "MODE", "value": "lower"})).await;
+
+    // Then each answers its own
+    assert_eq!(
+        client.get(&format!("{upper}/MODE")).await.json()["value"],
+        "upper"
+    );
+    assert_eq!(
+        client.get(&format!("{lower}/MODE")).await.json()["value"],
+        "lower"
+    );
+}

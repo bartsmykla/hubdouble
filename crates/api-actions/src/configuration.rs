@@ -94,7 +94,7 @@ pub(crate) enum Owner {
 
 impl Owner {
     pub(crate) fn environment(repo_id: i64, name: &str) -> Owner {
-        Owner::Environment(repo_id, name.to_lowercase().into())
+        Owner::Environment(repo_id, name.to_ascii_lowercase().into())
     }
 
     pub(crate) fn id(&self) -> i64 {
@@ -232,7 +232,7 @@ pub(crate) fn register(r: &mut Registrar<'_>) {
 }
 
 #[derive(Clone, Copy)]
-enum Place {
+pub(crate) enum Place {
     Repo,
     Org,
     Environment,
