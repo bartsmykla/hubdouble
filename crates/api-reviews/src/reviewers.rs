@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use http::{StatusCode, header::LINK};
@@ -11,8 +12,6 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{READ, WRITE, invalid, shape_error, view};
-
-const MAX_TEAM_DEPTH: usize = 32;
 
 pub fn register(registry: &mut Registry) {
     registry.handle("pulls/list-requested-reviewers", READ, list);
@@ -116,9 +115,9 @@ fn may_request(ctx: &Ctx<'_>, issue: &Issue) -> Result<(), ApiError> {
 
 fn team_role(teams: &Teams, team: &TeamRow, repo_id: i64) -> Option<RepoRole> {
     let mut best = None;
+    let mut seen = HashSet::new();
     let mut current = Some(team);
-    for _ in 0..MAX_TEAM_DEPTH {
-        let Some(team) = current else { break };
+    while let Some(team) = current.filter(|team| seen.insert(team.id)) {
         let held = team
             .repos
             .iter()
