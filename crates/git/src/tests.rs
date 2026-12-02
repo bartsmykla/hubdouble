@@ -3048,3 +3048,36 @@ fn a_zip_entry_time_is_the_dos_time_of_the_archive_time() {
     assert_eq!((date >> 9) + 1980, 2026);
     assert_eq!((date >> 5 & 0xf, date & 0x1f), (1, 1));
 }
+
+#[test]
+fn a_signed_tag_has_the_bytes_git_writes_with_and_without_a_message() {
+    // Given a blob and a signature, and the SHAs that git hash-object gives for the tag bytes
+    let fx = fixture();
+    let blob = fx
+        .store
+        .view(|tx| Ok(fx.git.write_blob(tx, REPO, b"hello\n")?))
+        .unwrap();
+    let signed = |message: &str| Tag {
+        target: blob,
+        target_kind: ObjectKind::Blob,
+        name: "v1".to_owned(),
+        tagger: Some(alice()),
+        message: message.to_owned(),
+        gpg_signature: Some(
+            "-----BEGIN PGP SIGNATURE-----\nx\n-----END PGP SIGNATURE-----\n".to_owned(),
+        ),
+    };
+
+    // When both are written
+    let write = |tag: &Tag| fx.store.view(|tx| Ok(fx.git.write_tag(tx, REPO, tag)?));
+
+    // Then the signature follows the blank line, or the message and its newline
+    assert_eq!(
+        write(&signed("")).unwrap().to_string(),
+        "1936875bb1975b1d114f2ce6ed2b3ae6fcf21405"
+    );
+    assert_eq!(
+        write(&signed("m")).unwrap().to_string(),
+        "156c1a49ef3a1b2ca68057117b48bbcb88427850"
+    );
+}

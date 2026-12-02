@@ -98,7 +98,9 @@ fn tag_bytes(t: &Tag) -> Result<Vec<u8>, GitError> {
     out.push(b'\n');
     out.extend_from_slice(t.message.as_bytes());
     if let Some(signature) = &t.gpg_signature {
-        out.push(b'\n');
+        if !t.message.is_empty() {
+            out.push(b'\n');
+        }
         out.extend_from_slice(signature.as_bytes());
     }
     Ok(out)
