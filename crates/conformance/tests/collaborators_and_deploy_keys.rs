@@ -481,6 +481,7 @@ async fn an_admin_creates_lists_reads_and_deletes_deploy_keys() {
     let one = format!("{keys}/{}", first["id"]);
     let read = checked(&alice.get(&one).await, 200);
     let hidden = carol.get("repos/acme/private/keys").await;
+    let no_role = user(&server, fixture::BOB_TOKEN).get(&keys).await;
     let not_a_number = alice.get(&format!("{keys}/abc")).await;
     let deleted = alice.call(Method::DELETE, &one).await;
     let gone = alice.get(&one).await;
@@ -501,6 +502,11 @@ async fn an_admin_creates_lists_reads_and_deletes_deploy_keys() {
 
     // And a reader without admin, a key ID that is not a number, and a deleted key are not found
     checked(&hidden, 404);
+    checked(&no_role, 404);
+    assert_eq!(
+        hidden.json()["documentation_url"],
+        "https://docs.github.com/rest/deploy-keys/deploy-keys#list-deploy-keys"
+    );
     checked(&not_a_number, 404);
     checked(&deleted, 204);
     checked(&gone, 404);
@@ -533,7 +539,14 @@ async fn a_deploy_key_must_be_a_new_openssh_public_key() {
         201,
     );
 
-    // When alice adds the same key to alice/notes, a private key header, and no key
+    // When alice adds the same key to alice/notes, a private key header, no key, and a new key
+    // with a read_only of null, which the pinned request schema gives only as a boolean
+    let null_access = alice
+        .post(
+            &format!("{NOTES}/keys"),
+            &json!({"key": KEY_TWO, "read_only": null}),
+        )
+        .await;
     let reused = alice
         .post(
             &format!("{NOTES}/keys"),
@@ -559,6 +572,7 @@ async fn a_deploy_key_must_be_a_new_openssh_public_key() {
         assert_eq!(body["errors"][0]["code"], "custom");
     }
     checked(&missing, 422);
+    checked(&null_access, 422);
     assert_eq!(ids(&listed), Vec::<i64>::new());
 }
 

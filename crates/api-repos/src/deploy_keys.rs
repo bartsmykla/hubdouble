@@ -10,7 +10,7 @@ use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, Deleted, Entity, Repos, Rows, Tx, TxMut};
 use num_bigint::BigUint;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::invitations::{administers, paged, seeded_person, seeded_repository, sender};
@@ -28,6 +28,7 @@ const WRITE: Requirement = Requirement {
     scopes: &[],
 };
 
+const DOCS: &str = "https://docs.github.com/rest/deploy-keys/deploy-keys";
 const MIN_RSA_BITS: usize = 3072;
 const RSA_MINIMUM_SINCE: Timestamp = Timestamp(1_791_936_000);
 const MAX_BLOB: usize = 16 * 1024;
@@ -320,23 +321,33 @@ fn full_name_of(tx: &Tx, repo_id: i64) -> Result<String, ApiError> {
     crate::full_name(tx, repo)
 }
 
+fn not_found(ctx: &Ctx<'_>) -> ApiError {
+    let anchor = match ctx.operation_id() {
+        "repos/list-deploy-keys" => "list-deploy-keys",
+        "repos/create-deploy-key" => "create-a-deploy-key",
+        "repos/delete-deploy-key" => "delete-a-deploy-key",
+        _ => "get-a-deploy-key",
+    };
+    ApiError::not_found().with_docs(format!("{DOCS}#{anchor}"))
+}
+
 fn visible(ctx: &Ctx<'_>) -> Result<(), ApiError> {
     if administers(ctx.tx(), ctx.actor(), ctx.repo()?) {
         Ok(())
     } else {
-        Err(ApiError::not_found())
+        Err(not_found(ctx))
     }
 }
 
 fn held(ctx: &Ctx<'_>) -> Result<Arc<DeployKey>, ApiError> {
-    let id = ctx.param_i64("key_id")?;
+    let id = ctx.param_i64("key_id").map_err(|_| not_found(ctx))?;
     let repo_id = ctx.repo()?.id;
     ctx.tx()
         .table::<DeployKeys>()
         .get(id)
         .filter(|k| k.repo_id == repo_id)
         .cloned()
-        .ok_or_else(ApiError::not_found)
+        .ok_or_else(|| not_found(ctx))
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -360,7 +371,16 @@ fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 struct Create {
     key: Option<String>,
     title: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     read_only: Option<bool>,
+}
+
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
