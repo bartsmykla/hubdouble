@@ -879,6 +879,7 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
         "q=bilby+repo:acme/public+-sort:reactions-eyes-desc+sort:reactions-rocket-desc",
         "q=bilby+repo:acme/public+sort:reactions-rocket-desc+-sort:reactions-eyes-desc",
         "q=bilby+repo:acme/public+sort:reactions-rocket-desc&sort=reactions-eyes&order=desc",
+        "q=bilby+repo:acme/public+sort:reactions-eyes-desc+sort:reactions-rocket-desc&sort=reactions-eyes&order=desc",
         "q=bilby+repo:acme/public+sort:reactions-eyes-desc+sort:reactions-rocket-desc&sort=foo",
         "q=bilby+repo:acme/public+sort:reactions-rocket-desc,reactions-eyes-desc",
         "q=bilby+repo:acme/public+sort:reactions-eyes-desc,reactions-rocket-desc",
@@ -904,8 +905,8 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
     // list counts as the same list with the ASCII spaces, tabs and line breaks around its keys
     // left out, while a no-break space or a NUL makes its key unknown, an unknown or empty
     // value, a repeated key and a negated qualifier add no key, a valid REST `sort` replaces
-    // every qualifier and an unknown one keeps them, as live searches of jquery/jquery gave,
-    // and the ties left follow the first key's order
+    // every qualifier, also the ones that order the ties, and an unknown one keeps them, as
+    // live searches of jquery/jquery gave, and the ties left follow the first key's order
     assert_eq!(
         found,
         [
@@ -916,6 +917,7 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
             vec![rocket, eyes, none],
             vec![rocket, none, eyes],
             vec![rocket, none, eyes],
+            vec![eyes, none, rocket],
             vec![eyes, none, rocket],
             vec![eyes, rocket, none],
             vec![rocket, eyes, none],
