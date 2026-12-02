@@ -1022,6 +1022,43 @@ fn a_key_operation_hides_from_a_token_without_its_scope_and_takes_either_permiss
 }
 
 #[test]
+fn narrowing_reads_the_emails_permission_under_either_name() {
+    // Given an installation that holds the emails permission under the name `emails`
+    let store = store();
+    let installation = store
+        .view(|tx| {
+            let i = tx.table::<Installations>().get(INSTALLATION).cloned();
+            Ok(hubdouble_model::Installation {
+                permissions: perms(&[("emails", Access::Read)]),
+                ..(*i.expect("the installation")).clone()
+            })
+        })
+        .expect("read the installation");
+    let narrowed = |name: &str, level: Access| {
+        let asked = perms(&[(name, level)]);
+        let request = NarrowRequest {
+            repositories: &[],
+            repository_ids: &[],
+            permissions: Some(&asked),
+        };
+        store
+            .view(|tx| Ok(narrow(tx, &installation, &request).map(|n| n.permissions)))
+            .expect("view")
+    };
+
+    // When a token asks for it under the name of the permission schema
+    // Then it is granted at the level held, and no higher
+    assert_eq!(
+        narrowed("email_addresses", Access::Read),
+        Ok(perms(&[("email_addresses", Access::Read)]))
+    );
+    assert_eq!(
+        narrowed("email_addresses", Access::Write),
+        Err(AuthError::PermissionNotGranted)
+    );
+}
+
+#[test]
 fn narrowing_keeps_within_the_installation_grant() {
     let store = store();
     store
