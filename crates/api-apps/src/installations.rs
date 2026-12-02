@@ -261,10 +261,12 @@ fn mint(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repositories = (selection == RepositorySelection::Selected)
         .then(|| render_repos(ctx, installation, narrowed.repo_ids.as_deref()))
         .transpose()?;
+    let mut answered = narrowed.permissions.clone();
+    schema_names(&mut answered);
     let answer = render::InstallationToken {
         token: value.clone(),
         expires_at,
-        permissions: narrowed.permissions.clone(),
+        permissions: answered,
         repository_selection: selection.as_str(),
         repositories,
     };

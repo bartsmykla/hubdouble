@@ -80,7 +80,14 @@ pub(crate) fn repository_change(
                 "repository_selection".into(),
                 json!(current.repository_selection.as_str()),
             ),
-            ("requester".into(), requester.clone()),
+            (
+                "requester".into(),
+                if action == "added" {
+                    requester.clone()
+                } else {
+                    Value::Null
+                },
+            ),
             (field.into(), json!(changed)),
             (other.into(), json!([])),
         ]);

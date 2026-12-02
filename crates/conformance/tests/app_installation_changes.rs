@@ -621,6 +621,7 @@ async fn a_repository_admin_adds_and_removes_a_repository_of_an_installation() {
         "acme/public"
     );
     assert_eq!(payload["sender"]["login"], fixture::ALICE);
+    assert_eq!(payload["requester"], Value::Null);
     let left = ok(&reader.get(&listed).await);
     assert_eq!(left["total_count"], 1);
     assert_eq!(left["repositories"][0]["full_name"], "acme/private");
@@ -1372,4 +1373,41 @@ async fn a_scoped_user_token_holds_only_the_permissions_of_its_own() {
     // lower of its own level and the installation's
     assert_eq!(without.status, StatusCode::FORBIDDEN, "{:?}", without.body);
     assert_eq!(with.status, StatusCode::CREATED, "{:?}", with.body);
+}
+
+#[tokio::test]
+async fn an_installation_token_answers_the_key_permission_under_its_schema_name() {
+    // Given the installation on acme, holding the key permission under the name of GitHub's
+    // REST reference
+    let server = setup().start().await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let held = tx.table::<Installations>().get(fixture::INSTALLATION_ID);
+            let held = held.cloned().unwrap_or_else(|| panic!("the installation"));
+            let mut permissions = held.permissions.clone();
+            permissions.insert("keys".to_owned(), hubdouble_model::Access::Read);
+            tx.table_mut::<Installations>()
+                .replace(hubdouble_model::Installation {
+                    permissions,
+                    ..(*held).clone()
+                })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("give the installation the key permission: {e:?}"));
+
+    // When the App mints a token of it
+    let path = format!(
+        "app/installations/{}/access_tokens",
+        fixture::INSTALLATION_ID
+    );
+    let answer = app(&server).post(&path, &json!({})).await;
+
+    // Then the token's permissions name it as the permission schema does
+    assert_eq!(answer.status, StatusCode::CREATED, "{:?}", answer.body);
+    let minted = answer.json();
+    assert_eq!(minted["permissions"]["git_ssh_keys"], "read", "{minted:?}");
+    assert_eq!(minted["permissions"].get("keys"), None, "{minted:?}");
 }
