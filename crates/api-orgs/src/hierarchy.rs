@@ -49,8 +49,14 @@ pub fn team_member(tx: &Tx, team: &Team, user_id: i64) -> Option<TeamRole> {
     let teams = tx.table::<Teams>();
     let direct = team.members.iter().find(|m| m.user_id == user_id);
     let inherited = || {
+        let many = teams.teams_of(user_id).nth(1).is_some();
+        let mut seen = HashSet::new();
         teams.teams_of(user_id).any(|child| {
-            child.org_id == team.org_id && ancestors(teams, child).any(|up| up.id == team.id)
+            child.org_id == team.org_id
+                && (!many || seen.insert(child.id))
+                && ancestors(teams, child)
+                    .take_while(|up| !many || seen.insert(up.id))
+                    .any(|up| up.id == team.id)
         })
     };
     let role = direct

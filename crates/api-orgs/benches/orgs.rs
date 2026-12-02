@@ -15,7 +15,7 @@ use hubdouble_model::{
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, Memberships, Repos, Store, StoreBuilder, Teams};
+use hubdouble_store::{Accounts, Memberships, Repos, Store, StoreBuilder, Teams, TxMut};
 use serde_json::{Value, json};
 
 const TEAMS: &str = include_str!("../../../docs/inventory/graphql/teams.graphql");
@@ -131,6 +131,7 @@ fn prepare(store: &Store) -> Result<(Actor, Arc<Repo>), ApiError> {
                 updated_at: Timestamp::SEED,
             })?;
         }
+        chain(tx)?;
         let token = Arc::new(Token {
             id: 105,
             token: "benchmark".into(),
@@ -148,6 +149,54 @@ fn prepare(store: &Store) -> Result<(Actor, Arc<Repo>), ApiError> {
         });
         Ok((Actor::User { token, user }, repo))
     })
+}
+
+fn chain(tx: &mut TxMut<'_>) -> Result<(), ApiError> {
+    tx.table_mut::<Accounts>().insert(account(
+        200,
+        "chain",
+        AccountKind::Organization,
+        node_id::ORGANIZATION,
+    ))?;
+    tx.table_mut::<Accounts>()
+        .insert(account(201, "carol", AccountKind::User, node_id::USER))?;
+    tx.table_mut::<Memberships>().insert(Membership {
+        id: 202,
+        org_id: 200,
+        user_id: 2,
+        role: OrgRole::Member,
+        state: MembershipState::Active,
+    })?;
+    let carol = || {
+        vec![TeamMember {
+            user_id: 201,
+            role: TeamRole::Member,
+        }]
+    };
+    let team = |id: i64, parent_id: Option<i64>, members: Vec<TeamMember>| Team {
+        id,
+        node_id: node_id::entity(node_id::TEAM, id),
+        org_id: 200,
+        name: format!("Team {id}"),
+        slug: format!("team-{id}"),
+        description: None,
+        privacy: TeamPrivacy::Closed,
+        notifications_enabled: true,
+        parent_id,
+        members,
+        repos: Vec::new(),
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    };
+    for id in 1_000..2_000 {
+        tx.table_mut::<Teams>()
+            .insert(team(id, (id > 1_000).then(|| id - 1), carol()))?;
+    }
+    tx.table_mut::<Teams>()
+        .insert(team(3_000, None, Vec::new()))?;
+    tx.table_mut::<Teams>()
+        .insert(team(3_001, Some(3_000), carol()))?;
+    Ok(())
 }
 
 fn bench(c: &mut Criterion) {
@@ -186,6 +235,7 @@ fn bench(c: &mut Criterion) {
         ("/orgs/acme/teams/team-5/memberships/bob", ""),
         ("/orgs/acme/teams/team-6/repos/acme/demo", ""),
         ("/repos/acme/demo/collaborators/bob/permission", ""),
+        ("/orgs/chain/teams/team-3000/memberships/carol", ""),
     ] {
         let route = rest
             .route(&Method::GET, path)
