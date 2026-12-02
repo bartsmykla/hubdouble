@@ -20,6 +20,7 @@ const APP_ONLY_422: &str =
     "the pinned description lists 422, the docs name no cause, and only an App can call it";
 
 const HOOK_DELIVERY_422: &str = "the pinned description lists 422 for a delivery read or redelivery, and the docs name no cause";
+const COLLABORATOR_REMOVAL_422: &str = "the pinned description lists 422 for removing a collaborator, the docs name no cause, and a removal is a write that live GitHub may not take from this suite";
 
 const GPG_KEY_DELETE_422: &str =
     "the pinned description lists 422 for the deletion of a GPG key, and the docs name no cause";
@@ -74,6 +75,11 @@ const DESCRIBED_NOT_SENT: &[(&str, Case, &str)] = &[
         "POST /repos/{owner}/{repo}/pulls/{pull_number}/copilot-code-review",
         Case::Success,
         "hubdouble has no Copilot, so every repository is ineligible for Copilot code review (docs/fidelity.md)",
+    ),
+    (
+        "DELETE /repos/{owner}/{repo}/collaborators/{username}",
+        Case::Invalid,
+        COLLABORATOR_REMOVAL_422,
     ),
 ];
 

@@ -1,0 +1,374 @@
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use http::StatusCode;
+use http::header::LOCATION;
+use hubdouble_admin::{Admin, Registrar, SeedCtx};
+use hubdouble_model::{ApiError, FieldError, Grant, Requirement, Scope, Timestamp};
+use hubdouble_render::Urls;
+use hubdouble_rest::{Ctx, Reply};
+use hubdouble_store::{Accounts, Deleted, Entity, Repos, Rows, Tx, TxMut};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::invitations::{administers, seeded_person, seeded_repository, sender};
+
+const READ: Requirement = Requirement {
+    any_of: &[Grant::read("administration")],
+    all_of: &[],
+    scope: Scope::Repo,
+    scopes: &[],
+};
+const WRITE: Requirement = Requirement {
+    any_of: &[Grant::write("administration")],
+    all_of: &[],
+    scope: Scope::Repo,
+    scopes: &[],
+};
+
+const KEY_TYPES: [&str; 7] = [
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
+pub(crate) type DeployKeys = Rows<DeployKey>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DeployKey {
+    pub(crate) id: i64,
+    pub(crate) repo_id: i64,
+    pub(crate) key: String,
+    pub(crate) title: String,
+    pub(crate) read_only: bool,
+    pub(crate) added_by: Option<String>,
+    pub(crate) created_at: Timestamp,
+    pub(crate) last_used: Option<Timestamp>,
+}
+
+impl Entity for DeployKey {
+    fn id(&self) -> i64 {
+        self.id
+    }
+    fn repo_id(&self) -> Option<i64> {
+        Some(self.repo_id)
+    }
+    fn keys(&self) -> Vec<String> {
+        vec![self.key.clone()]
+    }
+}
+
+pub(crate) fn register(r: &mut Registrar<'_>) {
+    r.store.register_table::<DeployKeys>().on_delete(forget);
+    let rest = &mut *r.rest;
+    rest.handle("repos/list-deploy-keys", READ, list);
+    rest.handle("repos/create-deploy-key", WRITE, create);
+    rest.handle("repos/get-deploy-key", READ, get);
+    rest.handle("repos/delete-deploy-key", WRITE, delete);
+    seed(r.admin);
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a deletion subscriber returns a Result"
+)]
+pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    if let Deleted::Repo(repo) = deleted {
+        tx.table_mut::<DeployKeys>().remove_in_repo(repo.id);
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct View<'a> {
+    id: i64,
+    key: &'a str,
+    url: String,
+    title: &'a str,
+    verified: bool,
+    created_at: Timestamp,
+    read_only: bool,
+    added_by: Option<&'a str>,
+    last_used: Option<Timestamp>,
+    enabled: bool,
+}
+
+fn view<'a>(urls: &Urls, full_name: &str, key: &'a DeployKey) -> View<'a> {
+    View {
+        id: key.id,
+        key: &key.key,
+        url: format!("{}/repos/{full_name}/keys/{}", urls.api, key.id),
+        title: &key.title,
+        verified: true,
+        created_at: key.created_at,
+        read_only: key.read_only,
+        added_by: key.added_by.as_deref(),
+        last_used: key.last_used,
+        enabled: true,
+    }
+}
+
+fn invalid_key(message: &str) -> ApiError {
+    ApiError::unprocessable("Validation Failed").with_error(FieldError {
+        resource: "PublicKey".to_owned(),
+        field: "key".to_owned(),
+        code: "custom".to_owned(),
+        message: Some(message.to_owned()),
+        value: None,
+    })
+}
+
+fn parse_key(text: &str) -> Option<(String, Option<String>)> {
+    let mut parts = text.split_ascii_whitespace();
+    let kind = parts.next()?;
+    let blob = parts.next()?;
+    if !KEY_TYPES.contains(&kind) {
+        return None;
+    }
+    let bytes = STANDARD.decode(blob).ok()?;
+    let length = usize::try_from(u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
+    if bytes.get(4..4usize.checked_add(length)?)? != kind.as_bytes() {
+        return None;
+    }
+    let comment: Vec<&str> = parts.collect();
+    let comment = (!comment.is_empty()).then(|| comment.join(" "));
+    Some((format!("{kind} {blob}"), comment))
+}
+
+struct NewKey {
+    repo_id: i64,
+    text: String,
+    title: Option<String>,
+    read_only: bool,
+    added_by: Option<String>,
+    created_at: Timestamp,
+    last_used: Option<Timestamp>,
+}
+
+fn insert(tx: &mut TxMut<'_>, new: NewKey, sender_id: i64) -> Result<Arc<DeployKey>, ApiError> {
+    let (key, comment) = parse_key(&new.text).ok_or_else(|| {
+        invalid_key("key is invalid. You must supply a key in OpenSSH public key format")
+    })?;
+    if tx.table::<DeployKeys>().by_key(&key).is_some() {
+        return Err(invalid_key("key is already in use"));
+    }
+    let row = DeployKey {
+        id: tx.next_id(),
+        repo_id: new.repo_id,
+        key,
+        title: new.title.or(comment).unwrap_or_default(),
+        read_only: new.read_only,
+        added_by: new.added_by,
+        created_at: new.created_at,
+        last_used: new.last_used,
+    };
+    let row = tx.table_mut::<DeployKeys>().insert(row)?;
+    send(tx, &row, "created", sender_id)?;
+    Ok(row)
+}
+
+fn send(
+    tx: &mut TxMut<'_>,
+    key: &DeployKey,
+    action: &'static str,
+    sender_id: i64,
+) -> Result<(), ApiError> {
+    let full_name = full_name_of(tx, key.repo_id)?;
+    let urls = Urls::new(tx.config(), "");
+    let mut rendered = json!(view(&urls, &full_name, key));
+    if let Some(fields) = rendered.as_object_mut() {
+        for rest_only in ["added_by", "enabled", "last_used"] {
+            fields.remove(rest_only);
+        }
+    }
+    let mut payload = Map::new();
+    payload.insert("key".to_owned(), rendered);
+    crate::emit(tx, "deploy_key", action, key.repo_id, sender_id, payload);
+    Ok(())
+}
+
+fn full_name_of(tx: &Tx, repo_id: i64) -> Result<String, ApiError> {
+    let repo = tx
+        .table::<Repos>()
+        .get(repo_id)
+        .ok_or_else(ApiError::not_found)?;
+    crate::full_name(tx, repo)
+}
+
+fn visible(ctx: &Ctx<'_>) -> Result<(), ApiError> {
+    if administers(ctx.tx(), ctx.actor(), ctx.repo()?) {
+        Ok(())
+    } else {
+        Err(ApiError::not_found())
+    }
+}
+
+fn held(ctx: &Ctx<'_>) -> Result<Arc<DeployKey>, ApiError> {
+    let id = ctx.param_i64("key_id")?;
+    let repo_id = ctx.repo()?.id;
+    ctx.tx()
+        .table::<DeployKeys>()
+        .get(id)
+        .filter(|k| k.repo_id == repo_id)
+        .cloned()
+        .ok_or_else(ApiError::not_found)
+}
+
+fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    visible(ctx)?;
+    let repo = ctx.repo()?;
+    let full_name = crate::full_name(ctx.tx(), repo)?;
+    let rows: Vec<&Arc<DeployKey>> = ctx.tx().table::<DeployKeys>().in_repo(repo.id).collect();
+    ctx.page(&rows, |k| view(ctx.urls(), &full_name, k))
+}
+
+fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    visible(ctx)?;
+    let key = held(ctx)?;
+    let full_name = crate::full_name(ctx.tx(), ctx.repo()?)?;
+    Reply::json(&view(ctx.urls(), &full_name, &key))
+}
+
+#[derive(Deserialize)]
+struct Create {
+    key: Option<String>,
+    title: Option<String>,
+    read_only: Option<bool>,
+}
+
+fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let body: Create = ctx.body()?;
+    let text = body
+        .key
+        .ok_or_else(|| ApiError::unprocessable("Invalid request.\n\n\"key\" wasn't supplied."))?;
+    let repo_id = ctx.repo()?.id;
+    let by = sender(ctx)?;
+    let added_by =
+        matches!(ctx.actor(), hubdouble_auth::Actor::User { .. }).then(|| by.login.clone());
+    let new = NewKey {
+        repo_id,
+        text,
+        title: body.title,
+        read_only: body.read_only.unwrap_or(false),
+        added_by,
+        created_at: ctx.now(),
+        last_used: None,
+    };
+    let key = insert(ctx.tx_mut()?, new, by.id)?;
+    let full_name = crate::full_name(ctx.tx(), ctx.repo()?)?;
+    let rendered = view(ctx.urls(), &full_name, &key);
+    let location = rendered.url.clone();
+    Reply::json(&rendered)?
+        .status(StatusCode::CREATED)
+        .header(LOCATION, &location)
+}
+
+fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    let key = held(ctx)?;
+    let by = sender(ctx)?;
+    let tx = ctx.tx_mut()?;
+    tx.table_mut::<DeployKeys>().remove(key.id);
+    send(tx, &key, "deleted", by.id)?;
+    Ok(Reply::empty())
+}
+
+fn seed(admin: &mut Admin) {
+    admin.kind("deploy_key", seed_key);
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeySeed {
+    repository: String,
+    key: String,
+    title: Option<String>,
+    read_only: Option<bool>,
+    added_by: Option<String>,
+    created_at: Option<String>,
+    last_used: Option<String>,
+}
+
+fn time(text: Option<&str>, field: &str) -> Result<Option<Timestamp>, ApiError> {
+    text.map(|t| {
+        Timestamp::parse(t)
+            .map_err(|_| ApiError::unprocessable(format!("{field} is not an RFC 3339 time")))
+    })
+    .transpose()
+}
+
+fn seed_key(ctx: &mut SeedCtx<'_>, body: Value) -> Result<(), ApiError> {
+    let seed: KeySeed =
+        serde_json::from_value(body).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let repo = seeded_repository(&ctx.tx, &seed.repository)?;
+    let sender_id = match seed.added_by.as_deref() {
+        Some(login) => seeded_person(&ctx.tx, login)?.id,
+        None => repo.owner_id,
+    };
+    let added_by = match seed.added_by {
+        Some(login) => Some(login),
+        None => ctx
+            .tx
+            .table::<Accounts>()
+            .get(repo.owner_id)
+            .map(|a| a.login.clone()),
+    };
+    let new = NewKey {
+        repo_id: repo.id,
+        text: seed.key,
+        title: seed.title,
+        read_only: seed.read_only.unwrap_or(false),
+        added_by,
+        created_at: time(seed.created_at.as_deref(), "created_at")?
+            .unwrap_or_else(|| ctx.clock.now()),
+        last_used: time(seed.last_used.as_deref(), "last_used")?,
+    };
+    insert(&mut ctx.tx, new, sender_id)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_key;
+
+    const ED25519: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+
+    #[test]
+    fn a_key_line_parses_to_its_type_and_blob_and_keeps_its_comment() {
+        // Given an ed25519 public key line with a comment of two words
+        let line = format!("{ED25519} deploy at example");
+
+        // When it is parsed
+        let parsed = parse_key(&line);
+
+        // Then the stored form drops the comment, which is returned apart
+        assert_eq!(
+            parsed,
+            Some((ED25519.to_owned(), Some("deploy at example".to_owned())))
+        );
+    }
+
+    #[test]
+    fn a_key_whose_blob_names_another_type_or_an_unknown_type_is_refused() {
+        // Given an ed25519 blob labelled as RSA, a DSA line, a private key header and garbage
+        let blob = ED25519.split_once(' ').map_or_default(|(_, b)| b);
+        let lines = [
+            format!("ssh-rsa {blob}"),
+            format!("ssh-dss {blob}"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----".to_owned(),
+            "ssh-ed25519 not-base64!".to_owned(),
+            "ssh-ed25519".to_owned(),
+        ];
+
+        // When each is parsed
+        let parsed: Vec<_> = lines.iter().map(|l| parse_key(l)).collect();
+
+        // Then none is a key
+        assert!(parsed.iter().all(Option::is_none), "{parsed:?}");
+    }
+}

@@ -1,0 +1,653 @@
+use std::collections::BTreeMap;
+
+use http::Method;
+use hubdouble_model::{Timestamp, Token, TokenKind};
+use hubdouble_store::Tokens;
+use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer, fixture, validate};
+use serde_json::{Value, json};
+
+const INSTALLATION_TOKEN: &str = "ghs_collaborators_conformance_installation";
+const DAVE: &str = "dave";
+const DAVE_TOKEN: &str = "ghp_da5e00000000000000000000000000000000";
+const NOTES: &str = "repos/alice/notes";
+const PUBLIC: &str = "repos/acme/public";
+const KEY_ONE: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHaSw601QLuAPAILOu5mzYiHEjI06gxucUPArdc/9DHt";
+const KEY_TWO: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID/EzP50WHDiwNmfcfMP8GVsje3UHMHX09N2sNvmheLz";
+const KEY_THREE: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItbnbDBPbJCVsgpqjZKqQxtLroxi5IypKuTE7lU01Vf";
+
+fn entries() -> Vec<Value> {
+    let mut entries = fixture::seed();
+    for entry in &mut entries {
+        if entry["kind"] == "app" {
+            entry["events"] = json!(["member", "deploy_key"]);
+            entry["permissions"]["members"] = json!("read");
+            entry["permissions"]["deployments"] = json!("read");
+        }
+        if entry["kind"] == "installation" {
+            entry["permissions"]["members"] = json!("read");
+            entry["permissions"]["deployments"] = json!("read");
+        }
+    }
+    entries.push(json!({"kind": "user", "id": 1004, "login": DAVE,
+                        "tokens": [{"token": DAVE_TOKEN}]}));
+    entries.push(
+        json!({"kind": "repository", "owner": fixture::ALICE, "name": "notes",
+                        "visibility": "private", "files": {"README.md": "# notes\n"}}),
+    );
+    entries
+}
+
+async fn start(extra: Vec<Value>) -> TestServer {
+    let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for entry in entries().into_iter().chain(extra) {
+        builder = builder.entry(entry);
+    }
+    let server = builder.start().await;
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: INSTALLATION_TOKEN.to_owned(),
+                kind: TokenKind::Installation,
+                app_id: Some(fixture::APP_ID),
+                installation_id: Some(fixture::INSTALLATION_ID),
+                user_id: None,
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("insert the installation token: {e}"));
+    server
+}
+
+fn user(server: &TestServer, token: &str) -> GoGithub {
+    GoGithub::new(server).with_token(token)
+}
+
+fn checked(answer: &Answer, status: u16) -> Value {
+    assert_eq!(
+        answer.status.as_u16(),
+        status,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    if answer.body.is_empty() {
+        Value::Null
+    } else {
+        answer.json()
+    }
+}
+
+async fn put(client: &GoGithub, path: &str, body: &Value) -> Answer {
+    client.call_json(Method::PUT, path, body).await
+}
+
+async fn role(server: &TestServer, login: &str) -> Value {
+    let alice = user(server, fixture::ALICE_TOKEN);
+    let path = format!("{PUBLIC}/collaborators/{login}/permission");
+    checked(&alice.get(&path).await, 200)["role_name"].clone()
+}
+
+async fn deliveries(server: &TestServer, event: &str) -> Vec<Value> {
+    let all: Vec<Delivery> = server.deliveries_in_queue_order().await;
+    all.iter()
+        .filter(|d| d.header("x-github-event") == event)
+        .map(|d| {
+            assert!(d.signed_with(fixture::WEBHOOK_SECRET), "unsigned {event}");
+            let payload = d.json();
+            let action = payload["action"].as_str().map(str::to_owned);
+            validate::webhook_payload(event, action.as_deref(), &payload)
+                .unwrap_or_else(|e| panic!("{event}: {e:?}"));
+            payload
+        })
+        .collect()
+}
+
+fn ids(list: &Value) -> Vec<i64> {
+    list.as_array()
+        .unwrap_or_else(|| panic!("not a list: {list}"))
+        .iter()
+        .map(|i| i["id"].as_i64().unwrap_or_default())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_outside_user_is_invited_and_becomes_a_collaborator_only_on_accepting() {
+    // Given alice, an owner of acme, and carol, who is not a member of acme
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let carol = user(&server, fixture::CAROL_TOKEN);
+
+    // When alice adds carol to acme/public as a triager
+    let invited = put(
+        &alice,
+        &format!("{PUBLIC}/collaborators/carol"),
+        &json!({"permission": "triage"}),
+    )
+    .await;
+    let invitation = checked(&invited, 201);
+    let before = role(&server, fixture::CAROL).await;
+    let pending = checked(&carol.get("user/repository_invitations").await, 200);
+    let accepted = carol
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", invitation["id"]),
+        )
+        .await;
+    let after = role(&server, fixture::CAROL).await;
+    let left = checked(&carol.get("user/repository_invitations").await, 200);
+    let sent = deliveries(&server, "member").await;
+
+    // Then GitHub's invitation names both users, the triage role, and the invitee's URL
+    let id = invitation["id"].as_i64().unwrap_or_default();
+    assert_eq!(invitation["invitee"]["login"], "carol");
+    assert_eq!(invitation["inviter"]["login"], "alice");
+    assert_eq!(invitation["permissions"], "triage");
+    assert_eq!(invitation["expired"], false);
+    assert_eq!(invitation["repository"]["full_name"], "acme/public");
+    assert!(
+        invitation["repository"].get("git_url").is_none(),
+        "{invitation}"
+    );
+    assert!(
+        invitation["url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with(&format!("/user/repository_invitations/{id}"))),
+        "{invitation}"
+    );
+    assert!(
+        invitation["html_url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("/acme/public/invitations")),
+        "{invitation}"
+    );
+
+    // And carol had no role until she accepted, and has the triage role after
+    assert_eq!(before, "");
+    assert_eq!(ids(&pending), vec![id]);
+    checked(&accepted, 204);
+    assert_eq!(after, "triage");
+    assert_eq!(ids(&left), Vec::<i64>::new());
+
+    // And only the acceptance sent member added, by carol, without the changes that the
+    // webhook schema allows only for a write or admin role
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["action"], "added");
+    assert_eq!(sent[0]["member"]["login"], "carol");
+    assert_eq!(sent[0]["sender"]["login"], "carol");
+    assert!(sent[0].get("changes").is_none(), "{}", sent[0]);
+    assert_eq!(sent[0]["repository"]["full_name"], "acme/public");
+}
+
+#[tokio::test]
+async fn an_organization_member_is_added_at_once_and_a_collaborator_changes_role_or_leaves() {
+    // Given alice, an owner of acme, and bob, a member of acme without a role on acme/public
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let path = format!("{PUBLIC}/collaborators/bob");
+
+    // When alice adds bob as a maintainer, adds him again as an admin, and removes him
+    let added = put(&alice, &path, &json!({"permission": "maintain"})).await;
+    let listed = checked(&alice.get(&format!("{PUBLIC}/invitations")).await, 200);
+    let maintains = role(&server, fixture::BOB).await;
+    let quiet = deliveries(&server, "member").await;
+    let promoted = put(&alice, &path, &json!({"permission": "admin"})).await;
+    let administers = role(&server, fixture::BOB).await;
+    let same = put(&alice, &path, &json!({})).await;
+    let removed = alice.call(Method::DELETE, &path).await;
+    let gone = role(&server, fixture::BOB).await;
+    let sent = deliveries(&server, "member").await;
+
+    // Then the member was added without an invitation or a member event
+    checked(&added, 204);
+    assert_eq!(ids(&listed), Vec::<i64>::new());
+    assert_eq!(maintains, "maintain");
+    assert_eq!(quiet.len(), 0, "{quiet:?}");
+
+    // And the new role and the removal each answer 204 and send their member event
+    checked(&promoted, 204);
+    assert_eq!(administers, "admin");
+    checked(&same, 204);
+    checked(&removed, 204);
+    assert_eq!(gone, "");
+    let actions: Vec<&str> = sent
+        .iter()
+        .map(|p| p["action"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(actions, ["edited", "removed"]);
+    assert_eq!(sent[0]["changes"]["old_permission"]["from"], "write");
+    assert_eq!(sent[0]["member"]["login"], "bob");
+    assert_eq!(sent[1]["member"]["login"], "bob");
+    assert_eq!(sent[1]["sender"]["login"], "alice");
+}
+
+#[tokio::test]
+async fn a_personal_repository_invites_as_a_writer_and_refuses_its_owner() {
+    // Given alice's private repository alice/notes
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+
+    // When alice adds bob with a permission, adds him again, adds herself and an unknown login
+    let first = put(
+        &alice,
+        &format!("{NOTES}/collaborators/bob"),
+        &json!({"permission": "admin"}),
+    )
+    .await;
+    let again = put(&alice, &format!("{NOTES}/collaborators/bob"), &json!({})).await;
+    let herself = put(&alice, &format!("{NOTES}/collaborators/alice"), &json!({})).await;
+    let nobody = put(&alice, &format!("{NOTES}/collaborators/nobody"), &json!({})).await;
+    let invitations = checked(&alice.get(&format!("{NOTES}/invitations")).await, 200);
+
+    // Then the permission is ignored, as the docs say, and the pending invitation is answered again
+    let first = checked(&first, 201);
+    assert_eq!(first["permissions"], "write");
+    assert_eq!(checked(&again, 201)["id"], first["id"]);
+    assert_eq!(
+        ids(&invitations),
+        vec![first["id"].as_i64().unwrap_or_default()]
+    );
+
+    // And the owner is refused with a custom Repository error, and an unknown login is not found
+    let refused = checked(&herself, 422);
+    assert_eq!(refused["message"], "Validation Failed");
+    assert_eq!(refused["errors"][0]["resource"], "Repository");
+    assert_eq!(refused["errors"][0]["code"], "custom");
+    checked(&nobody, 404);
+}
+
+#[tokio::test]
+async fn an_admin_lists_changes_and_withdraws_an_invitation() {
+    // Given alice's invitation of carol to acme/public, and bob, who is no admin of it
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let bob = user(&server, fixture::BOB_TOKEN);
+    let carol = user(&server, fixture::CAROL_TOKEN);
+    let invitation = checked(
+        &put(&alice, &format!("{PUBLIC}/collaborators/carol"), &json!({})).await,
+        201,
+    );
+    let one = format!("{PUBLIC}/invitations/{}", invitation["id"]);
+
+    // When alice lists, changes the role, and deletes it, and bob lists
+    let listed = checked(&alice.get(&format!("{PUBLIC}/invitations")).await, 200);
+    let changed = alice
+        .call_json(Method::PATCH, &one, &json!({"permissions": "maintain"}))
+        .await;
+    let seen = checked(&carol.get("user/repository_invitations").await, 200);
+    let unknown_role = alice
+        .call_json(Method::PATCH, &one, &json!({"permissions": "owner"}))
+        .await;
+    let refused = bob.get(&format!("{PUBLIC}/invitations")).await;
+    let deleted = alice.call(Method::DELETE, &one).await;
+    let after = checked(&alice.get(&format!("{PUBLIC}/invitations")).await, 200);
+    let gone = alice
+        .call_json(Method::PATCH, &one, &json!({"permissions": "read"}))
+        .await;
+    let accepted = carol
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", invitation["id"]),
+        )
+        .await;
+
+    // Then the list held it, the change shows to the invitee, and the deletion ends it
+    assert_eq!(listed[0]["permissions"], "write");
+    assert_eq!(ids(&listed), ids(&seen));
+    assert_eq!(checked(&changed, 200)["permissions"], "maintain");
+    assert_eq!(seen[0]["permissions"], "maintain");
+    checked(&unknown_role, 422);
+    assert_eq!(refused.status.as_u16(), 403);
+    checked(&deleted, 204);
+    assert_eq!(ids(&after), Vec::<i64>::new());
+    checked(&gone, 404);
+    checked(&accepted, 404);
+    assert_eq!(role(&server, fixture::CAROL).await, "");
+}
+
+#[tokio::test]
+async fn an_invitee_declines_and_an_invitation_older_than_seven_days_cannot_be_accepted() {
+    // Given an invitation of dave to acme/public made on 2020-01-01, which GitHub expires after
+    // seven days, and a current one to alice/notes
+    let server = start(vec![json!({
+        "kind": "repository_invitation", "repository": "acme/public", "invitee": DAVE,
+        "inviter": fixture::ALICE, "permission": "read", "created_at": "2020-01-01T00:00:00Z"})])
+    .await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let dave = user(&server, DAVE_TOKEN);
+    let carol = user(&server, fixture::CAROL_TOKEN);
+    let current = checked(
+        &put(&alice, &format!("{NOTES}/collaborators/{DAVE}"), &json!({})).await,
+        201,
+    );
+
+    // When dave lists, accepts the old one, carol declines dave's current one, and dave declines it
+    let listed = checked(&dave.get("user/repository_invitations").await, 200);
+    let old = listed
+        .as_array()
+        .and_then(|l| {
+            l.iter()
+                .find(|i| i["repository"]["full_name"] == "acme/public")
+        })
+        .cloned()
+        .unwrap_or_default();
+    let late = dave
+        .call(
+            Method::PATCH,
+            &format!("user/repository_invitations/{}", old["id"]),
+        )
+        .await;
+    let not_hers = carol
+        .call(
+            Method::DELETE,
+            &format!("user/repository_invitations/{}", current["id"]),
+        )
+        .await;
+    let declined = dave
+        .call(
+            Method::DELETE,
+            &format!("user/repository_invitations/{}", current["id"]),
+        )
+        .await;
+    let left = checked(&dave.get("user/repository_invitations").await, 200);
+
+    // Then the old one is listed as expired and refused, and only the invitee declines
+    assert_eq!(listed.as_array().map(Vec::len), Some(2));
+    assert_eq!(old["expired"], true);
+    assert_eq!(old["created_at"], "2020-01-01T00:00:00Z");
+    assert_eq!(current["expired"], false);
+    checked(&late, 404);
+    checked(&not_hers, 404);
+    checked(&declined, 204);
+    assert_eq!(ids(&left), vec![old["id"].as_i64().unwrap_or_default()]);
+    assert_eq!(role(&server, DAVE).await, "");
+}
+
+#[tokio::test]
+async fn removing_a_collaborator_cancels_the_invitations_they_sent() {
+    // Given carol, an admin collaborator of acme/public by an accepted invitation, who invites dave
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let carol = user(&server, fixture::CAROL_TOKEN);
+    let invitation = checked(
+        &put(
+            &alice,
+            &format!("{PUBLIC}/collaborators/carol"),
+            &json!({"permission": "admin"}),
+        )
+        .await,
+        201,
+    );
+    checked(
+        &carol
+            .call(
+                Method::PATCH,
+                &format!("user/repository_invitations/{}", invitation["id"]),
+            )
+            .await,
+        204,
+    );
+    let sent = checked(
+        &put(
+            &carol,
+            &format!("{PUBLIC}/collaborators/{DAVE}"),
+            &json!({}),
+        )
+        .await,
+        201,
+    );
+
+    // When alice removes carol
+    let removed = alice
+        .call(Method::DELETE, &format!("{PUBLIC}/collaborators/carol"))
+        .await;
+    let left = checked(&alice.get(&format!("{PUBLIC}/invitations")).await, 200);
+
+    // Then carol's invitation of dave is gone with her
+    assert_eq!(sent["inviter"]["login"], "carol");
+    checked(&removed, 204);
+    assert_eq!(ids(&left), Vec::<i64>::new());
+    assert_eq!(role(&server, fixture::CAROL).await, "");
+
+    // And her acceptance as an admin and her removal sent member added and removed
+    let events = deliveries(&server, "member").await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["action"], "added");
+    assert_eq!(events[0]["changes"]["permission"]["to"], "admin");
+    assert_eq!(events[1]["action"], "removed");
+    assert_eq!(events[1]["member"]["login"], "carol");
+}
+
+#[tokio::test]
+async fn an_admin_creates_lists_reads_and_deletes_deploy_keys() {
+    // Given alice, an owner of acme, and carol, who only reads acme/private
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let carol = user(&server, fixture::CAROL_TOKEN);
+    let keys = format!("{PUBLIC}/keys");
+
+    // When alice adds a read-only key with a comment and a key with GitHub's defaults
+    let created = alice
+        .post(
+            &keys,
+            &json!({"title": "ci", "key": format!("{KEY_ONE} ci@example"), "read_only": true}),
+        )
+        .await;
+    let first = checked(&created, 201);
+    let second = checked(
+        &alice
+            .post(&keys, &json!({"key": format!("{KEY_TWO} deploy@host")}))
+            .await,
+        201,
+    );
+    let listed = checked(&alice.get(&keys).await, 200);
+    let one = format!("{keys}/{}", first["id"]);
+    let read = checked(&alice.get(&one).await, 200);
+    let hidden = carol.get("repos/acme/private/keys").await;
+    let not_a_number = alice.get(&format!("{keys}/abc")).await;
+    let deleted = alice.call(Method::DELETE, &one).await;
+    let gone = alice.get(&one).await;
+    let sent = deliveries(&server, "deploy_key").await;
+
+    // Then the answer is GitHub's deploy key, without the comment, at its Location
+    assert_eq!(created.header("location"), first["url"]);
+    assert_eq!(first["key"], KEY_ONE);
+    assert_eq!(first["title"], "ci");
+    assert_eq!(first["read_only"], true);
+    assert_eq!(first["verified"], true);
+    assert_eq!(first["added_by"], "alice");
+    assert_eq!(first["last_used"], Value::Null);
+    assert_eq!(second["read_only"], false);
+    assert_eq!(second["title"], "deploy@host");
+    assert_eq!(ids(&listed), ids(&json!([first, second])));
+    assert_eq!(read, first);
+
+    // And a reader without admin, a key ID that is not a number, and a deleted key are not found
+    checked(&hidden, 404);
+    checked(&not_a_number, 404);
+    checked(&deleted, 204);
+    checked(&gone, 404);
+
+    // And each write sent its deploy_key event with the key
+    let actions: Vec<(&str, &Value)> = sent
+        .iter()
+        .map(|p| (p["action"].as_str().unwrap_or_default(), &p["key"]["id"]))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("created", &first["id"]),
+            ("created", &second["id"]),
+            ("deleted", &first["id"])
+        ]
+    );
+    assert_eq!(sent[0]["sender"]["login"], "alice");
+}
+
+#[tokio::test]
+async fn a_deploy_key_must_be_a_new_openssh_public_key() {
+    // Given a key already on acme/public
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    checked(
+        &alice
+            .post(&format!("{PUBLIC}/keys"), &json!({"key": KEY_ONE}))
+            .await,
+        201,
+    );
+
+    // When alice adds the same key to alice/notes, a private key header, and no key
+    let reused = alice
+        .post(
+            &format!("{NOTES}/keys"),
+            &json!({"key": format!("{KEY_ONE} other comment")}),
+        )
+        .await;
+    let invalid = alice
+        .post(
+            &format!("{NOTES}/keys"),
+            &json!({"key": "-----BEGIN OPENSSH PRIVATE KEY-----"}),
+        )
+        .await;
+    let missing = alice
+        .post(&format!("{NOTES}/keys"), &json!({"title": "none"}))
+        .await;
+    let listed = checked(&alice.get(&format!("{NOTES}/keys")).await, 200);
+
+    // Then each is refused with GitHub's PublicKey key error or a missing field, and nothing is added
+    for refused in [&reused, &invalid] {
+        let body = checked(refused, 422);
+        assert_eq!(body["errors"][0]["resource"], "PublicKey");
+        assert_eq!(body["errors"][0]["field"], "key");
+        assert_eq!(body["errors"][0]["code"], "custom");
+    }
+    checked(&missing, 422);
+    assert_eq!(ids(&listed), Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn a_seeded_deploy_key_keeps_the_use_github_recorded() {
+    // Given a deploy key seeded on acme/public with its last use and the user who added it
+    let server = start(vec![json!({
+        "kind": "deploy_key", "repository": "acme/public", "key": KEY_THREE, "title": "mirror",
+        "read_only": true, "added_by": fixture::BOB, "created_at": "2026-01-02T03:04:05Z",
+        "last_used": "2026-02-03T04:05:06Z"})])
+    .await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+
+    // When alice lists the keys
+    let listed = checked(&alice.get(&format!("{PUBLIC}/keys")).await, 200);
+
+    // Then the key has the seeded values, and the seed sent no webhook
+    assert_eq!(listed[0]["title"], "mirror");
+    assert_eq!(listed[0]["added_by"], "bob");
+    assert_eq!(listed[0]["created_at"], "2026-01-02T03:04:05Z");
+    assert_eq!(listed[0]["last_used"], "2026-02-03T04:05:06Z");
+    assert_eq!(deliveries(&server, "deploy_key").await.len(), 0);
+}
+
+#[tokio::test]
+async fn an_installation_without_administration_is_refused_and_a_hidden_repository_is_not_found() {
+    // Given an installation on acme/public without the administration permission, alice's
+    // invitation and key there, and bob, who cannot see acme/private
+    let server = start(vec![]).await;
+    let alice = user(&server, fixture::ALICE_TOKEN);
+    let app = user(&server, INSTALLATION_TOKEN);
+    let bob = user(&server, fixture::BOB_TOKEN);
+    let invitation = checked(
+        &put(&alice, &format!("{PUBLIC}/collaborators/carol"), &json!({})).await,
+        201,
+    );
+    let key = checked(
+        &alice
+            .post(&format!("{PUBLIC}/keys"), &json!({"key": KEY_ONE}))
+            .await,
+        201,
+    );
+    let calls = |repo: &str| {
+        vec![
+            (
+                Method::PUT,
+                format!("repos/{repo}/collaborators/dave"),
+                Some(json!({})),
+            ),
+            (
+                Method::DELETE,
+                format!("repos/{repo}/collaborators/carol"),
+                None,
+            ),
+            (Method::GET, format!("repos/{repo}/invitations"), None),
+            (
+                Method::PATCH,
+                format!("repos/{repo}/invitations/{}", invitation["id"]),
+                Some(json!({"permissions": "read"})),
+            ),
+            (
+                Method::DELETE,
+                format!("repos/{repo}/invitations/{}", invitation["id"]),
+                None,
+            ),
+            (Method::GET, format!("repos/{repo}/keys"), None),
+            (
+                Method::POST,
+                format!("repos/{repo}/keys"),
+                Some(json!({"key": KEY_TWO})),
+            ),
+            (
+                Method::GET,
+                format!("repos/{repo}/keys/{}", key["id"]),
+                None,
+            ),
+            (
+                Method::DELETE,
+                format!("repos/{repo}/keys/{}", key["id"]),
+                None,
+            ),
+        ]
+    };
+
+    // When the installation calls each operation on acme/public, and bob on acme/private
+    let mut refused = Vec::new();
+    for (method, path, body) in calls("acme/public") {
+        let answer = match &body {
+            Some(body) => app.call_json(method.clone(), &path, body).await,
+            None => app.call(method.clone(), &path).await,
+        };
+        refused.push((method, path, answer));
+    }
+    let mut hidden = Vec::new();
+    for (method, path, body) in calls("acme/private") {
+        let answer = match &body {
+            Some(body) => bob.call_json(method.clone(), &path, body).await,
+            None => bob.call(method.clone(), &path).await,
+        };
+        hidden.push((method, path, answer));
+    }
+
+    // Then each is a 403 naming the administration permission, and each hidden one a 404
+    for (method, path, answer) in &refused {
+        assert_eq!(answer.status.as_u16(), 403, "{method} {path}");
+        assert!(
+            answer
+                .header("x-accepted-github-permissions")
+                .contains("administration="),
+            "{method} {path}"
+        );
+    }
+    for (method, path, answer) in &hidden {
+        assert_eq!(answer.status.as_u16(), 404, "{method} {path}");
+    }
+}
