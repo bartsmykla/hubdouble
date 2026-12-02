@@ -52,7 +52,6 @@ fn rows(tx: &Tx) -> Option<&Relations> {
     tx.try_table::<Relations>()
 }
 
-/// The issues related to `issue`, oldest relationship first.
 fn related(tx: &Tx, issue: i64) -> Vec<i64> {
     let Some(rows) = rows(tx) else {
         return Vec::new();
@@ -72,8 +71,6 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     relations::page(ctx, &issues)
 }
 
-/// Sends `issue_relates_to`: one delivery with both issues when they share a repository, and
-/// otherwise one to each repository with only its own issue, as GitHub's docs describe.
 fn changed(
     tx: &mut TxMut<'_>,
     issue: (i64, i64),

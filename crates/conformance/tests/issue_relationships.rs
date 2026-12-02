@@ -933,7 +933,6 @@ async fn a_caller_that_cannot_see_a_repository_neither_reads_nor_moves_its_relat
         PUBLIC_ONLY_TOKEN,
         &[("issues", Access::Write), ("metadata", Access::Read)],
     );
-    installation_token(&server, METADATA_TOKEN, &[("metadata", Access::Read)]);
     let app = client(&server, PUBLIC_ONLY_TOKEN);
 
     // When the installation reads the child, moves it to the public parent, and places a
@@ -955,6 +954,10 @@ async fn a_caller_that_cannot_see_a_repository_neither_reads_nor_moves_its_relat
 
     // Then the child names no parent, and both writes are refused
     assert!(read_child.get("parent_issue_url").is_none());
+    let parent_of_child = app
+        .get(&format!("{REPO}/issues/{}/parent", child.number))
+        .await;
+    assert_eq!(parent_of_child.status, StatusCode::NOT_FOUND);
     assert_eq!(moved.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(placed.status, StatusCode::UNPROCESSABLE_ENTITY);
     let still = read(
@@ -963,9 +966,27 @@ async fn a_caller_that_cannot_see_a_repository_neither_reads_nor_moves_its_relat
     )
     .await;
     assert_eq!(ids(&still), [child.id]);
+}
 
-    // When the installation without the issues grant adds a dependency, and the installation
-    // adds one in the private repository after it is archived
+#[tokio::test]
+async fn a_dependency_write_asks_for_sign_in_then_the_repository_then_the_grant() {
+    // Given an issue of each repository, and installations that cover only acme/public, one
+    // without the issues grant
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let parent = issue(&alice, REPO, "public").await;
+    let shown = issue(&alice, REPO, "shown").await;
+    let secret = issue(&alice, PRIVATE, "secret").await;
+    installation_token(
+        &server,
+        PUBLIC_ONLY_TOKEN,
+        &[("issues", Access::Write), ("metadata", Access::Read)],
+    );
+    installation_token(&server, METADATA_TOKEN, &[("metadata", Access::Read)]);
+    let app = client(&server, PUBLIC_ONLY_TOKEN);
+
+    // When the installation without the issues grant adds a dependency, the other one adds one
+    // in the private repository after it is archived, and an anonymous caller adds and removes
     let metadata = client(&server, METADATA_TOKEN);
     let denied = block(&metadata, &parent, shown.id).await;
     server
@@ -990,8 +1011,24 @@ async fn a_caller_that_cannot_see_a_repository_neither_reads_nor_moves_its_relat
             &json!({"issue_id": shown.id}),
         )
         .await;
+    let anonymous = GoGithub::new(&server)
+        .post(
+            &format!("{PRIVATE}/issues/{}/dependencies/blocked_by", secret.number),
+            &json!({"issue_id": shown.id}),
+        )
+        .await;
+    let anonymous_remove = GoGithub::new(&server)
+        .call(
+            Method::DELETE,
+            &format!(
+                "{PRIVATE}/issues/{}/dependencies/blocked_by/{}",
+                secret.number, shown.id
+            ),
+        )
+        .await;
 
-    // Then the first lacks the grant and the second finds no repository
+    // Then the first lacks the grant, the second finds no repository, and an anonymous caller
+    // must sign in first, as on every other write
     assert_eq!(denied.status, StatusCode::FORBIDDEN);
     assert!(
         denied
@@ -999,4 +1036,6 @@ async fn a_caller_that_cannot_see_a_repository_neither_reads_nor_moves_its_relat
             .contains("issues=write")
     );
     assert_eq!(archived.status, StatusCode::NOT_FOUND);
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(anonymous_remove.status, StatusCode::UNAUTHORIZED);
 }

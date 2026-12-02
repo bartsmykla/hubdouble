@@ -51,7 +51,6 @@ fn rows(tx: &Tx) -> Option<&SubIssues> {
     tx.try_table::<SubIssues>()
 }
 
-/// The sub-issues of `parent` in their parent's order.
 fn ordered(tx: &Tx, parent: i64) -> Vec<Arc<SubIssue>> {
     let mut subs: Vec<Arc<SubIssue>> =
         rows(tx).map_or_else(Vec::new, |t| t.children(parent).cloned().collect());

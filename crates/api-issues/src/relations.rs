@@ -26,9 +26,13 @@ pub(crate) const CHECKED_BY_HANDLER: Requirement = Requirement {
 };
 
 /// The repository check of [`ISSUES_WRITE`] for a route registered with
-/// [`CHECKED_BY_HANDLER`]: `404` for a repository the caller cannot see, `401` for an
-/// anonymous caller and `403` with `X-Accepted-GitHub-Permissions` without the grant.
+/// [`CHECKED_BY_HANDLER`]: `401` for an anonymous caller whatever the repository, as the choke
+/// point answers every other write, then `404` for a repository the caller cannot see and `403`
+/// with `X-Accepted-GitHub-Permissions` without the grant.
 pub(crate) fn authorize_write(ctx: &Ctx<'_>) -> Result<(), ApiError> {
+    if matches!(ctx.actor(), Actor::Anonymous) {
+        return Err(ApiError::new(401, "Requires authentication"));
+    }
     authorize(
         ctx.tx(),
         ctx.actor(),
