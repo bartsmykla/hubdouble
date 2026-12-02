@@ -94,7 +94,6 @@ fn team_invalid(field: &str) -> ApiError {
     invalid("Team", field, "invalid")
 }
 
-/// A member of a `PATCH` body: absent, `null`, or a value.
 enum Patch<T> {
     Keep,
     Clear,
@@ -186,8 +185,6 @@ fn unique(tx: &Tx, org_id: i64, team_id: i64, name: &str, slug: &str) -> Result<
     Ok(())
 }
 
-/// The parent that `parent_team_id`, or else `parent_team_slug`, names; a parent other than
-/// `current` needs an owner or a maintainer of it.
 fn parent(
     ctx: &Ctx<'_>,
     org: &Account,
@@ -254,8 +251,6 @@ fn maintainers(tx: &Tx, org: &Account, logins: &[String]) -> Result<Vec<Arc<Acco
         .collect()
 }
 
-/// The repositories that `repo_names` names, each one the organization owns or directly
-/// forked and that the caller administers, as a repository added to a team later needs.
 fn repositories(
     ctx: &Ctx<'_>,
     org: &Account,
@@ -495,11 +490,6 @@ pub fn repos(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
     })
 }
 
-/// Whether the caller may write the repository's access: a user with the admin role on it,
-/// whose classic token holds `repo`, or `public_repo` for a public repository, as plan section
-/// 4.2 asks of a repository write, and whose App user token's installation on the repository's
-/// owner selects it with `administration` write; or an installation that covers it with that
-/// permission.
 fn administers(ctx: &Ctx<'_>, org: &Account, repo: &Repo) -> bool {
     let tx = ctx.tx();
     match ctx.actor() {
@@ -536,9 +526,6 @@ fn no_admin() -> ApiError {
     ApiError::forbidden("Must have admin rights to Repository.")
 }
 
-/// The checks of a team repository write that the repository route does not make: the SSO of
-/// the team's organization, which a public repository does not ask, and that the organization
-/// owns the repository or its direct parent.
 fn team_repository(ctx: &Ctx<'_>, org: &Arc<Account>) -> Result<Arc<Repo>, ApiError> {
     auth::authorize_operation(
         ctx.tx(),
@@ -613,9 +600,6 @@ pub fn remove_team_repo(
     Ok(Reply::empty())
 }
 
-/// `GET /user/teams`: the teams of the user and their parent teams, by team ID. GitHub asks no
-/// permission of an App user token here, so its App needs only an installation on the team's
-/// organization, as such a token reaches only what both the user and the App reach.
 fn list_own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let Actor::User { user, token } = ctx.actor() else {
         return Err(ApiError::new(401, "Requires authentication"));

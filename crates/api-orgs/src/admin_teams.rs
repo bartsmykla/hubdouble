@@ -387,6 +387,14 @@ pub fn save(
     if team.privacy != old.privacy {
         changes.insert("privacy".into(), json!({ "from": old.privacy.as_str() }));
     }
+    if team.notifications_enabled != old.notifications_enabled {
+        let from = if old.notifications_enabled {
+            "notifications_enabled"
+        } else {
+            "notifications_disabled"
+        };
+        changes.insert("notification_setting".into(), json!({ "from": from }));
+    }
     team.updated_at = now;
     let saved = Arc::new(team);
     tx.table_mut::<Teams>().replace(saved.clone())?;
@@ -433,7 +441,6 @@ pub fn remove(
     changes::revoke_forks(tx, org_id, &granted, &members)
 }
 
-/// The direct members of the teams and of the teams below them, who hold what the teams give.
 fn members_below(tx: &Tx, teams: &[Team]) -> Vec<i64> {
     let table = tx.table::<Teams>();
     let ids: std::collections::BTreeSet<i64> = teams
@@ -539,7 +546,6 @@ pub fn change_member(
     Ok(())
 }
 
-/// The repositories that the teams and their ancestors give their members.
 fn granted_repos(tx: &Tx, teams: &[Team]) -> Vec<i64> {
     let table = tx.table::<Teams>();
     let ids: std::collections::BTreeSet<i64> = teams

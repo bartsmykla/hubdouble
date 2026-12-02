@@ -215,7 +215,8 @@ async fn an_owner_creates_edits_and_deletes_a_team_and_each_write_sends_its_webh
     assert_eq!(names(&events), ["team.edited"]);
     assert_eq!(
         events[0].1["changes"],
-        json!({"name": {"from": "Platform Crew"}})
+        json!({"name": {"from": "Platform Crew"},
+               "notification_setting": {"from": "notifications_enabled"}})
     );
     assert_eq!(events[0].1["team"]["permission"], "admin");
 
