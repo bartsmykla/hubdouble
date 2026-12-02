@@ -899,6 +899,19 @@ async fn the_teams_of_the_authenticated_user_include_parent_teams_and_skip_orgs_
         alices.header("x-github-sso"),
         format!("partial-results; organizations={}", fixture::SSO_ORG_ID)
     );
+
+    // When bob reads his teams again with the tag of the first answer
+    let mut tagged = HeaderMap::new();
+    let tag = HeaderValue::from_str(bobs.header("etag"))
+        .unwrap_or_else(|e| panic!("the tag of user/teams: {e}"));
+    tagged.insert(http::header::IF_NONE_MATCH, tag);
+    let again = client(&server, BOB)
+        .call_headers(Method::GET, "user/teams", tagged)
+        .await;
+
+    // Then the unchanged list is not sent again, as the description's 304 says
+    assert_eq!(again.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(again.body.len(), 0);
 }
 
 #[tokio::test]
