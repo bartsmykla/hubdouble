@@ -1,11 +1,22 @@
 use hubdouble_admin::Registrar;
 use hubdouble_model::{Grant, Requirement, Scope};
 
+mod access;
 mod events;
+mod stars;
+mod tables;
+mod watching;
 
 const REPO_METADATA: Requirement = Requirement {
     scope: Scope::Repo,
     any_of: &[Grant::read("metadata")],
+    all_of: &[],
+    scopes: &[],
+};
+
+const SIGNED_IN: Requirement = Requirement {
+    scope: Scope::User,
+    any_of: &[],
     all_of: &[],
     scopes: &[],
 };
@@ -20,8 +31,14 @@ const ORG_EVENTS: Requirement = Requirement {
 /// Registers what this crate owns: stars, watching, notification threads and the events API.
 /// The events come from the activity rows that `hubdouble_hooks::emit` records.
 pub fn register(r: &mut Registrar<'_>) {
+    r.store
+        .register_table::<tables::Stars>()
+        .register_table::<tables::Subscriptions>()
+        .on_delete(tables::forget);
     let rest = &mut *r.rest;
     let public = Requirement::public();
+    stars::register(rest);
+    watching::register(rest);
     rest.handle("activity/list-public-events", public, events::public);
     rest.handle(
         "activity/list-public-events-for-repo-network",

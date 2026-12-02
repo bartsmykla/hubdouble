@@ -12,6 +12,7 @@ publish.workspace = true
 http.workspace = true
 hubdouble-admin.workspace = true
 hubdouble-auth.workspace = true
+hubdouble-hooks.workspace = true
 hubdouble-model.workspace = true
 hubdouble-render.workspace = true
 hubdouble-rest.workspace = true

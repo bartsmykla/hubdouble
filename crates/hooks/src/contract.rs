@@ -55,7 +55,7 @@ impl From<HooksError> for ApiError {
 /// [`crate::LatestPushes`] is registered, for the push test of its hooks.
 ///
 /// Before that, an event of a repository that the events API shows (push, create, delete,
-/// issues, issue comment, pull request, review, review comment, release, member, public)
+/// issues, issue comment, pull request, review, review comment, release, member, public, watch)
 /// becomes an [`hubdouble_store::ActivityEvent`], whether or not any App receives it.
 pub fn emit(tx: &mut TxMut<'_>, e: Event) {
     crate::emit::emit(tx, e);

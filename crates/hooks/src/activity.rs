@@ -111,6 +111,7 @@ fn kind(e: &Event) -> Option<&'static str> {
         "release" if action == "published" => "ReleaseEvent",
         "member" if action == "added" => "MemberEvent",
         "repository" if action == "publicized" => "PublicEvent",
+        "watch" if action == "started" => "WatchEvent",
         _ => return None,
     })
 }
@@ -294,6 +295,7 @@ fn payload(
         }
         "ReleaseEvent" => with_action(keep(p, &["release"]), action),
         "MemberEvent" => with_action(keep(p, &["member"]), action),
+        "WatchEvent" => with_action(Map::new(), action),
         _ => Map::new(),
     }
 }
@@ -568,6 +570,11 @@ mod tests {
                 Some("PublicEvent"),
             ),
             (event("repository", Some("renamed"), json!({})), None),
+            (
+                event("watch", Some("started"), json!({})),
+                Some("WatchEvent"),
+            ),
+            (event("star", Some("created"), json!({})), None),
             (event("check_run", Some("created"), json!({})), None),
         ];
         for (e, expected) in cases {

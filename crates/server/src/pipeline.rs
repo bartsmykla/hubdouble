@@ -40,6 +40,7 @@ const ARCHIVED_WRITES: [&str; 7] = [
     "activity/star-repo-for-authenticated-user",
     "activity/unstar-repo-for-authenticated-user",
 ];
+const NAMED_REPO_PREFIXES: [&str; 2] = ["/networks/", "/user/starred/"];
 const RATE_LIMIT: u32 = 5000;
 const ANONYMOUS_RATE_LIMIT: u32 = 60;
 const SEARCH_RATE_LIMIT: u32 = 30;
@@ -1296,14 +1297,19 @@ struct Redirect<'a> {
 }
 
 fn moved(tx: &Tx, r: &RestRequest<'_>, resolved: &Resolved) -> Result<Reply, ApiError> {
-    let path = match (resolved, r.api_path.strip_prefix("/networks/")) {
-        (Resolved::Moved(repo), Some(rest)) => {
+    let named = NAMED_REPO_PREFIXES
+        .iter()
+        .find_map(|prefix| Some((*prefix, r.api_path.strip_prefix(prefix)?)));
+    let path = match (resolved, named) {
+        (Resolved::Moved(repo), Some((prefix, rest))) => {
             let owner = tx
                 .table::<Accounts>()
                 .get(repo.owner_id)
                 .ok_or_else(ApiError::not_found)?;
-            let tail = rest.splitn(3, '/').nth(2).ok_or_else(ApiError::not_found)?;
-            format!("/networks/{}/{}/{tail}", owner.login, repo.name)
+            match rest.splitn(3, '/').nth(2) {
+                Some(tail) => format!("{prefix}{}/{}/{tail}", owner.login, repo.name),
+                None => format!("{prefix}{}/{}", owner.login, repo.name),
+            }
         }
         _ => link_path(r.api_path, resolved).ok_or_else(ApiError::not_found)?,
     };
