@@ -115,6 +115,58 @@ async fn numbers(client: &GoGithub, query: &str) -> Vec<i64> {
     numbers
 }
 
+async fn rest_numbers(client: &GoGithub, search: &str) -> Vec<i64> {
+    let answer = client.get(&format!("search/issues?{search}")).await;
+    created(&answer)["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{search}: items"))
+        .iter()
+        .filter_map(|item| item["number"].as_i64())
+        .collect()
+}
+
+async fn public_issues(alice: &GoGithub, titles: impl IntoIterator<Item = String>) -> Vec<i64> {
+    let mut issues = Vec::new();
+    for title in titles {
+        let issue = created(
+            &alice
+                .post("repos/acme/public/issues", &json!({"title": title}))
+                .await,
+        );
+        issues.push(issue["number"].as_i64().unwrap_or_default());
+    }
+    issues
+}
+
+fn react(server: &TestServer, reactions: &[(i64, i64, ReactionContent)]) {
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            for &(number, user_id, content) in reactions {
+                let issue = tx
+                    .table::<Issues>()
+                    .in_repo(fixture::PUBLIC_REPO_ID)
+                    .find(|i| i.number == number)
+                    .map_or(0, |i| i.id);
+                let id = tx.next_id();
+                tx.table_mut::<Reactions>().insert(Reaction {
+                    id,
+                    node_id: node_id::entity(node_id::REACTION, id),
+                    repo_id: fixture::PUBLIC_REPO_ID,
+                    subject_kind: ReactionSubjectKind::Issue,
+                    subject_id: issue,
+                    user_id,
+                    content,
+                    created_at: Timestamp::SEED,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the reactions: {e}"));
+}
+
 #[tokio::test]
 async fn a_team_qualifier_matches_only_a_team_the_searcher_can_see() {
     let server = server().await;
@@ -757,46 +809,19 @@ async fn a_sort_by_one_reaction_kind_follows_its_order_and_puts_issues_without_i
     ] {
         // Given three issues of the word in acme/public with two, one and no reactions of
         // the kind
-        let mut issues = Vec::new();
-        for count in ["two", "one", "none"] {
-            let title = format!("{word} {count}");
-            let issue = created(
-                &alice
-                    .post("repos/acme/public/issues", &json!({"title": title}))
-                    .await,
-            );
-            issues.push(issue["number"].as_i64().unwrap_or_default());
-        }
+        let titles = ["two", "one", "none"].map(|count| format!("{word} {count}"));
+        let issues = public_issues(&alice, titles).await;
         let [two, one, none] = issues[..] else {
             panic!("three issues: {issues:?}");
         };
-        server
-            .server
-            .services()
-            .store
-            .update_quiet(|tx| {
-                for (user_id, number) in [(ALICE_ID, two), (fixture::BOB_ID, two), (ALICE_ID, one)]
-                {
-                    let issue = tx
-                        .table::<Issues>()
-                        .in_repo(fixture::PUBLIC_REPO_ID)
-                        .find(|i| i.number == number)
-                        .map_or(0, |i| i.id);
-                    let id = tx.next_id();
-                    tx.table_mut::<Reactions>().insert(Reaction {
-                        id,
-                        node_id: node_id::entity(node_id::REACTION, id),
-                        repo_id: fixture::PUBLIC_REPO_ID,
-                        subject_kind: ReactionSubjectKind::Issue,
-                        subject_id: issue,
-                        user_id,
-                        content,
-                        created_at: Timestamp::SEED,
-                    })?;
-                }
-                Ok(())
-            })
-            .unwrap_or_else(|e| panic!("seed the reactions: {e}"));
+        react(
+            &server,
+            &[
+                (two, ALICE_ID, content),
+                (two, fixture::BOB_ID, content),
+                (one, ALICE_ID, content),
+            ],
+        );
 
         let mut found = Vec::new();
         for search in [
@@ -806,14 +831,7 @@ async fn a_sort_by_one_reaction_kind_follows_its_order_and_puts_issues_without_i
             format!("q={word}+repo:acme/public+sort:{key}-asc"),
         ] {
             // When alice searches those issues through REST with that sort
-            let answer = alice.get(&format!("search/issues?{search}")).await;
-            let numbers: Vec<i64> = created(&answer)["items"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{search}: items"))
-                .iter()
-                .filter_map(|item| item["number"].as_i64())
-                .collect();
-            found.push(numbers);
+            found.push(rest_numbers(&alice, &search).await);
         }
 
         // Then a sort by the kind follows the asked order and puts the issue without it last,
@@ -838,47 +856,18 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
     // with eyes and one with no reaction
     let server = server().await;
     let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
-    let mut issues = Vec::new();
-    for title in ["bilby rocket", "bilby eyes", "bilby none"] {
-        let issue = created(
-            &alice
-                .post("repos/acme/public/issues", &json!({"title": title}))
-                .await,
-        );
-        issues.push(issue["number"].as_i64().unwrap_or_default());
-    }
+    let titles = ["bilby rocket", "bilby eyes", "bilby none"].map(String::from);
+    let issues = public_issues(&alice, titles).await;
     let [rocket, eyes, none] = issues[..] else {
         panic!("three issues: {issues:?}");
     };
-    server
-        .server
-        .services()
-        .store
-        .update_quiet(|tx| {
-            for (number, content) in [
-                (rocket, ReactionContent::Rocket),
-                (eyes, ReactionContent::Eyes),
-            ] {
-                let issue = tx
-                    .table::<Issues>()
-                    .in_repo(fixture::PUBLIC_REPO_ID)
-                    .find(|i| i.number == number)
-                    .map_or(0, |i| i.id);
-                let id = tx.next_id();
-                tx.table_mut::<Reactions>().insert(Reaction {
-                    id,
-                    node_id: node_id::entity(node_id::REACTION, id),
-                    repo_id: fixture::PUBLIC_REPO_ID,
-                    subject_kind: ReactionSubjectKind::Issue,
-                    subject_id: issue,
-                    user_id: ALICE_ID,
-                    content,
-                    created_at: Timestamp::SEED,
-                })?;
-            }
-            Ok(())
-        })
-        .unwrap_or_else(|e| panic!("seed the reactions: {e}"));
+    react(
+        &server,
+        &[
+            (rocket, ALICE_ID, ReactionContent::Rocket),
+            (eyes, ALICE_ID, ReactionContent::Eyes),
+        ],
+    );
 
     let mut found = Vec::new();
     for search in [
@@ -901,22 +890,19 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
         "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc%22,reactions-rocket-desc",
         "q=bilby+repo:acme/public+sort:%22reactions-rocket-desc,%20reactions-eyes-desc%22",
         "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc%20,%09reactions-rocket-desc%22",
+        "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc,%0A%0B%0C%0Dreactions-rocket-desc%22",
+        "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc,%C2%A0reactions-rocket-desc%22",
+        "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc%C2%A0,reactions-rocket-desc%22",
+        "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc,%00reactions-rocket-desc%22",
     ] {
         // When alice searches those issues through REST with those sorts
-        let answer = alice.get(&format!("search/issues?{search}")).await;
-        let numbers: Vec<i64> = created(&answer)["items"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{search}: items"))
-            .iter()
-            .filter_map(|item| item["number"].as_i64())
-            .collect();
-        found.push(numbers);
+        found.push(rest_numbers(&alice, search).await);
     }
 
     // Then the first valid qualifier orders the issues and the next one orders its ties, each
     // key of a comma list, quoted or not, counts in its place as one more qualifier, a quoted
-    // list counts as the same list with the spaces and tabs around its keys left out, an
-    // unknown or empty
+    // list counts as the same list with the ASCII spaces, tabs and line breaks around its keys
+    // left out, while a no-break space or a NUL makes its key unknown, an unknown or empty
     // value, a repeated key and a negated qualifier add no key, a valid REST `sort` replaces
     // every qualifier and an unknown one keeps them, as live searches of jquery/jquery gave,
     // and the ties left follow the first key's order
@@ -942,6 +928,10 @@ async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
             vec![eyes, rocket, none],
             vec![rocket, eyes, none],
             vec![eyes, rocket, none],
+            vec![eyes, rocket, none],
+            vec![eyes, none, rocket],
+            vec![rocket, none, eyes],
+            vec![eyes, none, rocket],
         ]
     );
 }

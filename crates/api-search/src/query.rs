@@ -1836,7 +1836,8 @@ impl<'q> Parser<'q> {
                 None
             }
             Parsed::Sort(value) => {
-                for (key, ascending) in list(value).map(str::trim).filter_map(sort_key) {
+                let keys = list(value).map(|key| key.trim_matches(RUBY_SPACE));
+                for (key, ascending) in keys.filter_map(sort_key) {
                     if self.q.sort == SortKey::BestMatch {
                         (self.q.sort, self.q.ascending) = (key, ascending);
                     } else if key != self.q.sort && self.q.then.iter().all(|&(k, _)| k != key) {
