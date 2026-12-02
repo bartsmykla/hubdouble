@@ -133,6 +133,11 @@ fn allow_newer_fields(mut schema: Value) -> Value {
         ),
         (
             "issue",
+            "parent_issue_url",
+            json!({ "type": ["string", "null"] }),
+        ),
+        (
+            "issue",
             "pinned_comment",
             json!({ "oneOf": [{ "$ref": "#/definitions/issue-comment" }, { "type": "null" }] }),
         ),
