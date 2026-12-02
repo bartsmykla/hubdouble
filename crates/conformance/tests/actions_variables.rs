@@ -21,6 +21,9 @@ const OUTSIDE_REPO_ID: i64 = 3010;
 const WRITER: &str = "ghs_variables_writer";
 const METADATA: &str = "ghs_variables_metadata_only";
 const NARROWED: &str = "ghs_variables_narrowed_to_private";
+const USER_TOKEN: &str = "ghu_variables_alice_of_the_narrow_app";
+const NARROW_APP_ID: i64 = 4011;
+const NARROW_INSTALLATION_ID: i64 = 5011;
 const ORG_ONLY: &str = "ghp_variables_admin_org_only_000000000000";
 
 async fn start(extra: Vec<Value>) -> TestServer {
@@ -754,7 +757,7 @@ async fn every_variable_route_needs_its_permission_and_hides_an_unseen_repositor
             // Then it answers 404
             assert_eq!(answer.status, StatusCode::NOT_FOUND, "{method} {hidden}");
         } else {
-            // And bob, a member who is not an owner, gets 403 for the organization's variables
+            // Then bob, a member who is not an owner, gets 403 for the organization's variables
             let answer = send(&bob, method.clone(), &path, &body).await;
             assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method} {path}");
         }
@@ -1232,4 +1235,77 @@ async fn a_seeded_secret_keeps_the_names_it_took_before() {
 
     // Then the server started with it
     assert_eq!(read.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_app_user_token_selects_only_the_repositories_its_app_is_installed_on() {
+    // Given an App installed on acme/private only, alice's user token of that App, and an
+    // organization variable for selected repositories
+    let permissions = json!({"organization_actions_variables": "write", "metadata": "read"});
+    let server = server_with(vec![
+        json!({"kind": "app", "id": NARROW_APP_ID, "slug": "variables-narrow",
+               "owner": fixture::ORG, "public_key": fixture::APP_PUBLIC_KEY,
+               "permissions": permissions, "events": []}),
+        json!({"kind": "installation", "id": NARROW_INSTALLATION_ID, "app": "variables-narrow",
+               "account": fixture::ORG, "repositories": [fixture::PRIVATE_REPO],
+               "permissions": permissions}),
+    ])
+    .await;
+    created(
+        &writer(&server),
+        ORG_VARIABLES,
+        &json!({"name": "shared", "value": "1", "visibility": "selected"}),
+    )
+    .await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: USER_TOKEN.to_owned(),
+                kind: TokenKind::User,
+                app_id: Some(NARROW_APP_ID),
+                installation_id: None,
+                user_id: Some(fixture::ALICE_ID),
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: Vec::new(),
+                expires_at: None,
+                revoked: false,
+                owner_seeded: true,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let client = GoGithub::new(&server).with_token(USER_TOKEN);
+    let path = |id: i64| format!("{ORG_VARIABLES}/shared/repositories/{id}");
+
+    // When the token adds the public repository its App is not installed on, then the private one
+    let public = send(
+        &client,
+        Method::PUT,
+        &path(fixture::PUBLIC_REPO_ID),
+        &json!(null),
+    )
+    .await;
+    let private = send(
+        &client,
+        Method::PUT,
+        &path(fixture::PRIVATE_REPO_ID),
+        &json!(null),
+    )
+    .await;
+
+    // Then only the private one is added, as a user token reaches what both the user and the
+    // App reach
+    assert_eq!(public.status, StatusCode::NOT_FOUND);
+    assert_eq!(private.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        selected(&writer(&server), "shared").await,
+        [fixture::PRIVATE_REPO_ID]
+    );
 }

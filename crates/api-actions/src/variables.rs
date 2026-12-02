@@ -1,11 +1,12 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_auth::{Actor, can_see};
-use hubdouble_model::{ApiError, FieldError, Grant, Repo, Requirement, Scope};
+use hubdouble_model::{ApiError, FieldError, Grant, Repo, Requirement, Scope, TokenKind};
 use hubdouble_render::Repository;
 use hubdouble_rest::{Ctx, Registry, Reply};
-use hubdouble_store::{Accounts, Repos, Tx};
+use hubdouble_store::{Accounts, Installations, Repos, Tx};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -137,7 +138,16 @@ fn reaches(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
                 token,
                 ..
             } => covers(installation, token, repo),
-            Actor::Anonymous | Actor::App { .. } | Actor::User { .. } => true,
+            Actor::User { token, .. } => {
+                match token.app_id.filter(|_| token.kind == TokenKind::User) {
+                    Some(app) => tx
+                        .table::<Installations>()
+                        .of(app, repo.owner_id)
+                        .is_some_and(|i| i.suspended_at.is_none() && covers(i, token, repo)),
+                    None => true,
+                }
+            }
+            Actor::Anonymous | Actor::App { .. } => true,
         }
 }
 
@@ -261,8 +271,12 @@ fn checked_value(value: String) -> Result<String, ApiError> {
 }
 
 fn checked_repos(tx: &Tx, actor: &Actor, org: i64, ids: &[i64]) -> Result<Vec<i64>, ApiError> {
+    let mut seen = HashSet::with_capacity(ids.len());
     let mut checked = Vec::with_capacity(ids.len());
     for id in ids {
+        if !seen.insert(*id) {
+            continue;
+        }
         if tx
             .table::<Repos>()
             .get(*id)
@@ -270,9 +284,7 @@ fn checked_repos(tx: &Tx, actor: &Actor, org: i64, ids: &[i64]) -> Result<Vec<i6
         {
             return Err(field_error("selected_repository_ids", "invalid", None));
         }
-        if !checked.contains(id) {
-            checked.push(*id);
-        }
+        checked.push(*id);
     }
     Ok(checked)
 }
