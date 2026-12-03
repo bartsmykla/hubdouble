@@ -112,7 +112,9 @@ fn readme(ctx: &Ctx<'_>, dir: Option<&str>) -> Result<Reply, ApiError> {
     } else {
         data
     };
-    if let Some(content_type) = accepted_type(ctx, "html") {
+    if accepted_type(ctx, "raw").is_none()
+        && let Some(content_type) = accepted_type(ctx, "html")
+    {
         return Ok(typed_reply(&content_type, html(&path, &data))?
             .header(http::header::ETAG, &format!("\"{id}\""))?
             .modified(commit.committer.time));
