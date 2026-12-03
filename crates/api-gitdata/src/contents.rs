@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use hubdouble_git::{EntryMode, Git, ObjectData, ObjectId, ObjectKind, TreeEntry};
 use hubdouble_model::{ApiError, FieldError};
-use hubdouble_render::Urls;
+use hubdouble_render::{Urls, escape};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::Tx;
 use serde::Serialize;
@@ -61,9 +61,18 @@ struct At<'a> {
     lists_submodule_type: bool,
 }
 
+fn escaped_path(path: &str) -> String {
+    path.split('/').map(escape).collect::<Vec<_>>().join("/")
+}
+
 impl At<'_> {
     fn self_url(&self, path: &str) -> String {
-        format!("{}/contents/{path}?ref={}", self.links.api, self.reference)
+        format!(
+            "{}/contents/{}?ref={}",
+            self.links.api,
+            escaped_path(path),
+            self.reference
+        )
     }
 
     fn content(
@@ -78,7 +87,8 @@ impl At<'_> {
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();
         let own = self.self_url(path);
         let view = if kind == "dir" { "tree" } else { "blob" };
-        let html = format!("{}/{view}/{}/{path}", self.links.web, self.reference);
+        let escaped = escaped_path(path);
+        let html = format!("{}/{view}/{}/{escaped}", self.links.web, self.reference);
         let git = Some(self.links.object(object, sha));
         let (encoding, data) = content.map_or((None, None), |(encoding, data)| {
             (Some(encoding), Some(data))
@@ -94,8 +104,14 @@ impl At<'_> {
             url: own.clone(),
             git_url: git.clone(),
             html_url: Some(html.clone()),
-            download_url: (kind == "file")
-                .then(|| format!("{}/raw/{}/{path}", self.links.web, self.reference)),
+            download_url: (kind == "file").then(|| {
+                format!(
+                    "{}/raw/{}/{}",
+                    self.links.web,
+                    self.reference,
+                    escaped.replace("%2B", "+")
+                )
+            }),
             submodule_git_url: None,
             links: ContentLinks {
                 own,
