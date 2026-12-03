@@ -124,8 +124,23 @@ impl MountedExtension {
     /// [`ExtError::Seed`] when reading, parsing, expanding or applying seed entries fails.
     pub fn load_seed(
         &self,
+        shared_entries: Vec<SeedEntry>,
+        env: &EnvLookup<'_>,
+    ) -> Result<(), ExtError> {
+        self.load_seed_with_catalog(shared_entries, env, self.github.as_ref())
+    }
+
+    /// As [`MountedExtension::load_seed`], using `github` for cross-service lookups (for example,
+    /// an in-transaction snapshot of staged GitHub repositories during atomic startup seeding).
+    ///
+    /// # Errors
+    ///
+    /// [`ExtError::Seed`] when reading, parsing, expanding or applying seed entries fails.
+    pub fn load_seed_with_catalog(
+        &self,
         mut shared_entries: Vec<SeedEntry>,
         env: &EnvLookup<'_>,
+        github: &dyn GitHubCatalog,
     ) -> Result<(), ExtError> {
         let kinds = self.ext.info().seed_kinds;
         if let Some(path) = &self.config.seed {
@@ -176,7 +191,7 @@ impl MountedExtension {
         let ctx = ExtSeedCtx {
             clock: self.clock.as_ref(),
             env,
-            github: self.github.as_ref(),
+            github,
         };
         catch_unwind(AssertUnwindSafe(|| {
             self.ext.load_seed(shared_entries, &ctx)

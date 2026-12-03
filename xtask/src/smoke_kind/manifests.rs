@@ -124,12 +124,26 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(base_kustomization["kind"], "Kustomization");
+        assert!(
+            !base_kustomization["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "secret.yaml")
+        );
 
         let component: Value = serde_saphyr::from_str(include_str!(
             "../../../deploy/kustomize/components/aikido/kustomization.yaml"
         ))
         .unwrap();
         assert_eq!(component["kind"], "Component");
+        assert!(
+            !component["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "secret.yaml")
+        );
 
         let overlay: Value = serde_saphyr::from_str(include_str!(
             "../../../deploy/kustomize/overlays/aikido/kustomization.yaml"

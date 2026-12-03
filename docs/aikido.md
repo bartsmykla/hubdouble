@@ -60,10 +60,12 @@ In addition to the shared `/_hubdouble/extensions/aikido/{reset,log,log/wait,fau
 
 The standard container image compiles with `ext-aikido` included and keeps it disabled by default. To enable Aikido in Docker, set `HUBDOUBLE_EXT_AIKIDO_ADDR=:8001` and publish port `8001` (for example `-p 127.0.0.1:8000:8000 -p 127.0.0.1:8001:8001`).
 
-Deploy GitHub + Aikido together on Kubernetes with the Kustomize overlay:
+Deploy GitHub + Aikido together on Kubernetes by first populating and applying copies of both Secret templates ([deploy/kubernetes/secret.yaml](../deploy/kubernetes/secret.yaml) for `hubdouble-secrets`, as in [docs/seed.md](seed.md), and [deploy/kustomize/components/aikido/secret.yaml](../deploy/kustomize/components/aikido/secret.yaml) for `hubdouble-aikido-secrets` with `HUBDOUBLE_AIKIDO_CLIENT_ID` and `HUBDOUBLE_AIKIDO_CLIENT_SECRET`), then applying the Kustomize overlay:
 
 ```sh
+kubectl apply -f /path/to/your/hubdouble-secrets.yaml
+kubectl apply -f /path/to/your/hubdouble-aikido-secrets.yaml
 kubectl apply -k deploy/kustomize/overlays/aikido
 ```
 
-This keeps the base `deploy/kubernetes/` manifests GitHub-only while composing the reusable `deploy/kustomize/components/aikido/` component to expose port `8001` (`http://hubdouble:8001`).
+Neither `kustomization.yaml` applies the empty Secret templates, so applying the overlay does not overwrite existing credentials or fail `{{env "..."}}` expansion on startup. This keeps the base `deploy/kubernetes/` manifests GitHub-only while composing the reusable `deploy/kustomize/components/aikido/` component to expose port `8001` (`http://hubdouble:8001`).

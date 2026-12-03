@@ -598,6 +598,7 @@ struct EchoExt {
     store: hubdouble_ext::ExtStore<EchoState>,
     ready: Arc<std::sync::atomic::AtomicBool>,
     gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    shutdown_called: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl hubdouble_ext::Extension for EchoExt {
@@ -688,11 +689,19 @@ impl hubdouble_ext::Extension for EchoExt {
     ) -> hubdouble_ext::ExtFuture<hubdouble_ext::ExtAdminResponse> {
         Box::pin(async { hubdouble_ext::admin_error_response(&ApiError::not_found()) })
     }
+
+    fn shutdown(&self) -> hubdouble_ext::ExtFuture<()> {
+        let called = Arc::clone(&self.shutdown_called);
+        Box::pin(async move {
+            called.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    }
 }
 
 struct EchoFactory {
     ready: Arc<std::sync::atomic::AtomicBool>,
     gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    shutdown_called: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl hubdouble_ext::ExtensionFactory for EchoFactory {
@@ -715,6 +724,7 @@ impl hubdouble_ext::ExtensionFactory for EchoFactory {
             store: hubdouble_ext::ExtStore::new(EchoState::default()),
             ready: Arc::clone(&self.ready),
             gate: self.gate.clone(),
+            shutdown_called: Arc::clone(&self.shutdown_called),
         }))
     }
 }
@@ -731,6 +741,7 @@ async fn mounted_extension_serves_on_its_own_listener_and_integrates_with_readyz
     let factory: Arc<dyn ExtensionFactory> = Arc::new(EchoFactory {
         ready: Arc::clone(&ready),
         gate: None,
+        shutdown_called: Arc::new(AtomicBool::new(false)),
     });
     let config = Config {
         addr: "127.0.0.1:0".parse().unwrap(),
@@ -820,16 +831,18 @@ async fn mounted_extension_serves_on_its_own_listener_and_integrates_with_readyz
 
 #[tokio::test]
 async fn extension_listener_drains_inflight_request_on_shutdown() {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use hubdouble_ext::{ExtConfig, ExtensionFactory, ResolvedExtension};
 
     // Given an extension handler gated by Notify channels so a request stays in-flight during shutdown
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
+    let shutdown_called = Arc::new(AtomicBool::new(false));
     let factory: Arc<dyn ExtensionFactory> = Arc::new(EchoFactory {
         ready: Arc::new(AtomicBool::new(true)),
         gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+        shutdown_called: Arc::clone(&shutdown_called),
     });
     let config = Config {
         addr: "127.0.0.1:0".parse().unwrap(),
@@ -857,11 +870,13 @@ async fn extension_listener_drains_inflight_request_on_shutdown() {
     let listeners = server.bind_all().await.unwrap();
     let echo_addr = listeners.extensions[0].1.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
+    let (shutdown_seen_tx, shutdown_seen_rx) = oneshot::channel::<()>();
     let serving = server.clone();
     let server_task = tokio::spawn(async move {
         serving
             .serve_all(listeners, async {
                 let _ = stopped.await;
+                let _ = shutdown_seen_tx.send(());
             })
             .await;
     });
@@ -870,10 +885,23 @@ async fn extension_listener_drains_inflight_request_on_shutdown() {
     let req_task = tokio::spawn(async move { get(echo_addr, "/value", &[]).await });
     entered.notified().await;
     stop.send(()).unwrap();
-    release.notify_one();
+    shutdown_seen_rx.await.unwrap();
+    while TcpStream::connect(echo_addr).await.is_ok() {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
 
-    // Then the in-flight request finishes with 200 OK before serve_all returns
+    // Then serve_all remains pending until the in-flight request is released
+    assert!(!server_task.is_finished());
+    assert!(!req_task.is_finished());
+    assert!(!shutdown_called.load(Ordering::SeqCst));
+
+    // When the blocked handler is released, the request completes with 200 OK and serve_all finishes
+    release.notify_one();
     let reply = req_task.await.unwrap();
     assert_eq!(reply.status, StatusCode::OK);
     server_task.await.unwrap();
+    assert!(shutdown_called.load(Ordering::SeqCst));
 }

@@ -981,14 +981,14 @@ async fn failed_extension_seed_rolls_back_github_store_atomically() {
     use hubdouble_ext::ExtConfig;
     use hubdouble_model::{Config, ManualClock, Timestamp};
     use hubdouble_server::Registries;
-    use hubdouble_store::Accounts;
+    use hubdouble_store::{Accounts, Counters, Sequence, Tokens};
 
-    // Given a unified seed with a valid GitHub user and an invalid Aikido entry referencing a missing repo
+    // Given a unified seed with a valid GitHub user+token and an invalid Aikido entry referencing a missing repo
     let dir = TempDir::new().unwrap();
     let seed_path = dir.path().join("bad.yaml");
     std::fs::write(
         &seed_path,
-        "- kind: user\n  login: rolled-back-user\n- kind: aikido_code_repo\n  github_repo: octo-org/does-not-exist\n",
+        "- kind: user\n  login: rolled-back-user\n  tokens:\n    - token: ghp_0123456789abcdef0123456789abcdef0123\n- kind: aikido_code_repo\n  github_repo: octo-org/does-not-exist\n",
     )
     .unwrap();
     let config = Config {
@@ -1042,15 +1042,23 @@ async fn failed_extension_seed_rolls_back_github_store_atomically() {
     let err = admin.load_seed(&services, &|_| None).unwrap_err();
     assert_eq!(err.status, 422);
 
-    // Then the GitHub store was rolled back and contains no seeded user
-    let found = store
+    // Then the GitHub store was rolled back cleanly: no user, no token, counters and seed ceiling untouched
+    let (user_found, token_count, id_seq, id_seeded) = store
         .view(|tx| {
-            Ok(tx
-                .table::<Accounts>()
-                .by_login("rolled-back-user")
-                .is_some())
+            let counters = tx.table::<Counters>();
+            Ok((
+                tx.table::<Accounts>()
+                    .by_login("rolled-back-user")
+                    .is_some(),
+                tx.table::<Tokens>().iter().count(),
+                counters.current(Sequence::Id),
+                counters.is_seeded(1),
+            ))
         })
         .unwrap();
-    assert!(!found);
+    assert!(!user_found);
+    assert_eq!(token_count, 0);
+    assert_eq!(id_seq, 0);
+    assert!(!id_seeded);
     services.hooks.shutdown().await;
 }
