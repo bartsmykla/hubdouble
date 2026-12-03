@@ -171,9 +171,17 @@ fn parse(text: &str) -> Result<Url, ApiError> {
                     .get(u.scheme().len()..)
                     .and_then(|rest| rest.strip_prefix("://"))
                     .is_some_and(|authority| !authority.is_empty() && !authority.starts_with('/'))
+                && uri_characters(text)
                 && escapes_whole(text)
         })
         .ok_or_else(|| refused("invalid", text))
+}
+
+const URI_MARKS: &str = "-._~:/?#[]@!$&'()*+,;=%";
+
+fn uri_characters(text: &str) -> bool {
+    text.chars()
+        .all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || URI_MARKS.contains(c))
 }
 
 fn escapes_whole(text: &str) -> bool {
