@@ -5,10 +5,23 @@ use hubdouble_testkit::fixture::{self, ALICE_ID, ALICE_TOKEN, WEBHOOK_SECRET};
 use hubdouble_testkit::{Answer, GoGithub, TestServer, contents_path};
 use serde_json::{Value, json};
 
+const REPO_ONLY_TOKEN: &str = "ghp_f0rk5ync0000000000000000000000000000";
+
 async fn server() -> TestServer {
+    server_with(&[]).await
+}
+
+async fn server_with(extra: &[Value]) -> TestServer {
     let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
-    for entry in fixture::seed() {
+    for mut entry in fixture::seed() {
+        if entry["kind"] == "user" && entry["login"] == "alice" {
+            entry["tokens"] = json!([{"token": ALICE_TOKEN},
+                                     {"token": REPO_ONLY_TOKEN, "scopes": ["repo"]}]);
+        }
         builder = builder.entry(entry);
+    }
+    for entry in extra {
+        builder = builder.entry(entry.clone());
     }
     builder
         .entry(
@@ -200,4 +213,61 @@ async fn a_repository_that_is_not_a_fork_or_a_missing_branch_is_422() {
     assert_eq!(not_fork.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(unnamed.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+async fn fork_pushes(s: &TestServer) -> usize {
+    let drained = s.admin(Method::POST, "hooks/drain", None).await;
+    assert_eq!(drained.status, StatusCode::NO_CONTENT);
+    s.deliveries_in_queue_order()
+        .await
+        .iter()
+        .filter(|d| d.header("x-github-event") == "push")
+        .filter(|d| d.json()["repository"]["full_name"] == "alice/public")
+        .count()
+}
+
+#[tokio::test]
+async fn a_branch_rule_of_the_fork_refuses_the_sync_and_rolls_it_back() {
+    // Given a ruleset on the fork's main that forbids updates, and a commit upstream
+    let s = server_with(&[json!({"kind": "ruleset", "repository": "alice/public",
+                                 "name": "frozen", "target": "branch",
+                                 "enforcement": "active", "bypass_actors": [],
+                                 "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"],
+                                                             "exclude": []}},
+                                 "rules": [{"type": "update"}]})])
+    .await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    write(&client, "acme/public", "upstream.txt", "up\n").await;
+    let before = main_tip(&client, "alice/public").await;
+
+    // When main is synced
+    let synced = sync(&client, "alice/public", &json!({"branch": "main"})).await;
+
+    // Then it is 422, main keeps its tip, and the fork sends no push
+    assert_eq!(synced.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(main_tip(&client, "alice/public").await, before);
+    assert_eq!(fork_pushes(&s).await, 0);
+}
+
+#[tokio::test]
+async fn a_workflow_change_needs_the_workflow_scope_and_rolls_the_sync_back() {
+    // Given a workflow file added upstream, and alice's classic token without the workflow scope
+    let s = server().await;
+    write(
+        &GoGithub::new(&s).with_token(ALICE_TOKEN),
+        "acme/public",
+        ".github/workflows/ci.yml",
+        "on: push\n",
+    )
+    .await;
+    let client = GoGithub::new(&s).with_token(REPO_ONLY_TOKEN);
+    let before = main_tip(&client, "alice/public").await;
+
+    // When main is synced with that token
+    let synced = sync(&client, "alice/public", &json!({"branch": "main"})).await;
+
+    // Then it is 422, main keeps its tip, and the fork sends no push
+    assert_eq!(synced.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(main_tip(&client, "alice/public").await, before);
+    assert_eq!(fork_pushes(&s).await, 0);
 }
