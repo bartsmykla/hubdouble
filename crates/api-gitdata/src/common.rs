@@ -63,7 +63,7 @@ fn object_prefix(kind: ObjectKind) -> &'static str {
         ObjectKind::Blob => "B",
         ObjectKind::Tree => "TR",
         ObjectKind::Commit => "C",
-        ObjectKind::Tag => "TAG",
+        ObjectKind::Tag => "TA",
     }
 }
 
@@ -297,4 +297,25 @@ pub(crate) struct ParentLink {
 
 pub(crate) fn user_of(tx: &Tx, urls: &Urls, s: &Signature) -> Option<SimpleUser> {
     account_by_email(tx, &s.email).map(|a| SimpleUser::new(urls, a))
+}
+
+#[cfg(test)]
+mod tests {
+    use hubdouble_git::{ObjectId, ObjectKind};
+
+    use super::object_node_id;
+
+    #[test]
+    fn a_tag_object_node_id_has_the_prefix_github_gives_it() {
+        // Given the tag object of v2.45.0 in git/git (repository 36502)
+        let tag = "8be58deda2ccce7d036072ec34439f9fad88204f"
+            .parse::<ObjectId>()
+            .unwrap();
+
+        // When its node ID is encoded
+        let node = object_node_id(ObjectKind::Tag, 36_502, tag);
+
+        // Then it starts with TA_, as live `gh api repos/git/git/git/tags/8be58de...` answered on 2026-12-03
+        assert!(node.starts_with("TA_"), "{node}");
+    }
 }
