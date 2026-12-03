@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hubdouble-aikido-seed
+data:
+  aikido.yaml: |
+    - kind: aikido_oauth_client
+      client_id: '{{env "HUBDOUBLE_AIKIDO_CLIENT_ID"}}'
+      client_secret: '{{env "HUBDOUBLE_AIKIDO_CLIENT_SECRET"}}'
+
+    - kind: aikido_code_repo
+      id: 42
+      github_repo: octo-org/e2e
+
+    - kind: aikido_issue_group
+      id: 777
+      code_repo_id: 42
+      title: golang.org/x/net
+      description: Outdated golang.org/x/net has a known high-severity vulnerability.
+      type: open_source
+      severity: high
+      severity_score: 82.0
+      group_status: open
+      how_to_fix: Upgrade golang.org/x/net to v0.38.0 or later.
+      related_cve_ids:
+        - CVE-2025-22872
+
+    - kind: aikido_issue
+      id: 9001
+      group_id: 777
+      affected_file: go.mod
+      affected_package: golang.org/x/net
+      start_line: 12
+      cve_id: CVE-2025-22872
+      installed_version: 0.35.0
+      patched_versions:
+        - 0.38.0
+      exploitability: known_exploit

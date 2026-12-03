@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: hubdouble
+spec:
+  ports:
+    - name: aikido
+      port: 8001
+      targetPort: aikido
