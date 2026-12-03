@@ -86,8 +86,9 @@ pub const APP_PERMISSIONS: &[&str] = &[
 ];
 
 /// The names of [`APP_PERMISSIONS`] that an App holds for its user access tokens and that an
-/// installation never holds: GitHub's installation schema has no such property.
-pub const USER_TOKEN_PERMISSIONS: &[&str] = &["installation_repositories"];
+/// installation never holds: GitHub's installation schema has no such property, and `gists` is
+/// an account permission that only a user grants.
+pub const USER_TOKEN_PERMISSIONS: &[&str] = &["gists", "installation_repositories"];
 
 /// The App permissions whose reads GitHub serves as public data: the permissions of the
 /// repository and org reads that `docs/inventory/rest-permissions.tsv` marks `public_read`. A
