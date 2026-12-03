@@ -112,9 +112,11 @@ struct Earlier {
 fn earlier(tx: &Tx, actor: &Actor, opened: &Issue, repo: &Repo) -> Earlier {
     let repos = tx.table::<Repos>();
     let mut found = Earlier::default();
-    let candidates = tx.table::<Issues>().iter().filter(|i| {
-        i.user_id == opened.user_id && i.id < opened.id && i.pull.is_some() == opened.pull.is_some()
-    });
+    let candidates = tx
+        .table::<Issues>()
+        .iter()
+        .take_while(|i| i.id < opened.id)
+        .filter(|i| i.user_id == opened.user_id && i.pull.is_some() == opened.pull.is_some());
     for issue in candidates {
         let Some(other) = repos.get(issue.repo_id) else {
             continue;
