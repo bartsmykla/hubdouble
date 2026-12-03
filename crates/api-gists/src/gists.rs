@@ -354,11 +354,20 @@ fn invalid_since(raw: &str) -> ApiError {
 }
 
 fn since_of(ctx: &Ctx<'_>) -> Result<Option<QueryTime>, ApiError> {
-    if let Some((_, raw)) = ctx
-        .query()
-        .iter()
-        .find(|(name, _)| name.starts_with("since["))
-    {
+    let mut scalar = false;
+    let mut bracket = None;
+    for (name, raw) in ctx.query().iter() {
+        if name == "since" {
+            scalar = true;
+            bracket = None;
+        } else if name.starts_with("since[") {
+            if scalar {
+                return Err(ApiError::bad_request("Malformed request"));
+            }
+            bracket = Some(raw);
+        }
+    }
+    if let Some(raw) = bracket {
         return Err(invalid_since(raw));
     }
     let raw = ctx.query().get("since").unwrap_or_default();

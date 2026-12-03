@@ -454,6 +454,17 @@ async fn invalid_input_answers_422() {
     );
     assert_eq!(emptied.json()["errors"], blank.json()["errors"]);
 
+    // And a plain since after a bracketed one wins, and a bracketed one after a plain one is
+    // a malformed request, as live gists/public answers both orders
+    let later = anonymous
+        .get("gists/public?since%5B%5D=bad&since=2026-01-01T00:00:00Z")
+        .await;
+    assert_eq!(later.status.as_u16(), 200);
+    let earlier = anonymous
+        .get("gists/public?since=2026-01-01T00:00:00Z&since%5B%5D=bad")
+        .await;
+    assert_eq!(earlier.status.as_u16(), 400);
+
     // And a since of spaces is no filter, and a page past the public limit is refused before
     // a since that is no time, as live GitHub answers both
     let spaces = anonymous.get("gists/public?since=%20").await;
