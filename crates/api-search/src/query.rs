@@ -253,7 +253,11 @@ pub(crate) struct Query<'q> {
     pub(crate) numbers: Vec<i64>,
 }
 
-/// Why REST search refuses a query with a 422.
+/// Why REST search refuses a query with a 422. Of several, REST search answers the one that
+/// GitHub answers: only operators, else an issue status that is unknown or outside an
+/// organization, else a value of `created:`, `updated:`, `merged:`, `closed:`, `comments:`,
+/// `reactions:` or `interactions:`, the first of those names and of one name the first in the
+/// text, else a `linked:` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal<'q> {
     OnlyOperators,
@@ -263,6 +267,21 @@ pub(crate) enum Refusal<'q> {
     Year(i64, &'q str),
     Status,
     Linked,
+    LinkedType,
+}
+
+impl Refusal<'_> {
+    fn rank(self) -> u8 {
+        match self {
+            Refusal::OnlyOperators => 0,
+            Refusal::Status => 1,
+            Refusal::NotNumeric(_)
+            | Refusal::Reversed(..)
+            | Refusal::NotDate(_)
+            | Refusal::Year(..) => 2,
+            Refusal::Linked | Refusal::LinkedType => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1526,11 +1545,21 @@ struct Slots<'q> {
     review: Option<Reviewed>,
     not_reviews: Vec<Review>,
     statuses: Option<Vec<Filter<'static>>>,
-    linked: Vec<Filter<'static>>,
-    not_linked: Vec<Filter<'static>>,
+    linked: Vec<(bool, Option<Is>)>,
     held: Vec<(&'q str, &'q str, Filter<'q>)>,
     cancels: Option<HashSet<String>>,
+    range_refusal: Option<(usize, Refusal<'q>)>,
 }
+
+const RANGE_KEYS: [&str; 7] = [
+    "created",
+    "updated",
+    "merged",
+    "closed",
+    "comments",
+    "reactions",
+    "interactions",
+];
 
 fn push_new(list: &mut Vec<Is>, value: Is) {
     if !list.contains(&value) {
@@ -1620,8 +1649,8 @@ impl<'q> Slots<'q> {
                 self.not_merge = Some(v);
             }
             Parsed::Filter(Filter::Is(v @ (Is::Merged | Is::Unmerged))) => self.merge = Some(v),
-            Parsed::Filter(Filter::LinkedPull) => self.linked_of(Filter::LinkedPull, negated),
-            Parsed::Filter(Filter::LinkedIssue) => self.linked_of(Filter::LinkedIssue, negated),
+            Parsed::Filter(Filter::LinkedPull) => self.linked.push((negated, Some(Is::Pull))),
+            Parsed::Filter(Filter::LinkedIssue) => self.linked.push((negated, Some(Is::Issue))),
             parsed => return Some(parsed),
         }
         None
@@ -1654,14 +1683,6 @@ impl<'q> Slots<'q> {
         }
     }
 
-    fn linked_of(&mut self, filter: Filter<'static>, negated: bool) {
-        if negated {
-            self.not_linked.push(filter);
-        } else {
-            self.linked.push(filter);
-        }
-    }
-
     fn apply_held(&mut self, q: &mut Query<'q>) {
         let cancels = self.cancels.take().unwrap_or_default();
         for (key, value, filter) in std::mem::take(&mut self.held) {
@@ -1670,13 +1691,46 @@ impl<'q> Slots<'q> {
                 q.add(false, filter);
             }
         }
-        let (linked, negated) = if self.linked.is_empty() {
-            (std::mem::take(&mut self.not_linked), true)
-        } else {
-            (std::mem::take(&mut self.linked), false)
+    }
+
+    fn apply_linked(&self, q: &mut Query<'q>) {
+        if self.linked.is_empty() {
+            return;
+        }
+        let known = |negated: bool| {
+            self.linked
+                .iter()
+                .filter(move |&&(n, _)| n == negated)
+                .filter_map(|&(_, kind)| kind)
         };
-        for filter in linked {
-            q.add(negated, filter);
+        let negated = known(false).next().is_none();
+        let (Some(first), Some(chosen)) = (known(negated).next(), known(negated).next_back())
+        else {
+            q.refuse(Refusal::Linked);
+            return;
+        };
+        let other = |kind: Is| {
+            if kind == Is::Pull {
+                Is::Issue
+            } else {
+                Is::Pull
+            }
+        };
+        let conflict = match (self.is_kind, self.type_kind) {
+            (Some(kind), _) | (None, Some(kind @ Is::Issue)) => kind == chosen,
+            (None, Some(_)) => false,
+            (None, None) => other(first) == chosen,
+        };
+        if conflict {
+            q.refuse(Refusal::LinkedType);
+            return;
+        }
+        q.clauses.push(Clause {
+            negated,
+            any: vec![Filter::LinkedPull, Filter::LinkedIssue],
+        });
+        if self.is_kind.or(self.type_kind).is_none() {
+            q.add(false, Filter::Is(other(chosen)));
         }
     }
 
@@ -1714,9 +1768,23 @@ impl<'q> Slots<'q> {
         }
     }
 
+    fn refuse_range(&mut self, key: &str, refusal: Refusal<'q>) {
+        let at = RANGE_KEYS
+            .iter()
+            .position(|&range| range == key)
+            .unwrap_or(RANGE_KEYS.len());
+        if self.range_refusal.is_none_or(|(first, _)| at < first) {
+            self.range_refusal = Some((at, refusal));
+        }
+    }
+
     fn apply(mut self, q: &mut Query<'q>) {
+        if let Some((_, refusal)) = self.range_refusal {
+            q.refuse(refusal);
+        }
         self.apply_statuses(q);
         self.apply_held(q);
+        self.apply_linked(q);
         match (self.reason, self.not_reason) {
             (Some(Reason::Known(v)), _) => q.add(false, Filter::Reason(v)),
             (Some(Reason::Unknown), _) => q.groups.push(Node::Any(Vec::new())),
@@ -2088,14 +2156,16 @@ impl<'q> Parser<'q> {
                 "no" => return true,
                 "comments" | "reactions" | "interactions" => {
                     if let Some(refusal) = count_refusal(value) {
-                        return self.refuse(refusal);
+                        self.slots.refuse_range(key, refusal);
+                        return true;
                     }
                     self.q.groups.push(Node::Any(Vec::new()));
                     return true;
                 }
                 "created" | "updated" | "closed" | "merged" => {
                     if let Some(refusal) = date_refusal(value) {
-                        return self.refuse(refusal);
+                        self.slots.refuse_range(key, refusal);
+                        return true;
                     }
                     self.q.groups.push(Node::Any(Vec::new()));
                     return true;
@@ -2115,7 +2185,10 @@ impl<'q> Parser<'q> {
                     }
                     return true;
                 }
-                "linked" => return self.refuse(Refusal::Linked),
+                "linked" => {
+                    self.slots.linked.push((negated, None));
+                    return true;
+                }
                 _ => return false,
             },
         };
@@ -2131,7 +2204,7 @@ impl<'q> Parser<'q> {
     }
 
     fn refuse(&mut self, refusal: Refusal<'q>) -> bool {
-        self.q.refusal.get_or_insert(refusal);
+        self.q.refuse(refusal);
         true
     }
 
@@ -2241,8 +2314,13 @@ impl<'q> Query<'q> {
     /// The first `reason:` decides, also when its value is unknown, which finds nothing, else
     /// the first negated `reason:` with a known value. The last `review:` with a known value
     /// decides, else a `review:` with an unknown value, which finds nothing, else each negated
-    /// one with a known value applies. A negated `linked:` applies only when no `linked:`
-    /// applies. A negated `author:`, `assignee:`, `mentions:`, `commenter:`, `involves:`,
+    /// one with a known value applies. The last `linked:` with the known value `pr` or
+    /// `issue` applies, else the last negated one, and others are ignored, but with no known
+    /// value the query is refused. It finds the items with a closing reference, or without one
+    /// when negated, of the `is:` or `type:` kind, else of the kind that its value does not
+    /// name. The query is refused when that value names the `is:` kind, else the `type:issue`
+    /// kind, or, with neither, the kind that the first `linked:` of its sign does not name. A
+    /// negated `author:`, `assignee:`, `mentions:`, `commenter:`, `involves:`,
     /// `reviewed-by:`, `review-involves:`, `head:` or `base:` first drops each positive one of
     /// the same name and value in any case, a negated `label:` each positive `label:` of one
     /// value that it lists in any case, a negated `language:` each positive one of the same
@@ -2262,7 +2340,7 @@ impl<'q> Query<'q> {
             }
         }
         if !left.is_empty() && left.iter().all(|w| is_operator(w)) {
-            parser.q.refusal.get_or_insert(Refusal::OnlyOperators);
+            parser.q.refuse(Refusal::OnlyOperators);
         }
         if !operators_join_words(&left) || empty_quote_leads(&left) {
             parser.q.groups.push(Node::Any(Vec::new()));
@@ -2293,6 +2371,12 @@ impl<'q> Query<'q> {
             }
         }
         q
+    }
+
+    fn refuse(&mut self, refusal: Refusal<'q>) {
+        if self.refusal.is_none_or(|old| refusal.rank() < old.rank()) {
+            self.refusal = Some(refusal);
+        }
     }
 
     pub(crate) fn finds_nothing(&self) -> bool {
@@ -2545,6 +2629,9 @@ mod tests {
             ("linked:Pr", Refusal::Linked),
             ("linked:ISSUE", Refusal::Linked),
             ("-linked:PR", Refusal::Linked),
+            ("linked:zzz", Refusal::Linked),
+            ("-linked:zzz", Refusal::Linked),
+            ("is:zzz linked:zzz", Refusal::Linked),
             ("status:Zzz", Refusal::Status),
         ] {
             // When the value is read for REST
@@ -2553,7 +2640,138 @@ mod tests {
             // Then the query is refused
             assert_eq!(q.refusal, Some(refusal), "{value}");
         }
-        assert_eq!(Query::parse_rest("linked:pr").refusal, None);
+        for text in [
+            "linked:pr",
+            "linked:pr linked:zzz",
+            "linked:zzz linked:pr",
+            "-linked:zzz linked:pr",
+            "linked:zzz -linked:pr",
+        ] {
+            assert_eq!(Query::parse_rest(text).refusal, None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_rest_query_with_several_refusals_keeps_the_one_that_github_answers() {
+        // Given texts that GitHub REST refuses for more than one reason in `jquery/jquery`
+        for (text, refusal) in [
+            ("comments:>abc AND", Refusal::OnlyOperators),
+            ("AND comments:>abc", Refusal::OnlyOperators),
+            ("status:zzz AND", Refusal::OnlyOperators),
+            ("linked:zzz AND", Refusal::OnlyOperators),
+            ("linked:pr linked:issue AND", Refusal::OnlyOperators),
+            ("status:zzz comments:>abc", Refusal::Status),
+            ("comments:>abc status:zzz", Refusal::Status),
+            ("comments:5..1 status:zzz", Refusal::Status),
+            ("created:zzz status:zzz", Refusal::Status),
+            ("created:1900-01-01 status:zzz", Refusal::Status),
+            ("linked:zzz status:zzz", Refusal::Status),
+            ("linked:zzz created:zzz", Refusal::NotDate("zzz")),
+            (
+                "linked:pr linked:issue comments:5..1",
+                Refusal::Reversed("5", "1"),
+            ),
+            ("linked:zzz comments:>abc", Refusal::NotNumeric("abc")),
+            ("comments:>abc linked:zzz", Refusal::NotNumeric("abc")),
+            (
+                "linked:pr linked:issue comments:>abc",
+                Refusal::NotNumeric("abc"),
+            ),
+            (
+                "comments:>abc linked:pr linked:issue",
+                Refusal::NotNumeric("abc"),
+            ),
+            ("comments:>abc created:zzz", Refusal::NotDate("zzz")),
+            ("comments:5..1 created:zzz", Refusal::NotDate("zzz")),
+            (
+                "comments:>abc created:1900-01-01",
+                Refusal::Year(1900, "1900-01-01"),
+            ),
+            (
+                "created:1900-01-01 created:zzz",
+                Refusal::Year(1900, "1900-01-01"),
+            ),
+            ("created:zzz created:1900-01-01", Refusal::NotDate("zzz")),
+            (
+                "created:2010-01-01..2001-01-01 comments:>abc",
+                Refusal::NotNumeric("abc"),
+            ),
+        ] {
+            // When the text is read for REST
+            let q = Query::parse_rest(text);
+
+            // Then the refusal is the one that GitHub answers
+            assert_eq!(q.refusal, Some(refusal), "{text}");
+        }
+        // Given the count and date qualifiers in the order in which GitHub REST answers the
+        // first refused one for `jquery/jquery`, wherever each stands in the text
+        let order = [
+            ("created:aaa", Refusal::NotDate("aaa")),
+            ("updated:bbb", Refusal::NotDate("bbb")),
+            ("merged:ddd", Refusal::NotDate("ddd")),
+            ("closed:ccc", Refusal::NotDate("ccc")),
+            ("comments:>eee", Refusal::NotNumeric("eee")),
+            ("reactions:>fff", Refusal::NotNumeric("fff")),
+            ("interactions:>ggg", Refusal::NotNumeric("ggg")),
+        ];
+        for (at, &(earlier, refusal)) in order.iter().enumerate() {
+            for (later, _) in &order[at + 1..] {
+                for text in [format!("{later} {earlier}"), format!("{earlier} {later}")] {
+                    assert_eq!(Query::parse_rest(&text).refusal, Some(refusal), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rest_linked_value_of_the_item_type_that_the_search_keeps_refuses_the_query() {
+        // Given the `linked:` qualifiers that GitHub REST answers for `jquery/jquery` with a
+        // validation error, where the kind kept is the `is:` kind, else `type:issue`, else
+        // the kind that the first `linked:` of the sign that applies does not name
+        for text in [
+            "is:pr linked:pr",
+            "linked:pr is:pr",
+            "is:pull-request linked:pr",
+            "is:PR linked:pr",
+            "is:pr -linked:pr",
+            "is:issue -linked:issue",
+            "is:issue linked:pr linked:issue",
+            "type:issue linked:issue",
+            "type:ISSUE linked:issue",
+            "type:issue -linked:issue",
+            "type:issue is:pr linked:pr",
+            "linked:issue linked:pr",
+            "linked:pr linked:issue",
+            "-linked:pr -linked:issue",
+            "-linked:issue -linked:pr",
+        ] {
+            // When the text is read for REST
+            let q = Query::parse_rest(text);
+
+            // Then the query is refused
+            assert_eq!(q.refusal, Some(Refusal::LinkedType), "{text}");
+        }
+        // Given the ones that GitHub REST answers with results
+        for text in [
+            "type:pr linked:pr",
+            "type:PR linked:pr",
+            "type:pr -linked:pr",
+            "type:pr linked:pr linked:issue",
+            "type:pr linked:issue linked:pr",
+            "type:pr -linked:issue -linked:pr",
+            "type:pr is:issue linked:pr",
+            "type:issue linked:issue linked:pr",
+            "is:issue linked:issue linked:pr",
+            "is:pr linked:issue",
+            "is:pr is:issue linked:pr",
+            "-is:pr linked:pr",
+            "-type:issue linked:issue",
+            "-linked:issue linked:pr",
+            "linked:pr -linked:issue",
+            "linked:pr linked:pr",
+        ] {
+            assert_eq!(Query::parse_rest(text).refusal, None, "{text}");
+        }
     }
 
     #[test]

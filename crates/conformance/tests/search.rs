@@ -1954,6 +1954,53 @@ async fn an_issue_status_that_github_does_not_know_or_outside_an_organization_is
 }
 
 #[tokio::test]
+async fn an_issue_status_is_refused_before_a_count_or_linked_qualifier() {
+    // Given erin/notes of the user erin, and acme/public of the organization acme
+    let server = server().await;
+    let refusal = async |query: &str| {
+        let answer = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+        answer.json()
+    };
+    let outside = refusal("repo:erin/notes+status:done").await;
+    let unknown = refusal("repo:acme/public+status:zzz").await;
+
+    let mut found = Vec::new();
+    for query in [
+        "status:done+linked:zzz",
+        "linked:zzz+status:done",
+        "status:done+linked:pr+linked:issue",
+        "linked:pr+linked:issue+status:done",
+        "status:done+comments:%3Eabc",
+        "comments:%3Eabc+status:done",
+        "status:zzz+comments:%3Eabc",
+    ] {
+        // When an issue status is searched beside a count or linked: that GitHub refuses
+        found.push(refusal(&format!("repo:erin/notes+{query}")).await);
+    }
+    let mut found_unknown = Vec::new();
+    for query in ["status:zzz+comments:%3Eabc", "comments:%3Eabc+status:zzz"] {
+        found_unknown.push(refusal(&format!("repo:acme/public+{query}")).await);
+    }
+
+    // Then the issue status error answers, as live torvalds/linux searches answered each
+    // with the error of status:done alone, and jquery/jquery searches the error of an
+    // unknown status, while a text of only operators still answers first
+    assert_ne!(unknown, outside);
+    assert_ne!(refusal("repo:erin/notes+linked:zzz").await, outside);
+    assert_ne!(refusal("repo:erin/notes+comments:%3Eabc").await, outside);
+    assert_ne!(refusal("repo:erin/notes+status:done+AND").await, outside);
+    assert_eq!(found, vec![outside; 7]);
+    assert_eq!(found_unknown, vec![unknown; 2]);
+}
+
+#[tokio::test]
 async fn rest_search_reads_repeated_visibility_lock_and_draft_qualifiers_as_github_does() {
     // Given the search records, where acme/public is public, no item is locked, and Proposal
     // beta is a draft, and the searches that each case must equal

@@ -80,11 +80,8 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             ApiError::new(401, "Semantic search requires authentication").with_docs(OPERATION_DOCS),
         );
     }
-    if let Some(refusal) = q.refusal.or(q.issue_status.then_some(Refusal::Status)) {
-        let organizations = organization_scope(ctx.tx(), ctx.actor(), &q);
-        if q.refusal.is_some() || !organizations {
-            return Err(refused(refusal, organizations));
-        }
+    if let Some(error) = refusal(ctx.tx(), ctx.actor(), &q) {
+        return Err(error);
     }
     if user_to_server(ctx.actor()) && !q.is_kind {
         return Err(
@@ -182,6 +179,19 @@ fn user_to_server(actor: &Actor) -> bool {
     matches!(actor, Actor::User { token, .. } if token.kind == TokenKind::User && token.app_id.is_some())
 }
 
+fn refusal(tx: &Tx, actor: &Actor, q: &Query<'_>) -> Option<ApiError> {
+    let status = match q.refusal {
+        Some(Refusal::OnlyOperators) => false,
+        Some(Refusal::Status) => true,
+        _ => q.issue_status,
+    };
+    let organizations = status && organization_scope(tx, actor, q);
+    if status && !organizations {
+        return Some(refused(Refusal::Status, false));
+    }
+    q.refusal.map(|refusal| refused(refusal, organizations))
+}
+
 fn refused(refusal: Refusal<'_>, organizations: bool) -> ApiError {
     let message = match refusal {
         Refusal::OnlyOperators => "The search contains only logical operators (AND / OR / NOT) \
@@ -210,6 +220,10 @@ fn refused(refusal: Refusal<'_>, organizations: bool) -> ApiError {
         }
         Refusal::Status => "Issue status search is not available for this query.".to_owned(),
         Refusal::Linked => "Unsupported type for the closing reference filter.".to_owned(),
+        Refusal::LinkedType => {
+            "Cannot search for the closing reference for the same type as the type filter."
+                .to_owned()
+        }
     };
     invalid("invalid", Some(&message), LIMIT_DOCS)
 }

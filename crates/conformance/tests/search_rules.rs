@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use http::Method;
+use http::{Method, StatusCode};
 use hubdouble_model::{
     Access, Reaction, ReactionContent, ReactionSubjectKind, Timestamp, Token, TokenKind, node_id,
 };
@@ -708,14 +708,22 @@ async fn a_linked_qualifier_follows_each_edit_of_the_pull_request_body() {
 }
 
 #[tokio::test]
-async fn a_positive_linked_qualifier_makes_rest_search_drop_the_negated_ones() {
-    // Given an issue of acme/public that pull request 1 closes, and another issue
+async fn a_rest_linked_qualifier_finds_only_the_item_type_that_its_value_does_not_name() {
+    // Given pull request 1 of acme/public with no closing reference, then an issue that it
+    // closes and another issue
     let server = server().await;
     let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
-    let issues = public_issues(&alice, ["Bug".to_owned(), "Idea".to_owned()]).await;
-    let [linked, _] = issues[..] else {
-        panic!("two issues: {issues:?}");
+    let search = async |query: &str| {
+        let mut found = rest_numbers(&alice, &format!("q=repo:acme/public+{query}")).await;
+        found.sort_unstable();
+        found
     };
+    let unlinked_pulls = [
+        search("-linked:issue").await,
+        search("type:pr+-linked:pr").await,
+    ];
+    let issues = public_issues(&alice, ["Bug".to_owned(), "Idea".to_owned()]).await;
+    let linked = issues[0];
     created(
         &alice
             .call_json(
@@ -725,20 +733,56 @@ async fn a_positive_linked_qualifier_makes_rest_search_drop_the_negated_ones() {
             )
             .await,
     );
-    let search = |query: &str| format!("q=repo:acme/public+is:issue+{query}");
-    let unlinked = rest_numbers(&alice, &search("-linked:pr")).await;
-    assert!(!unlinked.is_empty() && !unlinked.contains(&linked));
+    let mut unlinked = search("is:issue").await;
+    unlinked.retain(|&number| number != linked);
+    assert!(unlinked.contains(&issues[1]));
 
     let mut found = Vec::new();
-    for query in ["linked:pr+-linked:pr", "-linked:pr+linked:pr", "-linked:pr"] {
-        // When alice searches the issues by their links through REST
-        found.push(rest_numbers(&alice, &search(query)).await);
+    for query in [
+        "linked:pr",
+        "-linked:pr",
+        "linked:issue",
+        "-linked:issue",
+        "linked:pr+-linked:pr",
+        "-linked:pr+linked:pr",
+        "type:pr+linked:pr",
+        "type:pr+-linked:pr",
+        "linked:pr+linked:zzz",
+        "linked:zzz+-linked:pr",
+    ] {
+        // When alice searches by the links through REST
+        found.push(search(query).await);
+    }
+    let mut refused = Vec::new();
+    for query in ["linked:issue+linked:pr", "is:pr+linked:pr", "linked:zzz"] {
+        let answer = alice
+            .get(&format!("search/issues?q=repo:acme/public+{query}"))
+            .await;
+        refused.push(answer.status);
     }
 
-    // Then a positive linked: decides and the negated ones apply only alone, as live
-    // jquery/jquery searches found the 271 issues of linked:pr for linked:pr -linked:pr in
-    // either order, and 2123 for -linked:pr
-    assert_eq!(found, [vec![linked], vec![linked], unlinked]);
+    // Then each finds what live jquery/jquery searches found: the issues with a closing
+    // reference for linked:pr, the pull requests with one for linked:issue, and with
+    // type:pr the pull requests for either value, the last positive linked: with a known
+    // value deciding, else the negated one, and a refusal when no value is known or the
+    // value names the type kept
+    assert_eq!(unlinked_pulls, [vec![1], vec![1]]);
+    assert_eq!(
+        found,
+        [
+            vec![linked],
+            unlinked.clone(),
+            vec![1],
+            Vec::new(),
+            vec![linked],
+            vec![linked],
+            vec![1],
+            Vec::new(),
+            vec![linked],
+            unlinked,
+        ]
+    );
+    assert_eq!(refused, [StatusCode::UNPROCESSABLE_ENTITY; 3]);
 }
 
 #[tokio::test]
