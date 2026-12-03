@@ -571,14 +571,22 @@ async fn a_file_is_read_at_five_digits_of_a_commit() {
         .unwrap()
         .to_owned();
 
-    // When README.md is read at five and at four digits of it
+    // When README.md is read at five digits of it in each case, and at four digits
     let five = read(&client, "public", "README.md", &main[..5]).await;
+    let upper = read(
+        &client,
+        "public",
+        "README.md",
+        &main[..5].to_ascii_uppercase(),
+    )
+    .await;
     let four = read(&client, "public", "README.md", &main[..4]).await;
 
-    // Then five digits name the commit and four do not, as live
-    // BurntSushi/ripgrep contents/README.md?ref=3e85c and ?ref=3e85 answered on 2026-12-03
+    // Then five digits name the commit in either case and four do not, as live
+    // BurntSushi/ripgrep contents/README.md?ref=3e85c, ?ref=3E85C and ?ref=3e85 answered on 2026-12-03
     assert_eq!(five.status, StatusCode::OK);
     assert_eq!(decoded(&five.json()), "# public\n");
+    assert_eq!(upper.status, StatusCode::OK);
     assert_eq!(four.status, StatusCode::NOT_FOUND);
 }
 

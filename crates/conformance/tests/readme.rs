@@ -119,7 +119,10 @@ async fn the_readme_is_read_at_a_ref() {
     let at_feature = client.get("repos/acme/public/readme?ref=feature").await;
     let at_tag = client.get("repos/acme/public/readme?ref=v1.0.0").await;
     let at_prefix = client
-        .get(&format!("repos/acme/public/readme?ref={}", &main[..5]))
+        .get(&format!(
+            "repos/acme/public/readme?ref={}",
+            main[..5].to_ascii_uppercase()
+        ))
         .await;
     let too_short = client
         .get(&format!("repos/acme/public/readme?ref={}", &main[..4]))
