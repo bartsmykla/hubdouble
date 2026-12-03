@@ -199,7 +199,7 @@ fn bench(c: &mut Criterion) {
         b.iter_batched(
             || world.store.restore(&snapshot),
             |()| world.call(&Method::PATCH, &one, "", &change),
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         );
     });
     let body = create_body(GISTS);
@@ -207,7 +207,7 @@ fn bench(c: &mut Criterion) {
         b.iter_batched(
             || world.store.restore(&snapshot),
             |()| world.call(&Method::POST, "/gists", "", &body),
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         );
     });
 }
