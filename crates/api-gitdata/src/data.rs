@@ -141,7 +141,9 @@ pub(crate) fn get_tree(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Reply::json(&render_tree(ctx, id, entries, recursive)?)
 }
 
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 
@@ -335,7 +337,7 @@ pub(crate) fn get_git_commit(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 #[derive(Deserialize)]
-struct NewPerson {
+pub(crate) struct NewPerson {
     #[serde(default, deserialize_with = "present")]
     name: Option<Value>,
     #[serde(default, deserialize_with = "present")]
@@ -344,14 +346,14 @@ struct NewPerson {
     date: Option<Value>,
 }
 
-struct Person {
+pub(crate) struct Person {
     name: Option<String>,
     email: Option<String>,
     date: Option<String>,
 }
 
 impl NewPerson {
-    fn validate(self, outer: &mut Schema, required: bool) -> Person {
+    pub(crate) fn validate(self, outer: &mut Schema, required: bool) -> Person {
         let mut schema = Schema::default();
         let (name, email) = if required {
             (
@@ -377,7 +379,7 @@ impl NewPerson {
 }
 
 impl Person {
-    fn signature(
+    pub(crate) fn signature(
         &self,
         now: Timestamp,
         resource: &str,
@@ -592,7 +594,10 @@ fn crud(c: char) -> bool {
 
 const LAST_SECOND: i64 = 253_402_300_799;
 
-fn caller(account: &hubdouble_model::Account, now: Timestamp) -> hubdouble_git::Signature {
+pub(crate) fn caller(
+    account: &hubdouble_model::Account,
+    now: Timestamp,
+) -> hubdouble_git::Signature {
     let clean = |text: &str| -> String {
         let text = text.split('\0').next().unwrap_or_default();
         text.trim_matches(crud)
@@ -803,7 +808,7 @@ pub fn signature_start(message: &str) -> Option<usize> {
         .rfind(|&i| SIGNATURE_STARTS.iter().any(|s| message[i..].starts_with(s)))
 }
 
-fn object_body<T: serde::de::DeserializeOwned>(ctx: &Ctx<'_>) -> Result<T, ApiError> {
+pub(crate) fn object_body<T: serde::de::DeserializeOwned>(ctx: &Ctx<'_>) -> Result<T, ApiError> {
     match ctx.body::<Value>()? {
         object @ Value::Object(_) => serde_json::from_value(object)
             .map_err(|e| ApiError::unprocessable(format!("Invalid request.\n\n{e}"))),
@@ -829,20 +834,20 @@ struct NewTag {
 }
 
 #[derive(Default)]
-struct Schema {
+pub(crate) struct Schema {
     missing: Vec<&'static str>,
     lines: Vec<String>,
 }
 
 impl Schema {
-    fn string(&mut self, value: Option<Value>, name: &'static str) -> Option<String> {
+    pub(crate) fn string(&mut self, value: Option<Value>, name: &'static str) -> Option<String> {
         if value.is_none() {
             self.missing.push(name);
         }
         self.optional_string(value, name)
     }
 
-    fn optional_string(&mut self, value: Option<Value>, name: &str) -> Option<String> {
+    pub(crate) fn optional_string(&mut self, value: Option<Value>, name: &str) -> Option<String> {
         match value? {
             Value::String(text) => Some(text),
             other => {
@@ -872,7 +877,7 @@ impl Schema {
         Some(texts)
     }
 
-    fn optional_object<T: serde::de::DeserializeOwned>(
+    pub(crate) fn optional_object<T: serde::de::DeserializeOwned>(
         &mut self,
         value: Option<Value>,
         name: &str,
@@ -923,7 +928,7 @@ impl Schema {
         self.lines
     }
 
-    fn check(self) -> Result<(), ApiError> {
+    pub(crate) fn check(self) -> Result<(), ApiError> {
         let lines = self.lines();
         if lines.is_empty() {
             return Ok(());
@@ -935,7 +940,7 @@ impl Schema {
     }
 }
 
-fn checked<T>(value: Option<T>) -> Result<T, ApiError> {
+pub(crate) fn checked<T>(value: Option<T>) -> Result<T, ApiError> {
     value.ok_or_else(|| ApiError::internal("a checked field is absent"))
 }
 

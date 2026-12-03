@@ -1,4 +1,5 @@
 pub mod branch_rules;
+mod branches;
 pub mod codeowners;
 mod common;
 mod contents;
@@ -67,6 +68,16 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("repos/compare-commits", READ_CONTENTS, repos::compare);
     rest.handle("repos/merge", WRITE_CONTENTS, repos::merge);
     rest.handle("repos/get-branch", READ_CONTENTS, repos::get_branch);
+    rest.handle(
+        "repos/list-branches",
+        READ_CONTENTS,
+        branches::list_branches,
+    );
+    rest.handle(
+        "repos/list-branches-for-head-commit",
+        READ_CONTENTS,
+        branches::branches_where_head,
+    );
 
     let gql = &mut *r.gql;
     gql.object_resolved::<RefNode>("Ref");
