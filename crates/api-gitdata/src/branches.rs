@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use http::StatusCode;
@@ -9,7 +10,7 @@ use hubdouble_model::{
     ApiError, Grant, IssueState, MembershipState, OrgRole, Repo, Requirement, RulesetSource, Scope,
 };
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Issues, Memberships, Repos, Rulesets, Tx};
+use hubdouble_store::{Deleted, Issues, Memberships, Repos, Rulesets, Table, Tx, TxMut};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -207,7 +208,55 @@ pub(crate) fn rename_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .map_err(refused)?;
     git.update_ref(tx, repo.id, account, &old_ref, Some(tip), None, true)
         .map_err(refused)?;
+    let mut renames = tx.table_mut::<BranchRenames>();
+    let renames = &mut renames.get_mut().0;
+    renames.remove(&(repo.id, new.clone()));
+    renames.insert((repo.id, old), new.clone());
     Ok(branch_reply(ctx, new)?.status(StatusCode::CREATED))
+}
+
+/// The branch names that a rename gave up, by repository ID and old name, with the name the
+/// branch took, so a read of an old name can redirect as GitHub's does.
+#[derive(Clone, Default)]
+pub struct BranchRenames(BTreeMap<(i64, String), String>);
+
+impl Table for BranchRenames {}
+
+impl BranchRenames {
+    /// How many renamed names the table holds for the repository `repo_id`.
+    #[must_use]
+    pub fn in_repo(&self, repo_id: i64) -> usize {
+        self.0.keys().filter(|(repo, _)| *repo == repo_id).count()
+    }
+
+    /// The name a branch now has after the renames that started at `name`, if `name` was
+    /// renamed; at most one name per rename, so a cycle ends.
+    pub(crate) fn current(&self, repo_id: i64, name: &str) -> Option<String> {
+        let mut found = self.0.get(&(repo_id, name.to_owned()))?;
+        for _ in 0..self.0.len() {
+            match self.0.get(&(repo_id, found.clone())) {
+                Some(next) => found = next,
+                None => break,
+            }
+        }
+        Some(found.clone())
+    }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a deletion subscriber returns a Result"
+)]
+pub(crate) fn forget_renames(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    if let Deleted::Repo(repo) = deleted
+        && tx.table::<BranchRenames>().in_repo(repo.id) > 0
+    {
+        tx.table_mut::<BranchRenames>()
+            .get_mut()
+            .0
+            .retain(|(id, _), _| *id != repo.id);
+    }
+    Ok(())
 }
 
 fn org_admin(tx: &Tx, actor: &Actor, org: i64) -> bool {

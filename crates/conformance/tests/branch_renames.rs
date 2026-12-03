@@ -6,8 +6,9 @@
 use std::collections::BTreeMap;
 
 use http::{Method, StatusCode};
-use hubdouble_model::{Access, Clock, Token, TokenKind};
-use hubdouble_store::{Installations, Tokens};
+use hubdouble_api_gitdata::BranchRenames;
+use hubdouble_model::{Access, ApiError, Clock, Token, TokenKind};
+use hubdouble_store::{Deleted, Installations, Repos, Tokens};
 use hubdouble_testkit::fixture::{
     self, ALICE_TOKEN, APP_ID, BOB_TOKEN, INSTALLATION_ID, WEBHOOK_SECRET,
 };
@@ -106,7 +107,10 @@ async fn renaming_a_branch_moves_its_tip_and_sends_create_delete_and_push() {
     assert_eq!(body["commit"]["sha"], before["commit"]["sha"]);
     let own = body["_links"]["self"].as_str().unwrap();
     assert!(own.ends_with("/branches/feature-renamed"), "{own}");
-    assert_eq!(tip(&client, "feature").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        tip(&client, "feature").await.status,
+        StatusCode::MOVED_PERMANENTLY
+    );
     assert_eq!(
         tip(&client, "feature-renamed").await.json()["commit"]["sha"],
         before["commit"]["sha"]
@@ -184,7 +188,10 @@ async fn renaming_the_default_branch_needs_admin_and_moves_the_default() {
     assert_eq!(by_admin.json()["name"], "trunk");
     let repo = alice.get("repos/acme/public").await.json();
     assert_eq!(repo["default_branch"], "trunk");
-    assert_eq!(tip(&alice, "main").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        tip(&alice, "main").await.status,
+        StatusCode::MOVED_PERMANENTLY
+    );
 }
 
 #[tokio::test]
@@ -380,4 +387,73 @@ async fn a_branch_name_cannot_sit_below_or_above_another_branch() {
         tip(&client, "develop%2Fv1").await.status,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn the_old_name_of_a_renamed_branch_redirects_to_the_new_one() {
+    // Given feature renamed to feature-2 and then to feature-3
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    for (old, new) in [("feature", "feature-2"), ("feature-2", "feature-3")] {
+        let renamed = rename(&client, old, &json!({"new_name": new})).await;
+        assert_eq!(renamed.status, StatusCode::CREATED);
+    }
+
+    // When the first name is read, then made again as a branch and read
+    let moved = tip(&client, "feature").await;
+    let main = tip(&client, "main").await.json()["commit"]["sha"].clone();
+    let created = client
+        .post(
+            "repos/acme/public/git/refs",
+            &json!({"ref": "refs/heads/feature", "sha": main}),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let again = tip(&client, "feature").await;
+
+    // Then the old name answers 301 to the branch's current name, as live
+    // python/cpython branches/master answered for main on 2026-12-03, and a new branch of that name wins
+    assert_eq!(moved.status, StatusCode::MOVED_PERMANENTLY);
+    let location = moved.header("location").to_owned();
+    assert!(
+        location.ends_with("/repos/acme/public/branches/feature-3"),
+        "{location}"
+    );
+    assert_eq!(moved.json()["url"], json!(location));
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(again.json()["commit"]["sha"], main);
+}
+
+#[tokio::test]
+async fn deleting_a_repository_forgets_its_renamed_branches() {
+    // Given a renamed branch of acme/public
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    let renamed = rename(&client, "feature", &json!({"new_name": "feature-2"})).await;
+    assert_eq!(renamed.status, StatusCode::CREATED);
+    let held = |s: &TestServer| {
+        s.server
+            .services()
+            .store
+            .view(|tx| Ok(tx.table::<BranchRenames>().in_repo(fixture::PUBLIC_REPO_ID)))
+            .unwrap()
+    };
+    assert_eq!(held(&s), 1);
+
+    // When the repository is deleted
+    s.server
+        .services()
+        .store
+        .update(|tx| {
+            let repo = tx
+                .table::<Repos>()
+                .get(fixture::PUBLIC_REPO_ID)
+                .cloned()
+                .ok_or_else(ApiError::not_found)?;
+            tx.delete(&Deleted::Repo(repo))
+        })
+        .unwrap();
+
+    // Then no renamed branch of it is left
+    assert_eq!(held(&s), 0);
 }

@@ -17,7 +17,7 @@ use hubdouble_git::{
 };
 use hubdouble_model::{Grant, Requirement, Scope};
 
-pub use branches::natural as branch_order;
+pub use branches::{BranchRenames, natural as branch_order};
 pub use common::{account_by_email, decode_base64, text_reply, wrapped_base64};
 pub use data::signature_start;
 pub use refs::{denied_workflow, workflow_refusal};
@@ -53,6 +53,9 @@ pub(crate) const WRITE_WORKFLOWS: Requirement = Requirement {
 /// Registers what this crate owns: the git data, contents, commits, compare, merge and branch
 /// operations, and the GraphQL git fields and mutations.
 pub fn register(r: &mut Registrar<'_>) {
+    r.store
+        .register_table::<BranchRenames>()
+        .on_delete(branches::forget_renames);
     register_rest(r.rest);
     register_graphql(r.gql);
 }

@@ -1,7 +1,7 @@
 mod compare;
 
 use http::StatusCode;
-use http::header::{ETAG, LINK};
+use http::header::{ETAG, LINK, LOCATION};
 use hubdouble_git::{
     Commit, EntryMode, FileDiff, FileStatus, Git, GitError, ObjectData, ObjectId, ObjectKind,
     Signature,
@@ -13,6 +13,7 @@ use hubdouble_store::{Accounts, Repos, Tx};
 use serde::{Deserialize, Serialize};
 
 use crate::branch_rules::{Before, Guard, Via, protected, refusal};
+use crate::branches::BranchRenames;
 use crate::common::{
     GitPerson, Links, ObjectLink, ParentLink, Verification, accepted_type, account_by_email,
     commit_at, object_node_id, sender, typed_reply, unprocessable, user_of,
@@ -24,6 +25,8 @@ pub(crate) use compare::compare;
 const COMMIT_FILES: usize = 300;
 const MAX_COMMIT_FILES: usize = 3_000;
 const MERGE_DOCS: &str = "https://docs.github.com/rest/branches/branches#merge-a-branch";
+const REDIRECT_DOCS: &str =
+    "https://docs.github.com/rest/guides/best-practices-for-using-the-rest-api#follow-redirects";
 
 #[derive(Serialize)]
 struct CommitDetail {
@@ -438,8 +441,34 @@ struct Branch {
     protection_url: String,
 }
 
+#[derive(Serialize)]
+struct Moved<'a> {
+    message: &'static str,
+    url: &'a str,
+    documentation_url: &'static str,
+}
+
 pub(crate) fn get_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let name = ctx.param("branch")?.to_owned();
+    let repo = ctx.repo()?.id;
+    let (git, tx) = (ctx.git(), ctx.tx());
+    if git
+        .resolve_ref(tx, repo, &format!("refs/heads/{name}"))
+        .is_err()
+        && let Some(current) = tx.table::<BranchRenames>().current(repo, &name)
+        && git
+            .resolve_ref(tx, repo, &format!("refs/heads/{current}"))
+            .is_ok()
+    {
+        let url = format!("{}/branches/{current}", Links::of(ctx)?.api);
+        return Reply::json(&Moved {
+            message: "Moved Permanently",
+            url: &url,
+            documentation_url: REDIRECT_DOCS,
+        })?
+        .status(StatusCode::MOVED_PERMANENTLY)
+        .header(LOCATION, &url);
+    }
     branch_reply(ctx, name)
 }
 
