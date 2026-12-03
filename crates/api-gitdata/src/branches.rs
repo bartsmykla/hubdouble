@@ -1,9 +1,10 @@
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_admin::ruleset_repository;
 use hubdouble_auth::{Actor, Target, authorize, ruleset_bypass};
-use hubdouble_git::{ObjectId, Ref};
+use hubdouble_git::{Git, ObjectId, Ref};
 use hubdouble_model::{
     ApiError, Grant, MembershipState, OrgRole, Repo, Requirement, RulesetSource, Scope,
 };
@@ -48,6 +49,50 @@ fn short_branch(tx: &Tx, links: &Links, repo: &Repo, r: &Ref) -> ShortBranch {
     }
 }
 
+fn runs(name: &str) -> impl Iterator<Item = &str> {
+    let mut rest = name;
+    std::iter::from_fn(move || {
+        let first = rest.chars().next()?;
+        let digits = first.is_ascii_digit();
+        let end = rest
+            .find(|c: char| c.is_ascii_digit() != digits)
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        Some(run)
+    })
+}
+
+fn natural(a: &str, b: &str) -> Ordering {
+    let number = |run: &str| run.trim_start_matches('0').len();
+    let (mut left, mut right) = (runs(a), runs(b));
+    loop {
+        let order = match (left.next(), right.next()) {
+            (Some(x), Some(y))
+                if x.starts_with(|c: char| c.is_ascii_digit())
+                    && y.starts_with(|c: char| c.is_ascii_digit()) =>
+            {
+                number(x)
+                    .cmp(&number(y))
+                    .then_with(|| x.trim_start_matches('0').cmp(y.trim_start_matches('0')))
+            }
+            (Some(x), Some(y)) => x.cmp(y),
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (None, None) => return a.cmp(b),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+}
+
+fn sorted_heads(git: &Git, tx: &Tx, repo: i64) -> Vec<Ref> {
+    let mut heads = git.refs(tx, repo, HEADS);
+    heads.sort_by(|a, b| natural(&a.name, &b.name));
+    heads
+}
+
 pub(crate) fn list_branches(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let links = Links::of(ctx)?;
@@ -57,7 +102,7 @@ pub(crate) fn list_branches(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .get("protected")
         .filter(|v| !v.is_empty())
         .map(|v| !RAILS_FALSE.contains(&v));
-    let mut heads = ctx.git().refs(tx, repo.id, HEADS);
+    let mut heads = sorted_heads(ctx.git(), tx, repo.id);
     if let Some(wanted) = wanted {
         heads.retain(|r| {
             protected(tx, repo, r.name.strip_prefix(HEADS).unwrap_or(&r.name)) == wanted
@@ -80,8 +125,7 @@ pub(crate) fn branches_where_head(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> 
                 .with_docs(WHERE_HEAD_DOCS)
         })?;
     let links = Links::of(ctx)?;
-    let heads: Vec<ShortBranch> = git
-        .refs(tx, repo.id, HEADS)
+    let heads: Vec<ShortBranch> = sorted_heads(git, tx, repo.id)
         .iter()
         .filter(|r| r.target == commit)
         .map(|r| short_branch(tx, &links, repo, r))
@@ -169,4 +213,35 @@ fn rulesets_allow_rename(tx: &Tx, actor: &Actor, repo: &Repo, (old, new): (&str,
             let default_held = default && blocks_force_push;
             !default_held && !leaves_org_rules
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::natural;
+
+    #[test]
+    fn branch_names_sort_with_numbers_as_numbers() {
+        // Given branch names in the order live `gh api 'repos/cli/cli/branches?per_page=100' --paginate` answered on 2026-12-03
+        let live = [
+            "refs/heads/1119-support-for-owner-based-queries",
+            "refs/heads/3521-use-current-branch-as-ref-for-gh-workflow-run",
+            "refs/heads/8218-login-is-required",
+            "refs/heads/8218-login-is-required-1",
+            "refs/heads/8761/allow-multiple-items-in-nested-array",
+            "refs/heads/9572-self-boostrap-debian-repo-tooling",
+            "refs/heads/10077-gh-pr-view-cannot-find-pr",
+            "refs/heads/12357-gh-browse-mistakes-short-hash",
+            "refs/heads/bump-go-1.25.0",
+            "refs/heads/bump-go-1.25.1",
+            "refs/heads/bump-go-1.25.6",
+            "refs/heads/copilot/genetic-goose",
+        ];
+
+        // When they are sorted from the reverse order
+        let mut sorted: Vec<&str> = live.iter().rev().copied().collect();
+        sorted.sort_by(|a, b| natural(a, b));
+
+        // Then they come back in the live order
+        assert_eq!(sorted, live);
+    }
 }
