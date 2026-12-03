@@ -433,12 +433,16 @@ async fn invalid_input_answers_422() {
     let revision = anonymous.get(&format!("gists/{SEEDED}/zzz")).await;
     let public = anonymous.get("gists/public?since=garbage").await;
     let users = anonymous.get("users/bob/gists?since=garbage").await;
+    let listed = anonymous
+        .get("gists/public?since%5B%5D=2020-01-01T00:00:00Z")
+        .await;
 
-    // Then each answers 422, a missing file names the files field of the gist
-    for answer in [&blank, &emptied, &revision, &public, &users] {
+    // Then each answers 422, a missing file names the files field of the gist, and a since in
+    // brackets is no time, as live gists/public?since[]=... answers
+    for answer in [&blank, &emptied, &revision, &public, &users, &listed] {
         assert_eq!(answer.status.as_u16(), 422);
     }
-    for answer in [&public, &users] {
+    for answer in [&public, &users, &listed] {
         assert_eq!(
             answer.json()["documentation_url"],
             "https://docs.github.com/v3/gists/#parameters"

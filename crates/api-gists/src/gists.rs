@@ -346,17 +346,26 @@ enum RelOrder {
     FirstPrev,
 }
 
+fn invalid_since(raw: &str) -> ApiError {
+    ApiError::unprocessable(format!(
+        "Invalid since parameter: '{raw}'. Must be an ISO 8601 timestamp."
+    ))
+    .with_docs(SINCE_DOCS)
+}
+
 fn since_of(ctx: &Ctx<'_>) -> Result<Option<QueryTime>, ApiError> {
+    if let Some((_, raw)) = ctx
+        .query()
+        .iter()
+        .find(|(name, _)| name.starts_with("since["))
+    {
+        return Err(invalid_since(raw));
+    }
     let raw = ctx.query().get("since").unwrap_or_default();
     if raw.trim().is_empty() {
         return Ok(None);
     }
-    ctx.since(SINCE_DOCS).map_err(|_| {
-        ApiError::unprocessable(format!(
-            "Invalid since parameter: '{raw}'. Must be an ISO 8601 timestamp."
-        ))
-        .with_docs(SINCE_DOCS)
-    })
+    ctx.since(SINCE_DOCS).map_err(|_| invalid_since(raw))
 }
 
 fn newest_page<'t>(
