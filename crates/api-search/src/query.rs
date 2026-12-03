@@ -394,6 +394,15 @@ fn word(text: &str) -> &str {
     text.find(RUBY_SPACE).map_or(text, |end| &text[..end])
 }
 
+fn operand(value: &str) -> &str {
+    let unsigned = without_operator(value);
+    if unsigned == value {
+        unsigned.trim_matches(RUBY_SPACE)
+    } else {
+        word(unsigned.trim_start_matches(RUBY_SPACE))
+    }
+}
+
 fn range_ends(value: &str) -> Option<(&str, &str)> {
     let mut rest = value.trim_start_matches(RUBY_SPACE);
     while !rest.is_empty() {
@@ -425,7 +434,7 @@ fn backwards((low, high): (&str, &str)) -> bool {
 
 fn count_refusal<'v>(value: &'v str) -> Option<Refusal<'v>> {
     let unsigned = without_operator(value);
-    let bare = unsigned.trim_matches(RUBY_SPACE);
+    let bare = operand(value);
     let Some((low, high)) = range_ends(bare).filter(|_| unsigned == value) else {
         return ruby_number(bare)
             .is_none()
@@ -1031,14 +1040,15 @@ fn bounds<T: Copy>(
             parse(text).map(Some)
         }
     };
+    let operand = |v: &str| parse(word(v.trim_start_matches(RUBY_SPACE)));
     let (low, high) = if let Some(v) = value.strip_prefix(">=") {
-        (parse(v)?.0.into(), None)
+        (operand(v)?.0.into(), None)
     } else if let Some(v) = value.strip_prefix("<=") {
-        (None, parse(v)?.1.into())
+        (None, operand(v)?.1.into())
     } else if let Some(v) = value.strip_prefix('>') {
-        (Some(after(parse(v)?.1)), None)
+        (Some(after(operand(v)?.1)), None)
     } else if let Some(v) = value.strip_prefix('<') {
-        (None, Some(before(parse(v)?.0)))
+        (None, Some(before(operand(v)?.0)))
     } else if let Some(ends) = range_ends(value) {
         let (a, b) = if ordered && backwards(ends) {
             (ends.1, ends.0)
@@ -1102,7 +1112,7 @@ fn date_refusal(value: &str) -> Option<Refusal<'_>> {
     };
     let day = |end: &str| moment(end).filter(|_| end.len() >= 10);
     let unsigned = without_operator(value);
-    let bare = unsigned.trim_matches(RUBY_SPACE);
+    let bare = operand(value);
     let Some((left, right)) = range_ends(bare).filter(|_| unsigned == value) else {
         return match bare.rsplit_once("..") {
             Some((left, right)) if left.is_empty() || right.is_empty() => {
@@ -1653,7 +1663,7 @@ fn unspaced(value: &str, ordered: bool) -> String {
             format!("{high} .. {low}")
         }
         Some((low, high)) if operator.is_empty() => format!("{low} .. {high}"),
-        _ => format!("{operator}{}", unsigned.trim_matches(RUBY_SPACE)),
+        _ => format!("{operator}{}", operand(value)),
     }
 }
 
@@ -2386,7 +2396,9 @@ impl<'q> Query<'q> {
     /// `..` follows, with white space allowed beside the `..`, and the word after it: the first
     /// word is the longest one that leaves a word after the `..`, a third `.` right after the
     /// `..` joins it while a word still follows, and other text in the value is ignored, so
-    /// `1 ... 5` and `x 1..5` read as `1..5` and `1... 5` as `1.` to `5`. A date range with an
+    /// `1 ... 5` and `x 1..5` read as `1..5` and `1... 5` as `1.` to `5`. After a comparison
+    /// operator, a count or date is only the first word, and the rest of the value is ignored,
+    /// so `>5 x` reads as `>5`. A date range with an
     /// empty side is refused when white space separates its `..` from the other side. An
     /// unknown `draft:` or `archived:` value reads as `false`. A
     /// `user:` or `org:` login, and the owner and the name of a `repo:`, name an account or a
@@ -2409,7 +2421,8 @@ impl<'q> Query<'q> {
     /// value in any case, a negated `label:` each positive `label:` of one value that it lists in
     /// any case, a negated `language:` each positive one of the same language, and a negated count
     /// or date qualifier each positive one of the same name and either the same text without the
-    /// space around it and after its comparison operator or the same two sides of its range, where
+    /// space around it, the same comparison operator and first word, or the same two sides of its
+    /// range, where
     /// a date range whose first side sorts as text after its second counts with its sides swapped,
     /// as it also reads.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
@@ -3147,11 +3160,70 @@ mod tests {
     }
 
     #[test]
+    fn a_count_or_date_after_an_operator_is_the_first_word_after_it() {
+        for (text, read) in [
+            ("comments:\">5 zzzqqq\"", "comments:>5"),
+            ("comments:\">5\tzzz\"", "comments:>5"),
+            ("created:\">2012-01-01 zzzqqq\"", "created:>2012-01-01"),
+            ("created:\">2010-01-01 ..2012\"", "created:>2010-01-01"),
+            ("created:\"> 2010-01-01 .. 2012\"", "created:>2010-01-01"),
+            (
+                "created:\">2012-01-01 ..2010-01-01\"",
+                "created:>2012-01-01",
+            ),
+        ] {
+            // When a count or date with more words after its operator and first word is read
+            let (rest, graphql) = (Query::parse_rest(text), Query::parse(text));
+
+            // Then REST and GraphQL read only the operator and the first word, as live
+            // jquery/jquery searches found the items of that value alone
+            assert_eq!(rest.refusal, None, "{text}");
+            assert_eq!(rest.clauses, Query::parse_rest(read).clauses, "{text}");
+            assert_eq!(graphql.clauses, Query::parse(read).clauses, "{text}");
+        }
+        for (text, read) in [
+            (
+                "created:>2012-01-01 -created:\">2012-01-01 ..2010-01-01\"",
+                "-created:>2012-01-01",
+            ),
+            (
+                "created:\">2012-01-01 ..2010-01-01\" -created:>2012-01-01",
+                "-created:>2012-01-01",
+            ),
+            ("comments:\">=5 zzz\" -comments:>=5", "-comments:>=5"),
+        ] {
+            // When REST search parses a positive and a negated value with the same first word
+            let q = Query::parse_rest(text);
+
+            // Then the negated one drops the positive one, as live searches found the items
+            // of the negated one alone
+            assert_eq!(q.clauses, Query::parse_rest(read).clauses, "{text}");
+        }
+        for (text, refusal) in [
+            ("comments:\">x 5\"", Refusal::NotNumeric("x")),
+            ("comments:\">5x zzz\"", Refusal::NotNumeric("5x")),
+            (
+                "created:\">2010-01-01..2012 zzz\"",
+                Refusal::NotDate("2010-01-01..2012"),
+            ),
+            ("created:\">zzz 2012-01-01\"", Refusal::NotDate("zzz")),
+        ] {
+            // When REST search parses an operator whose first word is no count or date
+            let q = Query::parse_rest(text);
+
+            // Then the refusal names that word, as live searches named it
+            assert_eq!(q.refusal, Some(refusal), "{text}");
+        }
+    }
+
+    #[test]
     fn a_date_range_after_an_operator_is_no_date() {
         for (value, range) in [
-            (">2012..2011", "2012..2011"),
-            ("\"> 2012..2011\"", "2012..2011"),
-            ("\"> 2011..2012\"", "2011..2012"),
+            (">2012..2011", Some("2012..2011")),
+            ("\"> 2012..2011\"", Some("2012..2011")),
+            ("\"> 2011..2012\"", Some("2011..2012")),
+            (">2011-01-01..2012-01-01", None),
+            ("\"> 2012-01-01..2011-01-01\"", None),
         ] {
             // Given a created: value with an operator before a range
             let text = format!("created:{value}");
@@ -3159,9 +3231,13 @@ mod tests {
             // When it is read for REST and for GraphQL
             let (rest, graphql) = (Query::parse_rest(&text), Query::parse(&text));
 
-            // Then REST refuses the range as no date, as live searches of jquery/jquery did,
-            // and GraphQL reads it as another value that is no date
-            assert_eq!(rest.refusal, Some(Refusal::NotDate(range)), "{value}");
+            // Then REST refuses a range of years as no date and finds nothing for a range of
+            // days, as live searches of jquery/jquery did, and GraphQL reads it as another
+            // value that is no date
+            assert_eq!(rest.refusal, range.map(Refusal::NotDate), "{value}");
+            if range.is_none() {
+                assert_eq!(rest.groups, [Node::Any(Vec::new())], "{value}");
+            }
             assert_eq!(
                 graphql.clauses,
                 Query::parse("created:>zzz").clauses,
