@@ -35,6 +35,7 @@ pub(crate) const MAX_HISTORY: usize = 30;
 pub(crate) const COUNTED_REVISIONS: usize = 10;
 
 const KINDS: &[(&str, &str, Option<&str>)] = &[
+    ("c", "text/plain", Some("C")),
     ("cpp", "text/plain", Some("C++")),
     ("css", "text/css", Some("CSS")),
     ("csv", "text/csv", Some("CSV")),
@@ -55,6 +56,7 @@ const KINDS: &[(&str, &str, Option<&str>)] = &[
     ("rb", "application/x-ruby", Some("Ruby")),
     ("rs", "application/rls-services+xml", Some("Rust")),
     ("sh", "application/x-sh", Some("Shell")),
+    ("sql", "application/x-sql", Some("SQL")),
     ("svg", "image/svg+xml", Some("SVG")),
     ("toml", "text/plain", Some("TOML")),
     ("ts", "video/MP2T", Some("TypeScript")),
@@ -310,6 +312,8 @@ mod tests {
         assert_eq!(kind("Makefile"), ("text/plain", None));
         assert_eq!(kind("hide.css"), ("text/css", Some("CSS")));
         assert_eq!(kind("main_test.go"), ("text/plain", Some("Go")));
+        assert_eq!(kind("pcm_pulse.c"), ("text/plain", Some("C")));
+        assert_eq!(kind("schema.sql"), ("application/x-sql", Some("SQL")));
         assert_eq!(
             kind("results.tsv"),
             ("text/tab-separated-values", Some("TSV"))

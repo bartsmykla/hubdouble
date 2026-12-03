@@ -176,6 +176,12 @@ fn bench(c: &mut Criterion) {
     c.bench_function("GET /gists/public of 1000 gists, per_page=100", |b| {
         b.iter(|| world.call(&Method::GET, "/gists/public", "per_page=100", &empty));
     });
+    for per_page in ["per_page=1", "per_page=100"] {
+        let name = format!("GET /gists of a user with 1000 gists, {per_page}");
+        c.bench_function(&name, |b| {
+            b.iter(|| world.call(&Method::GET, "/gists", per_page, &empty));
+        });
+    }
     for n in 0..REVISIONS {
         let change = json!({"files": {"file-0.md": {"content": format!("revision {n}\n")}}});
         world.call(&Method::PATCH, &one, "", &Bytes::from(change.to_string()));

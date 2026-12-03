@@ -223,6 +223,10 @@ async fn the_lists_show_secret_gists_only_to_their_owner() {
     // Then alice sees both of hers, newest first, and everyone else the public ones only
     assert_eq!(ids(&own), [secret.as_str(), public.as_str()]);
     assert_eq!(ids(&hers), [secret.as_str(), public.as_str()]);
+    let second = alice.get("gists?per_page=1&page=2").await;
+    let link = second.header("link").to_owned();
+    assert_eq!(ids(&body(&second, 200, "page 2")), [public.as_str()]);
+    assert!(link.contains("page=1>; rel=\"prev\""), "{link}");
     assert_eq!(ids(&seen), [public.as_str()]);
     assert_eq!(ids(&everyone), [public.as_str(), SEEDED]);
     assert_eq!(ids(&listed), [public.as_str(), SEEDED]);
