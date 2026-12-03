@@ -8,7 +8,7 @@ use hubdouble_auth::{Actor, Target};
 use hubdouble_git::{Git, GitError, ObjectId};
 use hubdouble_model::{
     AccountKind, ApiError, AssetState, Grant, Release, ReleaseAsset, Repo, Requirement, Scope,
-    node_id,
+    Timestamp, node_id,
 };
 use hubdouble_render::{self as render, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Page, PageLimit, Reply, accept_header, media_ranges};
@@ -22,14 +22,14 @@ use sha2::{Digest, Sha256};
 use crate::CONTENTS;
 use crate::markdown::{self, Lookup, Mentioned, Place, Referenced};
 
-const CONTENTS_WRITE: Requirement = Requirement {
+pub(crate) const CONTENTS_WRITE: Requirement = Requirement {
     any_of: &[Grant::write("contents")],
     all_of: &[],
     scope: Scope::Repo,
     scopes: &[],
 };
 
-const OCTET_STREAM: &str = "application/octet-stream";
+pub(crate) const OCTET_STREAM: &str = "application/octet-stream";
 const ASSET_LINK_SECONDS: i64 = 300;
 
 pub(crate) fn register(r: &mut Registrar<'_>) {
@@ -163,7 +163,7 @@ pub(crate) fn payload(tx: &Tx, git: &Git, r: &Release) -> Result<Map<String, Val
     Ok(Map::from_iter([("release".to_owned(), release)]))
 }
 
-fn visible(tx: &Tx, actor: &Actor, repo: &Arc<Repo>, r: &Release) -> bool {
+pub(crate) fn visible(tx: &Tx, actor: &Actor, repo: &Arc<Repo>, r: &Release) -> bool {
     !r.draft || hubdouble_auth::authorize(tx, actor, &CONTENTS_WRITE, Target::Repo(repo)).is_ok()
 }
 
@@ -338,6 +338,61 @@ pub(crate) fn ensure_tag(
     Ok(())
 }
 
+pub(crate) struct NewAsset {
+    pub(crate) id: i64,
+    pub(crate) repo_id: i64,
+    pub(crate) release_id: i64,
+    pub(crate) name: String,
+    pub(crate) label: Option<String>,
+    pub(crate) content_type: String,
+    pub(crate) uploader_id: i64,
+}
+
+pub(crate) fn store_asset(
+    tx: &mut TxMut<'_>,
+    a: NewAsset,
+    data: Bytes,
+    now: Timestamp,
+) -> Result<ReleaseAsset, ApiError> {
+    let blob_id = uuid::Uuid::new_v4().to_string();
+    let size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+    let digest = sha256(&data);
+    tx.table_mut::<Blobs>().insert(
+        blob_id.clone(),
+        Blob {
+            content_type: a.content_type.clone(),
+            data,
+            link_key: Some(uuid::Uuid::new_v4().to_string().into()),
+            cdn: true,
+        },
+    );
+    let asset = ReleaseAsset {
+        id: a.id,
+        node_id: node_id::entity(node_id::RELEASE_ASSET, a.id),
+        repo_id: a.repo_id,
+        release_id: a.release_id,
+        name: a.name,
+        label: a.label,
+        content_type: a.content_type,
+        size,
+        digest: Some(digest),
+        download_count: 0,
+        state: AssetState::Uploaded,
+        uploader_id: a.uploader_id,
+        blob_id,
+        created_at: now,
+        updated_at: now,
+    };
+    tx.table_mut::<ReleaseAssets>().insert(asset.clone())?;
+    Ok(asset)
+}
+
+/// Removes the asset and the blob that holds its bytes.
+pub(crate) fn remove_asset(tx: &mut TxMut<'_>, asset: &ReleaseAsset) {
+    tx.table_mut::<ReleaseAssets>().remove(asset.id);
+    tx.table_mut::<Blobs>().remove(&asset.blob_id);
+}
+
 fn release_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     let s: ReleaseSeed = crate::admin::decode(v)?;
     let repo = crate::admin::repo_by_full_name(&ctx.tx, &s.repository)?;
@@ -380,36 +435,16 @@ fn release_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     };
     ctx.tx.table_mut::<Releases>().insert(release.clone())?;
     for a in s.assets {
-        let asset_id = a.id.unwrap_or_else(|| ctx.tx.next_id());
-        let data = Bytes::from(a.content.into_bytes());
-        let content_type = a.content_type.unwrap_or_else(|| OCTET_STREAM.to_owned());
-        let blob_id = uuid::Uuid::new_v4().to_string();
-        ctx.tx.table_mut::<Blobs>().insert(
-            blob_id.clone(),
-            Blob {
-                content_type: content_type.clone(),
-                data: data.clone(),
-                link_key: Some(uuid::Uuid::new_v4().to_string().into()),
-                cdn: true,
-            },
-        );
-        ctx.tx.table_mut::<ReleaseAssets>().insert(ReleaseAsset {
-            id: asset_id,
-            node_id: node_id::entity(node_id::RELEASE_ASSET, asset_id),
+        let asset = NewAsset {
+            id: a.id.unwrap_or_else(|| ctx.tx.next_id()),
             repo_id: repo.id,
             release_id: id,
             name: a.name,
             label: a.label,
-            content_type,
-            size: i64::try_from(data.len()).unwrap_or(i64::MAX),
-            digest: Some(sha256(&data)),
-            download_count: 0,
-            state: AssetState::Uploaded,
+            content_type: a.content_type.unwrap_or_else(|| OCTET_STREAM.to_owned()),
             uploader_id: author,
-            blob_id,
-            created_at: now,
-            updated_at: now,
-        })?;
+        };
+        store_asset(&mut ctx.tx, asset, Bytes::from(a.content.into_bytes()), now)?;
     }
     if !release.draft {
         let p = payload(&ctx.tx, ctx.git, &release)?;
