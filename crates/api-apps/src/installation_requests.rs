@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 
 use hubdouble_admin::SeedCtx;
-use hubdouble_model::{AccountKind, ApiError, Installation, MembershipState, Timestamp, node_id};
+use hubdouble_model::{
+    AccountKind, ApiError, Installation, MembershipState, RepositorySelection, Timestamp, node_id,
+};
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Entity, Installations, Memberships, Repos, Rows, Tx, TxMut};
@@ -14,17 +16,17 @@ const NODE_PREFIX: &str = "IR";
 
 /// A request of a user to install an App on an account, which only GitHub's web flow makes.
 /// A request made without an installation is pending until one exists; a request made beside an
-/// installation asks for more access and is pending until that installation's access changes or
-/// another installation takes its place.
-#[derive(Debug, Clone, PartialEq)]
+/// installation asks for more access and is pending until a write of that installation grants
+/// more access or another installation takes its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallationRequest {
     pub id: i64,
     pub app_id: i64,
     pub account_id: i64,
     pub requester_id: i64,
     pub created_at: Timestamp,
-    /// The installation, as it was, that the request asks more access of.
-    pub beside: Option<Installation>,
+    /// The ID of the installation that the request asks more access of.
+    pub beside: Option<i64>,
 }
 
 impl Entity for InstallationRequest {
@@ -65,20 +67,35 @@ fn installed(tx: &Tx, app_id: i64, account_id: i64) -> Option<&Installation> {
         .map(AsRef::as_ref)
 }
 
-/// Whether `now` still is the installation `then` with no access granted by its owner since:
-/// the same installation, and either no owner write since (a repository the App created or a
-/// deleted repository changes its list without one) or the same access after it.
-fn same_access(then: &Installation, now: &Installation) -> bool {
+/// Whether a write of an installation, from `before` to `after`, gave it more access: all
+/// repositories, another repository, or a new or higher permission.
+fn grew(before: &Installation, after: &Installation) -> bool {
     let repos = |i: &Installation| i.repo_ids.iter().copied().collect::<BTreeSet<i64>>();
-    then.id == now.id
-        && (then.updated_at == now.updated_at
-            || then.repository_selection == now.repository_selection
-                && repos(then) == repos(now)
-                && then.permissions == now.permissions)
+    let all = |i: &Installation| i.repository_selection == RepositorySelection::All;
+    (all(after) && !all(before))
+        || (!all(after) && !repos(after).is_subset(&repos(before)))
+        || after
+            .permissions
+            .iter()
+            .any(|(name, level)| before.permissions.get(name).is_none_or(|held| held < level))
 }
 
-/// Removes the requests of the App on the account that are no longer pending, so a request
-/// that a change of the installation fulfilled stays fulfilled when the access changes back.
+/// Fulfils the requests for more access of an installation that a write from `before` to
+/// `after` gave more access, as an owner approves a request by granting it.
+pub(crate) fn granted(tx: &mut TxMut<'_>, before: &Installation, after: &Installation) {
+    if !grew(before, after) {
+        return;
+    }
+    let fulfilled: Vec<i64> = tx
+        .table::<InstallationRequests>()
+        .children(after.app_id)
+        .filter(|r| r.account_id == after.account_id && r.beside == Some(after.id))
+        .map(|r| r.id)
+        .collect();
+    tx.table_mut::<InstallationRequests>().remove_all(fulfilled);
+}
+
+/// Removes the requests of the App on the account that are no longer pending.
 pub(crate) fn settle(tx: &mut TxMut<'_>, app_id: i64, account_id: i64) {
     let fulfilled: Vec<i64> = tx
         .table::<InstallationRequests>()
@@ -94,7 +111,7 @@ pub(crate) fn pending(tx: &Tx, request: &InstallationRequest) -> bool {
     match (&request.beside, now) {
         (None, now) => now.is_none(),
         (Some(_), None) => true,
-        (Some(then), Some(now)) => same_access(then, now),
+        (Some(then), Some(now)) => *then == now.id,
     }
 }
 
@@ -161,7 +178,7 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     }
     let id = s.id.unwrap_or_else(|| ctx.tx.next_id());
     let created_at = s.created_at.unwrap_or_else(|| ctx.clock.now());
-    let beside = installed(&ctx.tx, app_id, account).cloned();
+    let beside = installed(&ctx.tx, app_id, account).map(|i| i.id);
     ctx.tx
         .table_mut::<InstallationRequests>()
         .insert(InstallationRequest {

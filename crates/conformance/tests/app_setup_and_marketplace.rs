@@ -537,8 +537,7 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
     let requests = ok(&app(&server).get("app/installation-requests").await);
     assert_eq!(request_ids(&requests), [8002]);
 
-    // When the org's installation is granted another repository a minute later
-    server.clock.advance(60);
+    // When the org's installation is granted another repository, in the same second
     let granted = server
         .admin(
             Method::PATCH,
@@ -1271,6 +1270,66 @@ async fn a_second_paid_purchase_bills_on_the_accounts_billing_day() {
         purchase.next_billing_date,
         Timestamp::parse("2026-02-01T00:00:00Z").ok()
     );
+}
+
+#[tokio::test]
+async fn a_second_yearly_purchase_renews_on_the_accounts_yearly_date() {
+    // Given bob's yearly paid purchase of January 1, renewing on January 1, 2027
+    let server = market().start().await;
+
+    // When he buys a yearly paid plan of the other App on February 15
+    server.clock.advance(45 * 86_400);
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": "other-app", "account": fixture::BOB,
+                         "plan": OTHER_PLAN_ID, "unit_count": 1,
+                         "billing_cycle": "yearly"})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // Then it renews with the first on the account's yearly date
+    let purchase = purchase_of(&server, fixture::BOB_ID);
+    assert_eq!(purchase.app_id, OTHER_APP_ID);
+    assert_eq!(
+        purchase.next_billing_date,
+        Timestamp::parse("2027-01-01T00:00:00Z").ok()
+    );
+}
+
+#[tokio::test]
+async fn a_seeded_purchase_can_hold_a_scheduled_change() {
+    // Given a seeded purchase of the paid plan with a downgrade already scheduled
+    let server = market()
+        .entry(
+            json!({"kind": "marketplace_purchase", "app": fixture::APP_SLUG,
+                      "account": fixture::SSO_ORG, "plan": PRO_PLAN_ID,
+                      "pending": {"plan": FREE_PLAN_ID,
+                                  "effective_date": "2026-02-01T00:00:00Z"}}),
+        )
+        .start()
+        .await;
+
+    // When the App reads the account
+    let read = ok(&app(&server)
+        .get(&format!(
+            "marketplace_listing/accounts/{}",
+            fixture::SSO_ORG_ID
+        ))
+        .await);
+
+    // Then the scheduled change is there, and loading the seed sent nothing
+    assert_eq!(
+        read["marketplace_pending_change"]["plan"]["id"],
+        FREE_PLAN_ID
+    );
+    assert_eq!(
+        read["marketplace_pending_change"]["effective_date"],
+        "2026-02-01T00:00:00Z"
+    );
+    assert_eq!(purchase_events(&server).await.len(), 0);
 }
 
 #[tokio::test]

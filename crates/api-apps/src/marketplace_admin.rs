@@ -132,6 +132,20 @@ struct PurchaseSeed {
     next_billing_date: Option<Timestamp>,
     #[serde(default)]
     sender: Option<String>,
+    #[serde(default)]
+    pending: Option<PendingSeed>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingSeed {
+    plan: i64,
+    #[serde(default)]
+    unit_count: Option<i64>,
+    #[serde(default)]
+    billing_cycle: Option<String>,
+    #[serde(default)]
+    effective_date: Option<Timestamp>,
 }
 
 fn cycle(value: Option<String>) -> Result<Option<String>, ApiError> {
@@ -232,7 +246,7 @@ fn applied(
     Ok(next)
 }
 
-fn account_billing_day(tx: &Tx, account_id: i64, except: Option<i64>) -> Option<i64> {
+fn account_billing(tx: &Tx, account_id: i64, except: Option<i64>) -> Option<Purchase> {
     let plans = tx.table::<Plans>();
     tx.table::<Purchases>()
         .referring(account_id)
@@ -242,7 +256,23 @@ fn account_billing_day(tx: &Tx, account_id: i64, except: Option<i64>) -> Option<
                 .get(p.plan_id)
                 .is_some_and(|plan| plan.price_model != PriceModel::Free)
         })
-        .map(|p| p.billing_day)
+        .map(|p| Purchase::clone(p))
+}
+
+fn account_billing_day(tx: &Tx, account_id: i64, except: Option<i64>) -> Option<i64> {
+    account_billing(tx, account_id, except).map(|p| p.billing_day)
+}
+
+/// The next date the account bills on for a purchase of `cycle`: the date of the account's
+/// paid purchase of the same cycle, else the next date on its billing day.
+fn shared_next(shared: &Purchase, cycle: &str, now: Timestamp) -> Result<Timestamp, ApiError> {
+    match shared.next_billing_date {
+        Some(date) if shared.billing_cycle == cycle && date > now => Ok(date),
+        Some(date) if shared.billing_cycle == cycle => {
+            next_billing(date, shared.billing_day, now, cycle)
+        }
+        _ => next_on_day(shared.billing_day, now),
+    }
 }
 
 fn scheduled_for(
@@ -355,18 +385,31 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     let now = ctx.clock.now();
     let free_trial_ends_on = trial_end(s.on_free_trial, s.free_trial_ends_on, now);
     let shared = (plan.price_model != PriceModel::Free)
-        .then(|| account_billing_day(&ctx.tx, account_id, None))
+        .then(|| account_billing(&ctx.tx, account_id, None))
         .flatten();
-    let next_billing_date = match (s.next_billing_date, free_trial_ends_on, shared) {
+    let next_billing_date = match (s.next_billing_date, free_trial_ends_on, &shared) {
         (Some(date), _, _) => date,
         (None, Some(end), _) if s.on_free_trial => end,
-        (None, _, Some(day)) => next_on_day(day, now)?,
+        (None, _, Some(shared)) => shared_next(shared, &billing_cycle, now)?,
         (None, _, None) => next_billing(now, day_of(now), now, &billing_cycle)?,
     };
-    let billing_day = match (s.next_billing_date, s.on_free_trial, shared) {
-        (None, _, Some(day)) => day,
+    let billing_day = match (s.next_billing_date, s.on_free_trial, &shared) {
+        (None, _, Some(shared)) => shared.billing_day,
         (None, false, None) => day_of(now),
         _ => day_of(next_billing_date),
+    };
+    let pending = match s.pending {
+        Some(p) => {
+            plan_of(&ctx.tx, app_id, p.plan)?;
+            Some(PendingChange {
+                id: ctx.tx.next_id(),
+                plan_id: p.plan,
+                unit_count: p.unit_count,
+                billing_cycle: cycle(p.billing_cycle)?,
+                effective_date: p.effective_date.unwrap_or(next_billing_date),
+            })
+        }
+        None => None,
     };
     let purchase = Purchase {
         id: ctx.tx.next_id(),
@@ -382,7 +425,7 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         billing_day,
         created_at: now,
         updated_at: now,
-        pending: None,
+        pending,
     };
     ctx.tx.table_mut::<Purchases>().insert(purchase.clone())?;
     let current = hook_purchase(&ctx.tx, &purchase, purchase.plan_id, purchase.unit_count)?;
