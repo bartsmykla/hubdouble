@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use hubdouble_admin::SeedCtx;
 use hubdouble_model::{AccountKind, ApiError, Installation, MembershipState, Timestamp, node_id};
 use hubdouble_render::SimpleUser;
@@ -64,9 +66,10 @@ fn installed(tx: &Tx, app_id: i64, account_id: i64) -> Option<&Installation> {
 }
 
 fn same_access(a: &Installation, b: &Installation) -> bool {
+    let repos = |i: &Installation| i.repo_ids.iter().copied().collect::<BTreeSet<i64>>();
     a.id == b.id
         && a.repository_selection == b.repository_selection
-        && a.repo_ids == b.repo_ids
+        && repos(a) == repos(b)
         && a.permissions == b.permissions
 }
 

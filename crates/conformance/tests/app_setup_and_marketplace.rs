@@ -968,15 +968,17 @@ async fn an_app_without_a_listing_or_with_a_draft_plan_sells_nothing() {
 
 #[tokio::test]
 async fn a_bill_after_a_short_month_comes_back_to_the_purchase_day() {
-    // Given carol's monthly purchase made on January 31, billed first on February 28
+    // Given the SSO org's monthly paid purchase made on January 31, billed first on February 28
     let server = market().start().await;
     server.clock.advance(30 * 86_400);
     let bought = server
         .admin(
             Method::POST,
             "marketplace_purchase",
-            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
-                         "plan": FREE_PLAN_ID})),
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "plan": PRO_PLAN_ID}),
+            ),
         )
         .await;
     assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
@@ -986,10 +988,14 @@ async fn a_bill_after_a_short_month_comes_back_to_the_purchase_day() {
     let carol = format!(
         "marketplace_purchase/{}/{}",
         fixture::APP_SLUG,
-        fixture::CAROL
+        fixture::SSO_ORG
     );
     let changed = server
-        .admin(Method::PATCH, &carol, Some(&json!({"plan": PRO_PLAN_ID})))
+        .admin(
+            Method::PATCH,
+            &carol,
+            Some(&json!({"billing_cycle": "monthly"})),
+        )
         .await;
     assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
 
@@ -1002,6 +1008,42 @@ async fn a_bill_after_a_short_month_comes_back_to_the_purchase_day() {
     assert_eq!(
         events[1]["marketplace_purchase"]["next_billing_date"],
         "2026-03-31T00:00:00Z"
+    );
+}
+
+#[tokio::test]
+async fn a_first_paid_plan_starts_billing_on_the_day_of_the_upgrade() {
+    // Given the SSO org on the free plan since January 1, its only purchase
+    let server = market().start().await;
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "plan": FREE_PLAN_ID}),
+            ),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // When it moves to the paid plan on January 10
+    server.clock.advance(9 * 86_400);
+    let org = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::SSO_ORG
+    );
+    let changed = server
+        .admin(Method::PATCH, &org, Some(&json!({"plan": PRO_PLAN_ID})))
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    // Then its billing cycle starts with that first paid purchase
+    let events = purchase_events(&server).await;
+    assert_eq!(
+        events[1]["marketplace_purchase"]["next_billing_date"],
+        "2026-02-10T00:00:00Z"
     );
 }
 
@@ -1245,11 +1287,19 @@ async fn a_downgrade_scheduled_late_takes_effect_at_the_end_of_the_current_cycle
         .await;
     assert_eq!(pending.status, StatusCode::OK, "{:?}", pending.body);
 
-    // Then it takes effect on May 1, when the current cycle ends
+    // Then it takes effect on May 1, when the current cycle ends, and the coming state the App
+    // is told about bills on that day too
     let purchase = purchase_of(&server, fixture::CAROL_ID);
     assert_eq!(
         purchase.pending.map(|change| change.effective_date),
         Timestamp::parse("2026-05-01T00:00:00Z").ok()
+    );
+    let events = purchase_events(&server).await;
+    let coming = events.last().unwrap();
+    assert_eq!(coming["action"], "pending_change");
+    assert_eq!(
+        coming["marketplace_purchase"]["next_billing_date"],
+        "2026-05-01T00:00:00Z"
     );
 }
 
