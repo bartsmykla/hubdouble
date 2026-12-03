@@ -76,7 +76,7 @@ Every crate is pinned to its latest stable version when P0-A adds it, and kept c
 
 ### 4.1 Process and URLs
 
-One listener, `HUBDOUBLE_ADDR` (default `:8000`). `HUBDOUBLE_BASE_URL` (default `http://localhost:8000`) is the origin written into every URL in a response or payload, except the resource links below. `HUBDOUBLE_WEB_URL` (default the base URL) is the origin of `html_url` and other links to resources only. Pages hubdouble serves itself always use `HUBDOUBLE_BASE_URL`: `/login/oauth/*`, `/login/device` and the device flow's `verification_uri`, `/orgs/{org}/sso` and the `url=` in `X-GitHub-SSO`, so a person signing in locally never lands on real GitHub (the client shows `verification_uri` to people, `internal/dispatch/accounts.go:91-109`). Set `HUBDOUBLE_WEB_URL` to `https://github.com` when a client checks that links are GitHub's, as the client's draft notice does (`internal/report/surfaces.go:152`). API URLs in answers and payloads (`url`, `issue_url`, `pull_request.url`, `repository.url` and the like) always use `HUBDOUBLE_BASE_URL` with the API prefix the request came in on, because clients compare them with their API base (the client's `internal/dispatch/request_original.go:199`). `HUBDOUBLE_OIDC_ISSUER` overrides the issuer, which is `HUBDOUBLE_BASE_URL + "/_actions"` by default. An override may change the origin only: its path must end in `/_actions`, where hubdouble serves discovery and JWKS, and any other path fails at start.
+One GitHub listener, `HUBDOUBLE_ADDR` (default `:8000`), plus zero or more optional per-extension listeners (`HUBDOUBLE_EXT_<NAME>_ADDR`) when service extensions (section 4.11) are enabled. `HUBDOUBLE_BASE_URL` (default `http://localhost:8000`) is the origin written into every URL in a response or payload, except the resource links below. `HUBDOUBLE_WEB_URL` (default the base URL) is the origin of `html_url` and other links to resources only. Pages hubdouble serves itself always use `HUBDOUBLE_BASE_URL`: `/login/oauth/*`, `/login/device` and the device flow's `verification_uri`, `/orgs/{org}/sso` and the `url=` in `X-GitHub-SSO`, so a person signing in locally never lands on real GitHub (the client shows `verification_uri` to people, `internal/dispatch/accounts.go:91-109`). Set `HUBDOUBLE_WEB_URL` to `https://github.com` when a client checks that links are GitHub's, as the client's draft notice does (`internal/report/surfaces.go:152`). API URLs in answers and payloads (`url`, `issue_url`, `pull_request.url`, `repository.url` and the like) always use `HUBDOUBLE_BASE_URL` with the API prefix the request came in on, because clients compare them with their API base (the client's `internal/dispatch/request_original.go:199`). `HUBDOUBLE_OIDC_ISSUER` overrides the issuer, which is `HUBDOUBLE_BASE_URL + "/_actions"` by default. An override may change the origin only: its path must end in `/_actions`, where hubdouble serves discovery and JWKS, and any other path fails at start. `/readyz` on the GitHub listener returns `200` when GitHub and every enabled extension are ready, and `503` otherwise.
 
 | Path | Serves |
 | --- | --- |
@@ -243,12 +243,31 @@ The client's local end-to-end tasks are written against this; changing any item 
 - The smoke does not use `/_hubdouble/log/wait`, so its match syntax is not part of this contract.
 - Routes the smoke calls that the client itself does not (`GET .../issues/comments/{id}/reactions`) are in `docs/inventory/rest-routes.txt` too, so the coverage gate holds them.
 
+### 4.11 Service double extensions and Aikido
+
+hubdouble can run external third-party service doubles alongside GitHub inside the same static binary. Extensions are compiled into the binary behind Cargo features (`default = ["ext-aikido"]` on `crates/hubdouble`; `--no-default-features` strips extensions) and are **disabled at runtime by default**, so pure-GitHub deployments bind only `HUBDOUBLE_ADDR`, allocate zero extension state, and incur zero hot-path overhead.
+
+- **Enablement and listeners:** `HUBDOUBLE_EXTENSIONS` (comma-separated extension names; `none` disables all) selects extensions explicitly; when unset, an extension is enabled iff `HUBDOUBLE_EXT_<NAME>_ADDR` is set. Each enabled extension binds its own TCP listener (`HUBDOUBLE_EXT_<NAME>_ADDR`, default `0.0.0.0:<default_port>`) and owns `/` cleanly (matching clients that pass a bare HTTP origin with no path prefix). Duplicate non-zero listener addresses across GitHub and extensions fail at startup. `HUBDOUBLE_EXT_<NAME>_BASE_URL` defaults to `http://localhost:<port>`. `HUBDOUBLE_EXT_<NAME>_SEED` loads an optional per-extension YAML/JSON seed file in addition to extension entries in `HUBDOUBLE_SEED`.
+- **Isolation:** Each extension keeps its own `ExtStore<S>` (`parking_lot::RwLock`) and monotonic ID sequences, never touches GitHub's `Store` write lock or global `Sequence::Id`, and accesses seeded GitHub repositories only through a read-only `GitHubCatalog` view.
+- **Admin, seed, logs, reset and faults:** Extension seed kinds use a `<ext>_` prefix and apply after GitHub kinds (supporting `{{env "..."}}`). A seed entry naming a compiled-but-disabled extension fails startup with `422`. Admin routes live under `/_hubdouble/extensions/*` behind `HUBDOUBLE_ADMIN_TOKEN`: `GET /_hubdouble/extensions`, `GET /_hubdouble/extensions/{name}`, `POST /_hubdouble/extensions/{name}/reset`, `GET /_hubdouble/extensions/{name}/log`, `GET /_hubdouble/extensions/{name}/log/wait`, `POST/GET/DELETE /_hubdouble/extensions/{name}/faults`, `DELETE /_hubdouble/extensions/{name}/faults/{id}`, `POST /_hubdouble/extensions/{name}/{kind}` (and `POST /_hubdouble/{kind}`), plus extension-specific routes. `POST /_hubdouble/reset` resets GitHub and every enabled extension. Requests on an extension listener are recorded in the extension's log and forwarded to `/_hubdouble/log` with an optional `service` field (omitted on GitHub entries). Extension faults support status/header/body overrides, `delay_ms`, `count`, query-parameter matching, `body_fill_bytes`, `truncate_bytes`, and transport-level `abort_after_bytes`.
+- **Aikido (`aikido`, default port `8001`):**
+  - `POST /api/oauth/token`: HTTP Basic (`client_id:client_secret`, constant-time secret check) with JSON `{"grant_type":"client_credentials"}` or `application/x-www-form-urlencoded` (also accepting `client_id`/`client_secret` form fields when Basic is absent). Missing/invalid credentials return `401` (`invalid_client`); missing/unsupported `grant_type` returns `400` (`unsupported_grant_type`, RFC 6749 §5.2); malformed JSON returns `400`. Returns `200` `{"access_token","token_type":"Bearer","expires_in"}` using the injected `Clock`.
+  - `/api/public/v1/*`: requires `Authorization: Bearer <token>` (`401` if missing, unknown, revoked or expired by the injected `Clock`).
+  - `GET /api/public/v1/repositories/code`: 0-indexed `page` (default `0`), `per_page` (default/max `200`), optional case-insensitive substring `filter_name`, optional `include_inactive`. Deterministic ascending ID order, multi-branch repos supported, out-of-range pages return `[]`.
+  - `GET /api/public/v1/open-issue-groups`: optional `filter_code_repo_id`, 0-indexed `page` (default `0`), `per_page` (default/max `100`), optional `filter_type`, `filter_severity`, `filter_group_status`. Always emits `X-Has-Next-Page: true|false`. Models all Aikido `type`, `severity`, and `group_status` values alongside lifecycle `status` (`open`, `closed`, `ignored`, `snoozed`).
+  - `GET /api/public/v1/issues/export`: `format=json` (`400` on unsupported formats), optional `filter_status`, `filter_code_repo_id`, `filter_group_id`, `filter_severity`, `filter_issue_type`. Clones matching `Arc` rows under the read lock and serializes/streams outside the lock.
+  - `GET /queue`: minimal HTML deep-link stub for `<origin>/queue?sidebarIssue=<id>` (`200` when omitted or matching a known issue/group, `404` otherwise).
+  - Seed kinds: `aikido_oauth_client`, `aikido_code_repo` (optional `github_repo: owner/name` resolved via `GitHubCatalog`), `aikido_issue_group`, `aikido_issue`. Admin CRUD and token revocation routes live under `/_hubdouble/extensions/aikido/`.
+
 ## 5. Repository layout
 
 One Cargo workspace. Each crate has one owner, so parallel agents never edit the same crate, and a change recompiles only the crates that depend on it. Crate names are `hubdouble-<dir>`; the dependency order runs down the list, and no crate depends on one below it except through the registries of section 6.
 
 ```text
-crates/model/             frozen entities, IDs, node ID codec, Event, Grant, Requirement, Scope, ApiError, Clock, Config (parsed environment)
+crates/model/             frozen entities, IDs, node ID codec, Event, Grant, Requirement, Scope, ApiError, Clock, Config (parsed environment), equal_in_constant_time
+crates/ext/               extension contract (Extension, ExtensionFactory), ExtConfig, GitHubCatalog, ExtStore, ExtBody, ExtPipeline, FaultTable, ExtLog
+crates/ext-<name>/        one crate per external service double (starting with crates/ext-aikido/)
+crates/extensions/        feature-gated catalog of compiled ExtensionFactory implementations
 crates/store/             Store, Tx, TxMut, undo log, table registry, outbox
 crates/render/            frozen REST render structs and their webhook payload forms
 crates/hooks/             emit, recipients, outbox publisher, delivery queue and workers, delivery log, signing
@@ -487,6 +506,35 @@ pub struct Registrar<'a> {                          // in hubdouble-admin; hande
 ```
 
 Each track registers the tables, operations, GraphQL types, fields and mutations, ref subscribers, kinds and admin routes for what it owns in its one `register` function; `hubdouble-api::register_all` calls them in the fixed order of section 5, after P0-F's own kinds; kinds apply in that registration order, as section 4.6 states. No crate holds a global registry, a `static` with interior mutability or a `lazy` value a test changes: every registry is built at start and frozen behind an `Arc`, so each test builds its own server.
+
+### 6.7 Extension contract (`hubdouble-ext`)
+
+```rust
+pub trait GitHubCatalog: Send + Sync + 'static {
+    fn repo_by_full_name(&self, owner: &str, name: &str) -> Option<GitHubRepoRef>;
+    fn repo_by_id(&self, id: i64) -> Option<GitHubRepoRef>;
+    fn repos(&self) -> Vec<GitHubRepoRef>;
+    fn github_base_url(&self) -> &str;
+    fn github_web_url(&self) -> &str;
+}
+pub trait ExtensionFactory: Send + Sync + 'static {
+    fn info(&self) -> ExtensionInfo;
+    fn build(&self, init: ExtInit<'_>) -> Result<Arc<dyn Extension>, ExtError>;
+}
+pub trait Extension: Send + Sync + 'static {
+    fn info(&self) -> ExtensionInfo;
+    fn readiness(&self) -> Readiness;
+    fn operation_id(&self, method: &Method, path: &str) -> &'static str;
+    fn load_seed(&self, entries: Vec<SeedEntry>, ctx: &ExtSeedCtx<'_>) -> Result<(), ExtError>;
+    fn apply_admin_kind(&self, kind: &str, body: Value, ctx: &ExtSeedCtx<'_>) -> Result<Value, ExtError>;
+    fn reset(&self) -> Result<(), ExtError>;
+    fn handle(&self, req: ExtRequest) -> ExtFuture<ExtReply>;
+    fn handle_admin(&self, req: ExtAdminRequest) -> ExtFuture<ExtAdminResponse>;
+    fn shutdown(&self) -> ExtFuture<()>;
+}
+```
+
+`hubdouble-ext` depends only on `hubdouble-model` and shared HTTP/utility workspace crates (never `hubdouble-store`, `hubdouble-rest`, `hubdouble-gql`, `hubdouble-git` or `hubdouble-api-*`). `MountedExtension` wraps an `Arc<dyn Extension>` with its `ExtConfig`, `FaultTable`, `ExtLog`, and atomic request counters and drives every HTTP request through a single `ExtPipeline` (body size limit, optional `/healthz`/`/readyz`, fault matching including `delay_ms`/`truncate_bytes`/`abort_after_bytes`/`body_fill_bytes`, `catch_unwind`, `HEAD` stripping, and request logging). `Server::start_with_extensions`, `Server::bind_all`, and `Server::serve_all` bind and serve GitHub and all enabled extension listeners concurrently under one `GracefulShutdown`, while `Server::start`, `Server::bind`, and `Server::serve` remain unchanged for callers with no extensions.
 
 ## 7. Work plan
 
