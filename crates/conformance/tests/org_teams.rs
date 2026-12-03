@@ -881,8 +881,8 @@ async fn a_withdrawn_pending_team_membership_leaves_the_org_invitation() {
 
 #[tokio::test]
 async fn team_lists_show_child_teams_and_inherited_members_and_repositories() {
-    // Given root with child, whose maintainer is bob, both teams on acme/public, and bob's
-    // public fork of acme/public
+    // Given root with child, whose maintainer is bob, both teams on acme/public, bob's public
+    // fork of acme/public, and one open issue on it
     let server = setup()
         .entry(json!({
             "kind": "repository", "owner": "bob", "name": "public-fork",
@@ -891,6 +891,12 @@ async fn team_lists_show_child_teams_and_inherited_members_and_repositories() {
         .start()
         .await;
     let bob = client(&server, BOB);
+    expect(
+        client(&server, OWNER)
+            .post("repos/acme/public/issues", &json!({"title": "Open one"}))
+            .await,
+        201,
+    );
 
     // When bob lists root's child teams, members, maintainers and repositories
     let children = expect(bob.get("orgs/acme/teams/root/teams").await, 200);
@@ -921,9 +927,8 @@ async fn team_lists_show_child_teams_and_inherited_members_and_repositories() {
     assert_eq!(repo["id"], fixture::PUBLIC_REPO_ID);
     assert_eq!(repo["role_name"], "maintain");
     assert_eq!(repo["permissions"]["maintain"], true);
-    let direct = expect(bob.get("repos/acme/public").await, 200).json();
     assert_eq!(repo["forks_count"], 1);
-    assert_eq!(repo["open_issues_count"], direct["open_issues_count"]);
+    assert_eq!(repo["open_issues_count"], 1);
 }
 
 #[tokio::test]
