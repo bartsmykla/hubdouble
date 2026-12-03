@@ -400,11 +400,17 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     };
     let pending = match s.pending {
         Some(p) => {
-            plan_of(&ctx.tx, app_id, p.plan)?;
+            let coming_per_unit =
+                plan_of(&ctx.tx, app_id, p.plan)?.price_model == PriceModel::PerUnit;
+            if coming_per_unit && p.unit_count.is_none_or(|count| count < 1) {
+                return Err(ApiError::unprocessable(
+                    "A per-unit plan needs a unit_count of at least 1",
+                ));
+            }
             Some(PendingChange {
                 id: ctx.tx.next_id(),
                 plan_id: p.plan,
-                unit_count: p.unit_count,
+                unit_count: p.unit_count.filter(|_| coming_per_unit),
                 billing_cycle: cycle(p.billing_cycle)?,
                 effective_date: p.effective_date.unwrap_or(next_billing_date),
             })

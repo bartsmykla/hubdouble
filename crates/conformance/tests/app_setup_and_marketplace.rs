@@ -585,6 +585,106 @@ fn request_ids(requests: &Value) -> Vec<i64> {
 }
 
 #[tokio::test]
+async fn narrowing_an_installation_of_all_repositories_fulfils_no_request() {
+    // Given the App installed on every repository of the SSO org and a member's request for
+    // more access
+    let server = builder()
+        .entry(json!({"kind": "installation", "app": fixture::APP_SLUG,
+                      "account": fixture::SSO_ORG, "repository_selection": "all"}))
+        .entry(json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "one"}))
+        .start()
+        .await;
+    let asked = server
+        .admin(
+            Method::POST,
+            "installation_request",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "requester": fixture::ALICE}),
+            ),
+        )
+        .await;
+    assert_eq!(asked.status, StatusCode::CREATED, "{:?}", asked.body);
+    let installation = ok(&app(&server).get("app/installations").await)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["account"]["login"] == fixture::SSO_ORG)
+        .map(|i| i["id"].clone())
+        .unwrap();
+
+    // When the installation is narrowed to one repository
+    let narrowed = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{installation}"),
+            Some(&json!({"repository_selection": "selected", "repositories": ["one"]})),
+        )
+        .await;
+    assert_eq!(narrowed.status, StatusCode::OK, "{:?}", narrowed.body);
+
+    // Then the request stays pending, as a narrowing grants nothing
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(request_ids(&requests).len(), 1);
+}
+
+#[tokio::test]
+async fn a_seeded_scheduled_change_follows_the_seat_rules_of_its_plan() {
+    // Given the listing
+    let server = market().start().await;
+
+    for pending in [
+        json!({"plan": OTHER_PLAN_ID}),
+        json!({"plan": OTHER_PLAN_ID, "unit_count": 0}),
+    ] {
+        // When a purchase of the other App's per-seat plan is seeded with a change to that plan
+        // without a seat count
+        let answer = server
+            .admin(
+                Method::POST,
+                "marketplace_purchase",
+                Some(&json!({"app": "other-app", "account": fixture::SSO_ORG,
+                             "plan": OTHER_PLAN_ID, "unit_count": 1,
+                             "pending": pending})),
+            )
+            .await;
+
+        // Then it is refused, as the admin change would refuse it
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{pending}");
+    }
+
+    // When a purchase is seeded with a change to a flat plan that names seats
+    let flat = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "plan": FREE_PLAN_ID,
+                         "pending": {"plan": PRO_PLAN_ID, "unit_count": 5}}),
+            ),
+        )
+        .await;
+    assert_eq!(flat.status, StatusCode::CREATED, "{:?}", flat.body);
+
+    // Then the change holds no seats, as a flat plan has none
+    let read = ok(&app(&server)
+        .get(&format!(
+            "marketplace_listing/accounts/{}",
+            fixture::SSO_ORG_ID
+        ))
+        .await);
+    assert_eq!(
+        read["marketplace_pending_change"]["plan"]["id"],
+        PRO_PLAN_ID
+    );
+    assert_eq!(
+        read["marketplace_pending_change"]["unit_count"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
 async fn a_request_for_more_access_outlives_an_uninstall_and_needs_a_member() {
     // Given the App installed on the org and a member's request for more access
     let server = builder().start().await;

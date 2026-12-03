@@ -208,7 +208,7 @@ A manifest that a user submitted through GitHub's web flow, with the temporary `
 
 ## `installation_request`
 
-A user's request to install an App on an organization. Made while the App has no installation there, `GET /app/installation-requests` lists it until one exists. Made beside an installation, it asks for more access and is listed until that installation's repositories or permissions change or another installation replaces it.
+A user's request to install an App on an organization. Made while the App has no installation there, `GET /app/installation-requests` lists it until one exists. Made beside an installation, it asks for more access and is listed until a write of that installation gives it more access (all repositories, another repository, or a new or higher permission) or another installation replaces it.
 
 | Field | Type | Required | Default |
 | --- | --- | --- | --- |

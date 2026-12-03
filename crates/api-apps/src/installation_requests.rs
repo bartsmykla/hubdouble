@@ -73,7 +73,7 @@ fn grew(before: &Installation, after: &Installation) -> bool {
     let repos = |i: &Installation| i.repo_ids.iter().copied().collect::<BTreeSet<i64>>();
     let all = |i: &Installation| i.repository_selection == RepositorySelection::All;
     (all(after) && !all(before))
-        || (!all(after) && !repos(after).is_subset(&repos(before)))
+        || (!all(after) && !all(before) && !repos(after).is_subset(&repos(before)))
         || after
             .permissions
             .iter()
