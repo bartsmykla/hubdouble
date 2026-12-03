@@ -4,7 +4,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
 use hubdouble_auth::Actor;
@@ -186,14 +186,6 @@ fn bench(c: &mut Criterion) {
         let change = json!({"files": {"file-0.md": {"content": format!("revision {n}\n")}}});
         world.call(&Method::PATCH, &one, "", &Bytes::from(change.to_string()));
     }
-    let mut n = REVISIONS;
-    c.bench_function("PATCH /gists/{gist_id} of one of 10 files", |b| {
-        b.iter(|| {
-            n += 1;
-            let change = json!({"files": {"file-1.md": {"content": format!("revision {n}\n")}}});
-            world.call(&Method::PATCH, &one, "", &Bytes::from(change.to_string()))
-        });
-    });
     let commits = format!("{one}/commits");
     for per_page in ["per_page=1", "per_page=100"] {
         let name = format!("GET /gists/{{gist_id}}/commits of 1001 revisions, {per_page}");
@@ -201,9 +193,22 @@ fn bench(c: &mut Criterion) {
             b.iter(|| world.call(&Method::GET, &commits, per_page, &empty));
         });
     }
+    let snapshot = world.store.snapshot();
+    let change = Bytes::from(json!({"files": {"file-1.md": {"content": "changed\n"}}}).to_string());
+    c.bench_function("PATCH /gists/{gist_id} of one of 10 files", |b| {
+        b.iter_batched(
+            || world.store.restore(&snapshot),
+            |()| world.call(&Method::PATCH, &one, "", &change),
+            BatchSize::SmallInput,
+        );
+    });
     let body = create_body(GISTS);
     c.bench_function("POST /gists of 10 files", |b| {
-        b.iter(|| world.call(&Method::POST, "/gists", "", &body));
+        b.iter_batched(
+            || world.store.restore(&snapshot),
+            |()| world.call(&Method::POST, "/gists", "", &body),
+            BatchSize::SmallInput,
+        );
     });
 }
 

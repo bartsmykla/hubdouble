@@ -2,7 +2,7 @@ use hubdouble_model::{ApiError, Timestamp};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::TxMut;
 
-use crate::access::{find, signed_in, writer};
+use crate::access::{find, reads_secret_of, signed_in, writer};
 use crate::rows::{GistStar, GistStars, star_key};
 
 pub(crate) fn add(
@@ -33,11 +33,13 @@ pub(crate) fn add(
 pub(crate) fn check(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = signed_in(ctx)?.id;
     let gist = find(ctx)?;
-    if ctx
-        .tx()
-        .table::<GistStars>()
-        .by_key(&star_key(gist.id, user))
-        .is_some()
+    let readable = gist.public || reads_secret_of(ctx, user);
+    if readable
+        && ctx
+            .tx()
+            .table::<GistStars>()
+            .by_key(&star_key(gist.id, user))
+            .is_some()
     {
         Ok(Reply::empty())
     } else {

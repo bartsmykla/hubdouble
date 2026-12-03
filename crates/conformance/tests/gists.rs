@@ -465,6 +465,14 @@ async fn invalid_input_answers_422() {
         past.json()["documentation_url"],
         "https://docs.github.com/v3/#pagination"
     );
+    let both = anonymous
+        .get("users/bob/gists?per_page=100&page=9223372036854775807&since=bad")
+        .await;
+    assert_eq!(both.status.as_u16(), 422);
+    assert_eq!(
+        both.json()["documentation_url"],
+        "https://docs.github.com/v3/gists/#parameters"
+    );
 
     // And content that is not a string answers 422 and deletes nothing
     let typed = alice
@@ -699,6 +707,10 @@ async fn a_token_without_the_gist_scope_lists_no_secret_gist_and_a_missing_gist_
     let own = body(&scopeless.get("gists").await, 200, "own");
     let hers = body(&scopeless.get("users/alice/gists").await, 200, "hers");
     let stars = body(&scopeless.get("gists/starred").await, 200, "starred");
+    let checked = scopeless
+        .call(Method::GET, &format!("gists/{secret}/star"))
+        .await;
+    assert_eq!(checked.status.as_u16(), 404);
     let missing = scopeless
         .call(Method::GET, "gists/00000000000000000000000000000000/star")
         .await;

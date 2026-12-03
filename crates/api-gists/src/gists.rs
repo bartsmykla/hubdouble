@@ -400,8 +400,8 @@ fn listing<'t>(
     ctx: &'t Ctx<'_>,
     gists: impl Iterator<Item = &'t Arc<Gist>>,
 ) -> Result<Reply, ApiError> {
-    let page = ctx.page_params()?;
     let since = since_of(ctx)?;
+    let page = ctx.page_params()?;
     let (shown, total) = newest_page(page, usize::MAX, since, gists);
     let reply = render_ids(ctx, &shown)?;
     let last = total.div_ceil(page.per_page).max(1);
