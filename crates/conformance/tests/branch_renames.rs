@@ -266,6 +266,9 @@ async fn a_default_branch_that_blocks_force_pushes_is_renamed_only_by_a_bypass_a
         "main"
     );
     assert_eq!(allowed.status, StatusCode::CREATED, "{:?}", allowed.json());
+
+    // And the answer shows trunk protected, as the ruleset of the default branch now covers it
+    assert_eq!(allowed.json()["protected"], true);
 }
 
 #[tokio::test]
@@ -322,4 +325,32 @@ async fn a_branch_that_open_pull_requests_are_based_on_keeps_its_name() {
     assert_eq!(pull["state"], "open");
     assert_eq!(pull["base"]["ref"], "develop");
     assert_eq!(head.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_rename_does_not_create_a_branch_that_a_creation_rule_restricts() {
+    // Given an active ruleset that restricts the creation of release/* branches, without bypass actors
+    let s = server_with(
+        "write",
+        &[
+            json!({"kind": "ruleset", "repository": "acme/public", "name": "release branches",
+                   "target": "branch", "enforcement": "active", "bypass_actors": [],
+                   "conditions": {"ref_name": {"include": ["refs/heads/release/*"], "exclude": []}},
+                   "rules": [{"type": "creation"}]}),
+        ],
+    )
+    .await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When feature is renamed into that pattern
+    let renamed = rename(&client, "feature", &json!({"new_name": "release/v1"})).await;
+
+    // Then the rename is refused, as "Restrict creations" lets only bypass actors create such
+    // branches, and feature keeps its name
+    assert_eq!(renamed.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(tip(&client, "feature").await.status, StatusCode::OK);
+    assert_eq!(
+        tip(&client, "release%2Fv1").await.status,
+        StatusCode::NOT_FOUND
+    );
 }

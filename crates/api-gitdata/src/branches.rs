@@ -13,7 +13,7 @@ use hubdouble_store::{Issues, Memberships, Repos, Rulesets, Tx};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::branch_rules::protected;
+use crate::branch_rules::{Before, Guard, Via, protected, refusal};
 use crate::common::{Links, ObjectLink, commit_or_prefix, sender};
 use crate::data::{Schema, checked, object_body, present};
 use crate::repos::branch_reply;
@@ -175,6 +175,19 @@ pub(crate) fn rename_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             ApiError::forbidden("The rulesets of this branch do not allow renaming it")
                 .with_docs(RENAME_DOCS),
         );
+    }
+    let guard = Guard {
+        tx,
+        git,
+        actor: ctx.actor(),
+        repo: &repo,
+        before: Before::Now,
+    };
+    let violations = guard
+        .check(&new_ref, (None, Some(tip)), Via::Push)
+        .map_err(|e| e.with_docs(RENAME_DOCS))?;
+    if !violations.is_empty() {
+        return Err(refusal(422, &violations, RENAME_DOCS));
     }
     let account = sender(ctx.actor())?.id;
     let (tx, git) = ctx.tx_mut_and_git()?;
