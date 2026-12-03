@@ -119,13 +119,11 @@ fn reaches_parent(tx: &Tx, fork: &Repo) -> bool {
                     .any(|team| {
                         std::iter::once(team)
                             .chain(hierarchy::ancestors(teams, team))
-                            .take(TEAM_DEPTH)
+                            .take(hubdouble_auth::MAX_TEAM_DEPTH)
                             .any(|t| t.repos.iter().any(|r| r.repo_id == upstream.id))
                     })
             })
 }
-
-const TEAM_DEPTH: usize = 32;
 
 fn delete_forks(tx: &mut TxMut<'_>, doomed: &[Arc<Repo>]) -> Result<(), ApiError> {
     let gone = |id: i64| doomed.iter().any(|fork| fork.id == id);

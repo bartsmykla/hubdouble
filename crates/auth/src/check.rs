@@ -11,7 +11,9 @@ use crate::contract::{Actor, Target, installation_selects};
 use crate::requirement::PUBLIC_READ_PERMISSIONS;
 use crate::sso::has_sso;
 
-const MAX_TEAM_DEPTH: usize = 32;
+/// The most teams, a team and its parents, whose repository grants [`repo_role`] counts for a
+/// member of the first.
+pub const MAX_TEAM_DEPTH: usize = 32;
 const SIGNED_IN_ORG_READS: &[&str] = &["organization_events"];
 const WEBHOOK_SCOPES: &[&str] = &["admin:repo_hook", "write:repo_hook", "read:repo_hook"];
 const STATUS_SCOPES: &[&str] = &["repo:status", "repo_deployment"];
