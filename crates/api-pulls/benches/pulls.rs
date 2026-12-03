@@ -863,6 +863,7 @@ fn push_codeowners_changes(
     tip: ObjectId,
 ) {
     let sig = Signature::seed();
+    let seeded = store.snapshot();
     let mut n = 0;
     c.bench_function(name, |b| {
         b.iter_custom(|iters| {
@@ -900,14 +901,7 @@ fn push_codeowners_changes(
                     })
                     .unwrap_or_else(|e| panic!("push the owners: {e:?}"));
                 spent += started.elapsed();
-                store
-                    .update_quiet(|tx| {
-                        for branch in ["refs/heads/main", "refs/heads/owners"] {
-                            git.update_ref(tx, 2, 1, branch, Some(next), Some(tip), true)?;
-                        }
-                        Ok(())
-                    })
-                    .unwrap_or_else(|e| panic!("take back the owners: {e:?}"));
+                store.restore(&seeded);
             }
             spent
         });
@@ -1070,6 +1064,14 @@ fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize, owners: &
             Ok((commit.tree, tip))
         })
         .unwrap_or_else(|e| panic!("seed the base history: {e:?}"));
+    let tip = store
+        .update_quiet(|tx| {
+            let warm = git.write_commit(tx, 2, &commit_of(tree, vec![tip], "warm\n"))?;
+            git.update_ref(tx, 2, 1, "refs/heads/main", Some(tip), Some(warm), false)?;
+            Ok(warm)
+        })
+        .unwrap_or_else(|e| panic!("push the first step: {e:?}"));
+    let seeded = store.snapshot();
     let mut n = 0;
     c.bench_function(name, |b| {
         b.iter_custom(|iters| {
@@ -1095,19 +1097,7 @@ fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize, owners: &
                     })
                     .unwrap_or_else(|e| panic!("push the step: {e:?}"));
                 spent += started.elapsed();
-                store
-                    .update_quiet(|tx| {
-                        Ok(git.update_ref(
-                            tx,
-                            2,
-                            1,
-                            "refs/heads/main",
-                            Some(next),
-                            Some(tip),
-                            true,
-                        )?)
-                    })
-                    .unwrap_or_else(|e| panic!("take back the step: {e:?}"));
+                store.restore(&seeded);
             }
             spent
         });

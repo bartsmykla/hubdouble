@@ -22,7 +22,8 @@ use hubdouble_model::{
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
 use hubdouble_store::{
-    Accounts, Issues, Repos, ReviewComments, Reviews, Rulesets, Store, StoreBuilder, TxMut,
+    Accounts, Issues, Repos, ReviewComments, ReviewThreads, Reviews, Rulesets, Store, StoreBuilder,
+    TxMut,
 };
 use serde_json::json;
 
@@ -508,6 +509,24 @@ fn push_steps(
     (tip, tree): (ObjectId, ObjectId),
 ) {
     let sig = Signature::seed();
+    let seeded = store.snapshot();
+    let live = || {
+        store
+            .view(|tx| {
+                Ok((
+                    tx.table::<ReviewThreads>()
+                        .iter()
+                        .filter(|t| !t.is_outdated)
+                        .count(),
+                    tx.table::<Reviews>()
+                        .iter()
+                        .filter(|r| r.state != ReviewState::Dismissed)
+                        .count(),
+                ))
+            })
+            .unwrap()
+    };
+    let seeded_live = live();
     let mut n = 0;
     c.bench_function(name, |b| {
         b.iter_custom(|iters| {
@@ -525,6 +544,11 @@ fn push_steps(
                 let next = store
                     .update_quiet(|tx| Ok(git.write_commit(tx, 2, &step)?))
                     .unwrap();
+                assert_eq!(
+                    live(),
+                    seeded_live,
+                    "{name} would push over outdated threads or dismissed reviews"
+                );
                 let started = Instant::now();
                 store
                     .update_quiet(|tx| {
@@ -532,11 +556,7 @@ fn push_steps(
                     })
                     .unwrap();
                 spent += started.elapsed();
-                store
-                    .update_quiet(|tx| {
-                        Ok(git.update_ref(tx, 2, 1, branch, Some(next), Some(tip), true)?)
-                    })
-                    .unwrap();
+                store.restore(&seeded);
             }
             spent
         });
