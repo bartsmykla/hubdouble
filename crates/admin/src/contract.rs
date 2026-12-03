@@ -9,6 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::{Method, Request};
 use http_body_util::Full;
+use hubdouble_ext::{ExtLogSink, ExtensionInfo, MountedExtension};
 use hubdouble_git::{Git, GitBuilder};
 use hubdouble_model::{ApiError, Clock, Config};
 use hubdouble_rest::Params;
@@ -86,6 +87,8 @@ pub struct Admin {
     pub(crate) snapshot: Mutex<Option<Arc<Snapshot>>>,
     pub(crate) log: Arc<Log>,
     pub(crate) faults: Faults,
+    pub(crate) compiled_extensions: Vec<ExtensionInfo>,
+    pub(crate) extensions: Vec<Arc<MountedExtension>>,
 }
 
 impl Admin {
@@ -128,7 +131,25 @@ impl Admin {
         .await
     }
 
-    /// Applies `HUBDOUBLE_SEED` with [`Store::update_quiet`] and takes the reset snapshot. A seed
+    /// Attaches compiled extension metadata and enabled mounted extensions before serving.
+    pub fn mount_extensions(
+        &mut self,
+        compiled: Vec<ExtensionInfo>,
+        mounted: Vec<Arc<MountedExtension>>,
+    ) {
+        self.compiled_extensions = compiled;
+        self.extensions = mounted;
+    }
+
+    /// Returns a log sink that forwards extension requests into the unified `/_hubdouble/log`.
+    #[must_use]
+    pub fn extension_log_sink(&self) -> ExtLogSink {
+        let log = self.log.clone();
+        Arc::new(move |entry| log.record_extension(entry))
+    }
+
+    /// Applies `HUBDOUBLE_SEED` with [`Store::update_quiet`] and takes the reset snapshot, then
+    /// loads each enabled extension's seed entries and optional per-extension seed file. A seed
     /// that fails changes nothing.
     ///
     /// # Errors
@@ -150,7 +171,14 @@ impl Admin {
             None => Vec::new(),
         };
         let base = services.config.seed.as_deref().and_then(Path::parent);
-        let entries = seed::prepare(values, &self.kinds, env, base)?;
+        let prepared = seed::prepare_with_extensions(
+            values,
+            &self.kinds,
+            &self.extensions,
+            &self.compiled_extensions,
+            env,
+            base,
+        )?;
         let ctx = seed::Env {
             git: &services.git,
             clock: &services.clock,
@@ -159,10 +187,36 @@ impl Admin {
         catch_unwind(AssertUnwindSafe(|| {
             services
                 .store
-                .update_quiet(|tx| seed::apply(tx, entries, &ctx))
+                .update_quiet(|tx| seed::apply(tx, prepared.github, &ctx))
         }))
         .unwrap_or_else(|_| Err(ApiError::internal("Applying the seed panicked")))?;
         *self.snapshot.lock() = Some(Arc::new(services.store.snapshot()));
+        for ext in &self.extensions {
+            let entries = prepared
+                .extensions
+                .get(ext.name())
+                .cloned()
+                .unwrap_or_default();
+            ext.load_seed(entries, env)
+                .map_err(hubdouble_ext::ExtError::into_api_error)?;
+        }
+        Ok(())
+    }
+
+    /// Loads each enabled extension's optional per-extension seed file when `HUBDOUBLE_SEED` is
+    /// not set, taking each extension's initial snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ApiError`] if any extension seed fails to read, parse, or apply.
+    pub fn load_extension_seeds(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<(), ApiError> {
+        for ext in &self.extensions {
+            ext.load_seed(Vec::new(), env)
+                .map_err(hubdouble_ext::ExtError::into_api_error)?;
+        }
         Ok(())
     }
 

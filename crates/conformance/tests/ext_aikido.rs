@@ -1,0 +1,817 @@
+use http::{Method, StatusCode};
+use hubdouble_testkit::{GoGithub, TestServer};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+#[expect(
+    clippy::unwrap_used,
+    reason = "test helper fails loudly on unexpected OAuth HTTP response"
+)]
+async fn mint_token(client: &reqwest::Client, origin: &str, id: &str, secret: &str) -> String {
+    let resp = client
+        .post(format!("{origin}/api/oauth/token"))
+        .basic_auth(id, Some(secret))
+        .json(&json!({ "grant_type": "client_credentials" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["token_type"], "Bearer");
+    assert!(body["expires_in"].as_i64().unwrap() > 0);
+    body["access_token"].as_str().unwrap().to_owned()
+}
+
+async fn seed_sync_server() -> TestServer {
+    TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .extension(hubdouble_ext_aikido::factory())
+        .env("TEST_AIKIDO_CLIENT_ID", "aikido-client")
+        .env("TEST_AIKIDO_CLIENT_SECRET", "top-secret-123")
+        .entry(json!({
+            "kind": "user",
+            "login": "dev-user",
+            "tokens": [{ "token": "ghp_0123456789abcdef0123456789abcdef0123" }]
+        }))
+        .entry(json!({ "kind": "org", "login": "octo-org" }))
+        .entry(json!({
+            "kind": "repository",
+            "owner": "octo-org",
+            "name": "local-e2e",
+            "visibility": "private",
+            "default_branch": "main",
+            "collaborators": [{ "login": "dev-user", "permission": "write" }],
+            "files": { "go.mod": "module example.com/e2e\n" }
+        }))
+        .entry(json!({
+            "kind": "aikido_oauth_client",
+            "client_id": "{{env \"TEST_AIKIDO_CLIENT_ID\"}}",
+            "client_secret": "{{env \"TEST_AIKIDO_CLIENT_SECRET\"}}"
+        }))
+        .entry(json!({
+            "kind": "aikido_code_repo",
+            "id": 42,
+            "github_repo": "octo-org/local-e2e"
+        }))
+        .entry(json!({
+            "kind": "aikido_issue_group",
+            "id": 777,
+            "code_repo_id": 42,
+            "title": "golang.org/x/net",
+            "description": "Outdated golang.org/x/net has a known high-severity vulnerability.",
+            "type": "open_source",
+            "severity": "high",
+            "severity_score": 82.0,
+            "group_status": "open",
+            "how_to_fix": "Upgrade golang.org/x/net to v0.38.0 or later.",
+            "related_cve_ids": ["CVE-2025-22872"]
+        }))
+        .entry(json!({
+            "kind": "aikido_issue_group",
+            "id": 778,
+            "code_repo_id": 42,
+            "title": "AWS Secret Key",
+            "type": "leaked_secret",
+            "severity": "critical",
+            "severity_score": 98.0,
+            "group_status": "pull_request_open"
+        }))
+        .entry(json!({
+            "kind": "aikido_issue_group",
+            "id": 779,
+            "code_repo_id": 42,
+            "title": "Outdated Go Runtime",
+            "type": "eol",
+            "severity": "medium",
+            "group_status": "pull_request_merged"
+        }))
+        .entry(json!({
+            "kind": "aikido_issue",
+            "id": 9001,
+            "group_id": 777,
+            "affected_file": "go.mod",
+            "affected_package": "golang.org/x/net",
+            "start_line": 12,
+            "cve_id": "CVE-2025-22872",
+            "installed_version": "0.35.0",
+            "patched_versions": ["0.38.0"],
+            "exploitability": "known_exploit"
+        }))
+        .start()
+        .await
+}
+
+#[tokio::test]
+async fn sync_flow_and_github_repo_cross_reference() {
+    // Given a unified seed with a GitHub repo and linked Aikido repo, diverse issue groups, and issues
+    let server = seed_sync_server().await;
+
+    // When both GitHub and Aikido origins are called concurrently
+    let gh = GoGithub::new(&server).with_token("ghp_0123456789abcdef0123456789abcdef0123");
+    let gh_repo = gh.get("/repos/octo-org/local-e2e").await;
+    assert_eq!(gh_repo.status, StatusCode::OK);
+
+    let origin = server.extension_origin("aikido").unwrap();
+    assert!(!origin.ends_with('/'));
+    let http = reqwest::Client::new();
+    let token = mint_token(&http, origin, "aikido-client", "top-secret-123").await;
+
+    let repos: Value = http
+        .get(format!(
+            "{origin}/api/public/v1/repositories/code?page=0&per_page=200&filter_name=local-e2e"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(repos.as_array().unwrap().len(), 1);
+    assert_eq!(
+        repos[0],
+        json!({
+            "id": 42,
+            "name": "local-e2e",
+            "project": "octo-org",
+            "provider": "github",
+            "url": format!("{}/octo-org/local-e2e", server.base),
+            "branch": "main",
+        })
+    );
+
+    let groups_resp = http
+        .get(format!(
+            "{origin}/api/public/v1/open-issue-groups?filter_code_repo_id=42&page=0&per_page=100"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(groups_resp.status(), StatusCode::OK);
+    assert_eq!(
+        groups_resp.headers().get("x-has-next-page").unwrap(),
+        "false"
+    );
+    let groups: Value = groups_resp.json().await.unwrap();
+    assert_eq!(groups.as_array().unwrap().len(), 3);
+    assert_eq!(groups[0]["id"], 777);
+    assert_eq!(groups[0]["related_cve_ids"], json!(["CVE-2025-22872"]));
+    assert_eq!(groups[1]["type"], "leaked_secret");
+    assert_eq!(groups[1]["group_status"], "pull_request_open");
+    assert_eq!(groups[2]["group_status"], "pull_request_merged");
+
+    let exported: Value = http
+        .get(format!(
+            "{origin}/api/public/v1/issues/export?format=json&filter_status=open&filter_code_repo_id=42"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        exported,
+        json!([{
+            "id": 9001,
+            "group_id": 777,
+            "code_repo_id": 42,
+            "code_repo_branch_name": "main",
+            "affected_file": "go.mod",
+            "affected_package": "golang.org/x/net",
+            "start_line": 12,
+            "cve_id": "CVE-2025-22872",
+            "installed_version": "0.35.0",
+            "patched_versions": ["0.38.0"],
+            "exploitability": "known_exploit"
+        }])
+    );
+}
+
+#[tokio::test]
+async fn queue_deep_links_and_request_logs() {
+    // Given a seeded Aikido server
+    let server = seed_sync_server().await;
+    let origin = server.extension_origin("aikido").unwrap();
+    let http = reqwest::Client::new();
+    let token = mint_token(&http, origin, "aikido-client", "top-secret-123").await;
+
+    // When calling Aikido API endpoints and /queue deep links
+    let _ = http
+        .get(format!("{origin}/api/public/v1/open-issue-groups"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    let _ = http
+        .get(format!("{origin}/api/public/v1/issues/export?format=json"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+
+    // Then /queue returns 200 for existing issues and 404 for unknown ones, and both logs record the calls
+    assert_eq!(
+        http.get(format!("{origin}/queue?sidebarIssue=9001"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("{origin}/queue?sidebarIssue=999999"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let ext_log = server.admin_ext("aikido", Method::GET, "log", None).await;
+    assert_eq!(ext_log.status, StatusCode::OK);
+    assert!(
+        ext_log.json()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| {
+                e["path"] == "/api/public/v1/open-issue-groups"
+                    && e["actor"] == "aikido-client"
+                    && e["status"] == 200
+            })
+    );
+    let unified = server.admin(Method::GET, "log", None).await;
+    assert!(
+        unified.json()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["service"] == "aikido" && e["path"] == "/api/public/v1/issues/export")
+    );
+}
+
+#[tokio::test]
+async fn example_client_and_aikido_seeds_work_together() {
+    // Given examples/client.yaml and examples/client-aikido.yaml loaded together
+    let client_seed = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/client.yaml");
+    let aikido_seed = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/client-aikido.yaml"
+    );
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .extension(hubdouble_ext_aikido::factory())
+        .seed_file(client_seed)
+        .extension_seed_file("aikido", aikido_seed)
+        .env(
+            "HUBDOUBLE_APP_PUBLIC_KEY",
+            hubdouble_testkit::fixture::APP_PUBLIC_KEY,
+        )
+        .env("HUBDOUBLE_APP_WEBHOOK_URL", "http://127.0.0.1:9/hook")
+        .env("HUBDOUBLE_APP_WEBHOOK_SECRET", "example-seed-webhook")
+        .env(
+            "HUBDOUBLE_USER_TOKEN",
+            hubdouble_testkit::fixture::ALICE_TOKEN,
+        )
+        .env("HUBDOUBLE_AIKIDO_CLIENT_ID", "aikido-example-id")
+        .env("HUBDOUBLE_AIKIDO_CLIENT_SECRET", "aikido-example-secret")
+        .start()
+        .await;
+
+    // When minting an Aikido token and listing code repositories
+    let origin = server.extension_origin("aikido").unwrap();
+    let http = reqwest::Client::new();
+    let token = mint_token(&http, origin, "aikido-example-id", "aikido-example-secret").await;
+    let repos: Value = http
+        .get(format!("{origin}/api/public/v1/repositories/code"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Then the linked GitHub repo octo-org/e2e is resolved cleanly
+    assert_eq!(repos.as_array().unwrap().len(), 1);
+    assert_eq!(repos[0]["id"], 42);
+    assert_eq!(repos[0]["project"], "octo-org");
+    assert_eq!(repos[0]["name"], "e2e");
+    assert_eq!(repos[0]["branch"], "main");
+}
+
+#[tokio::test]
+async fn oauth_errors_form_encoding_expiry_revocation_and_reset_retention() {
+    // Given an Aikido server with a short-TTL OAuth client
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .extension(hubdouble_ext_aikido::factory())
+        .entry(json!({
+            "kind": "aikido_oauth_client",
+            "client_id": "cid",
+            "client_secret": "sec",
+            "token_ttl_seconds": 60
+        }))
+        .start()
+        .await;
+    let origin = server.extension_origin("aikido").unwrap();
+    let http = reqwest::Client::new();
+
+    // When credentials are wrong -> 401
+    let bad_creds = http
+        .post(format!("{origin}/api/oauth/token"))
+        .basic_auth("cid", Some("nope"))
+        .json(&json!({ "grant_type": "client_credentials" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_creds.status(), StatusCode::UNAUTHORIZED);
+
+    // When grant_type is unsupported -> 400 (RFC 6749 §5.2)
+    let bad_grant = http
+        .post(format!("{origin}/api/oauth/token"))
+        .basic_auth("cid", Some("sec"))
+        .json(&json!({ "grant_type": "authorization_code" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_grant.status(), StatusCode::BAD_REQUEST);
+    let bad_grant_body: Value = bad_grant.json().await.unwrap();
+    assert_eq!(bad_grant_body["error"], "unsupported_grant_type");
+
+    // When using form-urlencoded -> 200
+    let form_ok = http
+        .post(format!("{origin}/api/oauth/token"))
+        .basic_auth("cid", Some("sec"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("grant_type=client_credentials")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(form_ok.status(), StatusCode::OK);
+    let tok1 = form_ok.json::<Value>().await.unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // When calling protected API without token -> 401
+    let no_auth = http
+        .get(format!("{origin}/api/public/v1/repositories/code"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+
+    // When global reset runs -> unexpired token for seeded client stays valid
+    let reset = server.admin(Method::POST, "reset", None).await;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT);
+    let after_reset = http
+        .get(format!("{origin}/api/public/v1/repositories/code"))
+        .bearer_auth(&tok1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_reset.status(), StatusCode::OK);
+
+    // When revoking tok1 via admin -> 401
+    let revoke = server
+        .admin_ext(
+            "aikido",
+            Method::POST,
+            "tokens/revoke",
+            Some(&json!({ "token": tok1 })),
+        )
+        .await;
+    assert_eq!(revoke.status, StatusCode::NO_CONTENT);
+    let revoked_call = http
+        .get(format!("{origin}/api/public/v1/repositories/code"))
+        .bearer_auth(&tok1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_call.status(), StatusCode::UNAUTHORIZED);
+
+    // When minting a fresh token and advancing the manual clock past TTL -> 401
+    let tok2 = mint_token(&http, origin, "cid", "sec").await;
+    server.clock.advance(60);
+    let expired_call = http
+        .get(format!("{origin}/api/public/v1/repositories/code"))
+        .bearer_auth(&tok2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_call.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn pagination_boundaries_and_large_chunked_export() {
+    // Given 105 open issue groups and 1000 open issues on repo 10
+    let mut builder = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .extension(hubdouble_ext_aikido::factory())
+        .entry(json!({
+            "kind": "aikido_oauth_client",
+            "client_id": "cid",
+            "client_secret": "sec",
+            "tokens": [{ "token": "tok-large" }]
+        }))
+        .entry(json!({
+            "kind": "aikido_code_repo",
+            "id": 10,
+            "name": "big-repo",
+            "project": "octo-org",
+            "url": "https://github.com/octo-org/big-repo",
+            "branch": "main"
+        }));
+    for id in 1..=105 {
+        builder = builder.entry(json!({
+            "kind": "aikido_issue_group",
+            "id": id,
+            "code_repo_id": 10,
+            "title": format!("group-{id}"),
+            "type": "open_source",
+            "severity": "high"
+        }));
+    }
+    for id in 1..=1_000 {
+        builder = builder.entry(json!({
+            "kind": "aikido_issue",
+            "id": id,
+            "group_id": 1,
+            "code_repo_id": 10,
+            "affected_file": format!("pkg/file_{id}.go"),
+            "affected_package": "golang.org/x/net",
+            "start_line": id,
+            "cve_id": "CVE-2025-22872",
+            "installed_version": "0.35.0",
+            "patched_versions": ["0.38.0"],
+            "exploitability": "known_exploit"
+        }));
+    }
+    let server = builder.start().await;
+    let origin = server.extension_origin("aikido").unwrap();
+    let http = reqwest::Client::new();
+
+    // When paging through open-issue-groups
+    let p0 = http
+        .get(format!(
+            "{origin}/api/public/v1/open-issue-groups?filter_code_repo_id=10&page=0&per_page=100"
+        ))
+        .bearer_auth("tok-large")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p0.headers().get("x-has-next-page").unwrap(), "true");
+    assert_eq!(
+        p0.json::<Value>().await.unwrap().as_array().unwrap().len(),
+        100
+    );
+
+    let p1 = http
+        .get(format!(
+            "{origin}/api/public/v1/open-issue-groups?filter_code_repo_id=10&page=1&per_page=100"
+        ))
+        .bearer_auth("tok-large")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p1.headers().get("x-has-next-page").unwrap(), "false");
+    assert_eq!(
+        p1.json::<Value>().await.unwrap().as_array().unwrap().len(),
+        5
+    );
+
+    let p2 = http
+        .get(format!(
+            "{origin}/api/public/v1/open-issue-groups?filter_code_repo_id=10&page=2&per_page=100"
+        ))
+        .bearer_auth("tok-large")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p2.headers().get("x-has-next-page").unwrap(), "false");
+    assert_eq!(p2.json::<Value>().await.unwrap(), json!([]));
+
+    // When exporting all 1000 issues via chunked streaming
+    let export = http
+        .get(format!(
+            "{origin}/api/public/v1/issues/export?format=json&filter_status=open&filter_code_repo_id=10"
+        ))
+        .bearer_auth("tok-large")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(export.status(), StatusCode::OK);
+    let items: Value = export.json().await.unwrap();
+    let arr = items.as_array().unwrap();
+    assert_eq!(arr.len(), 1_000);
+    assert_eq!(arr[0]["id"], 1);
+    assert_eq!(arr[999]["id"], 1_000);
+}
+
+async fn seed_fault_server() -> TestServer {
+    TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .extension(hubdouble_ext_aikido::factory())
+        .entry(json!({
+            "kind": "aikido_oauth_client",
+            "client_id": "cid",
+            "client_secret": "sec",
+            "tokens": [{ "token": "tok-f" }]
+        }))
+        .entry(json!({
+            "kind": "aikido_code_repo",
+            "id": 1,
+            "name": "repo-1",
+            "project": "octo-org",
+            "url": "https://github.com/octo-org/repo-1"
+        }))
+        .entry(json!({
+            "kind": "aikido_issue_group",
+            "id": 100,
+            "code_repo_id": 1,
+            "title": "pkg",
+            "type": "open_source",
+            "severity": "high"
+        }))
+        .start()
+        .await
+}
+
+#[tokio::test]
+async fn fault_injection_rate_limits_and_query_scoped_errors() {
+    // Given an Aikido server with one repo and one open group
+    let server = seed_fault_server().await;
+    let origin = server.extension_origin("aikido").unwrap();
+    let http = reqwest::Client::new();
+
+    // When injecting 429 with numeric and HTTP-date Retry-After headers
+    for retry_after in ["15", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+        let added = server
+            .admin_ext(
+                "aikido",
+                Method::POST,
+                "faults",
+                Some(&json!({
+                    "path": "/api/public/v1/open-issue-groups",
+                    "status": 429,
+                    "headers": { "Retry-After": retry_after },
+                    "body": { "error": "rate_limited" },
+                    "count": 1
+                })),
+            )
+            .await;
+        assert_eq!(added.status, StatusCode::CREATED);
+        let resp = http
+            .get(format!("{origin}/api/public/v1/open-issue-groups"))
+            .bearer_auth("tok-f")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers().get("retry-after").unwrap().to_str().unwrap(),
+            retry_after
+        );
+    }
+
+    // When injecting a query-scoped 503 failing only page=1 while page=0 succeeds
+    server
+        .admin_ext(
+            "aikido",
+            Method::POST,
+            "faults",
+            Some(&json!({
+                "path": "/api/public/v1/open-issue-groups",
+                "query": { "page": "1" },
+                "status": 503,
+                "count": 1
+            })),
+        )
+        .await;
+    assert_eq!(
+        http.get(format!("{origin}/api/public/v1/open-issue-groups?page=0"))
+            .bearer_auth("tok-f")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("{origin}/api/public/v1/open-issue-groups?page=1"))
+            .bearer_auth("tok-f")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn fault_injection_malformed_truncation_abort_and_oversized_payload() {
+    // Given an Aikido server with one repo
+    let server = seed_fault_server().await;
+    let origin = server.extension_origin("aikido").unwrap();
+    let http = reqwest::Client::new();
+
+    // When injecting a malformed JSON override
+    server
+        .admin_ext(
+            "aikido",
+            Method::POST,
+            "faults",
+            Some(&json!({
+                "path": "/api/public/v1/repositories/code",
+                "status": 200,
+                "body": "{\"broken\":",
+                "count": 1
+            })),
+        )
+        .await;
+    let malformed = http
+        .get(format!("{origin}/api/public/v1/repositories/code"))
+        .bearer_auth("tok-f")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::OK);
+    assert!(malformed.json::<Value>().await.is_err());
+
+    // When injecting body-level truncation (valid HTTP framing, truncated JSON)
+    server
+        .admin_ext(
+            "aikido",
+            Method::POST,
+            "faults",
+            Some(&json!({
+                "path": "/api/public/v1/repositories/code",
+                "truncate_bytes": 10,
+                "count": 1
+            })),
+        )
+        .await;
+    let truncated = http
+        .get(format!("{origin}/api/public/v1/repositories/code"))
+        .bearer_auth("tok-f")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(truncated.status(), StatusCode::OK);
+    let raw = truncated.bytes().await.unwrap();
+    assert_eq!(raw.len(), 10);
+    assert!(serde_json::from_slice::<Value>(&raw).is_err());
+
+    // When injecting a transport-level mid-stream abort (client body read fails)
+    server
+        .admin_ext(
+            "aikido",
+            Method::POST,
+            "faults",
+            Some(&json!({
+                "path": "/api/public/v1/repositories/code",
+                "abort_after_bytes": 8,
+                "count": 1
+            })),
+        )
+        .await;
+    let aborted = http
+        .get(format!("{origin}/api/public/v1/repositories/code"))
+        .bearer_auth("tok-f")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(aborted.status(), StatusCode::OK);
+    assert!(aborted.bytes().await.is_err());
+
+    // When injecting an oversized generated JSON payload
+    server
+        .admin_ext(
+            "aikido",
+            Method::POST,
+            "faults",
+            Some(&json!({
+                "path": "/api/public/v1/issues/export",
+                "status": 200,
+                "body_fill_bytes": 262_144,
+                "count": 1
+            })),
+        )
+        .await;
+    let big = http
+        .get(format!("{origin}/api/public/v1/issues/export?format=json"))
+        .bearer_auth("tok-f")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big.status(), StatusCode::OK);
+    assert_eq!(big.bytes().await.unwrap().len(), 262_144);
+}
+
+#[tokio::test]
+async fn separate_extension_seed_admin_crud_and_reset() {
+    // Given an Aikido seed loaded via HUBDOUBLE_EXT_AIKIDO_SEED alongside the shared seed
+    let dir = TempDir::new().unwrap();
+    let ext_seed = dir.path().join("aikido.yaml");
+    std::fs::write(
+        &ext_seed,
+        r#"
+- kind: aikido_oauth_client
+  client_id: file-client
+  client_secret: '{{env "EXT_SECRET"}}'
+  tokens:
+    - token: tok-file
+- kind: aikido_code_repo
+  id: 50
+  name: from-ext-file
+  project: octo-org
+  url: https://github.com/octo-org/from-ext-file
+"#,
+    )
+    .unwrap();
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .extension(hubdouble_ext_aikido::factory())
+        .extension_seed_file("aikido", &ext_seed)
+        .env("EXT_SECRET", "from-env")
+        .start()
+        .await;
+
+    // When creating a repo via POST /_hubdouble/{kind}, then a group and issue via admin CRUD
+    let created_repo = server
+        .admin(
+            Method::POST,
+            "aikido_code_repo",
+            Some(&json!({
+                "name": "added-live",
+                "project": "octo-org",
+                "url": "https://github.com/octo-org/added-live"
+            })),
+        )
+        .await;
+    assert_eq!(created_repo.status, StatusCode::CREATED);
+    let new_repo_id = created_repo.json()["id"].as_i64().unwrap();
+    assert!(new_repo_id > 50);
+
+    let created_group = server
+        .admin_ext(
+            "aikido",
+            Method::POST,
+            "issue-groups",
+            Some(&json!({
+                "code_repo_id": new_repo_id,
+                "title": "live-vuln",
+                "type": "sast",
+                "severity": "medium"
+            })),
+        )
+        .await;
+    assert_eq!(created_group.status, StatusCode::CREATED);
+    let group_id = created_group.json()["id"].as_i64().unwrap();
+
+    let created_issue = server
+        .admin_ext(
+            "aikido",
+            Method::POST,
+            "issues",
+            Some(&json!({
+                "group_id": group_id,
+                "affected_file": "main.go",
+                "start_line": 42
+            })),
+        )
+        .await;
+    assert_eq!(created_issue.status, StatusCode::CREATED);
+
+    let state = server.admin_ext("aikido", Method::GET, "state", None).await;
+    assert_eq!(state.status, StatusCode::OK);
+    assert_eq!(state.json()["code_repos"].as_array().unwrap().len(), 2);
+
+    // When resetting Aikido -> only the seeded repo from aikido.yaml remains, and next ID keeps counting up
+    let reset = server
+        .admin_ext("aikido", Method::POST, "reset", None)
+        .await;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT);
+    let after = server.admin_ext("aikido", Method::GET, "state", None).await;
+    assert_eq!(after.json()["code_repos"].as_array().unwrap().len(), 1);
+    assert_eq!(after.json()["code_repos"][0]["id"], 50);
+
+    let post_reset_repo = server
+        .admin_ext(
+            "aikido",
+            Method::POST,
+            "code-repos",
+            Some(&json!({
+                "name": "post-reset",
+                "project": "octo-org",
+                "url": "https://github.com/octo-org/post-reset"
+            })),
+        )
+        .await;
+    assert_eq!(post_reset_repo.status, StatusCode::CREATED);
+    assert!(post_reset_repo.json()["id"].as_i64().unwrap() > new_repo_id);
+}

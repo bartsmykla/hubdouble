@@ -1,7 +1,8 @@
-//! The HTTP edge: environment parsing, the listener, the request pipeline, the error writer,
-//! conditional requests, faults, `/_blobs` and graceful shutdown.
+//! The HTTP edge: environment parsing, listeners, the request pipeline, the error writer,
+//! conditional requests, faults, `/_blobs`, mounted extensions and graceful shutdown.
 
 mod blobs;
+mod catalog;
 mod config;
 mod pipeline;
 
@@ -14,6 +15,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use hubdouble_admin::{Admin, Registrar, Services};
+use hubdouble_ext::{
+    ExtError, ExtInit, ExtensionFactory, GitHubCatalog, MountedExtension, ResolvedExtension,
+};
 use hubdouble_git::GitBuilder;
 use hubdouble_model::{ApiError, Clock, Config};
 use hubdouble_store::StoreBuilder;
@@ -21,6 +25,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 pub use config::{ConfigError, config_from_env};
 
@@ -35,6 +40,8 @@ pub enum ServerError {
     Hooks(#[from] hubdouble_hooks::HooksError),
     #[error("load the seed: {0}")]
     Seed(ApiError),
+    #[error("extension error: {0}")]
+    Extension(#[from] ExtError),
 }
 
 /// Every registry, still open: `register` (normally `hubdouble_api::register_all`) fills them.
@@ -70,7 +77,14 @@ impl Registries {
     }
 }
 
-/// A started server: the registries are frozen and the webhook workers run.
+/// Bound TCP listeners for the GitHub server and every enabled extension.
+pub struct BoundListeners {
+    pub github: TcpListener,
+    pub extensions: Vec<(&'static str, TcpListener)>,
+}
+
+/// A started server: the registries are frozen, webhook workers run, and enabled extensions are
+/// mounted.
 #[derive(Clone)]
 pub struct Server {
     inner: Arc<pipeline::Inner>,
@@ -89,12 +103,30 @@ impl Server {
         env: &dyn Fn(&str) -> Option<String>,
         registries: Registries,
     ) -> Result<Server, ServerError> {
+        Server::start_with_extensions(config, clock, env, registries, &[], Vec::new())
+    }
+
+    /// Freezes the registries, mounts enabled extensions, starts the webhook workers and loads
+    /// `config.seed` together with any per-extension seed files. Call it inside a tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError`] when webhook workers cannot start, an extension fails initialization, or
+    /// seed loading fails.
+    pub fn start_with_extensions(
+        config: Config,
+        clock: Arc<dyn Clock>,
+        env: &dyn Fn(&str) -> Option<String>,
+        registries: Registries,
+        compiled: &[Arc<dyn ExtensionFactory>],
+        resolved: Vec<ResolvedExtension>,
+    ) -> Result<Server, ServerError> {
         let Registries {
             mut store,
             rest,
             gql,
             mut git,
-            admin,
+            mut admin,
         } = registries;
         git.clock(clock.clone());
         let config = Arc::new(config);
@@ -116,17 +148,51 @@ impl Server {
             clock,
             config,
         });
+        let github_catalog: Arc<dyn GitHubCatalog> = Arc::new(catalog::StoreGitHubCatalog::new(
+            services.store.clone(),
+            services.config.clone(),
+        ));
+        let sink = admin.extension_log_sink();
+        let mut mounted = Vec::with_capacity(resolved.len());
+        for ResolvedExtension {
+            factory,
+            config: ext_config,
+        } in resolved
+        {
+            let ext = factory.build(ExtInit {
+                config: ext_config.clone(),
+                clock: services.clock.clone(),
+                env,
+                github: Arc::clone(&github_catalog),
+            })?;
+            mounted.push(Arc::new(MountedExtension::new(
+                ext,
+                ext_config,
+                services.clock.clone(),
+                Arc::clone(&github_catalog),
+                Some(Arc::clone(&sink)),
+            )));
+        }
+        let compiled_infos = compiled.iter().map(|f| f.info()).collect();
+        admin.mount_extensions(compiled_infos, mounted.clone());
         if services.config.seed.is_some() {
             admin.load_seed(&services, env).map_err(ServerError::Seed)?;
+        } else {
+            admin.load_extension_seeds(env).map_err(ServerError::Seed)?;
         }
         Ok(Server {
-            inner: Arc::new(pipeline::Inner::new(services, rest, gql, admin)),
+            inner: Arc::new(pipeline::Inner::new(services, rest, gql, admin, mounted)),
         })
     }
 
     #[must_use]
     pub fn services(&self) -> &Arc<Services> {
         &self.inner.services
+    }
+
+    #[must_use]
+    pub fn extensions(&self) -> &[Arc<MountedExtension>] {
+        &self.inner.extensions
     }
 
     /// Binds `config.addr`; bind before [`Server::serve`] so the port is known and taken early.
@@ -141,15 +207,65 @@ impl Server {
             .map_err(|source| ServerError::Bind { addr, source })
     }
 
+    /// Binds the GitHub listener and every enabled extension's TCP listener before serving.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::Bind`] naming the first address that could not be bound.
+    pub async fn bind_all(&self) -> Result<BoundListeners, ServerError> {
+        let github = self.bind().await?;
+        let mut extensions = Vec::with_capacity(self.inner.extensions.len());
+        for ext in self.inner.extensions.iter() {
+            let addr = ext.config().addr;
+            let listener = TcpListener::bind(addr)
+                .await
+                .map_err(|source| ServerError::Bind { addr, source })?;
+            extensions.push((ext.name(), listener));
+        }
+        Ok(BoundListeners { github, extensions })
+    }
+
     /// Serves HTTP/1.1 and h2c on `listener` until `shutdown` completes, then lets open
     /// connections finish for at most `config.shutdown_grace` and stops the webhook workers.
     pub async fn serve(&self, listener: TcpListener, shutdown: impl Future<Output = ()>) {
+        self.serve_all(
+            BoundListeners {
+                github: listener,
+                extensions: Vec::new(),
+            },
+            shutdown,
+        )
+        .await;
+    }
+
+    /// Serves the GitHub listener and all mounted extension listeners concurrently until `shutdown`
+    /// completes, drains open connections across every listener up to `config.shutdown_grace`,
+    /// then stops webhook workers and extension shutdown hooks.
+    pub async fn serve_all(&self, listeners: BoundListeners, shutdown: impl Future<Output = ()>) {
+        let grace = self.inner.services.config.shutdown_grace;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut ext_tasks = Vec::with_capacity(listeners.extensions.len());
+        for (name, ext_listener) in listeners.extensions {
+            if let Some(ext) = self
+                .inner
+                .extensions
+                .iter()
+                .find(|e| e.name() == name)
+                .cloned()
+            {
+                let rx = stop_rx.clone();
+                ext_tasks.push(tokio::spawn(async move {
+                    serve_extension_listener(ext, ext_listener, rx, grace).await;
+                }));
+            }
+        }
+
         let graceful = GracefulShutdown::new();
         let builder = auto::Builder::new(TokioExecutor::new());
         tokio::pin!(shutdown);
         loop {
             tokio::select! {
-                accepted = listener.accept() => {
+                accepted = listeners.github.accept() => {
                     let Ok((stream, peer)) = accepted else { continue };
                     let inner = self.inner.clone();
                     let service = hyper::service::service_fn(move |req| {
@@ -164,11 +280,54 @@ impl Server {
                 () = &mut shutdown => break,
             }
         }
-        drop(listener);
+        drop(listeners.github);
+        let _ = stop_tx.send(true);
         tokio::select! {
             () = graceful.shutdown() => {}
-            () = tokio::time::sleep(self.inner.services.config.shutdown_grace) => {}
+            () = tokio::time::sleep(grace) => {}
+        }
+        for task in ext_tasks {
+            let _ = task.await;
         }
         self.inner.services.hooks.shutdown().await;
+        for ext in self.inner.extensions.iter() {
+            ext.shutdown().await;
+        }
+    }
+}
+
+async fn serve_extension_listener(
+    ext: Arc<MountedExtension>,
+    listener: TcpListener,
+    mut stop: watch::Receiver<bool>,
+    grace: std::time::Duration,
+) {
+    let graceful = GracefulShutdown::new();
+    let builder = auto::Builder::new(TokioExecutor::new());
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((stream, peer)) = accepted else { continue };
+                let ext = Arc::clone(&ext);
+                let service = hyper::service::service_fn(move |req| {
+                    let ext = Arc::clone(&ext);
+                    async move { Ok::<_, Infallible>(ext.handle_http(req, peer.ip()).await) }
+                });
+                let conn = graceful.watch(builder.serve_connection(TokioIo::new(stream), service).into_owned());
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+            }
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(listener);
+    tokio::select! {
+        () = graceful.shutdown() => {}
+        () = tokio::time::sleep(grace) => {}
     }
 }

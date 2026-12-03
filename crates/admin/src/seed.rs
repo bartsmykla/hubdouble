@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use hubdouble_ext::{ExtensionInfo, MountedExtension, SeedEntry};
 use hubdouble_git::Git;
 use hubdouble_model::{ApiError, Clock, FieldError, Token};
 use hubdouble_store::{Counters, Sequence, Tokens, TxMut};
@@ -33,13 +34,21 @@ pub(crate) fn parse(path: &Path, text: &str) -> Result<Vec<Value>, ApiError> {
     parsed.map_err(|e| ApiError::unprocessable(format!("seed {}: {e}", path.display())))
 }
 
-pub(crate) fn prepare(
+pub(crate) struct PreparedSeed {
+    pub github: Vec<Entry>,
+    pub extensions: HashMap<&'static str, Vec<SeedEntry>>,
+}
+
+pub(crate) fn prepare_with_extensions(
     values: Vec<Value>,
     kinds: &[(&'static str, KindApply)],
+    extensions: &[Arc<MountedExtension>],
+    compiled_extensions: &[ExtensionInfo],
     env: &dyn Fn(&str) -> Option<String>,
     base: Option<&Path>,
-) -> Result<Vec<Entry>, ApiError> {
-    let mut entries = Vec::with_capacity(values.len());
+) -> Result<PreparedSeed, ApiError> {
+    let mut github = Vec::with_capacity(values.len());
+    let mut ext_entries: HashMap<&'static str, Vec<SeedEntry>> = HashMap::new();
     for (i, v) in values.into_iter().enumerate() {
         let position = i + 1;
         let Value::Object(mut body) = v else {
@@ -56,20 +65,47 @@ pub(crate) fn prepare(
                 ApiError::unprocessable("kind is missing"),
             ));
         };
-        let Some(&(kind, apply)) = kinds.iter().find(|(k, _)| *k == name) else {
-            return Err(at(position, &name, ApiError::unprocessable("no such kind")));
-        };
-        let mut body = Value::Object(body);
-        crate::template::expand_env(&mut body, env).map_err(|e| at(position, kind, e))?;
-        if let (Some(base), Some(Value::String(dir))) = (base, body.get_mut("from_dir")) {
-            *dir = base.join(&*dir).to_string_lossy().into_owned();
+        if let Some(&(kind, apply)) = kinds.iter().find(|(k, _)| *k == name) {
+            let mut body = Value::Object(body);
+            crate::template::expand_env(&mut body, env).map_err(|e| at(position, kind, e))?;
+            if let (Some(base), Some(Value::String(dir))) = (base, body.get_mut("from_dir")) {
+                *dir = base.join(&*dir).to_string_lossy().into_owned();
+            }
+            github.push(Entry {
+                position,
+                kind,
+                apply,
+                body,
+            });
+            continue;
         }
-        entries.push(Entry {
-            position,
-            kind,
-            apply,
-            body,
-        });
+        if let Some((ext_name, kind)) = extensions.iter().find_map(|ext| {
+            ext.info()
+                .seed_kinds
+                .iter()
+                .find(|&&k| k == name)
+                .map(|&k| (ext.name(), k))
+        }) {
+            let mut body = Value::Object(body);
+            crate::template::expand_env(&mut body, env).map_err(|e| at(position, kind, e))?;
+            ext_entries.entry(ext_name).or_default().push(SeedEntry {
+                position,
+                kind,
+                body,
+            });
+            continue;
+        }
+        if let Some(disabled) = compiled_extensions
+            .iter()
+            .find(|info| info.seed_kinds.iter().any(|&k| k == name))
+        {
+            return Err(at(
+                position,
+                &name,
+                ApiError::unprocessable(format!("extension {:?} is not enabled", disabled.name)),
+            ));
+        }
+        return Err(at(position, &name, ApiError::unprocessable("no such kind")));
     }
     let order = |e: &Entry| {
         kinds
@@ -77,8 +113,21 @@ pub(crate) fn prepare(
             .position(|(k, _)| *k == e.kind)
             .unwrap_or(usize::MAX)
     };
-    entries.sort_by_key(order);
-    Ok(forks_first(entries))
+    github.sort_by_key(order);
+    Ok(PreparedSeed {
+        github: forks_first(github),
+        extensions: ext_entries,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn prepare(
+    values: Vec<Value>,
+    kinds: &[(&'static str, KindApply)],
+    env: &dyn Fn(&str) -> Option<String>,
+    base: Option<&Path>,
+) -> Result<Vec<Entry>, ApiError> {
+    prepare_with_extensions(values, kinds, &[], &[], env, base).map(|p| p.github)
 }
 
 fn full_name(body: &Value) -> Option<String> {

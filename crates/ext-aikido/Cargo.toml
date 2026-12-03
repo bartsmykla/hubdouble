@@ -1,0 +1,33 @@
+[package]
+name = "hubdouble-ext-aikido"
+description = "Aikido Security REST API double extension for hubdouble"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+foldhash.workspace = true
+http.workspace = true
+hubdouble-ext.workspace = true
+hubdouble-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "aikido"
+harness = false
+
+[lints]
+workspace = true

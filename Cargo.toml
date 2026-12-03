@@ -37,6 +37,9 @@ hubdouble-api-search = { path = "crates/api-search" }
 hubdouble-api-security = { path = "crates/api-security" }
 hubdouble-api-users = { path = "crates/api-users" }
 hubdouble-auth = { path = "crates/auth" }
+hubdouble-ext = { path = "crates/ext" }
+hubdouble-ext-aikido = { path = "crates/ext-aikido" }
+hubdouble-extensions = { path = "crates/extensions" }
 hubdouble-git = { path = "crates/git" }
 hubdouble-gql = { path = "crates/gql" }
 hubdouble-hooks = { path = "crates/hooks" }

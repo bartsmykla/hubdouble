@@ -4,6 +4,7 @@ use std::io::{self, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use hubdouble_ext::resolve_extensions;
 use hubdouble_model::SystemClock;
 use hubdouble_rest::Registry;
 use hubdouble_server::{Registries, Server, config_from_env};
@@ -12,13 +13,14 @@ use mimalloc::MiMalloc;
 #[global_allocator]
 static ALLOCATOR: MiMalloc = MiMalloc;
 
-const USAGE: &str = "usage: hubdouble [serve]\n       hubdouble coverage [--missing] [--inventory <rest-routes.txt>]\n";
+const USAGE: &str = "usage: hubdouble [serve]\n       hubdouble coverage [--missing] [--inventory <rest-routes.txt>]\n       hubdouble extensions\n";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         None | Some("serve") if args.len() <= 1 => serve(),
         Some("coverage") => coverage(&args[1..]),
+        Some("extensions") if args.len() == 1 => list_extensions(),
         Some("help" | "-h" | "--help") => write_out(USAGE).map(|()| true),
         _ => Err(format!("unknown arguments {args:?}\n{USAGE}")),
     };
@@ -35,6 +37,9 @@ fn main() -> ExitCode {
 fn serve() -> Result<bool, String> {
     let env = |name: &str| std::env::var(name).ok();
     let config = config_from_env(&env).map_err(|e| e.to_string())?;
+    let catalog = hubdouble_extensions::catalog();
+    let resolved = resolve_extensions(&catalog, config.addr, config.max_body_bytes, &env)
+        .map_err(|e| e.to_string())?;
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     if let Some(n) = config.workers {
         runtime.worker_threads(n);
@@ -42,15 +47,49 @@ fn serve() -> Result<bool, String> {
     let runtime = runtime.enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async {
         let registries = Registries::new(hubdouble_api::register_all);
-        let server = Server::start(config, Arc::new(SystemClock), &env, registries)
-            .map_err(|e| e.to_string())?;
-        let listener = server.bind().await.map_err(|e| e.to_string())?;
-        if let Ok(addr) = listener.local_addr() {
+        let server = Server::start_with_extensions(
+            config,
+            Arc::new(SystemClock),
+            &env,
+            registries,
+            &catalog,
+            resolved,
+        )
+        .map_err(|e| e.to_string())?;
+        let listeners = server.bind_all().await.map_err(|e| e.to_string())?;
+        if let Ok(addr) = listeners.github.local_addr() {
             eprintln!("hubdouble: listening on {addr}");
         }
-        server.serve(listener, shutdown_signal()).await;
+        for (name, listener) in &listeners.extensions {
+            if let Ok(addr) = listener.local_addr() {
+                eprintln!("hubdouble: extension {name} listening on {addr}");
+            }
+        }
+        server.serve_all(listeners, shutdown_signal()).await;
         Ok(true)
     })
+}
+
+fn list_extensions() -> Result<bool, String> {
+    let catalog = hubdouble_extensions::catalog();
+    let mut out = String::new();
+    if catalog.is_empty() {
+        out.push_str("extensions: none compiled\n");
+    } else {
+        let _ = writeln!(out, "extensions: {} compiled", catalog.len());
+        for factory in &catalog {
+            let info = factory.info();
+            let _ = writeln!(
+                out,
+                "  {} (default port {}): {}",
+                info.name, info.default_port, info.description
+            );
+            let _ = writeln!(out, "    seed kinds: {}", info.seed_kinds.join(", "));
+            let _ = writeln!(out, "    operations: {}", info.operations.join(", "));
+        }
+    }
+    write_out(&out)?;
+    Ok(true)
 }
 
 async fn shutdown_signal() {

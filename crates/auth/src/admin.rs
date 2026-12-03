@@ -1,5 +1,6 @@
 use http::HeaderMap;
 use hubdouble_model::ApiError;
+pub use hubdouble_model::equal_in_constant_time;
 
 use crate::credential::credential;
 
@@ -18,14 +19,4 @@ pub fn authenticate_admin(headers: &HeaderMap, admin_token: &str) -> Result<(), 
     } else {
         Err(ApiError::unauthorized())
     }
-}
-
-/// Compares two secrets in a time that depends only on their lengths.
-#[must_use]
-pub fn equal_in_constant_time(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .fold(0u8, |acc, (x, y)| std::hint::black_box(acc | (x ^ y)))
-            == 0
 }

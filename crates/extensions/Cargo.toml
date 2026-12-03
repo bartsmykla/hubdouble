@@ -1,0 +1,21 @@
+[package]
+name = "hubdouble-extensions"
+description = "Feature-gated catalog of compiled hubdouble service double extensions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+aikido = ["dep:hubdouble-ext-aikido"]
+all = ["aikido"]
+
+[dependencies]
+hubdouble-ext.workspace = true
+hubdouble-ext-aikido = { workspace = true, optional = true }
+
+[lints]
+workspace = true

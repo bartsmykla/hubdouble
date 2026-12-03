@@ -582,3 +582,229 @@ async fn shutdown_stops_the_server() {
     s.task.await.unwrap();
     assert!(TcpStream::connect(s.addr).await.is_err());
 }
+
+#[derive(Clone, Default)]
+struct EchoState {
+    value: i64,
+}
+
+impl hubdouble_ext::ExtState for EchoState {
+    fn restore_from(&mut self, seeded: &Self) {
+        *self = seeded.clone();
+    }
+}
+
+struct EchoExt {
+    store: hubdouble_ext::ExtStore<EchoState>,
+    ready: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl hubdouble_ext::Extension for EchoExt {
+    fn info(&self) -> hubdouble_ext::ExtensionInfo {
+        hubdouble_ext::ExtensionInfo {
+            name: "echo",
+            description: "echo test extension",
+            default_port: 8098,
+            seed_kinds: &["echo_value"],
+            operations: &["echo/get"],
+            expose_health_probes: true,
+        }
+    }
+
+    fn readiness(&self) -> hubdouble_ext::Readiness {
+        if self.ready.load(std::sync::atomic::Ordering::SeqCst) {
+            hubdouble_ext::Readiness::Ready
+        } else {
+            hubdouble_ext::Readiness::NotReady {
+                reason: "maintenance".to_owned(),
+            }
+        }
+    }
+
+    fn operation_id(&self, method: &Method, path: &str) -> &'static str {
+        if *method == Method::GET && path == "/value" {
+            "echo/get"
+        } else {
+            ""
+        }
+    }
+
+    fn load_seed(
+        &self,
+        entries: Vec<hubdouble_ext::SeedEntry>,
+        _ctx: &hubdouble_ext::ExtSeedCtx<'_>,
+    ) -> Result<(), hubdouble_ext::ExtError> {
+        let mut state = EchoState::default();
+        for entry in entries {
+            if let Some(v) = entry.body.get("value").and_then(Value::as_i64) {
+                state.value = v;
+            }
+        }
+        self.store.replace_and_snapshot(state);
+        Ok(())
+    }
+
+    fn apply_admin_kind(
+        &self,
+        _kind: &str,
+        body: Value,
+        _ctx: &hubdouble_ext::ExtSeedCtx<'_>,
+    ) -> Result<Value, hubdouble_ext::ExtError> {
+        let v = body.get("value").and_then(Value::as_i64).unwrap_or(0);
+        self.store.update(|s| {
+            s.value = v;
+            Ok::<_, hubdouble_ext::ExtError>(())
+        })?;
+        Ok(json!({ "value": v }))
+    }
+
+    fn reset(&self) -> Result<(), hubdouble_ext::ExtError> {
+        self.store.reset();
+        Ok(())
+    }
+
+    fn handle(
+        &self,
+        _req: hubdouble_ext::ExtRequest,
+    ) -> hubdouble_ext::ExtFuture<hubdouble_ext::ExtReply> {
+        let value = self
+            .store
+            .view(|s| Ok::<_, hubdouble_ext::ExtError>(s.value))
+            .unwrap_or(0);
+        Box::pin(async move {
+            hubdouble_ext::ExtReply::json(StatusCode::OK, &json!({ "value": value }))
+        })
+    }
+
+    fn handle_admin(
+        &self,
+        _req: hubdouble_ext::ExtAdminRequest,
+    ) -> hubdouble_ext::ExtFuture<hubdouble_ext::ExtAdminResponse> {
+        Box::pin(async { hubdouble_ext::admin_error_response(&ApiError::not_found()) })
+    }
+}
+
+struct EchoFactory {
+    ready: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl hubdouble_ext::ExtensionFactory for EchoFactory {
+    fn info(&self) -> hubdouble_ext::ExtensionInfo {
+        hubdouble_ext::ExtensionInfo {
+            name: "echo",
+            description: "echo test extension",
+            default_port: 8098,
+            seed_kinds: &["echo_value"],
+            operations: &["echo/get"],
+            expose_health_probes: true,
+        }
+    }
+
+    fn build(
+        &self,
+        _init: hubdouble_ext::ExtInit<'_>,
+    ) -> Result<Arc<dyn hubdouble_ext::Extension>, hubdouble_ext::ExtError> {
+        Ok(Arc::new(EchoExt {
+            store: hubdouble_ext::ExtStore::new(EchoState::default()),
+            ready: Arc::clone(&self.ready),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn mounted_extension_serves_on_its_own_listener_and_integrates_with_readyz_admin_and_shutdown()
+ {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use hubdouble_ext::{ExtConfig, ExtensionFactory, ResolvedExtension};
+
+    // Given a server with one mounted echo extension
+    let ready = Arc::new(AtomicBool::new(true));
+    let factory: Arc<dyn ExtensionFactory> = Arc::new(EchoFactory {
+        ready: Arc::clone(&ready),
+    });
+    let config = Config {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        base_url: "http://hubdouble.test".to_owned(),
+        ..Config::default()
+    };
+    let clock = Arc::new(ManualClock::new(Timestamp::SEED));
+    let resolved = vec![ResolvedExtension {
+        factory: Arc::clone(&factory),
+        config: ExtConfig {
+            name: "echo",
+            addr: "127.0.0.1:0".parse().unwrap(),
+            base_url: "http://127.0.0.1:0".to_owned(),
+            seed: None,
+            max_body_bytes: config.max_body_bytes,
+        },
+    }];
+    let server = Server::start_with_extensions(
+        config,
+        clock,
+        &|_| None,
+        Registries::new(register),
+        &[factory],
+        resolved,
+    )
+    .unwrap();
+    let listeners = server.bind_all().await.unwrap();
+    let github_addr = listeners.github.local_addr().unwrap();
+    let echo_addr = listeners.extensions[0].1.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = server.clone();
+    let task = tokio::spawn(async move {
+        serving
+            .serve_all(listeners, async {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+
+    // When both listeners are queried and readyz reflects the extension
+    assert_eq!(
+        get(github_addr, "/readyz", &[]).await.status,
+        StatusCode::OK
+    );
+    let initial = get(echo_addr, "/value", &[]).await;
+    assert_eq!(initial.status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&initial.body).unwrap(),
+        json!({ "value": 0 })
+    );
+
+    // When readiness flips to false on the extension
+    ready.store(false, Ordering::SeqCst);
+    assert_eq!(
+        get(github_addr, "/readyz", &[]).await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        get(echo_addr, "/readyz", &[]).await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // When admin lists extensions and checks unified log
+    let auth = ("authorization", "Bearer hubdouble-admin");
+    let exts = get(github_addr, "/_hubdouble/extensions", &[auth]).await;
+    assert_eq!(exts.status, StatusCode::OK);
+    let list: Value = serde_json::from_slice(&exts.body).unwrap();
+    assert_eq!(list[0]["name"], "echo");
+    assert_eq!(list[0]["enabled"], true);
+
+    let log = get(github_addr, "/_hubdouble/log", &[auth]).await;
+    let log_json: Value = serde_json::from_slice(&log.body).unwrap();
+    assert!(
+        log_json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["service"] == "echo" && e["path"] == "/value")
+    );
+
+    // When shutdown fires, both listeners stop accepting
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    assert!(TcpStream::connect(github_addr).await.is_err());
+    assert!(TcpStream::connect(echo_addr).await.is_err());
+}

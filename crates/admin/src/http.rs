@@ -160,9 +160,21 @@ impl Admin {
                     Err(e) => error_response(&e),
                 }
             }
+            (&Method::GET, ["extensions"]) => self.list_extensions(),
+            (_, ["extensions", name, rest @ ..]) => {
+                let ext_name = (*name).to_owned();
+                let subpath: Vec<String> = rest.iter().map(|s| (*s).to_owned()).collect();
+                self.dispatch_extension(&ext_name, method, &subpath, request, &services)
+                    .await
+            }
             (&Method::POST, [kind]) if self.kinds.iter().any(|(k, _)| k == kind) => {
                 let name = (*kind).to_owned();
                 self.create(&name, request, &services).await
+            }
+            (&Method::POST, [kind]) if self.find_extension_by_kind(kind).is_some() => {
+                let kind_name = (*kind).to_owned();
+                self.create_extension_kind(&kind_name, request, &services)
+                    .await
             }
             _ => {
                 let found = self
@@ -190,8 +202,89 @@ impl Admin {
             ApiError::conflict("No seed is loaded, so there is nothing to reset to")
         })?;
         services.hooks.reset(&snapshot).await?;
+        for ext in &self.extensions {
+            ext.reset()
+                .map_err(hubdouble_ext::ExtError::into_api_error)?;
+        }
         self.log.reset();
         Ok(())
+    }
+
+    fn list_extensions(&self) -> AdminResponse {
+        let mut items: Vec<Value> = Vec::new();
+        for info in &self.compiled_extensions {
+            if let Some(mounted) = self.extensions.iter().find(|e| e.name() == info.name) {
+                items.push(mounted.status_json());
+            } else {
+                items.push(json!({
+                    "name": info.name,
+                    "description": info.description,
+                    "enabled": false,
+                    "default_port": info.default_port,
+                    "seed_kinds": info.seed_kinds,
+                    "operations": info.operations,
+                }));
+            }
+        }
+        for mounted in &self.extensions {
+            if !self
+                .compiled_extensions
+                .iter()
+                .any(|info| info.name == mounted.name())
+            {
+                items.push(mounted.status_json());
+            }
+        }
+        json_response(StatusCode::OK, &items)
+    }
+
+    fn find_extension_by_kind(&self, kind: &str) -> Option<&Arc<hubdouble_ext::MountedExtension>> {
+        self.extensions
+            .iter()
+            .find(|ext| ext.info().seed_kinds.contains(&kind))
+    }
+
+    async fn create_extension_kind(
+        &self,
+        kind: &str,
+        request: Request<Incoming>,
+        services: &Services,
+    ) -> AdminResponse {
+        let Some(ext) = self.find_extension_by_kind(kind) else {
+            return error_response(&ApiError::not_found());
+        };
+        let bytes = match Limited::new(request.into_body(), services.config.max_body_bytes)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => return error_response(&ApiError::new(413, "Payload Too Large")),
+        };
+        ext.apply_admin_kind_http(kind, &bytes)
+    }
+
+    async fn dispatch_extension(
+        &self,
+        name: &str,
+        method: Method,
+        subpath: &[String],
+        request: Request<Incoming>,
+        services: &Services,
+    ) -> AdminResponse {
+        let Some(ext) = self.extensions.iter().find(|e| e.name() == name) else {
+            return error_response(&ApiError::not_found());
+        };
+        let (parts, body) = request.into_parts();
+        let query = hubdouble_ext::Query::parse(parts.uri.query().unwrap_or(""));
+        let bytes = match Limited::new(body, services.config.max_body_bytes)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => return error_response(&ApiError::new(413, "Payload Too Large")),
+        };
+        ext.handle_admin(method, subpath, query, parts.headers, bytes)
+            .await
     }
 
     fn log_since(&self, query: &Query) -> AdminResponse {

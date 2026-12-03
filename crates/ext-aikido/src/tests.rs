@@ -1,0 +1,604 @@
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use http::{HeaderMap, Method, StatusCode};
+use http_body_util::BodyExt as _;
+use hubdouble_ext::{
+    ExtConfig, ExtInit, ExtRequest, GitHubCatalog, GitHubRepoRef, MountedExtension, Query,
+    SeedEntry,
+};
+use hubdouble_model::{ManualClock, Timestamp};
+use serde_json::{Value, json};
+
+use crate::factory;
+
+struct StubGitHub {
+    repos: Vec<GitHubRepoRef>,
+    base_url: String,
+    web_url: String,
+}
+
+impl GitHubCatalog for StubGitHub {
+    fn repo_by_full_name(&self, owner: &str, name: &str) -> Option<GitHubRepoRef> {
+        self.repos
+            .iter()
+            .find(|r| r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(name))
+            .cloned()
+    }
+
+    fn repo_by_id(&self, id: i64) -> Option<GitHubRepoRef> {
+        self.repos.iter().find(|r| r.id == id).cloned()
+    }
+
+    fn repos(&self) -> Vec<GitHubRepoRef> {
+        self.repos.clone()
+    }
+
+    fn github_base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn github_web_url(&self) -> &str {
+        &self.web_url
+    }
+}
+
+fn mount(
+    seed: Vec<SeedEntry>,
+    repos: Vec<GitHubRepoRef>,
+    env: &[(&str, &str)],
+) -> (MountedExtension, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(Timestamp::SEED));
+    let github: Arc<dyn GitHubCatalog> = Arc::new(StubGitHub {
+        repos,
+        base_url: "http://hubdouble:8000".to_owned(),
+        web_url: "https://github.com".to_owned(),
+    });
+    let config = ExtConfig {
+        name: crate::NAME,
+        addr: "127.0.0.1:0".parse().unwrap(),
+        base_url: "http://127.0.0.1:8001".to_owned(),
+        seed: None,
+        max_body_bytes: 1024 * 1024,
+    };
+    let lookup = |name: &str| {
+        env.iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| (*v).to_owned())
+    };
+    let ext = factory()
+        .build(ExtInit {
+            config: config.clone(),
+            clock: clock.clone(),
+            env: &lookup,
+            github: Arc::clone(&github),
+        })
+        .unwrap();
+    let mounted = MountedExtension::new(ext, config, clock.clone(), github, None);
+    mounted.load_seed(seed, &lookup).unwrap();
+    (mounted, clock)
+}
+
+async fn send(
+    mounted: &MountedExtension,
+    method: Method,
+    path_and_query: &str,
+    headers: HeaderMap,
+    body: impl Into<Bytes>,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let (path, raw_query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+        None => (path_and_query.to_owned(), None),
+    };
+    let query = Query::parse(raw_query.as_deref().unwrap_or(""));
+    let resp = mounted
+        .handle_request(ExtRequest {
+            method,
+            path,
+            raw_query,
+            query,
+            headers,
+            body: body.into(),
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        })
+        .await;
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, resp_headers, bytes)
+}
+
+async fn get_json(
+    mounted: &MountedExtension,
+    path_and_query: &str,
+    token: &str,
+) -> (StatusCode, HeaderMap, Value) {
+    let (status, headers, bytes) = send(
+        mounted,
+        Method::GET,
+        path_and_query,
+        bearer_headers(token),
+        "",
+    )
+    .await;
+    (status, headers, serde_json::from_slice(&bytes).unwrap())
+}
+
+fn seed_entry(position: usize, kind: &'static str, body: Value) -> SeedEntry {
+    SeedEntry {
+        position,
+        kind,
+        body,
+    }
+}
+
+fn basic_headers(id: &str, secret: &str, content_type: &'static str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let encoded = STANDARD.encode(format!("{id}:{secret}"));
+    headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Basic {encoded}")).unwrap(),
+    );
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers
+}
+
+fn bearer_headers(token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    headers
+}
+
+#[tokio::test]
+async fn oauth_validates_basic_json_form_unsupported_grant_and_clock_expiry() {
+    // Given an Aikido extension with one OAuth client (TTL 120s)
+    let (mounted, clock) = mount(
+        vec![SeedEntry {
+            position: 1,
+            kind: "aikido_oauth_client",
+            body: json!({
+                "client_id": "cid-1",
+                "client_secret": "sec-1",
+                "token_ttl_seconds": 120
+            }),
+        }],
+        Vec::new(),
+        &[],
+    );
+
+    // When requesting a token with Basic Auth + JSON body
+    let (status, _, bytes) = send(
+        &mounted,
+        Method::POST,
+        "/api/oauth/token",
+        basic_headers("cid-1", "sec-1", "application/json"),
+        r#"{"grant_type":"client_credentials"}"#,
+    )
+    .await;
+    // Then 200 returns access_token, Bearer, and expires_in
+    assert_eq!(status, StatusCode::OK);
+    let tok_json: Value = serde_json::from_slice(&bytes).unwrap();
+    let token = tok_json["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(tok_json["token_type"], "Bearer");
+    assert_eq!(tok_json["expires_in"], 120);
+
+    // When requesting a token with form-encoded body (without Basic header)
+    let mut form_headers = HeaderMap::new();
+    form_headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
+    let (form_status, _, _) = send(
+        &mounted,
+        Method::POST,
+        "/api/oauth/token",
+        form_headers,
+        "grant_type=client_credentials&client_id=cid-1&client_secret=sec-1",
+    )
+    .await;
+    assert_eq!(form_status, StatusCode::OK);
+
+    // When credentials are wrong -> 401
+    let (bad_creds, _, _) = send(
+        &mounted,
+        Method::POST,
+        "/api/oauth/token",
+        basic_headers("cid-1", "wrong", "application/json"),
+        r#"{"grant_type":"client_credentials"}"#,
+    )
+    .await;
+    assert_eq!(bad_creds, StatusCode::UNAUTHORIZED);
+
+    // When grant_type is unsupported -> 400 (RFC 6749 section 5.2)
+    let (bad_grant, _, bad_grant_bytes) = send(
+        &mounted,
+        Method::POST,
+        "/api/oauth/token",
+        basic_headers("cid-1", "sec-1", "application/json"),
+        r#"{"grant_type":"password"}"#,
+    )
+    .await;
+    assert_eq!(bad_grant, StatusCode::BAD_REQUEST);
+    let err_json: Value = serde_json::from_slice(&bad_grant_bytes).unwrap();
+    assert_eq!(err_json["error"], "unsupported_grant_type");
+
+    // When calling a protected endpoint before and after clock expiry
+    let (before_exp, _, _) = send(
+        &mounted,
+        Method::GET,
+        "/api/public/v1/repositories/code",
+        bearer_headers(&token),
+        "",
+    )
+    .await;
+    assert_eq!(before_exp, StatusCode::OK);
+
+    clock.advance(120);
+    let (after_exp, _, _) = send(
+        &mounted,
+        Method::GET,
+        "/api/public/v1/repositories/code",
+        bearer_headers(&token),
+        "",
+    )
+    .await;
+    assert_eq!(after_exp, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn code_repos_resolve_github_catalog_support_multibranch_filter_and_pagination() {
+    // Given a GitHub repo referenced by two Aikido branch entries plus a third standalone repo
+    let gh_repo = GitHubRepoRef {
+        id: 10,
+        owner: "octo-org".to_owned(),
+        name: "local-e2e".to_owned(),
+        full_name: "octo-org/local-e2e".to_owned(),
+        default_branch: "main".to_owned(),
+        private: true,
+        web_url: "https://github.com/octo-org/local-e2e".to_owned(),
+    };
+    let (mounted, _) = mount(
+        vec![
+            seed_entry(
+                1,
+                "aikido_oauth_client",
+                json!({ "client_id": "c", "client_secret": "s", "tokens": [{ "token": "tok-1" }] }),
+            ),
+            seed_entry(
+                2,
+                "aikido_code_repo",
+                json!({ "id": 42, "github_repo": "octo-org/local-e2e" }),
+            ),
+            seed_entry(
+                3,
+                "aikido_code_repo",
+                json!({ "id": 43, "github_repo": "octo-org/local-e2e", "branch": "release/v1" }),
+            ),
+            seed_entry(
+                4,
+                "aikido_code_repo",
+                json!({
+                    "name": "other-svc",
+                    "project": "octo-org",
+                    "url": "https://github.com/octo-org/other-svc",
+                    "branch": "main"
+                }),
+            ),
+        ],
+        vec![gh_repo],
+        &[],
+    );
+
+    // When listing with filter_name
+    let (status, _, filtered) = get_json(
+        &mounted,
+        "/api/public/v1/repositories/code?filter_name=LOCAL-E2E",
+        "tok-1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let arr = filtered.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], 42);
+    assert_eq!(arr[0]["branch"], "main");
+    assert_eq!(arr[0]["url"], "https://github.com/octo-org/local-e2e");
+    assert_eq!(arr[1]["id"], 43);
+    assert_eq!(arr[1]["branch"], "release/v1");
+
+    // When paging with per_page=2 across 3 repos (and past the last page)
+    let (_, _, p0) = get_json(
+        &mounted,
+        "/api/public/v1/repositories/code?page=0&per_page=2",
+        "tok-1",
+    )
+    .await;
+    assert_eq!(p0.as_array().unwrap().len(), 2);
+
+    let (_, _, p1) = get_json(
+        &mounted,
+        "/api/public/v1/repositories/code?page=1&per_page=2",
+        "tok-1",
+    )
+    .await;
+    assert_eq!(p1.as_array().unwrap().len(), 1);
+    assert_eq!(p1[0]["id"], 44);
+
+    let (overflow_status, _, overflow_body) = get_json(
+        &mounted,
+        "/api/public/v1/repositories/code?page=999999999999999999&per_page=200",
+        "tok-1",
+    )
+    .await;
+    assert_eq!(overflow_status, StatusCode::OK);
+    assert_eq!(overflow_body, json!([]));
+}
+
+#[tokio::test]
+async fn open_issue_groups_sets_exact_x_has_next_page_at_page_boundaries() {
+    // Given 100 open groups on repo 1, 101 open groups on repo 2, and 1 closed group on repo 1
+    let mut seed = vec![
+        seed_entry(
+            1,
+            "aikido_oauth_client",
+            json!({ "client_id": "c", "client_secret": "s", "tokens": [{ "token": "tok-1" }] }),
+        ),
+        seed_entry(
+            2,
+            "aikido_code_repo",
+            json!({ "id": 1, "name": "r1", "project": "org", "url": "https://github.com/org/r1" }),
+        ),
+        seed_entry(
+            3,
+            "aikido_code_repo",
+            json!({ "id": 2, "name": "r2", "project": "org", "url": "https://github.com/org/r2" }),
+        ),
+    ];
+    for i in 1..=100 {
+        seed.push(seed_entry(
+            seed.len() + 1,
+            "aikido_issue_group",
+            json!({
+                "code_repo_id": 1,
+                "title": format!("g1-{i}"),
+                "type": "open_source",
+                "severity": "high",
+                "group_status": if i % 2 == 0 { "pull_request_open" } else { "open" }
+            }),
+        ));
+    }
+    seed.push(seed_entry(
+        seed.len() + 1,
+        "aikido_issue_group",
+        json!({
+            "code_repo_id": 1,
+            "title": "closed-group",
+            "type": "sast",
+            "severity": "low",
+            "status": "closed"
+        }),
+    ));
+    for i in 1..=101 {
+        seed.push(seed_entry(
+            seed.len() + 1,
+            "aikido_issue_group",
+            json!({
+                "code_repo_id": 2,
+                "title": format!("g2-{i}"),
+                "type": "leaked_secret",
+                "severity": "critical"
+            }),
+        ));
+    }
+    let (mounted, _) = mount(seed, Vec::new(), &[]);
+
+    // When listing repo 1 with exact 100 items and per_page=100 -> X-Has-Next-Page is false
+    let (s1, h1, b1) = get_json(
+        &mounted,
+        "/api/public/v1/open-issue-groups?filter_code_repo_id=1&page=0&per_page=100",
+        "tok-1",
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(h1.get("x-has-next-page").unwrap(), "false");
+    assert_eq!(b1.as_array().unwrap().len(), 100);
+
+    // When listing repo 2 with 101 items and per_page=100 -> page 0 is true, page 1 is false
+    let (_, h2_p0, b2_p0) = get_json(
+        &mounted,
+        "/api/public/v1/open-issue-groups?filter_code_repo_id=2&page=0&per_page=100",
+        "tok-1",
+    )
+    .await;
+    assert_eq!(h2_p0.get("x-has-next-page").unwrap(), "true");
+    assert_eq!(b2_p0.as_array().unwrap().len(), 100);
+
+    let (_, h2_p1, b2_p1) = get_json(
+        &mounted,
+        "/api/public/v1/open-issue-groups?filter_code_repo_id=2&page=1&per_page=100",
+        "tok-1",
+    )
+    .await;
+    assert_eq!(h2_p1.get("x-has-next-page").unwrap(), "false");
+    assert_eq!(b2_p1.as_array().unwrap().len(), 1);
+}
+
+fn sample_seed() -> Vec<SeedEntry> {
+    vec![
+        SeedEntry {
+            position: 1,
+            kind: "aikido_oauth_client",
+            body: json!({
+                "client_id": "c",
+                "client_secret": "s",
+                "tokens": [{ "token": "tok-1" }]
+            }),
+        },
+        SeedEntry {
+            position: 2,
+            kind: "aikido_code_repo",
+            body: json!({
+                "id": 42,
+                "name": "local-e2e",
+                "project": "octo-org",
+                "url": "https://github.com/octo-org/local-e2e",
+                "branch": "main"
+            }),
+        },
+        SeedEntry {
+            position: 3,
+            kind: "aikido_issue_group",
+            body: json!({
+                "id": 777,
+                "code_repo_id": 42,
+                "title": "golang.org/x/net <script>",
+                "type": "open_source",
+                "severity": "high",
+                "severity_score": 82.0,
+                "related_cve_ids": ["CVE-2025-22872"]
+            }),
+        },
+        SeedEntry {
+            position: 4,
+            kind: "aikido_issue",
+            body: json!({
+                "id": 9001,
+                "group_id": 777,
+                "affected_file": "go.mod",
+                "affected_package": "golang.org/x/net",
+                "start_line": 12,
+                "cve_id": "CVE-2025-22872",
+                "installed_version": "0.35.0",
+                "patched_versions": ["0.38.0"],
+                "exploitability": "known_exploit"
+            }),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn issues_export_and_queue_stub_work() {
+    // Given one repo, one issue group, and one issue
+    let (mounted, _) = mount(sample_seed(), Vec::new(), &[]);
+
+    // When exporting open issues as JSON
+    let (status, _, bytes) = send(
+        &mounted,
+        Method::GET,
+        "/api/public/v1/issues/export?format=json&filter_status=open&filter_code_repo_id=42",
+        bearer_headers("tok-1"),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let exported: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(exported[0]["id"], 9001);
+    assert_eq!(exported[0]["group_id"], 777);
+    assert_eq!(exported[0]["code_repo_branch_name"], "main");
+    assert_eq!(exported[0]["patched_versions"], json!(["0.38.0"]));
+
+    // When requesting an unsupported export format -> 400
+    let (bad_fmt, _, _) = send(
+        &mounted,
+        Method::GET,
+        "/api/public/v1/issues/export?format=csv",
+        bearer_headers("tok-1"),
+        "",
+    )
+    .await;
+    assert_eq!(bad_fmt, StatusCode::BAD_REQUEST);
+
+    // When hitting /queue?sidebarIssue=9001 and an unknown issue
+    let (q_ok, _, q_body) = send(
+        &mounted,
+        Method::GET,
+        "/queue?sidebarIssue=9001",
+        HeaderMap::new(),
+        "",
+    )
+    .await;
+    assert_eq!(q_ok, StatusCode::OK);
+    let html = String::from_utf8(q_body.to_vec()).unwrap();
+    assert!(html.contains("&lt;script&gt;"));
+    assert!(html.contains("CVE-2025-22872"));
+
+    let (q_missing, _, _) = send(
+        &mounted,
+        Method::GET,
+        "/queue?sidebarIssue=99999",
+        HeaderMap::new(),
+        "",
+    )
+    .await;
+    assert_eq!(q_missing, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn admin_mutations_cascade_and_reset_restores_seed() {
+    // Given a seeded Aikido extension
+    let (mounted, _) = mount(sample_seed(), Vec::new(), &[]);
+
+    // When closing issue group 777 via admin PATCH (cascading to issue 9001)
+    let patch_resp = mounted
+        .handle_admin(
+            Method::PATCH,
+            &["issue-groups".to_owned(), "777".to_owned()],
+            Query::default(),
+            HeaderMap::new(),
+            Bytes::from_static(br#"{"status":"closed","group_status":"pull_request_merged"}"#),
+        )
+        .await;
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    // Then both /open-issue-groups and /issues/export?filter_status=open return []
+    let (_, _, open_groups) = send(
+        &mounted,
+        Method::GET,
+        "/api/public/v1/open-issue-groups?filter_code_repo_id=42",
+        bearer_headers("tok-1"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&open_groups).unwrap(),
+        json!([])
+    );
+
+    let (_, _, open_issues) = send(
+        &mounted,
+        Method::GET,
+        "/api/public/v1/issues/export?format=json&filter_status=open&filter_code_repo_id=42",
+        bearer_headers("tok-1"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&open_issues).unwrap(),
+        json!([])
+    );
+
+    // When resetting Aikido state -> seeded group and issue come back open
+    mounted.reset().unwrap();
+    let (_, _, restored) = send(
+        &mounted,
+        Method::GET,
+        "/api/public/v1/open-issue-groups?filter_code_repo_id=42",
+        bearer_headers("tok-1"),
+        "",
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&restored)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}

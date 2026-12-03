@@ -5,6 +5,16 @@ use sha2::{Digest as _, Sha256};
 
 use crate::ApiError;
 
+/// Compares two secrets in a time that depends only on their lengths.
+#[must_use]
+pub fn equal_in_constant_time(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .fold(0u8, |acc, (x, y)| std::hint::black_box(acc | (x ^ y)))
+            == 0
+}
+
 /// The seed of every [`SealKey`] the server hands out. It is public: hubdouble is a test double,
 /// and a fixed seed keeps the keys of a seeded owner the same across runs.
 pub const SEAL_SEED: &[u8] = b"hubdouble sealed box keys";

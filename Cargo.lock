@@ -2346,6 +2346,8 @@ dependencies = [
  "http",
  "http-body-util",
  "hubdouble-api",
+ "hubdouble-ext",
+ "hubdouble-extensions",
  "hubdouble-hooks",
  "hubdouble-model",
  "hubdouble-rest",
@@ -2370,6 +2372,7 @@ dependencies = [
  "http",
  "http-body-util",
  "hubdouble-auth",
+ "hubdouble-ext",
  "hubdouble-git",
  "hubdouble-gql",
  "hubdouble-hooks",
@@ -2839,6 +2842,8 @@ dependencies = [
  "hubdouble-api-search",
  "hubdouble-api-users",
  "hubdouble-auth",
+ "hubdouble-ext",
+ "hubdouble-ext-aikido",
  "hubdouble-git",
  "hubdouble-gql",
  "hubdouble-hooks",
@@ -2850,11 +2855,57 @@ dependencies = [
  "hubdouble-store",
  "hubdouble-testkit",
  "openidconnect",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "hubdouble-ext"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hubdouble-model",
+ "hyper",
+ "parking_lot 0.13.0",
+ "percent-encoding",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "hubdouble-ext-aikido"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "criterion",
+ "foldhash 0.2.0",
+ "http",
+ "http-body-util",
+ "hubdouble-ext",
+ "hubdouble-model",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "hubdouble-extensions"
+version = "0.1.0"
+dependencies = [
+ "hubdouble-ext",
+ "hubdouble-ext-aikido",
 ]
 
 [[package]]
@@ -2982,6 +3033,7 @@ dependencies = [
  "http-body-util",
  "hubdouble-admin",
  "hubdouble-auth",
+ "hubdouble-ext",
  "hubdouble-git",
  "hubdouble-gql",
  "hubdouble-hooks",
@@ -3032,6 +3084,7 @@ dependencies = [
  "http-body-util",
  "hubdouble-admin",
  "hubdouble-auth",
+ "hubdouble-ext",
  "hubdouble-git",
  "hubdouble-gql",
  "hubdouble-hooks",
