@@ -17,6 +17,7 @@ use hubdouble_git::{
 };
 use hubdouble_model::{Grant, Requirement, Scope};
 
+pub use branches::natural as branch_order;
 pub use common::{account_by_email, decode_base64, text_reply, wrapped_base64};
 pub use data::signature_start;
 pub use refs::{denied_workflow, workflow_refusal};

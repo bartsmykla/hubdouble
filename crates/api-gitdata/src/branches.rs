@@ -63,7 +63,10 @@ fn runs(name: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn natural(a: &str, b: &str) -> Ordering {
+/// The order of GitHub's branch lists: each run of digits compares as a number, the rest by
+/// bytes, and two names that compare equal that way compare by bytes.
+#[must_use]
+pub fn natural(a: &str, b: &str) -> Ordering {
     let number = |run: &str| run.trim_start_matches('0').len();
     let (mut left, mut right) = (runs(a), runs(b));
     loop {

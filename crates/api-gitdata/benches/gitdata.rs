@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use hubdouble_api_gitdata::{codeowners, decode_base64, wrapped_base64};
+use hubdouble_api_gitdata::{branch_order, codeowners, decode_base64, wrapped_base64};
 
 fn file_contents(c: &mut Criterion) {
     let data: Vec<u8> = (0..64 * 1024)
@@ -53,5 +53,27 @@ fn tag_signatures(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, file_contents, codeowners_rules, tag_signatures);
+fn branch_list_order(c: &mut Criterion) {
+    let names: Vec<String> = (1..=5_000)
+        .map(|n| format!("refs/heads/{}-fix-issue-{n}/part-{}", n % 97, n % 13))
+        .collect();
+    let mut group = c.benchmark_group("branches");
+    group.throughput(Throughput::Elements(names.len() as u64));
+    group.bench_function("sort 5000 branch names in list order", |b| {
+        b.iter(|| {
+            let mut sorted: Vec<&str> = black_box(&names).iter().map(String::as_str).collect();
+            sorted.sort_by(|a, b| branch_order(a, b));
+            sorted
+        });
+    });
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    file_contents,
+    codeowners_rules,
+    tag_signatures,
+    branch_list_order
+);
 criterion_main!(benches);
