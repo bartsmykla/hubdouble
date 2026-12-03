@@ -184,39 +184,35 @@ impl Admin {
             clock: &services.clock,
             lookup: env,
         };
+        let prev_store = services.store.snapshot();
+        let prev_snapshot = self.snapshot.lock().clone();
         catch_unwind(AssertUnwindSafe(|| {
             services
                 .store
                 .update_quiet(|tx| seed::apply(tx, prepared.github, &ctx))
         }))
         .unwrap_or_else(|_| Err(ApiError::internal("Applying the seed panicked")))?;
-        *self.snapshot.lock() = Some(Arc::new(services.store.snapshot()));
+        let mut loaded: Vec<&Arc<MountedExtension>> = Vec::with_capacity(self.extensions.len());
         for ext in &self.extensions {
             let entries = prepared
                 .extensions
                 .get(ext.name())
                 .cloned()
                 .unwrap_or_default();
-            ext.load_seed(entries, env)
-                .map_err(hubdouble_ext::ExtError::into_api_error)?;
+            if let Err(err) = ext.load_seed(entries, env) {
+                for done in loaded.into_iter().rev() {
+                    done.rollback_seed();
+                }
+                services.store.restore(&prev_store);
+                *self.snapshot.lock() = prev_snapshot;
+                return Err(err.into_api_error());
+            }
+            loaded.push(ext);
         }
-        Ok(())
-    }
-
-    /// Loads each enabled extension's optional per-extension seed file when `HUBDOUBLE_SEED` is
-    /// not set, taking each extension's initial snapshot.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`ApiError`] if any extension seed fails to read, parse, or apply.
-    pub fn load_extension_seeds(
-        &self,
-        env: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<(), ApiError> {
-        for ext in &self.extensions {
-            ext.load_seed(Vec::new(), env)
-                .map_err(hubdouble_ext::ExtError::into_api_error)?;
+        for ext in loaded {
+            ext.commit_seed();
         }
+        *self.snapshot.lock() = Some(Arc::new(services.store.snapshot()));
         Ok(())
     }
 

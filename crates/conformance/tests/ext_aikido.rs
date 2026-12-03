@@ -791,11 +791,9 @@ async fn separate_extension_seed_admin_crud_and_reset() {
     assert_eq!(state.status, StatusCode::OK);
     assert_eq!(state.json()["code_repos"].as_array().unwrap().len(), 2);
 
-    // When resetting Aikido -> only the seeded repo from aikido.yaml remains, and next ID keeps counting up
-    let reset = server
-        .admin_ext("aikido", Method::POST, "reset", None)
-        .await;
-    assert_eq!(reset.status, StatusCode::NO_CONTENT);
+    // When resetting globally (without HUBDOUBLE_SEED) -> 204 and Aikido restores from aikido.yaml
+    let global_reset = server.admin(Method::POST, "reset", None).await;
+    assert_eq!(global_reset.status, StatusCode::NO_CONTENT);
     let after = server.admin_ext("aikido", Method::GET, "state", None).await;
     assert_eq!(after.json()["code_repos"].as_array().unwrap().len(), 1);
     assert_eq!(after.json()["code_repos"][0]["id"], 50);
@@ -814,4 +812,245 @@ async fn separate_extension_seed_admin_crud_and_reset() {
         .await;
     assert_eq!(post_reset_repo.status, StatusCode::CREATED);
     assert!(post_reset_repo.json()["id"].as_i64().unwrap() > new_repo_id);
+}
+
+#[tokio::test]
+async fn admin_discovery_probes_log_wait_fault_delete_and_error_codes() {
+    // Given a seeded Aikido server
+    let server = seed_sync_server().await;
+    let origin = server.extension_origin("aikido").unwrap().to_owned();
+    let http = reqwest::Client::new();
+    let token = mint_token(&http, &origin, "aikido-client", "top-secret-123").await;
+
+    // When querying /healthz, /readyz, and /_hubdouble/extensions discovery endpoints
+    for url in [
+        format!("{}/healthz", server.base),
+        format!("{}/readyz", server.base),
+        format!("{origin}/healthz"),
+        format!("{origin}/readyz"),
+    ] {
+        assert_eq!(http.get(url).send().await.unwrap().status(), StatusCode::OK);
+    }
+    let ext_list = server.admin(Method::GET, "extensions", None).await;
+    assert_eq!(ext_list.status, StatusCode::OK);
+    assert_eq!(ext_list.json()[0]["name"], "aikido");
+    assert_eq!(ext_list.json()[0]["enabled"], true);
+
+    let ext_one = server.admin_ext("aikido", Method::GET, "", None).await;
+    assert_eq!(ext_one.status, StatusCode::OK);
+    assert_eq!(ext_one.json()["name"], "aikido");
+
+    // When waiting on /_hubdouble/extensions/aikido/log/wait while a matching request runs
+    let repos_path = "/api/public/v1/repositories/code";
+    let wait_query = format!("log/wait?after=0&match={repos_path}");
+    let (waited_ext, waited_unified, ()) = tokio::join!(
+        server.admin_ext("aikido", Method::GET, &wait_query, None),
+        server.admin(Method::GET, &wait_query, None),
+        async {
+            let _ = http
+                .get(format!("{origin}{repos_path}"))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .unwrap();
+        }
+    );
+    assert_eq!(waited_ext.status, StatusCode::OK);
+    assert_eq!(waited_ext.json()["path"], repos_path);
+    assert_eq!(waited_unified.status, StatusCode::OK);
+    assert_eq!(waited_unified.json()["service"], "aikido");
+
+    // When adding, deleting by ID, and exercising 408/500/502/503 faults
+    let f_del = server
+        .admin_ext(
+            "aikido",
+            Method::POST,
+            "faults",
+            Some(&json!({ "path": repos_path, "status": 500 })),
+        )
+        .await;
+    let fid = f_del.json()["id"].as_u64().unwrap();
+    let del = server
+        .admin_ext("aikido", Method::DELETE, &format!("faults/{fid}"), None)
+        .await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT);
+    for code in [408u16, 500, 502, 503] {
+        server
+            .admin_ext(
+                "aikido",
+                Method::POST,
+                "faults",
+                Some(&json!({ "path": repos_path, "status": code, "count": 1 })),
+            )
+            .await;
+        let resp = http
+            .get(format!("{origin}{repos_path}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), code);
+    }
+}
+
+#[tokio::test]
+async fn admin_http_patch_delete_null_clear_and_reset_revoke_tokens() {
+    // Given a seeded Aikido server and an active OAuth token
+    let server = seed_sync_server().await;
+    let origin = server.extension_origin("aikido").unwrap();
+    let http = reqwest::Client::new();
+    let token = mint_token(&http, origin, "aikido-client", "top-secret-123").await;
+
+    // When patching repo, group, and clearing nullable issue fields via HTTP admin routes
+    let repo_patch = server
+        .admin_ext(
+            "aikido",
+            Method::PATCH,
+            "code-repos/42",
+            Some(&json!({ "branch": "develop" })),
+        )
+        .await;
+    assert_eq!(repo_patch.status, StatusCode::OK);
+    assert_eq!(repo_patch.json()["branch"], "develop");
+
+    let issue_patch = server
+        .admin_ext(
+            "aikido",
+            Method::PATCH,
+            "issues/9001",
+            Some(&json!({ "cve_id": null, "start_line": null })),
+        )
+        .await;
+    assert_eq!(issue_patch.status, StatusCode::OK);
+    assert!(issue_patch.json()["cve_id"].is_null());
+    assert!(issue_patch.json()["start_line"].is_null());
+
+    // When deleting issue 9001 and issue group 778 via HTTP admin routes
+    assert_eq!(
+        server
+            .admin_ext("aikido", Method::DELETE, "issues/9001", None)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        server
+            .admin_ext("aikido", Method::DELETE, "issue-groups/778", None)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+
+    // When resetting with ?revoke_tokens=true -> seeded state returns AND active token is revoked
+    let reset = server
+        .admin_ext("aikido", Method::POST, "reset?revoke_tokens=true", None)
+        .await;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        http.get(format!("{origin}/api/public/v1/repositories/code"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Then minting a fresh token shows seeded branch and issue 9001 restored
+    let fresh = mint_token(&http, origin, "aikido-client", "top-secret-123").await;
+    let exported: Value = http
+        .get(format!(
+            "{origin}/api/public/v1/issues/export?format=json&filter_status=open&filter_code_repo_id=42"
+        ))
+        .bearer_auth(&fresh)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(exported.as_array().unwrap().len(), 1);
+    assert_eq!(exported[0]["id"], 9001);
+    assert_eq!(exported[0]["cve_id"], "CVE-2025-22872");
+}
+
+#[tokio::test]
+async fn failed_extension_seed_rolls_back_github_store_atomically() {
+    use std::sync::Arc;
+
+    use hubdouble_ext::ExtConfig;
+    use hubdouble_model::{Config, ManualClock, Timestamp};
+    use hubdouble_server::Registries;
+    use hubdouble_store::Accounts;
+
+    // Given a unified seed with a valid GitHub user and an invalid Aikido entry referencing a missing repo
+    let dir = TempDir::new().unwrap();
+    let seed_path = dir.path().join("bad.yaml");
+    std::fs::write(
+        &seed_path,
+        "- kind: user\n  login: rolled-back-user\n- kind: aikido_code_repo\n  github_repo: octo-org/does-not-exist\n",
+    )
+    .unwrap();
+    let config = Config {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        seed: Some(seed_path),
+        ..Config::default()
+    };
+    let factory = hubdouble_ext_aikido::factory();
+    let ext_cfg = ExtConfig {
+        name: hubdouble_ext_aikido::NAME,
+        addr: "127.0.0.1:0".parse().unwrap(),
+        base_url: "http://127.0.0.1:8001".to_owned(),
+        seed: None,
+        max_body_bytes: config.max_body_bytes,
+    };
+
+    // When calling Admin::load_seed directly on a fresh Services instance
+    let Registries {
+        mut store,
+        mut git,
+        mut admin,
+        ..
+    } = Registries::new(hubdouble_api::register_all);
+    let clock: Arc<dyn hubdouble_model::Clock> = Arc::new(ManualClock::new(Timestamp::SEED));
+    git.clock(clock.clone());
+    store.clock(clock.clone());
+    let config = Arc::new(config);
+    let store = store.build_with(config.clone());
+    let hooks = hubdouble_hooks::Handle::start(store.clone(), clock.clone()).unwrap();
+    let services = Arc::new(hubdouble_admin::Services {
+        store: store.clone(),
+        git: git.build(),
+        hooks,
+        clock: clock.clone(),
+        config,
+    });
+    let github: Arc<dyn hubdouble_ext::GitHubCatalog> =
+        Arc::new(hubdouble_ext::EmptyGitHubCatalog::default());
+    let ext = factory
+        .build(hubdouble_ext::ExtInit {
+            config: ext_cfg.clone(),
+            clock: clock.clone(),
+            env: &|_| None,
+            github: Arc::clone(&github),
+        })
+        .unwrap();
+    let mounted = Arc::new(hubdouble_ext::MountedExtension::new(
+        ext, ext_cfg, clock, github, None,
+    ));
+    admin.mount_extensions(vec![factory.info()], vec![mounted]);
+    let err = admin.load_seed(&services, &|_| None).unwrap_err();
+    assert_eq!(err.status, 422);
+
+    // Then the GitHub store was rolled back and contains no seeded user
+    let found = store
+        .view(|tx| {
+            Ok(tx
+                .table::<Accounts>()
+                .by_login("rolled-back-user")
+                .is_some())
+        })
+        .unwrap();
+    assert!(!found);
+    services.hooks.shutdown().await;
 }

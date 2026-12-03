@@ -22,7 +22,7 @@ pub(crate) struct Logged {
 pub(crate) enum What {
     Request {
         #[serde(skip_serializing_if = "Option::is_none")]
-        service: Option<String>,
+        service: Option<&'static str>,
         method: String,
         path: String,
         operation_id: String,
@@ -180,7 +180,7 @@ impl Log {
 
     pub(crate) fn record_extension(&self, e: &ExtLogRecord<'_>) {
         self.push(What::Request {
-            service: Some(e.service.to_owned()),
+            service: Some(e.service),
             method: e.method.to_owned(),
             path: e.path.to_owned(),
             operation_id: e.operation_id.to_owned(),

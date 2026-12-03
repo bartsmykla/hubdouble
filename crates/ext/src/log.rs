@@ -12,7 +12,7 @@ pub const LOG_CAPACITY: usize = 50_000;
 /// Summary record forwarded from an extension to the unified server request log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtLogRecord<'a> {
-    pub service: &'a str,
+    pub service: &'static str,
     pub method: &'a str,
     pub path: &'a str,
     pub operation_id: &'a str,

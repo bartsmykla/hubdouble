@@ -23,7 +23,12 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "ext"
+harness = false
 
 [lints]
 workspace = true

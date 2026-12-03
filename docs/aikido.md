@@ -56,9 +56,11 @@ In addition to the shared `/_hubdouble/extensions/aikido/{reset,log,log/wait,fau
 | `POST /_hubdouble/extensions/aikido/tokens/revoke` | Revoke one `token`, all tokens for a `client_id`, or all tokens (`{}`). |
 | `POST /_hubdouble/extensions/aikido/reset?revoke_tokens=true` | Reset Aikido state and revoke all active tokens. |
 
-## Kubernetes
+## Docker and Kubernetes
 
-Deploy GitHub + Aikido together with the Kustomize overlay:
+The standard container image compiles with `ext-aikido` included and keeps it disabled by default. To enable Aikido in Docker, set `HUBDOUBLE_EXT_AIKIDO_ADDR=:8001` and publish port `8001` (for example `-p 127.0.0.1:8000:8000 -p 127.0.0.1:8001:8001`).
+
+Deploy GitHub + Aikido together on Kubernetes with the Kustomize overlay:
 
 ```sh
 kubectl apply -k deploy/kustomize/overlays/aikido

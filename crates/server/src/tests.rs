@@ -597,6 +597,7 @@ impl hubdouble_ext::ExtState for EchoState {
 struct EchoExt {
     store: hubdouble_ext::ExtStore<EchoState>,
     ready: Arc<std::sync::atomic::AtomicBool>,
+    gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 impl hubdouble_ext::Extension for EchoExt {
@@ -671,7 +672,12 @@ impl hubdouble_ext::Extension for EchoExt {
             .store
             .view(|s| Ok::<_, hubdouble_ext::ExtError>(s.value))
             .unwrap_or(0);
+        let gate = self.gate.clone();
         Box::pin(async move {
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             hubdouble_ext::ExtReply::json(StatusCode::OK, &json!({ "value": value }))
         })
     }
@@ -686,6 +692,7 @@ impl hubdouble_ext::Extension for EchoExt {
 
 struct EchoFactory {
     ready: Arc<std::sync::atomic::AtomicBool>,
+    gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 impl hubdouble_ext::ExtensionFactory for EchoFactory {
@@ -707,6 +714,7 @@ impl hubdouble_ext::ExtensionFactory for EchoFactory {
         Ok(Arc::new(EchoExt {
             store: hubdouble_ext::ExtStore::new(EchoState::default()),
             ready: Arc::clone(&self.ready),
+            gate: self.gate.clone(),
         }))
     }
 }
@@ -722,6 +730,7 @@ async fn mounted_extension_serves_on_its_own_listener_and_integrates_with_readyz
     let ready = Arc::new(AtomicBool::new(true));
     let factory: Arc<dyn ExtensionFactory> = Arc::new(EchoFactory {
         ready: Arc::clone(&ready),
+        gate: None,
     });
     let config = Config {
         addr: "127.0.0.1:0".parse().unwrap(),
@@ -807,4 +816,64 @@ async fn mounted_extension_serves_on_its_own_listener_and_integrates_with_readyz
     task.await.unwrap();
     assert!(TcpStream::connect(github_addr).await.is_err());
     assert!(TcpStream::connect(echo_addr).await.is_err());
+}
+
+#[tokio::test]
+async fn extension_listener_drains_inflight_request_on_shutdown() {
+    use std::sync::atomic::AtomicBool;
+
+    use hubdouble_ext::{ExtConfig, ExtensionFactory, ResolvedExtension};
+
+    // Given an extension handler gated by Notify channels so a request stays in-flight during shutdown
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let factory: Arc<dyn ExtensionFactory> = Arc::new(EchoFactory {
+        ready: Arc::new(AtomicBool::new(true)),
+        gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+    });
+    let config = Config {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        ..Config::default()
+    };
+    let resolved = vec![ResolvedExtension {
+        factory: Arc::clone(&factory),
+        config: ExtConfig {
+            name: "echo",
+            addr: "127.0.0.1:0".parse().unwrap(),
+            base_url: "http://127.0.0.1:0".to_owned(),
+            seed: None,
+            max_body_bytes: config.max_body_bytes,
+        },
+    }];
+    let server = Server::start_with_extensions(
+        config,
+        Arc::new(ManualClock::new(Timestamp::SEED)),
+        &|_| None,
+        Registries::new(register),
+        &[factory],
+        resolved,
+    )
+    .unwrap();
+    let listeners = server.bind_all().await.unwrap();
+    let echo_addr = listeners.extensions[0].1.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = server.clone();
+    let server_task = tokio::spawn(async move {
+        serving
+            .serve_all(listeners, async {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+
+    // When a request is in-flight on the extension listener and shutdown triggers
+    let req_task = tokio::spawn(async move { get(echo_addr, "/value", &[]).await });
+    entered.notified().await;
+    stop.send(()).unwrap();
+    release.notify_one();
+
+    // Then the in-flight request finishes with 200 OK before serve_all returns
+    let reply = req_task.await.unwrap();
+    assert_eq!(reply.status, StatusCode::OK);
+    server_task.await.unwrap();
 }

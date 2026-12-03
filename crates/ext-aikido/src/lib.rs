@@ -130,6 +130,14 @@ impl Extension for AikidoExtension {
         Ok(())
     }
 
+    fn commit_seed(&self) {
+        self.store.commit_seed();
+    }
+
+    fn rollback_seed(&self) {
+        self.store.rollback_seed();
+    }
+
     fn apply_admin_kind(
         &self,
         kind: &str,

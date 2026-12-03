@@ -602,3 +602,261 @@ async fn admin_mutations_cascade_and_reset_restores_seed() {
         1
     );
 }
+
+#[tokio::test]
+async fn env_client_shortcut_and_token_ttl_validation() {
+    // Given an Aikido extension configured via env vars with no OAuth seed entry
+    let (mounted, _) = mount(
+        Vec::new(),
+        Vec::new(),
+        &[
+            ("HUBDOUBLE_EXT_AIKIDO_CLIENT_ID", "env-cid"),
+            ("HUBDOUBLE_EXT_AIKIDO_CLIENT_SECRET", "env-sec"),
+            ("HUBDOUBLE_EXT_AIKIDO_TOKEN_TTL_SECONDS", "120"),
+        ],
+    );
+
+    // When exchanging credentials at /api/oauth/token
+    let (status, _, bytes) = send(
+        &mounted,
+        Method::POST,
+        "/api/oauth/token",
+        basic_headers("env-cid", "env-sec", "application/json"),
+        r#"{"grant_type":"client_credentials"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["expires_in"], 120);
+
+    // When invalid env configurations are passed to factory().build
+    let build_with = |env: &[(&str, &str)]| {
+        let clock = Arc::new(ManualClock::new(Timestamp::SEED));
+        let github: Arc<dyn GitHubCatalog> = Arc::new(StubGitHub {
+            repos: Vec::new(),
+            base_url: "http://hubdouble:8000".to_owned(),
+            web_url: "https://github.com".to_owned(),
+        });
+        let config = ExtConfig {
+            name: crate::NAME,
+            addr: "127.0.0.1:0".parse().unwrap(),
+            base_url: "http://127.0.0.1:8001".to_owned(),
+            seed: None,
+            max_body_bytes: 1024 * 1024,
+        };
+        let lookup = |k: &str| {
+            env.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| (*v).to_owned())
+        };
+        factory().build(ExtInit {
+            config,
+            clock,
+            env: &lookup,
+            github,
+        })
+    };
+
+    assert!(matches!(
+        build_with(&[("HUBDOUBLE_EXT_AIKIDO_CLIENT_ID", "only-id")]),
+        Err(hubdouble_ext::ExtError::Config { .. })
+    ));
+    assert!(matches!(
+        build_with(&[("HUBDOUBLE_EXT_AIKIDO_CLIENT_SECRET", "only-sec")]),
+        Err(hubdouble_ext::ExtError::Config { .. })
+    ));
+    assert!(matches!(
+        build_with(&[("HUBDOUBLE_EXT_AIKIDO_TOKEN_TTL_SECONDS", "0")]),
+        Err(hubdouble_ext::ExtError::Config { .. })
+    ));
+}
+
+#[tokio::test]
+async fn seed_resolves_code_repo_refs() {
+    // Given two branches of octo-org/app and one single-branch repo octo-org/solo
+    let (mounted, _) = mount(
+        vec![
+            seed_entry(
+                1,
+                "aikido_oauth_client",
+                json!({ "client_id": "c", "client_secret": "s", "tokens": [{ "token": "t" }] }),
+            ),
+            seed_entry(
+                2,
+                "aikido_code_repo",
+                json!({ "id": 10, "name": "app", "project": "octo-org", "url": "https://github.com/octo-org/app", "branch": "main" }),
+            ),
+            seed_entry(
+                3,
+                "aikido_code_repo",
+                json!({ "id": 11, "name": "app", "project": "octo-org", "url": "https://github.com/octo-org/app", "branch": "release" }),
+            ),
+            seed_entry(
+                4,
+                "aikido_code_repo",
+                json!({ "id": 12, "name": "solo", "project": "octo-org", "url": "https://github.com/octo-org/solo", "branch": "main" }),
+            ),
+            seed_entry(
+                5,
+                "aikido_issue_group",
+                json!({ "id": 100, "code_repo": "octo-org/app@release", "title": "v1", "type": "sast", "severity": "high" }),
+            ),
+            seed_entry(
+                6,
+                "aikido_issue_group",
+                json!({ "id": 101, "code_repo": "octo-org/solo", "title": "v2", "type": "iac", "severity": "low" }),
+            ),
+        ],
+        Vec::new(),
+        &[],
+    );
+
+    // Then code_repo references resolve to the expected code_repo_id
+    let (_, _, g11) = get_json(
+        &mounted,
+        "/api/public/v1/open-issue-groups?filter_code_repo_id=11",
+        "t",
+    )
+    .await;
+    assert_eq!(g11[0]["id"], 100);
+    let (_, _, g12) = get_json(
+        &mounted,
+        "/api/public/v1/open-issue-groups?filter_code_repo_id=12",
+        "t",
+    )
+    .await;
+    assert_eq!(g12[0]["id"], 101);
+}
+
+#[test]
+fn seed_rejects_missing_github_repo_ambiguous_ref_and_duplicate_clients() {
+    // Given a helper that loads a candidate seed into a fresh Aikido extension
+    let try_seed = |entries: Vec<SeedEntry>| {
+        let clock = Arc::new(ManualClock::new(Timestamp::SEED));
+        let github: Arc<dyn GitHubCatalog> = Arc::new(StubGitHub {
+            repos: Vec::new(),
+            base_url: "http://hubdouble:8000".to_owned(),
+            web_url: "https://github.com".to_owned(),
+        });
+        let config = ExtConfig {
+            name: crate::NAME,
+            addr: "127.0.0.1:0".parse().unwrap(),
+            base_url: "http://127.0.0.1:8001".to_owned(),
+            seed: None,
+            max_body_bytes: 1024 * 1024,
+        };
+        let lookup = |_: &str| None;
+        let ext = factory()
+            .build(ExtInit {
+                config: config.clone(),
+                clock: clock.clone(),
+                env: &lookup,
+                github: Arc::clone(&github),
+            })
+            .unwrap();
+        MountedExtension::new(ext, config, clock, github, None).load_seed(entries, &lookup)
+    };
+
+    assert!(
+        try_seed(vec![seed_entry(
+            1,
+            "aikido_code_repo",
+            json!({ "github_repo": "octo-org/missing" }),
+        )])
+        .is_err()
+    );
+    assert!(
+        try_seed(vec![
+            seed_entry(
+                1,
+                "aikido_oauth_client",
+                json!({ "client_id": "dup", "client_secret": "a" }),
+            ),
+            seed_entry(
+                2,
+                "aikido_oauth_client",
+                json!({ "client_id": "dup", "client_secret": "b" }),
+            ),
+        ])
+        .is_err()
+    );
+    assert!(try_seed(vec![
+        seed_entry(
+            1,
+            "aikido_code_repo",
+            json!({ "id": 1, "name": "dup", "project": "octo-org", "url": "https://github.com/octo-org/dup", "branch": "main" }),
+        ),
+        seed_entry(
+            2,
+            "aikido_code_repo",
+            json!({ "id": 2, "name": "dup", "project": "octo-org", "url": "https://github.com/octo-org/dup", "branch": "dev" }),
+        ),
+        seed_entry(
+            3,
+            "aikido_issue_group",
+            json!({ "code_repo": "octo-org/dup", "title": "ambig", "type": "sast", "severity": "low" }),
+        ),
+    ])
+    .is_err());
+}
+
+#[test]
+fn deleting_repo_cleans_cross_repo_issue_index() {
+    // Given repo 1 with group 10 and an issue 100 explicitly linked to repo 2
+    let mut state = crate::state::AikidoState::default();
+    for id in [1, 2] {
+        state
+            .insert_repo(crate::CodeRepo {
+                id,
+                name: format!("r{id}"),
+                project: "octo-org".to_owned(),
+                provider: "github".to_owned(),
+                url: format!("https://github.com/octo-org/r{id}"),
+                branch: "main".to_owned(),
+                active: true,
+            })
+            .unwrap();
+    }
+    state
+        .insert_group(crate::IssueGroup {
+            id: 10,
+            code_repo_id: 1,
+            title: "g".to_owned(),
+            description: String::new(),
+            kind: "sast".to_owned(),
+            severity: "high".to_owned(),
+            severity_score: 80.0,
+            group_status: "open".to_owned(),
+            status: crate::LifecycleStatus::Open,
+            how_to_fix: String::new(),
+            related_cve_ids: Vec::new(),
+        })
+        .unwrap();
+    state
+        .insert_issue(crate::Issue {
+            id: 100,
+            group_id: 10,
+            code_repo_id: 2,
+            code_repo_branch_name: "main".to_owned(),
+            status: crate::LifecycleStatus::Open,
+            affected_file: None,
+            affected_package: None,
+            start_line: None,
+            cve_id: None,
+            installed_version: None,
+            patched_versions: Vec::new(),
+            exploitability: None,
+        })
+        .unwrap();
+
+    // When repo 1 is deleted
+    state.delete_repo(1).unwrap();
+
+    // Then issue 100 is also removed from repo 2's issues_by_repo index
+    assert!(
+        state
+            .issues_by_repo
+            .get(&2)
+            .is_none_or(|ids| !ids.contains(&100))
+    );
+}

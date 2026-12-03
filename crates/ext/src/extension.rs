@@ -68,6 +68,12 @@ pub trait Extension: Send + Sync + 'static {
     /// [`ExtError::Seed`] naming the entry position on validation failure.
     fn load_seed(&self, entries: Vec<SeedEntry>, ctx: &ExtSeedCtx<'_>) -> Result<(), ExtError>;
 
+    /// Finalizes a loaded seed after all sibling services have succeeded.
+    fn commit_seed(&self) {}
+
+    /// Reverts the last [`Extension::load_seed`] when another service's seed fails.
+    fn rollback_seed(&self) {}
+
     /// Applies a single object sent to `POST /_hubdouble/extensions/{name}/{kind}`.
     ///
     /// # Errors

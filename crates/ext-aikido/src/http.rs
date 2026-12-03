@@ -293,7 +293,7 @@ fn oauth_token(store: &ExtStore<AikidoState>, clock: &dyn Clock, req: &ExtReques
         );
     }
 
-    let minted = store.update(|state| {
+    let minted = store.update_in_place(|state| {
         let seq = state.next_token_seq()?;
         let token = format!("aikido_tok_{seq}_{}", Uuid::new_v4().simple());
         state.insert_token(IssuedToken {
@@ -409,6 +409,15 @@ fn parse_optional_i64(query: &Query, name: &str) -> Result<Option<i64>, HttpErr>
     }
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 fn list_code_repos(store: &ExtStore<AikidoState>, query: &Query) -> ExtReply {
     let page = match parse_page(query) {
         Ok(p) => p,
@@ -421,40 +430,44 @@ fn list_code_repos(store: &ExtStore<AikidoState>, query: &Query) -> ExtReply {
     let filter_name = query
         .get("filter_name")
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .filter(|s| !s.is_empty());
     let include_inactive = query
         .get("include_inactive")
         .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
 
-    let offset = usize::try_from(page)
+    let Some(start) = usize::try_from(page)
         .ok()
-        .and_then(|p| p.checked_mul(per_page));
-    let matched: Vec<Arc<CodeRepo>> = store
+        .and_then(|p| p.checked_mul(per_page))
+    else {
+        return ExtReply::json(StatusCode::OK, &Vec::<CodeRepoView<'_>>::new());
+    };
+    let page_items: Vec<Arc<CodeRepo>> = store
         .view(|state| {
-            let mut items = Vec::new();
+            let mut items = Vec::with_capacity(per_page.min(state.repos.len()));
+            let mut skipped = 0usize;
             for repo in state.repos.values() {
                 if !include_inactive && !repo.active {
                     continue;
                 }
-                if let Some(needle) = &filter_name
-                    && !repo.name.to_ascii_lowercase().contains(needle)
+                if let Some(needle) = filter_name
+                    && !contains_ascii_ignore_case(&repo.name, needle)
                 {
                     continue;
                 }
+                if skipped < start {
+                    skipped += 1;
+                    continue;
+                }
                 items.push(Arc::clone(repo));
+                if items.len() == per_page {
+                    break;
+                }
             }
             Ok::<_, AikidoError>(items)
         })
         .unwrap_or_default();
 
-    let slice: &[Arc<CodeRepo>] = match offset {
-        Some(start) if start < matched.len() => {
-            &matched[start..matched.len().min(start + per_page)]
-        }
-        _ => &[],
-    };
-    let views: Vec<CodeRepoView<'_>> = slice
+    let views: Vec<CodeRepoView<'_>> = page_items
         .iter()
         .map(|r| CodeRepoView::from(r.as_ref()))
         .collect();
@@ -487,54 +500,67 @@ fn list_open_issue_groups(store: &ExtStore<AikidoState>, query: &Query) -> ExtRe
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let matched: Vec<Arc<IssueGroup>> = store
+    let Some(start) = usize::try_from(page)
+        .ok()
+        .and_then(|p| p.checked_mul(per_page))
+    else {
+        return ExtReply::json(StatusCode::OK, &Vec::<IssueGroupView<'_>>::new())
+            .header(X_HAS_NEXT_PAGE, HeaderValue::from_static("false"));
+    };
+
+    let (page_items, has_next): (Vec<Arc<IssueGroup>>, bool) = store
         .view(|state| {
-            let mut items = Vec::new();
-            let push_if = |group: &Arc<IssueGroup>, out: &mut Vec<Arc<IssueGroup>>| {
+            let mut items = Vec::with_capacity(per_page.min(state.groups.len()));
+            let mut skipped = 0usize;
+            let mut has_next = false;
+            let mut visit = |group: &Arc<IssueGroup>| -> bool {
                 if group.status != LifecycleStatus::Open {
-                    return;
+                    return true;
                 }
                 if filter_type.is_some_and(|t| !group.kind.eq_ignore_ascii_case(t)) {
-                    return;
+                    return true;
                 }
                 if filter_severity.is_some_and(|s| !group.severity.eq_ignore_ascii_case(s)) {
-                    return;
+                    return true;
                 }
                 if filter_group_status
                     .is_some_and(|gs| !group.group_status.eq_ignore_ascii_case(gs))
                 {
-                    return;
+                    return true;
                 }
-                out.push(Arc::clone(group));
+                if skipped < start {
+                    skipped += 1;
+                    return true;
+                }
+                if items.len() < per_page {
+                    items.push(Arc::clone(group));
+                    return true;
+                }
+                has_next = true;
+                false
             };
             if let Some(repo_id) = filter_repo {
                 if let Some(ids) = state.groups_by_repo.get(&repo_id) {
                     for id in ids {
-                        if let Some(group) = state.groups.get(id) {
-                            push_if(group, &mut items);
+                        if let Some(group) = state.groups.get(id)
+                            && !visit(group)
+                        {
+                            break;
                         }
                     }
                 }
             } else {
                 for group in state.groups.values() {
-                    push_if(group, &mut items);
+                    if !visit(group) {
+                        break;
+                    }
                 }
             }
-            Ok::<_, AikidoError>(items)
+            Ok::<_, AikidoError>((items, has_next))
         })
         .unwrap_or_default();
 
-    let offset = usize::try_from(page)
-        .ok()
-        .and_then(|p| p.checked_mul(per_page));
-    let (slice, has_next) = match offset {
-        Some(start) if start < matched.len() => {
-            let end = matched.len().min(start.saturating_add(per_page));
-            (&matched[start..end], end < matched.len())
-        }
-        _ => (&[][..], false),
-    };
-    let views: Vec<IssueGroupView<'_>> = slice
+    let views: Vec<IssueGroupView<'_>> = page_items
         .iter()
         .map(|g| IssueGroupView::from(g.as_ref()))
         .collect();

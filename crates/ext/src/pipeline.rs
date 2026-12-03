@@ -188,6 +188,16 @@ impl MountedExtension {
         })
     }
 
+    /// Finalizes the staged seed snapshot once all sibling services have loaded cleanly.
+    pub fn commit_seed(&self) {
+        self.ext.commit_seed();
+    }
+
+    /// Reverts the last [`MountedExtension::load_seed`] when another service's seed fails.
+    pub fn rollback_seed(&self) {
+        self.ext.rollback_seed();
+    }
+
     /// Resets the extension to its post-seed snapshot and resets its request log.
     ///
     /// # Errors
@@ -322,8 +332,7 @@ impl MountedExtension {
                 response
             }
             transform => {
-                let fut = self.ext.handle(req);
-                let reply = run_catching_panics(fut).await;
+                let reply = invoke_handle(self.ext.as_ref(), req).await;
                 let fault_id = transform.as_ref().map(|f| f.id);
                 let (status, actor, response) =
                     apply_transform_and_build(reply, transform, method == Method::HEAD);
@@ -354,7 +363,7 @@ impl MountedExtension {
         match (&method, parts.as_slice()) {
             (&Method::GET, []) => admin_json_response(StatusCode::OK, &self.status_json()),
             (&Method::POST, ["reset"]) => {
-                if query.get("revoke_tokens").is_some_and(|v| v == "true") {
+                if !query.is_empty() {
                     let req = ExtAdminRequest {
                         method,
                         subpath: subpath.to_vec(),
@@ -364,7 +373,7 @@ impl MountedExtension {
                         github: Arc::clone(&self.github),
                         clock: Arc::clone(&self.clock),
                     };
-                    let resp = run_admin_catching_panics(self.ext.handle_admin(req)).await;
+                    let resp = invoke_admin(self.ext.as_ref(), req).await;
                     if resp.status().is_success() {
                         self.log.reset();
                     }
@@ -409,7 +418,7 @@ impl MountedExtension {
                     github: Arc::clone(&self.github),
                     clock: Arc::clone(&self.clock),
                 };
-                run_admin_catching_panics(self.ext.handle_admin(req)).await
+                invoke_admin(self.ext.as_ref(), req).await
             }
         }
     }
@@ -621,6 +630,23 @@ fn frame_body(
     match body {
         ExtReplyBody::Bytes(b) => ExtBody::full(b),
         ExtReplyBody::Chunks(chunks) => ExtBody::chunks(chunks),
+    }
+}
+
+async fn invoke_handle(ext: &dyn Extension, req: ExtRequest) -> ExtReply {
+    match catch_unwind(AssertUnwindSafe(|| ext.handle(req))) {
+        Ok(fut) => run_catching_panics(fut).await,
+        Err(_) => ExtReply::json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": "internal_error", "message": "Internal Server Error" }),
+        ),
+    }
+}
+
+async fn invoke_admin(ext: &dyn Extension, req: ExtAdminRequest) -> ExtAdminResponse {
+    match catch_unwind(AssertUnwindSafe(|| ext.handle_admin(req))) {
+        Ok(fut) => run_admin_catching_panics(fut).await,
+        Err(_) => admin_error_response(&ApiError::internal("Internal Server Error")),
     }
 }
 

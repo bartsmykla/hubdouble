@@ -147,6 +147,7 @@ impl Extension for DummyExt {
     }
 
     fn handle(&self, req: ExtRequest) -> ExtFuture<ExtReply> {
+        assert!(req.path != "/sync-panic", "sync boom");
         let items = self
             .store
             .view(|s| Ok::<_, ExtError>(s.items.clone()))
@@ -498,7 +499,9 @@ async fn pipeline_applies_paused_delay_truncation_abort_and_panic_recovery() {
         Err(ExtError::StreamAborted)
     ));
 
-    // When the handler panics
+    // When the handler panics synchronously or asynchronously
+    let sync_recovered = mounted.handle_request(req("/sync-panic")).await;
+    assert_eq!(sync_recovered.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let recovered = mounted.handle_request(req("/panic")).await;
     assert_eq!(recovered.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
@@ -549,5 +552,73 @@ fn env_expansion_and_html_escape_work() {
     assert_eq!(
         html_escape("<a href=\"x\">'&'</a>"),
         "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;"
+    );
+}
+
+#[test]
+fn body_fill_bytes_produces_valid_json_for_small_and_large_sizes() {
+    // Given faults requesting every positive size from 1 through 20 bytes
+    for size in 1..=20 {
+        let faults = FaultTable::new();
+        faults
+            .add(FaultSpec {
+                method: None,
+                path: Some("/x".to_owned()),
+                operation: None,
+                query: BTreeMap::new(),
+                status: Some(200),
+                body: None,
+                body_fill_bytes: Some(size),
+                headers: BTreeMap::new(),
+                delay_ms: 0,
+                truncate_bytes: None,
+                abort_after_bytes: None,
+                count: Some(1),
+            })
+            .unwrap();
+        let matched = faults
+            .take(&FaultQuery {
+                method: "GET",
+                path: "/x",
+                operation: "",
+                query: &Query::default(),
+            })
+            .unwrap();
+        let body = matched.body.unwrap();
+        // Then the payload has the exact requested length and parses as valid JSON
+        assert_eq!(body.len(), size);
+        assert!(
+            serde_json::from_slice::<Value>(&body).is_ok(),
+            "size={size} body={body:?}"
+        );
+    }
+}
+
+#[test]
+fn ext_store_rollback_seed_restores_both_live_state_and_reset_snapshot() {
+    // Given a store with an initial committed seed
+    let store = ExtStore::new(DummyState::default());
+    store.replace_and_snapshot(DummyState {
+        items: vec!["v1".to_owned()],
+        seq: 1,
+    });
+    store.commit_seed();
+
+    // When a second seed stages and then rolls back
+    store.replace_and_snapshot(DummyState {
+        items: vec!["v2".to_owned()],
+        seq: 2,
+    });
+    store.rollback_seed();
+
+    // Then both live state and subsequent resets reflect v1
+    assert_eq!(
+        store.view(|s| Ok::<_, ExtError>(s.items.clone())).unwrap(),
+        vec!["v1"]
+    );
+    store.reset();
+    assert_eq!(
+        store.view(|s| Ok::<_, ExtError>(s.items.clone())).unwrap(),
+        vec!["v1"]
     );
 }

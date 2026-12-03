@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -81,6 +82,7 @@ impl MatchedFault {
 /// Thread-safe, per-extension fault injection rule table.
 #[derive(Default)]
 pub struct FaultTable {
+    has_rules: AtomicBool,
     rules: Mutex<(u64, Vec<FaultRule>)>,
 }
 
@@ -140,6 +142,7 @@ impl FaultTable {
         rules.0 += 1;
         let id = rules.0;
         rules.1.push(FaultRule { id, spec, body });
+        self.has_rules.store(true, Ordering::Release);
         Ok(id)
     }
 
@@ -149,7 +152,9 @@ impl FaultTable {
     }
 
     pub fn clear(&self) {
-        self.rules.lock().1.clear();
+        let mut rules = self.rules.lock();
+        rules.1.clear();
+        self.has_rules.store(false, Ordering::Release);
     }
 
     /// Removes the rule with `id`, returning `true` if one existed.
@@ -157,12 +162,16 @@ impl FaultTable {
         let mut rules = self.rules.lock();
         let before = rules.1.len();
         rules.1.retain(|r| r.id != id);
+        self.has_rules.store(!rules.1.is_empty(), Ordering::Release);
         rules.1.len() != before
     }
 
     /// Matches the first applicable rule, decrementing and removing finite rules as needed.
     #[must_use]
     pub fn take(&self, q: &FaultQuery<'_>) -> Option<MatchedFault> {
+        if !self.has_rules.load(Ordering::Acquire) {
+            return None;
+        }
         let mut rules = self.rules.lock();
         let index = rules.1.iter().position(|r| r.matches(q))?;
         let rule = &mut rules.1[index];
@@ -184,6 +193,7 @@ impl FaultTable {
             *count -= 1;
             if *count == 0 {
                 rules.1.remove(index);
+                self.has_rules.store(!rules.1.is_empty(), Ordering::Release);
             }
         }
         Some(matched)
@@ -206,34 +216,38 @@ impl FaultRule {
 }
 
 fn fill_json_bytes(len: usize) -> Bytes {
-    if len >= 16 {
-        let mut buf = Vec::with_capacity(len);
-        buf.extend_from_slice(br#"{"padding":""#);
-        buf.resize(len - 2, b'a');
-        buf.extend_from_slice(br#""}"#);
-        Bytes::from(buf)
-    } else {
-        Bytes::from(vec![b'a'; len])
+    if len == 0 {
+        return Bytes::new();
     }
+    if len == 1 {
+        return Bytes::from_static(b"0");
+    }
+    if len < 16 {
+        let mut buf = Vec::with_capacity(len);
+        buf.extend_from_slice(b"{}");
+        buf.resize(len, b' ');
+        return Bytes::from(buf);
+    }
+    let mut buf = Vec::with_capacity(len);
+    buf.extend_from_slice(br#"{"padding":""#);
+    buf.resize(len - 2, b'a');
+    buf.extend_from_slice(br#""}"#);
+    Bytes::from(buf)
 }
 
 fn glob(pattern: &str, text: &str) -> bool {
-    let mut parts = pattern.split('*');
-    let Some(first) = parts.next() else {
-        return text.is_empty();
+    let Some((first, mut pat)) = pattern.split_once('*') else {
+        return pattern == text;
     };
     let Some(mut rest) = text.strip_prefix(first) else {
         return false;
     };
-    let parts: Vec<&str> = parts.collect();
-    let Some((last, middle)) = parts.split_last() else {
-        return rest.is_empty();
-    };
-    for part in middle {
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
-        }
+    while let Some((segment, next)) = pat.split_once('*') {
+        let Some(at) = rest.find(segment) else {
+            return false;
+        };
+        rest = &rest[at + segment.len()..];
+        pat = next;
     }
-    rest.len() >= last.len() && rest.ends_with(last)
+    rest.len() >= pat.len() && rest.ends_with(pat)
 }

@@ -25,6 +25,7 @@ impl<S: Clone> Drop for Rollback<'_, S> {
 pub struct ExtStore<S: ExtState> {
     state: RwLock<S>,
     snapshot: Mutex<S>,
+    seed_backup: Mutex<Option<(S, S)>>,
 }
 
 impl<S: ExtState> ExtStore<S> {
@@ -34,6 +35,7 @@ impl<S: ExtState> ExtStore<S> {
         ExtStore {
             state: RwLock::new(initial),
             snapshot: Mutex::new(snapshot),
+            seed_backup: Mutex::new(None),
         }
     }
 
@@ -64,11 +66,35 @@ impl<S: ExtState> ExtStore<S> {
         Ok(result)
     }
 
-    /// Replaces the live state with `seeded` and records it as the reset snapshot.
+    /// Runs an infallible single-step mutation directly under the exclusive write lock without
+    /// cloning state for rollback.
+    pub fn update_in_place<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
+        f(&mut self.state.write())
+    }
+
+    /// Replaces the live state with `seeded` and records it as the reset snapshot, retaining the
+    /// prior state and snapshot until [`ExtStore::commit_seed`] or [`ExtStore::rollback_seed`].
     pub fn replace_and_snapshot(&self, seeded: S) {
         let snap = seeded.clone();
-        *self.state.write() = seeded;
-        *self.snapshot.lock() = snap;
+        let mut state = self.state.write();
+        let mut snapshot = self.snapshot.lock();
+        let prev_state = std::mem::replace(&mut *state, seeded);
+        let prev_snapshot = std::mem::replace(&mut *snapshot, snap);
+        *self.seed_backup.lock() = Some((prev_state, prev_snapshot));
+    }
+
+    /// Drops the pre-seed backup once every service seed has succeeded.
+    pub fn commit_seed(&self) {
+        *self.seed_backup.lock() = None;
+    }
+
+    /// Restores the live state and reset snapshot from before the last
+    /// [`ExtStore::replace_and_snapshot`].
+    pub fn rollback_seed(&self) {
+        if let Some((prev_state, prev_snapshot)) = self.seed_backup.lock().take() {
+            *self.state.write() = prev_state;
+            *self.snapshot.lock() = prev_snapshot;
+        }
     }
 
     /// Restores live state to the snapshot via [`ExtState::restore_from`].

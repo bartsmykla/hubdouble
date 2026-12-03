@@ -141,6 +141,7 @@ pub(crate) fn build_seeded_state(
     env_client: Option<&OAuthClient>,
 ) -> Result<AikidoState, ExtError> {
     let mut state = AikidoState::default();
+    let mut env_client_id = env_client.map(|c| c.client_id.as_str());
     if let Some(client) = env_client {
         state.insert_client(client.clone())?;
     }
@@ -163,7 +164,8 @@ pub(crate) fn build_seeded_state(
         let kind = entry.kind;
         let apply = match kind {
             "aikido_oauth_client" => {
-                apply_oauth_client(&mut state, entry.body, ctx, default_ttl, true).map(|_| ())
+                apply_oauth_client(&mut state, entry.body, ctx, default_ttl, &mut env_client_id)
+                    .map(|_| ())
             }
             "aikido_code_repo" => apply_code_repo(&mut state, entry.body, ctx).map(|_| ()),
             "aikido_issue_group" => apply_issue_group(&mut state, entry.body).map(|_| ()),
@@ -186,7 +188,10 @@ pub(crate) fn apply_admin_kind(
     default_ttl: i64,
 ) -> Result<Value, AikidoError> {
     match kind {
-        "aikido_oauth_client" => apply_oauth_client(state, body, ctx, default_ttl, false),
+        "aikido_oauth_client" => {
+            let mut none = None;
+            apply_oauth_client(state, body, ctx, default_ttl, &mut none)
+        }
         "aikido_code_repo" => {
             let repo = apply_code_repo(state, body, ctx)?;
             serde_json::to_value(AdminRepoView::from(repo.as_ref()))
@@ -211,7 +216,7 @@ fn apply_oauth_client(
     body: Value,
     ctx: &ExtSeedCtx<'_>,
     default_ttl: i64,
-    replace_existing_env: bool,
+    overridable_env_client: &mut Option<&str>,
 ) -> Result<Value, AikidoError> {
     let input: OAuthClientInput =
         serde_json::from_value(body).map_err(|e| AikidoError::Invalid(e.to_string()))?;
@@ -236,7 +241,8 @@ fn apply_oauth_client(
         client_secret: input.client_secret,
         token_ttl_seconds: ttl,
     };
-    if replace_existing_env {
+    if *overridable_env_client == Some(client.client_id.as_str()) {
+        *overridable_env_client = None;
         state
             .clients
             .insert(client.client_id.clone(), Arc::new(client));

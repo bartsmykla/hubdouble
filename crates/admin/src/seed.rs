@@ -382,4 +382,34 @@ mod tests {
             422
         );
     }
+
+    #[test]
+    fn a_seed_kind_of_a_compiled_but_disabled_extension_fails_with_422() {
+        // Given a compiled extension named "aikido" that is not in the enabled list
+        let compiled = [hubdouble_ext::ExtensionInfo {
+            name: "aikido",
+            description: "aikido",
+            default_port: 8001,
+            seed_kinds: &["aikido_code_repo"],
+            operations: &[],
+            expose_health_probes: true,
+        }];
+
+        // When preparing a seed that includes aikido_code_repo with no enabled extensions
+        let err = prepare_with_extensions(
+            vec![json!({"kind": "aikido_code_repo", "name": "app"})],
+            &KINDS,
+            &[],
+            &compiled,
+            &|_| None,
+            None,
+        )
+        .err()
+        .unwrap();
+
+        // Then prepare rejects it with 422 and names the entry and disabled extension
+        assert_eq!(err.status, 422);
+        assert!(err.message.contains("aikido"), "{}", err.message);
+        assert!(err.message.starts_with("seed entry 1 "), "{}", err.message);
+    }
 }

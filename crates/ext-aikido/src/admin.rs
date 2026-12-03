@@ -128,10 +128,7 @@ pub(crate) fn handle_admin(
         (&Method::POST, ["reset"]) => {
             store.reset();
             if req.query.get("revoke_tokens").is_some_and(|v| v == "true") {
-                let _ = store.update(|state| {
-                    state.revoke_tokens(None, None);
-                    Ok::<_, AikidoError>(())
-                });
+                store.update_in_place(|state| state.revoke_tokens(None, None));
             }
             admin_empty_response()
         }
@@ -419,9 +416,8 @@ fn revoke_tokens(store: &ExtStore<AikidoState>, bytes: &[u8]) -> ExtAdminRespons
         Ok(r) => r,
         Err(e) => return admin_error_response(&e),
     };
-    let _ = store.update(|state| {
+    store.update_in_place(|state| {
         state.revoke_tokens(req.token.as_deref(), req.client_id.as_deref());
-        Ok::<_, AikidoError>(())
     });
     admin_empty_response()
 }

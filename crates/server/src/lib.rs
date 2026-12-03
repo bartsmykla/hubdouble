@@ -175,10 +175,8 @@ impl Server {
         }
         let compiled_infos = compiled.iter().map(|f| f.info()).collect();
         admin.mount_extensions(compiled_infos, mounted.clone());
-        if services.config.seed.is_some() {
+        if services.config.seed.is_some() || !mounted.is_empty() {
             admin.load_seed(&services, env).map_err(ServerError::Seed)?;
-        } else {
-            admin.load_extension_seeds(env).map_err(ServerError::Seed)?;
         }
         Ok(Server {
             inner: Arc::new(pipeline::Inner::new(services, rest, gql, admin, mounted)),

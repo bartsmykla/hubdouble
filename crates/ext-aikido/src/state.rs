@@ -107,12 +107,7 @@ impl AikidoState {
         }
         if let Some(group_ids) = self.groups_by_repo.remove(&id) {
             for group_id in group_ids {
-                self.groups.remove(&group_id);
-                if let Some(issue_ids) = self.issues_by_group.remove(&group_id) {
-                    for issue_id in issue_ids {
-                        self.issues.remove(&issue_id);
-                    }
-                }
+                let _ = self.delete_group(group_id);
             }
         }
         if let Some(issue_ids) = self.issues_by_repo.remove(&id) {
@@ -281,21 +276,13 @@ impl AikidoState {
     }
 
     pub(crate) fn revoke_tokens(&mut self, token: Option<&str>, client_id: Option<&str>) {
-        let revoke_one = |t: &mut Arc<IssuedToken>| {
-            let mut updated = (**t).clone();
-            updated.revoked = true;
-            *t = Arc::new(updated);
-        };
         if let Some(tok) = token {
-            if let Some(slot) = self.tokens.get_mut(tok) {
-                revoke_one(slot);
-            }
+            self.tokens.remove(tok);
             return;
         }
-        for slot in self.tokens.values_mut() {
-            if client_id.is_none_or(|cid| slot.client_id == cid) {
-                revoke_one(slot);
-            }
+        match client_id {
+            Some(cid) => self.tokens.retain(|_, t| t.client_id != cid),
+            None => self.tokens.clear(),
         }
     }
 }
