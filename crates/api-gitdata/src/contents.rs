@@ -1,3 +1,4 @@
+mod readme;
 mod submodules;
 
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::Tx;
 use serde::Serialize;
 
+pub(crate) use self::readme::{get_readme, get_readme_in_directory};
 use self::submodules::SubmoduleUrls;
 use crate::common::{Links, accepted_type, accepts, commit_at, typed_reply, wrapped_base64};
 

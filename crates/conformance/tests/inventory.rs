@@ -68,6 +68,16 @@ const DESCRIBED_NOT_SENT: &[(&str, Case, &str)] = &[
         APP_ONLY_422,
     ),
     (
+        "GET /repos/{owner}/{repo}/readme",
+        Case::Invalid,
+        NO_GITHUB_422,
+    ),
+    (
+        "GET /repos/{owner}/{repo}/readme/{dir}",
+        Case::Invalid,
+        NO_GITHUB_422,
+    ),
+    (
         "GET /repos/{owner}/{repo}/pulls/{pull_number}",
         Case::Invalid,
         NO_GITHUB_422,

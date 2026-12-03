@@ -63,6 +63,12 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("git/create-tag", WRITE_CONTENTS, data::create_tag);
     rest.handle("git/get-tag", READ_CONTENTS, data::get_tag);
     rest.handle("repos/get-content", READ_CONTENTS, contents::get_content);
+    rest.handle("repos/get-readme", READ_CONTENTS, contents::get_readme);
+    rest.handle(
+        "repos/get-readme-in-directory",
+        READ_CONTENTS,
+        contents::get_readme_in_directory,
+    );
     rest.handle("repos/list-commits", READ_CONTENTS, repos::list_commits);
     rest.handle("repos/get-commit", READ_CONTENTS, repos::get_commit);
     rest.handle("repos/compare-commits", READ_CONTENTS, repos::compare);

@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+comrak.workspace = true
 gix-config = { workspace = true, features = ["sha1"] }
 http.workspace = true
 hubdouble-admin.workspace = true

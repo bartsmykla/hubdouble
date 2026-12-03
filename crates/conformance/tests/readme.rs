@@ -1,0 +1,125 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use http::StatusCode;
+use hubdouble_testkit::fixture::ALICE_TOKEN;
+use hubdouble_testkit::{Answer, GoGithub, TestServer};
+use serde_json::{Value, json};
+
+async fn server() -> TestServer {
+    let repo = |name: &str, files: Value| {
+        json!({"kind": "repository", "owner": "acme", "name": name, "visibility": "public",
+               "files": files})
+    };
+    TestServer::builder()
+        .register(hubdouble_api_gitdata::register)
+        .fixture()
+        .entry(repo(
+            "everywhere",
+            json!({"README.md": "# Root\n\nSome *text*.\n", ".github/README.md": "# GitHub\n",
+                   "docs/README.md": "# Docs\n", "docs/guide/README": "plain <text> & more\n"}),
+        ))
+        .entry(repo(
+            "hidden",
+            json!({".GitHub/ReadMe.MD": "# Hidden\n", "docs/README.md": "# Docs\n",
+                   "src/a.txt": "a\n"}),
+        ))
+        .entry(repo(
+            "documented",
+            json!({"docs/README.rst": "Docs\n====\n", "a.txt": "a\n"}),
+        ))
+        .entry(repo("bare", json!({"a.txt": "a\n", "docs/b.txt": "b\n"})))
+        .start()
+        .await
+}
+
+fn readme(answer: &Answer) -> Value {
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.json());
+    answer.json()
+}
+
+fn decoded(body: &Value) -> String {
+    let text: String = body["content"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    String::from_utf8(STANDARD.decode(text).unwrap_or_default()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn the_readme_is_the_root_one_then_the_github_one_then_the_docs_one() {
+    // Given repositories with a README at the root, only in a .GitHub directory, and only in docs
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When each repository's README is read
+    let everywhere = client.get("repos/acme/everywhere/readme").await;
+    let hidden = client.get("repos/acme/hidden/readme").await;
+    let documented = client.get("repos/acme/documented/readme").await;
+    let bare = client.get("repos/acme/bare/readme").await;
+
+    // Then the root wins over .github, a .github directory of any case wins over docs, and docs comes last,
+    // as live alphafundbot/alphafund, AceAsin/Lavalink and HaroohiePals/MarioKartToolbox answered on 2026-12-03
+    let everywhere = readme(&everywhere);
+    assert_eq!(everywhere["path"], "README.md");
+    assert_eq!(everywhere["name"], "README.md");
+    assert_eq!(everywhere["type"], "file");
+    assert_eq!(everywhere["encoding"], "base64");
+    assert_eq!(decoded(&everywhere), "# Root\n\nSome *text*.\n");
+    let url = everywhere["url"].as_str().unwrap_or_default();
+    assert!(
+        url.ends_with("/repos/acme/everywhere/contents/README.md?ref=main"),
+        "{url}"
+    );
+    assert_eq!(readme(&hidden)["path"], ".GitHub/ReadMe.MD");
+    assert_eq!(readme(&documented)["path"], "docs/README.rst");
+    assert_eq!(bare.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_readme_of_a_directory_is_read_only_in_that_directory() {
+    // Given README files in docs and in docs/guide, and a docs directory without one
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When the README of each directory is read
+    let docs = client.get("repos/acme/everywhere/readme/docs").await;
+    let guide = client
+        .get("repos/acme/everywhere/readme/docs%2Fguide")
+        .await;
+    let empty = client.get("repos/acme/bare/readme/docs").await;
+    let missing = client.get("repos/acme/everywhere/readme/nope").await;
+
+    // Then each answers the file of its own directory, as live cli/cli readme/docs answered on 2026-12-03
+    let docs = readme(&docs);
+    assert_eq!(docs["path"], "docs/README.md");
+    assert_eq!(decoded(&docs), "# Docs\n");
+    assert_eq!(readme(&guide)["path"], "docs/guide/README");
+    assert_eq!(empty.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_readme_is_read_at_a_ref() {
+    // Given acme/public, whose README.md is on every branch
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When the README is read at a branch, a tag and an unknown ref
+    let at_feature = client.get("repos/acme/public/readme?ref=feature").await;
+    let at_tag = client.get("repos/acme/public/readme?ref=v1.0.0").await;
+    let unknown = client.get("repos/acme/public/readme?ref=nope").await;
+
+    // Then the links name the ref, and an unknown ref is 404, as live cli/cli readme?ref=v2.0.0 answered on 2026-12-03
+    let at_feature = readme(&at_feature);
+    let html = at_feature["html_url"].as_str().unwrap_or_default();
+    assert!(
+        html.ends_with("/acme/public/blob/feature/README.md"),
+        "{html}"
+    );
+    let at_tag = readme(&at_tag);
+    let url = at_tag["url"].as_str().unwrap_or_default();
+    assert!(url.ends_with("/contents/README.md?ref=v1.0.0"), "{url}");
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
