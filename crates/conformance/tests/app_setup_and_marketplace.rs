@@ -886,6 +886,44 @@ async fn a_bill_after_a_short_month_comes_back_to_the_purchase_day() {
 }
 
 #[tokio::test]
+async fn a_bill_after_a_trial_keeps_the_day_the_trial_ended() {
+    // Given carol's trial of the paid plan, which ends and is first billed on January 15
+    let server = market().start().await;
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
+                         "plan": PRO_PLAN_ID, "on_free_trial": true})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // When a change is applied after that first bill
+    server.clock.advance(19 * 86_400);
+    let carol = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::CAROL
+    );
+    let changed = server
+        .admin(
+            Method::PATCH,
+            &carol,
+            Some(&json!({"on_free_trial": false})),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    // Then the next bill is one cycle after the trial's end, not on the purchase day
+    let events = purchase_events(&server).await;
+    assert_eq!(
+        events[1]["marketplace_purchase"]["next_billing_date"],
+        "2026-02-15T00:00:00Z"
+    );
+}
+
+#[tokio::test]
 async fn a_scheduled_downgrade_from_a_trial_applies_and_ends_the_trial() {
     // Given carol on a trial of the paid plan, with a downgrade to the free plan scheduled
     let server = market().start().await;

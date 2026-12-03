@@ -215,8 +215,14 @@ fn next_billing(
     now: Timestamp,
     cycle: &str,
 ) -> Result<Timestamp, ApiError> {
-    let (start_year, start_month, _) = hubdouble_model::civil_from_days(from.0.div_euclid(86_400));
-    let (_, _, day) = hubdouble_model::civil_from_days(anchor.0.div_euclid(86_400));
+    let (start_year, start_month, from_day) =
+        hubdouble_model::civil_from_days(from.0.div_euclid(86_400));
+    let (_, _, anchor_day) = hubdouble_model::civil_from_days(anchor.0.div_euclid(86_400));
+    let day = if from_day == days_in(start_year, start_month) {
+        from_day.max(anchor_day)
+    } else {
+        from_day
+    };
     let step = if cycle == "yearly" { 12 } else { 1 };
     let mut months = start_year * 12 + start_month - 1;
     loop {
