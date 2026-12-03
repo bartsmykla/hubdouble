@@ -118,7 +118,7 @@ const TEAM_REPOSITORY_WRITE: Requirement = Requirement {
     any_of: &[Grant::write("administration")],
     all_of: &[Grant::read("members")],
     scope: Scope::Repo,
-    scopes: &["admin:org", "public_repo", "repo"],
+    scopes: &["public_repo", "repo"],
 };
 
 const COLLABORATOR_PERMISSION: Requirement = Requirement {

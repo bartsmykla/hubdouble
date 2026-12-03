@@ -1227,10 +1227,11 @@ async fn a_team_create_with_repositories_needs_a_repository_scope_on_a_classic_t
         .call(Method::DELETE, "orgs/acme/teams/root/repos/acme/public")
         .await;
 
-    // Then the repository write needs the repository scope too
+    // Then the repository write needs the repository scope too, and the scopes it names are
+    // only those that reach it, without admin:org
     assert_eq!(
         expect(removed, 403).header("x-accepted-oauth-scopes"),
-        "repo, public_repo"
+        "public_repo, repo"
     );
 }
 
