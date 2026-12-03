@@ -174,5 +174,12 @@ fn page_of<T, R: Serialize>(
     let start = (params.page - 1).saturating_mul(params.per_page).min(count);
     let end = start.saturating_add(params.per_page).min(count);
     let shown: Vec<R> = items[start..end].iter().map(render).collect();
+    if count == 0 {
+        return Reply::json(&Collection {
+            key,
+            count,
+            values: &shown,
+        });
+    }
     page_sized(ctx, key, count, params, &shown)
 }

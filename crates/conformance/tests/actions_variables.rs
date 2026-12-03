@@ -1512,3 +1512,63 @@ async fn clearing_a_selection_forgets_a_repository_that_left_the_organization() 
     // Then the cleared selection stays empty
     assert_eq!(selected(&client, "shared").await, Vec::<i64>::new());
 }
+
+#[tokio::test]
+async fn an_empty_variable_list_links_no_page() {
+    // Given a repository without variables
+    let server = server().await;
+
+    // When its second page is read with one variable a page
+    let answer = writer(&server)
+        .get(&format!("{VARIABLES}?page=2&per_page=1"))
+        .await;
+
+    // Then it answers an empty list without Link, as live
+    // `repos/bartsmykla/hubdouble/actions/variables?page=2&per_page=1` did on 2026-12-03
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.json(), json!({"total_count": 0, "variables": []}));
+    assert_eq!(answer.header("link"), "");
+}
+
+#[tokio::test]
+async fn an_environment_holds_one_hundred_variables_and_refuses_a_null_value() {
+    // Given an environment with 99 seeded variables
+    let extra = (0..99)
+        .map(|i| {
+            json!({"kind": "actions_variable", "repository": "acme/public",
+                   "environment": "stage/one", "name": format!("V{i:02}"), "value": "x"})
+        })
+        .collect();
+    let server = server_with(extra).await;
+    let client = writer(&server);
+
+    // When the 100th and the 101st are created
+    created(&client, STAGE, &json!({"name": "HUNDREDTH", "value": "x"})).await;
+    let over = send(
+        &client,
+        Method::POST,
+        STAGE,
+        &json!({"name": "OVER", "value": "x"}),
+    )
+    .await;
+
+    // Then the documented limit of 100 refuses the 101st
+    assert_eq!(over.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(client.get(STAGE).await.json()["total_count"], 100);
+
+    // When a variable of the environment is updated with a null value
+    let null = send(
+        &client,
+        Method::PATCH,
+        &format!("{STAGE}/V00"),
+        &json!({"value": null}),
+    )
+    .await;
+
+    // Then it is refused and the value stays
+    assert_eq!(null.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        client.get(&format!("{STAGE}/V00")).await.json()["value"],
+        "x"
+    );
+}
