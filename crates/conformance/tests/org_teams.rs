@@ -1589,6 +1589,57 @@ async fn a_team_write_reaches_forks_below_a_fork_of_the_same_organization() {
 }
 
 #[tokio::test]
+async fn a_grant_on_a_repository_the_team_org_no_longer_owns_keeps_no_fork() {
+    // Given readers, which gives bob acme/core, bridgers, which gives him acme/bridge, acme's
+    // private fork of core, and bob's private fork of acme/bridge
+    let server = setup()
+        .entry(json!({
+            "kind": "org", "login": "beta", "members": [{"login": "alice", "role": "admin"}],
+        }))
+        .entry(
+            json!({"kind": "repository", "owner": "acme", "name": "core", "visibility": "private"}),
+        )
+        .entry(json!({
+            "kind": "repository", "owner": "acme", "name": "bridge",
+            "fork_of": "acme/core", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "work",
+            "fork_of": "acme/bridge", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Readers", "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/core", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Bridgers", "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/bridge", "permission": "read"}],
+        }))
+        .start()
+        .await;
+    let moved = server
+        .admin(
+            Method::PATCH,
+            "repos/acme/core",
+            Some(&json!({"owner": "beta"})),
+        )
+        .await;
+    assert_eq!(moved.status, StatusCode::OK);
+
+    // When, with core moved to beta, alice removes acme/bridge from bridgers
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/bridgers/repos/acme/bridge")
+            .await,
+        204,
+    );
+
+    // Then bob's fork goes, as readers' grant on core, which acme no longer owns, gives no
+    // access, as hubdouble's access rule reads it
+    expect(client(&server, BOB).get("repos/bob/work").await, 404);
+}
+
+#[tokio::test]
 async fn an_individual_grant_upstream_does_not_keep_a_fork_whose_parent_access_ended() {
     // Given bob, a collaborator of acme/private, holders, his only way to other's private
     // direct fork of it, and bob's private fork of other's fork

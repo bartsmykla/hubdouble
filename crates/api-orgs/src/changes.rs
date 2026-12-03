@@ -96,7 +96,8 @@ pub fn revoke_forks(tx: &mut TxMut<'_>, reached: &[i64]) -> Result<(), ApiError>
 /// Whether the fork's owner reaches its parent: with any role on it, or with a team's grant on a
 /// repository that the parent comes from, as a private fork inherits its upstream's team
 /// permissions and no individual ones. A team passes on the grants of at most 32 teams, itself
-/// and its parents, as hubdouble's access rule does.
+/// and its parents, and only a team of the organization that owns the upstream repository, or
+/// the repository it directly forks, counts, as hubdouble's access rule does.
 fn reaches_parent(tx: &Tx, fork: &Repo) -> bool {
     let repos = tx.table::<Repos>();
     let teams = tx.table::<Teams>();
@@ -108,12 +109,19 @@ fn reaches_parent(tx: &Tx, fork: &Repo) -> bool {
         || std::iter::successors(parent_of(parent), |repo| parent_of(repo))
             .take(repos.len())
             .any(|upstream| {
-                teams.teams_of(fork.owner_id).any(|team| {
-                    std::iter::once(team)
-                        .chain(hierarchy::ancestors(teams, team))
-                        .take(TEAM_DEPTH)
-                        .any(|t| t.repos.iter().any(|r| r.repo_id == upstream.id))
-                })
+                let owners = |org_id: i64| {
+                    upstream.owner_id == org_id
+                        || parent_of(upstream).is_some_and(|above| above.owner_id == org_id)
+                };
+                teams
+                    .teams_of(fork.owner_id)
+                    .filter(|team| owners(team.org_id))
+                    .any(|team| {
+                        std::iter::once(team)
+                            .chain(hierarchy::ancestors(teams, team))
+                            .take(TEAM_DEPTH)
+                            .any(|t| t.repos.iter().any(|r| r.repo_id == upstream.id))
+                    })
             })
 }
 
