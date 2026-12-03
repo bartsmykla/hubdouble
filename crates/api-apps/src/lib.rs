@@ -80,7 +80,10 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
             let fulfilled: Vec<i64> = tx
                 .table::<InstallationRequests>()
                 .children(app)
-                .filter(|r| r.account_id == account)
+                .filter(|r| {
+                    r.account_id == account
+                        && (r.created_at, r.id) < (installation.created_at, installation.id)
+                })
                 .map(|r| r.id)
                 .collect();
             tx.table_mut::<InstallationRequests>().remove_all(fulfilled);

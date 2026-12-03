@@ -595,10 +595,18 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
         .await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
 
-    // Then the fulfilled request does not come back
+    // Then the request it fulfilled does not come back, and the later request for more access
+    // stays pending
     let requests = ok(&app(&server).get("app/installation-requests").await);
-    assert_eq!(requests.as_array().map(Vec::len), Some(1));
+    let logins: Vec<&str> = requests
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["account"]["login"].as_str().unwrap())
+        .collect();
+    assert_eq!(logins, [fixture::SSO_ORG, fixture::ORG]);
     assert_eq!(requests[0]["id"], 8001);
+    assert_ne!(requests[1]["id"], 8002);
 }
 
 fn market() -> Builder {
@@ -1041,6 +1049,41 @@ async fn a_billing_day_on_the_31st_survives_two_short_months() {
         events[2]["marketplace_purchase"]["next_billing_date"],
         "2026-03-31T00:00:00Z"
     );
+}
+
+#[tokio::test]
+async fn a_change_at_once_from_a_trial_to_a_plan_without_one_ends_the_trial() {
+    // Given carol on a trial of the paid plan
+    let server = market().start().await;
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
+                         "plan": PRO_PLAN_ID, "on_free_trial": true})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // When she moves at once to the free plan, which has no trial
+    let carol = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::CAROL
+    );
+    let changed = server
+        .admin(Method::PATCH, &carol, Some(&json!({"plan": FREE_PLAN_ID})))
+        .await;
+
+    // Then the change applies and her trial ends, as a scheduled change does
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+    let read = ok(&app(&server)
+        .get(&format!(
+            "marketplace_listing/accounts/{}",
+            fixture::CAROL_ID
+        ))
+        .await);
+    assert_eq!(read["marketplace_purchase"]["on_free_trial"], false);
 }
 
 #[tokio::test]

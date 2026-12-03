@@ -169,7 +169,7 @@ fn applied(
 ) -> Result<Purchase, ApiError> {
     next.on_free_trial = input
         .on_free_trial
-        .unwrap_or(before.on_free_trial && !scheduled);
+        .unwrap_or(before.on_free_trial && !scheduled && has_trial);
     if next.on_free_trial && !has_trial {
         return Err(no_trial());
     }
