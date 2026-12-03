@@ -18,6 +18,8 @@ use rsa::pkcs8::{EncodePublicKey as _, LineEnding};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization as _;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::web_url;
 
@@ -62,10 +64,10 @@ pub(crate) fn register(registry: &mut Registry) {
 
 fn slug(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
+    for c in name.nfd() {
         if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_lowercase());
-        } else if !out.is_empty() && !out.ends_with('-') {
+        } else if !is_combining_mark(c) && !out.is_empty() && !out.ends_with('-') {
             out.push('-');
         }
     }
@@ -387,5 +389,6 @@ mod tests {
         assert_eq!(slug("  My  App!! "), "my-app");
         assert_eq!(slug("CI/CD bot 2"), "ci-cd-bot-2");
         assert_eq!(slug("!!!"), "");
+        assert_eq!(slug("My APp Näme"), "my-app-name");
     }
 }

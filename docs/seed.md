@@ -186,7 +186,7 @@ A manifest that a user submitted through GitHub's web flow, with the temporary `
 | `code` | String of ASCII letters and digits | Yes | None |
 | `owner` | User or organization login string | Yes | None |
 | `created_at` | RFC 3339 timestamp | No | The server's time |
-| `manifest.name` | String with a letter or digit | Yes | None. The App's slug is its lowercase letters and digits, joined by `-` |
+| `manifest.name` | String with a letter or digit | Yes | None. The App's slug is its lowercase letters and digits, accents removed, joined by `-` |
 | `manifest.url` | `http` or `https` URL string | Yes | None. The App's `external_url` |
 | `manifest.description` | String | No | None |
 | `manifest.hook_attributes.url` | `http` or `https` URL string | Yes, if `hook_attributes` is present | None. Without `hook_attributes` the App has no webhook |
@@ -214,7 +214,7 @@ A user's request to install an App on an account. `GET /app/installation-request
 | --- | --- | --- | --- |
 | `id` | Integer | No | Allocated ID |
 | `app` | Integer App ID or string App slug | Yes | None |
-| `account` | User or organization login string | Yes | None |
+| `account` | Organization login string | Yes | None. A user installs an App on their own account without a request |
 | `requester` | User login string | Yes | None |
 | `created_at` | RFC 3339 timestamp | No | The server's time |
 
@@ -249,7 +249,7 @@ An account's purchase of a plan of an App's listing; an account holds at most on
 | `unit_count` | Integer | Yes, at least 1, for a `PER_UNIT` plan | None. Kept only for a `PER_UNIT` plan |
 | `on_free_trial` | Boolean | No | `false` |
 | `free_trial_ends_on` | RFC 3339 timestamp | No | 14 days after the purchase when `on_free_trial` is true, else none |
-| `next_billing_date` | RFC 3339 timestamp | No | The purchase day one month later, one year later for `yearly`, at the end of a shorter month |
+| `next_billing_date` | RFC 3339 timestamp | No | The trial's end on a free trial, else the purchase day one month later, one year later for `yearly`, at the end of a shorter month |
 | `sender` | User login string | No | The account if it is a user, else the organization's first admin, else the organization |
 
 ```yaml

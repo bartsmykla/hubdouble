@@ -448,12 +448,12 @@ async fn the_same_seed_converts_a_manifest_into_the_same_app_on_two_servers() {
 
 #[tokio::test]
 async fn an_app_lists_the_pending_installation_requests_for_it() {
-    // Given requests to install the App on alice's account and on the org, where it is
-    // installed, and one for another App
+    // Given requests to install the App on the SSO org and on the org, where it is installed,
+    // and one for another App
     let server = builder()
         .entry(
             json!({"kind": "installation_request", "id": 8001, "app": fixture::APP_SLUG,
-                      "account": fixture::ALICE, "requester": fixture::ALICE}),
+                      "account": fixture::SSO_ORG, "requester": fixture::ALICE}),
         )
         .entry(
             json!({"kind": "installation_request", "id": 8002, "app": fixture::APP_SLUG,
@@ -472,7 +472,7 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
     // Then only its pending one is listed, with the account and the requester
     assert_eq!(requests.as_array().map(Vec::len), Some(1));
     assert_eq!(requests[0]["id"], 8001);
-    assert_eq!(requests[0]["account"]["login"], fixture::ALICE);
+    assert_eq!(requests[0]["account"]["login"], fixture::SSO_ORG);
     assert_eq!(requests[0]["requester"]["login"], fixture::ALICE);
     assert_eq!(requests[0]["created_at"], "2026-01-01T00:00:00Z");
     assert!(requests[0]["node_id"].is_string());
@@ -831,6 +831,12 @@ async fn a_per_seat_purchase_needs_its_seats_and_a_trial_gets_its_end() {
         read["marketplace_purchase"]["free_trial_ends_on"],
         "2026-01-15T00:00:00Z"
     );
+
+    // And the first bill comes when the trial ends, as GitHub bills a trial's first payment
+    assert_eq!(
+        read["marketplace_purchase"]["next_billing_date"],
+        "2026-01-15T00:00:00Z"
+    );
 }
 
 #[tokio::test]
@@ -1065,7 +1071,7 @@ async fn a_new_marketplace_or_manifest_object_takes_only_a_free_id() {
         ),
         (
             "installation_request",
-            json!({"id": PRO_PLAN_ID, "app": fixture::APP_SLUG, "account": fixture::BOB,
+            json!({"id": PRO_PLAN_ID, "app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
                    "requester": fixture::BOB}),
         ),
         (
@@ -1105,10 +1111,10 @@ async fn deleting_the_owner_of_an_app_or_an_account_leaves_none_of_their_rows() 
     // request, and alice's manifest, purchase and request
     let server = market()
         .entry(json!({"kind": "installation_request", "app": "other-app",
-                      "account": fixture::BOB, "requester": fixture::ALICE}))
+                      "account": fixture::SSO_ORG, "requester": fixture::ALICE}))
         .entry(
             json!({"kind": "installation_request", "app": fixture::APP_SLUG,
-                      "account": fixture::CAROL, "requester": fixture::CAROL}),
+                      "account": fixture::SSO_ORG, "requester": fixture::CAROL}),
         )
         .entry(manifest(
             CODE,

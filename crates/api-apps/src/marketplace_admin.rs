@@ -230,11 +230,12 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         ));
     }
     let now = ctx.clock.now();
-    let next_billing_date = match s.next_billing_date {
-        Some(date) => date,
-        None => next_billing(now, now, &billing_cycle)?,
-    };
     let free_trial_ends_on = trial_end(s.on_free_trial, s.free_trial_ends_on, now);
+    let next_billing_date = match (s.next_billing_date, free_trial_ends_on) {
+        (Some(date), _) => date,
+        (None, Some(end)) if s.on_free_trial => end,
+        (None, _) => next_billing(now, now, &billing_cycle)?,
+    };
     let purchase = Purchase {
         id: ctx.tx.next_id(),
         app_id,

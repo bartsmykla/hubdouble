@@ -93,8 +93,8 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     let accounts = ctx.tx.table::<Accounts>();
     let account = accounts
         .by_login(&s.account)
-        .filter(|a| a.kind != AccountKind::Bot)
-        .ok_or_else(|| ApiError::unprocessable("No such account"))?
+        .filter(|a| a.kind == AccountKind::Organization)
+        .ok_or_else(|| ApiError::unprocessable("No such organization"))?
         .id;
     let requester = accounts
         .by_login(&s.requester)
