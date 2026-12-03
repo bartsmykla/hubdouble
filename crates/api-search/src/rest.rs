@@ -218,6 +218,7 @@ fn refused(refusal: Refusal<'_>, organizations: bool) -> ApiError {
             "Unknown issue status. Use an exact status name or category key.".to_owned()
         }
         Refusal::Status => "Issue status search is not available for this query.".to_owned(),
+        Refusal::Project => "An invalid project was specified.".to_owned(),
         Refusal::Linked => "Unsupported type for the closing reference filter.".to_owned(),
         Refusal::LinkedType => {
             "Cannot search for the closing reference for the same type as the type filter."

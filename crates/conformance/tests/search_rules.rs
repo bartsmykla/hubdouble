@@ -749,6 +749,9 @@ async fn a_rest_linked_qualifier_finds_only_the_item_type_that_its_value_does_no
         "type:pr+-linked:pr",
         "linked:pr+linked:zzz",
         "linked:zzz+-linked:pr",
+        "type:+linked:pr",
+        "type:+linked:issue",
+        "type:+type:pr+linked:pr",
     ] {
         // When alice searches by the links through REST
         found.push(search(query).await);
@@ -763,9 +766,9 @@ async fn a_rest_linked_qualifier_finds_only_the_item_type_that_its_value_does_no
 
     // Then each finds what live jquery/jquery searches found: the issues with a closing
     // reference for linked:pr, the pull requests with one for linked:issue, and with
-    // type:pr the pull requests for either value, the last positive linked: with a known
-    // value deciding, else the negated one, and a refusal when no value is known or the
-    // value names the type kept
+    // type:pr the pull requests for either value, beside an empty type: both, the last
+    // positive linked: with a known value deciding, else the negated one, and a refusal when
+    // no value is known or the value names the type kept
     assert_eq!(unlinked_pulls, [vec![1], vec![1]]);
     assert_eq!(
         found,
@@ -780,6 +783,9 @@ async fn a_rest_linked_qualifier_finds_only_the_item_type_that_its_value_does_no
             Vec::new(),
             vec![linked],
             unlinked,
+            vec![1, linked],
+            vec![1, linked],
+            vec![1],
         ]
     );
     assert_eq!(refused, [StatusCode::UNPROCESSABLE_ENTITY; 3]);

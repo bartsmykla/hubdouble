@@ -254,9 +254,10 @@ pub(crate) struct Query<'q> {
 }
 
 /// Why REST search refuses a query with a 422. Of several, [`Query::refusal`] keeps the one
-/// that GitHub answers first: only operators, else an unknown issue status, else a value of `created:`, `updated:`, `merged:`, `closed:`, `comments:`,
-/// `reactions:` or `interactions:`, the first of those names and of one name the first in the
-/// text, else a `linked:` value.
+/// that GitHub answers first: only operators, else an unknown issue status, else a value of
+/// `created:`, `updated:`, `merged:`, `closed:`, `comments:`, `reactions:` or `interactions:`,
+/// the first of those names and of one name the first in the text, else a `project:`, else a
+/// `linked:` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal<'q> {
     OnlyOperators,
@@ -265,6 +266,7 @@ pub(crate) enum Refusal<'q> {
     NotDate(&'q str),
     Year(i64, &'q str),
     Status,
+    Project,
     Linked,
     LinkedType,
 }
@@ -278,7 +280,8 @@ impl Refusal<'_> {
             | Refusal::Reversed(..)
             | Refusal::NotDate(_)
             | Refusal::Year(..) => 2,
-            Refusal::Linked | Refusal::LinkedType => 3,
+            Refusal::Project => 3,
+            Refusal::Linked | Refusal::LinkedType => 4,
         }
     }
 }
@@ -1735,7 +1738,7 @@ impl<'q> Slots<'q> {
             negated,
             any: vec![Filter::LinkedPull, Filter::LinkedIssue],
         });
-        if self.is_kind.or(self.type_kind).is_none() {
+        if self.is_kind.or(self.type_kind).is_none() && self.unknown_types.is_empty() {
             q.add(false, Filter::Is(other(chosen)));
         }
     }
@@ -2126,6 +2129,11 @@ impl<'q> Parser<'q> {
             }
             return true;
         }
+        match key {
+            "project" => return self.refuse(Refusal::Project),
+            "head" | "base" if value.is_empty() => return true,
+            _ => {}
+        }
         let parsed = match rest_value(key, value).and_then(|v| Query::qualifier(key, v, negated)) {
             Some(parsed) => parsed,
             None => match key {
@@ -2151,9 +2159,11 @@ impl<'q> Parser<'q> {
                 }
                 "is" | "type" => {
                     if !negated {
-                        self.q.groups.push(Node::Any(Vec::new()));
                         if key == "type" {
                             self.slots.unknown_types.push(value);
+                        }
+                        if key == "is" || !value.is_empty() {
+                            self.q.groups.push(Node::Any(Vec::new()));
                         }
                     }
                     return true;
@@ -2308,27 +2318,29 @@ impl<'q> Query<'q> {
     /// status drops no positive one. [`Query::issue_status`] tells that the query names an
     /// issue status. The search finds nothing when an operator lacks a word on a side, also for
     /// `NOT` before `NOT`, when the first word left starts with an empty quoted text and another
-    /// word follows, when an `is:` or `type:` value is unknown, or when a `state:` value is
-    /// unknown and neither `is:open` or `is:closed` nor a `state:` with a known value gives the
-    /// state, where a negated `state:` first drops each `state:` of the same value in the same
-    /// case. An unknown `draft:` or `archived:` value reads as `false`. The first negated
-    /// `archived:` decides, else the first `archived:`, and either one replaces `is:archived`.
-    /// The first `reason:` decides, also when its value is unknown, which finds nothing, else
-    /// the first negated `reason:` with a known value. The last `review:` with a known value
-    /// decides, else a `review:` with an unknown value, which finds nothing, else each negated
-    /// one with a known value applies. The last `linked:` with the known value `pr` or
-    /// `issue` applies, else the last negated one, and others are ignored, but with no known
-    /// value the query is refused. It finds the items with a closing reference, or without one
-    /// when negated, of the `is:` or `type:` kind, else of the kind that its value does not
-    /// name. The query is refused when that value names the `is:` kind, else the kind of the
-    /// last `type:` with a known value if it is `issue`, else pulls if the only `type:` is
-    /// `type:pull-request` in lower case, or, with no `type:`, the kind that the first
-    /// `linked:` of its sign does not name. A negated `author:`, `assignee:`, `mentions:`, `commenter:`, `involves:`,
-    /// `reviewed-by:`, `review-involves:`, `head:` or `base:` first drops each positive one of
-    /// the same name and value in any case, a negated `label:` each positive `label:` of one
-    /// value that it lists in any case, a negated `language:` each positive one of the same
-    /// language, and a negated count or date qualifier each positive one of the same name and
-    /// text.
+    /// word follows, when an `is:` value or a `type:` value that is not empty is unknown, or when
+    /// a `state:` value is unknown and neither `is:open` or `is:closed` nor a `state:` with a
+    /// known value gives the state, where a negated `state:` first drops each `state:` of the
+    /// same value in the same case. An unknown `draft:` or `archived:` value reads as `false`.
+    /// An empty `head:` or `base:` is ignored, and a `project:` refuses the query. The first
+    /// negated `archived:` decides, else the first `archived:`, and either one replaces
+    /// `is:archived`. The first `reason:` decides, also when its value is unknown, which finds
+    /// nothing, else the first negated `reason:` with a known value. The last `review:` with a
+    /// known value decides, else a `review:` with an unknown value, which finds nothing, else
+    /// each negated one with a known value applies. The last `linked:` with the known value
+    /// `pr` or `issue` applies, else the last negated one, and others are ignored, but with no
+    /// known value the query is refused. It finds the items with a closing reference, or
+    /// without one when negated, of the `is:` or `type:` kind, else of both kinds beside a
+    /// positive `type:` with an unknown value, such as an empty one, else of the kind that
+    /// its value does not name. The query is refused when that value names the `is:` kind,
+    /// else the kind of the last positive `type:` with a known value if it is `issue`, else
+    /// pulls if the only positive `type:` is `type:pull-request` in lower case, or, with no
+    /// positive `type:`, the kind that the first `linked:` of its sign does not name. A negated
+    /// `author:`, `assignee:`, `mentions:`, `commenter:`, `involves:`, `reviewed-by:`,
+    /// `review-involves:`, `head:` or `base:` first drops each positive one of the same name and
+    /// value in any case, a negated `label:` each positive `label:` of one value that it lists in
+    /// any case, a negated `language:` each positive one of the same language, and a negated count
+    /// or date qualifier each positive one of the same name and text.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         if token_spans(text).any(|span| negation(&text[span]).0) {
@@ -2625,7 +2637,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rest_value_of_linked_or_status_that_github_does_not_know_refuses_the_query() {
+    fn a_rest_project_or_a_linked_or_status_value_that_github_does_not_know_refuses_the_query() {
         // Given values that GitHub REST answers with a validation error
         for (value, refusal) in [
             ("linked:PR", Refusal::Linked),
@@ -2635,7 +2647,16 @@ mod tests {
             ("linked:zzz", Refusal::Linked),
             ("-linked:zzz", Refusal::Linked),
             ("is:zzz linked:zzz", Refusal::Linked),
+            ("linked:", Refusal::Linked),
+            ("type: linked:zzz", Refusal::Linked),
             ("status:Zzz", Refusal::Status),
+            ("project:zzz", Refusal::Project),
+            ("project:jquery/1", Refusal::Project),
+            ("project:jquery/jquery/1", Refusal::Project),
+            ("-project:zzz", Refusal::Project),
+            ("project:", Refusal::Project),
+            ("-project:", Refusal::Project),
+            ("project:\"\"", Refusal::Project),
         ] {
             // When the value is read for REST
             let q = Query::parse_rest(value);
@@ -2649,6 +2670,7 @@ mod tests {
             "linked:zzz linked:pr",
             "-linked:zzz linked:pr",
             "linked:zzz -linked:pr",
+            "PROJECT:zzz",
         ] {
             assert_eq!(Query::parse_rest(text).refusal, None, "{text}");
         }
@@ -2699,6 +2721,13 @@ mod tests {
                 "created:2010-01-01..2001-01-01 comments:>abc",
                 Refusal::NotNumeric("abc"),
             ),
+            ("project:zzz AND", Refusal::OnlyOperators),
+            ("project:zzz status:zzz", Refusal::Status),
+            ("comments:>abc project:zzz", Refusal::NotNumeric("abc")),
+            ("project:zzz comments:>abc", Refusal::NotNumeric("abc")),
+            ("project:zzz created:zzz", Refusal::NotDate("zzz")),
+            ("project:zzz linked:zzz", Refusal::Project),
+            ("project:zzz linked:pr linked:issue", Refusal::Project),
         ] {
             // When the text is read for REST
             let q = Query::parse_rest(text);
@@ -2732,8 +2761,15 @@ mod tests {
         // validation error, where the kind kept is the `is:` kind, else that of the last
         // `type:` with a known value if it is `issue`, else pulls for one `type:pull-request`
         // alone, else with no `type:` the kind that the first `linked:` of the sign that
-        // applies does not name
+        // applies does not name, where an empty or unknown `is:` gives no kind and an empty
+        // `type:` is a `type:`
         for text in [
+            "type: type:issue linked:issue",
+            "type: is:pr linked:pr",
+            "is:zzz linked:pr linked:issue",
+            "is: linked:pr linked:issue",
+            "is:zzz type:pull-request linked:pr",
+            "is:zzz type:issue linked:issue",
             "type:pull-request linked:pr",
             "type:pull-request -linked:pr",
             "type:pull-request linked:issue linked:pr",
@@ -2802,6 +2838,25 @@ mod tests {
             "type:pull-request type:pull-request linked:pr linked:issue",
             "type:pull-request type:zzz linked:pr",
             "type:zzz type:pr linked:pr",
+            "type: linked:pr",
+            "type: linked:issue",
+            "type: -linked:pr",
+            "type: type:pr linked:pr",
+            "type:pr type: linked:pr",
+            "type: type:issue linked:pr",
+            "type: is:issue linked:pr",
+            "type: type:pull-request linked:pr",
+            "type:pull-request type: linked:pr",
+            "type: type:zzz linked:pr",
+            "type: linked:pr linked:issue",
+            "type: linked:issue linked:pr",
+            "type: type: linked:pr",
+            "type:\"\" linked:pr",
+            "-type: linked:pr",
+            "is: linked:pr",
+            "is: linked:issue",
+            "-is: linked:pr",
+            "is:zzz type: linked:pr",
         ] {
             assert_eq!(Query::parse_rest(text).refusal, None, "{text}");
         }

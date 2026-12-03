@@ -2141,6 +2141,7 @@ async fn a_rest_search_answers_a_page_past_i64_max_before_every_error_but_no_tex
         (alice, format!("{repo}+comments:%3Eabc")),
         (alice, "repo:acme/zzzzzzqq+bug".to_owned()),
         (alice, format!("{repo}+linked:zzz")),
+        (alice, format!("{repo}+project:zzz")),
     ] {
         alone.push(error(token, &query).await);
         // When the request also asks for the page past i64::MAX
@@ -2153,6 +2154,43 @@ async fn a_rest_search_answers_a_page_past_i64_max_before_every_error_but_no_tex
     let mut expected = vec![alone[0].clone()];
     expected.resize(alone.len(), overflow);
     assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn a_rest_project_qualifier_is_refused_after_a_listed_user_and_before_a_repository() {
+    // Given a project: in acme/public, an unknown author and an unknown repository
+    let server = server().await;
+    let error = async |query: &str| {
+        let answer = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+        (answer.status, answer.json())
+    };
+    let nobody = "author:zzzzzzqq-nouser-x";
+    let project = error("repo:acme/public+project:zzz").await;
+    let listed = error(&format!("repo:acme/public+{nobody}")).await;
+    let scope = error("repo:acme/zzzzzzqq+bug").await;
+    assert_eq!(project.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(project != listed && project != scope && listed != scope);
+
+    let mut found = Vec::new();
+    for query in [
+        format!("repo:acme/public+{nobody}+project:zzz"),
+        "repo:acme/zzzzzzqq+project:zzz".to_owned(),
+        "repo:acme/public+project:zzz&page=11&per_page=100".to_owned(),
+        "repo:acme/public+-project:".to_owned(),
+    ] {
+        // When the text holds a project: beside another error, or a negated empty one
+        found.push(error(&query).await);
+    }
+
+    // Then live jquery/jquery searches answered the unknown listed user first, then the
+    // project: before an unknown repository and the page limit, whatever its sign and value
+    assert_eq!(found, [listed, project.clone(), project.clone(), project]);
 }
 
 #[tokio::test]
@@ -3975,4 +4013,49 @@ async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_rev
     ] {
         assert_eq!(found(query).await, expected, "{query}");
     }
+}
+
+#[tokio::test]
+async fn a_rest_empty_type_head_or_base_is_ignored_while_an_empty_is_finds_nothing() {
+    // Given acme/public, which holds issues and pull requests
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    let (all, issues) = (titles("").await, titles("is:issue").await);
+    assert!(!issues.is_empty() && issues.len() < all.len());
+
+    let mut found = Vec::new();
+    for query in [
+        "type:",
+        "type:%22%22",
+        "head:",
+        "-head:",
+        "base:",
+        "-base:",
+        "is:issue+head:",
+        "is:",
+    ] {
+        // When alice searches with an empty value
+        found.push(titles(query).await);
+    }
+
+    // Then each finds what live jquery/jquery searches found: every item for an empty type:,
+    // head: or base:, negated or not, and nothing for an empty is:
+    assert_eq!(
+        found,
+        [
+            all.clone(),
+            all.clone(),
+            all.clone(),
+            all.clone(),
+            all.clone(),
+            all,
+            issues,
+            Vec::new(),
+        ]
+    );
 }
