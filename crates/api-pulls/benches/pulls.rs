@@ -860,7 +860,7 @@ fn push_codeowners_changes(
     name: &str,
     (store, git): (&Store, &Git),
     owners: &str,
-    mut tip: ObjectId,
+    tip: ObjectId,
 ) {
     let sig = Signature::seed();
     let mut n = 0;
@@ -900,7 +900,14 @@ fn push_codeowners_changes(
                     })
                     .unwrap_or_else(|e| panic!("push the owners: {e:?}"));
                 spent += started.elapsed();
-                tip = next;
+                store
+                    .update_quiet(|tx| {
+                        for branch in ["refs/heads/main", "refs/heads/owners"] {
+                            git.update_ref(tx, 2, 1, branch, Some(next), Some(tip), true)?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap_or_else(|e| panic!("take back the owners: {e:?}"));
             }
             spent
         });
@@ -1019,7 +1026,7 @@ fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize, owners: &
         gpg_signature: None,
     };
     let step = |tree: ObjectId, parent: ObjectId| commit_of(tree, vec![parent], "step\n");
-    let (tree, mut tip) = store
+    let (tree, tip) = store
         .update_quiet(|tx| {
             let owners = FileChange::Write {
                 path: ".github/CODEOWNERS".into(),
@@ -1063,12 +1070,15 @@ fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize, owners: &
             Ok((commit.tree, tip))
         })
         .unwrap_or_else(|e| panic!("seed the base history: {e:?}"));
+    let mut n = 0;
     c.bench_function(name, |b| {
         b.iter_custom(|iters| {
             let mut spent = Duration::ZERO;
             for _ in 0..iters {
+                n += 1;
+                let step = commit_of(tree, vec![tip], &format!("step {n}\n"));
                 let next = store
-                    .update_quiet(|tx| Ok(git.write_commit(tx, 2, &step(tree, tip))?))
+                    .update_quiet(|tx| Ok(git.write_commit(tx, 2, &step)?))
                     .unwrap_or_else(|e| panic!("write a step: {e:?}"));
                 let started = Instant::now();
                 store
@@ -1085,7 +1095,19 @@ fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize, owners: &
                     })
                     .unwrap_or_else(|e| panic!("push the step: {e:?}"));
                 spent += started.elapsed();
-                tip = next;
+                store
+                    .update_quiet(|tx| {
+                        Ok(git.update_ref(
+                            tx,
+                            2,
+                            1,
+                            "refs/heads/main",
+                            Some(next),
+                            Some(tip),
+                            true,
+                        )?)
+                    })
+                    .unwrap_or_else(|e| panic!("take back the step: {e:?}"));
             }
             spent
         });

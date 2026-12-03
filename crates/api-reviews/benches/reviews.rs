@@ -454,7 +454,7 @@ fn review_comments(c: &mut Criterion) {
 
 fn head_push(c: &mut Criterion) {
     let (store, git, rest) = world();
-    let mut tip = threaded_pull(&store, &git, &rest).0;
+    let tip = threaded_pull(&store, &git, &rest).0;
     let sig = Signature::seed();
     let grown = store
         .update_quiet(|tx| {
@@ -476,98 +476,71 @@ fn head_push(c: &mut Criterion) {
             )?)
         })
         .unwrap();
-    let mut trees = [tree_of(&store, &git, grown), tree_of(&store, &git, tip)];
-    c.bench_function(
+    push_steps(
+        c,
         "push_an_insertion_above_1000_review_threads_to_the_head_of_a_pull",
-        |b| {
-            b.iter_custom(|iters| {
-                let mut spent = Duration::ZERO;
-                for _ in 0..iters {
-                    let next = store
-                        .update_quiet(|tx| {
-                            Ok(git.write_commit(
-                                tx,
-                                2,
-                                &Commit {
-                                    tree: trees[0],
-                                    parents: vec![tip],
-                                    author: sig.clone(),
-                                    committer: sig.clone(),
-                                    message: "step\n".to_owned(),
-                                    gpg_signature: None,
-                                },
-                            )?)
-                        })
-                        .unwrap();
-                    let started = Instant::now();
-                    store
-                        .update_quiet(|tx| {
-                            Ok(git.update_ref(tx, 2, 1, PULL_HEAD, Some(tip), Some(next), false)?)
-                        })
-                        .unwrap();
-                    spent += started.elapsed();
-                    tip = next;
-                    trees.swap(0, 1);
-                }
-                spent
-            });
-        },
+        (&store, &git),
+        PULL_HEAD,
+        (tip, tree_of(&store, &git, grown)),
     );
 }
 
 fn base_push(c: &mut Criterion) {
     let (store, git, rest) = world();
     let (_, [noted, _]) = threaded_pull(&store, &git, &rest);
-    let sig = Signature::seed();
     let root = store
         .view(|tx| Ok(git.resolve_ref(tx, 2, "refs/heads/main")?))
         .unwrap();
-    let mut tip = root;
-    let mut trees = [tree_of(&store, &git, noted), tree_of(&store, &git, root)];
-    c.bench_function(
+    push_steps(
+        c,
         "push_a_commit_that_keeps_the_merge_base_to_the_base_of_a_pull_with_1000_review_threads",
-        |b| {
-            b.iter_custom(|iters| {
-                let mut spent = Duration::ZERO;
-                for _ in 0..iters {
-                    let next = store
-                        .update_quiet(|tx| {
-                            Ok(git.write_commit(
-                                tx,
-                                2,
-                                &Commit {
-                                    tree: trees[0],
-                                    parents: vec![tip],
-                                    author: sig.clone(),
-                                    committer: sig.clone(),
-                                    message: "step\n".to_owned(),
-                                    gpg_signature: None,
-                                },
-                            )?)
-                        })
-                        .unwrap();
-                    let started = Instant::now();
-                    store
-                        .update_quiet(|tx| {
-                            Ok(git.update_ref(
-                                tx,
-                                2,
-                                1,
-                                "refs/heads/main",
-                                Some(tip),
-                                Some(next),
-                                false,
-                            )?)
-                        })
-                        .unwrap();
-                    spent += started.elapsed();
-                    tip = next;
-                    trees.swap(0, 1);
-                }
-                spent
-            });
-        },
+        (&store, &git),
+        "refs/heads/main",
+        (root, tree_of(&store, &git, noted)),
     );
+}
+
+fn push_steps(
+    c: &mut Criterion,
+    name: &str,
+    (store, git): (&Store, &Git),
+    branch: &str,
+    (tip, tree): (ObjectId, ObjectId),
+) {
+    let sig = Signature::seed();
+    let mut n = 0;
+    c.bench_function(name, |b| {
+        b.iter_custom(|iters| {
+            let mut spent = Duration::ZERO;
+            for _ in 0..iters {
+                n += 1;
+                let step = Commit {
+                    tree,
+                    parents: vec![tip],
+                    author: sig.clone(),
+                    committer: sig.clone(),
+                    message: format!("step {n}\n"),
+                    gpg_signature: None,
+                };
+                let next = store
+                    .update_quiet(|tx| Ok(git.write_commit(tx, 2, &step)?))
+                    .unwrap();
+                let started = Instant::now();
+                store
+                    .update_quiet(|tx| {
+                        Ok(git.update_ref(tx, 2, 1, branch, Some(tip), Some(next), false)?)
+                    })
+                    .unwrap();
+                spent += started.elapsed();
+                store
+                    .update_quiet(|tx| {
+                        Ok(git.update_ref(tx, 2, 1, branch, Some(next), Some(tip), true)?)
+                    })
+                    .unwrap();
+            }
+            spent
+        });
+    });
 }
 
 fn stale_base_push(c: &mut Criterion) {
@@ -582,7 +555,7 @@ fn stale_base_push(c: &mut Criterion) {
         message,
         gpg_signature: None,
     };
-    let (tree, mut tip) = store
+    let (tree, tip) = store
         .update_quiet(|tx| {
             owner_and_repo(tx)?;
             let (head, tips) = history(tx, &git)?;
@@ -632,37 +605,12 @@ fn stale_base_push(c: &mut Criterion) {
             Ok((top.tree, tip))
         })
         .unwrap();
-    c.bench_function(
+    push_steps(
+        c,
         "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_approved_pulls_under_a_stale_review_rule",
-        |b| {
-            b.iter_custom(|iters| {
-                let mut spent = Duration::ZERO;
-                for _ in 0..iters {
-                    let next = store
-                        .update_quiet(|tx| {
-                            Ok(git.write_commit(tx, 2, &step(tree, tip, "step\n".to_owned()))?)
-                        })
-                        .unwrap();
-                    let started = Instant::now();
-                    store
-                        .update_quiet(|tx| {
-                            Ok(git.update_ref(
-                                tx,
-                                2,
-                                1,
-                                "refs/heads/main",
-                                Some(tip),
-                                Some(next),
-                                false,
-                            )?)
-                        })
-                        .unwrap();
-                    spent += started.elapsed();
-                    tip = next;
-                }
-                spent
-            });
-        },
+        (&store, &git),
+        "refs/heads/main",
+        (tip, tree),
     );
 }
 
