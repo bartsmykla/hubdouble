@@ -526,13 +526,16 @@ Use `POST /_hubdouble/actions/oidc/token` with the admin token to mint a token f
 | Field | Type | Required | Default |
 | --- | --- | --- | --- |
 | `repository` | `owner/repo` string | Exactly one of `repository` and `organization` | None |
+| `environment` | Environment name of `repository`, its ASCII letters matched in any case | No; needs `repository` | None |
 | `organization` | Organization login string | Exactly one of `repository` and `organization` | None |
 | `name` | String | Yes | None |
 | `value` | String for a variable, `null` for a secret | For a variable | None |
 | `visibility` | `all`, `private`, or `selected` | No | `private` for an organization, none for a repository |
 | `repositories` | List of `owner/repo` strings | No | `[]` |
 
-Use letters, digits, and underscores in a name. Start it with a letter or underscore. The server stores the name in uppercase. A secret has metadata only.
+Use letters, digits, and underscores in a name. Start it with a letter or underscore. The REST API refuses a variable name that starts with `GITHUB_`, as GitHub does; the seed takes it. The server stores the name in uppercase. A secret has metadata only.
+
+With `environment`, the entry belongs to that environment of the repository. Seed the environment with the [`environment`](#environment) kind, in any place of the file: the API shows the entry once the repository has an environment of that name. Deleting the environment, its repository, or the organization deletes the entry.
 
 Set `visibility` only for organization entries. Set `repositories` only with `visibility: selected`. Each selected repository must belong to the organization.
 
@@ -547,6 +550,14 @@ Set `visibility` only for organization entries. Set `repositories` only with `vi
   repository: workshop/demo
   name: AGENT_TRIGGER_PHRASE
   value: /review
+```
+
+```yaml
+- kind: actions_variable
+  repository: workshop/demo
+  environment: production
+  name: DEPLOY_TARGET
+  value: eu-west
 ```
 
 ## `actions_runner`

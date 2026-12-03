@@ -117,3 +117,7 @@ Each path below supports `GET` and `DELETE`. Both methods take no body. `GET` re
 | `/_hubdouble/actions/repos/{owner}/{repo}/variables/{name}` |
 | `/_hubdouble/actions/orgs/{owner}/secrets/{name}` |
 | `/_hubdouble/actions/orgs/{owner}/variables/{name}` |
+| `/_hubdouble/actions/repos/{owner}/{repo}/environments/{environment}/secrets/{name}` |
+| `/_hubdouble/actions/repos/{owner}/{repo}/environments/{environment}/variables/{name}` |
+
+Encode a slash in `{environment}` as `%2F`. Names of environments and entries match with ASCII letters in any case.

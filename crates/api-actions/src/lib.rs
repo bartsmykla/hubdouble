@@ -4,6 +4,9 @@ mod lifecycle;
 mod oidc;
 mod runners;
 mod runs;
+#[cfg(test)]
+mod tests;
+mod variables;
 mod views;
 mod workflows;
 
@@ -80,6 +83,7 @@ pub fn register(r: &mut Registrar<'_>) {
     runs::register(r.rest);
     runners::register(r);
     configuration::register(r);
+    variables::register(r.rest);
     oidc::register(r);
     admin::register(r.admin);
 }
@@ -121,9 +125,18 @@ fn page<T: Serialize>(
     count: usize,
     values: &[T],
 ) -> Result<Reply, ApiError> {
+    page_sized(ctx, key, count, ctx.page_params()?, values)
+}
+
+fn page_sized<T: Serialize>(
+    ctx: &Ctx<'_>,
+    key: &str,
+    count: usize,
+    Page { page, per_page }: Page,
+    values: &[T],
+) -> Result<Reply, ApiError> {
     let body = Collection { key, count, values };
     let reply = Reply::json(&body)?;
-    let Page { page, per_page } = ctx.page_params()?;
     match ctx.link_header(page, count.div_ceil(per_page).max(1)) {
         Some(link) => reply.header(LINK, &link),
         None => Ok(reply),
@@ -148,4 +161,25 @@ impl<T: Serialize> Serialize for Collection<'_, T> {
 fn window(ctx: &Ctx<'_>) -> Result<(usize, usize), ApiError> {
     let Page { page, per_page } = ctx.page_params()?;
     Ok(((page - 1).saturating_mul(per_page), per_page))
+}
+
+fn page_of<T, R: Serialize>(
+    ctx: &Ctx<'_>,
+    key: &str,
+    params: Page,
+    items: &[T],
+    render: impl Fn(&T) -> R,
+) -> Result<Reply, ApiError> {
+    let count = items.len();
+    let start = (params.page - 1).saturating_mul(params.per_page).min(count);
+    let end = start.saturating_add(params.per_page).min(count);
+    let shown: Vec<R> = items[start..end].iter().map(render).collect();
+    if count == 0 {
+        return Reply::json(&Collection {
+            key,
+            count,
+            values: &shown,
+        });
+    }
+    page_sized(ctx, key, count, params, &shown)
 }

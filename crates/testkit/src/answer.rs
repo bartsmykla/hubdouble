@@ -55,6 +55,33 @@ const NO_DOCS_ON_LIVE_GITHUB: [LiveEvidence; 1] = [LiveEvidence {
     date: "2026-11-25",
 }];
 
+const UNDESCRIBED_BY_CLIENT_EVIDENCE: [LiveEvidence; 3] = [
+    LiveEvidence {
+        operation_id: "actions/create-repo-variable",
+        status: 409,
+        command: "gh api repos/cli/cli/contents/pkg/cmd/variable/set/http.go",
+        date: "2026-12-02",
+    },
+    LiveEvidence {
+        operation_id: "actions/create-environment-variable",
+        status: 409,
+        command: "gh api repos/cli/cli/contents/pkg/cmd/variable/set/http.go",
+        date: "2026-12-02",
+    },
+    LiveEvidence {
+        operation_id: "actions/create-org-variable",
+        status: 409,
+        command: "gh api repos/cli/cli/contents/pkg/cmd/variable/set/http.go",
+        date: "2026-12-02",
+    },
+];
+
+fn client_undescribed(id: &str, status: u16) -> bool {
+    UNDESCRIBED_BY_CLIENT_EVIDENCE
+        .iter()
+        .any(|e| e.operation_id == id && e.status == status && !e.command.is_empty())
+}
+
 fn live_without_docs(id: &str, status: u16) -> bool {
     NO_DOCS_ON_LIVE_GITHUB
         .iter()
@@ -676,6 +703,7 @@ fn check_operation(
             }
         }
         None if x.status == 412 => errors.extend(precondition_failed(x, op.id)),
+        None if client_undescribed(op.id, x.status) => errors.extend(error_body(x, op.id)),
         None if PROSE_REDIRECTS.contains(&x.status) => errors.extend(redirect(x, op.id)),
         None => errors.push(format!(
             "{}: {} is neither documented for the operation nor by the docs prose",
@@ -1525,6 +1553,19 @@ mod tests {
         assert!(post("/repos/o/r/statuses/abc").is_ok());
         assert!(post("/repos/o/r/issues").is_err());
         for e in NO_DOCS_ON_LIVE_GITHUB {
+            assert!(e.command.starts_with("gh api") && !e.date.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_client_evidence_key_answers_a_status_the_description_leaves_out() {
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let body = br#"{"message":"Already exists","documentation_url":"https://docs.github.com/rest","status":"409"}"#;
+        let post = |path| check(&exchange("POST", path, 409, &h, body), &yes);
+        assert!(post("/repos/o/r/actions/variables").is_ok());
+        assert!(post("/repos/o/r/labels").is_err());
+        for e in UNDESCRIBED_BY_CLIENT_EVIDENCE {
             assert!(e.command.starts_with("gh api") && !e.date.is_empty());
         }
     }
