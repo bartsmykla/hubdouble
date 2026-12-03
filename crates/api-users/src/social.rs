@@ -180,8 +180,11 @@ fn parse(text: &str) -> Result<Url, ApiError> {
 
 fn brackets_in_host(text: &str) -> bool {
     let rest = text.find("://").map_or(text, |at| &text[at + 3..]);
-    let after_authority = rest.find(['/', '?', '#']).map_or("", |at| &rest[at..]);
-    !after_authority.contains(['[', ']'])
+    let (authority, after) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let (userinfo, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+    !after.contains(['[', ']'])
+        && !userinfo.contains(['[', ']'])
+        && (!host.contains(['[', ']']) || host.starts_with('['))
 }
 
 const URI_MARKS: &str = "-._~:/?#[]@!$&'()*+,;=%";
@@ -303,6 +306,19 @@ mod tests {
 
     fn of(text: &str) -> &'static str {
         provider(&Url::parse(text).expect("url"))
+    }
+
+    #[test]
+    fn brackets_pass_only_around_an_ip_literal_host() {
+        // Given links with brackets around an IPv6 host, in the user part and in the path
+        let host = "https://[2001:db8::1]:8080/alice";
+        let userinfo = "https://alice[work]@example.com/alice";
+        let path = "https://example.com/alice[work]";
+
+        // Then only the host may hold them, as RFC 3986 sections 3.2.1, 3.2.2 and 3.3 say
+        assert!(parse(host).is_ok());
+        assert!(parse(userinfo).is_err());
+        assert!(parse(path).is_err());
     }
 
     #[test]

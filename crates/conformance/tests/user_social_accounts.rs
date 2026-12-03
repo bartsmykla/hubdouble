@@ -192,6 +192,7 @@ async fn a_link_that_is_malformed_held_or_past_four_is_refused_and_adds_nothing(
     let bad_escape = add(&alice, &["https://example.com/alice%ZZ"]).await;
     let outside_uri = add(&alice, &["https://example.com/alice<profile"]).await;
     let bracket_in_path = add(&alice, &["https://example.com/alice[profile"]).await;
+    let bracket_in_userinfo = add(&alice, &["https://alice[work]@example.com/alice"]).await;
     let control = add(&alice, &["https://twit\nter.com/alice"]).await;
     let again = add(&alice, &["https://twitter.com/alice", held]).await;
 
@@ -209,10 +210,17 @@ async fn a_link_that_is_malformed_held_or_past_four_is_refused_and_adds_nothing(
         &bad_escape,
         &outside_uri,
         &bracket_in_path,
+        &bracket_in_userinfo,
         &control,
         &again,
     ] {
         assert_eq!(answer.status.as_u16(), 422);
+    }
+
+    // And a body that fails the request schema has no `errors`, as GitHub answers this route
+    // (google/go-github issue 3921)
+    for answer in [&missing, &scalar] {
+        assert!(answer.json().get("errors").is_none(), "{:?}", answer.json());
     }
     assert_eq!(malformed.json()["errors"][0]["code"], "invalid");
     assert_eq!(again.json()["errors"][0]["code"], "already_exists");
