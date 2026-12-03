@@ -4,7 +4,7 @@ use hubdouble_hooks::{HooksError, Injection};
 use hubdouble_model::{Account, AccountKind, ApiError, MembershipState, OrgRole, Timestamp};
 use hubdouble_render::{SimpleUser, Urls};
 use hubdouble_rest::Params;
-use hubdouble_store::{Accounts, Memberships, Tx, TxMut};
+use hubdouble_store::{Accounts, Apps, Memberships, Tx, TxMut};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -287,11 +287,14 @@ struct Change {
 
 fn find(tx: &Tx, params: &Params) -> Result<Purchase, ApiError> {
     let app = params.get("app").ok_or_else(ApiError::not_found)?;
-    let app = match app.parse::<i64>() {
-        Ok(id) => json!(id),
-        Err(_) => json!(app),
-    };
-    let app_id = seeded_app(tx, &app).map_err(|_| ApiError::not_found())?.id;
+    let apps = tx.table::<Apps>();
+    let app_id = app
+        .parse::<i64>()
+        .ok()
+        .and_then(|id| apps.get(id))
+        .or_else(|| apps.by_slug(app))
+        .ok_or_else(ApiError::not_found)?
+        .id;
     let login = params.get("account").ok_or_else(ApiError::not_found)?;
     let account_id = tx
         .table::<Accounts>()
