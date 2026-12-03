@@ -18,6 +18,8 @@ use hubdouble_store::{Accounts, Issues, Repos, Store, StoreBuilder, Tokens};
 const REPO: i64 = 10;
 const FIRST_ISSUE: i64 = 100;
 const ISSUES: i64 = 5_000;
+const LAST_ISSUE: i64 = FIRST_ISSUE + ISSUES - 1;
+const OTHER_AUTHOR: i64 = 3;
 
 fn issues(store: &Store) -> Result<(), ApiError> {
     store.update(|tx| {
@@ -61,7 +63,7 @@ fn issues(store: &Store) -> Result<(), ApiError> {
                 number: n + 1,
                 title: "an issue".into(),
                 body: None,
-                user_id: 1,
+                user_id: if id == LAST_ISSUE { 1 } else { OTHER_AUTHOR },
                 state: IssueState::Open,
                 state_reason: None,
                 locked: false,
@@ -144,7 +146,7 @@ fn bench(c: &mut Criterion) {
     let urls = store
         .view(|tx| Ok(Urls::new(tx.config(), "")))
         .unwrap_or_else(|e| panic!("{e}"));
-    let first_issue = format!("subject_type=issue&subject_id={FIRST_ISSUE}");
+    let first_issue = format!("subject_type=issue&subject_id={LAST_ISSUE}");
 
     for (path, query) in [
         ("/user", ""),
@@ -158,7 +160,7 @@ fn bench(c: &mut Criterion) {
     ] {
         let query = Query::parse(query);
         let name = if query.iter().next().is_some() {
-            format!("{path} of a first issue among {ISSUES}")
+            format!("{path} of a first issue after {} of others", ISSUES - 1)
         } else {
             path.to_owned()
         };
