@@ -863,6 +863,27 @@ fn push_codeowners_changes(
     tip: ObjectId,
 ) {
     let sig = Signature::seed();
+    let owners_commit = |tx: &mut hubdouble_store::TxMut<'_>, parent: ObjectId, n: u64| {
+        git.commit(
+            tx,
+            2,
+            1,
+            "owners",
+            Some(parent),
+            &[owners_file(owners, n)],
+            "owners",
+            &sig,
+            &sig,
+            false,
+        )
+    };
+    let tip = store
+        .update_quiet(|tx| {
+            let warm = owners_commit(tx, tip, 0)?;
+            git.update_ref(tx, 2, 1, "refs/heads/main", Some(tip), Some(warm), false)?;
+            Ok(warm)
+        })
+        .unwrap_or_else(|e| panic!("push the first owners: {e:?}"));
     let seeded = store.snapshot();
     let mut n = 0;
     c.bench_function(name, |b| {
@@ -871,20 +892,7 @@ fn push_codeowners_changes(
             for _ in 0..iters {
                 n += 1;
                 let next = store
-                    .update_quiet(|tx| {
-                        Ok(git.commit(
-                            tx,
-                            2,
-                            1,
-                            "owners",
-                            Some(tip),
-                            &[owners_file(owners, n)],
-                            "owners",
-                            &sig,
-                            &sig,
-                            false,
-                        )?)
-                    })
+                    .update_quiet(|tx| Ok(owners_commit(tx, tip, n)?))
                     .unwrap_or_else(|e| panic!("write the owners: {e:?}"));
                 let started = Instant::now();
                 store

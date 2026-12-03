@@ -483,6 +483,7 @@ fn head_push(c: &mut Criterion) {
         (&store, &git),
         PULL_HEAD,
         (tip, tree_of(&store, &git, grown)),
+        i64::try_from(INSERTED_LINES).unwrap(),
     );
 }
 
@@ -498,6 +499,7 @@ fn base_push(c: &mut Criterion) {
         (&store, &git),
         "refs/heads/main",
         (root, tree_of(&store, &git, noted)),
+        0,
     );
 }
 
@@ -507,48 +509,60 @@ fn push_steps(
     (store, git): (&Store, &Git),
     branch: &str,
     (tip, tree): (ObjectId, ObjectId),
+    shift: i64,
 ) {
     let sig = Signature::seed();
+    let step = |tree: ObjectId, parent: ObjectId, message: String| Commit {
+        tree,
+        parents: vec![parent],
+        author: sig.clone(),
+        committer: sig.clone(),
+        message,
+        gpg_signature: None,
+    };
+    let warm = step(tree_of(store, git, tip), tip, "warm\n".to_owned());
+    let tip = store
+        .update_quiet(|tx| {
+            let warm = git.write_commit(tx, 2, &warm)?;
+            git.update_ref(tx, 2, 1, branch, Some(tip), Some(warm), false)?;
+            Ok(warm)
+        })
+        .unwrap();
     let seeded = store.snapshot();
-    let live = || {
+    let state = || {
         store
             .view(|tx| {
-                Ok((
-                    tx.table::<ReviewThreads>()
-                        .iter()
-                        .filter(|t| !t.is_outdated)
-                        .count(),
-                    tx.table::<Reviews>()
-                        .iter()
-                        .filter(|r| r.state != ReviewState::Dismissed)
-                        .count(),
-                ))
+                let lines: Vec<Option<i64>> = tx
+                    .table::<ReviewThreads>()
+                    .iter()
+                    .filter(|t| !t.is_outdated)
+                    .map(|t| t.line)
+                    .collect();
+                let reviews = tx
+                    .table::<Reviews>()
+                    .iter()
+                    .filter(|r| r.state != ReviewState::Dismissed)
+                    .count();
+                Ok((lines, reviews))
             })
             .unwrap()
     };
-    let seeded_live = live();
+    let (lines, reviews) = state();
+    let moved: (Vec<Option<i64>>, usize) = (
+        lines.iter().map(|line| line.map(|l| l + shift)).collect(),
+        reviews,
+    );
     let mut n = 0;
     c.bench_function(name, |b| {
         b.iter_custom(|iters| {
             let mut spent = Duration::ZERO;
             for _ in 0..iters {
                 n += 1;
-                let step = Commit {
-                    tree,
-                    parents: vec![tip],
-                    author: sig.clone(),
-                    committer: sig.clone(),
-                    message: format!("step {n}\n"),
-                    gpg_signature: None,
-                };
                 let next = store
-                    .update_quiet(|tx| Ok(git.write_commit(tx, 2, &step)?))
+                    .update_quiet(|tx| {
+                        Ok(git.write_commit(tx, 2, &step(tree, tip, format!("step {n}\n")))?)
+                    })
                     .unwrap();
-                assert_eq!(
-                    live(),
-                    seeded_live,
-                    "{name} would push over outdated threads or dismissed reviews"
-                );
                 let started = Instant::now();
                 store
                     .update_quiet(|tx| {
@@ -556,6 +570,11 @@ fn push_steps(
                     })
                     .unwrap();
                 spent += started.elapsed();
+                assert_eq!(
+                    state(),
+                    moved,
+                    "{name} left its threads or reviews elsewhere"
+                );
                 store.restore(&seeded);
             }
             spent
@@ -631,6 +650,7 @@ fn stale_base_push(c: &mut Criterion) {
         (&store, &git),
         "refs/heads/main",
         (tip, tree),
+        0,
     );
 }
 
