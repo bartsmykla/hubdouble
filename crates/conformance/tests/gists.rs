@@ -263,6 +263,13 @@ async fn the_lists_show_secret_gists_only_to_their_owner() {
     // users/ghost/gists answers
     let ghost = body(&anonymous.get("users/ghost/gists").await, 200, "ghost");
     assert_eq!(ghost, json!([]));
+
+    // And a trailing encoded space after a login or a gist ID is dropped, as live
+    // users/octocat%20/gists and gists/6cad326836d38bd3a7ae%20 answer
+    let spaced = body(&anonymous.get("users/alice%20/gists").await, 200, "spaced");
+    assert_eq!(ids(&spaced), [public.as_str()]);
+    let read = anonymous.get(&format!("gists/{public}%20")).await;
+    assert_eq!(body(&read, 200, "spaced id")["id"], public.as_str());
 }
 
 #[tokio::test]

@@ -186,6 +186,14 @@ fn bench(c: &mut Criterion) {
         let change = json!({"files": {"file-0.md": {"content": format!("revision {n}\n")}}});
         world.call(&Method::PATCH, &one, "", &Bytes::from(change.to_string()));
     }
+    let mut n = REVISIONS;
+    c.bench_function("PATCH /gists/{gist_id} of one of 10 files", |b| {
+        b.iter(|| {
+            n += 1;
+            let change = json!({"files": {"file-1.md": {"content": format!("revision {n}\n")}}});
+            world.call(&Method::PATCH, &one, "", &Bytes::from(change.to_string()))
+        });
+    });
     let commits = format!("{one}/commits");
     for per_page in ["per_page=1", "per_page=100"] {
         let name = format!("GET /gists/{{gist_id}}/commits of 1001 revisions, {per_page}");

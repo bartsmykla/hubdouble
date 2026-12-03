@@ -41,7 +41,7 @@ pub(crate) fn writer<'c>(ctx: &'c Ctx<'_>) -> Result<&'c Arc<Account>, ApiError>
 
 pub(crate) fn find_with<'t>(tx: &'t Tx, key: &str, docs: &str) -> Result<&'t Arc<Gist>, ApiError> {
     tx.table::<Gists>()
-        .by_key(&key.to_ascii_lowercase())
+        .by_key(&key.trim_end_matches(' ').to_ascii_lowercase())
         .ok_or_else(|| ApiError::not_found().with_docs(docs))
 }
 
