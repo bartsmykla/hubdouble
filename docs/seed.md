@@ -548,7 +548,7 @@ Use `POST /_hubdouble/actions/oidc/token` with the admin token to mint a token f
 | `visibility` | `all`, `private`, or `selected` | No | `private` for an organization, none for a repository |
 | `repositories` | List of `owner/repo` strings | No | `[]` |
 
-Use letters, digits, and underscores in a name. Start it with a letter or underscore. The REST API refuses a variable name that starts with `GITHUB_`, as GitHub does; the seed takes it. The server stores the name in uppercase. A secret has metadata only.
+Use letters, digits, and underscores in a name. Start it with a letter or underscore. The REST API refuses a variable or secret name that starts with `GITHUB_`, as GitHub does. The seed accepts it. The server stores the name in uppercase. A secret has metadata only: the seed takes no value, and the REST API opens a sealed secret value only to check it. The public key of each repository, environment and organization is derived from its ID, so the seed has no field for it.
 
 With `environment`, the entry belongs to that environment of the repository. Seed the environment with the [`environment`](#environment) kind, in any place of the file: the API shows the entry once the repository has an environment of that name. Deleting the environment, its repository, or the organization deletes the entry.
 

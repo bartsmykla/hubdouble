@@ -3,13 +3,9 @@ missing:
     actions/add-custom-labels-to-self-hosted-runner-for-org
     actions/add-custom-labels-to-self-hosted-runner-for-repo
     actions/add-repo-access-to-self-hosted-runner-group-in-org
-    actions/add-selected-repo-to-org-secret
     actions/add-self-hosted-runner-to-group-for-org
     actions/approve-workflow-run
     actions/create-hosted-runner-for-org
-    actions/create-or-update-environment-secret
-    actions/create-or-update-org-secret
-    actions/create-or-update-repo-secret
     actions/create-org-actions-policy
     actions/create-registration-token-for-org
     actions/create-registration-token-for-repo
@@ -22,12 +18,9 @@ missing:
     actions/delete-artifact
     actions/delete-custom-image-from-org
     actions/delete-custom-image-version-from-org
-    actions/delete-environment-secret
     actions/delete-hosted-runner-for-org
     actions/delete-org-actions-policy
-    actions/delete-org-secret
     actions/delete-repo-actions-policy
-    actions/delete-repo-secret
     actions/delete-self-hosted-runner-from-org
     actions/delete-self-hosted-runner-from-repo
     actions/delete-self-hosted-runner-group-from-org
@@ -65,8 +58,6 @@ missing:
     actions/get-custom-image-for-org
     actions/get-custom-image-version-for-org
     actions/get-custom-oidc-sub-claim-for-repo
-    actions/get-environment-public-key
-    actions/get-environment-secret
     actions/get-fork-pr-contributor-approval-permissions-organization
     actions/get-fork-pr-contributor-approval-permissions-repository
     actions/get-github-actions-default-workflow-permissions-organization
@@ -81,14 +72,11 @@ missing:
     actions/get-hosted-runners-platforms-for-org
     actions/get-org-actions-policies
     actions/get-org-actions-policy
-    actions/get-org-public-key
-    actions/get-org-secret
     actions/get-pending-deployments-for-run
     actions/get-private-repo-fork-pr-workflows-settings-organization
     actions/get-private-repo-fork-pr-workflows-settings-repository
     actions/get-repo-actions-policies
     actions/get-repo-actions-policy
-    actions/get-repo-public-key
     actions/get-reviews-for-run
     actions/get-runner-version-deprecation-for-org
     actions/get-runner-version-deprecation-for-repo
@@ -103,16 +91,13 @@ missing:
     actions/list-concurrency-groups-for-workflow-run
     actions/list-custom-image-versions-for-org
     actions/list-custom-images-for-org
-    actions/list-environment-secrets
     actions/list-github-hosted-runners-in-group-for-org
     actions/list-hosted-runners-for-org
     actions/list-labels-for-self-hosted-runner-for-org
     actions/list-labels-for-self-hosted-runner-for-repo
-    actions/list-org-secrets
     actions/list-repo-access-to-self-hosted-runner-group-in-org
     actions/list-runner-applications-for-org
     actions/list-runner-applications-for-repo
-    actions/list-selected-repos-for-org-secret
     actions/list-selected-repositories-enabled-github-actions-organization
     actions/list-selected-repositories-self-hosted-runners-organization
     actions/list-self-hosted-runner-groups-for-org
@@ -125,7 +110,6 @@ missing:
     actions/remove-custom-label-from-self-hosted-runner-for-org
     actions/remove-custom-label-from-self-hosted-runner-for-repo
     actions/remove-repo-access-to-self-hosted-runner-group-in-org
-    actions/remove-selected-repo-from-org-secret
     actions/remove-self-hosted-runner-from-group-for-org
     actions/review-custom-gates-for-run
     actions/review-pending-deployments-for-run
@@ -151,7 +135,6 @@ missing:
     actions/set-private-repo-fork-pr-workflows-settings-organization
     actions/set-private-repo-fork-pr-workflows-settings-repository
     actions/set-repo-access-to-self-hosted-runner-group-in-org
-    actions/set-selected-repos-for-org-secret
     actions/set-selected-repositories-enabled-github-actions-organization
     actions/set-selected-repositories-self-hosted-runners-organization
     actions/set-self-hosted-runners-in-group-for-org

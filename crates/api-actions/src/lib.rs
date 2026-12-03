@@ -4,6 +4,7 @@ mod lifecycle;
 mod oidc;
 mod runners;
 mod runs;
+mod secrets;
 #[cfg(test)]
 mod tests;
 mod variables;
@@ -84,6 +85,7 @@ pub fn register(r: &mut Registrar<'_>) {
     runners::register(r);
     configuration::register(r);
     variables::register(r.rest);
+    secrets::register(r.rest);
     oidc::register(r);
     admin::register(r.admin);
 }
