@@ -837,6 +837,44 @@ async fn a_per_seat_purchase_needs_its_seats_and_a_trial_gets_its_end() {
         read["marketplace_purchase"]["next_billing_date"],
         "2026-01-15T00:00:00Z"
     );
+
+    // When the trial is turned off
+    let carol = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::CAROL
+    );
+    let off = server
+        .admin(
+            Method::PATCH,
+            &carol,
+            Some(&json!({"on_free_trial": false})),
+        )
+        .await;
+    assert_eq!(off.status, StatusCode::OK, "{:?}", off.body);
+
+    // Then it has no end any more, as GitHub pairs no trial with no end
+    let read = ok(&app(&server)
+        .get(&format!(
+            "marketplace_listing/accounts/{}",
+            fixture::CAROL_ID
+        ))
+        .await);
+    assert_eq!(
+        read["marketplace_purchase"]["free_trial_ends_on"],
+        Value::Null
+    );
+
+    for body in [
+        json!({"plan": FREE_PLAN_ID, "on_free_trial": true}),
+        json!({"plan": FREE_PLAN_ID, "effective_date": "2026-03-01T00:00:00Z"}),
+    ] {
+        // When a trial goes on a plan without one, or a date comes with a change at once
+        let answer = server.admin(Method::PATCH, &carol, Some(&body)).await;
+
+        // Then the change is refused
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
 }
 
 #[tokio::test]

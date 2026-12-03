@@ -156,10 +156,39 @@ fn plan_of(tx: &Tx, app_id: i64, plan_id: i64) -> Result<Plan, ApiError> {
 const FREE_TRIAL_SECONDS: i64 = 14 * 86_400;
 
 fn trial_end(on_trial: bool, given: Option<Timestamp>, now: Timestamp) -> Option<Timestamp> {
-    match given {
-        Some(date) => Some(date),
-        None => on_trial.then(|| now.plus_seconds(FREE_TRIAL_SECONDS)),
+    on_trial.then(|| given.unwrap_or_else(|| now.plus_seconds(FREE_TRIAL_SECONDS)))
+}
+
+fn applied(
+    before: &Purchase,
+    input: &Change,
+    mut next: Purchase,
+    has_trial: bool,
+    now: Timestamp,
+) -> Result<Purchase, ApiError> {
+    next.on_free_trial = input.on_free_trial.unwrap_or(before.on_free_trial);
+    if next.on_free_trial && !has_trial {
+        return Err(no_trial());
     }
+    next.free_trial_ends_on = trial_end(
+        next.on_free_trial,
+        input
+            .free_trial_ends_on
+            .or(before.free_trial_ends_on.filter(|_| before.on_free_trial)),
+        now,
+    );
+    let started = next.on_free_trial && !before.on_free_trial;
+    next.next_billing_date = match (input.next_billing_date, before.next_billing_date) {
+        (Some(date), _) => Some(date),
+        (None, _) if started => next.free_trial_ends_on,
+        (None, Some(date)) if date <= now => Some(next_billing(date, now, &next.billing_cycle)?),
+        (None, other) => other,
+    };
+    Ok(next)
+}
+
+fn no_trial() -> ApiError {
+    ApiError::unprocessable("The plan has no free trial")
 }
 
 fn days_in(year: i64, month: i64) -> i64 {
@@ -211,7 +240,11 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     let s: PurchaseSeed = decode(v)?;
     let app_id = seeded_app(&ctx.tx, &s.app)?.id;
     let account_id = holder(&ctx.tx, &s.account)?.id;
-    let per_unit = plan_of(&ctx.tx, app_id, s.plan)?.price_model == PriceModel::PerUnit;
+    let plan = plan_of(&ctx.tx, app_id, s.plan)?;
+    let per_unit = plan.price_model == PriceModel::PerUnit;
+    if s.on_free_trial && !plan.has_free_trial {
+        return Err(no_trial());
+    }
     let sender_id = sender(&ctx.tx, s.sender.as_deref(), account_id)?;
     let billing_cycle = cycle(s.billing_cycle)?.unwrap_or_else(|| "monthly".to_owned());
     if ctx
@@ -312,17 +345,17 @@ fn change(
     tx: &mut TxMut<'_>,
     params: &Params,
     now: Timestamp,
-    input: Change,
+    mut input: Change,
 ) -> Result<Value, ApiError> {
     let before = find(tx, params)?;
     let sender_id = sender(tx, input.sender.as_deref(), before.account_id)?;
-    let billing_cycle = cycle(input.billing_cycle)?;
+    let billing_cycle = cycle(input.billing_cycle.take())?;
     let other = input.on_free_trial.is_some()
         || input.free_trial_ends_on.is_some()
         || input.next_billing_date.is_some();
-    if input.pending && other {
+    if input.pending && other || !input.pending && input.effective_date.is_some() {
         return Err(ApiError::unprocessable(
-            "A pending change takes a plan, a unit count and a billing cycle only",
+            "A pending change takes a plan, a unit count, a billing cycle and an effective date only",
         ));
     }
     let due = before
@@ -333,7 +366,8 @@ fn change(
         .plan
         .or(due.map(|change| change.plan_id))
         .unwrap_or(before.plan_id);
-    let per_unit = plan_of(tx, before.app_id, plan_id)?.price_model == PriceModel::PerUnit;
+    let plan = plan_of(tx, before.app_id, plan_id)?;
+    let (per_unit, has_trial) = (plan.price_model == PriceModel::PerUnit, plan.has_free_trial);
     let unit_count = input
         .unit_count
         .or(due.and_then(|change| change.unit_count))
@@ -379,28 +413,20 @@ fn change(
         )?;
         return Ok(json!({ "id": next.id }));
     }
-    let cycle_now = billing_cycle.unwrap_or_else(|| before.billing_cycle.clone());
-    let on_free_trial = input.on_free_trial.unwrap_or(before.on_free_trial);
-    let free_trial_ends_on = trial_end(
-        on_free_trial,
-        input.free_trial_ends_on.or(before.free_trial_ends_on),
-        now,
-    );
-    let next = Purchase {
-        plan_id,
-        unit_count,
-        billing_cycle: cycle_now.clone(),
-        on_free_trial,
-        free_trial_ends_on,
-        next_billing_date: match (input.next_billing_date, before.next_billing_date) {
-            (Some(date), _) => Some(date),
-            (None, Some(date)) if date <= now => Some(next_billing(date, now, &cycle_now)?),
-            (None, other) => other,
+    let next = applied(
+        &before,
+        &input,
+        Purchase {
+            plan_id,
+            unit_count,
+            billing_cycle: billing_cycle.unwrap_or_else(|| before.billing_cycle.clone()),
+            pending: None,
+            updated_at: now,
+            ..before.clone()
         },
-        pending: None,
-        updated_at: now,
-        ..before.clone()
-    };
+        has_trial,
+        now,
+    )?;
     tx.table_mut::<Purchases>().replace(next.clone())?;
     let current = hook_purchase(tx, &next, next.plan_id, next.unit_count)?;
     send(

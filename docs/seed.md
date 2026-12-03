@@ -247,8 +247,8 @@ An account's purchase of a plan of an App's listing; an account holds at most on
 | `plan` | Integer plan ID of the App's listing | Yes | None |
 | `billing_cycle` | `monthly` or `yearly` | No | `monthly` |
 | `unit_count` | Integer | Yes, at least 1, for a `PER_UNIT` plan | None. Kept only for a `PER_UNIT` plan |
-| `on_free_trial` | Boolean | No | `false` |
-| `free_trial_ends_on` | RFC 3339 timestamp | No | 14 days after the purchase when `on_free_trial` is true, else none |
+| `on_free_trial` | Boolean | No | `false`. Needs a plan with `has_free_trial` |
+| `free_trial_ends_on` | RFC 3339 timestamp | No | 14 days after the purchase when `on_free_trial` is true, else none, which a given value is too |
 | `next_billing_date` | RFC 3339 timestamp | No | The trial's end on a free trial, else the purchase day one month later, one year later for `yearly`, at the end of a shorter month |
 | `sender` | User login string | No | The account if it is a user, else the organization's first admin, else the organization |
 
