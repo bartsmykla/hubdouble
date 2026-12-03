@@ -48,12 +48,13 @@ fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Resu
 /// The IDs of the private forks, of the named private repositories or of forks below them, that
 /// one of `users` owns and whose parent the owner reaches now. A change takes them before it
 /// writes and hands them to [`revoke_forks`] after, so only a fork whose access the change ended
-/// goes. The repositories are the organization's own or direct forks of them that another
-/// account owns. Forks of other users, a fork that an organization owns, and what lies below it,
-/// are not taken.
-pub fn reached_forks(tx: &Tx, repo_ids: &[i64], users: &[i64]) -> Vec<i64> {
+/// goes. The repositories are those of the organization `org_id` or direct forks of them that
+/// another account owns. Forks of other users, a fork that another organization owns, and what
+/// lies below it, are not taken; a fork that `org_id` owns is passed through.
+pub fn reached_forks(tx: &Tx, org_id: i64, repo_ids: &[i64], users: &[i64]) -> Vec<i64> {
     let repos = tx.table::<Repos>();
     let mut reached = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut below: Vec<i64> = repo_ids
         .iter()
         .filter(|id| repos.get(**id).is_some_and(|r| r.is_private()))
@@ -61,7 +62,8 @@ pub fn reached_forks(tx: &Tx, repo_ids: &[i64], users: &[i64]) -> Vec<i64> {
         .collect();
     while let Some(id) = below.pop() {
         for fork in repos.forks(id) {
-            if owned_by_organization(tx, fork) || reached.contains(&fork.id) {
+            let elsewhere = fork.owner_id != org_id && owned_by_organization(tx, fork);
+            if elsewhere || !seen.insert(fork.id) {
                 continue;
             }
             below.push(fork.id);

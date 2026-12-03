@@ -1554,6 +1554,41 @@ async fn a_team_grant_upstream_beyond_the_access_depth_does_not_keep_a_fork() {
 }
 
 #[tokio::test]
+async fn a_team_write_reaches_forks_below_a_fork_of_the_same_organization() {
+    // Given readers, bob's only way to acme/private, acme's own private fork bridge of it, and
+    // bob's private fork of acme/bridge, which he reaches through readers' inherited grant
+    let server = setup()
+        .entry(json!({
+            "kind": "repository", "owner": "acme", "name": "bridge",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "work",
+            "fork_of": "acme/bridge", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Readers",
+            "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }))
+        .start()
+        .await;
+    let bob = client(&server, BOB);
+    expect(bob.get("repos/bob/work").await, 200);
+
+    // When alice removes acme/private from readers
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/readers/repos/acme/private")
+            .await,
+        204,
+    );
+
+    // Then bob's fork goes, as only another organization's fork shields the forks below it
+    expect(bob.get("repos/bob/work").await, 404);
+}
+
+#[tokio::test]
 async fn an_individual_grant_upstream_does_not_keep_a_fork_whose_parent_access_ended() {
     // Given bob, a collaborator of acme/private, holders, his only way to other's private
     // direct fork of it, and bob's private fork of other's fork

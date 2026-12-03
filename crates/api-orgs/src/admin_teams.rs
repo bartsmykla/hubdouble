@@ -425,8 +425,9 @@ pub fn save(
     }
     team.updated_at = now;
     let moved = (team.parent_id != old.parent_id).then(|| {
+        let org_id = old.org_id;
         let old = std::slice::from_ref(old);
-        changes::reached_forks(tx, &granted_repos(tx, old), &members_below(tx, old))
+        changes::reached_forks(tx, org_id, &granted_repos(tx, old), &members_below(tx, old))
     });
     let saved = Arc::new(team);
     tx.table_mut::<Teams>().replace(saved.clone())?;
@@ -471,7 +472,12 @@ pub fn remove(
         events::team(tx, source, "deleted", team, None, None);
     }
     let teams: Vec<Team> = gone.iter().map(|t| Team::clone(t)).collect();
-    let lost = changes::reached_forks(tx, &granted_repos(tx, &teams), &members_below(tx, &teams));
+    let lost = changes::reached_forks(
+        tx,
+        org_id,
+        &granted_repos(tx, &teams),
+        &members_below(tx, &teams),
+    );
     tx.delete(&Deleted::Team(gone[0].clone()))?;
     changes::revoke_forks(tx, &lost)
 }
@@ -617,6 +623,7 @@ pub fn change_member(
     let lost = if role.is_none() {
         changes::reached_forks(
             tx,
+            team.org_id,
             &granted_repos(tx, std::slice::from_ref(team)),
             &[user.id],
         )
@@ -730,7 +737,7 @@ pub fn change_repo(
     updated.updated_at = now;
     let lost = if role.is_none() {
         let members = members_below(tx, std::slice::from_ref(team));
-        changes::reached_forks(tx, &[repository.id], &members)
+        changes::reached_forks(tx, team.org_id, &[repository.id], &members)
     } else {
         Vec::new()
     };
