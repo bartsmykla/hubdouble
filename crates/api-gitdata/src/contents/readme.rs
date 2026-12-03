@@ -110,8 +110,9 @@ fn readme(ctx: &Ctx<'_>, dir: Option<&str>) -> Result<Reply, ApiError> {
         data
     };
     if let Some(content_type) = accepted_type(ctx, "html") {
-        return typed_reply(&content_type, html(&path, &data))?
-            .header(http::header::ETAG, &format!("\"{id}\""));
+        return Ok(typed_reply(&content_type, html(&path, &data))?
+            .header(http::header::ETAG, &format!("\"{id}\""))?
+            .modified(commit.committer.time));
     }
     let links = Links::of(ctx)?;
     let at = At {
