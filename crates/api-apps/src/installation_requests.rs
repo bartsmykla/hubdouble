@@ -1,8 +1,8 @@
 use hubdouble_admin::SeedCtx;
-use hubdouble_model::{AccountKind, ApiError, Timestamp, node_id};
+use hubdouble_model::{AccountKind, ApiError, MembershipState, Timestamp, node_id};
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Registry, Reply};
-use hubdouble_store::{Accounts, Entity, Installations, Rows, Tx};
+use hubdouble_store::{Accounts, Entity, Installations, Memberships, Rows, Tx};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -101,6 +101,16 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         .filter(|a| a.kind == AccountKind::User)
         .ok_or_else(|| ApiError::unprocessable("No such user"))?
         .id;
+    if !ctx
+        .tx
+        .table::<Memberships>()
+        .of(account, requester)
+        .is_some_and(|m| m.state == MembershipState::Active)
+    {
+        return Err(ApiError::unprocessable(
+            "The requester is not a member of the organization",
+        ));
+    }
     let id = s.id.unwrap_or_else(|| ctx.tx.next_id());
     let created_at = s.created_at.unwrap_or_else(|| ctx.clock.now());
     ctx.tx

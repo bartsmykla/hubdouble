@@ -164,9 +164,12 @@ fn applied(
     input: &Change,
     mut next: Purchase,
     has_trial: bool,
+    scheduled: bool,
     now: Timestamp,
 ) -> Result<Purchase, ApiError> {
-    next.on_free_trial = input.on_free_trial.unwrap_or(before.on_free_trial);
+    next.on_free_trial = input
+        .on_free_trial
+        .unwrap_or(before.on_free_trial && !scheduled);
     if next.on_free_trial && !has_trial {
         return Err(no_trial());
     }
@@ -177,10 +180,11 @@ fn applied(
             .or(before.free_trial_ends_on.filter(|_| before.on_free_trial)),
         now,
     );
-    let started = next.on_free_trial && !before.on_free_trial;
+    let follows_trial =
+        next.on_free_trial && (!before.on_free_trial || input.free_trial_ends_on.is_some());
     next.next_billing_date = match (input.next_billing_date, before.next_billing_date) {
         (Some(date), _) => Some(date),
-        (None, _) if started => next.free_trial_ends_on,
+        (None, _) if follows_trial => next.free_trial_ends_on,
         (None, Some(date)) if date <= now => Some(next_billing(date, now, &next.billing_cycle)?),
         (None, other) => other,
     };
@@ -399,6 +403,8 @@ fn change(
         tx.table_mut::<Purchases>().replace(next.clone())?;
         let coming = Purchase {
             billing_cycle: billing_cycle.unwrap_or_else(|| before.billing_cycle.clone()),
+            on_free_trial: false,
+            free_trial_ends_on: None,
             ..next.clone()
         };
         let upcoming = hook_purchase(tx, &coming, plan_id, unit_count)?;
@@ -425,6 +431,7 @@ fn change(
             ..before.clone()
         },
         has_trial,
+        due.is_some(),
         now,
     )?;
     tx.table_mut::<Purchases>().replace(next.clone())?;

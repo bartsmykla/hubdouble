@@ -478,6 +478,21 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
     assert!(requests[0]["node_id"].is_string());
 
     // When the other App lists its own
+    // When a request names a requester who is not a member of the organization
+    let outsider = server
+        .admin(
+            Method::POST,
+            "installation_request",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "requester": fixture::CAROL}),
+            ),
+        )
+        .await;
+
+    // Then it is refused, as only a member asks the organization's owner
+    assert_eq!(outsider.status, StatusCode::UNPROCESSABLE_ENTITY);
+
     let other = ok(&GoGithub::new(&server)
         .with_token(OTHER_JWT)
         .get("app/installation-requests?per_page=1")
@@ -793,6 +808,52 @@ async fn an_app_without_a_listing_or_with_a_draft_plan_sells_nothing() {
 }
 
 #[tokio::test]
+async fn a_scheduled_downgrade_from_a_trial_applies_and_ends_the_trial() {
+    // Given carol on a trial of the paid plan, with a downgrade to the free plan scheduled
+    let server = market().start().await;
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
+                         "plan": PRO_PLAN_ID, "on_free_trial": true})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+    let carol = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::CAROL
+    );
+    let pending = server
+        .admin(
+            Method::PATCH,
+            &carol,
+            Some(&json!({"plan": FREE_PLAN_ID, "pending": true})),
+        )
+        .await;
+    assert_eq!(pending.status, StatusCode::OK, "{:?}", pending.body);
+
+    // When the change takes effect with an empty change
+    let applied = server.admin(Method::PATCH, &carol, Some(&json!({}))).await;
+
+    // Then the free plan holds without a trial, which the free plan does not offer
+    assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.body);
+    let read = ok(&app(&server)
+        .get(&format!(
+            "marketplace_listing/accounts/{}",
+            fixture::CAROL_ID
+        ))
+        .await);
+    assert_eq!(read["marketplace_purchase"]["plan"]["id"], FREE_PLAN_ID);
+    assert_eq!(read["marketplace_purchase"]["on_free_trial"], false);
+    assert_eq!(
+        read["marketplace_purchase"]["free_trial_ends_on"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
 async fn a_per_seat_purchase_needs_its_seats_and_a_trial_gets_its_end() {
     // Given the listing with a per-seat plan of the other App
     let server = market().start().await;
@@ -838,12 +899,34 @@ async fn a_per_seat_purchase_needs_its_seats_and_a_trial_gets_its_end() {
         "2026-01-15T00:00:00Z"
     );
 
-    // When the trial is turned off
+    // When the trial's end moves
     let carol = format!(
         "marketplace_purchase/{}/{}",
         fixture::APP_SLUG,
         fixture::CAROL
     );
+    let moved = server
+        .admin(
+            Method::PATCH,
+            &carol,
+            Some(&json!({"free_trial_ends_on": "2026-01-18T00:00:00Z"})),
+        )
+        .await;
+    assert_eq!(moved.status, StatusCode::OK, "{:?}", moved.body);
+
+    // Then the first bill moves with it
+    let read = ok(&app(&server)
+        .get(&format!(
+            "marketplace_listing/accounts/{}",
+            fixture::CAROL_ID
+        ))
+        .await);
+    assert_eq!(
+        read["marketplace_purchase"]["next_billing_date"],
+        "2026-01-18T00:00:00Z"
+    );
+
+    // When the trial is turned off
     let off = server
         .admin(
             Method::PATCH,
@@ -1110,7 +1193,7 @@ async fn a_new_marketplace_or_manifest_object_takes_only_a_free_id() {
         (
             "installation_request",
             json!({"id": PRO_PLAN_ID, "app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
-                   "requester": fixture::BOB}),
+                   "requester": fixture::ALICE}),
         ),
         (
             "marketplace_plan",
@@ -1152,7 +1235,7 @@ async fn deleting_the_owner_of_an_app_or_an_account_leaves_none_of_their_rows() 
                       "account": fixture::SSO_ORG, "requester": fixture::ALICE}))
         .entry(
             json!({"kind": "installation_request", "app": fixture::APP_SLUG,
-                      "account": fixture::SSO_ORG, "requester": fixture::CAROL}),
+                      "account": fixture::ORG, "requester": fixture::BOB}),
         )
         .entry(manifest(
             CODE,

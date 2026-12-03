@@ -215,7 +215,7 @@ A user's request to install an App on an account. `GET /app/installation-request
 | `id` | Integer | No | Allocated ID |
 | `app` | Integer App ID or string App slug | Yes | None |
 | `account` | Organization login string | Yes | None. A user installs an App on their own account without a request |
-| `requester` | User login string | Yes | None |
+| `requester` | Login string of an active member of the organization | Yes | None |
 | `created_at` | RFC 3339 timestamp | No | The server's time |
 
 ## `marketplace_plan`
