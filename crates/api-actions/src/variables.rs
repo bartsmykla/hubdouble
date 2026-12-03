@@ -232,12 +232,18 @@ fn fields(place: Place) -> &'static [&'static str] {
     }
 }
 
-fn beyond_reach_kept(tx: &Tx, actor: &Actor, mut selected: Vec<i64>, had: &[i64]) -> Vec<i64> {
+fn beyond_reach_kept(
+    tx: &Tx,
+    actor: &Actor,
+    org: i64,
+    mut selected: Vec<i64>,
+    had: &[i64],
+) -> Vec<i64> {
     for id in had {
         let out_of_reach = tx
             .table::<Repos>()
             .get(*id)
-            .is_some_and(|r| !reaches(tx, actor, r));
+            .is_some_and(|r| r.owner_id == org && !reaches(tx, actor, r));
         if out_of_reach && !selected.contains(id) {
             selected.push(*id);
         }
@@ -318,14 +324,15 @@ fn org_access(
         (Visibility::Selected, Some(ids)) => beyond_reach_kept(
             ctx.tx(),
             ctx.actor(),
+            org,
             checked_repos(ctx.tx(), ctx.actor(), org, ids)?,
             had.map_or(&[], |(_, ids)| ids),
         ),
         (Visibility::Selected, None) => had.map_or_else(Vec::new, |(_, ids)| ids.to_vec()),
-        (_, Some(_)) => {
+        (_, Some(ids)) if !ids.is_empty() => {
             return Err(field_error("selected_repository_ids", "invalid", None));
         }
-        (_, None) => Vec::new(),
+        (_, _) => Vec::new(),
     };
     Ok((visibility, selected))
 }
@@ -465,7 +472,8 @@ fn set_selected(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         &body.selected_repository_ids,
     )?;
     let mut changed = (*entry).clone();
-    changed.selected = beyond_reach_kept(ctx.tx(), ctx.actor(), selected, &entry.selected);
+    changed.selected =
+        beyond_reach_kept(ctx.tx(), ctx.actor(), owner.id(), selected, &entry.selected);
     ctx.tx_mut()?.table_mut::<Entries>().replace(changed)?;
     Ok(Reply::empty())
 }

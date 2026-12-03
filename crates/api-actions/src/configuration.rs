@@ -505,8 +505,17 @@ pub(crate) fn admin(
     permission: &'static str,
     write: bool,
 ) -> Result<(), ApiError> {
+    let personal = ctx
+        .tx()
+        .table::<Accounts>()
+        .get(repo.owner_id)
+        .is_some_and(|a| a.kind != AccountKind::Organization);
     if let Actor::User { user, .. } = ctx.actor()
-        && hubdouble_auth::repo_role(ctx.tx(), user.id, repo) < Some(RepoRole::Admin)
+        && if personal {
+            user.id != repo.owner_id
+        } else {
+            hubdouble_auth::repo_role(ctx.tx(), user.id, repo) < Some(RepoRole::Admin)
+        }
     {
         return Err(refused(
             ctx,

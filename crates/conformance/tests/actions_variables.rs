@@ -1180,13 +1180,6 @@ async fn a_body_that_is_no_object_or_holds_null_changes_nothing() {
         &json!([[fixture::PRIVATE_REPO_ID]]),
     )
     .await;
-    let empty = send(
-        &client,
-        Method::PATCH,
-        &format!("{ORG_VARIABLES}/shared"),
-        &json!({"visibility": "all", "selected_repository_ids": []}),
-    )
-    .await;
     let nulls = [json!({"value": null}), json!({"name": null, "value": "2"})];
     let mut answers = Vec::new();
     for body in &nulls {
@@ -1195,11 +1188,6 @@ async fn a_body_that_is_no_object_or_holds_null_changes_nothing() {
 
     // Then each is refused, and nothing changed
     assert_eq!(array.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(empty.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        client.get(&format!("{ORG_VARIABLES}/shared")).await.json()["visibility"],
-        "selected"
-    );
     for answer in answers {
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
     }
@@ -1417,4 +1405,96 @@ async fn a_public_repo_token_writes_the_variables_of_a_public_repository_only() 
     // and the private repository stays hidden
     assert_eq!(public.status, StatusCode::CREATED);
     assert_eq!(private.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_empty_selection_beside_another_visibility_selects_nothing() {
+    // Given an organization variable for selected repositories
+    let server = server().await;
+    let client = writer(&server);
+    created(
+        &client,
+        ORG_VARIABLES,
+        &json!({"name": "shared", "value": "1", "visibility": "selected",
+                "selected_repository_ids": [fixture::PUBLIC_REPO_ID]}),
+    )
+    .await;
+
+    // When it becomes visible to all with an empty list beside, as the shared RepoAccess
+    // contract of the model crate answers it
+    no_content(
+        &client,
+        Method::PATCH,
+        &format!("{ORG_VARIABLES}/shared"),
+        &json!({"visibility": "all", "selected_repository_ids": []}),
+    )
+    .await;
+
+    // Then it reaches every repository
+    let read = client.get(&format!("{ORG_VARIABLES}/shared")).await.json();
+    assert_eq!(read["visibility"], "all");
+    assert_eq!(org_names(&client, "private").await, ["SHARED"]);
+}
+
+#[tokio::test]
+async fn only_the_owner_writes_the_environment_variables_of_a_personal_repository() {
+    // Given alice's repository with an environment, and bob as a collaborator with admin
+    let server = start(vec![
+        json!({"kind": "repository", "owner": fixture::ALICE, "name": "demo",
+               "collaborators": [{"login": fixture::BOB, "permission": "admin"}]}),
+        json!({"kind": "environment", "repository": "alice/demo", "name": "prod"}),
+    ])
+    .await;
+    let path = "repos/alice/demo/environments/prod/variables";
+    let body = json!({"name": "MODE", "value": "1"});
+
+    // When bob and then alice create a variable of the environment
+    let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
+    let refused = send(&bob, Method::POST, path, &body).await;
+
+    // Then only the owner's is created, as the guide asks the owner of a personal repository
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    created(&alice(&server), path, &body).await;
+}
+
+#[tokio::test]
+async fn clearing_a_selection_forgets_a_repository_that_left_the_organization() {
+    // Given an organization variable that selects acme/public
+    let server = server().await;
+    let client = writer(&server);
+    created(
+        &client,
+        ORG_VARIABLES,
+        &json!({"name": "shared", "value": "1", "visibility": "selected",
+                "selected_repository_ids": [fixture::PUBLIC_REPO_ID]}),
+    )
+    .await;
+    let move_to = |owner: i64| {
+        server
+            .server
+            .services()
+            .store
+            .update(|tx| {
+                let mut repo =
+                    (**tx.table::<Repos>().get(fixture::PUBLIC_REPO_ID).unwrap()).clone();
+                repo.owner_id = owner;
+                tx.table_mut::<Repos>().replace(repo)?;
+                Ok(())
+            })
+            .unwrap();
+    };
+
+    // When acme/public leaves acme, the selection is cleared, and the repository comes back
+    move_to(fixture::BOB_ID);
+    no_content(
+        &client,
+        Method::PUT,
+        &format!("{ORG_VARIABLES}/shared/repositories"),
+        &json!({"selected_repository_ids": []}),
+    )
+    .await;
+    move_to(fixture::ORG_ID);
+
+    // Then the cleared selection stays empty
+    assert_eq!(selected(&client, "shared").await, Vec::<i64>::new());
 }
