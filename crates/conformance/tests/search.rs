@@ -2107,6 +2107,55 @@ async fn a_rest_search_with_several_errors_answers_the_one_that_github_answers_f
 }
 
 #[tokio::test]
+async fn a_rest_search_answers_a_page_past_i64_max_before_every_error_but_no_text() {
+    // Given a page whose offset passes i64::MAX, and texts that each hold one other error
+    let server = server().await;
+    let error = async |token: Option<&str>, query: &str| {
+        let answer = rest(
+            &server,
+            token,
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+        (answer.status, answer.json())
+    };
+    let alice = Some(fixture::ALICE_TOKEN);
+    let repo = "repo:acme/public";
+    let past = "page=9223372036854775808&per_page=1";
+    let overflow = error(alice, &format!("{repo}+bug&{past}")).await;
+    assert_eq!(overflow.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (mut alone, mut found) = (Vec::new(), Vec::new());
+    for (token, query) in [
+        (alice, String::new()),
+        (None, format!("{repo}+linked:zzz&search_type=semantic")),
+        (alice, format!("{repo}+linked:zzz+AND+OR+NOT+AND+OR+NOT")),
+        (alice, format!("{repo}+{}", ["word"; 52].join("+"))),
+        (
+            alice,
+            format!("{repo}+a+AND+b+AND+c+AND+d+AND+e+AND+f+AND+g"),
+        ),
+        (alice, format!("{repo}+status:zzz")),
+        (alice, format!("{repo}+author:zzzzzzqq-nouser-x")),
+        (alice, format!("{repo}+comments:%3Eabc")),
+        (alice, "repo:acme/zzzzzzqq+bug".to_owned()),
+        (alice, format!("{repo}+linked:zzz")),
+    ] {
+        alone.push(error(token, &query).await);
+        // When the request also asks for the page past i64::MAX
+        found.push(error(token, &format!("{query}&{past}")).await);
+    }
+
+    // Then live jquery/jquery searches answered no text first, and the page for every other
+    // error
+    assert!(alone.iter().all(|error| *error != overflow));
+    let mut expected = vec![alone[0].clone()];
+    expected.resize(alone.len(), overflow);
+    assert_eq!(found, expected);
+}
+
+#[tokio::test]
 async fn rest_search_reads_repeated_visibility_lock_and_draft_qualifiers_as_github_does() {
     // Given the search records, where acme/public is public, no item is locked, and Proposal
     // beta is a draft, and the searches that each case must equal

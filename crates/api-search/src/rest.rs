@@ -60,6 +60,7 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if text.trim().is_empty() {
         return Err(invalid("missing", None, MISSING_DOCS));
     }
+    let Page { page, per_page } = ctx.page_params()?;
     let semantic = match ctx.query().get("search_type") {
         Some("semantic") => Some("semantic"),
         Some("hybrid") => Some("hybrid"),
@@ -111,7 +112,6 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if let Some(linked @ (Refusal::Linked | Refusal::LinkedType)) = q.refusal {
         return Err(refused(linked, false));
     }
-    let Page { page, per_page } = ctx.page_params()?;
     if (page - 1).saturating_mul(per_page) >= RESULTS {
         return Err(
             ApiError::unprocessable("Only the first 1000 search results are available")
