@@ -6,10 +6,10 @@ use hubdouble_admin::ruleset_repository;
 use hubdouble_auth::{Actor, Target, authorize, ruleset_bypass};
 use hubdouble_git::{Git, ObjectId, Ref};
 use hubdouble_model::{
-    ApiError, Grant, MembershipState, OrgRole, Repo, Requirement, RulesetSource, Scope,
+    ApiError, Grant, IssueState, MembershipState, OrgRole, Repo, Requirement, RulesetSource, Scope,
 };
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Memberships, Repos, Rulesets, Tx};
+use hubdouble_store::{Issues, Memberships, Repos, Rulesets, Tx};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -159,6 +159,16 @@ pub(crate) fn rename_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     if git.resolve_ref(tx, repo.id, &new_ref).is_ok() {
         return Err(ApiError::unprocessable("Reference already exists").with_docs(RENAME_DOCS));
+    }
+    let open_base = tx.table::<Issues>().in_repo(repo.id).any(|issue| {
+        issue.state == IssueState::Open
+            && issue.pull.as_ref().is_some_and(|p| p.base.ref_name == old)
+    });
+    if open_base {
+        return Err(ApiError::unprocessable(
+            "hubdouble cannot rename a branch that open pull requests are based on",
+        )
+        .with_docs(RENAME_DOCS));
     }
     if !rulesets_allow_rename(tx, ctx.actor(), &repo, (&old, &new)) {
         return Err(

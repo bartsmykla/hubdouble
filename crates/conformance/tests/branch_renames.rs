@@ -296,3 +296,30 @@ async fn a_repository_admin_keeps_a_branch_under_its_organization_rulesets() {
     assert_eq!(within_by_bob.status, StatusCode::CREATED);
     assert_eq!(out_by_owner.status, StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn a_branch_that_open_pull_requests_are_based_on_keeps_its_name() {
+    // Given an open pull request from feature into develop
+    let s = server_with(
+        "write",
+        &[
+            json!({"kind": "pull_request", "repository": "acme/public", "user": "alice",
+                 "title": "feature into develop", "head": "feature", "base": "develop"}),
+        ],
+    )
+    .await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When develop is renamed, and then feature, the head of that pull request
+    let base = rename(&client, "develop", &json!({"new_name": "development"})).await;
+    let head = rename(&client, "feature", &json!({"new_name": "feature-2"})).await;
+
+    // Then the base rename is refused, so the pull request stays open on develop instead of
+    // being closed by a deletion (GitHub would retarget it, which hubdouble cannot, docs/fidelity.md)
+    assert_eq!(base.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(tip(&client, "develop").await.status, StatusCode::OK);
+    let pull = client.get("repos/acme/public/pulls/1").await.json();
+    assert_eq!(pull["state"], "open");
+    assert_eq!(pull["base"]["ref"], "develop");
+    assert_eq!(head.status, StatusCode::CREATED);
+}
