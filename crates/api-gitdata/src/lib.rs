@@ -9,6 +9,7 @@ mod refs;
 mod repos;
 mod tree_edit;
 mod tree_view;
+mod upstream;
 
 use hubdouble_admin::Registrar;
 use hubdouble_git::{
@@ -90,6 +91,11 @@ fn register_rest(rest: &mut hubdouble_rest::Registry) {
     rest.handle("repos/get-commit", READ_CONTENTS, repos::get_commit);
     rest.handle("repos/compare-commits", READ_CONTENTS, repos::compare);
     rest.handle("repos/merge", WRITE_CONTENTS, repos::merge);
+    rest.handle(
+        "repos/merge-upstream",
+        WRITE_CONTENTS,
+        upstream::merge_upstream,
+    );
     rest.handle("repos/get-branch", READ_CONTENTS, repos::get_branch);
     rest.handle(
         "repos/list-branches",
