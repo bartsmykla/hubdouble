@@ -151,12 +151,9 @@ fn render(ctx: &Ctx<'_>, gist: &Gist, revision: Option<&Revision>) -> Result<Rep
         tx: ctx.tx(),
         urls: ctx.urls(),
         base64: wants_base64(ctx),
+        forks_and_history: ctx.header("x-github-api-version") != Some("2026-03-10"),
     };
-    let mut rendered = view.gist(gist, revision, true);
-    if ctx.header("x-github-api-version") == Some("2026-03-10") {
-        rendered = rendered.without_forks_and_history();
-    }
-    Ok(Reply::json(&rendered)?.modified(gist.updated_at))
+    Ok(Reply::json(&view.gist(gist, revision, true))?.modified(gist.updated_at))
 }
 
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -268,7 +265,7 @@ pub(crate) fn edit(old: &Files, changes: &Map<String, Value>) -> Result<Files, A
         let file = match (content, old.get(name)) {
             (Some(c), _) => Arc::new(File::new(c)),
             (None, Some(file)) => Arc::clone(file),
-            (None, None) => continue,
+            (None, None) => return Err(missing_files()),
         };
         placed.push((filename.unwrap_or(name), file));
     }
@@ -394,6 +391,7 @@ fn render_ids(ctx: &Ctx<'_>, ids: &[i64]) -> Result<Reply, ApiError> {
         tx: ctx.tx(),
         urls: ctx.urls(),
         base64: false,
+        forks_and_history: false,
     };
     let rendered: Vec<_> = ids
         .iter()
@@ -525,6 +523,7 @@ pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         tx,
         urls: ctx.urls(),
         base64: false,
+        forks_and_history: false,
     };
     let page = ctx.page_params()?;
     let revisions = tx.table::<Revisions>();

@@ -187,6 +187,18 @@ fn bench(c: &mut Criterion) {
         world.call(&Method::PATCH, &one, "", &Bytes::from(change.to_string()));
     }
     let commits = format!("{one}/commits");
+    let oldest = world.call(&Method::GET, &commits, "per_page=1&page=1001", &empty);
+    let oldest: Value = serde_json::from_slice(&oldest.body).unwrap_or_else(|e| panic!("{e}"));
+    let oldest = format!(
+        "{one}/{}",
+        oldest[0]["version"].as_str().unwrap_or_default()
+    );
+    c.bench_function(
+        "GET /gists/{gist_id}/{sha} of the oldest of 1001 revisions",
+        |b| {
+            b.iter(|| world.call(&Method::GET, &oldest, "", &empty));
+        },
+    );
     for per_page in ["per_page=1", "per_page=100"] {
         let name = format!("GET /gists/{{gist_id}}/commits of 1001 revisions, {per_page}");
         c.bench_function(&name, |b| {

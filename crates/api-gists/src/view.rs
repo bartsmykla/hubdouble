@@ -169,18 +169,11 @@ pub(crate) struct ForkView {
     updated_at: Timestamp,
 }
 
-impl GistView<'_> {
-    pub(crate) fn without_forks_and_history(mut self) -> Self {
-        self.forks = None;
-        self.history = None;
-        self
-    }
-}
-
 pub(crate) struct View<'a> {
     pub(crate) tx: &'a Tx,
     pub(crate) urls: &'a Urls,
     pub(crate) base64: bool,
+    pub(crate) forks_and_history: bool,
 }
 
 impl<'a> View<'a> {
@@ -269,7 +262,8 @@ impl<'a> View<'a> {
             );
         }
         let truncated = at.is_some_and(|r| r.files.len() > MAX_FILES);
-        let history = full.then(|| {
+        let detailed = full && self.forks_and_history;
+        let history = detailed.then(|| {
             revisions
                 .children(gist.id)
                 .rev()
@@ -279,7 +273,7 @@ impl<'a> View<'a> {
                 .map(|(rank, r)| self.commit(gist, r, rank))
                 .collect()
         });
-        let forks = full.then(|| {
+        let forks = detailed.then(|| {
             self.tx
                 .table::<crate::rows::Gists>()
                 .referring(gist.id)

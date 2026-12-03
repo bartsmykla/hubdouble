@@ -263,6 +263,7 @@ fn deleting_a_file_that_the_gist_does_not_hold_is_refused() {
     let refusals: Vec<Option<u16>> = [
         json!({"missing.txt": null, "keep.txt": {"content": "changed"}}),
         json!({"missing.txt": {}, "keep.txt": {"content": "changed"}}),
+        json!({"missing.txt": {"filename": "renamed.txt"}, "keep.txt": {"content": "changed"}}),
     ]
     .iter()
     .map(|c| {
@@ -273,7 +274,7 @@ fn deleting_a_file_that_the_gist_does_not_hold_is_refused() {
     .collect();
 
     // Then each answers 422, as live GitHub answers a deletion of a file it does not hold
-    assert_eq!(refusals, [Some(422); 2]);
+    assert_eq!(refusals, [Some(422); 3]);
 }
 
 #[test]
