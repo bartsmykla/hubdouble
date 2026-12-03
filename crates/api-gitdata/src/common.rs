@@ -237,10 +237,46 @@ pub(crate) fn commit_or_prefix(
     repo: i64,
     rev: &str,
 ) -> Option<(ObjectId, Arc<Commit>)> {
-    commit_at(git, tx, repo, rev).or_else(|| {
-        let id = git.short_commit(tx, repo, rev)?;
-        commit_at(git, tx, repo, &id.to_string())
-    })
+    let named = |name: &str| {
+        commit_at(git, tx, repo, name).or_else(|| {
+            let id = git.short_commit(tx, repo, name)?;
+            commit_at(git, tx, repo, &id.to_string())
+        })
+    };
+    if let Some(found) = named(rev) {
+        return Some(found);
+    }
+    let start = rev.find(['~', '^'])?;
+    let mut found = named(&rev[..start])?;
+    let mut rest = &rev[start..];
+    while let Some(op) = rest.chars().next() {
+        let digits = rest[1..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(rest.len(), |end| end + 1);
+        let count: usize = match &rest[1..digits] {
+            "" => 1,
+            number => number.parse().ok()?,
+        };
+        rest = &rest[digits..];
+        let steps = if op == '~' {
+            count
+        } else {
+            usize::from(count > 0)
+        };
+        let parent = if op == '~' {
+            0
+        } else {
+            count.saturating_sub(1)
+        };
+        if op != '~' && op != '^' {
+            return None;
+        }
+        for _ in 0..steps {
+            let id = *found.1.parents.get(parent)?;
+            found = commit_at(git, tx, repo, &id.to_string())?;
+        }
+    }
+    Some(found)
 }
 
 #[derive(Serialize)]

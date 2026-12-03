@@ -128,12 +128,21 @@ async fn the_readme_is_read_at_a_ref() {
         .get(&format!("repos/acme/public/readme?ref={}", &main[..4]))
         .await;
     let unknown = client.get("repos/acme/public/readme?ref=nope").await;
+    let parent = client.get("repos/acme/public/readme?ref=feature%7E1").await;
+    let itself = client.get("repos/acme/public/readme?ref=feature%5E0").await;
+    let past_root = client.get("repos/acme/public/readme?ref=feature%7E2").await;
 
     // Then the links name the ref, five digits of a commit name it while four do not, and an
     // unknown ref is 404, as live cli/cli readme?ref=v2.0.0 and BurntSushi/ripgrep readme?ref=3e85c
     // and ?ref=3e85 answered on 2026-12-03
     assert_eq!(readme(&at_prefix)["path"], "README.md");
     assert_eq!(too_short.status, StatusCode::NOT_FOUND);
+
+    // And a ref with git's ~ and ^ suffixes names the commit they reach, as live cli/cli
+    // readme?ref=trunk~1, trunk^0 and trunk~2^1 answered 200 on 2026-12-03
+    assert_eq!(readme(&parent)["path"], "README.md");
+    assert_eq!(readme(&itself)["path"], "README.md");
+    assert_eq!(past_root.status, StatusCode::NOT_FOUND);
     let at_feature = readme(&at_feature);
     let html = at_feature["html_url"].as_str().unwrap_or_default();
     assert!(
