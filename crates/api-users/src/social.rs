@@ -172,9 +172,16 @@ fn parse(text: &str) -> Result<Url, ApiError> {
                     .and_then(|rest| rest.strip_prefix("://"))
                     .is_some_and(|authority| !authority.is_empty() && !authority.starts_with('/'))
                 && uri_characters(text)
+                && brackets_in_host(text)
                 && escapes_whole(text)
         })
         .ok_or_else(|| refused("invalid", text))
+}
+
+fn brackets_in_host(text: &str) -> bool {
+    let rest = text.find("://").map_or(text, |at| &text[at + 3..]);
+    let after_authority = rest.find(['/', '?', '#']).map_or("", |at| &rest[at..]);
+    !after_authority.contains(['[', ']'])
 }
 
 const URI_MARKS: &str = "-._~:/?#[]@!$&'()*+,;=%";
