@@ -1470,6 +1470,66 @@ async fn a_fork_of_a_deleted_fork_goes_when_its_owner_had_access_only_through_th
 }
 
 #[tokio::test]
+async fn a_fork_below_a_surviving_fork_goes_when_its_grant_went_with_a_deleted_fork() {
+    // Given the chain acme/private, bob's fork of it (readers gives bob acme/private), dave's
+    // fork of bob's (others gives dave acme/private), and carol's fork of dave's, which carol
+    // reaches only through holders' grant on bob's fork, which dave's fork inherits
+    let mut seed = setup();
+    for entry in [
+        json!({"kind": "user", "login": "dave", "tokens": [{"token": DAVE}]}),
+        json!({"kind": "org_membership", "org": "acme", "login": "dave"}),
+        json!({"kind": "org_membership", "org": "acme", "login": "carol"}),
+        json!({
+            "kind": "repository", "owner": "bob", "name": "f",
+            "fork_of": "acme/private", "visibility": "private",
+        }),
+        json!({
+            "kind": "repository", "owner": "dave", "name": "g",
+            "fork_of": "bob/f", "visibility": "private",
+        }),
+        json!({
+            "kind": "repository", "owner": "carol", "name": "h",
+            "fork_of": "dave/g", "visibility": "private",
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Readers",
+            "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Others",
+            "members": [{"login": "dave"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Holders",
+            "members": [{"login": "carol"}],
+            "repositories": [{"repository": "bob/f", "permission": "read"}],
+        }),
+    ] {
+        seed = seed.entry(entry);
+    }
+    let server = seed.start().await;
+    let carol = client(&server, CAROL);
+    expect(carol.get("repos/carol/h").await, 200);
+
+    // When alice removes acme/private from readers
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/readers/repos/acme/private")
+            .await,
+        204,
+    );
+
+    // Then bob's fork goes and holders' grant with it; dave's fork stays, as others still
+    // gives dave acme/private, and carol's fork of it goes, as carol reached it only through
+    // the grant on bob's fork
+    expect(client(&server, BOB).get("repos/bob/f").await, 404);
+    expect(client(&server, DAVE).get("repos/dave/g").await, 200);
+    expect(carol.get("repos/carol/h").await, 404);
+}
+
+#[tokio::test]
 async fn a_bot_member_of_the_organization_joins_a_team_through_rest() {
     // Given robot[bot], a bot account and a member of acme
     let server = setup()
