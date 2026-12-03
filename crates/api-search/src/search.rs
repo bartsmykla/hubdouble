@@ -371,8 +371,11 @@ fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> impl Iterator<Item = &
 
 fn named_repo<'t>(tx: &'t Tx, full: &str) -> Option<&'t Arc<Repo>> {
     let (owner, name) = full.split_once('/')?;
-    let owner = tx.table::<Accounts>().by_login(owner)?;
-    tx.table::<Repos>().by_name(owner.id, name)
+    let owner = tx
+        .table::<Accounts>()
+        .by_login(owner.trim_end_matches(' '))?;
+    tx.table::<Repos>()
+        .by_name(owner.id, name.trim_end_matches(' '))
 }
 
 fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {

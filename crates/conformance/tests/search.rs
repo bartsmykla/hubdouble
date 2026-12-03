@@ -4029,7 +4029,8 @@ async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_rev
 }
 
 #[tokio::test]
-async fn a_rest_empty_type_head_or_base_is_ignored_while_an_empty_is_finds_nothing() {
+async fn a_rest_empty_type_or_blank_head_or_base_is_ignored_while_a_blank_type_or_is_finds_nothing()
+{
     // Given acme/public, which holds issues and pull requests
     let server = server().await;
     let titles = async |query: &str| {
@@ -4041,7 +4042,7 @@ async fn a_rest_empty_type_head_or_base_is_ignored_while_an_empty_is_finds_nothi
     let (all, issues) = (titles("").await, titles("is:issue").await);
     assert!(!issues.is_empty() && issues.len() < all.len());
 
-    let mut found = Vec::new();
+    let mut ignored = Vec::new();
     for query in [
         "type:",
         "type:%22%22",
@@ -4049,26 +4050,149 @@ async fn a_rest_empty_type_head_or_base_is_ignored_while_an_empty_is_finds_nothi
         "-head:",
         "base:",
         "-base:",
-        "is:issue+head:",
-        "is:",
+        "head:%22+%22",
+        "head:%22+++%22",
+        "head:%22%09%22",
+        "head:%22%C2%A0%22",
+        "head:%22%E3%80%80%22",
+        "-head:%22+%22",
+        "base:%22+%22",
+        "-base:%22+%22",
     ] {
-        // When alice searches with an empty value
-        found.push(titles(query).await);
+        // When alice searches with an empty or blank value
+        ignored.push(titles(query).await);
+    }
+    let mut kept = Vec::new();
+    for query in ["is:issue+head:", "is:issue+head:%22+%22"] {
+        kept.push(titles(query).await);
+    }
+    let mut none = Vec::new();
+    for query in [
+        "is:",
+        "is:%22+%22",
+        "type:%22+%22",
+        "type:%22%09%22",
+        "head:%22+%22+head:zzz",
+    ] {
+        none.push(titles(query).await);
     }
 
     // Then each finds what live jquery/jquery searches found: every item for an empty type:,
-    // head: or base:, negated or not, and nothing for an empty is:
-    assert_eq!(
-        found,
-        [
-            all.clone(),
-            all.clone(),
-            all.clone(),
-            all.clone(),
-            all.clone(),
-            all,
-            issues,
-            Vec::new(),
-        ]
+    // or an empty or blank head: or base:, negated or not, and nothing for an empty or blank
+    // is: or a blank type:
+    assert_eq!(ignored, vec![all; 14]);
+    assert_eq!(kept, vec![issues; 2]);
+    assert_eq!(none, vec![Vec::<String>::new(); 5]);
+}
+
+#[tokio::test]
+async fn a_rest_scope_name_ignores_trailing_spaces_but_not_a_tab_a_leading_space_or_a_person() {
+    // Given acme/public, which holds issues and pull requests, and bob, who wrote some of them
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q={query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    let answer = async |query: &str| {
+        let answer = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+        (answer.status, answer.json())
+    };
+    let public = titles("repo:acme/public").await;
+    let issues = titles("user:acme+is:issue").await;
+    let unknown = answer("repo:acme/zzzzzzqq").await;
+    let nobody = answer("repo:acme/public+author:zzzzzzqq-nouser-x").await;
+    assert_ne!(
+        titles("repo:acme/public+author:bob").await,
+        Vec::<String>::new()
     );
+    assert_eq!(unknown.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(nobody.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_ne!(unknown.1, nobody.1);
+
+    // When alice names a repository or an owner with trailing spaces
+    let mut spaced = Vec::new();
+    for query in [
+        "repo:%22acme/public+%22",
+        "repo:%22acme/public++%22",
+        "repo:%22acme+/public%22",
+        "repo:%22ACME/public+%22",
+    ] {
+        spaced.push(titles(query).await);
+    }
+    let mut spaced_owner = Vec::new();
+    for query in ["user:%22acme+%22+is:issue", "org:%22acme++%22+is:issue"] {
+        spaced_owner.push(titles(query).await);
+    }
+    // And with a trailing tab, a leading space, or a person with a trailing space
+    let mut refused = Vec::new();
+    for query in [
+        "repo:%22acme/public%09%22",
+        "repo:%22+acme/public%22",
+        "user:%22acme%09%22+is:issue",
+        "repo:acme/public+author:%22bob+%22",
+    ] {
+        refused.push(answer(query).await);
+    }
+
+    // Then trailing spaces find what the plain name finds, while a tab, a leading space or a
+    // person with a trailing space names nobody, as live jquery/jquery searches showed
+    assert_eq!(spaced, vec![public; 4]);
+    assert_eq!(spaced_owner, vec![issues; 2]);
+    assert_eq!(refused, [unknown.clone(), unknown.clone(), unknown, nobody]);
+}
+
+#[tokio::test]
+async fn a_rest_count_date_or_draft_value_reads_without_the_spaces_around_it() {
+    // Given acme/public, whose items differ in comments, draft state and creation time
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    assert_ne!(titles("draft:false").await, titles("").await);
+
+    let (mut spaced, mut plain) = (Vec::new(), Vec::new());
+    for (with_spaces, without) in [
+        ("comments:%22+1%22", "comments:1"),
+        ("comments:%221+%22", "comments:1"),
+        ("comments:%22+%3E0%22", "comments:%3E0"),
+        ("comments:%22%3E+0%22", "comments:%3E0"),
+        ("comments:%220+..1%22", "comments:0..1"),
+        ("comments:1+-comments:%22+1%22", "comments:1+-comments:1"),
+        ("created:%22+%3E2100-01-01%22", "created:%3E2100-01-01"),
+        ("created:%22%3E+2100-01-01%22", "created:%3E2100-01-01"),
+        ("created:%22%3C+2100-01-01%22", "created:%3C2100-01-01"),
+        (
+            "created:%222000-01-01..+2100-01-01%22",
+            "created:2000-01-01..2100-01-01",
+        ),
+        (
+            "created:%22+2000-01-01..2100-01-01+%22",
+            "created:2000-01-01..2100-01-01",
+        ),
+        ("draft:%22+true%22", "draft:true"),
+        ("draft:%22%09true%22", "draft:true"),
+        ("draft:%22+false%22", "draft:false"),
+        ("draft:%22+%22", "draft:false"),
+        ("draft:%22+true%22+-draft:true", "draft:true+-draft:true"),
+        ("archived:%22+true%22", "archived:true"),
+        ("archived:%22+%22", ""),
+    ] {
+        // When alice searches with spaces or a tab around the value
+        spaced.push(titles(with_spaces).await);
+        plain.push(titles(without).await);
+    }
+
+    // Then each finds what the bare value finds, as live jquery/jquery searches showed
+    assert_eq!(spaced, plain);
 }

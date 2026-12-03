@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::LazyLock;
 
 use hubdouble_model::{ReactionContent, StateReason, Timestamp, civil_from_days};
@@ -391,8 +391,13 @@ fn without_operator(value: &str) -> &str {
 }
 
 fn count_refusal<'v>(value: &'v str) -> Option<Refusal<'v>> {
-    let bare = without_operator(value);
-    let Some((low, high)) = bare.rsplit_once("..").filter(|_| bare == value) else {
+    let unsigned = without_operator(value);
+    let bare = unsigned.trim_matches(RUBY_SPACE);
+    let Some((low, high)) = bare
+        .rsplit_once("..")
+        .filter(|_| unsigned == value)
+        .map(|(low, high)| (low.trim_matches(RUBY_SPACE), high.trim_matches(RUBY_SPACE)))
+    else {
         return ruby_number(bare)
             .is_none()
             .then_some(Refusal::NotNumeric(bare));
@@ -1062,10 +1067,17 @@ fn date_refusal(value: &str) -> Option<Refusal<'_>> {
         Some(_) => None,
     };
     let day = |end: &str| moment(end).filter(|_| end.len() >= 10);
-    let bare = without_operator(value);
+    let unsigned = without_operator(value);
+    let bare = unsigned.trim_matches(RUBY_SPACE);
     let ranged = bare
         .rsplit_once("..")
-        .filter(|(left, right)| bare == value || left.is_empty() || right.is_empty());
+        .map(|(left, right)| {
+            (
+                left.trim_matches(RUBY_SPACE),
+                right.trim_matches(RUBY_SPACE),
+            )
+        })
+        .filter(|(left, right)| unsigned == value || left.is_empty() || right.is_empty());
     let Some((left, right)) = ranged else {
         return refusal(loosely(bare), bare);
     };
@@ -1255,12 +1267,13 @@ fn real_day(text: &str) -> Option<Timestamp> {
 }
 
 fn date(value: &str) -> Option<Bounds<Timestamp>> {
-    let usable = |text: &str| match strictly(text)? {
+    let usable = |text: &str| match strictly(text.trim_matches(RUBY_SPACE))? {
         Moment::Span(low, high) => Some((low, high)),
         Moment::Unusable | Moment::Year(_) => None,
     };
     let reversed = value
         .split_once("..")
+        .map(|(a, b)| (a.trim_matches(RUBY_SPACE), b.trim_matches(RUBY_SPACE)))
         .filter(|&(a, b)| a > b && a != "*" && b != "*")
         .map(|(a, b)| format!("{b}..{a}"));
     bounds(
@@ -2121,6 +2134,12 @@ impl<'q> Parser<'q> {
             return false;
         }
         let value = unquote(value);
+        let value = if matches!(key, "draft" | "archived") || RANGES.iter().any(|&(r, _)| r == key)
+        {
+            value.trim_matches(RUBY_SPACE)
+        } else {
+            value
+        };
         if key == "status" && commit_state(value) {
             if negated {
                 self.slots.not_commit_states.insert(value);
@@ -2131,77 +2150,14 @@ impl<'q> Parser<'q> {
         }
         match key {
             "project" => return self.refuse(Refusal::Project),
-            "head" | "base" if value.is_empty() => return true,
+            "head" | "base" if value.chars().all(char::is_whitespace) => return true,
             _ => {}
         }
         let parsed = match rest_value(key, value).and_then(|v| Query::qualifier(key, v, negated)) {
             Some(parsed) => parsed,
-            None => match key {
-                "draft" => Parsed::Filter(Filter::Draft(false)),
-                "archived" => Parsed::Filter(Filter::Archived(false)),
-                "reason" => {
-                    self.slots.reason_of(Reason::Unknown, negated);
-                    return true;
-                }
-                "review" => {
-                    if !negated {
-                        self.slots.review.get_or_insert(Reviewed::Unknown);
-                    }
-                    return true;
-                }
-                "state" => {
-                    if negated {
-                        self.slots.not_unknown_states.insert(value);
-                    } else {
-                        self.slots.unknown_states.insert(value);
-                    }
-                    return true;
-                }
-                "is" | "type" => {
-                    if !negated {
-                        if key == "type" {
-                            self.slots.unknown_types.push(value);
-                        }
-                        if key == "is" || !value.is_empty() {
-                            self.q.groups.push(Node::Any(Vec::new()));
-                        }
-                    }
-                    return true;
-                }
-                "no" => return true,
-                "status" => {
-                    let Some(status) = issue_status(value) else {
-                        return self.refuse(Refusal::Status);
-                    };
-                    self.q.issue_status = true;
-                    match (status, negated) {
-                        (Some(filter), true) => self.q.add(true, filter),
-                        (_, true) => {}
-                        (status, false) => {
-                            let any = self.slots.statuses.get_or_insert_with(Vec::new);
-                            any.extend(status);
-                        }
-                    }
-                    return true;
-                }
-                "linked" => {
-                    self.slots.linked.push((negated, None));
-                    return true;
-                }
-                _ => {
-                    let Some((at, &(_, refused))) = RANGES
-                        .iter()
-                        .enumerate()
-                        .find(|&(_, &(range, _))| range == key)
-                    else {
-                        return false;
-                    };
-                    match refused(value) {
-                        Some(refusal) => self.slots.refuse_range(at, refusal),
-                        None => self.q.groups.push(Node::Any(Vec::new())),
-                    }
-                    return true;
-                }
+            None => match self.unread(key, value, negated) {
+                ControlFlow::Continue(parsed) => parsed,
+                ControlFlow::Break(extracted) => return extracted,
             },
         };
         if let Some(node) = self
@@ -2213,6 +2169,71 @@ impl<'q> Parser<'q> {
             self.flatten(node);
         }
         true
+    }
+
+    fn unread(
+        &mut self,
+        key: &str,
+        value: &'q str,
+        negated: bool,
+    ) -> ControlFlow<bool, Parsed<'q>> {
+        match key {
+            "draft" => return ControlFlow::Continue(Parsed::Filter(Filter::Draft(false))),
+            "archived" => return ControlFlow::Continue(Parsed::Filter(Filter::Archived(false))),
+            "reason" => self.slots.reason_of(Reason::Unknown, negated),
+            "review" => {
+                if !negated {
+                    self.slots.review.get_or_insert(Reviewed::Unknown);
+                }
+            }
+            "state" => {
+                if negated {
+                    self.slots.not_unknown_states.insert(value);
+                } else {
+                    self.slots.unknown_states.insert(value);
+                }
+            }
+            "is" | "type" => {
+                if !negated {
+                    if key == "type" {
+                        self.slots.unknown_types.push(value);
+                    }
+                    if key == "is" || !value.is_empty() {
+                        self.q.groups.push(Node::Any(Vec::new()));
+                    }
+                }
+            }
+            "no" => {}
+            "status" => {
+                let Some(status) = issue_status(value) else {
+                    return ControlFlow::Break(self.refuse(Refusal::Status));
+                };
+                self.q.issue_status = true;
+                match (status, negated) {
+                    (Some(filter), true) => self.q.add(true, filter),
+                    (_, true) => {}
+                    (status, false) => {
+                        let any = self.slots.statuses.get_or_insert_with(Vec::new);
+                        any.extend(status);
+                    }
+                }
+            }
+            "linked" => self.slots.linked.push((negated, None)),
+            _ => {
+                let Some((at, &(_, refused))) = RANGES
+                    .iter()
+                    .enumerate()
+                    .find(|&(_, &(range, _))| range == key)
+                else {
+                    return ControlFlow::Break(false);
+                };
+                match refused(value) {
+                    Some(refusal) => self.slots.refuse_range(at, refusal),
+                    None => self.q.groups.push(Node::Any(Vec::new())),
+                }
+            }
+        }
+        ControlFlow::Break(true)
     }
 
     fn refuse(&mut self, refusal: Refusal<'q>) -> bool {
@@ -2321,8 +2342,12 @@ impl<'q> Query<'q> {
     /// word follows, when an `is:` value or a `type:` value that is not empty is unknown, or when
     /// a `state:` value is unknown and neither `is:open` or `is:closed` nor a `state:` with a
     /// known value gives the state, where a negated `state:` first drops each `state:` of the
-    /// same value in the same case. An unknown `draft:` or `archived:` value reads as `false`.
-    /// An empty `head:` or `base:` is ignored, and a `project:` refuses the query. The first
+    /// same value in the same case. A count, date, `draft:` or `archived:` value reads without
+    /// the spaces, tabs, line feeds, vertical tabs, form feeds and carriage returns around it,
+    /// around each side of a `..` range and after a comparison operator. An unknown `draft:` or
+    /// `archived:` value reads as `false`. A `user:` or `org:` login, and the owner and the name
+    /// of a `repo:`, name an account or a repository without their trailing spaces. A `head:` or
+    /// `base:` of only white space is ignored, and a `project:` refuses the query. The first
     /// negated `archived:` decides, else the first `archived:`, and either one replaces
     /// `is:archived`. The first `reason:` decides, also when its value is unknown, which finds
     /// nothing, else the first negated `reason:` with a known value. The last `review:` with a
@@ -2340,7 +2365,8 @@ impl<'q> Query<'q> {
     /// `review-involves:`, `head:` or `base:` first drops each positive one of the same name and
     /// value in any case, a negated `label:` each positive `label:` of one value that it lists in
     /// any case, a negated `language:` each positive one of the same language, and a negated count
-    /// or date qualifier each positive one of the same name and text.
+    /// or date qualifier each positive one of the same name and text without the space around
+    /// it.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         if token_spans(text).any(|span| negation(&text[span]).0) {
@@ -2480,7 +2506,7 @@ impl<'q> Query<'q> {
         }
         let filter = match key.as_str() {
             "repo" => Filter::Repo(value),
-            "org" | "user" => Filter::Owner(value),
+            "org" | "user" => Filter::Owner(value.trim_end_matches(' ')),
             "head" => Filter::Head(value),
             "base" => Filter::Base(value),
             "team" => Filter::Team(value),
@@ -3030,6 +3056,9 @@ mod tests {
             ("2011-05-09T20+01:00..", None),
             ("2011-05-10Tx", None),
             ("2011-05-09..2011-05-10xxx", Some(NotDate("2011-05-10xxx"))),
+            ("\" \"", Some(NotDate(""))),
+            ("\" zzz \"", Some(NotDate("zzz"))),
+            ("\"zzz ..2020-01-01\"", Some(NotDate("zzz"))),
         ] {
             // Given a created: value that is no usable date or range
             let text = format!("created:{value}");
@@ -3111,6 +3140,12 @@ mod tests {
             ("comments:inf", NotNumeric("inf")),
             ("comments:0x", NotNumeric("0x")),
             ("comments:1d", NotNumeric("1d")),
+            ("comments:\" \"", NotNumeric("")),
+            ("comments:\" abc \"", NotNumeric("abc")),
+            ("comments:\"a ..5\"", NotNumeric("a")),
+            ("comments:\" a..5\"", NotNumeric("a")),
+            ("comments:\"5..1 \"", Reversed("5", "1")),
+            ("comments:\"\u{a0}5\"", NotNumeric("\u{a0}5")),
         ] {
             // When REST search parses a count that is out of order or no number
             let q = Query::parse_rest(text);
