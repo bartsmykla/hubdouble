@@ -130,6 +130,28 @@ async fn an_app_reads_and_changes_the_webhook_configuration_that_its_deliveries_
 }
 
 #[tokio::test]
+async fn a_content_type_change_of_an_active_webhook_sends_a_ping() {
+    // Given the fixture App with its active webhook
+    let server = builder().start().await;
+
+    // When only its content type changes
+    let changed = app(&server)
+        .call_json(
+            Method::PATCH,
+            "app/hook/config",
+            &json!({"content_type": "form"}),
+        )
+        .await;
+    assert_eq!(ok(&changed)["content_type"], "form");
+
+    // Then a ping with the new configuration arrives, sent as a form
+    let deliveries = server.deliveries_in_queue_order().await;
+    let ping = deliveries.last().unwrap();
+    assert_eq!(ping.header("x-github-event"), "ping");
+    assert_eq!(ping.json()["hook"]["config"]["content_type"], "form");
+}
+
+#[tokio::test]
 async fn a_webhook_configuration_change_with_an_invalid_value_changes_nothing() {
     // Given the fixture App
     let server = builder().start().await;
@@ -468,8 +490,8 @@ async fn the_same_seed_converts_a_manifest_into_the_same_app_on_two_servers() {
 
 #[tokio::test]
 async fn an_app_lists_the_pending_installation_requests_for_it() {
-    // Given requests to install the App on the SSO org and on the org, where it is installed,
-    // and one for another App
+    // Given requests to install the App on the SSO org and on the org, where an installation
+    // made after it fulfilled it, and one for another App
     let server = builder()
         .entry(
             json!({"kind": "installation_request", "id": 8001, "app": fixture::APP_SLUG,
@@ -477,7 +499,8 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
         )
         .entry(
             json!({"kind": "installation_request", "id": 8002, "app": fixture::APP_SLUG,
-                      "account": fixture::ORG, "requester": fixture::BOB}),
+                      "account": fixture::ORG, "requester": fixture::BOB,
+                      "created_at": "2025-12-31T23:00:00Z"}),
         )
         .entry(
             json!({"kind": "installation_request", "id": 8003, "app": OTHER_APP_ID,
@@ -493,8 +516,8 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
     assert_eq!(requests.as_array().map(Vec::len), Some(1));
     assert_eq!(requests[0]["id"], 8001);
 
-    // When a member asks for more access on the org where the App is already installed
-    server.clock.advance(60);
+    // When a member asks for more access on the org where the App is already installed, in the
+    // same second as the installation
     let more = server
         .admin(
             Method::POST,
@@ -971,6 +994,52 @@ async fn a_bill_after_a_trial_keeps_the_day_the_trial_ended() {
     assert_eq!(
         events[1]["marketplace_purchase"]["next_billing_date"],
         "2026-02-15T00:00:00Z"
+    );
+}
+
+#[tokio::test]
+async fn a_billing_day_on_the_31st_survives_two_short_months() {
+    // Given carol's trial from January 17 that ends and is first billed on January 31
+    let server = market().start().await;
+    server.clock.advance(16 * 86_400);
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
+                         "plan": PRO_PLAN_ID, "on_free_trial": true,
+                         "free_trial_ends_on": "2026-01-31T00:00:00Z"})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+    let carol = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::CAROL
+    );
+
+    // When a change comes after the January bill, and another after the February one
+    for days in [15, 28] {
+        server.clock.advance(days * 86_400);
+        let changed = server
+            .admin(
+                Method::PATCH,
+                &carol,
+                Some(&json!({"on_free_trial": false})),
+            )
+            .await;
+        assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+    }
+
+    // Then the bills fall on February 28 and then March 31, the trial's end day
+    let events = purchase_events(&server).await;
+    assert_eq!(
+        events[1]["marketplace_purchase"]["next_billing_date"],
+        "2026-02-28T00:00:00Z"
+    );
+    assert_eq!(
+        events[2]["marketplace_purchase"]["next_billing_date"],
+        "2026-03-31T00:00:00Z"
     );
 }
 

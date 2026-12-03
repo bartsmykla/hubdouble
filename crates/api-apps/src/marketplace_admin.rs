@@ -183,17 +183,27 @@ fn applied(
     let follows_trial =
         next.on_free_trial && (!before.on_free_trial || input.free_trial_ends_on.is_some());
     next.next_billing_date = match (input.next_billing_date, before.next_billing_date) {
-        (Some(date), _) => Some(date),
-        (None, _) if follows_trial => next.free_trial_ends_on,
+        (Some(date), _) => {
+            next.billing_day = day_of(date);
+            Some(date)
+        }
+        (None, _) if follows_trial => {
+            next.billing_day = next.free_trial_ends_on.map_or(next.billing_day, day_of);
+            next.free_trial_ends_on
+        }
         (None, Some(date)) if date <= now => Some(next_billing(
             date,
-            before.created_at,
+            next.billing_day,
             now,
             &next.billing_cycle,
         )?),
         (None, other) => other,
     };
     Ok(next)
+}
+
+fn day_of(date: Timestamp) -> i64 {
+    hubdouble_model::civil_from_days(date.0.div_euclid(86_400)).2
 }
 
 fn no_trial() -> ApiError {
@@ -211,18 +221,11 @@ fn days_in(year: i64, month: i64) -> i64 {
 
 fn next_billing(
     from: Timestamp,
-    anchor: Timestamp,
+    day: i64,
     now: Timestamp,
     cycle: &str,
 ) -> Result<Timestamp, ApiError> {
-    let (start_year, start_month, from_day) =
-        hubdouble_model::civil_from_days(from.0.div_euclid(86_400));
-    let (_, _, anchor_day) = hubdouble_model::civil_from_days(anchor.0.div_euclid(86_400));
-    let day = if from_day == days_in(start_year, start_month) {
-        from_day.max(anchor_day)
-    } else {
-        from_day
-    };
+    let (start_year, start_month, _) = hubdouble_model::civil_from_days(from.0.div_euclid(86_400));
     let step = if cycle == "yearly" { 12 } else { 1 };
     let mut months = start_year * 12 + start_month - 1;
     loop {
@@ -287,7 +290,12 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     let next_billing_date = match (s.next_billing_date, free_trial_ends_on) {
         (Some(date), _) => date,
         (None, Some(end)) if s.on_free_trial => end,
-        (None, _) => next_billing(now, now, now, &billing_cycle)?,
+        (None, _) => next_billing(now, day_of(now), now, &billing_cycle)?,
+    };
+    let billing_day = match (s.next_billing_date, s.on_free_trial) {
+        (Some(date), _) => day_of(date),
+        (None, true) => day_of(next_billing_date),
+        (None, false) => day_of(now),
     };
     let purchase = Purchase {
         id: ctx.tx.next_id(),
@@ -300,6 +308,7 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         free_trial_ends_on,
         next_billing_date: Some(next_billing_date),
         buyer_id: sender_id,
+        billing_day,
         created_at: now,
         updated_at: now,
         pending: None,

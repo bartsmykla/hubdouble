@@ -55,7 +55,10 @@ struct Rendered {
 fn pending(tx: &Tx, request: &InstallationRequest) -> bool {
     !tx.table::<Installations>()
         .children(request.app_id)
-        .any(|i| i.account_id == request.account_id && i.created_at >= request.created_at)
+        .any(|i| {
+            i.account_id == request.account_id
+                && (i.created_at, i.id) > (request.created_at, request.id)
+        })
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

@@ -81,6 +81,8 @@ pub struct Purchase {
     pub next_billing_date: Option<Timestamp>,
     /// The user who ordered the plan, who may not administer the account.
     pub buyer_id: i64,
+    /// The day of the month bills fall on, at the end of a shorter month.
+    pub billing_day: i64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     pub pending: Option<PendingChange>,
@@ -314,6 +316,7 @@ static STUB: LazyLock<Stub> = LazyLock::new(|| {
         free_trial_ends_on: None,
         next_billing_date: Timestamp::parse("2027-01-01T00:00:00Z").ok(),
         buyer_id: account_id,
+        billing_day: 1,
         created_at: Timestamp::default(),
         updated_at: Timestamp::parse("2026-11-23T00:00:00Z").unwrap_or_default(),
         pending: None,
