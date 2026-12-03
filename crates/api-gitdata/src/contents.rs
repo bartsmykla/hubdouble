@@ -65,13 +65,13 @@ struct At<'a> {
     lists_submodule_type: bool,
 }
 
-const API_KEPT: &[u8] = b"()=,@[];'";
+const API_KEPT: &[u8] = b"~()=,@[];'$";
 const DOWNLOAD_KEPT: &[u8] = b"()+[];'#}";
 
 fn escaped_path(path: &str, kept: &[u8]) -> String {
     let mut out = String::with_capacity(path.len());
     for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.~/".contains(&byte) || kept.contains(&byte) {
+        if byte.is_ascii_alphanumeric() || b"-_./".contains(&byte) || kept.contains(&byte) {
             out.push(char::from(byte));
         } else {
             let hex = b"0123456789ABCDEF";
@@ -437,6 +437,16 @@ mod tests {
                 "AsyncReference_'__.diff",
                 "AsyncReference_'__.diff",
                 "AsyncReference_'__.diff",
+            ),
+            (
+                "tests/rustdoc-html/invalid$crate$name.rs",
+                "tests/rustdoc-html/invalid$crate$name.rs",
+                "tests/rustdoc-html/invalid%24crate%24name.rs",
+            ),
+            (
+                "deps/cares/m4/lt~obsolete.m4",
+                "deps/cares/m4/lt~obsolete.m4",
+                "deps/cares/m4/lt%7Eobsolete.m4",
             ),
             ("C++.gitignore", "C%2B%2B.gitignore", "C++.gitignore"),
             (
