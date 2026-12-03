@@ -22,6 +22,11 @@ impl Timestamp {
         Timestamp(self.0 + seconds)
     }
 
+    #[must_use]
+    pub fn checked_plus_seconds(self, seconds: i64) -> Option<Timestamp> {
+        self.0.checked_add(seconds).map(Timestamp)
+    }
+
     /// Parses `YYYY-MM-DDTHH:MM:SSZ`, optionally with fractional seconds, or a `+HH:MM`/`-HH:MM` offset.
     ///
     /// # Errors

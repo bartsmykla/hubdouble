@@ -1,16 +1,18 @@
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use http::{HeaderMap, Method};
+use http_body_util::BodyExt as _;
 use hubdouble_ext::{
-    EmptyGitHubCatalog, ExtConfig, ExtInit, ExtRequest, MountedExtension, Query, SeedEntry,
+    EmptyGitHubCatalog, ExtConfig, ExtInit, ExtLogSink, ExtRequest, MountedExtension, Query,
+    SeedEntry,
 };
 use hubdouble_model::{ManualClock, Timestamp};
 use serde_json::json;
@@ -33,7 +35,10 @@ fn build_fixture(repo_count: i64, groups_per_repo: i64, issues_count: i64) -> Mo
             github: github.clone(),
         })
         .unwrap_or_else(|e| panic!("build aikido: {e}"));
-    let mounted = MountedExtension::new(ext, config, clock, github, None);
+    let sink: ExtLogSink = Arc::new(|record| {
+        let _ = black_box(record.status);
+    });
+    let mounted = MountedExtension::new(ext, config, clock, github, Some(sink));
     let mut seed = Vec::new();
     seed.push(SeedEntry {
         position: 1,
@@ -101,6 +106,7 @@ fn build_fixture(repo_count: i64, groups_per_repo: i64, issues_count: i64) -> Mo
 }
 
 fn aikido_oauth_benchmark(c: &mut Criterion) {
+    const TOKEN_BATCH: u64 = 64;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -116,28 +122,37 @@ fn aikido_oauth_benchmark(c: &mut Criterion) {
 
     c.bench_function("aikido_oauth_token", |b| {
         b.iter_custom(|iters| {
-            let start = Instant::now();
-            for _ in 0..iters {
-                let resp = rt.block_on(mounted.handle_request(black_box(ExtRequest {
-                    method: Method::POST,
-                    path: "/api/oauth/token".to_owned(),
-                    raw_query: None,
-                    query: Query::default(),
-                    headers: auth_headers.clone(),
-                    body: Bytes::from_static(br#"{"grant_type":"client_credentials"}"#),
-                    peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                })));
-                black_box(resp);
+            let mut total = Duration::ZERO;
+            let mut remaining = iters;
+            while remaining > 0 {
+                let batch = remaining.min(TOKEN_BATCH);
+                let mut reqs = Vec::with_capacity(usize::try_from(batch).unwrap_or(64));
+                for _ in 0..batch {
+                    reqs.push(ExtRequest {
+                        method: Method::POST,
+                        path: "/api/oauth/token".to_owned(),
+                        raw_query: None,
+                        query: Query::default(),
+                        headers: auth_headers.clone(),
+                        body: Bytes::from_static(br#"{"grant_type":"client_credentials"}"#),
+                        peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    });
+                }
+                let start = Instant::now();
+                for req in reqs {
+                    black_box(rt.block_on(mounted.handle_request(black_box(req))));
+                }
+                total += start.elapsed();
+                let _ = rt.block_on(mounted.handle_admin(
+                    Method::POST,
+                    &["tokens".to_owned(), "revoke".to_owned()],
+                    Query::default(),
+                    HeaderMap::new(),
+                    Bytes::from_static(b"{}"),
+                ));
+                remaining -= batch;
             }
-            let elapsed = start.elapsed();
-            let _ = rt.block_on(mounted.handle_admin(
-                Method::POST,
-                &["tokens".to_owned(), "revoke".to_owned()],
-                Query::default(),
-                HeaderMap::new(),
-                Bytes::from_static(b"{}"),
-            ));
-            elapsed
+            total
         });
     });
 }
@@ -156,72 +171,80 @@ fn aikido_read_benchmarks(c: &mut Criterion) {
 
     c.bench_function("aikido_list_repos_1000_filtered", |b| {
         let query = Query::parse("filter_name=repo-500&page=0&per_page=200");
-        b.iter(|| {
-            black_box(
-                rt.block_on(read_mounted.handle_request(black_box(ExtRequest {
-                    method: Method::GET,
-                    path: "/api/public/v1/repositories/code".to_owned(),
-                    raw_query: Some("filter_name=repo-500&page=0&per_page=200".to_owned()),
-                    query: query.clone(),
-                    headers: bearer.clone(),
-                    body: Bytes::new(),
-                    peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                }))),
-            )
-        });
+        b.iter_batched(
+            || ExtRequest {
+                method: Method::GET,
+                path: "/api/public/v1/repositories/code".to_owned(),
+                raw_query: Some("filter_name=repo-500&page=0&per_page=200".to_owned()),
+                query: query.clone(),
+                headers: bearer.clone(),
+                body: Bytes::new(),
+                peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+            |req| black_box(rt.block_on(read_mounted.handle_request(black_box(req)))),
+            BatchSize::SmallInput,
+        );
     });
 
     c.bench_function("aikido_open_issue_groups_page", |b| {
         let query = Query::parse("filter_code_repo_id=1&page=0&per_page=100");
-        b.iter(|| {
-            black_box(
-                rt.block_on(read_mounted.handle_request(black_box(ExtRequest {
-                    method: Method::GET,
-                    path: "/api/public/v1/open-issue-groups".to_owned(),
-                    raw_query: Some("filter_code_repo_id=1&page=0&per_page=100".to_owned()),
-                    query: query.clone(),
-                    headers: bearer.clone(),
-                    body: Bytes::new(),
-                    peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                }))),
-            )
-        });
+        b.iter_batched(
+            || ExtRequest {
+                method: Method::GET,
+                path: "/api/public/v1/open-issue-groups".to_owned(),
+                raw_query: Some("filter_code_repo_id=1&page=0&per_page=100".to_owned()),
+                query: query.clone(),
+                headers: bearer.clone(),
+                body: Bytes::new(),
+                peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+            |req| black_box(rt.block_on(read_mounted.handle_request(black_box(req)))),
+            BatchSize::SmallInput,
+        );
     });
 
     c.bench_function("aikido_export_10000_issues", |b| {
         let query = Query::parse("format=json&filter_status=open&filter_code_repo_id=1");
-        b.iter(|| {
-            black_box(
-                rt.block_on(read_mounted.handle_request(black_box(ExtRequest {
-                    method: Method::GET,
-                    path: "/api/public/v1/issues/export".to_owned(),
-                    raw_query: Some(
-                        "format=json&filter_status=open&filter_code_repo_id=1".to_owned(),
-                    ),
-                    query: query.clone(),
-                    headers: bearer.clone(),
-                    body: Bytes::new(),
-                    peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                }))),
-            )
-        });
+        b.iter_batched(
+            || ExtRequest {
+                method: Method::GET,
+                path: "/api/public/v1/issues/export".to_owned(),
+                raw_query: Some("format=json&filter_status=open&filter_code_repo_id=1".to_owned()),
+                query: query.clone(),
+                headers: bearer.clone(),
+                body: Bytes::new(),
+                peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+            |req| {
+                let bytes = rt.block_on(async {
+                    let resp = read_mounted.handle_request(black_box(req)).await;
+                    resp.into_body()
+                        .collect()
+                        .await
+                        .unwrap_or_else(|e| panic!("collect export: {e}"))
+                        .to_bytes()
+                });
+                black_box(bytes)
+            },
+            BatchSize::SmallInput,
+        );
     });
 
     c.bench_function("aikido_queue_deep_link", |b| {
         let query = Query::parse("sidebarIssue=1");
-        b.iter(|| {
-            black_box(
-                rt.block_on(read_mounted.handle_request(black_box(ExtRequest {
-                    method: Method::GET,
-                    path: "/queue".to_owned(),
-                    raw_query: Some("sidebarIssue=1".to_owned()),
-                    query: query.clone(),
-                    headers: HeaderMap::new(),
-                    body: Bytes::new(),
-                    peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                }))),
-            )
-        });
+        b.iter_batched(
+            || ExtRequest {
+                method: Method::GET,
+                path: "/queue".to_owned(),
+                raw_query: Some("sidebarIssue=1".to_owned()),
+                query: query.clone(),
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+                peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+            |req| black_box(rt.block_on(read_mounted.handle_request(black_box(req)))),
+            BatchSize::SmallInput,
+        );
     });
 }
 

@@ -13,6 +13,7 @@ use crate::http::{ExtAdminRequest, ExtAdminResponse, ExtReply, ExtRequest};
 
 pub type EnvLookup<'a> = dyn Fn(&str) -> Option<String> + 'a;
 pub type ExtFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+pub type ResetCommit = Box<dyn FnOnce() + Send>;
 
 /// Startup context handed to [`ExtensionFactory::build`].
 pub struct ExtInit<'a> {
@@ -86,12 +87,25 @@ pub trait Extension: Send + Sync + 'static {
         ctx: &ExtSeedCtx<'_>,
     ) -> Result<Value, ExtError>;
 
+    /// Validates and prepares a reset without mutating live state yet, returning an infallible
+    /// commit closure so coordinated multi-service resets never leave services at different
+    /// generations.
+    ///
+    /// # Errors
+    ///
+    /// [`ExtError`] if reset cannot proceed.
+    fn prepare_reset(&self) -> Result<ResetCommit, ExtError>;
+
     /// Restores extension state to its post-seed snapshot while preserving monotonic ID sequences.
     ///
     /// # Errors
     ///
     /// [`ExtError`] if reset cannot complete.
-    fn reset(&self) -> Result<(), ExtError>;
+    fn reset(&self) -> Result<(), ExtError> {
+        let commit = self.prepare_reset()?;
+        commit();
+        Ok(())
+    }
 
     /// Serves one request received on this extension's TCP listener.
     fn handle(&self, req: ExtRequest) -> ExtFuture<ExtReply>;

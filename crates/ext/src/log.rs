@@ -32,7 +32,7 @@ pub struct ExtLogged {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
-    pub operation_id: String,
+    pub operation_id: &'static str,
     pub actor: Option<String>,
     pub status: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,25 +108,53 @@ impl ExtLog {
         method: &str,
         path: &str,
         query: Option<&str>,
-        operation_id: &str,
+        operation_id: &'static str,
         actor: Option<&str>,
         status: u16,
         fault_id: Option<u64>,
     ) {
-        let mut ring = self.ring.lock();
-        ring.last += 1;
-        let cursor = ring.last;
-        ring.entries.push_back(ExtLogged {
-            cursor,
+        self.record_owned(
             timestamp,
-            method: method.to_owned(),
-            path: path.to_owned(),
-            query: query.map(str::to_owned),
-            operation_id: operation_id.to_owned(),
-            actor: actor.map(str::to_owned),
+            method.to_owned(),
+            path.to_owned(),
+            query.map(str::to_owned),
+            operation_id,
+            actor.map(str::to_owned),
             status,
             fault_id,
-        });
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "moves already-owned request fields into the log outside the ring mutex"
+    )]
+    pub fn record_owned(
+        &self,
+        timestamp: Timestamp,
+        method: String,
+        path: String,
+        query: Option<String>,
+        operation_id: &'static str,
+        actor: Option<String>,
+        status: u16,
+        fault_id: Option<u64>,
+    ) {
+        let mut entry = ExtLogged {
+            cursor: 0,
+            timestamp,
+            method,
+            path,
+            query,
+            operation_id,
+            actor,
+            status,
+            fault_id,
+        };
+        let mut ring = self.ring.lock();
+        ring.last += 1;
+        entry.cursor = ring.last;
+        ring.entries.push_back(entry);
         if ring.entries.len() > self.capacity
             && let Some(dropped) = ring.entries.pop_front()
         {
@@ -173,22 +201,24 @@ impl ExtLog {
         patterns: &[String],
     ) -> Result<ExtLogged, LogGone> {
         let after = check_floor(&self.ring.lock(), after)?;
+        let mut scanned = after;
         loop {
             let added = self.added.notified();
             tokio::pin!(added);
             added.as_mut().enable();
             {
                 let ring = self.ring.lock();
-                if after < ring.floor {
+                if after < ring.floor || scanned < ring.floor {
                     return Err(LogGone);
                 }
                 if let Some(entry) = ring
                     .entries
                     .iter()
-                    .find(|e| e.cursor > after && e.matches(patterns))
+                    .find(|e| e.cursor > scanned && e.matches(patterns))
                 {
                     return Ok(entry.clone());
                 }
+                scanned = scanned.max(ring.last);
             }
             added.await;
         }

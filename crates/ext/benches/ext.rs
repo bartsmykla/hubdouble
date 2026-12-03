@@ -1,18 +1,78 @@
 use std::collections::BTreeMap;
 use std::hint::black_box;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
-use criterion::{Criterion, criterion_group, criterion_main};
-use hubdouble_ext::{ExtLog, ExtState, ExtStore, FaultQuery, FaultSpec, FaultTable, Query};
-use hubdouble_model::Timestamp;
+use bytes::Bytes;
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use http::{HeaderMap, Method, StatusCode};
+use hubdouble_ext::{
+    EmptyGitHubCatalog, ExtAdminRequest, ExtAdminResponse, ExtConfig, ExtError, ExtFuture, ExtLog,
+    ExtReply, ExtRequest, ExtSeedCtx, ExtState, ExtStore, Extension, ExtensionInfo, FaultQuery,
+    FaultSpec, FaultTable, MountedExtension, Query, ResetCommit, SeedEntry, admin_error_response,
+};
+use hubdouble_model::{ApiError, ManualClock, Timestamp};
+use serde_json::Value;
 
 #[derive(Clone, Default)]
 struct BenchState {
+    entries: BTreeMap<i64, Arc<String>>,
     counter: i64,
 }
 
 impl ExtState for BenchState {
     fn restore_from(&mut self, seeded: &Self) {
         *self = seeded.clone();
+    }
+}
+
+struct NoopExt;
+
+impl Extension for NoopExt {
+    fn info(&self) -> ExtensionInfo {
+        ExtensionInfo {
+            name: "noop",
+            description: "benchmark no-op extension",
+            default_port: 8099,
+            seed_kinds: &[],
+            operations: &["noop/ping"],
+            expose_health_probes: true,
+        }
+    }
+
+    fn operation_id(&self, _method: &Method, _path: &str) -> &'static str {
+        "noop/ping"
+    }
+
+    fn load_seed(&self, _entries: Vec<SeedEntry>, _ctx: &ExtSeedCtx<'_>) -> Result<(), ExtError> {
+        Ok(())
+    }
+
+    fn apply_admin_kind(
+        &self,
+        _kind: &str,
+        _body: Value,
+        _ctx: &ExtSeedCtx<'_>,
+    ) -> Result<Value, ExtError> {
+        Err(ExtError::admin(ApiError::not_found()))
+    }
+
+    fn prepare_reset(&self) -> Result<ResetCommit, ExtError> {
+        Ok(Box::new(|| {}))
+    }
+
+    fn handle(&self, _req: ExtRequest) -> ExtFuture<ExtReply> {
+        Box::pin(std::future::ready(ExtReply::raw(
+            StatusCode::OK,
+            "application/json; charset=utf-8",
+            Bytes::from_static(b"{}"),
+        )))
+    }
+
+    fn handle_admin(&self, _req: ExtAdminRequest) -> ExtFuture<ExtAdminResponse> {
+        Box::pin(std::future::ready(admin_error_response(
+            &ApiError::not_found(),
+        )))
     }
 }
 
@@ -74,11 +134,15 @@ fn ext_hot_paths(c: &mut Criterion) {
         });
     });
 
-    let store = ExtStore::new(BenchState::default());
+    let mut initial = BenchState::default();
+    for id in 0..256 {
+        initial.entries.insert(id, Arc::new(format!("item-{id}")));
+    }
+    let store = ExtStore::new(initial);
     c.bench_function("ext store view", |b| {
         b.iter(|| {
             store
-                .view(|s| Ok::<_, ()>(black_box(s.counter)))
+                .view(|s| Ok::<_, ()>(black_box(s.entries.contains_key(&128))))
                 .unwrap_or_else(|()| panic!("view failed"))
         });
     });
@@ -89,6 +153,53 @@ fn ext_hot_paths(c: &mut Criterion) {
                 black_box(s.counter)
             })
         });
+    });
+    c.bench_function("ext store update with rollback clone", |b| {
+        b.iter(|| {
+            store
+                .update(|s| {
+                    s.counter = s.counter.wrapping_add(1);
+                    Ok::<_, ()>(black_box(s.counter))
+                })
+                .unwrap_or_else(|()| panic!("update failed"))
+        });
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("runtime: {e}"));
+    let mounted = MountedExtension::new(
+        Arc::new(NoopExt),
+        ExtConfig {
+            name: "noop",
+            addr: "127.0.0.1:0"
+                .parse()
+                .unwrap_or_else(|e| panic!("addr: {e}")),
+            base_url: "http://localhost:8099".to_owned(),
+            seed: None,
+            max_body_bytes: 1024 * 1024,
+        },
+        Arc::new(ManualClock::new(Timestamp::SEED)),
+        Arc::new(EmptyGitHubCatalog::default()),
+        Some(Arc::new(|record| {
+            let _ = black_box(record.status);
+        })),
+    );
+    c.bench_function("ext pipeline handle_request", |b| {
+        b.iter_batched(
+            || ExtRequest {
+                method: Method::GET,
+                path: "/ping".to_owned(),
+                raw_query: None,
+                query: Query::default(),
+                headers: HeaderMap::new(),
+                body: Bytes::new(),
+                peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+            |req| black_box(rt.block_on(mounted.handle_request(black_box(req)))),
+            BatchSize::SmallInput,
+        );
     });
 }
 

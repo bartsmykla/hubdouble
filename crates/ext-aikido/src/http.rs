@@ -5,7 +5,9 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, Method, StatusCode};
-use hubdouble_ext::{ExtReply, ExtRequest, ExtStore, JSON_CONTENT_TYPE, Query, html_escape};
+use hubdouble_ext::{
+    ExtReply, ExtRequest, ExtStore, JSON_CONTENT_TYPE, Query, decode_form_component, html_escape,
+};
 use hubdouble_model::{Clock, equal_in_constant_time};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -21,6 +23,7 @@ const REPO_MAX_PER_PAGE: usize = 200;
 const GROUP_MAX_PER_PAGE: usize = 100;
 const EXPORT_CHUNK_BYTES: usize = 64 * 1024;
 const X_HAS_NEXT_PAGE: HeaderName = HeaderName::from_static("x-has-next-page");
+const DUMMY_CLIENT_SECRET: &[u8] = b"hubdouble-aikido-dummy-oauth-secret";
 
 pub(crate) const OPERATIONS: [&str; 5] = [
     "aikido/oauth/token",
@@ -167,14 +170,28 @@ fn parse_basic_auth(headers: &HeaderMap) -> Result<Option<(String, String)>, Htt
             "Non-UTF-8 Basic credentials",
         )
     })?;
-    let (client_id, client_secret) = pair.split_once(':').ok_or_else(|| {
+    let (raw_id, raw_secret) = pair.split_once(':').ok_or_else(|| {
         HttpErr::oauth(
             StatusCode::UNAUTHORIZED,
             "invalid_client",
             "Basic credentials must contain client_id:client_secret",
         )
     })?;
-    Ok(Some((client_id.to_owned(), client_secret.to_owned())))
+    let client_id = decode_form_component(raw_id).map_err(|_| {
+        HttpErr::oauth(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "Invalid percent-encoding in Basic client_id",
+        )
+    })?;
+    let client_secret = decode_form_component(raw_secret).map_err(|_| {
+        HttpErr::oauth(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "Invalid percent-encoding in Basic client_secret",
+        )
+    })?;
+    Ok(Some((client_id, client_secret)))
 }
 
 struct TokenBody {
@@ -235,6 +252,11 @@ fn parse_token_body(headers: &HeaderMap, body: &[u8]) -> Result<TokenBody, HttpE
     })
 }
 
+enum MintOutcome {
+    Minted { access_token: String, ttl: i64 },
+    InvalidClient,
+}
+
 fn oauth_token(store: &ExtStore<AikidoState>, clock: &dyn Clock, req: &ExtRequest) -> ExtReply {
     let parsed_body = match parse_token_body(&req.headers, &req.body) {
         Ok(b) => b,
@@ -258,18 +280,14 @@ fn oauth_token(store: &ExtStore<AikidoState>, clock: &dyn Clock, req: &ExtReques
 
     let now = clock.now();
     let verified = store.view(|state| {
-        let Some(client) = state.clients.get(&client_id) else {
-            return Ok::<_, AikidoError>(None);
-        };
-        if equal_in_constant_time(client_secret.as_bytes(), client.client_secret.as_bytes()) {
-            Ok(Some(client.token_ttl_seconds))
-        } else {
-            Ok(None)
-        }
+        let client = state.clients.get(&client_id);
+        let expected = client.map_or(DUMMY_CLIENT_SECRET, |c| c.client_secret.as_bytes());
+        let matched = equal_in_constant_time(client_secret.as_bytes(), expected);
+        Ok::<_, AikidoError>(client.is_some() && matched)
     });
-    let ttl = match verified {
-        Ok(Some(ttl)) => ttl,
-        Ok(None) => {
+    match verified {
+        Ok(true) => {}
+        Ok(false) => {
             return oauth_error(
                 StatusCode::UNAUTHORIZED,
                 "invalid_client",
@@ -283,7 +301,7 @@ fn oauth_token(store: &ExtStore<AikidoState>, clock: &dyn Clock, req: &ExtReques
                 &e.to_string(),
             );
         }
-    };
+    }
 
     if parsed_body.grant_type.as_deref() != Some("client_credentials") {
         return oauth_error(
@@ -294,20 +312,32 @@ fn oauth_token(store: &ExtStore<AikidoState>, clock: &dyn Clock, req: &ExtReques
     }
 
     let minted = store.update_in_place(|state| {
+        let client = state.clients.get(&client_id);
+        let expected = client.map_or(DUMMY_CLIENT_SECRET, |c| c.client_secret.as_bytes());
+        let matched = equal_in_constant_time(client_secret.as_bytes(), expected);
+        let Some(client) = client.filter(|_| matched) else {
+            return Ok::<_, AikidoError>(MintOutcome::InvalidClient);
+        };
+        let ttl = client.token_ttl_seconds;
+        let expires_at = now
+            .checked_plus_seconds(ttl)
+            .ok_or_else(|| AikidoError::Invalid("token expiry timestamp overflow".to_owned()))?;
+        state.prune_expired(now);
         let seq = state.next_token_seq()?;
         let token = format!("aikido_tok_{seq}_{}", Uuid::new_v4().simple());
         state.insert_token(IssuedToken {
             token: token.clone(),
             client_id: client_id.clone(),
             issued_at: now,
-            expires_at: Some(now.plus_seconds(ttl)),
-            revoked: false,
-            owner_seeded: true,
+            expires_at: Some(expires_at),
         })?;
-        Ok::<_, AikidoError>(token)
+        Ok(MintOutcome::Minted {
+            access_token: token,
+            ttl,
+        })
     });
     match minted {
-        Ok(access_token) => ExtReply::json(
+        Ok(MintOutcome::Minted { access_token, ttl }) => ExtReply::json(
             StatusCode::OK,
             &json!({
                 "access_token": access_token,
@@ -316,6 +346,11 @@ fn oauth_token(store: &ExtStore<AikidoState>, clock: &dyn Clock, req: &ExtReques
             }),
         )
         .with_actor(client_id),
+        Ok(MintOutcome::InvalidClient) => oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "Invalid client credentials",
+        ),
         Err(e) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -669,39 +704,43 @@ fn export_issues(store: &ExtStore<AikidoState>, query: &Query) -> ExtReply {
         })
         .unwrap_or_default();
 
-    serialize_issue_export(&matched)
+    serialize_issue_export(matched)
 }
 
-fn serialize_issue_export(issues: &[Arc<Issue>]) -> ExtReply {
+fn serialize_issue_export(issues: Vec<Arc<Issue>>) -> ExtReply {
     if issues.len() <= 256 {
         let views: Vec<IssueView<'_>> =
             issues.iter().map(|i| IssueView::from(i.as_ref())).collect();
         return ExtReply::json(StatusCode::OK, &views);
     }
-    let mut chunks = Vec::new();
-    let mut current = Vec::with_capacity(EXPORT_CHUNK_BYTES);
-    current.push(b'[');
-    for (idx, issue) in issues.iter().enumerate() {
-        if idx > 0 {
-            current.push(b',');
-        }
-        if serde_json::to_writer(&mut current, &IssueView::from(issue.as_ref())).is_err() {
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "serialization_error",
-                "Failed to serialize exported issues",
-            );
-        }
-        if current.len() >= EXPORT_CHUNK_BYTES {
-            chunks.push(Bytes::from(std::mem::replace(
-                &mut current,
-                Vec::with_capacity(EXPORT_CHUNK_BYTES),
-            )));
-        }
-    }
-    current.push(b']');
-    chunks.push(Bytes::from(current));
-    ExtReply::chunks(StatusCode::OK, JSON_CONTENT_TYPE, chunks)
+    let mut idx = 0usize;
+    let mut done = false;
+    ExtReply::stream(
+        StatusCode::OK,
+        JSON_CONTENT_TYPE,
+        Box::new(move || {
+            if done {
+                return None;
+            }
+            let mut chunk = Vec::with_capacity(EXPORT_CHUNK_BYTES + 512);
+            if idx == 0 {
+                chunk.push(b'[');
+            }
+            while idx < issues.len() {
+                if idx > 0 {
+                    chunk.push(b',');
+                }
+                let _ = serde_json::to_writer(&mut chunk, &IssueView::from(issues[idx].as_ref()));
+                idx += 1;
+                if chunk.len() >= EXPORT_CHUNK_BYTES {
+                    return Some(Bytes::from(chunk));
+                }
+            }
+            chunk.push(b']');
+            done = true;
+            Some(Bytes::from(chunk))
+        }),
+    )
 }
 
 fn queue_stub(store: &ExtStore<AikidoState>, query: &Query) -> ExtReply {

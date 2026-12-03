@@ -172,7 +172,7 @@ impl Admin {
             None => Vec::new(),
         };
         let base = services.config.seed.as_deref().and_then(Path::parent);
-        let prepared = seed::prepare_with_extensions(
+        let mut prepared = seed::prepare_with_extensions(
             values,
             &self.kinds,
             &self.extensions,
@@ -180,6 +180,14 @@ impl Admin {
             env,
             base,
         )?;
+        let mut prepared_extensions = Vec::with_capacity(self.extensions.len());
+        for ext in &self.extensions {
+            let entries = prepared.extensions.remove(ext.name()).unwrap_or_default();
+            let ready = ext
+                .prepare_seed(entries, env)
+                .map_err(hubdouble_ext::ExtError::into_api_error)?;
+            prepared_extensions.push((ext, ready));
+        }
         let ctx = seed::Env {
             git: &services.git,
             clock: &services.clock,
@@ -188,27 +196,21 @@ impl Admin {
         catch_unwind(AssertUnwindSafe(|| {
             services.store.update_quiet(|tx| {
                 seed::apply(tx, prepared.github, &ctx)?;
-                if self.extensions.is_empty() {
+                if prepared_extensions.is_empty() {
                     return Ok(());
                 }
                 let catalog = SeedGitHubCatalog::from_tx(tx);
-                let mut loaded: Vec<&Arc<MountedExtension>> =
-                    Vec::with_capacity(self.extensions.len());
-                for ext in &self.extensions {
-                    let entries = prepared
-                        .extensions
-                        .get(ext.name())
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Err(err) = ext.load_seed_with_catalog(entries, env, &catalog) {
-                        for done in loaded.into_iter().rev() {
-                            done.rollback_seed();
-                        }
-                        return Err(err.into_api_error());
-                    }
-                    loaded.push(ext);
+                let mut guard = RollbackLoaded {
+                    loaded: Vec::with_capacity(prepared_extensions.len()),
+                    armed: true,
+                };
+                for (ext, entries) in prepared_extensions {
+                    ext.apply_prepared_seed(entries, env, &catalog)
+                        .map_err(hubdouble_ext::ExtError::into_api_error)?;
+                    guard.loaded.push(ext);
                 }
-                for ext in loaded {
+                guard.armed = false;
+                for ext in &guard.loaded {
                     ext.commit_seed();
                 }
                 Ok(())
@@ -237,6 +239,21 @@ impl Admin {
     #[must_use]
     pub fn fault(&self, query: &FaultQuery<'_>) -> Option<Fault> {
         self.faults.take(query)
+    }
+}
+
+struct RollbackLoaded<'a> {
+    loaded: Vec<&'a Arc<MountedExtension>>,
+    armed: bool,
+}
+
+impl Drop for RollbackLoaded<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            for done in self.loaded.iter().rev() {
+                done.rollback_seed();
+            }
+        }
     }
 }
 

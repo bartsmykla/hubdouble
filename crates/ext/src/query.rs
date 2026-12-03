@@ -10,20 +10,16 @@ impl Query {
     /// Parses `a=1&b=x+y`; `+` decodes to space and invalid UTF-8 pairs are skipped.
     #[must_use]
     pub fn parse(query: &str) -> Query {
-        let decode = |s: &str| {
-            let spaced = s.replace('+', " ");
-            percent_decode_str(&spaced)
-                .decode_utf8()
-                .ok()
-                .map(Cow::into_owned)
-        };
         Query(
             query
                 .split('&')
                 .filter(|p| !p.is_empty())
                 .filter_map(|pair| {
                     let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                    Some((decode(k)?, decode(v)?))
+                    Some((
+                        decode_form_component(k).ok()?,
+                        decode_form_component(v).ok()?,
+                    ))
                 })
                 .collect(),
         )
@@ -59,6 +55,23 @@ impl Query {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+}
+
+/// Decodes one `application/x-www-form-urlencoded` component (`+` -> space, `%XX` -> byte)
+/// without allocating a temporary buffer when no `+` is present.
+///
+/// # Errors
+///
+/// Returns [`std::str::Utf8Error`] when percent-decoding produces invalid UTF-8.
+pub fn decode_form_component(s: &str) -> Result<String, std::str::Utf8Error> {
+    let spaced = if s.as_bytes().contains(&b'+') {
+        Cow::Owned(s.replace('+', " "))
+    } else {
+        Cow::Borrowed(s)
+    };
+    percent_decode_str(&spaced)
+        .decode_utf8()
+        .map(Cow::into_owned)
 }
 
 /// Percent-decodes a single path segment lossily.

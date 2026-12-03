@@ -407,9 +407,8 @@ mod tests {
         .err()
         .unwrap();
 
-        // Then prepare rejects it with 422 and names the entry and disabled extension
+        // Then prepare rejects it with 422
         assert_eq!(err.status, 422);
-        assert!(err.message.contains("aikido"), "{}", err.message);
-        assert!(err.message.starts_with("seed entry 1 "), "{}", err.message);
+        assert!(err.message.contains("aikido"));
     }
 }

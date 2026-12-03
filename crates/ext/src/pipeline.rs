@@ -17,7 +17,7 @@ use crate::body::ExtBody;
 use crate::catalog::GitHubCatalog;
 use crate::config::{ExtConfig, ExtensionInfo, Readiness};
 use crate::error::ExtError;
-use crate::extension::{EnvLookup, ExtSeedCtx, Extension, SeedEntry};
+use crate::extension::{EnvLookup, ExtSeedCtx, Extension, ResetCommit, SeedEntry};
 use crate::faults::{FaultQuery, FaultSpec, FaultTable, MatchedFault};
 use crate::http::{
     ExtAdminRequest, ExtAdminResponse, ExtReply, ExtReplyBody, ExtRequest, JSON_CONTENT_TYPE,
@@ -127,21 +127,21 @@ impl MountedExtension {
         shared_entries: Vec<SeedEntry>,
         env: &EnvLookup<'_>,
     ) -> Result<(), ExtError> {
-        self.load_seed_with_catalog(shared_entries, env, self.github.as_ref())
+        let prepared = self.prepare_seed(shared_entries, env)?;
+        self.apply_prepared_seed(prepared, env, self.github.as_ref())
     }
 
-    /// As [`MountedExtension::load_seed`], using `github` for cross-service lookups (for example,
-    /// an in-transaction snapshot of staged GitHub repositories during atomic startup seeding).
+    /// Reads, parses, expands, and sorts any per-extension seed file together with
+    /// `shared_entries` without acquiring any store lock.
     ///
     /// # Errors
     ///
-    /// [`ExtError::Seed`] when reading, parsing, expanding or applying seed entries fails.
-    pub fn load_seed_with_catalog(
+    /// [`ExtError::Seed`] when reading, parsing, or expanding the per-extension seed file fails.
+    pub fn prepare_seed(
         &self,
         mut shared_entries: Vec<SeedEntry>,
         env: &EnvLookup<'_>,
-        github: &dyn GitHubCatalog,
-    ) -> Result<(), ExtError> {
+    ) -> Result<Vec<SeedEntry>, ExtError> {
         let kinds = self.ext.info().seed_kinds;
         if let Some(path) = &self.config.seed {
             let text = std::fs::read_to_string(path).map_err(|e| {
@@ -151,28 +151,28 @@ impl MountedExtension {
                 )))
             })?;
             let raw = parse_seed_file(path, &text)?;
-            let offset = shared_entries.len();
+            let label = path.display();
             for (i, val) in raw.into_iter().enumerate() {
-                let position = offset + i + 1;
+                let position = i + 1;
                 let Value::Object(mut map) = val else {
                     return Err(ExtError::seed(ApiError::unprocessable(format!(
-                        "seed entry {position} (?): an entry is a mapping"
+                        "seed {label} entry {position} (?): an entry is a mapping"
                     ))));
                 };
                 let Some(Value::String(name)) = map.remove("kind") else {
                     return Err(ExtError::seed(ApiError::unprocessable(format!(
-                        "seed entry {position} (?): kind is missing"
+                        "seed {label} entry {position} (?): kind is missing"
                     ))));
                 };
                 let Some(&kind) = kinds.iter().find(|&&k| k == name) else {
                     return Err(ExtError::seed(ApiError::unprocessable(format!(
-                        "seed entry {position} ({name}): not a seed kind of extension {}",
+                        "seed {label} entry {position} ({name}): not a seed kind of extension {}",
                         self.name()
                     ))));
                 };
                 let mut body = Value::Object(map);
                 expand_env(&mut body, env).map_err(|mut e| {
-                    e.message = format!("seed entry {position} ({kind}): {}", e.message);
+                    e.message = format!("seed {label} entry {position} ({kind}): {}", e.message);
                     ExtError::seed(e)
                 })?;
                 shared_entries.push(SeedEntry {
@@ -188,15 +188,27 @@ impl MountedExtension {
                 .position(|&k| k == e.kind)
                 .unwrap_or(usize::MAX)
         });
+        Ok(shared_entries)
+    }
+
+    /// Applies entries returned by [`MountedExtension::prepare_seed`] against `github`, catching
+    /// panics inside [`Extension::load_seed`].
+    ///
+    /// # Errors
+    ///
+    /// [`ExtError::Seed`] when applying or validating entries fails.
+    pub fn apply_prepared_seed(
+        &self,
+        entries: Vec<SeedEntry>,
+        env: &EnvLookup<'_>,
+        github: &dyn GitHubCatalog,
+    ) -> Result<(), ExtError> {
         let ctx = ExtSeedCtx {
             clock: self.clock.as_ref(),
             env,
             github,
         };
-        catch_unwind(AssertUnwindSafe(|| {
-            self.ext.load_seed(shared_entries, &ctx)
-        }))
-        .unwrap_or_else(|_| {
+        catch_unwind(AssertUnwindSafe(|| self.ext.load_seed(entries, &ctx))).unwrap_or_else(|_| {
             Err(ExtError::seed(ApiError::internal(
                 "Applying the seed panicked",
             )))
@@ -208,9 +220,29 @@ impl MountedExtension {
         self.ext.commit_seed();
     }
 
-    /// Reverts the last [`MountedExtension::load_seed`] when another service's seed fails.
+    /// Reverts the last [`MountedExtension::apply_prepared_seed`] when another service's seed
+    /// fails.
     pub fn rollback_seed(&self) {
         self.ext.rollback_seed();
+    }
+
+    /// Prepares a reset without mutating state yet, catching panics in
+    /// [`Extension::prepare_reset`].
+    ///
+    /// # Errors
+    ///
+    /// [`ExtError`] when preparation fails or panics.
+    pub fn prepare_reset(&self) -> Result<ResetCommit, ExtError> {
+        catch_unwind(AssertUnwindSafe(|| self.ext.prepare_reset())).unwrap_or_else(|_| {
+            Err(ExtError::admin(ApiError::internal(
+                "Preparing extension reset panicked",
+            )))
+        })
+    }
+
+    /// Clears this extension's request log and invalidates prior cursors.
+    pub fn reset_log(&self) {
+        self.log.reset();
     }
 
     /// Resets the extension to its post-seed snapshot and resets its request log.
@@ -219,7 +251,8 @@ impl MountedExtension {
     ///
     /// [`ExtError`] when the extension's reset fails.
     pub fn reset(&self) -> Result<(), ExtError> {
-        self.ext.reset()?;
+        let commit = self.prepare_reset()?;
+        commit();
         self.log.reset();
         Ok(())
     }
@@ -254,29 +287,15 @@ impl MountedExtension {
             Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
                 let status = StatusCode::PAYLOAD_TOO_LARGE;
                 let op = self.ext.operation_id(&parts.method, &path);
-                self.record_request(
-                    &parts.method,
-                    &path,
-                    parts.uri.query(),
-                    op,
-                    None,
-                    status,
-                    None,
-                );
+                let query = parts.uri.query().map(str::to_owned);
+                self.record_request(&parts.method, path, query, op, None, status, None);
                 return json_error_body(status, "payload_too_large", "Payload Too Large");
             }
             Err(_) => {
                 let status = StatusCode::BAD_REQUEST;
                 let op = self.ext.operation_id(&parts.method, &path);
-                self.record_request(
-                    &parts.method,
-                    &path,
-                    parts.uri.query(),
-                    op,
-                    None,
-                    status,
-                    None,
-                );
+                let query = parts.uri.query().map(str::to_owned);
+                self.record_request(&parts.method, path, query, op, None, status, None);
                 return json_error_body(
                     status,
                     "invalid_request",
@@ -314,14 +333,11 @@ impl MountedExtension {
                 };
             }
         }
-        let method = req.method.clone();
-        let path = req.path.clone();
-        let raw_query = req.raw_query.clone();
-        let operation_id = self.ext.operation_id(&method, &path);
+        let operation_id = self.ext.operation_id(&req.method, &req.path);
 
         let matched_fault = self.faults.take(&FaultQuery {
-            method: method.as_str(),
-            path: &path,
+            method: req.method.as_str(),
+            path: &req.path,
             operation: operation_id,
             query: &req.query,
         });
@@ -334,11 +350,12 @@ impl MountedExtension {
         match matched_fault {
             Some(fault) if fault.replaces_response() => {
                 let id = fault.id;
-                let response = build_fault_response(fault, method == Method::HEAD);
+                let head = req.method == Method::HEAD;
+                let response = build_fault_response(fault, head);
                 self.record_request(
-                    &method,
-                    &path,
-                    raw_query.as_deref(),
+                    &req.method,
+                    req.path,
+                    req.raw_query,
                     operation_id,
                     None,
                     response.status(),
@@ -347,16 +364,19 @@ impl MountedExtension {
                 response
             }
             transform => {
+                let method = req.method.clone();
+                let path = req.path.clone();
+                let raw_query = req.raw_query.clone();
                 let reply = invoke_handle(self.ext.as_ref(), req).await;
                 let fault_id = transform.as_ref().map(|f| f.id);
                 let (status, actor, response) =
                     apply_transform_and_build(reply, transform, method == Method::HEAD);
                 self.record_request(
                     &method,
-                    &path,
-                    raw_query.as_deref(),
+                    path,
+                    raw_query,
                     operation_id,
-                    actor.as_deref(),
+                    actor,
                     status,
                     fault_id,
                 );
@@ -389,10 +409,12 @@ impl MountedExtension {
                         clock: Arc::clone(&self.clock),
                     };
                     let resp = invoke_admin(self.ext.as_ref(), req).await;
-                    if resp.status().is_success() {
-                        self.log.reset();
+                    if resp.status() != StatusCode::NOT_FOUND {
+                        if resp.status().is_success() {
+                            self.log.reset();
+                        }
+                        return resp;
                     }
-                    return resp;
                 }
                 match self.reset() {
                     Ok(()) => admin_empty_response(),
@@ -502,18 +524,28 @@ impl MountedExtension {
     fn record_request(
         &self,
         method: &Method,
-        path: &str,
-        query: Option<&str>,
-        operation_id: &str,
-        actor: Option<&str>,
+        path: String,
+        query: Option<String>,
+        operation_id: &'static str,
+        actor: Option<String>,
         status: StatusCode,
         fault_id: Option<u64>,
     ) {
         let code = status.as_u16();
         self.metrics.record(code, fault_id.is_some());
-        self.log.record(
+        if let Some(sink) = &self.sink {
+            sink(&ExtLogRecord {
+                service: self.name(),
+                method: method.as_str(),
+                path: &path,
+                operation_id,
+                actor: actor.as_deref(),
+                status: code,
+            });
+        }
+        self.log.record_owned(
             self.clock.now(),
-            method.as_str(),
+            method.as_str().to_owned(),
             path,
             query,
             operation_id,
@@ -521,16 +553,6 @@ impl MountedExtension {
             code,
             fault_id,
         );
-        if let Some(sink) = &self.sink {
-            sink(&ExtLogRecord {
-                service: self.name(),
-                method: method.as_str(),
-                path,
-                operation_id,
-                actor,
-                status: code,
-            });
-        }
     }
 }
 
@@ -631,20 +653,38 @@ fn frame_body(
     if head {
         return ExtBody::empty();
     }
-    if let Some(abort_at) = abort_after_bytes {
-        let full = body.into_bytes();
-        let declared_len = u64::try_from(full.len()).unwrap_or(u64::MAX);
-        let prefix = full.slice(..full.len().min(abort_at));
-        return ExtBody::aborted(prefix, declared_len);
-    }
-    if let Some(limit) = truncate_bytes {
-        let full = body.into_bytes();
-        let sliced = full.slice(..full.len().min(limit));
-        return ExtBody::full(sliced);
-    }
     match body {
-        ExtReplyBody::Bytes(b) => ExtBody::full(b),
-        ExtReplyBody::Chunks(chunks) => ExtBody::chunks(chunks),
+        ExtReplyBody::Bytes(full) => {
+            if let Some(abort_at) = abort_after_bytes {
+                let declared_len = u64::try_from(full.len()).unwrap_or(u64::MAX);
+                let prefix = full.slice(..full.len().min(abort_at));
+                return ExtBody::aborted(prefix, declared_len);
+            }
+            if let Some(limit) = truncate_bytes {
+                return ExtBody::full(full.slice(..full.len().min(limit)));
+            }
+            ExtBody::full(full)
+        }
+        ExtReplyBody::Chunks(chunks) => {
+            let ext_body = ExtBody::chunks(chunks);
+            if let Some(abort_at) = abort_after_bytes {
+                return ext_body.abort_stream_after(abort_at);
+            }
+            if let Some(limit) = truncate_bytes {
+                return ext_body.truncate(limit);
+            }
+            ext_body
+        }
+        ExtReplyBody::Stream(stream) => {
+            let ext_body = ExtBody::stream(stream);
+            if let Some(abort_at) = abort_after_bytes {
+                return ext_body.abort_stream_after(abort_at);
+            }
+            if let Some(limit) = truncate_bytes {
+                return ext_body.truncate(limit);
+            }
+            ext_body
+        }
     }
 }
 

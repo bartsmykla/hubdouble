@@ -15,7 +15,7 @@ use std::sync::Arc;
 use ::http::Method;
 use hubdouble_ext::{
     ExtAdminRequest, ExtAdminResponse, ExtError, ExtFuture, ExtInit, ExtReply, ExtRequest,
-    ExtSeedCtx, ExtStore, Extension, ExtensionFactory, ExtensionInfo, SeedEntry,
+    ExtSeedCtx, ExtStore, Extension, ExtensionFactory, ExtensionInfo, ResetCommit, SeedEntry,
 };
 use hubdouble_model::Clock;
 use serde_json::Value;
@@ -26,6 +26,7 @@ pub use model::{CodeRepo, Issue, IssueGroup, IssuedToken, LifecycleStatus, OAuth
 pub const NAME: &str = "aikido";
 pub const DEFAULT_PORT: u16 = 8001;
 pub const DEFAULT_TOKEN_TTL_SECONDS: i64 = 3600;
+pub const MAX_TOKEN_TTL_SECONDS: i64 = 315_360_000;
 
 fn extension_info() -> ExtensionInfo {
     ExtensionInfo {
@@ -58,12 +59,12 @@ impl ExtensionFactory for AikidoFactory {
                 .trim()
                 .parse::<i64>()
                 .ok()
-                .filter(|&n| n > 0)
+                .filter(|n| (1..=MAX_TOKEN_TTL_SECONDS).contains(n))
                 .ok_or_else(|| ExtError::Config {
                     extension: NAME,
                     name: "HUBDOUBLE_EXT_AIKIDO_TOKEN_TTL_SECONDS".to_owned(),
                     value: raw,
-                    reason: "expected a positive integer",
+                    reason: "expected an integer between 1 and 315360000",
                 })?,
             None => DEFAULT_TOKEN_TTL_SECONDS,
         };
@@ -144,15 +145,17 @@ impl Extension for AikidoExtension {
         body: Value,
         ctx: &ExtSeedCtx<'_>,
     ) -> Result<Value, ExtError> {
-        let ttl = self.default_ttl;
-        self.store
-            .update(|state| seed::apply_admin_kind(state, kind, body, ctx, ttl))
+        seed::apply_admin_kind(&self.store, kind, body, ctx, self.default_ttl)
             .map_err(ExtError::from)
     }
 
-    fn reset(&self) -> Result<(), ExtError> {
-        self.store.reset();
-        Ok(())
+    fn prepare_reset(&self) -> Result<ResetCommit, ExtError> {
+        let store = Arc::clone(&self.store);
+        let clock = Arc::clone(&self.clock);
+        Ok(Box::new(move || {
+            let now = clock.now();
+            store.reset_with(|state, snap| state.restore_from_at(snap, now));
+        }))
     }
 
     fn handle(&self, req: ExtRequest) -> ExtFuture<ExtReply> {

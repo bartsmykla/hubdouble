@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use foldhash::fast::FixedState;
 use hubdouble_ext::ExtState;
+use hubdouble_model::Timestamp;
 
 use crate::error::AikidoError;
 use crate::model::{CodeRepo, Issue, IssueGroup, IssuedToken, OAuthClient};
@@ -11,6 +12,7 @@ use crate::model::{CodeRepo, Issue, IssueGroup, IssuedToken, OAuthClient};
 pub(crate) struct AikidoState {
     pub clients: BTreeMap<String, Arc<OAuthClient>>,
     pub tokens: HashMap<String, Arc<IssuedToken>, FixedState>,
+    pub token_expiries: BTreeSet<(Timestamp, String)>,
     pub repos: BTreeMap<i64, Arc<CodeRepo>>,
     pub groups: BTreeMap<i64, Arc<IssueGroup>>,
     pub groups_by_repo: HashMap<i64, BTreeSet<i64>, FixedState>,
@@ -25,6 +27,16 @@ pub(crate) struct AikidoState {
 
 impl ExtState for AikidoState {
     fn restore_from(&mut self, seeded: &Self) {
+        self.restore_inner(seeded, None);
+    }
+}
+
+impl AikidoState {
+    pub(crate) fn restore_from_at(&mut self, seeded: &Self, now: Timestamp) {
+        self.restore_inner(seeded, Some(now));
+    }
+
+    fn restore_inner(&mut self, seeded: &Self, now: Option<Timestamp>) {
         let kept_repo_seq = self.repo_seq.max(seeded.repo_seq);
         let kept_group_seq = self.group_seq.max(seeded.group_seq);
         let kept_issue_seq = self.issue_seq.max(seeded.issue_seq);
@@ -33,22 +45,27 @@ impl ExtState for AikidoState {
             .tokens
             .iter()
             .filter(|(_, t)| {
-                t.owner_seeded && !t.revoked && seeded.clients.contains_key(&t.client_id)
+                seeded.clients.contains_key(&t.client_id) && now.is_none_or(|ts| t.is_active(ts))
             })
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
         *self = seeded.clone();
         for (k, v) in kept_tokens {
-            self.tokens.entry(k).or_insert(v);
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.tokens.entry(k) {
+                if let Some(exp) = v.expires_at {
+                    self.token_expiries.insert((exp, v.token.clone()));
+                }
+                slot.insert(v);
+            }
+        }
+        if let Some(ts) = now {
+            self.prune_expired(ts);
         }
         self.repo_seq = kept_repo_seq;
         self.group_seq = kept_group_seq;
         self.issue_seq = kept_issue_seq;
         self.token_seq = kept_token_seq;
     }
-}
-
-impl AikidoState {
     pub(crate) fn next_repo_id(&mut self) -> Result<i64, AikidoError> {
         next_seq(&mut self.repo_seq)
     }
@@ -78,8 +95,27 @@ impl AikidoState {
         if self.tokens.contains_key(&token.token) {
             return Err(AikidoError::Conflict("oauth token"));
         }
+        if let Some(exp) = token.expires_at {
+            self.token_expiries.insert((exp, token.token.clone()));
+        }
         self.tokens.insert(token.token.clone(), Arc::new(token));
         Ok(())
+    }
+
+    pub(crate) fn prune_expired(&mut self, now: Timestamp) {
+        while let Some((exp, _)) = self.token_expiries.first() {
+            if *exp > now {
+                break;
+            }
+            if let Some((exp, tok)) = self.token_expiries.pop_first()
+                && self
+                    .tokens
+                    .get(&tok)
+                    .is_some_and(|t| t.expires_at == Some(exp))
+            {
+                self.tokens.remove(&tok);
+            }
+        }
     }
 
     pub(crate) fn insert_repo(&mut self, repo: CodeRepo) -> Result<Arc<CodeRepo>, AikidoError> {
@@ -277,12 +313,27 @@ impl AikidoState {
 
     pub(crate) fn revoke_tokens(&mut self, token: Option<&str>, client_id: Option<&str>) {
         if let Some(tok) = token {
-            self.tokens.remove(tok);
+            if let Some(removed) = self.tokens.remove(tok)
+                && let Some(exp) = removed.expires_at
+            {
+                self.token_expiries.remove(&(exp, removed.token.clone()));
+            }
             return;
         }
-        match client_id {
-            Some(cid) => self.tokens.retain(|_, t| t.client_id != cid),
-            None => self.tokens.clear(),
+        if let Some(cid) = client_id {
+            self.tokens.retain(|_, t| {
+                if t.client_id == cid {
+                    if let Some(exp) = t.expires_at {
+                        self.token_expiries.remove(&(exp, t.token.clone()));
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            self.tokens.clear();
+            self.token_expiries.clear();
         }
     }
 }

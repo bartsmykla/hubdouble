@@ -17,7 +17,7 @@ Each enabled extension binds its own TCP listener and owns `/` cleanly (matching
 
 ## Cargo features
 
-The `hubdouble` binary enables `ext-aikido` by default (`default = ["ext-aikido"]`) so the published container image can enable Aikido via environment variables without rebuilding. Build with `--no-default-features` to compile a pure-GitHub binary with no extension crates linked in.
+The `hubdouble` binary enables `ext-aikido` by default (`default = ["ext-aikido"]`) so the published container image can enable Aikido via environment variables without rebuilding. Build with `--no-default-features` to compile a pure-GitHub binary with no extension implementations linked in (only the empty extension contract remains in `hubdouble-server`/`hubdouble-admin`, with zero extensions registered).
 
 ## Shared admin API (`/_hubdouble/extensions/*`)
 
@@ -27,7 +27,7 @@ Every admin endpoint requires `Authorization: Bearer <HUBDOUBLE_ADMIN_TOKEN>`.
 | --- | --- |
 | `GET /_hubdouble/extensions` | Lists compiled extensions, whether each is enabled, listener address, base URL, readiness, seed kinds, operations, and request metrics. |
 | `GET /_hubdouble/extensions/{name}` | Status, readiness, and metrics for one enabled extension. |
-| `POST /_hubdouble/extensions/{name}/reset` | Restores `{name}` to its post-seed snapshot (preserving monotonic ID sequences) and resets its request log. |
+| `POST /_hubdouble/extensions/{name}/reset` | Restores `{name}` to its post-seed snapshot (preserving monotonic ID sequences and active unexpired tokens for seeded clients, matching GitHub reset semantics) and resets its request log. |
 | `GET /_hubdouble/extensions/{name}/log` | Returns the extension's request ring buffer (`?after=<cursor>`). Returns `410` for expired cursors. |
 | `GET /_hubdouble/extensions/{name}/log/wait` | Long-polls until a matching request arrives (`?after=<cursor>&match=...`). |
 | `POST /_hubdouble/extensions/{name}/faults` | Adds a fault rule scoped to `{name}` (`201 {"id": n}`). |
@@ -36,7 +36,7 @@ Every admin endpoint requires `Authorization: Bearer <HUBDOUBLE_ADMIN_TOKEN>`.
 | `DELETE /_hubdouble/extensions/{name}/faults/{id}` | Removes one fault rule by ID. |
 | `POST /_hubdouble/extensions/{name}/{kind}` | Creates one seed object dynamically (`POST /_hubdouble/{kind}` also works). |
 
-`POST /_hubdouble/reset` resets GitHub and every enabled extension together. Requests on an extension listener are also forwarded to `/_hubdouble/log` with `"service": "<name>"`.
+`POST /_hubdouble/reset` resets GitHub and every enabled extension together atomically. Requests on an extension listener are also forwarded to `/_hubdouble/log` with `"service": "<name>"`, sharing its 50,000-entry ring window with GitHub traffic (heavy extension traffic can therefore evict older GitHub cursors sooner; use `/_hubdouble/extensions/{name}/log` for an extension-isolated ring).
 
 ### Extension fault rules
 

@@ -91,15 +91,26 @@ impl<S: ExtState> ExtStore<S> {
     /// Restores the live state and reset snapshot from before the last
     /// [`ExtStore::replace_and_snapshot`].
     pub fn rollback_seed(&self) {
-        if let Some((prev_state, prev_snapshot)) = self.seed_backup.lock().take() {
-            *self.state.write() = prev_state;
-            *self.snapshot.lock() = prev_snapshot;
+        let backup = self.seed_backup.lock().take();
+        if let Some((prev_state, prev_snapshot)) = backup {
+            let mut state = self.state.write();
+            let mut snapshot = self.snapshot.lock();
+            *state = prev_state;
+            *snapshot = prev_snapshot;
         }
     }
 
     /// Restores live state to the snapshot via [`ExtState::restore_from`].
     pub fn reset(&self) {
-        let snap = self.snapshot.lock().clone();
-        self.state.write().restore_from(&snap);
+        let mut state = self.state.write();
+        let snap = self.snapshot.lock();
+        state.restore_from(&snap);
+    }
+
+    /// Restores live state from the snapshot using `f` atomically under the write lock.
+    pub fn reset_with(&self, f: impl FnOnce(&mut S, &S)) {
+        let mut state = self.state.write();
+        let snap = self.snapshot.lock();
+        f(&mut state, &snap);
     }
 }

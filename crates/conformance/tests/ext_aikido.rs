@@ -406,9 +406,7 @@ async fn oauth_errors_form_encoding_expiry_revocation_and_reset_retention() {
     assert_eq!(expired_call.status(), StatusCode::UNAUTHORIZED);
 }
 
-#[tokio::test]
-async fn pagination_boundaries_and_large_chunked_export() {
-    // Given 105 open issue groups and 1000 open issues on repo 10
+async fn seed_large_export_server() -> TestServer {
     let mut builder = TestServer::builder()
         .frame(hubdouble_api::register_all)
         .extension(hubdouble_ext_aikido::factory())
@@ -451,7 +449,13 @@ async fn pagination_boundaries_and_large_chunked_export() {
             "exploitability": "known_exploit"
         }));
     }
-    let server = builder.start().await;
+    builder.start().await
+}
+
+#[tokio::test]
+async fn pagination_boundaries_and_large_chunked_export() {
+    // Given 105 open issue groups and 1000 open issues on repo 10
+    let server = seed_large_export_server().await;
     let origin = server.extension_origin("aikido").unwrap();
     let http = reqwest::Client::new();
 
@@ -495,8 +499,8 @@ async fn pagination_boundaries_and_large_chunked_export() {
     assert_eq!(p2.headers().get("x-has-next-page").unwrap(), "false");
     assert_eq!(p2.json::<Value>().await.unwrap(), json!([]));
 
-    // When exporting all 1000 issues via chunked streaming
-    let export = http
+    // When exporting all 1000 issues via lazy chunked streaming
+    let mut export = http
         .get(format!(
             "{origin}/api/public/v1/issues/export?format=json&filter_status=open&filter_code_repo_id=10"
         ))
@@ -505,7 +509,24 @@ async fn pagination_boundaries_and_large_chunked_export() {
         .await
         .unwrap();
     assert_eq!(export.status(), StatusCode::OK);
-    let items: Value = export.json().await.unwrap();
+    assert_eq!(
+        export
+            .headers()
+            .get(reqwest::header::TRANSFER_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("chunked")
+    );
+    let mut raw = Vec::new();
+    let mut chunk_count = 0usize;
+    while let Some(chunk) = export.chunk().await.unwrap() {
+        chunk_count += 1;
+        raw.extend_from_slice(&chunk);
+    }
+    assert!(
+        chunk_count > 1,
+        "expected multi-chunk stream, got {chunk_count}"
+    );
+    let items: Value = serde_json::from_slice(&raw).unwrap();
     let arr = items.as_array().unwrap();
     assert_eq!(arr.len(), 1_000);
     assert_eq!(arr[0]["id"], 1);
@@ -1060,5 +1081,171 @@ async fn failed_extension_seed_rolls_back_github_store_atomically() {
     assert_eq!(token_count, 0);
     assert_eq!(id_seq, 0);
     assert!(!id_seeded);
+    services.hooks.shutdown().await;
+}
+
+struct FailingSeedExt;
+
+impl hubdouble_ext::Extension for FailingSeedExt {
+    fn info(&self) -> hubdouble_ext::ExtensionInfo {
+        hubdouble_ext::ExtensionInfo {
+            name: "failing",
+            description: "always fails seed",
+            default_port: 8099,
+            seed_kinds: &["failing_item"],
+            operations: &[],
+            expose_health_probes: true,
+        }
+    }
+
+    fn load_seed(
+        &self,
+        _entries: Vec<hubdouble_ext::SeedEntry>,
+        _ctx: &hubdouble_ext::ExtSeedCtx<'_>,
+    ) -> Result<(), hubdouble_ext::ExtError> {
+        Err(hubdouble_ext::ExtError::seed(
+            hubdouble_model::ApiError::unprocessable("boom"),
+        ))
+    }
+
+    fn apply_admin_kind(
+        &self,
+        _kind: &str,
+        _body: Value,
+        _ctx: &hubdouble_ext::ExtSeedCtx<'_>,
+    ) -> Result<Value, hubdouble_ext::ExtError> {
+        Err(hubdouble_ext::ExtError::admin(
+            hubdouble_model::ApiError::not_found(),
+        ))
+    }
+
+    fn prepare_reset(&self) -> Result<hubdouble_ext::ResetCommit, hubdouble_ext::ExtError> {
+        Ok(Box::new(|| {}))
+    }
+
+    fn handle(
+        &self,
+        _req: hubdouble_ext::ExtRequest,
+    ) -> hubdouble_ext::ExtFuture<hubdouble_ext::ExtReply> {
+        Box::pin(std::future::ready(hubdouble_ext::ExtReply::empty(
+            StatusCode::NOT_FOUND,
+        )))
+    }
+
+    fn handle_admin(
+        &self,
+        _req: hubdouble_ext::ExtAdminRequest,
+    ) -> hubdouble_ext::ExtFuture<hubdouble_ext::ExtAdminResponse> {
+        Box::pin(std::future::ready(hubdouble_ext::admin_error_response(
+            &hubdouble_model::ApiError::not_found(),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn failed_later_extension_seed_rolls_back_earlier_aikido_and_github_state() {
+    use std::sync::Arc;
+
+    use hubdouble_ext::{ExtConfig, Extension};
+    use hubdouble_model::{Config, ManualClock, Timestamp};
+    use hubdouble_server::Registries;
+    use hubdouble_store::Accounts;
+
+    // Given a seed where GitHub user + Aikido repo succeed, followed by a failing second extension
+    let dir = TempDir::new().unwrap();
+    let seed_path = dir.path().join("multi.yaml");
+    std::fs::write(
+        &seed_path,
+        "- kind: user\n  login: multi-ghost\n- kind: aikido_code_repo\n  id: 55\n  name: r\n  project: p\n  url: https://github.com/p/r\n- kind: failing_item\n  x: 1\n",
+    )
+    .unwrap();
+    let config = Config {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        seed: Some(seed_path),
+        ..Config::default()
+    };
+    let Registries {
+        mut store,
+        mut git,
+        mut admin,
+        ..
+    } = Registries::new(hubdouble_api::register_all);
+    let clock: Arc<dyn hubdouble_model::Clock> = Arc::new(ManualClock::new(Timestamp::SEED));
+    git.clock(clock.clone());
+    store.clock(clock.clone());
+    let config = Arc::new(config);
+    let store = store.build_with(config.clone());
+    let hooks = hubdouble_hooks::Handle::start(store.clone(), clock.clone()).unwrap();
+    let services = Arc::new(hubdouble_admin::Services {
+        store: store.clone(),
+        git: git.build(),
+        hooks,
+        clock: clock.clone(),
+        config,
+    });
+    let github: Arc<dyn hubdouble_ext::GitHubCatalog> =
+        Arc::new(hubdouble_ext::EmptyGitHubCatalog::default());
+    let aikido_factory = hubdouble_ext_aikido::factory();
+    let aikido_cfg = ExtConfig {
+        name: hubdouble_ext_aikido::NAME,
+        addr: "127.0.0.1:0".parse().unwrap(),
+        base_url: "http://127.0.0.1:8001".to_owned(),
+        seed: None,
+        max_body_bytes: services.config.max_body_bytes,
+    };
+    let aikido_ext = aikido_factory
+        .build(hubdouble_ext::ExtInit {
+            config: aikido_cfg.clone(),
+            clock: clock.clone(),
+            env: &|_| None,
+            github: Arc::clone(&github),
+        })
+        .unwrap();
+    let aikido_mounted = Arc::new(hubdouble_ext::MountedExtension::new(
+        aikido_ext,
+        aikido_cfg,
+        clock.clone(),
+        Arc::clone(&github),
+        None,
+    ));
+    let failing_ext: Arc<dyn Extension> = Arc::new(FailingSeedExt);
+    let failing_info = failing_ext.info();
+    let failing_mounted = Arc::new(hubdouble_ext::MountedExtension::new(
+        failing_ext,
+        ExtConfig {
+            name: "failing",
+            addr: "127.0.0.1:0".parse().unwrap(),
+            base_url: "http://127.0.0.1:8099".to_owned(),
+            seed: None,
+            max_body_bytes: services.config.max_body_bytes,
+        },
+        clock,
+        github,
+        None,
+    ));
+    admin.mount_extensions(
+        vec![aikido_factory.info(), failing_info],
+        vec![Arc::clone(&aikido_mounted), failing_mounted],
+    );
+
+    // When loading the seed fails on the second extension
+    let err = admin.load_seed(&services, &|_| None).unwrap_err();
+    assert_eq!(err.status, 422);
+
+    // Then both GitHub and the earlier Aikido extension rolled back cleanly
+    let user_found = store
+        .view(|tx| Ok(tx.table::<Accounts>().by_login("multi-ghost").is_some()))
+        .unwrap();
+    assert!(!user_found);
+    let del_resp = aikido_mounted
+        .handle_admin(
+            Method::DELETE,
+            &["code-repos".to_owned(), "55".to_owned()],
+            hubdouble_ext::Query::default(),
+            reqwest::header::HeaderMap::new(),
+            bytes::Bytes::new(),
+        )
+        .await;
+    assert_eq!(del_resp.status(), StatusCode::NOT_FOUND);
     services.hooks.shutdown().await;
 }

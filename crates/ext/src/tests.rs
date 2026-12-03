@@ -11,11 +11,11 @@ use hubdouble_model::{ApiError, ManualClock, Timestamp};
 use serde_json::{Value, json};
 
 use crate::{
-    EmptyGitHubCatalog, ExtAdminRequest, ExtAdminResponse, ExtConfig, ExtError, ExtFuture, ExtInit,
-    ExtLog, ExtReply, ExtRequest, ExtSeedCtx, ExtState, ExtStore, Extension, ExtensionFactory,
-    ExtensionInfo, FaultQuery, FaultSpec, FaultTable, LogGone, MountedExtension, Query, Readiness,
-    ResolvedExtension, SeedEntry, admin_error_response, admin_json_response, expand_env,
-    html_escape, resolve_extensions,
+    EmptyGitHubCatalog, ExtAdminRequest, ExtAdminResponse, ExtBody, ExtConfig, ExtError, ExtFuture,
+    ExtInit, ExtLog, ExtReply, ExtRequest, ExtSeedCtx, ExtState, ExtStore, Extension,
+    ExtensionFactory, ExtensionInfo, FaultQuery, FaultSpec, FaultTable, LogGone, MountedExtension,
+    Query, Readiness, ResetCommit, ResolvedExtension, SeedEntry, admin_error_response,
+    admin_json_response, expand_env, html_escape, resolve_extensions,
 };
 
 #[derive(Clone, Default)]
@@ -35,7 +35,7 @@ impl ExtState for DummyState {
 struct DummyExt {
     name: &'static str,
     port: u16,
-    store: ExtStore<DummyState>,
+    store: Arc<ExtStore<DummyState>>,
     ready: AtomicBool,
 }
 
@@ -44,7 +44,7 @@ impl DummyExt {
         DummyExt {
             name,
             port,
-            store: ExtStore::new(DummyState::default()),
+            store: Arc::new(ExtStore::new(DummyState::default())),
             ready: AtomicBool::new(true),
         }
     }
@@ -141,9 +141,9 @@ impl Extension for DummyExt {
         Ok(json!({ "id": id }))
     }
 
-    fn reset(&self) -> Result<(), ExtError> {
-        self.store.reset();
-        Ok(())
+    fn prepare_reset(&self) -> Result<ResetCommit, ExtError> {
+        let store = Arc::clone(&self.store);
+        Ok(Box::new(move || store.reset()))
     }
 
     fn handle(&self, req: ExtRequest) -> ExtFuture<ExtReply> {
@@ -621,4 +621,149 @@ fn ext_store_rollback_seed_restores_both_live_state_and_reset_snapshot() {
         store.view(|s| Ok::<_, ExtError>(s.items.clone())).unwrap(),
         vec!["v1"]
     );
+}
+
+#[test]
+fn fault_table_rejects_1xx_status_zero_count_and_invalid_headers() {
+    let faults = FaultTable::new();
+    let base = FaultSpec {
+        method: None,
+        path: None,
+        operation: None,
+        query: BTreeMap::new(),
+        status: Some(503),
+        body: None,
+        body_fill_bytes: None,
+        headers: BTreeMap::new(),
+        delay_ms: 0,
+        truncate_bytes: None,
+        abort_after_bytes: None,
+        count: None,
+    };
+
+    // Given 1xx status, count=0, and invalid header name/value
+    let bad_status = FaultSpec {
+        status: Some(103),
+        ..base.clone()
+    };
+    let bad_count = FaultSpec {
+        count: Some(0),
+        ..base.clone()
+    };
+    let bad_header_name = FaultSpec {
+        headers: BTreeMap::from([("bad header".to_owned(), "v".to_owned())]),
+        ..base.clone()
+    };
+    let bad_header_value = FaultSpec {
+        headers: BTreeMap::from([("x-test".to_owned(), "bad\r\nvalue".to_owned())]),
+        ..base
+    };
+
+    // Then each is rejected with 422 and leaves the fault table empty
+    assert_eq!(faults.add(bad_status).unwrap_err().status, 422);
+    assert_eq!(faults.add(bad_count).unwrap_err().status, 422);
+    assert_eq!(faults.add(bad_header_name).unwrap_err().status, 422);
+    assert_eq!(faults.add(bad_header_value).unwrap_err().status, 422);
+    assert!(faults.list().is_empty());
+}
+
+#[test]
+fn config_rejects_base_url_with_path_or_query_and_detects_v4_v6_wildcard_clash() {
+    let factory: Arc<dyn ExtensionFactory> = Arc::new(DummyFactory {
+        name: "alpha",
+        port: 8001,
+    });
+    let beta: Arc<dyn ExtensionFactory> = Arc::new(DummyFactory {
+        name: "beta",
+        port: 8002,
+    });
+
+    // Given BASE_URL with a path or query
+    assert!(matches!(
+        resolve_with(
+            &[Arc::clone(&factory)],
+            "0.0.0.0:8000",
+            &[
+                ("HUBDOUBLE_EXT_ALPHA_ADDR", ":8001"),
+                (
+                    "HUBDOUBLE_EXT_ALPHA_BASE_URL",
+                    "http://localhost:8001/prefix"
+                ),
+            ]
+        ),
+        Err(ExtError::Config { .. })
+    ));
+    assert!(matches!(
+        resolve_with(
+            &[Arc::clone(&factory)],
+            "0.0.0.0:8000",
+            &[
+                ("HUBDOUBLE_EXT_ALPHA_ADDR", ":8001"),
+                ("HUBDOUBLE_EXT_ALPHA_BASE_URL", "http://localhost:8001?a=1"),
+            ]
+        ),
+        Err(ExtError::Config { .. })
+    ));
+
+    // Given 0.0.0.0:8001 and [::]:8001 across two extensions
+    assert!(matches!(
+        resolve_with(
+            &[factory, beta],
+            "0.0.0.0:8000",
+            &[
+                ("HUBDOUBLE_EXT_ALPHA_ADDR", "0.0.0.0:8001"),
+                ("HUBDOUBLE_EXT_BETA_ADDR", "[::]:8001"),
+            ]
+        ),
+        Err(ExtError::DuplicateAddr { .. })
+    ));
+}
+
+#[tokio::test]
+async fn ext_body_stream_truncates_and_aborts_lazily_without_pulling_extra_chunks() {
+    use std::sync::atomic::AtomicUsize;
+
+    // Given a lazy stream that counts how many chunks were pulled
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let pulled_trunc = Arc::clone(&pulled);
+    let stream = ExtBody::stream(Box::new(move || {
+        let n = pulled_trunc.fetch_add(1, Ordering::SeqCst);
+        (n < 10).then(|| Bytes::from_static(b"0123456789"))
+    }))
+    .truncate(15);
+
+    // When collecting the truncated stream
+    let bytes = stream.collect().await.unwrap().to_bytes();
+
+    // Then only the two chunks needed for 15 bytes were produced
+    assert_eq!(bytes, Bytes::from_static(b"012345678901234"));
+    assert_eq!(pulled.load(Ordering::SeqCst), 2);
+
+    // When aborting a lazy stream after 12 bytes
+    let pulled_abort = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&pulled_abort);
+    let mut aborted = ExtBody::stream(Box::new(move || {
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        (n < 10).then(|| Bytes::from_static(b"abcdefghij"))
+    }))
+    .abort_stream_after(12);
+    let mut received = Vec::new();
+    let mut saw_abort = false;
+    while let Some(frame) = aborted.frame().await {
+        match frame {
+            Ok(f) => {
+                if let Ok(data) = f.into_data() {
+                    received.extend_from_slice(&data);
+                }
+            }
+            Err(ExtError::StreamAborted) => {
+                saw_abort = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+    assert!(saw_abort);
+    assert_eq!(received, b"abcdefghijab");
+    assert_eq!(pulled_abort.load(Ordering::SeqCst), 2);
 }

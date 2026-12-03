@@ -13,7 +13,7 @@ mod query;
 mod seed;
 mod state;
 
-pub use body::ExtBody;
+pub use body::{ByteChunkStream, ExtBody};
 pub use catalog::{EmptyGitHubCatalog, GitHubCatalog, GitHubRepoRef};
 pub use config::{
     ExtConfig, ExtensionInfo, Readiness, ResolvedExtension, env_prefix, parse_addr,
@@ -21,7 +21,7 @@ pub use config::{
 };
 pub use error::ExtError;
 pub use extension::{
-    EnvLookup, ExtFuture, ExtInit, ExtSeedCtx, Extension, ExtensionFactory, SeedEntry,
+    EnvLookup, ExtFuture, ExtInit, ExtSeedCtx, Extension, ExtensionFactory, ResetCommit, SeedEntry,
 };
 pub use faults::{FaultQuery, FaultRule, FaultSpec, FaultTable, MAX_BODY_FILL_BYTES, MatchedFault};
 pub use http::{
@@ -33,7 +33,7 @@ pub use log::{
     ExtLog, ExtLogRecord, ExtLogSink, ExtLogged, ExtMetrics, LOG_CAPACITY, LogGone, MetricsSnapshot,
 };
 pub use pipeline::MountedExtension;
-pub use query::{Query, decode_segment};
+pub use query::{Query, decode_form_component, decode_segment};
 pub use seed::{expand_env, html_escape, parse_seed_file};
 pub use state::{ExtState, ExtStore};
 

@@ -181,29 +181,30 @@ pub(crate) fn build_seeded_state(
 }
 
 pub(crate) fn apply_admin_kind(
-    state: &mut AikidoState,
+    store: &hubdouble_ext::ExtStore<AikidoState>,
     kind: &str,
     body: Value,
     ctx: &ExtSeedCtx<'_>,
     default_ttl: i64,
 ) -> Result<Value, AikidoError> {
     match kind {
-        "aikido_oauth_client" => {
+        "aikido_oauth_client" => store.update_in_place(|state| {
             let mut none = None;
             apply_oauth_client(state, body, ctx, default_ttl, &mut none)
-        }
+        }),
         "aikido_code_repo" => {
-            let repo = apply_code_repo(state, body, ctx)?;
+            let resolved = resolve_code_repo(body, ctx)?;
+            let repo = store.update_in_place(|state| insert_resolved_repo(state, resolved))?;
             serde_json::to_value(AdminRepoView::from(repo.as_ref()))
                 .map_err(|e| AikidoError::Invalid(e.to_string()))
         }
         "aikido_issue_group" => {
-            let group = apply_issue_group(state, body)?;
+            let group = store.update_in_place(|state| apply_issue_group(state, body))?;
             serde_json::to_value(AdminIssueGroupView::from(group.as_ref()))
                 .map_err(|e| AikidoError::Invalid(e.to_string()))
         }
         "aikido_issue" => {
-            let issue = apply_issue(state, body)?;
+            let issue = store.update_in_place(|state| apply_issue(state, body))?;
             serde_json::to_value(AdminIssueView::from(issue.as_ref()))
                 .map_err(|e| AikidoError::Invalid(e.to_string()))
         }
@@ -231,17 +232,31 @@ fn apply_oauth_client(
         ));
     }
     let ttl = input.token_ttl_seconds.unwrap_or(default_ttl);
-    if ttl <= 0 {
-        return Err(AikidoError::Invalid(
-            "token_ttl_seconds must be positive".to_owned(),
-        ));
+    if !(1..=crate::MAX_TOKEN_TTL_SECONDS).contains(&ttl) {
+        return Err(AikidoError::Invalid(format!(
+            "token_ttl_seconds must be between 1 and {}",
+            crate::MAX_TOKEN_TTL_SECONDS
+        )));
+    }
+    let can_override = *overridable_env_client == Some(input.client_id.as_str());
+    if !can_override && state.clients.contains_key(&input.client_id) {
+        return Err(AikidoError::Conflict("oauth client"));
+    }
+    let mut seen_tokens = std::collections::HashSet::with_capacity(input.tokens.len());
+    for tok in &input.tokens {
+        if tok.token.trim().is_empty() {
+            return Err(AikidoError::Invalid("token must not be empty".to_owned()));
+        }
+        if !seen_tokens.insert(tok.token.as_str()) || state.tokens.contains_key(&tok.token) {
+            return Err(AikidoError::Conflict("oauth token"));
+        }
     }
     let client = OAuthClient {
         client_id: input.client_id.clone(),
         client_secret: input.client_secret,
         token_ttl_seconds: ttl,
     };
-    if *overridable_env_client == Some(client.client_id.as_str()) {
+    if can_override {
         *overridable_env_client = None;
         state
             .clients
@@ -251,32 +266,33 @@ fn apply_oauth_client(
     }
     let now = ctx.clock.now();
     for tok in input.tokens {
-        if tok.token.trim().is_empty() {
-            return Err(AikidoError::Invalid("token must not be empty".to_owned()));
-        }
         state.insert_token(IssuedToken {
             token: tok.token,
             client_id: input.client_id.clone(),
             issued_at: now,
             expires_at: tok.expires_at,
-            revoked: false,
-            owner_seeded: true,
         })?;
     }
     Ok(json!({ "client_id": input.client_id }))
 }
 
-pub(crate) fn apply_code_repo(
-    state: &mut AikidoState,
+pub(crate) struct ResolvedCodeRepo {
+    id: Option<i64>,
+    name: String,
+    project: String,
+    provider: String,
+    url: String,
+    branch: String,
+    active: bool,
+}
+
+pub(crate) fn resolve_code_repo(
     body: Value,
     ctx: &ExtSeedCtx<'_>,
-) -> Result<Arc<CodeRepo>, AikidoError> {
+) -> Result<ResolvedCodeRepo, AikidoError> {
     let input: CodeRepoInput =
         serde_json::from_value(body).map_err(|e| AikidoError::Invalid(e.to_string()))?;
-    let id = match input.id {
-        Some(given) => check_explicit_id(given)?,
-        None => state.next_repo_id()?,
-    };
+    let id = input.id.map(check_explicit_id).transpose()?;
     let gh = match input.github_repo.as_deref() {
         Some(full) => {
             let (owner, name) = full.split_once('/').ok_or_else(|| {
@@ -315,7 +331,7 @@ pub(crate) fn apply_code_repo(
         .branch
         .or_else(|| gh.as_ref().map(|r| r.default_branch.clone()))
         .unwrap_or_else(|| "main".to_owned());
-    state.insert_repo(CodeRepo {
+    Ok(ResolvedCodeRepo {
         id,
         name,
         project,
@@ -326,16 +342,46 @@ pub(crate) fn apply_code_repo(
     })
 }
 
+pub(crate) fn insert_resolved_repo(
+    state: &mut AikidoState,
+    resolved: ResolvedCodeRepo,
+) -> Result<Arc<CodeRepo>, AikidoError> {
+    let id = match resolved.id {
+        Some(given) => {
+            if state.repos.contains_key(&given) {
+                return Err(AikidoError::Conflict("code repo"));
+            }
+            given
+        }
+        None => state.next_repo_id()?,
+    };
+    state.insert_repo(CodeRepo {
+        id,
+        name: resolved.name,
+        project: resolved.project,
+        provider: resolved.provider,
+        url: resolved.url,
+        branch: resolved.branch,
+        active: resolved.active,
+    })
+}
+
+pub(crate) fn apply_code_repo(
+    state: &mut AikidoState,
+    body: Value,
+    ctx: &ExtSeedCtx<'_>,
+) -> Result<Arc<CodeRepo>, AikidoError> {
+    let resolved = resolve_code_repo(body, ctx)?;
+    insert_resolved_repo(state, resolved)
+}
+
 pub(crate) fn apply_issue_group(
     state: &mut AikidoState,
     body: Value,
 ) -> Result<Arc<IssueGroup>, AikidoError> {
     let input: IssueGroupInput =
         serde_json::from_value(body).map_err(|e| AikidoError::Invalid(e.to_string()))?;
-    let id = match input.id {
-        Some(given) => check_explicit_id(given)?,
-        None => state.next_group_id()?,
-    };
+    let given_id = input.id.map(check_explicit_id).transpose()?;
     let code_repo_id = match (input.code_repo_id, input.code_repo.as_deref()) {
         (Some(repo_id), None) => repo_id,
         (None, Some(reference)) => state.resolve_repo_ref(reference)?,
@@ -350,6 +396,11 @@ pub(crate) fn apply_issue_group(
             ));
         }
     };
+    if !state.repos.contains_key(&code_repo_id) {
+        return Err(AikidoError::Invalid(format!(
+            "code_repo_id {code_repo_id} does not exist"
+        )));
+    }
     if input.title.trim().is_empty() {
         return Err(AikidoError::Invalid("title must not be empty".to_owned()));
     }
@@ -369,6 +420,15 @@ pub(crate) fn apply_issue_group(
             "severity_score must be a finite number".to_owned(),
         ));
     }
+    let id = match given_id {
+        Some(given) => {
+            if state.groups.contains_key(&given) {
+                return Err(AikidoError::Conflict("issue group"));
+            }
+            given
+        }
+        None => state.next_group_id()?,
+    };
     state.insert_group(IssueGroup {
         id,
         code_repo_id,
@@ -387,10 +447,7 @@ pub(crate) fn apply_issue_group(
 pub(crate) fn apply_issue(state: &mut AikidoState, body: Value) -> Result<Arc<Issue>, AikidoError> {
     let input: IssueInput =
         serde_json::from_value(body).map_err(|e| AikidoError::Invalid(e.to_string()))?;
-    let id = match input.id {
-        Some(given) => check_explicit_id(given)?,
-        None => state.next_issue_id()?,
-    };
+    let given_id = input.id.map(check_explicit_id).transpose()?;
     let group = state.groups.get(&input.group_id).cloned().ok_or_else(|| {
         AikidoError::Invalid(format!("group_id {} does not exist", input.group_id))
     })?;
@@ -402,6 +459,15 @@ pub(crate) fn apply_issue(state: &mut AikidoState, body: Value) -> Result<Arc<Is
         .code_repo_branch_name
         .unwrap_or_else(|| repo.branch.clone());
     let status = input.status.unwrap_or(group.status);
+    let id = match given_id {
+        Some(given) => {
+            if state.issues.contains_key(&given) {
+                return Err(AikidoError::Conflict("issue"));
+            }
+            given
+        }
+        None => state.next_issue_id()?,
+    };
     state.insert_issue(Issue {
         id,
         group_id: input.group_id,

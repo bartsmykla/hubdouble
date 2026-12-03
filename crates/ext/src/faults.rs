@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::header::{HeaderName, HeaderValue};
 use hubdouble_model::ApiError;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -96,32 +97,50 @@ impl FaultTable {
     ///
     /// # Errors
     ///
-    /// `422` when `status` is outside `100..=599`, `body_fill_bytes` exceeds
-    /// [`MAX_BODY_FILL_BYTES`], both `body` and `body_fill_bytes` are supplied, or the rule has
-    /// no effect.
+    /// `422` when `status` is outside `200..=599`, `count` is `0`, any header name or value is
+    /// invalid, `body_fill_bytes` exceeds [`MAX_BODY_FILL_BYTES`], both `body` and
+    /// `body_fill_bytes` are supplied, or the rule has no effect.
     pub fn add(&self, spec: FaultSpec) -> Result<u64, ApiError> {
         if let Some(status) = spec.status
-            && !(100..=599).contains(&status)
+            && !(200..=599).contains(&status)
         {
             return Err(ApiError::unprocessable(
-                "status must be between 100 and 599",
+                "status must be between 200 and 599",
             ));
         }
-        if spec.body.is_some() && spec.body_fill_bytes.is_some() {
-            return Err(ApiError::unprocessable(
-                "set either body or body_fill_bytes, not both",
-            ));
+        if spec.count == Some(0) {
+            return Err(ApiError::unprocessable("count must be at least 1"));
         }
-        if let Some(fill) = spec.body_fill_bytes
-            && fill > MAX_BODY_FILL_BYTES
-        {
-            return Err(ApiError::unprocessable(format!(
-                "body_fill_bytes exceeds maximum of {MAX_BODY_FILL_BYTES}"
-            )));
+        for (name, value) in &spec.headers {
+            if HeaderName::from_bytes(name.as_bytes()).is_err() {
+                return Err(ApiError::unprocessable(format!(
+                    "invalid fault header name {name:?}"
+                )));
+            }
+            if HeaderValue::from_str(value).is_err() {
+                return Err(ApiError::unprocessable(format!(
+                    "invalid fault header value for {name:?}"
+                )));
+            }
         }
+        let body = match (&spec.body, spec.body_fill_bytes) {
+            (Some(_), Some(_)) => {
+                return Err(ApiError::unprocessable(
+                    "set either body or body_fill_bytes, not both",
+                ));
+            }
+            (None, Some(fill)) if fill > MAX_BODY_FILL_BYTES => {
+                return Err(ApiError::unprocessable(format!(
+                    "body_fill_bytes exceeds maximum of {MAX_BODY_FILL_BYTES}"
+                )));
+            }
+            (Some(serde_json::Value::String(s)), None) => Some(Bytes::from(s.clone())),
+            (Some(v), None) => Some(Bytes::from(v.to_string())),
+            (None, Some(n)) => Some(fill_json_bytes(n)),
+            (None, None) => None,
+        };
         let has_effect = spec.status.is_some()
-            || spec.body.is_some()
-            || spec.body_fill_bytes.is_some()
+            || body.is_some()
             || !spec.headers.is_empty()
             || spec.delay_ms > 0
             || spec.truncate_bytes.is_some()
@@ -131,13 +150,6 @@ impl FaultTable {
                 "fault must specify at least one action",
             ));
         }
-        let body = match (&spec.body, spec.body_fill_bytes) {
-            (Some(serde_json::Value::String(s)), None) => Some(Bytes::from(s.clone())),
-            (Some(v), None) => Some(Bytes::from(v.to_string())),
-            (None, Some(n)) => Some(fill_json_bytes(n)),
-            (None, None) => None,
-            (Some(_), Some(_)) => unreachable!("rejected above"),
-        };
         let mut rules = self.rules.lock();
         rules.0 += 1;
         let id = rules.0;

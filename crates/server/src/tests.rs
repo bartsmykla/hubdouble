@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName};
@@ -595,19 +596,24 @@ impl hubdouble_ext::ExtState for EchoState {
 }
 
 struct EchoExt {
-    store: hubdouble_ext::ExtStore<EchoState>,
+    name: &'static str,
+    seed_kinds: &'static [&'static str],
+    store: Arc<hubdouble_ext::ExtStore<EchoState>>,
     ready: Arc<std::sync::atomic::AtomicBool>,
     gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    fail_reset: Arc<std::sync::atomic::AtomicBool>,
+    handler_dropped: Arc<std::sync::atomic::AtomicBool>,
+    dropped_before_shutdown: Arc<std::sync::atomic::AtomicBool>,
     shutdown_called: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl hubdouble_ext::Extension for EchoExt {
     fn info(&self) -> hubdouble_ext::ExtensionInfo {
         hubdouble_ext::ExtensionInfo {
-            name: "echo",
+            name: self.name,
             description: "echo test extension",
             default_port: 8098,
-            seed_kinds: &["echo_value"],
+            seed_kinds: self.seed_kinds,
             operations: &["echo/get"],
             expose_health_probes: true,
         }
@@ -638,12 +644,30 @@ impl hubdouble_ext::Extension for EchoExt {
     ) -> Result<(), hubdouble_ext::ExtError> {
         let mut state = EchoState::default();
         for entry in entries {
+            if entry
+                .body
+                .get("fail")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Err(hubdouble_ext::ExtError::seed(ApiError::unprocessable(
+                    "echo seed failed",
+                )));
+            }
             if let Some(v) = entry.body.get("value").and_then(Value::as_i64) {
                 state.value = v;
             }
         }
         self.store.replace_and_snapshot(state);
         Ok(())
+    }
+
+    fn commit_seed(&self) {
+        self.store.commit_seed();
+    }
+
+    fn rollback_seed(&self) {
+        self.store.rollback_seed();
     }
 
     fn apply_admin_kind(
@@ -660,9 +684,14 @@ impl hubdouble_ext::Extension for EchoExt {
         Ok(json!({ "value": v }))
     }
 
-    fn reset(&self) -> Result<(), hubdouble_ext::ExtError> {
-        self.store.reset();
-        Ok(())
+    fn prepare_reset(&self) -> Result<hubdouble_ext::ResetCommit, hubdouble_ext::ExtError> {
+        if self.fail_reset.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(hubdouble_ext::ExtError::admin(ApiError::internal(
+                "reset refused",
+            )));
+        }
+        let store = Arc::clone(&self.store);
+        Ok(Box::new(move || store.reset()))
     }
 
     fn handle(
@@ -674,7 +703,15 @@ impl hubdouble_ext::Extension for EchoExt {
             .view(|s| Ok::<_, hubdouble_ext::ExtError>(s.value))
             .unwrap_or(0);
         let gate = self.gate.clone();
+        let handler_dropped = Arc::clone(&self.handler_dropped);
         Box::pin(async move {
+            struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _flag = DropFlag(handler_dropped);
             if let Some((entered, release)) = gate {
                 entered.notify_one();
                 release.notified().await;
@@ -692,25 +729,51 @@ impl hubdouble_ext::Extension for EchoExt {
 
     fn shutdown(&self) -> hubdouble_ext::ExtFuture<()> {
         let called = Arc::clone(&self.shutdown_called);
+        let handler_dropped = Arc::clone(&self.handler_dropped);
+        let dropped_before = Arc::clone(&self.dropped_before_shutdown);
         Box::pin(async move {
+            dropped_before.store(
+                handler_dropped.load(std::sync::atomic::Ordering::SeqCst),
+                std::sync::atomic::Ordering::SeqCst,
+            );
             called.store(true, std::sync::atomic::Ordering::SeqCst);
         })
     }
 }
 
 struct EchoFactory {
+    name: &'static str,
+    seed_kinds: &'static [&'static str],
     ready: Arc<std::sync::atomic::AtomicBool>,
     gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    fail_reset: Arc<std::sync::atomic::AtomicBool>,
+    handler_dropped: Arc<std::sync::atomic::AtomicBool>,
+    dropped_before_shutdown: Arc<std::sync::atomic::AtomicBool>,
     shutdown_called: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl EchoFactory {
+    fn new(name: &'static str, seed_kinds: &'static [&'static str]) -> EchoFactory {
+        EchoFactory {
+            name,
+            seed_kinds,
+            ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            gate: None,
+            fail_reset: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            handler_dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            dropped_before_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shutdown_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
 }
 
 impl hubdouble_ext::ExtensionFactory for EchoFactory {
     fn info(&self) -> hubdouble_ext::ExtensionInfo {
         hubdouble_ext::ExtensionInfo {
-            name: "echo",
+            name: self.name,
             description: "echo test extension",
             default_port: 8098,
-            seed_kinds: &["echo_value"],
+            seed_kinds: self.seed_kinds,
             operations: &["echo/get"],
             expose_health_probes: true,
         }
@@ -721,9 +784,14 @@ impl hubdouble_ext::ExtensionFactory for EchoFactory {
         _init: hubdouble_ext::ExtInit<'_>,
     ) -> Result<Arc<dyn hubdouble_ext::Extension>, hubdouble_ext::ExtError> {
         Ok(Arc::new(EchoExt {
-            store: hubdouble_ext::ExtStore::new(EchoState::default()),
+            name: self.name,
+            seed_kinds: self.seed_kinds,
+            store: Arc::new(hubdouble_ext::ExtStore::new(EchoState::default())),
             ready: Arc::clone(&self.ready),
             gate: self.gate.clone(),
+            fail_reset: Arc::clone(&self.fail_reset),
+            handler_dropped: Arc::clone(&self.handler_dropped),
+            dropped_before_shutdown: Arc::clone(&self.dropped_before_shutdown),
             shutdown_called: Arc::clone(&self.shutdown_called),
         }))
     }
@@ -732,17 +800,14 @@ impl hubdouble_ext::ExtensionFactory for EchoFactory {
 #[tokio::test]
 async fn mounted_extension_serves_on_its_own_listener_and_integrates_with_readyz_admin_and_shutdown()
  {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     use hubdouble_ext::{ExtConfig, ExtensionFactory, ResolvedExtension};
 
     // Given a server with one mounted echo extension
-    let ready = Arc::new(AtomicBool::new(true));
-    let factory: Arc<dyn ExtensionFactory> = Arc::new(EchoFactory {
-        ready: Arc::clone(&ready),
-        gate: None,
-        shutdown_called: Arc::new(AtomicBool::new(false)),
-    });
+    let echo = EchoFactory::new("echo", &["echo_value"]);
+    let ready = Arc::clone(&echo.ready);
+    let factory: Arc<dyn ExtensionFactory> = Arc::new(echo);
     let config = Config {
         addr: "127.0.0.1:0".parse().unwrap(),
         base_url: "http://hubdouble.test".to_owned(),
@@ -829,23 +894,22 @@ async fn mounted_extension_serves_on_its_own_listener_and_integrates_with_readyz
     assert!(TcpStream::connect(echo_addr).await.is_err());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn extension_listener_drains_inflight_request_on_shutdown() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     use hubdouble_ext::{ExtConfig, ExtensionFactory, ResolvedExtension};
 
     // Given an extension handler gated by Notify channels so a request stays in-flight during shutdown
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let shutdown_called = Arc::new(AtomicBool::new(false));
-    let factory: Arc<dyn ExtensionFactory> = Arc::new(EchoFactory {
-        ready: Arc::new(AtomicBool::new(true)),
-        gate: Some((Arc::clone(&entered), Arc::clone(&release))),
-        shutdown_called: Arc::clone(&shutdown_called),
-    });
+    let mut echo = EchoFactory::new("echo", &["echo_value"]);
+    echo.gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+    let shutdown_called = Arc::clone(&echo.shutdown_called);
+    let factory: Arc<dyn ExtensionFactory> = Arc::new(echo);
     let config = Config {
         addr: "127.0.0.1:0".parse().unwrap(),
+        shutdown_grace: Duration::from_secs(5),
         ..Config::default()
     };
     let resolved = vec![ResolvedExtension {
@@ -886,12 +950,7 @@ async fn extension_listener_drains_inflight_request_on_shutdown() {
     entered.notified().await;
     stop.send(()).unwrap();
     shutdown_seen_rx.await.unwrap();
-    while TcpStream::connect(echo_addr).await.is_ok() {
-        tokio::task::yield_now().await;
-    }
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    tokio::time::advance(Duration::from_secs(1)).await;
 
     // Then serve_all remains pending until the in-flight request is released
     assert!(!server_task.is_finished());
@@ -904,4 +963,224 @@ async fn extension_listener_drains_inflight_request_on_shutdown() {
     assert_eq!(reply.status, StatusCode::OK);
     server_task.await.unwrap();
     assert!(shutdown_called.load(Ordering::SeqCst));
+}
+
+#[tokio::test(start_paused = true)]
+async fn extension_handler_outliving_shutdown_grace_is_aborted_before_shutdown_hook() {
+    use std::sync::atomic::Ordering;
+
+    use hubdouble_ext::{ExtConfig, ExtensionFactory, ResolvedExtension};
+
+    // Given a blocked extension handler that never finishes before shutdown_grace
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut echo = EchoFactory::new("echo", &["echo_value"]);
+    echo.gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+    let handler_dropped = Arc::clone(&echo.handler_dropped);
+    let dropped_before_shutdown = Arc::clone(&echo.dropped_before_shutdown);
+    let shutdown_called = Arc::clone(&echo.shutdown_called);
+    let factory: Arc<dyn ExtensionFactory> = Arc::new(echo);
+    let config = Config {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        shutdown_grace: Duration::from_millis(50),
+        ..Config::default()
+    };
+    let resolved = vec![ResolvedExtension {
+        factory: Arc::clone(&factory),
+        config: ExtConfig {
+            name: "echo",
+            addr: "127.0.0.1:0".parse().unwrap(),
+            base_url: "http://127.0.0.1:0".to_owned(),
+            seed: None,
+            max_body_bytes: config.max_body_bytes,
+        },
+    }];
+    let server = Server::start_with_extensions(
+        config,
+        Arc::new(ManualClock::new(Timestamp::SEED)),
+        &|_| None,
+        Registries::new(register),
+        &[factory],
+        resolved,
+    )
+    .unwrap();
+    let listeners = server.bind_all().await.unwrap();
+    let echo_addr = listeners.extensions[0].1.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (shutdown_seen_tx, shutdown_seen_rx) = oneshot::channel::<()>();
+    let serving = server.clone();
+    let server_task = tokio::spawn(async move {
+        serving
+            .serve_all(listeners, async {
+                let _ = stopped.await;
+                let _ = shutdown_seen_tx.send(());
+            })
+            .await;
+    });
+
+    // When a request blocks inside the handler and the grace deadline expires
+    let req_task = tokio::spawn(async move {
+        let stream = TcpStream::connect(echo_addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/value")
+            .header("host", "hubdouble.test")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        sender.send_request(req).await
+    });
+    entered.notified().await;
+    stop.send(()).unwrap();
+    shutdown_seen_rx.await.unwrap();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    server_task.await.unwrap();
+
+    // Then the lingering handler task was aborted and dropped before Extension::shutdown ran
+    assert!(shutdown_called.load(Ordering::SeqCst));
+    assert!(handler_dropped.load(Ordering::SeqCst));
+    assert!(dropped_before_shutdown.load(Ordering::SeqCst));
+    assert!(req_task.await.unwrap().is_err());
+}
+
+fn echo_resolved(
+    factory: &Arc<dyn hubdouble_ext::ExtensionFactory>,
+    name: &'static str,
+    max_body_bytes: usize,
+) -> hubdouble_ext::ResolvedExtension {
+    hubdouble_ext::ResolvedExtension {
+        factory: Arc::clone(factory),
+        config: hubdouble_ext::ExtConfig {
+            name,
+            addr: "127.0.0.1:0".parse().unwrap(),
+            base_url: "http://127.0.0.1:0".to_owned(),
+            seed: None,
+            max_body_bytes,
+        },
+    }
+}
+
+fn insert_test_user(server: &Server, id: i64, login: &str) {
+    server
+        .services()
+        .store
+        .update(|tx| {
+            tx.table_mut::<hubdouble_store::Accounts>()
+                .insert(hubdouble_model::Account {
+                    id,
+                    node_id: format!("U_{id}"),
+                    login: login.to_owned(),
+                    kind: hubdouble_model::AccountKind::User,
+                    name: None,
+                    email: None,
+                    company: None,
+                    blog: None,
+                    location: None,
+                    bio: None,
+                    twitter_username: None,
+                    description: None,
+                    site_admin: false,
+                    sso_enforced: false,
+                    verified_email: true,
+                    app_id: None,
+                    created_at: Timestamp::SEED,
+                    updated_at: Timestamp::SEED,
+                })?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_extension_prepare_reset_leaves_github_and_earlier_extensions_unchanged() {
+    use std::sync::atomic::Ordering;
+
+    use hubdouble_ext::ExtensionFactory;
+
+    // Given two mounted extensions where the second refuses reset
+    let first = EchoFactory::new("first", &["first_value"]);
+    let second = EchoFactory::new("second", &["second_value"]);
+    let fail_second = Arc::clone(&second.fail_reset);
+    let factories: Vec<Arc<dyn ExtensionFactory>> = vec![Arc::new(first), Arc::new(second)];
+    let config = Config {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        ..Config::default()
+    };
+    let resolved = vec![
+        echo_resolved(&factories[0], "first", config.max_body_bytes),
+        echo_resolved(&factories[1], "second", config.max_body_bytes),
+    ];
+    let server = Server::start_with_extensions(
+        config,
+        Arc::new(ManualClock::new(Timestamp::SEED)),
+        &|_| None,
+        Registries::new(register),
+        &factories,
+        resolved,
+    )
+    .unwrap();
+    let listeners = server.bind_all().await.unwrap();
+    let github_addr = listeners.github.local_addr().unwrap();
+    let first_addr = listeners.extensions[0].1.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = server.clone();
+    let task = tokio::spawn(async move {
+        serving
+            .serve_all(listeners, async {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    let auth = ("authorization", "Bearer hubdouble-admin");
+
+    // When mutating the first extension and GitHub store, then triggering a failing unified reset
+    assert_eq!(
+        send(
+            &mut connect(github_addr).await,
+            Method::POST,
+            "/_hubdouble/first_value",
+            &[auth],
+            br#"{"value":42}"#,
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+    insert_test_user(&server, 900, "kept-after-failed-reset");
+    fail_second.store(true, Ordering::SeqCst);
+    let reset = send(
+        &mut connect(github_addr).await,
+        Method::POST,
+        "/_hubdouble/reset",
+        &[auth],
+        b"",
+    )
+    .await;
+    assert_eq!(reset.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Then neither GitHub state nor the first extension was reset
+    let first_val = get(first_addr, "/value", &[]).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first_val.body).unwrap(),
+        json!({ "value": 42 })
+    );
+    let user_kept = server
+        .services()
+        .store
+        .view(|tx| {
+            Ok(tx
+                .table::<hubdouble_store::Accounts>()
+                .by_login("kept-after-failed-reset")
+                .is_some())
+        })
+        .unwrap();
+    assert!(user_kept);
+
+    stop.send(()).unwrap();
+    task.await.unwrap();
 }

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -201,12 +202,25 @@ impl Admin {
         let snapshot = self.snapshot.lock().clone().ok_or_else(|| {
             ApiError::conflict("No seed is loaded, so there is nothing to reset to")
         })?;
-        services.hooks.reset(&snapshot).await?;
+        let mut commits = Vec::with_capacity(self.extensions.len());
         for ext in &self.extensions {
-            ext.reset()
+            let commit = ext
+                .prepare_reset()
                 .map_err(hubdouble_ext::ExtError::into_api_error)?;
+            commits.push(commit);
         }
-        self.log.reset();
+        services
+            .hooks
+            .reset_with(&snapshot, || {
+                for commit in commits {
+                    let _ = catch_unwind(AssertUnwindSafe(commit));
+                }
+                for ext in &self.extensions {
+                    ext.reset_log();
+                }
+                self.log.reset();
+            })
+            .await?;
         Ok(())
     }
 

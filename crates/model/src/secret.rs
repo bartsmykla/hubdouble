@@ -5,14 +5,17 @@ use sha2::{Digest as _, Sha256};
 
 use crate::ApiError;
 
-/// Compares two secrets in a time that depends only on their lengths.
+/// Compares two secrets without short-circuiting on byte mismatches or differing lengths.
 #[must_use]
 pub fn equal_in_constant_time(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .fold(0u8, |acc, (x, y)| std::hint::black_box(acc | (x ^ y)))
-            == 0
+    let mut diff = u8::from(a.len() != b.len());
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff = std::hint::black_box(diff | (x ^ y));
+    }
+    diff == 0
 }
 
 /// The seed of every [`SealKey`] the server hands out. It is public: hubdouble is a test double,

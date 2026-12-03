@@ -308,6 +308,17 @@ impl Shared {
     }
 
     pub(crate) async fn reset(&self, snapshot: &Snapshot) -> Result<(), HooksError> {
+        self.reset_with(snapshot, || {}).await
+    }
+
+    pub(crate) async fn reset_with(
+        &self,
+        snapshot: &Snapshot,
+        on_commit: impl FnOnce(),
+    ) -> Result<(), HooksError> {
+        if self.items.is_closed() {
+            return Err(HooksError::Stopped);
+        }
         let epoch = {
             let mut st = self.state.lock();
             let epoch = self.store.restore_epoch(snapshot);
@@ -316,6 +327,7 @@ impl Shared {
             self.limit_restored_logs(&mut st);
             epoch
         };
+        on_commit();
         self.wait_older(epoch).await
     }
 

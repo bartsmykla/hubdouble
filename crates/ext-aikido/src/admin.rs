@@ -41,7 +41,7 @@ use crate::model::{
     AdminIssueGroupView, AdminIssueView, AdminRepoView, CodeRepo, Issue, IssueGroup,
     LifecycleStatus,
 };
-use crate::seed::{apply_code_repo, apply_issue, apply_issue_group};
+use crate::seed::{apply_issue, apply_issue_group, insert_resolved_repo, resolve_code_repo};
 use crate::state::AikidoState;
 
 #[derive(Debug, Deserialize)]
@@ -126,10 +126,14 @@ pub(crate) fn handle_admin(
     match (&req.method, parts.as_slice()) {
         (&Method::GET, ["state"]) => read_state(store, req),
         (&Method::POST, ["reset"]) => {
-            store.reset();
-            if req.query.get("revoke_tokens").is_some_and(|v| v == "true") {
-                store.update_in_place(|state| state.revoke_tokens(None, None));
-            }
+            let now = req.clock.now();
+            let revoke = req.query.get("revoke_tokens").is_some_and(|v| v == "true");
+            store.reset_with(|state, snap| {
+                state.restore_from_at(snap, now);
+                if revoke {
+                    state.revoke_tokens(None, None);
+                }
+            });
             admin_empty_response()
         }
         (&Method::POST, ["code-repos"]) => create_repo(store, req),
@@ -210,7 +214,11 @@ fn create_repo(store: &ExtStore<AikidoState>, req: &ExtAdminRequest) -> ExtAdmin
         env: &empty_env,
         github: req.github.as_ref(),
     };
-    match store.update(|state| apply_code_repo(state, body, &ctx)) {
+    let resolved = match resolve_code_repo(body, &ctx) {
+        Ok(r) => r,
+        Err(e) => return admin_error_response(&ApiError::from(e)),
+    };
+    match store.update_in_place(|state| insert_resolved_repo(state, resolved)) {
         Ok(repo) => admin_json_response(StatusCode::CREATED, &AdminRepoView::from(repo.as_ref())),
         Err(e) => admin_error_response(&ApiError::from(e)),
     }
@@ -227,7 +235,7 @@ fn patch_repo(store: &ExtStore<AikidoState>, raw_id: &str, bytes: &[u8]) -> ExtA
         Ok(p) => p,
         Err(e) => return admin_error_response(&e),
     };
-    let updated = store.update(|state| {
+    let updated = store.update_in_place(|state| {
         let current = state
             .repos
             .get(&id)
@@ -255,7 +263,7 @@ fn create_group(store: &ExtStore<AikidoState>, bytes: &[u8]) -> ExtAdminResponse
         Ok(v) => v,
         Err(e) => return admin_error_response(&e),
     };
-    match store.update(|state| apply_issue_group(state, body)) {
+    match store.update_in_place(|state| apply_issue_group(state, body)) {
         Ok(group) => admin_json_response(
             StatusCode::CREATED,
             &AdminIssueGroupView::from(group.as_ref()),
@@ -282,7 +290,7 @@ fn patch_group(store: &ExtStore<AikidoState>, raw_id: &str, bytes: &[u8]) -> Ext
             "severity_score must be a finite number",
         ));
     }
-    let updated = store.update(|state| {
+    let updated = store.update_in_place(|state| {
         let current = state
             .groups
             .get(&id)
@@ -339,7 +347,7 @@ fn create_issue(store: &ExtStore<AikidoState>, bytes: &[u8]) -> ExtAdminResponse
         Ok(v) => v,
         Err(e) => return admin_error_response(&e),
     };
-    match store.update(|state| apply_issue(state, body)) {
+    match store.update_in_place(|state| apply_issue(state, body)) {
         Ok(issue) => {
             admin_json_response(StatusCode::CREATED, &AdminIssueView::from(issue.as_ref()))
         }
@@ -358,7 +366,7 @@ fn patch_issue(store: &ExtStore<AikidoState>, raw_id: &str, bytes: &[u8]) -> Ext
         Ok(p) => p,
         Err(e) => return admin_error_response(&e),
     };
-    let updated = store.update(|state| {
+    let updated = store.update_in_place(|state| {
         let current = state
             .issues
             .get(&id)
@@ -403,7 +411,7 @@ fn delete_entity(
         Ok(id) => id,
         Err(e) => return admin_error_response(&e),
     };
-    match store.update(|state| delete_fn(state, id)) {
+    match store.update_in_place(|state| delete_fn(state, id)) {
         Ok(()) => admin_empty_response(),
         Err(e) => admin_error_response(&ApiError::from(e)),
     }

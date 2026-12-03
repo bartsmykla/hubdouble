@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use hubdouble_model::{ApiError, Clock, FieldError};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::body::ByteChunkStream;
 use crate::catalog::GitHubCatalog;
 use crate::query::Query;
 
@@ -29,10 +31,20 @@ pub struct ExtRequest {
 }
 
 /// Payload returned by an extension handler before fault transformation and HTTP framing.
-#[derive(Debug, Clone)]
 pub enum ExtReplyBody {
     Bytes(Bytes),
     Chunks(Vec<Bytes>),
+    Stream(ByteChunkStream),
+}
+
+impl fmt::Debug for ExtReplyBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExtReplyBody::Bytes(b) => f.debug_tuple("Bytes").field(&b.len()).finish(),
+            ExtReplyBody::Chunks(c) => f.debug_tuple("Chunks").field(&c.len()).finish(),
+            ExtReplyBody::Stream(_) => f.debug_tuple("Stream").finish_non_exhaustive(),
+        }
+    }
 }
 
 impl ExtReplyBody {
@@ -48,12 +60,19 @@ impl ExtReplyBody {
                 }
                 Bytes::from(out)
             }
+            ExtReplyBody::Stream(mut next) => {
+                let mut out = Vec::new();
+                while let Some(chunk) = next() {
+                    out.extend_from_slice(&chunk);
+                }
+                Bytes::from(out)
+            }
         }
     }
 }
 
 /// Response returned by [`crate::Extension::handle`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ExtReply {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -82,6 +101,22 @@ impl ExtReply {
             status,
             headers,
             body: ExtReplyBody::Chunks(chunks),
+            actor: None,
+        }
+    }
+
+    #[must_use]
+    pub fn stream(
+        status: StatusCode,
+        content_type: &'static str,
+        next: ByteChunkStream,
+    ) -> ExtReply {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        ExtReply {
+            status,
+            headers,
+            body: ExtReplyBody::Stream(next),
             actor: None,
         }
     }

@@ -277,6 +277,21 @@ impl Handle {
         self.shared.reset(snapshot).await
     }
 
+    /// As [`Handle::reset`], running `on_commit` synchronously right after restoring `snapshot`
+    /// and before awaiting in-flight webhook attempts so sibling services commit at the same
+    /// reset boundary even if the wait is later cancelled.
+    ///
+    /// # Errors
+    ///
+    /// [`HooksError::Stopped`] when the runtime is already stopped or dropped while it waits.
+    pub async fn reset_with(
+        &self,
+        snapshot: &Snapshot,
+        on_commit: impl FnOnce(),
+    ) -> Result<(), HooksError> {
+        self.shared.reset_with(snapshot, on_commit).await
+    }
+
     #[must_use]
     pub fn stats(&self) -> Stats {
         self.shared.stats()

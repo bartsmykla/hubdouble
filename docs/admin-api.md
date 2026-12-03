@@ -125,4 +125,4 @@ Encode a slash in `{environment}` as `%2F`. Names of environments and entries ma
 
 ## Extensions
 
-Enabled service double extensions expose shared lifecycle, log, fault injection, and dynamic seed routes under `/_hubdouble/extensions/{name}/...` plus `GET /_hubdouble/extensions`. `POST /_hubdouble/reset` resets GitHub and every enabled extension together, and extension requests appear in `/_hubdouble/log` with a `"service"` field. See [Extensions](extensions.md) and [Aikido](aikido.md).
+Enabled service double extensions expose shared lifecycle, log, fault injection, and dynamic seed routes under `/_hubdouble/extensions/{name}/...` plus `GET /_hubdouble/extensions`. `POST /_hubdouble/reset` resets GitHub and every enabled extension together atomically, and extension requests appear in `/_hubdouble/log` with a `"service"` field (sharing its 50,000-entry ring window with GitHub traffic). See [Extensions](extensions.md) and [Aikido](aikido.md).

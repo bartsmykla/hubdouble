@@ -169,7 +169,6 @@ fn parse_extension_config(
         if let Some((_, first)) = used_addrs.iter().find(|(existing, _)| {
             *existing == addr
                 || (existing.port() == addr.port()
-                    && existing.is_ipv4() == addr.is_ipv4()
                     && (existing.ip().is_unspecified() || addr.ip().is_unspecified()))
         }) {
             return Err(ExtError::DuplicateAddr {
@@ -185,14 +184,20 @@ fn parse_extension_config(
     let base_url = match get(&base_var) {
         Some(v) => {
             let trimmed = v.trim().trim_end_matches('/');
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let valid_origin = trimmed.parse::<http::Uri>().is_ok_and(|uri| {
+                matches!(uri.scheme_str(), Some("http" | "https"))
+                    && uri.authority().is_some_and(|a| !a.host().is_empty())
+                    && matches!(uri.path(), "" | "/")
+                    && uri.query().is_none()
+            }) && !trimmed.contains('#');
+            if valid_origin {
                 trimmed.to_owned()
             } else {
                 return Err(ExtError::Config {
                     extension: info.name,
                     name: base_var,
                     value: v,
-                    reason: "expected an http:// or https:// URL",
+                    reason: "expected an http:// or https:// origin with no path or query",
                 });
             }
         }

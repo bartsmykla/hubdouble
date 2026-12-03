@@ -526,8 +526,11 @@ pub trait Extension: Send + Sync + 'static {
     fn readiness(&self) -> Readiness;
     fn operation_id(&self, method: &Method, path: &str) -> &'static str;
     fn load_seed(&self, entries: Vec<SeedEntry>, ctx: &ExtSeedCtx<'_>) -> Result<(), ExtError>;
+    fn commit_seed(&self) {}
+    fn rollback_seed(&self) {}
     fn apply_admin_kind(&self, kind: &str, body: Value, ctx: &ExtSeedCtx<'_>) -> Result<Value, ExtError>;
-    fn reset(&self) -> Result<(), ExtError>;
+    fn prepare_reset(&self) -> Result<ResetCommit, ExtError>;
+    fn reset(&self) -> Result<(), ExtError> { let commit = self.prepare_reset()?; commit(); Ok(()) }
     fn handle(&self, req: ExtRequest) -> ExtFuture<ExtReply>;
     fn handle_admin(&self, req: ExtAdminRequest) -> ExtFuture<ExtAdminResponse>;
     fn shutdown(&self) -> ExtFuture<()>;

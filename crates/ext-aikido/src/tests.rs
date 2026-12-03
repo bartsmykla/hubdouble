@@ -860,3 +860,149 @@ fn deleting_repo_cleans_cross_repo_issue_index() {
             .is_none_or(|ids| !ids.contains(&100))
     );
 }
+
+#[tokio::test]
+async fn oauth_basic_decodes_rfc6749_form_escaped_credentials_and_prunes_expired_tokens() {
+    // Given an OAuth client whose credentials include +, /, =, and % and a 60s token TTL
+    let (mounted, clock) = mount(
+        vec![SeedEntry {
+            position: 1,
+            kind: "aikido_oauth_client",
+            body: json!({
+                "client_id": "client+id/1=2%3",
+                "client_secret": "sec+ret/a=b%c",
+                "token_ttl_seconds": 60
+            }),
+        }],
+        vec![],
+        &[],
+    );
+
+    // When requesting a token using RFC 6749 §2.3.1 URL-encoded HTTP Basic credentials
+    let escaped_basic = STANDARD.encode("client%2Bid%2F1%3D2%253:sec%2Bret%2Fa%3Db%25c");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Basic {escaped_basic}")).unwrap(),
+    );
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let (status, _, first_bytes) = send(
+        &mounted,
+        Method::POST,
+        "/api/oauth/token",
+        headers.clone(),
+        r#"{"grant_type":"client_credentials"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let first_tok = serde_json::from_slice::<Value>(&first_bytes).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // When the clock advances past expiry and another token is minted
+    clock.advance(61);
+    let (status2, _, _) = send(
+        &mounted,
+        Method::POST,
+        "/api/oauth/token",
+        headers,
+        r#"{"grant_type":"client_credentials"}"#,
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK);
+
+    // Then the expired token returns 401 and was reclaimed from state (active_tokens == 1)
+    let (old_status, _, _) =
+        get_json(&mounted, "/api/public/v1/repositories/code", &first_tok).await;
+    assert_eq!(old_status, StatusCode::UNAUTHORIZED);
+    let state_resp = mounted
+        .handle_admin(
+            Method::GET,
+            &["state".to_owned()],
+            Query::default(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await;
+    let state_bytes = state_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&state_bytes).unwrap()["active_tokens"],
+        1
+    );
+
+    // When advancing past the second token's expiry and resetting, expired tokens are pruned too
+    clock.advance(61);
+    mounted.reset().unwrap();
+    let after_reset = mounted
+        .handle_admin(
+            Method::GET,
+            &["state".to_owned()],
+            Query::default(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await;
+    let reset_bytes = after_reset.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&reset_bytes).unwrap()["active_tokens"],
+        0
+    );
+}
+
+#[test]
+fn config_and_seed_reject_overflowing_token_ttl() {
+    use hubdouble_ext::ExtError;
+
+    // Given an overflowing HUBDOUBLE_EXT_AIKIDO_TOKEN_TTL_SECONDS
+    let clock = Arc::new(ManualClock::new(Timestamp::SEED));
+    let github: Arc<dyn GitHubCatalog> = Arc::new(StubGitHub {
+        repos: Vec::new(),
+        base_url: "http://127.0.0.1:8000".to_owned(),
+        web_url: "https://github.com".to_owned(),
+    });
+    let config = ExtConfig {
+        name: crate::NAME,
+        addr: "127.0.0.1:0".parse().unwrap(),
+        base_url: "http://127.0.0.1:8001".to_owned(),
+        seed: None,
+        max_body_bytes: 1024 * 1024,
+    };
+    let huge = i64::MAX.to_string();
+    let env = |name: &str| (name == "HUBDOUBLE_EXT_AIKIDO_TOKEN_TTL_SECONDS").then(|| huge.clone());
+    assert!(matches!(
+        factory().build(ExtInit {
+            config: config.clone(),
+            clock: clock.clone(),
+            env: &env,
+            github: Arc::clone(&github),
+        }),
+        Err(ExtError::Config { .. })
+    ));
+
+    // Given a seed entry with an overflowing token_ttl_seconds
+    let ext = factory()
+        .build(ExtInit {
+            config: config.clone(),
+            clock: clock.clone(),
+            env: &|_| None,
+            github: Arc::clone(&github),
+        })
+        .unwrap();
+    let mounted = MountedExtension::new(ext, config, clock, github, None);
+    let err = mounted
+        .load_seed(
+            vec![SeedEntry {
+                position: 1,
+                kind: "aikido_oauth_client",
+                body: json!({
+                    "client_id": "cid",
+                    "client_secret": "sec",
+                    "token_ttl_seconds": i64::MAX
+                }),
+            }],
+            &|_| None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, ExtError::Seed(_)));
+}

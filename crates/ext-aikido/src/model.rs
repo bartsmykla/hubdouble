@@ -38,14 +38,12 @@ pub struct IssuedToken {
     pub client_id: String,
     pub issued_at: Timestamp,
     pub expires_at: Option<Timestamp>,
-    pub revoked: bool,
-    pub owner_seeded: bool,
 }
 
 impl IssuedToken {
     #[must_use]
     pub fn is_active(&self, now: Timestamp) -> bool {
-        !self.revoked && self.expires_at.is_none_or(|exp| now < exp)
+        self.expires_at.is_none_or(|exp| now < exp)
     }
 }
 
