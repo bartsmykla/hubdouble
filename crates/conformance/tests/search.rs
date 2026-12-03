@@ -2001,6 +2001,112 @@ async fn an_issue_status_is_refused_before_a_count_or_linked_qualifier() {
 }
 
 #[tokio::test]
+async fn a_rest_search_with_several_errors_answers_the_one_that_github_answers_first() {
+    // Given texts that each hold one error alone, and acme/public of the organization acme
+    let server = server().await;
+    let error = async |token: Option<&str>, query: &str| {
+        let answer = rest(
+            &server,
+            token,
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+        (answer.status, answer.json())
+    };
+    let alice = Some(fixture::ALICE_TOKEN);
+    let long = ["word"; 52].join("+");
+    let six = "a+AND+b+AND+c+AND+d+AND+e+AND+f+AND+g";
+    let nobody = "author:zzzzzzqq-nouser-x";
+    let repo = "repo:acme/public";
+    let alone = [
+        error(alice, &format!("{repo}+{long}")).await,
+        error(alice, &format!("{repo}+{six}")).await,
+        error(alice, &format!("{repo}+AND")).await,
+        error(alice, &format!("{repo}+{nobody}")).await,
+        error(alice, &format!("{repo}+status:zzz")).await,
+        error(alice, "").await,
+        error(None, &format!("{repo}+bug&search_type=semantic")).await,
+        error(alice, &format!("{repo}+comments:%3Eabc")).await,
+        error(alice, "repo:acme/zzzzzzqq+bug").await,
+    ];
+    let [
+        long_error,
+        six_error,
+        only_operators,
+        nobody_error,
+        status_error,
+        missing,
+        semantic,
+        count_error,
+        scope_error,
+    ] = alone.clone();
+
+    let mut found = Vec::new();
+    for (token, query) in [
+        (alice, format!("{repo}+{six}+{long}")),
+        (alice, format!("{repo}+linked:zzz+AND+OR+NOT+AND+OR+NOT")),
+        (alice, format!("{repo}+{six}+status:zzz")),
+        (alice, format!("{repo}+{six}+comments:%3Eabc")),
+        (alice, format!("{repo}+{nobody}+{long}")),
+        (alice, format!("{repo}+{nobody}+status:zzz")),
+        (alice, format!("{repo}+{nobody}+created:zzz")),
+        (alice, format!("{repo}+{nobody}+linked:zzz")),
+        (alice, format!("repo:acme/zzzzzzqq+{nobody}")),
+        (None, format!("{repo}+{six}&search_type=semantic")),
+        (None, format!("{repo}+{long}&search_type=semantic")),
+        (None, format!("{repo}+comments:%3Eabc&search_type=semantic")),
+        (None, "&search_type=semantic".to_owned()),
+        (alice, "repo:acme/zzzzzzqq+comments:%3Eabc".to_owned()),
+        (alice, "repo:acme/zzzzzzqq+linked:zzz".to_owned()),
+        (
+            alice,
+            "repo:acme/zzzzzzqq+linked:pr+linked:issue".to_owned(),
+        ),
+        (
+            alice,
+            "repo:acme/zzzzzzqq+bug&page=11&per_page=100".to_owned(),
+        ),
+    ] {
+        // When the text holds more than one error
+        found.push(error(token, &query).await);
+    }
+
+    // Then the error answers that live jquery/jquery and torvalds/linux searches answered
+    // first: no text, then a semantic search without a sign-in, then only operators, then
+    // the length, then more than five operators, then an issue status, then an unknown
+    // listed user, then a count or date value, then an unknown repository, then a linked:
+    // value
+    for (at, (status, body)) in alone.iter().enumerate() {
+        for (other_status, other_body) in &alone[at + 1..] {
+            assert!(status != other_status || body != other_body, "{body}");
+        }
+    }
+    assert_eq!(
+        found,
+        [
+            long_error.clone(),
+            only_operators,
+            six_error.clone(),
+            six_error,
+            long_error,
+            status_error,
+            nobody_error.clone(),
+            nobody_error.clone(),
+            nobody_error,
+            semantic.clone(),
+            semantic.clone(),
+            semantic,
+            missing,
+            count_error,
+            scope_error.clone(),
+            scope_error.clone(),
+            scope_error,
+        ]
+    );
+}
+
+#[tokio::test]
 async fn rest_search_reads_repeated_visibility_lock_and_draft_qualifiers_as_github_does() {
     // Given the search records, where acme/public is public, no item is locked, and Proposal
     // beta is a draft, and the searches that each case must equal

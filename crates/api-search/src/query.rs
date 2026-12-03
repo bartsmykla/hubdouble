@@ -253,9 +253,8 @@ pub(crate) struct Query<'q> {
     pub(crate) numbers: Vec<i64>,
 }
 
-/// Why REST search refuses a query with a 422. Of several, REST search answers the one that
-/// GitHub answers: only operators, else an issue status that is unknown or outside an
-/// organization, else a value of `created:`, `updated:`, `merged:`, `closed:`, `comments:`,
+/// Why REST search refuses a query with a 422. Of several, [`Query::refusal`] keeps the one
+/// that GitHub answers first: only operators, else an unknown issue status, else a value of `created:`, `updated:`, `merged:`, `closed:`, `comments:`,
 /// `reactions:` or `interactions:`, the first of those names and of one name the first in the
 /// text, else a `linked:` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
