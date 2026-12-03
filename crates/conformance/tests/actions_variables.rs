@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 
 const VARIABLES: &str = "repos/acme/public/actions/variables";
 const NONE: [&str; 0] = [];
+const PRIVATE_VARIABLES: &str = "repos/acme/private/actions/variables";
+const PUBLIC_ONLY: &str = "ghp_variables_alice_public_repo_00000000";
 const STAGE: &str = "repos/acme/public/environments/stage%2Fone/variables";
 const ORG_VARIABLES: &str = "orgs/acme/actions/variables";
 const APP_ID: i64 = 4010;
@@ -1398,4 +1400,21 @@ async fn an_app_user_token_selects_only_the_repositories_its_app_is_installed_on
         selected(&writer(&server), "shared").await,
         [fixture::PRIVATE_REPO_ID]
     );
+}
+
+#[tokio::test]
+async fn a_public_repo_token_writes_the_variables_of_a_public_repository_only() {
+    // Given alice's classic token that holds public_repo alone
+    let server = server().await;
+    let client = personal(&server, PUBLIC_ONLY, fixture::ALICE_ID, &["public_repo"]);
+    let body = json!({"name": "MODE", "value": "1"});
+
+    // When it creates a variable of the public and of the private repository
+    let public = send(&client, Method::POST, VARIABLES, &body).await;
+    let private = send(&client, Method::POST, PRIVATE_VARIABLES, &body).await;
+
+    // Then the public write is done, as the plan lets public_repo write a public repository,
+    // and the private repository stays hidden
+    assert_eq!(public.status, StatusCode::CREATED);
+    assert_eq!(private.status, StatusCode::NOT_FOUND);
 }

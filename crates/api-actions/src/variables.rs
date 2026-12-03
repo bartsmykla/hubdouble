@@ -16,18 +16,12 @@ use crate::configuration::{
     entry_page, find_environment, find_org, key, valid_name,
 };
 
-const REPO_WRITE: Requirement = Requirement {
-    scopes: &["repo"],
-    ..crate::repository(&[Grant::write("actions_variables")])
-};
+const REPO_WRITE: Requirement = crate::repository(&[Grant::write("actions_variables")]);
 const ENVIRONMENT_READ: Requirement = Requirement {
     scopes: &["repo"],
     ..crate::repository(&[Grant::read("environments")])
 };
-const ENVIRONMENT_WRITE: Requirement = Requirement {
-    scopes: &["repo"],
-    ..crate::repository(&[Grant::write("environments")])
-};
+const ENVIRONMENT_WRITE: Requirement = crate::repository(&[Grant::write("environments")]);
 const ORG_READ: Requirement = Requirement {
     scope: Scope::Org,
     any_of: &[Grant::read("organization_actions_variables")],
