@@ -74,6 +74,9 @@ fn plan_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     if s.monthly_price_in_cents < 0 || s.yearly_price_in_cents < 0 {
         return Err(ApiError::unprocessable("A price must not be negative"));
     }
+    if !matches!(s.state.as_str(), "published" | "draft") {
+        return Err(ApiError::unprocessable("state must be published or draft"));
+    }
     let plans = ctx.tx.table::<Plans>();
     let number = match s.number {
         Some(n) if plans.children(app_id).any(|p| p.number == n) => {

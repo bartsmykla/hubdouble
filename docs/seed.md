@@ -233,7 +233,7 @@ A plan of an App's GitHub Marketplace listing.
 | `monthly_price_in_cents`, `yearly_price_in_cents` | Integer, not negative | No | `0` |
 | `has_free_trial` | Boolean | No | `false` |
 | `unit_name` | String | No | None |
-| `state` | String | No | `published` |
+| `state` | `published` or `draft`; only a published plan can be bought | No | `published` |
 | `bullets` | List of strings | No | `[]` |
 
 ## `marketplace_purchase`
