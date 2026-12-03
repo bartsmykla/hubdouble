@@ -245,7 +245,8 @@ pub(crate) fn edit(old: &Files, changes: &Map<String, Value>) -> Result<Files, A
     let mut placed = Vec::new();
     for (name, change) in changes {
         let change = match change {
-            Value::Null => continue,
+            Value::Null if old.contains_key(name) => continue,
+            Value::Null => return Err(missing_files()),
             Value::Object(change) => change,
             other => return Err(invalid("files", other)),
         };
@@ -255,7 +256,13 @@ pub(crate) fn edit(old: &Files, changes: &Map<String, Value>) -> Result<Files, A
         };
         let filename = text(change, "filename")?;
         let names_a_file = change.contains_key("filename");
-        if (content.is_none() && !names_a_file) || content.is_some_and(blank) {
+        if content.is_none() && !names_a_file {
+            if old.contains_key(name) {
+                continue;
+            }
+            return Err(missing_files());
+        }
+        if content.is_some_and(blank) {
             continue;
         }
         let file = match (content, old.get(name)) {

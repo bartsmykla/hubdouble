@@ -255,6 +255,28 @@ fn a_file_name_with_a_slash_is_refused() {
 }
 
 #[test]
+fn deleting_a_file_that_the_gist_does_not_hold_is_refused() {
+    // Given a gist with keep.txt
+    let before = files(&[("keep.txt", "keep")]);
+
+    // When an update changes keep.txt and deletes missing.txt, with null or an empty object
+    let refusals: Vec<Option<u16>> = [
+        json!({"missing.txt": null, "keep.txt": {"content": "changed"}}),
+        json!({"missing.txt": {}, "keep.txt": {"content": "changed"}}),
+    ]
+    .iter()
+    .map(|c| {
+        c.as_object()
+            .and_then(|c| edit(&before, c).err())
+            .map(|e| e.status)
+    })
+    .collect();
+
+    // Then each answers 422, as live GitHub answers a deletion of a file it does not hold
+    assert_eq!(refusals, [Some(422); 2]);
+}
+
+#[test]
 fn a_null_filename_keeps_the_file_and_its_name() -> Result<(), ApiError> {
     // Given a gist with a and b
     let before = files(&[("a.txt", "a"), ("b.txt", "b")]);

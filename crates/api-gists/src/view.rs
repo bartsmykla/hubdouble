@@ -98,26 +98,6 @@ pub(crate) fn kind(name: &str) -> (&'static str, Option<&'static str>) {
         .map_or(("text/plain", None), |at| (KINDS[at].1, KINDS[at].2))
 }
 
-fn shown_as_caret(c: char) -> bool {
-    (c.is_ascii_control() && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{7f}'
-}
-
-fn caret(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(shown_as_caret) {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len() + 16);
-    for c in text.chars() {
-        if shown_as_caret(c) {
-            out.push('^');
-            out.push(char::from((c as u8) ^ 0x40));
-        } else {
-            out.push(c);
-        }
-    }
-    Cow::Owned(out)
-}
-
 #[derive(Serialize)]
 pub(crate) struct FileView<'a> {
     filename: &'a str,
@@ -243,7 +223,7 @@ impl<'a> View<'a> {
             let content = if self.base64 {
                 Cow::Owned(encode64(shown.as_bytes()))
             } else {
-                caret(shown)
+                Cow::Borrowed(shown)
             };
             (Some(content), Some(shown.len() < f.content.len()))
         } else {
@@ -388,16 +368,6 @@ mod tests {
         // And a character is never cut
         let mut budget = 2;
         assert_eq!(share("aé", &mut budget), "a");
-    }
-
-    #[test]
-    fn control_characters_show_in_caret_notation_and_line_ends_stay() {
-        // Given text with an escape sequence, a NUL, a unit separator, a delete and line ends
-        let text = "\u{1b}[2mdim\u{0}x\u{1f}y\u{7f}\tz\r\n";
-
-        // Then the controls show as GitHub writes them, and tabs and line ends stay
-        assert_eq!(caret(text), "^[[2mdim^@x^_y^?\tz\r\n");
-        assert!(matches!(caret("plain\n"), Cow::Borrowed("plain\n")));
     }
 
     #[test]
