@@ -34,6 +34,13 @@ pub(crate) const WRITE_CONTENTS: Requirement = Requirement {
     scopes: &[],
 };
 
+pub(crate) const WRITE_FILES: Requirement = Requirement {
+    any_of: &[Grant::write("contents")],
+    all_of: &[],
+    scope: Scope::Repo,
+    scopes: &["repo", "public_repo"],
+};
+
 pub(crate) const WRITE_WORKFLOWS: Requirement = Requirement {
     any_of: &[Grant::write("workflows")],
     all_of: &[],
@@ -63,6 +70,12 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("git/create-tag", WRITE_CONTENTS, data::create_tag);
     rest.handle("git/get-tag", READ_CONTENTS, data::get_tag);
     rest.handle("repos/get-content", READ_CONTENTS, contents::get_content);
+    rest.handle(
+        "repos/create-or-update-file-contents",
+        WRITE_FILES,
+        contents::create_or_update_file,
+    );
+    rest.handle("repos/delete-file", WRITE_FILES, contents::delete_file);
     rest.handle("repos/get-readme", READ_CONTENTS, contents::get_readme);
     rest.handle(
         "repos/get-readme-in-directory",
