@@ -1589,6 +1589,41 @@ async fn a_team_write_reaches_forks_below_a_fork_of_the_same_organization() {
 }
 
 #[tokio::test]
+async fn a_team_lists_no_repository_its_organization_no_longer_owns() {
+    // Given readers on acme/core, and alice, an owner of acme and of beta
+    let server = setup()
+        .entry(json!({
+            "kind": "org", "login": "beta", "members": [{"login": "alice", "role": "admin"}],
+        }))
+        .entry(
+            json!({"kind": "repository", "owner": "acme", "name": "core", "visibility": "private"}),
+        )
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Readers", "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/core", "permission": "read"}],
+        }))
+        .start()
+        .await;
+    let alice = client(&server, OWNER);
+    let before = expect(alice.get("orgs/acme/teams/readers/repos").await, 200);
+
+    // When core moves to beta and alice lists readers' repositories again
+    let moved = server
+        .admin(
+            Method::PATCH,
+            "repos/acme/core",
+            Some(&json!({"owner": "beta"})),
+        )
+        .await;
+    assert_eq!(moved.status, StatusCode::OK);
+    let after = expect(alice.get("orgs/acme/teams/readers/repos").await, 200);
+
+    // Then the list leaves beta/core out, as readers' grant on it no longer gives access
+    assert_eq!(before.json()[0]["name"], "core");
+    assert_eq!(ids(&after, "name"), Vec::<Value>::new());
+}
+
+#[tokio::test]
 async fn a_grant_on_a_repository_the_team_org_no_longer_owns_keeps_no_fork() {
     // Given readers, which gives bob acme/core, bridgers, which gives him acme/bridge, acme's
     // private fork of core, and bob's private fork of acme/bridge

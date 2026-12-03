@@ -549,8 +549,10 @@ fn list_repos(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     repos(ctx, &t)
 }
 
-/// The repositories of the team and of its ancestors that the caller can see, by repository
-/// ID, each with the highest role a team on the way gives. The caller must first have found the
+/// The repositories of the team and of its ancestors that the caller can see and that the
+/// team's organization owns or directly forked, by repository ID, each with the highest role a
+/// team on the way gives; a grant on a repository moved elsewhere gives no access, as the access
+/// rule reads it, so it is left out. The caller must first have found the
 /// team as one the signed-in caller can see, as GitHub answers only for a visible team.
 pub fn repos(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
@@ -569,7 +571,7 @@ pub fn repos(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
             let repo = tx.table::<Repos>().get(id)?;
             Some((repo, accounts.get(repo.owner_id)?, role))
         })
-        .filter(|(repo, _, _)| sees(ctx, repo))
+        .filter(|(repo, _, _)| admin_teams::org_owns(tx, t.org_id, repo) && sees(ctx, repo))
         .collect();
     ctx.page(&items, |(repo, owner, role)| {
         view::team_repository(ctx.tx(), ctx.urls(), repo, owner, *role)
