@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use http::StatusCode;
-use hubdouble_model::{ApiError, IssueState, Visibility};
+use hubdouble_auth::Actor;
+use hubdouble_model::{ApiError, IssueState, Repo, Visibility};
 use hubdouble_render::{SubIssuesSummary, Urls};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Deleted, Entity, Issues, Repos, Rows, Tx, TxMut};
@@ -9,8 +10,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::relations::{
-    self, Writer, issue_value, may_change, members, readable, readable_all, refuse_pull,
-    repo_value, shown_in, writer,
+    self, TRIAGE_ACCESS, Writer, issue_value, may_change, members, readable, readable_all,
+    refuse_pull, repo_value, shown_in, writer,
 };
 use crate::shared::{emit, full_name};
 
@@ -255,6 +256,7 @@ pub(crate) fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx_mut()?;
     let (sub_repo, sub) =
         readable(tx, &actor, body.sub_issue_id).ok_or_else(ApiError::not_found)?;
+    changeable(tx, &actor, repo.id, &sub_repo)?;
     refuse_pull(
         &parent,
         &format!("{ADDING} Pull requests may not have sub-issues"),
@@ -319,19 +321,35 @@ fn child_of(
     Ok(row)
 }
 
+fn changeable(
+    tx: &Tx,
+    actor: &Actor,
+    path_repo: i64,
+    sub_repo: &Arc<Repo>,
+) -> Result<(), ApiError> {
+    if sub_repo.id == path_repo || may_change(tx, actor, sub_repo) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(TRIAGE_ACCESS))
+    }
+}
+
 /// Removes a sub-issue from its parent. The answer is the parent with the summary it had before
 /// the removal, as GitHub answers.
 pub(crate) fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let Writer {
+        repo,
         issue: parent,
         who,
         actor,
         urls,
-        ..
     } = writer(ctx)?;
     let body: Remove = ctx.body()?;
     let tx = ctx.tx_mut()?;
     let row = child_of(tx, &actor, parent.id, body.sub_issue_id)?;
+    if let Some(sub_repo) = tx.table::<Repos>().get(row.repo_id).cloned() {
+        changeable(tx, &actor, repo.id, &sub_repo)?;
+    }
     let answer = relations::located(tx, &urls, parent.id, StatusCode::OK)?;
     tx.table_mut::<SubIssues>().remove(row.sub_issue_id);
     changed(tx, &row, who.account.id, false)?;

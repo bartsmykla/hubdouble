@@ -13,7 +13,7 @@ use crate::shared::{
     ISSUES_READ, ISSUES_WRITE, Who, full_name, issue_view, payload_urls, to_value, who,
 };
 
-const TRIAGE_ACCESS: &str = "Must have triage access to repository";
+pub(crate) const TRIAGE_ACCESS: &str = "Must have triage access to repository";
 
 /// The registration of the two dependency writes, which GitHub's permission table marks as
 /// public reads: the choke point passes every caller to the handler, and the handler checks

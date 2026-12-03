@@ -6,8 +6,8 @@ use hubdouble_api_issues::{Dependencies, Relations, SubIssues};
 use hubdouble_model::{Access, Clock, Repo, Token, TokenKind};
 use hubdouble_store::{Repos, Tokens};
 use hubdouble_testkit::fixture::{
-    ALICE, ALICE_ID, ALICE_TOKEN, APP_ID, APP_PUBLIC_KEY, BOB_TOKEN, INSTALLATION_ID, ORG,
-    PRIVATE_REPO_ID, PUBLIC_REPO_ID, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
+    ALICE, ALICE_ID, ALICE_TOKEN, APP_ID, APP_PUBLIC_KEY, BOB_TOKEN, CAROL, CAROL_TOKEN,
+    INSTALLATION_ID, ORG, PRIVATE_REPO_ID, PUBLIC_REPO_ID, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
 };
 use hubdouble_testkit::validate::webhook_payload;
 use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer};
@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 const EVENTS_APP_ID: i64 = 4011;
 const EVENTS_INSTALLATION_ID: i64 = 5011;
 const PERSONAL_APP_ID: i64 = 4012;
+const TEAM_REPO_ID: i64 = 3013;
+const TEAM: &str = "repos/acme/team";
 const PERSONAL_INSTALLATION_ID: i64 = 5012;
 const OWN_REPO_ID: i64 = 3011;
 const REPO: &str = "repos/acme/public";
@@ -35,6 +37,12 @@ async fn start() -> TestServer {
             json!({"kind": "repository", "id": OWN_REPO_ID, "owner": ALICE, "name": "own",
                       "visibility": "public", "has_issues": true,
                       "files": {"README.md": "# own\n"}}),
+        )
+        .entry(
+            json!({"kind": "repository", "id": TEAM_REPO_ID, "owner": ORG, "name": "team",
+                      "visibility": "public", "has_issues": true,
+                      "files": {"README.md": "# team\n"},
+                      "collaborators": [{"login": CAROL, "permission": "triage"}]}),
         )
         .entry(
             json!({"kind": "app", "id": EVENTS_APP_ID, "slug": "relationships-app", "owner": ORG,
@@ -1070,6 +1078,48 @@ fn archive(server: &TestServer, repo_id: i64) {
             Ok(())
         })
         .unwrap_or_else(|e| panic!("archive the repository: {e}"));
+}
+
+#[tokio::test]
+async fn a_sub_issue_of_another_repository_needs_triage_there_to_be_added_or_removed() {
+    // Given carol, who triages acme/team and only reads acme/private, an issue of each, and
+    // an issue of acme/private under an issue of acme/team
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let carol = client(&server, CAROL_TOKEN);
+    let parent = issue(&alice, TEAM, "parent").await;
+    let read_only = issue(&alice, PRIVATE, "read only").await;
+    let attached = issue(&alice, PRIVATE, "attached").await;
+    let own = issue(&alice, TEAM, "own").await;
+    let path = format!("{TEAM}/issues/{}/sub_issues", parent.number);
+    let by_alice = alice
+        .post(&path, &json!({"sub_issue_id": attached.id}))
+        .await;
+    assert_eq!(by_alice.status, StatusCode::CREATED);
+
+    // When carol adds the acme/private issue, removes the attached one, and adds the acme/team one
+    let added = carol
+        .post(&path, &json!({"sub_issue_id": read_only.id}))
+        .await;
+    let removed = carol
+        .call_json(
+            Method::DELETE,
+            &format!("{TEAM}/issues/{}/sub_issue", parent.number),
+            &json!({"sub_issue_id": attached.id}),
+        )
+        .await;
+    let same_repository = carol.post(&path, &json!({"sub_issue_id": own.id})).await;
+
+    // Then only the issue of the repository she triages changes
+    assert_eq!(added.status, StatusCode::FORBIDDEN);
+    assert_eq!(removed.status, StatusCode::FORBIDDEN);
+    assert_eq!(same_repository.status, StatusCode::CREATED);
+    let listed = read(
+        &alice,
+        &format!("{TEAM}/issues/{}/sub_issues", parent.number),
+    )
+    .await;
+    assert_eq!(ids(&listed), [attached.id, own.id]);
 }
 
 #[tokio::test]
