@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use http::Method;
+use http::{HeaderMap, Method, StatusCode};
 use hubdouble_model::{Timestamp, Token, TokenKind};
 use hubdouble_store::Tokens;
 use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
@@ -464,4 +464,45 @@ async fn the_admin_api_adds_a_social_account_to_a_profile() {
         send(json!({"user": "nobody", "url": "https://x.com/n"})).await,
         422
     );
+}
+
+#[tokio::test]
+async fn an_unchanged_list_answers_304_to_its_tag_and_a_changed_one_does_not() {
+    // Given alice holds a link and reads her list
+    let server = start().await;
+    let alice = with(&server, fixture::ALICE_TOKEN);
+    assert_eq!(
+        add(&alice, &["https://x.com/alice"]).await.status.as_u16(),
+        201
+    );
+    let first = alice.get("user/social_accounts").await;
+    let tagged = || {
+        let mut headers = HeaderMap::new();
+        headers.insert("if-none-match", first.headers["etag"].clone());
+        headers
+    };
+
+    // When she reads it again with its tag
+    let again = alice
+        .call_headers(Method::GET, "user/social_accounts", tagged())
+        .await;
+
+    // Then it is not modified, the 304 that the description lists for this read
+    assert_eq!(again.status, StatusCode::NOT_MODIFIED);
+    assert!(again.body.is_empty());
+
+    // When she adds a link and reads with the old tag
+    assert_eq!(
+        add(&alice, &["https://bsky.app/profile/alice.example"])
+            .await
+            .status
+            .as_u16(),
+        201
+    );
+    let changed = alice
+        .call_headers(Method::GET, "user/social_accounts", tagged())
+        .await;
+
+    // Then the list answers in full
+    assert_eq!(urls(&body(&changed, 200, "changed")).len(), 2);
 }
