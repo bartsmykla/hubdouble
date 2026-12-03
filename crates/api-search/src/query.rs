@@ -1551,14 +1551,16 @@ struct Slots<'q> {
     range_refusal: Option<(usize, Refusal<'q>)>,
 }
 
-const RANGE_KEYS: [&str; 7] = [
-    "created",
-    "updated",
-    "merged",
-    "closed",
-    "comments",
-    "reactions",
-    "interactions",
+type Refused = for<'v> fn(&'v str) -> Option<Refusal<'v>>;
+
+const RANGES: [(&str, Refused); 7] = [
+    ("created", date_refusal),
+    ("updated", date_refusal),
+    ("merged", date_refusal),
+    ("closed", date_refusal),
+    ("comments", count_refusal),
+    ("reactions", count_refusal),
+    ("interactions", count_refusal),
 ];
 
 fn push_new(list: &mut Vec<Is>, value: Is) {
@@ -1768,11 +1770,7 @@ impl<'q> Slots<'q> {
         }
     }
 
-    fn refuse_range(&mut self, key: &str, refusal: Refusal<'q>) {
-        let at = RANGE_KEYS
-            .iter()
-            .position(|&range| range == key)
-            .unwrap_or(RANGE_KEYS.len());
+    fn refuse_range(&mut self, at: usize, refusal: Refusal<'q>) {
         if self.range_refusal.is_none_or(|(first, _)| at < first) {
             self.range_refusal = Some((at, refusal));
         }
@@ -2154,22 +2152,6 @@ impl<'q> Parser<'q> {
                     return true;
                 }
                 "no" => return true,
-                "comments" | "reactions" | "interactions" => {
-                    if let Some(refusal) = count_refusal(value) {
-                        self.slots.refuse_range(key, refusal);
-                        return true;
-                    }
-                    self.q.groups.push(Node::Any(Vec::new()));
-                    return true;
-                }
-                "created" | "updated" | "closed" | "merged" => {
-                    if let Some(refusal) = date_refusal(value) {
-                        self.slots.refuse_range(key, refusal);
-                        return true;
-                    }
-                    self.q.groups.push(Node::Any(Vec::new()));
-                    return true;
-                }
                 "status" => {
                     let Some(status) = issue_status(value) else {
                         return self.refuse(Refusal::Status);
@@ -2189,7 +2171,20 @@ impl<'q> Parser<'q> {
                     self.slots.linked.push((negated, None));
                     return true;
                 }
-                _ => return false,
+                _ => {
+                    let Some((at, &(_, refused))) = RANGES
+                        .iter()
+                        .enumerate()
+                        .find(|&(_, &(range, _))| range == key)
+                    else {
+                        return false;
+                    };
+                    match refused(value) {
+                        Some(refusal) => self.slots.refuse_range(at, refusal),
+                        None => self.q.groups.push(Node::Any(Vec::new())),
+                    }
+                    return true;
+                }
             },
         };
         if let Some(node) = self
