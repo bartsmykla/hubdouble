@@ -471,13 +471,20 @@ pub fn remove(
     for team in &gone {
         events::team(tx, source, "deleted", team, None, None);
     }
-    let teams: Vec<Team> = gone.iter().map(|t| Team::clone(t)).collect();
-    let lost = changes::reached_forks(
-        tx,
-        org_id,
-        &granted_repos(tx, &teams),
-        &members_below(tx, &teams),
-    );
+    let mut lost: Vec<i64> = gone
+        .iter()
+        .flat_map(|t| {
+            let members: Vec<i64> = t.members.iter().map(|m| m.user_id).collect();
+            changes::reached_forks(
+                tx,
+                org_id,
+                &granted_repos(tx, std::slice::from_ref(t)),
+                &members,
+            )
+        })
+        .collect();
+    lost.sort_unstable();
+    lost.dedup();
     tx.delete(&Deleted::Team(gone[0].clone()))?;
     changes::revoke_forks(tx, &lost)
 }

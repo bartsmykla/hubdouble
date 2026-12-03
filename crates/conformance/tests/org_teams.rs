@@ -1371,6 +1371,55 @@ async fn a_fork_whose_parent_grant_goes_with_its_parent_fork_goes_too() {
 }
 
 #[tokio::test]
+async fn deleting_a_parent_team_judges_each_child_team_by_its_own_members() {
+    // Given hub with two children: readers gives dave acme/private, and holders gives bob
+    // other's private direct fork of it; dave owns a private fork of other's fork, which he
+    // reaches through readers' grant on acme/private and never through holders
+    let mut seed = setup();
+    for entry in [
+        json!({"kind": "user", "login": "dave", "tokens": [{"token": DAVE}]}),
+        json!({"kind": "org_membership", "org": "acme", "login": "dave"}),
+        json!({"kind": "org", "login": "other", "members": [{"login": "alice", "role": "admin"}]}),
+        json!({
+            "kind": "repository", "owner": "other", "name": "fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }),
+        json!({
+            "kind": "repository", "owner": "dave", "name": "copy",
+            "fork_of": "other/fork", "visibility": "private",
+        }),
+        json!({"kind": "team", "org": "acme", "name": "Hub"}),
+        json!({
+            "kind": "team", "org": "acme", "name": "Readers", "parent": "hub",
+            "members": [{"login": "dave"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Holders", "parent": "hub",
+            "members": [{"login": "bob"}],
+            "repositories": [{"repository": "other/fork", "permission": "read"}],
+        }),
+    ] {
+        seed = seed.entry(entry);
+    }
+    let server = seed.start().await;
+    let dave = client(&server, DAVE);
+    expect(dave.get("repos/dave/copy").await, 200);
+
+    // When alice deletes hub
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/hub")
+            .await,
+        204,
+    );
+
+    // Then dave's copy stays: readers' grant on acme/private ends at other's fork, which
+    // another organization owns, and holders' grant on that fork was never dave's
+    expect(dave.get("repos/dave/copy").await, 200);
+}
+
+#[tokio::test]
 async fn a_bot_member_of_the_organization_joins_a_team_through_rest() {
     // Given robot[bot], a bot account and a member of acme
     let server = setup()
