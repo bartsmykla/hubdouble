@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use hubdouble_auth::{Actor, can_see, require_sso};
 use hubdouble_model::{
-    AccountKind, ApiError, FieldError, Issue, Repo, Requirement, Scope, Timestamp,
+    Account, AccountKind, ApiError, FieldError, Issue, Repo, Requirement, Scope, Timestamp,
 };
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Issues, Repos, Tx};
@@ -83,12 +83,15 @@ fn subject<'t>(tx: &'t Tx, actor: &Actor, kind: &str, id: i64) -> Result<Subject
         Ok(Subject::Issue(issue))
     };
     match kind {
-        "organization" => tx
-            .table::<Accounts>()
-            .get(id)
-            .filter(|a| a.kind == AccountKind::Organization)
-            .map(|_| Subject::Organization)
-            .ok_or_else(ApiError::not_found),
+        "organization" => {
+            let org = |a: &Account| a.id == id && a.kind == AccountKind::Organization;
+            let stored = tx.table::<Accounts>().get(id).is_some_and(|a| org(a));
+            if stored || tx.table::<Accounts>().get(id).is_none() && builtin(tx, org).is_some() {
+                Ok(Subject::Organization)
+            } else {
+                Err(ApiError::not_found())
+            }
+        }
         "repository" => reachable(tx, actor, id).map(Subject::Repository),
         "issue" => match tx.table::<Issues>().by_alt_id(id) {
             Some(pull) if tx.table::<Issues>().get(id).is_none() => {

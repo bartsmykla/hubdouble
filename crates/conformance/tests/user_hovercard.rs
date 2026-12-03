@@ -449,6 +449,10 @@ async fn a_hovercard_subject_that_is_incomplete_unknown_or_not_a_user_is_404() {
         ))
         .await;
     assert_eq!(contexts(&org), []);
+    let github = bob
+        .get(&format!("{base}?subject_type=organization&subject_id=9919"))
+        .await;
+    assert_eq!(contexts(&github), []);
     assert_eq!(contexts(&bob.get("users/ghost/hovercard").await), []);
 }
 
