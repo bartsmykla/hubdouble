@@ -8,7 +8,7 @@ use hubdouble_model::{
 use hubdouble_store::{Accounts, Deleted, Memberships, Repos, Teams, Tx, TxMut};
 
 use crate::team_state::{self, TeamInvitations};
-use crate::{PublicMemberships, admin_teams, events};
+use crate::{PublicMemberships, admin_teams, events, hierarchy};
 
 pub fn last_owner(tx: &Tx, membership: &Membership) -> bool {
     let owns = |m: &Membership| m.role == OrgRole::Admin && m.state == MembershipState::Active;
@@ -46,14 +46,14 @@ fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Resu
 }
 
 /// Deletes, for each pair of a private repository and the users who reached it before a change,
-/// each private fork of it that one of those users owns and that the user no longer reaches,
-/// with a role neither on the repository it comes from nor on a repository that one forks, as
-/// GitHub deletes the private forks of a user whose team loses access to a repository and a
-/// private fork inherits the access of its upstream. The repositories are the organization's own
-/// or direct forks of them that another account owns. Every pair is decided before any fork
-/// goes, so a fork that moves up when its parent fork goes is still judged against the
-/// repository it came from. Forks of other users, a fork that an organization owns, and what
-/// lies below it, stay.
+/// each private fork of it, or of a fork below it, that one of those users owns and whose parent
+/// the user no longer reaches, as GitHub deletes the private forks of a user who loses access to
+/// a repository. The user reaches the parent with any role on it, or with a team's grant on a
+/// repository that the parent comes from, as a private fork inherits its upstream's team
+/// permissions and no individual ones. The repositories are the organization's own or direct
+/// forks of them that another account owns. Every pair is decided before any fork goes, so a
+/// fork that moves up when its parent fork goes is still judged against the parent it had.
+/// Forks of other users, a fork that an organization owns, and what lies below it, stay.
 pub fn revoke_forks(tx: &mut TxMut<'_>, lost: &[(i64, Vec<i64>)]) -> Result<(), ApiError> {
     let repos = tx.table::<Repos>();
     let mut doomed = Vec::new();
@@ -69,9 +69,7 @@ pub fn revoke_forks(tx: &mut TxMut<'_>, lost: &[(i64, Vec<i64>)]) -> Result<(), 
                     continue;
                 }
                 below.push(fork.id);
-                if fork.is_private()
-                    && users.contains(&fork.owner_id)
-                    && !upstream_role(tx, fork.owner_id, source)
+                if fork.is_private() && users.contains(&fork.owner_id) && !reaches_parent(tx, fork)
                 {
                     doomed.push(fork.clone());
                 }
@@ -84,13 +82,21 @@ pub fn revoke_forks(tx: &mut TxMut<'_>, lost: &[(i64, Vec<i64>)]) -> Result<(), 
     delete_forks(tx, &doomed)
 }
 
-fn upstream_role(tx: &Tx, user_id: i64, source: &Repo) -> bool {
+fn reaches_parent(tx: &Tx, fork: &Repo) -> bool {
     let repos = tx.table::<Repos>();
-    std::iter::successors(Some(source), |repo| {
-        repo.fork_of.and_then(|id| repos.get(id)).map(AsRef::as_ref)
-    })
-    .take(repos.len())
-    .any(|repo| hubdouble_auth::repo_role(tx, user_id, repo).is_some())
+    let teams = tx.table::<Teams>();
+    let parent_of = |repo: &Repo| repo.fork_of.and_then(|id| repos.get(id));
+    let Some(parent) = parent_of(fork) else {
+        return false;
+    };
+    hubdouble_auth::repo_role(tx, fork.owner_id, parent).is_some()
+        || std::iter::successors(parent_of(parent), |repo| parent_of(repo))
+            .take(repos.len())
+            .any(|upstream| {
+                teams
+                    .teams_of(fork.owner_id)
+                    .any(|team| hierarchy::repo_role(tx, team, upstream.id).is_some())
+            })
 }
 
 fn delete_forks(tx: &mut TxMut<'_>, doomed: &[Arc<Repo>]) -> Result<(), ApiError> {
