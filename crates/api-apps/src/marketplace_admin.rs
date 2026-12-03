@@ -299,6 +299,7 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         on_free_trial: s.on_free_trial,
         free_trial_ends_on,
         next_billing_date: Some(next_billing_date),
+        buyer_id: sender_id,
         created_at: now,
         updated_at: now,
         pending: None,
@@ -466,7 +467,8 @@ fn change(
 
 fn cancel(tx: &mut TxMut<'_>, params: &Params, now: Timestamp) -> Result<(), ApiError> {
     let purchase = find(tx, params)?;
-    let current = hook_purchase(tx, &purchase, purchase.plan_id, purchase.unit_count)?;
+    let units = purchase.unit_count.or(Some(0));
+    let current = hook_purchase(tx, &purchase, purchase.plan_id, units)?;
     tx.table_mut::<Purchases>().remove(purchase.id);
     send(
         tx,

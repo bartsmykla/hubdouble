@@ -79,6 +79,8 @@ pub struct Purchase {
     pub on_free_trial: bool,
     pub free_trial_ends_on: Option<Timestamp>,
     pub next_billing_date: Option<Timestamp>,
+    /// The user who ordered the plan, who may not administer the account.
+    pub buyer_id: i64,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     pub pending: Option<PendingChange>,
@@ -311,6 +313,7 @@ static STUB: LazyLock<Stub> = LazyLock::new(|| {
         on_free_trial: false,
         free_trial_ends_on: None,
         next_billing_date: Timestamp::parse("2027-01-01T00:00:00Z").ok(),
+        buyer_id: account_id,
         created_at: Timestamp::default(),
         updated_at: Timestamp::parse("2026-11-23T00:00:00Z").unwrap_or_default(),
         pending: None,
@@ -542,11 +545,14 @@ fn mine(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     });
     let listing = Listing::Live { tx, app_id };
     let accounts = tx.table::<Accounts>();
-    let rows: Vec<&Purchase> = billed(tx, user_id)
-        .into_iter()
-        .filter(|id| target.is_none_or(|target| target == Some(*id)))
-        .filter(|id| accounts.get(*id).is_some())
-        .filter_map(|id| listing.of_account(id))
+    let billed = billed(tx, user_id);
+    let rows: Vec<&Purchase> = tx
+        .table::<Purchases>()
+        .children(app_id)
+        .map(AsRef::as_ref)
+        .filter(|p| p.buyer_id == user_id || billed.contains(&p.account_id))
+        .filter(|p| target.is_none_or(|target| target == Some(p.account_id)))
+        .filter(|p| accounts.get(p.account_id).is_some())
         .collect();
     let urls = ctx.urls();
     ctx.page(&rows, |p| user_purchase(urls, &listing, p))

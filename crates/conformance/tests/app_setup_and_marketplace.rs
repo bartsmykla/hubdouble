@@ -492,6 +492,28 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
     // Then only its pending one is listed, with the account and the requester
     assert_eq!(requests.as_array().map(Vec::len), Some(1));
     assert_eq!(requests[0]["id"], 8001);
+
+    // When a member asks for more access on the org where the App is already installed
+    server.clock.advance(60);
+    let more = server
+        .admin(
+            Method::POST,
+            "installation_request",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::ORG,
+                         "requester": fixture::BOB})),
+        )
+        .await;
+    assert_eq!(more.status, StatusCode::CREATED, "{:?}", more.body);
+
+    // Then that request is pending too, as the installation came before it
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    let logins: Vec<&str> = requests
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["account"]["login"].as_str().unwrap())
+        .collect();
+    assert_eq!(logins, [fixture::SSO_ORG, fixture::ORG]);
     assert_eq!(requests[0]["account"]["login"], fixture::SSO_ORG);
     assert_eq!(requests[0]["requester"]["login"], fixture::ALICE);
     assert_eq!(requests[0]["created_at"], "2026-01-01T00:00:00Z");
@@ -766,10 +788,39 @@ async fn a_user_lists_the_purchases_of_the_app_for_their_accounts() {
         .iter()
         .map(|p| p["account"]["login"].as_str().unwrap())
         .collect();
-    assert_eq!(logins, [fixture::ALICE, fixture::ORG]);
-    assert_eq!(mine[0]["plan"]["id"], FREE_PLAN_ID);
-    assert_eq!(mine[1]["account"]["type"], "Organization");
-    assert_eq!(mine[1]["billing_cycle"], "monthly");
+    assert_eq!(logins, [fixture::ORG, fixture::ALICE]);
+    assert_eq!(mine[1]["plan"]["id"], FREE_PLAN_ID);
+    assert_eq!(mine[0]["account"]["type"], "Organization");
+    assert_eq!(mine[0]["billing_cycle"], "monthly");
+
+    // When bob, who does not administer the SSO org, orders a plan for it
+    let ordered = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "plan": FREE_PLAN_ID, "sender": fixture::BOB}),
+            ),
+        )
+        .await;
+    assert_eq!(ordered.status, StatusCode::CREATED, "{:?}", ordered.body);
+    let bob = user_token(
+        &server,
+        "ghu_b0b00000000000000000000000000000000",
+        fixture::APP_ID,
+        fixture::BOB_ID,
+    );
+
+    // Then his subscriptions show the order he made, beside his own purchase
+    let his = ok(&bob.get("user/marketplace_purchases").await);
+    let logins: Vec<&str> = his
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["account"]["login"].as_str().unwrap())
+        .collect();
+    assert_eq!(logins, [fixture::BOB, fixture::SSO_ORG]);
 
     // When she lists them with her personal token, which no App issued
     let personal = ok(&GoGithub::new(&server)
@@ -1237,6 +1288,7 @@ async fn the_admin_api_buys_changes_and_cancels_a_plan_and_the_app_gets_each_eve
         PRO_PLAN_ID
     );
     assert_eq!(events[4]["marketplace_purchase"]["plan"]["id"], PRO_PLAN_ID);
+    assert_eq!(events[4]["marketplace_purchase"]["unit_count"], 0);
 
     // And carol has no purchase left
     let gone = app(&server)
