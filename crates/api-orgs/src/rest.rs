@@ -185,7 +185,9 @@ fn team_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     auth::authorize_operation(ctx.tx(), ctx.actor(), &TEAMS, Target::Org(org), false)?;
     let t = team(ctx, org)?;
     let repo = ctx.repo()?;
-    let role = hierarchy::repo_role(ctx.tx(), t, repo.id).ok_or_else(ApiError::not_found)?;
+    let role = hierarchy::repo_role(ctx.tx(), t, repo.id)
+        .filter(|_| crate::admin_teams::org_owns(ctx.tx(), t.org_id, repo))
+        .ok_or_else(ApiError::not_found)?;
     let repository_media = accept_header(ctx.headers()).is_some_and(|accept| {
         GithubMedia::of(&accept, Vnd::of(ctx.operation_id()))
             .is_some_and(|media| media.params().any(|name| name == "repository"))

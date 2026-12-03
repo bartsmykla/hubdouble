@@ -1619,12 +1619,14 @@ async fn a_team_lists_no_repository_its_organization_no_longer_owns() {
     assert_eq!(moved.status, StatusCode::OK);
     let after = expect(alice.get("orgs/acme/teams/readers/repos").await, 200);
     let team = expect(alice.get("orgs/acme/teams/readers").await, 200).json();
+    let checked = alice.get("orgs/acme/teams/readers/repos/beta/core").await;
 
-    // Then the list leaves beta/core out, as readers' grant on it no longer gives access, and
-    // the team's repos_count counts it no more
+    // Then the list leaves beta/core out, as readers' grant on it no longer gives access, the
+    // team's repos_count counts it no more, and the team's check of it answers 404
     assert_eq!(before.json()[0]["name"], "core");
     assert_eq!(ids(&after, "name"), Vec::<Value>::new());
     assert_eq!(team["repos_count"], 0);
+    expect(checked, 404);
 }
 
 #[tokio::test]
