@@ -186,8 +186,7 @@ async fn variable_lists_page_by_ten_and_at_most_thirty() {
         let first = client.get(&path).await;
         let most = client.get(&format!("{path}?per_page=100")).await;
 
-        // Then the first holds 10 of 31 sorted by name, as live Kong/kong-mesh-gui did,
-        // and the second the documented maximum of 30
+        // Then the first holds 10 of 31 sorted by name, and the second 30
         assert_eq!(first.status, StatusCode::OK);
         let body = first.json();
         assert_eq!(body["total_count"], 31);
@@ -229,7 +228,7 @@ async fn a_repository_variable_is_created_renamed_and_deleted_by_name_without_ca
     )
     .await;
 
-    // Then the second answers 409, which gh's `variable set` reads as "exists, so update"
+    // Then the second answers 409
     assert_eq!(again.status, StatusCode::CONFLICT);
     let read = client.get(&format!("{VARIABLES}/Mode")).await;
     assert_eq!(read.status, StatusCode::OK);
@@ -270,8 +269,7 @@ async fn a_repository_variable_is_created_renamed_and_deleted_by_name_without_ca
     )
     .await;
 
-    // Then that is refused with the 422 that docs/fidelity.md records, no live sample being
-    // possible without a write, and nothing changes
+    // Then that is refused with 422 and nothing changes
     assert_eq!(taken.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(client.get(VARIABLES).await.json()["total_count"], 2);
 
@@ -421,7 +419,7 @@ async fn an_environment_holds_its_own_variables_found_by_an_encoded_name_without
     );
     assert_eq!(client.get(VARIABLES).await.json()["total_count"], 1);
 
-    // When an environment that does not exist is named, as the environment routes answer it
+    // When an environment that does not exist is named
     let missing = "repos/acme/public/environments/missing/variables";
     for (method, path) in [
         (Method::GET, missing.to_owned()),
@@ -556,8 +554,7 @@ async fn an_organization_variable_reaches_the_repositories_it_selects() {
     assert_eq!(org_names(&client, "public").await, ["SHARED"]);
     assert_eq!(org_names(&client, "private").await, NONE);
 
-    // When a repository outside acme is selected, which the docs allow only for repositories
-    // of the organization, with the statuses that docs/fidelity.md records
+    // When a repository outside acme is selected
     for (method, path, body) in [
         (
             Method::PUT,
@@ -854,8 +851,7 @@ async fn the_admin_api_reads_and_deletes_an_environment_variable() {
 
 #[tokio::test]
 async fn a_startup_seed_holds_an_environment_and_its_variables_in_any_order() {
-    // Given a seed file that lists an environment variable before its environment, as the
-    // actions kinds apply before the environment kind
+    // Given a seed file that lists an environment variable before its environment
     let server = start(vec![
         json!({"kind": "actions_variable", "repository": "acme/public",
                "environment": "Production", "name": "target", "value": "eu"}),
@@ -906,7 +902,7 @@ async fn a_repository_that_leaves_the_organization_leaves_its_selection() {
 #[tokio::test]
 async fn selecting_a_private_repository_needs_a_token_that_reaches_it() {
     // Given an organization variable for selected repositories, and alice's token with only
-    // admin:org, which the docs extend with repo for a private repository
+    // admin:org
     let server = server().await;
     created(
         &writer(&server),
@@ -994,7 +990,7 @@ async fn selecting_a_private_repository_needs_a_token_that_reaches_it() {
     )
     .await;
 
-    // Then only what it reaches is replaced, as it may not remove the private repository
+    // Then only what it reaches is replaced, and the private repository stays
     assert_eq!(
         selected(&writer(&server), "shared").await,
         [fixture::PRIVATE_REPO_ID]
@@ -1017,7 +1013,7 @@ async fn an_organization_member_who_is_no_owner_reads_no_organization_variable()
     )
     .await;
 
-    // Then both are refused, as GitHub serves them to organization admins
+    // Then both are refused
     assert_eq!(listed.status, StatusCode::FORBIDDEN);
     assert_eq!(made.status, StatusCode::FORBIDDEN);
 }
@@ -1121,7 +1117,7 @@ async fn repository_variables_need_write_access_and_environment_variables_admin(
     .await;
     no_content(&carol, Method::DELETE, &format!("{repo}/NEW"), &json!(null)).await;
 
-    // Then each is done, as GitHub's guide asks write access for a repository variable
+    // Then each is done
     assert_eq!(carol.get(repo).await.json()["variables"][0]["value"], "2");
 
     // When she reads, creates, updates and deletes an environment variable, and reads an
@@ -1144,9 +1140,7 @@ async fn repository_variables_need_write_access_and_environment_variables_admin(
     ];
 
     // Then the missing environment answers 404 before any role check, and each call on the
-    // environment is refused, as live `cli/cli` answered a reader of its environment variables
-    // "Must have admin rights" without X-Accepted-GitHub-Permissions for a classic token
-    // (2026-12-02); the guide asks admin access for an environment of an organization repository
+    // environment is refused without X-Accepted-GitHub-Permissions for a classic token
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
     for answer in answers {
         assert_eq!(answer.status, StatusCode::FORBIDDEN);
@@ -1210,8 +1204,7 @@ async fn a_body_that_is_no_object_or_holds_null_changes_nothing() {
 
 #[tokio::test]
 async fn environments_that_the_store_tells_apart_keep_their_own_variables() {
-    // Given two environments whose names differ only in the case of a letter outside ASCII,
-    // which the environment table keeps apart
+    // Given two environments whose names differ only in the case of a letter outside ASCII
     let server = server().await;
     for name in ["Äpfel", "äpfel"] {
         let entry = json!({"repository": "acme/public", "name": name});
@@ -1296,7 +1289,7 @@ async fn an_installation_token_selects_only_the_repositories_it_covers() {
     )
     .await;
 
-    // Then only the covered one is added, as an installation token reaches only its repositories
+    // Then only the covered one is added
     assert_eq!(public.status, StatusCode::NOT_FOUND);
     assert_eq!(private.status, StatusCode::NO_CONTENT);
     assert_eq!(
@@ -1307,7 +1300,7 @@ async fn an_installation_token_selects_only_the_repositories_it_covers() {
 
 #[tokio::test]
 async fn a_seeded_secret_keeps_the_names_it_took_before() {
-    // Given a seed with a secret whose name starts with GITHUB_, which the seed always took
+    // Given a seed with a secret whose name starts with GITHUB_
     let server = start(vec![
         json!({"kind": "actions_secret", "repository": "acme/public",
         "name": "GITHUB_DEPLOY_TOKEN"}),
@@ -1390,8 +1383,7 @@ async fn an_app_user_token_selects_only_the_repositories_its_app_is_installed_on
     )
     .await;
 
-    // Then only the private one is added, as a user token reaches what both the user and the
-    // App reach
+    // Then only the private one is added
     assert_eq!(public.status, StatusCode::NOT_FOUND);
     assert_eq!(private.status, StatusCode::NO_CONTENT);
     assert_eq!(
@@ -1411,8 +1403,7 @@ async fn a_public_repo_token_writes_the_variables_of_a_public_repository_only() 
     let public = send(&client, Method::POST, VARIABLES, &body).await;
     let private = send(&client, Method::POST, PRIVATE_VARIABLES, &body).await;
 
-    // Then the public write is done, as the plan lets public_repo write a public repository,
-    // and the private repository stays hidden
+    // Then the public write is done and read back, and the private repository stays hidden
     assert_eq!(public.status, StatusCode::CREATED);
     assert_eq!(private.status, StatusCode::NOT_FOUND);
     assert_eq!(
@@ -1434,8 +1425,7 @@ async fn an_empty_selection_beside_another_visibility_selects_nothing() {
     )
     .await;
 
-    // When it becomes visible to all with an empty list beside, as the shared RepoAccess
-    // contract of the model crate answers it
+    // When it becomes visible to all with an empty list beside
     no_content(
         &client,
         Method::PATCH,
@@ -1466,7 +1456,7 @@ async fn only_the_owner_writes_the_environment_variables_of_a_personal_repositor
     let bob = GoGithub::new(&server).with_token(fixture::BOB_TOKEN);
     let refused = send(&bob, Method::POST, path, &body).await;
 
-    // Then only the owner's is created, as the guide asks the owner of a personal repository
+    // Then only the owner's is created
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
     created(&alice(&server), path, &body).await;
 }
@@ -1523,8 +1513,7 @@ async fn an_empty_variable_list_links_no_page() {
         .get(&format!("{VARIABLES}?page=2&per_page=1"))
         .await;
 
-    // Then it answers an empty list without Link, as live
-    // `repos/bartsmykla/hubdouble/actions/variables?page=2&per_page=1` did on 2026-12-03
+    // Then it answers an empty list without Link
     assert_eq!(answer.status, StatusCode::OK);
     assert_eq!(answer.json(), json!({"total_count": 0, "variables": []}));
     assert_eq!(answer.header("link"), "");
@@ -1552,7 +1541,7 @@ async fn an_environment_holds_one_hundred_variables_and_refuses_a_null_value() {
     )
     .await;
 
-    // Then the documented limit of 100 refuses the 101st
+    // Then the 101st is refused
     assert_eq!(over.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(client.get(STAGE).await.json()["total_count"], 100);
 
