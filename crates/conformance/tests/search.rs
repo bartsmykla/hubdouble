@@ -2125,6 +2125,12 @@ async fn a_rest_search_answers_a_page_past_i64_max_before_every_error_but_no_tex
     let past = "page=9223372036854775808&per_page=1";
     let overflow = error(alice, &format!("{repo}+bug&{past}")).await;
     assert_eq!(overflow.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        overflow.1["documentation_url"],
+        "https://docs.github.com/rest/guides/using-pagination-in-the-rest-api"
+    );
+    assert_eq!(overflow.1["status"], "422");
+    assert!(overflow.1.get("errors").is_none(), "{}", overflow.1);
 
     let (mut alone, mut found) = (Vec::new(), Vec::new());
     for (token, query) in [
@@ -2175,6 +2181,13 @@ async fn a_rest_project_qualifier_is_refused_after_a_listed_user_and_before_a_re
     let listed = error(&format!("repo:acme/public+{nobody}")).await;
     let scope = error("repo:acme/zzzzzzqq+bug").await;
     assert_eq!(project.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        project.1["documentation_url"],
+        "https://docs.github.com/v3/search/"
+    );
+    for (key, value) in [("code", "invalid"), ("field", "q"), ("resource", "Search")] {
+        assert_eq!(project.1["errors"][0][key], value, "{key}");
+    }
     assert!(project != listed && project != scope && listed != scope);
 
     let mut found = Vec::new();
