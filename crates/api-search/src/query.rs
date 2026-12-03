@@ -611,6 +611,7 @@ fn digit_run(text: &str, radix: u32) -> usize {
 }
 
 const RUBY_SPACE: [char; 6] = [' ', '\t', '\n', '\x0B', '\x0C', '\r'];
+const RUBY_STRIP: [char; 7] = ['\0', ' ', '\t', '\n', '\x0B', '\x0C', '\r'];
 
 fn ruby_number(text: &str) -> Option<RubyNumber<'_>> {
     ruby_integer(text)
@@ -997,6 +998,7 @@ fn bounds<T: Copy>(
     before: impl Fn(T) -> T,
 ) -> Option<Bounds<T>> {
     let side = |text: &str| -> Option<Option<(T, T)>> {
+        let text = text.trim_matches(RUBY_SPACE);
         if text == "*" {
             Some(None)
         } else {
@@ -1615,9 +1617,23 @@ fn cancel_keys<'a>(
         Filter::Person(_, v) | Filter::Head(v) | Filter::Base(v) => vec![v.to_ascii_lowercase()],
         Filter::Label(values) => values.iter().map(|v| v.to_ascii_lowercase()).collect(),
         Filter::Language(name) => vec![(*name).to_owned()],
+        Filter::Count(..) | Filter::Date(..) => vec![unspaced(value)],
         _ => vec![value.to_owned()],
     };
     values.into_iter().map(move |v| format!("{key}:{v}"))
+}
+
+fn unspaced(value: &str) -> String {
+    let unsigned = without_operator(value);
+    let operator = value.strip_suffix(unsigned).unwrap_or_default();
+    match unsigned.rsplit_once("..") {
+        Some((low, high)) if operator.is_empty() => format!(
+            "{}..{}",
+            low.trim_matches(RUBY_SPACE),
+            high.trim_matches(RUBY_SPACE)
+        ),
+        _ => format!("{operator}{}", unsigned.trim_matches(RUBY_SPACE)),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2136,7 +2152,7 @@ impl<'q> Parser<'q> {
         let value = unquote(value);
         let value = if matches!(key, "draft" | "archived") || RANGES.iter().any(|&(r, _)| r == key)
         {
-            value.trim_matches(RUBY_SPACE)
+            value.trim_matches(RUBY_STRIP)
         } else {
             value
         };
@@ -2343,9 +2359,10 @@ impl<'q> Query<'q> {
     /// a `state:` value is unknown and neither `is:open` or `is:closed` nor a `state:` with a
     /// known value gives the state, where a negated `state:` first drops each `state:` of the
     /// same value in the same case. A count, date, `draft:` or `archived:` value reads without
-    /// the spaces, tabs, line feeds, vertical tabs, form feeds and carriage returns around it,
-    /// around each side of a `..` range and after a comparison operator. An unknown `draft:` or
-    /// `archived:` value reads as `false`. A `user:` or `org:` login, and the owner and the name
+    /// the NULs, spaces, tabs, line feeds, vertical tabs, form feeds and carriage returns around
+    /// it, and without the same characters except NUL around each side of a `..` range and after
+    /// a comparison operator. An unknown `draft:` or `archived:` value reads as `false`. A
+    /// `user:` or `org:` login, and the owner and the name
     /// of a `repo:`, name an account or a repository without their trailing spaces. A `head:` or
     /// `base:` of only white space is ignored, and a `project:` refuses the query. The first
     /// negated `archived:` decides, else the first `archived:`, and either one replaces
@@ -2366,7 +2383,7 @@ impl<'q> Query<'q> {
     /// value in any case, a negated `label:` each positive `label:` of one value that it lists in
     /// any case, a negated `language:` each positive one of the same language, and a negated count
     /// or date qualifier each positive one of the same name and text without the space around
-    /// it.
+    /// it, after its comparison operator and around each side of its `..` range.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         if token_spans(text).any(|span| negation(&text[span]).0) {
@@ -3056,9 +3073,6 @@ mod tests {
             ("2011-05-09T20+01:00..", None),
             ("2011-05-10Tx", None),
             ("2011-05-09..2011-05-10xxx", Some(NotDate("2011-05-10xxx"))),
-            ("\" \"", Some(NotDate(""))),
-            ("\" zzz \"", Some(NotDate("zzz"))),
-            ("\"zzz ..2020-01-01\"", Some(NotDate("zzz"))),
         ] {
             // Given a created: value that is no usable date or range
             let text = format!("created:{value}");
@@ -3068,6 +3082,31 @@ mod tests {
 
             // Then it gets the refusal that live searches of octocat/Hello-World gave, or
             // finds nothing where they answered 200 with no result
+            assert_eq!(q.refusal, refusal, "{value}");
+            if refusal.is_none() {
+                assert_eq!(q.groups, [Node::Any(Vec::new())], "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_date_value_loses_the_nuls_around_it_but_not_those_beside_its_operator_or_range() {
+        use Refusal::NotDate;
+        for (value, refusal) in [
+            ("\" \"", Some(NotDate(""))),
+            ("\" zzz \"", Some(NotDate("zzz"))),
+            ("\"zzz ..2020-01-01\"", Some(NotDate("zzz"))),
+            ("\"2010-01-01\x00..2012-01-01\"", None),
+            ("\">\x002012-01-01\"", None),
+        ] {
+            // Given a quoted created: value with white space or a NUL in it
+            let text = format!("created:{value}");
+
+            // When REST search parses it
+            let q = Query::parse_rest(&text);
+
+            // Then it gets the refusal that live searches of jquery/jquery gave, or finds
+            // nothing where they answered 200 with no result
             assert_eq!(q.refusal, refusal, "{value}");
             if refusal.is_none() {
                 assert_eq!(q.groups, [Node::Any(Vec::new())], "{value}");
@@ -3146,6 +3185,11 @@ mod tests {
             ("comments:\" a..5\"", NotNumeric("a")),
             ("comments:\"5..1 \"", Reversed("5", "1")),
             ("comments:\"\u{a0}5\"", NotNumeric("\u{a0}5")),
+            ("comments:\"\0abc\"", NotNumeric("abc")),
+            ("comments:\">\x005\"", NotNumeric("\x005")),
+            ("comments:\"1..\x005\"", NotNumeric("\x005")),
+            ("comments:\"1\x00..5\"", NotNumeric("1\x00")),
+            ("comments:\"1..\x00*\"", NotNumeric("\x00*")),
         ] {
             // When REST search parses a count that is out of order or no number
             let q = Query::parse_rest(text);

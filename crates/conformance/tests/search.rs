@@ -4150,7 +4150,7 @@ async fn a_rest_scope_name_ignores_trailing_spaces_but_not_a_tab_a_leading_space
 }
 
 #[tokio::test]
-async fn a_rest_count_date_or_draft_value_reads_without_the_spaces_around_it() {
+async fn a_rest_count_date_or_draft_value_reads_without_the_white_space_or_nul_around_it() {
     // Given acme/public, whose items differ in comments, draft state and creation time
     let server = server().await;
     let titles = async |query: &str| {
@@ -4169,6 +4169,21 @@ async fn a_rest_count_date_or_draft_value_reads_without_the_spaces_around_it() {
         ("comments:%22%3E+0%22", "comments:%3E0"),
         ("comments:%220+..1%22", "comments:0..1"),
         ("comments:1+-comments:%22+1%22", "comments:1+-comments:1"),
+        (
+            "comments:%3E0+-comments:%22%3E+0%22",
+            "comments:%3E0+-comments:%3E0",
+        ),
+        (
+            "comments:1..1+-comments:%221+..1%22",
+            "comments:1..1+-comments:1..1",
+        ),
+        ("comments:%22*+..1%22", "comments:*..1"),
+        ("comments:%221..+*%22", "comments:1..*"),
+        (
+            "created:%3E2026-01-01T00:00:03Z+-created:%22%3E+2026-01-01T00:00:03Z%22",
+            "created:%3E2026-01-01T00:00:03Z+-created:%3E2026-01-01T00:00:03Z",
+        ),
+        ("created:%22*+..2100-01-01%22", "created:*..2100-01-01"),
         ("created:%22+%3E2100-01-01%22", "created:%3E2100-01-01"),
         ("created:%22%3E+2100-01-01%22", "created:%3E2100-01-01"),
         ("created:%22%3C+2100-01-01%22", "created:%3C2100-01-01"),
@@ -4187,8 +4202,14 @@ async fn a_rest_count_date_or_draft_value_reads_without_the_spaces_around_it() {
         ("draft:%22+true%22+-draft:true", "draft:true+-draft:true"),
         ("archived:%22+true%22", "archived:true"),
         ("archived:%22+%22", ""),
+        ("comments:%22%001%22", "comments:1"),
+        ("comments:%22%00%3E0%22", "comments:%3E0"),
+        ("comments:%221%00%22", "comments:1"),
+        ("comments:1+-comments:%22%001%22", "comments:1+-comments:1"),
+        ("draft:%22%00true%22", "draft:true"),
+        ("archived:%22%00true%22", "archived:true"),
     ] {
-        // When alice searches with spaces or a tab around the value
+        // When alice searches with spaces, a tab or a NUL around the value
         spaced.push(titles(with_spaces).await);
         plain.push(titles(without).await);
     }
