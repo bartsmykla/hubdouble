@@ -89,7 +89,7 @@ impl At<'_> {
             "{}/contents/{}?ref={}",
             self.links.api,
             escaped_path(path, API_KEPT),
-            self.reference
+            escaped_path(self.reference, API_KEPT)
         )
     }
 
@@ -106,7 +106,11 @@ impl At<'_> {
         let own = self.self_url(path);
         let view = if kind == "dir" { "tree" } else { "blob" };
         let escaped = escaped_path(path, API_KEPT);
-        let html = format!("{}/{view}/{}/{escaped}", self.links.web, self.reference);
+        let html = format!(
+            "{}/{view}/{}/{escaped}",
+            self.links.web,
+            escaped_path(self.reference, API_KEPT)
+        );
         let git = Some(self.links.object(object, sha));
         let (encoding, data) = content.map_or((None, None), |(encoding, data)| {
             (Some(encoding), Some(data))
@@ -126,7 +130,7 @@ impl At<'_> {
                 format!(
                     "{}/raw/{}/{}",
                     self.links.web,
-                    self.reference,
+                    escaped_path(self.reference, DOWNLOAD_KEPT),
                     escaped_path(path, DOWNLOAD_KEPT)
                 )
             }),
