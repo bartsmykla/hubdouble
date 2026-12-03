@@ -14,4 +14,5 @@ repos/delete-by-id	administration=write	no	repos/delete, which GitHub serves by 
 repos/get-by-id	metadata=read	yes	repos/get, which GitHub serves by repository ID
 repos/list-for-user-by-id	-	yes	repos/list-for-user, which GitHub serves by account ID and names in the Link header of the list (GET /users/cli/repos?per_page=3, 2026-12-01)
 repos/update-by-id	administration=write	no	repos/update, which GitHub serves by repository ID: the 307 of an update on an old name points there
+repos/upload-release-asset	contents=write	no	the docs pin has no access data for the upload, which GitHub serves on its uploads host and asks authentication for; it takes the contents=write of repos/update-release-asset and repos/delete-release-asset, the writes of the same assets
 repos/test-push-webhook-at-test-url	repository_hooks=read	no	repos/test-push-webhook, which GitHub also serves at the test_url of a hook

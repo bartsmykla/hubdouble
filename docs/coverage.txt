@@ -759,17 +759,6 @@ missing:
     reactions/delete-for-release
     reactions/list-for-commit-comment
     reactions/list-for-release
-  releases:
-    repos/create-release
-    repos/delete-release
-    repos/delete-release-asset
-    repos/generate-release-notes
-    repos/get-latest-release
-    repos/get-release
-    repos/list-release-assets
-    repos/update-release
-    repos/update-release-asset
-    repos/upload-release-asset
   repos:
     repos/check-automated-security-fixes
     repos/check-immutable-releases
