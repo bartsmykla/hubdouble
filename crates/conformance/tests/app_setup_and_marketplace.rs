@@ -537,7 +537,8 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
     let requests = ok(&app(&server).get("app/installation-requests").await);
     assert_eq!(request_ids(&requests), [8002]);
 
-    // When the org's installation is granted another repository
+    // When the org's installation is granted another repository a minute later
+    server.clock.advance(60);
     let granted = server
         .admin(
             Method::PATCH,
@@ -597,6 +598,21 @@ async fn a_request_for_more_access_outlives_an_uninstall_and_needs_a_member() {
         )
         .await;
     assert_eq!(more.status, StatusCode::CREATED, "{:?}", more.body);
+
+    // When a repository of the installation is deleted, which no owner granted
+    server.clock.advance(60);
+    let gone = server
+        .admin(
+            Method::DELETE,
+            &format!("repos/{}/{}", fixture::ORG, fixture::PUBLIC_REPO),
+            None,
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT, "{:?}", gone.body);
+
+    // Then the request stays pending
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(request_ids(&requests).len(), 1);
 
     // When the installation is deleted
     let deleted = server

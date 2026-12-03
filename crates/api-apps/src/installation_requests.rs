@@ -65,12 +65,16 @@ fn installed(tx: &Tx, app_id: i64, account_id: i64) -> Option<&Installation> {
         .map(AsRef::as_ref)
 }
 
-fn same_access(a: &Installation, b: &Installation) -> bool {
+/// Whether `now` still is the installation `then` with no access granted by its owner since:
+/// the same installation, and either no owner write since (a repository the App created or a
+/// deleted repository changes its list without one) or the same access after it.
+fn same_access(then: &Installation, now: &Installation) -> bool {
     let repos = |i: &Installation| i.repo_ids.iter().copied().collect::<BTreeSet<i64>>();
-    a.id == b.id
-        && a.repository_selection == b.repository_selection
-        && repos(a) == repos(b)
-        && a.permissions == b.permissions
+    then.id == now.id
+        && (then.updated_at == now.updated_at
+            || then.repository_selection == now.repository_selection
+                && repos(then) == repos(now)
+                && then.permissions == now.permissions)
 }
 
 /// Removes the requests of the App on the account that are no longer pending, so a request
