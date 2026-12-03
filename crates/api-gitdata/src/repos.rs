@@ -9,7 +9,7 @@ use hubdouble_git::{
 use hubdouble_model::{ApiError, Repo, Timestamp};
 use hubdouble_render::{SimpleUser, Urls, escape};
 use hubdouble_rest::{Ctx, JSON, Page, Reply};
-use hubdouble_store::{Accounts, Tx};
+use hubdouble_store::{Accounts, Repos, Tx};
 use serde::{Deserialize, Serialize};
 
 use crate::branch_rules::{Before, Guard, Via, protected, refusal};
@@ -459,7 +459,14 @@ pub(crate) fn branch_reply(ctx: &Ctx<'_>, name: String) -> Result<Reply, ApiErro
             html: format!("{}/tree/{name}", view.links.web),
             own: own.clone(),
         },
-        protected: protected(view.tx, view.repo, &name),
+        protected: protected(
+            view.tx,
+            view.tx
+                .table::<Repos>()
+                .get(view.repo.id)
+                .map_or(view.repo, |repo| &**repo),
+            &name,
+        ),
         protection: Protection {
             enabled: false,
             required_status_checks: StatusChecks {
