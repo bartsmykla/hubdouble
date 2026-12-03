@@ -4208,6 +4208,10 @@ async fn a_rest_count_date_or_draft_value_reads_without_the_white_space_or_nul_a
         ("comments:1+-comments:%22%001%22", "comments:1+-comments:1"),
         ("draft:%22%00true%22", "draft:true"),
         ("archived:%22%00true%22", "archived:true"),
+        (
+            "created:%22%002026-01-01T00:00:02..2026-01-01T00:00:04%00%22",
+            "created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        ),
     ] {
         // When alice searches with spaces, a tab or a NUL around the value
         spaced.push(titles(with_spaces).await);
@@ -4216,4 +4220,65 @@ async fn a_rest_count_date_or_draft_value_reads_without_the_white_space_or_nul_a
 
     // Then each finds what the bare value finds, as live jquery/jquery searches showed
     assert_eq!(spaced, plain);
+}
+
+#[tokio::test]
+async fn a_rest_count_or_date_range_is_the_first_word_pair_around_its_dots() {
+    // Given acme/public, whose items differ in comments and creation time
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    for query in [
+        "comments:1..1",
+        "-comments:1..1",
+        "created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        "-created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+    ] {
+        assert_ne!(titles(query).await, Vec::<String>::new(), "{query}");
+    }
+
+    let (mut read, mut plain) = (Vec::new(), Vec::new());
+    for (with_dots, without) in [
+        ("comments:%221+...+1%22", "comments:1..1"),
+        ("comments:%221+...1%22", "comments:1..1"),
+        ("comments:%22x+1..1+y%22", "comments:1..1"),
+        ("comments:1..1+-comments:%221+...+1%22", "-comments:1..1"),
+        ("comments:1..1+-comments:%221..1+x%22", "-comments:1..1"),
+        (
+            "created:%222026-01-01T00:00:02+...+2026-01-01T00:00:04%22",
+            "created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        ),
+        (
+            "created:%222026-01-01T00:00:04+...+2026-01-01T00:00:02%22",
+            "created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        ),
+        (
+            "created:2026-01-01T00:00:04..2026-01-01T00:00:02+-created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+            "-created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        ),
+        (
+            "created:2026-01-01T00:00:02..2026-01-01T00:00:04+-created:%222026-01-01T00:00:04+..2026-01-01T00:00:02%22",
+            "-created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        ),
+    ] {
+        // When alice searches with a range among white space, a third dot or other words
+        read.push(titles(with_dots).await);
+        plain.push(titles(without).await);
+    }
+
+    // Then the range is the first word, `..` and word, a third dot after white space joins
+    // the `..`, a reversed date range cancels its ordered form, and the rest is ignored, as
+    // live jquery/jquery searches showed
+    assert_eq!(read, plain);
+
+    // When the negated range keeps its third dot in its first word
+    let kept = titles("comments:1..1+-comments:%221...+1%22").await;
+
+    // Then it has another text and drops no positive one, as live
+    // comments:1..5 -comments:"1... 5" found nothing
+    assert_eq!(kept, Vec::<String>::new());
 }

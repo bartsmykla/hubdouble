@@ -390,21 +390,47 @@ fn without_operator(value: &str) -> &str {
         .unwrap_or(value)
 }
 
+fn word(text: &str) -> &str {
+    text.find(RUBY_SPACE).map_or(text, |end| &text[..end])
+}
+
+fn range_ends(value: &str) -> Option<(&str, &str)> {
+    let mut rest = value.trim_start_matches(RUBY_SPACE);
+    while !rest.is_empty() {
+        let run = word(rest);
+        for end in run.char_indices().map(|(at, c)| at + c.len_utf8()).rev() {
+            let Some(after) = rest[end..]
+                .trim_start_matches(RUBY_SPACE)
+                .strip_prefix("..")
+            else {
+                continue;
+            };
+            let high = after
+                .strip_prefix('.')
+                .map(|tail| word(tail.trim_start_matches(RUBY_SPACE)))
+                .filter(|high| !high.is_empty())
+                .unwrap_or_else(|| word(after.trim_start_matches(RUBY_SPACE)));
+            if !high.is_empty() {
+                return Some((&run[..end], high));
+            }
+        }
+        rest = rest[run.len()..].trim_start_matches(RUBY_SPACE);
+    }
+    None
+}
+
+fn backwards((low, high): (&str, &str)) -> bool {
+    low > high && low != "*" && high != "*"
+}
+
 fn count_refusal<'v>(value: &'v str) -> Option<Refusal<'v>> {
     let unsigned = without_operator(value);
     let bare = unsigned.trim_matches(RUBY_SPACE);
-    let Some((low, high)) = bare
-        .rsplit_once("..")
-        .filter(|_| unsigned == value)
-        .map(|(low, high)| (low.trim_matches(RUBY_SPACE), high.trim_matches(RUBY_SPACE)))
-    else {
+    let Some((low, high)) = range_ends(bare).filter(|_| unsigned == value) else {
         return ruby_number(bare)
             .is_none()
             .then_some(Refusal::NotNumeric(bare));
     };
-    if low.is_empty() || high.is_empty() {
-        return Some(Refusal::NotNumeric(value));
-    }
     let number = |end: &'v str| {
         if end == "*" {
             Some(None)
@@ -998,7 +1024,6 @@ fn bounds<T: Copy>(
     before: impl Fn(T) -> T,
 ) -> Option<Bounds<T>> {
     let side = |text: &str| -> Option<Option<(T, T)>> {
-        let text = text.trim_matches(RUBY_SPACE);
         if text == "*" {
             Some(None)
         } else {
@@ -1013,7 +1038,7 @@ fn bounds<T: Copy>(
         (Some(after(parse(v)?.1)), None)
     } else if let Some(v) = value.strip_prefix('<') {
         (None, Some(before(parse(v)?.0)))
-    } else if let Some((a, b)) = value.rsplit_once("..") {
+    } else if let Some((a, b)) = range_ends(value) {
         let (a, b) = (side(a)?, side(b)?);
         (a.map(|r| r.0), b.map(|r| r.1))
     } else {
@@ -1071,27 +1096,20 @@ fn date_refusal(value: &str) -> Option<Refusal<'_>> {
     let day = |end: &str| moment(end).filter(|_| end.len() >= 10);
     let unsigned = without_operator(value);
     let bare = unsigned.trim_matches(RUBY_SPACE);
-    let ranged = bare
-        .rsplit_once("..")
-        .map(|(left, right)| {
-            (
-                left.trim_matches(RUBY_SPACE),
-                right.trim_matches(RUBY_SPACE),
-            )
-        })
-        .filter(|(left, right)| unsigned == value || left.is_empty() || right.is_empty());
-    let Some((left, right)) = ranged else {
-        return refusal(loosely(bare), bare);
-    };
-    if left.is_empty() || right.is_empty() {
-        let end = if left.is_empty() { right } else { left };
-        let year_alone = right.is_empty() && end.len() == 4 && number(end).is_some();
-        return if year_alone {
-            None
-        } else {
-            refusal(day(end), bare)
+    let Some((left, right)) = range_ends(bare).filter(|_| unsigned == value) else {
+        return match bare.rsplit_once("..") {
+            Some((left, right)) if left.is_empty() || right.is_empty() => {
+                let end = if left.is_empty() { right } else { left };
+                let year_alone = right.is_empty() && end.len() == 4 && number(end).is_some();
+                if year_alone {
+                    None
+                } else {
+                    refusal(day(end), bare)
+                }
+            }
+            _ => refusal(loosely(bare), bare),
         };
-    }
+    };
     let read = |end: &str| {
         if end == "*" {
             Some(Moment::Unusable)
@@ -1273,10 +1291,8 @@ fn date(value: &str) -> Option<Bounds<Timestamp>> {
         Moment::Span(low, high) => Some((low, high)),
         Moment::Unusable | Moment::Year(_) => None,
     };
-    let reversed = value
-        .split_once("..")
-        .map(|(a, b)| (a.trim_matches(RUBY_SPACE), b.trim_matches(RUBY_SPACE)))
-        .filter(|&(a, b)| a > b && a != "*" && b != "*")
+    let reversed = range_ends(value)
+        .filter(|&ends| backwards(ends))
         .map(|(a, b)| format!("{b}..{a}"));
     bounds(
         reversed.as_deref().unwrap_or(value),
@@ -1617,21 +1633,21 @@ fn cancel_keys<'a>(
         Filter::Person(_, v) | Filter::Head(v) | Filter::Base(v) => vec![v.to_ascii_lowercase()],
         Filter::Label(values) => values.iter().map(|v| v.to_ascii_lowercase()).collect(),
         Filter::Language(name) => vec![(*name).to_owned()],
-        Filter::Count(..) | Filter::Date(..) => vec![unspaced(value)],
+        Filter::Count(..) => vec![unspaced(value, false)],
+        Filter::Date(..) => vec![unspaced(value, true)],
         _ => vec![value.to_owned()],
     };
     values.into_iter().map(move |v| format!("{key}:{v}"))
 }
 
-fn unspaced(value: &str) -> String {
+fn unspaced(value: &str, ordered: bool) -> String {
     let unsigned = without_operator(value);
     let operator = value.strip_suffix(unsigned).unwrap_or_default();
-    match unsigned.rsplit_once("..") {
-        Some((low, high)) if operator.is_empty() => format!(
-            "{}..{}",
-            low.trim_matches(RUBY_SPACE),
-            high.trim_matches(RUBY_SPACE)
-        ),
+    match range_ends(unsigned) {
+        Some((low, high)) if operator.is_empty() && ordered && backwards((low, high)) => {
+            format!("{high}..{low}")
+        }
+        Some((low, high)) if operator.is_empty() => format!("{low}..{high}"),
         _ => format!("{operator}{}", unsigned.trim_matches(RUBY_SPACE)),
     }
 }
@@ -2361,29 +2377,36 @@ impl<'q> Query<'q> {
     /// same value in the same case. A count, date, `draft:` or `archived:` value reads without
     /// the NULs, spaces, tabs, line feeds, vertical tabs, form feeds and carriage returns around
     /// it, and without the same characters except NUL around each side of a `..` range and after
-    /// a comparison operator. An unknown `draft:` or `archived:` value reads as `false`. A
-    /// `user:` or `org:` login, and the owner and the name
-    /// of a `repo:`, name an account or a repository without their trailing spaces. A `head:` or
-    /// `base:` of only white space is ignored, and a `project:` refuses the query. The first
-    /// negated `archived:` decides, else the first `archived:`, and either one replaces
-    /// `is:archived`. The first `reason:` decides, also when its value is unknown, which finds
-    /// nothing, else the first negated `reason:` with a known value. The last `review:` with a
-    /// known value decides, else a `review:` with an unknown value, which finds nothing, else
-    /// each negated one with a known value applies. The last `linked:` with the known value
-    /// `pr` or `issue` applies, else the last negated one, and others are ignored, but with no
-    /// known value the query is refused. It finds the items with a closing reference, or
-    /// without one when negated, of the `is:` or `type:` kind, else of both kinds beside a
-    /// positive `type:` with an unknown value, such as an empty one, else of the kind that
-    /// its value does not name. The query is refused when that value names the `is:` kind,
-    /// else the kind of the last positive `type:` with a known value if it is `issue`, else
+    /// a comparison operator. A count or date range is the first word without white space that
+    /// `..` follows, with white space allowed beside the `..`, and the word after it: the first
+    /// word is the longest one that leaves a word after the `..`, a third `.` right after the
+    /// `..` joins it while a word still follows, and other text in the value is ignored, so
+    /// `1 ... 5` and `x 1..5` read as `1..5` and `1... 5` as `1.` to `5`. A date range with an
+    /// empty side is refused when white space separates its `..` from the other side. An
+    /// unknown `draft:` or `archived:` value reads as `false`. A
+    /// `user:` or `org:` login, and the owner and the name of a `repo:`, name an account or a
+    /// repository without their trailing spaces. A `head:` or `base:` of only white space is
+    /// ignored, and a `project:` refuses the query. The first negated `archived:` decides, else
+    /// the first `archived:`, and either one replaces `is:archived`. The first `reason:` decides,
+    /// also when its value is unknown, which finds nothing, else the first negated `reason:` with a
+    /// known value. The last `review:` with a known value decides, else a `review:` with an unknown
+    /// value, which finds nothing, else each negated one with a known value applies. The last
+    /// `linked:` with the known value `pr` or `issue` applies, else the last negated one, and
+    /// others are ignored, but with no known value the query is refused. It finds the items with a
+    /// closing reference, or without one when negated, of the `is:` or `type:` kind, else of both
+    /// kinds beside a positive `type:` with an unknown value, such as an empty one, else of the
+    /// kind that its value does not name. The query is refused when that value names the `is:`
+    /// kind, else the kind of the last positive `type:` with a known value if it is `issue`, else
     /// pulls if the only positive `type:` is `type:pull-request` in lower case, or, with no
     /// positive `type:`, the kind that the first `linked:` of its sign does not name. A negated
     /// `author:`, `assignee:`, `mentions:`, `commenter:`, `involves:`, `reviewed-by:`,
     /// `review-involves:`, `head:` or `base:` first drops each positive one of the same name and
     /// value in any case, a negated `label:` each positive `label:` of one value that it lists in
     /// any case, a negated `language:` each positive one of the same language, and a negated count
-    /// or date qualifier each positive one of the same name and text without the space around
-    /// it, after its comparison operator and around each side of its `..` range.
+    /// or date qualifier each positive one of the same name and text without the space around it,
+    /// after its comparison operator and around each side of its `..` range, where a date range
+    /// whose first side sorts as text after its second counts with its sides swapped, as it also
+    /// reads.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         if token_spans(text).any(|span| negation(&text[span]).0) {
@@ -3090,7 +3113,7 @@ mod tests {
     }
 
     #[test]
-    fn a_date_value_loses_the_nuls_around_it_but_not_those_beside_its_operator_or_range() {
+    fn a_date_value_with_white_space_or_a_nul_in_it_reads_as_live_github_does() {
         use Refusal::NotDate;
         for (value, refusal) in [
             ("\" \"", Some(NotDate(""))),
@@ -3098,6 +3121,10 @@ mod tests {
             ("\"zzz ..2020-01-01\"", Some(NotDate("zzz"))),
             ("\"2010-01-01\x00..2012-01-01\"", None),
             ("\">\x002012-01-01\"", None),
+            ("\".. 2012-01-01\"", Some(NotDate(".. 2012-01-01"))),
+            ("\"2012-01-01 ..\"", Some(NotDate("2012-01-01 .."))),
+            ("\"2012 ..\"", Some(NotDate("2012 .."))),
+            ("\"2012-01-01 ...\"", Some(NotDate("."))),
         ] {
             // Given a quoted created: value with white space or a NUL in it
             let text = format!("created:{value}");
@@ -3111,6 +3138,28 @@ mod tests {
             if refusal.is_none() {
                 assert_eq!(q.groups, [Node::Any(Vec::new())], "{value}");
             }
+        }
+    }
+
+    #[test]
+    fn a_count_range_is_the_first_word_pair_around_its_dots_as_live_github_reads_it() {
+        use Refusal::{NotNumeric, Reversed};
+        for (text, refusal) in [
+            ("comments:\"5 ... 1\"", Reversed("5", "1")),
+            ("comments:\"1 ....5\"", Reversed("1", ".5")),
+            ("comments:\"5 ...\"", NotNumeric(".")),
+            ("comments:\"1 .. . 5\"", NotNumeric(".")),
+            ("comments:\"a b..5\"", NotNumeric("b")),
+            ("comments:\"x y ..5\"", NotNumeric("y")),
+            ("comments:\".. 5\"", NotNumeric(".. 5")),
+            ("comments:\"1 2\"", NotNumeric("1 2")),
+            ("comments:5..1 -comments:1..5", Reversed("5", "1")),
+        ] {
+            // When REST search parses a count with white space or text around its range
+            let q = Query::parse_rest(text);
+
+            // Then it gets the refusal that live searches of jquery/jquery gave
+            assert_eq!(q.refusal, Some(refusal), "{text}");
         }
     }
 
