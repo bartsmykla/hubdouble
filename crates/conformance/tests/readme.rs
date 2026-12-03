@@ -28,6 +28,10 @@ async fn server() -> TestServer {
             json!({"docs/README.rst": "Docs\n====\n", "a.txt": "a\n"}),
         ))
         .entry(repo("bare", json!({"a.txt": "a\n", "docs/b.txt": "b\n"})))
+        .entry(
+            json!({"kind": "repository", "owner": "acme", "name": "empty",
+                      "visibility": "public"}),
+        )
         .start()
         .await
 }
@@ -137,4 +141,33 @@ async fn the_readme_is_read_at_a_ref() {
     let url = at_tag["url"].as_str().unwrap_or_default();
     assert!(url.ends_with("/contents/README.md?ref=v1.0.0"), "{url}");
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_empty_repository_has_no_readme() {
+    // Given a repository without a commit
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When its README and a directory README are read
+    let root = client.get("repos/acme/empty/readme").await;
+    let dir = client.get("repos/acme/empty/readme/docs").await;
+
+    // Then each is 404 with the operation's own docs link, as live UJCU/empty-repository answered on 2026-12-03
+    assert_eq!(root.status, StatusCode::NOT_FOUND);
+    let docs = root.json()["documentation_url"].clone();
+    assert!(
+        docs.as_str()
+            .unwrap_or_default()
+            .ends_with("#get-a-repository-readme"),
+        "{docs}"
+    );
+    assert_eq!(dir.status, StatusCode::NOT_FOUND);
+    let docs = dir.json()["documentation_url"].clone();
+    assert!(
+        docs.as_str()
+            .unwrap_or_default()
+            .ends_with("#get-a-repository-readme-for-a-directory"),
+        "{docs}"
+    );
 }

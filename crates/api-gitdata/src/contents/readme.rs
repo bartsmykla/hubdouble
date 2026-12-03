@@ -11,6 +11,9 @@ const MARKDOWN: [&str; 8] = [
 ];
 const ROOT_FALLBACKS: [&str; 2] = [".github", "docs"];
 const MISSING_REF_DOCS: &str = "https://docs.github.com/v3/repos/contents/";
+const ROOT_DOCS: &str = "https://docs.github.com/rest/repos/contents#get-a-repository-readme";
+const DIR_DOCS: &str =
+    "https://docs.github.com/rest/repos/contents#get-a-repository-readme-for-a-directory";
 
 pub(crate) fn get_readme(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     readme(ctx, None)
@@ -85,6 +88,11 @@ fn readme(ctx: &Ctx<'_>, dir: Option<&str>) -> Result<Reply, ApiError> {
         .filter(|r| !r.is_empty())
         .unwrap_or(&repo.default_branch);
     let (git, tx) = (ctx.git(), ctx.tx());
+    let docs = if dir.is_some() { DIR_DOCS } else { ROOT_DOCS };
+    let not_found = || ApiError::not_found().with_docs(docs);
+    if !git.has_refs(tx, repo.id) {
+        return Err(not_found());
+    }
     let (_, commit) = commit_or_prefix(git, tx, repo.id, reference).ok_or_else(|| {
         ApiError::new(404, format!("No commit found for the ref {reference}"))
             .with_docs(MISSING_REF_DOCS)
@@ -95,17 +103,12 @@ fn readme(ctx: &Ctx<'_>, dir: Option<&str>) -> Result<Reply, ApiError> {
         repo: repo.id,
         root: commit.tree,
     };
-    let (path, mode, id) = tree.readme(dir).ok_or_else(ApiError::not_found)?;
-    let ObjectData::Blob(data) = git
-        .object(tx, repo.id, id)
-        .map_err(|_| ApiError::not_found())?
-        .data
-    else {
-        return Err(ApiError::not_found());
+    let (path, mode, id) = tree.readme(dir).ok_or_else(not_found)?;
+    let ObjectData::Blob(data) = git.object(tx, repo.id, id).map_err(|_| not_found())?.data else {
+        return Err(not_found());
     };
     let data = if mode == EntryMode::Symlink {
-        tree.file_target(&path, &data)
-            .ok_or_else(ApiError::not_found)?
+        tree.file_target(&path, &data).ok_or_else(not_found)?
     } else {
         data
     };
