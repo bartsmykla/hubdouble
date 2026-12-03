@@ -689,7 +689,7 @@ async fn an_owner_updates_the_organization_and_sees_its_settings() {
         assert_eq!(body["plan"]["filled_seats"], 2);
     }
 
-    // And the owner sees them with any organization scope, as live `GET /orgs/kumahq` shows
+    // And the owner sees them with any organization scope, as live `GET /orgs/{org}` shows
     // an owner with `read:org` and `repo`
     let scoped = expect(alice.get("orgs/acme").await, 200).json();
     assert_eq!(scoped["billing_email"], "billing@acme.example.com");
@@ -699,7 +699,7 @@ async fn an_owner_updates_the_organization_and_sees_its_settings() {
     );
 
     // And a member sees the settings and the plan without the owner's fields, as live
-    // `GET /orgs/Kong` shows a member
+    // `GET /orgs/{org}` shows a member
     let member = expect(bob.get("orgs/acme").await, 200).json();
     assert_eq!(member["members_can_create_repositories"], false);
     assert_eq!(member["total_private_repos"], 1);
@@ -766,7 +766,7 @@ async fn the_newer_api_version_leaves_out_the_removed_custom_link_setting() {
     )
     .json();
 
-    // Then only the default version holds it, as live `GET /orgs/kumahq` answers, and both hold the link
+    // Then only the default version holds it, as live `GET /orgs/{org}` answers, and both hold the link
     assert_eq!(older[custom_link_flag], false);
     assert!(newer.get(custom_link_flag).is_none(), "{newer}");
     for body in [&older, &newer] {
@@ -1587,7 +1587,7 @@ async fn a_write_refuses_a_body_that_is_not_an_object_and_a_long_description() {
     assert_eq!(closed["members_can_create_public_repositories"], false);
     assert_eq!(closed["members_can_create_private_repositories"], false);
 
-    // And the type follows the two settings, as live `GET /orgs/kumahq` answers `public` for
+    // And the type follows the two settings, as live `GET /orgs/{org}` answers `public` for
     // public repositories only
     let public_only = expect(
         alice
