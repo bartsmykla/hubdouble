@@ -168,6 +168,7 @@ fn applied(
     mut next: Purchase,
     has_trial: bool,
     scheduled: bool,
+    shared: Option<i64>,
     now: Timestamp,
 ) -> Result<Purchase, ApiError> {
     next.on_free_trial = input
@@ -191,7 +192,9 @@ fn applied(
             Some(date)
         }
         (None, _) if follows_trial => {
-            next.billing_day = next.free_trial_ends_on.map_or(next.billing_day, day_of);
+            next.billing_day = shared
+                .or(next.free_trial_ends_on.map(day_of))
+                .unwrap_or(next.billing_day);
             next.free_trial_ends_on
         }
         (None, Some(date)) if date <= now => Some(next_billing(
@@ -205,10 +208,11 @@ fn applied(
     Ok(next)
 }
 
-fn account_billing_day(tx: &Tx, account_id: i64) -> Option<i64> {
+fn account_billing_day(tx: &Tx, account_id: i64, except: Option<i64>) -> Option<i64> {
     let plans = tx.table::<Plans>();
     tx.table::<Purchases>()
         .referring(account_id)
+        .filter(|p| Some(p.id) != except)
         .find(|p| {
             plans
                 .get(p.plan_id)
@@ -317,7 +321,7 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     let now = ctx.clock.now();
     let free_trial_ends_on = trial_end(s.on_free_trial, s.free_trial_ends_on, now);
     let shared = (plan.price_model != PriceModel::Free)
-        .then(|| account_billing_day(&ctx.tx, account_id))
+        .then(|| account_billing_day(&ctx.tx, account_id, None))
         .flatten();
     let next_billing_date = match (s.next_billing_date, free_trial_ends_on, shared) {
         (Some(date), _, _) => date,
@@ -326,7 +330,7 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         (None, _, None) => next_billing(now, day_of(now), now, &billing_cycle)?,
     };
     let billing_day = match (s.next_billing_date, s.on_free_trial, shared) {
-        (None, false, Some(day)) => day,
+        (None, _, Some(day)) => day,
         (None, false, None) => day_of(now),
         _ => day_of(next_billing_date),
     };
@@ -494,6 +498,7 @@ fn change(
         },
         has_trial,
         due.is_some(),
+        account_billing_day(tx, before.account_id, Some(before.id)),
         now,
     )?;
     tx.table_mut::<Purchases>().replace(next.clone())?;

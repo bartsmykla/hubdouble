@@ -206,7 +206,9 @@ fn update_app(
         })
         .collect();
     for installation in narrowed {
+        let (app, account) = (installation.app_id, installation.account_id);
         tx.table_mut::<Installations>().replace(installation)?;
+        crate::installation_requests::settle(tx, app, account);
     }
     let scoped: Vec<Token> = tx
         .table::<Tokens>()
@@ -324,6 +326,7 @@ fn update_installation(
     if next != before {
         next.updated_at = now;
         tx.table_mut::<Installations>().replace(next.clone())?;
+        crate::installation_requests::settle(tx, next.app_id, next.account_id);
         if next.repo_ids != before.repo_ids
             || next.repository_selection != before.repository_selection
         {

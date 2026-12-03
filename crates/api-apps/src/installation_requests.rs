@@ -2,7 +2,7 @@ use hubdouble_admin::SeedCtx;
 use hubdouble_model::{AccountKind, ApiError, Installation, MembershipState, Timestamp, node_id};
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Registry, Reply};
-use hubdouble_store::{Accounts, Entity, Installations, Memberships, Repos, Rows, Tx};
+use hubdouble_store::{Accounts, Entity, Installations, Memberships, Repos, Rows, Tx, TxMut};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -68,6 +68,18 @@ fn same_access(a: &Installation, b: &Installation) -> bool {
         && a.repository_selection == b.repository_selection
         && a.repo_ids == b.repo_ids
         && a.permissions == b.permissions
+}
+
+/// Removes the requests of the App on the account that are no longer pending, so a request
+/// that a change of the installation fulfilled stays fulfilled when the access changes back.
+pub(crate) fn settle(tx: &mut TxMut<'_>, app_id: i64, account_id: i64) {
+    let fulfilled: Vec<i64> = tx
+        .table::<InstallationRequests>()
+        .children(app_id)
+        .filter(|r| r.account_id == account_id && !pending(tx, r))
+        .map(|r| r.id)
+        .collect();
+    tx.table_mut::<InstallationRequests>().remove_all(fulfilled);
 }
 
 pub(crate) fn pending(tx: &Tx, request: &InstallationRequest) -> bool {

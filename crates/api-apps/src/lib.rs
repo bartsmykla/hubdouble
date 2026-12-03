@@ -76,14 +76,7 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
     let account = match deleted {
         Deleted::Account(account) => account,
         Deleted::Installation(installation) => {
-            let (app, account) = (installation.app_id, installation.account_id);
-            let fulfilled: Vec<i64> = tx
-                .table::<InstallationRequests>()
-                .children(app)
-                .filter(|r| r.account_id == account && !installation_requests::pending(tx, r))
-                .map(|r| r.id)
-                .collect();
-            tx.table_mut::<InstallationRequests>().remove_all(fulfilled);
+            installation_requests::settle(tx, installation.app_id, installation.account_id);
             return Ok(());
         }
         Deleted::Repo(_) | Deleted::Team(_) | Deleted::Environment(_) => return Ok(()),

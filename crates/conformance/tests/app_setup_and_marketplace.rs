@@ -551,6 +551,20 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
     let requests = ok(&app(&server).get("app/installation-requests").await);
     assert_eq!(request_ids(&requests), Vec::<i64>::new());
 
+    // When the access goes back to what it was
+    let back = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{}", fixture::INSTALLATION_ID),
+            Some(&json!({"repositories": [fixture::PUBLIC_REPO]})),
+        )
+        .await;
+    assert_eq!(back.status, StatusCode::OK, "{:?}", back.body);
+
+    // Then the fulfilled request does not come back
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(request_ids(&requests), Vec::<i64>::new());
+
     // When the other App lists its own
     let other = ok(&GoGithub::new(&server)
         .with_token(OTHER_JWT)
@@ -993,14 +1007,17 @@ async fn a_bill_after_a_short_month_comes_back_to_the_purchase_day() {
 
 #[tokio::test]
 async fn a_bill_after_a_trial_keeps_the_day_the_trial_ended() {
-    // Given carol's trial of the paid plan, which ends and is first billed on January 15
+    // Given the SSO org's trial of the paid plan, which ends and is first billed on January
+    // 15, on an account that pays for nothing else
     let server = market().start().await;
     let bought = server
         .admin(
             Method::POST,
             "marketplace_purchase",
-            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
-                         "plan": PRO_PLAN_ID, "on_free_trial": true})),
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "plan": PRO_PLAN_ID, "on_free_trial": true}),
+            ),
         )
         .await;
     assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
@@ -1010,7 +1027,7 @@ async fn a_bill_after_a_trial_keeps_the_day_the_trial_ended() {
     let carol = format!(
         "marketplace_purchase/{}/{}",
         fixture::APP_SLUG,
-        fixture::CAROL
+        fixture::SSO_ORG
     );
     let changed = server
         .admin(
@@ -1030,24 +1047,70 @@ async fn a_bill_after_a_trial_keeps_the_day_the_trial_ended() {
 }
 
 #[tokio::test]
+async fn a_trial_on_an_account_that_pays_already_renews_on_its_billing_day() {
+    // Given carol, who pays for the other App on the first of each month, on a trial of the
+    // paid plan that ends on January 15
+    let server = market().start().await;
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
+                         "plan": PRO_PLAN_ID, "on_free_trial": true})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // When the trial converts after it ended
+    server.clock.advance(19 * 86_400);
+    let carol = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::CAROL
+    );
+    let changed = server
+        .admin(
+            Method::PATCH,
+            &carol,
+            Some(&json!({"on_free_trial": false})),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    // Then the first bill was the trial's end and the next falls on the account's billing day
+    let events = purchase_events(&server).await;
+    assert_eq!(
+        events[0]["marketplace_purchase"]["next_billing_date"],
+        "2026-01-15T00:00:00Z"
+    );
+    assert_eq!(
+        events[1]["marketplace_purchase"]["next_billing_date"],
+        "2026-02-01T00:00:00Z"
+    );
+}
+
+#[tokio::test]
 async fn a_billing_day_on_the_31st_survives_two_short_months() {
-    // Given carol's trial from January 17 that ends and is first billed on January 31
+    // Given the SSO org's trial from January 17 that ends and is first billed on January 31,
+    // on an account that pays for nothing else
     let server = market().start().await;
     server.clock.advance(16 * 86_400);
     let bought = server
         .admin(
             Method::POST,
             "marketplace_purchase",
-            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
                          "plan": PRO_PLAN_ID, "on_free_trial": true,
-                         "free_trial_ends_on": "2026-01-31T00:00:00Z"})),
+                         "free_trial_ends_on": "2026-01-31T00:00:00Z"}),
+            ),
         )
         .await;
     assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
     let carol = format!(
         "marketplace_purchase/{}/{}",
         fixture::APP_SLUG,
-        fixture::CAROL
+        fixture::SSO_ORG
     );
 
     // When a change comes after the January bill, and another after the February one
