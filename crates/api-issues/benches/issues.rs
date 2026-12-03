@@ -670,11 +670,16 @@ fn relationship_lists(
     read: &dyn Fn(&str, &Query) -> Reply,
     call: &dyn Fn(Method, &str, &Query, &Bytes) -> Reply,
 ) {
-    for n in 2..=issues {
+    let id_of = |n: usize| {
         let path = format!("/repos/alice/public/issues/{n}");
         let issue: serde_json::Value = serde_json::from_slice(&read(&path, query).body).unwrap();
-        let sub = Bytes::from(format!(r#"{{"sub_issue_id":{}}}"#, issue["id"]));
-        let related = Bytes::from(format!(r#"{{"issue_id":{}}}"#, issue["id"]));
+        issue["id"].clone()
+    };
+    let blocker = id_of(2);
+    for n in 2..=issues {
+        let id = id_of(n);
+        let sub = Bytes::from(format!(r#"{{"sub_issue_id":{id}}}"#));
+        let related = Bytes::from(format!(r#"{{"issue_id":{id}}}"#));
         call(
             Method::POST,
             "/repos/alice/public/issues/1/sub_issues",
@@ -687,12 +692,35 @@ fn relationship_lists(
             query,
             &related,
         );
+        let (waiting, by) = if n <= issues / 2 {
+            (1, related)
+        } else {
+            (n, Bytes::from(format!(r#"{{"issue_id":{blocker}}}"#)))
+        };
+        let path = format!("/repos/alice/public/issues/{waiting}/dependencies/blocked_by");
+        call(Method::POST, &path, query, &by);
     }
     c.bench_function("issues_list_page_of_30_sub_issues_of_99", |b| {
         b.iter(|| black_box(read("/repos/alice/public/issues/1/sub_issues", query)));
     });
     c.bench_function("issues_list_page_of_30_related_issues_of_99", |b| {
         b.iter(|| black_box(read("/repos/alice/public/issues/1/relates_to", query)));
+    });
+    c.bench_function("issues_list_page_of_30_blockers_of_49", |b| {
+        b.iter(|| {
+            black_box(read(
+                "/repos/alice/public/issues/1/dependencies/blocked_by",
+                query,
+            ))
+        });
+    });
+    c.bench_function("issues_list_page_of_30_blocked_issues_of_51", |b| {
+        b.iter(|| {
+            black_box(read(
+                "/repos/alice/public/issues/2/dependencies/blocking",
+                query,
+            ))
+        });
     });
 }
 
