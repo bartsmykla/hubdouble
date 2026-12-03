@@ -77,20 +77,24 @@ pub fn reached_forks(tx: &Tx, org_id: i64, repo_ids: &[i64], users: &[i64]) -> V
 
 /// Deletes each of the forks that [`reached_forks`] took whose owner no longer reaches its
 /// parent, as GitHub deletes the private forks of a user who loses access to a repository. Every
-/// fork is decided before any goes, so a fork that moves up when its parent fork goes is still
-/// judged against the parent it had.
+/// fork of a pass is decided before any of them goes, so a fork that moves up when its parent
+/// fork goes is judged against the parent it had; a fork that stays and moves up, or whose
+/// grant on the parent fork went with that fork, is judged again in the next pass, until a pass
+/// deletes nothing.
 pub fn revoke_forks(tx: &mut TxMut<'_>, reached: &[i64]) -> Result<(), ApiError> {
-    let repos = tx.table::<Repos>();
-    let doomed: Vec<Arc<Repo>> = reached
-        .iter()
-        .filter_map(|id| repos.get(*id))
-        .filter(|fork| !reaches_parent(tx, fork))
-        .cloned()
-        .collect();
-    if doomed.is_empty() {
-        return Ok(());
+    loop {
+        let repos = tx.table::<Repos>();
+        let doomed: Vec<Arc<Repo>> = reached
+            .iter()
+            .filter_map(|id| repos.get(*id))
+            .filter(|fork| !reaches_parent(tx, fork))
+            .cloned()
+            .collect();
+        if doomed.is_empty() {
+            return Ok(());
+        }
+        delete_forks(tx, &doomed)?;
     }
-    delete_forks(tx, &doomed)
 }
 
 /// Whether the fork's owner reaches its parent: with any role on it, or with a team's grant on a
