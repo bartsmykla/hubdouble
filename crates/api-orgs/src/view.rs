@@ -82,9 +82,15 @@ pub fn full_team_as<'a>(
         .chain(descendants(teams, t).map(AsRef::as_ref))
         .flat_map(|other| other.members.iter().map(|m| m.user_id))
         .collect();
+    let stored = ctx.tx().table::<Repos>();
     let repos: BTreeSet<_> = std::iter::once(t)
         .chain(ancestors(teams, t).map(AsRef::as_ref))
         .flat_map(|other| other.repos.iter().map(|r| r.repo_id))
+        .filter(|id| {
+            stored
+                .get(*id)
+                .is_some_and(|repo| crate::admin_teams::org_owns(ctx.tx(), t.org_id, repo))
+        })
         .collect();
     let (organization_projects, repository_projects) =
         ctx.tx().table::<OrgSettings>().projects(org.id);
