@@ -16,13 +16,13 @@ use serde_json::Value;
 use crate::emails;
 use crate::followers::Follows;
 
-const SIGNED_IN: Requirement = Requirement {
+pub(crate) const SIGNED_IN: Requirement = Requirement {
     scope: Scope::User,
     any_of: &[],
     all_of: &[],
     scopes: &[],
 };
-const PROFILE_WRITE: Requirement = Requirement {
+pub(crate) const PROFILE_WRITE: Requirement = Requirement {
     scope: Scope::User,
     any_of: &[Grant::write("profile")],
     all_of: &[],
@@ -226,7 +226,7 @@ fn set(field: &mut Option<String>, sent: Sent<String>) {
     }
 }
 
-fn invalid_request(detail: impl std::fmt::Display) -> ApiError {
+pub(crate) fn invalid_request(detail: impl std::fmt::Display) -> ApiError {
     ApiError::unprocessable(format!("Invalid request.\n\n{detail}"))
 }
 
@@ -316,7 +316,7 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Reply::json(&rendered)?.header(LINK, &link)
 }
 
-fn leading_integer(text: &str) -> i64 {
+pub(crate) fn leading_integer(text: &str) -> i64 {
     let text = text.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),

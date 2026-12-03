@@ -8,11 +8,79 @@ use hubdouble_admin::{Admin, Registrar};
 use hubdouble_auth::Actor;
 use hubdouble_git::{GitBuilder, ReadJobs};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, ManualClock, Timestamp, Token, TokenKind, node_id,
+    Account, AccountKind, ApiError, Issue, IssueState, ManualClock, Repo, SquashMergeCommitMessage,
+    SquashMergeCommitTitle, Timestamp, Token, TokenKind, Visibility, node_id,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, Store, StoreBuilder, Tokens};
+use hubdouble_store::{Accounts, Issues, Repos, Store, StoreBuilder, Tokens};
+
+const REPO: i64 = 10;
+const FIRST_ISSUE: i64 = 100;
+const ISSUES: i64 = 5_000;
+const LAST_ISSUE: i64 = FIRST_ISSUE + ISSUES - 1;
+const OTHER_AUTHOR: i64 = 3;
+
+fn issues(store: &Store) -> Result<(), ApiError> {
+    store.update(|tx| {
+        tx.table_mut::<Repos>().insert(Repo {
+            id: REPO,
+            node_id: node_id::entity(node_id::REPOSITORY, REPO),
+            owner_id: 1,
+            name: "notes".into(),
+            description: None,
+            homepage: None,
+            language: None,
+            topics: Vec::new(),
+            visibility: Visibility::Public,
+            fork_of: None,
+            default_branch: "main".into(),
+            archived: false,
+            disabled: false,
+            is_template: false,
+            has_issues: true,
+            has_projects: false,
+            has_wiki: false,
+            has_discussions: false,
+            allow_merge_commit: true,
+            allow_squash_merge: true,
+            allow_rebase_merge: true,
+            squash_merge_commit_title: SquashMergeCommitTitle::CommitOrPrTitle,
+            squash_merge_commit_message: SquashMergeCommitMessage::CommitMessages,
+            allow_auto_merge: false,
+            delete_branch_on_merge: false,
+            collaborators: Vec::new(),
+            created_at: Timestamp::SEED,
+            updated_at: Timestamp::SEED,
+            pushed_at: None,
+        })?;
+        for n in 0..ISSUES {
+            let id = FIRST_ISSUE + n;
+            tx.table_mut::<Issues>().insert(Issue {
+                id,
+                node_id: node_id::entity(node_id::ISSUE, id),
+                repo_id: REPO,
+                number: n + 1,
+                title: "an issue".into(),
+                body: None,
+                user_id: if id == LAST_ISSUE { 1 } else { OTHER_AUTHOR },
+                state: IssueState::Open,
+                state_reason: None,
+                locked: false,
+                active_lock_reason: None,
+                label_ids: Vec::new(),
+                assignee_ids: Vec::new(),
+                closed_by: None,
+                created_at: Timestamp::SEED,
+                updated_at: Timestamp::SEED,
+                closed_at: None,
+                last_edited_at: None,
+                pull: None,
+            })?;
+        }
+        Ok(())
+    })
+}
 
 fn prepare(store: &Store) -> Result<Actor, ApiError> {
     let now = Timestamp::SEED;
@@ -72,25 +140,35 @@ fn bench(c: &mut Criterion) {
     let git = git.build();
     let store = builder.build();
     let actor = prepare(&store).unwrap_or_else(|e| panic!("{e}"));
+    issues(&store).unwrap_or_else(|e| panic!("{e}"));
     let headers = HeaderMap::new();
     let body = Bytes::new();
-    let query = Query::parse("");
     let urls = store
         .view(|tx| Ok(Urls::new(tx.config(), "")))
         .unwrap_or_else(|e| panic!("{e}"));
+    let first_issue = format!("subject_type=issue&subject_id={LAST_ISSUE}");
 
-    for path in [
-        "/user",
-        "/users/octocat",
-        "/user/1",
-        "/users",
-        "/users/octocat/followers",
+    for (path, query) in [
+        ("/user", ""),
+        ("/users/octocat", ""),
+        ("/user/1", ""),
+        ("/users", ""),
+        ("/users/octocat/followers", ""),
+        ("/users/octocat/social_accounts", ""),
+        ("/users/octocat/hovercard", ""),
+        ("/users/octocat/hovercard", first_issue.as_str()),
     ] {
+        let query = Query::parse(query);
+        let name = if query.iter().next().is_some() {
+            format!("{path} of a first issue after {} of others", ISSUES - 1)
+        } else {
+            path.to_owned()
+        };
         let route = rest
             .route(&Method::GET, path)
             .unwrap_or_else(|| panic!("{path}"));
         let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
-        c.bench_function(path, |b| {
+        c.bench_function(&name, |b| {
             b.iter(|| {
                 store
                     .view(|tx| {

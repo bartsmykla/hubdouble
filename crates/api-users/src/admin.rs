@@ -10,6 +10,7 @@ use crate::blocks;
 use crate::emails::{self, Seeded};
 use crate::gpg;
 use crate::keys::{self, Use};
+use crate::social;
 use crate::state::{self, Decision};
 
 pub(crate) fn register(admin: &mut Admin) {
@@ -21,6 +22,7 @@ pub(crate) fn register(admin: &mut Admin) {
     });
     admin.kind("user_gpg_key", gpg_key_kind);
     admin.kind("user_block", block_kind);
+    admin.kind("user_social_account", social_account_kind);
     admin.route(
         Method::POST,
         "/oauth/device/{user_code}",
@@ -151,6 +153,20 @@ fn block_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(), ApiErro
         .id;
     let now = ctx.clock.now();
     blocks::add(&mut ctx.tx, user, blocked, now)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SocialAccountSeed {
+    user: String,
+    url: String,
+}
+
+fn social_account_kind(ctx: &mut SeedCtx<'_>, v: serde_json::Value) -> Result<(), ApiError> {
+    let s: SocialAccountSeed =
+        serde_json::from_value(v).map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let user = state::person(&ctx.tx, &s.user)?.id;
+    social::seed(&mut ctx.tx, user, &s.url)
 }
 
 #[derive(Deserialize)]

@@ -289,6 +289,21 @@ A block of one account by a user. It ends the follow that the blocked account ha
   blocked: alice
 ```
 
+## `user_social_account`
+
+A link to a social account on a user's profile, taken as `POST /user/social_accounts` takes it: the `provider` comes from the link, and a profile holds at most four links. An entry for a link that the user holds changes nothing.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `user` | User login string | Yes | None |
+| `url` | Absolute `http` or `https` URL string | Yes | None |
+
+```yaml
+- kind: user_social_account
+  user: sam
+  url: https://x.com/sam
+```
+
 ## `org_membership`
 
 | Field | Type | Required | Default |

@@ -938,7 +938,6 @@ missing:
     teams/update-in-org
     teams/update-legacy
   users:
-    users/add-social-account-for-authenticated-user
     users/create-issue-field-for-authenticated-user
     users/create-issue-type-for-authenticated-user
     users/delete-attestations-bulk
@@ -946,13 +945,9 @@ missing:
     users/delete-attestations-by-subject-digest
     users/delete-issue-field-for-authenticated-user
     users/delete-issue-type-for-authenticated-user
-    users/delete-social-account-for-authenticated-user
-    users/get-context-for-user
     users/list-attestations
     users/list-attestations-bulk
     users/list-issue-fields-for-authenticated-user
     users/list-issue-types-for-authenticated-user
-    users/list-social-accounts-for-authenticated-user
-    users/list-social-accounts-for-user
     users/update-issue-field-for-authenticated-user
     users/update-issue-type-for-authenticated-user

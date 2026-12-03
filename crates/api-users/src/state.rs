@@ -11,6 +11,7 @@ use crate::emails::{self, Emails};
 use crate::followers::{self, Follows};
 use crate::gpg::{self, GpgKeys};
 use crate::keys::{self, SshKeys};
+use crate::social::{self, SocialAccounts};
 use crate::users::Profiles;
 
 pub(crate) const DEVICE_CODE_TTL: i64 = 900;
@@ -104,6 +105,7 @@ pub(crate) fn register_tables(b: &mut StoreBuilder) {
         .register_table::<SshKeys>()
         .register_table::<GpgKeys>()
         .register_table::<Blocks>()
+        .register_table::<SocialAccounts>()
         .on_delete(forget);
 }
 
@@ -124,6 +126,7 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
         keys::forget(tx, id);
         gpg::forget(tx, id);
         blocks::forget(tx, id);
+        social::forget(tx, id);
         tx.table_mut::<Profiles>().remove(id);
     }
     Ok(())

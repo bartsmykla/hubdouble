@@ -10,7 +10,7 @@ use hubdouble_store::{Accounts, Entity, Rows, Tx, TxMut};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::users::{self, Profile, Profiles, me};
+use crate::users::{self, Profile, Profiles, invalid_request, me};
 
 const READ: Requirement = Requirement {
     any_of: &[Grant::read("emails")],
@@ -249,10 +249,6 @@ impl<'a> Verified<'a> {
             });
         noreply || self.held.contains(&folded(email))
     }
-}
-
-fn invalid_request(detail: &str) -> ApiError {
-    ApiError::unprocessable(format!("Invalid request.\n\n{detail}"))
 }
 
 fn refused(code: &str, email: &str) -> ApiError {
