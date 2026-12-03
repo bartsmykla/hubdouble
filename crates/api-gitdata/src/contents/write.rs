@@ -202,7 +202,7 @@ impl FileWrite {
                 tx,
                 repo.id,
                 account,
-                &branch,
+                &name,
                 old,
                 std::slice::from_ref(&change),
                 &self.message,

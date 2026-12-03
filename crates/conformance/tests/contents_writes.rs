@@ -304,6 +304,46 @@ async fn a_write_refuses_a_body_github_refuses() {
 }
 
 #[tokio::test]
+async fn a_branch_named_like_a_ref_is_a_branch_name() {
+    // Given branches named topic and refs/heads/topic at main's tip
+    let s = server(&[]).await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    let main = client.get("repos/acme/public/branches/main").await.json()["commit"]["sha"].clone();
+    for name in ["refs/heads/topic", "refs/heads/refs/heads/topic"] {
+        let created = client
+            .post(
+                "repos/acme/public/git/refs",
+                &json!({"ref": name, "sha": main}),
+            )
+            .await;
+        assert_eq!(created.status, StatusCode::CREATED);
+    }
+
+    // When a file is written to the branch named refs/heads/topic, as the docs define branch as a branch name
+    let written = put(
+        &client,
+        "public",
+        "topic.txt",
+        &json!({"message": "m", "content": b64("t\n"), "branch": "refs/heads/topic"}),
+    )
+    .await;
+
+    // Then that branch moves and topic keeps its tip
+    assert_eq!(written.status, StatusCode::CREATED, "{:?}", written.json());
+    let sha = written.json()["commit"]["sha"].clone();
+    let moved = client
+        .get("repos/acme/public/git/ref/heads/refs/heads/topic")
+        .await
+        .json();
+    assert_eq!(moved["object"]["sha"], sha);
+    let kept = client
+        .get("repos/acme/public/git/ref/heads/topic")
+        .await
+        .json();
+    assert_eq!(kept["object"]["sha"], main);
+}
+
+#[tokio::test]
 async fn a_write_goes_to_the_branch_it_names() {
     // Given acme/public with a feature branch
     let s = server(&[]).await;
