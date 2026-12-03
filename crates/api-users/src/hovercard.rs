@@ -143,8 +143,8 @@ fn opened(tx: &Tx, actor: &Actor, issue: &Issue) -> Option<Context> {
     let found = earlier(tx, actor, issue, repo);
     let first = if !found.anywhere {
         Some("ever".to_owned())
-    } else if owner.kind == AccountKind::Organization {
-        (!found.in_owner).then(|| format!("in @{}", owner.login))
+    } else if owner.kind == AccountKind::Organization && !found.in_owner {
+        Some(format!("in @{}", owner.login))
     } else {
         (!found.in_repo).then(|| format!("in {}/{}", owner.login, repo.name))
     };

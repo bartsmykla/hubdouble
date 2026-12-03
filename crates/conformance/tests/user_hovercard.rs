@@ -146,7 +146,7 @@ async fn the_hovercard_of_an_account_made_in_the_last_month_says_so() {
     let old = bob.get("users/alice/hovercard").await;
 
     // Then only the new account's card says it joined, as live `users/fx-shyla/hovercard`
-    // (made 2026-11-01T04:22Z) answers on 2026-12-02, and accounts made on 2026-11-02 do and
+    // (made 2026-12-01T04:22Z) answers on 2026-12-02, and accounts made on 2026-11-02 do and
     // on 2026-11-01 do not on 2026-12-02T23:23Z (`users/byttrade`, `users/khorne-hub`)
     assert_eq!(contexts(&new), joined);
     assert_eq!(contexts(&old), []);
@@ -265,7 +265,8 @@ async fn an_earlier_issue_that_the_caller_cannot_see_does_not_change_the_hoverca
     let for_bob = bob.get(&card).await;
     let for_carol = carol.get(&card).await;
 
-    // Then bob learns nothing of the hidden issue, and carol, who sees it, gets no suffix
+    // Then bob learns nothing of the hidden issue, and carol, who sees it, reads it as her
+    // first in that repository only
     assert_eq!(
         contexts(&for_bob),
         [context(
@@ -275,6 +276,39 @@ async fn an_earlier_issue_that_the_caller_cannot_see_does_not_change_the_hoverca
     );
     assert_eq!(
         contexts(&for_carol),
+        [context(
+            "Opened this issue (their first in acme/public)",
+            "issue-opened"
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_first_issue_in_another_repository_of_an_organization_names_that_repository() {
+    // Given alice opens an issue in acme/public, then two in acme/private
+    let server = start().await;
+    let alice = with(&server, fixture::ALICE_TOKEN);
+    open_issue(&alice, "acme/public", "first in acme").await;
+    let first_here = open_issue(&alice, "acme/private", "first here").await;
+    let next_here = open_issue(&alice, "acme/private", "next here").await;
+    let card = |id: i64| format!("users/alice/hovercard?subject_type=issue&subject_id={id}");
+
+    // When she reads her card for both issues in acme/private
+    let on_first = alice.get(&card(first_here)).await;
+    let on_next = alice.get(&card(next_here)).await;
+
+    // Then the first names the repository, as live `users/mislav/hovercard` names their first
+    // pull request in cli/go-gh (1317244433) after cli/cli pull request 5, and the next has no
+    // suffix, as on cli/go-gh pull request 60 (2026-12-03)
+    assert_eq!(
+        contexts(&on_first),
+        [context(
+            "Opened this issue (their first in acme/private)",
+            "issue-opened"
+        )]
+    );
+    assert_eq!(
+        contexts(&on_next),
         [context("Opened this issue", "issue-opened")]
     );
 }
