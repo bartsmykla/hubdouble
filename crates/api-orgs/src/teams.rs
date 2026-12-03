@@ -468,15 +468,6 @@ pub fn update_team(
                 };
                 return Err(team_invalid(field));
             }
-            let left = old
-                .parent_id
-                .filter(|id| *id != parent.id)
-                .and_then(|id| teams.get(id));
-            if left.is_some_and(|current| !manages(ctx, org, current)) {
-                return Err(ApiError::forbidden(
-                    "You must be an organization owner or a maintainer of the parent team to take a team out of it.",
-                ));
-            }
             changed.parent_id = Some(parent.id);
         }
     }

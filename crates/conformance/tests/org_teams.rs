@@ -460,8 +460,9 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
         .await;
 
     // Then the first is secret, the child of child closed, and bob maintains both; he may not
-    // nest a team under crew, as only a maintainer of the parent team or an owner may, nor move
-    // child from root, which he does not maintain, under side, which he does
+    // nest a team under crew, as only a maintainer of the parent team or an owner may, and he
+    // may move child, which he maintains, from root, which he does not, under side, which he
+    // does, as GitHub asks a maintainer of the child and of the new parent
     assert_eq!(alone["privacy"], "secret");
     assert_eq!(alone["permission"], "pull");
     assert_eq!(alone["description"], "");
@@ -483,7 +484,7 @@ async fn a_new_team_is_secret_unless_nested_and_its_creator_maintains_it() {
             &json!({"parent_team_slug": "side"}),
         )
         .await;
-    expect(moved, 403);
+    assert_eq!(expect(moved, 201).json()["parent"]["slug"], "side");
     for slug in ["solo", "nested"] {
         let membership = bob
             .get(&format!("orgs/acme/teams/{slug}/memberships/bob"))
