@@ -189,6 +189,7 @@ async fn a_link_that_is_malformed_held_or_past_four_is_refused_and_adds_nothing(
     let empty_authority = add(&alice, &["https:///example.com/alice"]).await;
     let backslash = add(&alice, &["https://\\example.com/alice"]).await;
     let inner_backslash = add(&alice, &["https://example.com/alice\\profile"]).await;
+    let bad_escape = add(&alice, &["https://example.com/alice%ZZ"]).await;
     let control = add(&alice, &["https://twit\nter.com/alice"]).await;
     let again = add(&alice, &["https://twitter.com/alice", held]).await;
 
@@ -203,6 +204,7 @@ async fn a_link_that_is_malformed_held_or_past_four_is_refused_and_adds_nothing(
         &empty_authority,
         &backslash,
         &inner_backslash,
+        &bad_escape,
         &control,
         &again,
     ] {
@@ -260,14 +262,19 @@ async fn deleting_a_link_that_the_user_does_not_hold_is_404_and_deletes_none() {
         201
     );
 
-    // When she deletes one of hers together with bob's, and then a list without a link
+    // When she deletes one of hers together with bob's, one of hers with a text that is no
+    // link, and then a list without a link
     let mixed = remove(&alice, &[links[0], "https://twitter.com/bob"]).await;
+    let malformed = remove(&alice, &[links[0], "not a link"]).await;
     let missing = alice
         .call_json(Method::DELETE, "user/social_accounts", &json!({}))
         .await;
 
-    // Then the first is 404 and the second 422, and nothing is deleted
+    // Then the first is 404, the others 422, as a POST of the same text answers, and nothing
+    // is deleted
     assert_eq!(mixed.status.as_u16(), 404);
+    assert_eq!(malformed.status.as_u16(), 422);
+    assert_eq!(malformed.json()["errors"][0]["code"], "invalid");
     assert_eq!(missing.status.as_u16(), 422);
     assert_eq!(urls(&own(&alice).await), links);
     assert_eq!(urls(&own(&bob).await), ["https://twitter.com/bob"]);

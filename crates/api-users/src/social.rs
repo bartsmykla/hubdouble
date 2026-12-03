@@ -171,8 +171,17 @@ fn parse(text: &str) -> Result<Url, ApiError> {
                     .get(u.scheme().len()..)
                     .and_then(|rest| rest.strip_prefix("://"))
                     .is_some_and(|authority| !authority.is_empty() && !authority.starts_with('/'))
+                && escapes_whole(text)
         })
         .ok_or_else(|| refused("invalid", text))
+}
+
+fn escapes_whole(text: &str) -> bool {
+    text.match_indices('%').all(|(at, _)| {
+        text.as_bytes()
+            .get(at + 1..at + 3)
+            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    })
 }
 
 fn held(tx: &Tx, user_id: i64) -> Vec<&SocialAccount> {
@@ -241,6 +250,9 @@ fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = me(ctx)?;
     let urls = named(ctx)?;
+    for url in &urls {
+        parse(url)?;
+    }
     let tx = ctx.tx_mut()?;
     let mut doomed = Vec::with_capacity(urls.len());
     for url in &urls {
