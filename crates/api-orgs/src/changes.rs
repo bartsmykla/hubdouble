@@ -80,8 +80,10 @@ pub fn reached_forks(tx: &Tx, org_id: i64, repo_ids: &[i64], users: &[i64]) -> V
 /// fork of a pass is decided before any of them goes, so a fork that moves up when its parent
 /// fork goes is judged against the parent it had; a fork that stays and moves up, or whose
 /// grant on the parent fork went with that fork, is judged again in the next pass, until a pass
-/// deletes nothing.
+/// deletes nothing. A user's private fork of a fork that goes, which its owner reached, joins
+/// the next pass too, whoever owns it, as the owner's access to it may have gone with that fork.
 pub fn revoke_forks(tx: &mut TxMut<'_>, reached: &[i64]) -> Result<(), ApiError> {
+    let mut reached = reached.to_vec();
     loop {
         let repos = tx.table::<Repos>();
         let doomed: Vec<Arc<Repo>> = reached
@@ -93,7 +95,19 @@ pub fn revoke_forks(tx: &mut TxMut<'_>, reached: &[i64]) -> Result<(), ApiError>
         if doomed.is_empty() {
             return Ok(());
         }
+        let moved: Vec<i64> = doomed
+            .iter()
+            .flat_map(|gone| repos.forks(gone.id))
+            .filter(|fork| {
+                fork.is_private()
+                    && !owned_by_organization(tx, fork)
+                    && !reached.contains(&fork.id)
+                    && reaches_parent(tx, fork)
+            })
+            .map(|fork| fork.id)
+            .collect();
         delete_forks(tx, &doomed)?;
+        reached.extend(moved);
     }
 }
 

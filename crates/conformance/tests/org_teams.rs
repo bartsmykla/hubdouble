@@ -1420,6 +1420,56 @@ async fn deleting_a_parent_team_judges_each_child_team_by_its_own_members() {
 }
 
 #[tokio::test]
+async fn a_fork_of_a_deleted_fork_goes_when_its_owner_had_access_only_through_that_fork() {
+    // Given readers, which gives bob acme/private, holders, which gives dave, who is not in
+    // readers, only bob's private fork of it, and dave's private fork of bob's fork
+    let mut seed = setup();
+    for entry in [
+        json!({"kind": "user", "login": "dave", "tokens": [{"token": DAVE}]}),
+        json!({"kind": "org_membership", "org": "acme", "login": "dave"}),
+        json!({
+            "kind": "repository", "owner": "bob", "name": "private-fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }),
+        json!({
+            "kind": "repository", "owner": "dave", "name": "copy",
+            "fork_of": "bob/private-fork", "visibility": "private",
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Readers",
+            "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Holders",
+            "members": [{"login": "dave"}],
+            "repositories": [{"repository": "bob/private-fork", "permission": "read"}],
+        }),
+    ] {
+        seed = seed.entry(entry);
+    }
+    let server = seed.start().await;
+    let dave = client(&server, DAVE);
+    expect(dave.get("repos/dave/copy").await, 200);
+
+    // When alice removes acme/private from readers
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/readers/repos/acme/private")
+            .await,
+        204,
+    );
+
+    // Then bob's fork goes, holders' grant on it with it, and dave's fork, which moved up to
+    // acme/private that dave never reached, goes too
+    expect(
+        client(&server, BOB).get("repos/bob/private-fork").await,
+        404,
+    );
+    expect(dave.get("repos/dave/copy").await, 404);
+}
+
+#[tokio::test]
 async fn a_bot_member_of_the_organization_joins_a_team_through_rest() {
     // Given robot[bot], a bot account and a member of acme
     let server = setup()
