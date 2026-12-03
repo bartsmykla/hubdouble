@@ -426,7 +426,7 @@ pub fn save(
     team.updated_at = now;
     let moved = (team.parent_id != old.parent_id).then(|| {
         let old = std::slice::from_ref(old);
-        reach(tx, granted_repos(tx, old), &members_below(tx, old))
+        changes::reached_forks(tx, &granted_repos(tx, old), &members_below(tx, old))
     });
     let saved = Arc::new(team);
     tx.table_mut::<Teams>().replace(saved.clone())?;
@@ -471,25 +471,9 @@ pub fn remove(
         events::team(tx, source, "deleted", team, None, None);
     }
     let teams: Vec<Team> = gone.iter().map(|t| Team::clone(t)).collect();
-    let lost = reach(tx, granted_repos(tx, &teams), &members_below(tx, &teams));
+    let lost = changes::reached_forks(tx, &granted_repos(tx, &teams), &members_below(tx, &teams));
     tx.delete(&Deleted::Team(gone[0].clone()))?;
     changes::revoke_forks(tx, &lost)
-}
-
-fn reach(tx: &Tx, repo_ids: Vec<i64>, members: &[i64]) -> Vec<(i64, Vec<i64>)> {
-    let repos = tx.table::<Repos>();
-    repo_ids
-        .into_iter()
-        .filter_map(|id| {
-            let repo = repos.get(id)?;
-            let users: Vec<i64> = members
-                .iter()
-                .copied()
-                .filter(|&user| hubdouble_auth::repo_role(tx, user, repo).is_some())
-                .collect();
-            (!users.is_empty()).then_some((id, users))
-        })
-        .collect()
 }
 
 fn members_below(tx: &Tx, teams: &[Team]) -> Vec<i64> {
@@ -631,9 +615,9 @@ pub fn change_member(
     }
     updated.updated_at = now;
     let lost = if role.is_none() {
-        reach(
+        changes::reached_forks(
             tx,
-            granted_repos(tx, std::slice::from_ref(team)),
+            &granted_repos(tx, std::slice::from_ref(team)),
             &[user.id],
         )
     } else {
@@ -746,7 +730,7 @@ pub fn change_repo(
     updated.updated_at = now;
     let lost = if role.is_none() {
         let members = members_below(tx, std::slice::from_ref(team));
-        reach(tx, vec![repository.id], &members)
+        changes::reached_forks(tx, &[repository.id], &members)
     } else {
         Vec::new()
     };

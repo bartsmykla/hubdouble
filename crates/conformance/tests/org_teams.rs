@@ -1430,6 +1430,108 @@ async fn a_fork_stays_while_its_owner_reaches_its_own_parent_through_another_tea
 }
 
 #[tokio::test]
+async fn deleting_a_team_keeps_a_fork_whose_parent_its_owner_never_reached() {
+    // Given hub with two children, holders, which gives acme/private, and plain, which holds
+    // bob, a collaborator of acme/private, and bob's private fork of dave's private fork of it,
+    // which bob never reached
+    let mut seed = setup();
+    for entry in [
+        json!({"kind": "user", "login": "dave", "tokens": [{"token": DAVE}]}),
+        json!({
+            "kind": "repository", "owner": "dave", "name": "fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }),
+        json!({
+            "kind": "repository", "owner": "bob", "name": "copy",
+            "fork_of": "dave/fork", "visibility": "private",
+        }),
+        json!({"kind": "team", "org": "acme", "name": "Hub"}),
+        json!({
+            "kind": "team", "org": "acme", "name": "Holders", "parent": "hub",
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Plain", "parent": "hub",
+            "members": [{"login": "bob"}],
+        }),
+    ] {
+        seed = seed.entry(entry);
+    }
+    let server = seed.start().await;
+    let alice = client(&server, OWNER);
+    expect(
+        alice
+            .call_json(
+                Method::PUT,
+                "repos/acme/private/collaborators/bob",
+                &json!({"permission": "pull"}),
+            )
+            .await,
+        204,
+    );
+
+    // When alice deletes hub
+    expect(alice.call(Method::DELETE, "orgs/acme/teams/hub").await, 204);
+
+    // Then bob's copy stays, as the deletion took no access to dave/fork from him
+    expect(client(&server, BOB).get("repos/bob/copy").await, 200);
+}
+
+#[tokio::test]
+async fn a_team_grant_upstream_beyond_the_access_depth_does_not_keep_a_fork() {
+    // Given direct, which gives bob other's private direct fork of acme/private, bob's private
+    // fork of other's fork, and far, which gives acme/private from above a chain of 32 teams
+    // that ends in deep, whose member bob is
+    let mut seed = setup()
+        .entry(json!({
+            "kind": "org", "login": "other", "members": [{"login": "alice", "role": "admin"}],
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "other", "name": "fork",
+            "fork_of": "acme/private", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "repository", "owner": "bob", "name": "copy",
+            "fork_of": "other/fork", "visibility": "private",
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Direct",
+            "members": [{"login": "bob"}],
+            "repositories": [{"repository": "other/fork", "permission": "read"}],
+        }))
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Far",
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }));
+    let mut parent = String::from("far");
+    for level in 1..=32 {
+        let name = format!("level-{level}");
+        seed = seed.entry(json!({
+            "kind": "team", "org": "acme", "name": name, "parent": parent,
+        }));
+        parent = name;
+    }
+    let server = seed
+        .entry(json!({
+            "kind": "team", "org": "acme", "name": "Deep", "parent": parent,
+            "members": [{"login": "bob"}],
+        }))
+        .start()
+        .await;
+
+    // When alice removes other/fork from direct
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/direct/repos/other/fork")
+            .await,
+        204,
+    );
+
+    // Then bob's copy goes, as far's grant lies beyond the 32 teams that access follows
+    expect(client(&server, BOB).get("repos/bob/copy").await, 404);
+}
+
+#[tokio::test]
 async fn an_individual_grant_upstream_does_not_keep_a_fork_whose_parent_access_ended() {
     // Given bob, a collaborator of acme/private, holders, his only way to other's private
     // direct fork of it, and bob's private fork of other's fork

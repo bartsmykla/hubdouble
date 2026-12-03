@@ -45,43 +45,56 @@ fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Resu
     delete_forks(tx, &doomed)
 }
 
-/// Deletes, for each pair of a private repository and the users who reached it before a change,
-/// each private fork of it, or of a fork below it, that one of those users owns and whose parent
-/// the user no longer reaches, as GitHub deletes the private forks of a user who loses access to
-/// a repository. The user reaches the parent with any role on it, or with a team's grant on a
-/// repository that the parent comes from, as a private fork inherits its upstream's team
-/// permissions and no individual ones. The repositories are the organization's own or direct
-/// forks of them that another account owns. Every pair is decided before any fork goes, so a
-/// fork that moves up when its parent fork goes is still judged against the parent it had.
-/// Forks of other users, a fork that an organization owns, and what lies below it, stay.
-pub fn revoke_forks(tx: &mut TxMut<'_>, lost: &[(i64, Vec<i64>)]) -> Result<(), ApiError> {
+/// The IDs of the private forks, of the named private repositories or of forks below them, that
+/// one of `users` owns and whose parent the owner reaches now. A change takes them before it
+/// writes and hands them to [`revoke_forks`] after, so only a fork whose access the change ended
+/// goes. The repositories are the organization's own or direct forks of them that another
+/// account owns. Forks of other users, a fork that an organization owns, and what lies below it,
+/// are not taken.
+pub fn reached_forks(tx: &Tx, repo_ids: &[i64], users: &[i64]) -> Vec<i64> {
     let repos = tx.table::<Repos>();
-    let mut doomed = Vec::new();
-    let sources = lost
+    let mut reached = Vec::new();
+    let mut below: Vec<i64> = repo_ids
         .iter()
-        .filter_map(|(id, users)| Some((repos.get(*id)?, users)))
-        .filter(|(r, _)| r.is_private());
-    for (source, users) in sources {
-        let mut below = vec![source.id];
-        while let Some(id) = below.pop() {
-            for fork in repos.forks(id) {
-                if owned_by_organization(tx, fork) {
-                    continue;
-                }
-                below.push(fork.id);
-                if fork.is_private() && users.contains(&fork.owner_id) && !reaches_parent(tx, fork)
-                {
-                    doomed.push(fork.clone());
-                }
+        .filter(|id| repos.get(**id).is_some_and(|r| r.is_private()))
+        .copied()
+        .collect();
+    while let Some(id) = below.pop() {
+        for fork in repos.forks(id) {
+            if owned_by_organization(tx, fork) || reached.contains(&fork.id) {
+                continue;
+            }
+            below.push(fork.id);
+            if fork.is_private() && users.contains(&fork.owner_id) && reaches_parent(tx, fork) {
+                reached.push(fork.id);
             }
         }
     }
+    reached
+}
+
+/// Deletes each of the forks that [`reached_forks`] took whose owner no longer reaches its
+/// parent, as GitHub deletes the private forks of a user who loses access to a repository. Every
+/// fork is decided before any goes, so a fork that moves up when its parent fork goes is still
+/// judged against the parent it had.
+pub fn revoke_forks(tx: &mut TxMut<'_>, reached: &[i64]) -> Result<(), ApiError> {
+    let repos = tx.table::<Repos>();
+    let doomed: Vec<Arc<Repo>> = reached
+        .iter()
+        .filter_map(|id| repos.get(*id))
+        .filter(|fork| !reaches_parent(tx, fork))
+        .cloned()
+        .collect();
     if doomed.is_empty() {
         return Ok(());
     }
     delete_forks(tx, &doomed)
 }
 
+/// Whether the fork's owner reaches its parent: with any role on it, or with a team's grant on a
+/// repository that the parent comes from, as a private fork inherits its upstream's team
+/// permissions and no individual ones. A team passes on the grants of at most 32 teams, itself
+/// and its parents, as hubdouble's access rule does.
 fn reaches_parent(tx: &Tx, fork: &Repo) -> bool {
     let repos = tx.table::<Repos>();
     let teams = tx.table::<Teams>();
@@ -93,11 +106,16 @@ fn reaches_parent(tx: &Tx, fork: &Repo) -> bool {
         || std::iter::successors(parent_of(parent), |repo| parent_of(repo))
             .take(repos.len())
             .any(|upstream| {
-                teams
-                    .teams_of(fork.owner_id)
-                    .any(|team| hierarchy::repo_role(tx, team, upstream.id).is_some())
+                teams.teams_of(fork.owner_id).any(|team| {
+                    std::iter::once(team)
+                        .chain(hierarchy::ancestors(teams, team))
+                        .take(TEAM_DEPTH)
+                        .any(|t| t.repos.iter().any(|r| r.repo_id == upstream.id))
+                })
             })
 }
+
+const TEAM_DEPTH: usize = 32;
 
 fn delete_forks(tx: &mut TxMut<'_>, doomed: &[Arc<Repo>]) -> Result<(), ApiError> {
     let gone = |id: i64| doomed.iter().any(|fork| fork.id == id);
