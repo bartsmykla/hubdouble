@@ -533,6 +533,15 @@ async fn a_workflow_file_needs_the_right_to_write_workflows() {
     );
     assert_eq!(classic.status, StatusCode::NOT_FOUND);
     assert_eq!(alice.status, StatusCode::CREATED, "{:?}", alice.json());
+
+    // And the refused writes moved nothing: main's only push is alice's commit
+    let pushes = pushes(&s).await;
+    let of_main: Vec<&Value> = pushes
+        .iter()
+        .filter(|p| p["ref"] == "refs/heads/main")
+        .collect();
+    assert_eq!(of_main.len(), 1);
+    assert_eq!(of_main[0]["after"], alice.json()["commit"]["sha"]);
 }
 
 #[tokio::test]
@@ -555,10 +564,11 @@ async fn a_branch_rule_refuses_a_file_write_with_409() {
     )
     .await;
 
-    // Then it is refused and main does not move
+    // Then it is refused, main does not move, and no push is delivered
     assert_eq!(refused.status, StatusCode::CONFLICT);
     let after = client.get("repos/acme/public/branches/main").await.json()["commit"]["sha"].clone();
     assert_eq!(after, tip);
+    assert_eq!(pushes(&s).await, Vec::<Value>::new());
 }
 
 #[tokio::test]
