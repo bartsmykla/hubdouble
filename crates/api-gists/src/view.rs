@@ -34,27 +34,43 @@ pub(crate) const MAX_FILES: usize = 300;
 pub(crate) const MAX_HISTORY: usize = 30;
 pub(crate) const COUNTED_REVISIONS: usize = 10;
 
+const NAMES: &[(&str, &str, Option<&str>)] = &[
+    ("COPYING", "text/plain", Some("Text")),
+    ("Dockerfile", "text/plain", Some("Dockerfile")),
+    ("LICENSE", "text/plain", Some("Text")),
+];
+
 const KINDS: &[(&str, &str, Option<&str>)] = &[
     ("bash", "text/plain", Some("Shell")),
     ("c", "text/plain", Some("C")),
+    ("cjs", "text/javascript", Some("JavaScript")),
     ("cpp", "text/plain", Some("C++")),
     ("cs", "text/plain", Some("C#")),
     ("css", "text/css", Some("CSS")),
     ("csv", "text/csv", Some("CSV")),
+    ("diff", "text/plain", Some("Diff")),
+    ("gif", "image/gif", None),
     ("go", "text/plain", Some("Go")),
     ("h", "text/plain", Some("C++")),
     ("html", "text/html", Some("HTML")),
+    ("ipynb", "text/plain", Some("Jupyter Notebook")),
     ("jpg", "image/jpeg", None),
     ("js", "text/javascript", Some("JavaScript")),
     ("json", "application/json", Some("JSON")),
+    ("lean", "text/plain", Some("Lean 4")),
     ("log", "text/plain", None),
     ("lua", "text/plain", Some("Lua")),
+    ("m3u", "audio/x-mpegurl", Some("M3U")),
+    ("markdown", "text/markdown", Some("Markdown")),
     ("md", "text/markdown", Some("Markdown")),
     ("mjs", "text/javascript", Some("JavaScript")),
+    ("mp4", "application/mp4", None),
     ("patch", "text/plain", Some("Diff")),
     ("php", "application/x-httpd-php", Some("PHP")),
     ("png", "image/png", None),
+    ("ps1", "application/x-msdos-program", Some("PowerShell")),
     ("py", "application/x-python", Some("Python")),
+    ("r", "text/plain", Some("R")),
     ("rb", "application/x-ruby", Some("Ruby")),
     ("rs", "application/rls-services+xml", Some("Rust")),
     ("sh", "application/x-sh", Some("Shell")),
@@ -65,12 +81,16 @@ const KINDS: &[(&str, &str, Option<&str>)] = &[
     ("tsv", "text/tab-separated-values", Some("TSV")),
     ("txt", "text/plain", Some("Text")),
     ("vtt", "text/vtt", Some("WebVTT")),
+    ("vue", "text/plain", Some("Vue")),
     ("xml", "application/xml", Some("XML")),
     ("yaml", "text/x-yaml", Some("YAML")),
     ("yml", "text/x-yaml", Some("YAML")),
 ];
 
 pub(crate) fn kind(name: &str) -> (&'static str, Option<&'static str>) {
+    if let Some((_, kind, language)) = NAMES.iter().find(|(n, _, _)| *n == name) {
+        return (kind, *language);
+    }
     let extension = name.rsplit_once('.').map_or("", |(_, e)| e);
     let lower = extension.bytes().map(|b| b.to_ascii_lowercase());
     KINDS
@@ -339,6 +359,9 @@ mod tests {
         assert_eq!(kind("Certificate.cs"), ("text/plain", Some("C#")));
         assert_eq!(kind("gpumon.bash"), ("text/plain", Some("Shell")));
         assert_eq!(kind("Sample.vtt"), ("text/vtt", Some("WebVTT")));
+        assert_eq!(kind("VCylinder.lean"), ("text/plain", Some("Lean 4")));
+        assert_eq!(kind("Dockerfile"), ("text/plain", Some("Dockerfile")));
+        assert_eq!(kind("COPYING"), ("text/plain", Some("Text")));
         assert_eq!(kind("schema.sql"), ("application/x-sql", Some("SQL")));
         assert_eq!(
             kind("results.tsv"),
