@@ -1,0 +1,214 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "a test helper fails loudly on a broken fixture"
+)]
+
+use std::collections::BTreeMap;
+
+use http::{Method, StatusCode};
+use hubdouble_model::{Access, Clock, Token, TokenKind};
+use hubdouble_store::{Installations, Tokens};
+use hubdouble_testkit::fixture::{
+    self, ALICE_TOKEN, APP_ID, BOB_TOKEN, INSTALLATION_ID, WEBHOOK_SECRET,
+};
+use hubdouble_testkit::{Answer, GoGithub, TestServer};
+use serde_json::{Value, json};
+
+const APP_TOKEN: &str = "ghs_branch_renames_contents_write";
+
+async fn server() -> TestServer {
+    let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
+    for mut entry in fixture::seed() {
+        if entry["kind"] == "app" {
+            entry["events"] = json!(["push", "create", "delete"]);
+        }
+        if entry["kind"] == "repository" && entry["name"] == fixture::PUBLIC_REPO {
+            entry["collaborators"] = json!([{"login": "bob", "permission": "write"}]);
+        }
+        builder = builder.entry(entry);
+    }
+    let s = builder
+        .entry(json!({"kind": "ruleset", "repository": "acme/public", "name": "keep develop",
+                      "target": "branch", "enforcement": "active", "bypass_actors": [],
+                      "conditions": {"ref_name": {"include": ["refs/heads/develop"], "exclude": []}},
+                      "rules": [{"type": "non_fast_forward"}]}))
+        .start()
+        .await;
+    let now = s.clock.now();
+    s.server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let mut installation =
+                (**tx.table::<Installations>().get(INSTALLATION_ID).unwrap()).clone();
+            installation
+                .permissions
+                .insert("contents".to_owned(), Access::Write);
+            tx.table_mut::<Installations>().replace(installation)?;
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: APP_TOKEN.into(),
+                kind: TokenKind::Installation,
+                app_id: Some(APP_ID),
+                installation_id: Some(INSTALLATION_ID),
+                user_id: None,
+                repo_ids: None,
+                permissions: BTreeMap::from([("contents".to_owned(), Access::Write)]),
+                scopes: vec![],
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: now,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    s
+}
+
+async fn rename(client: &GoGithub, branch: &str, body: &Value) -> Answer {
+    client
+        .post(&format!("repos/acme/public/branches/{branch}/rename"), body)
+        .await
+}
+
+async fn tip(client: &GoGithub, branch: &str) -> Answer {
+    client
+        .get(&format!("repos/acme/public/branches/{branch}"))
+        .await
+}
+
+#[tokio::test]
+async fn renaming_a_branch_moves_its_tip_and_sends_create_delete_and_push() {
+    // Given feature, one commit ahead of main
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(BOB_TOKEN);
+    let before = tip(&client, "feature").await.json();
+
+    // When a writer renames it
+    let renamed = rename(&client, "feature", &json!({"new_name": "feature-renamed"})).await;
+
+    // Then it answers 201 with the branch under its new name at the same commit, and the old name is gone
+    assert_eq!(renamed.status, StatusCode::CREATED, "{:?}", renamed.json());
+    let body = renamed.json();
+    assert_eq!(body["name"], "feature-renamed");
+    assert_eq!(body["commit"]["sha"], before["commit"]["sha"]);
+    let own = body["_links"]["self"].as_str().unwrap();
+    assert!(own.ends_with("/branches/feature-renamed"), "{own}");
+    assert_eq!(tip(&client, "feature").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        tip(&client, "feature-renamed").await.json()["commit"]["sha"],
+        before["commit"]["sha"]
+    );
+
+    // And the webhooks are those of a created and a deleted branch, as the create, delete and push docs describe them
+    let drained = s.admin(Method::POST, "hooks/drain", None).await;
+    assert_eq!(drained.status, StatusCode::NO_CONTENT);
+    let deliveries = s.deliveries_in_queue_order().await;
+    let events: Vec<(String, Value)> = deliveries
+        .iter()
+        .map(|d| {
+            assert!(d.signed_with(WEBHOOK_SECRET));
+            (d.header("x-github-event").to_owned(), d.json())
+        })
+        .collect();
+    let created = events
+        .iter()
+        .find(|(e, _)| e == "create")
+        .map(|(_, p)| p)
+        .unwrap();
+    assert_eq!(created["ref"], "feature-renamed");
+    assert_eq!(created["ref_type"], "branch");
+    let deleted = events
+        .iter()
+        .find(|(e, _)| e == "delete")
+        .map(|(_, p)| p)
+        .unwrap();
+    assert_eq!(deleted["ref"], "feature");
+    assert_eq!(deleted["sender"]["login"], "bob");
+    let pushes: Vec<&Value> = events
+        .iter()
+        .filter(|(e, _)| e == "push")
+        .map(|(_, p)| p)
+        .collect();
+    assert!(
+        pushes
+            .iter()
+            .any(|p| p["ref"] == "refs/heads/feature-renamed"
+                && p["created"] == true
+                && p["after"] == before["commit"]["sha"])
+    );
+    assert!(pushes.iter().any(|p| p["ref"] == "refs/heads/feature"
+        && p["deleted"] == true
+        && p["before"] == before["commit"]["sha"]));
+}
+
+#[tokio::test]
+async fn renaming_the_default_branch_needs_admin_and_moves_the_default() {
+    // Given main, the default branch, a writer, an installation with contents write and an org admin
+    let s = server().await;
+    let bob = GoGithub::new(&s).with_token(BOB_TOKEN);
+    let app = GoGithub::new(&s).with_token(APP_TOKEN);
+    let alice = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When each renames main
+    let by_writer = rename(&bob, "main", &json!({"new_name": "trunk"})).await;
+    let by_app = rename(&app, "main", &json!({"new_name": "trunk"})).await;
+    let by_admin = rename(&alice, "main", &json!({"new_name": "trunk"})).await;
+
+    // Then only the admin may, as the docs say, and the repository's default branch is the new name
+    assert_eq!(by_writer.status, StatusCode::FORBIDDEN);
+    assert_eq!(by_app.status, StatusCode::FORBIDDEN);
+    assert!(
+        by_app
+            .header("x-accepted-github-permissions")
+            .contains("administration=write")
+    );
+    assert_eq!(
+        by_admin.status,
+        StatusCode::CREATED,
+        "{:?}",
+        by_admin.json()
+    );
+    assert_eq!(by_admin.json()["name"], "trunk");
+    let repo = alice.get("repos/acme/public").await.json();
+    assert_eq!(repo["default_branch"], "trunk");
+    assert_eq!(tip(&alice, "main").await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_branch_under_a_ruleset_needs_admin_to_rename() {
+    // Given develop, which an active ruleset covers
+    let s = server().await;
+    let bob = GoGithub::new(&s).with_token(BOB_TOKEN);
+    let alice = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When a writer and an admin rename it
+    let by_writer = rename(&bob, "develop", &json!({"new_name": "development"})).await;
+    let by_admin = rename(&alice, "develop", &json!({"new_name": "development"})).await;
+
+    // Then only the admin may, as the renaming docs say for a branch under a repository ruleset
+    assert_eq!(by_writer.status, StatusCode::FORBIDDEN);
+    assert_eq!(by_admin.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn a_rename_refuses_a_missing_branch_a_taken_name_and_a_missing_name() {
+    // Given acme/public with develop, feature and main
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When a missing branch is renamed, feature is renamed to develop, and a rename names no new name
+    let missing = rename(&client, "nope", &json!({"new_name": "other"})).await;
+    let taken = rename(&client, "feature", &json!({"new_name": "develop"})).await;
+    let unnamed = rename(&client, "feature", &json!({})).await;
+    let invalid = rename(&client, "feature", &json!({"new_name": "bad..name"})).await;
+
+    // Then the first is 404, the others 422, and feature keeps its name
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(taken.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(unnamed.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(tip(&client, "feature").await.status, StatusCode::OK);
+}

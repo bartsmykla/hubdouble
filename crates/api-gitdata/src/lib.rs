@@ -51,7 +51,11 @@ pub(crate) const WRITE_WORKFLOWS: Requirement = Requirement {
 /// Registers what this crate owns: the git data, contents, commits, compare, merge and branch
 /// operations, and the GraphQL git fields and mutations.
 pub fn register(r: &mut Registrar<'_>) {
-    let rest = &mut *r.rest;
+    register_rest(r.rest);
+    register_graphql(r.gql);
+}
+
+fn register_rest(rest: &mut hubdouble_rest::Registry) {
     rest.handle("git/create-blob", WRITE_CONTENTS, data::create_blob);
     rest.handle("git/get-blob", READ_CONTENTS, data::get_blob);
     rest.handle("git/create-tree", WRITE_CONTENTS, data::create_tree);
@@ -93,12 +97,18 @@ pub fn register(r: &mut Registrar<'_>) {
         branches::list_branches,
     );
     rest.handle(
+        "repos/rename-branch",
+        WRITE_CONTENTS,
+        branches::rename_branch,
+    );
+    rest.handle(
         "repos/list-branches-for-head-commit",
         READ_CONTENTS,
         branches::branches_where_head,
     );
+}
 
-    let gql = &mut *r.gql;
+fn register_graphql(gql: &mut hubdouble_gql::Registry) {
     gql.object_resolved::<RefNode>("Ref");
     gql.object_resolved::<CommitNode>("Commit");
     gql.object_resolved::<TreeNode>("Tree");

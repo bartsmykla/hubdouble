@@ -440,6 +440,10 @@ struct Branch {
 
 pub(crate) fn get_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let name = ctx.param("branch")?.to_owned();
+    branch_reply(ctx, name)
+}
+
+pub(crate) fn branch_reply(ctx: &Ctx<'_>, name: String) -> Result<Reply, ApiError> {
     let view = View::of(ctx)?;
     let missing = || ApiError::new(404, "Branch not found");
     let target = view
