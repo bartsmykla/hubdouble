@@ -7,7 +7,7 @@ use hubdouble_model::{
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Environments, Tx};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::configuration::{Entries, Entry, EntryValue, Owner, Place, Visibility, key};
 use crate::variables::{
@@ -150,7 +150,7 @@ fn public_key(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
 
 #[derive(Deserialize)]
 struct Body {
-    encrypted_value: Option<String>,
+    encrypted_value: Option<Value>,
     key_id: Option<String>,
     visibility: Option<Visibility>,
     selected_repository_ids: Option<Vec<i64>>,
@@ -158,6 +158,15 @@ struct Body {
 
 fn supplied<T>(field: &str, value: Option<T>) -> Result<T, ApiError> {
     value.ok_or_else(|| invalid_request(format!("\"{field}\" wasn't supplied.")))
+}
+
+fn too_large() -> ApiError {
+    field_error(
+        false,
+        "encrypted_value",
+        "invalid",
+        Some(format!("is larger than {MOST_BYTES} bytes")),
+    )
 }
 
 fn most(owner: &Owner) -> usize {
@@ -179,13 +188,20 @@ fn put(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
         Place::Repo | Place::Environment => &["encrypted_value", "key_id"],
     };
     let body: Body = object_body(ctx, known)?;
-    let encrypted_value = supplied("encrypted_value", body.encrypted_value)?;
+    let Value::String(encrypted_value) = supplied("encrypted_value", body.encrypted_value)? else {
+        return Err(invalid_request(
+            "Invalid property /encrypted_value: is not of type `string`.",
+        ));
+    };
     let key_id = supplied("key_id", body.key_id)?;
     let visibility = match place {
         Place::Org => Some(supplied("visibility", body.visibility)?),
         Place::Repo | Place::Environment => None,
     };
     let name = checked_name(&name_param(ctx, false)?, false)?;
+    if encrypted_value.len() > (MOST_BYTES + SEAL_OVERHEAD).div_ceil(3) * 4 {
+        return Err(too_large());
+    }
     if STANDARD
         .decode(&encrypted_value)
         .map_or(true, |bytes| bytes.is_empty())
@@ -196,12 +212,7 @@ fn put(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
     }
     let sealed = seal_key(ctx.tx(), &owner)?.check(&key_id, &encrypted_value)?;
     if sealed.len().saturating_sub(SEAL_OVERHEAD) > MOST_BYTES {
-        return Err(field_error(
-            false,
-            "encrypted_value",
-            "invalid",
-            Some(format!("is larger than {MOST_BYTES} bytes")),
-        ));
+        return Err(too_large());
     }
     let existing = ctx
         .tx()

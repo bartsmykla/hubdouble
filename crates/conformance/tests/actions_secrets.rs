@@ -216,6 +216,18 @@ async fn a_secret_write_refuses_another_key_a_value_that_is_not_base64_and_a_bad
     assert_eq!(echoed.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!String::from_utf8_lossy(&echoed.body).contains(sent));
 
+    // When a number is sent as the value
+    let number = put(
+        &client,
+        &format!("{SECRETS}/NAME"),
+        &with(good.clone(), &json!({"encrypted_value": 731_942})),
+    )
+    .await;
+
+    // Then the answer does not hold it either
+    assert_eq!(number.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!String::from_utf8_lossy(&number.body).contains("731942"));
+
     // When names that GitHub forbids are sent with a good box
     for name in ["A-B", "GITHUB_TOKEN", "github_x", "1ST"] {
         let answer = put(&client, &format!("{SECRETS}/{name}"), &good).await;
@@ -608,6 +620,18 @@ async fn a_value_above_48_kb_is_refused() {
     // Then only the first is kept
     assert_eq!(most.status, StatusCode::CREATED);
     assert_eq!(over.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // When a base64 string of a megabyte is sent
+    let huge = put(
+        &client,
+        &format!("{SECRETS}/HUGE"),
+        &json!({"encrypted_value": "A".repeat(1 << 20), "key_id": key.key_id}),
+    )
+    .await;
+
+    // Then it is refused as too large
+    assert_eq!(huge.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(huge.json()["errors"][0]["field"], "encrypted_value");
 }
 
 fn routes(keys: &BTreeMap<&str, Key>) -> Vec<(Method, String, Value)> {
