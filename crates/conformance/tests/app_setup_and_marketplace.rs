@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use http::{Method, StatusCode};
-use hubdouble_api_apps::{InstallationRequests, Manifests, Plans, Purchases};
+use hubdouble_api_apps::{InstallationRequests, Manifests, Plans, Purchase, Purchases};
 use hubdouble_hooks::AppHookConfigs;
-use hubdouble_model::{Clock, Token, TokenKind};
+use hubdouble_model::{Clock, Timestamp, Token, TokenKind};
 use hubdouble_store::Tokens;
 use hubdouble_testkit::{Answer, Builder, GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
@@ -490,8 +490,8 @@ async fn the_same_seed_converts_a_manifest_into_the_same_app_on_two_servers() {
 
 #[tokio::test]
 async fn an_app_lists_the_pending_installation_requests_for_it() {
-    // Given requests to install the App on the SSO org and on the org, where an installation
-    // made after it fulfilled it, and one for another App
+    // Given a request to install the App on the SSO org, where it is not installed, a request
+    // for more access on the org, where it is, and a request for another App
     let server = builder()
         .entry(
             json!({"kind": "installation_request", "id": 8001, "app": fixture::APP_SLUG,
@@ -499,8 +499,7 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
         )
         .entry(
             json!({"kind": "installation_request", "id": 8002, "app": fixture::APP_SLUG,
-                      "account": fixture::ORG, "requester": fixture::BOB,
-                      "created_at": "2025-12-31T23:00:00Z"}),
+                      "account": fixture::ORG, "requester": fixture::BOB}),
         )
         .entry(
             json!({"kind": "installation_request", "id": 8003, "app": OTHER_APP_ID,
@@ -512,12 +511,69 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
     // When the App lists its installation requests
     let requests = ok(&app(&server).get("app/installation-requests").await);
 
-    // Then only its pending one is listed, with the account and the requester
-    assert_eq!(requests.as_array().map(Vec::len), Some(1));
-    assert_eq!(requests[0]["id"], 8001);
+    // Then both of its requests are pending, with the account and the requester
+    assert_eq!(request_ids(&requests), [8001, 8002]);
+    assert_eq!(requests[0]["account"]["login"], fixture::SSO_ORG);
+    assert_eq!(requests[0]["requester"]["login"], fixture::ALICE);
+    assert_eq!(requests[0]["created_at"], "2026-01-01T00:00:00Z");
+    assert!(requests[0]["node_id"].is_string());
 
-    // When a member asks for more access on the org where the App is already installed, in the
-    // same second as the installation
+    // When the App is installed on the SSO org
+    let installed = server
+        .admin(
+            Method::POST,
+            "installation",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG})),
+        )
+        .await;
+    assert_eq!(
+        installed.status,
+        StatusCode::CREATED,
+        "{:?}",
+        installed.body
+    );
+
+    // Then that request is fulfilled
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(request_ids(&requests), [8002]);
+
+    // When the org's installation is granted another repository
+    let granted = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{}", fixture::INSTALLATION_ID),
+            Some(&json!({"repositories": [fixture::PUBLIC_REPO, fixture::PRIVATE_REPO]})),
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
+
+    // Then the request for more access is fulfilled too
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(request_ids(&requests), Vec::<i64>::new());
+
+    // When the other App lists its own
+    let other = ok(&GoGithub::new(&server)
+        .with_token(OTHER_JWT)
+        .get("app/installation-requests?per_page=1")
+        .await);
+
+    // Then it sees only its request
+    assert_eq!(other[0]["id"], 8003);
+}
+
+fn request_ids(requests: &Value) -> Vec<i64> {
+    requests
+        .as_array()
+        .unwrap_or_else(|| panic!("not a list: {requests}"))
+        .iter()
+        .filter_map(|r| r["id"].as_i64())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_request_for_more_access_outlives_an_uninstall_and_needs_a_member() {
+    // Given the App installed on the org and a member's request for more access
+    let server = builder().start().await;
     let more = server
         .admin(
             Method::POST,
@@ -528,19 +584,19 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
         .await;
     assert_eq!(more.status, StatusCode::CREATED, "{:?}", more.body);
 
-    // Then that request is pending too, as the installation came before it
+    // When the installation is deleted
+    let deleted = server
+        .admin(
+            Method::DELETE,
+            &format!("installation/{}", fixture::INSTALLATION_ID),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+
+    // Then the request stays pending, as nothing granted it
     let requests = ok(&app(&server).get("app/installation-requests").await);
-    let logins: Vec<&str> = requests
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["account"]["login"].as_str().unwrap())
-        .collect();
-    assert_eq!(logins, [fixture::SSO_ORG, fixture::ORG]);
-    assert_eq!(requests[0]["account"]["login"], fixture::SSO_ORG);
-    assert_eq!(requests[0]["requester"]["login"], fixture::ALICE);
-    assert_eq!(requests[0]["created_at"], "2026-01-01T00:00:00Z");
-    assert!(requests[0]["node_id"].is_string());
+    assert_eq!(request_ids(&requests).len(), 1);
 
     // When a request names a requester who is neither a member nor a collaborator of the
     // organization
@@ -575,38 +631,6 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
         "{:?}",
         collaborator.body
     );
-
-    // When the other App lists its own
-    let other = ok(&GoGithub::new(&server)
-        .with_token(OTHER_JWT)
-        .get("app/installation-requests?per_page=1")
-        .await);
-
-    // Then it sees only its request
-    assert_eq!(other[0]["id"], 8003);
-
-    // When the installation on the org, which fulfilled the org's request, is deleted
-    let deleted = server
-        .admin(
-            Method::DELETE,
-            &format!("installation/{}", fixture::INSTALLATION_ID),
-            None,
-        )
-        .await;
-    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
-
-    // Then the request it fulfilled does not come back, and the later request for more access
-    // stays pending
-    let requests = ok(&app(&server).get("app/installation-requests").await);
-    let logins: Vec<&str> = requests
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["account"]["login"].as_str().unwrap())
-        .collect();
-    assert_eq!(logins, [fixture::SSO_ORG, fixture::ORG]);
-    assert_eq!(requests[0]["id"], 8001);
-    assert_ne!(requests[1]["id"], 8002);
 }
 
 fn market() -> Builder {
@@ -1084,6 +1108,86 @@ async fn a_change_at_once_from_a_trial_to_a_plan_without_one_ends_the_trial() {
         ))
         .await);
     assert_eq!(read["marketplace_purchase"]["on_free_trial"], false);
+}
+
+fn purchase_of(server: &TestServer, account_id: i64) -> Purchase {
+    server
+        .server
+        .services()
+        .store
+        .view(|tx| {
+            Ok(tx
+                .table::<Purchases>()
+                .referring(account_id)
+                .last()
+                .map(|p| Purchase::clone(p)))
+        })
+        .unwrap_or_else(|e| panic!("read the purchase: {e:?}"))
+        .unwrap_or_else(|| panic!("no purchase of {account_id}"))
+}
+
+#[tokio::test]
+async fn a_second_paid_purchase_bills_on_the_accounts_billing_day() {
+    // Given the org's paid purchase, billed on the first of each month
+    let server = market().start().await;
+
+    // When the org buys a paid plan of the other App on January 20
+    server.clock.advance(19 * 86_400);
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": "other-app", "account": fixture::ORG,
+                         "plan": OTHER_PLAN_ID, "unit_count": 2})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // Then it is first billed on the account's billing day, February 1
+    let purchase = purchase_of(&server, fixture::ORG_ID);
+    assert_eq!(purchase.app_id, OTHER_APP_ID);
+    assert_eq!(
+        purchase.next_billing_date,
+        Timestamp::parse("2026-02-01T00:00:00Z").ok()
+    );
+}
+
+#[tokio::test]
+async fn a_downgrade_scheduled_late_takes_effect_at_the_end_of_the_current_cycle() {
+    // Given carol's monthly purchase of January 1, first billed on February 1
+    let server = market().start().await;
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
+                         "plan": PRO_PLAN_ID})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // When a downgrade is scheduled on April 10 without a date
+    server.clock.advance(99 * 86_400);
+    let carol = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::CAROL
+    );
+    let pending = server
+        .admin(
+            Method::PATCH,
+            &carol,
+            Some(&json!({"plan": FREE_PLAN_ID, "pending": true})),
+        )
+        .await;
+    assert_eq!(pending.status, StatusCode::OK, "{:?}", pending.body);
+
+    // Then it takes effect on May 1, when the current cycle ends
+    let purchase = purchase_of(&server, fixture::CAROL_ID);
+    assert_eq!(
+        purchase.pending.map(|change| change.effective_date),
+        Timestamp::parse("2026-05-01T00:00:00Z").ok()
+    );
 }
 
 #[tokio::test]

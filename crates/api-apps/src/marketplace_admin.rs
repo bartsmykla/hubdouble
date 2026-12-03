@@ -202,6 +202,32 @@ fn applied(
     Ok(next)
 }
 
+fn account_billing_day(tx: &Tx, account_id: i64) -> Option<i64> {
+    let plans = tx.table::<Plans>();
+    tx.table::<Purchases>()
+        .referring(account_id)
+        .find(|p| {
+            plans
+                .get(p.plan_id)
+                .is_some_and(|plan| plan.price_model != PriceModel::Free)
+        })
+        .map(|p| p.billing_day)
+}
+
+fn next_on_day(day: i64, now: Timestamp) -> Result<Timestamp, ApiError> {
+    let (year, month, _) = hubdouble_model::civil_from_days(now.0.div_euclid(86_400));
+    let candidate = Timestamp::parse(&format!(
+        "{year:04}-{month:02}-{:02}T00:00:00Z",
+        day.min(days_in(year, month))
+    ))
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    if candidate > now {
+        Ok(candidate)
+    } else {
+        next_billing(candidate, day, now, "monthly")
+    }
+}
+
 fn day_of(date: Timestamp) -> i64 {
     hubdouble_model::civil_from_days(date.0.div_euclid(86_400)).2
 }
@@ -287,15 +313,19 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     }
     let now = ctx.clock.now();
     let free_trial_ends_on = trial_end(s.on_free_trial, s.free_trial_ends_on, now);
-    let next_billing_date = match (s.next_billing_date, free_trial_ends_on) {
-        (Some(date), _) => date,
-        (None, Some(end)) if s.on_free_trial => end,
-        (None, _) => next_billing(now, day_of(now), now, &billing_cycle)?,
+    let shared = (plan.price_model != PriceModel::Free)
+        .then(|| account_billing_day(&ctx.tx, account_id))
+        .flatten();
+    let next_billing_date = match (s.next_billing_date, free_trial_ends_on, shared) {
+        (Some(date), _, _) => date,
+        (None, Some(end), _) if s.on_free_trial => end,
+        (None, _, Some(day)) => next_on_day(day, now)?,
+        (None, _, None) => next_billing(now, day_of(now), now, &billing_cycle)?,
     };
-    let billing_day = match (s.next_billing_date, s.on_free_trial) {
-        (Some(date), _) => day_of(date),
-        (None, true) => day_of(next_billing_date),
-        (None, false) => day_of(now),
+    let billing_day = match (s.next_billing_date, s.on_free_trial, shared) {
+        (None, false, Some(day)) => day,
+        (None, false, None) => day_of(now),
+        _ => day_of(next_billing_date),
     };
     let purchase = Purchase {
         id: ctx.tx.next_id(),
@@ -411,10 +441,13 @@ fn change(
     let billing_cycle = billing_cycle.or(due.and_then(|change| change.billing_cycle.clone()));
     let previous = hook_purchase(tx, &before, before.plan_id, before.unit_count)?;
     if input.pending {
-        let effective_date = input
-            .effective_date
-            .or(before.next_billing_date)
-            .unwrap_or(now);
+        let effective_date = match (input.effective_date, before.next_billing_date) {
+            (None, Some(date)) if date <= now => {
+                next_billing(date, before.billing_day, now, &before.billing_cycle)?
+            }
+            (Some(date), _) | (None, Some(date)) => date,
+            (None, None) => now,
+        };
         let next = Purchase {
             pending: Some(PendingChange {
                 id: tx.next_id(),

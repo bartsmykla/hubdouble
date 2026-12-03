@@ -1,5 +1,5 @@
 use hubdouble_admin::SeedCtx;
-use hubdouble_model::{AccountKind, ApiError, MembershipState, Timestamp, node_id};
+use hubdouble_model::{AccountKind, ApiError, Installation, MembershipState, Timestamp, node_id};
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Entity, Installations, Memberships, Repos, Rows, Tx};
@@ -11,14 +11,18 @@ use crate::{APP, app, seeded_app};
 const NODE_PREFIX: &str = "IR";
 
 /// A request of a user to install an App on an account, which only GitHub's web flow makes.
-/// It is pending while the App has no installation on the account.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A request made without an installation is pending until one exists; a request made beside an
+/// installation asks for more access and is pending until that installation's access changes or
+/// another installation takes its place.
+#[derive(Debug, Clone, PartialEq)]
 pub struct InstallationRequest {
     pub id: i64,
     pub app_id: i64,
     pub account_id: i64,
     pub requester_id: i64,
     pub created_at: Timestamp,
+    /// The installation, as it was, that the request asks more access of.
+    pub beside: Option<Installation>,
 }
 
 impl Entity for InstallationRequest {
@@ -52,13 +56,27 @@ struct Rendered {
     created_at: Timestamp,
 }
 
-fn pending(tx: &Tx, request: &InstallationRequest) -> bool {
-    !tx.table::<Installations>()
-        .children(request.app_id)
-        .any(|i| {
-            i.account_id == request.account_id
-                && (i.created_at, i.id) > (request.created_at, request.id)
-        })
+fn installed(tx: &Tx, app_id: i64, account_id: i64) -> Option<&Installation> {
+    tx.table::<Installations>()
+        .children(app_id)
+        .find(|i| i.account_id == account_id)
+        .map(AsRef::as_ref)
+}
+
+fn same_access(a: &Installation, b: &Installation) -> bool {
+    a.id == b.id
+        && a.repository_selection == b.repository_selection
+        && a.repo_ids == b.repo_ids
+        && a.permissions == b.permissions
+}
+
+pub(crate) fn pending(tx: &Tx, request: &InstallationRequest) -> bool {
+    let now = installed(tx, request.app_id, request.account_id);
+    match (&request.beside, now) {
+        (None, now) => now.is_none(),
+        (Some(_), None) => true,
+        (Some(then), Some(now)) => same_access(then, now),
+    }
 }
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -124,6 +142,7 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     }
     let id = s.id.unwrap_or_else(|| ctx.tx.next_id());
     let created_at = s.created_at.unwrap_or_else(|| ctx.clock.now());
+    let beside = installed(&ctx.tx, app_id, account).cloned();
     ctx.tx
         .table_mut::<InstallationRequests>()
         .insert(InstallationRequest {
@@ -132,6 +151,7 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
             account_id: account,
             requester_id: requester,
             created_at,
+            beside,
         })?;
     Ok(())
 }
