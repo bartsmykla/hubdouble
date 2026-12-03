@@ -194,6 +194,7 @@ async fn a_link_that_is_malformed_held_or_past_four_is_refused_and_adds_nothing(
     let bracket_in_path = add(&alice, &["https://example.com/alice[profile"]).await;
     let bracket_in_userinfo = add(&alice, &["https://alice[work]@example.com/alice"]).await;
     let at_in_userinfo = add(&alice, &["https://alice@@example.com/alice"]).await;
+    let two_fragments = add(&alice, &["https://example.com/alice#one#two"]).await;
     let control = add(&alice, &["https://twit\nter.com/alice"]).await;
     let again = add(&alice, &["https://twitter.com/alice", held]).await;
 
@@ -213,6 +214,7 @@ async fn a_link_that_is_malformed_held_or_past_four_is_refused_and_adds_nothing(
         &bracket_in_path,
         &bracket_in_userinfo,
         &at_in_userinfo,
+        &two_fragments,
         &control,
         &again,
     ] {

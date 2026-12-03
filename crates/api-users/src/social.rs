@@ -173,6 +173,7 @@ fn parse(text: &str) -> Result<Url, ApiError> {
                     .is_some_and(|authority| !authority.is_empty() && !authority.starts_with('/'))
                 && uri_characters(text)
                 && authority_well_formed(text)
+                && text.matches('#').count() <= 1
                 && escapes_whole(text)
         })
         .ok_or_else(|| refused("invalid", text))
