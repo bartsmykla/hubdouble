@@ -47,6 +47,10 @@ const ARCHIVED_WRITES: [&str; 13] = [
     "activity/list-repo-notifications-for-authenticated-user",
     "activity/mark-repo-notifications-as-read",
 ];
+const ARCHIVE_CHECKED_BY_HANDLER: [&str; 2] = [
+    "issues/add-blocked-by-dependency",
+    "issues/remove-dependency-blocked-by",
+];
 const NAMED_REPO_PREFIXES: [&str; 2] = ["/networks/", "/user/starred/"];
 const WITHOUT_A_BODY_TO_A_TOKEN: [&str; 4] = [
     "link",
@@ -386,7 +390,7 @@ impl Inner {
         if let (Access::Write(_), Some(repo)) = (&access, repo)
             && repo.archived
             && !ARCHIVED_WRITES.contains(&r.entry.operation_id)
-            && hubdouble_auth::can_see(tx, &actor, repo)
+            && !ARCHIVE_CHECKED_BY_HANDLER.contains(&r.entry.operation_id)
         {
             return Err(ApiError::new(403, hubdouble_auth::ARCHIVED_REST)
                 .with_docs(r.entry.documentation_url));

@@ -7,7 +7,7 @@ use hubdouble_model::{Access, Clock, Repo, Token, TokenKind};
 use hubdouble_store::{Repos, Tokens};
 use hubdouble_testkit::fixture::{
     ALICE, ALICE_ID, ALICE_TOKEN, APP_ID, APP_PUBLIC_KEY, BOB_TOKEN, INSTALLATION_ID, ORG,
-    PRIVATE_REPO_ID, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
+    PRIVATE_REPO_ID, PUBLIC_REPO_ID, WEBHOOK_SECRET, WEBHOOK_URL_ENV,
 };
 use hubdouble_testkit::validate::webhook_payload;
 use hubdouble_testkit::{Answer, Delivery, GoGithub, TestServer};
@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 
 const EVENTS_APP_ID: i64 = 4011;
 const EVENTS_INSTALLATION_ID: i64 = 5011;
+const PERSONAL_APP_ID: i64 = 4012;
+const PERSONAL_INSTALLATION_ID: i64 = 5012;
 const OWN_REPO_ID: i64 = 3011;
 const REPO: &str = "repos/acme/public";
 const PRIVATE: &str = "repos/acme/private";
@@ -985,10 +987,73 @@ async fn a_dependency_write_asks_for_sign_in_then_the_repository_then_the_grant(
     installation_token(&server, METADATA_TOKEN, &[("metadata", Access::Read)]);
     let app = client(&server, PUBLIC_ONLY_TOKEN);
 
-    // When the installation without the issues grant adds a dependency, the other one adds one
-    // in the private repository after it is archived, and an anonymous caller adds and removes
+    assert_eq!(
+        block(&alice, &parent, shown.id).await.status,
+        StatusCode::CREATED
+    );
     let metadata = client(&server, METADATA_TOKEN);
-    let denied = block(&metadata, &parent, shown.id).await;
+    let anonymous = GoGithub::new(&server);
+    archive(&server, PUBLIC_REPO_ID);
+    archive(&server, PRIVATE_REPO_ID);
+    let writes = |repo: &str, number: i64| {
+        [
+            (
+                Method::POST,
+                format!("{repo}/issues/{number}/dependencies/blocked_by"),
+            ),
+            (
+                Method::DELETE,
+                format!(
+                    "{repo}/issues/{number}/dependencies/blocked_by/{}",
+                    shown.id
+                ),
+            ),
+        ]
+    };
+
+    for (method, path) in writes(REPO, parent.number) {
+        // When each dependency write on the archived acme/public comes from an anonymous
+        // caller, an installation without the issues grant and one with it
+        let body = json!({"issue_id": shown.id});
+        let unsigned = anonymous.call_json(method.clone(), &path, &body).await;
+        let denied = metadata.call_json(method.clone(), &path, &body).await;
+        let refused = app.call_json(method.clone(), &path, &body).await;
+
+        // Then sign-in comes first, the grant second, and the archive last
+        assert_eq!(unsigned.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(denied.status, StatusCode::FORBIDDEN, "{method} {path}");
+        assert!(
+            denied
+                .header("x-accepted-github-permissions")
+                .contains("issues=write"),
+            "{method} {path}"
+        );
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{method} {path}");
+        assert!(
+            refused.header("x-accepted-github-permissions").is_empty(),
+            "{method} {path}"
+        );
+    }
+    for (method, path) in writes(PRIVATE, secret.number) {
+        // When the installation that covers only acme/public, and an anonymous caller, write
+        // in the archived acme/private
+        let body = json!({"issue_id": shown.id});
+        let hidden = app.call_json(method.clone(), &path, &body).await;
+        let unsigned = anonymous.call_json(method.clone(), &path, &body).await;
+
+        // Then the repository is not found, and the anonymous caller must sign in first
+        assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{method} {path}");
+        assert_eq!(unsigned.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    let still = read(
+        &alice,
+        &format!("{REPO}/issues/{}/dependencies/blocked_by", parent.number),
+    )
+    .await;
+    assert_eq!(ids(&still), [shown.id]);
+}
+
+fn archive(server: &TestServer, repo_id: i64) {
     server
         .server
         .services()
@@ -996,7 +1061,7 @@ async fn a_dependency_write_asks_for_sign_in_then_the_repository_then_the_grant(
         .update_quiet(|tx| {
             let repo = tx
                 .table::<Repos>()
-                .get(PRIVATE_REPO_ID)
+                .get(repo_id)
                 .cloned()
                 .ok_or_else(hubdouble_model::ApiError::not_found)?;
             let mut archived: Repo = Repo::clone(&repo);
@@ -1005,37 +1070,106 @@ async fn a_dependency_write_asks_for_sign_in_then_the_repository_then_the_grant(
             Ok(())
         })
         .unwrap_or_else(|e| panic!("archive the repository: {e}"));
-    let archived = app
+}
+
+#[tokio::test]
+async fn replace_parent_leaves_a_parent_in_an_archived_repository() {
+    // Given a public issue under a parent in acme/private, which is then archived
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let child = issue(&alice, REPO, "child").await;
+    let old = issue(&alice, PRIVATE, "old parent").await;
+    let next = issue(&alice, REPO, "next parent").await;
+    let under = alice
         .post(
-            &format!("{PRIVATE}/issues/{}/dependencies/blocked_by", secret.number),
-            &json!({"issue_id": shown.id}),
+            &format!("{PRIVATE}/issues/{}/sub_issues", old.number),
+            &json!({"sub_issue_id": child.id}),
         )
         .await;
-    let anonymous = GoGithub::new(&server)
+    assert_eq!(under.status, StatusCode::CREATED);
+    archive(&server, PRIVATE_REPO_ID);
+
+    // When an admin of both moves the child to a parent in acme/public
+    let moved = alice
         .post(
-            &format!("{PRIVATE}/issues/{}/dependencies/blocked_by", secret.number),
-            &json!({"issue_id": shown.id}),
-        )
-        .await;
-    let anonymous_remove = GoGithub::new(&server)
-        .call(
-            Method::DELETE,
-            &format!(
-                "{PRIVATE}/issues/{}/dependencies/blocked_by/{}",
-                secret.number, shown.id
-            ),
+            &format!("{REPO}/issues/{}/sub_issues", next.number),
+            &json!({"sub_issue_id": child.id, "replace_parent": true}),
         )
         .await;
 
-    // Then the first lacks the grant, the second finds no repository, and an anonymous caller
-    // must sign in first, as on every other write
-    assert_eq!(denied.status, StatusCode::FORBIDDEN);
-    assert!(
-        denied
-            .header("x-accepted-github-permissions")
-            .contains("issues=write")
+    // Then it is refused and the child keeps its archived parent
+    assert_eq!(moved.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let parent = read(&alice, &format!("{REPO}/issues/{}/parent", child.number)).await;
+    assert_eq!(parent["id"], json!(old.id));
+}
+
+#[tokio::test]
+async fn relationships_in_a_personal_repository_send_deliveries_without_an_organization() {
+    // Given an App installed on alice's account and two issues of alice/own
+    let permissions = json!({"issues": "read", "metadata": "read"});
+    let server = TestServer::builder()
+        .frame(hubdouble_api::register_all)
+        .fixture()
+        .entry(
+            json!({"kind": "repository", "id": OWN_REPO_ID, "owner": ALICE, "name": "own",
+                      "visibility": "public", "has_issues": true,
+                      "files": {"README.md": "# own\n"}}),
+        )
+        .entry(
+            json!({"kind": "app", "id": PERSONAL_APP_ID, "slug": "personal-app", "owner": ALICE,
+                      "public_key": APP_PUBLIC_KEY,
+                      "webhook": {"url": format!("{{{{env \"{WEBHOOK_URL_ENV}\"}}}}"),
+                                  "secret": WEBHOOK_SECRET},
+                      "permissions": permissions,
+                      "events": ["sub_issues", "issue_dependencies", "issue_relates_to"]}),
+        )
+        .entry(
+            json!({"kind": "installation", "id": PERSONAL_INSTALLATION_ID,
+                      "app": "personal-app", "account": ALICE,
+                      "repository_selection": "all", "permissions": permissions}),
+        )
+        .start()
+        .await;
+    let alice = client(&server, ALICE_TOKEN);
+    let a = issue(&alice, OWN, "a").await;
+    let b = issue(&alice, OWN, "b").await;
+
+    // When alice relates them and makes one block the other
+    assert_eq!(
+        relate(&alice, OWN, a.number, b.id).await.status,
+        StatusCode::CREATED
     );
-    assert_eq!(archived.status, StatusCode::NOT_FOUND);
-    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(anonymous_remove.status, StatusCode::UNAUTHORIZED);
+    let blocked = alice
+        .post(
+            &format!("{OWN}/issues/{}/dependencies/blocked_by", a.number),
+            &json!({"issue_id": b.id}),
+        )
+        .await;
+    assert_eq!(blocked.status, StatusCode::CREATED);
+
+    // Then each delivery carries no organization and passes the described schema
+    let all = server.deliveries_in_queue_order().await;
+    let personal: Vec<Value> = all
+        .iter()
+        .filter(|d| d.header("x-github-hook-installation-target-id") == PERSONAL_APP_ID.to_string())
+        .map(|d| {
+            let p = d.json();
+            let event = d.header("x-github-event");
+            let action = p["action"].as_str().unwrap_or_default();
+            if let Err(errors) = webhook_payload(event, Some(action), &p) {
+                panic!("{event}.{action} breaks the described schema: {errors:?}");
+            }
+            p
+        })
+        .collect();
+    let actions: Vec<Value> = personal.iter().map(|p| p["action"].clone()).collect();
+    assert_eq!(
+        actions,
+        [
+            json!("relates_to_added"),
+            json!("blocked_by_added"),
+            json!("blocking_added")
+        ]
+    );
+    assert!(personal.iter().all(|p| p.get("organization").is_none()));
 }

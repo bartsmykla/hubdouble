@@ -28,17 +28,19 @@ pub(crate) const CHECKED_BY_HANDLER: Requirement = Requirement {
 /// The repository check of [`ISSUES_WRITE`] for a route registered with
 /// [`CHECKED_BY_HANDLER`]: `401` for an anonymous caller whatever the repository, as the choke
 /// point answers every other write, then `404` for a repository the caller cannot see and `403`
-/// with `X-Accepted-GitHub-Permissions` without the grant.
-pub(crate) fn authorize_write(ctx: &Ctx<'_>) -> Result<(), ApiError> {
+/// with `X-Accepted-GitHub-Permissions` without the grant, and last GitHub's archive `403` with
+/// `docs`, the operation's documentation link; the choke point leaves the archive to the handler
+/// for these routes.
+pub(crate) fn authorize_write(ctx: &Ctx<'_>, docs: &str) -> Result<(), ApiError> {
     if matches!(ctx.actor(), Actor::Anonymous) {
         return Err(ApiError::new(401, "Requires authentication"));
     }
-    authorize(
-        ctx.tx(),
-        ctx.actor(),
-        &ISSUES_WRITE,
-        Target::Repo(ctx.repo()?),
-    )
+    let repo = ctx.repo()?;
+    authorize(ctx.tx(), ctx.actor(), &ISSUES_WRITE, Target::Repo(repo))?;
+    if repo.archived {
+        return Err(ApiError::new(403, hubdouble_auth::ARCHIVED_REST).with_docs(docs));
+    }
+    Ok(())
 }
 
 /// An issue of any repository with its repository, found by its ID, when the actor may read
@@ -98,9 +100,10 @@ pub(crate) fn writer(ctx: &Ctx<'_>) -> Result<Writer, ApiError> {
 }
 
 /// Whether the caller may change the relationships of the issues of `repo`, a repository other
-/// than the path's: the `issues` write grant on it, and triage for a user.
+/// than the path's: not archived, the `issues` write grant on it, and triage for a user.
 pub(crate) fn may_change(tx: &Tx, actor: &Actor, repo: &Arc<Repo>) -> bool {
-    authorize(tx, actor, &ISSUES_WRITE, Target::Repo(repo)).is_ok()
+    !repo.archived
+        && authorize(tx, actor, &ISSUES_WRITE, Target::Repo(repo)).is_ok()
         && match actor {
             Actor::User { user, .. } => {
                 hubdouble_auth::repo_role(tx, user.id, repo).unwrap_or(RepoRole::Read)

@@ -15,6 +15,8 @@ use crate::relations::{
 use crate::shared::emit;
 
 const ADDING: &str = "An error occurred while adding the blocking issue to the issue.";
+const ADD_DOCS: &str = "https://docs.github.com/rest/issues/issue-dependencies#add-a-dependency-an-issue-is-blocked-by";
+const REMOVE_DOCS: &str = "https://docs.github.com/rest/issues/issue-dependencies#remove-dependency-an-issue-is-blocked-by";
 
 /// One issue blocked by another.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +176,7 @@ struct Add {
 /// repository the caller can read. A dependency that exists already, an issue that blocks
 /// itself and a dependency that would close a cycle answer `422`.
 pub(crate) fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    authorize_write(ctx)?;
+    authorize_write(ctx, ADD_DOCS)?;
     let Writer {
         repo,
         issue,
@@ -223,7 +225,7 @@ pub(crate) fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    authorize_write(ctx)?;
+    authorize_write(ctx, REMOVE_DOCS)?;
     let blocking = ctx.param_i64("issue_id")?;
     let Writer {
         issue,
