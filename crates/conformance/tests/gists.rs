@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use http::{HeaderMap, HeaderValue, Method, header};
-use hubdouble_model::{Timestamp, Token, TokenKind};
-use hubdouble_store::Tokens;
+use hubdouble_model::{ApiError, Timestamp, Token, TokenKind};
+use hubdouble_store::{Accounts, Deleted, Tokens};
 use hubdouble_testkit::{Answer, GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 
@@ -308,6 +308,38 @@ async fn a_user_stars_and_unstars_a_gist() {
             .await;
         assert_eq!(answer.status.as_u16(), 401, "{path}");
     }
+}
+
+#[tokio::test]
+async fn a_deleted_owner_takes_the_gist_and_its_stars_through_the_store() {
+    // Given bob's seeded gist, which carol starred, and alice's star on it
+    let server = start().await;
+    let alice = with(&server, ALICE_GIST);
+    let star = format!("gists/{SEEDED}/star");
+    assert_eq!(alice.call(Method::PUT, &star).await.status.as_u16(), 204);
+
+    // When the store deletes bob, as every deletion of a user goes through it
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let bob = tx
+                .table::<Accounts>()
+                .get(fixture::BOB_ID)
+                .cloned()
+                .ok_or_else(ApiError::not_found)?;
+            tx.delete(&Deleted::Account(bob))
+        })
+        .unwrap_or_else(|e| panic!("delete bob: {e}"));
+
+    // Then the gist is gone, and alice's starred list no longer holds it
+    let gone = alice.get(&format!("gists/{SEEDED}")).await;
+    assert_eq!(gone.status.as_u16(), 404);
+    assert_eq!(
+        body(&alice.get("gists/starred").await, 200, "starred"),
+        json!([])
+    );
 }
 
 #[tokio::test]
