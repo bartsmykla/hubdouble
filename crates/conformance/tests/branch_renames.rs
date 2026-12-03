@@ -17,23 +17,33 @@ use serde_json::{Value, json};
 const APP_TOKEN: &str = "ghs_branch_renames_contents_write";
 
 async fn server() -> TestServer {
+    server_with(
+        "write",
+        &[
+            json!({"kind": "ruleset", "repository": "acme/public", "name": "keep develop",
+                   "target": "branch", "enforcement": "active", "bypass_actors": [],
+                   "conditions": {"ref_name": {"include": ["refs/heads/develop"], "exclude": []}},
+                   "rules": [{"type": "non_fast_forward"}]}),
+        ],
+    )
+    .await
+}
+
+async fn server_with(bob: &str, extra: &[Value]) -> TestServer {
     let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
     for mut entry in fixture::seed() {
         if entry["kind"] == "app" {
             entry["events"] = json!(["push", "create", "delete"]);
         }
         if entry["kind"] == "repository" && entry["name"] == fixture::PUBLIC_REPO {
-            entry["collaborators"] = json!([{"login": "bob", "permission": "write"}]);
+            entry["collaborators"] = json!([{"login": "bob", "permission": bob}]);
         }
         builder = builder.entry(entry);
     }
-    let s = builder
-        .entry(json!({"kind": "ruleset", "repository": "acme/public", "name": "keep develop",
-                      "target": "branch", "enforcement": "active", "bypass_actors": [],
-                      "conditions": {"ref_name": {"include": ["refs/heads/develop"], "exclude": []}},
-                      "rules": [{"type": "non_fast_forward"}]}))
-        .start()
-        .await;
+    for entry in extra {
+        builder = builder.entry(entry.clone());
+    }
+    let s = builder.start().await;
     let now = s.clock.now();
     s.server
         .services()
@@ -211,4 +221,78 @@ async fn a_rename_refuses_a_missing_branch_a_taken_name_and_a_missing_name() {
     assert_eq!(unnamed.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(tip(&client, "feature").await.status, StatusCode::OK);
+}
+
+fn default_branch_ruleset(bypass: &Value) -> Value {
+    json!({"kind": "ruleset", "repository": "acme/public", "name": "no force pushes",
+           "target": "branch", "enforcement": "active", "bypass_actors": bypass,
+           "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+           "rules": [{"type": "non_fast_forward"}]})
+}
+
+#[tokio::test]
+async fn a_default_branch_that_blocks_force_pushes_is_renamed_only_by_a_bypass_actor() {
+    // Given main under a rule that blocks force pushes, once without a bypass actor and once
+    // with organization admins as bypass actors
+    let held = server_with("write", &[default_branch_ruleset(&json!([]))]).await;
+    let bypassed = server_with(
+        "write",
+        &[default_branch_ruleset(&json!([
+            {"actor_id": null, "actor_type": "OrganizationAdmin", "bypass_mode": "always"}
+        ]))],
+    )
+    .await;
+
+    // When the organization admin renames main on each
+    let refused = rename(
+        &GoGithub::new(&held).with_token(ALICE_TOKEN),
+        "main",
+        &json!({"new_name": "trunk"}),
+    )
+    .await;
+    let allowed = rename(
+        &GoGithub::new(&bypassed).with_token(ALICE_TOKEN),
+        "main",
+        &json!({"new_name": "trunk"}),
+    )
+    .await;
+
+    // Then only the bypass actor may, as the rules docs say for blocked force pushes, and the refused rename moves nothing
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let alice = GoGithub::new(&held).with_token(ALICE_TOKEN);
+    assert_eq!(tip(&alice, "main").await.status, StatusCode::OK);
+    assert_eq!(
+        alice.get("repos/acme/public").await.json()["default_branch"],
+        "main"
+    );
+    assert_eq!(allowed.status, StatusCode::CREATED, "{:?}", allowed.json());
+}
+
+#[tokio::test]
+async fn a_repository_admin_keeps_a_branch_under_its_organization_rulesets() {
+    // Given an organization ruleset on dev* branches, and bob as a repository admin who is no organization admin
+    let s = server_with(
+        "admin",
+        &[
+            json!({"kind": "ruleset", "org": "acme", "name": "dev branches",
+                   "target": "branch", "enforcement": "active", "bypass_actors": [],
+                   "conditions": {"ref_name": {"include": ["refs/heads/dev*"], "exclude": []},
+                                  "repository_name": {"include": ["~ALL"], "exclude": []}},
+                   "rules": [{"type": "deletion"}]}),
+        ],
+    )
+    .await;
+    let bob = GoGithub::new(&s).with_token(BOB_TOKEN);
+    let alice = GoGithub::new(&s).with_token(ALICE_TOKEN);
+
+    // When bob renames develop out of the ruleset, then within it, and alice renames it out of it
+    let out_by_bob = rename(&bob, "develop", &json!({"new_name": "staging"})).await;
+    let within_by_bob = rename(&bob, "develop", &json!({"new_name": "devel"})).await;
+    let out_by_owner = rename(&alice, "devel", &json!({"new_name": "staging"})).await;
+
+    // Then a repository admin may only keep the branch under the same organization rulesets,
+    // and an organization admin may rename it freely, as the organization rename docs say
+    assert_eq!(out_by_bob.status, StatusCode::FORBIDDEN);
+    assert_eq!(within_by_bob.status, StatusCode::CREATED);
+    assert_eq!(out_by_owner.status, StatusCode::CREATED);
 }

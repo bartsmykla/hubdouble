@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
 use http::StatusCode;
-use hubdouble_auth::{Target, authorize};
+use hubdouble_admin::ruleset_repository;
+use hubdouble_auth::{Actor, Target, authorize, ruleset_bypass};
 use hubdouble_git::{ObjectId, Ref};
-use hubdouble_model::{ApiError, Grant, Repo, Requirement, Scope};
+use hubdouble_model::{
+    ApiError, Grant, MembershipState, OrgRole, Repo, Requirement, RulesetSource, Scope,
+};
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Repos, Tx};
+use hubdouble_store::{Memberships, Repos, Rulesets, Tx};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -114,6 +117,12 @@ pub(crate) fn rename_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if git.resolve_ref(tx, repo.id, &new_ref).is_ok() {
         return Err(ApiError::unprocessable("Reference already exists").with_docs(RENAME_DOCS));
     }
+    if !rulesets_allow_rename(tx, ctx.actor(), &repo, (&old, &new)) {
+        return Err(
+            ApiError::forbidden("The rulesets of this branch do not allow renaming it")
+                .with_docs(RENAME_DOCS),
+        );
+    }
     let account = sender(ctx.actor())?.id;
     let (tx, git) = ctx.tx_mut_and_git()?;
     if default {
@@ -127,4 +136,38 @@ pub(crate) fn rename_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     git.update_ref(tx, repo.id, account, &old_ref, Some(tip), None, true)
         .map_err(refused)?;
     Ok(branch_reply(ctx, new)?.status(StatusCode::CREATED))
+}
+
+fn org_admin(tx: &Tx, actor: &Actor, org: i64) -> bool {
+    matches!(actor, Actor::User { user, .. } if tx
+        .table::<Memberships>()
+        .of(org, user.id)
+        .is_some_and(|m| m.role == OrgRole::Admin && m.state == MembershipState::Active))
+}
+
+fn rulesets_allow_rename(tx: &Tx, actor: &Actor, repo: &Repo, (old, new): (&str, &str)) -> bool {
+    let default = old == repo.default_branch;
+    let mut renamed = repo.clone();
+    if default {
+        new.clone_into(&mut renamed.default_branch);
+    }
+    let (before, after) = (
+        ruleset_repository(tx, repo),
+        ruleset_repository(tx, &renamed),
+    );
+    tx.table::<Rulesets>()
+        .iter()
+        .filter(|r| r.applies_to_branch(before, old))
+        .filter(|r| !ruleset_bypass(tx, actor, repo, r).skips(false))
+        .all(|r| {
+            let blocks_force_push = r
+                .rules
+                .iter()
+                .any(|rule| rule.rule_type == "non_fast_forward");
+            let leaves_org_rules = r.source_type == RulesetSource::Organization
+                && !r.applies_to_branch(after, new)
+                && !org_admin(tx, actor, repo.owner_id);
+            let default_held = default && blocks_force_push;
+            !default_held && !leaves_org_rules
+        })
 }
