@@ -341,7 +341,10 @@ fn convert(v: Value) -> Value {
     }
 }
 
-const ONE_OF_READ_AS_ANY_OF: [(&str, u16); 1] = [("git/create-blob", 422)];
+const ONE_OF_READ_AS_ANY_OF: [(&str, u16); 2] = [
+    ("git/create-blob", 422),
+    ("repos/create-or-update-file-contents", 409),
+];
 
 const EVENT_PAYLOADS: [(&str, &str); 16] = [
     ("CreateEvent", "create-event"),
