@@ -354,6 +354,9 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if ctx.header("x-github-api-version") == Some("2026-03-10") {
         body.remove("permission");
     }
+    if body.contains_key("parent_team_id") {
+        body.remove("parent_team_slug");
+    }
     no_nulls(&body, &CREATE_FIELDS)?;
     let (name, slug) = name(&body)?.ok_or_else(|| invalid("Team", "name", "missing_field"))?;
     let description = Some(text(&body, "description")?.value().unwrap_or_default());

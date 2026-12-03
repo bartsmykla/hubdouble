@@ -556,6 +556,23 @@ async fn a_team_slug_folds_marks_to_base_letters_and_keeps_underscores() {
 }
 
 #[tokio::test]
+async fn a_create_with_a_parent_id_ignores_the_parent_slug() {
+    // Given acme's owner and root, a closed team
+    let server = setup().start().await;
+
+    // When alice creates a team under root by ID, with a null parent_team_slug beside it
+    let created = client(&server, OWNER)
+        .post(
+            "orgs/acme/teams",
+            &json!({"name": "Crew Two", "parent_team_id": ROOT, "parent_team_slug": null}),
+        )
+        .await;
+
+    // Then the slug is ignored, as the description says it is when parent_team_id is given
+    assert_eq!(expect(created, 201).json()["parent"]["id"], ROOT);
+}
+
+#[tokio::test]
 async fn invalid_team_writes_answer_422_and_change_nothing() {
     // Given acme's owner and its teams
     let server = setup().start().await;
