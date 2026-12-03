@@ -231,6 +231,18 @@ pub(crate) fn commit_at(
     }
 }
 
+pub(crate) fn commit_or_prefix(
+    git: &Git,
+    tx: &Tx,
+    repo: i64,
+    rev: &str,
+) -> Option<(ObjectId, Arc<Commit>)> {
+    commit_at(git, tx, repo, rev).or_else(|| {
+        let id = git.short_commit(tx, repo, rev)?;
+        commit_at(git, tx, repo, &id.to_string())
+    })
+}
+
 #[derive(Serialize)]
 pub(crate) struct GitPerson {
     pub name: String,

@@ -164,7 +164,7 @@ async fn the_branches_whose_head_is_a_commit_are_listed_by_sha_or_by_name() {
     let at_short = client
         .get(&format!(
             "repos/acme/public/commits/{}/branches-where-head",
-            &main_sha[..7]
+            &main_sha[..5]
         ))
         .await;
     let at_name = client

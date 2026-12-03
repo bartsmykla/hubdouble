@@ -4,7 +4,7 @@ use hubdouble_model::ApiError;
 use hubdouble_rest::{Ctx, Reply};
 
 use super::{At, ContentTree, file};
-use crate::common::{Links, accepted_type, commit_at, typed_reply};
+use crate::common::{Links, accepted_type, commit_or_prefix, typed_reply};
 
 const MARKDOWN: [&str; 8] = [
     "md", "markdown", "mdown", "mkdn", "mkd", "mdwn", "mdtxt", "mdtext",
@@ -85,7 +85,7 @@ fn readme(ctx: &Ctx<'_>, dir: Option<&str>) -> Result<Reply, ApiError> {
         .filter(|r| !r.is_empty())
         .unwrap_or(&repo.default_branch);
     let (git, tx) = (ctx.git(), ctx.tx());
-    let (_, commit) = commit_at(git, tx, repo.id, reference).ok_or_else(|| {
+    let (_, commit) = commit_or_prefix(git, tx, repo.id, reference).ok_or_else(|| {
         ApiError::new(404, format!("No commit found for the ref {reference}"))
             .with_docs(MISSING_REF_DOCS)
     })?;

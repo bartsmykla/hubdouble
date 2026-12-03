@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::branch_rules::protected;
-use crate::common::{Links, ObjectLink, commit_at, sender};
+use crate::common::{Links, ObjectLink, commit_or_prefix, sender};
 use crate::data::{Schema, checked, object_body, present};
 use crate::repos::branch_reply;
 
@@ -73,9 +73,8 @@ pub(crate) fn branches_where_head(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> 
     if !git.has_refs(tx, repo.id) {
         return Err(ApiError::conflict("Git Repository is empty.").with_docs(WHERE_HEAD_DOCS));
     }
-    let commit: ObjectId = commit_at(git, tx, repo.id, given)
+    let commit: ObjectId = commit_or_prefix(git, tx, repo.id, given)
         .map(|(id, _)| id)
-        .or_else(|| git.abbreviated_commit(tx, repo.id, given))
         .ok_or_else(|| {
             ApiError::unprocessable(format!("No commit found for SHA: {given}"))
                 .with_docs(WHERE_HEAD_DOCS)

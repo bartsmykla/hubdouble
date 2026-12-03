@@ -106,12 +106,27 @@ async fn the_readme_is_read_at_a_ref() {
     let s = server().await;
     let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
 
-    // When the README is read at a branch, a tag and an unknown ref
+    let main = client.get("repos/acme/public/commits/main").await.json()["sha"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+
+    // When the README is read at a branch, a tag, five and four digits of a commit, and an unknown ref
     let at_feature = client.get("repos/acme/public/readme?ref=feature").await;
     let at_tag = client.get("repos/acme/public/readme?ref=v1.0.0").await;
+    let at_prefix = client
+        .get(&format!("repos/acme/public/readme?ref={}", &main[..5]))
+        .await;
+    let too_short = client
+        .get(&format!("repos/acme/public/readme?ref={}", &main[..4]))
+        .await;
     let unknown = client.get("repos/acme/public/readme?ref=nope").await;
 
-    // Then the links name the ref, and an unknown ref is 404, as live cli/cli readme?ref=v2.0.0 answered on 2026-12-03
+    // Then the links name the ref, five digits of a commit name it while four do not, and an
+    // unknown ref is 404, as live cli/cli readme?ref=v2.0.0 and BurntSushi/ripgrep readme?ref=3e85c
+    // and ?ref=3e85 answered on 2026-12-03
+    assert_eq!(readme(&at_prefix)["path"], "README.md");
+    assert_eq!(too_short.status, StatusCode::NOT_FOUND);
     let at_feature = readme(&at_feature);
     let html = at_feature["html_url"].as_str().unwrap_or_default();
     assert!(
