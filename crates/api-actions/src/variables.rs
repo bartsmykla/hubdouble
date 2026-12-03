@@ -1,11 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use http::StatusCode;
 use hubdouble_auth::{Actor, can_see};
 use hubdouble_model::{ApiError, FieldError, Grant, Repo, Requirement, Scope, TokenKind};
-use hubdouble_render::Repository;
-use hubdouble_rest::{Ctx, Registry, Reply};
+use hubdouble_rest::{Ctx, Registry, Reply, selected_repositories};
 use hubdouble_store::{Accounts, Installations, Repos, Tx};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -17,10 +16,7 @@ use crate::configuration::{
 };
 
 const REPO_WRITE: Requirement = crate::repository(&[Grant::write("actions_variables")]);
-const ENVIRONMENT_READ: Requirement = Requirement {
-    scopes: &["repo"],
-    ..crate::repository(&[Grant::read("environments")])
-};
+const ENVIRONMENT_READ: Requirement = crate::repository(&[Grant::read("environments")]);
 const ENVIRONMENT_WRITE: Requirement = crate::repository(&[Grant::write("environments")]);
 const ORG_READ: Requirement = Requirement {
     scope: Scope::Org,
@@ -450,16 +446,14 @@ fn selecting(ctx: &Ctx<'_>) -> Result<(Owner, Arc<Entry>), ApiError> {
 fn selected_repos(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (owner, entry) = selecting(ctx)?;
     let tx = ctx.tx();
-    let mut repos: Vec<_> = entry
+    let shown: BTreeSet<i64> = entry
         .selected
         .iter()
         .filter_map(|id| tx.table::<Repos>().get(*id))
         .filter(|r| r.owner_id == owner.id() && reaches(tx, ctx.actor(), r))
+        .map(|r| r.id)
         .collect();
-    repos.sort_unstable_by_key(|r| r.id);
-    crate::page_of(ctx, "repositories", ctx.page_params()?, &repos, |r| {
-        Repository::new(ctx.urls(), r, tx.table::<Accounts>().author(r.owner_id))
-    })
+    selected_repositories(ctx, &shown)
 }
 
 fn set_selected(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {

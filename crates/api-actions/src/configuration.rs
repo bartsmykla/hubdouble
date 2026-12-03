@@ -17,10 +17,7 @@ const SECRETS: Requirement = Requirement {
     scopes: &["repo"],
     ..crate::repository(&[Grant::read("secrets")])
 };
-const VARIABLES: Requirement = Requirement {
-    scopes: &["repo"],
-    ..crate::repository(&[Grant::read("actions_variables")])
-};
+const VARIABLES: Requirement = crate::repository(&[Grant::read("actions_variables")]);
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

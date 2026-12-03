@@ -1405,6 +1405,10 @@ async fn a_public_repo_token_writes_the_variables_of_a_public_repository_only() 
     // and the private repository stays hidden
     assert_eq!(public.status, StatusCode::CREATED);
     assert_eq!(private.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        client.get(&format!("{VARIABLES}/MODE")).await.json()["value"],
+        "1"
+    );
 }
 
 #[tokio::test]
