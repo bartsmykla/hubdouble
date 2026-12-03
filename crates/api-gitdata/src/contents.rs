@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use hubdouble_git::{EntryMode, Git, ObjectData, ObjectId, ObjectKind, TreeEntry};
 use hubdouble_model::{ApiError, FieldError};
-use hubdouble_render::{Urls, escape};
+use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::Tx;
 use serde::Serialize;
@@ -65,8 +65,22 @@ struct At<'a> {
     lists_submodule_type: bool,
 }
 
-fn escaped_path(path: &str) -> String {
-    path.split('/').map(escape).collect::<Vec<_>>().join("/")
+const API_KEPT: &[u8] = b"()=,@[];'";
+const DOWNLOAD_KEPT: &[u8] = b"()+[];'#}";
+
+fn escaped_path(path: &str, kept: &[u8]) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~/".contains(&byte) || kept.contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            let hex = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(char::from(hex[usize::from(byte >> 4)]));
+            out.push(char::from(hex[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
 }
 
 impl At<'_> {
@@ -74,7 +88,7 @@ impl At<'_> {
         format!(
             "{}/contents/{}?ref={}",
             self.links.api,
-            escaped_path(path),
+            escaped_path(path, API_KEPT),
             self.reference
         )
     }
@@ -91,7 +105,7 @@ impl At<'_> {
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();
         let own = self.self_url(path);
         let view = if kind == "dir" { "tree" } else { "blob" };
-        let escaped = escaped_path(path);
+        let escaped = escaped_path(path, API_KEPT);
         let html = format!("{}/{view}/{}/{escaped}", self.links.web, self.reference);
         let git = Some(self.links.object(object, sha));
         let (encoding, data) = content.map_or((None, None), |(encoding, data)| {
@@ -113,7 +127,7 @@ impl At<'_> {
                     "{}/raw/{}/{}",
                     self.links.web,
                     self.reference,
-                    escaped.replace("%2B", "+")
+                    escaped_path(path, DOWNLOAD_KEPT)
                 )
             }),
             submodule_git_url: None,
@@ -389,4 +403,54 @@ fn entry_content(
         }
     };
     Ok(at.content(kind, &path, e.id, object, size, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{API_KEPT, DOWNLOAD_KEPT, escaped_path};
+
+    #[test]
+    fn a_path_is_escaped_as_github_writes_each_link() {
+        // Given paths of live files, with the url and download_url that gh api answered for each on 2026-12-03
+        let cases = [
+            (
+                "Documentation/devicetree/bindings/sound/adi,adau1372.yaml",
+                "Documentation/devicetree/bindings/sound/adi,adau1372.yaml",
+                "Documentation/devicetree/bindings/sound/adi%2Cadau1372.yaml",
+            ),
+            (
+                "compiler/elidedJSImport2(module=commonjs).js",
+                "compiler/elidedJSImport2(module=commonjs).js",
+                "compiler/elidedJSImport2(module%3Dcommonjs).js",
+            ),
+            (
+                "tests/completionsImport_filteredByPackageJson_@typesOnly_test.go",
+                "tests/completionsImport_filteredByPackageJson_@typesOnly_test.go",
+                "tests/completionsImport_filteredByPackageJson_%40typesOnly_test.go",
+            ),
+            (
+                "coroutine/async_drop-{closure#0}.[AsyncInt;2].StateTransform.diff",
+                "coroutine/async_drop-%7Bclosure%230%7D.[AsyncInt;2].StateTransform.diff",
+                "coroutine/async_drop-%7Bclosure#0}.[AsyncInt;2].StateTransform.diff",
+            ),
+            (
+                "AsyncReference_'__.diff",
+                "AsyncReference_'__.diff",
+                "AsyncReference_'__.diff",
+            ),
+            ("C++.gitignore", "C%2B%2B.gitignore", "C++.gitignore"),
+            (
+                "with space/a b.txt",
+                "with%20space/a%20b.txt",
+                "with%20space/a%20b.txt",
+            ),
+        ];
+
+        // When each is escaped for the API and web links and for download_url
+        // Then each matches the live link
+        for (path, api, download) in cases {
+            assert_eq!(escaped_path(path, API_KEPT), api, "{path}");
+            assert_eq!(escaped_path(path, DOWNLOAD_KEPT), download, "{path}");
+        }
+    }
 }
