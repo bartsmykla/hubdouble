@@ -644,6 +644,13 @@ impl Git {
         crate::encode::unsigned_tag_bytes(tag, message)
     }
 
+    /// Whether [`Git::update_ref`] takes `name` as a ref name: a full name under `refs/` that
+    /// `git check-ref-format` accepts, of at most 255 bytes.
+    #[must_use]
+    pub fn valid_ref_name(name: &str) -> bool {
+        refs::valid_name(name)
+    }
+
     /// Every ref change goes through here, and runs the subscribers in the same transaction.
     /// `sender` is the account ID of the actor. `old` is the value the caller expects, `None`
     /// meaning the ref must not exist; `new` `None` deletes the ref. Setting a ref to its
