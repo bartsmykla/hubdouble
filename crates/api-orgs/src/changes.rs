@@ -111,11 +111,6 @@ pub fn revoke_forks(tx: &mut TxMut<'_>, reached: &[i64]) -> Result<(), ApiError>
     }
 }
 
-/// Whether the fork's owner reaches its parent: with any role on it, or with a team's grant on a
-/// repository that the parent comes from, as a private fork inherits its upstream's team
-/// permissions and no individual ones. A team passes on the grants of at most 32 teams, itself
-/// and its parents, and only a team of the organization that owns the upstream repository, or
-/// the repository it directly forks, counts, as hubdouble's access rule does.
 fn reaches_parent(tx: &Tx, fork: &Repo) -> bool {
     let repos = tx.table::<Repos>();
     let teams = tx.table::<Teams>();
