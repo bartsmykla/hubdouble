@@ -1,3 +1,5 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
 use hubdouble_model::{
     ApiError, Grant, Requirement, SEAL_SEED, Scope, SealKey, SecretFamily, SecretOwner,
@@ -17,10 +19,7 @@ const REPO_KEY: Requirement = Requirement {
     scopes: &[],
     ..crate::repository(&[Grant::read("secrets")])
 };
-const REPO_WRITE: Requirement = Requirement {
-    scopes: &["repo"],
-    ..crate::repository(&[Grant::write("secrets")])
-};
+const REPO_WRITE: Requirement = crate::repository(&[Grant::write("secrets")]);
 const ENVIRONMENT_KEY: Requirement = Requirement {
     scopes: &[],
     ..crate::repository(&[Grant::read("environments")])
@@ -29,10 +28,7 @@ const ENVIRONMENT_READ: Requirement = Requirement {
     scopes: &["repo"],
     ..crate::repository(&[Grant::read("environments")])
 };
-const ENVIRONMENT_WRITE: Requirement = Requirement {
-    scopes: &["repo"],
-    ..crate::repository(&[Grant::write("environments")])
-};
+const ENVIRONMENT_WRITE: Requirement = crate::repository(&[Grant::write("environments")]);
 const ORG_READ: Requirement = Requirement {
     scope: Scope::Org,
     any_of: &[Grant::read("organization_secrets")],
@@ -190,6 +186,14 @@ fn put(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
         Place::Repo | Place::Environment => None,
     };
     let name = checked_name(&name_param(ctx, false)?, false)?;
+    if STANDARD
+        .decode(&encrypted_value)
+        .map_or(true, |bytes| bytes.is_empty())
+    {
+        return Err(invalid_request(
+            "Invalid property /encrypted_value: does not match the base64 pattern.",
+        ));
+    }
     let sealed = seal_key(ctx.tx(), &owner)?.check(&key_id, &encrypted_value)?;
     if sealed.len().saturating_sub(SEAL_OVERHEAD) > MOST_BYTES {
         return Err(field_error(

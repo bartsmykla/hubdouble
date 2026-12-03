@@ -203,6 +203,19 @@ async fn a_secret_write_refuses_another_key_a_value_that_is_not_base64_and_a_bad
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     }
 
+    // When a value that is not base64 is sent
+    let sent = "plain text sent by mistake";
+    let echoed = put(
+        &client,
+        &format!("{SECRETS}/NAME"),
+        &with(good.clone(), &json!({"encrypted_value": sent})),
+    )
+    .await;
+
+    // Then the answer does not hold it
+    assert_eq!(echoed.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!String::from_utf8_lossy(&echoed.body).contains(sent));
+
     // When names that GitHub forbids are sent with a good box
     for name in ["A-B", "GITHUB_TOKEN", "github_x", "1ST"] {
         let answer = put(&client, &format!("{SECRETS}/{name}"), &good).await;
@@ -695,6 +708,57 @@ async fn every_secret_route_needs_its_permission_and_hides_an_unseen_repository(
             answer.status
         );
     }
+}
+
+#[tokio::test]
+async fn a_public_repo_token_writes_the_secrets_of_a_public_repository_only() {
+    // Given alice, an owner of acme, with a classic token that holds public_repo only
+    let server = server().await;
+    let token = "ghp_secrets_alice_public_repo_0000000000";
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: token.to_owned(),
+                kind: TokenKind::Personal,
+                app_id: None,
+                installation_id: None,
+                user_id: Some(fixture::ALICE_ID),
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: vec!["public_repo".to_owned()],
+                expires_at: None,
+                revoked: false,
+                owner_seeded: true,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let client = GoGithub::new(&server).with_token(token);
+    let writer = writer(&server);
+    let key = public_key(&writer, SECRETS).await;
+    let stage = public_key(&writer, STAGE).await;
+
+    // When it writes a secret of acme/public, of its environment, and of acme/private
+    let repo = put(&client, &format!("{SECRETS}/ONE"), &sealed(&key, b"x")).await;
+    let environment = put(&client, &format!("{STAGE}/ONE"), &sealed(&stage, b"x")).await;
+    let private = put(
+        &client,
+        "repos/acme/private/actions/secrets/ONE",
+        &sealed(&key, b"x"),
+    )
+    .await;
+
+    // Then the public repository takes both, as a write to a public repository needs
+    // public_repo, and the private repository is hidden
+    assert_eq!(repo.status, StatusCode::CREATED);
+    assert_eq!(environment.status, StatusCode::CREATED);
+    assert_eq!(private.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
