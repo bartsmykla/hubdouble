@@ -14,7 +14,7 @@ use serde::Serialize;
 pub(crate) use self::readme::{get_readme, get_readme_in_directory};
 use self::submodules::SubmoduleUrls;
 pub(crate) use self::write::{create_or_update_file, delete_file};
-use crate::common::{Links, accepted_type, accepts, commit_at, typed_reply, wrapped_base64};
+use crate::common::{Links, accepted_type, accepts, commit_or_prefix, typed_reply, wrapped_base64};
 
 const MAX_SYMLINKS: usize = 40;
 const MAX_DIRECTORY_ENTRIES: usize = 1_000;
@@ -249,7 +249,7 @@ pub(crate) fn get_content(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter(|r| !r.is_empty())
         .unwrap_or(&repo.default_branch);
     let (git, tx) = (ctx.git(), ctx.tx());
-    let (_, commit) = commit_at(git, tx, repo.id, reference)
+    let (_, commit) = commit_or_prefix(git, tx, repo.id, reference)
         .ok_or_else(|| ApiError::new(404, format!("No commit found for the ref {reference}")))?;
     let tree = ContentTree {
         git,

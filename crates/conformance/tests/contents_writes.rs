@@ -562,6 +562,27 @@ async fn a_branch_rule_refuses_a_file_write_with_409() {
 }
 
 #[tokio::test]
+async fn a_file_is_read_at_five_digits_of_a_commit() {
+    // Given main's tip
+    let s = server(&[]).await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    let main = client.get("repos/acme/public/commits/main").await.json()["sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // When README.md is read at five and at four digits of it
+    let five = read(&client, "public", "README.md", &main[..5]).await;
+    let four = read(&client, "public", "README.md", &main[..4]).await;
+
+    // Then five digits name the commit and four do not, as live
+    // BurntSushi/ripgrep contents/README.md?ref=3e85c and ?ref=3e85 answered on 2026-12-03
+    assert_eq!(five.status, StatusCode::OK);
+    assert_eq!(decoded(&five.json()), "# public\n");
+    assert_eq!(four.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn the_links_of_a_file_escape_its_path_as_github_writes_them() {
     // Given files whose names hold a plus sign and spaces
     let s = server(&[
