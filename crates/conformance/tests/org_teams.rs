@@ -1370,6 +1370,28 @@ async fn a_fork_whose_parent_grant_goes_with_its_parent_fork_goes_too() {
 }
 
 #[tokio::test]
+async fn a_bot_member_of_the_organization_joins_a_team_through_rest() {
+    // Given robot[bot], a bot account and a member of acme
+    let server = setup()
+        .entry(json!({"kind": "user", "login": "robot[bot]", "type": "Bot"}))
+        .entry(json!({"kind": "org_membership", "org": "acme", "login": "robot[bot]"}))
+        .start()
+        .await;
+
+    // When alice makes robot[bot] a maintainer of crew
+    let joined = client(&server, OWNER)
+        .call_json(
+            Method::PUT,
+            "orgs/acme/teams/crew/memberships/robot%5Bbot%5D",
+            &json!({"role": "maintainer"}),
+        )
+        .await;
+
+    // Then robot[bot] joins, as the description answers 422 only for an organization
+    assert_eq!(expect(joined, 200).json()["role"], "maintainer");
+}
+
+#[tokio::test]
 async fn deleting_a_parent_team_deletes_a_fork_of_a_fork_whose_grant_it_ended() {
     // Given hub with two children: readers gives bob acme/private, holders gives dave only
     // bob's private fork of it, and dave owns a private fork of bob's fork

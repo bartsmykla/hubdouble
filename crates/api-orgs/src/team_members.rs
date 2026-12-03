@@ -98,7 +98,7 @@ pub fn put_member(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Arc<Team>) -> Resul
         .by_login(ctx.param("username")?)
         .cloned()
         .ok_or_else(ApiError::not_found)?;
-    if account.kind != AccountKind::User {
+    if account.kind == AccountKind::Organization {
         return Err(membership_invalid("user"));
     }
     let body: Map<String, Value> = ctx.body()?;

@@ -176,6 +176,13 @@ pub fn team_membership(ctx: &Ctx<'_>, t: &Team, u: &Account) -> Option<TeamMembe
         u,
     );
     rendered.state = state;
+    rendered.url = format!(
+        "{}/organizations/{}/team/{}/memberships/{}",
+        ctx.urls().api,
+        t.org_id,
+        t.id,
+        hubdouble_render::escape(&u.login)
+    );
     Some(rendered)
 }
 
