@@ -1109,17 +1109,87 @@ async fn a_sub_issue_of_another_repository_needs_triage_there_to_be_added_or_rem
         )
         .await;
     let same_repository = carol.post(&path, &json!({"sub_issue_id": own.id})).await;
+    let foreign = issue(&alice, OWN, "of another owner").await;
+    let other_owner = carol
+        .post(&path, &json!({"sub_issue_id": foreign.id}))
+        .await;
+    installation_token(
+        &server,
+        PUBLIC_ONLY_TOKEN,
+        &[("issues", Access::Write), ("metadata", Access::Read)],
+    );
+    let app = client(&server, PUBLIC_ONLY_TOKEN);
+    let public_parent = issue(&alice, REPO, "public parent").await;
+    let outside_selection = app
+        .post(
+            &format!("{REPO}/issues/{}/sub_issues", public_parent.number),
+            &json!({"sub_issue_id": own.id}),
+        )
+        .await;
 
-    // Then only the issue of the repository she triages changes
+    // Then only the issue of the repository she triages changes, an issue of another owner is
+    // invalid whatever her access to it, and an installation that does not cover acme/team is
+    // told which grant it lacks there
     assert_eq!(added.status, StatusCode::FORBIDDEN);
     assert_eq!(removed.status, StatusCode::FORBIDDEN);
     assert_eq!(same_repository.status, StatusCode::CREATED);
+    assert_eq!(other_owner.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(outside_selection.status, StatusCode::FORBIDDEN);
+    assert!(
+        outside_selection
+            .header("x-accepted-github-permissions")
+            .contains("issues=write")
+    );
     let listed = read(
         &alice,
         &format!("{TEAM}/issues/{}/sub_issues", parent.number),
     )
     .await;
     assert_eq!(ids(&listed), [attached.id, own.id]);
+}
+
+#[tokio::test]
+async fn a_pull_request_takes_no_dependency_and_no_related_issue() {
+    // Given an issue and the pull request numbered 1 of acme/public
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let plain = issue(&alice, REPO, "issue").await;
+    let pull = read(&alice, &format!("{REPO}/issues/1")).await;
+    let pull = Made {
+        id: number_of(&pull["id"]),
+        number: 1,
+    };
+
+    // When alice links the two either way round
+    let blocked_by_pull = block(&alice, &plain, pull.id).await;
+    let pull_blocked = block(&alice, &pull, plain.id).await;
+    let related_to_pull = relate(&alice, REPO, plain.number, pull.id).await;
+    let pull_related = relate(&alice, REPO, pull.number, plain.id).await;
+
+    // Then each is invalid, and the pull request lists nothing
+    for answer in [
+        &blocked_by_pull,
+        &pull_blocked,
+        &related_to_pull,
+        &pull_related,
+    ] {
+        assert_eq!(
+            answer.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            answer.json()
+        );
+    }
+    for list in [
+        "dependencies/blocked_by",
+        "dependencies/blocking",
+        "relates_to",
+    ] {
+        let listed = read(&alice, &format!("{REPO}/issues/1/{list}")).await;
+        assert_eq!(listed, json!([]), "{list}");
+    }
+    let parent = alice.get(&format!("{REPO}/issues/1/parent")).await;
+    assert_eq!(parent.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

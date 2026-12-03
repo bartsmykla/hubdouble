@@ -10,8 +10,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::relations::{
-    self, TRIAGE_ACCESS, Writer, issue_value, may_change, members, readable, readable_all,
-    refuse_pull, repo_value, shown_in, writer,
+    self, Writer, issue_value, may_change, members, readable, readable_all, refuse_pull,
+    repo_value, shown_in, writer,
 };
 use crate::shared::{emit, full_name};
 
@@ -256,7 +256,6 @@ pub(crate) fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx_mut()?;
     let (sub_repo, sub) =
         readable(tx, &actor, body.sub_issue_id).ok_or_else(ApiError::not_found)?;
-    changeable(tx, &actor, repo.id, &sub_repo)?;
     refuse_pull(
         &parent,
         &format!("{ADDING} Pull requests may not have sub-issues"),
@@ -270,13 +269,15 @@ pub(crate) fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             "Sub issue must belong to the same repository owner as the parent issue",
         ));
     }
+    changeable(tx, &actor, repo.id, &sub_repo)?;
     let old = tx.table::<SubIssues>().get(sub.id).cloned();
     if let Some(old) = &old {
         if old.parent_id == parent.id {
             return Err(refused("Issue may not contain duplicate sub-issues"));
         }
         let old_repo = tx.table::<Repos>().get(old.parent_repo_id).cloned();
-        if body.replace_parent != Some(true) || old_repo.is_none_or(|r| !may_change(tx, &actor, &r))
+        if body.replace_parent != Some(true)
+            || old_repo.is_none_or(|r| may_change(tx, &actor, &r).is_err())
         {
             return Err(refused("Sub issue may only have one parent"));
         }
@@ -327,11 +328,10 @@ fn changeable(
     path_repo: i64,
     sub_repo: &Arc<Repo>,
 ) -> Result<(), ApiError> {
-    if sub_repo.id == path_repo || may_change(tx, actor, sub_repo) {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden(TRIAGE_ACCESS))
+    if sub_repo.id == path_repo {
+        return Ok(());
     }
+    may_change(tx, actor, sub_repo)
 }
 
 /// Removes a sub-issue from its parent. The answer is the parent with the summary it had before
