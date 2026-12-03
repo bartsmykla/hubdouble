@@ -130,7 +130,7 @@ fn convert(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .tx()
         .table::<Manifests>()
         .by_key(ctx.param("code")?)
-        .filter(|m| now < m.created_at.plus_seconds(CODE_SECONDS))
+        .filter(|m| m.created_at <= now && now < m.created_at.plus_seconds(CODE_SECONDS))
         .cloned()
         .ok_or_else(ApiError::not_found)?;
     let slug = slug(&manifest.name);

@@ -75,7 +75,8 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let webhook =
         (!hook.url.is_empty() || hook.secret.is_some() || app.webhook.is_some()).then_some(hook);
     let tx = ctx.tx_mut()?;
-    if webhook != app.webhook {
+    let changed = webhook != app.webhook;
+    if changed {
         app.webhook = webhook;
         tx.table_mut::<Apps>().replace(app.clone())?;
     }
@@ -84,6 +85,9 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         configs.remove(app.id);
     } else {
         configs.replace(config)?;
+    }
+    if changed && app.webhook.as_ref().is_some_and(|w| w.active) {
+        hubdouble_hooks::ping(tx, app.id);
     }
     Reply::json(&config.render(app.webhook.as_ref()))
 }

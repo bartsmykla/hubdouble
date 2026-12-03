@@ -2,7 +2,7 @@ use hubdouble_admin::SeedCtx;
 use hubdouble_model::{AccountKind, ApiError, MembershipState, Timestamp, node_id};
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Registry, Reply};
-use hubdouble_store::{Accounts, Entity, Installations, Memberships, Rows, Tx};
+use hubdouble_store::{Accounts, Entity, Installations, Memberships, Repos, Rows, Tx};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -27,6 +27,9 @@ impl Entity for InstallationRequest {
     }
     fn parent_id(&self) -> Option<i64> {
         Some(self.app_id)
+    }
+    fn references(&self) -> Vec<i64> {
+        vec![self.account_id, self.requester_id]
     }
 }
 
@@ -101,14 +104,19 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         .filter(|a| a.kind == AccountKind::User)
         .ok_or_else(|| ApiError::unprocessable("No such user"))?
         .id;
-    if !ctx
+    let member = ctx
         .tx
         .table::<Memberships>()
         .of(account, requester)
-        .is_some_and(|m| m.state == MembershipState::Active)
-    {
+        .is_some_and(|m| m.state == MembershipState::Active);
+    let collaborator = ctx
+        .tx
+        .table::<Repos>()
+        .collaborating(requester)
+        .any(|repo| repo.owner_id == account);
+    if !member && !collaborator {
         return Err(ApiError::unprocessable(
-            "The requester is not a member of the organization",
+            "The requester is neither a member nor an outside collaborator of the organization",
         ));
     }
     let id = s.id.unwrap_or_else(|| ctx.tx.next_id());

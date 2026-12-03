@@ -77,8 +77,13 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
         Deleted::Account(account) => account,
         Deleted::Installation(installation) => {
             let (app, account) = (installation.app_id, installation.account_id);
-            tx.table_mut::<InstallationRequests>()
-                .remove_where(|r| r.app_id == app && r.account_id == account);
+            let fulfilled: Vec<i64> = tx
+                .table::<InstallationRequests>()
+                .children(app)
+                .filter(|r| r.account_id == account)
+                .map(|r| r.id)
+                .collect();
+            tx.table_mut::<InstallationRequests>().remove_all(fulfilled);
             return Ok(());
         }
         Deleted::Repo(_) | Deleted::Team(_) | Deleted::Environment(_) => return Ok(()),
@@ -89,10 +94,18 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
         forget_app(tx, app);
     }
     tx.table_mut::<Manifests>().remove_children(id);
-    tx.table_mut::<Purchases>()
-        .remove_where(|p| p.account_id == id);
-    tx.table_mut::<InstallationRequests>()
-        .remove_where(|r| r.account_id == id || r.requester_id == id);
+    let purchases: Vec<i64> = tx
+        .table::<Purchases>()
+        .referring(id)
+        .map(|p| p.id)
+        .collect();
+    tx.table_mut::<Purchases>().remove_all(purchases);
+    let requests: Vec<i64> = tx
+        .table::<InstallationRequests>()
+        .referring(id)
+        .map(|r| r.id)
+        .collect();
+    tx.table_mut::<InstallationRequests>().remove_all(requests);
     Ok(())
 }
 

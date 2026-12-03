@@ -185,7 +185,12 @@ fn applied(
     next.next_billing_date = match (input.next_billing_date, before.next_billing_date) {
         (Some(date), _) => Some(date),
         (None, _) if follows_trial => next.free_trial_ends_on,
-        (None, Some(date)) if date <= now => Some(next_billing(date, now, &next.billing_cycle)?),
+        (None, Some(date)) if date <= now => Some(next_billing(
+            date,
+            before.created_at,
+            now,
+            &next.billing_cycle,
+        )?),
         (None, other) => other,
     };
     Ok(next)
@@ -204,9 +209,14 @@ fn days_in(year: i64, month: i64) -> i64 {
     }
 }
 
-fn next_billing(anchor: Timestamp, now: Timestamp, cycle: &str) -> Result<Timestamp, ApiError> {
-    let (start_year, start_month, day) =
-        hubdouble_model::civil_from_days(anchor.0.div_euclid(86_400));
+fn next_billing(
+    from: Timestamp,
+    anchor: Timestamp,
+    now: Timestamp,
+    cycle: &str,
+) -> Result<Timestamp, ApiError> {
+    let (start_year, start_month, _) = hubdouble_model::civil_from_days(from.0.div_euclid(86_400));
+    let (_, _, day) = hubdouble_model::civil_from_days(anchor.0.div_euclid(86_400));
     let step = if cycle == "yearly" { 12 } else { 1 };
     let mut months = start_year * 12 + start_month - 1;
     loop {
@@ -271,7 +281,7 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     let next_billing_date = match (s.next_billing_date, free_trial_ends_on) {
         (Some(date), _) => date,
         (None, Some(end)) if s.on_free_trial => end,
-        (None, _) => next_billing(now, now, &billing_cycle)?,
+        (None, _) => next_billing(now, now, now, &billing_cycle)?,
     };
     let purchase = Purchase {
         id: ctx.tx.next_id(),

@@ -100,6 +100,12 @@ async fn an_app_reads_and_changes_the_webhook_configuration_that_its_deliveries_
     let delivery = deliveries.last().unwrap();
     assert!(delivery.signed_with("new-secret"));
     assert!(!delivery.signed_with(fixture::WEBHOOK_SECRET));
+
+    // And the change of the active webhook sent a ping with the new configuration first
+    let ping = &deliveries[deliveries.len() - 2];
+    assert_eq!(ping.header("x-github-event"), "ping");
+    assert!(ping.signed_with("new-secret"));
+    assert_eq!(ping.json()["hook"]["config"]["content_type"], "form");
     assert_eq!(
         delivery.header("content-type"),
         "application/x-www-form-urlencoded"
@@ -279,7 +285,14 @@ async fn a_manifest_code_converts_once_into_an_app_with_its_secrets_and_key() {
 
 #[tokio::test]
 async fn a_manifest_code_expires_after_an_hour() {
-    // Given a pending manifest
+    // Given a pending manifest, and one made tomorrow
+    let mut later = manifest(
+        "tomorrow0",
+        "Later App",
+        fixture::ALICE,
+        "https://example.com/hook",
+    );
+    later["created_at"] = json!("2026-01-02T00:00:00Z");
     let server = builder()
         .entry(manifest(
             CODE,
@@ -287,8 +300,15 @@ async fn a_manifest_code_expires_after_an_hour() {
             fixture::ALICE,
             "https://example.com/hook",
         ))
+        .entry(later)
         .start()
         .await;
+
+    // Then a code from tomorrow does not convert yet
+    assert_eq!(
+        convert(&server, "tomorrow0").await.status,
+        StatusCode::NOT_FOUND
+    );
 
     // When an hour passes
     server.clock.advance(3600);
@@ -477,8 +497,8 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
     assert_eq!(requests[0]["created_at"], "2026-01-01T00:00:00Z");
     assert!(requests[0]["node_id"].is_string());
 
-    // When the other App lists its own
-    // When a request names a requester who is not a member of the organization
+    // When a request names a requester who is neither a member nor a collaborator of the
+    // organization
     let outsider = server
         .admin(
             Method::POST,
@@ -490,9 +510,28 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
         )
         .await;
 
-    // Then it is refused, as only a member asks the organization's owner
+    // Then it is refused, as only a member or an outside collaborator asks the owner
     assert_eq!(outsider.status, StatusCode::UNPROCESSABLE_ENTITY);
 
+    // When an outside collaborator on one of the organization's repositories asks
+    let collaborator = server
+        .admin(
+            Method::POST,
+            "installation_request",
+            Some(&json!({"app": OTHER_APP_ID, "account": fixture::ORG,
+                         "requester": fixture::CAROL})),
+        )
+        .await;
+
+    // Then the request is taken
+    assert_eq!(
+        collaborator.status,
+        StatusCode::CREATED,
+        "{:?}",
+        collaborator.body
+    );
+
+    // When the other App lists its own
     let other = ok(&GoGithub::new(&server)
         .with_token(OTHER_JWT)
         .get("app/installation-requests?per_page=1")
@@ -805,6 +844,45 @@ async fn an_app_without_a_listing_or_with_a_draft_plan_sells_nothing() {
 
     // Then the purchase is refused, as only a published plan can be bought
     assert_eq!(bought.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn a_bill_after_a_short_month_comes_back_to_the_purchase_day() {
+    // Given carol's monthly purchase made on January 31, billed first on February 28
+    let server = market().start().await;
+    server.clock.advance(30 * 86_400);
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": fixture::APP_SLUG, "account": fixture::CAROL,
+                         "plan": FREE_PLAN_ID})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // When a change is applied after that bill
+    server.clock.advance(29 * 86_400);
+    let carol = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::CAROL
+    );
+    let changed = server
+        .admin(Method::PATCH, &carol, Some(&json!({"plan": PRO_PLAN_ID})))
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    // Then the first bill fell on February 28 and the next one on March 31, the purchase day
+    let events = purchase_events(&server).await;
+    assert_eq!(
+        events[0]["marketplace_purchase"]["next_billing_date"],
+        "2026-02-28T00:00:00Z"
+    );
+    assert_eq!(
+        events[1]["marketplace_purchase"]["next_billing_date"],
+        "2026-03-31T00:00:00Z"
+    );
 }
 
 #[tokio::test]
