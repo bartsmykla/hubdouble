@@ -82,6 +82,7 @@ const NOT_MASTODON: &[&str] = &[
     "threads.com",
     "substack.com",
     "pinterest.com",
+    "bsky.app",
 ];
 
 fn provider(url: &Url) -> &'static str {
