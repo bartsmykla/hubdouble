@@ -529,6 +529,9 @@ fn list_children(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     children(ctx, &org, &t)
 }
 
+/// The child teams of the team that the caller can see, by team ID. The caller must first have
+/// found the team as one the signed-in caller can see, as GitHub answers only for a visible
+/// team.
 pub fn children(ctx: &Ctx<'_>, org: &Account, t: &Team) -> Result<Reply, ApiError> {
     let viewer = TeamViewer::new(ctx.tx(), ctx.actor(), org.id);
     let mut items: Vec<&Arc<Team>> = ctx
@@ -547,7 +550,8 @@ fn list_repos(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 /// The repositories of the team and of its ancestors that the caller can see, by repository
-/// ID, each with the highest role a team on the way gives.
+/// ID, each with the highest role a team on the way gives. The caller must first have found the
+/// team as one the signed-in caller can see, as GitHub answers only for a visible team.
 pub fn repos(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let mut roles: BTreeMap<i64, RepoRole> = BTreeMap::new();

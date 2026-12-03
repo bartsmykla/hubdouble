@@ -42,6 +42,8 @@ fn list_members(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 /// The direct members of the team and the members of its child teams, by user ID, each with
 /// the role `teams/get-membership-for-user-in-org` answers and whether it is only inherited.
+/// The caller must first have found the team as one the signed-in caller can see, as GitHub
+/// answers only for a visible team.
 pub fn members_of(ctx: &Ctx<'_>, t: &Team) -> Result<Reply, ApiError> {
     let tx = ctx.tx();
     let wanted = match ctx.query().get("role") {
