@@ -533,6 +533,16 @@ async fn an_organization_variable_reaches_the_repositories_it_selects() {
     )
     .await;
     assert_eq!(selected(&client, "shared").await, [public, private]);
+    let second = client
+        .get(&format!(
+            "{ORG_VARIABLES}/shared/repositories?per_page=1&page=2"
+        ))
+        .await;
+    let body = second.json();
+    assert_eq!(body["total_count"], 2);
+    assert_eq!(body["repositories"][0]["id"], private);
+    assert_eq!(body["repositories"].as_array().unwrap().len(), 1);
+    assert!(second.header("link").contains("rel=\"prev\""));
     no_content(
         &client,
         Method::DELETE,

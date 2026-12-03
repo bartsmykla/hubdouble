@@ -59,7 +59,13 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
         }
         Deleted::Environment(environment) => {
             let owner = Owner::environment(environment.repo_id, &environment.name);
-            tx.table_mut::<Entries>().remove_where(|e| e.owner == owner);
+            let ids: Vec<i64> = tx
+                .table::<Entries>()
+                .children(environment.repo_id)
+                .filter(|e| e.owner == owner)
+                .map(|e| e.id)
+                .collect();
+            tx.table_mut::<Entries>().remove_all(ids);
             return Ok(());
         }
         Deleted::Team(_) | Deleted::Installation(_) => return Ok(()),

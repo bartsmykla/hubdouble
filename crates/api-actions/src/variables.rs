@@ -240,7 +240,7 @@ fn beyond_reach_kept(
             .table::<Repos>()
             .get(*id)
             .is_some_and(|r| r.owner_id == org && !reaches(tx, actor, r));
-        if out_of_reach && !selected.contains(id) {
+        if out_of_reach {
             selected.push(*id);
         }
     }
