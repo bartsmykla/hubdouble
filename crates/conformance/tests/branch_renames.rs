@@ -354,3 +354,30 @@ async fn a_rename_does_not_create_a_branch_that_a_creation_rule_restricts() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn a_branch_name_cannot_sit_below_or_above_another_branch() {
+    // Given develop, feature and main
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    let main = tip(&client, "main").await.json()["commit"]["sha"].clone();
+
+    // When feature is renamed below develop, and a ref is created below main
+    let renamed = rename(&client, "feature", &json!({"new_name": "develop/v1"})).await;
+    let created = client
+        .post(
+            "repos/acme/public/git/refs",
+            &json!({"ref": "refs/heads/main/hotfix", "sha": main}),
+        )
+        .await;
+
+    // Then both are 422, as git keeps a ref name from being both a file and a directory
+    // (GitHub refused such a push in turfbuild/turf-agentic-workflows issue 18), and nothing moved
+    assert_eq!(renamed.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(created.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(tip(&client, "feature").await.status, StatusCode::OK);
+    assert_eq!(
+        tip(&client, "develop%2Fv1").await.status,
+        StatusCode::NOT_FOUND
+    );
+}

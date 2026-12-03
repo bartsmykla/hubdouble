@@ -56,6 +56,19 @@ pub(crate) fn writable_ref(name: &str, operation: &str) -> Result<(), ApiError> 
     Ok(())
 }
 
+pub(crate) fn nested_ref(tx: &Tx, git: &Git, repo: i64, name: &str, leaving: &str) -> bool {
+    git.refs(tx, repo, "refs/").iter().any(|r| {
+        r.name != leaving
+            && (r
+                .name
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('/'))
+                || name
+                    .strip_prefix(r.name.as_str())
+                    .is_some_and(|rest| rest.starts_with('/')))
+    })
+}
+
 fn full_ref(name: &str) -> String {
     format!("refs/{name}")
 }
@@ -132,6 +145,10 @@ pub(crate) fn create_ref(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.id;
     if exact_ref(ctx, &body.name).is_some() {
         return Err(GitError::RefExists.into());
+    }
+    if nested_ref(ctx.tx(), ctx.git(), repo, &body.name, "") {
+        return Err(ApiError::unprocessable("Reference cannot be created")
+            .with_docs(format!("{DOCS}#create-a-reference")));
     }
     let base = ctx.git().resolve_ref(ctx.tx(), repo, "HEAD").ok();
     check_workflows(ctx, (&body.name, base), sha, "create-a-reference")?;

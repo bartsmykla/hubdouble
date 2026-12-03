@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::branch_rules::{Before, Guard, Via, protected, refusal};
 use crate::common::{Links, ObjectLink, commit_or_prefix, sender};
 use crate::data::{Schema, checked, object_body, present};
+use crate::refs::nested_ref;
 use crate::repos::branch_reply;
 
 const HEADS: &str = "refs/heads/";
@@ -160,7 +161,9 @@ pub(crate) fn rename_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         authorize(tx, ctx.actor(), &ADMINISTRATION, Target::Repo(&repo))
             .map_err(|e| e.with_docs(RENAME_DOCS))?;
     }
-    if git.resolve_ref(tx, repo.id, &new_ref).is_ok() {
+    if git.resolve_ref(tx, repo.id, &new_ref).is_ok()
+        || nested_ref(tx, git, repo.id, &new_ref, &old_ref)
+    {
         return Err(ApiError::unprocessable("Reference already exists").with_docs(RENAME_DOCS));
     }
     let open_base = tx.table::<Issues>().in_repo(repo.id).any(|issue| {
