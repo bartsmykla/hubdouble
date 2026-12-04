@@ -10,6 +10,7 @@ use std::{
 use criterion::{Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
+use hubdouble_api_reviews::Baselines;
 use hubdouble_auth::Actor;
 use hubdouble_git::{
     Commit, EntryMode, FileChange, Git, GitBuilder, ObjectData, ObjectId, ReadJobs, Signature,
@@ -484,6 +485,7 @@ fn head_push(c: &mut Criterion) {
         PULL_HEAD,
         (tip, tree_of(&store, &git, grown)),
         i64::try_from(INSERTED_LINES).unwrap(),
+        (THREADS, 0),
     );
 }
 
@@ -500,7 +502,47 @@ fn base_push(c: &mut Criterion) {
         "refs/heads/main",
         (root, tree_of(&store, &git, noted)),
         0,
+        (THREADS, 0),
     );
+}
+
+type LiveState = (Vec<(i64, Option<i64>)>, Vec<(i64, ReviewState)>);
+
+fn live_state(store: &Store) -> LiveState {
+    store
+        .view(|tx| {
+            let threads = tx
+                .table::<ReviewThreads>()
+                .iter()
+                .filter(|t| !t.is_outdated)
+                .map(|t| (t.id, t.line))
+                .collect();
+            let reviews = tx
+                .table::<Reviews>()
+                .iter()
+                .filter(|r| r.state != ReviewState::Dismissed)
+                .map(|r| (r.id, r.state))
+                .collect();
+            Ok((threads, reviews))
+        })
+        .unwrap()
+}
+
+fn baselines_hold(store: &Store, pushed: ObjectId, pushed_base: bool) -> bool {
+    store
+        .view(|tx| {
+            let baselines = tx.table::<Baselines>();
+            Ok(tx
+                .table::<Reviews>()
+                .iter()
+                .filter(|r| r.state == ReviewState::Approved)
+                .all(|r| {
+                    baselines
+                        .get(r.id)
+                        .is_some_and(|b| pushed == if pushed_base { b.state.0 } else { b.state.1 })
+                }))
+        })
+        .unwrap()
 }
 
 fn push_steps(
@@ -510,6 +552,7 @@ fn push_steps(
     branch: &str,
     (tip, tree): (ObjectId, ObjectId),
     shift: i64,
+    (threads, approvals): (usize, usize),
 ) {
     let sig = Signature::seed();
     let step = |tree: ObjectId, parent: ObjectId, message: String| Commit {
@@ -520,29 +563,25 @@ fn push_steps(
         message,
         gpg_signature: None,
     };
-    let state = || {
-        store
-            .view(|tx| {
-                let threads: Vec<(i64, Option<i64>)> = tx
-                    .table::<ReviewThreads>()
-                    .iter()
-                    .filter(|t| !t.is_outdated)
-                    .map(|t| (t.id, t.line))
-                    .collect();
-                let reviews: Vec<(i64, ReviewState)> = tx
-                    .table::<Reviews>()
-                    .iter()
-                    .filter(|r| r.state != ReviewState::Dismissed)
-                    .map(|r| (r.id, r.state))
-                    .collect();
-                Ok((threads, reviews))
-            })
-            .unwrap()
-    };
+    let state = || live_state(store);
+    let held = |pushed| baselines_hold(store, pushed, branch.starts_with("refs/heads/"));
     let seed = state();
+    assert_eq!(
+        seed.0.len(),
+        threads,
+        "{name} seeds another count of live threads"
+    );
     assert!(
-        (shift == 0 || !seed.0.is_empty()) && !(seed.0.is_empty() && seed.1.is_empty()),
-        "{name} seeds nothing for its push to move or keep"
+        seed.0.iter().all(|(_, line)| line.is_some()),
+        "{name} seeds a live thread without a line"
+    );
+    assert_eq!(
+        seed.1
+            .iter()
+            .filter(|(_, state)| *state == ReviewState::Approved)
+            .count(),
+        approvals,
+        "{name} seeds another count of approvals"
     );
     let warm = step(tree_of(store, git, tip), tip, "warm\n".to_owned());
     let tip = store
@@ -556,6 +595,10 @@ fn push_steps(
         state(),
         seed,
         "{name} changed its threads or reviews before the timed pushes"
+    );
+    assert!(
+        held(tip),
+        "{name} kept an approval baseline from before its first push"
     );
     let seeded = store.snapshot();
     let moved = (
@@ -587,6 +630,10 @@ fn push_steps(
                     state(),
                     moved,
                     "{name} left its threads or reviews elsewhere"
+                );
+                assert!(
+                    held(next),
+                    "{name} left an approval baseline behind its push"
                 );
                 store.restore(&seeded);
             }
@@ -664,6 +711,7 @@ fn stale_base_push(c: &mut Criterion) {
         "refs/heads/main",
         (tip, tree),
         0,
+        (0, usize::try_from(PULLS).unwrap()),
     );
 }
 

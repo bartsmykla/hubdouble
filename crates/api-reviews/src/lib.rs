@@ -14,6 +14,7 @@ mod stale;
 mod view;
 
 pub use anchors::{Outdated, OutdatedAt};
+pub use stale::{Baseline, Baselines};
 
 const READ: Requirement = Requirement {
     any_of: &[Grant::read("pull_requests")],
