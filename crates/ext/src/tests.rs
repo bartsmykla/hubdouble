@@ -789,3 +789,15 @@ async fn ext_body_stream_truncates_and_aborts_lazily_without_pulling_extra_chunk
     assert_eq!(received, b"abcdefghijab");
     assert_eq!(pulled_abort.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn query_parse_strict_rejects_invalid_utf8_percent_escapes() {
+    // Given valid and invalid UTF-8 query strings
+    let ok = Query::parse_strict("revoke_tokens=true&name=a+b").unwrap();
+    assert_eq!(ok.get("revoke_tokens"), Some("true"));
+    assert_eq!(ok.get("name"), Some("a b"));
+
+    // Then invalid UTF-8 percent-escapes fail strict parsing
+    assert!(Query::parse_strict("revoke_tokens=%FF").is_err());
+    assert!(Query::parse_strict("revoke_tokens=%FF&revoke_tokens=true").is_err());
+}

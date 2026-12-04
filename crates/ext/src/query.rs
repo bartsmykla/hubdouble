@@ -25,6 +25,24 @@ impl Query {
         )
     }
 
+    /// Parses `a=1&b=x+y` strictly, returning an error if any key or value contains non-UTF-8
+    /// percent-encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::str::Utf8Error`] when any parameter key or value is not valid UTF-8 after
+    /// percent-decoding.
+    pub fn parse_strict(query: &str) -> Result<Query, std::str::Utf8Error> {
+        let mut pairs = Vec::new();
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = decode_form_component(k)?;
+            let val = decode_form_component(v)?;
+            pairs.push((key, val));
+        }
+        Ok(Query(pairs))
+    }
+
     /// Returns the last value for `name`.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&str> {

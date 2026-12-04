@@ -48,7 +48,7 @@ Extension fault rules accept:
 ## Adding a new extension
 
 1. Create `crates/ext-<name>/` depending only on `hubdouble-ext` and `hubdouble-model`.
-2. Implement `ExtensionFactory` and `Extension`, keeping state inside `hubdouble_ext::ExtStore<S>` and accessing GitHub data only through the read-only `GitHubCatalog`.
+2. Implement `ExtensionFactory` and `Extension`, keeping state inside `hubdouble_ext::ExtStore<S>` and accessing GitHub data only through the read-only `GitHubCatalog`. Follow the lock order `GitHubCatalog` -> `ExtStore`: resolve any `GitHubCatalog` queries before acquiring an `ExtStore` read or write lock so concurrent unified resets never deadlock.
 3. Register the factory behind a Cargo feature in `crates/extensions/` and forward the feature in `crates/hubdouble/Cargo.toml`.
 4. Add unit tests, criterion benchmarks, whole-server conformance tests in `crates/conformance/tests/ext_<name>.rs`, and a Kustomize `Component` under `deploy/kustomize/components/<name>/`.
 

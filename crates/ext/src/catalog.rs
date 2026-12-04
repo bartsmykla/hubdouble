@@ -11,6 +11,10 @@ pub struct GitHubRepoRef {
 }
 
 /// Read-only view into the GitHub store for extensions that cross-reference GitHub repositories.
+///
+/// Lock order: resolve [`GitHubCatalog`] lookups before acquiring an [`crate::ExtStore`] lock,
+/// because coordinated seeding and unified reset hold GitHub's store write lock before locking
+/// extension stores.
 pub trait GitHubCatalog: Send + Sync + 'static {
     fn repo_by_full_name(&self, owner: &str, name: &str) -> Option<GitHubRepoRef>;
     fn repo_by_id(&self, id: i64) -> Option<GitHubRepoRef>;

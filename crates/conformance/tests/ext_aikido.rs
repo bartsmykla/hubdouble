@@ -1249,3 +1249,56 @@ async fn failed_later_extension_seed_rolls_back_earlier_aikido_and_github_state(
     assert_eq!(del_resp.status(), StatusCode::NOT_FOUND);
     services.hooks.shutdown().await;
 }
+
+#[tokio::test]
+async fn aikido_reset_rejects_invalid_utf8_query_and_concurrent_reset_with_github_repo_lookup_does_not_deadlock()
+ {
+    // Given a seeded GitHub + Aikido server with an active token
+    let server = seed_sync_server().await;
+    let origin = server.extension_origin("aikido").unwrap().to_owned();
+    let http = reqwest::Client::new();
+    let token = mint_token(&http, &origin, "aikido-client", "top-secret-123").await;
+
+    // When calling Aikido reset with non-UTF-8 percent-encoded query parameters
+    for query in [
+        "reset?revoke_tokens=%FF",
+        "reset?revoke_tokens=%FF&revoke_tokens=true",
+    ] {
+        let resp = server.admin_ext("aikido", Method::POST, query, None).await;
+        assert_eq!(resp.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // Then the active token was not revoked
+    let check = http
+        .get(format!("{origin}/api/public/v1/repositories/code"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(check.status(), StatusCode::OK);
+
+    // When creating Aikido repos linked via github_repo concurrently with unified resets
+    let create_loop = async {
+        for i in 0..15 {
+            let resp = server
+                .admin_ext(
+                    "aikido",
+                    Method::POST,
+                    "code-repos",
+                    Some(&json!({
+                        "github_repo": "octo-org/local-e2e",
+                        "branch": format!("branch-{i}")
+                    })),
+                )
+                .await;
+            assert_eq!(resp.status, StatusCode::CREATED);
+        }
+    };
+    let reset_loop = async {
+        for _ in 0..15 {
+            let resp = server.admin(Method::POST, "reset", None).await;
+            assert_eq!(resp.status, StatusCode::NO_CONTENT);
+        }
+    };
+    tokio::join!(create_loop, reset_loop);
+}

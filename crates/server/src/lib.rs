@@ -24,7 +24,7 @@ use hubdouble_ext::{
 use hubdouble_git::GitBuilder;
 use hubdouble_model::{ApiError, Clock, Config};
 use hubdouble_store::StoreBuilder;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
 use parking_lot::Mutex;
@@ -252,28 +252,27 @@ impl Server {
     /// `config.shutdown_grace` deadline, cancels and joins any remaining connection tasks, then
     /// stops webhook workers and extension shutdown hooks.
     pub async fn serve_all(&self, listeners: BoundListeners, shutdown: impl Future<Output = ()>) {
+        if listeners.extensions.is_empty() {
+            self.serve_github_only(listeners.github, shutdown).await;
+            return;
+        }
         let grace = self.inner.services.config.shutdown_grace;
-        let (stop_tx, mut ext_tasks) = if listeners.extensions.is_empty() {
-            (None, None)
-        } else {
-            let (tx, rx) = watch::channel(None::<tokio::time::Instant>);
-            let mut tasks = JoinSet::new();
-            for (name, ext_listener) in listeners.extensions {
-                if let Some(ext) = self
-                    .inner
-                    .extensions
-                    .iter()
-                    .find(|e| e.name() == name)
-                    .cloned()
-                {
-                    let ext_rx = rx.clone();
-                    tasks.spawn(async move {
-                        serve_extension_listener(ext, ext_listener, ext_rx, grace).await;
-                    });
-                }
+        let (stop_tx, rx) = watch::channel(None::<tokio::time::Instant>);
+        let mut ext_tasks = JoinSet::new();
+        for (name, ext_listener) in listeners.extensions {
+            if let Some(ext) = self
+                .inner
+                .extensions
+                .iter()
+                .find(|e| e.name() == name)
+                .cloned()
+            {
+                let ext_rx = rx.clone();
+                ext_tasks.spawn(async move {
+                    serve_extension_listener(ext, ext_listener, ext_rx, grace).await;
+                });
             }
-            (Some(tx), Some(tasks))
-        };
+        }
 
         let graceful = GracefulShutdown::new();
         let github_tasks = TaskGroup::default();
@@ -298,12 +297,41 @@ impl Server {
         }
         drop(listeners.github);
         let deadline = tokio::time::Instant::now() + grace;
-        if let Some(tx) = &stop_tx {
-            let _ = tx.send(Some(deadline));
-        }
+        let _ = stop_tx.send(Some(deadline));
         drain_listener(graceful, &github_tasks, deadline).await;
-        if let Some(tasks) = &mut ext_tasks {
-            while tasks.join_next().await.is_some() {}
+        while ext_tasks.join_next().await.is_some() {}
+        self.inner.services.hooks.shutdown().await;
+        for ext in self.inner.extensions.iter() {
+            ext.shutdown().await;
+        }
+    }
+
+    async fn serve_github_only(&self, listener: TcpListener, shutdown: impl Future<Output = ()>) {
+        let graceful = GracefulShutdown::new();
+        let builder = auto::Builder::new(TokioExecutor::new());
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, peer)) = accepted else { continue };
+                    let inner = self.inner.clone();
+                    let service = hyper::service::service_fn(move |req| {
+                        let inner = inner.clone();
+                        async move { Ok::<_, Infallible>(inner.handle(req, peer.ip()).await) }
+                    });
+                    let conn = graceful.watch(builder.serve_connection(TokioIo::new(stream), service).into_owned());
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                }
+                () = &mut shutdown => break,
+            }
+        }
+        drop(listener);
+        let grace = self.inner.services.config.shutdown_grace;
+        tokio::select! {
+            () = graceful.shutdown() => {}
+            () = tokio::time::sleep(grace) => {}
         }
         self.inner.services.hooks.shutdown().await;
         for ext in self.inner.extensions.iter() {
@@ -383,18 +411,29 @@ impl TaskGroup {
             },
         };
         let handle = tokio::spawn(guarded);
-        let mut state = self.inner.state.lock();
-        if state.closed {
+        let abort = {
+            let mut state = self.inner.state.lock();
+            if state.closed {
+                true
+            } else {
+                if let Some(slot) = state.tasks.get_mut(&id) {
+                    *slot = Some(handle.abort_handle());
+                }
+                false
+            }
+        };
+        if abort {
             handle.abort();
-        } else if let Some(slot) = state.tasks.get_mut(&id) {
-            *slot = Some(handle.abort_handle());
         }
     }
 
     fn close_and_abort_all(&self) {
-        let mut state = self.inner.state.lock();
-        state.closed = true;
-        for handle in state.tasks.values().flatten() {
+        let handles: Vec<AbortHandle> = {
+            let mut state = self.inner.state.lock();
+            state.closed = true;
+            state.tasks.values().flatten().cloned().collect()
+        };
+        for handle in handles {
             handle.abort();
         }
     }

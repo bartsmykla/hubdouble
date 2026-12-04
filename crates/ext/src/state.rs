@@ -39,7 +39,8 @@ impl<S: ExtState> ExtStore<S> {
         }
     }
 
-    /// Runs `f` under a shared read lock. Never hold the closure across `.await`.
+    /// Runs `f` under a shared read lock. Never hold the closure across `.await` and never query
+    /// [`crate::GitHubCatalog`] inside `f` (lock order is GitHub store -> `ExtStore`).
     ///
     /// # Errors
     ///
@@ -49,7 +50,8 @@ impl<S: ExtState> ExtStore<S> {
     }
 
     /// Runs `f` under an exclusive write lock. If `f` returns `Err` or panics, state rolls back
-    /// to its exact pre-call value.
+    /// to its exact pre-call value. Never hold the closure across `.await` and never query
+    /// [`crate::GitHubCatalog`] inside `f` (lock order is GitHub store -> `ExtStore`).
     ///
     /// # Errors
     ///
@@ -67,7 +69,8 @@ impl<S: ExtState> ExtStore<S> {
     }
 
     /// Runs a mutation directly under the exclusive write lock without cloning state for rollback.
-    /// Callers returning `Result` must finish all validation before mutating state.
+    /// Callers returning `Result` must finish all validation before mutating state, and must never
+    /// query [`crate::GitHubCatalog`] inside `f` (lock order is GitHub store -> `ExtStore`).
     pub fn update_in_place<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
         f(&mut self.state.write())
     }

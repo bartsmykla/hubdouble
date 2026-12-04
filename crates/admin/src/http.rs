@@ -301,7 +301,11 @@ impl Admin {
             return error_response(&ApiError::not_found());
         };
         let (parts, body) = request.into_parts();
-        let query = hubdouble_ext::Query::parse(parts.uri.query().unwrap_or(""));
+        let Ok(query) = hubdouble_ext::Query::parse_strict(parts.uri.query().unwrap_or("")) else {
+            return error_response(&ApiError::unprocessable(
+                "Query parameters must be valid UTF-8",
+            ));
+        };
         let bytes = match Limited::new(body, services.config.max_body_bytes)
             .collect()
             .await

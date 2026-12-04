@@ -611,6 +611,7 @@ struct EchoExt {
     fail_reset: Arc<std::sync::atomic::AtomicBool>,
     panic_commit: Arc<std::sync::atomic::AtomicBool>,
     query_catalog_on_commit: Arc<std::sync::atomic::AtomicBool>,
+    query_catalog_on_handle: Arc<std::sync::atomic::AtomicBool>,
     catalog_repos_seen_on_commit: Arc<std::sync::atomic::AtomicUsize>,
     commit_gate: Option<Arc<CommitGate>>,
     handler_dropped: Arc<std::sync::atomic::AtomicBool>,
@@ -737,6 +738,12 @@ impl hubdouble_ext::Extension for EchoExt {
         &self,
         _req: hubdouble_ext::ExtRequest,
     ) -> hubdouble_ext::ExtFuture<hubdouble_ext::ExtReply> {
+        if self
+            .query_catalog_on_handle
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let _catalog_count = self.github.repos().len();
+        }
         let value = self
             .store
             .view(|s| Ok::<_, hubdouble_ext::ExtError>(s.value))
@@ -788,6 +795,7 @@ struct EchoFactory {
     fail_reset: Arc<std::sync::atomic::AtomicBool>,
     panic_commit: Arc<std::sync::atomic::AtomicBool>,
     query_catalog_on_commit: Arc<std::sync::atomic::AtomicBool>,
+    query_catalog_on_handle: Arc<std::sync::atomic::AtomicBool>,
     catalog_repos_seen_on_commit: Arc<std::sync::atomic::AtomicUsize>,
     commit_gate: Option<Arc<CommitGate>>,
     handler_dropped: Arc<std::sync::atomic::AtomicBool>,
@@ -805,6 +813,7 @@ impl EchoFactory {
             fail_reset: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panic_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             query_catalog_on_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            query_catalog_on_handle: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             catalog_repos_seen_on_commit: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
             commit_gate: None,
             handler_dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -840,6 +849,7 @@ impl hubdouble_ext::ExtensionFactory for EchoFactory {
             fail_reset: Arc::clone(&self.fail_reset),
             panic_commit: Arc::clone(&self.panic_commit),
             query_catalog_on_commit: Arc::clone(&self.query_catalog_on_commit),
+            query_catalog_on_handle: Arc::clone(&self.query_catalog_on_handle),
             catalog_repos_seen_on_commit: Arc::clone(&self.catalog_repos_seen_on_commit),
             commit_gate: self.commit_gate.clone(),
             handler_dropped: Arc::clone(&self.handler_dropped),
@@ -1551,6 +1561,50 @@ async fn extension_querying_github_catalog_during_reset_commit_does_not_deadlock
     // Then the reset succeeds without deadlocking and reads the restored GitHub catalog
     assert_eq!(reset.status, StatusCode::NO_CONTENT);
     assert_eq!(repos_seen.load(Ordering::SeqCst), 0);
+
+    stop.send(()).unwrap();
+    server_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_catalog_lookup_before_ext_store_and_unified_reset_do_not_deadlock() {
+    use std::sync::atomic::Ordering;
+
+    // Given a mounted extension whose handler follows GitHubCatalog -> ExtStore lock order
+    let echo = EchoFactory::new("echo", &["echo_value"]);
+    echo.query_catalog_on_handle.store(true, Ordering::SeqCst);
+    let (_server, github_addr, echo_addr, stop, server_task) = start_single_echo_server(echo).await;
+    let auth = ("authorization", "Bearer hubdouble-admin");
+
+    // When concurrent extension requests and unified resets run simultaneously across threads
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        handles.push(tokio::spawn(async move {
+            for _ in 0..25 {
+                let resp = get(echo_addr, "/value", &[]).await;
+                assert_eq!(resp.status, StatusCode::OK);
+            }
+        }));
+    }
+    let resetter = tokio::spawn(async move {
+        for _ in 0..25 {
+            let resp = send(
+                &mut connect(github_addr).await,
+                Method::POST,
+                "/_hubdouble/reset",
+                &[auth],
+                b"",
+            )
+            .await;
+            assert_eq!(resp.status, StatusCode::NO_CONTENT);
+        }
+    });
+
+    // Then every request and reset completes cleanly without deadlocking
+    for h in handles {
+        h.await.unwrap();
+    }
+    resetter.await.unwrap();
 
     stop.send(()).unwrap();
     server_task.await.unwrap();

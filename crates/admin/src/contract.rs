@@ -94,45 +94,52 @@ pub struct Admin {
     pub(crate) catalog_override: TxCatalogOverride,
 }
 
-type ActiveTxCatalog = (ThreadId, Arc<dyn GitHubCatalog>);
-
 /// Same-thread transaction-scoped override for `StoreGitHubCatalog`, preventing self-deadlock if
 /// an extension queries its factory-supplied [`GitHubCatalog`] while GitHub's store write lock is
 /// held during seeding or unified reset.
 #[derive(Clone, Default)]
 pub struct TxCatalogOverride {
-    active: Arc<RwLock<Option<ActiveTxCatalog>>>,
+    active: Arc<RwLock<HashMap<ThreadId, Arc<dyn GitHubCatalog>>>>,
 }
 
 impl TxCatalogOverride {
     /// Returns the active transaction catalog when called on the thread that installed it.
     #[must_use]
     pub fn current(&self) -> Option<Arc<dyn GitHubCatalog>> {
-        let guard = self.active.read();
-        let (tid, catalog) = guard.as_ref()?;
-        (*tid == std::thread::current().id()).then(|| Arc::clone(catalog))
+        self.active
+            .read()
+            .get(&std::thread::current().id())
+            .cloned()
     }
 
     pub(crate) fn enter(&self, catalog: Arc<dyn GitHubCatalog>) -> TxCatalogGuard<'_> {
-        let prev = self
-            .active
-            .write()
-            .replace((std::thread::current().id(), catalog));
+        let tid = std::thread::current().id();
+        let prev = self.active.write().insert(tid, catalog);
         TxCatalogGuard {
             active: &self.active,
+            tid,
             prev,
         }
     }
 }
 
 pub(crate) struct TxCatalogGuard<'a> {
-    active: &'a RwLock<Option<ActiveTxCatalog>>,
-    prev: Option<ActiveTxCatalog>,
+    active: &'a RwLock<HashMap<ThreadId, Arc<dyn GitHubCatalog>>>,
+    tid: ThreadId,
+    prev: Option<Arc<dyn GitHubCatalog>>,
 }
 
 impl Drop for TxCatalogGuard<'_> {
     fn drop(&mut self) {
-        *self.active.write() = self.prev.take();
+        let mut map = self.active.write();
+        match self.prev.take() {
+            Some(prev) => {
+                map.insert(self.tid, prev);
+            }
+            None => {
+                map.remove(&self.tid);
+            }
+        }
     }
 }
 
@@ -243,6 +250,10 @@ impl Admin {
             clock: &services.clock,
             lookup: env,
         };
+        let mut guard = RollbackLoaded {
+            loaded: Vec::with_capacity(prepared_extensions.len()),
+            armed: true,
+        };
         catch_unwind(AssertUnwindSafe(|| {
             services.store.update_quiet(|tx| {
                 seed::apply(tx, prepared.github, &ctx)?;
@@ -251,23 +262,19 @@ impl Admin {
                 }
                 let catalog: Arc<dyn GitHubCatalog> = Arc::new(SeedGitHubCatalog::from_tx(tx));
                 let _tx_catalog = self.catalog_override.enter(Arc::clone(&catalog));
-                let mut guard = RollbackLoaded {
-                    loaded: Vec::with_capacity(prepared_extensions.len()),
-                    armed: true,
-                };
                 for (ext, entries) in prepared_extensions {
                     ext.apply_prepared_seed(entries, env, catalog.as_ref())
                         .map_err(hubdouble_ext::ExtError::into_api_error)?;
                     guard.loaded.push(ext);
                 }
-                guard.armed = false;
-                for ext in &guard.loaded {
-                    ext.commit_seed();
-                }
                 Ok(())
             })
         }))
         .unwrap_or_else(|_| Err(ApiError::internal("Applying the seed panicked")))?;
+        guard.armed = false;
+        for ext in &guard.loaded {
+            let _ = catch_unwind(AssertUnwindSafe(|| ext.commit_seed()));
+        }
         *self.snapshot.lock() = Some(Arc::new(services.store.snapshot()));
         Ok(())
     }
