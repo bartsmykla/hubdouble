@@ -1192,4 +1192,23 @@ async fn ambiguous_basic_credentials_matching_two_clients_return_401() {
 
     // Then the ambiguous request is rejected with 401 instead of silently picking one client
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // When sending a form-encoded token request with invalid UTF-8 percent-encoding
+    let (bad_form_status, _, bad_form_bytes) = send(
+        &mounted,
+        Method::POST,
+        "/api/oauth/token",
+        basic_headers(
+            "client-prod",
+            "secret-prod",
+            "application/x-www-form-urlencoded",
+        ),
+        "grant_type=client_credentials&client_id=%FF",
+    )
+    .await;
+    assert_eq!(bad_form_status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bad_form_bytes).unwrap()["error"],
+        "invalid_request"
+    );
 }

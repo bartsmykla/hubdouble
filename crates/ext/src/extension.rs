@@ -69,7 +69,8 @@ pub trait Extension: Send + Sync + 'static {
     /// [`ExtError::Seed`] naming the entry position on validation failure.
     fn load_seed(&self, entries: Vec<SeedEntry>, ctx: &ExtSeedCtx<'_>) -> Result<(), ExtError>;
 
-    /// Finalizes a loaded seed after all sibling services have succeeded.
+    /// Finalizes a loaded seed after all sibling services have succeeded. Implementations should
+    /// perform only infallible cleanup (such as discarding a pre-seed backup) and must not panic.
     fn commit_seed(&self) {}
 
     /// Reverts the last [`Extension::load_seed`] when another service's seed fails.

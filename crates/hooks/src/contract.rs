@@ -301,4 +301,10 @@ impl Handle {
     pub async fn shutdown(&self) {
         self.shared.shutdown().await;
     }
+
+    /// Cancels the publisher and worker tasks immediately without waiting, used to clean up
+    /// background tasks when synchronous startup fails before serving.
+    pub fn abort(&self) {
+        self.shared.abort();
+    }
 }

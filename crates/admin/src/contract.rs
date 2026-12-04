@@ -207,9 +207,9 @@ impl Admin {
         self.catalog_override.clone()
     }
 
-    /// Applies `HUBDOUBLE_SEED` with [`Store::update_quiet`] and takes the reset snapshot, then
-    /// loads each enabled extension's seed entries and optional per-extension seed file. A seed
-    /// that fails changes nothing.
+    /// Applies `HUBDOUBLE_SEED` together with each enabled extension's seed entries and optional
+    /// per-extension seed file atomically inside [`Store::update_quiet`], finalizes extensions,
+    /// and takes the post-seed reset snapshot. A seed that fails changes nothing.
     ///
     /// # Errors
     ///
@@ -252,11 +252,11 @@ impl Admin {
             lookup: env,
         };
         let _seed_guard = self.seed_lock.lock();
-        let loaded = catch_unwind(AssertUnwindSafe(|| {
+        catch_unwind(AssertUnwindSafe(|| {
             services.store.update_quiet(|tx| {
                 seed::apply(tx, prepared.github, &ctx)?;
                 if prepared_extensions.is_empty() {
-                    return Ok(Vec::new());
+                    return Ok(());
                 }
                 let catalog: Arc<dyn GitHubCatalog> = Arc::new(SeedGitHubCatalog::from_tx(tx));
                 let _tx_catalog = self.catalog_override.enter(Arc::clone(&catalog));
@@ -269,20 +269,16 @@ impl Admin {
                         .map_err(hubdouble_ext::ExtError::into_api_error)?;
                     guard.loaded.push(ext);
                 }
+                for ext in &guard.loaded {
+                    if catch_unwind(AssertUnwindSafe(|| ext.commit_seed())).is_err() {
+                        return Err(ApiError::internal("Finalizing the extension seed panicked"));
+                    }
+                }
                 guard.armed = false;
-                Ok(std::mem::take(&mut guard.loaded))
+                Ok(())
             })
         }))
         .unwrap_or_else(|_| Err(ApiError::internal("Applying the seed panicked")))?;
-        let mut commit_panicked = false;
-        for ext in &loaded {
-            if catch_unwind(AssertUnwindSafe(|| ext.commit_seed())).is_err() {
-                commit_panicked = true;
-            }
-        }
-        if commit_panicked {
-            return Err(ApiError::internal("Finalizing the extension seed panicked"));
-        }
         *self.snapshot.lock() = Some(Arc::new(services.store.snapshot()));
         Ok(())
     }
@@ -317,7 +313,7 @@ impl Drop for RollbackLoaded<'_> {
     fn drop(&mut self) {
         if self.armed {
             for done in self.loaded.iter().rev() {
-                done.rollback_seed();
+                let _ = catch_unwind(AssertUnwindSafe(|| done.rollback_seed()));
             }
         }
     }

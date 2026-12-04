@@ -90,6 +90,19 @@ pub struct BoundListeners {
 
 /// A started server: the registries are frozen, webhook workers run, and enabled extensions are
 /// mounted.
+struct AbortHooksOnDrop<'a> {
+    hooks: &'a hubdouble_hooks::Handle,
+    armed: bool,
+}
+
+impl Drop for AbortHooksOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.hooks.abort();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Server {
     inner: Arc<pipeline::Inner>,
@@ -153,6 +166,10 @@ impl Server {
             clock,
             config,
         });
+        let mut startup_guard = AbortHooksOnDrop {
+            hooks: &services.hooks,
+            armed: true,
+        };
         let mut mounted = Vec::with_capacity(resolved.len());
         if !resolved.is_empty() {
             let github_catalog: Arc<dyn GitHubCatalog> =
@@ -187,6 +204,8 @@ impl Server {
         if services.config.seed.is_some() || !mounted.is_empty() {
             admin.load_seed(&services, env).map_err(ServerError::Seed)?;
         }
+        startup_guard.armed = false;
+        drop(startup_guard);
         Ok(Server {
             inner: Arc::new(pipeline::Inner::new(services, rest, gql, admin, mounted)),
         })

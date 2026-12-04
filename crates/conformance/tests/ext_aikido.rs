@@ -1318,3 +1318,175 @@ async fn aikido_reset_rejects_invalid_utf8_query_and_concurrent_reset_with_githu
     };
     tokio::join!(create_loop, reset_loop);
 }
+
+#[derive(Clone, Default)]
+struct PanickingCommitState {
+    seeded: bool,
+}
+
+impl hubdouble_ext::ExtState for PanickingCommitState {
+    fn restore_from(&mut self, seeded: &Self) {
+        *self = seeded.clone();
+    }
+}
+
+struct PanickingCommitExt {
+    store: hubdouble_ext::ExtStore<PanickingCommitState>,
+}
+
+impl hubdouble_ext::Extension for PanickingCommitExt {
+    fn info(&self) -> hubdouble_ext::ExtensionInfo {
+        hubdouble_ext::ExtensionInfo {
+            name: "panicking",
+            description: "panics in commit_seed",
+            default_port: 8097,
+            seed_kinds: &["panicking_item"],
+            operations: &[],
+            expose_health_probes: false,
+        }
+    }
+
+    fn load_seed(
+        &self,
+        _: Vec<hubdouble_ext::SeedEntry>,
+        _: &hubdouble_ext::ExtSeedCtx<'_>,
+    ) -> Result<(), hubdouble_ext::ExtError> {
+        self.store
+            .replace_and_snapshot(PanickingCommitState { seeded: true });
+        Ok(())
+    }
+
+    fn commit_seed(&self) {
+        panic!("simulated commit_seed panic");
+    }
+
+    fn rollback_seed(&self) {
+        self.store.rollback_seed();
+    }
+
+    fn apply_admin_kind(
+        &self,
+        _: &str,
+        _: Value,
+        _: &hubdouble_ext::ExtSeedCtx<'_>,
+    ) -> Result<Value, hubdouble_ext::ExtError> {
+        Err(hubdouble_ext::ExtError::admin(
+            hubdouble_model::ApiError::not_found(),
+        ))
+    }
+
+    fn prepare_reset(&self) -> Result<hubdouble_ext::ResetCommit, hubdouble_ext::ExtError> {
+        Ok(Box::new(|| {}))
+    }
+
+    fn handle(
+        &self,
+        _: hubdouble_ext::ExtRequest,
+    ) -> hubdouble_ext::ExtFuture<hubdouble_ext::ExtReply> {
+        let seeded = self
+            .store
+            .view(|s| Ok::<_, hubdouble_ext::ExtError>(s.seeded))
+            .unwrap_or(false);
+        Box::pin(async move {
+            hubdouble_ext::ExtReply::json(StatusCode::OK, &json!({ "seeded": seeded }))
+        })
+    }
+
+    fn handle_admin(
+        &self,
+        _: hubdouble_ext::ExtAdminRequest,
+    ) -> hubdouble_ext::ExtFuture<hubdouble_ext::ExtAdminResponse> {
+        Box::pin(async {
+            hubdouble_ext::admin_error_response(&hubdouble_model::ApiError::not_found())
+        })
+    }
+}
+
+#[tokio::test]
+async fn panicking_commit_seed_rolls_back_github_and_extension_state() {
+    use std::sync::Arc;
+
+    use hubdouble_admin::{Admin, Registrar, Services};
+    use hubdouble_ext::{ExtConfig, ExtError, ExtStore, Extension};
+    use hubdouble_git::GitBuilder;
+    use hubdouble_model::{Config, ManualClock, Timestamp};
+    use hubdouble_store::{Accounts, StoreBuilder};
+
+    // Given a seed file with a GitHub user and an extension whose commit_seed panics
+    let tmp = TempDir::new().unwrap();
+    let seed_path = tmp.path().join("seed.yaml");
+    std::fs::write(
+        &seed_path,
+        "- kind: user\n  login: rolled-back-on-commit-panic\n- kind: panicking_item\n  ok: true\n",
+    )
+    .unwrap();
+    let clock: Arc<dyn hubdouble_model::Clock> = Arc::new(ManualClock::new(Timestamp::SEED));
+    let mut store_builder = StoreBuilder::new();
+    let mut rest = hubdouble_rest::Registry::new();
+    let mut gql = hubdouble_gql::Registry::new();
+    let mut git = GitBuilder::new(&mut store_builder);
+    let mut admin = Admin::new();
+    let mut r = Registrar {
+        store: &mut store_builder,
+        rest: &mut rest,
+        gql: &mut gql,
+        git: &mut git,
+        admin: &mut admin,
+    };
+    hubdouble_api::register_all(&mut r);
+    let config = Arc::new(Config {
+        seed: Some(seed_path),
+        ..Config::default()
+    });
+    let store = store_builder.build_with(Arc::clone(&config));
+    let hooks = hubdouble_hooks::Handle::start_with(
+        store.clone(),
+        Arc::clone(&clock),
+        hubdouble_hooks::Options::default(),
+    )
+    .unwrap();
+    let services = Services {
+        store: store.clone(),
+        git: git.build(),
+        hooks,
+        clock: Arc::clone(&clock),
+        config,
+    };
+    let ext = Arc::new(PanickingCommitExt {
+        store: ExtStore::new(PanickingCommitState::default()),
+    });
+    let ext_ref = Arc::clone(&ext);
+    let ext_trait: Arc<dyn Extension> = ext;
+    let info = ext_trait.info();
+    let mounted = Arc::new(hubdouble_ext::MountedExtension::new(
+        ext_trait,
+        ExtConfig {
+            name: "panicking",
+            addr: "127.0.0.1:0".parse().unwrap(),
+            base_url: "http://127.0.0.1:8097".to_owned(),
+            seed: None,
+            max_body_bytes: 1024 * 1024,
+        },
+        clock,
+        Arc::new(hubdouble_ext::EmptyGitHubCatalog::default()),
+        None,
+    ));
+    admin.mount_extensions(vec![info], vec![mounted]);
+
+    // When load_seed hits the panicking commit_seed finalizer
+    let err = admin.load_seed(&services, &|_| None).unwrap_err();
+    services.hooks.shutdown().await;
+
+    // Then 500 is returned and both GitHub and extension state rolled back cleanly
+    assert_eq!(err.status, 500);
+    let user_present = store
+        .view(|tx| {
+            Ok(tx
+                .table::<Accounts>()
+                .by_login("rolled-back-on-commit-panic")
+                .is_some())
+        })
+        .unwrap();
+    assert!(!user_present);
+    assert!(!ext_ref.store.view(|s| Ok::<_, ExtError>(s.seeded)).unwrap());
+}

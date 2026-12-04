@@ -1635,11 +1635,12 @@ async fn panicking_extension_commit_seed_fails_startup_before_serving() {
         ..Config::default()
     };
     let resolved = vec![echo_resolved(&factory, "echo", config.max_body_bytes)];
+    let clock: Arc<dyn hubdouble_model::Clock> = Arc::new(ManualClock::new(Timestamp::SEED));
 
     // When starting the server with that extension
     let Err(err) = Server::start_with_extensions(
         config,
-        Arc::new(ManualClock::new(Timestamp::SEED)),
+        Arc::clone(&clock),
         &|_| None,
         Registries::new(register),
         &[factory],
@@ -1648,6 +1649,13 @@ async fn panicking_extension_commit_seed_fails_startup_before_serving() {
         panic!("expected startup to fail when commit_seed panics");
     };
 
-    // Then startup fails with a 500 seed error instead of returning a running server
+    // Then startup fails with 500 and aborts background webhook tasks so clock/store are released
     assert!(matches!(err, crate::ServerError::Seed(api) if api.status == 500));
+    for _ in 0..16 {
+        if Arc::strong_count(&clock) == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(Arc::strong_count(&clock), 1);
 }

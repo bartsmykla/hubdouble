@@ -550,6 +550,15 @@ impl Shared {
         self.notify();
     }
 
+    pub(crate) fn abort(&self) {
+        self.items.close();
+        self.space.close();
+        for task in std::mem::take(&mut *self.tasks.lock()) {
+            task.abort();
+        }
+        self.notify();
+    }
+
     fn assign(&self, batch: Vec<Committed>) -> Vec<Assigned> {
         self.store
             .update(|tx| {
