@@ -1051,8 +1051,13 @@ async fn aikido_reset_rejects_invalid_query_params_with_422() {
         .unwrap()
         .to_owned();
 
-    // When calling reset with an invalid revoke_tokens value or an unknown query parameter
-    for query in ["revoke_tokens=1", "revoke_token=true"] {
+    // When calling reset with an invalid, duplicate, or unknown query parameter
+    for query in [
+        "revoke_tokens=1",
+        "revoke_token=true",
+        "revoke_tokens=garbage&revoke_tokens=true",
+        "revoke_tokens=true&revoke_tokens=false",
+    ] {
         let resp = mounted
             .handle_admin(
                 Method::POST,
@@ -1153,4 +1158,38 @@ async fn patch_repo_and_group_reject_blank_required_fields_with_422() {
     assert_eq!(state["issue_groups"][0]["severity"], "high");
     assert_eq!(state["issue_groups"][0]["status"], "open");
     assert_eq!(state["issues"][0]["status"], "open");
+}
+
+#[tokio::test]
+async fn ambiguous_basic_credentials_matching_two_clients_return_401() {
+    // Given two distinct OAuth clients whose raw and URL-decoded Basic representations collide
+    let (mounted, _) = mount(
+        vec![
+            seed_entry(
+                1,
+                "aikido_oauth_client",
+                json!({ "client_id": "client-prod", "client_secret": "secret-prod" }),
+            ),
+            seed_entry(
+                2,
+                "aikido_oauth_client",
+                json!({ "client_id": "client%2Dprod", "client_secret": "secret%2Dprod" }),
+            ),
+        ],
+        Vec::new(),
+        &[],
+    );
+
+    // When requesting a token with Basic credentials that match both clients
+    let (status, _, _) = send(
+        &mounted,
+        Method::POST,
+        "/api/oauth/token",
+        basic_headers("client%2Dprod", "secret%2Dprod", "application/json"),
+        r#"{"grant_type":"client_credentials"}"#,
+    )
+    .await;
+
+    // Then the ambiguous request is rejected with 401 instead of silently picking one client
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

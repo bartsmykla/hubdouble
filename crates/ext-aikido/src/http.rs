@@ -212,7 +212,12 @@ fn authenticate_client<'a>(
     };
     let primary = check(&creds.primary);
     let fallback = creds.fallback.as_ref().and_then(check);
-    primary.or(fallback)
+    match (primary, fallback) {
+        (Some(a), Some(b)) if a.client_id != b.client_id => None,
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 struct TokenBody {

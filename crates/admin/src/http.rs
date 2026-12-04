@@ -212,7 +212,12 @@ impl Admin {
         let mut commit_panicked = false;
         services
             .hooks
-            .reset_with(&snapshot, || {
+            .reset_with(&snapshot, |tx| {
+                let _tx_catalog = (!commits.is_empty()).then(|| {
+                    let catalog: Arc<dyn hubdouble_ext::GitHubCatalog> =
+                        Arc::new(crate::contract::SeedGitHubCatalog::from_tx(tx));
+                    self.catalog_override.enter(catalog)
+                });
                 for (ext, commit) in commits {
                     if catch_unwind(AssertUnwindSafe(commit)).is_ok() {
                         ext.reset_log();

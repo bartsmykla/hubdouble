@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use hubdouble_admin::TxCatalogOverride;
 use hubdouble_ext::{GitHubCatalog, GitHubRepoRef};
 use hubdouble_model::{ApiError, Config};
 use hubdouble_store::{Accounts, Repos, Store};
@@ -7,16 +8,28 @@ use hubdouble_store::{Accounts, Repos, Store};
 pub(crate) struct StoreGitHubCatalog {
     store: Store,
     config: Arc<Config>,
+    tx_override: TxCatalogOverride,
 }
 
 impl StoreGitHubCatalog {
-    pub(crate) fn new(store: Store, config: Arc<Config>) -> StoreGitHubCatalog {
-        StoreGitHubCatalog { store, config }
+    pub(crate) fn new(
+        store: Store,
+        config: Arc<Config>,
+        tx_override: TxCatalogOverride,
+    ) -> StoreGitHubCatalog {
+        StoreGitHubCatalog {
+            store,
+            config,
+            tx_override,
+        }
     }
 }
 
 impl GitHubCatalog for StoreGitHubCatalog {
     fn repo_by_full_name(&self, owner: &str, name: &str) -> Option<GitHubRepoRef> {
+        if let Some(catalog) = self.tx_override.current() {
+            return catalog.repo_by_full_name(owner, name);
+        }
         self.store
             .view(|tx| {
                 let Some(owner_account) = tx.table::<Accounts>().by_login(owner) else {
@@ -42,6 +55,9 @@ impl GitHubCatalog for StoreGitHubCatalog {
     }
 
     fn repo_by_id(&self, id: i64) -> Option<GitHubRepoRef> {
+        if let Some(catalog) = self.tx_override.current() {
+            return catalog.repo_by_id(id);
+        }
         self.store
             .view(|tx| {
                 let Some(repo) = tx.table::<Repos>().get(id) else {
@@ -65,6 +81,9 @@ impl GitHubCatalog for StoreGitHubCatalog {
     }
 
     fn repos(&self) -> Vec<GitHubRepoRef> {
+        if let Some(catalog) = self.tx_override.current() {
+            return catalog.repos();
+        }
         self.store
             .view(|tx| {
                 let accounts = tx.table::<Accounts>();

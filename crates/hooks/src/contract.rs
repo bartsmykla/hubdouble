@@ -287,7 +287,7 @@ impl Handle {
     pub async fn reset_with(
         &self,
         snapshot: &Snapshot,
-        on_commit: impl FnOnce(),
+        on_commit: impl FnOnce(&hubdouble_store::Tx),
     ) -> Result<(), HooksError> {
         self.shared.reset_with(snapshot, on_commit).await
     }

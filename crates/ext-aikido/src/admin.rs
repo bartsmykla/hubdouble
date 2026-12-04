@@ -131,10 +131,11 @@ pub(crate) fn handle_admin(
                     "unknown query parameter for aikido reset",
                 ));
             }
-            let revoke = match req.query.get("revoke_tokens") {
-                None | Some("false") => false,
-                Some("true") => true,
-                Some(_) => {
+            let mut revoke_values = req.query.all("revoke_tokens");
+            let revoke = match (revoke_values.next(), revoke_values.next()) {
+                (None | Some("false"), None) => false,
+                (Some("true"), None) => true,
+                _ => {
                     return admin_error_response(&ApiError::unprocessable(
                         "revoke_tokens must be true or false",
                     ));

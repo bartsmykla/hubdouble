@@ -308,13 +308,13 @@ impl Shared {
     }
 
     pub(crate) async fn reset(&self, snapshot: &Snapshot) -> Result<(), HooksError> {
-        self.reset_with(snapshot, || {}).await
+        self.reset_with(snapshot, |_| {}).await
     }
 
     pub(crate) async fn reset_with(
         &self,
         snapshot: &Snapshot,
-        on_commit: impl FnOnce(),
+        on_commit: impl FnOnce(&hubdouble_store::Tx),
     ) -> Result<(), HooksError> {
         if self.items.is_closed() {
             return Err(HooksError::Stopped);

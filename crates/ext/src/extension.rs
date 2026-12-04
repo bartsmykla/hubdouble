@@ -87,9 +87,12 @@ pub trait Extension: Send + Sync + 'static {
         ctx: &ExtSeedCtx<'_>,
     ) -> Result<Value, ExtError>;
 
-    /// Validates and prepares a reset without mutating live state yet, returning an infallible
+    /// Validates and prepares a reset without mutating live state yet, returning a synchronous
     /// commit closure so coordinated multi-service resets never leave services at different
     /// generations.
+    ///
+    /// Fallible work and I/O belong in `prepare_reset`; the returned [`ResetCommit`] runs while
+    /// GitHub's store write lock is held and should only swap or restore the extension's own state.
     ///
     /// # Errors
     ///

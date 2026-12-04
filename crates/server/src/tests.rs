@@ -605,10 +605,13 @@ struct EchoExt {
     name: &'static str,
     seed_kinds: &'static [&'static str],
     store: Arc<hubdouble_ext::ExtStore<EchoState>>,
+    github: Arc<dyn hubdouble_ext::GitHubCatalog>,
     ready: Arc<std::sync::atomic::AtomicBool>,
     gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     fail_reset: Arc<std::sync::atomic::AtomicBool>,
     panic_commit: Arc<std::sync::atomic::AtomicBool>,
+    query_catalog_on_commit: Arc<std::sync::atomic::AtomicBool>,
+    catalog_repos_seen_on_commit: Arc<std::sync::atomic::AtomicUsize>,
     commit_gate: Option<Arc<CommitGate>>,
     handler_dropped: Arc<std::sync::atomic::AtomicBool>,
     dropped_before_shutdown: Arc<std::sync::atomic::AtomicBool>,
@@ -699,9 +702,17 @@ impl hubdouble_ext::Extension for EchoExt {
             )));
         }
         let store = Arc::clone(&self.store);
+        let github = Arc::clone(&self.github);
         let panic_commit = Arc::clone(&self.panic_commit);
+        let query_catalog = Arc::clone(&self.query_catalog_on_commit);
+        let catalog_repos_seen = Arc::clone(&self.catalog_repos_seen_on_commit);
         let commit_gate = self.commit_gate.clone();
         Ok(Box::new(move || {
+            if query_catalog.load(std::sync::atomic::Ordering::SeqCst) {
+                let count = github.repos().len();
+                let _ = github.repo_by_id(1);
+                catalog_repos_seen.store(count, std::sync::atomic::Ordering::SeqCst);
+            }
             if let Some(gate) = commit_gate {
                 if let Some(tx) = gate.entered.lock().unwrap().take() {
                     let _ = tx.send(());
@@ -776,6 +787,8 @@ struct EchoFactory {
     gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     fail_reset: Arc<std::sync::atomic::AtomicBool>,
     panic_commit: Arc<std::sync::atomic::AtomicBool>,
+    query_catalog_on_commit: Arc<std::sync::atomic::AtomicBool>,
+    catalog_repos_seen_on_commit: Arc<std::sync::atomic::AtomicUsize>,
     commit_gate: Option<Arc<CommitGate>>,
     handler_dropped: Arc<std::sync::atomic::AtomicBool>,
     dropped_before_shutdown: Arc<std::sync::atomic::AtomicBool>,
@@ -791,6 +804,8 @@ impl EchoFactory {
             gate: None,
             fail_reset: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panic_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            query_catalog_on_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            catalog_repos_seen_on_commit: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
             commit_gate: None,
             handler_dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             dropped_before_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -813,16 +828,19 @@ impl hubdouble_ext::ExtensionFactory for EchoFactory {
 
     fn build(
         &self,
-        _init: hubdouble_ext::ExtInit<'_>,
+        init: hubdouble_ext::ExtInit<'_>,
     ) -> Result<Arc<dyn hubdouble_ext::Extension>, hubdouble_ext::ExtError> {
         Ok(Arc::new(EchoExt {
             name: self.name,
             seed_kinds: self.seed_kinds,
             store: Arc::new(hubdouble_ext::ExtStore::new(EchoState::default())),
+            github: init.github,
             ready: Arc::clone(&self.ready),
             gate: self.gate.clone(),
             fail_reset: Arc::clone(&self.fail_reset),
             panic_commit: Arc::clone(&self.panic_commit),
+            query_catalog_on_commit: Arc::clone(&self.query_catalog_on_commit),
+            catalog_repos_seen_on_commit: Arc::clone(&self.catalog_repos_seen_on_commit),
             commit_gate: self.commit_gate.clone(),
             handler_dropped: Arc::clone(&self.handler_dropped),
             dropped_before_shutdown: Arc::clone(&self.dropped_before_shutdown),
@@ -1475,6 +1493,64 @@ async fn panicking_extension_reset_commit_returns_500() {
 
     // Then the reset endpoint reports 500 instead of 204
     assert_eq!(reset.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    stop.send(()).unwrap();
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn task_group_aborted_before_first_poll_drops_future_and_unblocks_wait_empty() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // Given a TaskGroup with a spawned future that has not been polled yet
+    let group = crate::TaskGroup::default();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = DropFlag(Arc::clone(&dropped));
+    group.spawn(async move {
+        let _keep = flag;
+        std::future::pending::<()>().await;
+    });
+
+    // When aborting immediately before yielding so the task never receives a first poll
+    group.close_and_abort_all();
+    group.wait_empty().await;
+
+    // Then wait_empty completes without hanging and the unpolled future was dropped first
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn extension_querying_github_catalog_during_reset_commit_does_not_deadlock() {
+    use std::sync::atomic::Ordering;
+
+    // Given an extension that queries its factory-supplied GitHubCatalog inside ResetCommit
+    let echo = EchoFactory::new("echo", &["echo_value"]);
+    echo.query_catalog_on_commit.store(true, Ordering::SeqCst);
+    let repos_seen = Arc::clone(&echo.catalog_repos_seen_on_commit);
+    let (_server, github_addr, _echo_addr, stop, server_task) =
+        start_single_echo_server(echo).await;
+    let auth = ("authorization", "Bearer hubdouble-admin");
+
+    // When unified reset runs while GitHub's store write lock is held
+    let reset = send(
+        &mut connect(github_addr).await,
+        Method::POST,
+        "/_hubdouble/reset",
+        &[auth],
+        b"",
+    )
+    .await;
+
+    // Then the reset succeeds without deadlocking and reads the restored GitHub catalog
+    assert_eq!(reset.status, StatusCode::NO_CONTENT);
+    assert_eq!(repos_seen.load(Ordering::SeqCst), 0);
 
     stop.send(()).unwrap();
     server_task.await.unwrap();

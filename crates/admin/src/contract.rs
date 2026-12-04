@@ -5,6 +5,7 @@ use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::Poll;
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,7 +17,7 @@ use hubdouble_model::{ApiError, Clock, Config};
 use hubdouble_rest::Params;
 use hubdouble_store::{Accounts, Repos, Snapshot, Store, StoreBuilder, Tx, TxMut};
 use hyper::body::Incoming;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use crate::faults::Faults;
 use crate::log::Log;
@@ -90,6 +91,49 @@ pub struct Admin {
     pub(crate) faults: Faults,
     pub(crate) compiled_extensions: Vec<ExtensionInfo>,
     pub(crate) extensions: Vec<Arc<MountedExtension>>,
+    pub(crate) catalog_override: TxCatalogOverride,
+}
+
+type ActiveTxCatalog = (ThreadId, Arc<dyn GitHubCatalog>);
+
+/// Same-thread transaction-scoped override for `StoreGitHubCatalog`, preventing self-deadlock if
+/// an extension queries its factory-supplied [`GitHubCatalog`] while GitHub's store write lock is
+/// held during seeding or unified reset.
+#[derive(Clone, Default)]
+pub struct TxCatalogOverride {
+    active: Arc<RwLock<Option<ActiveTxCatalog>>>,
+}
+
+impl TxCatalogOverride {
+    /// Returns the active transaction catalog when called on the thread that installed it.
+    #[must_use]
+    pub fn current(&self) -> Option<Arc<dyn GitHubCatalog>> {
+        let guard = self.active.read();
+        let (tid, catalog) = guard.as_ref()?;
+        (*tid == std::thread::current().id()).then(|| Arc::clone(catalog))
+    }
+
+    pub(crate) fn enter(&self, catalog: Arc<dyn GitHubCatalog>) -> TxCatalogGuard<'_> {
+        let prev = self
+            .active
+            .write()
+            .replace((std::thread::current().id(), catalog));
+        TxCatalogGuard {
+            active: &self.active,
+            prev,
+        }
+    }
+}
+
+pub(crate) struct TxCatalogGuard<'a> {
+    active: &'a RwLock<Option<ActiveTxCatalog>>,
+    prev: Option<ActiveTxCatalog>,
+}
+
+impl Drop for TxCatalogGuard<'_> {
+    fn drop(&mut self) {
+        *self.active.write() = self.prev.take();
+    }
 }
 
 impl Admin {
@@ -149,6 +193,12 @@ impl Admin {
         Arc::new(move |entry| log.record_extension(entry))
     }
 
+    /// Returns the shared transaction-catalog override handle for `StoreGitHubCatalog`.
+    #[must_use]
+    pub fn catalog_override(&self) -> TxCatalogOverride {
+        self.catalog_override.clone()
+    }
+
     /// Applies `HUBDOUBLE_SEED` with [`Store::update_quiet`] and takes the reset snapshot, then
     /// loads each enabled extension's seed entries and optional per-extension seed file. A seed
     /// that fails changes nothing.
@@ -199,13 +249,14 @@ impl Admin {
                 if prepared_extensions.is_empty() {
                     return Ok(());
                 }
-                let catalog = SeedGitHubCatalog::from_tx(tx);
+                let catalog: Arc<dyn GitHubCatalog> = Arc::new(SeedGitHubCatalog::from_tx(tx));
+                let _tx_catalog = self.catalog_override.enter(Arc::clone(&catalog));
                 let mut guard = RollbackLoaded {
                     loaded: Vec::with_capacity(prepared_extensions.len()),
                     armed: true,
                 };
                 for (ext, entries) in prepared_extensions {
-                    ext.apply_prepared_seed(entries, env, &catalog)
+                    ext.apply_prepared_seed(entries, env, catalog.as_ref())
                         .map_err(hubdouble_ext::ExtError::into_api_error)?;
                     guard.loaded.push(ext);
                 }
@@ -257,7 +308,7 @@ impl Drop for RollbackLoaded<'_> {
     }
 }
 
-struct SeedGitHubCatalog {
+pub(crate) struct SeedGitHubCatalog {
     repos: Vec<GitHubRepoRef>,
     by_full_name: HashMap<(String, String), usize>,
     by_id: HashMap<i64, usize>,
@@ -266,7 +317,7 @@ struct SeedGitHubCatalog {
 }
 
 impl SeedGitHubCatalog {
-    fn from_tx(tx: &Tx) -> SeedGitHubCatalog {
+    pub(crate) fn from_tx(tx: &Tx) -> SeedGitHubCatalog {
         let accounts = tx.table::<Accounts>();
         let web_url = tx.config().web_url.clone();
         let base_url = tx.config().base_url.clone();

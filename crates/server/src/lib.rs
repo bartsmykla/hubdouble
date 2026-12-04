@@ -13,7 +13,9 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use hubdouble_admin::{Admin, Registrar, Services};
 use hubdouble_ext::{
@@ -153,9 +155,12 @@ impl Server {
         });
         let mut mounted = Vec::with_capacity(resolved.len());
         if !resolved.is_empty() {
-            let github_catalog: Arc<dyn GitHubCatalog> = Arc::new(
-                catalog::StoreGitHubCatalog::new(services.store.clone(), services.config.clone()),
-            );
+            let github_catalog: Arc<dyn GitHubCatalog> =
+                Arc::new(catalog::StoreGitHubCatalog::new(
+                    services.store.clone(),
+                    services.config.clone(),
+                    admin.catalog_override(),
+                ));
             let sink = admin.extension_log_sink();
             for ResolvedExtension {
                 factory,
@@ -320,7 +325,7 @@ struct TaskGroupInner {
 
 #[derive(Default)]
 struct TaskGroupState {
-    tasks: HashMap<u64, AbortHandle>,
+    tasks: HashMap<u64, Option<AbortHandle>>,
     next_id: u64,
     closed: bool,
 }
@@ -340,33 +345,56 @@ impl Drop for TaskDropGuard {
     }
 }
 
+struct GuardedFuture<F> {
+    fut: Pin<Box<F>>,
+    _guard: TaskDropGuard,
+}
+
+impl<F: Future<Output = ()>> Future for GuardedFuture<F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.fut.as_mut().poll(cx)
+    }
+}
+
 impl TaskGroup {
     fn spawn<F>(&self, fut: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let id = {
+            let mut state = self.inner.state.lock();
+            if state.closed {
+                drop(state);
+                drop(fut);
+                return;
+            }
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            state.tasks.insert(id, None);
+            id
+        };
+        let guarded = GuardedFuture {
+            fut: Box::pin(fut),
+            _guard: TaskDropGuard {
+                inner: Arc::clone(&self.inner),
+                id,
+            },
+        };
+        let handle = tokio::spawn(guarded);
         let mut state = self.inner.state.lock();
         if state.closed {
-            drop(state);
-            drop(fut);
-            return;
+            handle.abort();
+        } else if let Some(slot) = state.tasks.get_mut(&id) {
+            *slot = Some(handle.abort_handle());
         }
-        let id = state.next_id;
-        state.next_id = state.next_id.wrapping_add(1);
-        let inner = Arc::clone(&self.inner);
-        let handle = tokio::spawn(async move {
-            let _guard = TaskDropGuard { inner, id };
-            {
-                fut.await;
-            }
-        });
-        state.tasks.insert(id, handle.abort_handle());
     }
 
     fn close_and_abort_all(&self) {
         let mut state = self.inner.state.lock();
         state.closed = true;
-        for handle in state.tasks.values() {
+        for handle in state.tasks.values().flatten() {
             handle.abort();
         }
     }
