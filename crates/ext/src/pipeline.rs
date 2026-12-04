@@ -17,7 +17,7 @@ use crate::body::ExtBody;
 use crate::catalog::GitHubCatalog;
 use crate::config::{ExtConfig, ExtensionInfo, Readiness};
 use crate::error::ExtError;
-use crate::extension::{EnvLookup, ExtSeedCtx, Extension, ResetCommit, SeedEntry};
+use crate::extension::{EnvLookup, ExtSeedCtx, Extension, ResetCommit, SeedEntry, SeedRollback};
 use crate::faults::{FaultQuery, FaultSpec, FaultTable, MatchedFault};
 use crate::http::{
     ExtAdminRequest, ExtAdminResponse, ExtReply, ExtReplyBody, ExtRequest, JSON_CONTENT_TYPE,
@@ -128,7 +128,8 @@ impl MountedExtension {
         env: &EnvLookup<'_>,
     ) -> Result<(), ExtError> {
         let prepared = self.prepare_seed(shared_entries, env)?;
-        self.apply_prepared_seed(prepared, env, self.github.as_ref())
+        let _rollback = self.apply_prepared_seed(prepared, env, self.github.as_ref())?;
+        Ok(())
     }
 
     /// Reads, parses, expands, and sorts any per-extension seed file together with
@@ -192,7 +193,7 @@ impl MountedExtension {
     }
 
     /// Applies entries returned by [`MountedExtension::prepare_seed`] against `github`, catching
-    /// panics inside [`Extension::load_seed`].
+    /// panics inside [`Extension::load_seed`] and returning its [`SeedRollback`] closure.
     ///
     /// # Errors
     ///
@@ -202,7 +203,7 @@ impl MountedExtension {
         entries: Vec<SeedEntry>,
         env: &EnvLookup<'_>,
         github: &dyn GitHubCatalog,
-    ) -> Result<(), ExtError> {
+    ) -> Result<SeedRollback, ExtError> {
         let ctx = ExtSeedCtx {
             clock: self.clock.as_ref(),
             env,
@@ -213,17 +214,6 @@ impl MountedExtension {
                 "Applying the seed panicked",
             )))
         })
-    }
-
-    /// Finalizes the staged seed snapshot once all sibling services have loaded cleanly.
-    pub fn commit_seed(&self) {
-        self.ext.commit_seed();
-    }
-
-    /// Reverts the last [`MountedExtension::apply_prepared_seed`] when another service's seed
-    /// fails.
-    pub fn rollback_seed(&self) {
-        self.ext.rollback_seed();
     }
 
     /// Prepares a reset without mutating state yet, catching panics in

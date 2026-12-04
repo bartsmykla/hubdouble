@@ -9,7 +9,8 @@ use http::{HeaderMap, Method, StatusCode};
 use hubdouble_ext::{
     EmptyGitHubCatalog, ExtAdminRequest, ExtAdminResponse, ExtConfig, ExtError, ExtFuture, ExtLog,
     ExtReply, ExtRequest, ExtSeedCtx, ExtState, ExtStore, Extension, ExtensionInfo, FaultQuery,
-    FaultSpec, FaultTable, MountedExtension, Query, ResetCommit, SeedEntry, admin_error_response,
+    FaultSpec, FaultTable, MountedExtension, Query, ResetCommit, SeedEntry, SeedRollback,
+    admin_error_response,
 };
 use hubdouble_model::{ApiError, ManualClock, Timestamp};
 use serde_json::Value;
@@ -44,8 +45,12 @@ impl Extension for NoopExt {
         "noop/ping"
     }
 
-    fn load_seed(&self, _entries: Vec<SeedEntry>, _ctx: &ExtSeedCtx<'_>) -> Result<(), ExtError> {
-        Ok(())
+    fn load_seed(
+        &self,
+        _entries: Vec<SeedEntry>,
+        _ctx: &ExtSeedCtx<'_>,
+    ) -> Result<SeedRollback, ExtError> {
+        Ok(Box::new(|| {}))
     }
 
     fn apply_admin_kind(

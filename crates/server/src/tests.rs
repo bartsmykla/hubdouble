@@ -610,7 +610,7 @@ struct EchoExt {
     gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     fail_reset: Arc<std::sync::atomic::AtomicBool>,
     panic_commit: Arc<std::sync::atomic::AtomicBool>,
-    panic_commit_seed: Arc<std::sync::atomic::AtomicBool>,
+    panic_load_seed: Arc<std::sync::atomic::AtomicBool>,
     query_catalog_on_commit: Arc<std::sync::atomic::AtomicBool>,
     query_catalog_on_handle: Arc<std::sync::atomic::AtomicBool>,
     catalog_repos_seen_on_commit: Arc<std::sync::atomic::AtomicUsize>,
@@ -654,7 +654,13 @@ impl hubdouble_ext::Extension for EchoExt {
         &self,
         entries: Vec<hubdouble_ext::SeedEntry>,
         _ctx: &hubdouble_ext::ExtSeedCtx<'_>,
-    ) -> Result<(), hubdouble_ext::ExtError> {
+    ) -> Result<hubdouble_ext::SeedRollback, hubdouble_ext::ExtError> {
+        assert!(
+            !self
+                .panic_load_seed
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "simulated load_seed panic"
+        );
         let mut state = EchoState::default();
         for entry in entries {
             if entry
@@ -671,22 +677,11 @@ impl hubdouble_ext::Extension for EchoExt {
                 state.value = v;
             }
         }
-        self.store.replace_and_snapshot(state);
-        Ok(())
-    }
-
-    fn commit_seed(&self) {
-        assert!(
-            !self
-                .panic_commit_seed
-                .load(std::sync::atomic::Ordering::SeqCst),
-            "simulated commit_seed panic"
-        );
-        self.store.commit_seed();
-    }
-
-    fn rollback_seed(&self) {
-        self.store.rollback_seed();
+        let (prev_state, prev_snapshot) = self.store.replace_and_snapshot(state);
+        let store = Arc::clone(&self.store);
+        Ok(Box::new(move || {
+            store.restore_snapshot(prev_state, prev_snapshot);
+        }))
     }
 
     fn apply_admin_kind(
@@ -801,7 +796,7 @@ struct EchoFactory {
     gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     fail_reset: Arc<std::sync::atomic::AtomicBool>,
     panic_commit: Arc<std::sync::atomic::AtomicBool>,
-    panic_commit_seed: Arc<std::sync::atomic::AtomicBool>,
+    panic_load_seed: Arc<std::sync::atomic::AtomicBool>,
     query_catalog_on_commit: Arc<std::sync::atomic::AtomicBool>,
     query_catalog_on_handle: Arc<std::sync::atomic::AtomicBool>,
     catalog_repos_seen_on_commit: Arc<std::sync::atomic::AtomicUsize>,
@@ -820,7 +815,7 @@ impl EchoFactory {
             gate: None,
             fail_reset: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panic_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            panic_commit_seed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            panic_load_seed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             query_catalog_on_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             query_catalog_on_handle: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             catalog_repos_seen_on_commit: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
@@ -857,7 +852,7 @@ impl hubdouble_ext::ExtensionFactory for EchoFactory {
             gate: self.gate.clone(),
             fail_reset: Arc::clone(&self.fail_reset),
             panic_commit: Arc::clone(&self.panic_commit),
-            panic_commit_seed: Arc::clone(&self.panic_commit_seed),
+            panic_load_seed: Arc::clone(&self.panic_load_seed),
             query_catalog_on_commit: Arc::clone(&self.query_catalog_on_commit),
             query_catalog_on_handle: Arc::clone(&self.query_catalog_on_handle),
             catalog_repos_seen_on_commit: Arc::clone(&self.catalog_repos_seen_on_commit),
@@ -1620,42 +1615,111 @@ async fn concurrent_catalog_lookup_before_ext_store_and_unified_reset_do_not_dea
     server_task.await.unwrap();
 }
 
+struct DropSignalClock {
+    inner: ManualClock,
+    on_drop: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl DropSignalClock {
+    fn new(on_drop: tokio::sync::oneshot::Sender<()>) -> Self {
+        Self {
+            inner: ManualClock::new(Timestamp::SEED),
+            on_drop: parking_lot::Mutex::new(Some(on_drop)),
+        }
+    }
+}
+
+impl hubdouble_model::Clock for DropSignalClock {
+    fn now(&self) -> Timestamp {
+        self.inner.now()
+    }
+}
+
+impl Drop for DropSignalClock {
+    fn drop(&mut self) {
+        if let Some(tx) = self.on_drop.get_mut().take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 #[tokio::test]
-async fn panicking_extension_commit_seed_fails_startup_before_serving() {
+async fn panicking_extension_load_seed_fails_startup_and_stops_webhook_tasks() {
     use std::sync::atomic::Ordering;
 
     use hubdouble_ext::ExtensionFactory;
 
-    // Given an extension whose commit_seed finalizer panics during startup seeding
+    // Given an extension whose load_seed panics during startup seeding
     let echo = EchoFactory::new("echo", &["echo_value"]);
-    echo.panic_commit_seed.store(true, Ordering::SeqCst);
+    echo.panic_load_seed.store(true, Ordering::SeqCst);
     let factory: Arc<dyn ExtensionFactory> = Arc::new(echo);
     let config = Config {
         addr: "127.0.0.1:0".parse().unwrap(),
         ..Config::default()
     };
     let resolved = vec![echo_resolved(&factory, "echo", config.max_body_bytes)];
-    let clock: Arc<dyn hubdouble_model::Clock> = Arc::new(ManualClock::new(Timestamp::SEED));
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    let clock: Arc<dyn hubdouble_model::Clock> = Arc::new(DropSignalClock::new(dropped_tx));
 
     // When starting the server with that extension
     let Err(err) = Server::start_with_extensions(
         config,
-        Arc::clone(&clock),
+        clock,
         &|_| None,
         Registries::new(register),
         &[factory],
         resolved,
     ) else {
-        panic!("expected startup to fail when commit_seed panics");
+        panic!("expected startup to fail when load_seed panics");
     };
 
     // Then startup fails with 500 and aborts background webhook tasks so clock/store are released
     assert!(matches!(err, crate::ServerError::Seed(api) if api.status == 500));
-    for _ in 0..16 {
-        if Arc::strong_count(&clock) == 1 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(Arc::strong_count(&clock), 1);
+    dropped_rx.await.unwrap();
+}
+
+#[tokio::test]
+async fn occupied_extension_port_bind_failure_releases_webhook_tasks_when_server_drops() {
+    use hubdouble_ext::{ExtConfig, ExtensionFactory, ResolvedExtension};
+
+    // Given an already-occupied TCP port assigned to a mounted extension
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+    let factory: Arc<dyn ExtensionFactory> = Arc::new(EchoFactory::new("echo", &["echo_value"]));
+    let config = Config {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        ..Config::default()
+    };
+    let resolved = vec![ResolvedExtension {
+        factory: Arc::clone(&factory),
+        config: ExtConfig {
+            name: "echo",
+            addr: occupied_addr,
+            base_url: format!("http://{occupied_addr}"),
+            seed: None,
+            max_body_bytes: config.max_body_bytes,
+        },
+    }];
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    let clock: Arc<dyn hubdouble_model::Clock> = Arc::new(DropSignalClock::new(dropped_tx));
+    let server = Server::start_with_extensions(
+        config,
+        clock,
+        &|_| None,
+        Registries::new(register),
+        &[factory],
+        resolved,
+    )
+    .unwrap();
+
+    // When binding all listeners fails on the occupied extension port and the server is dropped
+    let Err(err) = server.bind_all().await else {
+        panic!("expected bind_all to fail on an occupied extension port");
+    };
+    drop(server);
+
+    // Then bind fails for the occupied address and dropping the server stops webhook tasks
+    assert!(matches!(err, crate::ServerError::Bind { addr, .. } if addr == occupied_addr));
+    dropped_rx.await.unwrap();
+    drop(occupied);
 }

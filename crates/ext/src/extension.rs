@@ -13,6 +13,7 @@ use crate::http::{ExtAdminRequest, ExtAdminResponse, ExtReply, ExtRequest};
 
 pub type EnvLookup<'a> = dyn Fn(&str) -> Option<String> + 'a;
 pub type ExtFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+pub type SeedRollback = Box<dyn FnOnce() + Send>;
 pub type ResetCommit = Box<dyn FnOnce() + Send>;
 
 /// Startup context handed to [`ExtensionFactory::build`].
@@ -62,19 +63,19 @@ pub trait Extension: Send + Sync + 'static {
         ""
     }
 
-    /// Applies startup seed entries atomically and records the post-seed reset snapshot.
+    /// Applies startup seed entries atomically, records the post-seed reset snapshot, and returns
+    /// a synchronous rollback closure that restores the prior live state and reset snapshot if a
+    /// sibling service's seed fails or panics. When every service succeeds, the caller drops the
+    /// returned [`SeedRollback`] without invoking it.
     ///
     /// # Errors
     ///
     /// [`ExtError::Seed`] naming the entry position on validation failure.
-    fn load_seed(&self, entries: Vec<SeedEntry>, ctx: &ExtSeedCtx<'_>) -> Result<(), ExtError>;
-
-    /// Finalizes a loaded seed after all sibling services have succeeded. Implementations should
-    /// perform only infallible cleanup (such as discarding a pre-seed backup) and must not panic.
-    fn commit_seed(&self) {}
-
-    /// Reverts the last [`Extension::load_seed`] when another service's seed fails.
-    fn rollback_seed(&self) {}
+    fn load_seed(
+        &self,
+        entries: Vec<SeedEntry>,
+        ctx: &ExtSeedCtx<'_>,
+    ) -> Result<SeedRollback, ExtError>;
 
     /// Applies a single object sent to `POST /_hubdouble/extensions/{name}/{kind}`.
     ///

@@ -25,7 +25,6 @@ impl<S: Clone> Drop for Rollback<'_, S> {
 pub struct ExtStore<S: ExtState> {
     state: RwLock<S>,
     snapshot: Mutex<S>,
-    seed_backup: Mutex<Option<(S, S)>>,
 }
 
 impl<S: ExtState> ExtStore<S> {
@@ -35,7 +34,6 @@ impl<S: ExtState> ExtStore<S> {
         ExtStore {
             state: RwLock::new(initial),
             snapshot: Mutex::new(snapshot),
-            seed_backup: Mutex::new(None),
         }
     }
 
@@ -75,32 +73,25 @@ impl<S: ExtState> ExtStore<S> {
         f(&mut self.state.write())
     }
 
-    /// Replaces the live state with `seeded` and records it as the reset snapshot, retaining the
-    /// prior state and snapshot until [`ExtStore::commit_seed`] or [`ExtStore::rollback_seed`].
-    pub fn replace_and_snapshot(&self, seeded: S) {
+    /// Replaces the live state with `seeded` and records it as the reset snapshot, returning the
+    /// prior `(state, snapshot)` so the caller can restore them with [`ExtStore::restore_snapshot`]
+    /// if a sibling service's seed fails.
+    #[must_use]
+    pub fn replace_and_snapshot(&self, seeded: S) -> (S, S) {
         let snap = seeded.clone();
         let mut state = self.state.write();
         let mut snapshot = self.snapshot.lock();
         let prev_state = std::mem::replace(&mut *state, seeded);
         let prev_snapshot = std::mem::replace(&mut *snapshot, snap);
-        *self.seed_backup.lock() = Some((prev_state, prev_snapshot));
+        (prev_state, prev_snapshot)
     }
 
-    /// Drops the pre-seed backup once every service seed has succeeded.
-    pub fn commit_seed(&self) {
-        *self.seed_backup.lock() = None;
-    }
-
-    /// Restores the live state and reset snapshot from before the last
-    /// [`ExtStore::replace_and_snapshot`].
-    pub fn rollback_seed(&self) {
-        let backup = self.seed_backup.lock().take();
-        if let Some((prev_state, prev_snapshot)) = backup {
-            let mut state = self.state.write();
-            let mut snapshot = self.snapshot.lock();
-            *state = prev_state;
-            *snapshot = prev_snapshot;
-        }
+    /// Restores the live state and reset snapshot captured by [`ExtStore::replace_and_snapshot`].
+    pub fn restore_snapshot(&self, prev_state: S, prev_snapshot: S) {
+        let mut state = self.state.write();
+        let mut snapshot = self.snapshot.lock();
+        *state = prev_state;
+        *snapshot = prev_snapshot;
     }
 
     /// Restores live state to the snapshot via [`ExtState::restore_from`].

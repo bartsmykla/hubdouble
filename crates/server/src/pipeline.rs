@@ -80,6 +80,12 @@ pub(crate) struct Inner {
     request_seq: AtomicU64,
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.services.hooks.abort();
+    }
+}
+
 #[derive(Default)]
 struct Who {
     login: Option<String>,

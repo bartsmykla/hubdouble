@@ -22,6 +22,7 @@ pub use config::{
 pub use error::ExtError;
 pub use extension::{
     EnvLookup, ExtFuture, ExtInit, ExtSeedCtx, Extension, ExtensionFactory, ResetCommit, SeedEntry,
+    SeedRollback,
 };
 pub use faults::{FaultQuery, FaultRule, FaultSpec, FaultTable, MAX_BODY_FILL_BYTES, MatchedFault};
 pub use http::{

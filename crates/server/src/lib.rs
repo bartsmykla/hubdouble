@@ -90,6 +90,11 @@ pub struct BoundListeners {
 
 /// A started server: the registries are frozen, webhook workers run, and enabled extensions are
 /// mounted.
+#[derive(Clone)]
+pub struct Server {
+    inner: Arc<pipeline::Inner>,
+}
+
 struct AbortHooksOnDrop<'a> {
     hooks: &'a hubdouble_hooks::Handle,
     armed: bool,
@@ -101,11 +106,6 @@ impl Drop for AbortHooksOnDrop<'_> {
             self.hooks.abort();
         }
     }
-}
-
-#[derive(Clone)]
-pub struct Server {
-    inner: Arc<pipeline::Inner>,
 }
 
 impl Server {

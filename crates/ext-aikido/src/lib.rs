@@ -16,6 +16,7 @@ use ::http::Method;
 use hubdouble_ext::{
     ExtAdminRequest, ExtAdminResponse, ExtError, ExtFuture, ExtInit, ExtReply, ExtRequest,
     ExtSeedCtx, ExtStore, Extension, ExtensionFactory, ExtensionInfo, ResetCommit, SeedEntry,
+    SeedRollback,
 };
 use hubdouble_model::Clock;
 use serde_json::Value;
@@ -124,19 +125,18 @@ impl Extension for AikidoExtension {
         http::operation_id(method, path)
     }
 
-    fn load_seed(&self, entries: Vec<SeedEntry>, ctx: &ExtSeedCtx<'_>) -> Result<(), ExtError> {
+    fn load_seed(
+        &self,
+        entries: Vec<SeedEntry>,
+        ctx: &ExtSeedCtx<'_>,
+    ) -> Result<SeedRollback, ExtError> {
         let seeded =
             seed::build_seeded_state(entries, ctx, self.default_ttl, self.env_client.as_ref())?;
-        self.store.replace_and_snapshot(seeded);
-        Ok(())
-    }
-
-    fn commit_seed(&self) {
-        self.store.commit_seed();
-    }
-
-    fn rollback_seed(&self) {
-        self.store.rollback_seed();
+        let (prev_state, prev_snapshot) = self.store.replace_and_snapshot(seeded);
+        let store = Arc::clone(&self.store);
+        Ok(Box::new(move || {
+            store.restore_snapshot(prev_state, prev_snapshot);
+        }))
     }
 
     fn apply_admin_kind(

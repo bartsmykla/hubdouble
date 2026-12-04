@@ -1192,23 +1192,53 @@ async fn ambiguous_basic_credentials_matching_two_clients_return_401() {
 
     // Then the ambiguous request is rejected with 401 instead of silently picking one client
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
 
-    // When sending a form-encoded token request with invalid UTF-8 percent-encoding
-    let (bad_form_status, _, bad_form_bytes) = send(
+#[tokio::test]
+async fn oauth_token_form_body_with_invalid_utf8_percent_escape_returns_400() {
+    // Given a seeded OAuth client
+    let (mounted, _) = mount(
+        vec![seed_entry(
+            1,
+            "aikido_oauth_client",
+            json!({ "client_id": "client-prod", "client_secret": "secret-prod" }),
+        )],
+        Vec::new(),
+        &[],
+    );
+    let mut form_headers = HeaderMap::new();
+    form_headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
+
+    // When sending a valid form-encoded token request
+    let (ok_status, _, _) = send(
         &mounted,
         Method::POST,
         "/api/oauth/token",
-        basic_headers(
-            "client-prod",
-            "secret-prod",
-            "application/x-www-form-urlencoded",
-        ),
-        "grant_type=client_credentials&client_id=%FF",
+        form_headers.clone(),
+        "grant_type=client_credentials&client_id=client-prod&client_secret=secret-prod",
     )
     .await;
-    assert_eq!(bad_form_status, StatusCode::BAD_REQUEST);
+
+    // Then it mints a token
+    assert_eq!(ok_status, StatusCode::OK);
+
+    // When sending a form-encoded token request with a non-UTF-8 percent escape
+    let (bad_status, _, bad_bytes) = send(
+        &mounted,
+        Method::POST,
+        "/api/oauth/token",
+        form_headers,
+        "grant_type=client_credentials&client_id=%FF&client_secret=secret-prod",
+    )
+    .await;
+
+    // Then it is rejected with 400 invalid_request
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
     assert_eq!(
-        serde_json::from_slice::<Value>(&bad_form_bytes).unwrap()["error"],
+        serde_json::from_slice::<Value>(&bad_bytes).unwrap()["error"],
         "invalid_request"
     );
 }

@@ -14,8 +14,8 @@ use crate::{
     EmptyGitHubCatalog, ExtAdminRequest, ExtAdminResponse, ExtBody, ExtConfig, ExtError, ExtFuture,
     ExtInit, ExtLog, ExtReply, ExtRequest, ExtSeedCtx, ExtState, ExtStore, Extension,
     ExtensionFactory, ExtensionInfo, FaultQuery, FaultSpec, FaultTable, LogGone, MountedExtension,
-    Query, Readiness, ResetCommit, ResolvedExtension, SeedEntry, admin_error_response,
-    admin_json_response, expand_env, html_escape, resolve_extensions,
+    Query, Readiness, ResetCommit, ResolvedExtension, SeedEntry, SeedRollback,
+    admin_error_response, admin_json_response, expand_env, html_escape, resolve_extensions,
 };
 
 #[derive(Clone, Default)]
@@ -102,7 +102,11 @@ impl Extension for DummyExt {
         }
     }
 
-    fn load_seed(&self, entries: Vec<SeedEntry>, _ctx: &ExtSeedCtx<'_>) -> Result<(), ExtError> {
+    fn load_seed(
+        &self,
+        entries: Vec<SeedEntry>,
+        _ctx: &ExtSeedCtx<'_>,
+    ) -> Result<SeedRollback, ExtError> {
         let mut staged = DummyState::default();
         for entry in entries {
             let name = entry
@@ -118,8 +122,11 @@ impl Extension for DummyExt {
             staged.seq += 1;
             staged.items.push(name.to_owned());
         }
-        self.store.replace_and_snapshot(staged);
-        Ok(())
+        let (prev_state, prev_snapshot) = self.store.replace_and_snapshot(staged);
+        let store = Arc::clone(&self.store);
+        Ok(Box::new(move || {
+            store.restore_snapshot(prev_state, prev_snapshot);
+        }))
     }
 
     fn apply_admin_kind(
@@ -312,7 +319,7 @@ fn resolve_extensions_rejects_unknown_duplicate_and_colliding_ports() {
 fn ext_store_rolls_back_on_error_and_panic_and_preserves_sequences_on_reset() {
     // Given a seeded store
     let store = ExtStore::new(DummyState::default());
-    store.replace_and_snapshot(DummyState {
+    let _ = store.replace_and_snapshot(DummyState {
         items: vec!["seed".to_owned()],
         seq: 1,
     });
@@ -595,21 +602,20 @@ fn body_fill_bytes_produces_valid_json_for_small_and_large_sizes() {
 }
 
 #[test]
-fn ext_store_rollback_seed_restores_both_live_state_and_reset_snapshot() {
+fn ext_store_restore_snapshot_restores_both_live_state_and_reset_snapshot() {
     // Given a store with an initial committed seed
     let store = ExtStore::new(DummyState::default());
-    store.replace_and_snapshot(DummyState {
+    let _ = store.replace_and_snapshot(DummyState {
         items: vec!["v1".to_owned()],
         seq: 1,
     });
-    store.commit_seed();
 
-    // When a second seed stages and then rolls back
-    store.replace_and_snapshot(DummyState {
+    // When a second seed stages and then rolls back with the captured backup
+    let (prev_state, prev_snapshot) = store.replace_and_snapshot(DummyState {
         items: vec!["v2".to_owned()],
         seq: 2,
     });
-    store.rollback_seed();
+    store.restore_snapshot(prev_state, prev_snapshot);
 
     // Then both live state and subsequent resets reflect v1
     assert_eq!(

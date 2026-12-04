@@ -1084,7 +1084,9 @@ async fn failed_extension_seed_rolls_back_github_store_atomically() {
     services.hooks.shutdown().await;
 }
 
-struct FailingSeedExt;
+struct FailingSeedExt {
+    panic: bool,
+}
 
 impl hubdouble_ext::Extension for FailingSeedExt {
     fn info(&self) -> hubdouble_ext::ExtensionInfo {
@@ -1102,7 +1104,8 @@ impl hubdouble_ext::Extension for FailingSeedExt {
         &self,
         _entries: Vec<hubdouble_ext::SeedEntry>,
         _ctx: &hubdouble_ext::ExtSeedCtx<'_>,
-    ) -> Result<(), hubdouble_ext::ExtError> {
+    ) -> Result<hubdouble_ext::SeedRollback, hubdouble_ext::ExtError> {
+        assert!(!self.panic, "simulated load_seed panic");
         Err(hubdouble_ext::ExtError::seed(
             hubdouble_model::ApiError::unprocessable("boom"),
         ))
@@ -1142,28 +1145,29 @@ impl hubdouble_ext::Extension for FailingSeedExt {
     }
 }
 
-#[tokio::test]
-async fn failed_later_extension_seed_rolls_back_earlier_aikido_and_github_state() {
+#[expect(
+    clippy::unwrap_used,
+    reason = "test helper builds mounted extensions for multi-extension seed rollback checks"
+)]
+fn build_two_extension_seed_fixture(
+    seed_path: std::path::PathBuf,
+    second: std::sync::Arc<dyn hubdouble_ext::Extension>,
+) -> (
+    std::sync::Arc<hubdouble_admin::Services>,
+    hubdouble_admin::Admin,
+    std::sync::Arc<hubdouble_ext::MountedExtension>,
+) {
     use std::sync::Arc;
 
-    use hubdouble_ext::{ExtConfig, Extension};
+    use hubdouble_ext::ExtConfig;
     use hubdouble_model::{Config, ManualClock, Timestamp};
     use hubdouble_server::Registries;
-    use hubdouble_store::Accounts;
 
-    // Given a seed where GitHub user + Aikido repo succeed, followed by a failing second extension
-    let dir = TempDir::new().unwrap();
-    let seed_path = dir.path().join("multi.yaml");
-    std::fs::write(
-        &seed_path,
-        "- kind: user\n  login: multi-ghost\n- kind: aikido_code_repo\n  id: 55\n  name: r\n  project: p\n  url: https://github.com/p/r\n- kind: failing_item\n  x: 1\n",
-    )
-    .unwrap();
-    let config = Config {
+    let config = Arc::new(Config {
         addr: "127.0.0.1:0".parse().unwrap(),
         seed: Some(seed_path),
         ..Config::default()
-    };
+    });
     let Registries {
         mut store,
         mut git,
@@ -1173,11 +1177,10 @@ async fn failed_later_extension_seed_rolls_back_earlier_aikido_and_github_state(
     let clock: Arc<dyn hubdouble_model::Clock> = Arc::new(ManualClock::new(Timestamp::SEED));
     git.clock(clock.clone());
     store.clock(clock.clone());
-    let config = Arc::new(config);
     let store = store.build_with(config.clone());
     let hooks = hubdouble_hooks::Handle::start(store.clone(), clock.clone()).unwrap();
     let services = Arc::new(hubdouble_admin::Services {
-        store: store.clone(),
+        store,
         git: git.build(),
         hooks,
         clock: clock.clone(),
@@ -1208,12 +1211,11 @@ async fn failed_later_extension_seed_rolls_back_earlier_aikido_and_github_state(
         Arc::clone(&github),
         None,
     ));
-    let failing_ext: Arc<dyn Extension> = Arc::new(FailingSeedExt);
-    let failing_info = failing_ext.info();
-    let failing_mounted = Arc::new(hubdouble_ext::MountedExtension::new(
-        failing_ext,
+    let second_info = second.info();
+    let second_mounted = Arc::new(hubdouble_ext::MountedExtension::new(
+        second,
         ExtConfig {
-            name: "failing",
+            name: second_info.name,
             addr: "127.0.0.1:0".parse().unwrap(),
             base_url: "http://127.0.0.1:8099".to_owned(),
             seed: None,
@@ -1224,16 +1226,39 @@ async fn failed_later_extension_seed_rolls_back_earlier_aikido_and_github_state(
         None,
     ));
     admin.mount_extensions(
-        vec![aikido_factory.info(), failing_info],
-        vec![Arc::clone(&aikido_mounted), failing_mounted],
+        vec![aikido_factory.info(), second_info],
+        vec![Arc::clone(&aikido_mounted), second_mounted],
     );
+    (services, admin, aikido_mounted)
+}
 
-    // When loading the seed fails on the second extension
+#[expect(
+    clippy::unwrap_used,
+    reason = "test helper asserts atomic rollback across GitHub and Aikido stores"
+)]
+async fn assert_second_extension_failure_rolls_back(panic: bool, expected_status: u16) {
+    use std::sync::Arc;
+
+    use hubdouble_store::Accounts;
+
+    // Given a seed where GitHub user + Aikido repo succeed, followed by a failing second extension
+    let dir = TempDir::new().unwrap();
+    let seed_path = dir.path().join("multi.yaml");
+    std::fs::write(
+        &seed_path,
+        "- kind: user\n  login: multi-ghost\n- kind: aikido_code_repo\n  id: 55\n  name: r\n  project: p\n  url: https://github.com/p/r\n- kind: failing_item\n  x: 1\n",
+    )
+    .unwrap();
+    let (services, admin, aikido_mounted) =
+        build_two_extension_seed_fixture(seed_path, Arc::new(FailingSeedExt { panic }));
+
+    // When loading the seed fails or panics on the second extension
     let err = admin.load_seed(&services, &|_| None).unwrap_err();
-    assert_eq!(err.status, 422);
+    assert_eq!(err.status, expected_status);
 
-    // Then both GitHub and the earlier Aikido extension rolled back cleanly
-    let user_found = store
+    // Then both GitHub and the earlier Aikido extension's live state and snapshot rolled back
+    let user_found = services
+        .store
         .view(|tx| Ok(tx.table::<Accounts>().by_login("multi-ghost").is_some()))
         .unwrap();
     assert!(!user_found);
@@ -1247,7 +1272,28 @@ async fn failed_later_extension_seed_rolls_back_earlier_aikido_and_github_state(
         )
         .await;
     assert_eq!(del_resp.status(), StatusCode::NOT_FOUND);
+    aikido_mounted.prepare_reset().unwrap()();
+    let after_reset = aikido_mounted
+        .handle_admin(
+            Method::DELETE,
+            &["code-repos".to_owned(), "55".to_owned()],
+            hubdouble_ext::Query::default(),
+            reqwest::header::HeaderMap::new(),
+            bytes::Bytes::new(),
+        )
+        .await;
+    assert_eq!(after_reset.status(), StatusCode::NOT_FOUND);
     services.hooks.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_later_extension_seed_rolls_back_earlier_aikido_and_github_state() {
+    assert_second_extension_failure_rolls_back(false, 422).await;
+}
+
+#[tokio::test]
+async fn panicking_later_extension_seed_rolls_back_earlier_aikido_and_github_state() {
+    assert_second_extension_failure_rolls_back(true, 500).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1317,176 +1363,4 @@ async fn aikido_reset_rejects_invalid_utf8_query_and_concurrent_reset_with_githu
         }
     };
     tokio::join!(create_loop, reset_loop);
-}
-
-#[derive(Clone, Default)]
-struct PanickingCommitState {
-    seeded: bool,
-}
-
-impl hubdouble_ext::ExtState for PanickingCommitState {
-    fn restore_from(&mut self, seeded: &Self) {
-        *self = seeded.clone();
-    }
-}
-
-struct PanickingCommitExt {
-    store: hubdouble_ext::ExtStore<PanickingCommitState>,
-}
-
-impl hubdouble_ext::Extension for PanickingCommitExt {
-    fn info(&self) -> hubdouble_ext::ExtensionInfo {
-        hubdouble_ext::ExtensionInfo {
-            name: "panicking",
-            description: "panics in commit_seed",
-            default_port: 8097,
-            seed_kinds: &["panicking_item"],
-            operations: &[],
-            expose_health_probes: false,
-        }
-    }
-
-    fn load_seed(
-        &self,
-        _: Vec<hubdouble_ext::SeedEntry>,
-        _: &hubdouble_ext::ExtSeedCtx<'_>,
-    ) -> Result<(), hubdouble_ext::ExtError> {
-        self.store
-            .replace_and_snapshot(PanickingCommitState { seeded: true });
-        Ok(())
-    }
-
-    fn commit_seed(&self) {
-        panic!("simulated commit_seed panic");
-    }
-
-    fn rollback_seed(&self) {
-        self.store.rollback_seed();
-    }
-
-    fn apply_admin_kind(
-        &self,
-        _: &str,
-        _: Value,
-        _: &hubdouble_ext::ExtSeedCtx<'_>,
-    ) -> Result<Value, hubdouble_ext::ExtError> {
-        Err(hubdouble_ext::ExtError::admin(
-            hubdouble_model::ApiError::not_found(),
-        ))
-    }
-
-    fn prepare_reset(&self) -> Result<hubdouble_ext::ResetCommit, hubdouble_ext::ExtError> {
-        Ok(Box::new(|| {}))
-    }
-
-    fn handle(
-        &self,
-        _: hubdouble_ext::ExtRequest,
-    ) -> hubdouble_ext::ExtFuture<hubdouble_ext::ExtReply> {
-        let seeded = self
-            .store
-            .view(|s| Ok::<_, hubdouble_ext::ExtError>(s.seeded))
-            .unwrap_or(false);
-        Box::pin(async move {
-            hubdouble_ext::ExtReply::json(StatusCode::OK, &json!({ "seeded": seeded }))
-        })
-    }
-
-    fn handle_admin(
-        &self,
-        _: hubdouble_ext::ExtAdminRequest,
-    ) -> hubdouble_ext::ExtFuture<hubdouble_ext::ExtAdminResponse> {
-        Box::pin(async {
-            hubdouble_ext::admin_error_response(&hubdouble_model::ApiError::not_found())
-        })
-    }
-}
-
-#[tokio::test]
-async fn panicking_commit_seed_rolls_back_github_and_extension_state() {
-    use std::sync::Arc;
-
-    use hubdouble_admin::{Admin, Registrar, Services};
-    use hubdouble_ext::{ExtConfig, ExtError, ExtStore, Extension};
-    use hubdouble_git::GitBuilder;
-    use hubdouble_model::{Config, ManualClock, Timestamp};
-    use hubdouble_store::{Accounts, StoreBuilder};
-
-    // Given a seed file with a GitHub user and an extension whose commit_seed panics
-    let tmp = TempDir::new().unwrap();
-    let seed_path = tmp.path().join("seed.yaml");
-    std::fs::write(
-        &seed_path,
-        "- kind: user\n  login: rolled-back-on-commit-panic\n- kind: panicking_item\n  ok: true\n",
-    )
-    .unwrap();
-    let clock: Arc<dyn hubdouble_model::Clock> = Arc::new(ManualClock::new(Timestamp::SEED));
-    let mut store_builder = StoreBuilder::new();
-    let mut rest = hubdouble_rest::Registry::new();
-    let mut gql = hubdouble_gql::Registry::new();
-    let mut git = GitBuilder::new(&mut store_builder);
-    let mut admin = Admin::new();
-    let mut r = Registrar {
-        store: &mut store_builder,
-        rest: &mut rest,
-        gql: &mut gql,
-        git: &mut git,
-        admin: &mut admin,
-    };
-    hubdouble_api::register_all(&mut r);
-    let config = Arc::new(Config {
-        seed: Some(seed_path),
-        ..Config::default()
-    });
-    let store = store_builder.build_with(Arc::clone(&config));
-    let hooks = hubdouble_hooks::Handle::start_with(
-        store.clone(),
-        Arc::clone(&clock),
-        hubdouble_hooks::Options::default(),
-    )
-    .unwrap();
-    let services = Services {
-        store: store.clone(),
-        git: git.build(),
-        hooks,
-        clock: Arc::clone(&clock),
-        config,
-    };
-    let ext = Arc::new(PanickingCommitExt {
-        store: ExtStore::new(PanickingCommitState::default()),
-    });
-    let ext_ref = Arc::clone(&ext);
-    let ext_trait: Arc<dyn Extension> = ext;
-    let info = ext_trait.info();
-    let mounted = Arc::new(hubdouble_ext::MountedExtension::new(
-        ext_trait,
-        ExtConfig {
-            name: "panicking",
-            addr: "127.0.0.1:0".parse().unwrap(),
-            base_url: "http://127.0.0.1:8097".to_owned(),
-            seed: None,
-            max_body_bytes: 1024 * 1024,
-        },
-        clock,
-        Arc::new(hubdouble_ext::EmptyGitHubCatalog::default()),
-        None,
-    ));
-    admin.mount_extensions(vec![info], vec![mounted]);
-
-    // When load_seed hits the panicking commit_seed finalizer
-    let err = admin.load_seed(&services, &|_| None).unwrap_err();
-    services.hooks.shutdown().await;
-
-    // Then 500 is returned and both GitHub and extension state rolled back cleanly
-    assert_eq!(err.status, 500);
-    let user_present = store
-        .view(|tx| {
-            Ok(tx
-                .table::<Accounts>()
-                .by_login("rolled-back-on-commit-panic")
-                .is_some())
-        })
-        .unwrap();
-    assert!(!user_present);
-    assert!(!ext_ref.store.view(|s| Ok::<_, ExtError>(s.seeded)).unwrap());
 }

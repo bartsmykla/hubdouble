@@ -208,8 +208,8 @@ impl Admin {
     }
 
     /// Applies `HUBDOUBLE_SEED` together with each enabled extension's seed entries and optional
-    /// per-extension seed file atomically inside [`Store::update_quiet`], finalizes extensions,
-    /// and takes the post-seed reset snapshot. A seed that fails changes nothing.
+    /// per-extension seed file atomically inside [`Store::update_quiet`] and takes the post-seed
+    /// reset snapshot. A seed that fails changes nothing.
     ///
     /// # Errors
     ///
@@ -252,34 +252,31 @@ impl Admin {
             lookup: env,
         };
         let _seed_guard = self.seed_lock.lock();
-        catch_unwind(AssertUnwindSafe(|| {
+        let rollbacks = catch_unwind(AssertUnwindSafe(|| {
             services.store.update_quiet(|tx| {
                 seed::apply(tx, prepared.github, &ctx)?;
                 if prepared_extensions.is_empty() {
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
                 let catalog: Arc<dyn GitHubCatalog> = Arc::new(SeedGitHubCatalog::from_tx(tx));
                 let _tx_catalog = self.catalog_override.enter(Arc::clone(&catalog));
                 let mut guard = RollbackLoaded {
-                    loaded: Vec::with_capacity(prepared_extensions.len()),
+                    rollbacks: Vec::with_capacity(prepared_extensions.len()),
                     armed: true,
                 };
                 for (ext, entries) in prepared_extensions {
-                    ext.apply_prepared_seed(entries, env, catalog.as_ref())
+                    let rollback = ext
+                        .apply_prepared_seed(entries, env, catalog.as_ref())
                         .map_err(hubdouble_ext::ExtError::into_api_error)?;
-                    guard.loaded.push(ext);
-                }
-                for ext in &guard.loaded {
-                    if catch_unwind(AssertUnwindSafe(|| ext.commit_seed())).is_err() {
-                        return Err(ApiError::internal("Finalizing the extension seed panicked"));
-                    }
+                    guard.rollbacks.push(rollback);
                 }
                 guard.armed = false;
-                Ok(())
+                Ok(std::mem::take(&mut guard.rollbacks))
             })
         }))
         .unwrap_or_else(|_| Err(ApiError::internal("Applying the seed panicked")))?;
         *self.snapshot.lock() = Some(Arc::new(services.store.snapshot()));
+        drop(rollbacks);
         Ok(())
     }
 
@@ -304,16 +301,16 @@ impl Admin {
     }
 }
 
-struct RollbackLoaded<'a> {
-    loaded: Vec<&'a Arc<MountedExtension>>,
+struct RollbackLoaded {
+    rollbacks: Vec<hubdouble_ext::SeedRollback>,
     armed: bool,
 }
 
-impl Drop for RollbackLoaded<'_> {
+impl Drop for RollbackLoaded {
     fn drop(&mut self) {
         if self.armed {
-            for done in self.loaded.iter().rev() {
-                let _ = catch_unwind(AssertUnwindSafe(|| done.rollback_seed()));
+            for rollback in self.rollbacks.drain(..).rev() {
+                let _ = catch_unwind(AssertUnwindSafe(rollback));
             }
         }
     }
