@@ -92,6 +92,7 @@ pub struct Admin {
     pub(crate) compiled_extensions: Vec<ExtensionInfo>,
     pub(crate) extensions: Vec<Arc<MountedExtension>>,
     pub(crate) catalog_override: TxCatalogOverride,
+    pub(crate) seed_lock: Mutex<()>,
 }
 
 /// Same-thread transaction-scoped override for `StoreGitHubCatalog`, preventing self-deadlock if
@@ -250,30 +251,37 @@ impl Admin {
             clock: &services.clock,
             lookup: env,
         };
-        let mut guard = RollbackLoaded {
-            loaded: Vec::with_capacity(prepared_extensions.len()),
-            armed: true,
-        };
-        catch_unwind(AssertUnwindSafe(|| {
+        let _seed_guard = self.seed_lock.lock();
+        let loaded = catch_unwind(AssertUnwindSafe(|| {
             services.store.update_quiet(|tx| {
                 seed::apply(tx, prepared.github, &ctx)?;
                 if prepared_extensions.is_empty() {
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
                 let catalog: Arc<dyn GitHubCatalog> = Arc::new(SeedGitHubCatalog::from_tx(tx));
                 let _tx_catalog = self.catalog_override.enter(Arc::clone(&catalog));
+                let mut guard = RollbackLoaded {
+                    loaded: Vec::with_capacity(prepared_extensions.len()),
+                    armed: true,
+                };
                 for (ext, entries) in prepared_extensions {
                     ext.apply_prepared_seed(entries, env, catalog.as_ref())
                         .map_err(hubdouble_ext::ExtError::into_api_error)?;
                     guard.loaded.push(ext);
                 }
-                Ok(())
+                guard.armed = false;
+                Ok(std::mem::take(&mut guard.loaded))
             })
         }))
         .unwrap_or_else(|_| Err(ApiError::internal("Applying the seed panicked")))?;
-        guard.armed = false;
-        for ext in &guard.loaded {
-            let _ = catch_unwind(AssertUnwindSafe(|| ext.commit_seed()));
+        let mut commit_panicked = false;
+        for ext in &loaded {
+            if catch_unwind(AssertUnwindSafe(|| ext.commit_seed())).is_err() {
+                commit_panicked = true;
+            }
+        }
+        if commit_panicked {
+            return Err(ApiError::internal("Finalizing the extension seed panicked"));
         }
         *self.snapshot.lock() = Some(Arc::new(services.store.snapshot()));
         Ok(())

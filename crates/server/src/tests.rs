@@ -610,6 +610,7 @@ struct EchoExt {
     gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     fail_reset: Arc<std::sync::atomic::AtomicBool>,
     panic_commit: Arc<std::sync::atomic::AtomicBool>,
+    panic_commit_seed: Arc<std::sync::atomic::AtomicBool>,
     query_catalog_on_commit: Arc<std::sync::atomic::AtomicBool>,
     query_catalog_on_handle: Arc<std::sync::atomic::AtomicBool>,
     catalog_repos_seen_on_commit: Arc<std::sync::atomic::AtomicUsize>,
@@ -675,6 +676,12 @@ impl hubdouble_ext::Extension for EchoExt {
     }
 
     fn commit_seed(&self) {
+        assert!(
+            !self
+                .panic_commit_seed
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "simulated commit_seed panic"
+        );
         self.store.commit_seed();
     }
 
@@ -794,6 +801,7 @@ struct EchoFactory {
     gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     fail_reset: Arc<std::sync::atomic::AtomicBool>,
     panic_commit: Arc<std::sync::atomic::AtomicBool>,
+    panic_commit_seed: Arc<std::sync::atomic::AtomicBool>,
     query_catalog_on_commit: Arc<std::sync::atomic::AtomicBool>,
     query_catalog_on_handle: Arc<std::sync::atomic::AtomicBool>,
     catalog_repos_seen_on_commit: Arc<std::sync::atomic::AtomicUsize>,
@@ -812,6 +820,7 @@ impl EchoFactory {
             gate: None,
             fail_reset: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             panic_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            panic_commit_seed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             query_catalog_on_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             query_catalog_on_handle: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             catalog_repos_seen_on_commit: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
@@ -848,6 +857,7 @@ impl hubdouble_ext::ExtensionFactory for EchoFactory {
             gate: self.gate.clone(),
             fail_reset: Arc::clone(&self.fail_reset),
             panic_commit: Arc::clone(&self.panic_commit),
+            panic_commit_seed: Arc::clone(&self.panic_commit_seed),
             query_catalog_on_commit: Arc::clone(&self.query_catalog_on_commit),
             query_catalog_on_handle: Arc::clone(&self.query_catalog_on_handle),
             catalog_repos_seen_on_commit: Arc::clone(&self.catalog_repos_seen_on_commit),
@@ -1608,4 +1618,36 @@ async fn concurrent_catalog_lookup_before_ext_store_and_unified_reset_do_not_dea
 
     stop.send(()).unwrap();
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn panicking_extension_commit_seed_fails_startup_before_serving() {
+    use std::sync::atomic::Ordering;
+
+    use hubdouble_ext::ExtensionFactory;
+
+    // Given an extension whose commit_seed finalizer panics during startup seeding
+    let echo = EchoFactory::new("echo", &["echo_value"]);
+    echo.panic_commit_seed.store(true, Ordering::SeqCst);
+    let factory: Arc<dyn ExtensionFactory> = Arc::new(echo);
+    let config = Config {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        ..Config::default()
+    };
+    let resolved = vec![echo_resolved(&factory, "echo", config.max_body_bytes)];
+
+    // When starting the server with that extension
+    let Err(err) = Server::start_with_extensions(
+        config,
+        Arc::new(ManualClock::new(Timestamp::SEED)),
+        &|_| None,
+        Registries::new(register),
+        &[factory],
+        resolved,
+    ) else {
+        panic!("expected startup to fail when commit_seed panics");
+    };
+
+    // Then startup fails with a 500 seed error instead of returning a running server
+    assert!(matches!(err, crate::ServerError::Seed(api) if api.status == 500));
 }

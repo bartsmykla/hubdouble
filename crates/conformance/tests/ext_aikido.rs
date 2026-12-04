@@ -1250,14 +1250,28 @@ async fn failed_later_extension_seed_rolls_back_earlier_aikido_and_github_state(
     services.hooks.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn aikido_reset_rejects_invalid_utf8_query_and_concurrent_reset_with_github_repo_lookup_does_not_deadlock()
  {
-    // Given a seeded GitHub + Aikido server with an active token
+    // Given a seeded GitHub + Aikido server with an active token and an unseeded repo
     let server = seed_sync_server().await;
     let origin = server.extension_origin("aikido").unwrap().to_owned();
     let http = reqwest::Client::new();
     let token = mint_token(&http, &origin, "aikido-client", "top-secret-123").await;
+    let unseeded = server
+        .admin_ext(
+            "aikido",
+            Method::POST,
+            "code-repos",
+            Some(&json!({
+                "name": "unseeded-before-bad-reset",
+                "project": "octo-org",
+                "url": "https://github.com/octo-org/unseeded-before-bad-reset"
+            })),
+        )
+        .await;
+    assert_eq!(unseeded.status, StatusCode::CREATED);
+    let unseeded_id = unseeded.json()["id"].as_i64().unwrap();
 
     // When calling Aikido reset with non-UTF-8 percent-encoded query parameters
     for query in [
@@ -1268,7 +1282,7 @@ async fn aikido_reset_rejects_invalid_utf8_query_and_concurrent_reset_with_githu
         assert_eq!(resp.status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
-    // Then the active token was not revoked
+    // Then neither state reset nor token revocation occurred
     let check = http
         .get(format!("{origin}/api/public/v1/repositories/code"))
         .bearer_auth(&token)
@@ -1276,6 +1290,8 @@ async fn aikido_reset_rejects_invalid_utf8_query_and_concurrent_reset_with_githu
         .await
         .unwrap();
     assert_eq!(check.status(), StatusCode::OK);
+    let repos: Vec<Value> = check.json().await.unwrap();
+    assert!(repos.iter().any(|r| r["id"].as_i64() == Some(unseeded_id)));
 
     // When creating Aikido repos linked via github_repo concurrently with unified resets
     let create_loop = async {

@@ -248,9 +248,10 @@ impl Server {
     }
 
     /// Serves the GitHub listener and all mounted extension listeners concurrently until `shutdown`
-    /// completes, drains open connections across every listener up to one shared
-    /// `config.shutdown_grace` deadline, cancels and joins any remaining connection tasks, then
-    /// stops webhook workers and extension shutdown hooks.
+    /// completes. When extension listeners are bound, open connections and HTTP/2 streams across
+    /// every listener share one `config.shutdown_grace` deadline and any leftover tasks are
+    /// cancelled and joined before stopping webhook workers and running extension shutdown hooks.
+    /// When no extension listeners are bound, uses the lightweight [`Server::serve`] path.
     pub async fn serve_all(&self, listeners: BoundListeners, shutdown: impl Future<Output = ()>) {
         if listeners.extensions.is_empty() {
             self.serve_github_only(listeners.github, shutdown).await;

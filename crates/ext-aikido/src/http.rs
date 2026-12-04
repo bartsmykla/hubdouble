@@ -245,7 +245,13 @@ fn parse_token_body(headers: &HeaderMap, body: &[u8]) -> Result<TokenBody, HttpE
                 "Form body must be valid UTF-8",
             )
         })?;
-        let params = Query::parse(text);
+        let params = Query::parse_strict(text).map_err(|_| {
+            HttpErr::oauth(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Form body contains invalid UTF-8 percent-encoding",
+            )
+        })?;
         return Ok(TokenBody {
             grant_type: params.get("grant_type").map(str::to_owned),
             form_client_id: params.get("client_id").map(str::to_owned),
