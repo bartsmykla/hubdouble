@@ -386,7 +386,8 @@ fn empty_quote_leads(words: &[&str]) -> bool {
 fn without_operator(value: &str) -> &str {
     [">=", "<=", ">", "<"]
         .iter()
-        .find_map(|op| value.strip_prefix(op))
+        .filter_map(|op| value.strip_prefix(op))
+        .find(|rest| !rest.trim_start_matches(RUBY_SPACE).is_empty())
         .unwrap_or(value)
 }
 
@@ -2398,8 +2399,8 @@ impl<'q> Query<'q> {
     /// `..` joins it while a word still follows, and other text in the value is ignored, so
     /// `1 ... 5` and `x 1..5` read as `1..5` and `1... 5` as `1.` to `5`. After a comparison
     /// operator, a count or date is only the first word, and the rest of the value is ignored,
-    /// so `>5 x` reads as `>5`. A date range with an
-    /// empty side is refused when white space separates its `..` from the other side. An
+    /// so `>5 x` reads as `>5`. An operator with no word after it is no operator, so `>` reads
+    /// as the value `>` and `>=` as `>` before `=`. A date range with an empty side is refused when white space separates its `..` from the other side. An
     /// unknown `draft:` or `archived:` value reads as `false`. A
     /// `user:` or `org:` login, and the owner and the name of a `repo:`, name an account or a
     /// repository without their trailing spaces. A `head:` or `base:` of only white space is
@@ -3207,8 +3208,17 @@ mod tests {
                 Refusal::NotDate("2010-01-01..2012"),
             ),
             ("created:\">zzz 2012-01-01\"", Refusal::NotDate("zzz")),
+            ("comments:>", Refusal::NotNumeric(">")),
+            ("comments:\"> \"", Refusal::NotNumeric(">")),
+            ("created:<", Refusal::NotDate("<")),
+            ("comments:>=", Refusal::NotNumeric("=")),
+            ("comments:\"<=\t\"", Refusal::NotNumeric("=")),
+            ("created:\"<= \"", Refusal::NotDate("=")),
+            ("comments:\">5\" comments:>", Refusal::NotNumeric(">")),
         ] {
-            // When REST search parses an operator whose first word is no count or date
+            // When REST search parses an operator whose first word is no count or date, or
+            // an operator with no word after it, which GitHub reads as a value or as `>` or
+            // `<` before `=`
             let q = Query::parse_rest(text);
 
             // Then the refusal names that word, as live searches named it
@@ -3233,7 +3243,7 @@ mod tests {
 
             // Then REST refuses a range of years as no date and finds nothing for a range of
             // days, as live searches of jquery/jquery did, and GraphQL reads it as another
-            // value that is no date
+            // value that is no date, which it searches as text
             assert_eq!(rest.refusal, range.map(Refusal::NotDate), "{value}");
             if range.is_none() {
                 assert_eq!(rest.groups, [Node::Any(Vec::new())], "{value}");
@@ -3243,6 +3253,8 @@ mod tests {
                 Query::parse("created:>zzz").clauses,
                 "{value}"
             );
+            assert_eq!(graphql.terms.len(), 1, "{value}");
+            assert!(graphql.terms[0].text.starts_with("created:"), "{value}");
         }
     }
 
