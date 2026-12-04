@@ -2630,3 +2630,39 @@ fn a_store_without_the_sweep_table_drops_an_expired_event_behind_many_newer_ones
     assert!(!times.contains(&Timestamp::SEED));
     assert_eq!(times.len(), 101);
 }
+
+#[tokio::test(start_paused = true)]
+async fn abort_wakes_drain_and_reset_waiting_on_a_blocked_webhook_with_stopped() {
+    // Given an in-flight webhook blocked on its receiver and a second queued event
+    let store = world_with_issues_hook();
+    let snapshot = store.snapshot();
+    let (hooks, mut hits) = start(&store, |o| o.workers = 1);
+    emit_one(&store, event("issues", WIDGET));
+    emit_one(&store, event("issues", WIDGET));
+    let _blocked = hits.recv().await.unwrap();
+    hooks
+        .shared
+        .wait_stats(|s| s.in_flight == 1 && s.queued == 1)
+        .await;
+
+    // When both drain and reset_with are parked waiting on the blocked delivery and abort runs
+    let drain = tokio::spawn({
+        let hooks = hooks.clone();
+        async move { hooks.drain().await }
+    });
+    let reset = tokio::spawn({
+        let hooks = hooks.clone();
+        async move { hooks.reset_with(&snapshot, |_| {}).await }
+    });
+    hooks.shared.wait_stats(|s| s.queued == 0).await;
+    while hooks.shared.waiter_count() < 2 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!drain.is_finished());
+    assert!(!reset.is_finished());
+    hooks.abort();
+
+    // Then both waiters return HooksError::Stopped instead of hanging
+    assert!(matches!(drain.await.unwrap(), Err(HooksError::Stopped)));
+    assert!(matches!(reset.await.unwrap(), Err(HooksError::Stopped)));
+}

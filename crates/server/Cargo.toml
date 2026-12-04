@@ -16,6 +16,7 @@ http.workspace = true
 http-body-util.workspace = true
 hubdouble-admin.workspace = true
 hubdouble-auth.workspace = true
+hubdouble-ext.workspace = true
 hubdouble-git.workspace = true
 hubdouble-gql.workspace = true
 hubdouble-hooks.workspace = true
@@ -25,6 +26,7 @@ hubdouble-rest.workspace = true
 hubdouble-store.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+parking_lot.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -34,6 +36,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["client"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

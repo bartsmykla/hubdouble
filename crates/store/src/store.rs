@@ -454,6 +454,14 @@ impl Store {
     /// a later reset cannot move it first.
     #[must_use]
     pub fn restore_epoch(&self, s: &Snapshot) -> u64 {
+        self.restore_epoch_with(s, |_| {})
+    }
+
+    /// As [`Store::restore_epoch`], and invokes `on_commit` with a read view of the restored
+    /// transaction before releasing the exclusive store write lock so sibling services can commit
+    /// before any reader observes the restored GitHub state.
+    #[must_use]
+    pub fn restore_epoch_with(&self, s: &Snapshot, on_commit: impl FnOnce(&Tx)) -> u64 {
         let mut state = self.inner.state.write();
         for (id, table) in &mut state.tx.tables {
             if let Some(seeded) = s.tables.get(id) {
@@ -469,7 +477,10 @@ impl Store {
             }
         }
         drop(outbox);
-        self.inner.epoch.fetch_add(1, Ordering::SeqCst) + 1
+        let epoch = self.inner.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        on_commit(&state.tx);
+        drop(state);
+        epoch
     }
 
     /// Bounds the committed entries that wait for delivery: an entry that would make them more

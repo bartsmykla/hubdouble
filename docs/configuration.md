@@ -28,3 +28,7 @@ The [example seed](../examples/client.yaml) reads these values from the environm
 The [Kubernetes Deployment](../deploy/kubernetes/deployment.yaml) advertises `http://hubdouble:8000` as the API base and `https://github.com` as the web URL. The [Secret template](../deploy/kubernetes/secret.yaml) supplies `http://client/webhook` as the webhook target. The smoke task supplies test credentials when it deploys these manifests.
 
 The conformance fixture supplies `HUBDOUBLE_TEST_WEBHOOK_URL` for its temporary webhook receiver. This variable has no server default.
+
+## Extensions
+
+Service double extensions are disabled by default. Enable them with `HUBDOUBLE_EXTENSIONS` or `HUBDOUBLE_EXT_<NAME>_ADDR`. See [Extensions](extensions.md) and [Aikido](aikido.md) for the full variable list (`HUBDOUBLE_EXT_AIKIDO_ADDR`, `HUBDOUBLE_EXT_AIKIDO_BASE_URL`, `HUBDOUBLE_EXT_AIKIDO_SEED`, `HUBDOUBLE_EXT_AIKIDO_TOKEN_TTL_SECONDS`, `HUBDOUBLE_EXT_AIKIDO_CLIENT_ID`, and `HUBDOUBLE_EXT_AIKIDO_CLIENT_SECRET`).

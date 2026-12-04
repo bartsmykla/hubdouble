@@ -116,4 +116,59 @@ mod tests {
             }),
         );
     }
+
+    #[test]
+    fn aikido_kustomize_component_and_overlay_stay_in_sync_with_example_seed() {
+        let base_kustomization: Value = serde_saphyr::from_str(include_str!(
+            "../../../deploy/kubernetes/kustomization.yaml"
+        ))
+        .unwrap();
+        assert_eq!(base_kustomization["kind"], "Kustomization");
+        assert!(
+            !base_kustomization["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "secret.yaml")
+        );
+
+        let component: Value = serde_saphyr::from_str(include_str!(
+            "../../../deploy/kustomize/components/aikido/kustomization.yaml"
+        ))
+        .unwrap();
+        assert_eq!(component["kind"], "Component");
+        assert!(
+            !component["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "secret.yaml")
+        );
+
+        let overlay: Value = serde_saphyr::from_str(include_str!(
+            "../../../deploy/kustomize/overlays/aikido/kustomization.yaml"
+        ))
+        .unwrap();
+        assert_eq!(overlay["kind"], "Kustomization");
+
+        let configmap: Value = serde_saphyr::from_str(include_str!(
+            "../../../deploy/kustomize/components/aikido/configmap.yaml"
+        ))
+        .unwrap();
+        let example = include_str!("../../../examples/client-aikido.yaml");
+        assert_eq!(configmap["data"]["aikido.yaml"], example);
+
+        let deployment_patch: Value = serde_saphyr::from_str(include_str!(
+            "../../../deploy/kustomize/components/aikido/deployment-patch.yaml"
+        ))
+        .unwrap();
+        let container = &deployment_patch["spec"]["template"]["spec"]["containers"][0];
+        assert!(container.get("envFrom").is_none());
+
+        let service_patch: Value = serde_saphyr::from_str(include_str!(
+            "../../../deploy/kustomize/components/aikido/service-patch.yaml"
+        ))
+        .unwrap();
+        assert_eq!(service_patch["spec"]["ports"][0]["port"], 8001);
+    }
 }

@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use http::Method;
 use hubdouble_admin::Registrar;
+use hubdouble_ext::{ExtConfig, ExtensionFactory, ResolvedExtension};
 use hubdouble_git::GitBuilder;
 use hubdouble_model::{Config, ManualClock, Timestamp};
-use hubdouble_server::{Registries, Server};
+use hubdouble_server::{BoundListeners, Registries, Server};
 use hubdouble_store::StoreBuilder;
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -29,6 +30,8 @@ pub struct Builder {
     seed: Vec<Value>,
     seed_file: Option<PathBuf>,
     env: HashMap<String, String>,
+    extensions: Vec<Arc<dyn ExtensionFactory>>,
+    extension_seeds: HashMap<String, PathBuf>,
 }
 
 impl Builder {
@@ -74,6 +77,20 @@ impl Builder {
     #[must_use]
     pub fn env(mut self, name: &str, value: &str) -> Builder {
         self.env.insert(name.to_owned(), value.to_owned());
+        self
+    }
+
+    /// Enables a service double extension on its own ephemeral `127.0.0.1:0` listener.
+    #[must_use]
+    pub fn extension(mut self, factory: Arc<dyn ExtensionFactory>) -> Builder {
+        self.extensions.push(factory);
+        self
+    }
+
+    /// Attaches a per-extension YAML or JSON seed file loaded in addition to the shared seed.
+    #[must_use]
+    pub fn extension_seed_file(mut self, name: &str, path: impl Into<PathBuf>) -> Builder {
+        self.extension_seeds.insert(name.to_owned(), path.into());
         self
     }
 
@@ -131,15 +148,37 @@ impl Builder {
             .filter(|op| op.registered)
             .map(|op| op.operation_id)
             .collect();
-        let server = Server::start(config, clock.clone(), &lookup, registries)
-            .unwrap_or_else(|e| panic!("start the test server: {e}"));
+        let BoundExtensions {
+            listeners: ext_listeners,
+            addrs: ext_addrs,
+            origins: ext_origins,
+            resolved,
+        } = bind_extensions(
+            &self.extensions,
+            &self.extension_seeds,
+            config.max_body_bytes,
+        )
+        .await;
+        let server = Server::start_with_extensions(
+            config,
+            clock.clone(),
+            &lookup,
+            registries,
+            &self.extensions,
+            resolved,
+        )
+        .unwrap_or_else(|e| panic!("start the test server: {e}"));
         let recorder = Recorder::from_process_env();
         receiver.record_with(recorder.clone(), server.services().store.clone());
         let (stop, stopped) = oneshot::channel::<()>();
         let serving = server.clone();
+        let bound = BoundListeners {
+            github: listener,
+            extensions: ext_listeners,
+        };
         tokio::spawn(async move {
             serving
-                .serve(listener, async {
+                .serve_all(bound, async {
                     let _ = stopped.await;
                 })
                 .await;
@@ -154,7 +193,56 @@ impl Builder {
             stop: Some(stop),
             registered: Arc::new(registered),
             recorder,
+            extension_addrs: ext_addrs,
+            extension_origins: ext_origins,
         }
+    }
+}
+
+struct BoundExtensions {
+    listeners: Vec<(&'static str, TcpListener)>,
+    addrs: HashMap<&'static str, SocketAddr>,
+    origins: HashMap<&'static str, String>,
+    resolved: Vec<ResolvedExtension>,
+}
+
+async fn bind_extensions(
+    extensions: &[Arc<dyn ExtensionFactory>],
+    seeds: &HashMap<String, PathBuf>,
+    max_body_bytes: usize,
+) -> BoundExtensions {
+    let mut listeners = Vec::with_capacity(extensions.len());
+    let mut addrs = HashMap::with_capacity(extensions.len());
+    let mut origins = HashMap::with_capacity(extensions.len());
+    let mut resolved = Vec::with_capacity(extensions.len());
+    for factory in extensions {
+        let name = factory.info().name;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("bind extension {name}: {e}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("read extension {name} address: {e}"));
+        let origin = format!("http://{addr}");
+        addrs.insert(name, addr);
+        origins.insert(name, origin.clone());
+        resolved.push(ResolvedExtension {
+            factory: Arc::clone(factory),
+            config: ExtConfig {
+                name,
+                addr,
+                base_url: origin,
+                seed: seeds.get(name).cloned(),
+                max_body_bytes,
+            },
+        });
+        listeners.push((name, listener));
+    }
+    BoundExtensions {
+        listeners,
+        addrs,
+        origins,
+        resolved,
     }
 }
 
@@ -193,6 +281,8 @@ pub struct TestServer {
     stop: Option<oneshot::Sender<()>>,
     pub(crate) registered: Arc<HashSet<&'static str>>,
     pub(crate) recorder: Recorder,
+    extension_addrs: HashMap<&'static str, SocketAddr>,
+    extension_origins: HashMap<&'static str, String>,
 }
 
 impl TestServer {
@@ -210,7 +300,42 @@ impl TestServer {
             seed: Vec::new(),
             seed_file: None,
             env: HashMap::new(),
+            extensions: Vec::new(),
+            extension_seeds: HashMap::new(),
         }
+    }
+
+    /// Returns the bound loopback socket address of an enabled extension.
+    #[must_use]
+    pub fn extension_addr(&self, name: &str) -> Option<SocketAddr> {
+        self.extension_addrs.get(name).copied()
+    }
+
+    /// Returns `http://127.0.0.1:<port>` (root origin, no path prefix) for an enabled extension.
+    #[must_use]
+    pub fn extension_origin(&self, name: &str) -> Option<&str> {
+        self.extension_origins.get(name).map(String::as_str)
+    }
+
+    /// A request to an extension's admin API (`path` under `/_hubdouble/extensions/{name}/`).
+    ///
+    /// # Panics
+    ///
+    /// When the request cannot be sent.
+    pub async fn admin_ext(
+        &self,
+        name: &str,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Answer {
+        let suffix = path.trim_start_matches('/');
+        let full = if suffix.is_empty() {
+            format!("extensions/{name}")
+        } else {
+            format!("extensions/{name}/{suffix}")
+        };
+        self.admin(method, &full, body).await
     }
 
     /// A request to the admin API (`path` under `/_hubdouble/`) with the admin token.

@@ -849,3 +849,7 @@ kubectl apply -f deploy/kubernetes/configmap.yaml -f deploy/kubernetes/deploymen
 ```
 
 Keep the [ConfigMap](../deploy/kubernetes/configmap.yaml) in sync with [the example seed](../examples/client.yaml).
+
+## Extension seed kinds
+
+When service double extensions are enabled, their namespaced kinds (such as `aikido_oauth_client`, `aikido_code_repo`, `aikido_issue_group`, and `aikido_issue`) may be included directly in `HUBDOUBLE_SEED` or placed in a dedicated `HUBDOUBLE_EXT_<NAME>_SEED` file. Extension kinds apply after GitHub kinds so they can cross-reference seeded GitHub repositories. See [Extensions](extensions.md) and [Aikido](aikido.md).

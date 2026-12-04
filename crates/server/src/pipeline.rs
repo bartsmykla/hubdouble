@@ -18,6 +18,7 @@ use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hubdouble_admin::{Admin, Fault, FaultQuery, LogEntry, Services};
 use hubdouble_auth::{Actor, Target};
+use hubdouble_ext::{MountedExtension, Readiness};
 use hubdouble_git::ReadJobs;
 use hubdouble_model::{Account, AccountKind, ApiError, FieldError, Repo, Scope, Timestamp};
 use hubdouble_render::Urls;
@@ -70,12 +71,19 @@ pub(crate) type HttpResponse = Response<Full<Bytes>>;
 
 pub(crate) struct Inner {
     pub(crate) services: Arc<Services>,
+    pub(crate) extensions: Arc<[Arc<MountedExtension>]>,
     rest: hubdouble_rest::Registry,
     gql: hubdouble_gql::Registry,
     admin: Admin,
     root_urls: Urls,
     v3_urls: Urls,
     request_seq: AtomicU64,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.services.hooks.abort();
+    }
 }
 
 #[derive(Default)]
@@ -109,11 +117,13 @@ impl Inner {
         rest: hubdouble_rest::Registry,
         gql: hubdouble_gql::Registry,
         admin: Admin,
+        extensions: Vec<Arc<MountedExtension>>,
     ) -> Inner {
         Inner {
             root_urls: Urls::new(&services.config, ""),
             v3_urls: Urls::new(&services.config, "/api/v3"),
             services,
+            extensions: extensions.into(),
             rest,
             gql,
             admin,
@@ -123,7 +133,18 @@ impl Inner {
 
     pub(crate) async fn handle(&self, req: Request<Incoming>, peer: IpAddr) -> HttpResponse {
         let path = req.uri().path();
-        if path == "/healthz" || path == "/readyz" {
+        if path == "/healthz" {
+            return plain(StatusCode::OK, "ok");
+        }
+        if path == "/readyz" {
+            for ext in self.extensions.iter() {
+                if let Readiness::NotReady { reason } = ext.readiness() {
+                    return plain(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("extension {} not ready: {reason}", ext.name()),
+                    );
+                }
+            }
             return plain(StatusCode::OK, "ok");
         }
         if path == "/_hubdouble" || path.starts_with("/_hubdouble/") {
@@ -1638,8 +1659,8 @@ fn set(headers: &mut HeaderMap, name: &'static str, value: &str) {
     }
 }
 
-pub(crate) fn plain(status: StatusCode, body: &'static str) -> HttpResponse {
-    let mut response = Response::new(Full::new(Bytes::from_static(body.as_bytes())));
+pub(crate) fn plain(status: StatusCode, body: impl Into<Bytes>) -> HttpResponse {
+    let mut response = Response::new(Full::new(body.into()));
     *response.status_mut() = status;
     response.headers_mut().insert(
         header::CONTENT_TYPE,

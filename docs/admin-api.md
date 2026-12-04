@@ -122,3 +122,7 @@ Each path below supports `GET` and `DELETE`. Both methods take no body. `GET` re
 | `/_hubdouble/actions/repos/{owner}/{repo}/environments/{environment}/variables/{name}` |
 
 Encode a slash in `{environment}` as `%2F`. Names of environments and entries match with ASCII letters in any case.
+
+## Extensions
+
+Enabled service double extensions expose shared lifecycle, log, fault injection, and dynamic seed routes under `/_hubdouble/extensions/{name}/...` plus `GET /_hubdouble/extensions`. `POST /_hubdouble/reset` resets GitHub and every enabled extension together atomically, and extension requests appear in `/_hubdouble/log` with a `"service"` field (sharing its 50,000-entry ring window with GitHub traffic). See [Extensions](extensions.md) and [Aikido](aikido.md).

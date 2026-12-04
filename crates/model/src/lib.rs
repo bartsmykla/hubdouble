@@ -21,7 +21,7 @@ pub use event::Event;
 pub use glob::{codeowners_glob, codeowners_glob_within, glob};
 pub use repo_access::RepoAccess;
 pub use ruleset::{RepositoryPropertyValues, RulesetRepository, ref_matches};
-pub use secret::{SEAL_SEED, SealKey, SecretFamily, SecretOwner};
+pub use secret::{SEAL_SEED, SealKey, SecretFamily, SecretOwner, equal_in_constant_time};
 pub use time::{
     Clock, ManualClock, QueryTime, SystemClock, Timestamp, TimestampError, civil_from_days,
 };

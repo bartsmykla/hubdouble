@@ -277,6 +277,21 @@ impl Handle {
         self.shared.reset(snapshot).await
     }
 
+    /// As [`Handle::reset`], running `on_commit` synchronously right after restoring `snapshot`
+    /// and before awaiting in-flight webhook attempts so sibling services commit at the same
+    /// reset boundary even if the wait is later cancelled.
+    ///
+    /// # Errors
+    ///
+    /// [`HooksError::Stopped`] when the runtime is already stopped or dropped while it waits.
+    pub async fn reset_with(
+        &self,
+        snapshot: &Snapshot,
+        on_commit: impl FnOnce(&hubdouble_store::Tx),
+    ) -> Result<(), HooksError> {
+        self.shared.reset_with(snapshot, on_commit).await
+    }
+
     #[must_use]
     pub fn stats(&self) -> Stats {
         self.shared.stats()
@@ -285,5 +300,13 @@ impl Handle {
     /// Stops the publisher and the workers after their current attempts.
     pub async fn shutdown(&self) {
         self.shared.shutdown().await;
+    }
+
+    /// Cancels the publisher and worker tasks immediately without waiting, used to clean up
+    /// background tasks when synchronous startup fails or an unserved `Server` is dropped. Any
+    /// callers waiting in [`Handle::drain`] or [`Handle::reset_with`] wake with
+    /// [`HooksError::Stopped`].
+    pub fn abort(&self) {
+        self.shared.abort();
     }
 }

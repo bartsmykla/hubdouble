@@ -15,6 +15,7 @@ http.workspace = true
 http-body-util.workspace = true
 hubdouble-admin.workspace = true
 hubdouble-auth.workspace = true
+hubdouble-ext.workspace = true
 hubdouble-git.workspace = true
 hubdouble-gql.workspace = true
 hubdouble-hooks.workspace = true

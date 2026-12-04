@@ -1,20 +1,23 @@
+use std::collections::HashMap;
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::Poll;
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Method, Request};
 use http_body_util::Full;
+use hubdouble_ext::{ExtLogSink, ExtensionInfo, GitHubCatalog, GitHubRepoRef, MountedExtension};
 use hubdouble_git::{Git, GitBuilder};
 use hubdouble_model::{ApiError, Clock, Config};
 use hubdouble_rest::Params;
-use hubdouble_store::{Snapshot, Store, StoreBuilder, TxMut};
+use hubdouble_store::{Accounts, Repos, Snapshot, Store, StoreBuilder, Tx, TxMut};
 use hyper::body::Incoming;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use crate::faults::Faults;
 use crate::log::Log;
@@ -86,6 +89,59 @@ pub struct Admin {
     pub(crate) snapshot: Mutex<Option<Arc<Snapshot>>>,
     pub(crate) log: Arc<Log>,
     pub(crate) faults: Faults,
+    pub(crate) compiled_extensions: Vec<ExtensionInfo>,
+    pub(crate) extensions: Vec<Arc<MountedExtension>>,
+    pub(crate) catalog_override: TxCatalogOverride,
+    pub(crate) seed_lock: Mutex<()>,
+}
+
+/// Same-thread transaction-scoped override for `StoreGitHubCatalog`, preventing self-deadlock if
+/// an extension queries its factory-supplied [`GitHubCatalog`] while GitHub's store write lock is
+/// held during seeding or unified reset.
+#[derive(Clone, Default)]
+pub struct TxCatalogOverride {
+    active: Arc<RwLock<HashMap<ThreadId, Arc<dyn GitHubCatalog>>>>,
+}
+
+impl TxCatalogOverride {
+    /// Returns the active transaction catalog when called on the thread that installed it.
+    #[must_use]
+    pub fn current(&self) -> Option<Arc<dyn GitHubCatalog>> {
+        self.active
+            .read()
+            .get(&std::thread::current().id())
+            .cloned()
+    }
+
+    pub(crate) fn enter(&self, catalog: Arc<dyn GitHubCatalog>) -> TxCatalogGuard<'_> {
+        let tid = std::thread::current().id();
+        let prev = self.active.write().insert(tid, catalog);
+        TxCatalogGuard {
+            active: &self.active,
+            tid,
+            prev,
+        }
+    }
+}
+
+pub(crate) struct TxCatalogGuard<'a> {
+    active: &'a RwLock<HashMap<ThreadId, Arc<dyn GitHubCatalog>>>,
+    tid: ThreadId,
+    prev: Option<Arc<dyn GitHubCatalog>>,
+}
+
+impl Drop for TxCatalogGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.active.write();
+        match self.prev.take() {
+            Some(prev) => {
+                map.insert(self.tid, prev);
+            }
+            None => {
+                map.remove(&self.tid);
+            }
+        }
+    }
 }
 
 impl Admin {
@@ -128,8 +184,32 @@ impl Admin {
         .await
     }
 
-    /// Applies `HUBDOUBLE_SEED` with [`Store::update_quiet`] and takes the reset snapshot. A seed
-    /// that fails changes nothing.
+    /// Attaches compiled extension metadata and enabled mounted extensions before serving.
+    pub fn mount_extensions(
+        &mut self,
+        compiled: Vec<ExtensionInfo>,
+        mounted: Vec<Arc<MountedExtension>>,
+    ) {
+        self.compiled_extensions = compiled;
+        self.extensions = mounted;
+    }
+
+    /// Returns a log sink that forwards extension requests into the unified `/_hubdouble/log`.
+    #[must_use]
+    pub fn extension_log_sink(&self) -> ExtLogSink {
+        let log = self.log.clone();
+        Arc::new(move |entry| log.record_extension(entry))
+    }
+
+    /// Returns the shared transaction-catalog override handle for `StoreGitHubCatalog`.
+    #[must_use]
+    pub fn catalog_override(&self) -> TxCatalogOverride {
+        self.catalog_override.clone()
+    }
+
+    /// Applies `HUBDOUBLE_SEED` together with each enabled extension's seed entries and optional
+    /// per-extension seed file atomically inside [`Store::update_quiet`] and takes the post-seed
+    /// reset snapshot. A seed that fails changes nothing.
     ///
     /// # Errors
     ///
@@ -150,19 +230,53 @@ impl Admin {
             None => Vec::new(),
         };
         let base = services.config.seed.as_deref().and_then(Path::parent);
-        let entries = seed::prepare(values, &self.kinds, env, base)?;
+        let mut prepared = seed::prepare_with_extensions(
+            values,
+            &self.kinds,
+            &self.extensions,
+            &self.compiled_extensions,
+            env,
+            base,
+        )?;
+        let mut prepared_extensions = Vec::with_capacity(self.extensions.len());
+        for ext in &self.extensions {
+            let entries = prepared.extensions.remove(ext.name()).unwrap_or_default();
+            let ready = ext
+                .prepare_seed(entries, env)
+                .map_err(hubdouble_ext::ExtError::into_api_error)?;
+            prepared_extensions.push((ext, ready));
+        }
         let ctx = seed::Env {
             git: &services.git,
             clock: &services.clock,
             lookup: env,
         };
-        catch_unwind(AssertUnwindSafe(|| {
-            services
-                .store
-                .update_quiet(|tx| seed::apply(tx, entries, &ctx))
+        let _seed_guard = self.seed_lock.lock();
+        let rollbacks = catch_unwind(AssertUnwindSafe(|| {
+            services.store.update_quiet(|tx| {
+                seed::apply(tx, prepared.github, &ctx)?;
+                if prepared_extensions.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let catalog: Arc<dyn GitHubCatalog> = Arc::new(SeedGitHubCatalog::from_tx(tx));
+                let _tx_catalog = self.catalog_override.enter(Arc::clone(&catalog));
+                let mut guard = RollbackLoaded {
+                    rollbacks: Vec::with_capacity(prepared_extensions.len()),
+                    armed: true,
+                };
+                for (ext, entries) in prepared_extensions {
+                    let rollback = ext
+                        .apply_prepared_seed(entries, env, catalog.as_ref())
+                        .map_err(hubdouble_ext::ExtError::into_api_error)?;
+                    guard.rollbacks.push(rollback);
+                }
+                guard.armed = false;
+                Ok(std::mem::take(&mut guard.rollbacks))
+            })
         }))
         .unwrap_or_else(|_| Err(ApiError::internal("Applying the seed panicked")))?;
         *self.snapshot.lock() = Some(Arc::new(services.store.snapshot()));
+        drop(rollbacks);
         Ok(())
     }
 
@@ -184,6 +298,95 @@ impl Admin {
     #[must_use]
     pub fn fault(&self, query: &FaultQuery<'_>) -> Option<Fault> {
         self.faults.take(query)
+    }
+}
+
+struct RollbackLoaded {
+    rollbacks: Vec<hubdouble_ext::SeedRollback>,
+    armed: bool,
+}
+
+impl Drop for RollbackLoaded {
+    fn drop(&mut self) {
+        if self.armed {
+            for rollback in self.rollbacks.drain(..).rev() {
+                let _ = catch_unwind(AssertUnwindSafe(rollback));
+            }
+        }
+    }
+}
+
+pub(crate) struct SeedGitHubCatalog {
+    repos: Vec<GitHubRepoRef>,
+    by_full_name: HashMap<(String, String), usize>,
+    by_id: HashMap<i64, usize>,
+    base_url: String,
+    web_url: String,
+}
+
+impl SeedGitHubCatalog {
+    pub(crate) fn from_tx(tx: &Tx) -> SeedGitHubCatalog {
+        let accounts = tx.table::<Accounts>();
+        let web_url = tx.config().web_url.clone();
+        let base_url = tx.config().base_url.clone();
+        let mut repos = Vec::new();
+        let mut by_full_name = HashMap::new();
+        let mut by_id = HashMap::new();
+        for repo in tx.table::<Repos>().iter() {
+            let owner = accounts.author(repo.owner_id);
+            let full_name = format!("{}/{}", owner.login, repo.name);
+            let idx = repos.len();
+            by_full_name.insert(
+                (
+                    owner.login.to_ascii_lowercase(),
+                    repo.name.to_ascii_lowercase(),
+                ),
+                idx,
+            );
+            by_id.insert(repo.id, idx);
+            repos.push(GitHubRepoRef {
+                id: repo.id,
+                owner: owner.login.clone(),
+                name: repo.name.clone(),
+                web_url: format!("{web_url}/{full_name}"),
+                full_name,
+                default_branch: repo.default_branch.clone(),
+                private: repo.is_private(),
+            });
+        }
+        SeedGitHubCatalog {
+            repos,
+            by_full_name,
+            by_id,
+            base_url,
+            web_url,
+        }
+    }
+}
+
+impl GitHubCatalog for SeedGitHubCatalog {
+    fn repo_by_full_name(&self, owner: &str, name: &str) -> Option<GitHubRepoRef> {
+        let idx = *self
+            .by_full_name
+            .get(&(owner.to_ascii_lowercase(), name.to_ascii_lowercase()))?;
+        self.repos.get(idx).cloned()
+    }
+
+    fn repo_by_id(&self, id: i64) -> Option<GitHubRepoRef> {
+        let idx = *self.by_id.get(&id)?;
+        self.repos.get(idx).cloned()
+    }
+
+    fn repos(&self) -> Vec<GitHubRepoRef> {
+        self.repos.clone()
+    }
+
+    fn github_base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn github_web_url(&self) -> &str {
+        &self.web_url
     }
 }
 

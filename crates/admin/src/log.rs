@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use hubdouble_ext::ExtLogRecord;
 use hubdouble_hooks::Notice;
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -20,6 +21,8 @@ pub(crate) struct Logged {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum What {
     Request {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        service: Option<&'static str>,
         method: String,
         path: String,
         operation_id: String,
@@ -52,15 +55,22 @@ impl What {
     fn line(&self) -> String {
         match self {
             What::Request {
+                service,
                 method,
                 path,
                 operation_id,
                 actor,
                 status,
-            } => format!(
-                "{method} {path} {operation_id} {status} {}",
-                actor.as_deref().unwrap_or("")
-            ),
+            } => match service {
+                Some(svc) => format!(
+                    "{svc} {method} {path} {operation_id} {status} {}",
+                    actor.as_deref().unwrap_or("")
+                ),
+                None => format!(
+                    "{method} {path} {operation_id} {status} {}",
+                    actor.as_deref().unwrap_or("")
+                ),
+            },
             What::Event {
                 app_id,
                 delivery_id,
@@ -159,6 +169,18 @@ impl Log {
 
     pub(crate) fn record(&self, e: &LogEntry<'_>) {
         self.push(What::Request {
+            service: None,
+            method: e.method.to_owned(),
+            path: e.path.to_owned(),
+            operation_id: e.operation_id.to_owned(),
+            actor: e.actor.map(str::to_owned),
+            status: e.status,
+        });
+    }
+
+    pub(crate) fn record_extension(&self, e: &ExtLogRecord<'_>) {
+        self.push(What::Request {
+            service: Some(e.service),
             method: e.method.to_owned(),
             path: e.path.to_owned(),
             operation_id: e.operation_id.to_owned(),

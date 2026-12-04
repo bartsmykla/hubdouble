@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use bytes::Bytes;
 use hubdouble_model::{Clock, Delivery, DeliveryRequest, DeliveryResponse, Timestamp};
@@ -242,6 +242,7 @@ pub(crate) struct Shared {
     changed: watch::Sender<u64>,
     drains: mpsc::UnboundedSender<oneshot::Sender<i64>>,
     last_id: AtomicI64,
+    aborted: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) pool: Pool,
 }
@@ -272,6 +273,7 @@ impl Shared {
             changed: watch::Sender::new(0),
             drains,
             last_id: AtomicI64::new(0),
+            aborted: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             pool: Pool::new(options.workers.max(1)),
             options,
@@ -295,6 +297,9 @@ impl Shared {
             if done(&self.state.lock()) {
                 return Ok(());
             }
+            if self.aborted.load(Ordering::Acquire) {
+                return Err(HooksError::Stopped);
+            }
             changed.changed().await.map_err(|_| HooksError::Stopped)?;
         }
     }
@@ -308,9 +313,20 @@ impl Shared {
     }
 
     pub(crate) async fn reset(&self, snapshot: &Snapshot) -> Result<(), HooksError> {
+        self.reset_with(snapshot, |_| {}).await
+    }
+
+    pub(crate) async fn reset_with(
+        &self,
+        snapshot: &Snapshot,
+        on_commit: impl FnOnce(&hubdouble_store::Tx),
+    ) -> Result<(), HooksError> {
+        if self.items.is_closed() {
+            return Err(HooksError::Stopped);
+        }
         let epoch = {
             let mut st = self.state.lock();
-            let epoch = self.store.restore_epoch(snapshot);
+            let epoch = self.store.restore_epoch_with(snapshot, on_commit);
             self.drop_older(&mut st, epoch);
             self.forget_discarded_hooks(&mut st);
             self.limit_restored_logs(&mut st);
@@ -509,6 +525,11 @@ impl Shared {
         let _ = self.wait_until(|st| f(&self.stats_of(st))).await;
     }
 
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.changed.receiver_count()
+    }
+
     pub(crate) fn stats(&self) -> Stats {
         self.stats_of(&self.state.lock())
     }
@@ -535,6 +556,16 @@ impl Shared {
         }
         for worker in tasks {
             let _ = worker.await;
+        }
+        self.notify();
+    }
+
+    pub(crate) fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        self.items.close();
+        self.space.close();
+        for task in std::mem::take(&mut *self.tasks.lock()) {
+            task.abort();
         }
         self.notify();
     }

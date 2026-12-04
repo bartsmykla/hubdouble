@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -160,9 +161,21 @@ impl Admin {
                     Err(e) => error_response(&e),
                 }
             }
+            (&Method::GET, ["extensions"]) => self.list_extensions(),
+            (_, ["extensions", name, rest @ ..]) => {
+                let ext_name = (*name).to_owned();
+                let subpath: Vec<String> = rest.iter().map(|s| (*s).to_owned()).collect();
+                self.dispatch_extension(&ext_name, method, &subpath, request, &services)
+                    .await
+            }
             (&Method::POST, [kind]) if self.kinds.iter().any(|(k, _)| k == kind) => {
                 let name = (*kind).to_owned();
                 self.create(&name, request, &services).await
+            }
+            (&Method::POST, [kind]) if self.find_extension_by_kind(kind).is_some() => {
+                let kind_name = (*kind).to_owned();
+                self.create_extension_kind(&kind_name, request, &services)
+                    .await
             }
             _ => {
                 let found = self
@@ -189,9 +202,119 @@ impl Admin {
         let snapshot = self.snapshot.lock().clone().ok_or_else(|| {
             ApiError::conflict("No seed is loaded, so there is nothing to reset to")
         })?;
-        services.hooks.reset(&snapshot).await?;
-        self.log.reset();
+        let mut commits = Vec::with_capacity(self.extensions.len());
+        for ext in &self.extensions {
+            let commit = ext
+                .prepare_reset()
+                .map_err(hubdouble_ext::ExtError::into_api_error)?;
+            commits.push((Arc::clone(ext), commit));
+        }
+        let mut commit_panicked = false;
+        services
+            .hooks
+            .reset_with(&snapshot, |tx| {
+                let _tx_catalog = (!commits.is_empty()).then(|| {
+                    let catalog: Arc<dyn hubdouble_ext::GitHubCatalog> =
+                        Arc::new(crate::contract::SeedGitHubCatalog::from_tx(tx));
+                    self.catalog_override.enter(catalog)
+                });
+                for (ext, commit) in commits {
+                    if catch_unwind(AssertUnwindSafe(commit)).is_ok() {
+                        ext.reset_log();
+                    } else {
+                        commit_panicked = true;
+                    }
+                }
+                if !commit_panicked {
+                    self.log.reset();
+                }
+            })
+            .await?;
+        if commit_panicked {
+            return Err(ApiError::internal("Extension reset commit failed"));
+        }
         Ok(())
+    }
+
+    fn list_extensions(&self) -> AdminResponse {
+        let mut items: Vec<Value> = Vec::new();
+        for info in &self.compiled_extensions {
+            if let Some(mounted) = self.extensions.iter().find(|e| e.name() == info.name) {
+                items.push(mounted.status_json());
+            } else {
+                items.push(json!({
+                    "name": info.name,
+                    "description": info.description,
+                    "enabled": false,
+                    "default_port": info.default_port,
+                    "seed_kinds": info.seed_kinds,
+                    "operations": info.operations,
+                }));
+            }
+        }
+        for mounted in &self.extensions {
+            if !self
+                .compiled_extensions
+                .iter()
+                .any(|info| info.name == mounted.name())
+            {
+                items.push(mounted.status_json());
+            }
+        }
+        json_response(StatusCode::OK, &items)
+    }
+
+    fn find_extension_by_kind(&self, kind: &str) -> Option<&Arc<hubdouble_ext::MountedExtension>> {
+        self.extensions
+            .iter()
+            .find(|ext| ext.info().seed_kinds.contains(&kind))
+    }
+
+    async fn create_extension_kind(
+        &self,
+        kind: &str,
+        request: Request<Incoming>,
+        services: &Services,
+    ) -> AdminResponse {
+        let Some(ext) = self.find_extension_by_kind(kind) else {
+            return error_response(&ApiError::not_found());
+        };
+        let bytes = match Limited::new(request.into_body(), services.config.max_body_bytes)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => return error_response(&ApiError::new(413, "Payload Too Large")),
+        };
+        ext.apply_admin_kind_http(kind, &bytes)
+    }
+
+    async fn dispatch_extension(
+        &self,
+        name: &str,
+        method: Method,
+        subpath: &[String],
+        request: Request<Incoming>,
+        services: &Services,
+    ) -> AdminResponse {
+        let Some(ext) = self.extensions.iter().find(|e| e.name() == name) else {
+            return error_response(&ApiError::not_found());
+        };
+        let (parts, body) = request.into_parts();
+        let Ok(query) = hubdouble_ext::Query::parse_strict(parts.uri.query().unwrap_or("")) else {
+            return error_response(&ApiError::unprocessable(
+                "Query parameters must be valid UTF-8",
+            ));
+        };
+        let bytes = match Limited::new(body, services.config.max_body_bytes)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => return error_response(&ApiError::new(413, "Payload Too Large")),
+        };
+        ext.handle_admin(method, subpath, query, parts.headers, bytes)
+            .await
     }
 
     fn log_since(&self, query: &Query) -> AdminResponse {

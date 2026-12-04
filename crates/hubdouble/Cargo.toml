@@ -8,9 +8,16 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["ext-aikido"]
+ext-aikido = ["hubdouble-extensions/aikido"]
+ext-all = ["hubdouble-extensions/all"]
+
 [dependencies]
 http.workspace = true
 hubdouble-api.workspace = true
+hubdouble-ext.workspace = true
+hubdouble-extensions.workspace = true
 hubdouble-model.workspace = true
 hubdouble-rest.workspace = true
 hubdouble-server.workspace = true
