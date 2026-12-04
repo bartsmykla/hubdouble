@@ -2400,15 +2400,16 @@ impl<'q> Query<'q> {
     /// `1 ... 5` and `x 1..5` read as `1..5` and `1... 5` as `1.` to `5`. After a comparison
     /// operator, a count or date is only the first word, and the rest of the value is ignored,
     /// so `>5 x` reads as `>5`. An operator with no word after it is no operator, so `>` reads
-    /// as the value `>` and `>=` as `>` before `=`. A date range with an empty side is refused when white space separates its `..` from the other side. An
-    /// unknown `draft:` or `archived:` value reads as `false`. A
-    /// `user:` or `org:` login, and the owner and the name of a `repo:`, name an account or a
-    /// repository without their trailing spaces. A `head:` or `base:` of only white space is
-    /// ignored, and a `project:` refuses the query. The first negated `archived:` decides, else
-    /// the first `archived:`, and either one replaces `is:archived`. The first `reason:` decides,
-    /// also when its value is unknown, which finds nothing, else the first negated `reason:` with a
-    /// known value. The last `review:` with a known value decides, else a `review:` with an unknown
-    /// value, which finds nothing, else each negated one with a known value applies. The last
+    /// as the value `>` and `>=` as `>` before `=`. A date range with an empty side is refused
+    /// when white space separates its `..` from the other side. An unknown `draft:` or
+    /// `archived:` value reads as `false`. A `user:` or `org:` login, and the owner and the name
+    /// of a `repo:`, name an account or a repository without their trailing spaces. A `head:`
+    /// or `base:` of only white space is ignored, and a `project:` refuses the query. The first
+    /// negated `archived:` decides, else the first `archived:`, and either one replaces
+    /// `is:archived`. The first `reason:` decides, also when its value is unknown, which finds
+    /// nothing, else the first negated `reason:` with a known value. The last `review:` with a
+    /// known value decides, else a `review:` with an unknown value, which finds nothing, else
+    /// each negated one with a known value applies. The last
     /// `linked:` with the known value `pr` or `issue` applies, else the last negated one, and
     /// others are ignored, but with no known value the query is refused. It finds the items with a
     /// closing reference, or without one when negated, of the `is:` or `type:` kind, else of both
@@ -2423,9 +2424,8 @@ impl<'q> Query<'q> {
     /// any case, a negated `language:` each positive one of the same language, and a negated count
     /// or date qualifier each positive one of the same name and either the same text without the
     /// space around it, the same comparison operator and first word, or the same two sides of its
-    /// range, where
-    /// a date range whose first side sorts as text after its second counts with its sides swapped,
-    /// as it also reads.
+    /// range, where a date range whose first side sorts as text after its second counts with its
+    /// sides swapped, as it also reads.
     pub(crate) fn parse_rest(text: &'q str) -> Query<'q> {
         let mut parser = Parser::new();
         if token_spans(text).any(|span| negation(&text[span]).0) {
