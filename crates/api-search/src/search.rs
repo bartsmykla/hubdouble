@@ -9,8 +9,8 @@ use hubdouble_auth::{Actor, Target, authorize};
 use hubdouble_git::{Ancestry, Git, ObjectId};
 use hubdouble_gql::{Args, Conn, Ctx, ErrorType, GqlError, Obj, Resolved, connection};
 use hubdouble_model::{
-    Account, Grant, Issue, IssueState, Pull, ReactionContent, ReactionSubjectKind, Repo,
-    Requirement, ReviewState, Scope, StateReason, Visibility,
+    Account, AccountKind, Grant, Issue, IssueState, Pull, ReactionContent, ReactionSubjectKind,
+    Repo, Requirement, ReviewState, Scope, StateReason, Visibility,
 };
 use hubdouble_store::{
     Accounts, IssueComments, Issues, Labels, Reactions, Repos, ReviewComments, Reviews, Teams, Tx,
@@ -152,10 +152,7 @@ pub(crate) fn targets(tx: &Tx, actor: &Actor, q: &Query<'_>) -> Targets {
             _ => {}
         }
     }
-    let searchable = |repo: &Arc<Repo>| {
-        authorize(tx, actor, &PULLS, Target::Repo(repo)).is_ok()
-            || authorize(tx, actor, &ISSUES, Target::Repo(repo)).is_ok()
-    };
+    let searchable = |repo: &Arc<Repo>| searchable(tx, actor, repo);
     let named = repos
         .iter()
         .filter_map(|full| named_repo(tx, full))
@@ -191,6 +188,29 @@ pub(crate) fn people_known(tx: &Tx, actor: &Actor, q: &Query<'_>) -> bool {
         }
     }
     keys.iter().all(|(_, known)| *known)
+}
+
+fn searchable(tx: &Tx, actor: &Actor, repo: &Arc<Repo>) -> bool {
+    authorize(tx, actor, &PULLS, Target::Repo(repo)).is_ok()
+        || authorize(tx, actor, &ISSUES, Target::Repo(repo)).is_ok()
+}
+
+/// Whether the query names a repository or an account, and each one that it names is an
+/// organization or a repository that the actor can search in one, the only scope in which
+/// GitHub knows issue statuses.
+pub(crate) fn organization_scope(tx: &Tx, actor: &Actor, q: &Query<'_>) -> bool {
+    let organization = |a: &Account| a.kind == AccountKind::Organization;
+    let in_organization = |full: &&str| {
+        named_repo(tx, full)
+            .filter(|repo| searchable(tx, actor, repo))
+            .and_then(|repo| tx.table::<Accounts>().get(repo.owner_id))
+            .is_some_and(|a| organization(a))
+    };
+    !(q.repos.is_empty() && q.owners.is_empty())
+        && q.repos.iter().all(in_organization)
+        && q.owners
+            .iter()
+            .all(|login| lookup(tx, actor, login).is_some_and(|a| organization(a)))
 }
 
 /// The issues and pull requests that the query finds, read from at most `repo_limit` of the
@@ -242,22 +262,45 @@ pub(crate) fn run<'t>(
                 (hit, title_matches(i, &terms), i.created_at, i.id)
             });
         }
+        _ if !q.then.is_empty() => {
+            found.sort_unstable_by_key(|(i, _)| (i.created_at, i.id));
+            for &key in q.then.iter().rev().chain([&(q.sort, q.ascending)]) {
+                found.sort_by_cached_key(|(i, _)| sort_value(tx, i, key, q.ascending));
+            }
+        }
         SortKey::BestMatch | SortKey::Created => {
             found.sort_unstable_by_key(|(i, _)| (i.created_at, i.id));
         }
         SortKey::Updated => found.sort_unstable_by_key(|(i, _)| (i.updated_at, i.id)),
-        SortKey::Comments => found.sort_by_cached_key(|(i, _)| (comments(tx, i), i.id)),
-        SortKey::Reactions(content) => {
-            found.sort_by_cached_key(|(i, _)| (reactions(tx, i, content), i.id));
-        }
-        SortKey::Interactions => {
-            found.sort_by_cached_key(|(i, _)| (comments(tx, i) + reactions(tx, i, None), i.id));
-        }
+        key => found.sort_by_cached_key(|(i, _)| {
+            (
+                sort_value(tx, i, (key, q.ascending), q.ascending),
+                i.created_at,
+                i.id,
+            )
+        }),
     }
     if !q.ascending {
         found.reverse();
     }
     found.into_iter().map(|(i, _)| i).collect()
+}
+
+fn sort_value(tx: &Tx, i: &Issue, (key, ascending): (SortKey, bool), first: bool) -> (bool, i64) {
+    let (none_last, value) = match key {
+        SortKey::BestMatch | SortKey::Created => (false, i.created_at.0),
+        SortKey::Updated => (false, i.updated_at.0),
+        SortKey::Comments => (false, comments(tx, i)),
+        SortKey::Reactions(content) => {
+            let count = reactions(tx, i, content);
+            (ascending && content.is_some() && count == 0, count)
+        }
+        SortKey::Interactions => (false, comments(tx, i) + reactions(tx, i, None)),
+    };
+    (
+        none_last == first,
+        if ascending == first { value } else { !value },
+    )
 }
 
 fn query_numbers(q: &Query<'_>) -> Vec<i64> {
@@ -332,8 +375,11 @@ fn repos<'t>(tx: &'t Tx, actor: &Actor, q: &Query<'_>) -> impl Iterator<Item = &
 
 fn named_repo<'t>(tx: &'t Tx, full: &str) -> Option<&'t Arc<Repo>> {
     let (owner, name) = full.split_once('/')?;
-    let owner = tx.table::<Accounts>().by_login(owner)?;
-    tx.table::<Repos>().by_name(owner.id, name)
+    let owner = tx
+        .table::<Accounts>()
+        .by_login(owner.trim_end_matches(' '))?;
+    tx.table::<Repos>()
+        .by_name(owner.id, name.trim_end_matches(' '))
 }
 
 fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
@@ -489,6 +535,7 @@ fn filter(env: &Env<'_>, f: &Filter<'_>, repo: &Repo, issue: Option<&Issue>) -> 
         (Filter::Reason(reason), Some(i)) => {
             i.state == IssueState::Closed && i.state_reason == Some(*reason)
         }
+        (Filter::InProgress, Some(i)) => pull.is_some() && i.state == IssueState::Open,
     })
 }
 
@@ -1144,6 +1191,97 @@ mod tests {
         let mut found = [false];
         Phrases::new([&quoted(query)]).find_in(haystack, &mut found, &mut Vec::new());
         found[0]
+    }
+
+    fn public_repo(id: i64, owner_id: i64) -> Repo {
+        Repo {
+            id,
+            node_id: format!("R_{id}"),
+            owner_id,
+            name: "repo".to_owned(),
+            description: None,
+            homepage: None,
+            language: None,
+            topics: Vec::new(),
+            visibility: Visibility::Public,
+            fork_of: None,
+            default_branch: "main".to_owned(),
+            archived: false,
+            disabled: false,
+            is_template: false,
+            has_issues: true,
+            has_projects: false,
+            has_wiki: false,
+            has_discussions: false,
+            allow_merge_commit: true,
+            allow_squash_merge: true,
+            allow_rebase_merge: true,
+            squash_merge_commit_title: hubdouble_model::SquashMergeCommitTitle::CommitOrPrTitle,
+            squash_merge_commit_message: hubdouble_model::SquashMergeCommitMessage::CommitMessages,
+            allow_auto_merge: false,
+            delete_branch_on_merge: false,
+            collaborators: Vec::new(),
+            created_at: hubdouble_model::Timestamp::SEED,
+            updated_at: hubdouble_model::Timestamp::SEED,
+            pushed_at: None,
+        }
+    }
+
+    #[test]
+    fn issue_statuses_are_known_only_in_a_scope_of_organizations_and_their_repositories() {
+        // Given an organization and a user that each own a public repository, as `jquery` and
+        // `octocat` do on GitHub
+        let store = hubdouble_store::StoreBuilder::new().build();
+        let seeded = store.update(|tx| {
+            for (id, login, kind) in [
+                (1, "org", AccountKind::Organization),
+                (2, "user", AccountKind::User),
+            ] {
+                tx.table_mut::<Accounts>().insert(Account {
+                    id,
+                    node_id: format!("A_{id}"),
+                    login: login.to_owned(),
+                    kind,
+                    ..Account::ghost()
+                })?;
+                tx.table_mut::<Repos>().insert(public_repo(id + 10, id))?;
+            }
+            Ok(())
+        });
+        assert!(seeded.is_ok());
+
+        // When anonymous REST queries name scopes of them, of names that do not exist, of
+        // negated names alone, or no scope
+        let scoped = |text: &str| {
+            store.view(|tx| {
+                Ok(organization_scope(
+                    tx,
+                    &Actor::Anonymous,
+                    &Query::parse_rest(text),
+                ))
+            })
+        };
+
+        // Then only a scope that names organizations and their repositories alone knows
+        // issue statuses, as GitHub's validation error of an unknown `status:` tells
+        for (text, known) in [
+            ("repo:org/repo status:zzz", true),
+            ("org:org status:zzz", true),
+            ("user:org status:zzz", true),
+            ("repo:org/repo -repo:org/repo status:zzz", true),
+            ("status:zzz", false),
+            ("status:zzz -repo:org/repo", false),
+            ("user:user status:zzz", false),
+            ("org:user status:zzz", false),
+            ("repo:user/repo status:zzz", false),
+            ("repo:org/repo repo:user/repo status:zzz", false),
+            ("repo:user/repo org:org status:zzz", false),
+            ("user:user user:org status:zzz", false),
+            ("repo:org/nothing status:zzz", false),
+            ("org:nothing status:zzz", false),
+        ] {
+            assert_eq!(scoped(text).ok(), Some(known), "{text}");
+        }
     }
 
     #[test]

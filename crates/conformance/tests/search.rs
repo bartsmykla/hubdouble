@@ -3,10 +3,11 @@ use hubdouble_admin::Registrar;
 use hubdouble_model::{
     Access, ApiError, Enforcement, Issue, IssueComment, IssueState, Label, Pull, PullRef, Repo,
     Review, ReviewComment, ReviewState, Rule, Ruleset, RulesetSource, RulesetTarget, Side,
-    StateReason, SubjectType, Timestamp, Token, TokenKind, node_id,
+    StateReason, Status, StatusState, SubjectType, Timestamp, Token, TokenKind, node_id,
 };
 use hubdouble_store::{
-    IssueComments, Issues, Labels, Repos, ReviewComments, Reviews, Rulesets, Tokens, TxMut,
+    IssueComments, Issues, Labels, Repos, ReviewComments, Reviews, Rulesets, Statuses, Tokens,
+    TxMut,
 };
 use hubdouble_testkit::{Answer, GoGithub, Graphql, TestServer, fixture};
 use serde_json::{Value, json};
@@ -186,16 +187,16 @@ fn insert(tx: &mut TxMut<'_>, age: i64, item: &Item) -> Result<(), ApiError> {
     let pull = match item.branches {
         Some((head, base)) => {
             let pull_id = tx.next_id();
-            let branch = |name: &str| PullRef {
+            let branch = |name: &str, sha: String| PullRef {
                 repo_id: Some(item.repo),
                 ref_name: name.into(),
-                sha: "0".repeat(40),
+                sha,
             };
             Some(Pull {
                 id: pull_id,
                 node_id: node_id::entity(node_id::PULL_REQUEST, pull_id),
-                head: branch(head),
-                base: branch(base),
+                head: branch(head, format!("{pull_id:040x}")),
+                base: branch(base, "0".repeat(40)),
                 draft: item.draft,
                 merged_at: item.merged.then_some(Timestamp::SEED),
                 merge_commit_sha: None,
@@ -1357,9 +1358,67 @@ async fn rest_search_reads_bad_and_repeated_qualifier_values_as_github_does() {
 }
 
 #[tokio::test]
-async fn a_close_reason_finds_the_issues_closed_for_it() {
-    // Given Write docs closed with no reason, an open issue, and issues closed as not planned,
-    // closed as a duplicate, and reopened
+async fn an_unknown_state_value_finds_nothing_unless_a_known_state_gives_the_state() {
+    // Given the open, closed and all items of acme/public
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        item_titles(&found)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let (open, closed) = (titles("is:open").await, titles("is:closed").await);
+    let all = titles("").await;
+    let cases: &[(&str, &[String])] = &[
+        ("state:CLOSED+state:open", &open),
+        ("state:open+state:CLOSED", &open),
+        ("state:zzz+state:open", &open),
+        ("state:CLOSED+is:open", &open),
+        ("state:zzz+is:open", &open),
+        ("state:zzz+is:closed", &closed),
+        ("state:CLOSED+state:closed+state:open", &all),
+        ("state:zzz+-state:zzz", &all),
+        ("-state:zzz+state:zzz", &all),
+        ("state:CLOSED+-state:CLOSED", &all),
+        ("state:zzz+state:open+-state:closed", &open),
+        ("state:zzz+-state:zzz+-state:open", &closed),
+        ("state:CLOSED", &[]),
+        ("state:CLOSED+-state:closed", &[]),
+        ("state:Zzz+-state:zzz", &[]),
+        ("state:zzz+-state:yyy", &[]),
+        ("state:zzz+state:open+-state:open", &[]),
+        ("state:zzz+is:merged", &[]),
+        ("is:zzz+is:open", &[]),
+        ("is:open+is:zzz", &[]),
+        ("type:zzz+type:issue", &[]),
+        ("type:issue+type:zzz", &[]),
+        ("is:zzz+state:open", &[]),
+    ];
+    assert!(!open.is_empty() && !closed.is_empty() && open != all);
+    for (query, expected) in cases {
+        // When a query with an unknown state:, is: or type: value runs through REST
+        let found = titles(query).await;
+
+        // Then a negated state: drops each positive state: of the same value in the same case,
+        // and an unknown state: value left gives way to is:open or is:closed or to a positive
+        // state: with a known value left, in any order, but not to a negated state: or
+        // is:merged, while an unknown is: or type: value finds nothing beside any other, as
+        // live jquery/jquery searches found the 72 issues of is:issue state:open for
+        // state:CLOSED state:open, state:open state:CLOSED, state:zzz state:open and
+        // state:CLOSED is:open, the 98 items of is:open for state:zzz is:open and state:zzz
+        // state:open -state:closed, the 5566 of is:closed for state:zzz is:closed and
+        // state:zzz -state:zzz -state:open, all 2394 issues for state:CLOSED state:closed
+        // state:open, all 5664 items for state:zzz -state:zzz in either order and for
+        // state:CLOSED -state:CLOSED, and none for state:CLOSED, state:CLOSED -state:closed,
+        // state:Zzz -state:zzz, state:zzz -state:yyy, state:zzz state:open -state:open,
+        // state:zzz is:merged, is:zzz is:open, is:open is:zzz, type:zzz type:issue,
+        // type:issue type:zzz and is:zzz state:open
+        assert_eq!(found, *expected, "{query}");
+    }
+}
+
+async fn server_with_close_reasons() -> TestServer {
     let server = server().await;
     server
         .server
@@ -1397,6 +1456,44 @@ async fn a_close_reason_finds_the_issues_closed_for_it() {
             Ok(())
         })
         .unwrap_or_else(|e| panic!("seed the issues: {e:?}"));
+    server
+}
+
+fn succeed_head_of(server: &TestServer, number: i64) {
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            let sha = tx
+                .table::<Issues>()
+                .by_number(PUBLIC, number)
+                .and_then(|i| Some(i.pull.as_ref()?.head.sha.clone()))
+                .ok_or_else(ApiError::not_found)?;
+            let id = tx.next_id();
+            tx.table_mut::<Statuses>().insert(Status {
+                id,
+                node_id: node_id::entity(node_id::STATUS, id),
+                repo_id: PUBLIC,
+                sha,
+                state: StatusState::Success,
+                context: "ci".into(),
+                description: None,
+                target_url: None,
+                creator_id: fixture::ALICE_ID,
+                created_at: Timestamp::SEED,
+                updated_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the commit status: {e:?}"));
+}
+
+#[tokio::test]
+async fn a_close_reason_finds_the_issues_closed_for_it() {
+    // Given Write docs closed with no reason, an open issue, and issues closed as not planned,
+    // closed as a duplicate, and reopened
+    let server = server_with_close_reasons().await;
 
     for (reason, expected) in [
         ("completed", "Write docs"),
@@ -1460,6 +1557,653 @@ async fn a_close_reason_finds_the_issues_closed_for_it() {
         // -reason:not_planned, and all 8789 issues for -reason:foo -reason:duplicate
         assert_eq!(found, *expected, "{query}");
     }
+}
+
+#[tokio::test]
+async fn an_issue_status_finds_the_items_of_its_state_in_a_repository_of_an_organization() {
+    // Given the open pull Proposal alpha, whose head alone has a successful commit status,
+    // the draft Proposal beta, the merged pull Fix the parser, the closed pull Old proposal,
+    // the open issue Parser crashes, Write docs closed with no reason, and issues closed as
+    // not planned, closed as a duplicate, and reopened, in acme/public of the organization
+    // acme
+    let server = server_with_close_reasons().await;
+    succeed_head_of(&server, 1);
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    let done = ["Fix the parser", "Old proposal", "Write docs"];
+    let in_progress = ["Proposal alpha", "Proposal beta"];
+    let pulls = [
+        "Fix the parser",
+        "Old proposal",
+        "Proposal alpha",
+        "Proposal beta",
+    ];
+    let open_issues = ["Parser crashes", "Reopened"];
+    let all: Vec<&str> = [
+        &done[..],
+        &in_progress,
+        &open_issues,
+        &["Duplicate", "Not planned"],
+    ]
+    .concat();
+    let but = |left: &[&str]| -> Vec<&str> {
+        all.iter()
+            .copied()
+            .filter(|title| !left.contains(title))
+            .collect()
+    };
+    let cases: &[(&str, Vec<&str>)] = &[
+        ("status:done", done.to_vec()),
+        ("status:Done", done.to_vec()),
+        ("status:%22not+planned%22", vec!["Not planned"]),
+        ("status:%22Not+Planned%22", vec!["Not planned"]),
+        ("status:Duplicate", vec!["Duplicate"]),
+        ("status:%22in+progress%22", in_progress.to_vec()),
+        ("status:%22In+Progress%22", in_progress.to_vec()),
+        ("status:backlog", Vec::new()),
+        ("status:todo", Vec::new()),
+        ("status:%22in+review%22", Vec::new()),
+        ("status:IN_PROGRESS", Vec::new()),
+        ("status:cancelled", Vec::new()),
+        ("-status:done", but(&done)),
+        ("-status:backlog", all.clone()),
+        (
+            "status:done+status:duplicate",
+            [&done[..], &["Duplicate"]].concat(),
+        ),
+        ("status:backlog+status:done", done.to_vec()),
+        ("status:done+-status:done", Vec::new()),
+        (
+            "-status:done+-status:%22not+planned%22",
+            but(&[&done[..], &["Not planned"]].concat()),
+        ),
+        ("status:%22in+progress%22+status:pending", pulls.to_vec()),
+        ("status:success", vec!["Proposal alpha"]),
+        (
+            "status:done+status:success",
+            [&done[..], &["Proposal alpha"]].concat(),
+        ),
+        ("status:success+status:pending", pulls.to_vec()),
+        ("-status:success+-status:pending", but(&pulls)),
+        ("status:done+status:SUCCESS", done.to_vec()),
+        ("status:error+status:done", done.to_vec()),
+    ];
+    for (query, expected) in cases {
+        // When the items are searched by issue statuses through REST
+        let mut expected = expected.clone();
+        expected.sort_unstable();
+        let found = titles(query).await;
+
+        // Then Done finds closed pulls and the issues closed as completed, Not planned and
+        // Duplicate the issues closed for them, and In progress open pulls, each in any case,
+        // while Backlog, Todo, In review, in_progress and Cancelled, which only a stored status
+        // gives, find nothing; a commit state finds the pulls whose head has it; the issue
+        // statuses and commit states of a query find any of them, a commit state in another
+        // case or one that no pull has adds nothing, and each negated one drops its items, as
+        // live jquery/jquery searches, where every issue has the status null, found 5434 items
+        // for status:done and status:Done as for is:closed reason:completed, 130 for
+        // status:"not planned" and 2 for status:duplicate as for their reasons, 23 open pulls
+        // for status:"In Progress", all but the 3 opened since mid-November 2026, which alone
+        // status:"in review" found, none for status:backlog, status:todo, status:in_progress
+        // and status:cancelled,
+        // 5436 for status:done status:duplicate, 5434 for status:backlog status:done,
+        // status:done status:SUCCESS and status:done status:error, 5444 for status:done
+        // status:success, as for the 5434 of status:done and the 10 of status:success
+        // -status:done, 198 for the 176 of status:success and the 22 of status:failure,
+        // none for status:done -status:done, and the 100 left of 230 for -status:done
+        // -status:"not planned"
+        assert_eq!(found, expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn a_negated_commit_state_drops_the_same_positive_one_but_a_negated_issue_status_does_not() {
+    // Given Proposal alpha, whose head alone has a successful commit status, the pending pulls
+    // Proposal beta, Fix the parser and Old proposal, Write docs closed with no reason, and
+    // other issues in acme/public of the organization acme
+    let server = server_with_close_reasons().await;
+    succeed_head_of(&server, 1);
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    let (all, pending) = (titles("").await, titles("status:pending").await);
+    let (not_pending, not_success) = (
+        titles("-status:pending").await,
+        titles("-status:success").await,
+    );
+    let success = titles("status:success").await;
+    let cases: &[(&str, &[String])] = &[
+        ("status:pending+-status:pending", &not_pending),
+        ("-status:pending+status:pending", &not_pending),
+        ("status:success+-status:success", &not_success),
+        ("status:error+-status:error", &all),
+        ("status:SUCCESS+-status:SUCCESS", &all),
+        ("status:error+-status:ERROR", &[]),
+        ("status:pending+-status:PENDING", &pending),
+        ("status:pending+status:success+-status:pending", &success),
+        (
+            "status:pending+status:done+-status:pending",
+            &["Write docs".to_owned()],
+        ),
+        ("status:%22in+progress%22+-status:%22in+progress%22", &[]),
+        (
+            "status:done+status:pending+-status:done",
+            &["Proposal beta".to_owned()],
+        ),
+    ];
+    assert!(![&all, &not_pending, &not_success].contains(&&pending));
+    assert_eq!(success, ["Proposal alpha"]);
+    for (query, expected) in cases {
+        // When a status and its negation are searched through REST
+        let found = titles(query).await;
+
+        // Then a negated commit state drops each positive one of the same value in the same
+        // case, as live jquery/jquery searches found the 2592 of -status:pending for
+        // status:pending -status:pending in either order, the 5488 of -status:success for
+        // status:success -status:success, all 5664 items for status:error -status:error and
+        // status:SUCCESS -status:SUCCESS, none for status:error -status:ERROR, and the 3072
+        // of status:pending for status:pending -status:PENDING; it still drops its items from
+        // the other statuses, as they found the 176 of status:success for status:pending
+        // status:success -status:pending and 2373 of the 5434 of status:done for
+        // status:pending status:done -status:pending; and a negated issue status keeps its
+        // positive one and drops its items, as they found none for status:"in progress"
+        // -status:"in progress" and status:done -status:done, and 11 of the 3072 of
+        // status:pending for status:done status:pending -status:done
+        assert_eq!(found, *expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn a_negated_issue_status_beside_dropped_commit_states_finds_nothing() {
+    // Given Proposal alpha, open and alone with a successful commit status on its head, the
+    // pending pulls, and issues closed for each reason in acme/public of the organization acme
+    let server = server_with_close_reasons().await;
+    succeed_head_of(&server, 1);
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    let (all, not_pending) = (titles("").await, titles("-status:pending").await);
+    let neither = titles("-status:pending+-status:success").await;
+    let success = titles("status:success").await;
+    let cases: &[(&str, &[String])] = &[
+        ("status:pending+-status:pending+-status:backlog", &[]),
+        ("-status:backlog+status:pending+-status:pending", &[]),
+        ("status:pending+-status:pending+-status:done", &[]),
+        (
+            "status:pending+-status:pending+-status:%22in+progress%22",
+            &[],
+        ),
+        (
+            "status:pending+-status:pending+-status:%22not+planned%22",
+            &[],
+        ),
+        ("status:pending+-status:pending+-status:todo", &[]),
+        ("status:error+-status:error+-status:done", &[]),
+        ("status:SUCCESS+-status:SUCCESS+-status:backlog", &[]),
+        ("status:pending+-status:pending+-status:success", &neither),
+        ("-status:pending+-status:backlog", &not_pending),
+        ("-status:backlog", &all),
+        (
+            "status:pending+status:success+-status:pending+-status:done",
+            &success,
+        ),
+    ];
+    assert!(!not_pending.is_empty() && neither != not_pending);
+    assert_eq!(success, ["Proposal alpha"]);
+    for (query, expected) in cases {
+        // When positive commit states, negated ones and a negated issue status are searched
+        // through REST
+        let found = titles(query).await;
+
+        // Then the search finds nothing once the negated commit states drop every positive one
+        // and a negated issue status stands beside them, as live jquery/jquery searches found
+        // none for status:pending -status:pending with -status:backlog in either order or with
+        // -status:done, -status:"in progress", -status:"not planned" or -status:todo, and none
+        // for status:error -status:error -status:done and status:SUCCESS -status:SUCCESS
+        // -status:backlog; a negated commit state there does not, as they found 2416 for
+        // status:pending -status:pending -status:success; without positive commit states the
+        // negated issue status only drops its items, as they found the 2592 of -status:pending
+        // for -status:pending -status:backlog and all 5664 for -status:backlog; and a positive
+        // commit state left keeps its items, as they found 10 of the 176 of status:success for
+        // status:pending status:success -status:pending -status:done
+        assert_eq!(found, *expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn a_negated_rest_qualifier_drops_the_same_positive_one_where_github_does() {
+    // Given the items of acme/public: pulls by bob and alice with heads under prompts/ to
+    // main and one fix-parser pull to develop, issues by carol and alice, the labels bug,
+    // Bug and docs, no comment, no assignee, no milestone and no language
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    let all = titles("").await;
+    let not_bob = titles("-author:bob").await;
+    let neither = titles("-author:bob+-author:alice").await;
+    let not_alice = titles("-involves:alice").await;
+    let not_bug = titles("-label:bug").await;
+    let not_docs_or_bug = titles("-label:docs,bug").await;
+    let not_prompts = titles("-head:prompts").await;
+    let not_main = titles("-base:main").await;
+    for set in [&not_bob, &neither, &not_alice, &not_bug, &not_docs_or_bug] {
+        assert!(!set.is_empty() && *set != all);
+    }
+    assert!(!not_prompts.is_empty() && !not_main.is_empty());
+    let cases: &[(&str, &[String])] = &[
+        ("author:bob+-author:BOB", &not_bob),
+        ("-author:bob+author:bob", &not_bob),
+        (
+            "author:bob+author:alice+-author:bob+-author:alice",
+            &neither,
+        ),
+        ("involves:alice+-involves:alice", &not_alice),
+        ("assignee:alice+-assignee:ALICE", &all),
+        ("mentions:alice+-mentions:alice", &all),
+        ("commenter:alice+-commenter:alice", &all),
+        ("reviewed-by:alice+-reviewed-by:alice", &all),
+        ("review-involves:alice+-review-involves:alice", &all),
+        ("label:bug+-label:BUG", &not_bug),
+        ("label:%22bug%22+-label:bug", &not_bug),
+        ("label:bug+-label:docs,bug", &not_docs_or_bug),
+        (
+            "label:bug+label:docs+-label:bug+-label:docs",
+            &not_docs_or_bug,
+        ),
+        ("head:prompts+-head:PROMPTS", &not_prompts),
+        ("base:main+-base:MAIN", &not_main),
+        ("language:java+-language:JAVA", &all),
+        ("language:cpp+-language:c%2B%2B", &all),
+        ("comments:%3E5+-comments:%3E5", &all),
+        ("comments:%22%3E5%22+-comments:%3E5", &all),
+        ("interactions:%3E5+-interactions:%3E5", &all),
+        ("created:%3C2000-01-01+-created:%3C2000-01-01", &all),
+        ("closed:%3C2000-01-01+-closed:%3C2000-01-01", &all),
+        ("label:bug,docs+-label:bug,docs", &[]),
+        ("label:bug,docs+-label:bug+-label:docs", &[]),
+        ("language:java+-language:python", &[]),
+        ("comments:%3E5+-comments:%3E%3D6", &[]),
+        ("created:%3C2000-01-01+-created:%3C%3D1999-12-31", &[]),
+        ("review-requested:alice+-review-requested:alice", &[]),
+        (
+            "user-review-requested:alice+-user-review-requested:alice",
+            &[],
+        ),
+        (
+            "team-review-requested-user:alice+-team-review-requested-user:alice",
+            &[],
+        ),
+        ("milestone:v1+-milestone:v1", &[]),
+    ];
+    for (query, expected) in cases {
+        // When a qualifier and its negation are searched through REST
+        let found = titles(query).await;
+
+        // Then the negation drops each positive qualifier of the same name and value and still
+        // drops its items, as live jquery/jquery searches found all 2394 issues or 3270 pulls
+        // for each such pair whose positive value finds none: author:, in any case and order,
+        // also two of them, assignee:, mentions:, commenter:, involves:, reviewed-by:,
+        // review-involves:, label: in any case or quoted, or beside a negated list or each of
+        // two, head: and base: in any case, language: in any case or alias, and comments:,
+        // reactions:, interactions:, created:, updated:, closed: and merged: with the same text;
+        // and it keeps the positive one, as they found none for a label list beside its negated
+        // list or values, language:java -language:python, comments:>100000 -comments:>=100001,
+        // created:<2000-01-01 -created:<=1999-12-31, review-requested:,
+        // user-review-requested:, team-review-requested-user: and milestone:
+        assert_eq!(found, *expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn an_anonymous_rest_search_ignores_a_team_qualifier() {
+    // Given the items of acme/public, and acme with no team zzz
+    let server = server().await;
+    let titles = async |token: Option<&str>, query: &str| {
+        let query = format!("q=repo:acme/public+{query}");
+        let answer = rest(&server, token, &query, "application/vnd.github+json").await;
+        assert_eq!(answer.status, StatusCode::OK, "{query}: {}", answer.json());
+        let mut titles: Vec<String> = item_titles(&answer.json())
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        titles.sort_unstable();
+        titles
+    };
+    let all = titles(None, "").await;
+    assert_ne!(all, Vec::<String>::new());
+
+    for query in [
+        "team:acme/zzz",
+        "-team:acme/zzz",
+        "team:zzz",
+        "team-review-requested:acme/zzz",
+        "-team-review-requested:acme/zzz",
+    ] {
+        // When an anonymous searcher and alice search by a team through REST
+        let anonymous = titles(None, query).await;
+        let alice = titles(Some(fixture::ALICE_TOKEN), query).await;
+
+        // Then the anonymous search finds every item, as live jquery/jquery searches without a
+        // token found all 2394 issues or 3270 pulls for team:jquery/zzz, -team:jquery/zzz,
+        // team:zzz, team:jquery/core and team-review-requested: with those teams, negated or
+        // not, while alice's finds what a team that no searcher can see gives
+        assert_eq!(anonymous, all, "{query}");
+        let expected = if query.starts_with('-') {
+            &all
+        } else {
+            &Vec::new()
+        };
+        assert_eq!(alice, *expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn an_issue_status_that_github_does_not_know_or_outside_an_organization_is_refused() {
+    // Given acme/public of the organization acme, and erin/notes of the user erin
+    let server = server().await;
+    for query in [
+        "repo:acme/public+status:canceled",
+        "repo:acme/public+status:not_planned",
+        "repo:acme/public+status:open",
+        "repo:acme/public+status:completed",
+        "repo:acme/public+status:in-progress",
+        "repo:acme/public+status:in_review",
+        "repo:acme/public+status:planned",
+        "repo:acme/public+status:started",
+        "repo:acme/public+status:%22to+do%22",
+        "repo:acme/public+status:done,duplicate",
+        "repo:acme/public+status:done+status:zzz",
+        "repo:erin/notes+status:done",
+        "repo:erin/notes+status:backlog",
+        "repo:erin/notes+-status:done",
+        "repo:erin/notes+status:done+status:success",
+    ] {
+        // When a status that GitHub does not know is searched, or a known one in a
+        // repository of a user
+        let answer = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+
+        // Then the query is refused, as live jquery/jquery searches refused status:canceled,
+        // status:not_planned, status:open, status:completed, status:in-progress,
+        // status:"To do", status:done,duplicate and status:done status:zzz, cli/cli searches
+        // refused the planning status keys status:in_review, status:planned and
+        // status:started, and searches of
+        // user:octocat and octocat/Hello-World refused status:done, status:backlog,
+        // -status:done and status:done status:success
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn an_issue_status_is_refused_before_a_count_or_linked_qualifier() {
+    // Given erin/notes of the user erin, and acme/public of the organization acme
+    let server = server().await;
+    let refusal = async |query: &str| {
+        let answer = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+        answer.json()
+    };
+    let outside = refusal("repo:erin/notes+status:done").await;
+    let unknown = refusal("repo:acme/public+status:zzz").await;
+
+    let mut found = Vec::new();
+    for query in [
+        "status:done+linked:zzz",
+        "linked:zzz+status:done",
+        "status:done+linked:pr+linked:issue",
+        "linked:pr+linked:issue+status:done",
+        "status:done+comments:%3Eabc",
+        "comments:%3Eabc+status:done",
+        "status:zzz+comments:%3Eabc",
+    ] {
+        // When an issue status is searched beside a count or linked: that GitHub refuses
+        found.push(refusal(&format!("repo:erin/notes+{query}")).await);
+    }
+    let mut found_unknown = Vec::new();
+    for query in ["status:zzz+comments:%3Eabc", "comments:%3Eabc+status:zzz"] {
+        found_unknown.push(refusal(&format!("repo:acme/public+{query}")).await);
+    }
+
+    // Then the issue status error answers, as live torvalds/linux searches answered each
+    // with the error of status:done alone, and jquery/jquery searches the error of an
+    // unknown status, while a text of only operators still answers first
+    assert_ne!(unknown, outside);
+    assert_ne!(refusal("repo:erin/notes+linked:zzz").await, outside);
+    assert_ne!(refusal("repo:erin/notes+comments:%3Eabc").await, outside);
+    assert_ne!(refusal("repo:erin/notes+status:done+AND").await, outside);
+    assert_eq!(found, vec![outside; 7]);
+    assert_eq!(found_unknown, vec![unknown; 2]);
+}
+
+#[tokio::test]
+async fn a_rest_search_with_several_errors_answers_the_one_that_github_answers_first() {
+    // Given texts that each hold one error alone, and acme/public of the organization acme
+    let server = server().await;
+    let error = async |token: Option<&str>, query: &str| {
+        let answer = rest(
+            &server,
+            token,
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+        (answer.status, answer.json())
+    };
+    let alice = Some(fixture::ALICE_TOKEN);
+    let long = ["word"; 52].join("+");
+    let six = "a+AND+b+AND+c+AND+d+AND+e+AND+f+AND+g";
+    let nobody = "author:zzzzzzqq-nouser-x";
+    let repo = "repo:acme/public";
+    let alone = [
+        error(alice, &format!("{repo}+{long}")).await,
+        error(alice, &format!("{repo}+{six}")).await,
+        error(alice, &format!("{repo}+AND")).await,
+        error(alice, &format!("{repo}+{nobody}")).await,
+        error(alice, &format!("{repo}+status:zzz")).await,
+        error(alice, "").await,
+        error(None, &format!("{repo}+bug&search_type=semantic")).await,
+        error(alice, &format!("{repo}+comments:%3Eabc")).await,
+        error(alice, "repo:acme/zzzzzzqq+bug").await,
+    ];
+    let [
+        long_error,
+        six_error,
+        only_operators,
+        nobody_error,
+        status_error,
+        missing,
+        semantic,
+        count_error,
+        scope_error,
+    ] = alone.clone();
+
+    let mut found = Vec::new();
+    for (token, query) in [
+        (alice, format!("{repo}+{six}+{long}")),
+        (alice, format!("{repo}+linked:zzz+AND+OR+NOT+AND+OR+NOT")),
+        (alice, format!("{repo}+{six}+status:zzz")),
+        (alice, format!("{repo}+{six}+comments:%3Eabc")),
+        (alice, format!("{repo}+{nobody}+{long}")),
+        (alice, format!("{repo}+{nobody}+status:zzz")),
+        (alice, format!("{repo}+{nobody}+created:zzz")),
+        (alice, format!("{repo}+{nobody}+linked:zzz")),
+        (alice, format!("repo:acme/zzzzzzqq+{nobody}")),
+        (None, format!("{repo}+{six}&search_type=semantic")),
+        (None, format!("{repo}+{long}&search_type=semantic")),
+        (None, format!("{repo}+comments:%3Eabc&search_type=semantic")),
+        (None, "&search_type=semantic".to_owned()),
+        (alice, "repo:acme/zzzzzzqq+comments:%3Eabc".to_owned()),
+        (alice, "repo:acme/zzzzzzqq+linked:zzz".to_owned()),
+        (
+            alice,
+            "repo:acme/zzzzzzqq+linked:pr+linked:issue".to_owned(),
+        ),
+        (
+            alice,
+            "repo:acme/zzzzzzqq+bug&page=11&per_page=100".to_owned(),
+        ),
+    ] {
+        // When the text holds more than one error
+        found.push(error(token, &query).await);
+    }
+
+    // Then the error answers that live jquery/jquery and torvalds/linux searches answered
+    // first: no text, then a semantic search without a sign-in, then only operators, then
+    // the length, then more than five operators, then an issue status, then an unknown
+    // listed user, then a count or date value, then an unknown repository, then a linked:
+    // value
+    for (at, (status, body)) in alone.iter().enumerate() {
+        for (other_status, other_body) in &alone[at + 1..] {
+            assert!(status != other_status || body != other_body, "{body}");
+        }
+    }
+    assert_eq!(
+        found,
+        [
+            long_error.clone(),
+            only_operators,
+            six_error.clone(),
+            six_error,
+            long_error,
+            status_error,
+            nobody_error.clone(),
+            nobody_error.clone(),
+            nobody_error,
+            semantic.clone(),
+            semantic.clone(),
+            semantic,
+            missing,
+            count_error,
+            scope_error.clone(),
+            scope_error.clone(),
+            scope_error,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_rest_search_answers_a_page_past_i64_max_before_every_error_but_no_text() {
+    // Given a page whose offset passes i64::MAX, and texts that each hold one other error
+    let server = server().await;
+    let error = async |token: Option<&str>, query: &str| {
+        let answer = rest(
+            &server,
+            token,
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+        (answer.status, answer.json())
+    };
+    let alice = Some(fixture::ALICE_TOKEN);
+    let repo = "repo:acme/public";
+    let past = "page=9223372036854775808&per_page=1";
+    let overflow = error(alice, &format!("{repo}+bug&{past}")).await;
+    assert_eq!(overflow.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        overflow.1["documentation_url"],
+        "https://docs.github.com/rest/guides/using-pagination-in-the-rest-api"
+    );
+    assert_eq!(overflow.1["status"], "422");
+    assert!(overflow.1.get("errors").is_none(), "{}", overflow.1);
+
+    let (mut alone, mut found) = (Vec::new(), Vec::new());
+    for (token, query) in [
+        (alice, String::new()),
+        (None, format!("{repo}+linked:zzz&search_type=semantic")),
+        (alice, format!("{repo}+linked:zzz+AND+OR+NOT+AND+OR+NOT")),
+        (alice, format!("{repo}+{}", ["word"; 52].join("+"))),
+        (
+            alice,
+            format!("{repo}+a+AND+b+AND+c+AND+d+AND+e+AND+f+AND+g"),
+        ),
+        (alice, format!("{repo}+status:zzz")),
+        (alice, format!("{repo}+author:zzzzzzqq-nouser-x")),
+        (alice, format!("{repo}+comments:%3Eabc")),
+        (alice, "repo:acme/zzzzzzqq+bug".to_owned()),
+        (alice, format!("{repo}+linked:zzz")),
+        (alice, format!("{repo}+project:zzz")),
+    ] {
+        alone.push(error(token, &query).await);
+        // When the request also asks for the page past i64::MAX
+        found.push(error(token, &format!("{query}&{past}")).await);
+    }
+
+    // Then live jquery/jquery searches answered no text first, and the page for every other
+    // error
+    assert!(alone.iter().all(|error| *error != overflow));
+    let mut expected = vec![alone[0].clone()];
+    expected.resize(alone.len(), overflow);
+    assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn a_rest_project_qualifier_is_refused_after_a_listed_user_and_before_a_repository() {
+    // Given a project: in acme/public, an unknown author and an unknown repository
+    let server = server().await;
+    let error = async |query: &str| {
+        let answer = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+        (answer.status, answer.json())
+    };
+    let nobody = "author:zzzzzzqq-nouser-x";
+    let project = error("repo:acme/public+project:zzz").await;
+    let listed = error(&format!("repo:acme/public+{nobody}")).await;
+    let scope = error("repo:acme/zzzzzzqq+bug").await;
+    assert_eq!(project.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        project.1["documentation_url"],
+        "https://docs.github.com/v3/search/"
+    );
+    for (key, value) in [("code", "invalid"), ("field", "q"), ("resource", "Search")] {
+        assert_eq!(project.1["errors"][0][key], value, "{key}");
+    }
+    assert!(project != listed && project != scope && listed != scope);
+
+    let mut found = Vec::new();
+    for query in [
+        format!("repo:acme/public+{nobody}+project:zzz"),
+        "repo:acme/zzzzzzqq+project:zzz".to_owned(),
+        "repo:acme/public+project:zzz&page=11&per_page=100".to_owned(),
+        "repo:acme/public+-project:".to_owned(),
+    ] {
+        // When the text holds a project: beside another error, or a negated empty one
+        found.push(error(&query).await);
+    }
+
+    // Then live jquery/jquery searches answered the unknown listed user first, then the
+    // project: before an unknown repository and the page limit, whatever its sign and value
+    assert_eq!(found, [listed, project.clone(), project.clone(), project]);
 }
 
 #[tokio::test]
@@ -1628,6 +2372,8 @@ async fn rest_search_reads_a_language_by_its_linguist_name_or_alias_and_drops_an
         ("-language:js", &public),
         ("language:vim-script", &public),
         ("language:%22vim+script%22", &public),
+        ("language:%22%20javascript%22", &both),
+        ("language:%22javascript%20%22", &both),
         ("language:vimscript", &public),
         ("language:VIM", &public),
         ("language:py", &[]),
@@ -1636,15 +2382,34 @@ async fn rest_search_reads_a_language_by_its_linguist_name_or_alias_and_drops_an
         ("language:pyde", &both),
         ("language:foobarbaz", &both),
         ("-language:foobarbaz", &both),
+        ("language:js+language:vim", &both),
+        ("language:java+language:javascript", &notes),
+        ("language:java+language:python", &[]),
+        ("language:java+language:foobarbaz", &[]),
+        ("language:js+language:vim+-language:js", &public),
+        ("-language:java+-language:js", &public),
+        ("language:java,javascript", &[]),
+        ("language:javascript,vim", &notes),
+        ("language:foobarbaz,javascript", &both),
+        ("-language:foobarbaz,javascript", &both),
+        ("-language:javascript,vim", &public),
+        ("language:,vim", &public),
+        ("language:%22%22,vim", &public),
+        ("-language:,javascript", &public),
+        ("language:,", &both),
+        ("-language:,", &both),
     ];
     for (query, expected) in cases {
-        // When both repositories are searched through REST with a language qualifier
+        // When both repositories are searched through REST with language qualifiers
         let found = titles(query).await;
 
         // Then a Linguist name, with a dash or a space, or an alias picks the repository of
-        // that language, and a value that names no language, such as an interpreter or an
-        // extension, drops the qualifier, also when negated, as live searches of jquery/jquery,
-        // vim/vim and psf/requests gave
+        // that language, and a value that names no language, such as an interpreter, an
+        // extension or a name with a space before or after it, drops the qualifier, also when
+        // negated. Two languages pick the
+        // repositories of either, a negated one leaves out its repositories, and a list of
+        // values reads only its first value that is not empty, as live searches of
+        // jquery/jquery, vim/vim and psf/requests gave
         assert_eq!(found, *expected, "{query}");
     }
 }
@@ -3261,4 +4026,259 @@ async fn a_review_search_reads_reviewers_with_write_access_with_or_without_a_rev
     ] {
         assert_eq!(found(query).await, expected, "{query}");
     }
+}
+
+#[tokio::test]
+async fn a_rest_empty_type_or_blank_head_or_base_is_ignored_while_a_blank_type_or_is_finds_nothing()
+{
+    // Given acme/public, which holds issues and pull requests
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    let (all, issues) = (titles("").await, titles("is:issue").await);
+    assert!(!issues.is_empty() && issues.len() < all.len());
+
+    let mut ignored = Vec::new();
+    for query in [
+        "type:",
+        "type:%22%22",
+        "head:",
+        "-head:",
+        "base:",
+        "-base:",
+        "head:%22+%22",
+        "head:%22+++%22",
+        "head:%22%09%22",
+        "head:%22%C2%A0%22",
+        "head:%22%E3%80%80%22",
+        "-head:%22+%22",
+        "base:%22+%22",
+        "-base:%22+%22",
+    ] {
+        // When alice searches with an empty or blank value
+        ignored.push(titles(query).await);
+    }
+    let mut kept = Vec::new();
+    for query in ["is:issue+head:", "is:issue+head:%22+%22"] {
+        kept.push(titles(query).await);
+    }
+    let mut none = Vec::new();
+    for query in [
+        "is:",
+        "is:%22+%22",
+        "type:%22+%22",
+        "type:%22%09%22",
+        "head:%22+%22+head:zzz",
+    ] {
+        none.push(titles(query).await);
+    }
+
+    // Then each finds what live jquery/jquery searches found: every item for an empty type:,
+    // or an empty or blank head: or base:, negated or not, and nothing for an empty or blank
+    // is: or a blank type:
+    assert_eq!(ignored, vec![all; 14]);
+    assert_eq!(kept, vec![issues; 2]);
+    assert_eq!(none, vec![Vec::<String>::new(); 5]);
+}
+
+#[tokio::test]
+async fn a_rest_scope_name_ignores_trailing_spaces_but_not_a_tab_a_leading_space_or_a_person() {
+    // Given acme/public, which holds issues and pull requests, and bob, who wrote some of them
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q={query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    let answer = async |query: &str| {
+        let answer = rest(
+            &server,
+            Some(fixture::ALICE_TOKEN),
+            &format!("q={query}"),
+            "application/vnd.github+json",
+        )
+        .await;
+        (answer.status, answer.json())
+    };
+    let public = titles("repo:acme/public").await;
+    let issues = titles("user:acme+is:issue").await;
+    let unknown = answer("repo:acme/zzzzzzqq").await;
+    let nobody = answer("repo:acme/public+author:zzzzzzqq-nouser-x").await;
+    assert_ne!(
+        titles("repo:acme/public+author:bob").await,
+        Vec::<String>::new()
+    );
+    assert_eq!(unknown.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(nobody.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_ne!(unknown.1, nobody.1);
+
+    // When alice names a repository or an owner with trailing spaces
+    let mut spaced = Vec::new();
+    for query in [
+        "repo:%22acme/public+%22",
+        "repo:%22acme/public++%22",
+        "repo:%22acme+/public%22",
+        "repo:%22ACME/public+%22",
+    ] {
+        spaced.push(titles(query).await);
+    }
+    let mut spaced_owner = Vec::new();
+    for query in ["user:%22acme+%22+is:issue", "org:%22acme++%22+is:issue"] {
+        spaced_owner.push(titles(query).await);
+    }
+    // And with a trailing tab, a leading space, or a person with a trailing space
+    let mut refused = Vec::new();
+    for query in [
+        "repo:%22acme/public%09%22",
+        "repo:%22+acme/public%22",
+        "user:%22acme%09%22+is:issue",
+        "repo:acme/public+author:%22bob+%22",
+    ] {
+        refused.push(answer(query).await);
+    }
+
+    // Then trailing spaces find what the plain name finds, while a tab, a leading space or a
+    // person with a trailing space names nobody, as live jquery/jquery searches showed
+    assert_eq!(spaced, vec![public; 4]);
+    assert_eq!(spaced_owner, vec![issues; 2]);
+    assert_eq!(refused, [unknown.clone(), unknown.clone(), unknown, nobody]);
+}
+
+#[tokio::test]
+async fn a_rest_count_date_or_draft_value_reads_without_the_white_space_or_nul_around_it() {
+    // Given acme/public, whose items differ in comments, draft state and creation time
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    assert_ne!(titles("draft:false").await, titles("").await);
+
+    let (mut spaced, mut plain) = (Vec::new(), Vec::new());
+    for (with_spaces, without) in [
+        ("comments:%22+1%22", "comments:1"),
+        ("comments:%221+%22", "comments:1"),
+        ("comments:%22+%3E0%22", "comments:%3E0"),
+        ("comments:%22%3E+0%22", "comments:%3E0"),
+        ("comments:%220+..1%22", "comments:0..1"),
+        ("comments:1+-comments:%22+1%22", "comments:1+-comments:1"),
+        (
+            "comments:%3E0+-comments:%22%3E+0%22",
+            "comments:%3E0+-comments:%3E0",
+        ),
+        (
+            "comments:1..1+-comments:%221+..1%22",
+            "comments:1..1+-comments:1..1",
+        ),
+        ("comments:%22*+..1%22", "comments:*..1"),
+        ("comments:%221..+*%22", "comments:1..*"),
+        (
+            "created:%3E2026-01-01T00:00:03Z+-created:%22%3E+2026-01-01T00:00:03Z%22",
+            "created:%3E2026-01-01T00:00:03Z+-created:%3E2026-01-01T00:00:03Z",
+        ),
+        ("created:%22*+..2100-01-01%22", "created:*..2100-01-01"),
+        ("created:%22+%3E2100-01-01%22", "created:%3E2100-01-01"),
+        ("created:%22%3E+2100-01-01%22", "created:%3E2100-01-01"),
+        ("created:%22%3C+2100-01-01%22", "created:%3C2100-01-01"),
+        (
+            "created:%222000-01-01..+2100-01-01%22",
+            "created:2000-01-01..2100-01-01",
+        ),
+        (
+            "created:%22+2000-01-01..2100-01-01+%22",
+            "created:2000-01-01..2100-01-01",
+        ),
+        ("draft:%22+true%22", "draft:true"),
+        ("draft:%22%09true%22", "draft:true"),
+        ("draft:%22+false%22", "draft:false"),
+        ("draft:%22+%22", "draft:false"),
+        ("draft:%22+true%22+-draft:true", "draft:true+-draft:true"),
+        ("archived:%22+true%22", "archived:true"),
+        ("archived:%22+%22", ""),
+        ("comments:%22%001%22", "comments:1"),
+        ("comments:%22%00%3E0%22", "comments:%3E0"),
+        ("comments:%221%00%22", "comments:1"),
+        ("comments:1+-comments:%22%001%22", "comments:1+-comments:1"),
+        ("draft:%22%00true%22", "draft:true"),
+        ("archived:%22%00true%22", "archived:true"),
+        (
+            "created:%22%002026-01-01T00:00:02..2026-01-01T00:00:04%00%22",
+            "created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        ),
+    ] {
+        // When alice searches with spaces, a tab or a NUL around the value
+        spaced.push(titles(with_spaces).await);
+        plain.push(titles(without).await);
+    }
+
+    // Then each finds what the bare value finds, as live jquery/jquery searches showed
+    assert_eq!(spaced, plain);
+}
+
+#[tokio::test]
+async fn a_rest_count_or_date_range_is_the_first_word_pair_around_its_dots() {
+    // Given acme/public, whose items differ in comments and creation time
+    let server = server().await;
+    let titles = async |query: &str| {
+        let found = rest_json(&server, &format!("q=repo:acme/public+{query}")).await;
+        let mut titles: Vec<String> = item_titles(&found).into_iter().map(str::to_owned).collect();
+        titles.sort_unstable();
+        titles
+    };
+    for query in [
+        "comments:1..1",
+        "-comments:1..1",
+        "created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        "-created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+    ] {
+        assert_ne!(titles(query).await, Vec::<String>::new(), "{query}");
+    }
+
+    let (mut read, mut plain) = (Vec::new(), Vec::new());
+    for (with_dots, without) in [
+        ("comments:%221+...+1%22", "comments:1..1"),
+        ("comments:%221+...1%22", "comments:1..1"),
+        ("comments:%22x+1..1+y%22", "comments:1..1"),
+        ("comments:1..1+-comments:%221+...+1%22", "-comments:1..1"),
+        ("comments:1..1+-comments:%221..1+x%22", "-comments:1..1"),
+        (
+            "created:%222026-01-01T00:00:02+...+2026-01-01T00:00:04%22",
+            "created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        ),
+        (
+            "created:%222026-01-01T00:00:04+...+2026-01-01T00:00:02%22",
+            "created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        ),
+        (
+            "created:2026-01-01T00:00:04..2026-01-01T00:00:02+-created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+            "-created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        ),
+        (
+            "created:2026-01-01T00:00:02..2026-01-01T00:00:04+-created:%222026-01-01T00:00:04+..2026-01-01T00:00:02%22",
+            "-created:2026-01-01T00:00:02..2026-01-01T00:00:04",
+        ),
+    ] {
+        // When alice searches with a range among white space, a third dot or other words
+        read.push(titles(with_dots).await);
+        plain.push(titles(without).await);
+    }
+
+    // Then the range is the first word, `..` and word, a third dot after white space joins
+    // the `..`, a reversed date range cancels its ordered form, and the rest is ignored, as
+    // live jquery/jquery searches showed
+    assert_eq!(read, plain);
+
+    // When the negated range keeps its third dot in its first word
+    let kept = titles("comments:1..1+-comments:%221...+1%22").await;
+
+    // Then it has another text and drops no positive one, as live
+    // comments:1..5 -comments:"1... 5" found nothing
+    assert_eq!(kept, Vec::<String>::new());
 }

@@ -7,12 +7,14 @@ use hubdouble_store::{Deleted, Entity, Issues, Repos, Reviews, Rows, Tx, TxMut};
 use crate::anchors::pull_head;
 use crate::events;
 
-pub(crate) type Baselines = Rows<Baseline>;
+pub type Baselines = Rows<Baseline>;
 
+/// One row of [`Baselines`]: `state` is the base and the head that an approval last held its
+/// diff against, which a push that keeps the diff moves to the pushed base or head.
 #[derive(Clone)]
-pub(crate) struct Baseline {
+pub struct Baseline {
     review_id: i64,
-    state: (ObjectId, ObjectId),
+    pub state: (ObjectId, ObjectId),
 }
 
 impl Entity for Baseline {

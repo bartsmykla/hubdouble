@@ -16,8 +16,8 @@ use crate::kstem::kstem;
 use crate::plain::{Indents, plain_text};
 use crate::query::{Filter, Is, Query, Refusal, YEARS, is_operator, sort_key, tokens};
 use crate::search::{
-    PHRASE_SLOP, TEXT_CHARS, TOO_LONG, Token, analyzed, each_word, folded, people_known,
-    review_bodies, review_comments, run, targets, words,
+    PHRASE_SLOP, TEXT_CHARS, TOO_LONG, Token, analyzed, each_word, folded, organization_scope,
+    people_known, review_bodies, review_comments, run, targets, words,
 };
 
 const OPERATION_DOCS: &str =
@@ -57,11 +57,10 @@ struct Hit {
 
 pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let text = ctx.query().get("q").unwrap_or_default();
-    check(text)?;
-    let mut q = Query::parse_rest(text);
-    if q.text_chars > TEXT_CHARS {
-        return Err(invalid("invalid", Some(TOO_LONG), LIMIT_DOCS));
+    if text.trim().is_empty() {
+        return Err(invalid("missing", None, MISSING_DOCS));
     }
+    let Page { page, per_page } = ctx.page_params()?;
     let semantic = match ctx.query().get("search_type") {
         Some("semantic") => Some("semantic"),
         Some("hybrid") => Some("hybrid"),
@@ -72,8 +71,17 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             ApiError::new(401, "Semantic search requires authentication").with_docs(OPERATION_DOCS),
         );
     }
-    if let Some(refusal) = q.refusal {
-        return Err(refused(refusal));
+    let mut q = Query::parse_rest(text);
+    if matches!(ctx.actor(), Actor::Anonymous) {
+        q.clauses.retain(|clause| {
+            !matches!(
+                clause.any[..],
+                [Filter::Team(_) | Filter::TeamReviewRequested(_)]
+            )
+        });
+    }
+    if let Some(error) = refusal(ctx.tx(), ctx.actor(), text, &q) {
+        return Err(error);
     }
     if user_to_server(ctx.actor()) && !q.is_kind {
         return Err(
@@ -92,6 +100,7 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .and_then(|sort| sort_key(&format!("{sort}-{order}")))
     {
         (q.sort, q.ascending) = (key, ascending);
+        q.then.clear();
     }
     let (tx, urls) = (ctx.tx(), ctx.urls());
     let targets = targets(tx, ctx.actor(), &q);
@@ -100,12 +109,9 @@ pub(crate) fn issues(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
                        resources do not exist or you do not have permission to view them.";
         return Err(invalid("invalid", Some(message), LIMIT_DOCS));
     }
-    if !people_known(tx, ctx.actor(), &q) {
-        let message = "The listed users cannot be searched either because the users do not \
-                       exist or you do not have permission to view the users.";
-        return Err(invalid("invalid", Some(message), LIMIT_DOCS));
+    if let Some(linked @ (Refusal::Linked | Refusal::LinkedType)) = q.refusal {
+        return Err(refused(linked, false));
     }
-    let Page { page, per_page } = ctx.page_params()?;
     if (page - 1).saturating_mul(per_page) >= RESULTS {
         return Err(
             ApiError::unprocessable("Only the first 1000 search results are available")
@@ -155,22 +161,37 @@ fn invalid(code: &str, message: Option<&str>, docs: &str) -> ApiError {
         .with_docs(docs)
 }
 
-fn check(text: &str) -> Result<(), ApiError> {
-    if text.trim().is_empty() {
-        return Err(invalid("missing", None, MISSING_DOCS));
-    }
-    if tokens(text).filter(|w| is_operator(w)).count() > OPERATORS {
-        let message = "More than five AND / OR / NOT operators were used.";
-        return Err(invalid("invalid", Some(message), LIMIT_DOCS));
-    }
-    Ok(())
-}
-
 fn user_to_server(actor: &Actor) -> bool {
     matches!(actor, Actor::User { token, .. } if token.kind == TokenKind::User && token.app_id.is_some())
 }
 
-fn refused(refusal: Refusal<'_>) -> ApiError {
+fn refusal(tx: &Tx, actor: &Actor, text: &str, q: &Query<'_>) -> Option<ApiError> {
+    if q.refusal == Some(Refusal::OnlyOperators) {
+        return Some(refused(Refusal::OnlyOperators, false));
+    }
+    if q.text_chars > TEXT_CHARS {
+        return Some(invalid("invalid", Some(TOO_LONG), LIMIT_DOCS));
+    }
+    if tokens(text).filter(|w| is_operator(w)).count() > OPERATORS {
+        let message = "More than five AND / OR / NOT operators were used.";
+        return Some(invalid("invalid", Some(message), LIMIT_DOCS));
+    }
+    let unknown_status = q.refusal == Some(Refusal::Status);
+    let organizations = (unknown_status || q.issue_status) && organization_scope(tx, actor, q);
+    if unknown_status || (q.issue_status && !organizations) {
+        return Some(refused(Refusal::Status, organizations));
+    }
+    if !people_known(tx, actor, q) {
+        let message = "The listed users cannot be searched either because the users do not \
+                       exist or you do not have permission to view the users.";
+        return Some(invalid("invalid", Some(message), LIMIT_DOCS));
+    }
+    q.refusal
+        .filter(|refusal| !matches!(refusal, Refusal::Linked | Refusal::LinkedType))
+        .map(|refusal| refused(refusal, organizations))
+}
+
+fn refused(refusal: Refusal<'_>, organizations: bool) -> ApiError {
     let message = match refusal {
         Refusal::OnlyOperators => "The search contains only logical operators (AND / OR / NOT) \
                                    without any search terms. Logical operators only apply to \
@@ -193,8 +214,16 @@ fn refused(refusal: Refusal<'_>) -> ApiError {
             YEARS.start(),
             YEARS.end()
         ),
+        Refusal::Status if organizations => {
+            "Unknown issue status. Use an exact status name or category key.".to_owned()
+        }
         Refusal::Status => "Issue status search is not available for this query.".to_owned(),
+        Refusal::Project => "An invalid project was specified.".to_owned(),
         Refusal::Linked => "Unsupported type for the closing reference filter.".to_owned(),
+        Refusal::LinkedType => {
+            "Cannot search for the closing reference for the same type as the type filter."
+                .to_owned()
+        }
     };
     invalid("invalid", Some(&message), LIMIT_DOCS)
 }

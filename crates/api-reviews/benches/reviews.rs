@@ -10,6 +10,7 @@ use std::{
 use criterion::{Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
+use hubdouble_api_reviews::Baselines;
 use hubdouble_auth::Actor;
 use hubdouble_git::{
     Commit, EntryMode, FileChange, Git, GitBuilder, ObjectData, ObjectId, ReadJobs, Signature,
@@ -22,7 +23,8 @@ use hubdouble_model::{
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
 use hubdouble_store::{
-    Accounts, Issues, Repos, ReviewComments, Reviews, Rulesets, Store, StoreBuilder, TxMut,
+    Accounts, Issues, Repos, ReviewComments, ReviewThreads, Reviews, Rulesets, Store, StoreBuilder,
+    TxMut,
 };
 use serde_json::json;
 
@@ -454,7 +456,7 @@ fn review_comments(c: &mut Criterion) {
 
 fn head_push(c: &mut Criterion) {
     let (store, git, rest) = world();
-    let mut tip = threaded_pull(&store, &git, &rest).0;
+    let tip = threaded_pull(&store, &git, &rest).0;
     let sig = Signature::seed();
     let grown = store
         .update_quiet(|tx| {
@@ -476,98 +478,168 @@ fn head_push(c: &mut Criterion) {
             )?)
         })
         .unwrap();
-    let mut trees = [tree_of(&store, &git, grown), tree_of(&store, &git, tip)];
-    c.bench_function(
+    push_steps(
+        c,
         "push_an_insertion_above_1000_review_threads_to_the_head_of_a_pull",
-        |b| {
-            b.iter_custom(|iters| {
-                let mut spent = Duration::ZERO;
-                for _ in 0..iters {
-                    let next = store
-                        .update_quiet(|tx| {
-                            Ok(git.write_commit(
-                                tx,
-                                2,
-                                &Commit {
-                                    tree: trees[0],
-                                    parents: vec![tip],
-                                    author: sig.clone(),
-                                    committer: sig.clone(),
-                                    message: "step\n".to_owned(),
-                                    gpg_signature: None,
-                                },
-                            )?)
-                        })
-                        .unwrap();
-                    let started = Instant::now();
-                    store
-                        .update_quiet(|tx| {
-                            Ok(git.update_ref(tx, 2, 1, PULL_HEAD, Some(tip), Some(next), false)?)
-                        })
-                        .unwrap();
-                    spent += started.elapsed();
-                    tip = next;
-                    trees.swap(0, 1);
-                }
-                spent
-            });
-        },
+        (&store, &git),
+        PULL_HEAD,
+        (tip, tree_of(&store, &git, grown)),
+        i64::try_from(INSERTED_LINES).unwrap(),
+        (THREADS, 0),
     );
 }
 
 fn base_push(c: &mut Criterion) {
     let (store, git, rest) = world();
     let (_, [noted, _]) = threaded_pull(&store, &git, &rest);
-    let sig = Signature::seed();
     let root = store
         .view(|tx| Ok(git.resolve_ref(tx, 2, "refs/heads/main")?))
         .unwrap();
-    let mut tip = root;
-    let mut trees = [tree_of(&store, &git, noted), tree_of(&store, &git, root)];
-    c.bench_function(
+    push_steps(
+        c,
         "push_a_commit_that_keeps_the_merge_base_to_the_base_of_a_pull_with_1000_review_threads",
-        |b| {
-            b.iter_custom(|iters| {
-                let mut spent = Duration::ZERO;
-                for _ in 0..iters {
-                    let next = store
-                        .update_quiet(|tx| {
-                            Ok(git.write_commit(
-                                tx,
-                                2,
-                                &Commit {
-                                    tree: trees[0],
-                                    parents: vec![tip],
-                                    author: sig.clone(),
-                                    committer: sig.clone(),
-                                    message: "step\n".to_owned(),
-                                    gpg_signature: None,
-                                },
-                            )?)
-                        })
-                        .unwrap();
-                    let started = Instant::now();
-                    store
-                        .update_quiet(|tx| {
-                            Ok(git.update_ref(
-                                tx,
-                                2,
-                                1,
-                                "refs/heads/main",
-                                Some(tip),
-                                Some(next),
-                                false,
-                            )?)
-                        })
-                        .unwrap();
-                    spent += started.elapsed();
-                    tip = next;
-                    trees.swap(0, 1);
-                }
-                spent
-            });
-        },
+        (&store, &git),
+        "refs/heads/main",
+        (root, tree_of(&store, &git, noted)),
+        0,
+        (THREADS, 0),
     );
+}
+
+type LiveState = (Vec<(i64, Option<i64>)>, Vec<(i64, ReviewState)>);
+
+fn live_state(store: &Store) -> LiveState {
+    store
+        .view(|tx| {
+            let threads = tx
+                .table::<ReviewThreads>()
+                .iter()
+                .filter(|t| !t.is_outdated)
+                .map(|t| (t.id, t.line))
+                .collect();
+            let reviews = tx
+                .table::<Reviews>()
+                .iter()
+                .filter(|r| r.state != ReviewState::Dismissed)
+                .map(|r| (r.id, r.state))
+                .collect();
+            Ok((threads, reviews))
+        })
+        .unwrap()
+}
+
+fn baselines_hold(store: &Store, pushed: ObjectId, pushed_base: bool) -> bool {
+    store
+        .view(|tx| {
+            let baselines = tx.table::<Baselines>();
+            Ok(tx
+                .table::<Reviews>()
+                .iter()
+                .filter(|r| r.state == ReviewState::Approved)
+                .all(|r| {
+                    baselines
+                        .get(r.id)
+                        .is_some_and(|b| pushed == if pushed_base { b.state.0 } else { b.state.1 })
+                }))
+        })
+        .unwrap()
+}
+
+fn push_steps(
+    c: &mut Criterion,
+    name: &str,
+    (store, git): (&Store, &Git),
+    branch: &str,
+    (tip, tree): (ObjectId, ObjectId),
+    shift: i64,
+    (threads, approvals): (usize, usize),
+) {
+    let sig = Signature::seed();
+    let step = |tree: ObjectId, parent: ObjectId, message: String| Commit {
+        tree,
+        parents: vec![parent],
+        author: sig.clone(),
+        committer: sig.clone(),
+        message,
+        gpg_signature: None,
+    };
+    let state = || live_state(store);
+    let held = |pushed| baselines_hold(store, pushed, branch.starts_with("refs/heads/"));
+    let seed = state();
+    assert_eq!(
+        seed.0.len(),
+        threads,
+        "{name} seeds another count of live threads"
+    );
+    assert!(
+        seed.0.iter().all(|(_, line)| line.is_some()),
+        "{name} seeds a live thread without a line"
+    );
+    assert_eq!(
+        seed.1
+            .iter()
+            .filter(|(_, state)| *state == ReviewState::Approved)
+            .count(),
+        approvals,
+        "{name} seeds another count of approvals"
+    );
+    let warm = step(tree_of(store, git, tip), tip, "warm\n".to_owned());
+    let tip = store
+        .update_quiet(|tx| {
+            let warm = git.write_commit(tx, 2, &warm)?;
+            git.update_ref(tx, 2, 1, branch, Some(tip), Some(warm), false)?;
+            Ok(warm)
+        })
+        .unwrap();
+    assert_eq!(
+        state(),
+        seed,
+        "{name} changed its threads or reviews before the timed pushes"
+    );
+    assert!(
+        held(tip),
+        "{name} kept an approval baseline from before its first push"
+    );
+    let seeded = store.snapshot();
+    let moved = (
+        seed.0
+            .iter()
+            .map(|&(id, line)| (id, line.map(|l| l + shift)))
+            .collect::<Vec<_>>(),
+        seed.1.clone(),
+    );
+    let mut n = 0;
+    c.bench_function(name, |b| {
+        b.iter_custom(|iters| {
+            let mut spent = Duration::ZERO;
+            for _ in 0..iters {
+                n += 1;
+                let next = store
+                    .update_quiet(|tx| {
+                        Ok(git.write_commit(tx, 2, &step(tree, tip, format!("step {n}\n")))?)
+                    })
+                    .unwrap();
+                let started = Instant::now();
+                store
+                    .update_quiet(|tx| {
+                        Ok(git.update_ref(tx, 2, 1, branch, Some(tip), Some(next), false)?)
+                    })
+                    .unwrap();
+                spent += started.elapsed();
+                assert_eq!(
+                    state(),
+                    moved,
+                    "{name} left its threads or reviews elsewhere"
+                );
+                assert!(
+                    held(next),
+                    "{name} left an approval baseline behind its push"
+                );
+                store.restore(&seeded);
+            }
+            spent
+        });
+    });
 }
 
 fn stale_base_push(c: &mut Criterion) {
@@ -582,7 +654,7 @@ fn stale_base_push(c: &mut Criterion) {
         message,
         gpg_signature: None,
     };
-    let (tree, mut tip) = store
+    let (tree, tip) = store
         .update_quiet(|tx| {
             owner_and_repo(tx)?;
             let (head, tips) = history(tx, &git)?;
@@ -632,37 +704,14 @@ fn stale_base_push(c: &mut Criterion) {
             Ok((top.tree, tip))
         })
         .unwrap();
-    c.bench_function(
+    push_steps(
+        c,
         "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_approved_pulls_under_a_stale_review_rule",
-        |b| {
-            b.iter_custom(|iters| {
-                let mut spent = Duration::ZERO;
-                for _ in 0..iters {
-                    let next = store
-                        .update_quiet(|tx| {
-                            Ok(git.write_commit(tx, 2, &step(tree, tip, "step\n".to_owned()))?)
-                        })
-                        .unwrap();
-                    let started = Instant::now();
-                    store
-                        .update_quiet(|tx| {
-                            Ok(git.update_ref(
-                                tx,
-                                2,
-                                1,
-                                "refs/heads/main",
-                                Some(tip),
-                                Some(next),
-                                false,
-                            )?)
-                        })
-                        .unwrap();
-                    spent += started.elapsed();
-                    tip = next;
-                }
-                spent
-            });
-        },
+        (&store, &git),
+        "refs/heads/main",
+        (tip, tree),
+        0,
+        (0, usize::try_from(PULLS).unwrap()),
     );
 }
 

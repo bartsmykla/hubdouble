@@ -2,7 +2,9 @@ use std::fmt::Display;
 
 use hubdouble_auth::repo_role;
 use hubdouble_git::{Git, GitError, ObjectData, ObjectId};
-use hubdouble_model::{AccountKind, ApiError, Repo, RepoRole, Team, TeamPrivacy, codeowners_glob};
+use hubdouble_model::{
+    AccountKind, ApiError, Repo, RepoRole, Team, TeamPrivacy, codeowners_glob_within,
+};
 use hubdouble_store::{Accounts, Teams, Tx};
 use serde::Serialize;
 
@@ -85,7 +87,16 @@ fn rule_of(raw: &str) -> Option<&str> {
     (!line.trim_start().starts_with('#')).then_some(line)
 }
 
-fn tokens(line: &str) -> impl Iterator<Item = (usize, &str)> {
+/// The owners of one line as [`lines`] reads them, without collecting them. `None` for a
+/// comment, a blank line or a pattern that [`Line::has_valid_pattern`] refuses.
+#[must_use]
+pub fn valid_owners(raw: &str) -> Option<impl Iterator<Item = &str> + Clone> {
+    let mut tokens = tokens(rule_of(raw)?);
+    let (_, pattern) = tokens.next()?;
+    (!bad_pattern(pattern)).then_some(tokens.map(|(_, name)| name))
+}
+
+fn tokens(line: &str) -> impl Iterator<Item = (usize, &str)> + Clone {
     line.split(' ')
         .scan(1, |column, token| {
             let at = *column;
@@ -103,8 +114,15 @@ fn tokens(line: &str) -> impl Iterator<Item = (usize, &str)> {
 /// `docs/b/c.md`, and `docs/*/` owns `docs/b/c.md` but not `docs/a.md`).
 #[must_use]
 pub fn covers(pattern: &str, path: &str) -> bool {
+    covers_within(pattern, path, usize::MAX) == Some(true)
+}
+
+/// [`covers`], or `None` when one of its globs would hold more than `room` heap bytes, as
+/// [`codeowners_glob_within`] counts them.
+#[must_use]
+pub fn covers_within(pattern: &str, path: &str, room: usize) -> Option<bool> {
     let Some(shape) = Shape::of(pattern) else {
-        return false;
+        return Some(false);
     };
     let mut start = 0;
     for segment in path.split('/') {
@@ -114,21 +132,22 @@ pub fn covers(pattern: &str, path: &str) -> bool {
         if !shape.takes(is_file) {
             continue;
         }
-        let hit = if shape.anchored {
-            codeowners_glob(shape.core, &path[..end])
+        let text = if shape.anchored {
+            &path[..end]
         } else {
-            codeowners_glob(shape.core, segment)
+            segment
         };
-        if hit {
-            return true;
+        if codeowners_glob_within(shape.core, text, room)? {
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 /// How [`covers`] reads a pattern. [`covers`] is true when `core` matches, with
-/// [`codeowners_glob`], the path or one of its parent directories that [`Shape::takes`]: the
-/// whole path up to that point when `anchored`, or else its last segment.
+/// [`codeowners_glob`](hubdouble_model::codeowners_glob), the path or one of its
+/// parent directories that [`Shape::takes`]: the whole path up to that point when
+/// `anchored`, or else its last segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape<'p> {
     /// The pattern without its leading and trailing slashes.
@@ -426,6 +445,22 @@ mod tests {
         ] {
             assert_eq!(covers(pattern, path), want, "{pattern} against {path}");
         }
+    }
+
+    #[test]
+    fn a_cover_check_within_a_room_stops_only_at_a_glob_that_needs_more() {
+        // Given a file with a long name that is not ASCII
+        let path = format!("docs/{}", "é".repeat(100_000));
+        // When rules check it within a room of 1 KiB, and one without a bound
+        let answers = [
+            covers_within("docs/*é*", &path, 1024),
+            covers_within("src/*é*", &path, 1024),
+            covers_within("docs/", &path, 1024),
+            covers_within("docs/*é*", &path, usize::MAX),
+        ];
+        // Then only the glob that matches the whole long name stops, and the others answer as
+        // `covers` does
+        assert_eq!(answers, [None, Some(false), Some(true), Some(true)]);
     }
 
     #[test]

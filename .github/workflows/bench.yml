@@ -72,11 +72,15 @@ jobs:
             | jq -r 'select(.reason == "compiler-artifact" and .executable != null
                       and (.target.kind | index("bench"))) | "\(.target.name) \(.executable)"' \
             | while read -r name exe; do
+                dest="$out/benches-$SIDE/$name"
                 if [ "$name" = targets ]; then
-                  cp "$exe" "$out/targets-$SIDE/targets"
-                else
-                  cp "$exe" "$out/benches-$SIDE/$name"
+                  dest="$out/targets-$SIDE/targets"
                 fi
+                if [ -e "$dest" ]; then
+                  echo "::error::two packages of $SIDE build a benchmark binary named $name"
+                  exit 1
+                fi
+                cp "$exe" "$dest"
               done
           test -x "$out/targets-$SIDE/targets"
           for exe in "$out/benches-$SIDE"/*; do

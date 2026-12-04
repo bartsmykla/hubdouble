@@ -326,6 +326,13 @@ fn codeowners_reads(c: &mut Criterion) {
         &areas,
         &files,
     );
+    let past = format!("{areas}/{}x @acme\n", "a**/".repeat(100_000));
+    codeowners_read(
+        c,
+        "read_the_review_decision_of_an_approved_pull_of_50_files_beside_1000_wildcard_rules_and_a_rule_that_repeats_a_double_star_slash_100000_times",
+        &past,
+        &files,
+    );
     let (owners, files) = shared_rules_and_own_rules(1024, 2000);
     codeowners_read(
         c,
@@ -679,8 +686,29 @@ fn codeowners_changes(c: &mut Criterion) {
         &files,
         1,
     );
+    codeowners_change_of_a_name_that_repeats_words(c);
     codeowners_change_beside_other_directories(c);
     codeowners_change_beside_closed_pulls(c);
+}
+
+fn codeowners_change_of_a_name_that_repeats_words(c: &mut Criterion) {
+    let words: Vec<String> = (0..4096).map(|n| format!("w{n:04}")).collect();
+    let rules = words.iter().fold("* @owner\n".to_owned(), |text, word| {
+        text + &format!("/other/*{word}* @owner\n")
+    });
+    let (once, repeated) = words.split_at(3967);
+    let name = repeated
+        .iter()
+        .zip((1..=129).rev())
+        .flat_map(|(word, times)| std::iter::repeat_n(word.as_str(), times))
+        .fold(once.join("-"), |name, word| name + "-" + word);
+    codeowners_change_push(
+        c,
+        "push_a_codeowners_change_to_the_base_of_a_pull_of_a_file_in_a_directory_of_4096_rules_and_a_file_elsewhere_whose_name_holds_their_words_and_fewer_copies_of_each_later_word",
+        &rules,
+        &["other/trigger.txt".to_owned(), format!("src/{name}")],
+        1,
+    );
 }
 
 fn codeowners_change_beside_other_directories(c: &mut Criterion) {
@@ -832,9 +860,31 @@ fn push_codeowners_changes(
     name: &str,
     (store, git): (&Store, &Git),
     owners: &str,
-    mut tip: ObjectId,
+    tip: ObjectId,
 ) {
     let sig = Signature::seed();
+    let owners_commit = |tx: &mut hubdouble_store::TxMut<'_>, parent: ObjectId, n: u64| {
+        git.commit(
+            tx,
+            2,
+            1,
+            "owners",
+            Some(parent),
+            &[owners_file(owners, n)],
+            "owners",
+            &sig,
+            &sig,
+            false,
+        )
+    };
+    let tip = store
+        .update_quiet(|tx| {
+            let warm = owners_commit(tx, tip, 0)?;
+            git.update_ref(tx, 2, 1, "refs/heads/main", Some(tip), Some(warm), false)?;
+            Ok(warm)
+        })
+        .unwrap_or_else(|e| panic!("push the first owners: {e:?}"));
+    let seeded = store.snapshot();
     let mut n = 0;
     c.bench_function(name, |b| {
         b.iter_custom(|iters| {
@@ -842,20 +892,7 @@ fn push_codeowners_changes(
             for _ in 0..iters {
                 n += 1;
                 let next = store
-                    .update_quiet(|tx| {
-                        Ok(git.commit(
-                            tx,
-                            2,
-                            1,
-                            "owners",
-                            Some(tip),
-                            &[owners_file(owners, n)],
-                            "owners",
-                            &sig,
-                            &sig,
-                            false,
-                        )?)
-                    })
+                    .update_quiet(|tx| Ok(owners_commit(tx, tip, n)?))
                     .unwrap_or_else(|e| panic!("write the owners: {e:?}"));
                 let started = Instant::now();
                 store
@@ -872,7 +909,7 @@ fn push_codeowners_changes(
                     })
                     .unwrap_or_else(|e| panic!("push the owners: {e:?}"));
                 spent += started.elapsed();
-                tip = next;
+                store.restore(&seeded);
             }
             spent
         });
@@ -991,7 +1028,7 @@ fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize, owners: &
         gpg_signature: None,
     };
     let step = |tree: ObjectId, parent: ObjectId| commit_of(tree, vec![parent], "step\n");
-    let (tree, mut tip) = store
+    let (tree, tip) = store
         .update_quiet(|tx| {
             let owners = FileChange::Write {
                 path: ".github/CODEOWNERS".into(),
@@ -1035,12 +1072,23 @@ fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize, owners: &
             Ok((commit.tree, tip))
         })
         .unwrap_or_else(|e| panic!("seed the base history: {e:?}"));
+    let tip = store
+        .update_quiet(|tx| {
+            let warm = git.write_commit(tx, 2, &commit_of(tree, vec![tip], "warm\n"))?;
+            git.update_ref(tx, 2, 1, "refs/heads/main", Some(tip), Some(warm), false)?;
+            Ok(warm)
+        })
+        .unwrap_or_else(|e| panic!("push the first step: {e:?}"));
+    let seeded = store.snapshot();
+    let mut n = 0;
     c.bench_function(name, |b| {
         b.iter_custom(|iters| {
             let mut spent = Duration::ZERO;
             for _ in 0..iters {
+                n += 1;
+                let step = commit_of(tree, vec![tip], &format!("step {n}\n"));
                 let next = store
-                    .update_quiet(|tx| Ok(git.write_commit(tx, 2, &step(tree, tip))?))
+                    .update_quiet(|tx| Ok(git.write_commit(tx, 2, &step)?))
                     .unwrap_or_else(|e| panic!("write a step: {e:?}"));
                 let started = Instant::now();
                 store
@@ -1057,7 +1105,7 @@ fn codeowners_base_push(c: &mut Criterion, name: &str, orphans: usize, owners: &
                     })
                     .unwrap_or_else(|e| panic!("push the step: {e:?}"));
                 spent += started.elapsed();
-                tip = next;
+                store.restore(&seeded);
             }
             spent
         });

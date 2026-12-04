@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use http::Method;
+use http::{Method, StatusCode};
 use hubdouble_model::{
     Access, Reaction, ReactionContent, ReactionSubjectKind, Timestamp, Token, TokenKind, node_id,
 };
@@ -113,6 +113,58 @@ async fn numbers(client: &GoGithub, query: &str) -> Vec<i64> {
         .collect();
     assert_eq!(found["issueCount"], numbers.len(), "{query}");
     numbers
+}
+
+async fn rest_numbers(client: &GoGithub, search: &str) -> Vec<i64> {
+    let answer = client.get(&format!("search/issues?{search}")).await;
+    created(&answer)["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{search}: items"))
+        .iter()
+        .filter_map(|item| item["number"].as_i64())
+        .collect()
+}
+
+async fn public_issues(alice: &GoGithub, titles: impl IntoIterator<Item = String>) -> Vec<i64> {
+    let mut issues = Vec::new();
+    for title in titles {
+        let issue = created(
+            &alice
+                .post("repos/acme/public/issues", &json!({"title": title}))
+                .await,
+        );
+        issues.push(issue["number"].as_i64().unwrap_or_default());
+    }
+    issues
+}
+
+fn react(server: &TestServer, reactions: &[(i64, i64, ReactionContent)]) {
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            for &(number, user_id, content) in reactions {
+                let issue = tx
+                    .table::<Issues>()
+                    .in_repo(fixture::PUBLIC_REPO_ID)
+                    .find(|i| i.number == number)
+                    .map_or(0, |i| i.id);
+                let id = tx.next_id();
+                tx.table_mut::<Reactions>().insert(Reaction {
+                    id,
+                    node_id: node_id::entity(node_id::REACTION, id),
+                    repo_id: fixture::PUBLIC_REPO_ID,
+                    subject_kind: ReactionSubjectKind::Issue,
+                    subject_id: issue,
+                    user_id,
+                    content,
+                    created_at: Timestamp::SEED,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("seed the reactions: {e}"));
 }
 
 #[tokio::test]
@@ -656,6 +708,90 @@ async fn a_linked_qualifier_follows_each_edit_of_the_pull_request_body() {
 }
 
 #[tokio::test]
+async fn a_rest_linked_qualifier_finds_only_the_item_type_that_its_value_does_not_name() {
+    // Given pull request 1 of acme/public with no closing reference, then an issue that it
+    // closes and another issue
+    let server = server().await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let search = async |query: &str| {
+        let mut found = rest_numbers(&alice, &format!("q=repo:acme/public+{query}")).await;
+        found.sort_unstable();
+        found
+    };
+    let unlinked_pulls = [
+        search("-linked:issue").await,
+        search("type:pr+-linked:pr").await,
+    ];
+    let issues = public_issues(&alice, ["Bug".to_owned(), "Idea".to_owned()]).await;
+    let linked = issues[0];
+    created(
+        &alice
+            .call_json(
+                Method::PATCH,
+                "repos/acme/public/pulls/1",
+                &json!({"body": format!("Fixes #{linked}")}),
+            )
+            .await,
+    );
+    let mut unlinked = search("is:issue").await;
+    unlinked.retain(|&number| number != linked);
+    assert!(unlinked.contains(&issues[1]));
+
+    let mut found = Vec::new();
+    for query in [
+        "linked:pr",
+        "-linked:pr",
+        "linked:issue",
+        "-linked:issue",
+        "linked:pr+-linked:pr",
+        "-linked:pr+linked:pr",
+        "type:pr+linked:pr",
+        "type:pr+-linked:pr",
+        "linked:pr+linked:zzz",
+        "linked:zzz+-linked:pr",
+        "type:+linked:pr",
+        "type:+linked:issue",
+        "type:+type:pr+linked:pr",
+    ] {
+        // When alice searches by the links through REST
+        found.push(search(query).await);
+    }
+    let mut refused = Vec::new();
+    for query in ["linked:issue+linked:pr", "is:pr+linked:pr", "linked:zzz"] {
+        let answer = alice
+            .get(&format!("search/issues?q=repo:acme/public+{query}"))
+            .await;
+        refused.push(answer.status);
+    }
+
+    // Then each finds what live jquery/jquery searches found: the issues with a closing
+    // reference for linked:pr, the pull requests with one for linked:issue, and with
+    // type:pr the pull requests for either value, beside an empty type: both, the last
+    // positive linked: with a known value deciding, else the negated one, and a refusal when
+    // no value is known or the value names the type kept
+    assert_eq!(unlinked_pulls, [vec![1], vec![1]]);
+    assert_eq!(
+        found,
+        [
+            vec![linked],
+            unlinked.clone(),
+            vec![1],
+            Vec::new(),
+            vec![linked],
+            vec![linked],
+            vec![1],
+            Vec::new(),
+            vec![linked],
+            unlinked,
+            vec![1, linked],
+            vec![1, linked],
+            vec![1],
+        ]
+    );
+    assert_eq!(refused, [StatusCode::UNPROCESSABLE_ENTITY; 3]);
+}
+
+#[tokio::test]
 async fn a_linked_qualifier_finds_an_issue_that_a_body_names_by_repository_in_any_case_or_url() {
     // Given an issue of acme/public, and its URL with the repository in other cases
     let server = server().await;
@@ -744,4 +880,201 @@ async fn a_sha_finds_a_pull_request_by_an_older_commit_of_its_own_but_not_by_a_b
         // neither does a search with in:, as live cli/cli searches of pull request commits show
         assert_eq!(found, expected, "{text}");
     }
+}
+
+#[tokio::test]
+async fn a_sort_by_one_reaction_kind_follows_its_order_and_puts_issues_without_it_last() {
+    let server = server().await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    for (word, content, key) in [
+        ("quokka", ReactionContent::ThumbsUp, "reactions-%2B1"),
+        ("wombat", ReactionContent::Rocket, "reactions-rocket"),
+        ("numbat", ReactionContent::Eyes, "reactions-eyes"),
+    ] {
+        // Given three issues of the word in acme/public with two, one and no reactions of
+        // the kind
+        let titles = ["two", "one", "none"].map(|count| format!("{word} {count}"));
+        let issues = public_issues(&alice, titles).await;
+        let [two, one, none] = issues[..] else {
+            panic!("three issues: {issues:?}");
+        };
+        react(
+            &server,
+            &[
+                (two, ALICE_ID, content),
+                (two, fixture::BOB_ID, content),
+                (one, ALICE_ID, content),
+            ],
+        );
+
+        let mut found = Vec::new();
+        for search in [
+            format!("q={word}+repo:acme/public&sort={key}&order=asc"),
+            format!("q={word}+repo:acme/public&sort={key}&order=desc"),
+            format!("q={word}+repo:acme/public&sort=reactions&order=asc"),
+            format!("q={word}+repo:acme/public+sort:{key}-asc"),
+        ] {
+            // When alice searches those issues through REST with that sort
+            found.push(rest_numbers(&alice, &search).await);
+        }
+
+        // Then a sort by the kind follows the asked order and puts the issue without it last,
+        // and a sort by all reactions puts it first in ascending order, as live searches of
+        // jquery/jquery gave
+        assert_eq!(
+            found,
+            [
+                vec![one, two, none],
+                vec![two, one, none],
+                vec![none, one, two],
+                vec![one, two, none],
+            ],
+            "{key}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_ties_of_a_count_sort_follow_creation_time_not_the_order_of_their_ids() {
+    // Given three issues of one word in acme/public without comments or reactions, the first
+    // made the newest and the last the oldest
+    let server = server().await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let titles = ["potoroo newest", "potoroo middle", "potoroo oldest"].map(String::from);
+    let issues = public_issues(&alice, titles).await;
+    let [newest, middle, oldest] = issues[..] else {
+        panic!("three issues: {issues:?}");
+    };
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            for (number, age) in [(newest, 0), (middle, 1), (oldest, 2)] {
+                let mut issue = tx
+                    .table::<Issues>()
+                    .in_repo(fixture::PUBLIC_REPO_ID)
+                    .find(|i| i.number == number)
+                    .map_or_else(|| panic!("issue {number}"), |i| (**i).clone());
+                issue.created_at = Timestamp(Timestamp::SEED.0 - age * 60);
+                tx.table_mut::<Issues>().replace(issue)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let mut found = Vec::new();
+    for search in [
+        "q=potoroo+repo:acme/public&sort=comments&order=desc",
+        "q=potoroo+repo:acme/public&sort=reactions&order=asc",
+        "q=potoroo+repo:acme/public+sort:interactions-desc",
+        "q=potoroo+repo:acme/public+sort:comments-desc+sort:reactions-rocket-desc",
+        "q=potoroo+repo:acme/public+sort:comments-asc+sort:reactions-desc",
+    ] {
+        // When alice searches them with a sort that ties them all
+        found.push(rest_numbers(&alice, search).await);
+    }
+
+    // Then the newest comes first in a descending sort and the oldest first in an ascending
+    // one, as docs/fidelity.md states for ties, whatever the order of their ids
+    let descending = vec![newest, middle, oldest];
+    let ascending = vec![oldest, middle, newest];
+    assert_eq!(
+        found,
+        [
+            descending.clone(),
+            ascending.clone(),
+            descending.clone(),
+            descending,
+            ascending,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
+    // Given three issues of one word in acme/public, created in turn: one with a rocket, one
+    // with eyes and one with no reaction
+    let server = server().await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let titles = ["bilby rocket", "bilby eyes", "bilby none"].map(String::from);
+    let issues = public_issues(&alice, titles).await;
+    let [rocket, eyes, none] = issues[..] else {
+        panic!("three issues: {issues:?}");
+    };
+    react(
+        &server,
+        &[
+            (rocket, ALICE_ID, ReactionContent::Rocket),
+            (eyes, ALICE_ID, ReactionContent::Eyes),
+        ],
+    );
+
+    let mut found = Vec::new();
+    for search in [
+        "q=bilby+repo:acme/public+sort:reactions-rocket-desc+sort:reactions-eyes-desc",
+        "q=bilby+repo:acme/public+sort:reactions-eyes-desc+sort:reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:foo-desc+sort:reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:reactions-rocket-asc+sort:reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:reactions-rocket-desc+sort:reactions-rocket-asc+sort:reactions-eyes-desc",
+        "q=bilby+repo:acme/public+-sort:reactions-eyes-desc+sort:reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:reactions-rocket-desc+-sort:reactions-eyes-desc",
+        "q=bilby+repo:acme/public+sort:reactions-rocket-desc&sort=reactions-eyes&order=desc",
+        "q=bilby+repo:acme/public+sort:reactions-eyes-desc+sort:reactions-rocket-desc&sort=reactions-eyes&order=desc",
+        "q=bilby+repo:acme/public+sort:reactions-eyes-desc+sort:reactions-rocket-desc&sort=foo",
+        "q=bilby+repo:acme/public+sort:reactions-rocket-desc,reactions-eyes-desc",
+        "q=bilby+repo:acme/public+sort:reactions-eyes-desc,reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:foo,,reactions-eyes-desc",
+        "q=bilby+repo:acme/public+-sort:reactions-eyes-desc,reactions-rocket-desc+sort:reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:reactions-eyes-desc,reactions-rocket-desc+sort:interactions-asc",
+        "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc,reactions-rocket-desc%22",
+        "q=bilby+repo:acme/public+sort:reactions-rocket-desc,%22reactions-eyes-desc%22",
+        "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc%22,reactions-rocket-desc",
+        "q=bilby+repo:acme/public+sort:%22reactions-rocket-desc,%20reactions-eyes-desc%22",
+        "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc%20,%09reactions-rocket-desc%22",
+        "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc,%0A%0B%0C%0Dreactions-rocket-desc%22",
+        "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc,%C2%A0reactions-rocket-desc%22",
+        "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc%C2%A0,reactions-rocket-desc%22",
+        "q=bilby+repo:acme/public+sort:%22reactions-eyes-desc,%00reactions-rocket-desc%22",
+    ] {
+        // When alice searches those issues through REST with those sorts
+        found.push(rest_numbers(&alice, search).await);
+    }
+
+    // Then the first valid qualifier orders the issues and the next one orders its ties, each
+    // key of a comma list, quoted or not, counts in its place as one more qualifier, a quoted
+    // list counts as the same list with the ASCII spaces, tabs and line breaks around its keys
+    // left out, while a no-break space or a NUL makes its key unknown, an unknown or empty
+    // value, a repeated key and a negated qualifier add no key, a valid REST `sort` replaces
+    // every qualifier, also the ones that order the ties, and an unknown one keeps them, as
+    // live searches of jquery/jquery gave, and the ties left follow the first key's order
+    assert_eq!(
+        found,
+        [
+            vec![rocket, eyes, none],
+            vec![eyes, rocket, none],
+            vec![rocket, none, eyes],
+            vec![rocket, eyes, none],
+            vec![rocket, eyes, none],
+            vec![rocket, none, eyes],
+            vec![rocket, none, eyes],
+            vec![eyes, none, rocket],
+            vec![eyes, none, rocket],
+            vec![eyes, rocket, none],
+            vec![rocket, eyes, none],
+            vec![eyes, rocket, none],
+            vec![eyes, none, rocket],
+            vec![rocket, none, eyes],
+            vec![eyes, rocket, none],
+            vec![eyes, rocket, none],
+            vec![rocket, eyes, none],
+            vec![eyes, rocket, none],
+            vec![rocket, eyes, none],
+            vec![eyes, rocket, none],
+            vec![eyes, rocket, none],
+            vec![eyes, none, rocket],
+            vec![rocket, none, eyes],
+            vec![eyes, none, rocket],
+        ]
+    );
 }

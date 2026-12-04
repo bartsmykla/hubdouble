@@ -8,13 +8,26 @@
 /// stack depth is bounded whatever the pattern.
 #[must_use]
 pub fn glob(pattern: &str, text: &str) -> bool {
-    matches::<true>(pattern, text)
+    matches::<true>(pattern, text, usize::MAX) == Some(true)
 }
 
 /// The CODEOWNERS form of [`glob`], whose docs do not support `[ ]` ranges: a `[` is itself.
 #[must_use]
 pub fn codeowners_glob(pattern: &str, text: &str) -> bool {
-    matches::<false>(pattern, text)
+    codeowners_glob_within(pattern, text, usize::MAX) == Some(true)
+}
+
+/// [`codeowners_glob`], or `None` when the match would hold more than `room` heap bytes at
+/// once. A match that the literal head of the pattern decides, or whose rest is `*`, `**` or
+/// `**/*`, holds none. Any other holds 4 bytes for each byte of the rest of the pattern and of
+/// the text when either is not ASCII. When its bounded backtracking does not decide it, it
+/// also holds 4 bytes for each character of the rest of the pattern, and, unless the
+/// characters after the last wildcard of the pattern miss the end of the text, two rows of
+/// one byte more than the characters of the text that they leave. Each list is reserved once
+/// at its size.
+#[must_use]
+pub fn codeowners_glob_within(pattern: &str, text: &str, room: usize) -> Option<bool> {
+    matches::<false>(pattern, text, room)
 }
 
 const MAX_DEPTH: usize = 64;
@@ -29,7 +42,7 @@ fn is<U: Unit>(unit: U, byte: u8) -> bool {
     unit == U::from(byte)
 }
 
-fn matches<const SETS: bool>(pattern: &str, text: &str) -> bool {
+fn matches<const SETS: bool>(pattern: &str, text: &str, room: usize) -> Option<bool> {
     let bytes = pattern.as_bytes();
     let literal = if SETS {
         memchr::memchr3(b'*', b'?', b'[', bytes)
@@ -39,26 +52,32 @@ fn matches<const SETS: bool>(pattern: &str, text: &str) -> bool {
     .unwrap_or(bytes.len());
     let (head, tail) = bytes.split_at(literal);
     let Some(path) = text.as_bytes().strip_prefix(head) else {
-        return false;
+        return Some(false);
     };
     let segment_start = head.is_empty() || head.ends_with(b"/");
     let leading_dot = SETS && segment_start && path.starts_with(b".");
     match tail {
-        b"" => return path.is_empty(),
-        b"*" => return !leading_dot && !path.contains(&b'/'),
-        b"**" => return !SETS || (!leading_dot && !path.contains(&b'/')),
-        b"**/*" if !SETS => return true,
-        b"**/*" if segment_start => return !leading_dot && !has_hidden_child(path),
+        b"" => return Some(path.is_empty()),
+        b"*" => return Some(!leading_dot && !path.contains(&b'/')),
+        b"**" => return Some(!SETS || (!leading_dot && !path.contains(&b'/'))),
+        b"**/*" if !SETS => return Some(true),
+        b"**/*" if segment_start => return Some(!leading_dot && !has_hidden_child(path)),
         _ => {}
     }
     let hidden = leading_dot || (SETS && has_hidden_child(path));
     if tail.is_ascii() && path.is_ascii() {
-        run(tail, path, SETS, segment_start, hidden)
-    } else {
-        let pattern: Vec<char> = pattern[literal..].chars().collect();
-        let text: Vec<char> = text[literal..].chars().collect();
-        run(&pattern, &text, SETS, segment_start, hidden)
+        return run(tail, path, (SETS, segment_start, hidden), room);
     }
+    let room = room.checked_sub(size_of::<char>() * (tail.len() + path.len()))?;
+    let pattern = chars_of(&pattern[literal..]);
+    let text = chars_of(&text[literal..]);
+    run(&pattern, &text, (SETS, segment_start, hidden), room)
+}
+
+fn chars_of(text: &str) -> Vec<char> {
+    let mut chars = Vec::with_capacity(text.len());
+    chars.extend(text.chars());
+    chars
 }
 
 fn has_hidden_child(path: &[u8]) -> bool {
@@ -81,13 +100,20 @@ fn has_hidden_child(path: &[u8]) -> bool {
     rest.len() > 1 && contains_pair(last)
 }
 
-fn run<U: Unit>(pattern: &[U], text: &[U], sets: bool, segment_start: bool, hidden: bool) -> bool {
+fn run<U: Unit>(
+    pattern: &[U],
+    text: &[U],
+    (sets, segment_start, hidden): (bool, bool, bool),
+    room: usize,
+) -> Option<bool> {
     if hidden {
-        return tokens_match::<_, true>(pattern, text, sets, segment_start);
+        return tokens_match::<_, true>(pattern, text, (sets, segment_start), room);
     }
     let mut budget = (pattern.len() + 1) * (text.len() + 1);
-    backtrack(pattern, text, sets, &mut budget, 0, segment_start)
-        .unwrap_or_else(|| tokens_match::<_, false>(pattern, text, sets, segment_start))
+    match backtrack(pattern, text, sets, &mut budget, 0, segment_start) {
+        Some(found) => Some(found),
+        None => tokens_match::<_, false>(pattern, text, (sets, segment_start), room),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -248,51 +274,84 @@ fn leading_dot_at<U: Unit>(text: &[U], at: usize, segment_start: bool) -> bool {
             .map_or(segment_start, |i| is(text[i], b'/'))
 }
 
+const BOUNDARY: u32 = 1 << 31;
+
+struct Tokens<'p, U> {
+    pattern: &'p [U],
+    sets: bool,
+    starts: Vec<u32>,
+}
+
+impl<'p, U: Unit> Tokens<'p, U> {
+    fn of(pattern: &'p [U], sets: bool, segment_start: bool) -> Option<Self> {
+        let mut starts = Vec::with_capacity(pattern.len());
+        let (mut at, mut boundary) = (0, segment_start);
+        while let Some((token, len)) =
+            next_token(pattern.get(at..).unwrap_or_default(), sets, boundary)
+        {
+            let start = u32::try_from(at).ok().filter(|&at| at < BOUNDARY)?;
+            starts.push(if boundary { start | BOUNDARY } else { start });
+            boundary =
+                matches!(token, Token::Segments) || matches!(token, Token::Unit(v) if is(v, b'/'));
+            at += len;
+        }
+        Some(Self {
+            pattern,
+            sets,
+            starts,
+        })
+    }
+
+    fn at(&self, start: u32) -> Token<'p, U> {
+        let rest = self.pattern.get((start & !BOUNDARY) as usize..);
+        next_token(rest.unwrap_or_default(), self.sets, start & BOUNDARY != 0)
+            .map_or(Token::Never, |(token, _)| token)
+    }
+}
+
 fn tokens_match<U: Unit, const HIDDEN: bool>(
     pattern: &[U],
     text: &[U],
-    sets: bool,
-    segment_start: bool,
-) -> bool {
-    let mut tokens = Vec::new();
-    let mut rest = pattern;
-    let mut boundary = segment_start;
-    while let Some((token, len)) = next_token(rest, sets, boundary) {
-        boundary =
-            matches!(token, Token::Segments) || matches!(token, Token::Unit(v) if is(v, b'/'));
-        tokens.push(token);
-        rest = rest.get(len..).unwrap_or_default();
-    }
-    let mut tokens = &tokens[..];
+    (sets, segment_start): (bool, bool),
+    room: usize,
+) -> Option<bool> {
+    let room = room.checked_sub(size_of::<u32>() * pattern.len())?;
+    let Some(tokens) = Tokens::of(pattern, sets, segment_start) else {
+        return Some(false);
+    };
+    let mut starts = &tokens.starts[..];
     let mut text = text;
-    while let Some((&last, before)) = tokens.split_last() {
+    while let Some((&start, before)) = starts.split_last() {
+        let last = tokens.at(start);
         if matches!(last, Token::InSegment | Token::Anything | Token::Segments) {
-            return table::<_, HIDDEN>(tokens, text, segment_start);
+            return table::<_, HIDDEN>((&tokens, starts), text, segment_start, room);
         }
         let Some((&u, rest)) = text.split_last() else {
-            return false;
+            return Some(false);
         };
         if !fits(last, u) {
-            return false;
+            return Some(false);
         }
         if HIDDEN && leading_dot_at(text, rest.len(), segment_start) {
-            return table::<_, true>(tokens, text, segment_start);
+            return table::<_, true>((&tokens, starts), text, segment_start, room);
         }
-        (tokens, text) = (before, rest);
+        (starts, text) = (before, rest);
     }
-    text.is_empty()
+    Some(text.is_empty())
 }
 
 fn table<U: Unit, const HIDDEN: bool>(
-    tokens: &[Token<'_, U>],
+    (tokens, starts): (&Tokens<'_, U>, &[u32]),
     text: &[U],
     segment_start: bool,
-) -> bool {
+    room: usize,
+) -> Option<bool> {
     let n = text.len();
+    room.checked_sub(2 * (n + 1))?;
     let mut later = vec![false; n + 1];
     let mut row = vec![false; n + 1];
     later[n] = true;
-    for &token in tokens.iter().rev() {
+    for token in starts.iter().rev().map(|&start| tokens.at(start)) {
         let mut slash_ahead = false;
         for j in (0..=n).rev() {
             let u = text.get(j).copied();
@@ -313,7 +372,7 @@ fn table<U: Unit, const HIDDEN: bool>(
         }
         std::mem::swap(&mut row, &mut later);
     }
-    later[0]
+    Some(later[0])
 }
 
 #[cfg(test)]
@@ -421,5 +480,54 @@ mod tests {
             .unwrap();
         // Then they answer without overflowing it
         assert_eq!(answers, (false, true, true));
+    }
+
+    #[test]
+    fn a_glob_holds_room_only_for_the_lists_its_match_needs() {
+        // Given a text that is not ASCII, whose rest after `b` holds 100000 times `é` in 200000
+        // bytes, the rest `*é*` of 4 bytes that bounded backtracking decides, and the rest of
+        // 70 times `*é` in 210 bytes that nests too deep for it, whose table holds 4 bytes for
+        // each of its 140 characters and two rows of one byte more than the 99999 characters
+        // before its last `é`
+        let text = format!("b{}", "é".repeat(100_000));
+        let deep = format!("b{}", "*é".repeat(70));
+        let copies = |rest: usize| 4 * (rest + 200_000);
+        let table = copies(210) + 4 * 140 + 2 * 100_000;
+        // And an ASCII rest of 70 times `*a` and a `b` that nests too deep, against 100 times
+        // `a`, whose last `b` misses the end of the text, so that it holds only 4 bytes for each
+        // of its 141 characters
+        let (ascii, letters) = (format!("{}b", "*a".repeat(70)), "a".repeat(100));
+        // When the globs run without room, within one byte less than what they hold, within
+        // exactly that and without a bound
+        let answers = [
+            codeowners_glob_within("a*é*", &text, 0),
+            codeowners_glob_within("b*", &text, 0),
+            codeowners_glob_within("b**/*", &text, 0),
+            codeowners_glob_within("?", "x", 0),
+            codeowners_glob_within("b*é*", &text, copies(4) - 1),
+            codeowners_glob_within("b*é*", &text, copies(4)),
+            codeowners_glob_within(&deep, &text, table - 1),
+            codeowners_glob_within(&deep, &text, table),
+            codeowners_glob_within(&deep, &text, usize::MAX),
+            codeowners_glob_within(&ascii, &letters, 4 * 141 - 1),
+            codeowners_glob_within(&ascii, &letters, 4 * 141),
+        ];
+        // Then a match needs room only for the lists it reads, and exactly what they hold
+        assert_eq!(
+            answers,
+            [
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                None,
+                Some(true),
+                None,
+                Some(true),
+                Some(true),
+                None,
+                Some(false)
+            ]
+        );
     }
 }

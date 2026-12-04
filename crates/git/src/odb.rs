@@ -165,6 +165,9 @@ impl Odb {
             return Some(Arc::from([id]));
         };
         let first = self.roots(*first)?;
+        if rest.is_empty() {
+            return Some(first);
+        }
         let rest = rest
             .iter()
             .map(|p| self.roots(*p))
