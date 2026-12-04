@@ -595,6 +595,12 @@ impl hubdouble_ext::ExtState for EchoState {
     }
 }
 
+struct CommitGate {
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    committed: Arc<std::sync::atomic::AtomicBool>,
+}
+
 struct EchoExt {
     name: &'static str,
     seed_kinds: &'static [&'static str],
@@ -602,6 +608,8 @@ struct EchoExt {
     ready: Arc<std::sync::atomic::AtomicBool>,
     gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     fail_reset: Arc<std::sync::atomic::AtomicBool>,
+    panic_commit: Arc<std::sync::atomic::AtomicBool>,
+    commit_gate: Option<Arc<CommitGate>>,
     handler_dropped: Arc<std::sync::atomic::AtomicBool>,
     dropped_before_shutdown: Arc<std::sync::atomic::AtomicBool>,
     shutdown_called: Arc<std::sync::atomic::AtomicBool>,
@@ -691,7 +699,27 @@ impl hubdouble_ext::Extension for EchoExt {
             )));
         }
         let store = Arc::clone(&self.store);
-        Ok(Box::new(move || store.reset()))
+        let panic_commit = Arc::clone(&self.panic_commit);
+        let commit_gate = self.commit_gate.clone();
+        Ok(Box::new(move || {
+            if let Some(gate) = commit_gate {
+                if let Some(tx) = gate.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = gate.release.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                store.reset();
+                gate.committed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+            assert!(
+                !panic_commit.load(std::sync::atomic::Ordering::SeqCst),
+                "simulated commit panic"
+            );
+            store.reset();
+        }))
     }
 
     fn handle(
@@ -747,6 +775,8 @@ struct EchoFactory {
     ready: Arc<std::sync::atomic::AtomicBool>,
     gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     fail_reset: Arc<std::sync::atomic::AtomicBool>,
+    panic_commit: Arc<std::sync::atomic::AtomicBool>,
+    commit_gate: Option<Arc<CommitGate>>,
     handler_dropped: Arc<std::sync::atomic::AtomicBool>,
     dropped_before_shutdown: Arc<std::sync::atomic::AtomicBool>,
     shutdown_called: Arc<std::sync::atomic::AtomicBool>,
@@ -760,6 +790,8 @@ impl EchoFactory {
             ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             gate: None,
             fail_reset: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            panic_commit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            commit_gate: None,
             handler_dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             dropped_before_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -790,6 +822,8 @@ impl hubdouble_ext::ExtensionFactory for EchoFactory {
             ready: Arc::clone(&self.ready),
             gate: self.gate.clone(),
             fail_reset: Arc::clone(&self.fail_reset),
+            panic_commit: Arc::clone(&self.panic_commit),
+            commit_gate: self.commit_gate.clone(),
             handler_dropped: Arc::clone(&self.handler_dropped),
             dropped_before_shutdown: Arc::clone(&self.dropped_before_shutdown),
             shutdown_called: Arc::clone(&self.shutdown_called),
@@ -958,6 +992,7 @@ async fn extension_listener_drains_inflight_request_on_shutdown() {
     assert!(!shutdown_called.load(Ordering::SeqCst));
 
     // When the blocked handler is released, the request completes with 200 OK and serve_all finishes
+    tokio::time::resume();
     release.notify_one();
     let reply = req_task.await.unwrap();
     assert_eq!(reply.status, StatusCode::OK);
@@ -1183,4 +1218,264 @@ async fn failed_extension_prepare_reset_leaves_github_and_earlier_extensions_unc
 
     stop.send(()).unwrap();
     task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn extension_h2c_handler_outliving_shutdown_grace_is_aborted_before_shutdown_hook() {
+    use std::sync::atomic::Ordering;
+
+    use hubdouble_ext::ExtensionFactory;
+
+    // Given a blocked extension handler served over h2c that never finishes before shutdown_grace
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut echo = EchoFactory::new("echo", &["echo_value"]);
+    echo.gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+    let handler_dropped = Arc::clone(&echo.handler_dropped);
+    let dropped_before_shutdown = Arc::clone(&echo.dropped_before_shutdown);
+    let shutdown_called = Arc::clone(&echo.shutdown_called);
+    let factory: Arc<dyn ExtensionFactory> = Arc::new(echo);
+    let config = Config {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        shutdown_grace: Duration::from_millis(50),
+        ..Config::default()
+    };
+    let resolved = vec![echo_resolved(&factory, "echo", config.max_body_bytes)];
+    let server = Server::start_with_extensions(
+        config,
+        Arc::new(ManualClock::new(Timestamp::SEED)),
+        &|_| None,
+        Registries::new(register),
+        &[factory],
+        resolved,
+    )
+    .unwrap();
+    let listeners = server.bind_all().await.unwrap();
+    let echo_addr = listeners.extensions[0].1.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (shutdown_seen_tx, shutdown_seen_rx) = oneshot::channel::<()>();
+    let serving = server.clone();
+    let server_task = tokio::spawn(async move {
+        serving
+            .serve_all(listeners, async {
+                let _ = stopped.await;
+                let _ = shutdown_seen_tx.send(());
+            })
+            .await;
+    });
+
+    // When an h2c request blocks inside the handler and the grace deadline expires
+    let req_task = tokio::spawn(async move {
+        let stream = TcpStream::connect(echo_addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            TokioIo::new(stream),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("http://hubdouble.test/value")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        sender.send_request(req).await
+    });
+    entered.notified().await;
+    stop.send(()).unwrap();
+    shutdown_seen_rx.await.unwrap();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    server_task.await.unwrap();
+
+    // Then the lingering HTTP/2 stream handler was aborted and dropped before Extension::shutdown ran
+    assert!(shutdown_called.load(Ordering::SeqCst));
+    assert!(handler_dropped.load(Ordering::SeqCst));
+    assert!(dropped_before_shutdown.load(Ordering::SeqCst));
+    assert!(req_task.await.unwrap().is_err());
+}
+
+async fn start_single_echo_server(
+    echo: EchoFactory,
+) -> (
+    Server,
+    SocketAddr,
+    SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use hubdouble_ext::ExtensionFactory;
+
+    let factory: Arc<dyn ExtensionFactory> = Arc::new(echo);
+    let config = Config {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        ..Config::default()
+    };
+    let resolved = vec![echo_resolved(&factory, "echo", config.max_body_bytes)];
+    let server = Server::start_with_extensions(
+        config,
+        Arc::new(ManualClock::new(Timestamp::SEED)),
+        &|_| None,
+        Registries::new(register),
+        &[factory],
+        resolved,
+    )
+    .unwrap();
+    let listeners = server.bind_all().await.unwrap();
+    let github_addr = listeners.github.local_addr().unwrap();
+    let echo_addr = listeners.extensions[0].1.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = server.clone();
+    let server_task = tokio::spawn(async move {
+        serving
+            .serve_all(listeners, async {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    (server, github_addr, echo_addr, stop, server_task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unified_reset_holds_github_write_lock_until_extension_commit_finishes() {
+    use std::sync::atomic::Ordering;
+
+    // Given an extension whose reset commit pauses on a channel barrier
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut echo = EchoFactory::new("echo", &["echo_value"]);
+    echo.commit_gate = Some(Arc::new(CommitGate {
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(Some(release_rx)),
+        committed: Arc::clone(&committed),
+    }));
+    let (server, github_addr, echo_addr, stop, server_task) = start_single_echo_server(echo).await;
+    let auth = ("authorization", "Bearer hubdouble-admin");
+
+    // When mutating both GitHub and the extension, then pausing mid-commit during unified reset
+    assert_eq!(
+        send(
+            &mut connect(github_addr).await,
+            Method::POST,
+            "/_hubdouble/echo_value",
+            &[auth],
+            br#"{"value":42}"#,
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+    insert_test_user(&server, 901, "pre-reset-user");
+    let reset_task = tokio::spawn(async move {
+        send(
+            &mut connect(github_addr).await,
+            Method::POST,
+            "/_hubdouble/reset",
+            &[auth],
+            b"",
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    // Then GitHub's store read waits until the extension commit completes
+    let reader_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (reader_started_tx, reader_started_rx) = tokio::sync::oneshot::channel();
+    let store = server.services().store.clone();
+    let committed_view = Arc::clone(&committed);
+    let reader_done_bg = Arc::clone(&reader_done);
+    let reader_task = tokio::task::spawn_blocking(move || {
+        let _ = reader_started_tx.send(());
+        let user_present = store
+            .view(|tx| {
+                Ok(tx
+                    .table::<hubdouble_store::Accounts>()
+                    .by_login("pre-reset-user")
+                    .is_some())
+            })
+            .unwrap();
+        let ext_committed = committed_view.load(Ordering::SeqCst);
+        reader_done_bg.store(true, Ordering::SeqCst);
+        (user_present, ext_committed)
+    });
+    reader_started_rx.await.unwrap();
+    let mid_ext = get(echo_addr, "/value", &[]).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&mid_ext.body).unwrap(),
+        json!({ "value": 42 })
+    );
+    assert!(!reader_done.load(Ordering::SeqCst));
+
+    release_tx.send(()).unwrap();
+    let (user_present, ext_committed) = reader_task.await.unwrap();
+    assert!(!user_present);
+    assert!(ext_committed);
+    assert_eq!(reset_task.await.unwrap().status, StatusCode::NO_CONTENT);
+    let post_ext = get(echo_addr, "/value", &[]).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&post_ext.body).unwrap(),
+        json!({ "value": 0 })
+    );
+
+    stop.send(()).unwrap();
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn panicking_extension_reset_commit_returns_500() {
+    use std::sync::atomic::Ordering;
+
+    use hubdouble_ext::ExtensionFactory;
+
+    // Given a mounted extension whose ResetCommit closure panics
+    let echo = EchoFactory::new("echo", &["echo_value"]);
+    let panic_commit = Arc::clone(&echo.panic_commit);
+    let factory: Arc<dyn ExtensionFactory> = Arc::new(echo);
+    let config = Config {
+        addr: "127.0.0.1:0".parse().unwrap(),
+        ..Config::default()
+    };
+    let resolved = vec![echo_resolved(&factory, "echo", config.max_body_bytes)];
+    let server = Server::start_with_extensions(
+        config,
+        Arc::new(ManualClock::new(Timestamp::SEED)),
+        &|_| None,
+        Registries::new(register),
+        &[factory],
+        resolved,
+    )
+    .unwrap();
+    let listeners = server.bind_all().await.unwrap();
+    let github_addr = listeners.github.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = server.clone();
+    let server_task = tokio::spawn(async move {
+        serving
+            .serve_all(listeners, async {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    let auth = ("authorization", "Bearer hubdouble-admin");
+
+    // When unified reset triggers the panicking commit
+    panic_commit.store(true, Ordering::SeqCst);
+    let reset = send(
+        &mut connect(github_addr).await,
+        Method::POST,
+        "/_hubdouble/reset",
+        &[auth],
+        b"",
+    )
+    .await;
+
+    // Then the reset endpoint reports 500 instead of 204
+    assert_eq!(reset.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    stop.send(()).unwrap();
+    server_task.await.unwrap();
 }

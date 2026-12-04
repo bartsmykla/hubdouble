@@ -9,6 +9,7 @@ mod pipeline;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -21,12 +22,13 @@ use hubdouble_ext::{
 use hubdouble_git::GitBuilder;
 use hubdouble_model::{ApiError, Clock, Config};
 use hubdouble_store::StoreBuilder;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
+use parking_lot::Mutex;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::sync::{Notify, watch};
+use tokio::task::{AbortHandle, JoinSet};
 
 pub use config::{ConfigError, config_from_env};
 
@@ -269,21 +271,20 @@ impl Server {
         };
 
         let graceful = GracefulShutdown::new();
-        let builder = auto::Builder::new(TokioExecutor::new());
-        let mut github_conns = JoinSet::new();
+        let github_tasks = TaskGroup::default();
+        let builder = auto::Builder::new(github_tasks.clone());
         tokio::pin!(shutdown);
         loop {
             tokio::select! {
                 accepted = listeners.github.accept() => {
                     let Ok((stream, peer)) = accepted else { continue };
-                    while github_conns.try_join_next().is_some() {}
                     let inner = self.inner.clone();
                     let service = hyper::service::service_fn(move |req| {
                         let inner = inner.clone();
                         async move { Ok::<_, Infallible>(inner.handle(req, peer.ip()).await) }
                     });
                     let conn = graceful.watch(builder.serve_connection(TokioIo::new(stream), service).into_owned());
-                    github_conns.spawn(async move {
+                    github_tasks.spawn(async move {
                         let _ = conn.await;
                     });
                 }
@@ -295,14 +296,7 @@ impl Server {
         if let Some(tx) = &stop_tx {
             let _ = tx.send(Some(deadline));
         }
-        let timed_out = tokio::select! {
-            () = graceful.shutdown() => false,
-            () = tokio::time::sleep_until(deadline) => true,
-        };
-        if timed_out {
-            github_conns.abort_all();
-        }
-        while github_conns.join_next().await.is_some() {}
+        drain_listener(graceful, &github_tasks, deadline).await;
         if let Some(tasks) = &mut ext_tasks {
             while tasks.join_next().await.is_some() {}
         }
@@ -313,6 +307,112 @@ impl Server {
     }
 }
 
+#[derive(Clone, Default)]
+struct TaskGroup {
+    inner: Arc<TaskGroupInner>,
+}
+
+#[derive(Default)]
+struct TaskGroupInner {
+    state: Mutex<TaskGroupState>,
+    empty: Notify,
+}
+
+#[derive(Default)]
+struct TaskGroupState {
+    tasks: HashMap<u64, AbortHandle>,
+    next_id: u64,
+    closed: bool,
+}
+
+struct TaskDropGuard {
+    inner: Arc<TaskGroupInner>,
+    id: u64,
+}
+
+impl Drop for TaskDropGuard {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock();
+        state.tasks.remove(&self.id);
+        if state.tasks.is_empty() {
+            self.inner.empty.notify_waiters();
+        }
+    }
+}
+
+impl TaskGroup {
+    fn spawn<F>(&self, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let mut state = self.inner.state.lock();
+        if state.closed {
+            drop(state);
+            drop(fut);
+            return;
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let inner = Arc::clone(&self.inner);
+        let handle = tokio::spawn(async move {
+            let _guard = TaskDropGuard { inner, id };
+            {
+                fut.await;
+            }
+        });
+        state.tasks.insert(id, handle.abort_handle());
+    }
+
+    fn close_and_abort_all(&self) {
+        let mut state = self.inner.state.lock();
+        state.closed = true;
+        for handle in state.tasks.values() {
+            handle.abort();
+        }
+    }
+
+    async fn wait_empty(&self) {
+        loop {
+            let notified = self.inner.empty.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.state.lock().tasks.is_empty() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl<F> hyper::rt::Executor<F> for TaskGroup
+where
+    F: Future + Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        self.spawn(async move {
+            let _ = fut.await;
+        });
+    }
+}
+
+async fn drain_listener(
+    graceful: GracefulShutdown,
+    tasks: &TaskGroup,
+    deadline: tokio::time::Instant,
+) {
+    let timed_out = tokio::select! {
+        () = async {
+            graceful.shutdown().await;
+            tasks.wait_empty().await;
+        } => false,
+        () = tokio::time::sleep_until(deadline) => true,
+    };
+    if timed_out {
+        tasks.close_and_abort_all();
+        tasks.wait_empty().await;
+    }
+}
+
 async fn serve_extension_listener(
     ext: Arc<MountedExtension>,
     listener: TcpListener,
@@ -320,20 +420,19 @@ async fn serve_extension_listener(
     grace: std::time::Duration,
 ) {
     let graceful = GracefulShutdown::new();
-    let builder = auto::Builder::new(TokioExecutor::new());
-    let mut conn_tasks = JoinSet::new();
+    let tasks = TaskGroup::default();
+    let builder = auto::Builder::new(tasks.clone());
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue };
-                while conn_tasks.try_join_next().is_some() {}
                 let ext = Arc::clone(&ext);
                 let service = hyper::service::service_fn(move |req| {
                     let ext = Arc::clone(&ext);
                     async move { Ok::<_, Infallible>(ext.handle_http(req, peer.ip()).await) }
                 });
                 let conn = graceful.watch(builder.serve_connection(TokioIo::new(stream), service).into_owned());
-                conn_tasks.spawn(async move {
+                tasks.spawn(async move {
                     let _ = conn.await;
                 });
             }
@@ -346,12 +445,5 @@ async fn serve_extension_listener(
     }
     drop(listener);
     let deadline = (*stop.borrow()).unwrap_or_else(|| tokio::time::Instant::now() + grace);
-    let timed_out = tokio::select! {
-        () = graceful.shutdown() => false,
-        () = tokio::time::sleep_until(deadline) => true,
-    };
-    if timed_out {
-        conn_tasks.abort_all();
-    }
-    while conn_tasks.join_next().await.is_some() {}
+    drain_listener(graceful, &tasks, deadline).await;
 }

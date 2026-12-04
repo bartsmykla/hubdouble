@@ -207,20 +207,27 @@ impl Admin {
             let commit = ext
                 .prepare_reset()
                 .map_err(hubdouble_ext::ExtError::into_api_error)?;
-            commits.push(commit);
+            commits.push((Arc::clone(ext), commit));
         }
+        let mut commit_panicked = false;
         services
             .hooks
             .reset_with(&snapshot, || {
-                for commit in commits {
-                    let _ = catch_unwind(AssertUnwindSafe(commit));
+                for (ext, commit) in commits {
+                    if catch_unwind(AssertUnwindSafe(commit)).is_ok() {
+                        ext.reset_log();
+                    } else {
+                        commit_panicked = true;
+                    }
                 }
-                for ext in &self.extensions {
-                    ext.reset_log();
+                if !commit_panicked {
+                    self.log.reset();
                 }
-                self.log.reset();
             })
             .await?;
+        if commit_panicked {
+            return Err(ApiError::internal("Extension reset commit failed"));
+        }
         Ok(())
     }
 

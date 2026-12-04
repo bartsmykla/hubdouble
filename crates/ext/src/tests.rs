@@ -708,7 +708,7 @@ fn config_rejects_base_url_with_path_or_query_and_detects_v4_v6_wildcard_clash()
     // Given 0.0.0.0:8001 and [::]:8001 across two extensions
     assert!(matches!(
         resolve_with(
-            &[factory, beta],
+            &[Arc::clone(&factory), Arc::clone(&beta)],
             "0.0.0.0:8000",
             &[
                 ("HUBDOUBLE_EXT_ALPHA_ADDR", "0.0.0.0:8001"),
@@ -717,6 +717,28 @@ fn config_rejects_base_url_with_path_or_query_and_detects_v4_v6_wildcard_clash()
         ),
         Err(ExtError::DuplicateAddr { .. })
     ));
+
+    // Given 127.0.0.1:8001 and dual-stack [::]:8001
+    assert!(matches!(
+        resolve_with(
+            &[Arc::clone(&factory), Arc::clone(&beta)],
+            "0.0.0.0:8000",
+            &[
+                ("HUBDOUBLE_EXT_ALPHA_ADDR", "127.0.0.1:8001"),
+                ("HUBDOUBLE_EXT_BETA_ADDR", "[::]:8001"),
+            ]
+        ),
+        Err(ExtError::DuplicateAddr { .. })
+    ));
+
+    // Given 0.0.0.0:8000 and [::1]:8000 across IPv4 wildcard and IPv6 loopback
+    let ok = resolve_with(
+        &[factory],
+        "0.0.0.0:8000",
+        &[("HUBDOUBLE_EXT_ALPHA_ADDR", "[::1]:8000")],
+    )
+    .unwrap();
+    assert_eq!(ok.len(), 1);
 }
 
 #[tokio::test]

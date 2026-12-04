@@ -931,7 +931,25 @@ async fn oauth_basic_decodes_rfc6749_form_escaped_credentials_and_prunes_expired
         1
     );
 
-    // When advancing past the second token's expiry and resetting, expired tokens are pruned too
+    // When requesting a token using raw HTTP Basic credentials containing +, /, =, and %
+    let raw_basic = STANDARD.encode("client+id/1=2%3:sec+ret/a=b%c");
+    let mut raw_headers = HeaderMap::new();
+    raw_headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Basic {raw_basic}")).unwrap(),
+    );
+    raw_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let (raw_status, _, _) = send(
+        &mounted,
+        Method::POST,
+        "/api/oauth/token",
+        raw_headers,
+        r#"{"grant_type":"client_credentials"}"#,
+    )
+    .await;
+    assert_eq!(raw_status, StatusCode::OK);
+
+    // When advancing past expiry and resetting, expired tokens are pruned too
     clock.advance(61);
     mounted.reset().unwrap();
     let after_reset = mounted
@@ -1005,4 +1023,134 @@ fn config_and_seed_reject_overflowing_token_ttl() {
         )
         .unwrap_err();
     assert!(matches!(err, ExtError::Seed(_)));
+}
+
+#[tokio::test]
+async fn aikido_reset_rejects_invalid_query_params_with_422() {
+    // Given a seeded Aikido extension with an active token
+    let (mounted, _) = mount(
+        vec![seed_entry(
+            1,
+            "aikido_oauth_client",
+            json!({ "client_id": "cid", "client_secret": "csec" }),
+        )],
+        Vec::new(),
+        &[],
+    );
+    let (status, _, bytes) = send(
+        &mounted,
+        Method::POST,
+        "/api/oauth/token",
+        basic_headers("cid", "csec", "application/json"),
+        r#"{"grant_type":"client_credentials"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tok = serde_json::from_slice::<Value>(&bytes).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // When calling reset with an invalid revoke_tokens value or an unknown query parameter
+    for query in ["revoke_tokens=1", "revoke_token=true"] {
+        let resp = mounted
+            .handle_admin(
+                Method::POST,
+                &["reset".to_owned()],
+                Query::parse(query),
+                HeaderMap::new(),
+                Bytes::new(),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // Then the existing token remains valid
+    let (status, _, _) = get_json(&mounted, "/api/public/v1/repositories/code", &tok).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn patch_repo_and_group_reject_blank_required_fields_with_422() {
+    // Given a seeded repo, issue group, and child issue
+    let (mounted, _) = mount(
+        vec![
+            seed_entry(
+                1,
+                "aikido_code_repo",
+                json!({
+                    "id": 10,
+                    "name": "acme-app",
+                    "project": "acme",
+                    "url": "https://github.com/acme/acme-app"
+                }),
+            ),
+            seed_entry(
+                2,
+                "aikido_issue_group",
+                json!({
+                    "id": 20,
+                    "code_repo_id": 10,
+                    "title": "High vuln",
+                    "type": "open_source",
+                    "severity": "high"
+                }),
+            ),
+            seed_entry(
+                3,
+                "aikido_issue",
+                json!({ "id": 30, "group_id": 20, "status": "open" }),
+            ),
+        ],
+        Vec::new(),
+        &[],
+    );
+
+    // When patching code-repos or issue-groups with empty or whitespace-only required fields
+    for payload in [r#"{"name":""}"#, r#"{"project":"   "}"#, r#"{"url":"\t"}"#] {
+        let resp = mounted
+            .handle_admin(
+                Method::PATCH,
+                &["code-repos".to_owned(), "10".to_owned()],
+                Query::default(),
+                HeaderMap::new(),
+                Bytes::from(payload),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    for payload in [
+        r#"{"title":"","status":"closed"}"#,
+        r#"{"type":"  ","status":"closed"}"#,
+        r#"{"severity":"","status":"closed"}"#,
+    ] {
+        let resp = mounted
+            .handle_admin(
+                Method::PATCH,
+                &["issue-groups".to_owned(), "20".to_owned()],
+                Query::default(),
+                HeaderMap::new(),
+                Bytes::from(payload),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // Then repo, group, and child issue state remain untouched
+    let state_resp = mounted
+        .handle_admin(
+            Method::GET,
+            &["state".to_owned()],
+            Query::default(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await;
+    let state: Value =
+        serde_json::from_slice(&state_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(state["code_repos"][0]["name"], "acme-app");
+    assert_eq!(state["issue_groups"][0]["severity"], "high");
+    assert_eq!(state["issue_groups"][0]["status"], "open");
+    assert_eq!(state["issues"][0]["status"], "open");
 }

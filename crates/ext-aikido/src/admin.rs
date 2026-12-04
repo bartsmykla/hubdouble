@@ -126,8 +126,21 @@ pub(crate) fn handle_admin(
     match (&req.method, parts.as_slice()) {
         (&Method::GET, ["state"]) => read_state(store, req),
         (&Method::POST, ["reset"]) => {
+            if req.query.iter().any(|(k, _)| k != "revoke_tokens") {
+                return admin_error_response(&ApiError::unprocessable(
+                    "unknown query parameter for aikido reset",
+                ));
+            }
+            let revoke = match req.query.get("revoke_tokens") {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(_) => {
+                    return admin_error_response(&ApiError::unprocessable(
+                        "revoke_tokens must be true or false",
+                    ));
+                }
+            };
             let now = req.clock.now();
-            let revoke = req.query.get("revoke_tokens").is_some_and(|v| v == "true");
             store.reset_with(|state, snap| {
                 state.restore_from_at(snap, now);
                 if revoke {
@@ -203,6 +216,15 @@ fn parse_id(raw: &str) -> Result<i64, ApiError> {
         .map_err(|_| ApiError::unprocessable(format!("{raw:?} is not a valid integer ID")))
 }
 
+fn require_non_empty(field: &str, value: Option<&str>) -> Result<(), ApiError> {
+    if value.is_some_and(|v| v.trim().is_empty()) {
+        return Err(ApiError::unprocessable(format!(
+            "{field} must not be empty"
+        )));
+    }
+    Ok(())
+}
+
 fn create_repo(store: &ExtStore<AikidoState>, req: &ExtAdminRequest) -> ExtAdminResponse {
     let body = match parse_json_body(&req.body) {
         Ok(v) => v,
@@ -235,6 +257,12 @@ fn patch_repo(store: &ExtStore<AikidoState>, raw_id: &str, bytes: &[u8]) -> ExtA
         Ok(p) => p,
         Err(e) => return admin_error_response(&e),
     };
+    if let Err(e) = require_non_empty("name", patch.name.as_deref())
+        .and_then(|()| require_non_empty("project", patch.project.as_deref()))
+        .and_then(|()| require_non_empty("url", patch.url.as_deref()))
+    {
+        return admin_error_response(&e);
+    }
     let updated = store.update_in_place(|state| {
         let current = state
             .repos
@@ -283,6 +311,12 @@ fn patch_group(store: &ExtStore<AikidoState>, raw_id: &str, bytes: &[u8]) -> Ext
         Ok(p) => p,
         Err(e) => return admin_error_response(&e),
     };
+    if let Err(e) = require_non_empty("title", patch.title.as_deref())
+        .and_then(|()| require_non_empty("type", patch.kind.as_deref()))
+        .and_then(|()| require_non_empty("severity", patch.severity.as_deref()))
+    {
+        return admin_error_response(&e);
+    }
     if let Some(score) = patch.severity_score
         && !score.is_finite()
     {

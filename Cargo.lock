@@ -3044,6 +3044,7 @@ dependencies = [
  "hubdouble-store",
  "hyper",
  "hyper-util",
+ "parking_lot 0.13.0",
  "percent-encoding",
  "serde",
  "serde_json",

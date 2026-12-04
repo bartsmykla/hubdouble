@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -166,11 +166,10 @@ fn parse_extension_config(
     };
 
     if addr.port() != 0 {
-        if let Some((_, first)) = used_addrs.iter().find(|(existing, _)| {
-            *existing == addr
-                || (existing.port() == addr.port()
-                    && (existing.ip().is_unspecified() || addr.ip().is_unspecified()))
-        }) {
+        if let Some((_, first)) = used_addrs
+            .iter()
+            .find(|(existing, _)| addrs_overlap(*existing, addr))
+        {
             return Err(ExtError::DuplicateAddr {
                 addr,
                 first: first.clone(),
@@ -214,4 +213,15 @@ fn parse_extension_config(
         seed,
         max_body_bytes,
     })
+}
+
+fn addrs_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() == 0 || a.port() != b.port() {
+        return false;
+    }
+    match (a.ip(), b.ip()) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => x == y || x.is_unspecified() || y.is_unspecified(),
+        (IpAddr::V6(x), IpAddr::V6(y)) => x == y || x.is_unspecified() || y.is_unspecified(),
+        (IpAddr::V4(_), IpAddr::V6(v6)) | (IpAddr::V6(v6), IpAddr::V4(_)) => v6.is_unspecified(),
+    }
 }

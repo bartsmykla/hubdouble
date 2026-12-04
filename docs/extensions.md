@@ -36,14 +36,14 @@ Every admin endpoint requires `Authorization: Bearer <HUBDOUBLE_ADMIN_TOKEN>`.
 | `DELETE /_hubdouble/extensions/{name}/faults/{id}` | Removes one fault rule by ID. |
 | `POST /_hubdouble/extensions/{name}/{kind}` | Creates one seed object dynamically (`POST /_hubdouble/{kind}` also works). |
 
-`POST /_hubdouble/reset` resets GitHub and every enabled extension together atomically. Requests on an extension listener are also forwarded to `/_hubdouble/log` with `"service": "<name>"`, sharing its 50,000-entry ring window with GitHub traffic (heavy extension traffic can therefore evict older GitHub cursors sooner; use `/_hubdouble/extensions/{name}/log` for an extension-isolated ring).
+`POST /_hubdouble/reset` resets GitHub and every enabled extension together in one coordinated step (preparing every extension first and holding GitHub's store write lock while extension commits run so callers cannot observe post-reset GitHub with pre-reset extension state). Requests on an extension listener are also forwarded to `/_hubdouble/log` with `"service": "<name>"`, sharing its 50,000-entry ring window with GitHub traffic (heavy extension traffic can therefore evict older GitHub cursors sooner; use `/_hubdouble/extensions/{name}/log` for an extension-isolated ring).
 
 ### Extension fault rules
 
 Extension fault rules accept:
 
 - Matchers: `method` (case-insensitive), `path` (glob with `*`), `operation` (extension operation ID), and `query` (map of exact query parameter values).
-- Actions: `status` (`100..=599`), `body` (JSON value or raw string for malformed JSON), `body_fill_bytes` (generated JSON payload up to 64 MiB), `headers` (map of string values such as `Retry-After`), `delay_ms`, `truncate_bytes` (slices the response body to `N` bytes with valid HTTP framing), `abort_after_bytes` (advertises full `Content-Length`, writes `N` bytes, then aborts the stream), and `count` (finite match limit).
+- Actions: `status` (`200..=599`), `body` (JSON value or raw string for malformed JSON), `body_fill_bytes` (generated JSON payload up to 64 MiB), `headers` (map of string values such as `Retry-After`), `delay_ms`, `truncate_bytes` (slices the response body to `N` bytes with valid HTTP framing), `abort_after_bytes` (writes `N` bytes then aborts the stream; advertises full `Content-Length` for fixed-size responses and uses chunked/unknown length for streaming responses), and `count` (positive integer match limit).
 
 ## Adding a new extension
 

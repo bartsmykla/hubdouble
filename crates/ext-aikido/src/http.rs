@@ -131,7 +131,12 @@ fn api_error(status: StatusCode, error: &str, message: &str) -> ExtReply {
     ExtReply::json(status, &json!({ "error": error, "message": message }))
 }
 
-fn parse_basic_auth(headers: &HeaderMap) -> Result<Option<(String, String)>, HttpErr> {
+struct ClientCredentials {
+    primary: (String, String),
+    fallback: Option<(String, String)>,
+}
+
+fn parse_basic_auth(headers: &HeaderMap) -> Result<Option<ClientCredentials>, HttpErr> {
     let Some(raw) = headers.get(AUTHORIZATION) else {
         return Ok(None);
     };
@@ -177,21 +182,37 @@ fn parse_basic_auth(headers: &HeaderMap) -> Result<Option<(String, String)>, Htt
             "Basic credentials must contain client_id:client_secret",
         )
     })?;
-    let client_id = decode_form_component(raw_id).map_err(|_| {
-        HttpErr::oauth(
-            StatusCode::UNAUTHORIZED,
-            "invalid_client",
-            "Invalid percent-encoding in Basic client_id",
-        )
-    })?;
-    let client_secret = decode_form_component(raw_secret).map_err(|_| {
-        HttpErr::oauth(
-            StatusCode::UNAUTHORIZED,
-            "invalid_client",
-            "Invalid percent-encoding in Basic client_secret",
-        )
-    })?;
-    Ok(Some((client_id, client_secret)))
+    let raw = (raw_id.to_owned(), raw_secret.to_owned());
+    match (
+        decode_form_component(raw_id),
+        decode_form_component(raw_secret),
+    ) {
+        (Ok(decoded_id), Ok(decoded_secret)) if decoded_id != raw.0 || decoded_secret != raw.1 => {
+            Ok(Some(ClientCredentials {
+                primary: (decoded_id, decoded_secret),
+                fallback: Some(raw),
+            }))
+        }
+        _ => Ok(Some(ClientCredentials {
+            primary: raw,
+            fallback: None,
+        })),
+    }
+}
+
+fn authenticate_client<'a>(
+    state: &'a AikidoState,
+    creds: &ClientCredentials,
+) -> Option<&'a crate::model::OAuthClient> {
+    let check = |(id, secret): &(String, String)| -> Option<&'a crate::model::OAuthClient> {
+        let client = state.clients.get(id);
+        let expected = client.map_or(DUMMY_CLIENT_SECRET, |c| c.client_secret.as_bytes());
+        let matched = equal_in_constant_time(secret.as_bytes(), expected);
+        client.filter(|_| matched).map(Arc::as_ref)
+    };
+    let primary = check(&creds.primary);
+    let fallback = creds.fallback.as_ref().and_then(check);
+    primary.or(fallback)
 }
 
 struct TokenBody {
@@ -253,7 +274,11 @@ fn parse_token_body(headers: &HeaderMap, body: &[u8]) -> Result<TokenBody, HttpE
 }
 
 enum MintOutcome {
-    Minted { access_token: String, ttl: i64 },
+    Minted {
+        access_token: String,
+        ttl: i64,
+        client_id: String,
+    },
     InvalidClient,
 }
 
@@ -266,10 +291,14 @@ fn oauth_token(store: &ExtStore<AikidoState>, clock: &dyn Clock, req: &ExtReques
         Ok(creds) => creds,
         Err(err) => return err.into_reply(),
     };
-    let Some((client_id, client_secret)) = basic.or_else(|| {
+    let Some(creds) = basic.or_else(|| {
         parsed_body
             .form_client_id
             .zip(parsed_body.form_client_secret)
+            .map(|primary| ClientCredentials {
+                primary,
+                fallback: None,
+            })
     }) else {
         return oauth_error(
             StatusCode::UNAUTHORIZED,
@@ -279,12 +308,8 @@ fn oauth_token(store: &ExtStore<AikidoState>, clock: &dyn Clock, req: &ExtReques
     };
 
     let now = clock.now();
-    let verified = store.view(|state| {
-        let client = state.clients.get(&client_id);
-        let expected = client.map_or(DUMMY_CLIENT_SECRET, |c| c.client_secret.as_bytes());
-        let matched = equal_in_constant_time(client_secret.as_bytes(), expected);
-        Ok::<_, AikidoError>(client.is_some() && matched)
-    });
+    let verified =
+        store.view(|state| Ok::<_, AikidoError>(authenticate_client(state, &creds).is_some()));
     match verified {
         Ok(true) => {}
         Ok(false) => {
@@ -312,13 +337,11 @@ fn oauth_token(store: &ExtStore<AikidoState>, clock: &dyn Clock, req: &ExtReques
     }
 
     let minted = store.update_in_place(|state| {
-        let client = state.clients.get(&client_id);
-        let expected = client.map_or(DUMMY_CLIENT_SECRET, |c| c.client_secret.as_bytes());
-        let matched = equal_in_constant_time(client_secret.as_bytes(), expected);
-        let Some(client) = client.filter(|_| matched) else {
+        let Some((client_id, ttl)) =
+            authenticate_client(state, &creds).map(|c| (c.client_id.clone(), c.token_ttl_seconds))
+        else {
             return Ok::<_, AikidoError>(MintOutcome::InvalidClient);
         };
-        let ttl = client.token_ttl_seconds;
         let expires_at = now
             .checked_plus_seconds(ttl)
             .ok_or_else(|| AikidoError::Invalid("token expiry timestamp overflow".to_owned()))?;
@@ -334,10 +357,15 @@ fn oauth_token(store: &ExtStore<AikidoState>, clock: &dyn Clock, req: &ExtReques
         Ok(MintOutcome::Minted {
             access_token: token,
             ttl,
+            client_id,
         })
     });
     match minted {
-        Ok(MintOutcome::Minted { access_token, ttl }) => ExtReply::json(
+        Ok(MintOutcome::Minted {
+            access_token,
+            ttl,
+            client_id,
+        }) => ExtReply::json(
             StatusCode::OK,
             &json!({
                 "access_token": access_token,
@@ -730,7 +758,12 @@ fn serialize_issue_export(issues: Vec<Arc<Issue>>) -> ExtReply {
                 if idx > 0 {
                     chunk.push(b',');
                 }
-                let _ = serde_json::to_writer(&mut chunk, &IssueView::from(issues[idx].as_ref()));
+                let written =
+                    serde_json::to_writer(&mut chunk, &IssueView::from(issues[idx].as_ref()));
+                debug_assert!(
+                    written.is_ok(),
+                    "IssueView JSON serialization is infallible"
+                );
                 idx += 1;
                 if chunk.len() >= EXPORT_CHUNK_BYTES {
                     return Some(Bytes::from(chunk));

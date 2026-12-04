@@ -151,9 +151,8 @@ impl Extension for AikidoExtension {
 
     fn prepare_reset(&self) -> Result<ResetCommit, ExtError> {
         let store = Arc::clone(&self.store);
-        let clock = Arc::clone(&self.clock);
+        let now = self.clock.now();
         Ok(Box::new(move || {
-            let now = clock.now();
             store.reset_with(|state, snap| state.restore_from_at(snap, now));
         }))
     }

@@ -321,13 +321,12 @@ impl Shared {
         }
         let epoch = {
             let mut st = self.state.lock();
-            let epoch = self.store.restore_epoch(snapshot);
+            let epoch = self.store.restore_epoch_with(snapshot, on_commit);
             self.drop_older(&mut st, epoch);
             self.forget_discarded_hooks(&mut st);
             self.limit_restored_logs(&mut st);
             epoch
         };
-        on_commit();
         self.wait_older(epoch).await
     }
 

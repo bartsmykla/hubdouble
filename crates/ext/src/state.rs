@@ -66,8 +66,8 @@ impl<S: ExtState> ExtStore<S> {
         Ok(result)
     }
 
-    /// Runs an infallible single-step mutation directly under the exclusive write lock without
-    /// cloning state for rollback.
+    /// Runs a mutation directly under the exclusive write lock without cloning state for rollback.
+    /// Callers returning `Result` must finish all validation before mutating state.
     pub fn update_in_place<R>(&self, f: impl FnOnce(&mut S) -> R) -> R {
         f(&mut self.state.write())
     }
