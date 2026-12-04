@@ -935,6 +935,63 @@ async fn a_sort_by_one_reaction_kind_follows_its_order_and_puts_issues_without_i
 }
 
 #[tokio::test]
+async fn the_ties_of_a_count_sort_follow_creation_time_not_the_order_of_their_ids() {
+    // Given three issues of one word in acme/public without comments or reactions, the first
+    // made the newest and the last the oldest
+    let server = server().await;
+    let alice = GoGithub::new(&server).with_token(ALICE_TOKEN);
+    let titles = ["potoroo newest", "potoroo middle", "potoroo oldest"].map(String::from);
+    let issues = public_issues(&alice, titles).await;
+    let [newest, middle, oldest] = issues[..] else {
+        panic!("three issues: {issues:?}");
+    };
+    server
+        .server
+        .services()
+        .store
+        .update_quiet(|tx| {
+            for (number, age) in [(newest, 0), (middle, 1), (oldest, 2)] {
+                let mut issue = tx
+                    .table::<Issues>()
+                    .in_repo(fixture::PUBLIC_REPO_ID)
+                    .find(|i| i.number == number)
+                    .map_or_else(|| panic!("issue {number}"), |i| (**i).clone());
+                issue.created_at = Timestamp(Timestamp::SEED.0 - age * 60);
+                tx.table_mut::<Issues>().replace(issue)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let mut found = Vec::new();
+    for search in [
+        "q=potoroo+repo:acme/public&sort=comments&order=desc",
+        "q=potoroo+repo:acme/public&sort=reactions&order=asc",
+        "q=potoroo+repo:acme/public+sort:interactions-desc",
+        "q=potoroo+repo:acme/public+sort:comments-desc+sort:reactions-rocket-desc",
+        "q=potoroo+repo:acme/public+sort:comments-asc+sort:reactions-desc",
+    ] {
+        // When alice searches them with a sort that ties them all
+        found.push(rest_numbers(&alice, search).await);
+    }
+
+    // Then the newest comes first in a descending sort and the oldest first in an ascending
+    // one, as docs/fidelity.md states for ties, whatever the order of their ids
+    let descending = vec![newest, middle, oldest];
+    let ascending = vec![oldest, middle, newest];
+    assert_eq!(
+        found,
+        [
+            descending.clone(),
+            ascending.clone(),
+            descending.clone(),
+            descending,
+            ascending,
+        ]
+    );
+}
+
+#[tokio::test]
 async fn each_later_sort_qualifier_orders_the_ties_of_those_before_it() {
     // Given three issues of one word in acme/public, created in turn: one with a rocket, one
     // with eyes and one with no reaction

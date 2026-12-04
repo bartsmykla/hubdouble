@@ -263,7 +263,7 @@ pub(crate) fn run<'t>(
             });
         }
         _ if !q.then.is_empty() => {
-            found.sort_unstable_by_key(|(i, _)| i.id);
+            found.sort_unstable_by_key(|(i, _)| (i.created_at, i.id));
             for &key in q.then.iter().rev().chain([&(q.sort, q.ascending)]) {
                 found.sort_by_cached_key(|(i, _)| sort_value(tx, i, key, q.ascending));
             }
@@ -273,7 +273,11 @@ pub(crate) fn run<'t>(
         }
         SortKey::Updated => found.sort_unstable_by_key(|(i, _)| (i.updated_at, i.id)),
         key => found.sort_by_cached_key(|(i, _)| {
-            (sort_value(tx, i, (key, q.ascending), q.ascending), i.id)
+            (
+                sort_value(tx, i, (key, q.ascending), q.ascending),
+                i.created_at,
+                i.id,
+            )
         }),
     }
     if !q.ascending {
