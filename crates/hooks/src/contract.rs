@@ -303,7 +303,9 @@ impl Handle {
     }
 
     /// Cancels the publisher and worker tasks immediately without waiting, used to clean up
-    /// background tasks when synchronous startup fails before serving.
+    /// background tasks when synchronous startup fails or an unserved `Server` is dropped. Any
+    /// callers waiting in [`Handle::drain`] or [`Handle::reset_with`] wake with
+    /// [`HooksError::Stopped`].
     pub fn abort(&self) {
         self.shared.abort();
     }

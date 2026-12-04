@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use bytes::Bytes;
 use hubdouble_model::{Clock, Delivery, DeliveryRequest, DeliveryResponse, Timestamp};
@@ -242,6 +242,7 @@ pub(crate) struct Shared {
     changed: watch::Sender<u64>,
     drains: mpsc::UnboundedSender<oneshot::Sender<i64>>,
     last_id: AtomicI64,
+    aborted: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) pool: Pool,
 }
@@ -272,6 +273,7 @@ impl Shared {
             changed: watch::Sender::new(0),
             drains,
             last_id: AtomicI64::new(0),
+            aborted: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             pool: Pool::new(options.workers.max(1)),
             options,
@@ -294,6 +296,9 @@ impl Shared {
             changed.borrow_and_update();
             if done(&self.state.lock()) {
                 return Ok(());
+            }
+            if self.aborted.load(Ordering::Acquire) {
+                return Err(HooksError::Stopped);
             }
             changed.changed().await.map_err(|_| HooksError::Stopped)?;
         }
@@ -520,6 +525,11 @@ impl Shared {
         let _ = self.wait_until(|st| f(&self.stats_of(st))).await;
     }
 
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.changed.receiver_count()
+    }
+
     pub(crate) fn stats(&self) -> Stats {
         self.stats_of(&self.state.lock())
     }
@@ -551,6 +561,7 @@ impl Shared {
     }
 
     pub(crate) fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
         self.items.close();
         self.space.close();
         for task in std::mem::take(&mut *self.tasks.lock()) {

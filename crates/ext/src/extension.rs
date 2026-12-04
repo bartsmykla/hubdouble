@@ -66,7 +66,8 @@ pub trait Extension: Send + Sync + 'static {
     /// Applies startup seed entries atomically, records the post-seed reset snapshot, and returns
     /// a synchronous rollback closure that restores the prior live state and reset snapshot if a
     /// sibling service's seed fails or panics. When every service succeeds, the caller drops the
-    /// returned [`SeedRollback`] without invoking it.
+    /// returned [`SeedRollback`] without invoking it; values captured by the closure must be safe
+    /// to drop without panicking.
     ///
     /// # Errors
     ///
