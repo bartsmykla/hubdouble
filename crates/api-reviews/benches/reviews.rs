@@ -520,6 +520,30 @@ fn push_steps(
         message,
         gpg_signature: None,
     };
+    let state = || {
+        store
+            .view(|tx| {
+                let threads: Vec<(i64, Option<i64>)> = tx
+                    .table::<ReviewThreads>()
+                    .iter()
+                    .filter(|t| !t.is_outdated)
+                    .map(|t| (t.id, t.line))
+                    .collect();
+                let reviews: Vec<(i64, ReviewState)> = tx
+                    .table::<Reviews>()
+                    .iter()
+                    .filter(|r| r.state != ReviewState::Dismissed)
+                    .map(|r| (r.id, r.state))
+                    .collect();
+                Ok((threads, reviews))
+            })
+            .unwrap()
+    };
+    let seed = state();
+    assert!(
+        (shift == 0 || !seed.0.is_empty()) && !(seed.0.is_empty() && seed.1.is_empty()),
+        "{name} seeds nothing for its push to move or keep"
+    );
     let warm = step(tree_of(store, git, tip), tip, "warm\n".to_owned());
     let tip = store
         .update_quiet(|tx| {
@@ -528,29 +552,18 @@ fn push_steps(
             Ok(warm)
         })
         .unwrap();
+    assert_eq!(
+        state(),
+        seed,
+        "{name} changed its threads or reviews before the timed pushes"
+    );
     let seeded = store.snapshot();
-    let state = || {
-        store
-            .view(|tx| {
-                let lines: Vec<Option<i64>> = tx
-                    .table::<ReviewThreads>()
-                    .iter()
-                    .filter(|t| !t.is_outdated)
-                    .map(|t| t.line)
-                    .collect();
-                let reviews = tx
-                    .table::<Reviews>()
-                    .iter()
-                    .filter(|r| r.state != ReviewState::Dismissed)
-                    .count();
-                Ok((lines, reviews))
-            })
-            .unwrap()
-    };
-    let (lines, reviews) = state();
-    let moved: (Vec<Option<i64>>, usize) = (
-        lines.iter().map(|line| line.map(|l| l + shift)).collect(),
-        reviews,
+    let moved = (
+        seed.0
+            .iter()
+            .map(|&(id, line)| (id, line.map(|l| l + shift)))
+            .collect::<Vec<_>>(),
+        seed.1.clone(),
     );
     let mut n = 0;
     c.bench_function(name, |b| {
