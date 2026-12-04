@@ -3228,12 +3228,32 @@ mod tests {
 
     #[test]
     fn a_date_range_after_an_operator_is_no_date() {
-        for (value, range) in [
-            (">2012..2011", Some("2012..2011")),
-            ("\"> 2012..2011\"", Some("2012..2011")),
-            ("\"> 2011..2012\"", Some("2011..2012")),
-            (">2011-01-01..2012-01-01", None),
-            ("\"> 2012-01-01..2011-01-01\"", None),
+        for (value, range, term) in [
+            (
+                ">2012..2011",
+                Some("2012..2011"),
+                word("created:>2012..2011", false),
+            ),
+            (
+                "\"> 2012..2011\"",
+                Some("2012..2011"),
+                word("created:\"> 2012..2011", true),
+            ),
+            (
+                "\"> 2011..2012\"",
+                Some("2011..2012"),
+                word("created:\"> 2011..2012", true),
+            ),
+            (
+                ">2011-01-01..2012-01-01",
+                None,
+                word("created:>2011-01-01..2012-01-01", false),
+            ),
+            (
+                "\"> 2012-01-01..2011-01-01\"",
+                None,
+                word("created:\"> 2012-01-01..2011-01-01", true),
+            ),
         ] {
             // Given a created: value with an operator before a range
             let text = format!("created:{value}");
@@ -3243,7 +3263,8 @@ mod tests {
 
             // Then REST refuses a range of years as no date and finds nothing for a range of
             // days, as live searches of jquery/jquery did, and GraphQL reads it as another
-            // value that is no date, which it searches as text
+            // value that is no date, which it searches as the whole word, as a word that holds
+            // a quote
             assert_eq!(rest.refusal, range.map(Refusal::NotDate), "{value}");
             if range.is_none() {
                 assert_eq!(rest.groups, [Node::Any(Vec::new())], "{value}");
@@ -3253,8 +3274,7 @@ mod tests {
                 Query::parse("created:>zzz").clauses,
                 "{value}"
             );
-            assert_eq!(graphql.terms.len(), 1, "{value}");
-            assert!(graphql.terms[0].text.starts_with("created:"), "{value}");
+            assert_eq!(graphql.terms, [term], "{value}");
         }
     }
 
