@@ -5,7 +5,7 @@ use std::sync::Arc;
 use http::StatusCode;
 use hubdouble_admin::ruleset_repository;
 use hubdouble_auth::{Actor, Target, authorize, ruleset_bypass};
-use hubdouble_git::{Git, ObjectId, Ref};
+use hubdouble_git::{Git, ObjectId, Ref, RefChange};
 use hubdouble_model::{
     ApiError, Grant, IssueState, MembershipState, OrgRole, Repo, Requirement, RulesetSource, Scope,
 };
@@ -211,6 +211,11 @@ pub(crate) fn rename_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let mut renames = tx.table_mut::<BranchRenames>();
     let renames = &mut renames.get_mut().0;
     renames.remove(&(repo.id, new.clone()));
+    for ((id, _), current) in renames.iter_mut() {
+        if *id == repo.id && *current == old {
+            current.clone_from(&new);
+        }
+    }
     renames.insert((repo.id, old), new.clone());
     Ok(branch_reply(ctx, new)?.status(StatusCode::CREATED))
 }
@@ -241,6 +246,27 @@ impl BranchRenames {
         }
         Some(found.clone())
     }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a ref subscriber returns a Result"
+)]
+pub(crate) fn forget_reused_name(
+    tx: &mut TxMut<'_>,
+    _: &Git,
+    change: &RefChange,
+) -> Result<(), ApiError> {
+    if change.old.is_none()
+        && change.new.is_some()
+        && let Some(branch) = change.name.strip_prefix(HEADS)
+    {
+        let key = (change.repo_id, branch.to_owned());
+        if tx.table::<BranchRenames>().0.contains_key(&key) {
+            tx.table_mut::<BranchRenames>().get_mut().0.remove(&key);
+        }
+    }
+    Ok(())
 }
 
 #[expect(

@@ -56,6 +56,7 @@ pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<BranchRenames>()
         .on_delete(branches::forget_renames);
+    r.git.on_ref_update(branches::forget_reused_name);
     register_rest(r.rest);
     register_graphql(r.gql);
 }

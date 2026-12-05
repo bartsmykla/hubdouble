@@ -460,6 +460,52 @@ async fn the_old_name_of_a_renamed_branch_redirects_to_the_new_one() {
 }
 
 #[tokio::test]
+async fn a_reused_branch_name_ends_its_old_redirect() {
+    // Given feature renamed to b and b to c, and a new b made and renamed to d
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    let main = tip(&client, "main").await.json()["commit"]["sha"].clone();
+    let create = |name: &'static str| {
+        let client = &client;
+        let main = main.clone();
+        async move {
+            let created = client
+                .post(
+                    "repos/acme/public/git/refs",
+                    &json!({"ref": format!("refs/heads/{name}"), "sha": main}),
+                )
+                .await;
+            assert_eq!(created.status, StatusCode::CREATED);
+        }
+    };
+    for (old, new) in [("feature", "b"), ("b", "c")] {
+        let renamed = rename(&client, old, &json!({"new_name": new})).await;
+        assert_eq!(renamed.status, StatusCode::CREATED);
+    }
+    create("b").await;
+    let renamed = rename(&client, "b", &json!({"new_name": "d"})).await;
+    assert_eq!(renamed.status, StatusCode::CREATED);
+
+    // When feature is read, and develop is renamed, made again, deleted and read
+    let feature = tip(&client, "feature").await;
+    let renamed = rename(&client, "develop", &json!({"new_name": "develop-2"})).await;
+    assert_eq!(renamed.status, StatusCode::CREATED);
+    create("develop").await;
+    let deleted = client
+        .call(Method::DELETE, "repos/acme/public/git/refs/heads/develop")
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    let develop = tip(&client, "develop").await;
+
+    // Then feature still leads to c, the branch it became, and a name that a new branch took
+    // and lost no longer redirects
+    assert_eq!(feature.status, StatusCode::MOVED_PERMANENTLY);
+    let location = feature.header("location").to_owned();
+    assert!(location.ends_with("/branches/c"), "{location}");
+    assert_eq!(develop.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn deleting_a_repository_forgets_its_renamed_branches() {
     // Given a renamed branch of acme/public
     let s = server().await;
