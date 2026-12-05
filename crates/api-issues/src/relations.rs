@@ -129,6 +129,11 @@ pub(crate) fn path_issue(ctx: &Ctx<'_>) -> Result<(Arc<Repo>, Arc<Issue>), ApiEr
     Ok((repo, issue))
 }
 
+/// The IDs of the issues of `repo`, which a deletion subscriber reads before the issues go.
+pub(crate) fn issues_in(tx: &Tx, repo: i64) -> impl Iterator<Item = i64> + '_ {
+    tx.table::<Issues>().in_repo(repo).map(|i| i.id)
+}
+
 /// The issue as it stands now, rendered in its repository.
 pub(crate) fn current(tx: &Tx, id: i64) -> Option<(Arc<Repo>, Arc<Issue>)> {
     let issue = tx.table::<Issues>().get(id)?.clone();

@@ -253,8 +253,12 @@ pub(crate) fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiErr
     let Deleted::Repo(repo) = deleted else {
         return Ok(());
     };
-    let id = repo.id;
-    tx.table_mut::<Dependencies>()
-        .remove_where(|d| d.repo_id == id || d.blocking_repo_id == id);
+    let rows = tx.table::<Dependencies>();
+    let blocking: Vec<i64> = relations::issues_in(tx, repo.id)
+        .flat_map(|issue| rows.referring(issue).map(|d| d.id))
+        .collect();
+    let mut rows = tx.table_mut::<Dependencies>();
+    rows.remove_in_repo(repo.id);
+    rows.remove_all(blocking);
     Ok(())
 }
