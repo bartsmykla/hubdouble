@@ -454,29 +454,6 @@ async fn invalid_input_answers_422() {
     );
     assert_eq!(emptied.json()["errors"], blank.json()["errors"]);
 
-    // And a plain since after a bracketed one wins, and a bracketed one after a plain one is
-    // a malformed request, as live gists/public answers both orders
-    let later = anonymous
-        .get("gists/public?since%5B%5D=bad&since=2026-01-01T00:00:00Z")
-        .await;
-    assert_eq!(later.status.as_u16(), 200);
-    let earlier = anonymous
-        .get("gists/public?since=2026-01-01T00:00:00Z&since%5B%5D=bad")
-        .await;
-    assert_eq!(earlier.status.as_u16(), 400);
-    for query in [
-        "since%5B%5D=a&since%5Bkey%5D=b",
-        "since%5Bkey%5D=b&since%5B%5D=a",
-        "since%5B%5D=a&since%5Bkey%5D=b&per_page=100&page=31",
-    ] {
-        let mixed = anonymous.get(&format!("gists/public?{query}")).await;
-        assert_eq!(mixed.status.as_u16(), 400, "{query}");
-    }
-    let unknown = anonymous
-        .get("users/nobody-at-all/gists?since=2026-01-01T00:00:00Z&since%5B%5D=bad")
-        .await;
-    assert_eq!(unknown.status.as_u16(), 400);
-
     // And a since of spaces is no filter, and a page past the public limit is refused before
     // a since that is no time, as live GitHub answers both
     let spaces = anonymous.get("gists/public?since=%20").await;
@@ -615,6 +592,37 @@ async fn a_gist_answers_its_30_newest_revisions_and_lists_every_one() {
             .as_str()
             .is_some_and(|d| d.ends_with("#list-gist-commits"))
     );
+}
+
+#[tokio::test]
+async fn the_shapes_of_since_follow_the_order_github_reads_them_in() {
+    // Given the seeded server and an anonymous caller
+    let server = start().await;
+    let anonymous = GoGithub::new(&server);
+
+    // When a plain since follows a bracketed one, or a bracketed one follows a plain one
+    let later = anonymous
+        .get("gists/public?since%5B%5D=bad&since=2026-01-01T00:00:00Z")
+        .await;
+    let earlier = anonymous
+        .get("gists/public?since=2026-01-01T00:00:00Z&since%5B%5D=bad")
+        .await;
+
+    // Then the plain one wins, and the other order is a malformed request, as live
+    // gists/public answers both orders
+    assert_eq!(later.status.as_u16(), 200);
+    assert_eq!(earlier.status.as_u16(), 400);
+
+    // And a since list beside a since map is malformed in either order, before the page limit
+    // and before the user lookup
+    for path in [
+        "gists/public?since%5B%5D=a&since%5Bkey%5D=b",
+        "gists/public?since%5Bkey%5D=b&since%5B%5D=a",
+        "gists/public?since%5B%5D=a&since%5Bkey%5D=b&per_page=100&page=31",
+        "users/nobody-at-all/gists?since=2026-01-01T00:00:00Z&since%5B%5D=bad",
+    ] {
+        assert_eq!(anonymous.get(path).await.status.as_u16(), 400, "{path}");
+    }
 }
 
 fn headers(name: header::HeaderName, value: &'static str) -> HeaderMap {
