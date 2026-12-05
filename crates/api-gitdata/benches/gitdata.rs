@@ -327,6 +327,7 @@ fn personal(store: &Store, user: i64) -> Actor {
 fn world() -> World {
     let mut builder = StoreBuilder::new();
     let mut git = GitBuilder::new(&mut builder);
+    git.clock(Arc::new(ManualClock::new(Timestamp::SEED)));
     let mut rest = Registry::new();
     hubdouble_api_gitdata::register(&mut Registrar {
         store: &mut builder,
