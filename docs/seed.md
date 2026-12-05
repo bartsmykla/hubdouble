@@ -250,7 +250,7 @@ An account's purchase of a plan of an App's listing; an account holds at most on
 | `on_free_trial` | Boolean | No | `false`. Needs a plan with `has_free_trial` |
 | `free_trial_ends_on` | RFC 3339 timestamp | No | 14 days after the purchase when `on_free_trial` is true, else none, which a given value is too |
 | `next_billing_date` | RFC 3339 timestamp | No | The trial's end on a free trial; for a paid plan on an account with another paid purchase, the next date on that purchase's billing day; else the purchase day one month later, one year later for `yearly`, at the end of a shorter month |
-| `sender` | User login string | No | The account if it is a user, else the organization's first admin, else the organization |
+| `sender` | User login string | No | The account if it is a user, else the organization's first admin, else GitHub's `ghost` |
 | `pending` | Object with `plan` (a plan ID of the App's listing), `unit_count`, `billing_cycle` and `effective_date` | No | None. A change already scheduled; `effective_date` defaults to `next_billing_date` |
 
 ```yaml

@@ -62,8 +62,7 @@ struct Rendered {
 
 fn installed(tx: &Tx, app_id: i64, account_id: i64) -> Option<&Installation> {
     tx.table::<Installations>()
-        .children(app_id)
-        .find(|i| i.account_id == account_id)
+        .of(app_id, account_id)
         .map(AsRef::as_ref)
 }
 

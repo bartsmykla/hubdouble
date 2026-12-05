@@ -184,6 +184,7 @@ struct Rules {
     has_trial: bool,
     scheduled: bool,
     shared: Option<i64>,
+    shared_date: Option<Timestamp>,
     became_paid: bool,
 }
 
@@ -198,6 +199,7 @@ fn applied(
         has_trial,
         scheduled,
         shared,
+        shared_date,
         became_paid,
     } = *rules;
     next.on_free_trial = input
@@ -228,12 +230,15 @@ fn applied(
         }
         (None, _) if became_paid => {
             next.billing_day = shared.unwrap_or_else(|| day_of(now));
-            Some(next_billing(
-                now,
-                next.billing_day,
-                now,
-                &next.billing_cycle,
-            )?)
+            match shared_date {
+                Some(date) => Some(date),
+                None => Some(next_billing(
+                    now,
+                    next.billing_day,
+                    now,
+                    &next.billing_cycle,
+                )?),
+            }
         }
         (None, Some(date)) if date <= now => Some(next_billing(
             date,
@@ -259,8 +264,27 @@ fn account_billing(tx: &Tx, account_id: i64, except: Option<i64>) -> Option<Purc
         .map(|p| Purchase::clone(p))
 }
 
-fn account_billing_day(tx: &Tx, account_id: i64, except: Option<i64>) -> Option<i64> {
-    account_billing(tx, account_id, except).map(|p| p.billing_day)
+fn rules_for(
+    tx: &Tx,
+    before: &Purchase,
+    plan_id: i64,
+    cycle: &str,
+    has_trial: bool,
+    scheduled: bool,
+    now: Timestamp,
+) -> Result<Rules, ApiError> {
+    let shared = account_billing(tx, before.account_id, Some(before.id));
+    let shared_date = shared
+        .as_ref()
+        .map(|p| shared_next(p, cycle, now))
+        .transpose()?;
+    Ok(Rules {
+        has_trial,
+        scheduled,
+        shared: shared.map(|p| p.billing_day),
+        shared_date,
+        became_paid: is_free(tx, before.plan_id) && !is_free(tx, plan_id),
+    })
 }
 
 /// The next date the account bills on for a purchase of `cycle`: the date of the account's
@@ -337,7 +361,12 @@ fn next_billing(
     }
 }
 
-fn sender(tx: &Tx, login: Option<&str>, account_id: i64) -> Result<i64, ApiError> {
+fn sender(
+    tx: &Tx,
+    login: Option<&str>,
+    account_id: i64,
+    buyer: Option<i64>,
+) -> Result<i64, ApiError> {
     match login {
         Some(login) => tx
             .table::<Accounts>()
@@ -345,15 +374,28 @@ fn sender(tx: &Tx, login: Option<&str>, account_id: i64) -> Result<i64, ApiError
             .filter(|a| a.kind == AccountKind::User)
             .map(|a| a.id)
             .ok_or_else(|| ApiError::unprocessable("No such user")),
-        None => Ok(billing_user(tx, account_id)),
+        None => Ok(billing_user(tx, account_id, buyer)),
     }
 }
 
-fn billing_user(tx: &Tx, account_id: i64) -> i64 {
+/// The user who acts for an account: the user itself, or an organization's first admin, else
+/// the user who ordered the purchase, else GitHub's `ghost`, as a sender is always a user.
+fn billing_user(tx: &Tx, account_id: i64, buyer: Option<i64>) -> i64 {
+    let accounts = tx.table::<Accounts>();
+    let user = |id: i64| {
+        accounts
+            .get(id)
+            .is_some_and(|a| a.kind == AccountKind::User)
+    };
+    if user(account_id) {
+        return account_id;
+    }
     tx.table::<Memberships>()
         .children(account_id)
         .find(|m| m.role == OrgRole::Admin && m.state == MembershipState::Active)
-        .map_or(account_id, |m| m.user_id)
+        .map(|m| m.user_id)
+        .or(buyer.filter(|id| user(*id)))
+        .unwrap_or(Account::ghost().id)
 }
 
 fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
@@ -365,7 +407,7 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     if s.on_free_trial && !plan.has_free_trial {
         return Err(no_trial());
     }
-    let sender_id = sender(&ctx.tx, s.sender.as_deref(), account_id)?;
+    let sender_id = sender(&ctx.tx, s.sender.as_deref(), account_id, None)?;
     let billing_cycle = cycle(s.billing_cycle)?.unwrap_or_else(|| "monthly".to_owned());
     if ctx
         .tx
@@ -491,15 +533,7 @@ fn find(tx: &Tx, params: &Params) -> Result<Purchase, ApiError> {
         .ok_or_else(ApiError::not_found)
 }
 
-fn change(
-    tx: &mut TxMut<'_>,
-    params: &Params,
-    now: Timestamp,
-    mut input: Change,
-) -> Result<Value, ApiError> {
-    let before = find(tx, params)?;
-    let sender_id = sender(tx, input.sender.as_deref(), before.account_id)?;
-    let billing_cycle = cycle(input.billing_cycle.take())?;
+fn check_change(input: &Change) -> Result<(), ApiError> {
     let other = input.on_free_trial.is_some()
         || input.free_trial_ends_on.is_some()
         || input.next_billing_date.is_some();
@@ -508,6 +542,24 @@ fn change(
             "A pending change takes a plan, a unit count, a billing cycle and an effective date only",
         ));
     }
+    Ok(())
+}
+
+fn change(
+    tx: &mut TxMut<'_>,
+    params: &Params,
+    now: Timestamp,
+    mut input: Change,
+) -> Result<Value, ApiError> {
+    let before = find(tx, params)?;
+    let sender_id = sender(
+        tx,
+        input.sender.as_deref(),
+        before.account_id,
+        Some(before.buyer_id),
+    )?;
+    let billing_cycle = cycle(input.billing_cycle.take())?;
+    check_change(&input)?;
     let due = before
         .pending
         .as_ref()
@@ -563,23 +615,28 @@ fn change(
         )?;
         return Ok(json!({ "id": next.id }));
     }
+    let next_cycle = billing_cycle.unwrap_or_else(|| before.billing_cycle.clone());
+    let rules = rules_for(
+        tx,
+        &before,
+        plan_id,
+        &next_cycle,
+        has_trial,
+        due.is_some(),
+        now,
+    )?;
     let next = applied(
         &before,
         &input,
         Purchase {
             plan_id,
             unit_count,
-            billing_cycle: billing_cycle.unwrap_or_else(|| before.billing_cycle.clone()),
+            billing_cycle: next_cycle,
             pending: None,
             updated_at: now,
             ..before.clone()
         },
-        &Rules {
-            has_trial,
-            scheduled: due.is_some(),
-            shared: account_billing_day(tx, before.account_id, Some(before.id)),
-            became_paid: is_free(tx, before.plan_id) && !is_free(tx, plan_id),
-        },
+        &rules,
         now,
     )?;
     tx.table_mut::<Purchases>().replace(next.clone())?;
@@ -604,7 +661,7 @@ fn cancel(tx: &mut TxMut<'_>, params: &Params, now: Timestamp) -> Result<(), Api
     send(
         tx,
         &purchase,
-        billing_user(tx, purchase.account_id),
+        billing_user(tx, purchase.account_id, Some(purchase.buyer_id)),
         "cancelled",
         now,
         current,
@@ -625,7 +682,7 @@ fn cancel_pending(tx: &mut TxMut<'_>, params: &Params, now: Timestamp) -> Result
     send(
         tx,
         &next,
-        billing_user(tx, next.account_id),
+        billing_user(tx, next.account_id, Some(next.buyer_id)),
         "pending_change_cancelled",
         change.effective_date,
         current,
@@ -688,10 +745,7 @@ fn send(
     current: Value,
     previous: Option<Value>,
 ) -> Result<(), ApiError> {
-    let sender = tx
-        .table::<Accounts>()
-        .get(sender_id)
-        .ok_or_else(ApiError::not_found)?;
+    let sender = tx.table::<Accounts>().author(sender_id);
     let mut user = serde_json::to_value(SimpleUser::new(&Urls::new(tx.config(), ""), sender))
         .map_err(|e| ApiError::internal(e.to_string()))?;
     if let Some(fields) = user.as_object_mut() {

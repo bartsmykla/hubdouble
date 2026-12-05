@@ -1400,6 +1400,81 @@ async fn a_second_yearly_purchase_renews_on_the_accounts_yearly_date() {
 }
 
 #[tokio::test]
+async fn an_upgrade_to_a_yearly_paid_plan_renews_on_the_accounts_yearly_date() {
+    // Given alice on the free plan and paying yearly for the other App since January 1
+    let server = market().start().await;
+    let yearly = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": "other-app", "account": fixture::ALICE,
+                         "plan": OTHER_PLAN_ID, "unit_count": 1,
+                         "billing_cycle": "yearly"})),
+        )
+        .await;
+    assert_eq!(yearly.status, StatusCode::CREATED, "{:?}", yearly.body);
+
+    // When she moves to the yearly paid plan on February 15
+    server.clock.advance(45 * 86_400);
+    let alice = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::ALICE
+    );
+    let changed = server
+        .admin(
+            Method::PATCH,
+            &alice,
+            Some(&json!({"plan": PRO_PLAN_ID, "billing_cycle": "yearly"})),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    // Then it renews with the other on the account's yearly date
+    let events = purchase_events(&server).await;
+    assert_eq!(
+        events.last().unwrap()["marketplace_purchase"]["next_billing_date"],
+        "2027-01-01T00:00:00Z"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_for_an_organization_without_an_admin_names_the_buyer() {
+    // Given an organization without an admin whose member bob bought the paid plan
+    let server = market()
+        .entry(json!({"kind": "org", "login": "no-admins",
+                      "members": [{"login": fixture::BOB}]}))
+        .start()
+        .await;
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": fixture::APP_SLUG, "account": "no-admins",
+                         "plan": PRO_PLAN_ID, "sender": fixture::BOB})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // When the purchase is cancelled without a sender
+    let cancelled = server
+        .admin(
+            Method::DELETE,
+            &format!("marketplace_purchase/{}/no-admins", fixture::APP_SLUG),
+            None,
+        )
+        .await;
+    assert_eq!(cancelled.status, StatusCode::NO_CONTENT);
+
+    // Then the event names bob, a user, and never the organization
+    let events = purchase_events(&server).await;
+    let cancel = events.last().unwrap();
+    assert_eq!(cancel["action"], "cancelled");
+    assert_eq!(cancel["sender"]["login"], fixture::BOB);
+    assert_eq!(cancel["sender"]["type"], "User");
+}
+
+#[tokio::test]
 async fn a_seeded_purchase_can_hold_a_scheduled_change() {
     // Given a seeded purchase of the paid plan with a downgrade already scheduled
     let server = market()
