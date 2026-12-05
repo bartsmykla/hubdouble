@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use http::header::ACCEPT;
-use http::{HeaderMap, HeaderValue, Method};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use hubdouble_admin::{Admin, Registrar};
 use hubdouble_api_gitdata::{branch_order, codeowners, decode_base64, wrapped_base64};
 use hubdouble_auth::Actor;
@@ -276,7 +276,7 @@ fn seed(tx: &mut TxMut<'_>, git: &Git) -> Result<ObjectId, ApiError> {
         Some(first),
         false,
     )?;
-    let own = [write_file("fork.txt".into(), "fork\n")];
+    let own = [write_file("src/fork.rs".into(), "pub fn fork() {}\n")];
     git.commit(
         tx,
         FORK,
@@ -370,7 +370,7 @@ fn read_route(
     c: &mut Criterion,
     w: &World,
     name: &str,
-    (path, query, accept): (&str, &str, &'static str),
+    (path, query, accept, marker): (&str, &str, &'static str, &str),
 ) {
     let route = w
         .rest
@@ -404,21 +404,26 @@ fn read_route(
                 clock: &clock,
                 urls: &urls,
             });
-            (entry.handler)(&mut ctx).map(|reply| reply.status)
+            (entry.handler)(&mut ctx).map(|reply| (reply.status, reply.body))
         })
     };
-    match run() {
-        Ok(status) if status.is_success() => {}
+    check(name, run().ok(), marker);
+    c.bench_function(name, |b| b.iter(run));
+}
+
+fn check(name: &str, answer: Option<(StatusCode, Bytes)>, marker: &str) {
+    match answer {
+        Some((status, body))
+            if status.is_success() && String::from_utf8_lossy(&body).contains(marker) => {}
         other => panic!("{name}: {other:?}"),
     }
-    c.bench_function(name, |b| b.iter(run));
 }
 
 fn write_route(
     c: &mut Criterion,
     w: &World,
     name: &str,
-    (method, path, body): (Method, &str, String),
+    (method, path, body, marker): (Method, &str, String, &str),
     (actor, repo): (&Actor, &Arc<Repo>),
 ) {
     let route = w
@@ -453,15 +458,12 @@ fn write_route(
                 clock: &clock,
                 urls: &urls,
             }));
-            status = Some(reply.map(|reply| reply.status));
+            status = reply.map(|reply| (reply.status, reply.body)).ok();
             Err::<(), _>(ApiError::internal("undo the write for the next iteration"))
         });
         status
     };
-    match run() {
-        Some(Ok(status)) if status.is_success() => {}
-        other => panic!("{name}: {other:?}"),
-    }
+    check(name, run(), marker);
     c.bench_function(name, |b| b.iter(run));
 }
 
@@ -472,7 +474,12 @@ fn branch_routes(c: &mut Criterion) {
     let reads = [
         (
             "GET /repos/{owner}/{repo}/branches of 5000, per_page=100",
-            ("/repos/alice/public/branches", "per_page=100", json),
+            (
+                "/repos/alice/public/branches",
+                "per_page=100",
+                json,
+                "\"feature-98\"",
+            ),
         ),
         (
             "GET /repos/{owner}/{repo}/branches of 5000 under 2 rulesets, protected=false, per_page=100",
@@ -480,11 +487,12 @@ fn branch_routes(c: &mut Criterion) {
                 "/repos/alice/public/branches",
                 "protected=false&per_page=100",
                 json,
+                "\"protected\":false",
             ),
         ),
         (
             "GET /repos/{owner}/{repo}/commits/{commit_sha}/branches-where-head of 5000 branches, 52 at the commit",
-            (heads.as_str(), "", json),
+            (heads.as_str(), "", json, "\"diverged\""),
         ),
     ];
     for (name, request) in reads {
@@ -498,17 +506,18 @@ fn branch_routes(c: &mut Criterion) {
             Method::POST,
             "/repos/alice/public/branches/feature-1/rename",
             json!({"new_name": "renamed-1"}).to_string(),
+            "\"renamed-1\"",
         ),
         (&w.owner, &w.repo),
     );
-    for (name, branch) in [
+    for (name, (branch, merge_type)) in [
         (
             "POST /repos/{owner}/{repo}/merge-upstream fast-forward of a tree of 1000 files",
-            "main",
+            ("main", "\"fast-forward\""),
         ),
         (
             "POST /repos/{owner}/{repo}/merge-upstream merge of a diverged tree of 1000 files",
-            "diverged",
+            ("diverged", "\"merge\""),
         ),
     ] {
         write_route(
@@ -519,6 +528,7 @@ fn branch_routes(c: &mut Criterion) {
                 Method::POST,
                 "/repos/bob/public/merge-upstream",
                 json!({"branch": branch}).to_string(),
+                merge_type,
             ),
             (&w.fork_owner, &w.fork),
         );
@@ -531,7 +541,7 @@ fn content_routes(c: &mut Criterion) {
     let reads = [
         (
             "GET /repos/{owner}/{repo}/readme of a 20 KiB README",
-            ("/repos/alice/public/readme", "", json),
+            ("/repos/alice/public/readme", "", json, "\"README.md\""),
         ),
         (
             "GET /repos/{owner}/{repo}/readme as html of a 20 KiB README",
@@ -539,15 +549,26 @@ fn content_routes(c: &mut Criterion) {
                 "/repos/alice/public/readme",
                 "",
                 "application/vnd.github.html+json",
+                "<article",
             ),
         ),
         (
             "GET /repos/{owner}/{repo}/readme/{dir} of a 4 KiB README",
-            ("/repos/alice/public/readme/docs", "", json),
+            (
+                "/repos/alice/public/readme/docs",
+                "",
+                json,
+                "\"docs/README.md\"",
+            ),
         ),
         (
             "GET /repos/{owner}/{repo}/contents/{path} of a directory of 1000 files, escaping every link",
-            ("/repos/alice/public/contents/src", "", json),
+            (
+                "/repos/alice/public/contents/src",
+                "",
+                json,
+                "\"src/file-999.rs\"",
+            ),
         ),
     ];
     for (name, request) in reads {
@@ -563,6 +584,7 @@ fn content_routes(c: &mut Criterion) {
             Method::PUT,
             "/repos/alice/public/contents/src/file-1.rs",
             json!({"message": "update", "content": content, "sha": sha}).to_string(),
+            "\"src/file-1.rs\"",
         ),
         (&w.owner, &w.repo),
     );
@@ -574,6 +596,7 @@ fn content_routes(c: &mut Criterion) {
             Method::PUT,
             "/repos/alice/public/contents/src/new-file.rs",
             json!({"message": "create", "content": content}).to_string(),
+            "\"src/new-file.rs\"",
         ),
         (&w.owner, &w.repo),
     );
@@ -585,6 +608,7 @@ fn content_routes(c: &mut Criterion) {
             Method::DELETE,
             "/repos/alice/public/contents/src/file-1.rs",
             json!({"message": "remove", "sha": sha}).to_string(),
+            "\"content\":null",
         ),
         (&w.owner, &w.repo),
     );
