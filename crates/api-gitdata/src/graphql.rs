@@ -649,6 +649,13 @@ pub(crate) fn update_refs(m: &mut MutCtx<'_>, args: &Args) -> Result<Resolved, G
             .update_ref(&mut m.tx, repo.id, sender, name, *before, *after, *force)
             .map_err(git_error)?;
     }
+    if let Some((name, ..)) = moves.iter().find(|(name, previous, after, ..)| {
+        previous.is_none()
+            && after.is_some()
+            && crate::refs::nested_ref(&m.tx, m.git, repo.id, name, "")
+    }) {
+        return Err(unprocessable(format!("{name} cannot be created")));
+    }
     for (name, previous, after, ..) in &moves {
         if let Some(target) = *after {
             let base = previous.or(head);

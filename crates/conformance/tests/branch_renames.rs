@@ -12,7 +12,7 @@ use hubdouble_store::{Deleted, Installations, Repos, Tokens};
 use hubdouble_testkit::fixture::{
     self, ALICE_TOKEN, APP_ID, BOB_TOKEN, INSTALLATION_ID, WEBHOOK_SECRET,
 };
-use hubdouble_testkit::{Answer, GoGithub, TestServer};
+use hubdouble_testkit::{Answer, GoGithub, Graphql, TestServer};
 use serde_json::{Value, json};
 
 const APP_TOKEN: &str = "ghs_branch_renames_contents_write";
@@ -369,7 +369,9 @@ async fn a_branch_name_cannot_sit_below_or_above_another_branch() {
     let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
     let main = tip(&client, "main").await.json()["commit"]["sha"].clone();
 
-    // When feature is renamed below develop, and a ref is created below main
+    let repository_id = client.get("repos/acme/public").await.json()["node_id"].clone();
+
+    // When feature is renamed below develop, and a ref is created below main through REST and GraphQL
     let renamed = rename(&client, "feature", &json!({"new_name": "develop/v1"})).await;
     let created = client
         .post(
@@ -377,11 +379,32 @@ async fn a_branch_name_cannot_sit_below_or_above_another_branch() {
             &json!({"ref": "refs/heads/main/hotfix", "sha": main}),
         )
         .await;
+    let through_graphql = Graphql::new(GoGithub::new(&s).with_token(ALICE_TOKEN))
+        .query(
+            "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }",
+            &json!({"input": {"repositoryId": repository_id, "refUpdates": [
+                {"name": "refs/heads/main/graphql", "afterOid": main,
+                 "beforeOid": "0000000000000000000000000000000000000000"}]}}),
+        )
+        .await;
 
-    // Then both are 422, as git keeps a ref name from being both a file and a directory
+    // Then each is refused, as git keeps a ref name from being both a file and a directory
     // (GitHub refused such a push in turfbuild/turf-agentic-workflows issue 18), and nothing moved
     assert_eq!(renamed.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(created.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        through_graphql.json()["errors"][0]["type"],
+        "UNPROCESSABLE",
+        "{:?}",
+        through_graphql.json()
+    );
+    assert_eq!(
+        client
+            .get("repos/acme/public/git/ref/heads/main/graphql")
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(tip(&client, "feature").await.status, StatusCode::OK);
     assert_eq!(
         tip(&client, "develop%2Fv1").await.status,
