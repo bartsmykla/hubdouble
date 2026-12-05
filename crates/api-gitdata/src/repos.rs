@@ -464,7 +464,7 @@ pub(crate) fn get_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         let url = format!(
             "{}/branches/{}",
             Links::of(ctx)?.api,
-            escaped_path(&current, API_KEPT)
+            escaped_path(&current, API_KEPT).replace('/', "%2F")
         );
         return Reply::json(&Moved {
             message: "Moved Permanently",
