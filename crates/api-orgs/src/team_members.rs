@@ -160,10 +160,10 @@ pub fn invitations(ctx: &Ctx<'_>, org: &Account, t: &Team) -> Result<Reply, ApiE
     let sent = tx.table::<OrgInvitations>();
     let teams = tx.table::<Teams>();
     let mut held: BTreeMap<i64, (usize, Sent)> = BTreeMap::new();
-    for (team, user_id, invitation) in invitations.all() {
-        if teams.get(team).is_none_or(|t| t.org_id != org.id) {
-            continue;
-        }
+    let pending = teams
+        .children(org.id)
+        .flat_map(|team| invitations.of_team(team.id));
+    for (user_id, invitation) in pending {
         let first = Sent {
             inviter: invitation.inviter,
             created_at: invitation.created_at,
