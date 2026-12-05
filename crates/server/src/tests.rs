@@ -1370,7 +1370,7 @@ async fn start_single_echo_server(
     (server, github_addr, echo_addr, stop, server_task)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn unified_reset_holds_github_write_lock_until_extension_commit_finishes() {
     use std::sync::atomic::Ordering;
 

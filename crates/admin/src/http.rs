@@ -17,6 +17,15 @@ use crate::faults::FaultSpec;
 use crate::log::Gone;
 use crate::{Admin, AdminHandler, AdminRequest, AdminResponse, SeedCtx, Services, seed};
 
+fn off_the_workers(run: impl FnOnce()) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(run);
+        }
+        _ => run(),
+    }
+}
+
 pub(crate) fn respond(status: StatusCode, body: Bytes) -> AdminResponse {
     let json = !body.is_empty();
     let mut response = hyper::Response::new(Full::new(body));
@@ -218,13 +227,15 @@ impl Admin {
                         Arc::new(crate::contract::SeedGitHubCatalog::from_tx(tx));
                     self.catalog_override.enter(catalog)
                 });
-                for (ext, commit) in commits {
-                    if catch_unwind(AssertUnwindSafe(commit)).is_ok() {
-                        ext.reset_log();
-                    } else {
-                        commit_panicked = true;
+                off_the_workers(|| {
+                    for (ext, commit) in commits {
+                        if catch_unwind(AssertUnwindSafe(commit)).is_ok() {
+                            ext.reset_log();
+                        } else {
+                            commit_panicked = true;
+                        }
                     }
-                }
+                });
                 if !commit_panicked {
                     self.log.reset();
                 }
