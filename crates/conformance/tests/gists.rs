@@ -638,6 +638,46 @@ async fn the_shapes_of_since_follow_the_order_github_reads_them_in() {
     ] {
         assert_eq!(anonymous.get(path).await.status.as_u16(), status, "{path}");
     }
+
+    // And a stray bracket on a top-level name makes another parameter, as live gists/public
+    // answers 200, 200 and 422 there
+    for (path, status) in [
+        ("gists/public?since%5D=bad", 200),
+        ("gists/public?%5Bsince%5D=bad", 200),
+        (
+            "gists/public?since%5Ba%5D=1&since%5D=2026-01-01T00:00:00Z",
+            422,
+        ),
+    ] {
+        assert_eq!(anonymous.get(path).await.status.as_u16(), status, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_query_answers_400_on_every_gist_route() {
+    // Given the seeded server, an anonymous caller and bob, who starred nothing
+    let server = start().await;
+    let anonymous = GoGithub::new(&server);
+    let bob = with(&server, BOB_GIST);
+    let deep = |levels: usize| format!("x{}=1", "%5Ba%5D".repeat(levels));
+
+    // When the query nests 31 and 32 levels deep, or holds a list beside a map
+    let shallow = anonymous.get(&format!("gists/public?{}", deep(31))).await;
+    let too_deep = anonymous.get(&format!("gists/public?{}", deep(32))).await;
+    let clash = "foo%5B%5D=a&foo%5Bb%5D=c";
+    let get = anonymous.get(&format!("gists/{SEEDED}?{clash}")).await;
+    let commits = anonymous
+        .get(&format!("gists/{SEEDED}/commits?{clash}"))
+        .await;
+    let starred = bob.get(&format!("gists/{SEEDED}/star?{clash}")).await;
+
+    // Then 32 levels pass Rack's depth limit, and every gist route answers 400 to the clash,
+    // as live GitHub answers gists/public, a gist and its commits
+    assert_eq!(shallow.status.as_u16(), 200);
+    assert_eq!(too_deep.status.as_u16(), 400);
+    assert_eq!(get.status.as_u16(), 400);
+    assert_eq!(commits.status.as_u16(), 400);
+    assert_eq!(starred.status.as_u16(), 400);
 }
 
 fn headers(name: header::HeaderName, value: &'static str) -> HeaderMap {

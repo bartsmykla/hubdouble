@@ -3,6 +3,7 @@ use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::TxMut;
 
 use crate::access::{find, reads_secret_of, signed_in, writer};
+use crate::params;
 use crate::rows::{GistStar, GistStars, star_key};
 
 pub(crate) fn add(
@@ -31,6 +32,7 @@ pub(crate) fn add(
 }
 
 pub(crate) fn check(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    params::check(ctx)?;
     let user = signed_in(ctx)?.id;
     let gist = find(ctx)?;
     let readable = gist.public || reads_secret_of(ctx, user);
@@ -48,6 +50,7 @@ pub(crate) fn check(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn star(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    params::check(ctx)?;
     let user = writer(ctx)?.id;
     let gist = find(ctx)?.id;
     let now = ctx.now();
@@ -56,6 +59,7 @@ pub(crate) fn star(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn unstar(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    params::check(ctx)?;
     let user = writer(ctx)?.id;
     let gist = find(ctx)?.id;
     let star = ctx

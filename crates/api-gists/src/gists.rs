@@ -10,7 +10,7 @@ use hubdouble_store::{Accounts, TxMut};
 use serde_json::{Map, Value};
 
 use crate::access::{caller, find, own, reads_secret_of, writer};
-use crate::params::{self, normalize};
+use crate::params;
 use crate::rows::{
     File, Files, Gist, GistStars, Gists, Revision, Revisions, gist_key, remove_gist,
 };
@@ -158,6 +158,7 @@ fn render(ctx: &Ctx<'_>, gist: &Gist, revision: Option<&Revision>) -> Result<Rep
 }
 
 pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    params::check(ctx)?;
     let owner_id = writer(ctx)?.id;
     let body: Map<String, Value> = ctx.body()?;
     let files = files_object(&body)?
@@ -185,6 +186,7 @@ pub(crate) fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    params::check(ctx)?;
     let gist = find(ctx)?;
     render(ctx, gist, None)
 }
@@ -297,6 +299,7 @@ fn same(a: &Files, b: &Files) -> bool {
 }
 
 pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    params::check(ctx)?;
     let gist = own(ctx)?;
     let body: Map<String, Value> = ctx.body()?;
     let changes = files_object(&body)?;
@@ -336,6 +339,7 @@ pub(crate) fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    params::check(ctx)?;
     let gist = own(ctx)?;
     remove_gist(ctx.tx_mut()?, gist.id);
     Ok(Reply::empty())
@@ -355,18 +359,17 @@ fn invalid_since(raw: &str) -> ApiError {
 }
 
 fn since_shape(ctx: &Ctx<'_>) -> Result<Option<params::Value>, ApiError> {
-    let mut map = Vec::new();
-    for (name, raw) in ctx.query().iter() {
-        normalize(&mut map, name, raw).map_err(|_| ApiError::bad_request("Malformed request"))?;
-    }
-    Ok(map.into_iter().find(|(k, _)| k == "since").map(|(_, v)| v))
+    Ok(params::read(ctx)?
+        .into_iter()
+        .find(|(k, _)| k == "since")
+        .map(|(_, v)| v))
 }
 
 fn since_of(ctx: &Ctx<'_>, shape: Option<params::Value>) -> Result<Option<QueryTime>, ApiError> {
     let raw = match shape {
         None => return Ok(None),
         Some(params::Value::Text(raw)) => raw,
-        Some(other) => return Err(invalid_since(&format!("{other:?}"))),
+        Some(other) => return Err(invalid_since(&other.inspect())),
     };
     if raw.trim().is_empty() {
         return Ok(None);
@@ -541,6 +544,7 @@ pub(crate) fn list_starred(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    params::check(ctx)?;
     let tx = ctx.tx();
     let gist = find(ctx)?;
     let view = View {
@@ -570,6 +574,7 @@ pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn get_revision(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    params::check(ctx)?;
     let tx = ctx.tx();
     let gist = find(ctx)?;
     let sha = ctx.param("sha")?;
