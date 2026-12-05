@@ -109,10 +109,10 @@ fn readme(ctx: &Ctx<'_>, dir: Option<&str>) -> Result<Reply, ApiError> {
     let ObjectData::Blob(data) = git.object(tx, repo.id, id).map_err(|_| not_found())?.data else {
         return Err(not_found());
     };
-    let data = if mode == EntryMode::Symlink {
+    let (id, data) = if mode == EntryMode::Symlink {
         tree.file_target(&path, &data).ok_or_else(not_found)?
     } else {
-        data
+        (id, data)
     };
     if accepted_type(ctx, "raw").is_none()
         && let Some(content_type) = accepted_type(ctx, "html")
