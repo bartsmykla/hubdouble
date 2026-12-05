@@ -104,7 +104,6 @@ struct Category {
     exclude: Exclude,
 }
 
-/// Whether `pull` carries `label`, without case, as GitHub matches label names.
 fn labelled(pull: &Pull<'_>, label: &str) -> bool {
     pull.labels.iter().any(|l| l.eq_ignore_ascii_case(label))
 }
@@ -125,7 +124,6 @@ impl Category {
     }
 }
 
-/// The release notes configuration on the default branch, with the path it was read from.
 fn config(tx: &Tx, git: &Git, repo: &Repo, path: Option<&str>) -> (Config, Option<String>) {
     let read = |path: &str| match git.expression(tx, repo.id, &format!("HEAD:{path}")) {
         Ok(object) => match object.data {
@@ -157,8 +155,6 @@ fn merged(issue: &Issue) -> Option<(Timestamp, Option<&str>)> {
         .and_then(|p| p.merged_at.map(|at| (at, p.merge_commit_sha.as_deref())))
 }
 
-/// A tag name as a URL path: each segment escaped, so a `#` or `?` that git allows in a tag
-/// stays in the path, with the `/` between segments kept.
 fn ref_path(tag: &str) -> String {
     tag.split('/')
         .map(hubdouble_render::escape)

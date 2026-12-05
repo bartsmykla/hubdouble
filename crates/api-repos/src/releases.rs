@@ -97,8 +97,6 @@ pub(crate) fn render(tx: &Tx, urls: &Urls, r: &Release) -> Result<render::Releas
     Ok(rendered)
 }
 
-/// The 20 hex digits that GitHub names a draft by in its `html_url`
-/// (`releases/tag/untagged-ff5db9c82066f19c0ce6`), stable for the release.
 fn untagged(r: &Release) -> String {
     let mut out = String::with_capacity(20);
     for b in Sha256::digest(r.node_id.as_bytes()).iter().take(10) {
