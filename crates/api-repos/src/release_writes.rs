@@ -7,8 +7,8 @@ use hubdouble_admin::Registrar;
 use hubdouble_api_gitdata::branch_rules::{Before, push_violations, refusal, tag_violations};
 use hubdouble_api_gitdata::denied_workflow;
 use hubdouble_auth::Actor;
-use hubdouble_git::{Git, ObjectId};
-use hubdouble_model::{ApiError, FieldError, Release, Repo, node_id};
+use hubdouble_git::{Git, ObjectData, ObjectId};
+use hubdouble_model::{ApiError, FieldError, Release, Repo, Timestamp, node_id};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Deleted, ReleaseAssets, Releases, Table, Tx, TxMut};
 use serde::Deserialize;
@@ -16,7 +16,10 @@ use serde_json::{Map, Value, json};
 
 use crate::CONTENTS;
 use crate::invitations::sender;
-use crate::releases::{CONTENTS_WRITE, check_body, payload, remove_asset, render, visible};
+use crate::releases::{
+    CONTENTS_WRITE, check_body, forget_removals, modified_at, payload, remove_asset, render,
+    visible,
+};
 
 const DOCS: &str = "https://docs.github.com/rest/releases/releases";
 
@@ -188,13 +191,28 @@ fn tag_taken(anchor: &str) -> ApiError {
     )
 }
 
+/// hubdouble has no discussions, so every category name is one that the repository lacks,
+/// which the pinned description answers with `404`.
 fn refuse_discussion(category: Option<&str>, anchor: &str) -> Result<(), ApiError> {
     match category {
-        Some(_) => Err(validation(
-            vec![release_error("discussion_category_name", "invalid", None)],
-            anchor,
-        )),
+        Some(_) => Err(ApiError::not_found().with_docs(format!("{DOCS}#{anchor}"))),
         None => Ok(()),
+    }
+}
+
+/// The committer date of the release's commit, which GitHub gives as `created_at`, or `now`
+/// while neither the tag nor the target names a commit.
+fn commit_date(
+    tx: &Tx,
+    git: &Git,
+    repo: &Repo,
+    (tag, target): (&str, &str),
+    now: Timestamp,
+) -> Timestamp {
+    let commit = tag_commit(tx, git, repo, tag).or_else(|| target_commit(tx, git, repo, target));
+    match commit.map(|id| git.object(tx, repo.id, id).map(|o| o.data)) {
+        Some(Ok(ObjectData::Commit(c))) => c.committer.time,
+        _ => now,
     }
 }
 
@@ -228,11 +246,25 @@ struct TagWrite<'a> {
     anchor: &'a str,
 }
 
+/// Refuses with the documented `404` a release whose target commit has workflow files that
+/// differ from the default branch, when the actor may not write workflows. The docs of create
+/// and update apply it to the target whether or not the tag exists.
+fn check_workflows(tx: &Tx, git: &Git, actor: &Actor, w: &TagWrite<'_>) -> Result<(), ApiError> {
+    let Some(commit) = target_commit(tx, git, w.repo, w.target) else {
+        return Ok(());
+    };
+    let name = format!("refs/tags/{}", w.tag);
+    let head = git.resolve_ref(tx, w.repo.id, "HEAD").ok();
+    match denied_workflow(tx, git, actor, (w.repo, &name, Before::Now), head, commit)? {
+        Some(_) => Err(ApiError::not_found().with_docs(format!("{DOCS}#{}", w.anchor))),
+        None => Ok(()),
+    }
+}
+
 /// The commit at which a release must make its tag now: `None` when the tag exists or the
 /// release stays a draft. Refuses, as GitHub does, a tag name that git refuses and a target
-/// that is neither a branch nor a commit, and, for a tag that it makes, a target whose
-/// workflow files differ from the default branch for an actor that may not write workflows,
-/// and the tag and push rules of the repository.
+/// that is neither a branch nor a commit, and, for a tag that it makes, the tag and push rules
+/// of the repository.
 fn tag_to_make(
     tx: &Tx,
     git: &Git,
@@ -280,10 +312,6 @@ fn tag_to_make(
     let Some(commit) = commit.filter(|_| w.published) else {
         return Ok(None);
     };
-    let head = git.resolve_ref(tx, w.repo.id, "HEAD").ok();
-    if denied_workflow(tx, git, actor, (w.repo, &name, Before::Now), head, commit)?.is_some() {
-        return Err(ApiError::not_found().with_docs(format!("{DOCS}#{}", w.anchor)));
-    }
     let state = (&**w.repo, Before::Now);
     let mut violations = tag_violations(tx, git, actor, state, w.tag, (None, Some(commit)))?;
     for v in push_violations(tx, git, actor, state, &name, (None, Some(commit)))? {
@@ -375,6 +403,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         anchor: ANCHOR,
     };
     let commit = tag_to_make(ctx.tx(), ctx.git(), ctx.actor(), &write)?;
+    check_workflows(ctx.tx(), ctx.git(), ctx.actor(), &write)?;
     let (name, body) = if e.generate_release_notes == Some(true) {
         let ask = crate::release_notes::Ask {
             tag: &tag,
@@ -395,6 +424,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;
     make_tag(tx, git, (repo.id, by), &tag, commit)?;
+    let created_at = commit_date(tx, git, &repo, (&tag, &target), now);
     let id = tx.next_id();
     let release = Release {
         id,
@@ -407,7 +437,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         draft,
         prerelease: e.prerelease.unwrap_or(false),
         author_id: by,
-        created_at: now,
+        created_at,
         published_at: (!draft).then_some(now),
         updated_at: now,
     };
@@ -439,13 +469,15 @@ pub(crate) fn find(ctx: &Ctx<'_>) -> Result<Arc<Release>, ApiError> {
 
 fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let release = find(ctx)?;
-    Ok(Reply::json(&render(ctx.tx(), ctx.urls(), &release)?)?.modified(release.updated_at))
+    let at = modified_at(ctx.tx(), &release);
+    Ok(Reply::json(&render(ctx.tx(), ctx.urls(), &release)?)?.modified(at))
 }
 
 fn latest(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let release = latest_release(ctx.tx(), repo.id).ok_or_else(ApiError::not_found)?;
-    Ok(Reply::json(&render(ctx.tx(), ctx.urls(), release)?)?.modified(release.updated_at))
+    let at = modified_at(ctx.tx(), release);
+    Ok(Reply::json(&render(ctx.tx(), ctx.urls(), release)?)?.modified(at))
 }
 
 fn changes(old: &Release, new: &Release) -> Map<String, Value> {
@@ -461,6 +493,9 @@ fn changes(old: &Release, new: &Release) -> Map<String, Value> {
             "body".to_owned(),
             json!({"from": old.body.clone().unwrap_or_default()}),
         );
+    }
+    if old.tag_name != new.tag_name {
+        out.insert("tag_name".to_owned(), json!({"from": old.tag_name}));
     }
     out
 }
@@ -502,18 +537,19 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(tag_taken(ANCHOR));
     }
     let moved = new.tag_name != old.tag_name || new.target_commitish != old.target_commitish;
+    let write = TagWrite {
+        repo: &repo,
+        tag: &new.tag_name,
+        target: &new.target_commitish,
+        published: !new.draft,
+        anchor: ANCHOR,
+    };
     let commit = if !new.draft || moved {
-        let write = TagWrite {
-            repo: &repo,
-            tag: &new.tag_name,
-            target: &new.target_commitish,
-            published: !new.draft,
-            anchor: ANCHOR,
-        };
         tag_to_make(ctx.tx(), ctx.git(), ctx.actor(), &write)?
     } else {
         None
     };
+    check_workflows(ctx.tx(), ctx.git(), ctx.actor(), &write)?;
     let edited = new != *old;
     let published = old.draft && !new.draft;
     let unpublished = !old.draft && new.draft;
@@ -525,8 +561,13 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         new.published_at = None;
     }
     new.updated_at = now;
+    let was_latest = latest_release(ctx.tx(), repo.id).is_some_and(|r| r.id == old.id);
     let (tx, git) = ctx.tx_mut_and_git()?;
     make_tag(tx, git, (repo.id, by), &new.tag_name, commit)?;
+    if published || moved {
+        let at = (new.tag_name.as_str(), new.target_commitish.as_str());
+        new.created_at = commit_date(tx, git, &repo, at, old.created_at);
+    }
     tx.table_mut::<Releases>().replace(new.clone())?;
     if !new.draft && !new.prerelease {
         let became_full = published || old.prerelease;
@@ -536,13 +577,18 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             None => {}
         }
     }
+    let is_latest = latest_release(tx, repo.id).is_some_and(|r| r.id == new.id);
+    let mut changed = changes(&old, &new);
+    if e.make_latest.is_some() && was_latest != is_latest {
+        changed.insert("make_latest".to_owned(), json!({"to": is_latest}));
+    }
     if published {
         send_published(tx, git, &new, by)?;
     } else if unpublished {
         send(tx, git, &new, ("unpublished", by), None)?;
     } else {
-        if edited {
-            send(tx, git, &new, ("edited", by), Some(changes(&old, &new)))?;
+        if edited || changed.contains_key("make_latest") {
+            send(tx, git, &new, ("edited", by), Some(changed))?;
         }
         if !new.draft && old.prerelease && !new.prerelease {
             send(tx, git, &new, ("released", by), None)?;
@@ -566,5 +612,6 @@ fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     tx.table_mut::<Releases>().remove(release.id);
     forget_release(tx, &release);
+    forget_removals(tx, release.id);
     Ok(Reply::empty())
 }
