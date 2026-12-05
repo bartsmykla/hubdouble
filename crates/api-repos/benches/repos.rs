@@ -12,14 +12,14 @@ use hubdouble_api_repos::{release_short_description, version_order};
 use hubdouble_auth::Actor;
 use hubdouble_git::{EntryMode, FileChange, Git, GitBuilder, ObjectId, ReadJobs, Signature};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, Issue, IssueState, ManualClock, Pull, PullRef, Repo,
+    Account, AccountKind, ApiError, Issue, IssueState, ManualClock, Pull, PullRef, Release, Repo,
     SquashMergeCommitMessage, SquashMergeCommitTitle, Timestamp, Token, TokenKind, Visibility,
     glob, node_id, ref_matches,
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry, Reply};
-use hubdouble_store::{Accounts, Issues, Repos, Store, StoreBuilder};
-use serde_json::{Value, json};
+use hubdouble_store::{Accounts, Issues, Releases, Repos, Store, StoreBuilder};
+use serde_json::json;
 
 fn owner() -> Account {
     Account {
@@ -275,6 +275,7 @@ const COMMITS: usize = 1_000;
 const ASSETS: usize = 1_000;
 const LISTED_ASSETS: usize = 20;
 const PAGE: usize = 100;
+const TAG_EVERY: usize = 100;
 
 struct World {
     store: Store,
@@ -465,17 +466,6 @@ impl World {
         .unwrap_or_else(|e| panic!("{method} {path}: {e}"))
     }
 
-    fn json(&self, method: &Method, path: &str, body: &Value) -> Value {
-        let reply = self.call(
-            method,
-            path,
-            "",
-            &Bytes::from(body.to_string()),
-            &HeaderMap::new(),
-        );
-        serde_json::from_slice(&reply.body).unwrap_or_else(|e| panic!("{path}: {e}"))
-    }
-
     fn upload(&self, release: i64, name: &str, data: &Bytes) -> Reply {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
@@ -492,16 +482,49 @@ impl World {
 
 const RELEASES_PATH: &str = "/repos/hubot/repo-1/releases";
 
+fn release_row(id: i64, n: usize, commit: ObjectId) -> Release {
+    Release {
+        id,
+        node_id: node_id::entity(node_id::RELEASE, id),
+        repo_id: 1,
+        tag_name: format!("v1.{n}.0"),
+        target_commitish: commit.to_string(),
+        name: Some(format!("Release {n}")),
+        body: Some(format!("Notes of release {n}.")),
+        draft: false,
+        prerelease: false,
+        author_id: 2,
+        created_at: Timestamp::SEED,
+        published_at: Some(Timestamp::SEED),
+        updated_at: Timestamp::SEED,
+    }
+}
+
+fn seed_releases(world: &World, commits: &[ObjectId]) -> Vec<i64> {
+    world
+        .store
+        .update(|tx| {
+            let mut ids = Vec::with_capacity(RELEASES);
+            for (n, commit) in commits.iter().enumerate() {
+                let id = tx.next_id();
+                tx.table_mut::<Releases>()
+                    .insert(release_row(id, n, *commit))?;
+                if n % TAG_EVERY == 0 {
+                    let tag = format!("refs/tags/v1.{n}.0");
+                    world
+                        .git
+                        .update_ref(tx, 1, 2, &tag, None, Some(*commit), false)?;
+                }
+                ids.push(id);
+            }
+            Ok(ids)
+        })
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
 fn release_routes(c: &mut Criterion) {
     let (world, commits) = World::new();
-    let mut ids = Vec::with_capacity(RELEASES);
-    for (n, commit) in commits.iter().enumerate() {
-        let body = json!({"tag_name": format!("v1.{n}.0"), "target_commitish": commit.to_string(),
-                          "name": format!("Release {n}"), "body": format!("Notes of release {n}."),
-                          "make_latest": "legacy"});
-        let release = world.json(&Method::POST, RELEASES_PATH, &body);
-        ids.push(release["id"].as_i64().unwrap_or_default());
-    }
+    let ids = seed_releases(&world, &commits);
     let small = Bytes::from_static(b"asset bytes");
     let full = ids[0];
     for n in 0..ASSETS {
@@ -549,8 +572,45 @@ fn release_routes(c: &mut Criterion) {
         ),
         |b| b.iter(|| world.call(&Method::POST, &generate, "", &notes, &none)),
     );
+    let tags = RELEASES / TAG_EVERY;
+    let found = Bytes::from(json!({"tag_name": "v2.0.0", "target_commitish": "main"}).to_string());
+    c.bench_function(
+        &format!(
+            "POST /repos/{{owner}}/{{repo}}/releases/generate-notes finding the previous of {RELEASES} releases, {tags} tagged, over {COMMITS} commits"
+        ),
+        |b| b.iter(|| world.call(&Method::POST, &generate, "", &found, &none)),
+    );
+    let newest: Vec<i64> = ids.iter().rev().take(PAGE).copied().collect();
+    release_drafts(c, &world, &newest);
     let listed = ids.last().copied().unwrap_or_default();
     release_writes(c, &world, (full, listed));
+}
+
+fn release_drafts(c: &mut Criterion, world: &World, newest: &[i64]) {
+    let published = world.store.snapshot();
+    world
+        .store
+        .update(|tx| {
+            for id in newest {
+                let row = tx.table::<Releases>().get(*id).cloned();
+                if let Some(row) = row {
+                    let mut draft = Release::clone(&row);
+                    draft.draft = true;
+                    draft.published_at = None;
+                    tx.table_mut::<Releases>().replace(draft)?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (empty, none) = (Bytes::new(), HeaderMap::new());
+    c.bench_function(
+        &format!(
+            "GET /repos/{{owner}}/{{repo}}/releases of {RELEASES} with {PAGE} drafts of {LISTED_ASSETS} assets each, per_page={PAGE}"
+        ),
+        |b| b.iter(|| world.call(&Method::GET, RELEASES_PATH, "per_page=100", &empty, &none)),
+    );
+    world.store.restore(&published);
 }
 
 fn release_writes(c: &mut Criterion, world: &World, (full, listed): (i64, i64)) {
@@ -568,7 +628,10 @@ fn release_writes(c: &mut Criterion, world: &World, (full, listed): (i64, i64)) 
     let none = HeaderMap::new();
     let tagged = Bytes::from(json!({"tag_name": "v3.0.0-rc.1", "prerelease": true}).to_string());
     c.bench_function(
-        &format!("POST /repos/{{owner}}/{{repo}}/releases of a tag that exists beside {RELEASES} releases"),
+        &format!(
+            "POST /repos/{{owner}}/{{repo}}/releases of a tag that exists beside {RELEASES} releases and {} tags",
+            RELEASES / TAG_EVERY + 1
+        ),
         |b| {
             b.iter_batched(
                 || world.store.restore(&snapshot),
@@ -596,7 +659,10 @@ fn release_writes(c: &mut Criterion, world: &World, (full, listed): (i64, i64)) 
         .to_string(),
     );
     c.bench_function(
-        &format!("POST /repos/{{owner}}/{{repo}}/releases of a new tag beside {RELEASES} releases"),
+        &format!(
+            "POST /repos/{{owner}}/{{repo}}/releases of a new tag beside {RELEASES} releases and {} tags",
+            RELEASES / TAG_EVERY + 1
+        ),
         |b| {
             b.iter_batched(
                 || world.store.restore(&snapshot),
@@ -613,6 +679,17 @@ fn release_writes(c: &mut Criterion, world: &World, (full, listed): (i64, i64)) 
             b.iter_batched(
                 || world.store.restore(&snapshot),
                 |()| world.call(&Method::PATCH, &one, "", &rename, &none),
+                BatchSize::PerIteration,
+            );
+        },
+    );
+    let empty = Bytes::new();
+    c.bench_function(
+        &format!("DELETE /repos/{{owner}}/{{repo}}/releases/{{release_id}} of {ASSETS} assets"),
+        |b| {
+            b.iter_batched(
+                || world.store.restore(&snapshot),
+                |()| world.call(&Method::DELETE, &one, "", &empty, &none),
                 BatchSize::PerIteration,
             );
         },
