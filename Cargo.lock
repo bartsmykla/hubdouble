@@ -2827,6 +2827,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "crypto_box",
  "http",
  "hubdouble-admin",
  "hubdouble-api",
@@ -2855,6 +2856,7 @@ dependencies = [
  "hubdouble-store",
  "hubdouble-testkit",
  "openidconnect",
+ "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",

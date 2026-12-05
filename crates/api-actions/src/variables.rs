@@ -29,7 +29,7 @@ const ORG_WRITE: Requirement = Requirement {
     ..ORG_READ
 };
 
-const MOST_BYTES: usize = 48 * 1024;
+pub(crate) const MOST_BYTES: usize = 48 * 1024;
 
 pub(crate) fn register(rest: &mut Registry) {
     rest.handle("actions/create-repo-variable", REPO_WRITE, |ctx| {
@@ -39,17 +39,17 @@ pub(crate) fn register(rest: &mut Registry) {
         update(ctx, Place::Repo)
     });
     rest.handle("actions/delete-repo-variable", REPO_WRITE, |ctx| {
-        delete(ctx, Place::Repo)
+        delete(ctx, Place::Repo, true)
     });
     rest.handle(
         "actions/list-environment-variables",
         ENVIRONMENT_READ,
-        |ctx| list(ctx, Place::Environment),
+        |ctx| list(ctx, Place::Environment, true),
     );
     rest.handle(
         "actions/get-environment-variable",
         ENVIRONMENT_READ,
-        |ctx| get(ctx, Place::Environment),
+        |ctx| get(ctx, Place::Environment, true),
     );
     rest.handle(
         "actions/create-environment-variable",
@@ -64,13 +64,13 @@ pub(crate) fn register(rest: &mut Registry) {
     rest.handle(
         "actions/delete-environment-variable",
         ENVIRONMENT_WRITE,
-        |ctx| delete(ctx, Place::Environment),
+        |ctx| delete(ctx, Place::Environment, true),
     );
     rest.handle("actions/list-org-variables", ORG_READ, |ctx| {
-        list(ctx, Place::Org)
+        list(ctx, Place::Org, true)
     });
     rest.handle("actions/get-org-variable", ORG_READ, |ctx| {
-        get(ctx, Place::Org)
+        get(ctx, Place::Org, true)
     });
     rest.handle("actions/create-org-variable", ORG_WRITE, |ctx| {
         create(ctx, Place::Org)
@@ -79,33 +79,39 @@ pub(crate) fn register(rest: &mut Registry) {
         update(ctx, Place::Org)
     });
     rest.handle("actions/delete-org-variable", ORG_WRITE, |ctx| {
-        delete(ctx, Place::Org)
+        delete(ctx, Place::Org, true)
     });
     rest.handle(
         "actions/list-selected-repos-for-org-variable",
         ORG_READ,
-        selected_repos,
+        |ctx| selected_repos(ctx, true),
     );
     rest.handle(
         "actions/set-selected-repos-for-org-variable",
         ORG_WRITE,
-        set_selected,
+        |ctx| set_selected(ctx, true),
     );
     rest.handle(
         "actions/add-selected-repo-to-org-variable",
         ORG_WRITE,
-        |ctx| change_selected(ctx, true),
+        |ctx| change_selected(ctx, true, true),
     );
     rest.handle(
         "actions/remove-selected-repo-from-org-variable",
         ORG_WRITE,
-        |ctx| change_selected(ctx, false),
+        |ctx| change_selected(ctx, true, false),
     );
 }
 
-fn owner(ctx: &Ctx<'_>, place: Place, write: bool) -> Result<Owner, ApiError> {
+pub(crate) fn owner(
+    ctx: &Ctx<'_>,
+    place: Place,
+    write: bool,
+    variable: bool,
+) -> Result<Owner, ApiError> {
     let permission = match place {
-        Place::Repo => "actions_variables",
+        Place::Repo if variable => "actions_variables",
+        Place::Repo => "secrets",
         Place::Environment => "environments",
         Place::Org => return Ok(Owner::Org(find_org(ctx.tx(), ctx.param("org")?)?)),
     };
@@ -141,16 +147,21 @@ fn reaches(tx: &Tx, actor: &Actor, repo: &Repo) -> bool {
         }
 }
 
-fn found(ctx: &Ctx<'_>, owner: &Owner) -> Result<Arc<Entry>, ApiError> {
+pub(crate) fn name_param(ctx: &Ctx<'_>, variable: bool) -> Result<String, ApiError> {
+    ctx.param(if variable { "name" } else { "secret_name" })
+        .map(str::to_owned)
+}
+
+fn found(ctx: &Ctx<'_>, owner: &Owner, variable: bool) -> Result<Arc<Entry>, ApiError> {
     ctx.tx()
         .table::<Entries>()
-        .by_key(&key(owner, true, ctx.param("name")?))
+        .by_key(&key(owner, variable, &name_param(ctx, variable)?))
         .cloned()
         .ok_or_else(ApiError::not_found)
 }
 
 #[derive(Serialize)]
-struct OrgVariable<'a> {
+struct OrgEntry<'a> {
     #[serde(flatten)]
     value: &'a EntryValue,
     visibility: Visibility,
@@ -158,14 +169,19 @@ struct OrgVariable<'a> {
     selected_repositories_url: Option<String>,
 }
 
-fn org_variable<'a>(ctx: &Ctx<'_>, org: &str, entry: &'a Entry) -> OrgVariable<'a> {
+fn org_entry<'a>(ctx: &Ctx<'_>, org: &str, entry: &'a Entry) -> OrgEntry<'a> {
     let visibility = entry.visibility.unwrap_or(Visibility::Private);
-    OrgVariable {
+    let kind = if entry.variable {
+        "variables"
+    } else {
+        "secrets"
+    };
+    OrgEntry {
         value: &entry.value,
         visibility,
         selected_repositories_url: (visibility == Visibility::Selected).then(|| {
             format!(
-                "{}/orgs/{org}/actions/variables/{}/repositories",
+                "{}/orgs/{org}/actions/{kind}/{}/repositories",
                 ctx.urls().api,
                 entry.value.name
             )
@@ -180,27 +196,27 @@ fn org_login(tx: &Tx, owner: &Owner) -> Result<String, ApiError> {
         .ok_or_else(ApiError::not_found)
 }
 
-fn get(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
-    let owner = owner(ctx, place, false)?;
-    let entry = found(ctx, &owner)?;
+pub(crate) fn get(ctx: &mut Ctx<'_>, place: Place, variable: bool) -> Result<Reply, ApiError> {
+    let owner = owner(ctx, place, false, variable)?;
+    let entry = found(ctx, &owner, variable)?;
     match place {
         Place::Org => {
             let org = org_login(ctx.tx(), &owner)?;
-            Reply::json(&org_variable(ctx, &org, &entry))
+            Reply::json(&org_entry(ctx, &org, &entry))
         }
         Place::Repo | Place::Environment => Reply::json(&entry.value),
     }
 }
 
-fn list(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
-    let owner = owner(ctx, place, false)?;
-    let entries = entries_of(ctx.tx(), &owner, true, |_| true);
+pub(crate) fn list(ctx: &mut Ctx<'_>, place: Place, variable: bool) -> Result<Reply, ApiError> {
+    let owner = owner(ctx, place, false, variable)?;
+    let entries = entries_of(ctx.tx(), &owner, variable, |_| true);
     match place {
         Place::Org => {
             let org = org_login(ctx.tx(), &owner)?;
-            entry_page(ctx, true, &entries, |e| org_variable(ctx, &org, e))
+            entry_page(ctx, variable, &entries, |e| org_entry(ctx, &org, e))
         }
-        Place::Repo | Place::Environment => entry_page(ctx, true, &entries, |e| &e.value),
+        Place::Repo | Place::Environment => entry_page(ctx, variable, &entries, |e| &e.value),
     }
 }
 
@@ -217,7 +233,7 @@ struct Selection {
     selected_repository_ids: Vec<i64>,
 }
 
-fn invalid_request(detail: impl std::fmt::Display) -> ApiError {
+pub(crate) fn invalid_request(detail: impl std::fmt::Display) -> ApiError {
     ApiError::unprocessable(format!("Invalid request.\n\n{detail}"))
 }
 
@@ -247,7 +263,10 @@ fn beyond_reach_kept(
     selected
 }
 
-fn object_body<T: DeserializeOwned>(ctx: &Ctx<'_>, known: &[&str]) -> Result<T, ApiError> {
+pub(crate) fn object_body<T: DeserializeOwned>(
+    ctx: &Ctx<'_>,
+    known: &[&str],
+) -> Result<T, ApiError> {
     let mut fields: Map<String, Value> = ctx.body()?;
     fields.retain(|name, _| known.contains(&name.as_str()));
     if let Some((name, _)) = fields.iter().find(|(_, v)| v.is_null()) {
@@ -258,9 +277,19 @@ fn object_body<T: DeserializeOwned>(ctx: &Ctx<'_>, known: &[&str]) -> Result<T, 
     serde_json::from_value(Value::Object(fields)).map_err(invalid_request)
 }
 
-fn field_error(field: &str, code: &str, message: Option<String>) -> ApiError {
+pub(crate) fn field_error(
+    variable: bool,
+    field: &str,
+    code: &str,
+    message: Option<String>,
+) -> ApiError {
+    let resource = if variable {
+        "ActionsVariable"
+    } else {
+        "ActionsSecret"
+    };
     ApiError::unprocessable("Validation Failed").with_error(FieldError {
-        resource: "ActionsVariable".to_owned(),
+        resource: resource.to_owned(),
         field: field.to_owned(),
         code: code.to_owned(),
         message,
@@ -268,17 +297,18 @@ fn field_error(field: &str, code: &str, message: Option<String>) -> ApiError {
     })
 }
 
-fn checked_name(name: &str) -> Result<String, ApiError> {
+pub(crate) fn checked_name(name: &str, variable: bool) -> Result<String, ApiError> {
     if valid_name(name) {
         Ok(name.to_ascii_uppercase())
     } else {
-        Err(field_error("name", "invalid", None))
+        Err(field_error(variable, "name", "invalid", None))
     }
 }
 
 fn checked_value(value: String) -> Result<String, ApiError> {
     if value.len() > MOST_BYTES {
         return Err(field_error(
+            true,
             "value",
             "invalid",
             Some(format!("is larger than {MOST_BYTES} bytes")),
@@ -287,7 +317,13 @@ fn checked_value(value: String) -> Result<String, ApiError> {
     Ok(value)
 }
 
-fn checked_repos(tx: &Tx, actor: &Actor, org: i64, ids: &[i64]) -> Result<Vec<i64>, ApiError> {
+fn checked_repos(
+    tx: &Tx,
+    actor: &Actor,
+    org: i64,
+    ids: &[i64],
+    variable: bool,
+) -> Result<Vec<i64>, ApiError> {
     let mut seen = HashSet::with_capacity(ids.len());
     let mut checked = Vec::with_capacity(ids.len());
     for id in ids {
@@ -299,34 +335,44 @@ fn checked_repos(tx: &Tx, actor: &Actor, org: i64, ids: &[i64]) -> Result<Vec<i6
             .get(*id)
             .is_none_or(|r| r.owner_id != org || !reaches(tx, actor, r))
         {
-            return Err(field_error("selected_repository_ids", "invalid", None));
+            return Err(field_error(
+                variable,
+                "selected_repository_ids",
+                "invalid",
+                None,
+            ));
         }
         checked.push(*id);
     }
     Ok(checked)
 }
 
-fn org_access(
+pub(crate) fn org_access(
     ctx: &Ctx<'_>,
     org: i64,
-    body: &Body,
+    variable: bool,
+    (visibility, ids): (Option<Visibility>, Option<&[i64]>),
     had: Option<(Visibility, &[i64])>,
 ) -> Result<(Visibility, Vec<i64>), ApiError> {
-    let visibility = body
-        .visibility
+    let visibility = visibility
         .or(had.map(|(v, _)| v))
-        .ok_or_else(|| field_error("visibility", "missing_field", None))?;
-    let selected = match (visibility, &body.selected_repository_ids) {
+        .ok_or_else(|| field_error(variable, "visibility", "missing_field", None))?;
+    let selected = match (visibility, ids) {
         (Visibility::Selected, Some(ids)) => beyond_reach_kept(
             ctx.tx(),
             ctx.actor(),
             org,
-            checked_repos(ctx.tx(), ctx.actor(), org, ids)?,
+            checked_repos(ctx.tx(), ctx.actor(), org, ids, variable)?,
             had.map_or(&[], |(_, ids)| ids),
         ),
         (Visibility::Selected, None) => had.map_or_else(Vec::new, |(_, ids)| ids.to_vec()),
         (_, Some(ids)) if !ids.is_empty() => {
-            return Err(field_error("selected_repository_ids", "invalid", None));
+            return Err(field_error(
+                variable,
+                "selected_repository_ids",
+                "invalid",
+                None,
+            ));
         }
         (_, _) => Vec::new(),
     };
@@ -334,21 +380,22 @@ fn org_access(
 }
 
 fn create(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
-    let owner = owner(ctx, place, true)?;
+    let owner = owner(ctx, place, true, true)?;
     let mut body: Body = object_body(ctx, fields(place))?;
     let name = body
         .name
         .as_deref()
-        .ok_or_else(|| field_error("name", "missing_field", None))?;
-    let name = checked_name(name)?;
+        .ok_or_else(|| field_error(true, "name", "missing_field", None))?;
+    let name = checked_name(name, true)?;
     let value = body
         .value
         .take()
-        .ok_or_else(|| field_error("value", "missing_field", None))?;
+        .ok_or_else(|| field_error(true, "value", "missing_field", None))?;
     let value = checked_value(value)?;
     let (visibility, selected) = match place {
         Place::Org => {
-            let (visibility, selected) = org_access(ctx, owner.id(), &body, None)?;
+            let sent = (body.visibility, body.selected_repository_ids.as_deref());
+            let (visibility, selected) = org_access(ctx, owner.id(), true, sent, None)?;
             (Some(visibility), selected)
         }
         Place::Repo | Place::Environment => (None, Vec::new()),
@@ -369,6 +416,7 @@ fn create(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
         .count();
     if held >= owner.most() {
         return Err(field_error(
+            true,
             "name",
             "custom",
             Some(format!("can hold at most {} variables", owner.most())),
@@ -394,12 +442,12 @@ fn create(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
 }
 
 fn update(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
-    let owner = owner(ctx, place, true)?;
-    let entry = found(ctx, &owner)?;
+    let owner = owner(ctx, place, true, true)?;
+    let entry = found(ctx, &owner, true)?;
     let mut body: Body = object_body(ctx, fields(place))?;
     let mut changed = (*entry).clone();
     if let Some(name) = body.name.as_deref() {
-        let name = checked_name(name)?;
+        let name = checked_name(name, true)?;
         if name != entry.value.name
             && ctx
                 .tx()
@@ -407,7 +455,7 @@ fn update(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
                 .by_key(&key(&owner, true, &name))
                 .is_some()
         {
-            return Err(field_error("name", "already_exists", None));
+            return Err(field_error(true, "name", "already_exists", None));
         }
         changed.value.name = name;
     }
@@ -416,7 +464,8 @@ fn update(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
     }
     if let Place::Org = place {
         let had = entry.visibility.map(|v| (v, entry.selected.as_slice()));
-        let (visibility, selected) = org_access(ctx, owner.id(), &body, had)?;
+        let sent = (body.visibility, body.selected_repository_ids.as_deref());
+        let (visibility, selected) = org_access(ctx, owner.id(), true, sent, had)?;
         changed.visibility = Some(visibility);
         changed.selected = selected;
     }
@@ -425,26 +474,28 @@ fn update(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
     Ok(Reply::empty())
 }
 
-fn delete(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
-    let owner = owner(ctx, place, true)?;
-    let entry = found(ctx, &owner)?;
+pub(crate) fn delete(ctx: &mut Ctx<'_>, place: Place, variable: bool) -> Result<Reply, ApiError> {
+    let owner = owner(ctx, place, true, variable)?;
+    let entry = found(ctx, &owner, variable)?;
     ctx.tx_mut()?.table_mut::<Entries>().remove(entry.id);
     Ok(Reply::empty())
 }
 
-fn selecting(ctx: &Ctx<'_>) -> Result<(Owner, Arc<Entry>), ApiError> {
+fn selecting(
+    ctx: &Ctx<'_>,
+    variable: bool,
+    conflicts: bool,
+) -> Result<(Owner, Arc<Entry>), ApiError> {
     let owner = Owner::Org(find_org(ctx.tx(), ctx.param("org")?)?);
-    let entry = found(ctx, &owner)?;
-    if entry.visibility != Some(Visibility::Selected) {
-        return Err(ApiError::conflict(
-            "The visibility of the variable is not selected",
-        ));
+    let entry = found(ctx, &owner, variable)?;
+    if conflicts && entry.visibility != Some(Visibility::Selected) {
+        return Err(ApiError::conflict("The visibility is not selected"));
     }
     Ok((owner, entry))
 }
 
-fn selected_repos(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let (owner, entry) = selecting(ctx)?;
+pub(crate) fn selected_repos(ctx: &mut Ctx<'_>, variable: bool) -> Result<Reply, ApiError> {
+    let (owner, entry) = selecting(ctx, variable, variable)?;
     let tx = ctx.tx();
     let shown: BTreeSet<i64> = entry
         .selected
@@ -456,14 +507,15 @@ fn selected_repos(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     selected_repositories(ctx, &shown)
 }
 
-fn set_selected(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let (owner, entry) = selecting(ctx)?;
+pub(crate) fn set_selected(ctx: &mut Ctx<'_>, variable: bool) -> Result<Reply, ApiError> {
+    let (owner, entry) = selecting(ctx, variable, true)?;
     let body: Selection = object_body(ctx, &["selected_repository_ids"])?;
     let selected = checked_repos(
         ctx.tx(),
         ctx.actor(),
         owner.id(),
         &body.selected_repository_ids,
+        variable,
     )?;
     let mut changed = (*entry).clone();
     changed.selected =
@@ -472,8 +524,12 @@ fn set_selected(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     Ok(Reply::empty())
 }
 
-fn change_selected(ctx: &mut Ctx<'_>, add: bool) -> Result<Reply, ApiError> {
-    let (owner, entry) = selecting(ctx)?;
+pub(crate) fn change_selected(
+    ctx: &mut Ctx<'_>,
+    variable: bool,
+    add: bool,
+) -> Result<Reply, ApiError> {
+    let (owner, entry) = selecting(ctx, variable, true)?;
     let repo = ctx.param_i64("repository_id")?;
     if ctx
         .tx()

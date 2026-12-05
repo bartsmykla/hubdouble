@@ -11,6 +11,7 @@ publish.workspace = true
 [dev-dependencies]
 base64.workspace = true
 bytes.workspace = true
+crypto_box.workspace = true
 http.workspace = true
 hubdouble-admin.workspace = true
 hubdouble-api.workspace = true
@@ -39,6 +40,7 @@ hubdouble-spec.workspace = true
 hubdouble-store.workspace = true
 hubdouble-testkit.workspace = true
 openidconnect.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
