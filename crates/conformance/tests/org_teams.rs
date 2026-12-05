@@ -1130,14 +1130,19 @@ async fn a_team_repository_write_needs_the_sso_of_the_team_organization() {
     let server = setup().start().await;
     let alice = client(&server, OWNER);
 
-    // When alice adds acme-sso/open to guarded and removes it
+    // When alice adds acme-sso/open to guarded and removes it, and does the same with a team
+    // slug that names no team
     let path = "orgs/acme-sso/teams/guarded/repos/acme-sso/open";
+    let missing = "orgs/acme-sso/teams/missing/repos/acme-sso/open";
     let answers = [
         alice.call_json(Method::PUT, path, &json!({})).await,
         alice.call(Method::DELETE, path).await,
+        alice.call_json(Method::PUT, missing, &json!({})).await,
+        alice.call(Method::DELETE, missing).await,
     ];
 
-    // Then both need SSO, as the organization's resources do
+    // Then all need SSO, as the organization's resources do, before the team is looked up,
+    // so the answer tells nothing of which team slugs exist
     for answer in answers {
         let answer = expect(answer, 403);
         assert!(answer.header("x-github-sso").starts_with("required; url="));

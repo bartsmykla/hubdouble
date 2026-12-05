@@ -663,8 +663,21 @@ fn team_repository(ctx: &Ctx<'_>, org: &Arc<Account>) -> Result<Arc<Repo>, ApiEr
 }
 
 fn add_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let (org, t) = named(ctx)?;
+    let (org, t) = named_after_org_check(ctx)?;
     add_team_repo(ctx, &org, &t)
+}
+
+fn named_after_org_check(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<Team>), ApiError> {
+    signed_in(ctx)?;
+    let org = organization(ctx.tx(), ctx.param("org")?)?;
+    auth::authorize_operation(
+        ctx.tx(),
+        ctx.actor(),
+        &TEAM_ORG_SSO,
+        Target::Org(org),
+        false,
+    )?;
+    named(ctx)
 }
 
 /// `PUT` of a repository on a team; without `permission`, the team's own default applies.
@@ -690,7 +703,7 @@ pub fn add_team_repo(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Team) -> Result<
 }
 
 fn remove_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let (org, t) = named(ctx)?;
+    let (org, t) = named_after_org_check(ctx)?;
     remove_team_repo(ctx, &org, &t)
 }
 
