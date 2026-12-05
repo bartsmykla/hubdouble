@@ -289,7 +289,7 @@ pub fn remove(
             let Some(team) = tx.table::<Teams>().get(id).cloned() else {
                 continue;
             };
-            admin_teams::change_member(tx, source, &team, user, now, None)?;
+            admin_teams::leave_team(tx, source, &team, user, now)?;
         }
         let repos: Vec<_> = tx
             .table::<Repos>()

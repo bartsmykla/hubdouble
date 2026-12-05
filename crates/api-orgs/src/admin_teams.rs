@@ -604,6 +604,19 @@ pub fn change_member(
     set_member(tx, source, team, user, now, role, Some(team.org_id))
 }
 
+/// Takes a member who leaves the organization out of the team: the member's own private forks
+/// whose access ended go, and the forks of other accounts below them stay and move up, as the
+/// removal of an organization member keeps them.
+pub fn leave_team(
+    tx: &mut TxMut<'_>,
+    source: &events::Source<'_>,
+    team: &Team,
+    user: &Account,
+    now: Timestamp,
+) -> Result<(), ApiError> {
+    set_member(tx, source, team, user, now, None, None)
+}
+
 fn set_member(
     tx: &mut TxMut<'_>,
     source: &events::Source<'_>,

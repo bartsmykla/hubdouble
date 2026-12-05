@@ -1582,6 +1582,52 @@ async fn the_fork_cleanup_passes_through_a_fork_of_the_teams_own_organization() 
 }
 
 #[tokio::test]
+async fn an_org_member_removal_keeps_the_forks_of_others_below_the_members_fork() {
+    // Given readers, bob's only way to acme/private, bob's private fork of it, and dave's
+    // private fork of bob's fork, which dave reaches only through holders' grant on bob's fork
+    let mut seed = setup();
+    for entry in [
+        json!({"kind": "user", "login": "dave", "tokens": [{"token": DAVE}]}),
+        json!({"kind": "org_membership", "org": "acme", "login": "dave"}),
+        json!({
+            "kind": "repository", "owner": "bob", "name": "f",
+            "fork_of": "acme/private", "visibility": "private",
+        }),
+        json!({
+            "kind": "repository", "owner": "dave", "name": "copy",
+            "fork_of": "bob/f", "visibility": "private",
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Readers",
+            "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Holders",
+            "members": [{"login": "dave"}],
+            "repositories": [{"repository": "bob/f", "permission": "read"}],
+        }),
+    ] {
+        seed = seed.entry(entry);
+    }
+    let server = seed.start().await;
+
+    // When alice removes bob from acme
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/members/bob")
+            .await,
+        204,
+    );
+
+    // Then bob's fork goes, and dave's fork of it stays, as the removal of an organization
+    // member keeps the forks that other accounts made of the member's forks
+    expect(client(&server, BOB).get("repos/bob/f").await, 404);
+    let copy = expect(client(&server, DAVE).get("repos/dave/copy").await, 200).json();
+    assert_eq!(copy["fork"], true);
+}
+
+#[tokio::test]
 async fn a_bot_member_of_the_organization_joins_a_team_through_rest() {
     // Given robot[bot], a bot account and a member of acme
     let server = setup()
