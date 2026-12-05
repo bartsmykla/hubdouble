@@ -1163,6 +1163,81 @@ fn headers(content_type: &str) -> HeaderMap {
 }
 
 #[tokio::test]
+async fn a_draft_asset_downloads_from_the_untagged_path_until_the_release_is_published() {
+    // Given a draft release with one asset
+    let server = start(Vec::new()).await;
+    let draft = create(&server, &json!({"tag_name": "v2.0.0", "draft": true})).await;
+    let path = format!("{RELEASES}/{}", draft["id"]);
+    let client = alice(&server);
+    let uploaded = client
+        .call_json_headers(
+            Method::POST,
+            &format!("{path}/assets?name=app.tar.gz"),
+            b"bytes".to_vec(),
+            headers("application/gzip"),
+        )
+        .await
+        .json();
+    let segment = draft["html_url"]
+        .as_str()
+        .and_then(|u| u.rsplit('/').next())
+        .unwrap()
+        .to_owned();
+
+    // When the draft and its asset list are read, and the draft is then published
+    let listed = client.get(&format!("{path}/assets")).await.json();
+    let read = client.get(&path).await.json();
+    let published = client
+        .call_json(Method::PATCH, &path, &json!({"draft": false}))
+        .await
+        .json();
+
+    // Then the draft's asset URL uses its untagged- path, as GitHub writes draft asset URLs
+    // (WagicProject/wagic issue 832: releases/download/untagged-4d18d2f30312a41b2e82/...),
+    // and the published one uses the tag
+    let draft_url = format!(
+        "{}/acme/public/releases/download/{segment}/app.tar.gz",
+        server.base
+    );
+    assert!(segment.starts_with("untagged-"));
+    assert_eq!(uploaded["browser_download_url"], json!(draft_url));
+    assert_eq!(listed[0]["browser_download_url"], json!(draft_url));
+    assert_eq!(read["assets"][0]["browser_download_url"], json!(draft_url));
+    assert_eq!(
+        published["assets"][0]["browser_download_url"],
+        json!(format!(
+            "{}/acme/public/releases/download/v2.0.0/app.tar.gz",
+            server.base
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_release_that_the_admin_api_publishes_takes_the_latest_place_by_date() {
+    // Given a release created through REST, which marks itself as the latest
+    let server = start(Vec::new()).await;
+    create(&server, &json!({"tag_name": "v1.0.0"})).await;
+    commit_at(&server, "later", "2026-06-01T00:00:00Z");
+
+    // When the admin API publishes a release on a newer commit
+    let seeded = server
+        .admin(
+            Method::POST,
+            "release",
+            Some(
+                &json!({"id": 7301, "repository": "acme/public", "tag_name": "v2.0.0",
+                         "target_commitish": "later", "author": "alice"}),
+            ),
+        )
+        .await;
+    let latest = alice(&server).get(&format!("{RELEASES}/latest")).await;
+
+    // Then the mark goes and the newer release is the latest, as a newly published release is
+    assert_eq!(seeded.status, StatusCode::CREATED);
+    assert_eq!(latest.json()["id"], json!(7301));
+}
+
+#[tokio::test]
 async fn assets_list_by_name_without_case() {
     // Given a release with assets whose byte order differs from their order without case
     let server = start(Vec::new()).await;

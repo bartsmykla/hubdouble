@@ -76,29 +76,33 @@ pub(crate) fn render(tx: &Tx, urls: &Urls, r: &Release) -> Result<render::Releas
     let full_name = crate::full_name(tx, repo)?;
     let accounts = tx.table::<Accounts>();
     let author = accounts.author(r.author_id);
+    let segment = url_tag(r);
     let assets = assets_of(tx, r.id)
         .into_iter()
         .map(|a| {
             let uploader = Some(SimpleUser::new(urls, accounts.author(a.uploader_id)));
-            render::ReleaseAsset::new(urls, a, &full_name, &r.tag_name, uploader)
+            render::ReleaseAsset::new(urls, a, &full_name, &segment, uploader)
         })
         .collect();
     let mut rendered =
         render::Release::new(urls, r, &full_name, SimpleUser::new(urls, author), assets);
     if r.draft {
-        rendered.html_url = format!(
-            "{}/{full_name}/releases/tag/untagged-{}",
-            urls.web,
-            untagged(r)
-        );
+        rendered.html_url = format!("{}/{full_name}/releases/tag/{segment}", urls.web);
         rendered.tarball_url = None;
         rendered.zipball_url = None;
     }
     Ok(rendered)
 }
 
-fn untagged(r: &Release) -> String {
-    let mut out = String::with_capacity(20);
+/// The tag segment of a release's web links: the tag name, or for a draft `untagged-` and 20
+/// hex digits that stay the same for the release, as GitHub writes a draft's `html_url` and
+/// its assets' `browser_download_url`.
+pub(crate) fn url_tag(r: &Release) -> String {
+    if !r.draft {
+        return r.tag_name.clone();
+    }
+    let mut out = String::with_capacity(29);
+    out.push_str("untagged-");
     for b in Sha256::digest(r.node_id.as_bytes()).iter().take(10) {
         let _ = write!(out, "{b:02x}");
     }
@@ -293,7 +297,7 @@ fn asset(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         ctx.urls(),
         a,
         &crate::full_name(tx, repo)?,
-        &release.tag_name,
+        &url_tag(release),
         uploader,
     ))
 }
@@ -541,6 +545,9 @@ fn release_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         store_asset(&mut ctx.tx, asset, Bytes::from(a.content.into_bytes()), now)?;
     }
     if !release.draft {
+        if !release.prerelease {
+            crate::release_writes::clear_mark(&mut ctx.tx, repo.id);
+        }
         let p = payload(&ctx.tx, ctx.git, &release)?;
         crate::emit(&mut ctx.tx, "release", "published", repo.id, author, p);
     }
