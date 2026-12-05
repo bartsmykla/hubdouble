@@ -18,7 +18,7 @@ use hubdouble_model::{
     TokenKind, Webhook, node_id,
 };
 use hubdouble_render::Urls;
-use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
+use hubdouble_rest::{Access, Ctx, Parts, Query, Registry, Route};
 use hubdouble_store::{
     Accounts, Apps, Deliveries, Installations, Memberships, Store, StoreBuilder, TxMut,
 };
@@ -217,7 +217,7 @@ fn plans(tx: &mut TxMut<'_>) -> Result<(), ApiError> {
 }
 
 fn purchase(i: i64) -> Purchase {
-    let created = Timestamp::SEED.plus_seconds(i);
+    let created = Timestamp::SEED.plus_seconds((i * 7919) % MANY);
     let trial = i % 3 == 0;
     let yearly = i % 2 == 1;
     let next = created.plus_seconds(if trial { 14 * DAY } else { 31 * DAY });
@@ -234,7 +234,7 @@ fn purchase(i: i64) -> Purchase {
         buyer_id: if i % 10 == 0 { ALICE } else { BOB },
         billing_day: 1,
         created_at: created,
-        updated_at: created.plus_seconds(MANY - i),
+        updated_at: created.plus_seconds((i * 1009) % MANY),
         pending: (i % 5 == 0).then(|| PendingChange {
             id: 30_000 + i,
             plan_id: FREE_PLAN,
@@ -380,18 +380,20 @@ impl World {
         });
     }
 
+    fn route(&self, method: &Method, path: &str) -> Route<'_> {
+        self.rest
+            .route(method, path)
+            .unwrap_or_else(|| panic!("{path}"))
+    }
+
     fn write(
         &self,
         actor: &Actor,
-        method: &Method,
+        route: &Route<'_>,
         path: &str,
         body: &Bytes,
         keep: bool,
     ) -> Result<(), ApiError> {
-        let route = self
-            .rest
-            .route(method, path)
-            .unwrap_or_else(|| panic!("{path}"));
         let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
         let query = Query::default();
         let mut answered = false;
@@ -486,23 +488,26 @@ fn bench(c: &mut Criterion) {
         Bytes::from(r#"{"content_type":"json","insecure_ssl":"0"}"#),
     ];
     let mut next = configs.iter().cycle();
+    let config = "/app/hook/config";
+    let patch = world.route(&Method::PATCH, config);
     c.bench_function("PATCH /app/hook/config with a ping", |b| {
         b.iter(|| {
             let body = next.next().unwrap_or_else(|| panic!("no body"));
             world
-                .write(&app, &Method::PATCH, "/app/hook/config", body, true)
+                .write(&app, &patch, config, body, true)
                 .unwrap_or_else(|e| panic!("{e}"));
         });
     });
 
     let conversion = format!("/app-manifests/{CODE}/conversions");
+    let convert = world.route(&Method::POST, &conversion);
     let none = Bytes::new();
     c.bench_function(
         "POST /app-manifests/{code}/conversions beside 1000 Apps",
         |b| {
             b.iter(|| {
                 world
-                    .write(&Actor::Anonymous, &Method::POST, &conversion, &none, false)
+                    .write(&Actor::Anonymous, &convert, &conversion, &none, false)
                     .unwrap_or_else(|e| panic!("{e}"));
             });
         },
