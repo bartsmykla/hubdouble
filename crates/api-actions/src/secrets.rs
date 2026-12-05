@@ -202,19 +202,17 @@ fn read_body(ctx: &Ctx<'_>, place: Place) -> Result<(Body, String), ApiError> {
     Ok((body, encrypted_value))
 }
 
-fn checked_encoding(encrypted_value: &str) -> Result<(), ApiError> {
+fn decoded(encrypted_value: &str) -> Result<Vec<u8>, ApiError> {
     if encrypted_value.len() > (MOST_BYTES + SEAL_OVERHEAD).div_ceil(3) * 4 {
         return Err(too_large());
     }
-    if STANDARD
+    STANDARD
         .decode(encrypted_value)
-        .map_or(true, |bytes| bytes.is_empty())
-    {
-        return Err(invalid_request(
-            "Invalid property /encrypted_value: does not match the base64 pattern.",
-        ));
-    }
-    Ok(())
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(|| {
+            invalid_request("Invalid property /encrypted_value: does not match the base64 pattern.")
+        })
 }
 
 fn put(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
@@ -226,8 +224,8 @@ fn put(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
         Place::Repo | Place::Environment => None,
     };
     let name = checked_name(&name_param(ctx, false)?, false)?;
-    checked_encoding(&encrypted_value)?;
-    let sealed = seal_key(ctx.tx(), &owner)?.check(&key_id, &encrypted_value)?;
+    let sealed = decoded(&encrypted_value)?;
+    seal_key(ctx.tx(), &owner)?.check(&key_id, &sealed)?;
     if sealed.len().saturating_sub(SEAL_OVERHEAD) > MOST_BYTES {
         return Err(too_large());
     }
