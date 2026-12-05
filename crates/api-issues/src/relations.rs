@@ -102,11 +102,16 @@ pub(crate) fn writer(ctx: &Ctx<'_>) -> Result<Writer, ApiError> {
 /// Whether the caller may change the relationships of the issues of `repo`, a repository other
 /// than the path's, answered as the choke point answers it for the path's: the `issues` write
 /// grant on it (`404` or `403` with `X-Accepted-GitHub-Permissions`), then GitHub's archive
-/// `403`, then triage for a user (`403`).
-pub(crate) fn may_change(tx: &Tx, actor: &Actor, repo: &Arc<Repo>) -> Result<(), ApiError> {
+/// `403` with `docs`, the operation's documentation link, then triage for a user (`403`).
+pub(crate) fn may_change(
+    tx: &Tx,
+    actor: &Actor,
+    repo: &Arc<Repo>,
+    docs: &str,
+) -> Result<(), ApiError> {
     authorize(tx, actor, &ISSUES_WRITE, Target::Repo(repo))?;
     if repo.archived {
-        return Err(ApiError::new(403, hubdouble_auth::ARCHIVED_REST));
+        return Err(ApiError::new(403, hubdouble_auth::ARCHIVED_REST).with_docs(docs));
     }
     if let Actor::User { user, .. } = actor
         && hubdouble_auth::repo_role(tx, user.id, repo).unwrap_or(RepoRole::Read) < RepoRole::Triage

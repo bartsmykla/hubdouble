@@ -20,6 +20,8 @@ pub(crate) const MOST_LEVELS: usize = 8;
 
 const ADDING: &str = "An error occurred while adding the sub-issue to the parent issue.";
 const NO_PARENT: &str = "No parent issue found";
+const ADD_DOCS: &str = "https://docs.github.com/rest/issues/sub-issues#add-sub-issue";
+const REMOVE_DOCS: &str = "https://docs.github.com/rest/issues/sub-issues#remove-sub-issue";
 
 /// The parent of a sub-issue, keyed by the sub-issue's ID: an issue has at most one parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,7 +271,7 @@ pub(crate) fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             "Sub issue must belong to the same repository owner as the parent issue",
         ));
     }
-    changeable(tx, &actor, repo.id, &sub_repo)?;
+    changeable(tx, &actor, repo.id, &sub_repo, ADD_DOCS)?;
     let old = tx.table::<SubIssues>().get(sub.id).cloned();
     if let Some(old) = &old {
         if old.parent_id == parent.id {
@@ -277,7 +279,7 @@ pub(crate) fn add(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         }
         let old_repo = tx.table::<Repos>().get(old.parent_repo_id).cloned();
         if body.replace_parent != Some(true)
-            || old_repo.is_none_or(|r| may_change(tx, &actor, &r).is_err())
+            || old_repo.is_none_or(|r| may_change(tx, &actor, &r, ADD_DOCS).is_err())
         {
             return Err(refused("Sub issue may only have one parent"));
         }
@@ -307,12 +309,7 @@ struct Remove {
     sub_issue_id: i64,
 }
 
-fn child_of(
-    tx: &Tx,
-    actor: &hubdouble_auth::Actor,
-    parent: i64,
-    sub: i64,
-) -> Result<Arc<SubIssue>, ApiError> {
+fn child_of(tx: &Tx, actor: &Actor, parent: i64, sub: i64) -> Result<Arc<SubIssue>, ApiError> {
     let row = rows(tx)
         .and_then(|t| t.get(sub))
         .filter(|row| row.parent_id == parent)
@@ -327,11 +324,12 @@ fn changeable(
     actor: &Actor,
     path_repo: i64,
     sub_repo: &Arc<Repo>,
+    docs: &str,
 ) -> Result<(), ApiError> {
     if sub_repo.id == path_repo {
         return Ok(());
     }
-    may_change(tx, actor, sub_repo)
+    may_change(tx, actor, sub_repo, docs)
 }
 
 /// Removes a sub-issue from its parent. The answer is the parent with the summary it had before
@@ -348,7 +346,7 @@ pub(crate) fn remove(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let tx = ctx.tx_mut()?;
     let row = child_of(tx, &actor, parent.id, body.sub_issue_id)?;
     if let Some(sub_repo) = tx.table::<Repos>().get(row.repo_id).cloned() {
-        changeable(tx, &actor, repo.id, &sub_repo)?;
+        changeable(tx, &actor, repo.id, &sub_repo, REMOVE_DOCS)?;
     }
     let answer = relations::located(tx, &urls, parent.id, StatusCode::OK)?;
     tx.table_mut::<SubIssues>().remove(row.sub_issue_id);
