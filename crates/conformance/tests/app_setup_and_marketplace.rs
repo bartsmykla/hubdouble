@@ -1975,6 +1975,39 @@ async fn a_yearly_trial_converted_on_an_account_that_paid_since_renews_on_its_da
 }
 
 #[tokio::test]
+async fn turning_off_a_trial_that_already_ended_keeps_its_set_bill() {
+    // Given the SSO org on a monthly trial that ended on January 15, billed on February 1
+    let server = market()
+        .entry(
+            json!({"kind": "marketplace_purchase", "app": fixture::APP_SLUG,
+                      "account": fixture::SSO_ORG, "plan": PRO_PLAN_ID,
+                      "on_free_trial": true, "free_trial_ends_on": "2026-01-15T00:00:00Z",
+                      "next_billing_date": "2026-02-01T00:00:00Z"}),
+        )
+        .start()
+        .await;
+
+    // When the trial is turned off on January 20
+    server.clock.advance(19 * 86_400);
+    let path = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::SSO_ORG
+    );
+    let ended = server
+        .admin(Method::PATCH, &path, Some(&json!({"on_free_trial": false})))
+        .await;
+    assert_eq!(ended.status, StatusCode::OK, "{:?}", ended.body);
+
+    // Then the bill stays on February 1, as the trial was over already
+    let purchase = purchase_of(&server, fixture::SSO_ORG_ID);
+    assert_eq!(
+        purchase.next_billing_date,
+        Timestamp::parse("2026-02-01T00:00:00Z").ok()
+    );
+}
+
+#[tokio::test]
 async fn a_trial_ended_early_on_an_account_without_a_bill_starts_billing_that_day() {
     // Given the SSO org on a monthly trial of the paid plan from January 1 to 15
     let server = market().start().await;

@@ -235,7 +235,12 @@ fn applied(
                 .unwrap_or(next.billing_day);
             next.free_trial_ends_on
         }
-        (None, Some(date)) if before.on_free_trial && !next.on_free_trial && date > now => {
+        (None, Some(date))
+            if before.on_free_trial
+                && !next.on_free_trial
+                && date > now
+                && before.free_trial_ends_on.is_some_and(|end| end > now) =>
+        {
             next.billing_day = shared.unwrap_or_else(|| day_of(now));
             match shared_date {
                 Some(date) => Some(date),
