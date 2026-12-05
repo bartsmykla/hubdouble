@@ -215,8 +215,12 @@ fn flat(name: &str) -> Result<(), ApiError> {
 
 fn invalid(field: &str, value: &Value) -> ApiError {
     ApiError::unprocessable(format!(
-        "Invalid request.\n\nFor 'properties/{field}', {value} is not a {}.",
-        if field == "files" { "object" } else { "string" }
+        "Invalid request.\n\nFor 'properties/{field}', {value} is not {}.",
+        if field == "files" {
+            "an object"
+        } else {
+            "a string"
+        }
     ))
 }
 
