@@ -141,6 +141,10 @@ fn reaches_parent(tx: &Tx, fork: &Repo) -> bool {
         || std::iter::successors(parent_of(parent), |repo| parent_of(repo))
             .take(repos.len())
             .any(|upstream| {
+                if hierarchy::org_role(tx, upstream.owner_id, fork.owner_id) == Some(OrgRole::Admin)
+                {
+                    return true;
+                }
                 let owners = |org_id: i64| {
                     upstream.owner_id == org_id
                         || parent_of(upstream).is_some_and(|above| above.owner_id == org_id)

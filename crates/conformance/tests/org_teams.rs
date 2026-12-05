@@ -1673,6 +1673,45 @@ async fn a_bot_outside_the_organization_is_refused_a_team_membership() {
         (&json!("TeamMember"), &json!("user"))
     );
 }
+
+#[tokio::test]
+async fn an_owner_keeps_a_fork_of_a_fork_after_leaving_the_team_that_gave_the_upstream() {
+    // Given core, which gives alice, an owner of acme, and bob acme/private, bob's private
+    // fork of it, and alice's private fork of bob's fork
+    let mut seed = setup();
+    for entry in [
+        json!({
+            "kind": "repository", "owner": "bob", "name": "f",
+            "fork_of": "acme/private", "visibility": "private",
+        }),
+        json!({
+            "kind": "repository", "owner": "alice", "name": "g",
+            "fork_of": "bob/f", "visibility": "private",
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Core",
+            "members": [{"login": "alice"}, {"login": "bob"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }),
+    ] {
+        seed = seed.entry(entry);
+    }
+    let server = seed.start().await;
+    let alice = client(&server, OWNER);
+    expect(alice.get("repos/alice/g").await, 200);
+
+    // When alice leaves core
+    expect(
+        alice
+            .call(Method::DELETE, "orgs/acme/teams/core/memberships/alice")
+            .await,
+        204,
+    );
+
+    // Then alice keeps her fork, as an owner of acme reaches every fork in its network
+    expect(alice.get("repos/alice/g").await, 200);
+}
+
 #[tokio::test]
 async fn deleting_a_parent_team_deletes_a_fork_of_a_fork_whose_grant_it_ended() {
     // Given hub with two children: readers gives bob acme/private, holders gives dave only
