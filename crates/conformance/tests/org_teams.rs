@@ -1960,6 +1960,60 @@ async fn a_team_lists_no_repository_its_organization_no_longer_owns() {
 }
 
 #[tokio::test]
+async fn deleting_a_team_walks_no_fork_from_a_grant_its_organization_no_longer_reaches() {
+    // Given acme/root, acme's fork bridge of it, dave's fork middle of acme/bridge and bob's fork
+    // work of dave/middle, all private, and crew, which gives bob acme/root and dave/middle
+    let mut seed = setup();
+    for entry in [
+        json!({"kind": "user", "login": "dave", "tokens": [{"token": DAVE}]}),
+        json!({"kind": "org", "login": "beta", "members": [{"login": "alice", "role": "admin"}]}),
+        json!({"kind": "repository", "owner": "acme", "name": "root", "visibility": "private"}),
+        json!({
+            "kind": "repository", "owner": "acme", "name": "bridge",
+            "fork_of": "acme/root", "visibility": "private",
+        }),
+        json!({
+            "kind": "repository", "owner": "dave", "name": "middle",
+            "fork_of": "acme/bridge", "visibility": "private",
+        }),
+        json!({
+            "kind": "repository", "owner": "bob", "name": "work",
+            "fork_of": "dave/middle", "visibility": "private",
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Holders", "members": [{"login": "bob"}],
+            "repositories": [
+                {"repository": "acme/root", "permission": "read"},
+                {"repository": "dave/middle", "permission": "read"},
+            ],
+        }),
+    ] {
+        seed = seed.entry(entry);
+    }
+    let server = seed.start().await;
+    let moved = server
+        .admin(
+            Method::PATCH,
+            "repos/acme/bridge",
+            Some(&json!({"owner": "beta"})),
+        )
+        .await;
+    assert_eq!(moved.status, StatusCode::OK);
+
+    // When, with bridge moved to beta, alice deletes holders
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/holders")
+            .await,
+        204,
+    );
+
+    // Then bob's fork stays: the grant on dave/middle gave no access once acme no longer owned
+    // its parent, and below acme/root it lies under beta's fork, which shields it
+    expect(client(&server, BOB).get("repos/bob/work").await, 200);
+}
+
+#[tokio::test]
 async fn a_grant_on_a_repository_the_team_org_no_longer_owns_keeps_no_fork() {
     // Given readers, which gives bob acme/core, bridgers, which gives him acme/bridge, acme's
     // private fork of core, and bob's private fork of acme/bridge
