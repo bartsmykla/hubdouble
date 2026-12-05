@@ -59,6 +59,7 @@ pub fn reached_forks(tx: &Tx, org_id: i64, repo_ids: &[i64], users: &[i64]) -> V
     let repos = tx.table::<Repos>();
     let mut reached = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut owners: Option<std::collections::HashSet<i64>> = None;
     let mut below: Vec<i64> = repo_ids
         .iter()
         .filter(|id| {
@@ -75,7 +76,11 @@ pub fn reached_forks(tx: &Tx, org_id: i64, repo_ids: &[i64], users: &[i64]) -> V
                 continue;
             }
             below.push(fork.id);
-            if fork.is_private() && users.contains(&fork.owner_id) && reaches_parent(tx, fork) {
+            if !fork.is_private() {
+                continue;
+            }
+            let owners = owners.get_or_insert_with(|| users.iter().copied().collect());
+            if owners.contains(&fork.owner_id) && reaches_parent(tx, fork) {
                 reached.push(fork.id);
             }
         }
