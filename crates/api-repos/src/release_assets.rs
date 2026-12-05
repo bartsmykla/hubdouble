@@ -13,7 +13,7 @@ use crate::invitations::{paged, sender};
 use crate::release_writes::find;
 use crate::releases::{
     CONTENTS_WRITE, NewAsset, OCTET_STREAM, assets_of, record_removal, remove_asset, store_asset,
-    visible,
+    url_tag, visible,
 };
 
 const DOCS: &str = "https://docs.github.com/rest/releases/assets";
@@ -102,7 +102,8 @@ fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .into_iter()
         .cloned()
         .collect();
-    paged(ctx, &assets, |a| rendered(ctx, a, &release.tag_name))
+    let segment = url_tag(&release);
+    paged(ctx, &assets, |a| rendered(ctx, a, &segment))
 }
 
 fn upload(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -149,7 +150,7 @@ fn upload(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         uploader_id: by,
     };
     let asset = store_asset(tx, asset, data, now)?;
-    Ok(Reply::json(&rendered(ctx, &asset, &release.tag_name)?)?.status(StatusCode::CREATED))
+    Ok(Reply::json(&rendered(ctx, &asset, &url_tag(&release))?)?.status(StatusCode::CREATED))
 }
 
 fn held(ctx: &Ctx<'_>) -> Result<(Arc<ReleaseAsset>, String), ApiError> {
@@ -167,7 +168,7 @@ fn held(ctx: &Ctx<'_>) -> Result<(Arc<ReleaseAsset>, String), ApiError> {
         .get(asset.release_id)
         .filter(|r| visible(tx, ctx.actor(), repo, r))
         .ok_or_else(ApiError::not_found)?;
-    Ok((asset, release.tag_name.clone()))
+    Ok((asset, url_tag(release)))
 }
 
 #[derive(Deserialize)]

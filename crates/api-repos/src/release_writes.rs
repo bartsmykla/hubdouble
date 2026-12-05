@@ -88,6 +88,17 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Removes the repository's `make_latest` mark, so its latest release is again the newest by
+/// creation date, as for a release that the admin API or the seed publishes.
+pub(crate) fn clear_mark(tx: &mut TxMut<'_>, repo_id: i64) {
+    if tx.table::<LatestReleases>().marked.contains_key(&repo_id) {
+        tx.table_mut::<LatestReleases>()
+            .get_mut()
+            .marked
+            .remove(&repo_id);
+    }
+}
+
 fn mark_latest(tx: &mut TxMut<'_>, release: &Release, make: MakeLatest) {
     let (repo, id) = (release.repo_id, release.id);
     let now = tx.table::<LatestReleases>();

@@ -373,6 +373,9 @@ fn edit_release(
     }
     new.updated_at = now;
     tx.table_mut::<Releases>().replace(new.clone())?;
+    if published && !new.prerelease {
+        crate::release_writes::clear_mark(tx, repo.id);
+    }
     let action = if published {
         Some("published")
     } else if !new.draft && differs {
