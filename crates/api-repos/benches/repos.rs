@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -18,7 +19,7 @@ use hubdouble_model::{
 };
 use hubdouble_render::Urls;
 use hubdouble_rest::{Access, Ctx, Parts, Query, Registry, Reply};
-use hubdouble_store::{Accounts, Issues, Releases, Repos, Store, StoreBuilder};
+use hubdouble_store::{Accounts, Issues, Releases, Repos, Snapshot, Store, StoreBuilder};
 use serde_json::json;
 
 fn owner() -> Account {
@@ -275,7 +276,8 @@ const COMMITS: usize = 1_000;
 const ASSETS: usize = 1_000;
 const LISTED_ASSETS: usize = 20;
 const PAGE: usize = 100;
-const TAG_EVERY: usize = 100;
+const DRAFTS: usize = 100;
+const PUBLISHED: usize = RELEASES - DRAFTS;
 
 struct World {
     store: Store,
@@ -483,6 +485,7 @@ impl World {
 const RELEASES_PATH: &str = "/repos/hubot/repo-1/releases";
 
 fn release_row(id: i64, n: usize, commit: ObjectId) -> Release {
+    let draft = n >= PUBLISHED;
     Release {
         id,
         node_id: node_id::entity(node_id::RELEASE, id),
@@ -491,17 +494,25 @@ fn release_row(id: i64, n: usize, commit: ObjectId) -> Release {
         target_commitish: commit.to_string(),
         name: Some(format!("Release {n}")),
         body: Some(format!("Notes of release {n}.")),
-        draft: false,
+        draft,
         prerelease: false,
         author_id: 2,
         created_at: Timestamp::SEED,
-        published_at: Some(Timestamp::SEED),
+        published_at: (!draft).then_some(Timestamp::SEED),
         updated_at: Timestamp::SEED,
     }
 }
 
-fn seed_releases(world: &World, commits: &[ObjectId]) -> Vec<i64> {
-    world
+struct ReleaseWorld {
+    world: World,
+    full: i64,
+    listed: i64,
+    snapshot: Snapshot,
+}
+
+fn release_world() -> ReleaseWorld {
+    let (world, commits) = World::new();
+    let ids = world
         .store
         .update(|tx| {
             let mut ids = Vec::with_capacity(RELEASES);
@@ -509,7 +520,7 @@ fn seed_releases(world: &World, commits: &[ObjectId]) -> Vec<i64> {
                 let id = tx.next_id();
                 tx.table_mut::<Releases>()
                     .insert(release_row(id, n, *commit))?;
-                if n % TAG_EVERY == 0 {
+                if n < PUBLISHED {
                     let tag = format!("refs/tags/v1.{n}.0");
                     world
                         .git
@@ -517,140 +528,143 @@ fn seed_releases(world: &World, commits: &[ObjectId]) -> Vec<i64> {
                 }
                 ids.push(id);
             }
+            let main = world.git.resolve_ref(tx, 1, "refs/heads/main")?;
+            world
+                .git
+                .update_ref(tx, 1, 2, "refs/tags/v3.0.0-rc.1", None, Some(main), false)?;
             Ok(ids)
         })
-        .unwrap_or_else(|e| panic!("{e}"))
-}
-
-fn release_routes(c: &mut Criterion) {
-    let (world, commits) = World::new();
-    let ids = seed_releases(&world, &commits);
+        .unwrap_or_else(|e| panic!("{e}"));
     let small = Bytes::from_static(b"asset bytes");
     let full = ids[0];
     for n in 0..ASSETS {
         world.upload(full, &format!("asset-{n}.tar.gz"), &small);
     }
-    for id in ids.iter().rev().take(PAGE) {
+    for id in ids.iter().rev().take(2 * PAGE) {
         for n in 0..LISTED_ASSETS {
             world.upload(*id, &format!("build-{n}.tar.gz"), &small);
         }
     }
+    let snapshot = world.store.snapshot();
+    ReleaseWorld {
+        world,
+        full,
+        listed: ids[PUBLISHED - 1],
+        snapshot,
+    }
+}
+
+fn release_routes(c: &mut Criterion) {
+    let built = OnceCell::new();
+    let lazy = || built.get_or_init(release_world);
+    release_reads(c, &lazy);
+    release_notes(c, &lazy);
+    release_writes(c, &lazy);
+}
+
+fn release_reads<'w>(c: &mut Criterion, lazy: &dyn Fn() -> &'w ReleaseWorld) {
     let (empty, none) = (Bytes::new(), HeaderMap::new());
-    let one = format!("{RELEASES_PATH}/{full}");
     c.bench_function(
         &format!("GET /repos/{{owner}}/{{repo}}/releases/{{release_id}} of {ASSETS} assets"),
-        |b| b.iter(|| world.call(&Method::GET, &one, "", &empty, &none)),
+        |b| {
+            let r = lazy();
+            let one = format!("{RELEASES_PATH}/{}", r.full);
+            b.iter(|| r.world.call(&Method::GET, &one, "", &empty, &none));
+        },
     );
-    let latest = format!("{RELEASES_PATH}/latest");
     c.bench_function(
-        &format!("GET /repos/{{owner}}/{{repo}}/releases/latest of {RELEASES} releases by date and version"),
-        |b| b.iter(|| world.call(&Method::GET, &latest, "", &empty, &none)),
+        &format!(
+            "GET /repos/{{owner}}/{{repo}}/releases/latest of {PUBLISHED} published releases by date and version"
+        ),
+        |b| {
+            let r = lazy();
+            let latest = format!("{RELEASES_PATH}/latest");
+            b.iter(|| r.world.call(&Method::GET, &latest, "", &empty, &none));
+        },
     );
-    let assets = format!("{one}/assets");
     for per_page in ["per_page=30", "per_page=100"] {
         let name = format!(
             "GET /repos/{{owner}}/{{repo}}/releases/{{release_id}}/assets of {ASSETS}, {per_page}"
         );
         c.bench_function(&name, |b| {
-            b.iter(|| world.call(&Method::GET, &assets, per_page, &empty, &none));
+            let r = lazy();
+            let assets = format!("{RELEASES_PATH}/{}/assets", r.full);
+            b.iter(|| r.world.call(&Method::GET, &assets, per_page, &empty, &none));
         });
     }
-    c.bench_function(
-        &format!(
-            "GET /repos/{{owner}}/{{repo}}/releases of {RELEASES} with {LISTED_ASSETS} assets each, per_page={PAGE}"
+    let pages = [
+        ("per_page=100", format!("the first {DRAFTS}, all drafts")),
+        (
+            "per_page=100&page=2",
+            format!("the next {PAGE}, all published"),
         ),
-        |b| b.iter(|| world.call(&Method::GET, RELEASES_PATH, "per_page=100", &empty, &none)),
-    );
-    let notes = Bytes::from(
+    ];
+    for (query, which) in pages {
+        let name = format!(
+            "GET /repos/{{owner}}/{{repo}}/releases of {RELEASES}, {which}, {LISTED_ASSETS} assets each, {query}"
+        );
+        c.bench_function(&name, |b| {
+            let r = lazy();
+            b.iter(|| {
+                r.world
+                    .call(&Method::GET, RELEASES_PATH, query, &empty, &none)
+            });
+        });
+    }
+}
+
+fn release_notes<'w>(c: &mut Criterion, lazy: &dyn Fn() -> &'w ReleaseWorld) {
+    let none = HeaderMap::new();
+    let generate = format!("{RELEASES_PATH}/generate-notes");
+    let given = Bytes::from(
         json!({"tag_name": "v2.0.0", "target_commitish": "main", "previous_tag_name": "v1.0.0"})
             .to_string(),
     );
-    let generate = format!("{RELEASES_PATH}/generate-notes");
     c.bench_function(
         &format!(
             "POST /repos/{{owner}}/{{repo}}/releases/generate-notes over {COMMITS} commits and {COMMITS} merged pull requests"
         ),
-        |b| b.iter(|| world.call(&Method::POST, &generate, "", &notes, &none)),
+        |b| {
+            let r = lazy();
+            b.iter(|| r.world.call(&Method::POST, &generate, "", &given, &none));
+        },
     );
-    let tags = RELEASES / TAG_EVERY;
     let found = Bytes::from(json!({"tag_name": "v2.0.0", "target_commitish": "main"}).to_string());
     c.bench_function(
         &format!(
-            "POST /repos/{{owner}}/{{repo}}/releases/generate-notes finding the previous of {RELEASES} releases, {tags} tagged, over {COMMITS} commits"
+            "POST /repos/{{owner}}/{{repo}}/releases/generate-notes finding the previous of {PUBLISHED} tagged releases over {COMMITS} commits"
         ),
-        |b| b.iter(|| world.call(&Method::POST, &generate, "", &found, &none)),
+        |b| {
+            let r = lazy();
+            b.iter(|| r.world.call(&Method::POST, &generate, "", &found, &none));
+        },
     );
-    let newest: Vec<i64> = ids.iter().rev().take(PAGE).copied().collect();
-    release_drafts(c, &world, &newest);
-    let listed = ids.last().copied().unwrap_or_default();
-    release_writes(c, &world, (full, listed));
 }
 
-fn release_drafts(c: &mut Criterion, world: &World, newest: &[i64]) {
-    let published = world.store.snapshot();
-    world
-        .store
-        .update(|tx| {
-            for id in newest {
-                let row = tx.table::<Releases>().get(*id).cloned();
-                if let Some(row) = row {
-                    let mut draft = Release::clone(&row);
-                    draft.draft = true;
-                    draft.published_at = None;
-                    tx.table_mut::<Releases>().replace(draft)?;
-                }
-            }
-            Ok(())
-        })
-        .unwrap_or_else(|e| panic!("{e}"));
+fn restored<'w>(
+    b: &mut criterion::Bencher<'_>,
+    r: &'w ReleaseWorld,
+    mut write: impl FnMut(&'w World) -> Reply,
+) {
+    b.iter_batched(
+        || r.world.store.restore(&r.snapshot),
+        |()| write(&r.world),
+        BatchSize::PerIteration,
+    );
+}
+
+fn release_writes<'w>(c: &mut Criterion, lazy: &dyn Fn() -> &'w ReleaseWorld) {
     let (empty, none) = (Bytes::new(), HeaderMap::new());
-    c.bench_function(
-        &format!(
-            "GET /repos/{{owner}}/{{repo}}/releases of {RELEASES} with {PAGE} drafts of {LISTED_ASSETS} assets each, per_page={PAGE}"
-        ),
-        |b| b.iter(|| world.call(&Method::GET, RELEASES_PATH, "per_page=100", &empty, &none)),
-    );
-    world.store.restore(&published);
-}
-
-fn release_writes(c: &mut Criterion, world: &World, (full, listed): (i64, i64)) {
-    world
-        .store
-        .update(|tx| {
-            let main = world.git.resolve_ref(tx, 1, "refs/heads/main")?;
-            world
-                .git
-                .update_ref(tx, 1, 2, "refs/tags/v3.0.0-rc.1", None, Some(main), false)?;
-            Ok(())
-        })
-        .unwrap_or_else(|e| panic!("{e}"));
-    let snapshot = world.store.snapshot();
-    let none = HeaderMap::new();
+    let tags = PUBLISHED + 1;
     let tagged = Bytes::from(json!({"tag_name": "v3.0.0-rc.1", "prerelease": true}).to_string());
     c.bench_function(
         &format!(
-            "POST /repos/{{owner}}/{{repo}}/releases of a tag that exists beside {RELEASES} releases and {} tags",
-            RELEASES / TAG_EVERY + 1
+            "POST /repos/{{owner}}/{{repo}}/releases of a tag that exists beside {RELEASES} releases and {tags} tags"
         ),
         |b| {
-            b.iter_batched(
-                || world.store.restore(&snapshot),
-                |()| world.call(&Method::POST, RELEASES_PATH, "", &tagged, &none),
-                BatchSize::PerIteration,
-            );
-        },
-    );
-    let mebibyte = Bytes::from(vec![7u8; 1 << 20]);
-    c.bench_function(
-        &format!(
-            "POST /repos/{{owner}}/{{repo}}/releases/{{release_id}}/assets of 1 MiB beside {LISTED_ASSETS} assets"
-        ),
-        |b| {
-            b.iter_batched(
-                || world.store.restore(&snapshot),
-                |()| world.upload(listed, "big.tar.gz", &mebibyte),
-                BatchSize::PerIteration,
-            );
+            restored(b, lazy(), |w| {
+                w.call(&Method::POST, RELEASES_PATH, "", &tagged, &none)
+            });
         },
     );
     let create = Bytes::from(
@@ -660,38 +674,39 @@ fn release_writes(c: &mut Criterion, world: &World, (full, listed): (i64, i64)) 
     );
     c.bench_function(
         &format!(
-            "POST /repos/{{owner}}/{{repo}}/releases of a new tag beside {RELEASES} releases and {} tags",
-            RELEASES / TAG_EVERY + 1
+            "POST /repos/{{owner}}/{{repo}}/releases of a new tag beside {RELEASES} releases and {tags} tags"
         ),
         |b| {
-            b.iter_batched(
-                || world.store.restore(&snapshot),
-                |()| world.call(&Method::POST, RELEASES_PATH, "", &create, &none),
-                BatchSize::PerIteration,
-            );
+            restored(b, lazy(), |w| {
+                w.call(&Method::POST, RELEASES_PATH, "", &create, &none)
+            });
         },
     );
-    let one = format!("{RELEASES_PATH}/{full}");
+    let mebibyte = Bytes::from(vec![7u8; 1 << 20]);
+    c.bench_function(
+        &format!(
+            "POST /repos/{{owner}}/{{repo}}/releases/{{release_id}}/assets of 1 MiB beside {LISTED_ASSETS} assets"
+        ),
+        |b| {
+            let r = lazy();
+            restored(b, r, |w| w.upload(r.listed, "big.tar.gz", &mebibyte));
+        },
+    );
     let rename = Bytes::from(json!({"name": "Renamed", "body": "New notes."}).to_string());
     c.bench_function(
         &format!("PATCH /repos/{{owner}}/{{repo}}/releases/{{release_id}} of the name and body, {ASSETS} assets"),
         |b| {
-            b.iter_batched(
-                || world.store.restore(&snapshot),
-                |()| world.call(&Method::PATCH, &one, "", &rename, &none),
-                BatchSize::PerIteration,
-            );
+            let r = lazy();
+            let one = format!("{RELEASES_PATH}/{}", r.full);
+            restored(b, r, |w| w.call(&Method::PATCH, &one, "", &rename, &none));
         },
     );
-    let empty = Bytes::new();
     c.bench_function(
         &format!("DELETE /repos/{{owner}}/{{repo}}/releases/{{release_id}} of {ASSETS} assets"),
         |b| {
-            b.iter_batched(
-                || world.store.restore(&snapshot),
-                |()| world.call(&Method::DELETE, &one, "", &empty, &none),
-                BatchSize::PerIteration,
-            );
+            let r = lazy();
+            let one = format!("{RELEASES_PATH}/{}", r.full);
+            restored(b, r, |w| w.call(&Method::DELETE, &one, "", &empty, &none));
         },
     );
 }
