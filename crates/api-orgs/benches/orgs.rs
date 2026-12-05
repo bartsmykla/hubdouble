@@ -714,7 +714,7 @@ fn team_lists(c: &mut Criterion) {
     } = &world;
     let lists = [
         (
-            "GET /orgs/{org}/teams/{team_slug}/members of 1000, per_page=100",
+            "GET /orgs/{org}/teams/{team_slug}/members of 1001, per_page=100",
             "/orgs/acme/teams/big/members",
         ),
         (
@@ -729,7 +729,7 @@ fn team_lists(c: &mut Criterion) {
             "GET /orgs/{org}/teams/{team_slug}/invitations of 1000, per_page=100",
             "/orgs/acme/teams/big/invitations",
         ),
-        ("GET /user/teams of 1001, per_page=100", "/user/teams"),
+        ("GET /user/teams of 1002, per_page=100", "/user/teams"),
     ];
     let page = Query::parse("per_page=100");
     let body = Bytes::new();
