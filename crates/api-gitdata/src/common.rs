@@ -63,7 +63,7 @@ fn object_prefix(kind: ObjectKind) -> &'static str {
         ObjectKind::Blob => "B",
         ObjectKind::Tree => "TR",
         ObjectKind::Commit => "C",
-        ObjectKind::Tag => "TAG",
+        ObjectKind::Tag => "TA",
     }
 }
 
@@ -231,6 +231,63 @@ pub(crate) fn commit_at(
     }
 }
 
+pub(crate) fn commit_or_prefix(
+    git: &Git,
+    tx: &Tx,
+    repo: i64,
+    rev: &str,
+) -> Option<(ObjectId, Arc<Commit>)> {
+    let named = |name: &str| {
+        let name = if name == "@" { "HEAD" } else { name };
+        commit_at(git, tx, repo, name).or_else(|| {
+            let id = git.short_commit(tx, repo, name)?;
+            commit_at(git, tx, repo, &id.to_string())
+        })
+    };
+    if let Some(found) = named(rev) {
+        return Some(found);
+    }
+    let start = rev.find(['~', '^'])?;
+    let mut found = named(&rev[..start])?;
+    let mut rest = &rev[start..];
+    while let Some(op) = rest.chars().next() {
+        if op != '~' && op != '^' {
+            return None;
+        }
+        if let Some(peel) = rest.strip_prefix("^{") {
+            let end = peel.find('}')?;
+            if !matches!(&peel[..end], "" | "commit") {
+                return None;
+            }
+            rest = &peel[end + 1..];
+            continue;
+        }
+        let digits = rest[1..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(rest.len(), |end| end + 1);
+        let count: usize = match &rest[1..digits] {
+            "" => 1,
+            number => number.parse().ok()?,
+        };
+        rest = &rest[digits..];
+        let steps = if op == '~' {
+            count
+        } else {
+            usize::from(count > 0)
+        };
+        let parent = if op == '~' {
+            0
+        } else {
+            count.saturating_sub(1)
+        };
+        for _ in 0..steps {
+            let id = *found.1.parents.get(parent)?;
+            found = commit_at(git, tx, repo, &id.to_string())?;
+        }
+    }
+    Some(found)
+}
+
 #[derive(Serialize)]
 pub(crate) struct GitPerson {
     pub name: String,
@@ -297,4 +354,25 @@ pub(crate) struct ParentLink {
 
 pub(crate) fn user_of(tx: &Tx, urls: &Urls, s: &Signature) -> Option<SimpleUser> {
     account_by_email(tx, &s.email).map(|a| SimpleUser::new(urls, a))
+}
+
+#[cfg(test)]
+mod tests {
+    use hubdouble_git::{ObjectId, ObjectKind};
+
+    use super::object_node_id;
+
+    #[test]
+    fn a_tag_object_node_id_has_the_prefix_github_gives_it() {
+        // Given the tag object of v2.45.0 in git/git (repository 36502)
+        let tag = "8be58deda2ccce7d036072ec34439f9fad88204f"
+            .parse::<ObjectId>()
+            .unwrap();
+
+        // When its node ID is encoded
+        let node = object_node_id(ObjectKind::Tag, 36_502, tag);
+
+        // Then it starts with TA_, as live `gh api repos/git/git/git/tags/8be58de...` answered on 2026-12-03
+        assert!(node.starts_with("TA_"), "{node}");
+    }
 }

@@ -237,14 +237,11 @@ missing:
     repos/get-status-checks-protection
     repos/get-teams-with-access-to-protected-branch
     repos/get-users-with-access-to-protected-branch
-    repos/list-branches
-    repos/merge-upstream
     repos/remove-app-access-restrictions
     repos/remove-status-check-contexts
     repos/remove-status-check-protection
     repos/remove-team-access-restrictions
     repos/remove-user-access-restrictions
-    repos/rename-branch
     repos/set-admin-branch-protection
     repos/set-app-access-restrictions
     repos/set-status-check-contexts
@@ -374,7 +371,6 @@ missing:
     repos/create-commit-comment
     repos/delete-commit-comment
     repos/get-commit-comment
-    repos/list-branches-for-head-commit
     repos/list-comments-for-commit
     repos/list-commit-comments-for-repo
     repos/update-commit-comment
@@ -779,13 +775,11 @@ missing:
     repos/create-autolink
     repos/create-dispatch-event
     repos/create-fork
-    repos/create-or-update-file-contents
     repos/create-repo-ruleset
     repos/create-using-template
     repos/custom-properties-for-repos-create-or-update-repository-values
     repos/custom-properties-for-repos-get-repository-values
     repos/delete-autolink
-    repos/delete-file
     repos/delete-repo-ruleset
     repos/disable-automated-security-fixes
     repos/disable-immutable-releases
@@ -799,8 +793,6 @@ missing:
     repos/enable-vulnerability-alerts
     repos/get-autolink
     repos/get-hash-algorithm
-    repos/get-readme
-    repos/get-readme-in-directory
     repos/get-repo-rule-suite
     repos/get-repo-rule-suites
     repos/get-repo-ruleset-history

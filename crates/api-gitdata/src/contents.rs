@@ -1,4 +1,6 @@
+mod readme;
 mod submodules;
+mod write;
 
 use std::sync::Arc;
 
@@ -9,8 +11,10 @@ use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::Tx;
 use serde::Serialize;
 
+pub(crate) use self::readme::{get_readme, get_readme_in_directory};
 use self::submodules::SubmoduleUrls;
-use crate::common::{Links, accepted_type, accepts, commit_at, typed_reply, wrapped_base64};
+pub(crate) use self::write::{create_or_update_file, delete_file};
+use crate::common::{Links, accepted_type, accepts, commit_or_prefix, typed_reply, wrapped_base64};
 
 const MAX_SYMLINKS: usize = 40;
 const MAX_DIRECTORY_ENTRIES: usize = 1_000;
@@ -61,9 +65,35 @@ struct At<'a> {
     lists_submodule_type: bool,
 }
 
+pub(crate) const API_KEPT: &[u8] = b"~()=,@[];'$";
+const DOWNLOAD_KEPT: &[u8] = b"()+[];'#}";
+const URL_REF_KEPT: &[u8] = b"~()=,@[];'$&";
+const HTML_REF_KEPT: &[u8] = b"~()=,@;'$+#&";
+const DOWNLOAD_REF_KEPT: &[u8] = b"()'";
+
+pub(crate) fn escaped_path(path: &str, kept: &[u8]) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_./".contains(&byte) || kept.contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            let hex = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(char::from(hex[usize::from(byte >> 4)]));
+            out.push(char::from(hex[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
+}
+
 impl At<'_> {
     fn self_url(&self, path: &str) -> String {
-        format!("{}/contents/{path}?ref={}", self.links.api, self.reference)
+        format!(
+            "{}/contents/{}?ref={}",
+            self.links.api,
+            escaped_path(path, API_KEPT),
+            escaped_path(self.reference, URL_REF_KEPT)
+        )
     }
 
     fn content(
@@ -78,7 +108,12 @@ impl At<'_> {
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();
         let own = self.self_url(path);
         let view = if kind == "dir" { "tree" } else { "blob" };
-        let html = format!("{}/{view}/{}/{path}", self.links.web, self.reference);
+        let escaped = escaped_path(path, API_KEPT);
+        let html = format!(
+            "{}/{view}/{}/{escaped}",
+            self.links.web,
+            escaped_path(self.reference, HTML_REF_KEPT)
+        );
         let git = Some(self.links.object(object, sha));
         let (encoding, data) = content.map_or((None, None), |(encoding, data)| {
             (Some(encoding), Some(data))
@@ -94,8 +129,14 @@ impl At<'_> {
             url: own.clone(),
             git_url: git.clone(),
             html_url: Some(html.clone()),
-            download_url: (kind == "file")
-                .then(|| format!("{}/raw/{}/{path}", self.links.web, self.reference)),
+            download_url: (kind == "file").then(|| {
+                format!(
+                    "{}/raw/{}/{}",
+                    self.links.web,
+                    escaped_path(self.reference, DOWNLOAD_REF_KEPT),
+                    escaped_path(path, DOWNLOAD_KEPT)
+                )
+            }),
             submodule_git_url: None,
             links: ContentLinks {
                 own,
@@ -229,7 +270,7 @@ pub(crate) fn get_content(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter(|r| !r.is_empty())
         .unwrap_or(&repo.default_branch);
     let (git, tx) = (ctx.git(), ctx.tx());
-    let (_, commit) = commit_at(git, tx, repo.id, reference)
+    let (_, commit) = commit_or_prefix(git, tx, repo.id, reference)
         .ok_or_else(|| ApiError::new(404, format!("No commit found for the ref {reference}")))?;
     let tree = ContentTree {
         git,
@@ -369,4 +410,120 @@ fn entry_content(
         }
     };
     Ok(at.content(kind, &path, e.id, object, size, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        API_KEPT, DOWNLOAD_KEPT, DOWNLOAD_REF_KEPT, HTML_REF_KEPT, URL_REF_KEPT, escaped_path,
+    };
+
+    #[test]
+    fn a_path_is_escaped_as_github_writes_each_link() {
+        // Given paths of live files, with the url and download_url that gh api answered for each on 2026-12-03
+        let cases = [
+            (
+                "Documentation/devicetree/bindings/sound/adi,adau1372.yaml",
+                "Documentation/devicetree/bindings/sound/adi,adau1372.yaml",
+                "Documentation/devicetree/bindings/sound/adi%2Cadau1372.yaml",
+            ),
+            (
+                "compiler/elidedJSImport2(module=commonjs).js",
+                "compiler/elidedJSImport2(module=commonjs).js",
+                "compiler/elidedJSImport2(module%3Dcommonjs).js",
+            ),
+            (
+                "tests/completionsImport_filteredByPackageJson_@typesOnly_test.go",
+                "tests/completionsImport_filteredByPackageJson_@typesOnly_test.go",
+                "tests/completionsImport_filteredByPackageJson_%40typesOnly_test.go",
+            ),
+            (
+                "coroutine/async_drop-{closure#0}.[AsyncInt;2].StateTransform.diff",
+                "coroutine/async_drop-%7Bclosure%230%7D.[AsyncInt;2].StateTransform.diff",
+                "coroutine/async_drop-%7Bclosure#0}.[AsyncInt;2].StateTransform.diff",
+            ),
+            (
+                "AsyncReference_'__.diff",
+                "AsyncReference_'__.diff",
+                "AsyncReference_'__.diff",
+            ),
+            (
+                "tests/rustdoc-html/invalid$crate$name.rs",
+                "tests/rustdoc-html/invalid$crate$name.rs",
+                "tests/rustdoc-html/invalid%24crate%24name.rs",
+            ),
+            (
+                "deps/cares/m4/lt~obsolete.m4",
+                "deps/cares/m4/lt~obsolete.m4",
+                "deps/cares/m4/lt%7Eobsolete.m4",
+            ),
+            ("C++.gitignore", "C%2B%2B.gitignore", "C++.gitignore"),
+            (
+                "with space/a b.txt",
+                "with%20space/a%20b.txt",
+                "with%20space/a%20b.txt",
+            ),
+        ];
+
+        // When each is escaped for the API and web links and for download_url
+        // Then each matches the live link
+        for (path, api, download) in cases {
+            assert_eq!(escaped_path(path, API_KEPT), api, "{path}");
+            assert_eq!(escaped_path(path, DOWNLOAD_KEPT), download, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_ref_is_escaped_as_github_writes_each_link() {
+        // Given refs with the url, html_url and download_url that gh api answered for each on 2026-12-03 and 2026-12-05
+        // (k3s-io/k3s readme?ref=v1.37.3+k3s1, cli/cli readme?ref=@, ?ref=trunk~1, ?ref=trunk^0,
+        // and ?ref=trunk^{/#}, ^{/&}, ^{/[]]} and ^{/;})
+        let cases = [
+            (
+                "trunk^{/#}",
+                "trunk%5E%7B/%23%7D",
+                "trunk%5E%7B/#%7D",
+                "trunk%5E%7B/%23%7D",
+            ),
+            (
+                "trunk^{/&}",
+                "trunk%5E%7B/&%7D",
+                "trunk%5E%7B/&%7D",
+                "trunk%5E%7B/%26%7D",
+            ),
+            (
+                "trunk^{/[]]}",
+                "trunk%5E%7B/[]]%7D",
+                "trunk%5E%7B/%5B%5D%5D%7D",
+                "trunk%5E%7B/%5B%5D%5D%7D",
+            ),
+            (
+                "trunk^{/;}",
+                "trunk%5E%7B/;%7D",
+                "trunk%5E%7B/;%7D",
+                "trunk%5E%7B/%3B%7D",
+            ),
+            (
+                "v1.37.3+k3s1",
+                "v1.37.3%2Bk3s1",
+                "v1.37.3+k3s1",
+                "v1.37.3%2Bk3s1",
+            ),
+            ("@", "@", "@", "%40"),
+            ("trunk~1", "trunk~1", "trunk~1", "trunk%7E1"),
+            ("trunk^0", "trunk%5E0", "trunk%5E0", "trunk%5E0"),
+        ];
+
+        // When each is escaped for the url query, html_url and download_url
+        // Then each matches the live link
+        for (reference, url, html, download) in cases {
+            assert_eq!(escaped_path(reference, URL_REF_KEPT), url, "{reference}");
+            assert_eq!(escaped_path(reference, HTML_REF_KEPT), html, "{reference}");
+            assert_eq!(
+                escaped_path(reference, DOWNLOAD_REF_KEPT),
+                download,
+                "{reference}"
+            );
+        }
+    }
 }

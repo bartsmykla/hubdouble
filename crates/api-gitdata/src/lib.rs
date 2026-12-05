@@ -1,4 +1,5 @@
 pub mod branch_rules;
+mod branches;
 pub mod codeowners;
 mod common;
 mod contents;
@@ -8,6 +9,7 @@ mod refs;
 mod repos;
 mod tree_edit;
 mod tree_view;
+mod upstream;
 
 use hubdouble_admin::Registrar;
 use hubdouble_git::{
@@ -15,6 +17,7 @@ use hubdouble_git::{
 };
 use hubdouble_model::{Grant, Requirement, Scope};
 
+pub use branches::{BranchRenames, natural as branch_order};
 pub use common::{account_by_email, decode_base64, text_reply, wrapped_base64};
 pub use data::signature_start;
 pub use refs::{denied_workflow, workflow_refusal};
@@ -33,6 +36,13 @@ pub(crate) const WRITE_CONTENTS: Requirement = Requirement {
     scopes: &[],
 };
 
+pub(crate) const WRITE_FILES: Requirement = Requirement {
+    any_of: &[Grant::write("contents")],
+    all_of: &[],
+    scope: Scope::Repo,
+    scopes: &["repo", "public_repo"],
+};
+
 pub(crate) const WRITE_WORKFLOWS: Requirement = Requirement {
     any_of: &[Grant::write("workflows")],
     all_of: &[],
@@ -43,7 +53,15 @@ pub(crate) const WRITE_WORKFLOWS: Requirement = Requirement {
 /// Registers what this crate owns: the git data, contents, commits, compare, merge and branch
 /// operations, and the GraphQL git fields and mutations.
 pub fn register(r: &mut Registrar<'_>) {
-    let rest = &mut *r.rest;
+    r.store
+        .register_table::<BranchRenames>()
+        .on_delete(branches::forget_renames);
+    r.git.on_ref_update(branches::forget_reused_name);
+    register_rest(r.rest);
+    register_graphql(r.gql);
+}
+
+fn register_rest(rest: &mut hubdouble_rest::Registry) {
     rest.handle("git/create-blob", WRITE_CONTENTS, data::create_blob);
     rest.handle("git/get-blob", READ_CONTENTS, data::get_blob);
     rest.handle("git/create-tree", WRITE_CONTENTS, data::create_tree);
@@ -62,13 +80,46 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("git/create-tag", WRITE_CONTENTS, data::create_tag);
     rest.handle("git/get-tag", READ_CONTENTS, data::get_tag);
     rest.handle("repos/get-content", READ_CONTENTS, contents::get_content);
+    rest.handle(
+        "repos/create-or-update-file-contents",
+        WRITE_FILES,
+        contents::create_or_update_file,
+    );
+    rest.handle("repos/delete-file", WRITE_FILES, contents::delete_file);
+    rest.handle("repos/get-readme", READ_CONTENTS, contents::get_readme);
+    rest.handle(
+        "repos/get-readme-in-directory",
+        READ_CONTENTS,
+        contents::get_readme_in_directory,
+    );
     rest.handle("repos/list-commits", READ_CONTENTS, repos::list_commits);
     rest.handle("repos/get-commit", READ_CONTENTS, repos::get_commit);
     rest.handle("repos/compare-commits", READ_CONTENTS, repos::compare);
     rest.handle("repos/merge", WRITE_CONTENTS, repos::merge);
+    rest.handle(
+        "repos/merge-upstream",
+        WRITE_CONTENTS,
+        upstream::merge_upstream,
+    );
     rest.handle("repos/get-branch", READ_CONTENTS, repos::get_branch);
+    rest.handle(
+        "repos/list-branches",
+        READ_CONTENTS,
+        branches::list_branches,
+    );
+    rest.handle(
+        "repos/rename-branch",
+        WRITE_CONTENTS,
+        branches::rename_branch,
+    );
+    rest.handle(
+        "repos/list-branches-for-head-commit",
+        READ_CONTENTS,
+        branches::branches_where_head,
+    );
+}
 
-    let gql = &mut *r.gql;
+fn register_graphql(gql: &mut hubdouble_gql::Registry) {
     gql.object_resolved::<RefNode>("Ref");
     gql.object_resolved::<CommitNode>("Commit");
     gql.object_resolved::<TreeNode>("Tree");

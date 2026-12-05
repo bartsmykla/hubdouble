@@ -834,6 +834,17 @@ impl Git {
         self.odb(tx, repo).unique_commit(prefix)
     }
 
+    /// [`Git::abbreviated_commit`] from 5 hex digits on, in either case, as GitHub resolves the
+    /// `ref` of a contents or README read and the commit of `branches-where-head`.
+    #[must_use]
+    pub fn short_commit(&self, tx: &Tx, repo: i64, prefix: &str) -> Option<ObjectId> {
+        if !(5..=40).contains(&prefix.len()) || !prefix.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.odb(tx, repo)
+            .unique_commit(&prefix.to_ascii_lowercase())
+    }
+
     /// Whether a commit of `repo`'s network has an ID that starts with the lowercase hex digits
     /// of `prefix`, of which at most 40 count.
     #[must_use]
