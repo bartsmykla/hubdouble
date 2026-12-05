@@ -104,20 +104,24 @@ struct Category {
     exclude: Exclude,
 }
 
+/// Whether `pull` carries `label`, without case, as GitHub matches label names.
+fn labelled(pull: &Pull<'_>, label: &str) -> bool {
+    pull.labels.iter().any(|l| l.eq_ignore_ascii_case(label))
+}
+
 impl Exclude {
     fn excludes(&self, pull: &Pull<'_>) -> bool {
-        self.authors.iter().any(|a| a == pull.author)
-            || pull.labels.iter().any(|l| self.labels.contains(l))
+        self.authors
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(pull.author))
+            || self.labels.iter().any(|l| labelled(pull, l))
     }
 }
 
 impl Category {
     fn takes(&self, pull: &Pull<'_>) -> bool {
-        let labelled = self
-            .labels
-            .iter()
-            .any(|l| l == "*" || pull.labels.contains(l));
-        labelled && !self.exclude.excludes(pull)
+        let taken = self.labels.iter().any(|l| l == "*" || labelled(pull, l));
+        taken && !self.exclude.excludes(pull)
     }
 }
 
@@ -160,11 +164,6 @@ fn ref_path(tag: &str) -> String {
         .map(hubdouble_render::escape)
         .collect::<Vec<_>>()
         .join("/")
-}
-
-/// GitHub's mention of an account in release notes: a bot's login without `[bot]`.
-fn handle_of(login: &str) -> &str {
-    login.strip_suffix("[bot]").unwrap_or(login)
 }
 
 fn previous_release(
@@ -258,9 +257,7 @@ pub(crate) fn generate(tx: &Tx, git: &Git, repo: &Repo, ask: &Ask<'_>) -> Result
     let line = |p: &Pull<'_>| {
         format!(
             "* {} by @{} in {site}/pull/{}\n",
-            p.issue.title,
-            handle_of(p.author),
-            p.issue.number
+            p.issue.title, p.author, p.issue.number
         )
     };
     let (c, read_from) = config(tx, git, repo, ask.configuration);
@@ -281,8 +278,7 @@ pub(crate) fn generate(tx: &Tx, git: &Git, repo: &Repo, ask: &Ask<'_>) -> Result
         .map(|p| {
             format!(
                 "* @{} made their first contribution in {site}/pull/{}\n",
-                handle_of(p.author),
-                p.issue.number
+                p.author, p.issue.number
             )
         })
         .collect();
@@ -356,17 +352,11 @@ fn write_changes(
 
 #[cfg(test)]
 mod tests {
-    use super::{handle_of, ref_path};
+    use super::ref_path;
 
     #[test]
     fn a_tag_keeps_its_slashes_and_escapes_what_ends_a_path() {
         assert_eq!(ref_path("release/v2#candidate"), "release/v2%23candidate");
         assert_eq!(ref_path("v2.106.0"), "v2.106.0");
-    }
-
-    #[test]
-    fn a_bot_is_mentioned_without_its_suffix() {
-        assert_eq!(handle_of("dependabot[bot]"), "dependabot");
-        assert_eq!(handle_of("octocat"), "octocat");
     }
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{HeaderMap, Method, StatusCode};
-use hubdouble_git::{EntryMode, FileChange, ObjectId, Signature};
+use hubdouble_git::{EntryMode, FileChange, ObjectId, ObjectKind, Signature, Tag};
 use hubdouble_model::{
     Access, ApiError, Clock, Issue, IssueState, Pull, PullRef, Timestamp, Token, TokenKind, node_id,
 };
@@ -700,6 +700,49 @@ async fn created_at_is_the_commit_date_and_orders_legacy_latest_releases() {
     assert_eq!(june["published_at"], json!("2026-12-01T00:00:00Z"));
     assert_eq!(backfill["created_at"], json!("2026-01-01T00:00:00Z"));
     assert_eq!(latest.json()["id"], june["id"]);
+}
+
+#[tokio::test]
+async fn a_release_of_an_annotated_tag_is_created_at_its_tagger_date() {
+    // Given an annotated tag on main whose tagger date is after its commit's date
+    let server = start(Vec::new()).await;
+    let services = server.server.services();
+    let main = branch_tip(&server, "main");
+    let mut tagger = Signature::seed();
+    tagger.time = Timestamp::parse("2026-03-01T00:00:00Z").unwrap();
+    services
+        .store
+        .update(|tx| {
+            let tag = services.git.write_tag(
+                tx,
+                PUBLIC_REPO_ID,
+                &Tag {
+                    target: main,
+                    target_kind: ObjectKind::Commit,
+                    name: "v3.0.0".to_owned(),
+                    tagger: Some(tagger.clone()),
+                    message: "three\n".to_owned(),
+                    gpg_signature: None,
+                },
+            )?;
+            services.git.update_ref(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                "refs/tags/v3.0.0",
+                None,
+                Some(tag),
+                false,
+            )?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("tag: {e:?}"));
+
+    // When alice releases it
+    let release = create(&server, &json!({"tag_name": "v3.0.0"})).await;
+
+    // Then created_at is the tagger date, as live BurntSushi/ripgrep 16.0.0 shows
+    assert_eq!(release["created_at"], json!("2026-03-01T00:00:00Z"));
 }
 
 #[tokio::test]
