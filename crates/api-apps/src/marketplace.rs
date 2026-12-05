@@ -155,10 +155,7 @@ impl Holder {
             node_id: Some(account.node_id.clone()),
             organization: account.kind == AccountKind::Organization,
             email: account.email.clone(),
-            installed: tx
-                .table::<Installations>()
-                .children(app_id)
-                .any(|i| i.account_id == account.id),
+            installed: tx.table::<Installations>().of(app_id, account.id).is_some(),
         }
     }
 

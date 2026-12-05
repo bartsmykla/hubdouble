@@ -79,7 +79,13 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
             installation_requests::settle(tx, installation.app_id, installation.account_id);
             return Ok(());
         }
-        Deleted::Repo(_) | Deleted::Team(_) | Deleted::Environment(_) => return Ok(()),
+        Deleted::Repo(repo) => {
+            let id = repo.id;
+            tx.table_mut::<InstallationRequests>()
+                .remove_where(|r| r.repo_id == Some(id));
+            return Ok(());
+        }
+        Deleted::Team(_) | Deleted::Environment(_) => return Ok(()),
     };
     let id = account.id;
     let apps: Vec<i64> = tx.table::<Apps>().children(id).map(|a| a.id).collect();

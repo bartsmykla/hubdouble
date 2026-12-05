@@ -74,8 +74,12 @@ fn plan_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     if s.monthly_price_in_cents < 0 || s.yearly_price_in_cents < 0 {
         return Err(ApiError::unprocessable("A price must not be negative"));
     }
-    if s.price_model == PriceModel::Free && s.has_free_trial {
-        return Err(ApiError::unprocessable("A free plan has no free trial"));
+    if s.price_model == PriceModel::Free
+        && (s.has_free_trial || s.monthly_price_in_cents != 0 || s.yearly_price_in_cents != 0)
+    {
+        return Err(ApiError::unprocessable(
+            "A free plan has no price and no free trial",
+        ));
     }
     if !matches!(s.state.as_str(), "published" | "draft") {
         return Err(ApiError::unprocessable("state must be published or draft"));
@@ -240,12 +244,15 @@ fn applied(
                 )?),
             }
         }
-        (None, Some(date)) if date <= now => Some(next_billing(
-            date,
-            next.billing_day,
-            now,
-            &next.billing_cycle,
-        )?),
+        (None, Some(date)) if date <= now => match shared_date {
+            Some(shared) => Some(shared),
+            None => Some(next_billing(
+                date,
+                next.billing_day,
+                now,
+                &next.billing_cycle,
+            )?),
+        },
         (None, other) => other,
     };
     Ok(next)
@@ -276,6 +283,7 @@ fn rules_for(
     let shared = account_billing(tx, before.account_id, Some(before.id));
     let shared_date = shared
         .as_ref()
+        .filter(|p| p.billing_cycle == cycle)
         .map(|p| shared_next(p, cycle, now))
         .transpose()?;
     Ok(Rules {
@@ -533,6 +541,70 @@ fn find(tx: &Tx, params: &Params) -> Result<Purchase, ApiError> {
         .ok_or_else(ApiError::not_found)
 }
 
+struct Coming {
+    plan_id: i64,
+    unit_count: Option<i64>,
+    billing_cycle: Option<String>,
+    effective_date: Option<Timestamp>,
+}
+
+fn schedule(
+    tx: &mut TxMut<'_>,
+    before: &Purchase,
+    coming: Coming,
+    sender_id: i64,
+    previous: Value,
+    now: Timestamp,
+) -> Result<Value, ApiError> {
+    let Coming {
+        plan_id,
+        unit_count,
+        billing_cycle,
+        effective_date,
+    } = coming;
+    if plan_id == before.plan_id
+        && unit_count == before.unit_count
+        && billing_cycle
+            .as_ref()
+            .is_none_or(|cycle| *cycle == before.billing_cycle)
+    {
+        return Err(ApiError::unprocessable(
+            "A pending change must change the plan, the seats or the billing cycle",
+        ));
+    }
+    let effective_date = scheduled_for(before, effective_date, now)?;
+    let next = Purchase {
+        pending: Some(PendingChange {
+            id: tx.next_id(),
+            plan_id,
+            unit_count,
+            billing_cycle: billing_cycle.clone(),
+            effective_date,
+        }),
+        updated_at: now,
+        ..before.clone()
+    };
+    tx.table_mut::<Purchases>().replace(next.clone())?;
+    let upcoming = Purchase {
+        billing_cycle: billing_cycle.unwrap_or_else(|| before.billing_cycle.clone()),
+        on_free_trial: false,
+        free_trial_ends_on: None,
+        next_billing_date: Some(effective_date),
+        ..next.clone()
+    };
+    let upcoming = hook_purchase(tx, &upcoming, plan_id, unit_count)?;
+    send(
+        tx,
+        &next,
+        sender_id,
+        "pending_change",
+        effective_date,
+        upcoming,
+        Some(previous),
+    )?;
+    Ok(json!({ "id": next.id }))
+}
+
 fn check_change(input: &Change) -> Result<(), ApiError> {
     let other = input.on_free_trial.is_some()
         || input.free_trial_ends_on.is_some()
@@ -583,37 +655,13 @@ fn change(
     let billing_cycle = billing_cycle.or(due.and_then(|change| change.billing_cycle.clone()));
     let previous = hook_purchase(tx, &before, before.plan_id, before.unit_count)?;
     if input.pending {
-        let effective_date = scheduled_for(&before, input.effective_date, now)?;
-        let next = Purchase {
-            pending: Some(PendingChange {
-                id: tx.next_id(),
-                plan_id,
-                unit_count,
-                billing_cycle: billing_cycle.clone(),
-                effective_date,
-            }),
-            updated_at: now,
-            ..before.clone()
+        let coming = Coming {
+            plan_id,
+            unit_count,
+            billing_cycle,
+            effective_date: input.effective_date,
         };
-        tx.table_mut::<Purchases>().replace(next.clone())?;
-        let coming = Purchase {
-            billing_cycle: billing_cycle.unwrap_or_else(|| before.billing_cycle.clone()),
-            on_free_trial: false,
-            free_trial_ends_on: None,
-            next_billing_date: Some(effective_date),
-            ..next.clone()
-        };
-        let upcoming = hook_purchase(tx, &coming, plan_id, unit_count)?;
-        send(
-            tx,
-            &next,
-            sender_id,
-            "pending_change",
-            effective_date,
-            upcoming,
-            Some(previous),
-        )?;
-        return Ok(json!({ "id": next.id }));
+        return schedule(tx, &before, coming, sender_id, previous, now);
     }
     let next_cycle = billing_cycle.unwrap_or_else(|| before.billing_cycle.clone());
     let rules = rules_for(

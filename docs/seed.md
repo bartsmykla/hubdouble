@@ -216,6 +216,7 @@ A user's request to install an App on an organization. Made while the App has no
 | `app` | Integer App ID or string App slug | Yes | None |
 | `account` | Organization login string | Yes | None. A user installs an App on their own account without a request |
 | `requester` | Login string of an active member of the organization or an outside collaborator on one of its repositories | Yes | None |
+| `repository` | Name of a repository of the organization | No | None. A request that names one is fulfilled only by access to it |
 | `created_at` | RFC 3339 timestamp | No | The server's time |
 
 ## `marketplace_plan`
@@ -230,7 +231,7 @@ A plan of an App's GitHub Marketplace listing.
 | `name` | String | Yes | None |
 | `description` | String | No | `""` |
 | `price_model` | `FREE`, `FLAT_RATE`, or `PER_UNIT` | Yes | None |
-| `monthly_price_in_cents`, `yearly_price_in_cents` | Integer, not negative | No | `0` |
+| `monthly_price_in_cents`, `yearly_price_in_cents` | Integer, not negative, `0` for a `FREE` plan | No | `0` |
 | `has_free_trial` | Boolean, not `true` for a `FREE` plan | No | `false` |
 | `unit_name` | String | No | None |
 | `state` | `published` or `draft`; only a published plan can be bought | No | `published` |

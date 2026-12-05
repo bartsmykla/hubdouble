@@ -585,6 +585,55 @@ fn request_ids(requests: &Value) -> Vec<i64> {
 }
 
 #[tokio::test]
+async fn a_grant_of_one_repository_fulfils_only_the_request_for_it() {
+    // Given the App installed on the org's public repository, and requests for the private
+    // repository and for a third one
+    let server = builder()
+        .entry(json!({"kind": "repository", "owner": fixture::ORG, "name": "third"}))
+        .start()
+        .await;
+    for repository in [fixture::PRIVATE_REPO, "third"] {
+        let asked = server
+            .admin(
+                Method::POST,
+                "installation_request",
+                Some(&json!({"app": fixture::APP_SLUG, "account": fixture::ORG,
+                             "requester": fixture::BOB, "repository": repository})),
+            )
+            .await;
+        assert_eq!(asked.status, StatusCode::CREATED, "{:?}", asked.body);
+    }
+
+    // When the installation is granted the private repository
+    let granted = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{}", fixture::INSTALLATION_ID),
+            Some(&json!({"repositories": [fixture::PUBLIC_REPO, fixture::PRIVATE_REPO]})),
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
+
+    // Then only the request for the third repository stays pending
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(request_ids(&requests).len(), 1);
+
+    // When the third repository is deleted
+    let gone = server
+        .admin(
+            Method::DELETE,
+            &format!("repos/{}/third", fixture::ORG),
+            None,
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT, "{:?}", gone.body);
+
+    // Then its request goes with it
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(request_ids(&requests), Vec::<i64>::new());
+}
+
+#[tokio::test]
 async fn narrowing_an_installation_of_all_repositories_fulfils_no_request() {
     // Given the App installed on every repository of the SSO org and a member's request for
     // more access
@@ -1436,6 +1485,85 @@ async fn an_upgrade_to_a_yearly_paid_plan_renews_on_the_accounts_yearly_date() {
         events.last().unwrap()["marketplace_purchase"]["next_billing_date"],
         "2027-01-01T00:00:00Z"
     );
+}
+
+#[tokio::test]
+async fn a_yearly_trial_converts_to_the_accounts_yearly_date() {
+    // Given bob, who renews a yearly plan on January 1, 2027, on a yearly trial of the other
+    // App that ends on January 15
+    let server = market()
+        .entry(
+            json!({"kind": "marketplace_plan", "id": 7004, "app": "other-app",
+                      "name": "Team", "price_model": "FLAT_RATE",
+                      "monthly_price_in_cents": 500, "has_free_trial": true}),
+        )
+        .start()
+        .await;
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(
+                &json!({"app": "other-app", "account": fixture::BOB, "plan": 7004,
+                         "billing_cycle": "yearly", "on_free_trial": true}),
+            ),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // When the trial converts after it ended
+    server.clock.advance(19 * 86_400);
+    let bob = format!("marketplace_purchase/other-app/{}", fixture::BOB);
+    let changed = server
+        .admin(Method::PATCH, &bob, Some(&json!({"on_free_trial": false})))
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    // Then it renews on the account's yearly date
+    let purchase = purchase_of(&server, fixture::BOB_ID);
+    assert_eq!(purchase.app_id, OTHER_APP_ID);
+    assert_eq!(
+        purchase.next_billing_date,
+        Timestamp::parse("2027-01-01T00:00:00Z").ok()
+    );
+}
+
+#[tokio::test]
+async fn a_free_plan_costs_nothing_and_a_pending_change_changes_something() {
+    // Given the listing
+    let server = market().start().await;
+
+    // When a free plan with a price is seeded
+    let priced = server
+        .admin(
+            Method::POST,
+            "marketplace_plan",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "name": "Odd", "price_model": "FREE",
+                         "monthly_price_in_cents": 1099}),
+            ),
+        )
+        .await;
+
+    // Then it is refused
+    assert_eq!(priced.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // When a pending change names the plan the org already has
+    let acme = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::ORG
+    );
+    let same = server
+        .admin(
+            Method::PATCH,
+            &acme,
+            Some(&json!({"plan": PRO_PLAN_ID, "pending": true})),
+        )
+        .await;
+
+    // Then it is refused, as nothing would change
+    assert_eq!(same.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

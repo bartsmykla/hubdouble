@@ -27,6 +27,9 @@ pub struct InstallationRequest {
     pub created_at: Timestamp,
     /// The ID of the installation that the request asks more access of.
     pub beside: Option<i64>,
+    /// The repository a repository admin asks the App for, if the request names one; only
+    /// access to that repository fulfils such a request.
+    pub repo_id: Option<i64>,
 }
 
 impl Entity for InstallationRequest {
@@ -82,13 +85,18 @@ fn grew(before: &Installation, after: &Installation) -> bool {
 /// Fulfils the requests for more access of an installation that a write from `before` to
 /// `after` gave more access, as an owner approves a request by granting it.
 pub(crate) fn granted(tx: &mut TxMut<'_>, before: &Installation, after: &Installation) {
-    if !grew(before, after) {
-        return;
-    }
+    let covers = |i: &Installation, repo: i64| {
+        i.repository_selection == RepositorySelection::All || i.repo_ids.contains(&repo)
+    };
+    let grew = grew(before, after);
     let fulfilled: Vec<i64> = tx
         .table::<InstallationRequests>()
         .children(after.app_id)
         .filter(|r| r.account_id == after.account_id && r.beside == Some(after.id))
+        .filter(|r| match r.repo_id {
+            Some(repo) => covers(after, repo) && !covers(before, repo),
+            None => grew,
+        })
         .map(|r| r.id)
         .collect();
     tx.table_mut::<InstallationRequests>().remove_all(fulfilled);
@@ -143,6 +151,8 @@ struct Seed {
     account: String,
     requester: String,
     #[serde(default)]
+    repository: Option<String>,
+    #[serde(default)]
     created_at: Option<Timestamp>,
 }
 
@@ -175,6 +185,16 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
             "The requester is neither a member nor an outside collaborator of the organization",
         ));
     }
+    let repo_id = s
+        .repository
+        .map(|name| {
+            ctx.tx
+                .table::<Repos>()
+                .by_name(account, &name)
+                .map(|repo| repo.id)
+                .ok_or_else(|| ApiError::unprocessable("No such repository of the organization"))
+        })
+        .transpose()?;
     let id = s.id.unwrap_or_else(|| ctx.tx.next_id());
     let created_at = s.created_at.unwrap_or_else(|| ctx.clock.now());
     let beside = installed(&ctx.tx, app_id, account).map(|i| i.id);
@@ -187,6 +207,7 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
             requester_id: requester,
             created_at,
             beside,
+            repo_id,
         })?;
     Ok(())
 }
