@@ -122,23 +122,21 @@ fn changed(key: &str, kind: &str) -> Value {
     })
 }
 
+fn newer_release_fields() -> [(&'static str, &'static str, Value); 4] {
+    let edited = "release$edited/properties/changes";
+    [
+        ("release", "name", json!({ "type": ["string", "null"] })),
+        ("release", "body", json!({ "type": ["string", "null"] })),
+        (edited, "tag_name", changed("from", "string")),
+        (edited, "make_latest", changed("to", "boolean")),
+    ]
+}
+
 fn allow_newer_fields(mut schema: Value) -> Value {
     let newer = [
         ("user", "user_view_type", json!({ "type": "string" })),
         ("app", "client_id", json!({ "type": "string" })),
         ("release", "immutable", json!({ "type": "boolean" })),
-        ("release", "name", json!({ "type": ["string", "null"] })),
-        ("release", "body", json!({ "type": ["string", "null"] })),
-        (
-            "release$edited/properties/changes",
-            "tag_name",
-            changed("from", "string"),
-        ),
-        (
-            "release$edited/properties/changes",
-            "make_latest",
-            changed("to", "boolean"),
-        ),
         (
             "release",
             "updated_at",
@@ -207,7 +205,11 @@ fn allow_newer_fields(mut schema: Value) -> Value {
         "models",
     ]
     .map(|name| ("app/properties/permissions", name, access.clone()));
-    for (definition, field, field_schema) in newer.into_iter().chain(permissions) {
+    for (definition, field, field_schema) in newer
+        .into_iter()
+        .chain(permissions)
+        .chain(newer_release_fields())
+    {
         if let Some(props) = schema
             .pointer_mut(&format!("/definitions/{definition}/properties"))
             .and_then(Value::as_object_mut)
