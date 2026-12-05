@@ -713,6 +713,9 @@ fn described_webhook(event: &str, action: &str) -> Option<&'static str> {
 /// (`issue_comment$created`, or `push$event` for an event without actions), or, for an action
 /// that octokit's last release predates, against the payload schema of the pinned
 /// description's webhook operation for that event and action (`webhook-issue-comment-pinned`).
+/// A payload that octokit's schema refuses passes when the pinned description's schema for the
+/// event and action takes it, as for a field that GitHub added after octokit's last release
+/// (`changes.tag_name` of `release.edited`).
 ///
 /// # Errors
 ///
@@ -740,7 +743,17 @@ pub fn webhook_payload(
         };
     }
     let target = json!({ "$ref": format!("{OCTOKIT_URI}#/definitions/{name}") });
-    check(&target, registry, Draft::Draft7, payload)
+    let refused = check(&target, registry, Draft::Draft7, payload);
+    match (&refused, action.and_then(|a| described_webhook(event, a))) {
+        (Err(_), Some(schema)) => {
+            let described = json!({ "$ref": format!("{OPENAPI_URI}{schema}") });
+            match check(&described, &OPENAPI.registry, Draft::Draft4, payload) {
+                Ok(()) => Ok(()),
+                Err(_) => refused,
+            }
+        }
+        _ => refused,
+    }
 }
 
 /// Checks one webhook delivery: its payload against octokit's schema for the `X-GitHub-Event`
