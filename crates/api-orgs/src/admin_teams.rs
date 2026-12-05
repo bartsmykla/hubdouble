@@ -433,7 +433,7 @@ pub fn save(
     tx.table_mut::<Teams>().replace(saved.clone())?;
     events::team(tx, source, "edited", &saved, None, Some(changes));
     if let Some(reach) = moved {
-        changes::revoke_forks(tx, &reach)?;
+        changes::revoke_forks(tx, Some(saved.org_id), &reach)?;
         return current(tx, saved.id);
     }
     Ok(saved)
@@ -486,7 +486,7 @@ pub fn remove(
     lost.sort_unstable();
     lost.dedup();
     tx.delete(&Deleted::Team(gone[0].clone()))?;
-    changes::revoke_forks(tx, &lost)
+    changes::revoke_forks(tx, Some(org_id), &lost)
 }
 
 fn members_below(tx: &Tx, teams: &[Team]) -> Vec<i64> {
@@ -601,6 +601,18 @@ pub fn change_member(
     now: Timestamp,
     role: Option<TeamRole>,
 ) -> Result<(), ApiError> {
+    set_member(tx, source, team, user, now, role, Some(team.org_id))
+}
+
+fn set_member(
+    tx: &mut TxMut<'_>,
+    source: &events::Source<'_>,
+    team: &Team,
+    user: &Account,
+    now: Timestamp,
+    role: Option<TeamRole>,
+    cascade: Option<i64>,
+) -> Result<(), ApiError> {
     if role.is_some() && hierarchy::org_role(tx, team.org_id, user.id).is_none() {
         return Err(invalid(
             "login",
@@ -642,7 +654,7 @@ pub fn change_member(
         (None, Some(_)) => events::membership(tx, source, "added", team, user),
         (Some(_), None) => {
             events::membership(tx, source, "removed", team, user);
-            changes::revoke_forks(tx, &lost)?;
+            changes::revoke_forks(tx, cascade, &lost)?;
         }
         _ => {}
     }
@@ -759,7 +771,7 @@ pub fn change_repo(
     if old.is_none() {
         events::team_add(tx, source, &updated, repository.id);
     }
-    changes::revoke_forks(tx, &lost)
+    changes::revoke_forks(tx, Some(team.org_id), &lost)
 }
 
 fn repo_changes(role: RepoRole) -> Map<String, Value> {

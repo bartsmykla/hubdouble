@@ -80,10 +80,17 @@ pub fn reached_forks(tx: &Tx, org_id: i64, repo_ids: &[i64], users: &[i64]) -> V
 /// fork of a pass is decided before any of them goes, so a fork that moves up when its parent
 /// fork goes is judged against the parent it had; a fork that stays and moves up, or whose
 /// grant on the parent fork went with that fork, is judged again in the next pass, until a pass
-/// deletes nothing. A user's private fork anywhere below a fork that goes, which its owner
-/// reached, joins the next pass too, whoever owns it, as the team grants on the fork that goes,
-/// which the forks below it inherit, go with it.
-pub fn revoke_forks(tx: &mut TxMut<'_>, reached: &[i64]) -> Result<(), ApiError> {
+/// deletes nothing. With `cascade`, the organization whose team changed, a user's private fork
+/// anywhere below a fork that goes, which its owner reached, joins the next pass too, whoever
+/// owns it, as the team grants on the fork that goes, which the forks below it inherit, go with
+/// it; the walk passes through that organization's own forks and stops at another
+/// organization's. Without it, as when a member leaves the organization, the forks of other
+/// accounts below a fork that goes stay and move up.
+pub fn revoke_forks(
+    tx: &mut TxMut<'_>,
+    cascade: Option<i64>,
+    reached: &[i64],
+) -> Result<(), ApiError> {
     let mut reached = reached.to_vec();
     loop {
         let repos = tx.table::<Repos>();
@@ -97,10 +104,14 @@ pub fn revoke_forks(tx: &mut TxMut<'_>, reached: &[i64]) -> Result<(), ApiError>
             return Ok(());
         }
         let mut moved = Vec::new();
-        let mut below: Vec<i64> = doomed.iter().map(|gone| gone.id).collect();
+        let mut below: Vec<i64> = match cascade {
+            Some(_) => doomed.iter().map(|gone| gone.id).collect(),
+            None => Vec::new(),
+        };
         while let Some(id) = below.pop() {
             for fork in repos.forks(id) {
-                if owned_by_organization(tx, fork) || moved.contains(&fork.id) {
+                let elsewhere = Some(fork.owner_id) != cascade && owned_by_organization(tx, fork);
+                if elsewhere || moved.contains(&fork.id) {
                     continue;
                 }
                 below.push(fork.id);

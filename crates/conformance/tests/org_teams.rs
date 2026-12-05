@@ -1530,6 +1530,58 @@ async fn a_fork_below_a_surviving_fork_goes_when_its_grant_went_with_a_deleted_f
 }
 
 #[tokio::test]
+async fn the_fork_cleanup_passes_through_a_fork_of_the_teams_own_organization() {
+    // Given acme/private, bob's fork of it (readers gives bob acme/private), acme's own fork
+    // bridge of bob's fork, and dave's fork of acme/bridge, which dave reaches only through
+    // holders' grant on bob's fork, which acme/bridge inherits
+    let mut seed = setup();
+    for entry in [
+        json!({"kind": "user", "login": "dave", "tokens": [{"token": DAVE}]}),
+        json!({"kind": "org_membership", "org": "acme", "login": "dave"}),
+        json!({
+            "kind": "repository", "owner": "bob", "name": "f",
+            "fork_of": "acme/private", "visibility": "private",
+        }),
+        json!({
+            "kind": "repository", "owner": "acme", "name": "bridge",
+            "fork_of": "bob/f", "visibility": "private",
+        }),
+        json!({
+            "kind": "repository", "owner": "dave", "name": "work",
+            "fork_of": "acme/bridge", "visibility": "private",
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Readers",
+            "members": [{"login": "bob"}],
+            "repositories": [{"repository": "acme/private", "permission": "read"}],
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Holders",
+            "members": [{"login": "dave"}],
+            "repositories": [{"repository": "bob/f", "permission": "read"}],
+        }),
+    ] {
+        seed = seed.entry(entry);
+    }
+    let server = seed.start().await;
+    let dave = client(&server, DAVE);
+    expect(dave.get("repos/dave/work").await, 200);
+
+    // When alice removes acme/private from readers
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/readers/repos/acme/private")
+            .await,
+        204,
+    );
+
+    // Then bob's fork goes with holders' grant on it, and dave's fork below acme's own fork
+    // goes too, as only another organization's fork shields the forks below it
+    expect(client(&server, BOB).get("repos/bob/f").await, 404);
+    expect(dave.get("repos/dave/work").await, 404);
+}
+
+#[tokio::test]
 async fn a_bot_member_of_the_organization_joins_a_team_through_rest() {
     // Given robot[bot], a bot account and a member of acme
     let server = setup()
