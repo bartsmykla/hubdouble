@@ -750,6 +750,46 @@ async fn the_newer_api_version_leaves_out_forks_and_history_and_an_unknown_kind_
 }
 
 #[tokio::test]
+async fn every_gist_list_keeps_a_null_user_under_each_api_version() {
+    // Given alice's public gist, and bob's seeded gist that alice starred
+    let server = start().await;
+    let alice = with(&server, ALICE_GIST);
+    let gist = id(&create(&alice, true, json!({"a.txt": {"content": "a\n"}})).await);
+    let star = format!("gists/{SEEDED}/star");
+    assert_eq!(alice.call(Method::PUT, &star).await.status.as_u16(), 204);
+    let version = header::HeaderName::from_static("x-github-api-version");
+
+    // When each list and the gist are read under each API version
+    for api in ["2022-11-28", "2026-03-10"] {
+        for path in [
+            "gists".to_owned(),
+            "gists/public".to_owned(),
+            format!("users/{}/gists", fixture::ALICE),
+            "gists/starred".to_owned(),
+            format!("gists/{gist}"),
+        ] {
+            let answer = alice
+                .call_headers(Method::GET, &path, headers(version.clone(), api))
+                .await;
+            let read = body(&answer, 200, &path);
+            let items = read.as_array().cloned().unwrap_or_else(|| vec![read]);
+
+            // Then each item holds user as null, and a list item has no forks and no history,
+            // as live gists/public, users/octocat/gists and gists/starred answer under both
+            // versions with X-GitHub-Api-Version-Selected naming the one asked (2026-12-05)
+            assert!(!items.is_empty(), "{api} {path}");
+            for item in &items {
+                assert_eq!(item.get("user"), Some(&Value::Null), "{api} {path}");
+                if path != format!("gists/{gist}") {
+                    assert!(item.get("forks").is_none(), "{api} {path}");
+                    assert!(item.get("history").is_none(), "{api} {path}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_file_past_the_content_budget_has_no_content_and_no_language() {
     // Given alice's gist whose first file passes 900 KiB, and a Python file after it
     let server = start().await;
