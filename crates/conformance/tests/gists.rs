@@ -464,6 +464,14 @@ async fn invalid_input_answers_422() {
         .get("gists/public?since=2026-01-01T00:00:00Z&since%5B%5D=bad")
         .await;
     assert_eq!(earlier.status.as_u16(), 400);
+    for query in [
+        "since%5B%5D=a&since%5Bkey%5D=b",
+        "since%5Bkey%5D=b&since%5B%5D=a",
+        "since%5B%5D=a&since%5Bkey%5D=b&per_page=100&page=31",
+    ] {
+        let mixed = anonymous.get(&format!("gists/public?{query}")).await;
+        assert_eq!(mixed.status.as_u16(), 400, "{query}");
+    }
 
     // And a since of spaces is no filter, and a page past the public limit is refused before
     // a since that is no time, as live GitHub answers both

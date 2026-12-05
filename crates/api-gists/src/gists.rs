@@ -353,21 +353,37 @@ fn invalid_since(raw: &str) -> ApiError {
     .with_docs(SINCE_DOCS)
 }
 
-fn since_of(ctx: &Ctx<'_>) -> Result<Option<QueryTime>, ApiError> {
-    let mut scalar = false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Scalar,
+    List,
+    Map,
+}
+
+fn since_shape<'c>(ctx: &'c Ctx<'_>) -> Result<Option<&'c str>, ApiError> {
+    let mut current = None;
     let mut bracket = None;
     for (name, raw) in ctx.query().iter() {
-        if name == "since" {
-            scalar = true;
+        let shape = match name {
+            "since" => Shape::Scalar,
+            "since[]" => Shape::List,
+            _ if name.starts_with("since[") => Shape::Map,
+            _ => continue,
+        };
+        if shape == Shape::Scalar {
             bracket = None;
-        } else if name.starts_with("since[") {
-            if scalar {
-                return Err(ApiError::bad_request("Malformed request"));
-            }
+        } else if current.is_some_and(|c| c != shape) {
+            return Err(ApiError::bad_request("Malformed request"));
+        } else {
             bracket = Some(raw);
         }
+        current = Some(shape);
     }
-    if let Some(raw) = bracket {
+    Ok(bracket)
+}
+
+fn since_of(ctx: &Ctx<'_>) -> Result<Option<QueryTime>, ApiError> {
+    if let Some(raw) = since_shape(ctx)? {
         return Err(invalid_since(raw));
     }
     let raw = ctx.query().get("since").unwrap_or_default();
@@ -470,6 +486,7 @@ fn full_page_links(
 }
 
 fn public(ctx: &Ctx<'_>, with_last: bool) -> Result<Reply, ApiError> {
+    since_shape(ctx)?;
     let page = ctx.page_params_within(&PUBLIC)?;
     let since = since_of(ctx)?;
     let all = ctx.tx().table::<Gists>().iter().filter(|g| g.public);
