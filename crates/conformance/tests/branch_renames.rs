@@ -457,3 +457,23 @@ async fn deleting_a_repository_forgets_its_renamed_branches() {
     // Then no renamed branch of it is left
     assert_eq!(held(&s), 0);
 }
+
+#[tokio::test]
+async fn the_redirect_of_a_renamed_branch_escapes_its_new_name() {
+    // Given feature renamed to a name with a character outside ASCII and a #
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    let renamed = rename(&client, "feature", &json!({"new_name": "café#1"})).await;
+    assert_eq!(renamed.status, StatusCode::CREATED, "{:?}", renamed.json());
+
+    // When the old name is read
+    let moved = tip(&client, "feature").await;
+
+    // Then the 301 names the new branch with its name escaped, so Location is a URI
+    assert_eq!(moved.status, StatusCode::MOVED_PERMANENTLY);
+    let location = moved.header("location").to_owned();
+    assert!(
+        location.ends_with("/repos/acme/public/branches/caf%C3%A9%231"),
+        "{location}"
+    );
+}

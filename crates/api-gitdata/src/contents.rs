@@ -65,10 +65,12 @@ struct At<'a> {
     lists_submodule_type: bool,
 }
 
-const API_KEPT: &[u8] = b"~()=,@[];'$";
+pub(crate) const API_KEPT: &[u8] = b"~()=,@[];'$";
 const DOWNLOAD_KEPT: &[u8] = b"()+[];'#}";
+const HTML_REF_KEPT: &[u8] = b"~()=,@[];'$+";
+const DOWNLOAD_REF_KEPT: &[u8] = b"()[];'#}";
 
-fn escaped_path(path: &str, kept: &[u8]) -> String {
+pub(crate) fn escaped_path(path: &str, kept: &[u8]) -> String {
     let mut out = String::with_capacity(path.len());
     for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || b"-_./".contains(&byte) || kept.contains(&byte) {
@@ -109,7 +111,7 @@ impl At<'_> {
         let html = format!(
             "{}/{view}/{}/{escaped}",
             self.links.web,
-            escaped_path(self.reference, API_KEPT)
+            escaped_path(self.reference, HTML_REF_KEPT)
         );
         let git = Some(self.links.object(object, sha));
         let (encoding, data) = content.map_or((None, None), |(encoding, data)| {
@@ -130,7 +132,7 @@ impl At<'_> {
                 format!(
                     "{}/raw/{}/{}",
                     self.links.web,
-                    escaped_path(self.reference, DOWNLOAD_KEPT),
+                    escaped_path(self.reference, DOWNLOAD_REF_KEPT),
                     escaped_path(path, DOWNLOAD_KEPT)
                 )
             }),
@@ -411,7 +413,7 @@ fn entry_content(
 
 #[cfg(test)]
 mod tests {
-    use super::{API_KEPT, DOWNLOAD_KEPT, escaped_path};
+    use super::{API_KEPT, DOWNLOAD_KEPT, DOWNLOAD_REF_KEPT, HTML_REF_KEPT, escaped_path};
 
     #[test]
     fn a_path_is_escaped_as_github_writes_each_link() {
@@ -465,6 +467,35 @@ mod tests {
         for (path, api, download) in cases {
             assert_eq!(escaped_path(path, API_KEPT), api, "{path}");
             assert_eq!(escaped_path(path, DOWNLOAD_KEPT), download, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_ref_is_escaped_as_github_writes_each_link() {
+        // Given refs with the url, html_url and download_url that gh api answered for each on 2026-12-03 and 2026-12-05
+        // (k3s-io/k3s readme?ref=v1.37.3+k3s1, cli/cli readme?ref=@, ?ref=trunk~1 and ?ref=trunk^0)
+        let cases = [
+            (
+                "v1.37.3+k3s1",
+                "v1.37.3%2Bk3s1",
+                "v1.37.3+k3s1",
+                "v1.37.3%2Bk3s1",
+            ),
+            ("@", "@", "@", "%40"),
+            ("trunk~1", "trunk~1", "trunk~1", "trunk%7E1"),
+            ("trunk^0", "trunk%5E0", "trunk%5E0", "trunk%5E0"),
+        ];
+
+        // When each is escaped for the url query, html_url and download_url
+        // Then each matches the live link
+        for (reference, url, html, download) in cases {
+            assert_eq!(escaped_path(reference, API_KEPT), url, "{reference}");
+            assert_eq!(escaped_path(reference, HTML_REF_KEPT), html, "{reference}");
+            assert_eq!(
+                escaped_path(reference, DOWNLOAD_REF_KEPT),
+                download,
+                "{reference}"
+            );
         }
     }
 }

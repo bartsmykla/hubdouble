@@ -18,6 +18,7 @@ use crate::common::{
     GitPerson, Links, ObjectLink, ParentLink, Verification, accepted_type, account_by_email,
     commit_at, object_node_id, sender, typed_reply, unprocessable, user_of,
 };
+use crate::contents::{API_KEPT, escaped_path};
 use crate::refs::{denied_workflow, workflow_refusal};
 
 pub(crate) use compare::compare;
@@ -460,7 +461,11 @@ pub(crate) fn get_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             .resolve_ref(tx, repo, &format!("refs/heads/{current}"))
             .is_ok()
     {
-        let url = format!("{}/branches/{current}", Links::of(ctx)?.api);
+        let url = format!(
+            "{}/branches/{}",
+            Links::of(ctx)?.api,
+            escaped_path(&current, API_KEPT)
+        );
         return Reply::json(&Moved {
             message: "Moved Permanently",
             url: &url,
@@ -481,11 +486,12 @@ pub(crate) fn branch_reply(ctx: &Ctx<'_>, name: String) -> Result<Reply, ApiErro
         .map_err(|_| missing())?;
     let (id, commit) =
         commit_at(view.git, view.tx, view.repo.id, &target.to_string()).ok_or_else(missing)?;
-    let own = format!("{}/branches/{name}", view.links.api);
+    let escaped = escaped_path(&name, API_KEPT);
+    let own = format!("{}/branches/{escaped}", view.links.api);
     Reply::json(&Branch {
         commit: view.commit(id, &commit),
         links: BranchLinks {
-            html: format!("{}/tree/{name}", view.links.web),
+            html: format!("{}/tree/{escaped}", view.links.web),
             own: own.clone(),
         },
         protected: protected(
