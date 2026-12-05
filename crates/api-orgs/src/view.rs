@@ -67,15 +67,33 @@ struct TeamOrganization<'a> {
 }
 
 pub fn full_team<'a>(ctx: &Ctx<'_>, org: &'a Account, t: &ModelTeam) -> FullTeam<'a> {
-    full_team_as(ctx, org, t, TeamViewer::new(ctx.tx(), ctx.actor(), org.id))
+    let public = public_repos(ctx.tx(), org.id);
+    full_team_as(
+        ctx,
+        org,
+        t,
+        TeamViewer::new(ctx.tx(), ctx.actor(), org.id),
+        public,
+    )
 }
 
-/// [`full_team`] with the parent shown as `viewer` sees it.
+/// The number of public repositories that the organization `org_id` owns, as the
+/// `organization.public_repos` of a full team shows it.
+pub fn public_repos(tx: &Tx, org_id: i64) -> usize {
+    tx.table::<Repos>()
+        .children(org_id)
+        .filter(|r| !r.is_private())
+        .count()
+}
+
+/// [`full_team`] with the parent shown as `viewer` sees it and `public_repos`, the
+/// organization's [`public_repos`], counted once by a caller that renders many teams.
 pub fn full_team_as<'a>(
     ctx: &Ctx<'_>,
     org: &'a Account,
     t: &ModelTeam,
     viewer: TeamViewer,
+    public_repos: usize,
 ) -> FullTeam<'a> {
     let teams = ctx.tx().table::<Teams>();
     let members: BTreeSet<_> = std::iter::once(t)
@@ -112,12 +130,7 @@ pub fn full_team_as<'a>(
             html_url: format!("{}/{}", ctx.urls().web, org.login),
             has_organization_projects: organization_projects,
             has_repository_projects: repository_projects,
-            public_repos: ctx
-                .tx()
-                .table::<Repos>()
-                .children(org.id)
-                .filter(|r| !r.is_private())
-                .count(),
+            public_repos,
             public_gists: 0,
             followers: 0,
             following: 0,
