@@ -79,29 +79,20 @@ impl SealKey {
         &self.key
     }
 
-    /// Checks the `key_id` and `encrypted_value` of a secret write and returns the sealed box
-    /// bytes, which is what a secret keeps. The value is opened only to check it, never kept.
+    /// Checks the `key_id` and the decoded `encrypted_value` of a secret write. The box is
+    /// opened only to check it, and the opened value is dropped at once.
     ///
     /// # Errors
     ///
-    /// `422` when `encrypted_value` does not match the base64 pattern of GitHub's request
-    /// schema, when `key_id` names another key, or when the box does not open with this key.
-    pub fn check(&self, key_id: &str, encrypted_value: &str) -> Result<Vec<u8>, ApiError> {
-        let sealed = STANDARD
-            .decode(encrypted_value)
-            .ok()
-            .filter(|b| !b.is_empty())
-            .ok_or_else(|| {
-                ApiError::unprocessable(format!(
-                    "Invalid request.\n\nInvalid property /encrypted_value: `{encrypted_value}` is not base64."
-                ))
-            })?;
-        if key_id != self.key_id || self.secret.unseal(&sealed).is_err() {
+    /// `422` when `key_id` names another key, or when the box does not open with this key. The
+    /// error holds neither the key ID nor the box that were sent.
+    pub fn check(&self, key_id: &str, sealed: &[u8]) -> Result<(), ApiError> {
+        if key_id != self.key_id || self.secret.unseal(sealed).is_err() {
             return Err(ApiError::unprocessable(
                 "Bad request - could not decrypt the secret with key_id.",
             ));
         }
-        Ok(sealed)
+        Ok(())
     }
 }
 
@@ -117,26 +108,25 @@ mod tests {
 
     const REPO: SecretOwner<'static> = SecretOwner::Repo(7);
 
-    fn seal(key: &SealKey, plaintext: &[u8]) -> String {
+    fn seal(key: &SealKey, plaintext: &[u8]) -> Vec<u8> {
         let bytes: [u8; 32] = STANDARD.decode(key.key()).unwrap().try_into().unwrap();
-        let sealed = PublicKey::from(bytes)
+        PublicKey::from(bytes)
             .seal(&mut StdRng::seed_from_u64(1), plaintext)
-            .unwrap();
-        STANDARD.encode(sealed)
+            .unwrap()
     }
 
     #[test]
-    fn a_box_sealed_by_libsodium_to_the_public_key_opens_and_keeps_only_the_box() {
+    fn a_box_sealed_by_libsodium_to_the_public_key_opens() {
         // Given the repository key, and a box PyNaCl's SealedBox sealed to its public key
         let key = SealKey::derive(SEAL_SEED, SecretFamily::Actions, REPO);
         assert_eq!(key.key(), LIBSODIUM_KEY);
-        let sent = LIBSODIUM_BOX;
+        let sent = STANDARD.decode(LIBSODIUM_BOX).unwrap();
 
         // When the box is checked
-        let kept = key.check(key.key_id(), sent).unwrap();
+        let checked = key.check(key.key_id(), &sent);
 
-        // Then the secret keeps the box as sent
-        assert_eq!(STANDARD.encode(&kept), sent);
+        // Then it opens
+        assert!(checked.is_ok());
     }
 
     #[test]
@@ -181,27 +171,24 @@ mod tests {
     }
 
     #[test]
-    fn a_value_that_is_not_base64_or_does_not_open_is_422() {
+    fn a_box_that_does_not_open_or_names_another_key_is_422() {
         // Given the repository key and the key of another repository
         let key = SealKey::derive(SEAL_SEED, SecretFamily::Actions, REPO);
         let other = SealKey::derive(SEAL_SEED, SecretFamily::Actions, SecretOwner::Repo(8));
         let sealed = seal(&key, b"s3cret");
 
-        // Then
+        // Then an empty box, a box of the other key, a box too short to be sealed, and the
+        // other key's ID are refused, and the box of this key with its ID opens
         for (key_id, value) in [
-            (key.key_id(), "not base64!"),
-            (key.key_id(), ""),
-            (key.key_id(), &*seal(&other, b"s3cret")),
-            (
-                key.key_id(),
-                &*STANDARD.encode(b"too short for a sealed box"),
-            ),
-            (other.key_id(), &*sealed),
+            (key.key_id(), &b""[..]),
+            (key.key_id(), &seal(&other, b"s3cret")[..]),
+            (key.key_id(), &b"too short for a sealed box"[..]),
+            (other.key_id(), &sealed[..]),
         ] {
             assert_eq!(
                 key.check(key_id, value).map_err(|e| e.status),
                 Err(422),
-                "{value}"
+                "{value:?}"
             );
         }
         assert!(key.check(key.key_id(), &sealed).is_ok());
