@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::hierarchy::{self, descendants};
 use crate::rest::{team_membership, user};
+use crate::schema;
 use crate::team_state::{OrgInvitations, Sent, TeamInvitations};
 use crate::teams::{invalid, manages, named, not_manager, owns};
 use crate::view::TeamMemberView;
@@ -103,11 +104,17 @@ pub fn put_member(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Arc<Team>) -> Resul
         return Err(membership_invalid("user"));
     }
     let body: Map<String, Value> = ctx.body()?;
+    schema::check(
+        &body,
+        &[schema::field(
+            "role",
+            schema::Kind::Member(&["member", "maintainer"]),
+        )],
+        &[],
+    )?;
     let role = match body.get("role") {
-        None => TeamRole::Member,
-        Some(Value::String(role)) if role == "member" => TeamRole::Member,
         Some(Value::String(role)) if role == "maintainer" => TeamRole::Maintainer,
-        Some(_) => return Err(membership_invalid("role")),
+        _ => TeamRole::Member,
     };
     if !member && !owns(ctx, org) {
         return Err(ApiError::forbidden(

@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 
 use crate::hierarchy::{TeamViewer, ancestors};
 use crate::rest::{organization, signed_in, team};
+use crate::schema::{self, Kind};
 use crate::team_state::{self, TeamPermissions};
 use crate::{
     MEMBER_WRITE, OWN_MEMBERSHIPS, TEAM_MEMBERSHIP, TEAM_ORG_SSO, TEAM_REPOSITORY_WRITE, TEAMS,
@@ -242,35 +243,30 @@ fn maintainers(tx: &Tx, org: &Account, logins: &[String]) -> Result<Vec<Arc<Acco
         .collect()
 }
 
-const CREATE_FIELDS: [&str; 9] = [
-    "name",
-    "description",
-    "privacy",
-    "notification_setting",
-    "permission",
-    "maintainers",
-    "repo_names",
-    "parent_team_id",
-    "parent_team_slug",
+const PRIVACY_NAMES: &[&str] = &["secret", "closed"];
+const NOTIFICATION_NAMES: &[&str] = &["notifications_enabled", "notifications_disabled"];
+
+const CREATE_SCHEMA: [schema::Field; 9] = [
+    schema::field("name", Kind::Text),
+    schema::field("description", Kind::Text),
+    schema::field("maintainers", Kind::Texts),
+    schema::field("repo_names", Kind::Texts),
+    schema::field("privacy", Kind::Member(PRIVACY_NAMES)),
+    schema::field("notification_setting", Kind::Member(NOTIFICATION_NAMES)),
+    schema::field("permission", Kind::Member(&["pull", "push"])),
+    schema::field("parent_team_id", Kind::Number),
+    schema::field("parent_team_slug", Kind::Text),
 ];
 
-const UPDATE_FIELDS: [&str; 5] = [
-    "name",
-    "description",
-    "privacy",
-    "notification_setting",
-    "permission",
+const UPDATE_SCHEMA: [schema::Field; 7] = [
+    schema::field("name", Kind::Text),
+    schema::field("description", Kind::Text),
+    schema::field("privacy", Kind::Member(PRIVACY_NAMES)),
+    schema::field("notification_setting", Kind::Member(NOTIFICATION_NAMES)),
+    schema::field("permission", Kind::Member(&["pull", "push", "admin"])),
+    schema::nullable("parent_team_id", Kind::Number),
+    schema::nullable("parent_team_slug", Kind::Text),
 ];
-
-fn no_nulls(body: &Map<String, Value>, fields: &[&str]) -> Result<(), ApiError> {
-    match fields
-        .iter()
-        .find(|field| body.get(**field).is_some_and(Value::is_null))
-    {
-        Some(field) => Err(team_invalid(field)),
-        None => Ok(()),
-    }
-}
 
 fn sees(ctx: &Ctx<'_>, repo: &Repo) -> bool {
     auth::can_see(ctx.tx(), ctx.actor(), repo)
@@ -354,10 +350,10 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if ctx.header("x-github-api-version") == Some("2026-03-10") {
         body.remove("permission");
     }
+    schema::check(&body, &CREATE_SCHEMA, &["name"])?;
     if body.contains_key("parent_team_id") {
         body.remove("parent_team_slug");
     }
-    no_nulls(&body, &CREATE_FIELDS)?;
     let (name, slug) = name(&body)?.ok_or_else(|| invalid("Team", "name", "missing_field"))?;
     let description = Some(text(&body, "description")?.value().unwrap_or_default());
     let notifications = choice(&body, "notification_setting", &NOTIFICATIONS)?.unwrap_or(true);
@@ -425,7 +421,7 @@ pub fn update_team(
         return Err(not_manager());
     }
     let body: Map<String, Value> = ctx.body()?;
-    no_nulls(&body, &UPDATE_FIELDS)?;
+    schema::check(&body, &UPDATE_SCHEMA, &[])?;
     let mut changed = Team::clone(old);
     let same_name = body.get("name").and_then(Value::as_str) == Some(old.name.as_str());
     if !same_name && let Some((name, slug)) = name(&body)? {
@@ -685,9 +681,7 @@ pub fn add_team_repo(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Team) -> Result<
     let repo = team_repository(ctx, org)?;
     administers(ctx, org, &repo)?;
     let body: Map<String, Value> = ctx.body()?;
-    if body.get("permission").is_some_and(Value::is_null) {
-        return Err(invalid("TeamRepository", "permission", "invalid"));
-    }
+    schema::check(&body, &[schema::field("permission", Kind::Text)], &[])?;
     let role = match choice(&body, "permission", &REPO_PERMISSIONS)
         .map_err(|_| invalid("TeamRepository", "permission", "invalid"))?
     {

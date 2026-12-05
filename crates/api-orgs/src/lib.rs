@@ -7,6 +7,7 @@ mod hierarchy;
 mod members;
 mod organization;
 mod rest;
+mod schema;
 mod team_members;
 mod team_state;
 mod teams;

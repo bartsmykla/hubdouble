@@ -561,11 +561,11 @@ async fn a_create_with_a_parent_id_ignores_the_parent_slug() {
     // Given acme's owner and root, a closed team
     let server = setup().start().await;
 
-    // When alice creates a team under root by ID, with a null parent_team_slug beside it
+    // When alice creates a team under root by ID, with a parent_team_slug of no team beside it
     let created = client(&server, OWNER)
         .post(
             "orgs/acme/teams",
-            &json!({"name": "Crew Two", "parent_team_id": ROOT, "parent_team_slug": null}),
+            &json!({"name": "Crew Two", "parent_team_id": ROOT, "parent_team_slug": "nobody"}),
         )
         .await;
 
@@ -581,12 +581,6 @@ async fn invalid_team_writes_answer_422_and_change_nothing() {
 
     // When alice sends a create or an update GitHub refuses
     for (method, path, body, field) in [
-        (
-            Method::POST,
-            "orgs/acme/teams",
-            json!({"description": "x"}),
-            "name",
-        ),
         (
             Method::POST,
             "orgs/acme/teams",
@@ -606,12 +600,6 @@ async fn invalid_team_writes_answer_422_and_change_nothing() {
             "parent_team_id",
         ),
         (
-            Method::POST,
-            "orgs/acme/teams",
-            json!({"name": "Odd", "privacy": "public"}),
-            "privacy",
-        ),
-        (
             Method::PATCH,
             "orgs/acme/teams/root",
             json!({"parent_team_id": CHILD}),
@@ -626,18 +614,6 @@ async fn invalid_team_writes_answer_422_and_change_nothing() {
         (
             Method::POST,
             "orgs/acme/teams",
-            json!({"name": "Nulls", "repo_names": null}),
-            "repo_names",
-        ),
-        (
-            Method::PATCH,
-            "orgs/acme/teams/root",
-            json!({"description": "new", "permission": null}),
-            "permission",
-        ),
-        (
-            Method::POST,
-            "orgs/acme/teams",
             json!({"name": "ROOT"}),
             "data",
         ),
@@ -646,6 +622,85 @@ async fn invalid_team_writes_answer_422_and_change_nothing() {
 
         // Then the answer names the field, and no team or webhook comes of it
         assert_eq!(answer.json()["errors"][0]["field"], field, "{body}");
+    }
+    let teams = expect(alice.get("orgs/acme/teams").await, 200);
+    assert_eq!(ids(&teams, "id"), [json!(ROOT), json!(CHILD), json!(CREW)]);
+    assert_eq!(names(&deliveries(&server).await), Vec::<&str>::new());
+}
+
+#[tokio::test]
+async fn team_writes_off_the_request_schema_answer_the_schema_refusal() {
+    // Given acme's owner and its teams
+    let server = setup().start().await;
+    let alice = client(&server, OWNER);
+
+    // When alice sends bodies that the request schemas of the team writes refuse
+    for (method, path, body, line) in [
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"name": "Product", "parent_team_id": null}),
+            "For 'properties/parent_team_id', nil is not a number.",
+        ),
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"name": "Product", "parent_team_id": "123"}),
+            "For 'properties/parent_team_id', \"123\" is not a number.",
+        ),
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"description": "x"}),
+            "\"name\" wasn't supplied.",
+        ),
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"name": "Odd", "privacy": "public"}),
+            "public is not a member of [\"secret\", \"closed\"].",
+        ),
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"name": "Nulls", "repo_names": null}),
+            "For 'properties/repo_names', nil is not an array.",
+        ),
+        (
+            Method::POST,
+            "orgs/acme/teams",
+            json!({"name": "Items", "maintainers": ["bob", 7]}),
+            "For 'items', 7 is not a string.",
+        ),
+        (
+            Method::PATCH,
+            "orgs/acme/teams/root",
+            json!({"description": "new", "permission": null}),
+            " is not a member of [\"pull\", \"push\", \"admin\"].\nFor 'properties/permission', nil is not a string.",
+        ),
+        (
+            Method::PUT,
+            "orgs/acme/teams/crew/memberships/bob",
+            json!({"role": "owner"}),
+            "owner is not a member of [\"member\", \"maintainer\"].",
+        ),
+        (
+            Method::PUT,
+            "orgs/acme/teams/crew/repos/acme/public",
+            json!({"permission": 5}),
+            "For 'properties/permission', 5 is not a string.",
+        ),
+    ] {
+        let answer = expect(alice.call_json(method, path, &body).await, 422);
+
+        // Then the answer is GitHub's schema refusal, without field errors, and nothing changes
+        let answer = answer.json();
+        assert_eq!(
+            answer["message"],
+            format!("Invalid request.\n\n{line}"),
+            "{body}"
+        );
+        assert_eq!(answer.get("errors"), None, "{body}");
     }
     let teams = expect(alice.get("orgs/acme/teams").await, 200);
     assert_eq!(ids(&teams, "id"), [json!(ROOT), json!(CHILD), json!(CREW)]);
