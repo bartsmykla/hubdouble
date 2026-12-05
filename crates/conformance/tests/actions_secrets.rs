@@ -524,12 +524,60 @@ async fn an_organization_secret_sent_again_with_all_drops_its_selection() {
     let added = client.call(Method::PUT, &one).await;
     let removed = client.call(Method::DELETE, &one).await;
 
-    // Then the list holds none and the replacement changes nothing, as the description gives
-    // both no error, and adding and removing answer the documented 409
-    assert_eq!(replaced.status, StatusCode::NO_CONTENT);
+    // Then the list holds none, and the replacement answers 409 as live GitHub did for
+    // gh secret set --clear-repos (cli/cli pull request 10613), as do the documented add and
+    // remove
     assert_eq!(selected(&client, "SHARED").await, Vec::<i64>::new());
+    assert_eq!(replaced.status, StatusCode::CONFLICT);
     assert_eq!(added.status, StatusCode::CONFLICT);
     assert_eq!(removed.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn an_organization_secret_sent_again_as_selected_without_ids_selects_none() {
+    // Given an organization secret that selects acme/public
+    let server = server().await;
+    let client = writer(&server);
+    let key = public_key(&client, ORG_SECRETS).await;
+    let path = format!("{ORG_SECRETS}/SHARED");
+    let selecting = with(
+        sealed(&key, b"x"),
+        &json!({"visibility": "selected", "selected_repository_ids": [fixture::PUBLIC_REPO_ID]}),
+    );
+    assert_eq!(
+        put(&client, &path, &selecting).await.status,
+        StatusCode::CREATED
+    );
+
+    // When it is sent again as selected without selected_repository_ids, as
+    // gh secret set --no-repos-selected sends it
+    let again = put(
+        &client,
+        &path,
+        &with(sealed(&key, b"y"), &json!({"visibility": "selected"})),
+    )
+    .await;
+
+    // Then it selects no repository, as live GitHub answered that command (cli/cli pull
+    // request 11217)
+    assert_eq!(again.status, StatusCode::NO_CONTENT);
+    assert_eq!(selected(&client, "SHARED").await, Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn a_secret_body_that_is_no_object_is_refused_without_repeating_it() {
+    // Given the key of acme/public
+    let server = server().await;
+    let client = writer(&server);
+    let _key = public_key(&client, SECRETS).await;
+
+    // When the whole body is a JSON string
+    let sent = "plain text body sent by mistake";
+    let answer = put(&client, &format!("{SECRETS}/NAME"), &json!(sent)).await;
+
+    // Then it answers 422 without the string
+    assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!String::from_utf8_lossy(&answer.body).contains(sent));
 }
 
 #[tokio::test]

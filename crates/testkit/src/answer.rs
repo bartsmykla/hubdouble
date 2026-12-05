@@ -55,7 +55,7 @@ const NO_DOCS_ON_LIVE_GITHUB: [LiveEvidence; 1] = [LiveEvidence {
     date: "2026-11-25",
 }];
 
-const UNDESCRIBED_BY_CLIENT_EVIDENCE: [LiveEvidence; 3] = [
+const UNDESCRIBED_BY_CLIENT_EVIDENCE: [LiveEvidence; 4] = [
     LiveEvidence {
         operation_id: "actions/create-repo-variable",
         status: 409,
@@ -73,6 +73,12 @@ const UNDESCRIBED_BY_CLIENT_EVIDENCE: [LiveEvidence; 3] = [
         status: 409,
         command: "gh api repos/cli/cli/contents/pkg/cmd/variable/set/http.go",
         date: "2026-12-02",
+    },
+    LiveEvidence {
+        operation_id: "actions/set-selected-repos-for-org-secret",
+        status: 409,
+        command: "gh api repos/cli/cli/pulls/10613",
+        date: "2026-12-05",
     },
 ];
 

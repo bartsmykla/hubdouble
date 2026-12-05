@@ -508,11 +508,8 @@ pub(crate) fn selected_repos(ctx: &mut Ctx<'_>, variable: bool) -> Result<Reply,
 }
 
 pub(crate) fn set_selected(ctx: &mut Ctx<'_>, variable: bool) -> Result<Reply, ApiError> {
-    let (owner, entry) = selecting(ctx, variable, variable)?;
+    let (owner, entry) = selecting(ctx, variable, true)?;
     let body: Selection = object_body(ctx, &["selected_repository_ids"])?;
-    if entry.visibility != Some(Visibility::Selected) {
-        return Ok(Reply::empty());
-    }
     let selected = checked_repos(
         ctx.tx(),
         ctx.actor(),

@@ -176,8 +176,7 @@ fn most(owner: &Owner) -> usize {
     }
 }
 
-fn put(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
-    let owner = variables::owner(ctx, place, true, false)?;
+fn read_body(ctx: &Ctx<'_>, place: Place) -> Result<(Body, String), ApiError> {
     let known: &[&str] = match place {
         Place::Org => &[
             "encrypted_value",
@@ -187,29 +186,47 @@ fn put(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
         ],
         Place::Repo | Place::Environment => &["encrypted_value", "key_id"],
     };
-    let body: Body = object_body(ctx, known)?;
-    let Value::String(encrypted_value) = supplied("encrypted_value", body.encrypted_value)? else {
+    let mut body: Body = object_body(ctx, known).map_err(|error| {
+        if error.status == 422 {
+            invalid_request("The body is not an object of the documented fields.")
+        } else {
+            error
+        }
+    })?;
+    let Value::String(encrypted_value) = supplied("encrypted_value", body.encrypted_value.take())?
+    else {
         return Err(invalid_request(
             "Invalid property /encrypted_value: is not of type `string`.",
         ));
     };
-    let key_id = supplied("key_id", body.key_id)?;
-    let visibility = match place {
-        Place::Org => Some(supplied("visibility", body.visibility)?),
-        Place::Repo | Place::Environment => None,
-    };
-    let name = checked_name(&name_param(ctx, false)?, false)?;
+    Ok((body, encrypted_value))
+}
+
+fn checked_encoding(encrypted_value: &str) -> Result<(), ApiError> {
     if encrypted_value.len() > (MOST_BYTES + SEAL_OVERHEAD).div_ceil(3) * 4 {
         return Err(too_large());
     }
     if STANDARD
-        .decode(&encrypted_value)
+        .decode(encrypted_value)
         .map_or(true, |bytes| bytes.is_empty())
     {
         return Err(invalid_request(
             "Invalid property /encrypted_value: does not match the base64 pattern.",
         ));
     }
+    Ok(())
+}
+
+fn put(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
+    let owner = variables::owner(ctx, place, true, false)?;
+    let (body, encrypted_value) = read_body(ctx, place)?;
+    let key_id = supplied("key_id", body.key_id)?;
+    let visibility = match place {
+        Place::Org => Some(supplied("visibility", body.visibility)?),
+        Place::Repo | Place::Environment => None,
+    };
+    let name = checked_name(&name_param(ctx, false)?, false)?;
+    checked_encoding(&encrypted_value)?;
     let sealed = seal_key(ctx.tx(), &owner)?.check(&key_id, &encrypted_value)?;
     if sealed.len().saturating_sub(SEAL_OVERHEAD) > MOST_BYTES {
         return Err(too_large());
@@ -224,7 +241,8 @@ fn put(ctx: &mut Ctx<'_>, place: Place) -> Result<Reply, ApiError> {
             let had = existing
                 .as_ref()
                 .and_then(|e| e.visibility.map(|v| (v, e.selected.as_slice())));
-            let sent = (Some(visibility), body.selected_repository_ids.as_deref());
+            let ids = body.selected_repository_ids.as_deref().unwrap_or(&[]);
+            let sent = (Some(visibility), Some(ids));
             Some(org_access(ctx, owner.id(), false, sent, had)?)
         }
         None => None,
