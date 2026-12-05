@@ -157,6 +157,10 @@ pub struct Issue {
     pub sub_issues_summary: Option<SubIssuesSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue_dependencies_summary: Option<IssueDependenciesSummary>,
+    /// The API URL of the parent of a sub-issue; GitHub leaves the member out of an issue
+    /// without a parent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_issue_url: Option<String>,
     pub performed_via_github_app: Option<Integration>,
     pub timeline_url: String,
     pub reactions: ReactionRollup,
@@ -218,6 +222,7 @@ impl Issue {
             status: i.pull.is_none().then_some(serde_json::Value::Null),
             sub_issues_summary: i.pull.is_none().then(SubIssuesSummary::default),
             issue_dependencies_summary: i.pull.is_none().then(IssueDependenciesSummary::default),
+            parent_issue_url: None,
             performed_via_github_app: None,
             pinned_comment: i.pull.is_none().then_some(serde_json::Value::Null),
         }

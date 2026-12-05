@@ -175,6 +175,11 @@ pub fn issue_view(tx: &Tx, urls: &Urls, repo: &Repo, full: &str, i: &Issue) -> r
         ReactionSubjectKind::Issue,
         i.id,
     );
+    if i.pull.is_none() {
+        v.sub_issues_summary = Some(crate::sub_issues::summary(tx, i.id));
+        v.issue_dependencies_summary = Some(crate::dependencies::summary(tx, i.id));
+        v.parent_issue_url = crate::sub_issues::parent_url(tx, urls, i.id);
+    }
     if v.pinned_comment.is_some()
         && let Some(c) = crate::pins::pinned_on(tx, i.id)
     {

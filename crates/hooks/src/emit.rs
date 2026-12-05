@@ -57,7 +57,9 @@ fn needs(event: &str, action: Option<&str>) -> Option<Need> {
         "push" | "create" | "delete" | "release" | "workflow_dispatch" => {
             Need::Permission("contents", Access::Read)
         }
-        "issues" | "issue_comment" => Need::Permission("issues", Access::Read),
+        "issues" | "issue_comment" | "sub_issues" | "issue_dependencies" | "issue_relates_to" => {
+            Need::Permission("issues", Access::Read)
+        }
         "milestone" => Need::AnyPermission(&["issues", "pull_requests"], Access::Read),
         "pull_request"
         | "pull_request_review"

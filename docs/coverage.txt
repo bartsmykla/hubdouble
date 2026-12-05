@@ -514,29 +514,17 @@ missing:
     interactions/update-pull-request-creation-cap-for-org
     interactions/update-pull-request-creation-cap-for-repo
   issues:
-    issues/add-blocked-by-dependency
     issues/add-issue-field-values
-    issues/add-relates-to
-    issues/add-sub-issue
     issues/approve-suggestion
     issues/create-issue-artifact
     issues/delete-issue-artifact
     issues/delete-issue-field-value
     issues/dismiss-suggestion
     issues/get-issue-artifact
-    issues/get-parent
-    issues/list-dependencies-blocked-by
-    issues/list-dependencies-blocking
     issues/list-events-for-timeline
     issues/list-issue-artifacts
     issues/list-issue-field-values-for-issue
-    issues/list-relates-to
-    issues/list-sub-issues
     issues/list-suggestions
-    issues/remove-dependency-blocked-by
-    issues/remove-relates-to
-    issues/remove-sub-issue
-    issues/reprioritize-sub-issue
     issues/set-issue-field-values
     issues/update-issue-artifact
   metrics:

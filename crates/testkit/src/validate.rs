@@ -80,8 +80,25 @@ fn allow_github_nulls(mut components: Value) -> Value {
             .unwrap_or_else(|| panic!("the OpenAPI bundle has no {pointer}"));
         *property = json!({ "allOf": [property.take()], "nullable": true });
     }
+    for payload in ORGANIZATION_ONLY_WHEN_OWNED {
+        let pointer = format!("/schemas/{payload}/required");
+        let required = components
+            .pointer_mut(&pointer)
+            .and_then(Value::as_array_mut)
+            .unwrap_or_else(|| panic!("the OpenAPI bundle has no {pointer}"));
+        required.retain(|name| name != "organization");
+    }
     components
 }
+
+const ORGANIZATION_ONLY_WHEN_OWNED: [&str; 6] = [
+    "webhook-issue-dependencies-blocked-by-added",
+    "webhook-issue-dependencies-blocked-by-removed",
+    "webhook-issue-dependencies-blocking-added",
+    "webhook-issue-dependencies-blocking-removed",
+    "webhook-issue-relates-to-added",
+    "webhook-issue-relates-to-removed",
+];
 
 fn counts(names: &[&str]) -> Value {
     let properties: Map<String, Value> = names
@@ -132,6 +149,11 @@ fn allow_newer_fields(mut schema: Value) -> Value {
                 "blocking",
                 "total_blocking",
             ]),
+        ),
+        (
+            "issue",
+            "parent_issue_url",
+            json!({ "type": ["string", "null"] }),
         ),
         (
             "issue",

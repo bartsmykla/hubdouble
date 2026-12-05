@@ -7,7 +7,8 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use http::{HeaderMap, Method};
 use hubdouble_admin::{Admin, Registrar};
 use hubdouble_api_issues::{
-    IssueMilestone, IssueMilestones, Milestone, Milestones, comment_view, issue_view,
+    Dependencies, Dependency, IssueMilestone, IssueMilestones, Milestone, Milestones, SubIssue,
+    SubIssues, comment_view, issue_view,
 };
 use hubdouble_auth::Actor;
 use hubdouble_git::{EntryMode, FileChange, Git, GitBuilder, ReadJobs, Signature};
@@ -17,7 +18,7 @@ use hubdouble_model::{
     Visibility, node_id,
 };
 use hubdouble_render::Urls;
-use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
+use hubdouble_rest::{Access, Ctx, Parts, Query, Registry, Reply};
 use hubdouble_store::{
     Accounts, Deleted, IssueComments, Issues, Reactions, Repos, Store, StoreBuilder,
 };
@@ -578,6 +579,67 @@ fn milestone_issue(c: &mut Criterion) {
 }
 
 #[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+fn relationship_issue(c: &mut Criterion) {
+    const PARENT: i64 = 1000;
+    const ISSUES: i64 = 100;
+    let mut builder = StoreBuilder::new();
+    builder.register_table::<SubIssues>();
+    builder.register_table::<Dependencies>();
+    let store = builder.build();
+    store
+        .update(|tx| {
+            tx.table_mut::<Accounts>().insert(account(OWNER, "alice"))?;
+            tx.table_mut::<Repos>().insert(repo())?;
+            for n in 0..=ISSUES {
+                let id = PARENT + n;
+                tx.table_mut::<Issues>().insert(Issue {
+                    id,
+                    node_id: node_id::entity(node_id::ISSUE, id),
+                    number: n + 1,
+                    ..issue()
+                })?;
+                if n == 0 {
+                    continue;
+                }
+                tx.table_mut::<SubIssues>().insert(SubIssue {
+                    sub_issue_id: id,
+                    repo_id: REPO,
+                    parent_id: PARENT,
+                    parent_repo_id: REPO,
+                    priority: n,
+                })?;
+                tx.table_mut::<Dependencies>().insert(Dependency {
+                    id: 5000 + n,
+                    blocked_id: PARENT,
+                    repo_id: REPO,
+                    blocking_id: id,
+                    blocking_repo_id: REPO,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let urls = Urls::new(&Config::default(), "");
+    let render = |id: i64| {
+        store
+            .view(|tx| {
+                let repo = tx.table::<Repos>().get(REPO).unwrap();
+                let issue = tx.table::<Issues>().get(id).unwrap();
+                let v = issue_view(tx, &urls, repo, "alice/public", issue);
+                Ok(serde_json::to_vec(black_box(&v)).unwrap())
+            })
+            .unwrap()
+    };
+    c.bench_function(
+        "issues_render_a_parent_of_100_sub_issues_blocked_by_100",
+        |b| b.iter(|| render(PARENT)),
+    );
+    c.bench_function("issues_render_one_sub_issue_of_100", |b| {
+        b.iter(|| render(PARENT + ISSUES / 2));
+    });
+}
+
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
 fn seed_issue_reactions(store: &Store, users: i64) {
     store
         .update_quiet(|tx| {
@@ -601,6 +663,72 @@ fn seed_issue_reactions(store: &Store, users: i64) {
 }
 
 #[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+fn relationship_lists(
+    c: &mut Criterion,
+    issues: usize,
+    query: &Query,
+    read: &dyn Fn(&str, &Query) -> Reply,
+    call: &dyn Fn(Method, &str, &Query, &Bytes) -> Reply,
+) {
+    let id_of = |n: usize| {
+        let path = format!("/repos/alice/public/issues/{n}");
+        let issue: serde_json::Value = serde_json::from_slice(&read(&path, query).body).unwrap();
+        issue["id"].clone()
+    };
+    let blocker = id_of(2);
+    for n in 2..=issues {
+        let id = id_of(n);
+        let sub = Bytes::from(format!(r#"{{"sub_issue_id":{id}}}"#));
+        let related = Bytes::from(format!(r#"{{"issue_id":{id}}}"#));
+        call(
+            Method::POST,
+            "/repos/alice/public/issues/1/sub_issues",
+            query,
+            &sub,
+        );
+        call(
+            Method::POST,
+            "/repos/alice/public/issues/1/relates_to",
+            query,
+            &related,
+        );
+        let (waiting, by) = if n <= issues / 2 {
+            (1, related)
+        } else {
+            (n, Bytes::from(format!(r#"{{"issue_id":{blocker}}}"#)))
+        };
+        let path = format!("/repos/alice/public/issues/{waiting}/dependencies/blocked_by");
+        call(Method::POST, &path, query, &by);
+    }
+    c.bench_function("issues_list_page_of_30_sub_issues_of_99", |b| {
+        b.iter(|| black_box(read("/repos/alice/public/issues/1/sub_issues", query)));
+    });
+    c.bench_function("issues_list_page_of_30_related_issues_of_99", |b| {
+        b.iter(|| black_box(read("/repos/alice/public/issues/1/relates_to", query)));
+    });
+    c.bench_function("issues_list_page_of_30_blockers_of_49", |b| {
+        b.iter(|| {
+            black_box(read(
+                "/repos/alice/public/issues/1/dependencies/blocked_by",
+                query,
+            ))
+        });
+    });
+    c.bench_function("issues_list_page_of_30_blocked_issues_of_51", |b| {
+        b.iter(|| {
+            black_box(read(
+                "/repos/alice/public/issues/2/dependencies/blocking",
+                query,
+            ))
+        });
+    });
+}
+
+#[expect(clippy::unwrap_used, reason = "a benchmark stops on a setup failure")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one setup of the whole issue routes serves every list benchmark"
+)]
 fn repository_events(c: &mut Criterion) {
     const ISSUES: usize = 100;
     let mut builder = StoreBuilder::new();
@@ -702,6 +830,7 @@ fn repository_events(c: &mut Criterion) {
             b.iter(|| black_box(read("/repos/alice/public/issues/1/reactions", &query)));
         },
     );
+    relationship_lists(c, ISSUES, &query, &read, &call);
 }
 
 criterion_group!(
@@ -711,6 +840,7 @@ criterion_group!(
     closed_by_one_body,
     repository_deletion_beside_closing_commits,
     milestone_issue,
+    relationship_issue,
     repository_events
 );
 criterion_main!(benches);

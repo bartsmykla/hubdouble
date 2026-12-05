@@ -2,6 +2,7 @@ mod across;
 mod assignees;
 mod comments;
 mod cursor;
+mod dependencies;
 mod events;
 mod graphql;
 mod issue_labels;
@@ -11,20 +12,27 @@ mod links;
 mod milestones;
 mod pins;
 mod reactions;
+mod related;
+mod relations;
 mod shared;
+mod sub_issues;
 
 use hubdouble_admin::Registrar;
 
+pub use dependencies::{Dependencies, Dependency};
 pub use links::{closing_issues, closing_pull_candidates};
 pub use milestones::{
     IssueMilestone, IssueMilestones, Milestone, MilestoneNumber, MilestoneNumbers, Milestones,
 };
 pub use pins::{PinnedComment, PinnedComments};
+pub use related::{Relation, Relations};
 pub use shared::{comment_view, issue_view};
+pub use sub_issues::{SubIssue, SubIssues};
 
 use crate::shared::{ISSUES_READ, ISSUES_WRITE, READ, WRITE};
 
-/// Registers what this crate owns: the issue event, comment pin and manual link side tables, the `issue_link` kind,
+/// Registers what this crate owns: the issue event, comment pin, manual link, sub-issue,
+/// dependency and related issue side tables, the `issue_link` kind,
 /// the ref subscriber that closes issues from commits and pull requests on the default branch,
 /// the issue, label, comment, comment pin and reaction operations, and the `Issue`,
 /// `IssueComment` and `Repository.issue` GraphQL types and fields.
@@ -43,6 +51,15 @@ pub fn register(r: &mut Registrar<'_>) {
     r.store
         .register_table::<pins::PinnedComments>()
         .on_delete(pins::forget);
+    r.store
+        .register_table::<sub_issues::SubIssues>()
+        .on_delete(sub_issues::forget);
+    r.store
+        .register_table::<dependencies::Dependencies>()
+        .on_delete(dependencies::forget);
+    r.store
+        .register_table::<related::Relations>()
+        .on_delete(related::forget);
     r.git.on_ref_update(links::ref_updated);
     r.admin.kind("issue_link", links::seed);
 
@@ -109,8 +126,44 @@ pub fn register(r: &mut Registrar<'_>) {
     rest.handle("issues/pin-comment", ISSUES_WRITE, pins::pin);
     rest.handle("issues/unpin-comment", ISSUES_WRITE, pins::unpin);
     register_reactions(rest);
+    register_relationships(rest);
 
     graphql::register(r.gql);
+}
+
+fn register_relationships(rest: &mut hubdouble_rest::Registry) {
+    rest.handle("issues/list-sub-issues", ISSUES_READ, sub_issues::list);
+    rest.handle("issues/add-sub-issue", ISSUES_WRITE, sub_issues::add);
+    rest.handle("issues/remove-sub-issue", ISSUES_WRITE, sub_issues::remove);
+    rest.handle(
+        "issues/reprioritize-sub-issue",
+        ISSUES_WRITE,
+        sub_issues::reprioritize,
+    );
+    rest.handle("issues/get-parent", ISSUES_READ, sub_issues::parent);
+    rest.handle(
+        "issues/list-dependencies-blocked-by",
+        ISSUES_READ,
+        dependencies::list_blocked_by,
+    );
+    rest.handle(
+        "issues/add-blocked-by-dependency",
+        relations::CHECKED_BY_HANDLER,
+        dependencies::add,
+    );
+    rest.handle(
+        "issues/remove-dependency-blocked-by",
+        relations::CHECKED_BY_HANDLER,
+        dependencies::remove,
+    );
+    rest.handle(
+        "issues/list-dependencies-blocking",
+        ISSUES_READ,
+        dependencies::list_blocking,
+    );
+    rest.handle("issues/list-relates-to", ISSUES_READ, related::list);
+    rest.handle("issues/add-relates-to", ISSUES_WRITE, related::add);
+    rest.handle("issues/remove-relates-to", ISSUES_WRITE, related::remove);
 }
 
 fn register_reactions(rest: &mut hubdouble_rest::Registry) {
