@@ -100,7 +100,9 @@ fn readme(ctx: &Ctx<'_>, dir: Option<&str>) -> Result<Reply, ApiError> {
         repo: repo.id,
         root: commit.tree,
     };
-    let (path, mode, id) = tree.readme(dir).ok_or_else(not_found)?;
+    let (path, mode, id) = tree
+        .readme(dir.filter(|d| *d != "."))
+        .ok_or_else(not_found)?;
     let ObjectData::Blob(data) = git.object(tx, repo.id, id).map_err(|_| not_found())?.data else {
         return Err(not_found());
     };
