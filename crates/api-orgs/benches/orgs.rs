@@ -148,7 +148,6 @@ fn prepare(store: &Store) -> Result<(Actor, Arc<Repo>), ApiError> {
                 updated_at: Timestamp::SEED,
             })?;
         }
-        load(tx)?;
         let token = Arc::new(Token {
             id: 105,
             token: "benchmark".into(),
@@ -347,11 +346,48 @@ fn bench(c: &mut Criterion) {
     }
 }
 
+fn loaded(c: &mut Criterion) {
+    let (store, git, rest, _) = server();
+    let (actor, repo) = prepare(&store).unwrap_or_else(|e| panic!("{e}"));
+    store.update(load).unwrap_or_else(|e| panic!("{e}"));
+    get_named(
+        c,
+        (&store, &git, &rest),
+        (&actor, &repo),
+        &[
+            ("GET /orgs/{org} of 201 repositories", "/orgs/acme", ""),
+            (
+                "GET /orgs/{org}/teams/{team_slug} of 201 repositories",
+                "/orgs/acme/teams/team-5",
+                "",
+            ),
+            (
+                "GET /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo} of 500 issues",
+                "/orgs/acme/teams/team-6/repos/acme/demo",
+                "",
+            ),
+        ],
+    );
+}
+
 fn get(
+    c: &mut Criterion,
+    world: (&Store, &Git, &Registry),
+    who: (&Actor, &Arc<Repo>),
+    paths: &[(&'static str, &str)],
+) {
+    let named: Vec<(&str, &'static str, &str)> = paths
+        .iter()
+        .map(|&(path, query)| (path, path, query))
+        .collect();
+    get_named(c, world, who, &named);
+}
+
+fn get_named(
     c: &mut Criterion,
     (store, git, rest): (&Store, &Git, &Registry),
     (actor, repo): (&Actor, &Arc<Repo>),
-    paths: &[(&'static str, &str)],
+    paths: &[(&str, &'static str, &str)],
 ) {
     let clock = ManualClock::new(Timestamp::SEED);
     let urls = store
@@ -363,13 +399,13 @@ fn get(
         http::HeaderValue::from_static("application/vnd.github.v3.repository+json"),
     );
     let body = Bytes::new();
-    for &(path, query) in paths {
+    for &(name, path, query) in paths {
         let route = rest
             .route(&Method::GET, path)
             .unwrap_or_else(|| panic!("{path}"));
         let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
         let query = Query::parse(query);
-        c.bench_function(path, |b| {
+        c.bench_function(name, |b| {
             b.iter(|| {
                 store
                     .view(|tx| {
@@ -731,5 +767,5 @@ fn gql_user_id(_: &GqlCtx<'_>, obj: &Obj, _: &Args) -> Result<Resolved, GqlError
     Ok(Resolved::Leaf(json!(obj.get::<Account>()?.id)))
 }
 
-criterion_group!(benches, bench, team_lists, team_writes);
+criterion_group!(benches, bench, loaded, team_lists, team_writes);
 criterion_main!(benches);
