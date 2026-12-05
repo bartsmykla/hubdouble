@@ -247,6 +247,15 @@ async fn a_draft_stays_hidden_and_tagless_until_an_update_publishes_it() {
     // Then readers do not see it, it makes no tag, and no release is the latest
     assert_eq!(draft["draft"], json!(true));
     assert_eq!(draft["published_at"], Value::Null);
+    let untagged = format!("{}/acme/public/releases/tag/untagged-", server.base);
+    let html_url = draft["html_url"].as_str().unwrap();
+    let hash = html_url
+        .strip_prefix(&untagged)
+        .unwrap_or_else(|| panic!("{html_url}"));
+    assert_eq!(hash.len(), 20);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(draft["tarball_url"], Value::Null);
+    assert_eq!(draft["zipball_url"], Value::Null);
     assert_eq!(as_reader.status, StatusCode::NOT_FOUND);
     assert_eq!(anonymous.status, StatusCode::NOT_FOUND);
     assert_eq!(as_writer.status, StatusCode::OK);
@@ -267,6 +276,14 @@ async fn a_draft_stays_hidden_and_tagless_until_an_update_publishes_it() {
     // prerelease is never the latest
     assert_eq!(published.status, StatusCode::OK);
     assert!(published.json()["published_at"].is_string());
+    assert_eq!(
+        published.json()["html_url"],
+        json!(format!(
+            "{}/acme/public/releases/tag/v3.0.0-rc.1",
+            server.base
+        ))
+    );
+    assert!(published.json()["tarball_url"].is_string());
     assert_eq!(reader.get(&path).await.status, StatusCode::OK);
     assert_eq!(
         tag_target(&server, "v3.0.0-rc.1"),
@@ -703,7 +720,7 @@ async fn created_at_is_the_commit_date_and_orders_legacy_latest_releases() {
 }
 
 #[tokio::test]
-async fn a_classic_token_without_the_workflow_scope_releases_a_branch_that_holds_its_workflows() {
+async fn a_classic_token_without_the_workflow_scope_may_not_release_an_added_workflow() {
     // Given main with old.yml, a release branch from before it that adds ci.yml, and a
     // personal token of alice with `repo` only
     let server = start(Vec::new()).await;
@@ -773,16 +790,26 @@ async fn a_classic_token_without_the_workflow_scope_releases_a_branch_that_holds
         .unwrap_or_else(|e| panic!("set up: {e:?}"));
     let scoped = GoGithub::new(&server).with_token("ghp_r0000000000000000000000000000000000a");
 
-    // When she releases the release branch
-    let answer = scoped
+    // When she releases the release branch, which adds ci.yml, and develop, which only lacks
+    // old.yml
+    let adds = scoped
         .post(
             RELEASES,
             &json!({"tag_name": "v2.0.0", "target_commitish": "release"}),
         )
         .await;
+    let lacks = scoped
+        .post(
+            RELEASES,
+            &json!({"tag_name": "v3.0.0", "target_commitish": "develop"}),
+        )
+        .await;
 
-    // Then the missing old.yml does not count, and ci.yml is already on a branch
-    assert_eq!(answer.status, StatusCode::CREATED);
+    // Then the docs' 404 refuses the added workflow, though its own branch holds it, and the
+    // missing old.yml alone needs no scope
+    assert_eq!(adds.status, StatusCode::NOT_FOUND);
+    assert_eq!(tag_target(&server, "v2.0.0"), None);
+    assert_eq!(lacks.status, StatusCode::CREATED);
 }
 
 #[tokio::test]
@@ -1072,6 +1099,7 @@ async fn assets_list_by_name_without_case() {
             )
             .await;
         assert_eq!(answer.status, StatusCode::CREATED);
+        assert_eq!(answer.json()["label"], json!(""));
     }
     let names = |v: &Value| -> Vec<Value> {
         v.as_array()
