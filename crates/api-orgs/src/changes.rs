@@ -53,6 +53,9 @@ fn delete_private_forks(tx: &mut TxMut<'_>, user: &Account, org_id: i64) -> Resu
 /// another organization owns, and what lies below it, are not taken; a fork that `org_id` owns
 /// is passed through.
 pub fn reached_forks(tx: &Tx, org_id: i64, repo_ids: &[i64], users: &[i64]) -> Vec<i64> {
+    if users.is_empty() {
+        return Vec::new();
+    }
     let repos = tx.table::<Repos>();
     let mut reached = Vec::new();
     let mut seen = std::collections::HashSet::new();
