@@ -236,12 +236,14 @@ fn applied(
             next.billing_day = shared.unwrap_or_else(|| day_of(now));
             match shared_date {
                 Some(date) => Some(date),
-                None => Some(next_billing(
-                    now,
-                    next.billing_day,
-                    now,
-                    &next.billing_cycle,
-                )?),
+                None => Some(first_bill(now, next.billing_day, &next.billing_cycle)?),
+            }
+        }
+        (None, _) if !next.on_free_trial && next.billing_cycle != before.billing_cycle => {
+            next.billing_day = shared.unwrap_or(next.billing_day);
+            match shared_date {
+                Some(date) => Some(date),
+                None => Some(first_bill(now, next.billing_day, &next.billing_cycle)?),
             }
         }
         (None, Some(date)) if date <= now => match shared_date {
@@ -311,8 +313,17 @@ fn shared_next(shared: &Purchase, cycle: &str, now: Timestamp) -> Result<Timesta
         Some(date) if shared.billing_cycle == cycle => {
             next_billing(date, shared.billing_day, now, cycle)
         }
-        _ => next_billing(now, shared.billing_day, now, cycle),
+        _ => first_bill(now, shared.billing_day, cycle),
     }
+}
+
+fn first_bill(now: Timestamp, day: i64, cycle: &str) -> Result<Timestamp, ApiError> {
+    let after = if cycle == "yearly" {
+        next_billing(now, day, Timestamp(i64::MIN), cycle)?.max(now)
+    } else {
+        now
+    };
+    next_billing(now, day, after, cycle)
 }
 
 fn scheduled_for(

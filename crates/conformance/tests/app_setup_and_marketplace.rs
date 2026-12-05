@@ -716,6 +716,111 @@ async fn an_installation_on_another_repository_leaves_a_request_for_one_pending(
 }
 
 #[tokio::test]
+async fn a_request_fulfilled_by_a_new_installation_stays_gone_after_a_narrowing() {
+    // Given a member's request for one repository of the SSO org, where the App is not
+    // installed
+    let server = builder()
+        .entry(json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "one"}))
+        .entry(json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "two"}))
+        .start()
+        .await;
+    let asked = server
+        .admin(
+            Method::POST,
+            "installation_request",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "requester": fixture::ALICE, "repository": "one"}),
+            ),
+        )
+        .await;
+    assert_eq!(asked.status, StatusCode::CREATED, "{:?}", asked.body);
+
+    // When an owner installs the App on both repositories, then narrows it to the other one
+    let installed = server
+        .admin(
+            Method::POST,
+            "installation",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "repositories": ["one", "two"]}),
+            ),
+        )
+        .await;
+    assert_eq!(
+        installed.status,
+        StatusCode::CREATED,
+        "{:?}",
+        installed.body
+    );
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(request_ids(&requests), Vec::<i64>::new());
+    let installation = ok(&app(&server).get("app/installations").await)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["account"]["login"] == fixture::SSO_ORG)
+        .map(|i| i["id"].clone())
+        .unwrap();
+    let narrowed = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{installation}"),
+            Some(&json!({"repositories": ["two"]})),
+        )
+        .await;
+    assert_eq!(narrowed.status, StatusCode::OK, "{:?}", narrowed.body);
+
+    // Then the fulfilled request does not come back
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(request_ids(&requests), Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn naming_the_implicit_metadata_permission_grants_nothing() {
+    // Given the App installed on the SSO org with issue write access only, and a member's
+    // request for more access
+    let server = builder()
+        .entry(json!({"kind": "installation", "app": fixture::APP_SLUG,
+                      "account": fixture::SSO_ORG, "permissions": {"issues": "write"}}))
+        .start()
+        .await;
+    let asked = server
+        .admin(
+            Method::POST,
+            "installation_request",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "requester": fixture::ALICE}),
+            ),
+        )
+        .await;
+    assert_eq!(asked.status, StatusCode::CREATED, "{:?}", asked.body);
+    let installation = ok(&app(&server).get("app/installations").await)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["account"]["login"] == fixture::SSO_ORG)
+        .map(|i| i["id"].clone())
+        .unwrap();
+
+    // When the installation drops to issue read access and names metadata read, which every
+    // installation holds
+    let changed = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{installation}"),
+            Some(&json!({"permissions": {"issues": "read", "metadata": "read"}})),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    // Then the request stays pending
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(request_ids(&requests).len(), 1);
+}
+
+#[tokio::test]
 async fn narrowing_an_installation_of_all_repositories_fulfils_no_request() {
     // Given the App installed on every repository of the SSO org and a member's request for
     // more access
@@ -1597,6 +1702,77 @@ async fn a_yearly_purchase_on_an_account_that_pays_monthly_renews_a_year_on() {
         purchase.next_billing_date,
         Timestamp::parse("2027-01-01T00:00:00Z").ok()
     );
+}
+
+#[tokio::test]
+async fn a_yearly_purchase_before_the_monthly_billing_day_renews_a_year_on() {
+    // Given the SSO org paying monthly, billed on the 25th
+    let server = market()
+        .entry(
+            json!({"kind": "marketplace_purchase", "app": fixture::APP_SLUG,
+                      "account": fixture::SSO_ORG, "plan": PRO_PLAN_ID,
+                      "next_billing_date": "2026-01-25T00:00:00Z"}),
+        )
+        .start()
+        .await;
+
+    // When it buys a yearly paid plan of the other App on January 20
+    server.clock.advance(19 * 86_400);
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": "other-app", "account": fixture::SSO_ORG,
+                         "plan": OTHER_PLAN_ID, "unit_count": 1,
+                         "billing_cycle": "yearly"})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // Then it renews on the 25th a year on, not five days later
+    let purchase = purchase_of(&server, fixture::SSO_ORG_ID);
+    assert_eq!(purchase.app_id, OTHER_APP_ID);
+    assert_eq!(
+        purchase.next_billing_date,
+        Timestamp::parse("2027-01-25T00:00:00Z").ok()
+    );
+}
+
+#[tokio::test]
+async fn a_move_to_yearly_billing_renews_on_the_accounts_yearly_date() {
+    // Given the org paying monthly, due February 1, and yearly for the other App, due July 1
+    let server = market()
+        .entry(json!({"kind": "marketplace_purchase", "app": "other-app",
+                      "account": fixture::ORG, "plan": OTHER_PLAN_ID, "unit_count": 1,
+                      "billing_cycle": "yearly", "next_billing_date": "2026-07-01T00:00:00Z"}))
+        .start()
+        .await;
+
+    // When the monthly purchase moves to yearly billing on January 20
+    server.clock.advance(19 * 86_400);
+    let acme = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::ORG
+    );
+    let changed = server
+        .admin(
+            Method::PATCH,
+            &acme,
+            Some(&json!({"billing_cycle": "yearly"})),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    // Then it renews with the other yearly purchase, not on the old monthly date
+    let events = purchase_events(&server).await;
+    let last = events.last().unwrap();
+    assert_eq!(last["action"], "changed");
+    assert_eq!(
+        last["marketplace_purchase"]["next_billing_date"],
+        "2026-07-01T00:00:00Z"
+    );
+    assert_eq!(last["marketplace_purchase"]["billing_cycle"], "yearly");
 }
 
 #[tokio::test]

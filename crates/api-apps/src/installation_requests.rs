@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 
 use hubdouble_admin::SeedCtx;
 use hubdouble_model::{
-    AccountKind, ApiError, Installation, MembershipState, RepositorySelection, Timestamp, node_id,
+    Access, AccountKind, ApiError, Installation, MembershipState, RepositorySelection, Timestamp,
+    node_id,
 };
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Registry, Reply};
@@ -77,14 +78,20 @@ fn grew(before: &Installation, after: &Installation) -> bool {
     let all = |i: &Installation| i.repository_selection == RepositorySelection::All;
     (all(after) && !all(before))
         || (!all(after) && !all(before) && !repos(after).is_subset(&repos(before)))
-        || after
-            .permissions
-            .iter()
-            .any(|(name, level)| before.permissions.get(name).is_none_or(|held| held < level))
+        || after.permissions.iter().any(|(name, level)| {
+            let held = before.permissions.get(name).copied();
+            let held = if name == "metadata" {
+                held.max(Some(Access::Read))
+            } else {
+                held
+            };
+            held.is_none_or(|held| held < *level)
+        })
 }
 
 /// Fulfils the requests for more access of an installation that a write from `before` to
-/// `after` gave more access, as an owner approves a request by granting it.
+/// `after` gave more access, as an owner approves a request by granting it, and the requests
+/// for a repository that the installation had or now has, so a later narrowing keeps them gone.
 pub(crate) fn granted(tx: &mut TxMut<'_>, before: &Installation, after: &Installation) {
     let grew = grew(before, after);
     let fulfilled: Vec<i64> = tx
@@ -92,7 +99,7 @@ pub(crate) fn granted(tx: &mut TxMut<'_>, before: &Installation, after: &Install
         .children(after.app_id)
         .filter(|r| r.account_id == after.account_id)
         .filter(|r| match r.repo_id {
-            Some(repo) => covers(after, repo) && !covers(before, repo),
+            Some(repo) => covers(before, repo) || covers(after, repo),
             None => grew && r.beside == Some(after.id),
         })
         .map(|r| r.id)
