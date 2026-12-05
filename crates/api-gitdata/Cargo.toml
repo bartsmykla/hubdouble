@@ -27,6 +27,7 @@ serde_json.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 criterion.workspace = true
 
 [[bench]]
