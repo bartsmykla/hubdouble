@@ -123,14 +123,21 @@ impl FileWrite {
             .as_ref()
             .map(|p| p.signature(now, "Commit", "committer", None))
             .transpose()?;
-        let author = match (&self.author, &committer) {
-            (Some(p), _) => p.signature(now, "Commit", "author", None)?,
-            (None, Some(c)) => c.clone(),
-            (None, None) => caller(sender(ctx.actor())?, now),
+        let web_flow = matches!(ctx.actor(), Actor::Installation { .. })
+            && self.author.is_none()
+            && committer.is_none();
+        let committer = match committer {
+            Some(c) => c,
+            None => caller(sender(ctx.actor())?, now),
         };
-        Ok(match committer {
-            Some(c) => (author, c, false),
-            None => (author, Signature::web_flow(now), true),
+        let author = match &self.author {
+            Some(p) => p.signature(now, "Commit", "author", None)?,
+            None => committer.clone(),
+        };
+        Ok(if web_flow {
+            (author, Signature::web_flow(now), true)
+        } else {
+            (author, committer, false)
         })
     }
 

@@ -142,8 +142,8 @@ async fn creating_a_file_commits_it_on_the_default_branch_and_sends_a_push() {
     )
     .await;
 
-    // Then it answers 201 with the file and the commit, which has alice as author and
-    // GitHub's web-flow signature, as live ayamir/nvimdots commit 0ad76fd shows (2026-12-03)
+    // Then it answers 201 with the file and the commit, which has alice as author and committer
+    // and no signature, as the recorded live answer in yocaji/hamattimer issue 10 shows for a user token
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.json());
     let body = created.json();
     let content = &body["content"];
@@ -161,10 +161,10 @@ async fn creating_a_file_commits_it_on_the_default_branch_and_sends_a_push() {
     assert_eq!(commit["message"], "my commit message");
     assert_eq!(commit["author"]["name"], "Alice");
     assert_eq!(commit["author"]["email"], "alice@example.com");
-    assert_eq!(commit["committer"]["name"], "GitHub");
-    assert_eq!(commit["committer"]["email"], "noreply@github.com");
-    assert_eq!(commit["verification"]["verified"], true);
-    assert_eq!(commit["verification"]["reason"], "valid");
+    assert_eq!(commit["committer"]["name"], "Alice");
+    assert_eq!(commit["committer"]["email"], "alice@example.com");
+    assert_eq!(commit["verification"]["verified"], false);
+    assert_eq!(commit["verification"]["reason"], "unsigned");
     assert_eq!(commit["parents"][0]["sha"], before["commit"]["sha"]);
 
     // And the branch holds the file, and the push names it as added
@@ -475,12 +475,20 @@ async fn an_installation_writes_as_its_bot_with_a_web_flow_signature() {
     let s = server(&[]).await;
     let client = GoGithub::new(&s).with_token(APP_TOKEN);
 
-    // When it creates a file
+    // When it creates a file, and another one naming an author
     let created = put(
         &client,
         "public",
         "bot.txt",
         &json!({"message": "from the app", "content": b64("bot\n")}),
+    )
+    .await;
+    let authored = put(
+        &client,
+        "public",
+        "authored.txt",
+        &json!({"message": "for hubot", "content": b64("a\n"),
+                "author": {"name": "Hubot", "email": "hubot@example.com"}}),
     )
     .await;
 
@@ -491,6 +499,20 @@ async fn an_installation_writes_as_its_bot_with_a_web_flow_signature() {
     assert!(email.ends_with("[bot]@users.noreply.github.com"), "{email}");
     assert_eq!(commit["committer"]["name"], "GitHub");
     assert_eq!(commit["verification"]["reason"], "valid");
+
+    // And with a custom author the bot commits it unsigned, as the bot signature docs say
+    // ("no custom author information, custom committer information, and no custom signature information")
+    assert_eq!(
+        authored.status,
+        StatusCode::CREATED,
+        "{:?}",
+        authored.json()
+    );
+    let commit = authored.json()["commit"].clone();
+    assert_eq!(commit["author"]["name"], "Hubot");
+    let email = commit["committer"]["email"].as_str().unwrap().to_owned();
+    assert!(email.ends_with("[bot]@users.noreply.github.com"), "{email}");
+    assert_eq!(commit["verification"]["reason"], "unsigned");
 }
 
 #[tokio::test]
