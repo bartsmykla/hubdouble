@@ -79,7 +79,11 @@ fn grew(before: &Installation, after: &Installation) -> bool {
     (all(after) && !all(before))
         || (!all(after) && !all(before) && !repos(after).is_subset(&repos(before)))
         || after.permissions.iter().any(|(name, level)| {
-            let held = before.permissions.get(name).copied();
+            let held = before
+                .permissions
+                .get(name)
+                .max(before.permissions.get(hubdouble_auth::other_name(name)))
+                .copied();
             let held = if name == "metadata" {
                 held.max(Some(Access::Read))
             } else {

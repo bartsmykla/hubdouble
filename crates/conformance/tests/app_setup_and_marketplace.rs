@@ -4,7 +4,7 @@ use http::{Method, StatusCode};
 use hubdouble_api_apps::{InstallationRequests, Manifests, Plans, Purchase, Purchases};
 use hubdouble_hooks::AppHookConfigs;
 use hubdouble_model::{Clock, Timestamp, Token, TokenKind};
-use hubdouble_store::Tokens;
+use hubdouble_store::{Installations, Tokens};
 use hubdouble_testkit::{Answer, Builder, GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 
@@ -818,6 +818,64 @@ async fn naming_the_implicit_metadata_permission_grants_nothing() {
     // Then the request stays pending
     let requests = ok(&app(&server).get("app/installation-requests").await);
     assert_eq!(request_ids(&requests).len(), 1);
+}
+
+#[tokio::test]
+async fn naming_a_held_permission_by_its_other_name_grants_nothing() {
+    // Given an App installed on the SSO org with keys read and issue write access, and a
+    // member's request for more access
+    let server = builder()
+        .entry(
+            json!({"kind": "app", "slug": "keyed-app", "owner": fixture::ALICE,
+                      "public_key": fixture::APP_PUBLIC_KEY,
+                      "permissions": {"keys": "read", "issues": "write"}}),
+        )
+        .entry(json!({"kind": "installation", "app": "keyed-app",
+                      "account": fixture::SSO_ORG,
+                      "permissions": {"keys": "read", "issues": "write"}}))
+        .start()
+        .await;
+    let asked = server
+        .admin(
+            Method::POST,
+            "installation_request",
+            Some(&json!({"app": "keyed-app", "account": fixture::SSO_ORG,
+                         "requester": fixture::ALICE})),
+        )
+        .await;
+    assert_eq!(asked.status, StatusCode::CREATED, "{:?}", asked.body);
+    let installation = server
+        .server
+        .services()
+        .store
+        .view(|tx| {
+            Ok(tx
+                .table::<Installations>()
+                .iter()
+                .find(|i| i.account_id == fixture::SSO_ORG_ID)
+                .map(|i| i.id))
+        })
+        .unwrap()
+        .unwrap();
+
+    // When the installation drops to issue read access and names keys by its other name
+    let changed = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{installation}"),
+            Some(&json!({"permissions": {"git_ssh_keys": "read", "issues": "read"}})),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    // Then the request stays
+    let left = server
+        .server
+        .services()
+        .store
+        .view(|tx| Ok(tx.table::<InstallationRequests>().len()))
+        .unwrap();
+    assert_eq!(left, 1);
 }
 
 #[tokio::test]
@@ -1730,6 +1788,52 @@ async fn a_yearly_purchase_before_the_monthly_billing_day_renews_a_year_on() {
     assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
 
     // Then it renews on the 25th a year on, not five days later
+    let purchase = purchase_of(&server, fixture::SSO_ORG_ID);
+    assert_eq!(purchase.app_id, OTHER_APP_ID);
+    assert_eq!(
+        purchase.next_billing_date,
+        Timestamp::parse("2027-01-25T00:00:00Z").ok()
+    );
+}
+
+#[tokio::test]
+async fn a_yearly_trial_converted_late_on_a_monthly_account_renews_a_year_on() {
+    // Given the SSO org paying monthly on the 25th, on a yearly trial of the other App that
+    // ends on January 15
+    let server = market()
+        .entry(
+            json!({"kind": "marketplace_purchase", "app": fixture::APP_SLUG,
+                      "account": fixture::SSO_ORG, "plan": PRO_PLAN_ID,
+                      "next_billing_date": "2026-01-25T00:00:00Z"}),
+        )
+        .entry(
+            json!({"kind": "marketplace_plan", "id": 7004, "app": "other-app",
+                      "name": "Team", "price_model": "FLAT_RATE",
+                      "monthly_price_in_cents": 500, "has_free_trial": true}),
+        )
+        .start()
+        .await;
+    let trial = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(
+                &json!({"app": "other-app", "account": fixture::SSO_ORG, "plan": 7004,
+                         "billing_cycle": "yearly", "on_free_trial": true}),
+            ),
+        )
+        .await;
+    assert_eq!(trial.status, StatusCode::CREATED, "{:?}", trial.body);
+
+    // When the trial converts on January 20, after it ended
+    server.clock.advance(19 * 86_400);
+    let path = format!("marketplace_purchase/other-app/{}", fixture::SSO_ORG);
+    let changed = server
+        .admin(Method::PATCH, &path, Some(&json!({"on_free_trial": false})))
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+
+    // Then it renews on the 25th a year on, not within the month
     let purchase = purchase_of(&server, fixture::SSO_ORG_ID);
     assert_eq!(purchase.app_id, OTHER_APP_ID);
     assert_eq!(
