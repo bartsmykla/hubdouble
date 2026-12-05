@@ -29,10 +29,29 @@ pub(crate) fn register(r: &mut Registrar<'_>) {
 
 /// The name that GitHub gives an uploaded file: each character other than an ASCII letter,
 /// digit, `-`, `_`, `+` or `.` becomes `.`, a run of dots becomes one, and leading and
-/// trailing dots go.
+/// trailing dots go; a base name before the last `.` that keeps nothing but had characters
+/// other than dots becomes `default`, so `국제요정 상담소.exe` is `default.exe`.
 pub(crate) fn asset_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for c in raw.chars() {
+    let (stem, extension) = match raw.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (raw, None),
+    };
+    let mut name = cleaned(stem);
+    if name.is_empty() && stem.chars().any(|c| c != '.') {
+        name.push_str("default");
+    }
+    if let Some(extension) = extension.map(cleaned).filter(|e| !e.is_empty()) {
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.push_str(&extension);
+    }
+    name
+}
+
+fn cleaned(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for c in part.chars() {
         let c = if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.') {
             c
         } else {
@@ -212,5 +231,11 @@ mod tests {
         assert_eq!(asset_name("my file (1).zip"), "my.file.1.zip");
         assert_eq!(asset_name(".hidden."), "hidden");
         assert_eq!(asset_name("..."), "");
+    }
+
+    #[test]
+    fn a_base_name_that_keeps_nothing_becomes_default() {
+        assert_eq!(asset_name("국제요정 상담소.exe"), "default.exe");
+        assert_eq!(asset_name("국제요정"), "default");
     }
 }
