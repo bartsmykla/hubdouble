@@ -703,6 +703,89 @@ async fn created_at_is_the_commit_date_and_orders_legacy_latest_releases() {
 }
 
 #[tokio::test]
+async fn a_classic_token_without_the_workflow_scope_releases_a_branch_that_holds_its_workflows() {
+    // Given main with old.yml, a release branch from before it that adds ci.yml, and a
+    // personal token of alice with `repo` only
+    let server = start(Vec::new()).await;
+    let services = server.server.services();
+    let main = branch_tip(&server, "main");
+    let author = Signature::seed();
+    let write = |path: &str| FileChange::Write {
+        path: path.to_owned(),
+        data: Arc::from(&b"on: push\n"[..]),
+        mode: EntryMode::File,
+    };
+    services
+        .store
+        .update(|tx| {
+            let git = &services.git;
+            git.commit(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                "main",
+                Some(main),
+                &[write(".github/workflows/old.yml")],
+                "add old",
+                &author,
+                &author,
+                false,
+            )?;
+            git.update_ref(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                "refs/heads/release",
+                None,
+                Some(main),
+                false,
+            )?;
+            git.commit(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                "release",
+                Some(main),
+                &[write(".github/workflows/ci.yml")],
+                "add ci",
+                &author,
+                &author,
+                false,
+            )?;
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: "ghp_r0000000000000000000000000000000000a".to_owned(),
+                kind: TokenKind::Personal,
+                app_id: None,
+                installation_id: None,
+                user_id: Some(ALICE_ID),
+                repo_ids: None,
+                permissions: std::collections::BTreeMap::default(),
+                scopes: vec!["repo".to_owned()],
+                expires_at: None,
+                revoked: false,
+                owner_seeded: false,
+                created_at: server.clock.now(),
+            })?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("set up: {e:?}"));
+    let scoped = GoGithub::new(&server).with_token("ghp_r0000000000000000000000000000000000a");
+
+    // When she releases the release branch
+    let answer = scoped
+        .post(
+            RELEASES,
+            &json!({"tag_name": "v2.0.0", "target_commitish": "release"}),
+        )
+        .await;
+
+    // Then the missing old.yml does not count, and ci.yml is already on a branch
+    assert_eq!(answer.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
 async fn a_release_of_an_annotated_tag_is_created_at_its_tagger_date() {
     // Given an annotated tag on main whose tagger date is after its commit's date
     let server = start(Vec::new()).await;
@@ -973,6 +1056,46 @@ fn headers(content_type: &str) -> HeaderMap {
 }
 
 #[tokio::test]
+async fn assets_list_by_name_without_case() {
+    // Given a release with assets whose byte order differs from their order without case
+    let server = start(Vec::new()).await;
+    let release = create(&server, &json!({"tag_name": "v2.0.0"})).await;
+    let assets = format!("{RELEASES}/{}/assets", release["id"]);
+    let client = alice(&server);
+    for name in ["SHA512-SUMS.txt", "my.file.1.zip", "checksums.txt"] {
+        let answer = client
+            .call_json_headers(
+                Method::POST,
+                &format!("{assets}?name={name}"),
+                b"bytes".to_vec(),
+                headers("text/plain"),
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::CREATED);
+    }
+    let names = |v: &Value| -> Vec<Value> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].clone())
+            .collect()
+    };
+
+    // When the list and the release are read
+    let listed = client.get(&assets).await.json();
+    let embedded = client
+        .get(&format!("{RELEASES}/{}", release["id"]))
+        .await
+        .json();
+
+    // Then both show the assets by name without case, as live cli/cli and
+    // godotengine/godot list them
+    let order = json!(["checksums.txt", "my.file.1.zip", "SHA512-SUMS.txt"]);
+    assert_eq!(json!(names(&listed)), order);
+    assert_eq!(json!(names(&embedded["assets"])), order);
+}
+
+#[tokio::test]
 async fn assets_upload_list_rename_and_delete() {
     // Given a draft release
     let server = start(Vec::new()).await;
@@ -1036,38 +1159,6 @@ async fn assets_upload_list_rename_and_delete() {
         .map(|a| a["id"].clone())
         .collect();
     assert_eq!(ids, vec![asset["id"].clone()]);
-
-    // When alice uploads a file whose name sorts first
-    let first = client
-        .call_json_headers(
-            Method::POST,
-            &format!("{assets}?name=checksums.txt"),
-            b"sums".to_vec(),
-            headers("text/plain"),
-        )
-        .await;
-    let names = |v: &Value| -> Vec<Value> {
-        v.as_array()
-            .unwrap()
-            .iter()
-            .map(|a| a["name"].clone())
-            .collect()
-    };
-    let order = json!(["checksums.txt", "my.file.1.zip"]);
-
-    // Then the list and the release show the assets by name, as live cli/cli lists them
-    assert_eq!(first.status, StatusCode::CREATED);
-    assert_eq!(json!(names(&client.get(&assets).await.json())), order);
-    let embedded = client
-        .get(&format!("{RELEASES}/{}", release["id"]))
-        .await
-        .json();
-    assert_eq!(json!(names(&embedded["assets"])), order);
-    let first = format!("{RELEASES}/assets/{}", first.json()["id"]);
-    assert_eq!(
-        client.call(Method::DELETE, &first).await.status,
-        StatusCode::NO_CONTENT
-    );
 
     // When alice renames and relabels it, then deletes it
     let path = format!("{RELEASES}/assets/{}", asset["id"]);
