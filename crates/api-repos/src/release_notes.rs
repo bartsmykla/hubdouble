@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use hubdouble_admin::Registrar;
-use hubdouble_git::{Git, ObjectData, ObjectId};
+use hubdouble_git::{Ancestry, Git, ObjectData, ObjectId};
 use hubdouble_model::{ApiError, Issue, Release, Repo, Timestamp};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Accounts, Issues, Labels, Releases, Tx};
@@ -169,6 +169,7 @@ fn previous_release(
     (tag, head): (&str, ObjectId),
 ) -> Result<Option<(String, ObjectId)>, ApiError> {
     let mut found: Option<(&Arc<Release>, ObjectId)> = None;
+    let mut history = Ancestry::new(repo.id, head);
     for release in tx.table::<Releases>().in_repo(repo.id) {
         if release.draft || release.tag_name == tag {
             continue;
@@ -176,7 +177,7 @@ fn previous_release(
         let Some(commit) = tag_commit(tx, git, repo, &release.tag_name) else {
             continue;
         };
-        if commit == head || !git.is_ancestor(tx, repo.id, commit, head)? {
+        if commit == head || !history.contains(tx, git, commit)? {
             continue;
         }
         let newer = found.as_ref().is_none_or(|(best, _)| {
