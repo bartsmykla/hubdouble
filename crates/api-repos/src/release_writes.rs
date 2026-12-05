@@ -204,8 +204,6 @@ fn tag_taken(anchor: &str) -> ApiError {
     )
 }
 
-/// hubdouble has no discussions, so every category name is one that the repository lacks,
-/// which the pinned description answers with `404`.
 fn refuse_discussion(category: Option<&str>, anchor: &str) -> Result<(), ApiError> {
     match category {
         Some(_) => Err(ApiError::not_found().with_docs(format!("{DOCS}#{anchor}"))),
@@ -277,10 +275,6 @@ const WRITE_WORKFLOWS: Requirement = Requirement {
     scopes: &["workflow"],
 };
 
-/// Refuses with the documented `404` a release whose target commit adds or modifies a file
-/// under `.github/workflows` against the default branch, when the actor may not write
-/// workflows. The docs of create and update apply it to the target whether or not the tag
-/// exists, and name no exception for a file that a branch already holds.
 fn check_workflows(tx: &Tx, git: &Git, actor: &Actor, w: &TagWrite<'_>) -> Result<(), ApiError> {
     let Some(commit) = target_commit(tx, git, w.repo, w.target) else {
         return Ok(());
@@ -314,11 +308,6 @@ fn check_workflows(tx: &Tx, git: &Git, actor: &Actor, w: &TagWrite<'_>) -> Resul
 
 const WORKFLOWS: &str = ".github/workflows";
 
-/// Collects into `out` each file under `path` of `target` that every one of `bases` lacks or
-/// holds with other contents, with its blob: the "adds or modifies" of the release docs, where
-/// the bases are the default branch's tip and its merge base with the target, so a file that
-/// the default branch changed after the target split off does not count. A file that only a
-/// base holds does not count either.
 fn written_workflows(
     tx: &Tx,
     git: &Git,
@@ -356,10 +345,6 @@ fn written_workflows(
     Ok(())
 }
 
-/// The commit at which a release must make its tag now: `None` when the tag exists or the
-/// release stays a draft. Refuses, as GitHub does, a tag name that git refuses and a target
-/// that is neither a branch nor a commit, and, for a tag that it makes, the tag and push rules
-/// of the repository.
 fn tag_to_make(
     tx: &Tx,
     git: &Git,
