@@ -238,6 +238,7 @@ pub(crate) fn commit_or_prefix(
     rev: &str,
 ) -> Option<(ObjectId, Arc<Commit>)> {
     let named = |name: &str| {
+        let name = if name == "@" { "HEAD" } else { name };
         commit_at(git, tx, repo, name).or_else(|| {
             let id = git.short_commit(tx, repo, name)?;
             commit_at(git, tx, repo, &id.to_string())

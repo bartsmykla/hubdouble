@@ -173,6 +173,9 @@ async fn the_branches_whose_head_is_a_commit_are_listed_by_sha_or_by_name() {
     let at_parent = client
         .get("repos/acme/public/commits/feature%7E1/branches-where-head")
         .await;
+    let at_head = client
+        .get("repos/acme/public/commits/%40/branches-where-head")
+        .await;
     let behind = client
         .get(&format!(
             "repos/acme/public/commits/{feature_sha}/branches-where-head"
@@ -184,6 +187,7 @@ async fn the_branches_whose_head_is_a_commit_are_listed_by_sha_or_by_name() {
     assert_eq!(names(&at_short), ["develop", "main"]);
     assert_eq!(names(&at_name), ["feature"]);
     assert_eq!(names(&at_parent), ["develop", "main"]);
+    assert_eq!(names(&at_head), ["develop", "main"]);
     assert_eq!(names(&behind), ["feature"]);
     let body = at_main.json();
     assert_eq!(body[1]["protected"], true);
