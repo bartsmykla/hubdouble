@@ -5,10 +5,11 @@ use http::StatusCode;
 use http::header::LOCATION;
 use hubdouble_admin::Registrar;
 use hubdouble_api_gitdata::branch_rules::{Before, push_violations, refusal, tag_violations};
-use hubdouble_api_gitdata::denied_workflow;
-use hubdouble_auth::Actor;
+use hubdouble_auth::{Actor, Target, authorize};
 use hubdouble_git::{EntryMode, Git, GitError, ObjectData, ObjectId};
-use hubdouble_model::{ApiError, FieldError, Release, Repo, Timestamp, node_id};
+use hubdouble_model::{
+    ApiError, FieldError, Grant, Release, Repo, Requirement, Scope, Timestamp, TokenKind, node_id,
+};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Deleted, ReleaseAssets, Releases, Table, Tx, TxMut};
 use serde::Deserialize;
@@ -269,62 +270,90 @@ struct TagWrite<'a> {
     anchor: &'a str,
 }
 
-/// Refuses with the documented `404` a release whose target commit has workflow files that
-/// differ from the default branch, when the actor may not write workflows. The docs of create
-/// and update apply it to the target whether or not the tag exists.
+const WRITE_WORKFLOWS: Requirement = Requirement {
+    any_of: &[Grant::write("workflows")],
+    all_of: &[],
+    scope: Scope::Repo,
+    scopes: &["workflow"],
+};
+
+/// Refuses with the documented `404` a release whose target commit adds or modifies a file
+/// under `.github/workflows` against the default branch, when the actor may not write
+/// workflows. The docs of create and update apply it to the target whether or not the tag
+/// exists. A classic or OAuth token passes when a branch already holds each such file at the
+/// same path with the same contents, as the OAuth scope docs say for the `workflow` scope and
+/// as the ref API does; an App gets no such exception.
 fn check_workflows(tx: &Tx, git: &Git, actor: &Actor, w: &TagWrite<'_>) -> Result<(), ApiError> {
     let Some(commit) = target_commit(tx, git, w.repo, w.target) else {
         return Ok(());
     };
-    let name = format!("refs/tags/{}", w.tag);
     let head = git.resolve_ref(tx, w.repo.id, "HEAD").ok();
-    if !adds_or_modifies(tx, git, w.repo.id, (head, commit), WORKFLOWS)? {
+    let mut written = Vec::new();
+    written_workflows(tx, git, w.repo.id, (head, commit), WORKFLOWS, &mut written)?;
+    if written.is_empty() {
         return Ok(());
     }
-    match denied_workflow(tx, git, actor, (w.repo, &name, Before::Now), head, commit)? {
-        Some(_) => Err(ApiError::not_found().with_docs(format!("{DOCS}#{}", w.anchor))),
-        None => Ok(()),
+    match authorize(tx, actor, &WRITE_WORKFLOWS, Target::Repo(w.repo)) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.status == 403 => {}
+        Err(e) => return Err(e),
     }
+    let scoped = matches!(actor, Actor::User { token, .. }
+        if token.kind == TokenKind::Personal || token.app_id.is_none());
+    let tips: Vec<ObjectId> = git
+        .refs(tx, w.repo.id, "refs/heads/")
+        .into_iter()
+        .map(|r| r.target)
+        .collect();
+    let on_a_branch = |(path, id): &(String, ObjectId)| {
+        tips.iter().any(|tip| {
+            git.expression(tx, w.repo.id, &format!("{tip}:{path}"))
+                .is_ok_and(|o| o.id == *id)
+        })
+    };
+    if scoped && written.iter().all(on_a_branch) {
+        return Ok(());
+    }
+    Err(ApiError::not_found().with_docs(format!("{DOCS}#{}", w.anchor)))
 }
 
 const WORKFLOWS: &str = ".github/workflows";
 
-/// Whether the tree at `path` of `target` holds a file that `base` lacks or holds with other
-/// contents, the "adds or modifies" of the release docs; a file that only `base` holds does
-/// not count.
-fn adds_or_modifies(
+/// Collects into `out` each file under `path` of `target` that `base` lacks or holds with
+/// other contents, the "adds or modifies" of the release docs, with its blob; a file that only
+/// `base` holds does not count.
+fn written_workflows(
     tx: &Tx,
     git: &Git,
     repo: i64,
     (base, target): (Option<ObjectId>, ObjectId),
     path: &str,
-) -> Result<bool, ApiError> {
+    out: &mut Vec<(String, ObjectId)>,
+) -> Result<(), ApiError> {
     let entries = match git.expression(tx, repo, &format!("{target}:{path}")) {
         Ok(object) => match object.data {
             ObjectData::Tree(entries) => entries,
-            _ => return Ok(false),
+            _ => return Ok(()),
         },
-        Err(GitError::NotFound | GitError::WrongKind) => return Ok(false),
+        Err(GitError::NotFound | GitError::WrongKind) => return Ok(()),
         Err(e) => return Err(e.into()),
     };
     for entry in entries.iter() {
         let inner = format!("{path}/{}", entry.name);
         if entry.mode == EntryMode::Tree {
-            if adds_or_modifies(tx, git, repo, (base, target), &inner)? {
-                return Ok(true);
-            }
+            written_workflows(tx, git, repo, (base, target), &inner, out)?;
             continue;
         }
         let held = base.map(|b| git.expression(tx, repo, &format!("{b}:{inner}")));
         match held {
             Some(Ok(object)) if object.id == entry.id => {}
             Some(Ok(_) | Err(GitError::NotFound | GitError::WrongKind)) | None => {
-                return Ok(true);
+                out.push((inner, entry.id));
             }
             Some(Err(e)) => return Err(e.into()),
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 /// The commit at which a release must make its tag now: `None` when the tag exists or the

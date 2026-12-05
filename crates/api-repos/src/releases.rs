@@ -54,10 +54,10 @@ pub(crate) fn modified_at(tx: &Tx, r: &Release) -> Timestamp {
         .fold(r.updated_at, Timestamp::max)
 }
 
-/// The assets of the release in GitHub's order, by name.
+/// The assets of the release in GitHub's order, by name without case.
 pub(crate) fn assets_of(tx: &Tx, release_id: i64) -> Vec<&Arc<ReleaseAsset>> {
     let mut assets: Vec<_> = tx.table::<ReleaseAssets>().children(release_id).collect();
-    assets.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    assets.sort_by_cached_key(|a| (a.name.to_ascii_lowercase(), a.name.clone(), a.id));
     assets
 }
 
