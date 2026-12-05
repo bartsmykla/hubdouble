@@ -227,12 +227,16 @@ async fn an_unknown_commit_or_an_empty_repository_is_refused() {
     let unknown = client
         .get("repos/acme/public/commits/0000000000000000000000000000000000000000/branches-where-head")
         .await;
+    let trailing = client
+        .get("repos/acme/public/commits/main%7E0%C3%A9/branches-where-head")
+        .await;
     let empty = client
         .get("repos/acme/empty/commits/main/branches-where-head")
         .await;
 
     // Then the first is 422 without errors, as live BurntSushi/ripgrep answered on 2026-12-03, and the second 409
     assert_eq!(unknown.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(trailing.status, StatusCode::UNPROCESSABLE_ENTITY);
     let body: Value = unknown.json();
     assert!(body.get("errors").is_none(), "{body}");
     assert!(

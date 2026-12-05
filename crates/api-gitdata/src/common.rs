@@ -250,6 +250,9 @@ pub(crate) fn commit_or_prefix(
     let mut found = named(&rev[..start])?;
     let mut rest = &rev[start..];
     while let Some(op) = rest.chars().next() {
+        if op != '~' && op != '^' {
+            return None;
+        }
         let digits = rest[1..]
             .find(|c: char| !c.is_ascii_digit())
             .map_or(rest.len(), |end| end + 1);
@@ -268,9 +271,6 @@ pub(crate) fn commit_or_prefix(
         } else {
             count.saturating_sub(1)
         };
-        if op != '~' && op != '^' {
-            return None;
-        }
         for _ in 0..steps {
             let id = *found.1.parents.get(parent)?;
             found = commit_at(git, tx, repo, &id.to_string())?;
