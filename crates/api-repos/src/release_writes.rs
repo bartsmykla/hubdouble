@@ -7,7 +7,7 @@ use hubdouble_admin::Registrar;
 use hubdouble_api_gitdata::branch_rules::{Before, push_violations, refusal, tag_violations};
 use hubdouble_api_gitdata::denied_workflow;
 use hubdouble_auth::Actor;
-use hubdouble_git::{Git, ObjectData, ObjectId};
+use hubdouble_git::{EntryMode, Git, GitError, ObjectData, ObjectId};
 use hubdouble_model::{ApiError, FieldError, Release, Repo, Timestamp, node_id};
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Deleted, ReleaseAssets, Releases, Table, Tx, TxMut};
@@ -43,11 +43,14 @@ pub(crate) enum MakeLatest {
 
 /// The release that each repository marked as its latest with `make_latest: true`, and the
 /// releases written with `make_latest: false`, which the creation-date order passes over.
-/// A repository without a mark takes its latest release by that order (`legacy`).
+/// A repository without a mark takes its latest release by that order (`legacy`). `written`
+/// holds the time of each repository's last release write, which may change which release is
+/// the latest without changing that release.
 #[derive(Clone, Default)]
 pub(crate) struct LatestReleases {
     marked: HashMap<i64, i64>,
     passed_over: HashMap<i64, i64>,
+    written: HashMap<i64, Timestamp>,
 }
 
 impl Table for LatestReleases {}
@@ -55,8 +58,16 @@ impl Table for LatestReleases {}
 impl LatestReleases {
     pub(crate) fn rows(&self, repo_id: i64) -> usize {
         usize::from(self.marked.contains_key(&repo_id))
+            + usize::from(self.written.contains_key(&repo_id))
             + self.passed_over.values().filter(|r| **r == repo_id).count()
     }
+}
+
+fn written(tx: &mut TxMut<'_>, repo_id: i64, now: Timestamp) {
+    tx.table_mut::<LatestReleases>()
+        .get_mut()
+        .written
+        .insert(repo_id, now);
 }
 
 #[expect(
@@ -70,6 +81,7 @@ fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
         let mut table = tx.table_mut::<LatestReleases>();
         let latest = table.get_mut();
         latest.marked.remove(&repo.id);
+        latest.written.remove(&repo.id);
         latest.passed_over.retain(|_, r| *r != repo.id);
     }
     Ok(())
@@ -202,7 +214,7 @@ fn refuse_discussion(category: Option<&str>, anchor: &str) -> Result<(), ApiErro
 
 /// The committer date of the release's commit, which GitHub gives as `created_at`, or `now`
 /// while neither the tag nor the target names a commit.
-fn commit_date(
+pub(crate) fn commit_date(
     tx: &Tx,
     git: &Git,
     repo: &Repo,
@@ -255,10 +267,53 @@ fn check_workflows(tx: &Tx, git: &Git, actor: &Actor, w: &TagWrite<'_>) -> Resul
     };
     let name = format!("refs/tags/{}", w.tag);
     let head = git.resolve_ref(tx, w.repo.id, "HEAD").ok();
+    if !adds_or_modifies(tx, git, w.repo.id, (head, commit), WORKFLOWS)? {
+        return Ok(());
+    }
     match denied_workflow(tx, git, actor, (w.repo, &name, Before::Now), head, commit)? {
         Some(_) => Err(ApiError::not_found().with_docs(format!("{DOCS}#{}", w.anchor))),
         None => Ok(()),
     }
+}
+
+const WORKFLOWS: &str = ".github/workflows";
+
+/// Whether the tree at `path` of `target` holds a file that `base` lacks or holds with other
+/// contents, the "adds or modifies" of the release docs; a file that only `base` holds does
+/// not count.
+fn adds_or_modifies(
+    tx: &Tx,
+    git: &Git,
+    repo: i64,
+    (base, target): (Option<ObjectId>, ObjectId),
+    path: &str,
+) -> Result<bool, ApiError> {
+    let entries = match git.expression(tx, repo, &format!("{target}:{path}")) {
+        Ok(object) => match object.data {
+            ObjectData::Tree(entries) => entries,
+            _ => return Ok(false),
+        },
+        Err(GitError::NotFound | GitError::WrongKind) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries.iter() {
+        let inner = format!("{path}/{}", entry.name);
+        if entry.mode == EntryMode::Tree {
+            if adds_or_modifies(tx, git, repo, (base, target), &inner)? {
+                return Ok(true);
+            }
+            continue;
+        }
+        let held = base.map(|b| git.expression(tx, repo, &format!("{b}:{inner}")));
+        match held {
+            Some(Ok(object)) if object.id == entry.id => {}
+            Some(Ok(_) | Err(GitError::NotFound | GitError::WrongKind)) | None => {
+                return Ok(true);
+            }
+            Some(Err(e)) => return Err(e.into()),
+        }
+    }
+    Ok(false)
 }
 
 /// The commit at which a release must make its tag now: `None` when the tag exists or the
@@ -379,6 +434,7 @@ fn created(ctx: &Ctx<'_>, release: &Release) -> Result<Reply, ApiError> {
 
 fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     const ANCHOR: &str = "create-a-release";
+    crate::invitations::object_body(ctx)?;
     let e: Edit = ctx.body()?;
     let tag = e.tag_name.ok_or_else(|| {
         ApiError::unprocessable("Invalid request.\n\n\"tag_name\" wasn't supplied.")
@@ -442,6 +498,7 @@ fn create(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         updated_at: now,
     };
     tx.table_mut::<Releases>().insert(release.clone())?;
+    written(tx, repo.id, now);
     if !release.draft && !release.prerelease {
         mark_latest(tx, &release, e.make_latest.unwrap_or(MakeLatest::True));
     }
@@ -476,7 +533,13 @@ fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn latest(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
     let release = latest_release(ctx.tx(), repo.id).ok_or_else(ApiError::not_found)?;
-    let at = modified_at(ctx.tx(), release);
+    let written = ctx
+        .tx()
+        .table::<LatestReleases>()
+        .written
+        .get(&repo.id)
+        .copied();
+    let at = modified_at(ctx.tx(), release).max(written.unwrap_or_default());
     Ok(Reply::json(&render(ctx.tx(), ctx.urls(), release)?)?.modified(at))
 }
 
@@ -502,6 +565,7 @@ fn changes(old: &Release, new: &Release) -> Map<String, Value> {
 
 fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     const ANCHOR: &str = "update-a-release";
+    crate::invitations::object_body(ctx)?;
     let e: Edit = ctx.body()?;
     let old = find(ctx)?;
     check_body(e.body.as_deref())?;
@@ -569,6 +633,7 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         new.created_at = commit_date(tx, git, &repo, at, old.created_at);
     }
     tx.table_mut::<Releases>().replace(new.clone())?;
+    written(tx, repo.id, now);
     if !new.draft && !new.prerelease {
         let became_full = published || old.prerelease;
         match e.make_latest {
@@ -600,8 +665,10 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let release = find(ctx)?;
     let by = sender(ctx)?.id;
+    let now = ctx.now();
     let (tx, git) = ctx.tx_mut_and_git()?;
     send(tx, git, &release, ("deleted", by), None)?;
+    written(tx, release.repo_id, now);
     let assets: Vec<_> = tx
         .table::<ReleaseAssets>()
         .children(release.id)

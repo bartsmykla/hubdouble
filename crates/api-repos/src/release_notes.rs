@@ -45,6 +45,7 @@ struct Body {
 }
 
 fn handle(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    crate::invitations::object_body(ctx)?;
     let b: Body = ctx.body()?;
     let tag = b.tag_name.ok_or_else(|| {
         ApiError::unprocessable("Invalid request.\n\n\"tag_name\" wasn't supplied.").with_docs(DOCS)
@@ -150,6 +151,15 @@ fn merged(issue: &Issue) -> Option<(Timestamp, Option<&str>)> {
         .pull
         .as_ref()
         .and_then(|p| p.merged_at.map(|at| (at, p.merge_commit_sha.as_deref())))
+}
+
+/// A tag name as a URL path: each segment escaped, so a `#` or `?` that git allows in a tag
+/// stays in the path, with the `/` between segments kept.
+fn ref_path(tag: &str) -> String {
+    tag.split('/')
+        .map(hubdouble_render::escape)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// GitHub's mention of an account in release notes: a bot's login without `[bot]`.
@@ -281,16 +291,14 @@ pub(crate) fn generate(tx: &Tx, git: &Git, repo: &Repo, ask: &Ask<'_>) -> Result
         body.extend(newcomers);
         body.push('\n');
     }
+    let tag = ref_path(ask.tag);
     match &previous {
-        Some((tag, _)) => {
-            let _ = write!(
-                body,
-                "**Full Changelog**: {site}/compare/{tag}...{}",
-                ask.tag
-            );
+        Some((before, _)) => {
+            let before = ref_path(before);
+            let _ = write!(body, "**Full Changelog**: {site}/compare/{before}...{tag}");
         }
         None => {
-            let _ = write!(body, "**Full Changelog**: {site}/commits/{}", ask.tag);
+            let _ = write!(body, "**Full Changelog**: {site}/commits/{tag}");
         }
     }
     Ok(Notes {
@@ -348,7 +356,13 @@ fn write_changes(
 
 #[cfg(test)]
 mod tests {
-    use super::handle_of;
+    use super::{handle_of, ref_path};
+
+    #[test]
+    fn a_tag_keeps_its_slashes_and_escapes_what_ends_a_path() {
+        assert_eq!(ref_path("release/v2#candidate"), "release/v2%23candidate");
+        assert_eq!(ref_path("v2.106.0"), "v2.106.0");
+    }
 
     #[test]
     fn a_bot_is_mentioned_without_its_suffix() {

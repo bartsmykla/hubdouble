@@ -703,6 +703,149 @@ async fn created_at_is_the_commit_date_and_orders_legacy_latest_releases() {
 }
 
 #[tokio::test]
+async fn deleting_the_latest_release_never_answers_the_old_latest_as_unchanged() {
+    // Given two releases, the second the latest, read once
+    let server = start(Vec::new()).await;
+    let one = create(&server, &json!({"tag_name": "v1.0.0"})).await;
+    server.clock.advance(60);
+    let two = create(&server, &json!({"tag_name": "v2.0.0"})).await;
+    let client = alice(&server);
+    let latest = format!("{RELEASES}/latest");
+    let first = client.get(&latest).await;
+    assert_eq!(first.json()["id"], two["id"]);
+
+    // When the second is deleted a minute later
+    server.clock.advance(60);
+    let deleted = client
+        .call(Method::DELETE, &format!("{RELEASES}/{}", two["id"]))
+        .await;
+    let mut since = HeaderMap::new();
+    since.insert(
+        "if-modified-since",
+        HeaderValue::from_str(first.header("last-modified")).unwrap(),
+    );
+    let after = client.call_headers(Method::GET, &latest, since).await;
+
+    // Then the first is answered as the latest, not a 304 for the deleted one
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(after.status, StatusCode::OK);
+    assert_eq!(after.json()["id"], one["id"]);
+}
+
+#[tokio::test]
+async fn a_release_write_takes_only_an_object_body() {
+    // Given a release with an asset
+    let server = start(Vec::new()).await;
+    let release = create(&server, &json!({"tag_name": "v2.0.0"})).await;
+    let path = format!("{RELEASES}/{}", release["id"]);
+    let asset = alice(&server)
+        .call_json_headers(
+            Method::POST,
+            &format!("{path}/assets?name=a.txt"),
+            b"a".to_vec(),
+            headers("text/plain"),
+        )
+        .await
+        .json()["id"]
+        .clone();
+    let client = alice(&server);
+
+    // When each write is sent a JSON array in place of its object
+    let created = client
+        .call_json(Method::POST, RELEASES, &json!(["v3.0.0"]))
+        .await;
+    let updated = client
+        .call_json(Method::PATCH, &path, &json!(["v9.0.0"]))
+        .await;
+    let renamed = client
+        .call_json(
+            Method::PATCH,
+            &format!("{RELEASES}/assets/{asset}"),
+            &json!(["renamed.zip", "Label"]),
+        )
+        .await;
+    let notes = client
+        .call_json(
+            Method::POST,
+            &format!("{RELEASES}/generate-notes"),
+            &json!(["v3.0.0"]),
+        )
+        .await;
+
+    // Then each is refused and nothing changes
+    for answer in [&created, &updated, &renamed, &notes] {
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(client.get(&path).await.json()["tag_name"], json!("v2.0.0"));
+    assert_eq!(
+        client
+            .get(&format!("{RELEASES}/assets/{asset}"))
+            .await
+            .json()["name"],
+        json!("a.txt")
+    );
+}
+
+#[tokio::test]
+async fn a_target_that_only_lacks_a_workflow_of_the_default_branch_needs_no_workflows_permission() {
+    // Given a workflow added to main after develop branched, and an installation that may
+    // write contents only
+    let server = start(vec![
+        json!({"kind": "app", "id": 4003, "slug": "releaser", "owner": "acme",
+               "public_key": APP_PUBLIC_KEY,
+               "permissions": {"contents": "write", "metadata": "read"}}),
+        json!({"kind": "installation", "id": 5003, "app": "releaser", "account": "acme",
+               "repository_selection": "all"}),
+    ])
+    .await;
+    let services = server.server.services();
+    let main = branch_tip(&server, "main");
+    let author = Signature::seed();
+    services
+        .store
+        .update(|tx| {
+            services
+                .git
+                .commit(
+                    tx,
+                    PUBLIC_REPO_ID,
+                    ALICE_ID,
+                    "main",
+                    Some(main),
+                    &[FileChange::Write {
+                        path: ".github/workflows/ci.yml".to_owned(),
+                        data: Arc::from(&b"on: push\n"[..]),
+                        mode: EntryMode::File,
+                    }],
+                    "add a workflow",
+                    &author,
+                    &author,
+                    false,
+                )
+                .map_err(Into::into)
+        })
+        .unwrap_or_else(|e| panic!("commit: {e:?}"));
+    let app = installation_of(
+        &server,
+        (4003, 5003),
+        "ghs_w200000000000000000000000000000000a2",
+        &[("contents", Access::Write), ("metadata", Access::Read)],
+    );
+
+    // When the installation releases develop, which only lacks that workflow
+    let answer = app
+        .post(
+            RELEASES,
+            &json!({"tag_name": "v2.0.0", "target_commitish": "develop"}),
+        )
+        .await;
+
+    // Then the docs' "adds or modifies" does not apply, and the release is made
+    assert_eq!(answer.status, StatusCode::CREATED);
+    assert_eq!(tag_target(&server, "v2.0.0"), Some(main));
+}
+
+#[tokio::test]
 async fn an_asset_write_changes_the_last_modified_time_of_its_release() {
     // Given a release read once
     let server = start(Vec::new()).await;
