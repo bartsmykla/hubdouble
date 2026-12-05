@@ -1336,3 +1336,168 @@ async fn relationships_in_a_personal_repository_send_deliveries_without_an_organ
     );
     assert!(personal.iter().all(|p| p.get("organization").is_none()));
 }
+
+fn relationship_calls(issue: &Made, other: &Made) -> Vec<(Method, String, Value)> {
+    let n = issue.number;
+    let id = other.id;
+    let sub = json!({"sub_issue_id": id});
+    let by = json!({"issue_id": id});
+    let none = json!({});
+    vec![
+        (Method::GET, format!("issues/{n}/sub_issues"), none.clone()),
+        (Method::POST, format!("issues/{n}/sub_issues"), sub.clone()),
+        (Method::DELETE, format!("issues/{n}/sub_issue"), sub),
+        (
+            Method::PATCH,
+            format!("issues/{n}/sub_issues/priority"),
+            json!({"sub_issue_id": id, "after_id": id}),
+        ),
+        (Method::GET, format!("issues/{n}/parent"), none.clone()),
+        (
+            Method::GET,
+            format!("issues/{n}/dependencies/blocked_by"),
+            none.clone(),
+        ),
+        (
+            Method::POST,
+            format!("issues/{n}/dependencies/blocked_by"),
+            by.clone(),
+        ),
+        (
+            Method::DELETE,
+            format!("issues/{n}/dependencies/blocked_by/{id}"),
+            none.clone(),
+        ),
+        (
+            Method::GET,
+            format!("issues/{n}/dependencies/blocking"),
+            none.clone(),
+        ),
+        (Method::GET, format!("issues/{n}/relates_to"), none.clone()),
+        (Method::POST, format!("issues/{n}/relates_to"), by),
+        (Method::DELETE, format!("issues/{n}/relates_to/{id}"), none),
+    ]
+}
+
+#[tokio::test]
+async fn every_relationship_route_hides_an_unseen_repository_and_needs_an_issues_grant() {
+    // Given an issue of each repository with a sub-issue, a blocker and a related issue, a
+    // reader who cannot see acme/private, and an installation on acme/public with metadata only
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let mut ids_of = Vec::new();
+    for repo in [REPO, PRIVATE] {
+        let issue_of = issue(&alice, repo, "issue").await;
+        let other = issue(&alice, repo, "other").await;
+        let path = format!("{repo}/issues/{}", issue_of.number);
+        let made = [
+            alice
+                .post(
+                    &format!("{path}/sub_issues"),
+                    &json!({"sub_issue_id": other.id}),
+                )
+                .await,
+            alice
+                .post(
+                    &format!("{path}/dependencies/blocked_by"),
+                    &json!({"issue_id": other.id}),
+                )
+                .await,
+            alice
+                .post(
+                    &format!("{path}/relates_to"),
+                    &json!({"issue_id": other.id}),
+                )
+                .await,
+        ];
+        for answer in made {
+            assert_eq!(answer.status, StatusCode::CREATED, "{}", answer.json());
+        }
+        ids_of.push((issue_of, other));
+    }
+    installation_token(&server, METADATA_TOKEN, &[("metadata", Access::Read)]);
+    let metadata = client(&server, METADATA_TOKEN);
+    let bob = client(&server, BOB_TOKEN);
+    let (public_issue, public_other) = &ids_of[0];
+    let (private_issue, private_other) = &ids_of[1];
+    let hidden_calls = relationship_calls(private_issue, private_other);
+    let denied_calls = relationship_calls(public_issue, public_other);
+    assert_eq!(hidden_calls.len(), 12);
+
+    for ((method, hidden_path, body), (_, denied_path, _)) in
+        hidden_calls.into_iter().zip(denied_calls)
+    {
+        // When the reader calls the route on acme/private and the installation on acme/public
+        let hidden = bob
+            .call_json(method.clone(), &format!("{PRIVATE}/{hidden_path}"), &body)
+            .await;
+        let denied = metadata
+            .call_json(method.clone(), &format!("{REPO}/{denied_path}"), &body)
+            .await;
+
+        // Then the first finds no repository and the second lacks the issues grant
+        assert_eq!(
+            hidden.status,
+            StatusCode::NOT_FOUND,
+            "{method} {hidden_path}"
+        );
+        assert_eq!(
+            denied.status,
+            StatusCode::FORBIDDEN,
+            "{method} {denied_path}"
+        );
+        assert!(
+            denied
+                .header("x-accepted-github-permissions")
+                .contains("issues="),
+            "{method} {denied_path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_sub_issue_in_an_archived_repository_is_neither_added_nor_removed() {
+    // Given an issue of acme/team under a parent of acme/public, another issue of acme/team,
+    // and acme/team archived
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let parent = issue(&alice, REPO, "parent").await;
+    let attached = issue(&alice, TEAM, "attached").await;
+    let loose = issue(&alice, TEAM, "loose").await;
+    assert_eq!(
+        add_sub(&alice, &parent, &attached).await.status,
+        StatusCode::CREATED
+    );
+    archive(&server, TEAM_REPO_ID);
+
+    // When an admin of both adds the loose issue and removes the attached one
+    let added = add_sub(&alice, &parent, &loose).await;
+    let removed = alice
+        .call_json(
+            Method::DELETE,
+            &format!("{REPO}/issues/{}/sub_issue", parent.number),
+            &json!({"sub_issue_id": attached.id}),
+        )
+        .await;
+
+    // Then both get the archive refusal with the operation's documentation link, and the
+    // parent keeps its one sub-issue
+    assert_eq!(added.status, StatusCode::FORBIDDEN);
+    assert!(
+        added.json()["documentation_url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("#add-sub-issue"))
+    );
+    assert_eq!(removed.status, StatusCode::FORBIDDEN);
+    assert!(
+        removed.json()["documentation_url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with("#remove-sub-issue"))
+    );
+    let listed = read(
+        &alice,
+        &format!("{REPO}/issues/{}/sub_issues", parent.number),
+    )
+    .await;
+    assert_eq!(ids(&listed), [attached.id]);
+}
