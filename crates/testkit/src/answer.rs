@@ -88,6 +88,23 @@ fn client_undescribed(id: &str, status: u16) -> bool {
         .any(|e| e.operation_id == id && e.status == status && !e.command.is_empty())
 }
 
+/// The only answers whose error body is the empty object `{}`, which their documented schema
+/// also gives, in place of a message. The same status of a missing resource answers the usual
+/// error body, as live `gh api -i gists/00000000000000000000000000000000/star` did, and that
+/// body is checked as an error body only.
+const EMPTY_OBJECT_ON_LIVE_GITHUB: [LiveEvidence; 1] = [LiveEvidence {
+    operation_id: "gists/check-is-starred",
+    status: 404,
+    command: "gh api -i gists/6cad326836d38bd3a7ae/star",
+    date: "2026-12-02",
+}];
+
+fn live_empty_object(id: &str, status: u16) -> bool {
+    EMPTY_OBJECT_ON_LIVE_GITHUB
+        .iter()
+        .any(|e| e.operation_id == id && e.status == status && !e.command.is_empty())
+}
+
 fn live_without_docs(id: &str, status: u16) -> bool {
     NO_DOCS_ON_LIVE_GITHUB
         .iter()
@@ -786,7 +803,27 @@ fn needs_sign_in(method: &str, op: &Operation) -> bool {
         || under("/installation")
         || jwt
         || SIGNED_IN_READS.contains(&op.id)
+        || SIGNED_IN_ON_LIVE_GITHUB
+            .iter()
+            .any(|e| e.operation_id == op.id && !e.command.is_empty())
 }
+
+/// Reads that the table marks permissionless, where live GitHub still asks an anonymous caller
+/// to sign in before it reads `Accept`.
+const SIGNED_IN_ON_LIVE_GITHUB: [LiveEvidence; 2] = [
+    LiveEvidence {
+        operation_id: "gists/list-starred",
+        status: 401,
+        command: "curl -i -H 'Accept: image/png' https://api.github.com/gists/starred",
+        date: "2026-12-02",
+    },
+    LiveEvidence {
+        operation_id: "gists/check-is-starred",
+        status: 401,
+        command: "curl -i -H 'Accept: image/png' https://api.github.com/gists/6cad326836d38bd3a7ae/star",
+        date: "2026-12-02",
+    },
+];
 
 fn unsupported_accept(id: &str, asked: &str) -> bool {
     let served = |range: &str| {
@@ -934,7 +971,10 @@ fn documented_answer(x: &Exchange<'_>, id: &str, response: &Value) -> Vec<String
             Some(_) if x.method == "HEAD" => {}
             Some(media) => match serde_json::from_slice::<Value>(x.body) {
                 Ok(body) => {
+                    let error_in_place_of_empty = live_empty_object(id, x.status)
+                        && !body.as_object().is_some_and(serde_json::Map::is_empty);
                     if let Some(schema) = media.get("schema")
+                        && !error_in_place_of_empty
                         && let Err(e) = versioned_schema(x, id, schema, &body)
                     {
                         errors.extend(e.into_iter().map(|e| format!("{id} {}: {e}", x.status)));
@@ -1153,6 +1193,9 @@ fn error_body_with(x: &Exchange<'_>, id: &str, schema_checked: bool) -> Vec<Stri
         Ok(b) => b,
         Err(e) => return vec![format!("{id} {s}: the error body is not JSON: {e}")],
     };
+    if body.as_object().is_some_and(serde_json::Map::is_empty) && live_empty_object(id, s) {
+        return Vec::new();
+    }
     let mut errors = Vec::new();
     for field in ["message", "documentation_url"] {
         if field == "documentation_url" && body.get(field).is_none() && live_without_docs(id, s) {
@@ -1545,6 +1588,23 @@ mod tests {
             .is_err()
         );
         for e in EMPTY_BODY_ON_LIVE_GITHUB {
+            assert!(e.command.starts_with("gh api") && !e.date.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_live_evidence_key_takes_an_empty_object_as_its_error_body() {
+        let h = github_headers();
+        let yes = |_: &str| true;
+        let empty = |path| check(&exchange("GET", path, 404, &h, b"{}"), &yes);
+        assert!(empty("/gists/abc/star").is_ok());
+        assert!(empty("/gists/abc").is_err());
+        let error = br#"{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}"#;
+        let missing = check(&exchange("GET", "/gists/abc/star", 404, &h, error), &yes);
+        assert!(missing.is_ok());
+        let half = br#"{"message":"Not Found"}"#;
+        assert!(check(&exchange("GET", "/gists/abc/star", 404, &h, half), &yes).is_err());
+        for e in EMPTY_OBJECT_ON_LIVE_GITHUB {
             assert!(e.command.starts_with("gh api") && !e.date.is_empty());
         }
     }

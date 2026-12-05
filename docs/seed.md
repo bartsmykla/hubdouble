@@ -395,6 +395,32 @@ A link to a social account on a user's profile, taken as `POST /user/social_acco
   url: https://x.com/sam
 ```
 
+## `gist`
+
+A gist of a user with its first revision, and the users who starred it.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `id` | 1 to 64 lowercase hex digits | No | 32 hex digits made from the allocated row ID |
+| `owner` | User login string | Yes | None |
+| `public` | Boolean | No | `false`, a secret gist |
+| `description` | String | No | `null` |
+| `files` | Map of file name to content string | Yes | None |
+| `created_at` | RFC 3339 time | No | `2026-01-01T00:00:00Z` |
+| `starred_by` | List of user login strings | No | `[]` |
+
+A file with blank content is left out, and a gist must keep at least one file. The ID, the node ID and the `version` of the revision depend only on the seed, so the same seed gives the same values on every start.
+
+```yaml
+- kind: gist
+  owner: sam
+  public: true
+  description: Notes
+  files:
+    notes.md: "# Notes\n"
+  starred_by: [alice]
+```
+
 ## `org_membership`
 
 | Field | Type | Required | Default |

@@ -11,7 +11,8 @@ use crate::error::AuthError;
 /// repository create operations, `private_repository_invitations`, which GitHub's access data
 /// accepts for every token family on `repos/list-invitations` beside `administration` but leaves
 /// out of that schema, and the names of GitHub's REST reference that the schema lacks: `keys`
-/// for its `git_ssh_keys`, `git_signing_ssh_public_keys`, `blocking`, and
+/// for its `git_ssh_keys`, `git_signing_ssh_public_keys`, `blocking`, `gists`, the account
+/// permission that the gist writes ask of a user token, and
 /// `installation_repositories` for a change of an installation's repositories.
 pub const APP_PERMISSIONS: &[&str] = &[
     "actions",
@@ -33,6 +34,7 @@ pub const APP_PERMISSIONS: &[&str] = &[
     "enterprise_custom_properties_for_organizations",
     "environments",
     "followers",
+    "gists",
     "git_signing_ssh_public_keys",
     "git_ssh_keys",
     "gpg_keys",
@@ -84,8 +86,9 @@ pub const APP_PERMISSIONS: &[&str] = &[
 ];
 
 /// The names of [`APP_PERMISSIONS`] that an App holds for its user access tokens and that an
-/// installation never holds: GitHub's installation schema has no such property.
-pub const USER_TOKEN_PERMISSIONS: &[&str] = &["installation_repositories"];
+/// installation never holds: GitHub's installation schema has no such property, and `gists` is
+/// an account permission that only a user grants.
+pub const USER_TOKEN_PERMISSIONS: &[&str] = &["gists", "installation_repositories"];
 
 /// The App permissions whose reads GitHub serves as public data: the permissions of the
 /// repository and org reads that `docs/inventory/rest-permissions.tsv` marks `public_read`. A
