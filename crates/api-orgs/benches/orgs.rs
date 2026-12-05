@@ -572,12 +572,67 @@ fn owner_token() -> Arc<Token> {
     })
 }
 
+fn network(tx: &mut TxMut<'_>) -> Result<Arc<Repo>, ApiError> {
+    let network = tx.table_mut::<Repos>().insert(Repo {
+        id: 12_500,
+        node_id: node_id::entity(node_id::REPOSITORY, 12_500),
+        name: "network".into(),
+        visibility: Visibility::Internal,
+        ..repository()
+    })?;
+    let mut crowd = bench_team(1_501, "crowd", None);
+    for id in 1_000..1_000 + SIZE {
+        crowd.members.push(TeamMember {
+            user_id: id,
+            role: TeamRole::Member,
+        });
+        tx.table_mut::<Repos>().insert(Repo {
+            id: id + 30_000,
+            node_id: node_id::entity(node_id::REPOSITORY, id + 30_000),
+            owner_id: id,
+            name: "network".into(),
+            fork_of: Some(network.id),
+            ..repository()
+        })?;
+    }
+    let mut solo = bench_team(1_500, "solo", None);
+    solo.repos.push(TeamRepo {
+        repo_id: network.id,
+        role: RepoRole::Read,
+    });
+    tx.table_mut::<Teams>().insert(solo)?;
+    crowd.repos.push(TeamRepo {
+        repo_id: network.id,
+        role: RepoRole::Read,
+    });
+    tx.table_mut::<Teams>().insert(crowd)?;
+    tx.table_mut::<Accounts>().insert(account(
+        9,
+        "other",
+        AccountKind::Organization,
+        node_id::ORGANIZATION,
+    ))?;
+    tx.table_mut::<Memberships>().insert(Membership {
+        id: 5,
+        org_id: 9,
+        user_id: 2,
+        role: OrgRole::Admin,
+        state: MembershipState::Active,
+    })?;
+    tx.table_mut::<Teams>().insert(Team {
+        org_id: 9,
+        ..bench_team(1_600, "others", None)
+    })?;
+    Ok(network)
+}
+
 struct TeamWorld {
     store: Store,
     git: Git,
     rest: Registry,
     actor: Actor,
     repo: Arc<Repo>,
+    network: Arc<Repo>,
     clock: ManualClock,
     urls: Urls,
     headers: HeaderMap,
@@ -587,6 +642,7 @@ impl TeamWorld {
     fn new() -> Self {
         let (store, git, rest, _) = server();
         let (actor, repo) = store.update(team_world).unwrap_or_else(|e| panic!("{e}"));
+        let network = store.update(network).unwrap_or_else(|e| panic!("{e}"));
         let urls = store
             .view(|tx| Ok(Urls::new(tx.config(), "")))
             .unwrap_or_else(|e| panic!("{e}"));
@@ -596,22 +652,26 @@ impl TeamWorld {
             rest,
             actor,
             repo,
+            network,
             clock: ManualClock::new(Timestamp::SEED),
             urls,
             headers: HeaderMap::new(),
         };
         let member = Bytes::from_static(br#"{"role":"member"}"#);
         for id in 3_000..3_000 + SIZE {
-            world.write(
-                &Method::PUT,
-                &format!("/orgs/acme/teams/big/memberships/outsider-{id}"),
-                &member,
-            );
+            for team in ["acme/teams/big", "other/teams/others"] {
+                world.write(
+                    &Method::PUT,
+                    &format!("/orgs/{team}/memberships/outsider-{id}"),
+                    &member,
+                    &world.repo,
+                );
+            }
         }
         world
     }
 
-    fn write(&self, method: &Method, path: &str, body: &Bytes) -> Reply {
+    fn write(&self, method: &Method, path: &str, body: &Bytes, repo: &Arc<Repo>) -> Reply {
         let route = self
             .rest
             .route(method, path)
@@ -627,7 +687,7 @@ impl TeamWorld {
                     headers: &self.headers,
                     body,
                     actor: black_box(&self.actor),
-                    repo: Some(&self.repo),
+                    repo: Some(repo),
                     git: &self.git,
                     read_jobs: &ReadJobs::default(),
                     access: Access::Write(tx.reborrow()),
@@ -650,6 +710,7 @@ fn team_lists(c: &mut Criterion) {
         clock,
         urls,
         headers,
+        ..
     } = &world;
     let lists = [
         (
@@ -706,7 +767,8 @@ fn team_lists(c: &mut Criterion) {
 
 fn team_writes(c: &mut Criterion) {
     let world = TeamWorld::new();
-    let write = |method: Method, path: &str, body: &Bytes| world.write(&method, path, body);
+    let write =
+        |method: Method, path: &str, body: &Bytes| world.write(&method, path, body, &world.repo);
     let member = Bytes::from_static(br#"{"role":"member"}"#);
     let none = Bytes::new();
     let membership = "/orgs/acme/teams/big/memberships/member-1000";
@@ -730,6 +792,26 @@ fn team_writes(c: &mut Criterion) {
             });
         },
     );
+    let solo = "/orgs/acme/teams/solo/repos/acme/network";
+    c.bench_function(
+        "DELETE and PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo} of no members, 1000 forks",
+        |b| {
+            b.iter(|| {
+                world.write(&Method::DELETE, solo, &none, &world.network);
+                world.write(&Method::PUT, solo, &read, &world.network)
+            });
+        },
+    );
+    let crowd = "/orgs/acme/teams/crowd/repos/acme/network";
+    c.bench_function(
+        "DELETE and PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo} of 1000 members with a fork each",
+        |b| {
+            b.iter(|| {
+                world.write(&Method::DELETE, crowd, &none, &world.network);
+                world.write(&Method::PUT, crowd, &read, &world.network)
+            });
+        },
+    );
     let moves = [
         Bytes::from_static(br#"{"parent_team_id":4}"#),
         Bytes::from_static(br#"{"parent_team_id":3}"#),
@@ -745,7 +827,7 @@ fn team_writes(c: &mut Criterion) {
     );
     let create = Bytes::from_static(br#"{"name":"Bench","privacy":"closed"}"#);
     c.bench_function(
-        "POST and DELETE /orgs/{org}/teams in an organization of 1003 teams",
+        "POST and DELETE /orgs/{org}/teams in an organization of 1005 teams",
         |b| {
             b.iter(|| {
                 write(Method::POST, "/orgs/acme/teams", &create);
