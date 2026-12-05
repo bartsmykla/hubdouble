@@ -676,7 +676,9 @@ fn named_after_org_check(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<Team>), Api
     named(ctx)
 }
 
-/// `PUT` of a repository on a team; without `permission`, the team's own default applies.
+/// `PUT` of a repository on a team; without `permission`, the team's own default applies. The
+/// caller must first have checked the organization's SSO and found the team as one the
+/// signed-in caller can see, as GitHub asks that the caller "must be able to see the team".
 pub fn add_team_repo(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Team) -> Result<Reply, ApiError> {
     let repo = team_repository(ctx, org)?;
     administers(ctx, org, &repo)?;
@@ -701,7 +703,9 @@ fn remove_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     remove_team_repo(ctx, &org, &t)
 }
 
-/// `DELETE` of a repository from a team, by a team manager or an admin of the repository.
+/// `DELETE` of a repository from a team, by a team manager or an admin of the repository. The
+/// caller must first have checked the organization's SSO and found the team as one the
+/// signed-in caller can see, as an admin of the repository removes it only from a visible team.
 pub fn remove_team_repo(
     ctx: &mut Ctx<'_>,
     org: &Arc<Account>,
