@@ -34,7 +34,16 @@ async fn server_with(bob: &str, extra: &[Value]) -> TestServer {
     let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
     for mut entry in fixture::seed() {
         if entry["kind"] == "app" {
-            entry["events"] = json!(["push", "create", "delete"]);
+            entry["events"] = json!([
+                "push",
+                "create",
+                "delete",
+                "pull_request",
+                "issues",
+                "repository",
+                "status",
+                "release"
+            ]);
         }
         if entry["kind"] == "repository" && entry["name"] == fixture::PUBLIC_REPO {
             entry["collaborators"] = json!([{"login": "bob", "permission": bob}]);
@@ -141,6 +150,9 @@ async fn renaming_a_branch_moves_its_tip_and_sends_create_delete_and_push() {
         .unwrap();
     assert_eq!(deleted["ref"], "feature");
     assert_eq!(deleted["sender"]["login"], "bob");
+    let mut kinds: Vec<&str> = events.iter().map(|(e, _)| e.as_str()).collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["create", "delete", "push", "push"]);
     let pushes: Vec<&Value> = events
         .iter()
         .filter(|(e, _)| e == "push")
