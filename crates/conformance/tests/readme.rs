@@ -94,6 +94,10 @@ async fn the_readme_of_a_directory_is_read_only_in_that_directory() {
         .await;
     let empty = client.get("repos/acme/bare/readme/docs").await;
     let missing = client.get("repos/acme/everywhere/readme/nope").await;
+    let slash = client.get("repos/acme/documented/readme/%2F").await;
+    let double = client
+        .get("repos/acme/everywhere/readme/docs%2F%2Fguide")
+        .await;
 
     // Then each answers the file of its own directory, as live cli/cli readme/docs answered on 2026-12-03
     let docs = readme(&docs);
@@ -102,6 +106,12 @@ async fn the_readme_of_a_directory_is_read_only_in_that_directory() {
     assert_eq!(readme(&guide)["path"], "docs/guide/README");
     assert_eq!(empty.status, StatusCode::NOT_FOUND);
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    // And a directory of only a slash reads as the repository README with its fallbacks, while a
+    // double slash names no directory, as live HaroohiePals/MarioKartToolbox readme/%2F and
+    // cli/cli readme/docs%2F%2Fprimer answered on 2026-12-05
+    assert_eq!(readme(&slash)["path"], "docs/README.rst");
+    assert_eq!(double.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

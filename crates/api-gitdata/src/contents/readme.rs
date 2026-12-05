@@ -87,7 +87,10 @@ fn readme(ctx: &Ctx<'_>, dir: Option<&str>) -> Result<Reply, ApiError> {
     let (git, tx) = (ctx.git(), ctx.tx());
     let docs = if dir.is_some() { DIR_DOCS } else { ROOT_DOCS };
     let not_found = || ApiError::not_found().with_docs(docs);
-    if !git.has_refs(tx, repo.id) || given.is_some_and(str::is_empty) {
+    if !git.has_refs(tx, repo.id)
+        || given.is_some_and(str::is_empty)
+        || dir.is_some_and(|d| d.contains("//"))
+    {
         return Err(not_found());
     }
     let (_, commit) = commit_or_prefix(git, tx, repo.id, reference).ok_or_else(|| {
@@ -101,7 +104,7 @@ fn readme(ctx: &Ctx<'_>, dir: Option<&str>) -> Result<Reply, ApiError> {
         root: commit.tree,
     };
     let (path, mode, id) = tree
-        .readme(dir.filter(|d| *d != "."))
+        .readme(dir.filter(|d| !matches!(*d, "" | ".")))
         .ok_or_else(not_found)?;
     let ObjectData::Blob(data) = git.object(tx, repo.id, id).map_err(|_| not_found())?.data else {
         return Err(not_found());
