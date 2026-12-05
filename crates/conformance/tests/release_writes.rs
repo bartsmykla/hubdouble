@@ -531,6 +531,35 @@ async fn create_refuses_a_taken_tag_a_target_that_is_no_commit_and_a_malformed_t
 }
 
 #[tokio::test]
+async fn a_body_over_125000_characters_is_a_custom_error_on_body() {
+    // Given a release, and notes of 125,001 characters
+    let server = start(Vec::new()).await;
+    let release = create(&server, &json!({"tag_name": "v2.0.0"})).await;
+    let over = "x".repeat(125_001);
+
+    // When alice creates a release with those notes, and updates the first with them
+    let created = alice(&server)
+        .post(RELEASES, &json!({"tag_name": "v3.0.0", "body": over}))
+        .await;
+    let updated = alice(&server)
+        .call_json(
+            Method::PATCH,
+            &format!("{RELEASES}/{}", release["id"]),
+            &json!({"body": over}),
+        )
+        .await;
+
+    // Then both answer GitHub's custom error on body, as intuit/auto issue 2418 quotes it
+    for answer in [&created, &updated] {
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+        let error = &answer.json()["errors"][0];
+        assert_eq!(error["resource"], json!("Release"));
+        assert_eq!(error["field"], json!("body"));
+        assert_eq!(error["code"], json!("custom"));
+    }
+}
+
+#[tokio::test]
 async fn an_update_refuses_a_tag_that_another_release_holds() {
     // Given two releases
     let server = start(Vec::new()).await;

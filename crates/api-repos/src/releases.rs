@@ -8,8 +8,8 @@ use hubdouble_admin::{Registrar, SeedCtx};
 use hubdouble_auth::{Actor, Target};
 use hubdouble_git::{Git, GitError, ObjectId};
 use hubdouble_model::{
-    AccountKind, ApiError, AssetState, Grant, Release, ReleaseAsset, Repo, Requirement, Scope,
-    Timestamp, node_id,
+    AccountKind, ApiError, AssetState, FieldError, Grant, Release, ReleaseAsset, Repo, Requirement,
+    Scope, Timestamp, node_id,
 };
 use hubdouble_render::{self as render, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Page, PageLimit, Reply, accept_header, media_ranges};
@@ -353,8 +353,17 @@ const MAX_BODY_CHARS: usize = 125_000;
 pub(crate) fn check_body(body: Option<&str>) -> Result<(), ApiError> {
     match body {
         Some(body) if body.chars().nth(MAX_BODY_CHARS).is_some() => Err(ApiError::unprocessable(
-            format!("body is too long (maximum is {MAX_BODY_CHARS} characters)"),
-        )),
+            "Validation Failed",
+        )
+        .with_error(FieldError {
+            resource: "Release".to_owned(),
+            field: "body".to_owned(),
+            code: "custom".to_owned(),
+            message: Some(format!(
+                "body is too long (maximum is {MAX_BODY_CHARS} characters)"
+            )),
+            value: None,
+        })),
         _ => Ok(()),
     }
 }
