@@ -285,9 +285,22 @@ fn check_workflows(tx: &Tx, git: &Git, actor: &Actor, w: &TagWrite<'_>) -> Resul
     let Some(commit) = target_commit(tx, git, w.repo, w.target) else {
         return Ok(());
     };
-    let head = git.resolve_ref(tx, w.repo.id, "HEAD").ok();
+    let mut bases = Vec::with_capacity(2);
+    if let Ok(head) = git.resolve_ref(tx, w.repo.id, "HEAD") {
+        bases.push(head);
+        if let Some(fork) = git.merge_base(tx, w.repo.id, head, commit)? {
+            bases.push(fork);
+        }
+    }
     let mut written = Vec::new();
-    written_workflows(tx, git, w.repo.id, (head, commit), WORKFLOWS, &mut written)?;
+    written_workflows(
+        tx,
+        git,
+        w.repo.id,
+        (&bases, commit),
+        WORKFLOWS,
+        &mut written,
+    )?;
     if written.is_empty() {
         return Ok(());
     }
@@ -301,14 +314,16 @@ fn check_workflows(tx: &Tx, git: &Git, actor: &Actor, w: &TagWrite<'_>) -> Resul
 
 const WORKFLOWS: &str = ".github/workflows";
 
-/// Collects into `out` each file under `path` of `target` that `base` lacks or holds with
-/// other contents, the "adds or modifies" of the release docs, with its blob; a file that only
-/// `base` holds does not count.
+/// Collects into `out` each file under `path` of `target` that every one of `bases` lacks or
+/// holds with other contents, with its blob: the "adds or modifies" of the release docs, where
+/// the bases are the default branch's tip and its merge base with the target, so a file that
+/// the default branch changed after the target split off does not count. A file that only a
+/// base holds does not count either.
 fn written_workflows(
     tx: &Tx,
     git: &Git,
     repo: i64,
-    (base, target): (Option<ObjectId>, ObjectId),
+    (bases, target): (&[ObjectId], ObjectId),
     path: &str,
     out: &mut Vec<(String, ObjectId)>,
 ) -> Result<(), ApiError> {
@@ -323,16 +338,19 @@ fn written_workflows(
     for entry in entries.iter() {
         let inner = format!("{path}/{}", entry.name);
         if entry.mode == EntryMode::Tree {
-            written_workflows(tx, git, repo, (base, target), &inner, out)?;
+            written_workflows(tx, git, repo, (bases, target), &inner, out)?;
             continue;
         }
-        let held = base.map(|b| git.expression(tx, repo, &format!("{b}:{inner}")));
-        match held {
-            Some(Ok(object)) if object.id == entry.id => {}
-            Some(Ok(_) | Err(GitError::NotFound | GitError::WrongKind)) | None => {
-                out.push((inner, entry.id));
+        let mut held = false;
+        for base in bases {
+            match git.expression(tx, repo, &format!("{base}:{inner}")) {
+                Ok(object) if object.id == entry.id => held = true,
+                Ok(_) | Err(GitError::NotFound | GitError::WrongKind) => {}
+                Err(e) => return Err(e.into()),
             }
-            Some(Err(e)) => return Err(e.into()),
+        }
+        if !held {
+            out.push((inner, entry.id));
         }
     }
     Ok(())

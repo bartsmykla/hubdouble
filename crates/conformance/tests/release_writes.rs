@@ -813,6 +813,86 @@ async fn a_classic_token_without_the_workflow_scope_may_not_release_an_added_wor
 }
 
 #[tokio::test]
+async fn a_branch_behind_a_workflow_change_of_the_default_branch_needs_no_workflows_permission() {
+    // Given ci.yml on main, a release branch cut there, a later change of ci.yml on main, and
+    // an installation that may write contents only
+    let server = start(vec![
+        json!({"kind": "app", "id": 4003, "slug": "releaser", "owner": "acme",
+               "public_key": APP_PUBLIC_KEY,
+               "permissions": {"contents": "write", "metadata": "read"}}),
+        json!({"kind": "installation", "id": 5003, "app": "releaser", "account": "acme",
+               "repository_selection": "all"}),
+    ])
+    .await;
+    let services = server.server.services();
+    let author = Signature::seed();
+    let ci = |text: &'static [u8]| FileChange::Write {
+        path: ".github/workflows/ci.yml".to_owned(),
+        data: Arc::from(text),
+        mode: EntryMode::File,
+    };
+    services
+        .store
+        .update(|tx| {
+            let git = &services.git;
+            let main = git.resolve_ref(tx, PUBLIC_REPO_ID, "refs/heads/main")?;
+            let cut = git.commit(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                "main",
+                Some(main),
+                &[ci(b"on: push\n")],
+                "add ci",
+                &author,
+                &author,
+                false,
+            )?;
+            git.update_ref(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                "refs/heads/releases/m1",
+                None,
+                Some(cut),
+                false,
+            )?;
+            git.commit(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                "main",
+                Some(cut),
+                &[ci(b"on: [push, pull_request]\n")],
+                "bump ci",
+                &author,
+                &author,
+                false,
+            )?;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("set up: {e:?}"));
+    let app = installation_of(
+        &server,
+        (4003, 5003),
+        "ghs_w300000000000000000000000000000000a3",
+        &[("contents", Access::Write), ("metadata", Access::Read)],
+    );
+
+    // When the installation releases the release branch, whose ci.yml is main's older one
+    let answer = app
+        .post(
+            RELEASES,
+            &json!({"tag_name": "v1.0.1", "target_commitish": "releases/m1"}),
+        )
+        .await;
+
+    // Then the branch adds no workflow of its own, as live actions/runner v2.338.1 was
+    // released by github-actions[bot] from a branch behind main's codeql.yml
+    assert_eq!(answer.status, StatusCode::CREATED);
+}
+
+#[tokio::test]
 async fn a_release_of_an_annotated_tag_is_created_at_its_tagger_date() {
     // Given an annotated tag on main whose tagger date is after its commit's date
     let server = start(Vec::new()).await;
