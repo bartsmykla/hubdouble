@@ -30,7 +30,24 @@ fn set(map: &mut Vec<(String, Value)>, key: &str, value: Value) {
 }
 
 fn holds(map: &[(String, Value)], name: &str) -> bool {
-    !name.contains("[]") && split(name).is_some_and(|(key, _)| map.iter().any(|(k, _)| k == key))
+    if name.contains("[]") {
+        return false;
+    }
+    let mut level = map;
+    let mut parts = name.split(['[', ']']).filter(|p| !p.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        let Some((_, found)) = level.iter().find(|(k, _)| k == part) else {
+            return false;
+        };
+        if parts.peek().is_none() {
+            return true;
+        }
+        let Value::Map(inner) = found else {
+            return false;
+        };
+        level = inner;
+    }
+    true
 }
 
 fn fresh(name: &str, value: &str) -> Result<Value, Conflict> {
@@ -119,6 +136,14 @@ mod tests {
             read(&[("since[][a]", "1"), ("since[key]", "2")]),
             Err(Conflict)
         );
+        assert_eq!(
+            read(&[("since[][a]", "1"), ("since[][a][b]", "2")]),
+            Err(Conflict)
+        );
+        assert!(matches!(
+            read(&[("since[][a]", "1"), ("since[][a]", "2")]),
+            Ok(Some(Value::List(items))) if items.len() == 2
+        ));
         assert!(matches!(
             read(&[("since[]", "a"), ("since[][b]", "c")]),
             Ok(Some(Value::List(_)))

@@ -622,6 +622,8 @@ async fn the_shapes_of_since_follow_the_order_github_reads_them_in() {
         "users/nobody-at-all/gists?since=2026-01-01T00:00:00Z&since%5B%5D=bad",
         "gists/public?since%5Ba%5D=1&since%5Ba%5D%5Bb%5D=2",
         "gists/public?since%5B%5D%5Ba%5D=1&since%5Bkey%5D=2",
+        "gists/public?since%5B%5D%5Ba%5D=1&since%5B%5D%5Ba%5D%5Bb%5D=2",
+        "gists/public?foo%5B%5D%5Ba%5D=1&foo%5B%5D%5Ba%5D%5Bb%5D=2",
     ] {
         assert_eq!(anonymous.get(path).await.status.as_u16(), 400, "{path}");
     }

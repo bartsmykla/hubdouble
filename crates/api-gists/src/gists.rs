@@ -362,8 +362,8 @@ fn since_shape(ctx: &Ctx<'_>) -> Result<Option<params::Value>, ApiError> {
     Ok(map.into_iter().find(|(k, _)| k == "since").map(|(_, v)| v))
 }
 
-fn since_of(ctx: &Ctx<'_>) -> Result<Option<QueryTime>, ApiError> {
-    let raw = match since_shape(ctx)? {
+fn since_of(ctx: &Ctx<'_>, shape: Option<params::Value>) -> Result<Option<QueryTime>, ApiError> {
+    let raw = match shape {
         None => return Ok(None),
         Some(params::Value::Text(raw)) => raw,
         Some(other) => return Err(invalid_since(&format!("{other:?}"))),
@@ -422,9 +422,10 @@ fn render_ids(ctx: &Ctx<'_>, ids: &[i64]) -> Result<Reply, ApiError> {
 
 fn listing<'t>(
     ctx: &'t Ctx<'_>,
+    shape: Option<params::Value>,
     gists: impl Iterator<Item = &'t Arc<Gist>>,
 ) -> Result<Reply, ApiError> {
-    let since = since_of(ctx)?;
+    let since = since_of(ctx, shape)?;
     let page = ctx.page_params()?;
     let (shown, total) = newest_page(page, usize::MAX, since, gists);
     let reply = render_ids(ctx, &shown)?;
@@ -471,9 +472,9 @@ fn full_page_links(
 }
 
 fn public(ctx: &Ctx<'_>, with_last: bool) -> Result<Reply, ApiError> {
-    since_shape(ctx)?;
+    let shape = since_shape(ctx)?;
     let page = ctx.page_params_within(&PUBLIC)?;
-    let since = since_of(ctx)?;
+    let since = since_of(ctx, shape)?;
     let all = ctx.tx().table::<Gists>().iter().filter(|g| g.public);
     let (ids, shown) = newest_page(page, PUBLIC.results, since, all);
     let reply = render_ids(ctx, &ids)?;
@@ -493,13 +494,14 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let Some(user) = caller(ctx).map(|u| u.id) else {
         return public(ctx, true);
     };
+    let shape = since_shape(ctx)?;
     let secret = reads_secret_of(ctx, user);
     let gists = ctx
         .tx()
         .table::<Gists>()
         .children(user)
         .filter(|g| secret || g.public);
-    listing(ctx, gists)
+    listing(ctx, shape, gists)
 }
 
 pub(crate) fn list_public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -507,7 +509,7 @@ pub(crate) fn list_public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    since_shape(ctx)?;
+    let shape = since_shape(ctx)?;
     let tx = ctx.tx();
     let login = ctx.param("username")?.trim_end_matches(' ');
     let user = tx
@@ -521,11 +523,12 @@ pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .table::<Gists>()
         .children(user)
         .filter(|g| secret || g.public);
-    listing(ctx, gists)
+    listing(ctx, shape, gists)
 }
 
 pub(crate) fn list_starred(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let user = crate::access::signed_in(ctx)?.id;
+    let shape = since_shape(ctx)?;
     let tx = ctx.tx();
     let gists_table = tx.table::<Gists>();
     let secret = reads_secret_of(ctx, user);
@@ -534,7 +537,7 @@ pub(crate) fn list_starred(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .children(user)
         .filter_map(|s| gists_table.get(s.gist_id))
         .filter(|g| secret || g.public);
-    listing(ctx, gists)
+    listing(ctx, shape, gists)
 }
 
 pub(crate) fn list_commits(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
