@@ -762,18 +762,15 @@ fn list_own(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .partition(|(_, org)| members::sso_passed(ctx, org));
     let me = user.id;
     let mut public: BTreeMap<i64, usize> = BTreeMap::new();
-    for (_, org) in &shown {
-        public
-            .entry(org.id)
-            .or_insert_with(|| view::public_repos(tx, org.id));
-    }
     let reply = ctx.page(&shown, |(t, org)| {
         let viewer = match crate::hierarchy::org_role(tx, org.id, me) {
             Some(OrgRole::Admin) => TeamViewer::Admin,
             Some(OrgRole::Member) => TeamViewer::Member(me),
             None => TeamViewer::Outside,
         };
-        let public = public.get(&org.id).copied().unwrap_or_default();
+        let public = *public
+            .entry(org.id)
+            .or_insert_with(|| view::public_repos(tx, org.id));
         view::full_team_as(ctx, org, t, viewer, public)
     })?;
     let orgs: BTreeSet<i64> = behind_sso.iter().map(|(_, org)| org.id).collect();
