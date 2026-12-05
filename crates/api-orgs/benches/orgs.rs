@@ -346,6 +346,74 @@ fn bench(c: &mut Criterion) {
     }
 }
 
+fn wide_world(tx: &mut TxMut<'_>) -> Result<(Actor, Arc<Repo>), ApiError> {
+    let user =
+        tx.table_mut::<Accounts>()
+            .insert(account(2, "bob", AccountKind::User, node_id::USER))?;
+    let mut last = None;
+    for i in 0..100 {
+        let org = 50_000 + i;
+        tx.table_mut::<Accounts>().insert(account(
+            org,
+            &format!("org-{i}"),
+            AccountKind::Organization,
+            node_id::ORGANIZATION,
+        ))?;
+        tx.table_mut::<Memberships>().insert(Membership {
+            id: org,
+            org_id: org,
+            user_id: 2,
+            role: OrgRole::Member,
+            state: MembershipState::Active,
+        })?;
+        for j in 0..100 {
+            let id = 60_000 + i * 100 + j;
+            last = Some(tx.table_mut::<Repos>().insert(Repo {
+                id,
+                node_id: node_id::entity(node_id::REPOSITORY, id),
+                owner_id: org,
+                name: format!("repo-{j}"),
+                visibility: if j % 2 == 0 {
+                    Visibility::Public
+                } else {
+                    Visibility::Private
+                },
+                ..repository()
+            })?);
+        }
+        let mut team = bench_team(80_000 + i, "team", None);
+        team.org_id = org;
+        team.members.push(TeamMember {
+            user_id: 2,
+            role: TeamRole::Member,
+        });
+        tx.table_mut::<Teams>().insert(team)?;
+    }
+    let repo = last.ok_or_else(|| ApiError::internal("no repository was seeded"))?;
+    Ok((
+        Actor::User {
+            token: owner_token(),
+            user,
+        },
+        repo,
+    ))
+}
+
+fn wide(c: &mut Criterion) {
+    let (store, git, rest, _) = server();
+    let (actor, repo) = store.update(wide_world).unwrap_or_else(|e| panic!("{e}"));
+    get_named(
+        c,
+        (&store, &git, &rest),
+        (&actor, &repo),
+        &[(
+            "GET /user/teams of 100 organizations of 100 repositories, per_page=1",
+            "/user/teams",
+            "per_page=1",
+        )],
+    );
+}
+
 fn loaded(c: &mut Criterion) {
     let (store, git, rest, _) = server();
     let (actor, repo) = prepare(&store).unwrap_or_else(|e| panic!("{e}"));
@@ -884,6 +952,7 @@ criterion_group!(
     benches,
     bench,
     loaded,
+    wide,
     team_lists,
     team_writes,
     fork_network
