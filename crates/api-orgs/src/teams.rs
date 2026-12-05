@@ -680,10 +680,10 @@ fn named_after_org_check(ctx: &Ctx<'_>) -> Result<(Arc<Account>, Arc<Team>), Api
 /// caller must first have checked the organization's SSO and found the team as one the
 /// signed-in caller can see, as GitHub asks that the caller "must be able to see the team".
 pub fn add_team_repo(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Team) -> Result<Reply, ApiError> {
-    let repo = team_repository(ctx, org)?;
-    administers(ctx, org, &repo)?;
     let body: Map<String, Value> = ctx.body()?;
     schema::check(&body, &[schema::field("permission", Kind::Text)], &[])?;
+    let repo = team_repository(ctx, org)?;
+    administers(ctx, org, &repo)?;
     let role = match choice(&body, "permission", &REPO_PERMISSIONS)
         .map_err(|_| invalid("TeamRepository", "permission", "invalid"))?
     {

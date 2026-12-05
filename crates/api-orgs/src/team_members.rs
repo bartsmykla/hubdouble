@@ -87,14 +87,6 @@ pub fn put_member(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Arc<Team>) -> Resul
     if !manages(ctx, org, t) {
         return Err(not_manager());
     }
-    let account = ctx
-        .tx()
-        .table::<Accounts>()
-        .by_login(ctx.param("username")?)
-        .cloned()
-        .ok_or_else(ApiError::not_found)?;
-    admin_teams::joinable(ctx.tx(), org.id, &account)?;
-    let member = hierarchy::org_role(ctx.tx(), org.id, account.id).is_some();
     let body: Map<String, Value> = ctx.body()?;
     schema::check(
         &body,
@@ -104,6 +96,14 @@ pub fn put_member(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Arc<Team>) -> Resul
         )],
         &[],
     )?;
+    let account = ctx
+        .tx()
+        .table::<Accounts>()
+        .by_login(ctx.param("username")?)
+        .cloned()
+        .ok_or_else(ApiError::not_found)?;
+    admin_teams::joinable(ctx.tx(), org.id, &account)?;
+    let member = hierarchy::org_role(ctx.tx(), org.id, account.id).is_some();
     let role = match body.get("role") {
         Some(Value::String(role)) if role == "maintainer" => TeamRole::Maintainer,
         _ => TeamRole::Member,

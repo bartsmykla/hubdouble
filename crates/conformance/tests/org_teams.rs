@@ -690,6 +690,18 @@ async fn team_writes_off_the_request_schema_answer_the_schema_refusal() {
             json!({"permission": 5}),
             "For 'properties/permission', 5 is not a string.",
         ),
+        (
+            Method::PUT,
+            "orgs/acme/teams/crew/memberships/acme-sso",
+            json!({"role": "owner"}),
+            "owner is not a member of [\"member\", \"maintainer\"].",
+        ),
+        (
+            Method::PUT,
+            "orgs/acme/teams/crew/repos/acme-sso/open",
+            json!({"permission": 5}),
+            "For 'properties/permission', 5 is not a string.",
+        ),
     ] {
         let answer = expect(alice.call_json(method, path, &body).await, 422);
 
