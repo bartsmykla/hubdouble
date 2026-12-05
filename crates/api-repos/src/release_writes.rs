@@ -212,8 +212,9 @@ fn refuse_discussion(category: Option<&str>, anchor: &str) -> Result<(), ApiErro
     }
 }
 
-/// The committer date of the release's commit, which GitHub gives as `created_at`, or `now`
-/// while neither the tag nor the target names a commit.
+/// The date that GitHub gives a release as `created_at`: the tagger date of an annotated tag,
+/// else the committer date of the release's commit, or `now` while neither the tag nor the
+/// target names a commit.
 pub(crate) fn commit_date(
     tx: &Tx,
     git: &Git,
@@ -221,6 +222,16 @@ pub(crate) fn commit_date(
     (tag, target): (&str, &str),
     now: Timestamp,
 ) -> Timestamp {
+    let tagged = git
+        .resolve_ref(tx, repo.id, &format!("refs/tags/{tag}"))
+        .ok()
+        .filter(|_| !tag.is_empty())
+        .and_then(|id| git.object(tx, repo.id, id).ok());
+    if let Some(ObjectData::Tag(t)) = tagged.map(|o| o.data)
+        && let Some(tagger) = &t.tagger
+    {
+        return tagger.time;
+    }
     let commit = tag_commit(tx, git, repo, tag).or_else(|| target_commit(tx, git, repo, target));
     match commit.map(|id| git.object(tx, repo.id, id).map(|o| o.data)) {
         Some(Ok(ObjectData::Commit(c))) => c.committer.time,
