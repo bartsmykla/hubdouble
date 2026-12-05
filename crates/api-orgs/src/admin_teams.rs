@@ -4,8 +4,8 @@ use std::sync::Arc;
 use http::Method;
 use hubdouble_admin::{Admin, SeedCtx};
 use hubdouble_model::{
-    Account, ApiError, FieldError, MembershipState, OrgRole, Repo, RepoRole, Team, TeamMember,
-    TeamPrivacy, TeamRepo, TeamRole, Timestamp, node_id,
+    Account, AccountKind, ApiError, FieldError, MembershipState, OrgRole, Repo, RepoRole, Team,
+    TeamMember, TeamPrivacy, TeamRepo, TeamRole, Timestamp, node_id,
 };
 use hubdouble_rest::Params;
 use hubdouble_store::{Deleted, Memberships, Repos, Teams, Tx, TxMut};
@@ -550,6 +550,18 @@ fn member_action(
     }
 }
 
+/// Refuses, with the `422` on `TeamMember` `user`, an organization and a bot that is not a
+/// member of the team's organization, as the organization invitation that would follow invites
+/// users only.
+pub fn joinable(tx: &Tx, org_id: i64, account: &Account) -> Result<(), ApiError> {
+    let outside_bot =
+        account.kind == AccountKind::Bot && hierarchy::org_role(tx, org_id, account.id).is_none();
+    if account.kind == AccountKind::Organization || outside_bot {
+        return Err(crate::teams::invalid("TeamMember", "user", "invalid"));
+    }
+    Ok(())
+}
+
 /// Adds a user to a team: an active member of the organization joins at once, and anyone else
 /// gets a pending team membership and, without one yet, an organization invitation, as the
 /// description of `PUT .../memberships/{username}` says. The REST route and the admin API both
@@ -562,6 +574,7 @@ pub fn join_or_invite(
     role: TeamRole,
     now: Timestamp,
 ) -> Result<(), ApiError> {
+    joinable(tx, team.org_id, user)?;
     if hierarchy::org_role(tx, team.org_id, user.id).is_some() {
         return change_member(tx, source, team, user, now, Some(role));
     }

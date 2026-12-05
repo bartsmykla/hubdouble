@@ -1,9 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hubdouble_model::{
-    Account, AccountKind, ApiError, Membership, MembershipState, OrgRole, Team, TeamRole,
-};
+use hubdouble_model::{Account, ApiError, Membership, MembershipState, OrgRole, Team, TeamRole};
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Registry, Reply};
 use hubdouble_store::{Accounts, Memberships, Teams};
@@ -13,7 +11,7 @@ use crate::hierarchy::{self, descendants};
 use crate::rest::{team_membership, user};
 use crate::schema;
 use crate::team_state::{OrgInvitations, Sent, TeamInvitations};
-use crate::teams::{invalid, manages, named, not_manager, owns};
+use crate::teams::{manages, named, not_manager, owns};
 use crate::view::TeamMemberView;
 use crate::{MEMBER_WRITE, TEAM_INVITATIONS, TEAMS, admin_teams, events, members};
 
@@ -82,10 +80,6 @@ fn put(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     put_member(ctx, &org, &t)
 }
 
-fn membership_invalid(field: &str) -> ApiError {
-    invalid("TeamMember", field, "invalid")
-}
-
 /// `PUT` of a team membership. An organization member joins at once; a user outside the
 /// organization, whom only an owner may add, gets an organization invitation and a pending
 /// team membership that becomes active when the user accepts.
@@ -99,10 +93,8 @@ pub fn put_member(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Arc<Team>) -> Resul
         .by_login(ctx.param("username")?)
         .cloned()
         .ok_or_else(ApiError::not_found)?;
+    admin_teams::joinable(ctx.tx(), org.id, &account)?;
     let member = hierarchy::org_role(ctx.tx(), org.id, account.id).is_some();
-    if account.kind == AccountKind::Organization || account.kind == AccountKind::Bot && !member {
-        return Err(membership_invalid("user"));
-    }
     let body: Map<String, Value> = ctx.body()?;
     schema::check(
         &body,

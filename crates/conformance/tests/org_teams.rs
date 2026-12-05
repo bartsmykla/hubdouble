@@ -1717,7 +1717,7 @@ async fn a_bot_outside_the_organization_is_refused_a_team_membership() {
         .start()
         .await;
 
-    // When alice adds outsider[bot] to crew
+    // When alice adds outsider[bot] to crew, and the admin API adds it too
     let refused = client(&server, OWNER)
         .call_json(
             Method::PUT,
@@ -1725,13 +1725,27 @@ async fn a_bot_outside_the_organization_is_refused_a_team_membership() {
             &json!({}),
         )
         .await;
+    let admin = server
+        .admin(
+            Method::PUT,
+            "team/acme/crew/members/outsider%5Bbot%5D",
+            Some(&json!({})),
+        )
+        .await;
 
-    // Then the add is refused, as the organization invitation it would need invites users only
+    // Then both adds are refused, as the organization invitation they would need invites
+    // users only, and no invitation or webhook comes of them
     let error = &expect(refused, 422).json()["errors"][0];
     assert_eq!(
         (&error["resource"], &error["field"]),
         (&json!("TeamMember"), &json!("user"))
     );
+    assert_eq!(admin.status.as_u16(), 422, "{:?}", admin.body);
+    let pending = client(&server, OWNER)
+        .get("orgs/acme/teams/crew/invitations")
+        .await;
+    assert_eq!(expect(pending, 200).json(), json!([]));
+    assert_eq!(names(&deliveries(&server).await), Vec::<&str>::new());
 }
 
 #[tokio::test]
