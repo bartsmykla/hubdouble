@@ -113,9 +113,6 @@ fn counts(names: &[&str]) -> Value {
     })
 }
 
-/// One entry of a webhook's `changes`: an object that holds only `key`, of type `kind`, as
-/// the pinned description writes `changes.tag_name` (`from`) and `changes.make_latest` (`to`)
-/// of `release.edited`.
 fn changed(key: &str, kind: &str) -> Value {
     json!({
         "type": "object",
