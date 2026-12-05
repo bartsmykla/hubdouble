@@ -2673,6 +2673,7 @@ dependencies = [
  "hubdouble-store",
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

@@ -9,13 +9,15 @@ use hubdouble_auth::Actor;
 use hubdouble_git::{Git, GitBuilder, ReadJobs};
 use hubdouble_gql::{Args, Ctx as GqlCtx, GqlError, Obj, Request, Resolved, Target};
 use hubdouble_model::{
-    Account, AccountKind, ApiError, ManualClock, Membership, MembershipState, OrgRole, Repo,
-    RepoRole, Team, TeamMember, TeamPrivacy, TeamRepo, TeamRole, Timestamp, Token, TokenKind,
-    Visibility, node_id,
+    Account, AccountKind, ApiError, Issue, IssueState, ManualClock, Membership, MembershipState,
+    OrgRole, Repo, RepoRole, Team, TeamMember, TeamPrivacy, TeamRepo, TeamRole, Timestamp, Token,
+    TokenKind, Visibility, node_id,
 };
 use hubdouble_render::Urls;
-use hubdouble_rest::{Access, Ctx, Parts, Query, Registry};
-use hubdouble_store::{Accounts, Memberships, Repos, Store, StoreBuilder, Teams, TxMut};
+use hubdouble_rest::{Access, Ctx, Parts, Query, Registry, Reply};
+use hubdouble_store::{
+    Accounts, Counters, Issues, Memberships, Repos, Sequence, Store, StoreBuilder, Teams, TxMut,
+};
 use serde_json::{Value, json};
 
 const TEAMS: &str = include_str!("../../../docs/inventory/graphql/teams.graphql");
@@ -165,6 +167,51 @@ fn prepare(store: &Store) -> Result<(Actor, Arc<Repo>), ApiError> {
     })
 }
 
+fn load(tx: &mut TxMut<'_>) -> Result<(), ApiError> {
+    for id in 10_000..10_200 {
+        tx.table_mut::<Repos>().insert(Repo {
+            id,
+            node_id: node_id::entity(node_id::REPOSITORY, id),
+            name: format!("repo-{id}"),
+            visibility: if id % 2 == 0 {
+                Visibility::Public
+            } else {
+                Visibility::Private
+            },
+            ..repository()
+        })?;
+    }
+    for number in 1..=500 {
+        let id = 20_000 + number;
+        tx.table_mut::<Issues>().insert(Issue {
+            id,
+            node_id: node_id::entity(node_id::ISSUE, id),
+            repo_id: 3,
+            number,
+            title: format!("Issue {number}"),
+            body: None,
+            user_id: 2,
+            state: if number % 2 == 0 {
+                IssueState::Open
+            } else {
+                IssueState::Closed
+            },
+            state_reason: None,
+            locked: false,
+            active_lock_reason: None,
+            label_ids: Vec::new(),
+            assignee_ids: Vec::new(),
+            closed_by: None,
+            created_at: Timestamp::SEED,
+            updated_at: Timestamp::SEED,
+            closed_at: None,
+            last_edited_at: None,
+            pull: None,
+        })?;
+    }
+    Ok(())
+}
+
 fn chain(tx: &mut TxMut<'_>) -> Result<(), ApiError> {
     tx.table_mut::<Accounts>().insert(account(
         200,
@@ -299,11 +346,48 @@ fn bench(c: &mut Criterion) {
     }
 }
 
+fn loaded(c: &mut Criterion) {
+    let (store, git, rest, _) = server();
+    let (actor, repo) = prepare(&store).unwrap_or_else(|e| panic!("{e}"));
+    store.update(load).unwrap_or_else(|e| panic!("{e}"));
+    get_named(
+        c,
+        (&store, &git, &rest),
+        (&actor, &repo),
+        &[
+            ("GET /orgs/{org} of 201 repositories", "/orgs/acme", ""),
+            (
+                "GET /orgs/{org}/teams/{team_slug} of 201 repositories",
+                "/orgs/acme/teams/team-5",
+                "",
+            ),
+            (
+                "GET /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo} of 500 issues",
+                "/orgs/acme/teams/team-6/repos/acme/demo",
+                "",
+            ),
+        ],
+    );
+}
+
 fn get(
+    c: &mut Criterion,
+    world: (&Store, &Git, &Registry),
+    who: (&Actor, &Arc<Repo>),
+    paths: &[(&'static str, &str)],
+) {
+    let named: Vec<(&str, &'static str, &str)> = paths
+        .iter()
+        .map(|&(path, query)| (path, path, query))
+        .collect();
+    get_named(c, world, who, &named);
+}
+
+fn get_named(
     c: &mut Criterion,
     (store, git, rest): (&Store, &Git, &Registry),
     (actor, repo): (&Actor, &Arc<Repo>),
-    paths: &[(&'static str, &str)],
+    paths: &[(&str, &'static str, &str)],
 ) {
     let clock = ManualClock::new(Timestamp::SEED);
     let urls = store
@@ -315,13 +399,13 @@ fn get(
         http::HeaderValue::from_static("application/vnd.github.v3.repository+json"),
     );
     let body = Bytes::new();
-    for &(path, query) in paths {
+    for &(name, path, query) in paths {
         let route = rest
             .route(&Method::GET, path)
             .unwrap_or_else(|| panic!("{path}"));
         let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
         let query = Query::parse(query);
-        c.bench_function(path, |b| {
+        c.bench_function(name, |b| {
             b.iter(|| {
                 store
                     .view(|tx| {
@@ -349,6 +433,328 @@ fn get(
     }
 }
 
+const SIZE: i64 = 1_000;
+
+fn bench_team(id: i64, slug: &str, parent_id: Option<i64>) -> Team {
+    Team {
+        id,
+        node_id: node_id::entity(node_id::TEAM, id),
+        org_id: 1,
+        name: slug.into(),
+        slug: slug.into(),
+        description: None,
+        privacy: TeamPrivacy::Closed,
+        notifications_enabled: true,
+        parent_id,
+        members: Vec::new(),
+        repos: Vec::new(),
+        created_at: Timestamp::SEED,
+        updated_at: Timestamp::SEED,
+    }
+}
+
+fn team_world(tx: &mut TxMut<'_>) -> Result<(Actor, Arc<Repo>), ApiError> {
+    tx.table_mut::<Accounts>().insert(account(
+        1,
+        "acme",
+        AccountKind::Organization,
+        node_id::ORGANIZATION,
+    ))?;
+    let owner =
+        tx.table_mut::<Accounts>()
+            .insert(account(2, "bob", AccountKind::User, node_id::USER))?;
+    tx.table_mut::<Memberships>().insert(Membership {
+        id: 4,
+        org_id: 1,
+        user_id: 2,
+        role: OrgRole::Admin,
+        state: MembershipState::Active,
+    })?;
+    let mut big = bench_team(5, "big", Some(3));
+    let mut last = None;
+    for id in 1_000..1_000 + SIZE {
+        tx.table_mut::<Accounts>().insert(account(
+            id,
+            &format!("member-{id}"),
+            AccountKind::User,
+            node_id::USER,
+        ))?;
+        tx.table_mut::<Memberships>().insert(Membership {
+            id: id + 10_000,
+            org_id: 1,
+            user_id: id,
+            role: OrgRole::Member,
+            state: MembershipState::Active,
+        })?;
+        last = Some(tx.table_mut::<Repos>().insert(Repo {
+            id: id + 10_000,
+            node_id: node_id::entity(node_id::REPOSITORY, id + 10_000),
+            name: format!("repo-{id}"),
+            ..repository()
+        })?);
+        big.members.push(TeamMember {
+            user_id: id,
+            role: TeamRole::Member,
+        });
+        big.repos.push(TeamRepo {
+            repo_id: id + 10_000,
+            role: RepoRole::Read,
+        });
+    }
+    for id in 1_000..1_100 {
+        tx.table_mut::<Repos>().insert(Repo {
+            id: id + 20_000,
+            node_id: node_id::entity(node_id::REPOSITORY, id + 20_000),
+            owner_id: id,
+            name: format!("repo-{id}"),
+            fork_of: Some(id + 10_000),
+            ..repository()
+        })?;
+    }
+    for id in 3_000..3_000 + SIZE {
+        tx.table_mut::<Accounts>().insert(account(
+            id,
+            &format!("outsider-{id}"),
+            AccountKind::User,
+            node_id::USER,
+        ))?;
+    }
+    tx.table_mut::<Teams>()
+        .insert(bench_team(3, "left", None))?;
+    tx.table_mut::<Teams>()
+        .insert(bench_team(4, "right", None))?;
+    tx.table_mut::<Teams>().insert(big)?;
+    child_teams(tx)?;
+    tx.table_mut::<Counters>().bump(Sequence::Id, 100_000);
+    let repo = last.ok_or_else(|| ApiError::internal("no repository was seeded"))?;
+    Ok((
+        Actor::User {
+            token: owner_token(),
+            user: owner,
+        },
+        repo,
+    ))
+}
+
+fn child_teams(tx: &mut TxMut<'_>) -> Result<(), ApiError> {
+    for id in 6..6 + SIZE {
+        let mut child = bench_team(id, &format!("child-{id}"), Some(5));
+        child.members.push(TeamMember {
+            user_id: 2,
+            role: TeamRole::Member,
+        });
+        if id == 6 {
+            child.members.push(TeamMember {
+                user_id: 1_000,
+                role: TeamRole::Member,
+            });
+        }
+        tx.table_mut::<Teams>().insert(child)?;
+    }
+    Ok(())
+}
+
+fn owner_token() -> Arc<Token> {
+    Arc::new(Token {
+        id: 105,
+        token: "benchmark".into(),
+        kind: TokenKind::Personal,
+        user_id: Some(2),
+        app_id: None,
+        installation_id: None,
+        permissions: std::collections::BTreeMap::new(),
+        repo_ids: None,
+        scopes: vec!["repo".into(), "admin:org".into()],
+        expires_at: None,
+        revoked: false,
+        owner_seeded: false,
+        created_at: Timestamp::SEED,
+    })
+}
+
+struct TeamWorld {
+    store: Store,
+    git: Git,
+    rest: Registry,
+    actor: Actor,
+    repo: Arc<Repo>,
+    clock: ManualClock,
+    urls: Urls,
+    headers: HeaderMap,
+}
+
+impl TeamWorld {
+    fn new() -> Self {
+        let (store, git, rest, _) = server();
+        let (actor, repo) = store.update(team_world).unwrap_or_else(|e| panic!("{e}"));
+        let urls = store
+            .view(|tx| Ok(Urls::new(tx.config(), "")))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let world = Self {
+            store,
+            git,
+            rest,
+            actor,
+            repo,
+            clock: ManualClock::new(Timestamp::SEED),
+            urls,
+            headers: HeaderMap::new(),
+        };
+        let member = Bytes::from_static(br#"{"role":"member"}"#);
+        for id in 3_000..3_000 + SIZE {
+            world.write(
+                &Method::PUT,
+                &format!("/orgs/acme/teams/big/memberships/outsider-{id}"),
+                &member,
+            );
+        }
+        world
+    }
+
+    fn write(&self, method: &Method, path: &str, body: &Bytes) -> Reply {
+        let route = self
+            .rest
+            .route(method, path)
+            .unwrap_or_else(|| panic!("{path}"));
+        let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
+        self.store
+            .update_quiet(|tx| {
+                (entry.handler)(&mut Ctx::new(Parts {
+                    operation_id: entry.operation_id,
+                    path,
+                    params: &route.params,
+                    query: &Query::default(),
+                    headers: &self.headers,
+                    body,
+                    actor: black_box(&self.actor),
+                    repo: Some(&self.repo),
+                    git: &self.git,
+                    read_jobs: &ReadJobs::default(),
+                    access: Access::Write(tx.reborrow()),
+                    clock: &self.clock,
+                    urls: &self.urls,
+                }))
+            })
+            .unwrap_or_else(|e| panic!("{method} {path}: {e}"))
+    }
+}
+
+fn team_lists(c: &mut Criterion) {
+    let world = TeamWorld::new();
+    let TeamWorld {
+        store,
+        git,
+        rest,
+        actor,
+        repo,
+        clock,
+        urls,
+        headers,
+    } = &world;
+    let lists = [
+        (
+            "GET /orgs/{org}/teams/{team_slug}/members of 1000, per_page=100",
+            "/orgs/acme/teams/big/members",
+        ),
+        (
+            "GET /orgs/{org}/teams/{team_slug}/repos of 1000, per_page=100",
+            "/orgs/acme/teams/big/repos",
+        ),
+        (
+            "GET /orgs/{org}/teams/{team_slug}/teams of 1000, per_page=100",
+            "/orgs/acme/teams/big/teams",
+        ),
+        (
+            "GET /orgs/{org}/teams/{team_slug}/invitations of 1000, per_page=100",
+            "/orgs/acme/teams/big/invitations",
+        ),
+        ("GET /user/teams of 1001, per_page=100", "/user/teams"),
+    ];
+    let page = Query::parse("per_page=100");
+    let body = Bytes::new();
+    for (name, path) in lists {
+        let route = rest
+            .route(&Method::GET, path)
+            .unwrap_or_else(|| panic!("{path}"));
+        let entry = route.entry.unwrap_or_else(|| panic!("{path}"));
+        c.bench_function(name, |b| {
+            b.iter(|| {
+                store
+                    .view(|tx| {
+                        let read_jobs = ReadJobs::default();
+                        (entry.handler)(&mut Ctx::new(Parts {
+                            operation_id: entry.operation_id,
+                            path,
+                            params: &route.params,
+                            query: &page,
+                            headers,
+                            body: &body,
+                            actor: black_box(actor),
+                            repo: Some(repo),
+                            git,
+                            read_jobs: &read_jobs,
+                            access: Access::Read(tx),
+                            clock,
+                            urls,
+                        }))
+                    })
+                    .unwrap_or_else(|e| panic!("{e}"))
+            });
+        });
+    }
+}
+
+fn team_writes(c: &mut Criterion) {
+    let world = TeamWorld::new();
+    let write = |method: Method, path: &str, body: &Bytes| world.write(&method, path, body);
+    let member = Bytes::from_static(br#"{"role":"member"}"#);
+    let none = Bytes::new();
+    let membership = "/orgs/acme/teams/big/memberships/member-1000";
+    c.bench_function(
+        "DELETE and PUT /orgs/{org}/teams/{team_slug}/memberships/{username} of 1000 repos",
+        |b| {
+            b.iter(|| {
+                write(Method::DELETE, membership, &none);
+                write(Method::PUT, membership, &member)
+            });
+        },
+    );
+    let team_repo = "/orgs/acme/teams/big/repos/acme/repo-1999";
+    let read = Bytes::from_static(br#"{"permission":"pull"}"#);
+    c.bench_function(
+        "DELETE and PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo} of 1000 members",
+        |b| {
+            b.iter(|| {
+                write(Method::DELETE, team_repo, &none);
+                write(Method::PUT, team_repo, &read)
+            });
+        },
+    );
+    let moves = [
+        Bytes::from_static(br#"{"parent_team_id":4}"#),
+        Bytes::from_static(br#"{"parent_team_id":3}"#),
+    ];
+    c.bench_function(
+        "PATCH /orgs/{org}/teams/{team_slug} parent move of 1000 members, repos and teams",
+        |b| {
+            b.iter(|| {
+                write(Method::PATCH, "/orgs/acme/teams/big", &moves[0]);
+                write(Method::PATCH, "/orgs/acme/teams/big", &moves[1])
+            });
+        },
+    );
+    let create = Bytes::from_static(br#"{"name":"Bench","privacy":"closed"}"#);
+    c.bench_function(
+        "POST and DELETE /orgs/{org}/teams in an organization of 1003 teams",
+        |b| {
+            b.iter(|| {
+                write(Method::POST, "/orgs/acme/teams", &create);
+                write(Method::DELETE, "/orgs/acme/teams/bench", &none)
+            });
+        },
+    );
+}
+
 fn gql_repository(ctx: &GqlCtx<'_>, _: &Obj, args: &Args) -> Result<Resolved, GqlError> {
     let read = |name: &str| args.0.get(name).and_then(Value::as_str).unwrap_or_default();
     ctx.load(Target::Repo {
@@ -361,5 +767,5 @@ fn gql_user_id(_: &GqlCtx<'_>, obj: &Obj, _: &Args) -> Result<Resolved, GqlError
     Ok(Resolved::Leaf(json!(obj.get::<Account>()?.id)))
 }
 
-criterion_group!(benches, bench);
+criterion_group!(benches, bench, loaded, team_lists, team_writes);
 criterion_main!(benches);

@@ -95,12 +95,12 @@ The App routes accept a numeric App ID in place of the slug. App and user reads 
 | `DELETE /_hubdouble/org/{org}/members/{login}` | Optional `sender` | `204`. Removes the membership. An active member also leaves the organization's teams and loses each direct collaborator grant on its repositories and on another user's private fork of its private repositories, and the member's private forks of its private repositories are deleted. A fork of such a fork that another account owns stays. The member's SSO for the organization is revoked, so a member who is added again needs SSO again where the organization enforces it. |
 | `PUT /_hubdouble/repository/{owner}/{repo}/collaborators/{login}` | Required `permission` and optional `sender` | `204`. Sets the collaborator's permission. |
 | `DELETE /_hubdouble/repository/{owner}/{repo}/collaborators/{login}` | Optional `sender` | `204`. Removes the collaborator. |
-| `GET /_hubdouble/team/{org}/{slug}` | None | `200` with the stored team, including `id`, `nodeId`, `orgId`, `name`, `slug`, `description`, `privacy`, `notificationsEnabled`, `parentId`, `members`, `repos`, `createdAt`, and `updatedAt`. |
-| `PATCH /_hubdouble/team/{org}/{slug}` | Optional `name`, `slug`, `description`, `parent` (team slug), `privacy` (`closed` or `secret`), `notifications_enabled`, and `sender`. Set `description` or `parent` to null to clear it. | `204`. Updates the team. |
-| `DELETE /_hubdouble/team/{org}/{slug}` | Optional `sender` | `204`. Removes the team and unsets it as the parent of its direct children. |
-| `PUT /_hubdouble/team/{org}/{slug}/members/{login}` | Optional `role` (`member` by default, or `maintainer`) and `sender` | `204`. Sets the team member's role. |
+| `GET /_hubdouble/team/{org}/{slug}` | None | `200` with the stored team, including `id`, `nodeId`, `orgId`, `name`, `slug`, `description`, `privacy`, `notificationsEnabled`, `parentId`, `members`, `repos`, `createdAt`, `updatedAt`, and `permission` (`pull`, `push`, or `admin`). |
+| `PATCH /_hubdouble/team/{org}/{slug}` | Optional `name`, `slug`, `description`, `parent` (team slug), `privacy` (`closed` or `secret`), `notifications_enabled`, `permission` (`pull`, `push`, or `admin`), and `sender`. Set `description` or `parent` to null to clear it. | `204`. Updates the team. |
+| `DELETE /_hubdouble/team/{org}/{slug}` | Optional `sender` | `204`. Removes the team and its child teams, with a `team` `deleted` event for each, as `DELETE /orgs/{org}/teams/{team_slug}` does. |
+| `PUT /_hubdouble/team/{org}/{slug}/members/{login}` | Optional `role` (`member` by default, or `maintainer`) and `sender` | `204`. Sets the team member's role. A user who is not an active member of the org gets a pending team membership and, without an invitation yet, an org invitation, as `PUT /orgs/{org}/teams/{team_slug}/memberships/{username}` gives. |
 | `DELETE /_hubdouble/team/{org}/{slug}/members/{login}` | Optional `sender` | `204`. Removes the team member. |
-| `PUT /_hubdouble/team/{org}/{slug}/repos/{owner}/{repo}` | Required `permission` and optional `sender` | `204`. Sets the team's repository permission. |
+| `PUT /_hubdouble/team/{org}/{slug}/repos/{owner}/{repo}` | Required `permission` and optional `sender` | `204`. Sets the team's repository permission. A repository new to the team sends `team` `added_to_repository` and `team_add`. |
 | `DELETE /_hubdouble/team/{org}/{slug}/repos/{owner}/{repo}` | Optional `sender` | `204`. Removes the team's repository permission. |
 
 ## Checks and Actions

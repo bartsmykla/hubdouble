@@ -11,7 +11,9 @@ use crate::contract::{Actor, Target, installation_selects};
 use crate::requirement::PUBLIC_READ_PERMISSIONS;
 use crate::sso::has_sso;
 
-const MAX_TEAM_DEPTH: usize = 32;
+/// The most teams, a team and its parents, whose repository grants [`repo_role`] counts for a
+/// member of the first.
+pub const MAX_TEAM_DEPTH: usize = 32;
 const SIGNED_IN_ORG_READS: &[&str] = &["organization_events"];
 const WEBHOOK_SCOPES: &[&str] = &["admin:repo_hook", "write:repo_hook", "read:repo_hook"];
 const STATUS_SCOPES: &[&str] = &["repo:status", "repo_deployment"];
@@ -66,11 +68,13 @@ pub(crate) fn authorize(
             Actor::App { .. } | Actor::Installation { .. } => Err(integration_denied(req)),
         },
         Scope::Repo => match target {
-            Target::Repo(repo) => repo_access(tx, actor, req, repo, base_url, operation_public),
+            Target::Repo(repo) => {
+                repo_access(tx, actor, req, repo, base_url, operation_public, true)
+            }
             Target::Org(_) | Target::None => Err(no_target()),
         },
         Scope::Org => match target {
-            Target::Org(org) => org_access(tx, actor, req, org, base_url, operation_public),
+            Target::Org(org) => org_access(tx, actor, req, org, base_url, operation_public, true),
             Target::Repo(_) | Target::None => Err(no_target()),
         },
     }
@@ -256,6 +260,7 @@ fn repo_access(
     repo: &Repo,
     base_url: &str,
     operation_public: bool,
+    user_role: bool,
 ) -> Result<(), ApiError> {
     if !reaches(tx, actor, req, repo) {
         return Err(ApiError::not_found());
@@ -312,7 +317,7 @@ fn repo_access(
             let held = repo_role(tx, user.id, repo)
                 .or((!repo.is_private() && (public_data || !is_read(req)))
                     .then_some(RepoRole::Read));
-            if held >= Some(needed_role(req)) {
+            if held >= Some(needed_role(req)) || !user_role && held.is_some() {
                 Ok(())
             } else if hidden(req) || (held.is_none() && reads_administration(req)) {
                 Err(ApiError::not_found())
@@ -364,6 +369,32 @@ pub(crate) fn repo_sso(
     }
 }
 
+/// The org check of [`authorize`] without the role a user needs in the organization, for an
+/// operation whose handler decides the role.
+pub(crate) fn org_grant(
+    tx: &Tx,
+    actor: &Actor,
+    req: &Requirement,
+    org: &Account,
+    base_url: &str,
+    operation_public: bool,
+) -> Result<(), ApiError> {
+    org_access(tx, actor, req, org, base_url, operation_public, false)
+}
+
+/// The repository check of [`authorize`] without the repository role a user needs, for an
+/// operation whose handler decides the role; the user must still see the repository.
+pub(crate) fn repo_grant(
+    tx: &Tx,
+    actor: &Actor,
+    req: &Requirement,
+    repo: &Repo,
+    base_url: &str,
+    operation_public: bool,
+) -> Result<(), ApiError> {
+    repo_access(tx, actor, req, repo, base_url, operation_public, false)
+}
+
 fn org_access(
     tx: &Tx,
     actor: &Actor,
@@ -371,6 +402,7 @@ fn org_access(
     org: &Account,
     base_url: &str,
     operation_public: bool,
+    user_role: bool,
 ) -> Result<(), ApiError> {
     let public_data = public_read(req);
     let public_read = public_data && operation_public;
@@ -405,7 +437,7 @@ fn org_access(
                     .map(AsRef::as_ref)
             })?;
             classic_scopes(token, req)?;
-            if public_data || signed_in_read(req) {
+            if public_data || signed_in_read(req) || !user_role {
                 return Ok(());
             }
             let role = tx
