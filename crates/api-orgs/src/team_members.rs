@@ -98,7 +98,8 @@ pub fn put_member(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Arc<Team>) -> Resul
         .by_login(ctx.param("username")?)
         .cloned()
         .ok_or_else(ApiError::not_found)?;
-    if account.kind == AccountKind::Organization {
+    let member = hierarchy::org_role(ctx.tx(), org.id, account.id).is_some();
+    if account.kind == AccountKind::Organization || account.kind == AccountKind::Bot && !member {
         return Err(membership_invalid("user"));
     }
     let body: Map<String, Value> = ctx.body()?;
@@ -108,7 +109,6 @@ pub fn put_member(ctx: &mut Ctx<'_>, org: &Arc<Account>, t: &Arc<Team>) -> Resul
         Some(Value::String(role)) if role == "maintainer" => TeamRole::Maintainer,
         Some(_) => return Err(membership_invalid("role")),
     };
-    let member = hierarchy::org_role(ctx.tx(), org.id, account.id).is_some();
     if !member && !owns(ctx, org) {
         return Err(ApiError::forbidden(
             "Only organization owners can add a user outside the organization to a team.",

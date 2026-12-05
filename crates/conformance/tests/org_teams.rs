@@ -1650,6 +1650,30 @@ async fn a_bot_member_of_the_organization_joins_a_team_through_rest() {
 }
 
 #[tokio::test]
+async fn a_bot_outside_the_organization_is_refused_a_team_membership() {
+    // Given outsider[bot], a bot account that is not a member of acme
+    let server = setup()
+        .entry(json!({"kind": "user", "login": "outsider[bot]", "type": "Bot"}))
+        .start()
+        .await;
+
+    // When alice adds outsider[bot] to crew
+    let refused = client(&server, OWNER)
+        .call_json(
+            Method::PUT,
+            "orgs/acme/teams/crew/memberships/outsider%5Bbot%5D",
+            &json!({}),
+        )
+        .await;
+
+    // Then the add is refused, as the organization invitation it would need invites users only
+    let error = &expect(refused, 422).json()["errors"][0];
+    assert_eq!(
+        (&error["resource"], &error["field"]),
+        (&json!("TeamMember"), &json!("user"))
+    );
+}
+#[tokio::test]
 async fn deleting_a_parent_team_deletes_a_fork_of_a_fork_whose_grant_it_ended() {
     // Given hub with two children: readers gives bob acme/private, holders gives dave only
     // bob's private fork of it, and dave owns a private fork of bob's fork
