@@ -183,11 +183,15 @@ pub(crate) fn rename_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
                 .with_docs(RENAME_DOCS),
         );
     }
+    let mut after = Repo::clone(&repo);
+    if default {
+        after.default_branch.clone_from(&new);
+    }
     let guard = Guard {
         tx,
         git,
         actor: ctx.actor(),
-        repo: &repo,
+        repo: &after,
         before: Before::Now,
     };
     let violations = guard
