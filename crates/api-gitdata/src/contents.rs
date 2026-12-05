@@ -67,8 +67,9 @@ struct At<'a> {
 
 pub(crate) const API_KEPT: &[u8] = b"~()=,@[];'$";
 const DOWNLOAD_KEPT: &[u8] = b"()+[];'#}";
-const HTML_REF_KEPT: &[u8] = b"~()=,@[];'$+";
-const DOWNLOAD_REF_KEPT: &[u8] = b"()[];'#}";
+const URL_REF_KEPT: &[u8] = b"~()=,@[];'$&";
+const HTML_REF_KEPT: &[u8] = b"~()=,@;'$+#&";
+const DOWNLOAD_REF_KEPT: &[u8] = b"()'";
 
 pub(crate) fn escaped_path(path: &str, kept: &[u8]) -> String {
     let mut out = String::with_capacity(path.len());
@@ -91,7 +92,7 @@ impl At<'_> {
             "{}/contents/{}?ref={}",
             self.links.api,
             escaped_path(path, API_KEPT),
-            escaped_path(self.reference, API_KEPT)
+            escaped_path(self.reference, URL_REF_KEPT)
         )
     }
 
@@ -413,7 +414,9 @@ fn entry_content(
 
 #[cfg(test)]
 mod tests {
-    use super::{API_KEPT, DOWNLOAD_KEPT, DOWNLOAD_REF_KEPT, HTML_REF_KEPT, escaped_path};
+    use super::{
+        API_KEPT, DOWNLOAD_KEPT, DOWNLOAD_REF_KEPT, HTML_REF_KEPT, URL_REF_KEPT, escaped_path,
+    };
 
     #[test]
     fn a_path_is_escaped_as_github_writes_each_link() {
@@ -473,8 +476,33 @@ mod tests {
     #[test]
     fn a_ref_is_escaped_as_github_writes_each_link() {
         // Given refs with the url, html_url and download_url that gh api answered for each on 2026-12-03 and 2026-12-05
-        // (k3s-io/k3s readme?ref=v1.37.3+k3s1, cli/cli readme?ref=@, ?ref=trunk~1 and ?ref=trunk^0)
+        // (k3s-io/k3s readme?ref=v1.37.3+k3s1, cli/cli readme?ref=@, ?ref=trunk~1, ?ref=trunk^0,
+        // and ?ref=trunk^{/#}, ^{/&}, ^{/[]]} and ^{/;})
         let cases = [
+            (
+                "trunk^{/#}",
+                "trunk%5E%7B/%23%7D",
+                "trunk%5E%7B/#%7D",
+                "trunk%5E%7B/%23%7D",
+            ),
+            (
+                "trunk^{/&}",
+                "trunk%5E%7B/&%7D",
+                "trunk%5E%7B/&%7D",
+                "trunk%5E%7B/%26%7D",
+            ),
+            (
+                "trunk^{/[]]}",
+                "trunk%5E%7B/[]]%7D",
+                "trunk%5E%7B/%5B%5D%5D%7D",
+                "trunk%5E%7B/%5B%5D%5D%7D",
+            ),
+            (
+                "trunk^{/;}",
+                "trunk%5E%7B/;%7D",
+                "trunk%5E%7B/;%7D",
+                "trunk%5E%7B/%3B%7D",
+            ),
             (
                 "v1.37.3+k3s1",
                 "v1.37.3%2Bk3s1",
@@ -489,7 +517,7 @@ mod tests {
         // When each is escaped for the url query, html_url and download_url
         // Then each matches the live link
         for (reference, url, html, download) in cases {
-            assert_eq!(escaped_path(reference, API_KEPT), url, "{reference}");
+            assert_eq!(escaped_path(reference, URL_REF_KEPT), url, "{reference}");
             assert_eq!(escaped_path(reference, HTML_REF_KEPT), html, "{reference}");
             assert_eq!(
                 escaped_path(reference, DOWNLOAD_REF_KEPT),
