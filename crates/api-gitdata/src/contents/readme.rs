@@ -82,15 +82,12 @@ impl ContentTree<'_> {
 
 fn readme(ctx: &Ctx<'_>, dir: Option<&str>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?;
-    let reference = ctx
-        .query()
-        .get("ref")
-        .filter(|r| !r.is_empty())
-        .unwrap_or(&repo.default_branch);
+    let given = ctx.query().get("ref");
+    let reference = given.unwrap_or(&repo.default_branch);
     let (git, tx) = (ctx.git(), ctx.tx());
     let docs = if dir.is_some() { DIR_DOCS } else { ROOT_DOCS };
     let not_found = || ApiError::not_found().with_docs(docs);
-    if !git.has_refs(tx, repo.id) {
+    if !git.has_refs(tx, repo.id) || given.is_some_and(str::is_empty) {
         return Err(not_found());
     }
     let (_, commit) = commit_or_prefix(git, tx, repo.id, reference).ok_or_else(|| {
