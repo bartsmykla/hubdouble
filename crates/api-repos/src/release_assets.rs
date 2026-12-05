@@ -94,11 +94,7 @@ fn upload(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         return Err(ApiError::unprocessable("Invalid name for request")
             .with_docs(format!("{DOCS}#{ANCHOR}")));
     }
-    let label = ctx
-        .query()
-        .get("label")
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned);
+    let label = Some(ctx.query().get("label").unwrap_or_default().to_owned());
     let held = ctx.tx().table::<ReleaseAssets>().children(release.id);
     let mut count = 0;
     for asset in held {

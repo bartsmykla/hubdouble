@@ -8,7 +8,7 @@ use hubdouble_api_gitdata::branch_rules::{Before, push_violations, refusal, tag_
 use hubdouble_auth::{Actor, Target, authorize};
 use hubdouble_git::{EntryMode, Git, GitError, ObjectData, ObjectId};
 use hubdouble_model::{
-    ApiError, FieldError, Grant, Release, Repo, Requirement, Scope, Timestamp, TokenKind, node_id,
+    ApiError, FieldError, Grant, Release, Repo, Requirement, Scope, Timestamp, node_id,
 };
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Deleted, ReleaseAssets, Releases, Table, Tx, TxMut};
@@ -280,9 +280,7 @@ const WRITE_WORKFLOWS: Requirement = Requirement {
 /// Refuses with the documented `404` a release whose target commit adds or modifies a file
 /// under `.github/workflows` against the default branch, when the actor may not write
 /// workflows. The docs of create and update apply it to the target whether or not the tag
-/// exists. A classic or OAuth token passes when a branch already holds each such file at the
-/// same path with the same contents, as the OAuth scope docs say for the `workflow` scope and
-/// as the ref API does; an App gets no such exception.
+/// exists, and name no exception for a file that a branch already holds.
 fn check_workflows(tx: &Tx, git: &Git, actor: &Actor, w: &TagWrite<'_>) -> Result<(), ApiError> {
     let Some(commit) = target_commit(tx, git, w.repo, w.target) else {
         return Ok(());
@@ -297,22 +295,6 @@ fn check_workflows(tx: &Tx, git: &Git, actor: &Actor, w: &TagWrite<'_>) -> Resul
         Ok(()) => return Ok(()),
         Err(e) if e.status == 403 => {}
         Err(e) => return Err(e),
-    }
-    let scoped = matches!(actor, Actor::User { token, .. }
-        if token.kind == TokenKind::Personal || token.app_id.is_none());
-    let tips: Vec<ObjectId> = git
-        .refs(tx, w.repo.id, "refs/heads/")
-        .into_iter()
-        .map(|r| r.target)
-        .collect();
-    let on_a_branch = |(path, id): &(String, ObjectId)| {
-        tips.iter().any(|tip| {
-            git.expression(tx, w.repo.id, &format!("{tip}:{path}"))
-                .is_ok_and(|o| o.id == *id)
-        })
-    };
-    if scoped && written.iter().all(on_a_branch) {
-        return Ok(());
     }
     Err(ApiError::not_found().with_docs(format!("{DOCS}#{}", w.anchor)))
 }

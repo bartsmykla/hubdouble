@@ -57,7 +57,14 @@ pub(crate) fn modified_at(tx: &Tx, r: &Release) -> Timestamp {
 /// The assets of the release in GitHub's order, by name without case.
 pub(crate) fn assets_of(tx: &Tx, release_id: i64) -> Vec<&Arc<ReleaseAsset>> {
     let mut assets: Vec<_> = tx.table::<ReleaseAssets>().children(release_id).collect();
-    assets.sort_by_cached_key(|a| (a.name.to_ascii_lowercase(), a.name.clone(), a.id));
+    assets.sort_by(|a, b| {
+        a.name
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+            .then(a.id.cmp(&b.id))
+    });
     assets
 }
 
@@ -76,13 +83,28 @@ pub(crate) fn render(tx: &Tx, urls: &Urls, r: &Release) -> Result<render::Releas
             render::ReleaseAsset::new(urls, a, &full_name, &r.tag_name, uploader)
         })
         .collect();
-    Ok(render::Release::new(
-        urls,
-        r,
-        &full_name,
-        SimpleUser::new(urls, author),
-        assets,
-    ))
+    let mut rendered =
+        render::Release::new(urls, r, &full_name, SimpleUser::new(urls, author), assets);
+    if r.draft {
+        rendered.html_url = format!(
+            "{}/{full_name}/releases/tag/untagged-{}",
+            urls.web,
+            untagged(r)
+        );
+        rendered.tarball_url = None;
+        rendered.zipball_url = None;
+    }
+    Ok(rendered)
+}
+
+/// The 20 hex digits that GitHub names a draft by in its `html_url`
+/// (`releases/tag/untagged-ff5db9c82066f19c0ce6`), stable for the release.
+fn untagged(r: &Release) -> String {
+    let mut out = String::with_capacity(20);
+    for b in Sha256::digest(r.node_id.as_bytes()).iter().take(10) {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 struct References<'a> {
