@@ -213,17 +213,19 @@ impl Admin {
         services
             .hooks
             .reset_with(&snapshot, |tx| {
-                let _tx_catalog = (!commits.is_empty()).then(|| {
+                if !commits.is_empty() {
                     let catalog: Arc<dyn hubdouble_ext::GitHubCatalog> =
                         Arc::new(crate::contract::SeedGitHubCatalog::from_tx(tx));
-                    self.catalog_override.enter(catalog)
-                });
-                for (ext, commit) in commits {
-                    if catch_unwind(AssertUnwindSafe(commit)).is_ok() {
-                        ext.reset_log();
-                    } else {
-                        commit_panicked = true;
-                    }
+                    let _tx_catalog = self.catalog_override.enter(catalog);
+                    hubdouble_ext::off_the_workers(|| {
+                        for (ext, commit) in commits {
+                            if catch_unwind(AssertUnwindSafe(commit)).is_ok() {
+                                ext.reset_log();
+                            } else {
+                                commit_panicked = true;
+                            }
+                        }
+                    });
                 }
                 if !commit_panicked {
                     self.log.reset();
