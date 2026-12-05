@@ -303,14 +303,15 @@ fn rules_for(
 }
 
 /// The next date the account bills on for a purchase of `cycle`: the date of the account's
-/// paid purchase of the same cycle, else the next date on its billing day.
+/// paid purchase of the same cycle, else the next date on its billing day that the cycle
+/// reaches from the purchase's month.
 fn shared_next(shared: &Purchase, cycle: &str, now: Timestamp) -> Result<Timestamp, ApiError> {
     match shared.next_billing_date {
         Some(date) if shared.billing_cycle == cycle && date > now => Ok(date),
         Some(date) if shared.billing_cycle == cycle => {
             next_billing(date, shared.billing_day, now, cycle)
         }
-        _ => next_on_day(shared.billing_day, now),
+        _ => next_billing(now, shared.billing_day, now, cycle),
     }
 }
 
@@ -332,10 +333,6 @@ fn is_free(tx: &Tx, plan_id: i64) -> bool {
     tx.table::<Plans>()
         .get(plan_id)
         .is_none_or(|plan| plan.price_model == PriceModel::Free)
-}
-
-fn next_on_day(day: i64, now: Timestamp) -> Result<Timestamp, ApiError> {
-    next_billing(now, day, now, "monthly")
 }
 
 fn day_of(date: Timestamp) -> i64 {

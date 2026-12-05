@@ -147,6 +147,7 @@ fn convert(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     if slug.is_empty()
         || manifest.name.chars().count() > NAME_CHARS
         || account_named
+        || Account::is_ghost(0, &slug)
         || slug.eq_ignore_ascii_case(ACTIONS_APP_SLUG)
         || name_taken
         || apps.by_slug(&slug).is_some()

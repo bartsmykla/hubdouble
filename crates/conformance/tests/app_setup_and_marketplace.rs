@@ -416,9 +416,11 @@ async fn a_manifest_whose_name_is_taken_does_not_convert() {
 
     for (code, name) in [
         ("namedbob", "Bob"),
+        ("ghostly0", "Ghost"),
         ("toolong0", "An App Name That Has Thirty Five Ch"),
     ] {
-        // When a manifest names another user's account, or has more than 34 characters
+        // When a manifest names another user's account, the ghost user's included, or has
+        // more than 34 characters
         let mut body = manifest(code, name, fixture::ALICE, "https://example.com/hook");
         body.as_object_mut().unwrap().remove("kind");
         let seeded = server
@@ -1564,6 +1566,33 @@ async fn a_yearly_purchase_renews_on_the_yearly_date_of_an_account_that_also_pay
 
     // Then it renews with the other yearly purchase, not on the monthly date
     let purchase = purchase_of(&server, fixture::ORG_ID);
+    assert_eq!(
+        purchase.next_billing_date,
+        Timestamp::parse("2027-01-01T00:00:00Z").ok()
+    );
+}
+
+#[tokio::test]
+async fn a_yearly_purchase_on_an_account_that_pays_monthly_renews_a_year_on() {
+    // Given the org's monthly paid purchase, billed on the first of each month
+    let server = market().start().await;
+
+    // When the org buys a yearly paid plan of the other App on January 20
+    server.clock.advance(19 * 86_400);
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": "other-app", "account": fixture::ORG,
+                         "plan": OTHER_PLAN_ID, "unit_count": 1,
+                         "billing_cycle": "yearly"})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // Then it renews on the account's billing day a year on, not within the month
+    let purchase = purchase_of(&server, fixture::ORG_ID);
+    assert_eq!(purchase.app_id, OTHER_APP_ID);
     assert_eq!(
         purchase.next_billing_date,
         Timestamp::parse("2027-01-01T00:00:00Z").ok()
