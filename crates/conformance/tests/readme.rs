@@ -130,6 +130,15 @@ async fn the_readme_is_read_at_a_ref() {
     let unknown = client.get("repos/acme/public/readme?ref=nope").await;
     let parent = client.get("repos/acme/public/readme?ref=feature%7E1").await;
     let itself = client.get("repos/acme/public/readme?ref=feature%5E0").await;
+    let peeled = client
+        .get("repos/acme/public/readme?ref=v1.0.0%5E%7B%7D")
+        .await;
+    let as_commit = client
+        .get("repos/acme/public/readme?ref=feature%5E%7Bcommit%7D")
+        .await;
+    let as_tree = client
+        .get("repos/acme/public/readme?ref=feature%5E%7Btree%7D")
+        .await;
     let past_root = client.get("repos/acme/public/readme?ref=feature%7E2").await;
     let trailing = client
         .get("repos/acme/public/readme?ref=feature%7E0%C3%A9")
@@ -147,6 +156,9 @@ async fn the_readme_is_read_at_a_ref() {
     // readme?ref=trunk~1, trunk^0 and trunk~2^1 answered 200 on 2026-12-03
     assert_eq!(readme(&parent)["path"], "README.md");
     assert_eq!(readme(&itself)["path"], "README.md");
+    assert_eq!(readme(&peeled)["path"], "README.md");
+    assert_eq!(readme(&as_commit)["path"], "README.md");
+    assert_eq!(as_tree.status, StatusCode::NOT_FOUND);
     assert_eq!(past_root.status, StatusCode::NOT_FOUND);
 
     // And a suffix followed by other text, and an empty ref, are 404, as live cli/cli

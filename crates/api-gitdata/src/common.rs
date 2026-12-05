@@ -254,6 +254,14 @@ pub(crate) fn commit_or_prefix(
         if op != '~' && op != '^' {
             return None;
         }
+        if let Some(peel) = rest.strip_prefix("^{") {
+            let end = peel.find('}')?;
+            if !matches!(&peel[..end], "" | "commit") {
+                return None;
+            }
+            rest = &peel[end + 1..];
+            continue;
+        }
         let digits = rest[1..]
             .find(|c: char| !c.is_ascii_digit())
             .map_or(rest.len(), |end| end + 1);
