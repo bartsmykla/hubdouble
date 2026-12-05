@@ -17,7 +17,7 @@ use hubdouble_model::{
     node_id,
 };
 use hubdouble_render::Urls;
-use hubdouble_rest::{Access, Ctx, Parts, Query, Registry, Reply};
+use hubdouble_rest::{Access, Ctx, Entry, Parts, Query, Registry, Reply, Route};
 use hubdouble_store::{
     Accounts, Apps, Environments, Installations, Repos, Store, StoreBuilder, WorkflowRuns,
 };
@@ -230,28 +230,49 @@ struct World {
     clock: ManualClock,
 }
 
+struct Prepared<'w> {
+    method: Method,
+    path: String,
+    route: Route<'w>,
+    entry: &'w Entry,
+    query: Query,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
 impl World {
-    fn call(&self, method: &Method, path: &str, query: &str, body: &Bytes) -> Reply {
+    fn prepare(&self, method: Method, path: &str, query: &str, body: Bytes) -> Prepared<'_> {
         let route = self
             .rest
-            .route(method, path)
+            .route(&method, path)
             .unwrap_or_else(|| panic!("no route {method} {path}"));
         let entry = route
             .entry
             .unwrap_or_else(|| panic!("no handler {method} {path}"));
-        let query = Query::parse(query);
-        let headers = HeaderMap::new();
-        let repo = path.starts_with("/repos/").then_some(&self.repo);
+        Prepared {
+            method,
+            path: path.to_owned(),
+            route,
+            entry,
+            query: Query::parse(query),
+            headers: HeaderMap::new(),
+            body,
+        }
+    }
+
+    fn run(&self, call: &Prepared<'_>) -> Reply {
+        let entry = call.entry;
+        let repo = call.path.starts_with("/repos/").then_some(&self.repo);
         let read_jobs = ReadJobs::default();
         macro_rules! run {
             ($access:expr) => {
                 (entry.handler)(&mut Ctx::new(Parts {
                     operation_id: entry.operation_id,
-                    path,
-                    params: &route.params,
-                    query: &query,
-                    headers: &headers,
-                    body,
+                    path: &call.path,
+                    params: &call.route.params,
+                    query: &call.query,
+                    headers: &call.headers,
+                    body: &call.body,
                     actor: &self.actor,
                     repo,
                     git: &self.git,
@@ -262,12 +283,16 @@ impl World {
                 }))
             };
         }
-        let reply = if method == Method::GET {
+        let reply = if call.method == Method::GET {
             self.store.view(|tx| run!(Access::Read(tx)))
         } else {
             self.store.update(|tx| run!(Access::Write(tx.reborrow())))
         };
-        reply.unwrap_or_else(|e| panic!("{method} {path}: {e}"))
+        reply.unwrap_or_else(|e| panic!("{} {}: {e}", call.method, call.path))
+    }
+
+    fn call(&self, method: &Method, path: &str, query: &str, body: &Bytes) -> Reply {
+        self.run(&self.prepare(method.clone(), path, query, body.clone()))
     }
 
     fn sealed(&self, list: &str, extra: &Value) -> Bytes {
@@ -344,16 +369,24 @@ fn installation(permissions: &BTreeMap<String, Grant>) -> Installation {
 
 fn fill(world: &World) {
     let selected: Vec<i64> = (FIRST_REPO..FIRST_REPO + REPOS).collect();
+    let few: Vec<i64> = (FIRST_REPO..FIRST_REPO + 10).collect();
     let all = json!({"visibility": "all"});
+    let some = json!({"visibility": "selected", "selected_repository_ids": few});
     for (list, count, extra) in [
         (REPO_PATH, OWNER_SECRETS, json!({})),
         (ENV_PATH, OWNER_SECRETS, json!({})),
         (ORG_PATH, ORG_SECRETS - 1, all),
     ] {
         let body = world.sealed(list, &extra);
+        let selecting = world.sealed(list, &some);
         for i in 0..count {
+            let body = if list == ORG_PATH && i % 4 == 0 {
+                &selecting
+            } else {
+                &body
+            };
             assert_eq!(
-                world.put(&format!("{list}/S{i:04}"), &body),
+                world.put(&format!("{list}/S{i:04}"), body),
                 StatusCode::CREATED
             );
         }
@@ -453,46 +486,46 @@ fn secrets_world() -> World {
 
 fn secrets(c: &mut Criterion) {
     let world = secrets_world();
-    let none = Bytes::new();
     for (name, path, query) in [
         (
-            "GET /repos/{owner}/{repo}/actions/secrets of 100, per_page=100",
+            "actions/list-repo-secrets 100 of 100",
             REPO_PATH,
             "per_page=100",
         ),
         (
-            "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets of 100, per_page=100",
+            "actions/list-environment-secrets 100 of 100",
             ENV_PATH,
             "per_page=100",
         ),
         (
-            "GET /orgs/{org}/actions/secrets of 1000, per_page=100",
+            "actions/list-org-secrets 100 of 1000",
             ORG_PATH,
             "per_page=100",
         ),
         (
-            "GET /orgs/{org}/actions/secrets/{secret_name}/repositories of 1000, per_page=100",
+            "actions/list-selected-repos-for-org-secret 100 of 1000",
             "/orgs/acme/actions/secrets/SHARED/repositories",
             "per_page=100",
         ),
         (
-            "GET /repos/{owner}/{repo}/actions/secrets/public-key",
+            "actions/get-repo-public-key",
             "/repos/acme/r0/actions/secrets/public-key",
             "",
         ),
         (
-            "GET /repos/{owner}/{repo}/environments/{environment_name}/secrets/public-key",
+            "actions/get-environment-public-key",
             "/repos/acme/r0/environments/production/secrets/public-key",
             "",
         ),
         (
-            "GET /orgs/{org}/actions/secrets/public-key",
+            "actions/get-org-public-key",
             "/orgs/acme/actions/secrets/public-key",
             "",
         ),
     ] {
+        let call = world.prepare(Method::GET, path, query, Bytes::new());
         c.bench_function(name, |b| {
-            b.iter(|| black_box(world.call(&Method::GET, path, query, &none)));
+            b.iter(|| black_box(world.run(&call)));
         });
     }
     let repo_write = world.sealed(REPO_PATH, &json!({}));
@@ -503,19 +536,20 @@ fn secrets(c: &mut Criterion) {
     );
     for (name, path, body) in [
         (
-            "PUT /repos/{owner}/{repo}/actions/secrets/{secret_name}, an update of 100",
+            "actions/create-or-update-repo-secret, update of 100",
             format!("{REPO_PATH}/S0000"),
             repo_write,
         ),
         (
-            "PUT /orgs/{org}/actions/secrets/{secret_name}, an update of 1000 selecting 100 repositories",
+            "actions/create-or-update-org-secret, 100 repos, of 1000",
             format!("{ORG_PATH}/SHARED"),
             org_write,
         ),
     ] {
-        assert_eq!(world.put(&path, &body), StatusCode::NO_CONTENT);
+        let call = world.prepare(Method::PUT, &path, "", body);
+        assert_eq!(world.run(&call).status, StatusCode::NO_CONTENT);
         c.bench_function(name, |b| {
-            b.iter(|| black_box(world.put(&path, &body)));
+            b.iter(|| black_box(world.run(&call)));
         });
     }
 }
