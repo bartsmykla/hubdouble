@@ -1,9 +1,8 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use hubdouble_auth::{self as auth, Actor, Target};
-use hubdouble_model::{
-    Account, AccountKind, ApiError, MembershipState, Repo, Requirement, Team, TeamMember,
-};
+use hubdouble_model::{Account, AccountKind, ApiError, MembershipState, Repo, Requirement, Team};
 use hubdouble_render::TeamMembership;
 use hubdouble_rest::{Ctx, GithubMedia, Registry, Reply, Vnd, accept_header};
 use hubdouble_store::{Accounts, Memberships, Teams, Tx};
@@ -166,24 +165,25 @@ pub fn team_membership(ctx: &Ctx<'_>, t: &Team, u: &Account) -> Option<TeamMembe
             "pending",
         ),
     };
-    let mut rendered = TeamMembership::new(
-        ctx.urls(),
-        t,
-        &TeamMember {
-            user_id: u.id,
-            role,
-        },
-        u,
-    );
-    rendered.state = state;
-    rendered.url = format!(
-        "{}/organizations/{}/team/{}/memberships/{}",
-        ctx.urls().api,
-        t.org_id,
-        t.id,
-        hubdouble_render::escape(&u.login)
-    );
-    Some(rendered)
+    let plain = u
+        .login
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let login = if plain {
+        Cow::Borrowed(u.login.as_str())
+    } else {
+        Cow::Owned(hubdouble_render::escape(&u.login))
+    };
+    Some(TeamMembership {
+        url: format!(
+            "{}/organizations/{}/team/{}/memberships/{login}",
+            ctx.urls().api,
+            t.org_id,
+            t.id,
+        ),
+        role: role.as_str(),
+        state,
+    })
 }
 
 fn team_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
