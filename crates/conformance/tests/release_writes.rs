@@ -4,7 +4,7 @@ use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{HeaderMap, Method, StatusCode};
 use hubdouble_git::{EntryMode, FileChange, ObjectId, Signature};
 use hubdouble_model::{
-    Access, ApiError, Clock, Issue, IssueState, Pull, PullRef, Token, TokenKind, node_id,
+    Access, ApiError, Clock, Issue, IssueState, Pull, PullRef, Timestamp, Token, TokenKind, node_id,
 };
 use hubdouble_store::{Deleted, Issues, ReleaseAssets, Releases, Repos, Tokens};
 use hubdouble_testkit::fixture::{
@@ -329,6 +329,37 @@ async fn an_edit_sends_edited_unpublishing_sends_unpublished_and_a_delete_keeps_
     let edited = delivered(&editing, "release", Some("edited"));
     assert_eq!(edited["changes"]["name"]["from"], json!("Two"));
 
+    // When alice moves it to another tag, and after a newer release makes it the latest again
+    let moved = alice(&server)
+        .call_json(Method::PATCH, &path, &json!({"tag_name": "v2.0.1"}))
+        .await;
+    create(
+        &server,
+        &json!({"tag_name": "v3.0.0", "name": "Three", "body": "newer"}),
+    )
+    .await;
+    let marked = alice(&server)
+        .call_json(Method::PATCH, &path, &json!({"make_latest": "true"}))
+        .await;
+    let moving = drained(&server).await;
+
+    // Then each edit names what it changed
+    assert_eq!(moved.status, StatusCode::OK);
+    assert_eq!(marked.status, StatusCode::OK);
+    let changes: Vec<Value> = watched(&moving)
+        .into_iter()
+        .filter(|d| d.header("x-github-event") == "release" && d.json()["action"] == "edited")
+        .map(|d| d.json()["changes"].clone())
+        .collect();
+    assert_eq!(
+        changes,
+        vec![
+            json!({"tag_name": {"from": "v2.0.0"}}),
+            json!({"make_latest": {"to": true}}),
+        ]
+    );
+    delivered(&moving, "release", Some("edited"));
+
     // When alice turns it back into a draft
     let unpublished = alice(&server)
         .call_json(Method::PATCH, &path, &json!({"draft": true}))
@@ -469,11 +500,8 @@ async fn create_refuses_a_taken_tag_a_target_that_is_no_commit_and_a_malformed_t
         errors(&draft_without_target),
         vec![bare("target_commitish", "invalid")]
     );
-    assert_eq!(discussion.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        errors(&discussion),
-        vec![bare("discussion_category_name", "invalid")]
-    );
+    assert_eq!(discussion.status, StatusCode::NOT_FOUND);
+    assert_eq!(tag_target(&server, "v7.0.0"), None);
     assert_eq!(no_tag.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(tag_target(&server, "v5.0.0"), None);
     let count = server
@@ -592,6 +620,136 @@ async fn a_tag_on_a_commit_whose_workflows_differ_needs_the_workflows_permission
     assert_eq!(on_main.status, StatusCode::CREATED);
     assert_eq!(by_alice.status, StatusCode::CREATED);
     assert_eq!(tag_target(&server, "v8.0.0"), Some(ci));
+
+    // When the installation renames alice's release, whose tag exists already
+    let path = format!("{RELEASES}/{}", by_alice.json()["id"]);
+    let renamed = app
+        .call_json(Method::PATCH, &path, &json!({"name": "renamed"}))
+        .await;
+
+    // Then the documented check still applies to the release's target
+    assert_eq!(renamed.status, StatusCode::NOT_FOUND);
+    assert_eq!(alice(&server).get(&path).await.json()["name"], Value::Null);
+}
+
+fn commit_at(server: &TestServer, branch: &str, at: &str) -> ObjectId {
+    let services = server.server.services();
+    let main = branch_tip(server, "main");
+    let mut author = Signature::seed();
+    author.time = Timestamp::parse(at).unwrap_or_else(|e| panic!("{e:?}"));
+    services
+        .store
+        .update(|tx| {
+            services.git.update_ref(
+                tx,
+                PUBLIC_REPO_ID,
+                ALICE_ID,
+                &format!("refs/heads/{branch}"),
+                None,
+                Some(main),
+                false,
+            )?;
+            services
+                .git
+                .commit(
+                    tx,
+                    PUBLIC_REPO_ID,
+                    ALICE_ID,
+                    branch,
+                    Some(main),
+                    &[FileChange::Write {
+                        path: format!("{branch}.txt"),
+                        data: Arc::from(&b"x\n"[..]),
+                        mode: EntryMode::File,
+                    }],
+                    branch,
+                    &author,
+                    &author,
+                    false,
+                )
+                .map_err(Into::into)
+        })
+        .unwrap_or_else(|e| panic!("commit: {e:?}"))
+}
+
+#[tokio::test]
+async fn created_at_is_the_commit_date_and_orders_legacy_latest_releases() {
+    // Given a commit dated in June, and the server's clock in December
+    let server = start(Vec::new()).await;
+    commit_at(&server, "june", "2026-06-01T00:00:00Z");
+    server
+        .clock
+        .set(Timestamp::parse("2026-12-01T00:00:00Z").unwrap());
+
+    // When alice releases the June commit, then a backfill on the older main commit
+    let june = create(
+        &server,
+        &json!({"tag_name": "v2.0.0", "target_commitish": "june", "make_latest": "legacy"}),
+    )
+    .await;
+    let backfill = create(
+        &server,
+        &json!({"tag_name": "v1.9.0", "make_latest": "legacy"}),
+    )
+    .await;
+    let latest = alice(&server).get(&format!("{RELEASES}/latest")).await;
+
+    // Then each created_at is its commit's date, as live cli/cli v2.106.0 shows, and the
+    // newer commit stays the latest
+    assert_eq!(june["created_at"], json!("2026-06-01T00:00:00Z"));
+    assert_eq!(june["published_at"], json!("2026-12-01T00:00:00Z"));
+    assert_eq!(backfill["created_at"], json!("2026-01-01T00:00:00Z"));
+    assert_eq!(latest.json()["id"], june["id"]);
+}
+
+#[tokio::test]
+async fn an_asset_write_changes_the_last_modified_time_of_its_release() {
+    // Given a release read once
+    let server = start(Vec::new()).await;
+    let release = create(&server, &json!({"tag_name": "v2.0.0"})).await;
+    let path = format!("{RELEASES}/{}", release["id"]);
+    let client = alice(&server);
+    let since = |answer: &Answer| {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "if-modified-since",
+            HeaderValue::from_str(answer.header("last-modified")).unwrap(),
+        );
+        h
+    };
+    let first = client.get(&path).await;
+
+    // When an asset is uploaded a minute later
+    server.clock.advance(60);
+    let uploaded = client
+        .call_json_headers(
+            Method::POST,
+            &format!("{path}/assets?name=a.txt"),
+            b"a".to_vec(),
+            headers("text/plain"),
+        )
+        .await;
+    let after_upload = client.call_headers(Method::GET, &path, since(&first)).await;
+
+    // Then the release is not answered as unchanged
+    assert_eq!(uploaded.status, StatusCode::CREATED);
+    assert_eq!(after_upload.status, StatusCode::OK);
+    assert_eq!(after_upload.json()["assets"][0]["name"], json!("a.txt"));
+
+    // When the asset is deleted a minute later
+    server.clock.advance(60);
+    let asset = format!("{RELEASES}/assets/{}", uploaded.json()["id"]);
+    assert_eq!(
+        client.call(Method::DELETE, &asset).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let after_delete = client
+        .call_headers(Method::GET, &path, since(&after_upload))
+        .await;
+
+    // Then the release is answered again, without the asset
+    assert_eq!(after_delete.status, StatusCode::OK);
+    assert_eq!(after_delete.json()["assets"], json!([]));
 }
 
 #[tokio::test]
@@ -692,6 +850,38 @@ async fn assets_upload_list_rename_and_delete() {
         .map(|a| a["id"].clone())
         .collect();
     assert_eq!(ids, vec![asset["id"].clone()]);
+
+    // When alice uploads a file whose name sorts first
+    let first = client
+        .call_json_headers(
+            Method::POST,
+            &format!("{assets}?name=checksums.txt"),
+            b"sums".to_vec(),
+            headers("text/plain"),
+        )
+        .await;
+    let names = |v: &Value| -> Vec<Value> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].clone())
+            .collect()
+    };
+    let order = json!(["checksums.txt", "my.file.1.zip"]);
+
+    // Then the list and the release show the assets by name, as live cli/cli lists them
+    assert_eq!(first.status, StatusCode::CREATED);
+    assert_eq!(json!(names(&client.get(&assets).await.json())), order);
+    let embedded = client
+        .get(&format!("{RELEASES}/{}", release["id"]))
+        .await
+        .json();
+    assert_eq!(json!(names(&embedded["assets"])), order);
+    let first = format!("{RELEASES}/assets/{}", first.json()["id"]);
+    assert_eq!(
+        client.call(Method::DELETE, &first).await.status,
+        StatusCode::NO_CONTENT
+    );
 
     // When alice renames and relabels it, then deletes it
     let path = format!("{RELEASES}/assets/{}", asset["id"]);
@@ -857,8 +1047,54 @@ async fn generated_notes_follow_the_release_configuration_of_the_repository() {
     assert_eq!(
         release.json()["body"],
         json!(format!(
-            "First.\n\n## What's Changed\n\n### Everything\n* Write the notes by @bob in {web}/pull/1\n\n\
+            "First.\n\n\
+             <!-- Release notes generated using configuration in .github/release.yml at main -->\n\n\
+             ## What's Changed\n### Everything\n* Write the notes by @bob in {web}/pull/1\n\n\
              ## New Contributors\n* @bob made their first contribution in {web}/pull/1\n\n\
+             **Full Changelog**: {web}/commits/v1.0.0"
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_pull_request_outside_every_category_names_no_new_contributor() {
+    // Given a configuration whose one category takes only `breaking` pull requests, and bob's
+    // first pull request, without that label, merged on main
+    let server = start(vec![json!({
+        "kind": "repository", "id": 3102, "owner": "acme", "name": "quiet",
+        "visibility": "public",
+        "files": {
+            "README.md": "# quiet\n",
+            ".github/release.yml":
+                "changelog:\n  categories:\n    - title: Breaking\n      labels: [breaking]\n"
+        }
+    })])
+    .await;
+    let main = {
+        let services = server.server.services();
+        services
+            .store
+            .view(|tx| Ok(services.git.resolve_ref(tx, 3102, "refs/heads/main")))
+            .unwrap()
+            .unwrap()
+    };
+    merged_pull(&server, (3102, 1), BOB_ID, "Tidy up", main);
+    let web = format!("{}/acme/quiet", server.server.services().config.web_url);
+
+    // When alice asks for the notes
+    let answer = alice(&server)
+        .post(
+            "repos/acme/quiet/releases/generate-notes",
+            &json!({"tag_name": "v1.0.0"}),
+        )
+        .await;
+
+    // Then the pull request is left out, and so is its author as a new contributor
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(
+        answer.json()["body"],
+        json!(format!(
+            "<!-- Release notes generated using configuration in .github/release.yml at main -->\n\n\
              **Full Changelog**: {web}/commits/v1.0.0"
         ))
     );

@@ -120,12 +120,14 @@ impl Category {
     }
 }
 
-fn config(tx: &Tx, git: &Git, repo: &Repo, path: Option<&str>) -> Config {
+/// The release notes configuration on the default branch, with the path it was read from.
+fn config(tx: &Tx, git: &Git, repo: &Repo, path: Option<&str>) -> (Config, Option<String>) {
     let read = |path: &str| match git.expression(tx, repo.id, &format!("HEAD:{path}")) {
         Ok(object) => match object.data {
             ObjectData::Blob(bytes) => std::str::from_utf8(&bytes)
                 .ok()
-                .and_then(|text| serde_saphyr::from_str::<Config>(text).ok()),
+                .and_then(|text| serde_saphyr::from_str::<Config>(text).ok())
+                .map(|c| (c, Some(path.to_owned()))),
             _ => None,
         },
         Err(_) => None,
@@ -251,15 +253,17 @@ pub(crate) fn generate(tx: &Tx, git: &Git, repo: &Repo, ask: &Ask<'_>) -> Result
             p.issue.number
         )
     };
-    let c = config(tx, git, repo, ask.configuration);
+    let (c, read_from) = config(tx, git, repo, ask.configuration);
     let shown: Vec<&Pull<'_>> = pulls
         .iter()
         .filter(|p| !c.changelog.exclude.excludes(p))
         .collect();
     let mut body = String::new();
-    write_changes(&mut body, &c, &shown, &line);
+    let source = read_from.map(|path| (path, repo.default_branch.as_str()));
+    let listed = write_changes(&mut body, (&c, source), &shown, &line);
     let newcomers: Vec<String> = shown
         .iter()
+        .filter(|p| listed.contains(&p.issue.id))
         .filter(|p| {
             let key = merged(p.issue).map(|(at, _)| (at, p.issue.number));
             key.is_some() && first.get(&p.issue.user_id).copied() == key
@@ -297,15 +301,23 @@ pub(crate) fn generate(tx: &Tx, git: &Git, repo: &Repo, ask: &Ask<'_>) -> Result
 
 fn write_changes(
     body: &mut String,
-    c: &Config,
+    (c, source): (&Config, Option<(String, &str)>),
     shown: &[&Pull<'_>],
     line: &dyn Fn(&Pull<'_>) -> String,
-) {
+) -> HashSet<i64> {
+    let mut listed = HashSet::new();
+    if let Some((path, branch)) = source {
+        let _ = write!(
+            body,
+            "<!-- Release notes generated using configuration in {path} at {branch} -->\n\n"
+        );
+    }
     if c.changelog.categories.is_empty() {
         if !shown.is_empty() {
             body.push_str("## What's Changed\n");
             for p in shown {
                 body.push_str(&line(p));
+                listed.insert(p.issue.id);
             }
             body.push('\n');
         }
@@ -322,14 +334,16 @@ fn write_changes(
                 if group.is_empty() {
                     continue;
                 }
-                let _ = write!(body, "\n### {}\n", category.title);
+                let _ = writeln!(body, "### {}", category.title);
                 for p in group {
                     body.push_str(&line(p));
+                    listed.insert(p.issue.id);
                 }
             }
             body.push('\n');
         }
     }
+    listed
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -13,7 +14,8 @@ use hubdouble_model::{
 use hubdouble_render::{self as render, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Page, PageLimit, Reply, accept_header, media_ranges};
 use hubdouble_store::{
-    Accounts, Blob, Blobs, Issues, ReleaseAssets, Releases, RepoRedirects, Repos, Tx, TxMut,
+    Accounts, Blob, Blobs, Deleted, Issues, ReleaseAssets, Releases, RepoRedirects, Repos, Table,
+    Tx, TxMut,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -33,10 +35,30 @@ pub(crate) const OCTET_STREAM: &str = "application/octet-stream";
 const ASSET_LINK_SECONDS: i64 = 300;
 
 pub(crate) fn register(r: &mut Registrar<'_>) {
+    r.store
+        .register_table::<AssetRemovals>()
+        .on_delete(forget_repo);
     r.rest.handle("repos/list-releases", CONTENTS, list);
     r.rest.handle("repos/get-release-by-tag", CONTENTS, by_tag);
     r.rest.handle("repos/get-release-asset", CONTENTS, asset);
     r.admin.kind("release", release_kind);
+}
+
+/// The last change of the release or of one of its assets, which a release read sends as
+/// `Last-Modified`, so an asset upload, edit or delete never answers a stale `304`.
+pub(crate) fn modified_at(tx: &Tx, r: &Release) -> Timestamp {
+    tx.table::<ReleaseAssets>()
+        .children(r.id)
+        .map(|a| a.updated_at)
+        .chain(tx.table::<AssetRemovals>().of(r.id))
+        .fold(r.updated_at, Timestamp::max)
+}
+
+/// The assets of the release in GitHub's order, by name.
+pub(crate) fn assets_of(tx: &Tx, release_id: i64) -> Vec<&Arc<ReleaseAsset>> {
+    let mut assets: Vec<_> = tx.table::<ReleaseAssets>().children(release_id).collect();
+    assets.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+    assets
 }
 
 pub(crate) fn render(tx: &Tx, urls: &Urls, r: &Release) -> Result<render::Release, ApiError> {
@@ -47,9 +69,8 @@ pub(crate) fn render(tx: &Tx, urls: &Urls, r: &Release) -> Result<render::Releas
     let full_name = crate::full_name(tx, repo)?;
     let accounts = tx.table::<Accounts>();
     let author = accounts.author(r.author_id);
-    let assets = tx
-        .table::<ReleaseAssets>()
-        .children(r.id)
+    let assets = assets_of(tx, r.id)
+        .into_iter()
         .map(|a| {
             let uploader = Some(SimpleUser::new(urls, accounts.author(a.uploader_id)));
             render::ReleaseAsset::new(urls, a, &full_name, &r.tag_name, uploader)
@@ -207,7 +228,7 @@ fn by_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .by_tag(repo.id, ctx.param("tag")?)
         .filter(|r| !r.draft)
         .ok_or_else(ApiError::not_found)?;
-    Ok(Reply::json(&render(tx, ctx.urls(), r)?)?.modified(r.updated_at))
+    Ok(Reply::json(&render(tx, ctx.urls(), r)?)?.modified(modified_at(tx, r)))
 }
 
 fn wants_bytes(ctx: &Ctx<'_>) -> bool {
@@ -391,6 +412,57 @@ pub(crate) fn store_asset(
 pub(crate) fn remove_asset(tx: &mut TxMut<'_>, asset: &ReleaseAsset) {
     tx.table_mut::<ReleaseAssets>().remove(asset.id);
     tx.table_mut::<Blobs>().remove(&asset.blob_id);
+}
+
+/// The time of the last asset removal of each release that still exists, by release ID, with
+/// its repository: the change that no remaining row records.
+#[derive(Clone, Default)]
+pub(crate) struct AssetRemovals(HashMap<i64, (i64, Timestamp)>);
+
+impl Table for AssetRemovals {}
+
+impl AssetRemovals {
+    fn of(&self, release_id: i64) -> Option<Timestamp> {
+        self.0.get(&release_id).map(|(_, at)| *at)
+    }
+
+    pub(crate) fn rows(&self, repo_id: i64) -> usize {
+        self.0.values().filter(|(r, _)| *r == repo_id).count()
+    }
+}
+
+/// Records that an asset of `asset.release_id` went at `now`.
+pub(crate) fn record_removal(tx: &mut TxMut<'_>, asset: &ReleaseAsset, now: Timestamp) {
+    tx.table_mut::<AssetRemovals>()
+        .get_mut()
+        .0
+        .insert(asset.release_id, (asset.repo_id, now));
+}
+
+/// Forgets the removals of a deleted release.
+pub(crate) fn forget_removals(tx: &mut TxMut<'_>, release_id: i64) {
+    if tx.table::<AssetRemovals>().0.contains_key(&release_id) {
+        tx.table_mut::<AssetRemovals>()
+            .get_mut()
+            .0
+            .remove(&release_id);
+    }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a deletion subscriber returns a Result"
+)]
+fn forget_repo(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    if let Deleted::Repo(repo) = deleted
+        && tx.table::<AssetRemovals>().rows(repo.id) > 0
+    {
+        tx.table_mut::<AssetRemovals>()
+            .get_mut()
+            .0
+            .retain(|_, (r, _)| *r != repo.id);
+    }
+    Ok(())
 }
 
 fn release_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {

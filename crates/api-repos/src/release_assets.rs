@@ -11,7 +11,10 @@ use serde::Deserialize;
 use crate::CONTENTS;
 use crate::invitations::{paged, sender};
 use crate::release_writes::find;
-use crate::releases::{CONTENTS_WRITE, NewAsset, OCTET_STREAM, remove_asset, store_asset, visible};
+use crate::releases::{
+    CONTENTS_WRITE, NewAsset, OCTET_STREAM, assets_of, record_removal, remove_asset, store_asset,
+    visible,
+};
 
 const DOCS: &str = "https://docs.github.com/rest/releases/assets";
 const MAX_ASSETS: usize = 1000;
@@ -76,10 +79,8 @@ fn rendered(
 
 fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let release = find(ctx)?;
-    let assets: Vec<Arc<ReleaseAsset>> = ctx
-        .tx()
-        .table::<ReleaseAssets>()
-        .children(release.id)
+    let assets: Vec<Arc<ReleaseAsset>> = assets_of(ctx.tx(), release.id)
+        .into_iter()
         .cloned()
         .collect();
     paged(ctx, &assets, |a| rendered(ctx, a, &release.tag_name))
@@ -194,7 +195,10 @@ fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 
 fn delete(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let (asset, _) = held(ctx)?;
-    remove_asset(ctx.tx_mut()?, &asset);
+    let now = ctx.now();
+    let tx = ctx.tx_mut()?;
+    remove_asset(tx, &asset);
+    record_removal(tx, &asset, now);
     Ok(Reply::empty())
 }
 
