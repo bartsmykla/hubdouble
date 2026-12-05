@@ -490,6 +490,8 @@ fn release_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     }
     let id = s.id.unwrap_or_else(|| ctx.tx.next_id());
     let now = ctx.clock.now();
+    let created_at =
+        crate::release_writes::commit_date(&ctx.tx, ctx.git, &repo, (&s.tag_name, &target), now);
     let release = Release {
         id,
         node_id: node_id::entity(node_id::RELEASE, id),
@@ -501,7 +503,7 @@ fn release_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         draft: s.draft,
         prerelease: s.prerelease,
         author_id: author,
-        created_at: now,
+        created_at,
         published_at: (!s.draft).then_some(now),
         updated_at: now,
     };

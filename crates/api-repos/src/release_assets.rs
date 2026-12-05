@@ -163,6 +163,7 @@ struct Edit {
 
 fn update(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     const ANCHOR: &str = "update-a-release-asset";
+    crate::invitations::object_body(ctx)?;
     let e: Edit = ctx.body()?;
     let (old, tag) = held(ctx)?;
     let mut new = ReleaseAsset::clone(&old);
