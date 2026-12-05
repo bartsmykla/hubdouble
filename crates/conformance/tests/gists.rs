@@ -620,8 +620,21 @@ async fn the_shapes_of_since_follow_the_order_github_reads_them_in() {
         "gists/public?since%5Bkey%5D=b&since%5B%5D=a",
         "gists/public?since%5B%5D=a&since%5Bkey%5D=b&per_page=100&page=31",
         "users/nobody-at-all/gists?since=2026-01-01T00:00:00Z&since%5B%5D=bad",
+        "gists/public?since%5Ba%5D=1&since%5Ba%5D%5Bb%5D=2",
+        "gists/public?since%5B%5D%5Ba%5D=1&since%5Bkey%5D=2",
     ] {
         assert_eq!(anonymous.get(path).await.status.as_u16(), 400, "{path}");
+    }
+
+    // And an unclosed bracket names another parameter, and a list of maps is no time, as
+    // live gists/public answers 200 and 422 there
+    for (path, status) in [
+        ("gists/public?since%5B=bad", 200),
+        ("gists/public?since=2026-01-01T00:00:00Z&since%5B=bad", 200),
+        ("gists/public?since%5B%5D=a&since%5B%5D%5Bb%5D=c", 422),
+        ("gists/public?since%5B%5D%5Bb%5D=c&since%5B%5D=a", 422),
+    ] {
+        assert_eq!(anonymous.get(path).await.status.as_u16(), status, "{path}");
     }
 }
 

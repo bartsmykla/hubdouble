@@ -10,6 +10,7 @@ use hubdouble_store::{Accounts, TxMut};
 use serde_json::{Map, Value};
 
 use crate::access::{caller, find, own, reads_secret_of, writer};
+use crate::params::{self, normalize};
 use crate::rows::{
     File, Files, Gist, GistStars, Gists, Revision, Revisions, gist_key, remove_gist,
 };
@@ -353,44 +354,28 @@ fn invalid_since(raw: &str) -> ApiError {
     .with_docs(SINCE_DOCS)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Shape {
-    Scalar,
-    List,
-    Map,
-}
-
-fn since_shape<'c>(ctx: &'c Ctx<'_>) -> Result<Option<&'c str>, ApiError> {
-    let mut current = None;
-    let mut bracket = None;
+fn since_shape(ctx: &Ctx<'_>) -> Result<Option<params::Value>, ApiError> {
+    let mut map = Vec::new();
     for (name, raw) in ctx.query().iter() {
-        let shape = match name {
-            "since" => Shape::Scalar,
-            "since[]" => Shape::List,
-            _ if name.starts_with("since[") => Shape::Map,
-            _ => continue,
-        };
-        if shape == Shape::Scalar {
-            bracket = None;
-        } else if current.is_some_and(|c| c != shape) {
-            return Err(ApiError::bad_request("Malformed request"));
-        } else {
-            bracket = Some(raw);
-        }
-        current = Some(shape);
+        normalize(&mut map, name, raw).map_err(|_| ApiError::bad_request("Malformed request"))?;
     }
-    Ok(bracket)
+    Ok(map.into_iter().find(|(k, _)| k == "since").map(|(_, v)| v))
 }
 
 fn since_of(ctx: &Ctx<'_>) -> Result<Option<QueryTime>, ApiError> {
-    if let Some(raw) = since_shape(ctx)? {
-        return Err(invalid_since(raw));
-    }
-    let raw = ctx.query().get("since").unwrap_or_default();
+    let raw = match since_shape(ctx)? {
+        None => return Ok(None),
+        Some(params::Value::Text(raw)) => raw,
+        Some(other) => return Err(invalid_since(&format!("{other:?}"))),
+    };
     if raw.trim().is_empty() {
         return Ok(None);
     }
-    ctx.since(SINCE_DOCS).map_err(|_| invalid_since(raw))
+    Timestamp::parse_query(&raw, ctx.now())
+        .ok()
+        .filter(|t| t.at.is_datetime())
+        .map(Some)
+        .ok_or_else(|| invalid_since(&raw))
 }
 
 fn newest_page<'t>(

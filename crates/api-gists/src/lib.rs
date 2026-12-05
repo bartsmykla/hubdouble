@@ -3,6 +3,7 @@ use hubdouble_model::{Grant, Requirement, Scope};
 
 mod access;
 mod gists;
+mod params;
 mod rows;
 mod seed;
 mod stars;
