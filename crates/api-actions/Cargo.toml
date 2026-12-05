@@ -31,7 +31,9 @@ uuid.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 criterion.workspace = true
+crypto_box.workspace = true
 hubdouble-gql.workspace = true
+rand.workspace = true
 
 [[bench]]
 name = "actions"
