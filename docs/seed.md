@@ -233,7 +233,7 @@ A plan of an App's GitHub Marketplace listing.
 | `price_model` | `FREE`, `FLAT_RATE`, or `PER_UNIT` | Yes | None |
 | `monthly_price_in_cents`, `yearly_price_in_cents` | Integer, not negative, `0` for a `FREE` plan | No | `0` |
 | `has_free_trial` | Boolean, not `true` for a `FREE` plan | No | `false` |
-| `unit_name` | String | No | None |
+| `unit_name` | String | Yes for a `PER_UNIT` plan, such as `seat` | None |
 | `state` | `published` or `draft`; only a published plan can be bought | No | `published` |
 | `bullets` | List of strings | No | `[]` |
 

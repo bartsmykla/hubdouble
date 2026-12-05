@@ -1975,6 +1975,42 @@ async fn a_yearly_trial_converted_on_an_account_that_paid_since_renews_on_its_da
 }
 
 #[tokio::test]
+async fn a_trial_ended_early_on_an_account_without_a_bill_starts_billing_that_day() {
+    // Given the SSO org on a monthly trial of the paid plan from January 1 to 15
+    let server = market().start().await;
+    let trial = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "plan": PRO_PLAN_ID, "on_free_trial": true}),
+            ),
+        )
+        .await;
+    assert_eq!(trial.status, StatusCode::CREATED, "{:?}", trial.body);
+
+    // When it ends the trial on January 5
+    server.clock.advance(4 * 86_400);
+    let path = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::SSO_ORG
+    );
+    let ended = server
+        .admin(Method::PATCH, &path, Some(&json!({"on_free_trial": false})))
+        .await;
+    assert_eq!(ended.status, StatusCode::OK, "{:?}", ended.body);
+
+    // Then billing starts that day and the next bill is a month on
+    let purchase = purchase_of(&server, fixture::SSO_ORG_ID);
+    assert_eq!(
+        purchase.next_billing_date,
+        Timestamp::parse("2026-02-05T00:00:00Z").ok()
+    );
+}
+
+#[tokio::test]
 async fn a_move_to_yearly_billing_renews_on_the_accounts_yearly_date() {
     // Given the org paying monthly, due February 1, and yearly for the other App, due July 1
     let server = market()
@@ -2147,6 +2183,21 @@ async fn a_free_plan_costs_nothing_and_a_pending_change_changes_something() {
 
     // Then it is refused
     assert_eq!(priced.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // When a per-unit plan names no unit
+    let unnamed = server
+        .admin(
+            Method::POST,
+            "marketplace_plan",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "name": "Seats", "price_model": "PER_UNIT",
+                         "monthly_price_in_cents": 100}),
+            ),
+        )
+        .await;
+
+    // Then it is refused too
+    assert_eq!(unnamed.status, StatusCode::UNPROCESSABLE_ENTITY);
 
     // When a pending change names the plan the org already has
     let acme = format!(
@@ -2425,7 +2476,8 @@ async fn a_per_seat_purchase_needs_its_seats_and_a_trial_gets_its_end() {
         .await;
     assert_eq!(off.status, StatusCode::OK, "{:?}", off.body);
 
-    // Then it has no end any more, as GitHub pairs no trial with no end
+    // Then it has no end any more, as GitHub pairs no trial with no end, and it bills on
+    // carol's billing date, February 1, rather than at the trial's old end
     let read = ok(&app(&server)
         .get(&format!(
             "marketplace_listing/accounts/{}",
@@ -2435,6 +2487,10 @@ async fn a_per_seat_purchase_needs_its_seats_and_a_trial_gets_its_end() {
     assert_eq!(
         read["marketplace_purchase"]["free_trial_ends_on"],
         Value::Null
+    );
+    assert_eq!(
+        read["marketplace_purchase"]["next_billing_date"],
+        "2026-02-01T00:00:00Z"
     );
 
     for body in [

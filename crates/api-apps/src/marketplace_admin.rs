@@ -81,6 +81,9 @@ fn plan_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
             "A free plan has no price and no free trial",
         ));
     }
+    if s.price_model == PriceModel::PerUnit && s.unit_name.as_deref().is_none_or(str::is_empty) {
+        return Err(ApiError::unprocessable("A per-unit plan names its unit"));
+    }
     if !matches!(s.state.as_str(), "published" | "draft") {
         return Err(ApiError::unprocessable("state must be published or draft"));
     }
@@ -231,6 +234,13 @@ fn applied(
                 .or(next.free_trial_ends_on.map(day_of))
                 .unwrap_or(next.billing_day);
             next.free_trial_ends_on
+        }
+        (None, Some(date)) if before.on_free_trial && !next.on_free_trial && date > now => {
+            next.billing_day = shared.unwrap_or_else(|| day_of(now));
+            match shared_date {
+                Some(date) => Some(date),
+                None => Some(first_bill(now, next.billing_day, &next.billing_cycle)?),
+            }
         }
         (None, _) if became_paid => {
             next.billing_day = shared.unwrap_or_else(|| day_of(now));
