@@ -113,10 +113,11 @@ pub fn revoke_forks(
             Some(_) => doomed.iter().map(|gone| gone.id).collect(),
             None => Vec::new(),
         };
+        let mut seen: std::collections::HashSet<i64> = below.iter().copied().collect();
         while let Some(id) = below.pop() {
             for fork in repos.forks(id) {
                 let elsewhere = Some(fork.owner_id) != cascade && owned_by_organization(tx, fork);
-                if elsewhere || moved.contains(&fork.id) {
+                if elsewhere || !seen.insert(fork.id) {
                     continue;
                 }
                 below.push(fork.id);
