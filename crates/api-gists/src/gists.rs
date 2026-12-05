@@ -522,6 +522,7 @@ pub(crate) fn list_public(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn list_for_user(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
+    since_shape(ctx)?;
     let tx = ctx.tx();
     let login = ctx.param("username")?.trim_end_matches(' ');
     let user = tx
