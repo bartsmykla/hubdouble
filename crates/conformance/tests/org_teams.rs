@@ -1787,6 +1787,50 @@ async fn an_owner_keeps_a_fork_of_a_fork_after_leaving_the_team_that_gave_the_up
 }
 
 #[tokio::test]
+async fn a_member_keeps_a_fork_of_a_fork_of_an_internal_repository_after_leaving_the_team() {
+    // Given acme/inner, an internal repository, bob's private fork of it, and dave's private
+    // fork of bob's fork, where dave, a member of acme, is in core, which gives acme/inner
+    let mut seed = setup();
+    for entry in [
+        json!({"kind": "user", "login": "dave", "tokens": [{"token": DAVE}]}),
+        json!({"kind": "org_membership", "org": "acme", "login": "dave"}),
+        json!({
+            "kind": "repository", "owner": "acme", "name": "inner", "visibility": "internal",
+            "files": {"README.md": "# inner\n"},
+        }),
+        json!({
+            "kind": "repository", "owner": "bob", "name": "f",
+            "fork_of": "acme/inner", "visibility": "private",
+        }),
+        json!({
+            "kind": "repository", "owner": "dave", "name": "g",
+            "fork_of": "bob/f", "visibility": "private",
+        }),
+        json!({
+            "kind": "team", "org": "acme", "name": "Core",
+            "members": [{"login": "dave"}],
+            "repositories": [{"repository": "acme/inner", "permission": "read"}],
+        }),
+    ] {
+        seed = seed.entry(entry);
+    }
+    let server = seed.start().await;
+    let dave = client(&server, DAVE);
+    expect(dave.get("repos/dave/g").await, 200);
+
+    // When an owner takes dave out of core
+    expect(
+        client(&server, OWNER)
+            .call(Method::DELETE, "orgs/acme/teams/core/memberships/dave")
+            .await,
+        204,
+    );
+
+    // Then dave keeps his fork, as every member of acme still reads acme/inner
+    expect(dave.get("repos/dave/g").await, 200);
+}
+
+#[tokio::test]
 async fn deleting_a_parent_team_deletes_a_fork_of_a_fork_whose_grant_it_ended() {
     // Given hub with two children: readers gives bob acme/private, holders gives dave only
     // bob's private fork of it, and dave owns a private fork of bob's fork
