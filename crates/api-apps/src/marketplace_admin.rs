@@ -246,15 +246,20 @@ fn applied(
                 None => Some(first_bill(now, next.billing_day, &next.billing_cycle)?),
             }
         }
-        (None, Some(date)) if date <= now => match shared_date {
-            Some(shared) => Some(shared),
-            None => Some(bill_after(
-                date,
-                next.billing_day,
-                now,
-                &next.billing_cycle,
-            )?),
-        },
+        (None, Some(date)) if date <= now => {
+            if shared_date.is_some() || before.on_free_trial && !next.on_free_trial {
+                next.billing_day = shared.unwrap_or(next.billing_day);
+            }
+            match shared_date {
+                Some(shared) => Some(shared),
+                None => Some(bill_after(
+                    date,
+                    next.billing_day,
+                    now,
+                    &next.billing_cycle,
+                )?),
+            }
+        }
         (None, other) => other,
     };
     Ok(next)
@@ -289,7 +294,9 @@ fn rules_for(
     scheduled: bool,
     now: Timestamp,
 ) -> Result<Rules, ApiError> {
-    let shared = account_billing(tx, before.account_id, Some(before.id), cycle);
+    let shared = (!is_free(tx, plan_id))
+        .then(|| account_billing(tx, before.account_id, Some(before.id), cycle))
+        .flatten();
     let shared_date = shared
         .as_ref()
         .filter(|p| p.billing_cycle == cycle)

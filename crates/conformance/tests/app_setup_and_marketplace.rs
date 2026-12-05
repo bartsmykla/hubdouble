@@ -1843,6 +1843,138 @@ async fn a_yearly_trial_converted_late_on_a_monthly_account_renews_a_year_on() {
 }
 
 #[tokio::test]
+async fn a_trial_converted_onto_the_accounts_date_keeps_that_day_afterwards() {
+    // Given the SSO org on a monthly trial of the paid plan from January 1 to 15, and paying
+    // monthly for the other App from January 5
+    let server = market().start().await;
+    let trial = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "plan": PRO_PLAN_ID, "on_free_trial": true}),
+            ),
+        )
+        .await;
+    assert_eq!(trial.status, StatusCode::CREATED, "{:?}", trial.body);
+    server.clock.advance(4 * 86_400);
+    let paid = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": "other-app", "account": fixture::SSO_ORG,
+                         "plan": OTHER_PLAN_ID, "unit_count": 1})),
+        )
+        .await;
+    assert_eq!(paid.status, StatusCode::CREATED, "{:?}", paid.body);
+    let path = format!(
+        "marketplace_purchase/{}/{}",
+        fixture::APP_SLUG,
+        fixture::SSO_ORG
+    );
+
+    // When the trial converts on January 20 and a downgrade is scheduled on February 10
+    server.clock.advance(15 * 86_400);
+    let converted = server
+        .admin(Method::PATCH, &path, Some(&json!({"on_free_trial": false})))
+        .await;
+    assert_eq!(converted.status, StatusCode::OK, "{:?}", converted.body);
+    server.clock.advance(21 * 86_400);
+    let scheduled = server
+        .admin(
+            Method::PATCH,
+            &path,
+            Some(&json!({"plan": FREE_PLAN_ID, "pending": true})),
+        )
+        .await;
+    assert_eq!(scheduled.status, StatusCode::OK, "{:?}", scheduled.body);
+
+    // Then the downgrade comes on the account's day, March 5, not on the trial's 15th
+    let pending = server
+        .server
+        .services()
+        .store
+        .view(|tx| {
+            Ok(tx
+                .table::<Purchases>()
+                .referring(fixture::SSO_ORG_ID)
+                .find(|p| p.app_id == fixture::APP_ID)
+                .and_then(|p| p.pending.clone()))
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pending.effective_date,
+        Timestamp::parse("2026-03-05T00:00:00Z").unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_yearly_trial_converted_on_an_account_that_paid_since_renews_on_its_day() {
+    // Given the SSO org on a yearly trial of the other App from January 1 to 15, and paying
+    // monthly for the paid plan from January 5
+    let server = market()
+        .entry(
+            json!({"kind": "marketplace_plan", "id": 7004, "app": "other-app",
+                      "name": "Team", "price_model": "FLAT_RATE",
+                      "monthly_price_in_cents": 500, "has_free_trial": true}),
+        )
+        .start()
+        .await;
+    let trial = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(
+                &json!({"app": "other-app", "account": fixture::SSO_ORG, "plan": 7004,
+                         "billing_cycle": "yearly", "on_free_trial": true}),
+            ),
+        )
+        .await;
+    assert_eq!(trial.status, StatusCode::CREATED, "{:?}", trial.body);
+    server.clock.advance(4 * 86_400);
+    let paid = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "plan": PRO_PLAN_ID}),
+            ),
+        )
+        .await;
+    assert_eq!(paid.status, StatusCode::CREATED, "{:?}", paid.body);
+
+    // When the trial converts on January 20
+    server.clock.advance(15 * 86_400);
+    let path = format!("marketplace_purchase/other-app/{}", fixture::SSO_ORG);
+    let converted = server
+        .admin(Method::PATCH, &path, Some(&json!({"on_free_trial": false})))
+        .await;
+    assert_eq!(converted.status, StatusCode::OK, "{:?}", converted.body);
+
+    // Then it renews on the account's day, the 5th, a year on
+    let purchase = server
+        .server
+        .services()
+        .store
+        .view(|tx| {
+            Ok(tx
+                .table::<Purchases>()
+                .referring(fixture::SSO_ORG_ID)
+                .find(|p| p.app_id == OTHER_APP_ID)
+                .map(|p| Purchase::clone(p)))
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        purchase.next_billing_date,
+        Timestamp::parse("2027-01-05T00:00:00Z").ok()
+    );
+}
+
+#[tokio::test]
 async fn a_move_to_yearly_billing_renews_on_the_accounts_yearly_date() {
     // Given the org paying monthly, due February 1, and yearly for the other App, due July 1
     let server = market()
