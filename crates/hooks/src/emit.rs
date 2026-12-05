@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::hook::ORGANIZATION_EVENTS;
 use crate::push::PushRepository;
-use crate::{HookOwner, Hooks, HooksError, Injection, LatestPush, LatestPushes};
+use crate::{AppHookConfig, HookOwner, Hooks, HooksError, Injection, LatestPush, LatestPushes};
 
 const ALWAYS_DELIVERED: [&str; 4] = [
     "installation",
@@ -574,10 +574,7 @@ pub(crate) fn ping(tx: &mut TxMut<'_>, app_id: i64) {
     let Some(hook) = app.webhook.as_ref().filter(|w| w.active) else {
         return;
     };
-    let mut config = json!({ "content_type": "json", "insecure_ssl": "0", "url": hook.url });
-    if hook.secret.is_some() {
-        config["secret"] = json!("********");
-    }
+    let config = AppHookConfig::of(tx, app.id).render(Some(hook));
     let api = payload_urls(tx).api;
     let payload = json!({
         "zen": ZEN,

@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 base64.workspace = true
+chacha20.workspace = true
 hmac.workspace = true
 http.workspace = true
 hubdouble-admin.workspace = true
@@ -21,9 +22,11 @@ hubdouble-render.workspace = true
 hubdouble-rest.workspace = true
 hubdouble-store.workspace = true
 rand.workspace = true
+rsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true

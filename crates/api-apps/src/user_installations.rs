@@ -260,6 +260,7 @@ fn change(ctx: &mut Ctx<'_>, add: bool, docs: &'static str) -> Result<Reply, Api
     next.updated_at = now;
     let tx = ctx.tx_mut()?;
     tx.table_mut::<Installations>().replace(next.clone())?;
+    crate::installation_requests::granted(tx, &before, &next);
     events::repository_change(tx, &before, &next, Some(sender))?;
     Ok(Reply::empty())
 }

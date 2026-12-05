@@ -3,15 +3,26 @@ mod authorizations;
 mod deliveries;
 mod events;
 mod graphql;
+mod hook_config;
+mod installation_requests;
 mod installations;
+mod manifests;
+mod marketplace;
+mod marketplace_admin;
 mod user_installations;
 
 use hubdouble_admin::Registrar;
 use hubdouble_auth::Actor;
+use hubdouble_hooks::AppHookConfigs;
 use hubdouble_model::{ApiError, App, Requirement, Scope};
 use hubdouble_render::Integration;
 use hubdouble_rest::{Ctx, Reply};
-use hubdouble_store::{Accounts, Apps, Installations};
+use hubdouble_store::{Accounts, Apps, Deleted, Installations, Tx, TxMut};
+use serde_json::Value;
+
+pub use crate::installation_requests::{InstallationRequest, InstallationRequests};
+pub use crate::manifests::{Manifest, Manifests};
+pub use crate::marketplace::{PendingChange, Plan, Plans, PriceModel, Purchase, Purchases};
 
 pub use deliveries::{DeliveryLog, get_delivery, list_deliveries, redeliver_delivery};
 
@@ -23,6 +34,13 @@ const APP: Requirement = Requirement {
 };
 
 pub fn register(r: &mut Registrar<'_>) {
+    r.store
+        .register_table::<AppHookConfigs>()
+        .register_table::<Manifests>()
+        .register_table::<InstallationRequests>()
+        .register_table::<Plans>()
+        .register_table::<Purchases>()
+        .on_delete(forget);
     r.rest.handle("apps/get-authenticated", APP, authenticated);
     r.rest
         .handle("apps/get-by-slug", Requirement::public(), by_slug);
@@ -30,8 +48,81 @@ pub fn register(r: &mut Registrar<'_>) {
     user_installations::register(r.rest);
     authorizations::register(r.rest);
     deliveries::register(r.rest);
+    hook_config::register(r.rest);
+    manifests::register(r.rest);
+    installation_requests::register(r.rest);
+    marketplace::register(r.rest);
     graphql::register(r.gql);
     admin::register(r.admin);
+    r.admin.kind("app_manifest", manifests::seed);
+    r.admin
+        .kind("installation_request", installation_requests::seed);
+    marketplace_admin::register(r.admin);
+}
+
+pub(crate) fn forget_app(tx: &mut TxMut<'_>, app_id: i64) {
+    tx.table_mut::<AppHookConfigs>().remove(app_id);
+    tx.table_mut::<InstallationRequests>()
+        .remove_children(app_id);
+    tx.table_mut::<Plans>().remove_children(app_id);
+    tx.table_mut::<Purchases>().remove_children(app_id);
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a deletion subscriber returns a Result"
+)]
+fn forget(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    let account = match deleted {
+        Deleted::Account(account) => account,
+        Deleted::Installation(installation) => {
+            installation_requests::settle(tx, installation.app_id, installation.account_id);
+            return Ok(());
+        }
+        Deleted::Repo(repo) => {
+            let id = repo.id;
+            tx.table_mut::<InstallationRequests>()
+                .remove_where(|r| r.repo_id == Some(id));
+            return Ok(());
+        }
+        Deleted::Team(_) | Deleted::Environment(_) => return Ok(()),
+    };
+    let id = account.id;
+    let apps: Vec<i64> = tx.table::<Apps>().children(id).map(|a| a.id).collect();
+    for app in apps {
+        forget_app(tx, app);
+    }
+    tx.table_mut::<Manifests>().remove_children(id);
+    let purchases: Vec<i64> = tx
+        .table::<Purchases>()
+        .referring(id)
+        .map(|p| p.id)
+        .collect();
+    tx.table_mut::<Purchases>().remove_all(purchases);
+    let requests: Vec<i64> = tx
+        .table::<InstallationRequests>()
+        .referring(id)
+        .map(|r| r.id)
+        .collect();
+    tx.table_mut::<InstallationRequests>().remove_all(requests);
+    Ok(())
+}
+
+pub(crate) fn web_url(url: &str) -> bool {
+    url.parse::<http::Uri>().is_ok_and(|u| {
+        matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some_and(|h| !h.is_empty())
+    })
+}
+
+pub(crate) fn seeded_app<'a>(tx: &'a Tx, app: &Value) -> Result<&'a App, ApiError> {
+    let apps = tx.table::<Apps>();
+    match app {
+        Value::Number(id) => id.as_i64().and_then(|id| apps.get(id)),
+        Value::String(slug) => apps.by_slug(slug),
+        _ => None,
+    }
+    .map(AsRef::as_ref)
+    .ok_or_else(|| ApiError::unprocessable("No such App"))
 }
 
 fn app<'a>(ctx: &'a Ctx<'_>) -> Result<&'a App, ApiError> {

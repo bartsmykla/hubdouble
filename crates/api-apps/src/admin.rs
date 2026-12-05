@@ -61,8 +61,9 @@ pub(crate) fn register(admin: &mut Admin) {
 
 type Patch<T> = fn(&mut TxMut<'_>, &Params, Timestamp, T) -> Result<Value, ApiError>;
 type Delete = fn(&mut TxMut<'_>, &Params) -> Result<(), ApiError>;
+type DeleteAt = fn(&mut TxMut<'_>, &Params, Timestamp) -> Result<(), ApiError>;
 
-fn patch<T: DeserializeOwned + 'static>(update: Patch<T>) -> AdminHandler {
+pub(crate) fn patch<T: DeserializeOwned + 'static>(update: Patch<T>) -> AdminHandler {
     Arc::new(move |request| Box::pin(async move { answer(apply_patch(request, update).await) }))
 }
 
@@ -83,20 +84,39 @@ async fn apply_patch<T: DeserializeOwned>(
 fn delete(update: Delete) -> AdminHandler {
     Arc::new(move |request| {
         Box::pin(async move {
-            match request
-                .services
-                .store
-                .update(|tx| update(tx, &request.params))
-            {
-                Ok(()) => {
-                    let mut response = AdminResponse::default();
-                    *response.status_mut() = StatusCode::NO_CONTENT;
-                    response
-                }
-                Err(error) => error_response(&error),
-            }
+            deleted(
+                request
+                    .services
+                    .store
+                    .update(|tx| update(tx, &request.params)),
+            )
         })
     })
+}
+
+pub(crate) fn delete_at(update: DeleteAt) -> AdminHandler {
+    Arc::new(move |request| {
+        Box::pin(async move {
+            let now = request.services.clock.now();
+            deleted(
+                request
+                    .services
+                    .store
+                    .update(|tx| update(tx, &request.params, now)),
+            )
+        })
+    })
+}
+
+fn deleted(result: Result<(), ApiError>) -> AdminResponse {
+    match result {
+        Ok(()) => {
+            let mut response = AdminResponse::default();
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            response
+        }
+        Err(error) => error_response(&error),
+    }
 }
 
 fn answer(result: Result<Value, ApiError>) -> AdminResponse {
@@ -240,6 +260,7 @@ fn delete_app(tx: &mut TxMut<'_>, params: &Params) -> Result<(), ApiError> {
         tx.delete(&Deleted::Account(bot))?;
     }
     tx.table_mut::<Deliveries>().remove_children(id);
+    crate::forget_app(tx, id);
     tx.table_mut::<Apps>().remove(id);
     Ok(())
 }
@@ -303,6 +324,7 @@ fn update_installation(
     if next != before {
         next.updated_at = now;
         tx.table_mut::<Installations>().replace(next.clone())?;
+        crate::installation_requests::granted(tx, &before, &next);
         if next.repo_ids != before.repo_ids
             || next.repository_selection != before.repository_selection
         {

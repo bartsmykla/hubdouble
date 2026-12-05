@@ -176,6 +176,97 @@ Use `selected` to give an installation access to named repositories. The reposit
   repositories: [demo]
 ```
 
+## `app_manifest`
+
+A manifest that a user submitted through GitHub's web flow, with the temporary `code` that `POST /app-manifests/{code}/conversions` turns into an App. The code works once, for one hour from `created_at`. The App's secrets and private key derive from the code, so the same seed makes the same App on every server.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `id` | Integer | No | Allocated ID |
+| `code` | String of ASCII letters and digits | Yes | None |
+| `owner` | User or organization login string | Yes | None |
+| `created_at` | RFC 3339 timestamp | No | The server's time |
+| `manifest.name` | String with a letter or digit | Yes | None. The App's slug is its lowercase letters and digits, accents removed, joined by `-` |
+| `manifest.url` | `http` or `https` URL string | Yes | None. The App's `external_url` |
+| `manifest.description` | String | No | None |
+| `manifest.hook_attributes.url` | `http` or `https` URL string | Yes, if `hook_attributes` is present | None. Without `hook_attributes` the App has no webhook |
+| `manifest.hook_attributes.active` | Boolean | No | `true` |
+| `manifest.default_events` | List of event names | No | `[]` |
+| `manifest.default_permissions` | Map from permission names to `read`, `write`, or `admin` | No | `{}` |
+| `manifest.redirect_url`, `manifest.callback_urls`, `manifest.setup_url`, `manifest.public`, `manifest.request_oauth_on_install`, `manifest.setup_on_update` | As GitHub's manifest | No | Taken and not kept |
+
+```yaml
+- kind: app_manifest
+  code: a1b2c3d4
+  owner: workshop
+  manifest:
+    name: Workshop Bot
+    url: https://example.com/bot
+    hook_attributes: {url: 'http://receiver/webhook'}
+    default_permissions: {issues: write}
+```
+
+## `installation_request`
+
+A user's request to install an App on an organization. Made while the App has no installation there, `GET /app/installation-requests` lists it until one exists. Made beside an installation, it asks for more access and is listed until a write of that installation gives it more access (all repositories, another repository, or a new or higher permission) or another installation replaces it. A request that names a repository is listed until an installation has access to that repository, and the entry fails with `422` when the installation already has it.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `id` | Integer | No | Allocated ID |
+| `app` | Integer App ID or string App slug | Yes | None |
+| `account` | Organization login string | Yes | None. A user installs an App on their own account without a request |
+| `requester` | Login string of an active member of the organization or an outside collaborator on one of its repositories | Yes | None |
+| `repository` | Name of a repository of the organization | No | None. A request that names one is fulfilled only by access to it |
+| `created_at` | RFC 3339 timestamp | No | The server's time |
+
+## `marketplace_plan`
+
+A plan of an App's GitHub Marketplace listing.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `id` | Integer | No | Allocated ID |
+| `app` | Integer App ID or string App slug | Yes | None |
+| `number` | Integer | No | One more than the listing's highest number. Unique in the listing |
+| `name` | String | Yes | None |
+| `description` | String | No | `""` |
+| `price_model` | `FREE`, `FLAT_RATE`, or `PER_UNIT` | Yes | None |
+| `monthly_price_in_cents`, `yearly_price_in_cents` | Integer, not negative, `0` for a `FREE` plan | No | `0` |
+| `has_free_trial` | Boolean, not `true` for a `FREE` plan | No | `false` |
+| `unit_name` | String | Yes for a `PER_UNIT` plan, such as `seat` | None |
+| `state` | `published` or `draft`; only a published plan can be bought | No | `published` |
+| `bullets` | List of strings | No | `[]` |
+
+## `marketplace_purchase`
+
+An account's purchase of a plan of an App's listing; an account holds at most one per App. Created through the admin API, it sends `marketplace_purchase` `purchased` to the App.
+
+| Field | Type | Required | Default |
+| --- | --- | --- | --- |
+| `app` | Integer App ID or string App slug | Yes | None |
+| `account` | User or organization login string | Yes | None |
+| `plan` | Integer plan ID of the App's listing | Yes | None |
+| `billing_cycle` | `monthly` or `yearly` | No | `monthly` |
+| `unit_count` | Integer | Yes, at least 1, for a `PER_UNIT` plan | None. Kept only for a `PER_UNIT` plan |
+| `on_free_trial` | Boolean | No | `false`. Needs a plan with `has_free_trial` |
+| `free_trial_ends_on` | RFC 3339 timestamp | No | 14 days after the purchase when `on_free_trial` is true, else none, which a given value is too |
+| `next_billing_date` | RFC 3339 timestamp | No | The trial's end on a free trial; for a paid plan on an account with another paid purchase that is not on a free trial, the next date on that purchase's billing day, taking one of the same cycle first; else the purchase day one month later, one year later for `yearly`, at the end of a shorter month |
+| `sender` | User login string | No | The account if it is a user, else the organization's first admin, else GitHub's `ghost` |
+| `pending` | Object with `plan` (a plan ID of the App's listing), `unit_count`, `billing_cycle` and `effective_date` | No | None. A change already scheduled; `effective_date` defaults to `next_billing_date` |
+
+```yaml
+- kind: marketplace_plan
+  id: 7001
+  app: workshop-app
+  name: Pro
+  price_model: FLAT_RATE
+  monthly_price_in_cents: 1099
+- kind: marketplace_purchase
+  app: workshop-app
+  account: workshop
+  plan: 7001
+```
+
 ## `token`
 
 | Field | Type | Required | Default |

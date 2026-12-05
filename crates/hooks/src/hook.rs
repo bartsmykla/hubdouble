@@ -270,6 +270,65 @@ pub fn is_event(name: &str) -> bool {
 /// The repository and organization webhooks; a hook's parent is its repository or organization.
 pub type Hooks = Rows<Hook>;
 
+/// The parts of an App's webhook configuration that the frozen [`hubdouble_model::Webhook`]
+/// does not hold. An App without a row sends `json` and verifies SSL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppHookConfig {
+    pub app_id: i64,
+    pub content_type: ContentType,
+    pub insecure_ssl: bool,
+}
+
+impl AppHookConfig {
+    /// The configuration of an App without a row.
+    #[must_use]
+    pub fn default_for(app_id: i64) -> AppHookConfig {
+        AppHookConfig {
+            app_id,
+            content_type: ContentType::Json,
+            insecure_ssl: false,
+        }
+    }
+
+    /// The App's row, or [`AppHookConfig::default_for`] when it has none or the table is not
+    /// registered.
+    #[must_use]
+    pub fn of(tx: &Tx, app_id: i64) -> AppHookConfig {
+        tx.try_table::<AppHookConfigs>()
+            .and_then(|t| t.get(app_id))
+            .map_or_else(|| AppHookConfig::default_for(app_id), |c| **c)
+    }
+
+    /// GitHub's `webhook-config` of an App's `webhook`: the secret shows as `********` when it
+    /// is set.
+    #[must_use]
+    pub fn render(&self, webhook: Option<&hubdouble_model::Webhook>) -> Value {
+        let mut config = json!({
+            "content_type": self.content_type.as_str(),
+            "insecure_ssl": if self.insecure_ssl { "1" } else { "0" },
+        });
+        if let Some(hook) = webhook {
+            if !hook.url.is_empty() {
+                config["url"] = json!(hook.url);
+            }
+            if hook.secret.as_deref().is_some_and(|s| !s.is_empty()) {
+                config["secret"] = json!("********");
+            }
+        }
+        config
+    }
+}
+
+/// One [`AppHookConfig`] per App, keyed by the App ID. Deliveries and the `ping` read it only
+/// when it is registered.
+pub type AppHookConfigs = Rows<AppHookConfig>;
+
+impl Entity for AppHookConfig {
+    fn id(&self) -> i64 {
+        self.app_id
+    }
+}
+
 /// The payload of a repository's latest `push`, before its `repository` and `sender` are
 /// rendered, kept for the push test of its hooks.
 #[derive(Debug, Clone, PartialEq)]
