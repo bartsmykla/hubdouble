@@ -258,16 +258,23 @@ fn applied(
     Ok(next)
 }
 
-fn account_billing(tx: &Tx, account_id: i64, except: Option<i64>) -> Option<Purchase> {
+fn account_billing(tx: &Tx, account_id: i64, except: Option<i64>, cycle: &str) -> Option<Purchase> {
     let plans = tx.table::<Plans>();
-    tx.table::<Purchases>()
+    let billed: Vec<&Purchase> = tx
+        .table::<Purchases>()
         .referring(account_id)
-        .filter(|p| Some(p.id) != except)
-        .find(|p| {
+        .map(AsRef::as_ref)
+        .filter(|p| Some(p.id) != except && !p.on_free_trial)
+        .filter(|p| {
             plans
                 .get(p.plan_id)
                 .is_some_and(|plan| plan.price_model != PriceModel::Free)
         })
+        .collect();
+    billed
+        .iter()
+        .find(|p| p.billing_cycle == cycle)
+        .or_else(|| billed.first())
         .map(|p| Purchase::clone(p))
 }
 
@@ -280,7 +287,7 @@ fn rules_for(
     scheduled: bool,
     now: Timestamp,
 ) -> Result<Rules, ApiError> {
-    let shared = account_billing(tx, before.account_id, Some(before.id));
+    let shared = account_billing(tx, before.account_id, Some(before.id), cycle);
     let shared_date = shared
         .as_ref()
         .filter(|p| p.billing_cycle == cycle)
@@ -435,7 +442,7 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     let now = ctx.clock.now();
     let free_trial_ends_on = trial_end(s.on_free_trial, s.free_trial_ends_on, now);
     let shared = (plan.price_model != PriceModel::Free)
-        .then(|| account_billing(&ctx.tx, account_id, None))
+        .then(|| account_billing(&ctx.tx, account_id, None, &billing_cycle))
         .flatten();
     let next_billing_date = match (s.next_billing_date, free_trial_ends_on, &shared) {
         (Some(date), _, _) => date,
@@ -457,11 +464,17 @@ fn purchase_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
                     "A per-unit plan needs a unit_count of at least 1",
                 ));
             }
+            let unit_count = p.unit_count.filter(|_| coming_per_unit);
+            let coming_cycle = cycle(p.billing_cycle)?;
+            changes(
+                (s.plan, s.unit_count.filter(|_| per_unit), &billing_cycle),
+                (p.plan, unit_count, coming_cycle.as_deref()),
+            )?;
             Some(PendingChange {
                 id: ctx.tx.next_id(),
                 plan_id: p.plan,
-                unit_count: p.unit_count.filter(|_| coming_per_unit),
-                billing_cycle: cycle(p.billing_cycle)?,
+                unit_count,
+                billing_cycle: coming_cycle,
                 effective_date: p.effective_date.unwrap_or(next_billing_date),
             })
         }
@@ -562,16 +575,10 @@ fn schedule(
         billing_cycle,
         effective_date,
     } = coming;
-    if plan_id == before.plan_id
-        && unit_count == before.unit_count
-        && billing_cycle
-            .as_ref()
-            .is_none_or(|cycle| *cycle == before.billing_cycle)
-    {
-        return Err(ApiError::unprocessable(
-            "A pending change must change the plan, the seats or the billing cycle",
-        ));
-    }
+    changes(
+        (before.plan_id, before.unit_count, &before.billing_cycle),
+        (plan_id, unit_count, billing_cycle.as_deref()),
+    )?;
     let effective_date = scheduled_for(before, effective_date, now)?;
     let next = Purchase {
         pending: Some(PendingChange {
@@ -603,6 +610,18 @@ fn schedule(
         Some(previous),
     )?;
     Ok(json!({ "id": next.id }))
+}
+
+fn changes(
+    (plan, units, cycle): (i64, Option<i64>, &str),
+    (coming_plan, coming_units, coming_cycle): (i64, Option<i64>, Option<&str>),
+) -> Result<(), ApiError> {
+    if plan == coming_plan && units == coming_units && coming_cycle.is_none_or(|c| c == cycle) {
+        return Err(ApiError::unprocessable(
+            "A pending change must change the plan, the seats or the billing cycle",
+        ));
+    }
+    Ok(())
 }
 
 fn check_change(input: &Change) -> Result<(), ApiError> {

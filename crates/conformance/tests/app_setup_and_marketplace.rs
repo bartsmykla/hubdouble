@@ -634,6 +634,86 @@ async fn a_grant_of_one_repository_fulfils_only_the_request_for_it() {
 }
 
 #[tokio::test]
+async fn an_installation_on_another_repository_leaves_a_request_for_one_pending() {
+    // Given a member's request for the App on one repository of the SSO org, where the App is
+    // not installed
+    let server = builder()
+        .entry(json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "one"}))
+        .entry(json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "two"}))
+        .start()
+        .await;
+    let asked = server
+        .admin(
+            Method::POST,
+            "installation_request",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "requester": fixture::ALICE, "repository": "one"}),
+            ),
+        )
+        .await;
+    assert_eq!(asked.status, StatusCode::CREATED, "{:?}", asked.body);
+
+    // When an owner installs the App on the other repository only
+    let installed = server
+        .admin(
+            Method::POST,
+            "installation",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "repositories": ["two"]}),
+            ),
+        )
+        .await;
+    assert_eq!(
+        installed.status,
+        StatusCode::CREATED,
+        "{:?}",
+        installed.body
+    );
+
+    // Then the request stays pending
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(request_ids(&requests).len(), 1);
+
+    // When a request names the repository the installation already has
+    let covered = server
+        .admin(
+            Method::POST,
+            "installation_request",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "requester": fixture::ALICE, "repository": "two"}),
+            ),
+        )
+        .await;
+
+    // Then it is refused, as there is nothing to ask for
+    assert_eq!(covered.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // When the installation is granted the requested repository
+    let installation = ok(&app(&server).get("app/installations").await)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["account"]["login"] == fixture::SSO_ORG)
+        .map(|i| i["id"].clone())
+        .unwrap();
+    let granted = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{installation}"),
+            Some(&json!({"repositories": ["one", "two"]})),
+        )
+        .await;
+    assert_eq!(granted.status, StatusCode::OK, "{:?}", granted.body);
+
+    // Then the request is fulfilled
+    let requests = ok(&app(&server).get("app/installation-requests").await);
+    assert_eq!(request_ids(&requests), Vec::<i64>::new());
+}
+
+#[tokio::test]
 async fn narrowing_an_installation_of_all_repositories_fulfils_no_request() {
     // Given the App installed on every repository of the SSO org and a member's request for
     // more access
@@ -1449,6 +1529,85 @@ async fn a_second_yearly_purchase_renews_on_the_accounts_yearly_date() {
 }
 
 #[tokio::test]
+async fn a_yearly_purchase_renews_on_the_yearly_date_of_an_account_that_also_pays_monthly() {
+    // Given the org paying monthly since January 1 and yearly for the other App, renewing on
+    // January 1, 2027, and a third App with a paid plan
+    let server = market()
+        .entry(json!({"kind": "marketplace_purchase", "app": "other-app",
+                      "account": fixture::ORG, "plan": OTHER_PLAN_ID, "unit_count": 1,
+                      "billing_cycle": "yearly", "next_billing_date": "2027-01-01T00:00:00Z"}))
+        .entry(
+            json!({"kind": "app", "slug": "third-app", "owner": fixture::ALICE,
+                      "public_key": fixture::APP_PUBLIC_KEY}),
+        )
+        .entry(
+            json!({"kind": "marketplace_plan", "id": 7005, "app": "third-app",
+                      "name": "Plus", "price_model": "FLAT_RATE",
+                      "monthly_price_in_cents": 500, "yearly_price_in_cents": 5000}),
+        )
+        .start()
+        .await;
+
+    // When the org buys the third App's plan yearly on January 20
+    server.clock.advance(19 * 86_400);
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(
+                &json!({"app": "third-app", "account": fixture::ORG, "plan": 7005,
+                         "billing_cycle": "yearly"}),
+            ),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // Then it renews with the other yearly purchase, not on the monthly date
+    let purchase = purchase_of(&server, fixture::ORG_ID);
+    assert_eq!(
+        purchase.next_billing_date,
+        Timestamp::parse("2027-01-01T00:00:00Z").ok()
+    );
+}
+
+#[tokio::test]
+async fn a_free_trial_does_not_set_the_billing_date_of_a_paid_purchase() {
+    // Given the SSO org on a trial of the paid plan since January 1, ending on January 15
+    let server = market().start().await;
+    let trial = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "plan": PRO_PLAN_ID, "on_free_trial": true}),
+            ),
+        )
+        .await;
+    assert_eq!(trial.status, StatusCode::CREATED, "{:?}", trial.body);
+
+    // When it buys a paid plan of the other App on January 5
+    server.clock.advance(4 * 86_400);
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(&json!({"app": "other-app", "account": fixture::SSO_ORG,
+                         "plan": OTHER_PLAN_ID, "unit_count": 1})),
+        )
+        .await;
+    assert_eq!(bought.status, StatusCode::CREATED, "{:?}", bought.body);
+
+    // Then it is first billed a month after the purchase, not when the trial ends
+    let purchase = purchase_of(&server, fixture::SSO_ORG_ID);
+    assert_eq!(purchase.app_id, OTHER_APP_ID);
+    assert_eq!(
+        purchase.next_billing_date,
+        Timestamp::parse("2026-02-05T00:00:00Z").ok()
+    );
+}
+
+#[tokio::test]
 async fn an_upgrade_to_a_yearly_paid_plan_renews_on_the_accounts_yearly_date() {
     // Given alice on the free plan and paying yearly for the other App since January 1
     let server = market().start().await;
@@ -1564,6 +1723,21 @@ async fn a_free_plan_costs_nothing_and_a_pending_change_changes_something() {
 
     // Then it is refused, as nothing would change
     assert_eq!(same.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // When a new purchase comes with a scheduled change to the plan it buys
+    let bought = server
+        .admin(
+            Method::POST,
+            "marketplace_purchase",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "plan": PRO_PLAN_ID, "pending": {"plan": PRO_PLAN_ID}}),
+            ),
+        )
+        .await;
+
+    // Then it is refused too
+    assert_eq!(bought.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

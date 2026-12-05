@@ -208,7 +208,7 @@ A manifest that a user submitted through GitHub's web flow, with the temporary `
 
 ## `installation_request`
 
-A user's request to install an App on an organization. Made while the App has no installation there, `GET /app/installation-requests` lists it until one exists. Made beside an installation, it asks for more access and is listed until a write of that installation gives it more access (all repositories, another repository, or a new or higher permission) or another installation replaces it.
+A user's request to install an App on an organization. Made while the App has no installation there, `GET /app/installation-requests` lists it until one exists. Made beside an installation, it asks for more access and is listed until a write of that installation gives it more access (all repositories, another repository, or a new or higher permission) or another installation replaces it. A request that names a repository is listed until an installation has access to that repository, and the entry fails with `422` when the installation already has it.
 
 | Field | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -250,7 +250,7 @@ An account's purchase of a plan of an App's listing; an account holds at most on
 | `unit_count` | Integer | Yes, at least 1, for a `PER_UNIT` plan | None. Kept only for a `PER_UNIT` plan |
 | `on_free_trial` | Boolean | No | `false`. Needs a plan with `has_free_trial` |
 | `free_trial_ends_on` | RFC 3339 timestamp | No | 14 days after the purchase when `on_free_trial` is true, else none, which a given value is too |
-| `next_billing_date` | RFC 3339 timestamp | No | The trial's end on a free trial; for a paid plan on an account with another paid purchase, the next date on that purchase's billing day; else the purchase day one month later, one year later for `yearly`, at the end of a shorter month |
+| `next_billing_date` | RFC 3339 timestamp | No | The trial's end on a free trial; for a paid plan on an account with another paid purchase that is not on a free trial, the next date on that purchase's billing day, taking one of the same cycle first; else the purchase day one month later, one year later for `yearly`, at the end of a shorter month |
 | `sender` | User login string | No | The account if it is a user, else the organization's first admin, else GitHub's `ghost` |
 | `pending` | Object with `plan` (a plan ID of the App's listing), `unit_count`, `billing_cycle` and `effective_date` | No | None. A change already scheduled; `effective_date` defaults to `next_billing_date` |
 

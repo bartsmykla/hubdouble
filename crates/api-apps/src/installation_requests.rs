@@ -17,7 +17,8 @@ const NODE_PREFIX: &str = "IR";
 /// A request of a user to install an App on an account, which only GitHub's web flow makes.
 /// A request made without an installation is pending until one exists; a request made beside an
 /// installation asks for more access and is pending until a write of that installation grants
-/// more access or another installation takes its place.
+/// more access or another installation takes its place. A request for a repository is pending
+/// until an installation has access to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallationRequest {
     pub id: i64,
@@ -85,17 +86,14 @@ fn grew(before: &Installation, after: &Installation) -> bool {
 /// Fulfils the requests for more access of an installation that a write from `before` to
 /// `after` gave more access, as an owner approves a request by granting it.
 pub(crate) fn granted(tx: &mut TxMut<'_>, before: &Installation, after: &Installation) {
-    let covers = |i: &Installation, repo: i64| {
-        i.repository_selection == RepositorySelection::All || i.repo_ids.contains(&repo)
-    };
     let grew = grew(before, after);
     let fulfilled: Vec<i64> = tx
         .table::<InstallationRequests>()
         .children(after.app_id)
-        .filter(|r| r.account_id == after.account_id && r.beside == Some(after.id))
+        .filter(|r| r.account_id == after.account_id)
         .filter(|r| match r.repo_id {
             Some(repo) => covers(after, repo) && !covers(before, repo),
-            None => grew,
+            None => grew && r.beside == Some(after.id),
         })
         .map(|r| r.id)
         .collect();
@@ -113,12 +111,19 @@ pub(crate) fn settle(tx: &mut TxMut<'_>, app_id: i64, account_id: i64) {
     tx.table_mut::<InstallationRequests>().remove_all(fulfilled);
 }
 
+fn covers(installation: &Installation, repo: i64) -> bool {
+    installation.repository_selection == RepositorySelection::All
+        || installation.repo_ids.contains(&repo)
+}
+
 pub(crate) fn pending(tx: &Tx, request: &InstallationRequest) -> bool {
-    let now = installed(tx, request.app_id, request.account_id);
-    match (&request.beside, now) {
-        (None, now) => now.is_none(),
-        (Some(_), None) => true,
-        (Some(then), Some(now)) => *then == now.id,
+    let Some(now) = installed(tx, request.app_id, request.account_id) else {
+        return true;
+    };
+    match (request.repo_id, request.beside) {
+        (Some(repo), _) => !covers(now, repo),
+        (None, None) => false,
+        (None, Some(then)) => then == now.id,
     }
 }
 
@@ -197,7 +202,15 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         .transpose()?;
     let id = s.id.unwrap_or_else(|| ctx.tx.next_id());
     let created_at = s.created_at.unwrap_or_else(|| ctx.clock.now());
-    let beside = installed(&ctx.tx, app_id, account).map(|i| i.id);
+    let current = installed(&ctx.tx, app_id, account);
+    if let (Some(repo), Some(installation)) = (repo_id, current)
+        && covers(installation, repo)
+    {
+        return Err(ApiError::unprocessable(
+            "The installation already has access to the repository",
+        ));
+    }
+    let beside = current.map(|i| i.id);
     ctx.tx
         .table_mut::<InstallationRequests>()
         .insert(InstallationRequest {
