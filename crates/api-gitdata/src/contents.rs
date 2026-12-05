@@ -209,7 +209,7 @@ impl ContentTree<'_> {
         Some(found)
     }
 
-    fn file_target(&self, link: &str, target: &[u8]) -> Option<Arc<[u8]>> {
+    fn file_target(&self, link: &str, target: &[u8]) -> Option<(ObjectId, Arc<[u8]>)> {
         let mut path = target_path(link, target)?;
         for _ in 0..MAX_SYMLINKS {
             let (mode, id) = self.entry(&path)?;
@@ -223,7 +223,7 @@ impl ContentTree<'_> {
                 return None;
             };
             if mode != EntryMode::Symlink {
-                return Some(data);
+                return Some((id, data));
             }
             path = target_path(&path, &data)?;
         }
@@ -302,7 +302,7 @@ pub(crate) fn get_content(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     };
     let reply = match data {
         ObjectData::Blob(data) if mode == EntryMode::Symlink => {
-            if let Some(target) = tree.file_target(path, &data) {
+            if let Some((_, target)) = tree.file_target(path, &data) {
                 file(ctx, &at, path, id, &target)
             } else {
                 Reply::json(&Symlink {
