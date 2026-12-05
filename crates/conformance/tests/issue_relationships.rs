@@ -486,6 +486,49 @@ async fn each_sub_issue_change_sends_sub_issues_to_both_repositories() {
     assert!(left["sub_issue"].get("parent_issue_url").is_none());
 }
 
+#[tokio::test]
+async fn a_sub_issue_of_the_same_repository_is_named_on_both_sides_of_each_delivery() {
+    // Given a parent and an issue of acme/public
+    let server = start().await;
+    let alice = client(&server, ALICE_TOKEN);
+    let parent = issue(&alice, REPO, "parent").await;
+    let sub = issue(&alice, REPO, "sub").await;
+
+    // When alice adds the issue as a sub-issue and removes it
+    assert_eq!(
+        add_sub(&alice, &parent, &sub).await.status,
+        StatusCode::CREATED
+    );
+    let removed = alice
+        .call_json(
+            Method::DELETE,
+            &format!("{REPO}/issues/{}/sub_issue", parent.number),
+            &json!({"sub_issue_id": sub.id}),
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::OK);
+
+    // Then each of the four deliveries names both issues and the other side's repository,
+    // and passes the described schema
+    let all = server.deliveries_in_queue_order().await;
+    for (action, other) in [
+        ("sub_issue_added", "sub_issue_repo"),
+        ("sub_issue_removed", "sub_issue_repo"),
+        ("parent_issue_added", "parent_issue_repo"),
+        ("parent_issue_removed", "parent_issue_repo"),
+    ] {
+        let events = sent(&all, "sub_issues", action);
+        assert_eq!(events.len(), 1, "{action}");
+        let (to, p) = &events[0];
+        assert_eq!(to, "acme/public", "{action}");
+        assert_eq!(p["sub_issue_id"], json!(sub.id), "{action}");
+        assert_eq!(p["sub_issue"]["id"], json!(sub.id), "{action}");
+        assert_eq!(p["parent_issue_id"], json!(parent.id), "{action}");
+        assert_eq!(p["parent_issue"]["id"], json!(parent.id), "{action}");
+        assert_eq!(p[other]["full_name"], json!("acme/public"), "{action}");
+    }
+}
+
 async fn block(gh: &GoGithub, blocked: &Made, by: i64) -> Answer {
     gh.post(
         &format!("{REPO}/issues/{}/dependencies/blocked_by", blocked.number),
