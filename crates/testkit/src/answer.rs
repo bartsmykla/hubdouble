@@ -567,6 +567,7 @@ fn by_id_alias(path: &str) -> Option<(String, bool)> {
         .or_else(|| {
             numbered("/organizations/").map(|(tail, refused)| (format!("/orgs/o/{tail}"), refused))
         })
+        .or_else(|| numbered("/user/").map(|(tail, refused)| (format!("/users/u/{tail}"), refused)))
 }
 
 fn by_id_form(path: &str) -> Option<(&'static str, &str)> {
@@ -582,6 +583,7 @@ fn by_id_form(path: &str) -> Option<(&'static str, &str)> {
                 .or_else(|| tail("/organizations/", 1))
                 .map(|t| ("/organizations/", t))
         })
+        .or_else(|| tail("/users/", 1).map(|t| ("/user/", t)))
 }
 
 fn user_by_id(request: &str, target: &str) -> bool {
@@ -1837,6 +1839,43 @@ mod tests {
                 assert!(check(&answer, &yes).is_err(), "{status} {name}");
             }
         }
+    }
+
+    #[test]
+    fn a_users_list_links_its_pages_by_account_id() {
+        // Given the Link forms of a user's followers, by ID as live
+        // `users/gaearon/followers?per_page=1` answers (2026-12-06) and by login
+        let yes = |_: &str| true;
+        let with_link = |link: &str| {
+            let mut h = github_headers();
+            h.insert("link", http::HeaderValue::from_str(link).unwrap());
+            h
+        };
+        let by_id = with_link(
+            r#"<https://api.github.com/user/810438/followers?per_page=1&page=2>; rel="next""#,
+        );
+        let by_login = with_link(
+            r#"<https://api.github.com/users/gaearon/followers?per_page=1&page=2>; rel="next""#,
+        );
+
+        // When each is checked as the answer of the list by login and by ID
+        let named = check(
+            &exchange("GET", "/users/gaearon/followers", 200, &by_id, b"[]"),
+            &yes,
+        );
+        let named_by_login = check(
+            &exchange("GET", "/users/gaearon/followers", 200, &by_login, b"[]"),
+            &yes,
+        );
+        let aliased = check(
+            &exchange("GET", "/user/810438/followers", 200, &by_id, b"[]"),
+            &yes,
+        );
+
+        // Then only the ID form passes
+        assert!(named.is_ok(), "{named:?}");
+        assert!(named_by_login.is_err());
+        assert!(aliased.is_ok(), "{aliased:?}");
     }
 
     #[test]

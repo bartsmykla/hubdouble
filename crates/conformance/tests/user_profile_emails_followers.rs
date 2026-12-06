@@ -1249,6 +1249,71 @@ async fn following_shows_in_both_lists_the_checks_and_the_profile_counts() {
 }
 
 #[tokio::test]
+async fn a_user_list_links_its_pages_by_account_id_and_answers_there() {
+    // Given carol and bob follow alice
+    let server = start().await;
+    follow(&carol(&server), "alice").await;
+    follow(&bob(&server), "alice").await;
+    let anonymous = GoGithub::new(&server);
+
+    // When her followers are read in pages of one, and the next link is followed
+    let first = anonymous.get("users/alice/followers?per_page=1").await;
+    let next = first
+        .header("link")
+        .split(", ")
+        .find(|l| l.ends_with("rel=\"next\""))
+        .and_then(|l| l.split_once('>'))
+        .map(|(url, _)| url.trim_start_matches('<').to_owned())
+        .unwrap();
+    let path = next.strip_prefix(anonymous.base()).unwrap().to_owned();
+    let second = anonymous.get(&path).await;
+    let unknown = anonymous.get("user/999999/followers").await;
+
+    // Then the link names her by account ID, as live `users/gaearon/followers?per_page=1`
+    // links to `/user/810438/followers?per_page=1&page=2` (2026-12-06), and that page answers
+    assert_eq!(
+        path,
+        format!("user/{}/followers?per_page=1&page=2", fixture::ALICE_ID)
+    );
+    assert_eq!(logins(&body(&first, 200, "first")), ["bob"]);
+    assert_eq!(logins(&body(&second, 200, "second")), ["carol"]);
+    assert!(
+        second.header("link").contains(&format!(
+            "/user/{}/followers?per_page=1&page=1>; rel=\"prev\"",
+            fixture::ALICE_ID
+        )),
+        "{}",
+        second.header("link")
+    );
+    assert_eq!(unknown.status.as_u16(), 404);
+}
+
+#[tokio::test]
+async fn the_ghost_users_lists_link_and_answer_by_its_account_id() {
+    // Given GitHub's ghost user, which no seed entry holds
+    let server = start().await;
+    let anonymous = GoGithub::new(&server);
+
+    // When its followers are read by ID, and its second page by login
+    let by_id = anonymous.get("user/10137/followers").await;
+    let second = anonymous
+        .get("users/ghost/followers?per_page=1&page=2")
+        .await;
+
+    // Then both answer, and the page links name it by ID, as live `user/10137/followers` and
+    // `users/ghost/followers?per_page=1&page=2` do (2026-12-06)
+    assert_eq!(body(&by_id, 200, "by id"), json!([]));
+    assert_eq!(body(&second, 200, "second"), json!([]));
+    assert!(
+        second
+            .header("link")
+            .contains("/user/10137/followers?per_page=1&page=1>; rel=\"prev\""),
+        "{}",
+        second.header("link")
+    );
+}
+
+#[tokio::test]
 async fn following_twice_and_unfollowing_twice_answer_204() {
     // Given bob follows alice
     let server = start().await;
