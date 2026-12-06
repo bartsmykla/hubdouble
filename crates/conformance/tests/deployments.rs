@@ -1001,6 +1001,37 @@ async fn a_team_reviewer_needs_access_to_a_private_repository() {
 }
 
 #[tokio::test]
+async fn a_team_40_levels_below_a_read_grant_reviews_a_private_repository() {
+    // Given far, which reads acme/private, and a chain of 40 teams below it
+    let mut extra = vec![json!({"kind": "team", "org": fixture::ORG, "name": "Far",
+        "repositories": [{"repository": fixture::PRIVATE_REPO}]})];
+    let mut parent = String::from("far");
+    for level in 1..=40 {
+        let name = format!("level-{level}");
+        extra.push(json!({"kind": "team", "org": fixture::ORG, "name": name, "parent": parent}));
+        parent = name;
+    }
+    let server = start(extra).await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let deepest = checked(&alice.get("orgs/acme/teams/level-40").await, 200)["id"].clone();
+
+    // When alice makes the deepest team a reviewer of an environment of acme/private
+    let set = alice
+        .call_json(
+            Method::PUT,
+            "repos/acme/private/environments/staging",
+            &json!({"reviewers": [{"type": "Team", "id": deepest}]}),
+        )
+        .await;
+
+    // Then it is taken, as the team inherits far's access however deeply it nests
+    assert_eq!(
+        checked(&set, 200)["protection_rules"][0]["reviewers"][0]["reviewer"]["id"],
+        deepest
+    );
+}
+
+#[tokio::test]
 async fn an_admin_deployment_sends_its_events_and_reserves_its_id() {
     // Given a running server
     let server = start(vec![]).await;

@@ -1058,10 +1058,9 @@ async fn team_removals_keep_the_forks_of_members_who_had_no_access_to_lose() {
         "orgs/acme/teams/far",
         "orgs/acme/teams/deep/memberships/bob",
     ] {
-        // Given bob's private fork of acme/private, and far, which gives acme/private from
-        // above a chain of 32 teams that ends in deep, whose member bob is, so bob's access
-        // stops short of far's grant
-        let mut builder = setup()
+        // Given bob's private fork of acme/private, far, which gives acme/private, and deep,
+        // a team beside far whose member bob is, so bob has no access to acme/private
+        let server = setup()
             .entry(json!({
                 "kind": "repository", "owner": "bob", "name": "private-fork",
                 "fork_of": "acme/private", "visibility": "private",
@@ -1069,18 +1068,9 @@ async fn team_removals_keep_the_forks_of_members_who_had_no_access_to_lose() {
             .entry(json!({
                 "kind": "team", "org": "acme", "name": "Far",
                 "repositories": [{"repository": "acme/private", "permission": "read"}],
-            }));
-        let mut parent = String::from("far");
-        for level in 1..=32 {
-            let name = format!("level-{level}");
-            builder = builder.entry(json!({
-                "kind": "team", "org": "acme", "name": name, "parent": parent,
-            }));
-            parent = name;
-        }
-        let server = builder
+            }))
             .entry(json!({
-                "kind": "team", "org": "acme", "name": "Deep", "parent": parent,
+                "kind": "team", "org": "acme", "name": "Deep",
                 "members": [{"login": "bob"}],
             }))
             .start()
@@ -1717,8 +1707,13 @@ async fn a_bot_member_of_the_organization_joins_a_team_through_rest() {
         )
         .await;
 
-    // Then robot[bot] joins, as the description answers 422 only for an organization
-    assert_eq!(expect(joined, 200).json()["role"], "maintainer");
+    // Then robot[bot] joins, as the description answers 422 only for an organization, and its
+    // membership url escapes the login as GitHub does in a bot's urls, such as
+    // users/dependabot%5Bbot%5D on cli/cli's pull requests (2026-12-06)
+    let membership = expect(joined, 200).json();
+    assert_eq!(membership["role"], "maintainer");
+    let url = membership["url"].as_str().unwrap_or_default();
+    assert!(url.ends_with("/memberships/robot%5Bbot%5D"), "{url}");
 }
 
 #[tokio::test]
@@ -2024,9 +2019,9 @@ async fn deleting_a_team_keeps_a_fork_whose_parent_its_owner_never_reached() {
 }
 
 #[tokio::test]
-async fn a_team_grant_upstream_beyond_the_access_depth_does_not_keep_a_fork() {
+async fn a_team_grant_upstream_40_levels_above_keeps_a_fork() {
     // Given direct, which gives bob other's private direct fork of acme/private, bob's private
-    // fork of other's fork, and far, which gives acme/private from above a chain of 32 teams
+    // fork of other's fork, and far, which gives acme/private from above a chain of 40 teams
     // that ends in deep, whose member bob is
     let mut seed = setup()
         .entry(json!({
@@ -2050,7 +2045,7 @@ async fn a_team_grant_upstream_beyond_the_access_depth_does_not_keep_a_fork() {
             "repositories": [{"repository": "acme/private", "permission": "read"}],
         }));
     let mut parent = String::from("far");
-    for level in 1..=32 {
+    for level in 1..=40 {
         let name = format!("level-{level}");
         seed = seed.entry(json!({
             "kind": "team", "org": "acme", "name": name, "parent": parent,
@@ -2073,8 +2068,9 @@ async fn a_team_grant_upstream_beyond_the_access_depth_does_not_keep_a_fork() {
         204,
     );
 
-    // Then bob's copy goes, as far's grant lies beyond the 32 teams that access follows
-    expect(client(&server, BOB).get("repos/bob/copy").await, 404);
+    // Then bob's copy stays, as he still reaches acme/private through far's grant, which his
+    // team inherits however deeply it nests below far
+    expect(client(&server, BOB).get("repos/bob/copy").await, 200);
 }
 
 #[tokio::test]
@@ -2505,9 +2501,9 @@ async fn moving_a_team_from_its_parent_deletes_the_forks_of_members_who_lose_inh
 }
 
 #[tokio::test]
-async fn moving_a_team_under_a_grant_beyond_the_access_depth_deletes_the_lost_forks() {
+async fn moving_a_team_40_levels_below_a_grant_keeps_its_members_forks() {
     // Given near, which gives acme/private, lower under it with bob and bob's private fork,
-    // and a chain of 32 teams below far, which gives acme/private too
+    // and a chain of 40 teams below far, which gives acme/private too
     let mut builder = setup()
         .entry(json!({
             "kind": "team", "org": "acme", "name": "Near",
@@ -2526,7 +2522,7 @@ async fn moving_a_team_under_a_grant_beyond_the_access_depth_deletes_the_lost_fo
             "repositories": [{"repository": "acme/private", "permission": "read"}],
         }));
     let mut parent = String::from("far");
-    for level in 1..=32 {
+    for level in 1..=40 {
         let name = format!("level-{level}");
         builder = builder.entry(json!({
             "kind": "team", "org": "acme", "name": name, "parent": parent,
@@ -2536,7 +2532,7 @@ async fn moving_a_team_under_a_grant_beyond_the_access_depth_deletes_the_lost_fo
     let server = builder.start().await;
     let alice = client(&server, OWNER);
     let bob = client(&server, BOB);
-    let deepest = expect(alice.get("orgs/acme/teams/level-32").await, 200).json();
+    let deepest = expect(alice.get("orgs/acme/teams/level-40").await, 200).json();
     expect(bob.get("repos/bob/private-fork").await, 200);
 
     // When alice moves lower under the deepest team of the chain
@@ -2548,11 +2544,11 @@ async fn moving_a_team_under_a_grant_beyond_the_access_depth_deletes_the_lost_fo
         )
         .await;
 
-    // Then bob, for whom far's grant lies beyond the depth that access follows, has lost
-    // acme/private, and his private fork of it goes
+    // Then bob keeps acme/private through far's grant 41 levels above lower, and his private
+    // fork of it stays
     expect(edited, 201);
-    expect(bob.get("repos/acme/private").await, 404);
-    expect(bob.get("repos/bob/private-fork").await, 404);
+    expect(bob.get("repos/acme/private").await, 200);
+    expect(bob.get("repos/bob/private-fork").await, 200);
 }
 
 #[tokio::test]

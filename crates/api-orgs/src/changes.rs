@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use hubdouble_auth::{SsoSessions, has_sso};
@@ -159,13 +160,14 @@ fn reaches_parent(tx: &Tx, fork: &Repo) -> bool {
                     upstream.owner_id == org_id
                         || parent_of(upstream).is_some_and(|above| above.owner_id == org_id)
                 };
+                let mut seen = HashSet::new();
                 teams
                     .teams_of(fork.owner_id)
                     .filter(|team| owners(team.org_id))
                     .any(|team| {
                         std::iter::once(team)
                             .chain(hierarchy::ancestors(teams, team))
-                            .take(hubdouble_auth::MAX_TEAM_DEPTH)
+                            .take_while(|t| seen.insert(t.id))
                             .any(|t| t.repos.iter().any(|r| r.repo_id == upstream.id))
                     })
             })

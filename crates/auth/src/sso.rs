@@ -1,5 +1,5 @@
-use hubdouble_model::ApiError;
-use hubdouble_store::{Deleted, Entity, Rows, StoreBuilder, Tx, TxMut};
+use hubdouble_model::{AccountKind, ApiError, MembershipState};
+use hubdouble_store::{Accounts, Deleted, Entity, Memberships, Rows, StoreBuilder, Tx, TxMut};
 
 /// A user's SSO sign-in for an SSO-enforced org, made by `/orgs/{org}/sso`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +51,22 @@ pub fn has_sso(tx: &Tx, user_id: i64, org_id: i64) -> bool {
     tx.table::<SsoSessions>()
         .by_key(&key(user_id, org_id))
         .is_some()
+}
+
+/// Whether a user must pass the SSO of an account before reaching its resources: the account
+/// is an organization that enforces SSO, the user has not passed it, and the user is an active
+/// member of it, or, with `pending`, also a member whose invitation waits. An outside
+/// collaborator needs no SSO.
+#[must_use]
+pub fn needs_sso(tx: &Tx, user_id: i64, org_id: i64, pending: bool) -> bool {
+    tx.table::<Accounts>()
+        .get(org_id)
+        .is_some_and(|org| org.kind == AccountKind::Organization && org.sso_enforced)
+        && !has_sso(tx, user_id, org_id)
+        && tx
+            .table::<Memberships>()
+            .of(org_id, user_id)
+            .is_some_and(|m| pending || m.state == MembershipState::Active)
 }
 
 /// Records SSO for a user and an org; recording it again changes nothing.

@@ -249,6 +249,47 @@ async fn teams_of_a_repository_list_each_team_with_its_permission() {
 }
 
 #[tokio::test]
+async fn a_team_40_levels_below_a_grant_lists_with_the_repository_and_its_members_see_it() {
+    // Given far, which reads acme/private, and a chain of 40 teams below it whose deepest
+    // team has bob as its member
+    let mut entries = vec![json!({"kind": "team", "org": "acme", "name": "Far",
+        "repositories": [{"repository": "acme/private", "permission": "read"}]})];
+    let mut parent = String::from("far");
+    for level in 1..=40 {
+        let name = format!("level-{level}");
+        let mut team = json!({"kind": "team", "org": "acme", "name": name, "parent": parent});
+        if level == 40 {
+            team["members"] = json!([{"login": "bob"}]);
+        }
+        entries.push(team);
+        parent = name;
+    }
+    let server = start(entries).await;
+    let bob = GoGithub::new(&server).with_token(BOB_TOKEN);
+
+    // When alice lists the teams of acme/private and bob his organization repositories
+    let teams = alice(&server)
+        .get("repos/acme/private/teams?per_page=100")
+        .await;
+    let repos = bob
+        .get("user/repos?affiliation=organization_member&per_page=100")
+        .await;
+
+    // Then the deepest team is listed and bob sees acme/private, as a child team inherits its
+    // parent teams' access however deeply it nests
+    assert!(
+        names(&teams, "slug").contains(&"level-40".to_owned()),
+        "{:?}",
+        names(&teams, "slug")
+    );
+    assert!(
+        names(&repos, "full_name").contains(&"acme/private".to_owned()),
+        "{:?}",
+        names(&repos, "full_name")
+    );
+}
+
+#[tokio::test]
 async fn contributors_count_the_commits_of_each_author_on_the_default_branch() {
     // Given a repository whose default branch has three commits by an account, two by another
     // account through its noreply address, one by an unknown address and one each by the

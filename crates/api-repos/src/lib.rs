@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use hubdouble_admin::Registrar;
 use hubdouble_auth::Actor;
-use hubdouble_model::{Account, AccountKind, ApiError, Event, Grant, Repo, Requirement, Scope};
+use hubdouble_model::{Account, ApiError, Event, Grant, Repo, Requirement, Scope};
 use hubdouble_store::{Accounts, Tx, TxMut};
 
 pub use admin::DeletedRepos;
@@ -112,11 +112,7 @@ fn owner<'t>(tx: &'t Tx, repo: &Repo) -> Result<&'t Arc<Account>, ApiError> {
 
 fn lacks_sso(tx: &Tx, actor: &Actor, account: &Account) -> bool {
     match actor {
-        Actor::User { user, .. } => {
-            account.kind == AccountKind::Organization
-                && account.sso_enforced
-                && !hubdouble_auth::has_sso(tx, user.id, account.id)
-        }
+        Actor::User { user, .. } => hubdouble_auth::needs_sso(tx, user.id, account.id, false),
         _ => false,
     }
 }

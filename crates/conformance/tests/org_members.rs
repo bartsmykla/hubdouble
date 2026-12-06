@@ -873,6 +873,26 @@ async fn an_organization_update_refuses_a_member_and_an_unlisted_value() {
 }
 
 #[tokio::test]
+async fn an_organization_route_on_a_users_login_is_not_found() {
+    // Given alice, a user, with a token that holds admin:org
+    let server = setup().start().await;
+    let alice = as_user(&server, OWNER_TOKEN);
+
+    // When alice reads organization resources under her own login and under bob's
+    let answers = [
+        alice.get("orgs/alice/actions/secrets").await,
+        alice.get("orgs/alice/actions/variables").await,
+        alice.get("orgs/bob/actions/secrets").await,
+    ];
+
+    // Then each answers 404, as live GitHub answers GET orgs/octocat/actions/secrets for a
+    // user's login (2026-12-06)
+    for answer in answers {
+        expect(answer, 404);
+    }
+}
+
+#[tokio::test]
 async fn the_organization_list_pages_by_the_last_id() {
     // Given the fixture's organizations acme and acme-sso
     let server = setup().start().await;

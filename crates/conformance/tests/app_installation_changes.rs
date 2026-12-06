@@ -1292,9 +1292,12 @@ async fn a_permission_that_the_app_gives_up_leaves_its_installations_at_once() {
 
 #[tokio::test]
 async fn an_sso_blocked_repository_counts_toward_the_installations_only_after_sso() {
-    // Given carol's user access token of the App, and the installation in the organization that
-    // enforces SSO
-    let server = setup().start().await;
+    // Given carol's user access token of the App, the installation in the organization that
+    // enforces SSO, and carol a member of that organization
+    let server = setup()
+        .entry(json!({"kind": "org_membership", "org": fixture::SSO_ORG, "login": fixture::CAROL}))
+        .start()
+        .await;
     let carol = user_token(
         &server,
         CAROL_USER_TOKEN,
@@ -1302,7 +1305,7 @@ async fn an_sso_blocked_repository_counts_toward_the_installations_only_after_ss
         fixture::CAROL_ID,
     );
 
-    // When carol, an outside collaborator of the vault in the organization that enforces SSO,
+    // When carol, a member and a collaborator of the vault in the organization that enforces SSO,
     // which is the only repository of an installation there, lists the installations before
     // and after her SSO
     let vault_only = server

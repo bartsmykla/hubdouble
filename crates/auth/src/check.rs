@@ -1,19 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use hubdouble_model::{
     Access, Account, AccountKind, ApiError, Grant, Installation, MembershipState, OrgRole, Repo,
-    RepoRole, Requirement, Scope, Token, TokenKind, Visibility,
+    RepoRole, Requirement, Scope, Team, Token, TokenKind, Visibility,
 };
 use hubdouble_store::{Accounts, Apps, Installations, Memberships, Repos, Teams, Tx};
 
 use crate::contract::{Actor, Target, installation_selects};
 use crate::requirement::PUBLIC_READ_PERMISSIONS;
-use crate::sso::has_sso;
+use crate::sso::needs_sso;
 
-/// The most teams, a team and its parents, whose repository grants [`repo_role`] counts for a
-/// member of the first.
-pub const MAX_TEAM_DEPTH: usize = 32;
 const SIGNED_IN_ORG_READS: &[&str] = &["organization_events"];
 const WEBHOOK_SCOPES: &[&str] = &["admin:repo_hook", "write:repo_hook", "read:repo_hook"];
 const STATUS_SCOPES: &[&str] = &["repo:status", "repo_deployment"];
@@ -169,13 +167,12 @@ pub fn repo_role(tx: &Tx, user_id: i64, repo: &Repo) -> Option<RepoRole> {
         .map(|parent| parent.owner_id)
         .filter(|&org| org != repo.owner_id && is_org(org));
     let teams = tx.table::<Teams>();
+    let mut walk = ParentWalk::new(teams);
     for team in teams
         .teams_of(user_id)
         .filter(|t| owner_org == Some(t.org_id) || parent_org == Some(t.org_id))
     {
-        let mut current = Some(team);
-        for _ in 0..MAX_TEAM_DEPTH {
-            let Some(t) = current else { break };
+        walk.up(team, |t| {
             let role = t
                 .repos
                 .iter()
@@ -183,10 +180,48 @@ pub fn repo_role(tx: &Tx, user_id: i64, repo: &Repo) -> Option<RepoRole> {
                 .map(|r| r.role)
                 .max();
             best = best.max(role);
-            current = t.parent_id.and_then(|p| teams.get(p));
-        }
+        });
     }
     best
+}
+
+fn parent_chain<'a>(teams: &'a Teams, start: &'a Arc<Team>) -> impl Iterator<Item = &'a Arc<Team>> {
+    std::iter::successors(Some(start), move |t| t.parent_id.and_then(|p| teams.get(p)))
+        .take(teams.len())
+}
+
+struct ParentWalk<'a> {
+    teams: &'a Teams,
+    first: Option<&'a Arc<Team>>,
+    seen: HashSet<i64>,
+}
+
+impl<'a> ParentWalk<'a> {
+    fn new(teams: &'a Teams) -> Self {
+        ParentWalk {
+            teams,
+            first: None,
+            seen: HashSet::new(),
+        }
+    }
+
+    fn up(&mut self, start: &'a Arc<Team>, mut visit: impl FnMut(&'a Arc<Team>)) {
+        let Some(first) = self.first else {
+            self.first = Some(start);
+            parent_chain(self.teams, start).for_each(visit);
+            return;
+        };
+        if self.seen.is_empty() {
+            self.seen
+                .extend(parent_chain(self.teams, first).map(|t| t.id));
+        }
+        for t in parent_chain(self.teams, start) {
+            if !self.seen.insert(t.id) {
+                break;
+            }
+            visit(t);
+        }
+    }
 }
 
 /// The IDs of the repositories where [`repo_role`] gives `user_id` at least write, found in
@@ -221,34 +256,24 @@ pub fn write_repos(tx: &Tx, user_id: i64) -> BTreeSet<i64> {
         ids.extend(repos.children(m.org_id).map(|r| r.id));
     }
     let teams = tx.table::<Teams>();
-    let mut steps_left: HashMap<(i64, i64), usize> = HashMap::new();
+    let mut walk = ParentWalk::new(teams);
     for team in teams.teams_of(user_id).filter(|t| is_org(t.org_id)) {
         let org = team.org_id;
-        let mut current = Some(team);
-        for left in (0..MAX_TEAM_DEPTH).rev() {
-            let Some(t) = current else { break };
-            match steps_left.insert((org, t.id), left) {
-                Some(before) if before >= left => {
-                    steps_left.insert((org, t.id), before);
-                    break;
-                }
-                Some(_) => {}
-                None => ids.extend(
-                    t.repos
-                        .iter()
-                        .filter(|g| g.role >= RepoRole::Write)
-                        .filter_map(|g| repos.get(g.repo_id))
-                        .filter(|r| {
-                            r.owner_id == org
-                                || r.fork_of
-                                    .and_then(|parent| repos.get(parent))
-                                    .is_some_and(|parent| parent.owner_id == org)
-                        })
-                        .map(|r| r.id),
-                ),
-            }
-            current = t.parent_id.and_then(|p| teams.get(p));
-        }
+        walk.up(team, |t| {
+            ids.extend(
+                t.repos
+                    .iter()
+                    .filter(|g| g.role >= RepoRole::Write)
+                    .filter_map(|g| repos.get(g.repo_id))
+                    .filter(|r| {
+                        r.owner_id == org
+                            || r.fork_of
+                                .and_then(|parent| repos.get(parent))
+                                .is_some_and(|parent| parent.owner_id == org)
+                    })
+                    .map(|r| r.id),
+            );
+        });
     }
     ids
 }
@@ -364,7 +389,9 @@ pub(crate) fn repo_sso(
     base_url: &str,
 ) -> Result<(), ApiError> {
     match actor {
-        Actor::User { user, .. } if repo.is_private() => sso(tx, user, repo.owner_id, base_url),
+        Actor::User { user, .. } if repo.is_private() => {
+            sso(tx, user, repo.owner_id, base_url, false)
+        }
         _ => Ok(()),
     }
 }
@@ -429,7 +456,7 @@ fn org_access(
             }
         }
         Actor::User { token, user } => {
-            sso(tx, user, org.id, base_url)?;
+            sso(tx, user, org.id, base_url, true)?;
             user_to_server(token, req, public_read, |app| {
                 tx.table::<Installations>()
                     .of(app, org.id)
@@ -562,11 +589,17 @@ pub fn other_name(permission: &str) -> &str {
     }
 }
 
-fn sso(tx: &Tx, user: &Account, org_id: i64, base_url: &str) -> Result<(), ApiError> {
+fn sso(
+    tx: &Tx,
+    user: &Account,
+    org_id: i64,
+    base_url: &str,
+    pending: bool,
+) -> Result<(), ApiError> {
     let Some(org) = tx.table::<Accounts>().get(org_id) else {
         return Ok(());
     };
-    if org.kind != AccountKind::Organization || !org.sso_enforced || has_sso(tx, user.id, org.id) {
+    if !needs_sso(tx, user.id, org.id, pending) {
         return Ok(());
     }
     Err(ApiError::forbidden(
