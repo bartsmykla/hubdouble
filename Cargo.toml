@@ -64,7 +64,7 @@ foldhash = { version = "=0.2.0", default-features = false }
 git2 = { version = "=0.21.0", default-features = false, features = ["vendored-libgit2"] }
 gix-actor = "=0.45.0"
 gix-config = "=0.63.0"
-gix-hash = "=0.28.1"
+gix-hash = "=0.29.0"
 gix-object = "=0.67.0"
 hmac = "=0.13.0"
 http = "=1.6.0"
@@ -84,7 +84,7 @@ parking_lot = "=0.13.0"
 percent-encoding = "=2.3.2"
 pgp = { version = "=0.21.1", default-features = false }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
-rand = "=0.10.4"
+rand = "=0.8.8"
 reqwest = { version = "=0.13.5", default-features = false, features = ["gzip", "http2", "json", "rustls"] }
 rsa = "=0.10.0"
 serde ={ version = "=1.0.229", features = ["derive", "rc"] }

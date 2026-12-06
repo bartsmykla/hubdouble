@@ -1491,18 +1491,6 @@ dependencies = [
 
 [[package]]
 name = "faster-hex"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04839bdf9d8c10f66806fad16b852fc72aab80873aebc3cb69d85b4fa41543ed"
-dependencies = [
- "autocfg",
- "defmt 0.3.101",
- "heapless",
- "serde",
-]
-
-[[package]]
-name = "faster-hex"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4ede54fe330383a5de28c0a1f06668ff9dbf06c8094e1c5150c39488a5e911d"
@@ -1825,23 +1813,12 @@ dependencies = [
 
 [[package]]
 name = "gix-actor"
-version = "0.44.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78243d3371019288a40a75ba1a58de2815c32591fc87b9f7cb01918bce364ca8"
-dependencies = [
- "bstr",
- "gix-date 0.18.1",
- "gix-error",
-]
-
-[[package]]
-name = "gix-actor"
 version = "0.45.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb0ca2b29b2b0c1f13d83434f9e4344a4b7fe0c59eeb104fa68e3bb6e62415e7"
 dependencies = [
  "bstr",
- "gix-date 0.19.0",
+ "gix-date",
  "gix-error",
  "gix-macros",
 ]
@@ -1878,18 +1855,6 @@ dependencies = [
  "gix-path",
  "gix-utils",
  "libc",
-]
-
-[[package]]
-name = "gix-date"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c538190012dbb536df54734ec38cc1109270c73f2f76585c011dd5b0c9f087c"
-dependencies = [
- "bstr",
- "gix-error",
- "itoa",
- "jiff 0.2.46",
 ]
 
 [[package]]
@@ -1945,23 +1910,11 @@ dependencies = [
 
 [[package]]
 name = "gix-hash"
-version = "0.28.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4802ffb87e051795822bfdaa8ab9075b23e316684f7054e6ce4a246b2b76f4e"
-dependencies = [
- "faster-hex 0.10.1",
- "gix-error",
- "gix-utils",
- "sha1dc",
-]
-
-[[package]]
-name = "gix-hash"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b6253d384423a2240f1098c2fefe11d44191c1668e94546f6f727f4afc6b8b3"
 dependencies = [
- "faster-hex 2.0.0",
+ "faster-hex",
  "gix-error",
  "gix-macros",
  "gix-utils",
@@ -1974,7 +1927,7 @@ version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "647aa884e63e533c8f5dc32ee7f47a3ed3bc268abdb6ba0312168c238899cde0"
 dependencies = [
- "gix-hash 0.29.0",
+ "gix-hash",
  "hashbrown 0.17.2",
  "parking_lot 0.13.0",
 ]
@@ -2010,10 +1963,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "902209f89e8f90fb347bb34eaf79b5bd0f4f1d998e7996bfa87cf7efb9b00cb8"
 dependencies = [
  "bstr",
- "gix-actor 0.45.0",
- "gix-date 0.19.0",
+ "gix-actor",
+ "gix-date",
  "gix-error",
- "gix-hash 0.29.0",
+ "gix-hash",
  "gix-hashtable",
  "gix-utils",
  "gix-validate",
@@ -2049,10 +2002,10 @@ version = "0.70.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f83eab15f4e13abd04d85b9e1e90f42d6590bdac03e1c2fa244423549b93bee7"
 dependencies = [
- "gix-actor 0.45.0",
+ "gix-actor",
  "gix-error",
  "gix-fs",
- "gix-hash 0.29.0",
+ "gix-hash",
  "gix-lock",
  "gix-object",
  "gix-parallel",
@@ -2179,15 +2132,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hash32"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
-dependencies = [
- "byteorder",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2217,16 +2161,6 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash 0.2.0",
-]
-
-[[package]]
-name = "heapless"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bfb9eb618601c89945a70e254898da93b13be0388091d42117462b265bb3fad"
-dependencies = [
- "hash32",
- "stable_deref_trait",
 ]
 
 [[package]]
@@ -2423,7 +2357,7 @@ dependencies = [
  "hubdouble-rest",
  "hubdouble-store",
  "jsonwebtoken",
- "rand 0.10.4",
+ "rand 0.8.8",
  "rsa 0.10.0",
  "serde",
  "serde-saphyr",
@@ -2471,7 +2405,7 @@ dependencies = [
  "hubdouble-render",
  "hubdouble-rest",
  "hubdouble-store",
- "rand 0.10.4",
+ "rand 0.8.8",
  "rsa 0.10.0",
  "serde",
  "serde_json",
@@ -2801,7 +2735,7 @@ dependencies = [
  "hubdouble-rest",
  "hubdouble-store",
  "pgp",
- "rand 0.10.4",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2862,7 +2796,7 @@ dependencies = [
  "hubdouble-store",
  "hubdouble-testkit",
  "openidconnect",
- "rand 0.10.4",
+ "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
@@ -2925,8 +2859,8 @@ dependencies = [
  "flate2",
  "foldhash 0.2.0",
  "git2",
- "gix-actor 0.45.0",
- "gix-hash 0.28.1",
+ "gix-actor",
+ "gix-hash",
  "gix-object",
  "hubdouble-hooks",
  "hubdouble-model",
@@ -2936,7 +2870,7 @@ dependencies = [
  "libz-sys",
  "parking_lot 0.13.0",
  "pgp",
- "rand 0.10.4",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "tar",
@@ -2996,7 +2930,7 @@ dependencies = [
  "crypto_box",
  "fancy-regex 0.21.0",
  "memchr",
- "rand 0.10.4",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -6635,7 +6569,7 @@ dependencies = [
  "base64 0.23.1",
  "hubdouble-gql",
  "jsonwebtoken",
- "rand 0.10.4",
+ "rand 0.8.8",
  "reqwest",
  "rsa 0.10.0",
  "rustix",

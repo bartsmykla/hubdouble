@@ -2,5 +2,17 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended"
+  ],
+  "packageRules": [
+    {
+      "allowedVersions": "<0.9",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["rand"]
+    },
+    {
+      "groupName": "gix",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["/^gix-/"]
+    }
   ]
 }
