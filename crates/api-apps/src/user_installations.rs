@@ -1,4 +1,4 @@
-use hubdouble_auth::{Actor, can_see, has_sso, repo_role, require_sso};
+use hubdouble_auth::{Actor, can_see, needs_sso, repo_role, require_sso};
 use hubdouble_model::{
     ApiError, FieldError, Grant, Installation, MembershipState, OrgRole, Repo, RepoRole,
     RepositorySelection, Requirement, Scope, Token, TokenKind,
@@ -70,11 +70,7 @@ pub(crate) fn accessible(tx: &Tx, user_id: i64, installation: &Installation) -> 
 }
 
 pub(crate) fn reads(tx: &Tx, user_id: i64, repo: &Repo) -> bool {
-    let enforced = tx
-        .table::<Accounts>()
-        .get(repo.owner_id)
-        .is_some_and(|owner| owner.sso_enforced);
-    let passed = !repo.is_private() || !enforced || has_sso(tx, user_id, repo.owner_id);
+    let passed = !repo.is_private() || !needs_sso(tx, user_id, repo.owner_id, false);
     passed && repo_role(tx, user_id, repo).is_some()
 }
 

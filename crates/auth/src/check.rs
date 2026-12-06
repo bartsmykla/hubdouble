@@ -9,7 +9,7 @@ use hubdouble_store::{Accounts, Apps, Installations, Memberships, Repos, Teams, 
 
 use crate::contract::{Actor, Target, installation_selects};
 use crate::requirement::PUBLIC_READ_PERMISSIONS;
-use crate::sso::has_sso;
+use crate::sso::needs_sso;
 
 const SIGNED_IN_ORG_READS: &[&str] = &["organization_events"];
 const WEBHOOK_SCOPES: &[&str] = &["admin:repo_hook", "write:repo_hook", "read:repo_hook"];
@@ -361,7 +361,9 @@ pub(crate) fn repo_sso(
     base_url: &str,
 ) -> Result<(), ApiError> {
     match actor {
-        Actor::User { user, .. } if repo.is_private() => sso(tx, user, repo.owner_id, base_url),
+        Actor::User { user, .. } if repo.is_private() => {
+            sso(tx, user, repo.owner_id, base_url, false)
+        }
         _ => Ok(()),
     }
 }
@@ -426,7 +428,7 @@ fn org_access(
             }
         }
         Actor::User { token, user } => {
-            sso(tx, user, org.id, base_url)?;
+            sso(tx, user, org.id, base_url, true)?;
             user_to_server(token, req, public_read, |app| {
                 tx.table::<Installations>()
                     .of(app, org.id)
@@ -559,11 +561,17 @@ pub fn other_name(permission: &str) -> &str {
     }
 }
 
-fn sso(tx: &Tx, user: &Account, org_id: i64, base_url: &str) -> Result<(), ApiError> {
+fn sso(
+    tx: &Tx,
+    user: &Account,
+    org_id: i64,
+    base_url: &str,
+    pending: bool,
+) -> Result<(), ApiError> {
     let Some(org) = tx.table::<Accounts>().get(org_id) else {
         return Ok(());
     };
-    if org.kind != AccountKind::Organization || !org.sso_enforced || has_sso(tx, user.id, org.id) {
+    if !needs_sso(tx, user.id, org.id, pending) {
         return Ok(());
     }
     Err(ApiError::forbidden(

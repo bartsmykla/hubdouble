@@ -562,10 +562,11 @@ async fn a_comment_of_a_pending_review_counts_only_after_the_review_is_submitted
 
 #[tokio::test]
 async fn a_linked_qualifier_counts_only_links_to_a_repository_the_searcher_can_read() {
-    // Given acme enforces SSO, an issue and a pull in acme/public, and a pull and an issue in
-    // acme/private that close them across the two repositories
+    // Given acme enforces SSO and has carol as a member, an issue and a pull in acme/public,
+    // and a pull and an issue in acme/private that close them across the two repositories
     let mut builder = TestServer::builder().frame(hubdouble_api::register_all);
-    for mut entry in fixture::seed() {
+    let carol_joins = json!({"kind": "org_membership", "org": "acme", "login": "carol"});
+    for mut entry in fixture::seed().into_iter().chain([carol_joins]) {
         match entry["id"].as_i64() {
             Some(fixture::ORG_ID) => entry["sso_enforced"] = json!(true),
             Some(fixture::PRIVATE_REPO_ID) => {

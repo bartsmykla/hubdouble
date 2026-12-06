@@ -756,6 +756,44 @@ async fn a_scope_names_a_private_repository_of_an_sso_organization_only_after_ss
 }
 
 #[tokio::test]
+async fn a_scope_names_a_private_repository_of_an_sso_organization_for_an_outside_collaborator() {
+    // Given the App active on a private repository of an organization that enforces SSO, on
+    // which carol, who is no member of that organization, collaborates without SSO
+    let server = started().await;
+    let created = server
+        .admin(
+            Method::POST,
+            "repository",
+            Some(
+                &json!({"owner": fixture::SSO_ORG, "name": "vault", "visibility": "private",
+                         "collaborators": [{"login": fixture::CAROL, "permission": "read"}]}),
+            ),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let active = server
+        .admin(
+            Method::PATCH,
+            &format!("installation/{SSO_INSTALLATION_ID}"),
+            Some(&json!({"suspended": false, "repositories": ["vault"]})),
+        )
+        .await;
+    assert_eq!(active.status, StatusCode::OK, "{:?}", active.body);
+
+    // When the App scopes her token to that repository
+    let scoped = scope(
+        &server,
+        &json!({"access_token": CAROL_ACCESS, "target": fixture::SSO_ORG,
+                "repositories": ["vault"]}),
+    )
+    .await;
+
+    // Then it is in her reach, as GitHub's SSO docs say "SSO authentication is not required
+    // for outside collaborators"
+    assert_eq!(scoped.status, StatusCode::OK, "{:?}", scoped.body);
+}
+
+#[tokio::test]
 async fn a_scope_takes_an_account_permission_from_the_app() {
     // Given an App that may read the emails of its users, a permission it holds under the name
     // `emails` of GitHub's REST reference, installed on acme with repository permissions only

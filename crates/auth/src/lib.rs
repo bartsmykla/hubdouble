@@ -21,4 +21,4 @@ pub use narrow::{MAX_TOKEN_REPOSITORIES, NarrowRequest, Narrowed, narrow};
 pub use requirement::{
     APP_PERMISSIONS, PUBLIC_READ_PERMISSIONS, USER_TOKEN_PERMISSIONS, check_requirement,
 };
-pub use sso::{SsoSession, SsoSessions, has_sso, record_sso, register_tables};
+pub use sso::{SsoSession, SsoSessions, has_sso, needs_sso, record_sso, register_tables};

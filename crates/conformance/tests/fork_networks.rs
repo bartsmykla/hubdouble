@@ -1097,9 +1097,10 @@ async fn a_merge_keeps_the_head_branch_of_an_archived_fork() {
 #[tokio::test]
 async fn a_write_role_on_the_head_repository_edits_a_pull_request_only_after_its_sso() {
     // Given a pull request of alice on bob/open from the secret branch of the internal
-    // acme/inner under SSO, where carol may write and has not authorized SSO
+    // acme/inner under SSO, where carol, a member of acme, may write and has not authorized SSO
     let mut seed = secret_network();
     seed[0]["collaborators"] = json!([{"login": "carol", "permission": "write"}]);
+    seed.push(json!({"kind": "org_membership", "org": "acme", "login": "carol"}));
     let server = start(seed).await;
     enforce_sso_for_alice_only(&server);
     let one = open_secret_pull(&GoGithub::new(&server).with_token(fixture::ALICE_TOKEN)).await;

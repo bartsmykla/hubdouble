@@ -2146,6 +2146,85 @@ async fn a_fork_far_below_an_internal_root_takes_no_outside_collaborator() {
 }
 
 #[tokio::test]
+async fn an_outside_collaborator_works_on_a_private_repository_of_an_sso_organization_without_sso()
+{
+    // Given dave's invitation to a private repository of the SSO-enforced acme-sso, and carol,
+    // an outside collaborator with admin on another, neither with an SSO session
+    let server = start(vec![
+        json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "secured",
+               "visibility": "private", "files": {"README.md": "# secured\n"}}),
+        json!({"kind": "repository_invitation", "repository": "acme-sso/secured",
+               "invitee": DAVE, "inviter": fixture::ALICE}),
+        json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "vault",
+               "visibility": "private", "files": {"README.md": "# vault\n"},
+               "collaborators": [{"login": fixture::CAROL, "permission": "admin"}]}),
+    ])
+    .await;
+    let dave = user(&server, DAVE_TOKEN);
+    let carol = user(&server, fixture::CAROL_TOKEN);
+    let invitations = checked(&dave.get("user/repository_invitations").await, 200);
+    let id = invitations[0]["id"].clone();
+
+    // When dave accepts and reads the repository, and carol reads hers, replaces its topics
+    // and edits its description
+    let accepted = dave
+        .call(Method::PATCH, &format!("user/repository_invitations/{id}"))
+        .await;
+    let read = dave.get("repos/acme-sso/secured").await;
+    let carols = carol.get("repos/acme-sso/vault").await;
+    let topics = put(
+        &carol,
+        "repos/acme-sso/vault/topics",
+        &json!({"names": ["kept"]}),
+    )
+    .await;
+    let edited = carol
+        .call_json(
+            Method::PATCH,
+            "repos/acme-sso/vault",
+            &json!({"description": "outside"}),
+        )
+        .await;
+
+    // Then each passes, as GitHub's SSO docs say "SSO authentication is not required for
+    // outside collaborators"
+    checked(&accepted, 204);
+    checked(&read, 200);
+    checked(&carols, 200);
+    assert_eq!(checked(&topics, 200)["names"], json!(["kept"]));
+    assert_eq!(checked(&edited, 200)["description"], "outside");
+}
+
+#[tokio::test]
+async fn an_outside_collaborator_with_a_pending_invitation_to_the_organization_needs_no_sso() {
+    // Given carol, an admin collaborator on a private repository of the SSO-enforced acme-sso
+    // whose invitation to acme-sso waits, without an SSO session
+    let server = start(vec![
+        json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "vault",
+               "visibility": "private", "files": {"README.md": "# vault\n"},
+               "collaborators": [{"login": fixture::CAROL, "permission": "admin"}]}),
+        json!({"kind": "org_membership", "org": fixture::SSO_ORG, "login": fixture::CAROL,
+               "state": "pending"}),
+    ])
+    .await;
+    let carol = user(&server, fixture::CAROL_TOKEN);
+
+    // When she reads the repository and replaces its topics
+    let read = carol.get("repos/acme-sso/vault").await;
+    let topics = put(
+        &carol,
+        "repos/acme-sso/vault/topics",
+        &json!({"names": ["kept"]}),
+    )
+    .await;
+
+    // Then both pass, as a pending invitee is still an outside collaborator, whom GitHub's
+    // SSO docs exempt
+    checked(&read, 200);
+    checked(&topics, 200);
+}
+
+#[tokio::test]
 async fn a_public_repository_of_an_sso_organization_takes_no_administration_without_sso() {
     // Given a public repository of acme-sso with a deploy key and an invitation of dave, alice,
     // an owner of acme-sso whose token has no SSO for it, and carol, an outside collaborator
