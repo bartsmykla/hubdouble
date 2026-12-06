@@ -148,14 +148,13 @@ pub(crate) fn valid_name(name: &str) -> bool {
         && name
             .strip_prefix("refs/")
             .is_some_and(|rest| !rest.is_empty())
-        && !name.as_bytes().ends_with(b".lock")
         && !name.ends_with('.')
         && !name.contains("..")
         && !name.contains("@{")
         && name
             .bytes()
             .all(|b| b > 0x20 && b != 0x7f && !b"~^:?*[\\".contains(&b))
-        && name
-            .split('/')
-            .all(|part| !part.is_empty() && !part.starts_with('.'))
+        && name.split('/').all(|part| {
+            !part.is_empty() && !part.starts_with('.') && !part.as_bytes().ends_with(b".lock")
+        })
 }
