@@ -359,44 +359,47 @@ async fn a_hook_update_without_config_keeps_the_secret_and_one_whose_config_omit
 
 #[tokio::test]
 async fn a_hook_patched_with_the_masked_secret_signs_its_next_delivery_with_the_mask() {
-    // Given a repository hook and an organization hook, each with a secret
     let server = server().await;
     let alice = alice(&server);
     for (hooks, secret) in [(REPO_HOOKS, "repo-secret"), (ORG_HOOKS, "org-secret")] {
-        let id = create(&alice, hooks, &hook(&server, secret, &["issues"], true)).await;
-        let path = format!("{hooks}/{id}");
-        drained(&server).await;
+        for through_config in [true, false] {
+            // Given a new hook with a secret, whose ping is signed with it
+            let id = create(&alice, hooks, &hook(&server, secret, &["issues"], true)).await;
+            let path = format!("{hooks}/{id}");
+            drained(&server).await;
+            alice.call(Method::POST, &format!("{path}/pings")).await;
+            assert!(one(&drained(&server).await, id, "ping").signed_with(secret));
 
-        // When the config that a read answers, with its masked secret, is sent back through
-        // the configuration route and through the hook update, each followed by a ping
-        let config = alice.get(&format!("{path}/config")).await.json();
-        assert_eq!(config["secret"], "********");
-        let through_config = alice
-            .call_json(Method::PATCH, &format!("{path}/config"), &config)
-            .await;
-        alice.call(Method::POST, &format!("{path}/pings")).await;
-        let after_config = drained(&server).await;
-        let read = alice.get(&path).await.json();
-        let mut sent = read["config"].clone();
-        sent["secret"] = json!("********");
-        let through_update = alice
-            .call_json(Method::PATCH, &path, &json!({"config": sent}))
-            .await;
-        alice.call(Method::POST, &format!("{path}/pings")).await;
-        let after_update = drained(&server).await;
+            // When the config that a read answers, with its masked secret, is sent back through
+            // the configuration route or through the hook update, and the hook is pinged
+            let answer = if through_config {
+                let config = alice.get(&format!("{path}/config")).await.json();
+                assert_eq!(config["secret"], "********");
+                alice
+                    .call_json(Method::PATCH, &format!("{path}/config"), &config)
+                    .await
+            } else {
+                let mut config = alice.get(&path).await.json()["config"].clone();
+                config["secret"] = json!("********");
+                alice
+                    .call_json(Method::PATCH, &path, &json!({"config": config}))
+                    .await
+            };
+            alice.call(Method::POST, &format!("{path}/pings")).await;
+            let pinged = drained(&server).await;
 
-        // Then each next delivery is signed with the mask itself, not the earlier secret, as
-        // PyGithub issue 2906 reports of live GitHub and the signature checks of
-        // krateo-blueprints/github-provider-kog pull request 94 measured
-        assert_eq!(through_config.status, StatusCode::OK);
-        let ping = one(&after_config, id, "ping");
-        assert!(ping.signed_with("********"), "{hooks}");
-        assert!(!ping.signed_with(secret), "{hooks}");
-        assert_eq!(through_update.status, StatusCode::OK);
-        assert!(
-            one(&after_update, id, "ping").signed_with("********"),
-            "{hooks}"
-        );
+            // Then the ping is signed with the mask itself and not the earlier secret, as the
+            // signature checks of krateo-blueprints/github-provider-kog pull request 94 measured
+            // on live GitHub after a hook update
+            assert_eq!(answer.status, StatusCode::OK, "{hooks} {through_config}");
+            let ping = one(&pinged, id, "ping");
+            assert!(ping.signed_with("********"), "{hooks} {through_config}");
+            assert!(!ping.signed_with(secret), "{hooks} {through_config}");
+            assert_eq!(
+                alice.call(Method::DELETE, &path).await.status,
+                StatusCode::NO_CONTENT
+            );
+        }
     }
 }
 
