@@ -26,7 +26,7 @@ use hubdouble_rest::{
     Access, Ctx, Entry, Params, Parts, Query, RateLimit, Reply, Vnd, accept_header, media_type,
     unsupported_ranges,
 };
-use hubdouble_store::{Accounts, RepoRedirects, Repos, Tx};
+use hubdouble_store::{Accounts, Environments, RepoRedirects, Repos, Tx};
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -391,7 +391,8 @@ impl Inner {
             &r.entry.requirement,
             target,
             r.entry.public_read,
-        )?;
+        )
+        .map_err(|refused| missing_environment(tx, (r, &actor), repo, refused))?;
         if let (Access::Write(_), Some(repo)) = (&access, repo)
             && repo.archived
             && !ARCHIVED_WRITES.contains(&r.entry.operation_id)
@@ -1458,6 +1459,38 @@ fn link_path(api_path: &str, resolved: &Resolved) -> Option<String> {
         Some(tail) => format!("{alias}{id}/{tail}"),
         None => format!("{alias}{id}"),
     })
+}
+
+fn missing_environment(
+    tx: &Tx,
+    (r, actor): (&RestRequest<'_>, &Actor),
+    repo: Option<&Arc<Repo>>,
+    refused: ApiError,
+) -> ApiError {
+    let Actor::User { user, .. } = actor else {
+        return refused;
+    };
+    let named = refused.headers.iter().any(|(name, _)| {
+        [
+            "x-github-sso",
+            "x-accepted-oauth-scopes",
+            "x-accepted-github-permissions",
+        ]
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+    });
+    let missing = r.entry.operation_id.starts_with("actions/")
+        && r.params.get("environment_name").is_some_and(|name| {
+            repo.is_some_and(|repo| {
+                hubdouble_auth::repo_role(tx, user.id, repo).is_none()
+                    && tx.table::<Environments>().by_name(repo.id, name).is_none()
+            })
+        });
+    if refused.status == 403 && !named && missing {
+        ApiError::not_found()
+    } else {
+        refused
+    }
 }
 
 fn bad_escape(raw: &str) -> bool {

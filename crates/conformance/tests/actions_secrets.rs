@@ -852,3 +852,85 @@ async fn a_reader_takes_the_repository_key_and_only_an_admin_the_environment_key
     assert_eq!(alice.get(repo).await.status, StatusCode::OK);
     assert_eq!(alice.get(environment).await.status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_caller_without_a_role_gets_404_under_a_missing_environment_and_403_under_one() {
+    // Given carol, who has no role on acme/public, which has the environment stage/one
+    let server = server().await;
+    let carol = GoGithub::new(&server).with_token(fixture::CAROL_TOKEN);
+    let suffixes = [
+        "secrets",
+        "secrets/public-key",
+        "secrets/DEPLOY",
+        "variables",
+        "variables/MODE",
+    ];
+
+    // When carol reads the secrets and variables of a missing environment and of stage/one
+    let mut missing = Vec::new();
+    let mut existing = Vec::new();
+    for suffix in suffixes {
+        let base = "repos/acme/public/environments";
+        missing.push(carol.get(&format!("{base}/missing/{suffix}")).await.status);
+        existing.push(
+            carol
+                .get(&format!("{base}/stage%2Fone/{suffix}"))
+                .await
+                .status,
+        );
+    }
+
+    // Then the missing environment answers 404 and the existing one 403, as live cli/cli
+    // answered a caller without a role there (2026-12-06)
+    assert_eq!(missing, [StatusCode::NOT_FOUND; 5]);
+    assert_eq!(existing, [StatusCode::FORBIDDEN; 5]);
+}
+
+#[tokio::test]
+async fn a_token_without_the_scope_keeps_its_403_under_a_missing_environment() {
+    // Given carol, who has no role on acme/public, with a classic token that holds only gist
+    let server = server().await;
+    server
+        .server
+        .services()
+        .store
+        .update(|tx| {
+            let id = tx.next_id();
+            tx.table_mut::<Tokens>().insert(Token {
+                id,
+                token: "ghp_carol_with_gist_only".to_owned(),
+                kind: TokenKind::Personal,
+                app_id: None,
+                installation_id: None,
+                user_id: Some(fixture::CAROL_ID),
+                repo_ids: None,
+                permissions: BTreeMap::new(),
+                scopes: vec!["gist".to_owned()],
+                expires_at: None,
+                revoked: false,
+                owner_seeded: true,
+                created_at: Timestamp::SEED,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let carol = GoGithub::new(&server).with_token("ghp_carol_with_gist_only");
+
+    // When she writes a secret of a missing environment
+    let refused = carol
+        .call_json(
+            Method::PUT,
+            "repos/acme/public/environments/missing/secrets/DEPLOY",
+            &json!({"encrypted_value": "x", "key_id": "1"}),
+        )
+        .await;
+
+    // Then the scope refusal stays a 403 that names the scopes, as the live reads that
+    // answered 404 under a missing environment came from a token that held them
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{:?}", refused.body);
+    assert!(
+        !refused.header("x-accepted-oauth-scopes").is_empty(),
+        "{:?}",
+        refused.body
+    );
+}
