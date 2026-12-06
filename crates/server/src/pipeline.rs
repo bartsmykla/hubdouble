@@ -212,33 +212,36 @@ impl Inner {
                 Err(e) => return self.finish(error_call(&parts, "", resource, "", e)),
             }
         };
-        let body = match Limited::new(body, self.services.config.max_body_bytes)
-            .collect()
-            .await
-        {
-            Ok(b) => b.to_bytes(),
-            Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
-                let e = ApiError::new(413, "Payload Too Large");
-                return self.finish(error_call(&parts, "", resource, version, e));
-            }
-            Err(_) => {
-                let e = ApiError::bad_request("Problems reading the request body");
-                return self.finish(error_call(&parts, "", resource, version, e));
-            }
-        };
         if graphql {
+            let body = match self.read_body(body).await {
+                Ok(body) => body,
+                Err(e) => return self.finish(error_call(&parts, "", resource, version, e)),
+            };
             return self
                 .graphql(&parts, &body, urls, (graphql_actor, who))
                 .await;
         }
-        self.rest(&parts, api_path, &body, urls, version).await
+        self.rest(&parts, api_path, body, urls, version).await
+    }
+
+    async fn read_body(&self, body: Incoming) -> Result<Bytes, ApiError> {
+        match Limited::new(body, self.services.config.max_body_bytes)
+            .collect()
+            .await
+        {
+            Ok(b) => Ok(b.to_bytes()),
+            Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+                Err(ApiError::new(413, "Payload Too Large"))
+            }
+            Err(_) => Err(ApiError::bad_request("Problems reading the request body")),
+        }
     }
 
     async fn rest(
         &self,
         parts: &RequestParts,
         api_path: &str,
-        body: &Bytes,
+        body: Incoming,
         urls: &Urls,
         version: &'static str,
     ) -> HttpResponse {
@@ -277,6 +280,11 @@ impl Inner {
             let e = ApiError::not_implemented(operation_id);
             return self.finish(error_call(parts, operation_id, resource, version, e));
         };
+        let body = match self.read_body(body).await {
+            Ok(body) => body,
+            Err(e) => return self.finish(error_call(parts, operation_id, resource, version, e)),
+        };
+        let body = &body;
         let query = Query::parse(parts.uri.query().unwrap_or(""));
         let read = (parts.method == Method::GET || parts.method == Method::HEAD) && !entry.writes;
         let request = RestRequest {
