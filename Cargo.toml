@@ -69,7 +69,7 @@ gix-object = "=0.67.0"
 hmac = "=0.13.0"
 http = "=1.6.0"
 http-body-util = "=0.1.5"
-hyper = { version = "=1.12.0", features = ["http1", "http2", "server"] }
+hyper = { version = "=1.13.0", features = ["http1", "http2", "server"] }
 hyper-util = { version = "=0.1.21", features = ["http1", "http2", "server", "server-auto", "server-graceful", "service", "tokio"] }
 imara-diff = "=0.2.0"
 jsonschema = { version = "=0.62.0", default-features = false }
