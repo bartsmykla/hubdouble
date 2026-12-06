@@ -5,5 +5,5 @@ lockfile = false
 includes = ["tasks.toml"]
 
 [tools]
-cargo-deny = "0.22.0"
+cargo-deny = "0.22.3"
 cargo-nextest = "0.9.152"
