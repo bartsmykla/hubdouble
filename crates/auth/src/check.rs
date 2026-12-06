@@ -11,9 +11,6 @@ use crate::contract::{Actor, Target, installation_selects};
 use crate::requirement::PUBLIC_READ_PERMISSIONS;
 use crate::sso::has_sso;
 
-/// The most teams, a team and its parents, whose repository grants [`repo_role`] counts for a
-/// member of the first.
-pub const MAX_TEAM_DEPTH: usize = 32;
 const SIGNED_IN_ORG_READS: &[&str] = &["organization_events"];
 const WEBHOOK_SCOPES: &[&str] = &["admin:repo_hook", "write:repo_hook", "read:repo_hook"];
 const STATUS_SCOPES: &[&str] = &["repo:status", "repo_deployment"];
@@ -174,7 +171,7 @@ pub fn repo_role(tx: &Tx, user_id: i64, repo: &Repo) -> Option<RepoRole> {
         .filter(|t| owner_org == Some(t.org_id) || parent_org == Some(t.org_id))
     {
         let mut current = Some(team);
-        for _ in 0..MAX_TEAM_DEPTH {
+        for _ in 0..teams.len() {
             let Some(t) = current else { break };
             let role = t
                 .repos
@@ -225,7 +222,7 @@ pub fn write_repos(tx: &Tx, user_id: i64) -> BTreeSet<i64> {
     for team in teams.teams_of(user_id).filter(|t| is_org(t.org_id)) {
         let org = team.org_id;
         let mut current = Some(team);
-        for left in (0..MAX_TEAM_DEPTH).rev() {
+        for left in (0..teams.len()).rev() {
             let Some(t) = current else { break };
             match steps_left.insert((org, t.id), left) {
                 Some(before) if before >= left => {

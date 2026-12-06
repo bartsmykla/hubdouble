@@ -93,12 +93,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Member<T> {
     }
 }
 
-const MAX_TEAM_DEPTH: usize = 32;
-
 fn team_reads(tx: &Tx, team: &Team, repo: &Repo) -> bool {
     let teams = tx.table::<Teams>();
     let mut current = Some(team);
-    for _ in 0..MAX_TEAM_DEPTH {
+    for _ in 0..teams.len() {
         let Some(team) = current else { break };
         if team.repos.iter().any(|r| r.repo_id == repo.id) {
             return true;

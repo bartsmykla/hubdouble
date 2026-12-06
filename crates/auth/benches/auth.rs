@@ -10,11 +10,13 @@ mod common;
 
 use std::hint::black_box;
 
-use common::{NOW, PRIVATE, app_jwt, bearer, store};
+use common::{BOB, CHILD_TEAM, NOW, PRIVATE, UNINSTALLED, app_jwt, bearer, store};
 use criterion::{Criterion, criterion_group, criterion_main};
-use hubdouble_auth::{Target, authenticate, authorize};
-use hubdouble_model::{Grant, ManualClock, Requirement, Scope};
-use hubdouble_store::Repos;
+use hubdouble_auth::{Target, authenticate, authorize, repo_role};
+use hubdouble_model::{
+    Grant, ManualClock, RepoRole, Requirement, Scope, TeamMember, TeamRepo, TeamRole,
+};
+use hubdouble_store::{Repos, Teams};
 
 const CREATE_COMMENT: Requirement = Requirement {
     any_of: &[Grant::write("issues"), Grant::write("pull_requests")],
@@ -62,5 +64,45 @@ fn bench(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench);
+fn deep(c: &mut Criterion) {
+    let store = store();
+    let (top, depth) = (200, 40);
+    store
+        .update(|tx| {
+            let child = (**tx.table::<Teams>().get(CHILD_TEAM).expect("team")).clone();
+            for id in top..=top + depth {
+                let mut team = child.clone();
+                team.id = id;
+                team.node_id = format!("T_{id}");
+                team.name = format!("level-{id}");
+                team.slug = format!("level-{id}");
+                team.parent_id = (id > top).then_some(id - 1);
+                team.members.clear();
+                if id == top {
+                    team.repos.push(TeamRepo {
+                        repo_id: UNINSTALLED,
+                        role: RepoRole::Write,
+                    });
+                }
+                if id == top + depth {
+                    team.members.push(TeamMember {
+                        user_id: BOB,
+                        role: TeamRole::Member,
+                    });
+                }
+                tx.table_mut::<Teams>().insert(team)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let repo = store
+        .view(|tx| Ok(tx.table::<Repos>().get(UNINSTALLED).cloned()))
+        .unwrap()
+        .expect("repo");
+    c.bench_function("repo_role through a team 40 levels below the grant", |b| {
+        b.iter(|| store.view(|tx| Ok(repo_role(tx, black_box(BOB), black_box(&repo)))));
+    });
+}
+
+criterion_group!(benches, bench, deep);
 criterion_main!(benches);

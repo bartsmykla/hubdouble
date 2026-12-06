@@ -27,7 +27,6 @@ const TEAMS: Requirement = Requirement {
 };
 
 const TAGS: &str = "refs/tags/";
-const MAX_TEAM_DEPTH: usize = 32;
 const LINKED_EMAILS: usize = 500;
 
 pub(crate) fn register(r: &mut Registrar<'_>) {
@@ -160,7 +159,7 @@ fn tags(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 fn team_role(teams: &Teams, team: &Team, repo_id: i64, inherited: bool) -> Option<RepoRole> {
     let mut best = None;
     let mut current = Some(team);
-    let depth = if inherited { MAX_TEAM_DEPTH } else { 1 };
+    let depth = if inherited { teams.len() } else { 1 };
     for _ in 0..depth {
         let Some(t) = current else { break };
         let role = t

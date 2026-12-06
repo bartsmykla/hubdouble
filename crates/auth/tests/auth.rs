@@ -8,7 +8,8 @@ use hubdouble_auth::{
 };
 use hubdouble_model::Token;
 use hubdouble_model::{
-    Access, ApiError, App, Grant, ManualClock, RepoRole, Requirement, Scope, TeamRepo, Timestamp,
+    Access, ApiError, App, Grant, ManualClock, RepoRole, Requirement, Scope, TeamMember, TeamRepo,
+    TeamRole, Timestamp,
 };
 use hubdouble_store::{Accounts, Apps, Installations, Repos, Store, Teams, Tokens, Tx};
 use serde_json::json;
@@ -624,6 +625,53 @@ fn a_team_grant_reaches_a_fork_of_its_orgs_repository_owned_by_a_user() {
         .expect("view");
     // Then
     assert_eq!(role, (Some(RepoRole::Write), None));
+}
+
+#[test]
+fn a_team_grant_reaches_a_member_of_a_team_40_levels_below() {
+    // Given a chain of 41 teams of acme, the top one granted write on acme's uninstalled
+    // repository, and bob, a member of the bottom one
+    let store = store();
+    let (top, depth) = (200, 40);
+    store
+        .update(|tx| {
+            let child = (**tx.table::<Teams>().get(CHILD_TEAM).expect("team")).clone();
+            for id in top..=top + depth {
+                let mut team = child.clone();
+                team.id = id;
+                team.node_id = format!("T_{id}");
+                team.name = format!("level-{id}");
+                team.slug = format!("level-{id}");
+                team.parent_id = (id > top).then_some(id - 1);
+                team.members.clear();
+                if id == top {
+                    team.repos.push(TeamRepo {
+                        repo_id: UNINSTALLED,
+                        role: RepoRole::Write,
+                    });
+                }
+                if id == top + depth {
+                    team.members.push(TeamMember {
+                        user_id: BOB,
+                        role: TeamRole::Member,
+                    });
+                }
+                tx.table_mut::<Teams>().insert(team)?;
+            }
+            Ok(())
+        })
+        .expect("update");
+    // When
+    let (role, writes) = store
+        .view(|tx| {
+            let repo = tx.table::<Repos>().get(UNINSTALLED).cloned().expect("repo");
+            Ok((repo_role(tx, BOB, &repo), write_repos(tx, BOB)))
+        })
+        .expect("view");
+    // Then bob writes through the top team, as GitHub's child teams inherit the access of
+    // their parent teams and its docs set no limit on how deep teams nest
+    assert_eq!(role, Some(RepoRole::Write));
+    assert!(writes.contains(&UNINSTALLED), "{writes:?}");
 }
 
 #[test]

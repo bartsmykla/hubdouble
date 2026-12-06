@@ -165,7 +165,7 @@ fn reaches_parent(tx: &Tx, fork: &Repo) -> bool {
                     .any(|team| {
                         std::iter::once(team)
                             .chain(hierarchy::ancestors(teams, team))
-                            .take(hubdouble_auth::MAX_TEAM_DEPTH)
+                            .take(teams.len())
                             .any(|t| t.repos.iter().any(|r| r.repo_id == upstream.id))
                     })
             })
