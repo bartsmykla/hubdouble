@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use hubdouble_admin::SeedCtx;
 use hubdouble_model::{
-    Access, AccountKind, ApiError, Installation, MembershipState, RepositorySelection, Timestamp,
-    node_id,
+    Access, AccountKind, ApiError, Installation, MembershipState, OrgRole, RepositorySelection,
+    Timestamp, node_id,
 };
 use hubdouble_render::SimpleUser;
 use hubdouble_rest::{Ctx, Registry, Reply};
@@ -186,11 +186,17 @@ pub(crate) fn seed(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         .filter(|a| a.kind == AccountKind::User)
         .ok_or_else(|| ApiError::unprocessable("No such user"))?
         .id;
-    let member = ctx
+    let membership = ctx
         .tx
         .table::<Memberships>()
         .of(account, requester)
-        .is_some_and(|m| m.state == MembershipState::Active);
+        .filter(|m| m.state == MembershipState::Active);
+    if membership.is_some_and(|m| m.role == OrgRole::Admin) {
+        return Err(ApiError::unprocessable(
+            "The requester is an owner of the organization, who installs the App instead",
+        ));
+    }
+    let member = membership.is_some();
     let collaborator = ctx
         .tx
         .table::<Repos>()

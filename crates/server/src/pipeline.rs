@@ -212,33 +212,36 @@ impl Inner {
                 Err(e) => return self.finish(error_call(&parts, "", resource, "", e)),
             }
         };
-        let body = match Limited::new(body, self.services.config.max_body_bytes)
-            .collect()
-            .await
-        {
-            Ok(b) => b.to_bytes(),
-            Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
-                let e = ApiError::new(413, "Payload Too Large");
-                return self.finish(error_call(&parts, "", resource, version, e));
-            }
-            Err(_) => {
-                let e = ApiError::bad_request("Problems reading the request body");
-                return self.finish(error_call(&parts, "", resource, version, e));
-            }
-        };
         if graphql {
+            let body = match self.read_body(body).await {
+                Ok(body) => body,
+                Err(e) => return self.finish(error_call(&parts, "", resource, version, e)),
+            };
             return self
                 .graphql(&parts, &body, urls, (graphql_actor, who))
                 .await;
         }
-        self.rest(&parts, api_path, &body, urls, version).await
+        self.rest(&parts, api_path, body, urls, version).await
+    }
+
+    async fn read_body(&self, body: Incoming) -> Result<Bytes, ApiError> {
+        match Limited::new(body, self.services.config.max_body_bytes)
+            .collect()
+            .await
+        {
+            Ok(b) => Ok(b.to_bytes()),
+            Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+                Err(ApiError::new(413, "Payload Too Large"))
+            }
+            Err(_) => Err(ApiError::bad_request("Problems reading the request body")),
+        }
     }
 
     async fn rest(
         &self,
         parts: &RequestParts,
         api_path: &str,
-        body: &Bytes,
+        body: Incoming,
         urls: &Urls,
         version: &'static str,
     ) -> HttpResponse {
@@ -277,6 +280,11 @@ impl Inner {
             let e = ApiError::not_implemented(operation_id);
             return self.finish(error_call(parts, operation_id, resource, version, e));
         };
+        let body = match self.read_body(body).await {
+            Ok(body) => body,
+            Err(e) => return self.finish(error_call(parts, operation_id, resource, version, e)),
+        };
+        let body = &body;
         let query = Query::parse(parts.uri.query().unwrap_or(""));
         let read = (parts.method == Method::GET || parts.method == Method::HEAD) && !entry.writes;
         let request = RestRequest {
@@ -401,7 +409,7 @@ impl Inner {
             return Err(ApiError::new(403, hubdouble_auth::ARCHIVED_REST)
                 .with_docs(r.entry.documentation_url));
         }
-        let link_path = link_path(r.api_path, &resolved);
+        let link_path = link_path(r.api_path, &resolved).or_else(|| user_link_path(tx, r));
         let mut ctx = Ctx::new(Parts {
             operation_id: r.entry.operation_id,
             path: link_path.as_deref().unwrap_or(r.api_path),
@@ -1378,12 +1386,16 @@ fn moved(tx: &Tx, r: &RestRequest<'_>, resolved: &Resolved) -> Result<Reply, Api
 enum Alias {
     Repo,
     Org,
+    User,
 }
 
 fn canonical_path(api_path: &str) -> Option<(String, (Alias, i64))> {
-    let (alias, rest) = match api_path.strip_prefix("/repositories/") {
-        Some(rest) => (Alias::Repo, rest),
-        None => (Alias::Org, api_path.strip_prefix("/organizations/")?),
+    let (alias, rest) = if let Some(rest) = api_path.strip_prefix("/repositories/") {
+        (Alias::Repo, rest)
+    } else if let Some(rest) = api_path.strip_prefix("/organizations/") {
+        (Alias::Org, rest)
+    } else {
+        (Alias::User, api_path.strip_prefix("/user/")?)
     };
     let (id, tail) = rest.split_once('/')?;
     let id = percent_encoding::percent_decode_str(id)
@@ -1394,12 +1406,14 @@ fn canonical_path(api_path: &str) -> Option<(String, (Alias, i64))> {
     let path = match alias {
         Alias::Repo => format!("/repos/-/-/{tail}"),
         Alias::Org => format!("/orgs/-/{tail}"),
+        Alias::User => format!("/users/-/{tail}"),
     };
     Some((path, (alias, id)))
 }
 
 fn aliased(tx: &Tx, (alias, id): (Alias, i64), r: &RestRequest<'_>) -> Option<(String, Params)> {
     let accounts = tx.table::<Accounts>();
+    let ghost;
     let (path, names) = match alias {
         Alias::Repo => {
             let repo = tx.table::<Repos>().get(id)?;
@@ -1415,6 +1429,22 @@ fn aliased(tx: &Tx, (alias, id): (Alias, i64), r: &RestRequest<'_>) -> Option<(S
             let tail = r.api_path.strip_prefix("/orgs/-/")?;
             let path = format!("/orgs/{}/{tail}", org.login);
             (path, [("org", &org.login), ("org", &org.login)])
+        }
+        Alias::User => {
+            let account = match accounts.get(id) {
+                Some(account) => &**account,
+                None if Account::is_ghost(id, "") => {
+                    ghost = Account::ghost();
+                    &ghost
+                }
+                None => return None,
+            };
+            let tail = r.api_path.strip_prefix("/users/-/")?;
+            let path = format!("/users/{}/{tail}", account.login);
+            (
+                path,
+                [("username", &account.login), ("username", &account.login)],
+            )
         }
     };
     let params = r
@@ -1491,6 +1521,17 @@ fn missing_environment(
     } else {
         refused
     }
+}
+
+fn user_link_path(tx: &Tx, r: &RestRequest<'_>) -> Option<String> {
+    let (_, tail) = r.api_path.strip_prefix("/users/")?.split_once('/')?;
+    let login = r.params.get("username")?.trim_end_matches(' ');
+    let id = match tx.table::<Accounts>().by_login(login) {
+        Some(account) => account.id,
+        None if Account::is_ghost(0, login) => Account::ghost().id,
+        None => return None,
+    };
+    Some(format!("/user/{id}/{tail}"))
 }
 
 fn bad_escape(raw: &str) -> bool {

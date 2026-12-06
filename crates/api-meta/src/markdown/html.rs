@@ -354,8 +354,17 @@ fn unescaped(value: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+const C1: [char; 32] = [
+    '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}',
+    '\u{FFFD}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{FFFD}', '\u{017E}', '\u{0178}',
+];
+
 /// The length and the character of the numeric character reference that starts `text`, such as
-/// `&#38;`, `&#x26;` or `&#62` without its `;`, with U+FFFD for a number that is no character.
+/// `&#38;`, `&#x26;` or `&#62` without its `;`, with U+FFFD for a number that is no character
+/// or a C0 control other than tab, line feed, form feed and carriage return, and a number from
+/// 0x80 to 0x9F read as windows-1252, with U+FFFD where it has no character.
 fn numbered(text: &str) -> Option<(usize, char)> {
     let digits = text.strip_prefix("&#")?;
     let (radix, digits) = match digits.strip_prefix(['x', 'X']) {
@@ -371,9 +380,12 @@ fn numbered(text: &str) -> Option<(usize, char)> {
         return None;
     }
     let code = u32::from_str_radix(&digits[..end], radix).ok()?;
-    let character = char::from_u32(code)
-        .filter(|c| *c != '\0')
-        .unwrap_or(char::REPLACEMENT_CHARACTER);
+    let character = match code.checked_sub(0x80).and_then(|at| C1.get(at as usize)) {
+        Some(c) => *c,
+        None => char::from_u32(code)
+            .filter(|c| !c.is_ascii_control() || matches!(c, '\t' | '\n' | '\x0C' | '\r' | '\x7F'))
+            .unwrap_or(char::REPLACEMENT_CHARACTER),
+    };
     let closed = usize::from(digits.as_bytes().get(end) == Some(&b';'));
     Some((text.len() - digits.len() + end + closed, character))
 }

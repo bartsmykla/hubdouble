@@ -1,0 +1,40 @@
+The named character reference tables of hubdouble-api-meta
+(crates/api-meta/data/entities.tsv) and of hubdouble-api-repos
+(crates/api-repos/src/markdown/entities.tsv) are the named character
+references of the HTML Standard, https://html.spec.whatwg.org/entities.json,
+as it stood on 2026-12-06 (whatwg/html commit
+725b6445ba0f148b9213c97db1d31bcd6dcdfef7). Each line holds a name and its
+code points in hexadecimal. The api-repos table holds all 2231 names; the
+api-meta table holds the 2125 names that end in a semicolon.
+
+Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
+
+The HTML Standard is licensed under a Creative Commons Attribution 4.0
+International License. To the extent portions of it are incorporated into
+source code, such portions in the source code are licensed under the BSD
+3-Clause License instead:
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
