@@ -37,6 +37,10 @@ fn builder() -> Builder {
             "kind": "app", "id": OTHER_APP_ID, "slug": "other-app", "owner": fixture::ALICE,
             "public_key": fixture::APP_PUBLIC_KEY
         }))
+        .entry(
+            json!({"kind": "org_membership", "org": fixture::SSO_ORG, "login": fixture::BOB,
+                      "state": "active"}),
+        )
 }
 
 fn app(server: &TestServer) -> GoGithub {
@@ -523,8 +527,12 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
     // for more access on the org, where it is, and a request for another App
     let server = builder()
         .entry(
+            json!({"kind": "repository", "owner": fixture::SSO_ORG, "name": "shared",
+                      "collaborators": [{"login": fixture::BOB, "permission": "write"}]}),
+        )
+        .entry(
             json!({"kind": "installation_request", "id": 8001, "app": fixture::APP_SLUG,
-                      "account": fixture::SSO_ORG, "requester": fixture::ALICE}),
+                      "account": fixture::SSO_ORG, "requester": fixture::BOB}),
         )
         .entry(
             json!({"kind": "installation_request", "id": 8002, "app": fixture::APP_SLUG,
@@ -532,7 +540,7 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
         )
         .entry(
             json!({"kind": "installation_request", "id": 8003, "app": OTHER_APP_ID,
-                      "account": fixture::SSO_ORG, "requester": fixture::ALICE}),
+                      "account": fixture::SSO_ORG, "requester": fixture::BOB}),
         )
         .start()
         .await;
@@ -543,7 +551,7 @@ async fn an_app_lists_the_pending_installation_requests_for_it() {
     // Then both of its requests are pending, with the account and the requester
     assert_eq!(request_ids(&requests), [8001, 8002]);
     assert_eq!(requests[0]["account"]["login"], fixture::SSO_ORG);
-    assert_eq!(requests[0]["requester"]["login"], fixture::ALICE);
+    assert_eq!(requests[0]["requester"]["login"], fixture::BOB);
     assert_eq!(requests[0]["created_at"], "2026-01-01T00:00:00Z");
     assert!(requests[0]["node_id"].is_string());
 
@@ -677,7 +685,7 @@ async fn an_installation_on_another_repository_leaves_a_request_for_one_pending(
             "installation_request",
             Some(
                 &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
-                         "requester": fixture::ALICE, "repository": "one"}),
+                         "requester": fixture::BOB, "repository": "one"}),
             ),
         )
         .await;
@@ -712,7 +720,7 @@ async fn an_installation_on_another_repository_leaves_a_request_for_one_pending(
             "installation_request",
             Some(
                 &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
-                         "requester": fixture::ALICE, "repository": "two"}),
+                         "requester": fixture::BOB, "repository": "two"}),
             ),
         )
         .await;
@@ -757,7 +765,7 @@ async fn a_request_fulfilled_by_a_new_installation_stays_gone_after_a_narrowing(
             "installation_request",
             Some(
                 &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
-                         "requester": fixture::ALICE, "repository": "one"}),
+                         "requester": fixture::BOB, "repository": "one"}),
             ),
         )
         .await;
@@ -818,7 +826,7 @@ async fn naming_the_implicit_metadata_permission_grants_nothing() {
             "installation_request",
             Some(
                 &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
-                         "requester": fixture::ALICE}),
+                         "requester": fixture::BOB}),
             ),
         )
         .await;
@@ -867,7 +875,7 @@ async fn naming_a_held_permission_by_its_other_name_grants_nothing() {
             Method::POST,
             "installation_request",
             Some(&json!({"app": "keyed-app", "account": fixture::SSO_ORG,
-                         "requester": fixture::ALICE})),
+                         "requester": fixture::BOB})),
         )
         .await;
     assert_eq!(asked.status, StatusCode::CREATED, "{:?}", asked.body);
@@ -921,7 +929,7 @@ async fn narrowing_an_installation_of_all_repositories_fulfils_no_request() {
             "installation_request",
             Some(
                 &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
-                         "requester": fixture::ALICE}),
+                         "requester": fixture::BOB}),
             ),
         )
         .await;
@@ -1063,6 +1071,22 @@ async fn a_request_for_more_access_outlives_an_uninstall_and_needs_a_member() {
 
     // Then it is refused, as only a member or an outside collaborator asks the owner
     assert_eq!(outsider.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // When an owner of the organization is named as the requester
+    let owner = server
+        .admin(
+            Method::POST,
+            "installation_request",
+            Some(
+                &json!({"app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
+                         "requester": fixture::ALICE}),
+            ),
+        )
+        .await;
+
+    // Then it is refused, as GitHub's install docs send a request only for a member or an
+    // outside collaborator who cannot install the App, and an owner can
+    assert_eq!(owner.status, StatusCode::UNPROCESSABLE_ENTITY);
 
     // When an outside collaborator on one of the organization's repositories asks
     let collaborator = server
@@ -2799,7 +2823,7 @@ async fn a_new_marketplace_or_manifest_object_takes_only_a_free_id() {
         (
             "installation_request",
             json!({"id": PRO_PLAN_ID, "app": fixture::APP_SLUG, "account": fixture::SSO_ORG,
-                   "requester": fixture::ALICE}),
+                   "requester": fixture::BOB}),
         ),
         (
             "marketplace_plan",
@@ -2837,8 +2861,9 @@ async fn deleting_the_owner_of_an_app_or_an_account_leaves_none_of_their_rows() 
     // Given the org's App with a listing, a changed webhook configuration and an installation
     // request, and alice's manifest, purchase and request
     let server = market()
+        .entry(json!({"kind": "org", "login": "guild", "members": [{"login": fixture::ALICE}]}))
         .entry(json!({"kind": "installation_request", "app": "other-app",
-                      "account": fixture::SSO_ORG, "requester": fixture::ALICE}))
+                      "account": "guild", "requester": fixture::ALICE}))
         .entry(
             json!({"kind": "installation_request", "app": fixture::APP_SLUG,
                       "account": fixture::ORG, "requester": fixture::BOB}),

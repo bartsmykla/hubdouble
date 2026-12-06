@@ -215,7 +215,7 @@ A user's request to install an App on an organization. Made while the App has no
 | `id` | Integer | No | Allocated ID |
 | `app` | Integer App ID or string App slug | Yes | None |
 | `account` | Organization login string | Yes | None. A user installs an App on their own account without a request |
-| `requester` | Login string of an active member of the organization or an outside collaborator on one of its repositories | Yes | None |
+| `requester` | Login string of an active member of the organization or an outside collaborator on one of its repositories. An owner of the organization fails with `422`, as an owner installs the App instead | Yes | None |
 | `repository` | Name of a repository of the organization | No | None. A request that names one is fulfilled only by access to it |
 | `created_at` | RFC 3339 timestamp | No | The server's time |
 
