@@ -1707,8 +1707,13 @@ async fn a_bot_member_of_the_organization_joins_a_team_through_rest() {
         )
         .await;
 
-    // Then robot[bot] joins, as the description answers 422 only for an organization
-    assert_eq!(expect(joined, 200).json()["role"], "maintainer");
+    // Then robot[bot] joins, as the description answers 422 only for an organization, and its
+    // membership url escapes the login as GitHub does in a bot's urls, such as
+    // users/dependabot%5Bbot%5D on cli/cli's pull requests (2026-12-06)
+    let membership = expect(joined, 200).json();
+    assert_eq!(membership["role"], "maintainer");
+    let url = membership["url"].as_str().unwrap_or_default();
+    assert!(url.ends_with("/memberships/robot%5Bbot%5D"), "{url}");
 }
 
 #[tokio::test]
