@@ -18,6 +18,7 @@ const OCTOKIT: &str = include_str!("../spec/octokit/schema.json");
 
 pub(crate) struct OpenApi {
     pub(crate) doc: Value,
+    read_as_github_answers: Value,
     registry: Registry<'static>,
 }
 
@@ -27,6 +28,7 @@ pub(crate) static OPENAPI: LazyLock<OpenApi> = LazyLock::new(|| {
     let doc: Value =
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse the OpenAPI bundle: {e}"));
     let components = allow_github_nulls(doc.get("components").cloned().unwrap_or_default());
+    let read_as_github_answers = json!({ "components": components.clone() });
     let components = json!({ "components": convert(components) });
     let registry = Registry::new()
         .draft(Draft::Draft4)
@@ -34,7 +36,11 @@ pub(crate) static OPENAPI: LazyLock<OpenApi> = LazyLock::new(|| {
         .add(OPENAPI_URI, components)
         .and_then(jsonschema::RegistryBuilder::prepare)
         .unwrap_or_else(|e| panic!("index the OpenAPI schemas: {e}"));
-    OpenApi { doc, registry }
+    OpenApi {
+        doc,
+        read_as_github_answers,
+        registry,
+    }
 });
 
 const GITHUB_NULLS: [&str; 13] = [
@@ -497,7 +503,11 @@ pub(crate) fn read_around_description_defects(
     schema
 }
 
-const READ_AT_ITS_API_VERSION: [(&str, &str); 1] = [("meta/root", "2026-03-10")];
+const READ_AT_ITS_API_VERSION: [(&str, &str); 3] = [
+    ("meta/root", "2026-03-10"),
+    ("gists/get", "2026-03-10"),
+    ("gists/get-revision", "2026-03-10"),
+];
 const READ_AT_ITS_API_VERSION_WHEN_SIGNED_IN: [(&str, &str); 1] =
     [("rate-limit/get", "2026-03-10")];
 
@@ -586,7 +596,7 @@ pub(crate) fn at_api_version(
     if !follows {
         return schema.clone();
     }
-    let described = resolve(&OPENAPI.doc, schema);
+    let described = resolve(&OPENAPI.read_as_github_answers, schema);
     let mut versioned = described.clone();
     let changes = described
         .get("x-github-breaking-changes")
@@ -941,6 +951,36 @@ mod tests {
         let schema = json!({ "$ref": format!("#/components/schemas/{schema}") });
         let versioned = at_api_version(operation_id, asked, &schema);
         openapi_schema(operation_id, 200, &versioned, body)
+    }
+
+    #[test]
+    fn a_gist_answer_of_the_newer_version_has_no_forks_and_no_history() {
+        // Given the gist example of the description, and the same without `forks` and
+        // `history`, which version 2026-03-10 removes from a single gist
+        let older = OPENAPI
+            .doc
+            .pointer("/components/examples/gist/value")
+            .unwrap()
+            .clone();
+        let mut newer = older.clone();
+        for removed in ["forks", "history"] {
+            newer.as_object_mut().unwrap().remove(removed);
+        }
+        for operation in ["gists/get", "gists/get-revision"] {
+            let at = |version, body: &Value| {
+                checked_at(operation, (version, false), "gist-simple", body)
+            };
+
+            // When each is checked as an answer of each version, of a gist and of a revision
+            let older_at_default = at("2022-11-28", &older);
+            let newer_at_newer = at("2026-03-10", &newer);
+            let older_at_newer = at("2026-03-10", &older);
+
+            // Then the newer version refuses the two fields that it removes
+            assert_eq!(older_at_default, Ok(()), "{operation}");
+            assert_eq!(newer_at_newer, Ok(()), "{operation}");
+            assert!(older_at_newer.is_err(), "{operation}");
+        }
     }
 
     #[test]
