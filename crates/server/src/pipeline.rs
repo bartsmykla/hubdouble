@@ -1286,11 +1286,17 @@ enum Resolved {
 
 fn resolve_target(tx: &Tx, params: &Params, scope: Scope) -> Result<Resolved, ApiError> {
     let accounts = tx.table::<Accounts>();
+    let organization = |login: &str| {
+        accounts
+            .by_login(login)
+            .filter(|org| org.kind == AccountKind::Organization)
+            .map(|org| Resolved::Org(org.clone()))
+            .ok_or_else(ApiError::not_found)
+    };
     if scope == Scope::Org
         && let Some(org) = params.get("org")
     {
-        let org = accounts.by_login(org).ok_or_else(ApiError::not_found)?;
-        return Ok(Resolved::Org(org.clone()));
+        return organization(org);
     }
     if let (Some(owner), Some(name)) = (params.get("owner"), params.get("repo")) {
         let repos = tx.table::<Repos>();
@@ -1316,8 +1322,7 @@ fn resolve_target(tx: &Tx, params: &Params, scope: Scope) -> Result<Resolved, Ap
         return Ok(Resolved::Repo(repo.clone()));
     }
     if let Some(org) = params.get("org") {
-        let org = accounts.by_login(org).ok_or_else(ApiError::not_found)?;
-        return Ok(Resolved::Org(org.clone()));
+        return organization(org);
     }
     Ok(Resolved::None)
 }
