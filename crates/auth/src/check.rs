@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use hubdouble_model::{
@@ -166,13 +166,16 @@ pub fn repo_role(tx: &Tx, user_id: i64, repo: &Repo) -> Option<RepoRole> {
         .map(|parent| parent.owner_id)
         .filter(|&org| org != repo.owner_id && is_org(org));
     let teams = tx.table::<Teams>();
+    let mut seen = HashSet::new();
     for team in teams
         .teams_of(user_id)
         .filter(|t| owner_org == Some(t.org_id) || parent_org == Some(t.org_id))
     {
         let mut current = Some(team);
-        for _ in 0..teams.len() {
-            let Some(t) = current else { break };
+        while let Some(t) = current {
+            if !seen.insert(t.id) {
+                break;
+            }
             let role = t
                 .repos
                 .iter()
@@ -218,32 +221,27 @@ pub fn write_repos(tx: &Tx, user_id: i64) -> BTreeSet<i64> {
         ids.extend(repos.children(m.org_id).map(|r| r.id));
     }
     let teams = tx.table::<Teams>();
-    let mut steps_left: HashMap<(i64, i64), usize> = HashMap::new();
+    let mut seen = HashSet::new();
     for team in teams.teams_of(user_id).filter(|t| is_org(t.org_id)) {
         let org = team.org_id;
         let mut current = Some(team);
-        for left in (0..teams.len()).rev() {
-            let Some(t) = current else { break };
-            match steps_left.insert((org, t.id), left) {
-                Some(before) if before >= left => {
-                    steps_left.insert((org, t.id), before);
-                    break;
-                }
-                Some(_) => {}
-                None => ids.extend(
-                    t.repos
-                        .iter()
-                        .filter(|g| g.role >= RepoRole::Write)
-                        .filter_map(|g| repos.get(g.repo_id))
-                        .filter(|r| {
-                            r.owner_id == org
-                                || r.fork_of
-                                    .and_then(|parent| repos.get(parent))
-                                    .is_some_and(|parent| parent.owner_id == org)
-                        })
-                        .map(|r| r.id),
-                ),
+        while let Some(t) = current {
+            if !seen.insert(t.id) {
+                break;
             }
+            ids.extend(
+                t.repos
+                    .iter()
+                    .filter(|g| g.role >= RepoRole::Write)
+                    .filter_map(|g| repos.get(g.repo_id))
+                    .filter(|r| {
+                        r.owner_id == org
+                            || r.fork_of
+                                .and_then(|parent| repos.get(parent))
+                                .is_some_and(|parent| parent.owner_id == org)
+                    })
+                    .map(|r| r.id),
+            );
             current = t.parent_id.and_then(|p| teams.get(p));
         }
     }

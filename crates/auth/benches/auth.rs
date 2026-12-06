@@ -9,14 +9,15 @@
 mod common;
 
 use std::hint::black_box;
+use std::sync::Arc;
 
 use common::{BOB, CHILD_TEAM, NOW, PRIVATE, UNINSTALLED, app_jwt, bearer, store};
 use criterion::{Criterion, criterion_group, criterion_main};
 use hubdouble_auth::{Target, authenticate, authorize, repo_role};
 use hubdouble_model::{
-    Grant, ManualClock, RepoRole, Requirement, Scope, TeamMember, TeamRepo, TeamRole,
+    Grant, ManualClock, Repo, RepoRole, Requirement, Scope, TeamMember, TeamRepo, TeamRole,
 };
-use hubdouble_store::{Repos, Teams};
+use hubdouble_store::{Repos, Store, Teams};
 
 const CREATE_COMMENT: Requirement = Requirement {
     any_of: &[Grant::write("issues"), Grant::write("pull_requests")],
@@ -64,9 +65,9 @@ fn bench(c: &mut Criterion) {
     });
 }
 
-fn deep(c: &mut Criterion) {
+fn chain(depth: i64, member_of_all: bool) -> (Store, Arc<Repo>) {
     let store = store();
-    let (top, depth) = (200, 40);
+    let top = 200;
     store
         .update(|tx| {
             let child = (**tx.table::<Teams>().get(CHILD_TEAM).expect("team")).clone();
@@ -84,7 +85,7 @@ fn deep(c: &mut Criterion) {
                         role: RepoRole::Write,
                     });
                 }
-                if id == top + depth {
+                if member_of_all || id == top + depth {
                     team.members.push(TeamMember {
                         user_id: BOB,
                         role: TeamRole::Member,
@@ -99,9 +100,21 @@ fn deep(c: &mut Criterion) {
         .view(|tx| Ok(tx.table::<Repos>().get(UNINSTALLED).cloned()))
         .unwrap()
         .expect("repo");
+    (store, repo)
+}
+
+fn deep(c: &mut Criterion) {
+    let (store, repo) = chain(40, false);
     c.bench_function("repo_role through a team 40 levels below the grant", |b| {
         b.iter(|| store.view(|tx| Ok(repo_role(tx, black_box(BOB), black_box(&repo)))));
     });
+    let (store, repo) = chain(400, true);
+    c.bench_function(
+        "repo_role for a member of every team of a 400-team chain",
+        |b| {
+            b.iter(|| store.view(|tx| Ok(repo_role(tx, black_box(BOB), black_box(&repo)))));
+        },
+    );
 }
 
 criterion_group!(benches, bench, deep);

@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -156,22 +156,44 @@ fn tags(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     })
 }
 
-fn team_role(teams: &Teams, team: &Team, repo_id: i64, inherited: bool) -> Option<RepoRole> {
-    let mut best = None;
+fn own_role(team: &Team, repo_id: i64) -> Option<RepoRole> {
+    team.repos
+        .iter()
+        .filter(|r| r.repo_id == repo_id)
+        .map(|r| r.role)
+        .max()
+}
+
+fn team_role(
+    teams: &Teams,
+    team: &Team,
+    repo_id: i64,
+    inherited: bool,
+    known: &mut HashMap<i64, Option<RepoRole>>,
+) -> Option<RepoRole> {
+    if !inherited {
+        return own_role(team, repo_id);
+    }
+    let mut chain: Vec<&Team> = Vec::new();
+    let mut in_chain = HashSet::new();
+    let mut above = None;
     let mut current = Some(team);
-    let depth = if inherited { teams.len() } else { 1 };
-    for _ in 0..depth {
-        let Some(t) = current else { break };
-        let role = t
-            .repos
-            .iter()
-            .filter(|r| r.repo_id == repo_id)
-            .map(|r| r.role)
-            .max();
-        best = best.max(role);
+    while let Some(t) = current {
+        if let Some(&role) = known.get(&t.id) {
+            above = role;
+            break;
+        }
+        if !in_chain.insert(t.id) {
+            return chain.iter().filter_map(|c| own_role(c, repo_id)).max();
+        }
+        chain.push(t);
         current = t.parent_id.and_then(|p| teams.get(p)).map(AsRef::as_ref);
     }
-    best
+    for t in chain.into_iter().rev() {
+        above = above.max(own_role(t, repo_id));
+        known.insert(t.id, above);
+    }
+    above
 }
 
 fn permission(role: RepoRole) -> &'static str {
@@ -257,6 +279,7 @@ fn organizations<'t>(tx: &'t Tx, repo: &Repo) -> Vec<&'t Arc<Account>> {
 /// the organization or of the organization of the fork's parent.
 pub(crate) fn through_organization(tx: &Tx, user_id: i64, repo: &Repo) -> bool {
     let table = tx.table::<Teams>();
+    let mut known = HashMap::new();
     organizations(tx, repo).into_iter().any(|org| {
         let membership = tx
             .table::<Memberships>()
@@ -266,7 +289,7 @@ pub(crate) fn through_organization(tx: &Tx, user_id: i64, repo: &Repo) -> bool {
             .is_some_and(|m| m.role == OrgRole::Admin || repo.visibility == Visibility::Internal)
             || table.children(org.id).any(|team| {
                 team.members.iter().any(|m| m.user_id == user_id)
-                    && team_role(table, team, repo.id, true).is_some()
+                    && team_role(table, team, repo.id, true, &mut known).is_some()
             })
     })
 }
@@ -304,13 +327,14 @@ fn teams(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let urls = ctx.urls();
     let table = tx.table::<Teams>();
     let mut with_access: Vec<RepositoryTeam> = Vec::new();
+    let mut known = HashMap::new();
     for org in organizations(tx, repo) {
         if crate::lacks_sso(tx, ctx.actor(), org) {
             continue;
         }
         let viewer = Viewer::of(tx, ctx.actor(), org.id);
         for team in table.children(org.id).filter(|t| viewer.sees(t)) {
-            let Some(role) = team_role(table, team, repo.id, repo.is_private()) else {
+            let Some(role) = team_role(table, team, repo.id, repo.is_private(), &mut known) else {
                 continue;
             };
             let parent = team
