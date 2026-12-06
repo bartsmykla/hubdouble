@@ -177,7 +177,7 @@ fn previous_release(
         let Some(commit) = tag_commit(tx, git, repo, &release.tag_name) else {
             continue;
         };
-        if commit == head || !history.contains(tx, git, commit)? {
+        if !history.contains(tx, git, commit)? {
             continue;
         }
         let newer = found.as_ref().is_none_or(|(best, _)| {

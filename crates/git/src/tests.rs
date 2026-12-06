@@ -687,6 +687,7 @@ fn update_ref_refuses_bad_names_and_targets() {
         "refs/heads/a..b",
         "refs/heads/a b",
         "refs/heads/x.lock",
+        "refs/tags/v1.lock/rc",
         "refs/heads/.x",
         "refs/heads//x",
     ] {

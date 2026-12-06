@@ -1242,6 +1242,72 @@ async fn a_draft_asset_downloads_from_the_untagged_path_until_the_release_is_pub
 }
 
 #[tokio::test]
+async fn an_admin_edit_that_moves_a_draft_to_a_newer_commit_dates_it_by_that_commit() {
+    // Given v2.0.0 published through the admin API on main, and a draft v1.9.0 on main
+    let server = start(Vec::new()).await;
+    commit_at(&server, "june", "2026-06-01T00:00:00Z");
+    let seed = |id: i64, tag: &str, draft: bool| {
+        json!({"id": id, "repository": "acme/public", "tag_name": tag,
+               "author": "alice", "draft": draft})
+    };
+    for (id, tag, draft) in [(7401, "v2.0.0", false), (7402, "v1.9.0", true)] {
+        let seeded = server
+            .admin(Method::POST, "release", Some(&seed(id, tag, draft)))
+            .await;
+        assert_eq!(seeded.status, StatusCode::CREATED);
+    }
+
+    // When an admin moves the draft to the June commit and publishes it
+    let edited = server
+        .admin(
+            Method::PATCH,
+            "releases/7402",
+            Some(&json!({"target_commitish": "june", "draft": false})),
+        )
+        .await;
+    let latest = alice(&server).get(&format!("{RELEASES}/latest")).await;
+
+    // Then its created_at is the June commit's date, as GitHub dates a release by its
+    // commit, and that newer date makes it the latest
+    assert_eq!(edited.status, StatusCode::OK);
+    assert_eq!(edited.json()["created_at"], json!("2026-06-01T00:00:00Z"));
+    assert_eq!(latest.json()["id"], json!(7402));
+}
+
+#[tokio::test]
+async fn an_admin_edit_that_changes_the_latest_release_is_not_answered_as_unchanged() {
+    // Given v1.0.0 and then v2.0.0, the latest, created through REST, and the latest read once
+    let server = start(Vec::new()).await;
+    let one = create(&server, &json!({"tag_name": "v1.0.0"})).await;
+    let two = create(&server, &json!({"tag_name": "v2.0.0"})).await;
+    let client = alice(&server);
+    let latest = format!("{RELEASES}/latest");
+    let first = client.get(&latest).await;
+    assert_eq!(first.json()["id"], two["id"]);
+
+    // When an admin makes v2.0.0 a prerelease a minute later
+    server.clock.advance(60);
+    let edited = server
+        .admin(
+            Method::PATCH,
+            &format!("releases/{}", two["id"]),
+            Some(&json!({"prerelease": true})),
+        )
+        .await;
+    let mut since = HeaderMap::new();
+    since.insert(
+        "if-modified-since",
+        HeaderValue::from_str(first.header("last-modified")).unwrap(),
+    );
+    let after = client.call_headers(Method::GET, &latest, since).await;
+
+    // Then v1.0.0 is answered as the latest, not a 304 for the release that left the place
+    assert_eq!(edited.status, StatusCode::OK);
+    assert_eq!(after.status, StatusCode::OK);
+    assert_eq!(after.json()["id"], one["id"]);
+}
+
+#[tokio::test]
 async fn a_release_that_the_admin_api_publishes_takes_the_latest_place_by_date() {
     // Given a release created through REST, which marks itself as the latest
     let server = start(Vec::new()).await;
@@ -1451,6 +1517,41 @@ fn merged_pull(
             Ok(())
         })
         .unwrap_or_else(|e| panic!("insert the pull: {e:?}"));
+}
+
+#[tokio::test]
+async fn generated_notes_of_a_second_release_on_the_same_commit_start_at_the_first() {
+    // Given bob's pull request merged as the feature commit, released as v2.0.0 there
+    let server = start(Vec::new()).await;
+    merged_pull(
+        &server,
+        (PUBLIC_REPO_ID, 1),
+        BOB_ID,
+        "Add the feature",
+        branch_tip(&server, "feature"),
+    );
+    create(
+        &server,
+        &json!({"tag_name": "v2.0.0", "target_commitish": "feature"}),
+    )
+    .await;
+    let web = format!("{}/acme/public", server.server.services().config.web_url);
+
+    // When alice asks for the notes of v2.0.1 on the same commit, without a previous tag
+    let answer = alice(&server)
+        .post(
+            &format!("{RELEASES}/generate-notes"),
+            &json!({"tag_name": "v2.0.1", "target_commitish": "feature"}),
+        )
+        .await;
+
+    // Then v2.0.0, whose tag is in the history of that commit, is the previous release, so
+    // the pull request that v2.0.0 released is not listed again
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(
+        answer.json()["body"],
+        json!(format!("**Full Changelog**: {web}/compare/v2.0.0...v2.0.1"))
+    );
 }
 
 #[tokio::test]
