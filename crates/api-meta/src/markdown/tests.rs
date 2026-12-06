@@ -621,6 +621,22 @@ fn a_heading_anchor_keeps_the_join_controls() {
 }
 
 #[test]
+fn a_heading_whose_anchor_is_empty_has_an_empty_id() {
+    // Given a heading of an emoji alone, which the live README of `devsforge/marketplace`
+    // rendered on 2026-12-06 as `<a id="" class="anchor" aria-label="Permalink: 🎨" href="#">`
+    let text = "### 🎨\n";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then its anchor has an empty id and links to `#`
+    assert!(
+        html.contains("<a id=\"\" class=\"anchor\" aria-label=\"Permalink: 🎨\" href=\"#\">"),
+        "{html}"
+    );
+}
+
+#[test]
 fn a_delimiter_row_counts_each_of_its_columns_for_the_table_bound() {
     // Given a table of two columns whose second delimiter is a colon alone, which the parser
     // accepts, with 199 000 one-cell rows: 398 000 cells once the rows are filled
