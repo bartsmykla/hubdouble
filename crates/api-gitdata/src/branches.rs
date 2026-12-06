@@ -9,12 +9,12 @@ use hubdouble_git::{Git, ObjectId, Ref, RefChange};
 use hubdouble_model::{
     ApiError, Grant, IssueState, MembershipState, OrgRole, Repo, Requirement, RulesetSource, Scope,
 };
-use hubdouble_rest::{Ctx, Reply};
+use hubdouble_rest::{Ctx, Page, Reply};
 use hubdouble_store::{Deleted, Issues, Memberships, Repos, Rulesets, Table, Tx, TxMut};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::branch_rules::{Before, Guard, Via, protected, refusal};
+use crate::branch_rules::{Before, BranchProtection, Guard, Via, protected, refusal};
 use crate::common::{Links, ObjectLink, commit_or_prefix, sender};
 use crate::data::{Schema, checked, object_body, present};
 use crate::refs::nested_ref;
@@ -39,14 +39,14 @@ struct ShortBranch {
     protected: bool,
 }
 
-fn short_branch(tx: &Tx, links: &Links, repo: &Repo, r: &Ref) -> ShortBranch {
+fn short_branch(protection: &BranchProtection<'_>, links: &Links, r: &Ref) -> ShortBranch {
     let name = r.name.strip_prefix(HEADS).unwrap_or(&r.name).to_owned();
     ShortBranch {
         commit: ObjectLink {
             sha: r.target,
             url: format!("{}/commits/{}", links.api, r.target),
         },
-        protected: protected(tx, repo, &name),
+        protected: protection.covers(&name),
         name,
     }
 }
@@ -92,10 +92,22 @@ pub fn natural(a: &str, b: &str) -> Ordering {
     }
 }
 
-fn sorted_heads(git: &Git, tx: &Tx, repo: i64) -> Vec<Ref> {
-    let mut heads = git.refs(tx, repo, HEADS);
-    heads.sort_by(|a, b| natural(&a.name, &b.name));
-    heads
+fn in_order(a: &Ref, b: &Ref) -> Ordering {
+    natural(&a.name, &b.name)
+}
+
+fn order_window(heads: &mut [Ref], start: usize, end: usize) {
+    let (start, end) = (start.min(heads.len()), end.min(heads.len()));
+    if start >= end {
+        return;
+    }
+    if end < heads.len() {
+        heads.select_nth_unstable_by(end, in_order);
+    }
+    if start > 0 {
+        heads[..end].select_nth_unstable_by(start, in_order);
+    }
+    heads[start..end].sort_by(in_order);
 }
 
 pub(crate) fn list_branches(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -107,13 +119,16 @@ pub(crate) fn list_branches(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .get("protected")
         .filter(|v| !v.is_empty())
         .map(|v| !RAILS_FALSE.contains(&v));
-    let mut heads = sorted_heads(ctx.git(), tx, repo.id);
+    let protection = BranchProtection::of(tx, repo);
+    let mut heads = ctx.git().refs(tx, repo.id, HEADS);
     if let Some(wanted) = wanted {
-        heads.retain(|r| {
-            protected(tx, repo, r.name.strip_prefix(HEADS).unwrap_or(&r.name)) == wanted
-        });
+        heads
+            .retain(|r| protection.covers(r.name.strip_prefix(HEADS).unwrap_or(&r.name)) == wanted);
     }
-    ctx.page(&heads, |r| short_branch(tx, &links, repo, r))
+    let Page { page, per_page } = ctx.page_params()?;
+    let start = (page - 1).saturating_mul(per_page);
+    order_window(&mut heads, start, start.saturating_add(per_page));
+    ctx.page(&heads, |r| short_branch(&protection, &links, r))
 }
 
 pub(crate) fn branches_where_head(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -130,10 +145,16 @@ pub(crate) fn branches_where_head(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> 
                 .with_docs(WHERE_HEAD_DOCS)
         })?;
     let links = Links::of(ctx)?;
-    let heads: Vec<ShortBranch> = sorted_heads(git, tx, repo.id)
-        .iter()
+    let protection = BranchProtection::of(tx, repo);
+    let mut at_commit: Vec<Ref> = git
+        .refs(tx, repo.id, HEADS)
+        .into_iter()
         .filter(|r| r.target == commit)
-        .map(|r| short_branch(tx, &links, repo, r))
+        .collect();
+    at_commit.sort_by(in_order);
+    let heads: Vec<ShortBranch> = at_commit
+        .iter()
+        .map(|r| short_branch(&protection, &links, r))
         .collect();
     Reply::json(&heads)
 }
@@ -177,21 +198,22 @@ pub(crate) fn rename_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         )
         .with_docs(RENAME_DOCS));
     }
-    if !rulesets_allow_rename(tx, ctx.actor(), &repo, (&old, &new)) {
+    let new_default = default.then(|| Repo {
+        default_branch: new.clone(),
+        ..Repo::clone(&repo)
+    });
+    let after = new_default.as_ref().unwrap_or(&repo);
+    if !rulesets_allow_rename(tx, ctx.actor(), (&repo, after), (&old, &new)) {
         return Err(
             ApiError::forbidden("The rulesets of this branch do not allow renaming it")
                 .with_docs(RENAME_DOCS),
         );
     }
-    let mut after = Repo::clone(&repo);
-    if default {
-        after.default_branch.clone_from(&new);
-    }
     let guard = Guard {
         tx,
         git,
         actor: ctx.actor(),
-        repo: &after,
+        repo: after,
         before: Before::Now,
     };
     let violations = guard
@@ -202,10 +224,8 @@ pub(crate) fn rename_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     let account = sender(ctx.actor())?.id;
     let (tx, git) = ctx.tx_mut_and_git()?;
-    if default {
-        let mut renamed = Repo::clone(&repo);
-        renamed.default_branch.clone_from(&new);
-        tx.table_mut::<Repos>().replace(renamed)?;
+    if let Some(new_default) = new_default {
+        tx.table_mut::<Repos>().replace(new_default)?;
     }
     let refused = |e| ApiError::from(e).with_docs(RENAME_DOCS);
     git.update_ref(tx, repo.id, account, &new_ref, None, Some(tip), false)
@@ -296,15 +316,16 @@ fn org_admin(tx: &Tx, actor: &Actor, org: i64) -> bool {
         .is_some_and(|m| m.role == OrgRole::Admin && m.state == MembershipState::Active))
 }
 
-fn rulesets_allow_rename(tx: &Tx, actor: &Actor, repo: &Repo, (old, new): (&str, &str)) -> bool {
+fn rulesets_allow_rename(
+    tx: &Tx,
+    actor: &Actor,
+    (repo, renamed): (&Repo, &Repo),
+    (old, new): (&str, &str),
+) -> bool {
     let default = old == repo.default_branch;
-    let mut renamed = repo.clone();
-    if default {
-        new.clone_into(&mut renamed.default_branch);
-    }
     let (before, after) = (
         ruleset_repository(tx, repo),
-        ruleset_repository(tx, &renamed),
+        ruleset_repository(tx, renamed),
     );
     tx.table::<Rulesets>()
         .iter()
@@ -325,7 +346,34 @@ fn rulesets_allow_rename(tx: &Tx, actor: &Actor, repo: &Repo, (old, new): (&str,
 
 #[cfg(test)]
 mod tests {
-    use super::natural;
+    use hubdouble_git::{ObjectId, Ref};
+
+    use super::{in_order, natural, order_window};
+
+    #[test]
+    fn a_page_window_holds_the_branches_a_full_sort_puts_there() {
+        // Given 257 branch names in no order
+        let heads: Vec<Ref> = (0..257)
+            .map(|n| Ref {
+                name: format!("refs/heads/{}-fix/{}", (n * 37) % 101, n % 7),
+                target: ObjectId([0; 20]),
+            })
+            .collect();
+        let mut sorted = heads.clone();
+        sorted.sort_by(in_order);
+
+        // When each page of several sizes is put in order on its own
+        // Then each window holds the names that a full sort puts at those places, in that order
+        for per_page in [1, 30, 100] {
+            for start in (0..300).step_by(per_page) {
+                let mut window = heads.clone();
+                order_window(&mut window, start, start + per_page);
+                let end = (start + per_page).min(heads.len());
+                let start = start.min(end);
+                assert_eq!(window[start..end], sorted[start..end], "{start}..{end}");
+            }
+        }
+    }
 
     #[test]
     fn branch_names_sort_with_numbers_as_numbers() {

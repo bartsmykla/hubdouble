@@ -2493,7 +2493,12 @@ fn web_flow_signatures_verify_against_the_published_key() {
         gpg_signature: Some("not a signature".to_owned()),
         ..unsigned
     };
-    assert_eq!(fx.git.verification(&garbage), SignatureState::Invalid);
+    assert_eq!(fx.git.verification(&garbage), SignatureState::MalformedSig);
+    assert_eq!(SignatureState::MalformedSig.as_str(), "malformed_signature");
+    assert_eq!(
+        serde_json::to_value(SignatureState::MalformedSig).unwrap(),
+        json!("MALFORMED_SIG")
+    );
 }
 
 #[test]

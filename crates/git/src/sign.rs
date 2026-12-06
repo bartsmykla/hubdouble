@@ -89,7 +89,7 @@ impl WebFlow {
 
     pub(crate) fn verify(&self, armored: &str, payload: &[u8]) -> SignatureState {
         let Ok((signature, _)) = DetachedSignature::from_string(armored) else {
-            return SignatureState::Invalid;
+            return SignatureState::MalformedSig;
         };
         let ours = self.public.fingerprint();
         let id = self.public.legacy_key_id();

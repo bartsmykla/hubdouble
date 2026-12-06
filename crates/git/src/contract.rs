@@ -393,6 +393,7 @@ pub enum SignatureState {
     Unsigned,
     UnknownKey,
     Invalid,
+    MalformedSig,
 }
 
 impl SignatureState {
@@ -404,6 +405,7 @@ impl SignatureState {
             SignatureState::Unsigned => "unsigned",
             SignatureState::UnknownKey => "unknown_key",
             SignatureState::Invalid => "invalid",
+            SignatureState::MalformedSig => "malformed_signature",
         }
     }
 }

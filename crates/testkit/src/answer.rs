@@ -20,9 +20,11 @@ const PROSE_REDIRECTS: [u16; 3] = [301, 302, 307];
 const RAW_BY_CONTENT: [(&str, [&str; 2]); 1] =
     [("git/get-blob", ["text/plain", "application/octet-stream"])];
 
-const UNDOCUMENTED_FORMS: [(&str, &[&str]); 4] = [
+const UNDOCUMENTED_FORMS: [(&str, &[&str]); 6] = [
     ("pulls/get", &["diff", "patch"]),
     ("repos/get-content", &["raw"]),
+    ("repos/get-readme", &["raw", "html"]),
+    ("repos/get-readme-in-directory", &["raw", "html"]),
     ("gitignore/get-template", &["raw"]),
     ("licenses/get-for-repo", &["raw", "html"]),
 ];

@@ -20,7 +20,11 @@ pub(crate) fn get_readme(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
 }
 
 pub(crate) fn get_readme_in_directory(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
-    let dir = ctx.param("dir")?.trim_matches('/').to_owned();
+    let given = ctx.param("dir")?;
+    if given.starts_with("//") || given.ends_with("///") {
+        return Err(ApiError::not_found().with_docs(DIR_DOCS));
+    }
+    let dir = given.trim_matches('/').to_owned();
     readme(ctx, Some(&dir))
 }
 
