@@ -55,6 +55,48 @@ fn len(answer: &Answer) -> usize {
 }
 
 #[tokio::test]
+async fn the_404_of_a_repository_that_is_not_there_links_the_operation_docs() {
+    // Given a server with acme/public and the private acme/private
+    let (server, alice) = repo_with_labels(0).await;
+    let bob = GoGithub::new(&server).with_token(hubdouble_testkit::fixture::BOB_TOKEN);
+
+    // When alice reads an issue and the repository of one that does not exist, by name and by an
+    // ID that no repository has, the repositories of an organization ID that no organization has,
+    // and bob reads an issue of acme/private, which bob cannot see
+    let calls = [
+        (
+            alice.get("repositories/999999999/issues/1").await,
+            "https://docs.github.com/rest/issues/issues#get-an-issue",
+        ),
+        (
+            alice.get("organizations/999999999/repos").await,
+            "https://docs.github.com/rest/repos/repos#list-organization-repositories",
+        ),
+        (
+            alice.get("repos/acme/no-such-repo/issues/1").await,
+            "https://docs.github.com/rest/issues/issues#get-an-issue",
+        ),
+        (
+            alice.get("repos/acme/no-such-repo").await,
+            "https://docs.github.com/rest/repos/repos#get-a-repository",
+        ),
+        (
+            bob.get("repos/acme/private/issues/1").await,
+            "https://docs.github.com/rest/issues/issues#get-an-issue",
+        ),
+    ];
+
+    // Then each 404 links the docs of its operation, as live GitHub answers GET
+    // repos/cli/no-such-repo-zz/issues/1, GET repos/cli/no-such-repo-zz,
+    // GET repositories/999999999999/issues/1 and GET organizations/999999999999/repos (gh api GET,
+    // 2026-12-06)
+    for (answer, docs) in &calls {
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{docs}");
+        assert_eq!(answer.json()["documentation_url"], json!(docs), "{docs}");
+    }
+}
+
+#[tokio::test]
 async fn pages_hold_30_by_default_at_most_100_and_link_prev_next_last_first() {
     // Given a repository with 130 labels
     let (_server, alice) = repo_with_labels(130).await;

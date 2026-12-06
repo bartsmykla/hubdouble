@@ -364,16 +364,16 @@ impl Inner {
         if !r.entry.authenticates {
             hubdouble_auth::require_signed_in(&actor, &r.entry.requirement, r.entry.public_read)?;
         }
-        let named = match r.alias {
-            Some(alias) => Some(aliased(tx, alias, r).ok_or_else(ApiError::not_found)?),
-            None => None,
-        };
+        let named = r.alias.map(|alias| named_by(tx, alias, r)).transpose()?;
         let request = named.as_ref().map(|(path, params)| r.named(path, params));
         let r = request.as_ref().unwrap_or(r);
-        let resolved = resolve_target(tx, r.params, r.entry.requirement.scope)?;
+        let not_found_here = not_found_in(r.entry.documentation_url);
+        let resolved =
+            resolve_target(tx, r.params, r.entry.requirement.scope).map_err(&not_found_here)?;
         let (target, repo) = match &resolved {
             Resolved::Moved(repo) => {
-                hubdouble_auth::authorize_redirect(tx, &actor, &r.entry.requirement, repo)?;
+                hubdouble_auth::authorize_redirect(tx, &actor, &r.entry.requirement, repo)
+                    .map_err(&not_found_here)?;
                 return moved(tx, r, &resolved);
             }
             Resolved::Repo(repo) => (Target::Repo(repo), Some(repo)),
@@ -391,7 +391,8 @@ impl Inner {
             &r.entry.requirement,
             target,
             r.entry.public_read,
-        )?;
+        )
+        .map_err(&not_found_here)?;
         if let (Access::Write(_), Some(repo)) = (&access, repo)
             && repo.archived
             && !ARCHIVED_WRITES.contains(&r.entry.operation_id)
@@ -1284,6 +1285,16 @@ enum Resolved {
     Org(Arc<Account>),
 }
 
+fn not_found_in(docs: &'static str) -> impl Fn(ApiError) -> ApiError {
+    move |e| {
+        if e.status == 404 && e.documentation_url == hubdouble_model::DOCS && !docs.is_empty() {
+            e.with_docs(docs)
+        } else {
+            e
+        }
+    }
+}
+
 fn resolve_target(tx: &Tx, params: &Params, scope: Scope) -> Result<Resolved, ApiError> {
     let accounts = tx.table::<Accounts>();
     if scope == Scope::Org
@@ -1390,6 +1401,16 @@ fn canonical_path(api_path: &str) -> Option<(String, (Alias, i64))> {
         Alias::Org => format!("/orgs/-/{tail}"),
     };
     Some((path, (alias, id)))
+}
+
+fn named_by(
+    tx: &Tx,
+    alias: (Alias, i64),
+    r: &RestRequest<'_>,
+) -> Result<(String, Params), ApiError> {
+    aliased(tx, alias, r)
+        .ok_or_else(ApiError::not_found)
+        .map_err(not_found_in(r.entry.documentation_url))
 }
 
 fn aliased(tx: &Tx, (alias, id): (Alias, i64), r: &RestRequest<'_>) -> Option<(String, Params)> {
