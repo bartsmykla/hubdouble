@@ -491,6 +491,15 @@ fn branch_routes(c: &mut Criterion) {
             ),
         ),
         (
+            "GET /repos/{owner}/{repo}/branches of 5000, page 50 of per_page=100",
+            (
+                "/repos/alice/public/branches",
+                "per_page=100&page=50",
+                json,
+                "\"feature-4998\"",
+            ),
+        ),
+        (
             "GET /repos/{owner}/{repo}/branches of 5000 under 2 rulesets, protected=true, the 1 protected branch",
             (
                 "/repos/alice/public/branches",

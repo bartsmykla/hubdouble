@@ -9,7 +9,7 @@ use hubdouble_git::{Git, ObjectId, Ref, RefChange};
 use hubdouble_model::{
     ApiError, Grant, IssueState, MembershipState, OrgRole, Repo, Requirement, RulesetSource, Scope,
 };
-use hubdouble_rest::{Ctx, Reply};
+use hubdouble_rest::{Ctx, Page, Reply};
 use hubdouble_store::{Deleted, Issues, Memberships, Repos, Rulesets, Table, Tx, TxMut};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -92,10 +92,22 @@ pub fn natural(a: &str, b: &str) -> Ordering {
     }
 }
 
-fn sorted_heads(git: &Git, tx: &Tx, repo: i64) -> Vec<Ref> {
-    let mut heads = git.refs(tx, repo, HEADS);
-    heads.sort_by(|a, b| natural(&a.name, &b.name));
-    heads
+fn in_order(a: &Ref, b: &Ref) -> Ordering {
+    natural(&a.name, &b.name)
+}
+
+fn order_window(heads: &mut [Ref], start: usize, end: usize) {
+    let (start, end) = (start.min(heads.len()), end.min(heads.len()));
+    if start >= end {
+        return;
+    }
+    if end < heads.len() {
+        heads.select_nth_unstable_by(end, in_order);
+    }
+    if start > 0 {
+        heads[..end].select_nth_unstable_by(start, in_order);
+    }
+    heads[start..end].sort_by(in_order);
 }
 
 pub(crate) fn list_branches(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
@@ -108,11 +120,14 @@ pub(crate) fn list_branches(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .filter(|v| !v.is_empty())
         .map(|v| !RAILS_FALSE.contains(&v));
     let protection = BranchProtection::of(tx, repo);
-    let mut heads = sorted_heads(ctx.git(), tx, repo.id);
+    let mut heads = ctx.git().refs(tx, repo.id, HEADS);
     if let Some(wanted) = wanted {
         heads
             .retain(|r| protection.covers(r.name.strip_prefix(HEADS).unwrap_or(&r.name)) == wanted);
     }
+    let Page { page, per_page } = ctx.page_params()?;
+    let start = (page - 1).saturating_mul(per_page);
+    order_window(&mut heads, start, start.saturating_add(per_page));
     ctx.page(&heads, |r| short_branch(&protection, &links, r))
 }
 
@@ -131,9 +146,14 @@ pub(crate) fn branches_where_head(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> 
         })?;
     let links = Links::of(ctx)?;
     let protection = BranchProtection::of(tx, repo);
-    let heads: Vec<ShortBranch> = sorted_heads(git, tx, repo.id)
-        .iter()
+    let mut at_commit: Vec<Ref> = git
+        .refs(tx, repo.id, HEADS)
+        .into_iter()
         .filter(|r| r.target == commit)
+        .collect();
+    at_commit.sort_by(in_order);
+    let heads: Vec<ShortBranch> = at_commit
+        .iter()
         .map(|r| short_branch(&protection, &links, r))
         .collect();
     Reply::json(&heads)
@@ -326,7 +346,34 @@ fn rulesets_allow_rename(
 
 #[cfg(test)]
 mod tests {
-    use super::natural;
+    use hubdouble_git::{ObjectId, Ref};
+
+    use super::{in_order, natural, order_window};
+
+    #[test]
+    fn a_page_window_holds_the_branches_a_full_sort_puts_there() {
+        // Given 257 branch names in no order
+        let heads: Vec<Ref> = (0..257)
+            .map(|n| Ref {
+                name: format!("refs/heads/{}-fix/{}", (n * 37) % 101, n % 7),
+                target: ObjectId([0; 20]),
+            })
+            .collect();
+        let mut sorted = heads.clone();
+        sorted.sort_by(in_order);
+
+        // When each page of several sizes is put in order on its own
+        // Then each window holds the names that a full sort puts at those places, in that order
+        for per_page in [1, 30, 100] {
+            for start in (0..300).step_by(per_page) {
+                let mut window = heads.clone();
+                order_window(&mut window, start, start + per_page);
+                let end = (start + per_page).min(heads.len());
+                let start = start.min(end);
+                assert_eq!(window[start..end], sorted[start..end], "{start}..{end}");
+            }
+        }
+    }
 
     #[test]
     fn branch_names_sort_with_numbers_as_numbers() {
