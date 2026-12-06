@@ -10,8 +10,8 @@ use hubdouble_store::{Deleted, Issues, Repos, Teams};
 use hubdouble_testkit::{GoGithub, TestServer, fixture};
 use serde_json::{Value, json};
 use support::{
-    PULL, TOKEN, api_call, check, drain, field_id, fixture_server, head_sha, update_feature,
-    webhook,
+    PULL, TOKEN, api_call, check, drain, field_id, fixture_server, head_sha, reset_feature,
+    update_feature, webhook,
 };
 
 const LINE_FIELDS: [&str; 7] = [
@@ -367,6 +367,48 @@ async fn every_review_comment_answer_gives_an_outdated_comment_position_one_and_
             assert_eq!(comment["original_commit_id"], json!(sha), "{comment}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_force_push_that_keeps_the_lines_of_comments_moves_them() {
+    // Given a commit off the first head that inserts a line above the file, a head reset to the
+    // first commit and moved one commit on, and comments on its lines 1 and 3
+    let server = fixture_server().await;
+    let alice = GoGithub::new(&server).with_token(fixture::ALICE_TOKEN);
+    let first = head_sha(&server);
+    update_feature(&server, "insert\nfirst\nmiddle\nlast\n");
+    let elsewhere = head_sha(&server);
+    reset_feature(&server, &first);
+    update_feature(&server, "first\nmiddle\nlast\nend\n");
+    let review = review_with_two_comments(&alice, &head_sha(&server)).await;
+
+    // When the head is force-pushed to the other commit, which keeps both lines one line lower
+    reset_feature(&server, &elsewhere);
+    let answer = alice.get(&format!("{PULL}/comments")).await;
+
+    // Then neither comment is outdated: each is on its line in the new head, as live
+    // rust-lang/rust comment 4809873958 of pull request 167079 stayed on its line, moved from 91
+    // to 92, through a force push that changed its file (gh api GET, 2026-12-06)
+    let listed = check(&answer, 200, "pulls/list-review-comments");
+    let lines: Vec<(&Value, &Value)> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (&c["line"], &c["commit_id"]))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (&json!(2), &json!(elsewhere)),
+            (&json!(4), &json!(elsewhere))
+        ],
+        "{listed}"
+    );
+    let of_review = alice
+        .get(&format!("{PULL}/reviews/{review}/comments"))
+        .await;
+    let of_review = check(&of_review, 200, "pulls/list-comments-for-review");
+    assert_eq!(of_review[0]["position"], 2, "{of_review}");
 }
 
 #[tokio::test]

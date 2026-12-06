@@ -378,6 +378,7 @@ fn bench(c: &mut Criterion) {
         });
     });
     head_push(c);
+    forced_head_push(c);
     base_push(c);
     stale_base_push(c);
     review_comments(c);
@@ -482,7 +483,42 @@ fn head_push(c: &mut Criterion) {
         c,
         "push_an_insertion_above_1000_review_threads_to_the_head_of_a_pull",
         (&store, &git),
-        PULL_HEAD,
+        (PULL_HEAD, false),
+        (tip, tree_of(&store, &git, grown)),
+        i64::try_from(INSERTED_LINES).unwrap(),
+        (THREADS, 0),
+    );
+}
+
+fn forced_head_push(c: &mut Criterion) {
+    let (store, git, rest) = world();
+    let tip = threaded_pull(&store, &git, &rest).0;
+    let sig = Signature::seed();
+    let grown = store
+        .update_quiet(|tx| {
+            let text = format!("{}{}", "inserted\n".repeat(INSERTED_LINES), source(true));
+            let lib = [write("src/lib.rs", text)];
+            git.update_ref(tx, 2, 1, "refs/heads/grown", None, Some(tip), false)?;
+            git.update_ref(tx, 2, 1, PULL_HEAD, None, Some(tip), false)?;
+            Ok(git.commit(
+                tx,
+                2,
+                1,
+                "grown",
+                Some(tip),
+                &lib,
+                "grow",
+                &sig,
+                &sig,
+                false,
+            )?)
+        })
+        .unwrap();
+    push_steps(
+        c,
+        "force_push_an_insertion_above_1000_review_threads_to_the_head_of_a_pull",
+        (&store, &git),
+        (PULL_HEAD, true),
         (tip, tree_of(&store, &git, grown)),
         i64::try_from(INSERTED_LINES).unwrap(),
         (THREADS, 0),
@@ -499,7 +535,7 @@ fn base_push(c: &mut Criterion) {
         c,
         "push_a_commit_that_keeps_the_merge_base_to_the_base_of_a_pull_with_1000_review_threads",
         (&store, &git),
-        "refs/heads/main",
+        ("refs/heads/main", false),
         (root, tree_of(&store, &git, noted)),
         0,
         (THREADS, 0),
@@ -549,11 +585,12 @@ fn push_steps(
     c: &mut Criterion,
     name: &str,
     (store, git): (&Store, &Git),
-    branch: &str,
+    (branch, forced): (&str, bool),
     (tip, tree): (ObjectId, ObjectId),
     shift: i64,
     (threads, approvals): (usize, usize),
 ) {
+    let before_warm = tip;
     let sig = Signature::seed();
     let step = |tree: ObjectId, parent: ObjectId, message: String| Commit {
         tree,
@@ -608,6 +645,7 @@ fn push_steps(
             .collect::<Vec<_>>(),
         seed.1.clone(),
     );
+    let parent = if forced { before_warm } else { tip };
     let mut n = 0;
     c.bench_function(name, |b| {
         b.iter_custom(|iters| {
@@ -616,13 +654,13 @@ fn push_steps(
                 n += 1;
                 let next = store
                     .update_quiet(|tx| {
-                        Ok(git.write_commit(tx, 2, &step(tree, tip, format!("step {n}\n")))?)
+                        Ok(git.write_commit(tx, 2, &step(tree, parent, format!("step {n}\n")))?)
                     })
                     .unwrap();
                 let started = Instant::now();
                 store
                     .update_quiet(|tx| {
-                        Ok(git.update_ref(tx, 2, 1, branch, Some(tip), Some(next), false)?)
+                        Ok(git.update_ref(tx, 2, 1, branch, Some(tip), Some(next), forced)?)
                     })
                     .unwrap();
                 spent += started.elapsed();
@@ -708,7 +746,7 @@ fn stale_base_push(c: &mut Criterion) {
         c,
         "push_a_commit_that_keeps_the_merge_base_to_the_base_of_100_approved_pulls_under_a_stale_review_rule",
         (&store, &git),
-        "refs/heads/main",
+        ("refs/heads/main", false),
         (tip, tree),
         0,
         (0, usize::try_from(PULLS).unwrap()),

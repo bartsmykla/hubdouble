@@ -680,11 +680,17 @@ async fn changes_to_the_head_ref_move_or_outdate_line_threads() {
     assert_eq!(threads[1]["isOutdated"], true);
     assert!(threads[1]["line"].is_null());
 
+    // When the head is force-pushed back to the first commit, which keeps the line of the first
+    // thread
     reset_feature(&server, &first);
+
+    // Then the thread follows its line back to line 1, as live rust-lang/rust comment 4809873958
+    // of pull request 167079 kept its line through a force push that changed its file (gh api GET,
+    // 2026-12-06)
     let data = graphql(&api, doc!("threadOpenings"), &vars).await;
     let threads = &data["repository"]["pullRequest"]["reviewThreads"]["nodes"];
-    assert_eq!(threads[0]["isOutdated"], true);
-    assert!(threads[0]["line"].is_null());
+    assert_eq!(threads[0]["isOutdated"], false);
+    assert_eq!(threads[0]["line"], 1);
 }
 
 #[tokio::test]
