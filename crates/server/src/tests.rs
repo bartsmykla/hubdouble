@@ -601,6 +601,11 @@ struct CommitGate {
     committed: Arc<std::sync::atomic::AtomicBool>,
 }
 
+struct PrepareGate {
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
 struct EchoExt {
     name: &'static str,
     seed_kinds: &'static [&'static str],
@@ -615,6 +620,7 @@ struct EchoExt {
     query_catalog_on_handle: Arc<std::sync::atomic::AtomicBool>,
     catalog_repos_seen_on_commit: Arc<std::sync::atomic::AtomicUsize>,
     commit_gate: Option<Arc<CommitGate>>,
+    prepare_gate: Option<Arc<PrepareGate>>,
     handler_dropped: Arc<std::sync::atomic::AtomicBool>,
     dropped_before_shutdown: Arc<std::sync::atomic::AtomicBool>,
     shutdown_called: Arc<std::sync::atomic::AtomicBool>,
@@ -699,6 +705,14 @@ impl hubdouble_ext::Extension for EchoExt {
     }
 
     fn prepare_reset(&self) -> Result<hubdouble_ext::ResetCommit, hubdouble_ext::ExtError> {
+        if let Some(gate) = &self.prepare_gate {
+            if let Some(tx) = gate.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = gate.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+        }
         if self.fail_reset.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(hubdouble_ext::ExtError::admin(ApiError::internal(
                 "reset refused",
@@ -801,6 +815,7 @@ struct EchoFactory {
     query_catalog_on_handle: Arc<std::sync::atomic::AtomicBool>,
     catalog_repos_seen_on_commit: Arc<std::sync::atomic::AtomicUsize>,
     commit_gate: Option<Arc<CommitGate>>,
+    prepare_gate: Option<Arc<PrepareGate>>,
     handler_dropped: Arc<std::sync::atomic::AtomicBool>,
     dropped_before_shutdown: Arc<std::sync::atomic::AtomicBool>,
     shutdown_called: Arc<std::sync::atomic::AtomicBool>,
@@ -820,6 +835,7 @@ impl EchoFactory {
             query_catalog_on_handle: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             catalog_repos_seen_on_commit: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
             commit_gate: None,
+            prepare_gate: None,
             handler_dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             dropped_before_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -857,6 +873,7 @@ impl hubdouble_ext::ExtensionFactory for EchoFactory {
             query_catalog_on_handle: Arc::clone(&self.query_catalog_on_handle),
             catalog_repos_seen_on_commit: Arc::clone(&self.catalog_repos_seen_on_commit),
             commit_gate: self.commit_gate.clone(),
+            prepare_gate: self.prepare_gate.clone(),
             handler_dropped: Arc::clone(&self.handler_dropped),
             dropped_before_shutdown: Arc::clone(&self.dropped_before_shutdown),
             shutdown_called: Arc::clone(&self.shutdown_called),
@@ -1514,6 +1531,66 @@ async fn an_extension_reset_keeps_the_server_serving_while_its_commit_runs() {
     release_tx.send(()).unwrap();
     assert_eq!(reset_task.await.unwrap().status, StatusCode::NO_CONTENT);
     assert!(committed.load(Ordering::SeqCst));
+    let post_ext = get(echo_addr, "/value", &[]).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&post_ext.body).unwrap(),
+        json!({ "value": 0 })
+    );
+
+    stop.send(()).unwrap();
+    server_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_extension_reset_keeps_the_server_serving_while_it_prepares() {
+    // Given an extension whose prepare_reset pauses on a channel barrier, on a single worker
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let mut echo = EchoFactory::new("echo", &["echo_value"]);
+    echo.prepare_gate = Some(Arc::new(PrepareGate {
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(Some(release_rx)),
+    }));
+    let (_server, github_addr, echo_addr, stop, server_task) = start_single_echo_server(echo).await;
+    let auth = ("authorization", "Bearer hubdouble-admin");
+    assert_eq!(
+        send(
+            &mut connect(github_addr).await,
+            Method::POST,
+            "/_hubdouble/echo_value",
+            &[auth],
+            br#"{"value":42}"#,
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+
+    // When the extension alone is reset and its prepare_reset pauses
+    let reset_task = tokio::spawn(async move {
+        send(
+            &mut connect(github_addr).await,
+            Method::POST,
+            "/_hubdouble/extensions/echo/reset",
+            &[auth],
+            b"",
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    // Then the extension's listener still answers, with the state from before the reset
+    let mid_ext = get(echo_addr, "/value", &[]).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&mid_ext.body).unwrap(),
+        json!({ "value": 42 })
+    );
+
+    // And once released the reset answers 204 and the extension holds its seeded state
+    release_tx.send(()).unwrap();
+    assert_eq!(reset_task.await.unwrap().status, StatusCode::NO_CONTENT);
     let post_ext = get(echo_addr, "/value", &[]).await;
     assert_eq!(
         serde_json::from_slice::<Value>(&post_ext.body).unwrap(),
