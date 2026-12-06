@@ -379,8 +379,8 @@ async fn a_hook_patched_with_the_masked_secret_signs_its_next_delivery_with_the_
                     .call_json(Method::PATCH, &format!("{path}/config"), &config)
                     .await
             } else {
-                let mut config = alice.get(&path).await.json()["config"].clone();
-                config["secret"] = json!("********");
+                let config = alice.get(&path).await.json()["config"].clone();
+                assert_eq!(config["secret"], "********");
                 alice
                     .call_json(Method::PATCH, &path, &json!({"config": config}))
                     .await

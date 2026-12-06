@@ -63,6 +63,33 @@ async fn inject(server: &TestServer) {
 }
 
 #[tokio::test]
+async fn an_app_that_sends_back_its_masked_secret_signs_its_next_delivery_with_the_mask() {
+    // Given the fixture App, whose webhook signs with the fixture secret
+    let server = builder().start().await;
+    inject(&server).await;
+    let first = server.deliveries_in_queue_order().await;
+    assert!(first.last().unwrap().signed_with(fixture::WEBHOOK_SECRET));
+
+    // When the App sends back the configuration that a read answers, with its masked secret,
+    // and an event goes to the App
+    let config = ok(&app(&server).get("app/hook/config").await);
+    assert_eq!(config["secret"], "********");
+    ok(&app(&server)
+        .call_json(Method::PATCH, "app/hook/config", &config)
+        .await);
+    inject(&server).await;
+
+    // Then the event is signed with the mask itself and not the earlier secret, as a hook
+    // update was on live GitHub in the signature checks of krateo-blueprints/github-provider-kog
+    // pull request 94
+    let deliveries = server.deliveries_in_queue_order().await;
+    let delivery = deliveries.last().unwrap();
+    assert_eq!(delivery.json()["action"], "revoked");
+    assert!(delivery.signed_with("********"));
+    assert!(!delivery.signed_with(fixture::WEBHOOK_SECRET));
+}
+
+#[tokio::test]
 async fn an_app_reads_and_changes_the_webhook_configuration_that_its_deliveries_use() {
     // Given the fixture App, whose webhook posts JSON to the receiver with the fixture secret
     let server = builder().start().await;
