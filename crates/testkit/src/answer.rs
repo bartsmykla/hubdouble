@@ -584,21 +584,33 @@ fn by_id_form(path: &str) -> Option<(&'static str, &str)> {
                 .map(|t| ("/organizations/", t))
         })
         .or_else(|| tail("/users/", 1).map(|t| ("/user/", t)))
+        .or_else(|| {
+            let (id, t) = path.strip_prefix("/user/")?.split_once('/')?;
+            decimal(id).then_some(("/user/", t))
+        })
 }
 
-fn user_by_id(request: &str, target: &str) -> bool {
-    let named = request
-        .strip_prefix("/users/")
-        .and_then(|rest| rest.split_once('/'));
-    let numbered = target
-        .strip_prefix("/user/")
-        .and_then(|rest| rest.split_once('/'));
-    match (named, numbered) {
-        (Some((_, wanted)), Some((id, tail))) => {
-            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && tail == wanted
+fn decimal(raw: &str) -> bool {
+    let mut bytes = raw.bytes();
+    let mut any = false;
+    while let Some(b) = bytes.next() {
+        let digit = match b {
+            b'%' => bytes.next() == Some(b'3') && bytes.next().is_some_and(|d| d.is_ascii_digit()),
+            _ => b.is_ascii_digit(),
+        };
+        if !digit {
+            return false;
         }
-        _ => false,
+        any = true;
     }
+    any
+}
+
+fn builtin_github(request: &str) -> bool {
+    request
+        .strip_prefix("/users/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(login, _)| login.eq_ignore_ascii_case("github"))
 }
 
 fn link_errors(x: &Exchange<'_>, id: &str) -> Vec<String> {
@@ -628,13 +640,16 @@ fn link_errors(x: &Exchange<'_>, id: &str) -> Vec<String> {
         };
         let target = api_path(path);
         let github_form = match by_id_form(request) {
-            Some((alias, tail)) => target
-                .strip_prefix(alias)
-                .and_then(|rest| rest.split_once('/'))
-                .is_some_and(|(n, t)| {
-                    !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && t == tail
-                }),
-            None => target == request || user_by_id(request, target),
+            Some((alias, tail)) => {
+                target
+                    .strip_prefix(alias)
+                    .and_then(|rest| rest.split_once('/'))
+                    .is_some_and(|(n, t)| {
+                        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && t == tail
+                    })
+                    || (builtin_github(request) && target == request)
+            }
+            None => target == request,
         };
         if !github_form {
             errors.push(format!(
@@ -1876,6 +1891,48 @@ mod tests {
         assert!(named.is_ok(), "{named:?}");
         assert!(named_by_login.is_err());
         assert!(aliased.is_ok(), "{aliased:?}");
+    }
+
+    #[test]
+    fn a_users_list_by_a_written_out_id_or_the_builtin_github_login_keeps_its_link_form() {
+        // Given the canonical ID link of user 1001, and the login link of the built-in `github`
+        // organization, which `docs/fidelity.md` says keeps its pages by login
+        let yes = |_: &str| true;
+        let with_link = |link: &str| {
+            let mut h = github_headers();
+            h.insert("link", http::HeaderValue::from_str(link).unwrap());
+            h
+        };
+        let by_id = with_link(r#"<https://api.github.com/user/1001/followers?page=2>; rel="next""#);
+        let github =
+            with_link(r#"<https://api.github.com/users/github/followers?page=2>; rel="next""#);
+        let other =
+            with_link(r#"<https://api.github.com/users/alice/followers?page=2>; rel="next""#);
+
+        // When the ID list is asked with a zero-padded and a percent-encoded ID, and the
+        // login lists of `github` and of an ordinary user answer by login
+        let padded = check(
+            &exchange("GET", "/user/01001/followers", 200, &by_id, b"[]"),
+            &yes,
+        );
+        let encoded = check(
+            &exchange("GET", "/user/%31%30%30%31/followers", 200, &by_id, b"[]"),
+            &yes,
+        );
+        let builtin = check(
+            &exchange("GET", "/users/github/followers", 200, &github, b"[]"),
+            &yes,
+        );
+        let ordinary = check(
+            &exchange("GET", "/users/alice/followers", 200, &other, b"[]"),
+            &yes,
+        );
+
+        // Then the aliases and `github` pass, and an ordinary user still needs the ID form
+        assert!(padded.is_ok(), "{padded:?}");
+        assert!(encoded.is_ok(), "{encoded:?}");
+        assert!(builtin.is_ok(), "{builtin:?}");
+        assert!(ordinary.is_err());
     }
 
     #[test]
