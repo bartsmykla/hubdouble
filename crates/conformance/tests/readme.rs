@@ -1,6 +1,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use http::StatusCode;
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use hubdouble_git::{EntryMode, FileChange, Signature};
 use hubdouble_testkit::fixture::{ALICE_ID, ALICE_TOKEN, PUBLIC_REPO_ID};
 use hubdouble_testkit::{Answer, GoGithub, TestServer};
@@ -336,4 +336,60 @@ async fn a_readme_that_is_a_symlink_names_the_blob_it_sends() {
     );
     assert_eq!(readme(&after)["sha"], changed);
     assert_ne!(before.header("etag"), after.header("etag"));
+}
+
+async fn with_accept(client: &GoGithub, path: &str, accept: &'static str) -> Answer {
+    let mut headers = HeaderMap::new();
+    headers.insert(http::header::ACCEPT, HeaderValue::from_static(accept));
+    client.call_headers(Method::GET, path, headers).await
+}
+
+#[tokio::test]
+async fn the_raw_and_html_media_types_answer_the_file_and_its_rendering() {
+    // Given a Markdown README at the root and a plain one in docs/guide
+    let s = server().await;
+    let client = GoGithub::new(&s).with_token(ALICE_TOKEN);
+    let sha = readme(&client.get("repos/acme/everywhere/readme").await)["sha"].clone();
+
+    // When they are read with the raw and html media types, which the operations' docs name
+    let raw = with_accept(
+        &client,
+        "repos/acme/everywhere/readme",
+        "application/vnd.github.raw",
+    )
+    .await;
+    let markdown = with_accept(
+        &client,
+        "repos/acme/everywhere/readme",
+        "application/vnd.github.html",
+    )
+    .await;
+    let plain = with_accept(
+        &client,
+        "repos/acme/everywhere/readme/docs%2Fguide",
+        "application/vnd.github.html",
+    )
+    .await;
+
+    // Then raw is the bytes and html GitHub's readme markup, each with the blob SHA as ETag, as
+    // live cli/cli and torvalds/linux readme answered with these media types on 2026-12-03
+    let etag = format!("\"{}\"", sha.as_str().unwrap_or_default());
+    assert_eq!(raw.status, StatusCode::OK);
+    assert_eq!(&raw.body[..], b"# Root\n\nSome *text*.\n");
+    assert_eq!(raw.header("etag"), etag);
+    assert_eq!(
+        raw.header("content-type"),
+        "application/vnd.github.raw; charset=utf-8"
+    );
+    assert_eq!(markdown.status, StatusCode::OK);
+    assert_eq!(markdown.header("etag"), etag);
+    let page = String::from_utf8_lossy(&markdown.body).into_owned();
+    assert!(
+        page.starts_with("<div id=\"readme\" class=\"md\" data-path=\"README.md\">"),
+        "{page}"
+    );
+    assert!(page.contains("<em>text</em>"), "{page}");
+    assert_eq!(plain.status, StatusCode::OK);
+    let page = String::from_utf8_lossy(&plain.body).into_owned();
+    assert!(page.contains("<div class=\"plain\">"), "{page}");
 }
