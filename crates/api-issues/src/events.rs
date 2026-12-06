@@ -11,10 +11,10 @@ use hubdouble_model::{
 use hubdouble_render::{self as r, Urls};
 use hubdouble_rest::{Ctx, PageLimit, Reply};
 use hubdouble_store::{Accounts, Entity, Issues, Repos, Rows, Teams, Tx, TxMut};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::comments::REPOSITORY_COMMENTS;
-use crate::shared::{author, full_name, integration, issue_view};
+use crate::shared::{author, full_name, integration, issue_view, json_of};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum What {
@@ -399,28 +399,33 @@ impl<'a> Render<'a> {
             What::CommitClosed { repo_id, sha } => commit_in(tx, urls, actor, *repo_id, sha),
             _ => (None, None),
         };
-        let mut v = json!({
-            "id": e.id,
-            "node_id": e.node_id,
-            "url": format!("{}/repos/{full}/issues/events/{}", urls.api, e.id),
-            "actor": author(tx, urls,e.actor_id),
-            "event": e.what.name(),
-            "commit_url": commit_url,
-            "commit_id": commit_id,
-            "created_at": e.created_at,
-            "performed_via_github_app": integration(tx, urls, e.via_app),
-        });
+        let mut v = Map::with_capacity(12);
+        v.insert("id".to_owned(), Value::from(e.id));
+        v.insert("node_id".to_owned(), Value::from(e.node_id.as_str()));
+        v.insert(
+            "url".to_owned(),
+            Value::from(format!("{}/repos/{full}/issues/events/{}", urls.api, e.id)),
+        );
+        v.insert("actor".to_owned(), json_of(&author(tx, urls, e.actor_id)));
+        v.insert("event".to_owned(), Value::from(e.what.name()));
+        v.insert("commit_url".to_owned(), Value::from(commit_url));
+        v.insert("commit_id".to_owned(), Value::from(commit_id));
+        v.insert("created_at".to_owned(), json_of(&e.created_at));
+        v.insert(
+            "performed_via_github_app".to_owned(),
+            json_of(&integration(tx, urls, e.via_app)),
+        );
         for (k, value) in fields_of(tx, urls, e) {
-            v[k] = value;
+            v.insert(k.to_owned(), value);
         }
         if let Some(issue) = issue {
-            let mut i = json!(issue_view(tx, urls, repo, full, issue));
+            let mut i = json_of(&issue_view(tx, urls, repo, full, issue));
             if let Some(members) = i.as_object_mut() {
                 members.remove("closed_by");
             }
-            v["issue"] = i;
+            v.insert("issue".to_owned(), i);
         }
-        v
+        Value::Object(v)
     }
 }
 
@@ -539,13 +544,13 @@ fn fields_of(tx: &Tx, urls: &Urls, e: &IssueEvent) -> Vec<(&'static str, Value)>
             ("intent", Value::Null),
         ],
         What::Assigned(id) => vec![
-            ("assignee", json!(author(tx, urls, *id))),
-            ("assigner", json!(author(tx, urls, e.actor_id))),
+            ("assignee", json_of(&author(tx, urls, *id))),
+            ("assigner", json_of(&author(tx, urls, e.actor_id))),
             ("intent", Value::Null),
         ],
         What::Unassigned(id) => vec![
-            ("assignee", json!(author(tx, urls, *id))),
-            ("assigner", json!(author(tx, urls, e.actor_id))),
+            ("assignee", json_of(&author(tx, urls, *id))),
+            ("assigner", json_of(&author(tx, urls, e.actor_id))),
         ],
         What::Renamed { from, to } => vec![("rename", json!({"from": from, "to": to}))],
         What::Closed(reason) => vec![
@@ -569,10 +574,10 @@ fn fields_of(tx: &Tx, urls: &Urls, e: &IssueEvent) -> Vec<(&'static str, Value)>
         }
         What::Merged(_) | What::PullRef(_) | What::Unlocked | What::AtCommit { .. } => vec![],
         What::ReviewRequest { reviewer, .. } => vec![
-            ("review_requester", json!(author(tx, urls, e.actor_id))),
+            ("review_requester", json_of(&author(tx, urls, e.actor_id))),
             match reviewer {
-                Reviewer::User(id) => ("requested_reviewer", json!(author(tx, urls, *id))),
-                Reviewer::Team(id) => ("requested_team", json!(team(tx, urls, *id))),
+                Reviewer::User(id) => ("requested_reviewer", json_of(&author(tx, urls, *id))),
+                Reviewer::Team(id) => ("requested_team", json_of(&team(tx, urls, *id))),
             },
         ],
         What::ReviewDismissed {

@@ -87,6 +87,12 @@ pub(crate) fn page_or_empty<T, R: Serialize>(
     ctx.page(items, render)
 }
 
+/// The JSON form of a rendered value where no error can be returned; a value that serde cannot
+/// write becomes `null` instead of the panic that `json!` would hide.
+pub(crate) fn json_of(v: &impl Serialize) -> Value {
+    serde_json::to_value(v).unwrap_or(Value::Null)
+}
+
 pub(crate) fn to_value(v: &impl Serialize) -> Result<Value, ApiError> {
     serde_json::to_value(v).map_err(|e| ApiError::internal(e.to_string()))
 }
@@ -183,7 +189,7 @@ pub fn issue_view(tx: &Tx, urls: &Urls, repo: &Repo, full: &str, i: &Issue) -> r
     if v.pinned_comment.is_some()
         && let Some(c) = crate::pins::pinned_on(tx, i.id)
     {
-        v.pinned_comment = Some(serde_json::json!(comment_view(tx, urls, repo, full, i, &c)));
+        v.pinned_comment = Some(json_of(&comment_view(tx, urls, repo, full, i, &c)));
     }
     v
 }
