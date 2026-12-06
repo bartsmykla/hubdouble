@@ -553,6 +553,7 @@ fn release_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         };
         store_asset(&mut ctx.tx, asset, Bytes::from(a.content.into_bytes()), now)?;
     }
+    crate::release_writes::written(&mut ctx.tx, repo.id, now);
     if !release.draft {
         if !release.prerelease {
             crate::release_writes::clear_mark(&mut ctx.tx, repo.id);

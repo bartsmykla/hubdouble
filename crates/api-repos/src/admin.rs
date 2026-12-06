@@ -371,11 +371,18 @@ fn edit_release(
             &new.target_commitish,
         )?;
     }
+    let moved = new.tag_name != old.tag_name || new.target_commitish != old.target_commitish;
+    if published || moved {
+        let at = (new.tag_name.as_str(), new.target_commitish.as_str());
+        new.created_at =
+            crate::release_writes::commit_date(tx, &services.git, &repo, at, old.created_at);
+    }
     new.updated_at = now;
     tx.table_mut::<Releases>().replace(new.clone())?;
     if published && !new.prerelease {
         crate::release_writes::clear_mark(tx, repo.id);
     }
+    crate::release_writes::written(tx, repo.id, now);
     let action = if published {
         Some("published")
     } else if !new.draft && differs {

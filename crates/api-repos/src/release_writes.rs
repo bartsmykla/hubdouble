@@ -64,7 +64,7 @@ impl LatestReleases {
     }
 }
 
-fn written(tx: &mut TxMut<'_>, repo_id: i64, now: Timestamp) {
+pub(crate) fn written(tx: &mut TxMut<'_>, repo_id: i64, now: Timestamp) {
     tx.table_mut::<LatestReleases>()
         .get_mut()
         .written
