@@ -195,14 +195,11 @@ pub fn rules<'t>(
 /// an active branch ruleset of the repository or of its owner covers it.
 #[must_use]
 pub fn protected(tx: &Tx, repo: &Repo, branch: &str) -> bool {
-    let target = ruleset_repository(tx, repo);
-    tx.table::<Rulesets>()
-        .iter()
-        .any(|r| r.applies_to_branch(target, branch))
+    BranchProtection::of(tx, repo).covers(branch)
 }
 
 /// The active branch rulesets that govern one repository, gathered once, so many branches of
-/// it are judged as [`protected`] judges one without walking every ruleset again.
+/// it are judged without walking every ruleset again.
 pub struct BranchProtection<'t> {
     rulesets: Vec<&'t Ruleset>,
     default_branch: &'t str,
