@@ -47,8 +47,9 @@ fn table() -> BTreeMap<&'static str, Row<'static>> {
         .collect()
 }
 
-/// The routes outside the bundle: each row names the documented operation or the GitHub
-/// behaviour that its grants come from.
+/// The routes outside the bundle, and the operations whose access the docs pin leaves out
+/// (`?`): each row names the documented operation or the GitHub behaviour that its grants
+/// come from.
 fn extras() -> BTreeMap<&'static str, Extra<'static>> {
     let mut lines = EXTRAS.lines();
     assert_eq!(lines.next(), Some("operation\tgrants\tpublic_read\tbasis"));
@@ -193,7 +194,8 @@ fn every_registered_operation_needs_the_access_github_documents() {
     let mut extras_seen = BTreeSet::new();
     for entry in registry.entries() {
         let id = entry.operation_id;
-        if let Some(row) = table.get(id) {
+        let described = table.get(id).filter(|row| first_accepted(row) != "?");
+        if let Some(row) = described {
             mismatches.extend(check(entry, row).into_iter().map(|e| format!("{id}: {e}")));
         } else if let Some(extra) = extras.get(id) {
             extras_seen.insert(id);
@@ -245,7 +247,9 @@ async fn every_registered_read_github_serves_publicly_passes_anonymously_on_publ
             let mut mismatches = Vec::new();
             for entry in registry.entries() {
                 let id = entry.operation_id;
-                let Some(row) = table.get(id) else { continue };
+                let Some(row) = table.get(id).filter(|row| first_accepted(row) != "?") else {
+                    continue;
+                };
                 if entry.public_read != row.public_read {
                     mismatches.push(format!(
                         "{id}: GitHub public_read {}, hubdouble {}",

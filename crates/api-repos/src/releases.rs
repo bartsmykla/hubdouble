@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -7,13 +8,14 @@ use hubdouble_admin::{Registrar, SeedCtx};
 use hubdouble_auth::{Actor, Target};
 use hubdouble_git::{Git, GitError, ObjectId};
 use hubdouble_model::{
-    AccountKind, ApiError, AssetState, Grant, Release, ReleaseAsset, Repo, Requirement, Scope,
-    node_id,
+    AccountKind, ApiError, AssetState, FieldError, Grant, Release, ReleaseAsset, Repo, Requirement,
+    Scope, Timestamp, node_id,
 };
 use hubdouble_render::{self as render, SimpleUser, Urls};
 use hubdouble_rest::{Ctx, Page, PageLimit, Reply, accept_header, media_ranges};
 use hubdouble_store::{
-    Accounts, Blob, Blobs, Issues, ReleaseAssets, Releases, RepoRedirects, Repos, Tx, TxMut,
+    Accounts, Blob, Blobs, Deleted, Issues, ReleaseAssets, Releases, RepoRedirects, Repos, Table,
+    Tx, TxMut,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -22,21 +24,48 @@ use sha2::{Digest, Sha256};
 use crate::CONTENTS;
 use crate::markdown::{self, Lookup, Mentioned, Place, Referenced};
 
-const CONTENTS_WRITE: Requirement = Requirement {
+pub(crate) const CONTENTS_WRITE: Requirement = Requirement {
     any_of: &[Grant::write("contents")],
     all_of: &[],
     scope: Scope::Repo,
     scopes: &[],
 };
 
-const OCTET_STREAM: &str = "application/octet-stream";
+pub(crate) const OCTET_STREAM: &str = "application/octet-stream";
 const ASSET_LINK_SECONDS: i64 = 300;
 
 pub(crate) fn register(r: &mut Registrar<'_>) {
+    r.store
+        .register_table::<AssetRemovals>()
+        .on_delete(forget_repo);
     r.rest.handle("repos/list-releases", CONTENTS, list);
     r.rest.handle("repos/get-release-by-tag", CONTENTS, by_tag);
     r.rest.handle("repos/get-release-asset", CONTENTS, asset);
     r.admin.kind("release", release_kind);
+}
+
+/// The last change of the release or of one of its assets, which a release read sends as
+/// `Last-Modified`, so an asset upload, edit or delete never answers a stale `304`.
+pub(crate) fn modified_at(tx: &Tx, r: &Release) -> Timestamp {
+    tx.table::<ReleaseAssets>()
+        .children(r.id)
+        .map(|a| a.updated_at)
+        .chain(tx.table::<AssetRemovals>().of(r.id))
+        .fold(r.updated_at, Timestamp::max)
+}
+
+/// The assets of the release in GitHub's order, by name without case.
+pub(crate) fn assets_of(tx: &Tx, release_id: i64) -> Vec<&Arc<ReleaseAsset>> {
+    let mut assets: Vec<_> = tx.table::<ReleaseAssets>().children(release_id).collect();
+    assets.sort_by(|a, b| {
+        a.name
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+            .then(a.id.cmp(&b.id))
+    });
+    assets
 }
 
 pub(crate) fn render(tx: &Tx, urls: &Urls, r: &Release) -> Result<render::Release, ApiError> {
@@ -47,21 +76,37 @@ pub(crate) fn render(tx: &Tx, urls: &Urls, r: &Release) -> Result<render::Releas
     let full_name = crate::full_name(tx, repo)?;
     let accounts = tx.table::<Accounts>();
     let author = accounts.author(r.author_id);
-    let assets = tx
-        .table::<ReleaseAssets>()
-        .children(r.id)
+    let segment = url_tag(r);
+    let assets = assets_of(tx, r.id)
+        .into_iter()
         .map(|a| {
             let uploader = Some(SimpleUser::new(urls, accounts.author(a.uploader_id)));
-            render::ReleaseAsset::new(urls, a, &full_name, &r.tag_name, uploader)
+            render::ReleaseAsset::new(urls, a, &full_name, &segment, uploader)
         })
         .collect();
-    Ok(render::Release::new(
-        urls,
-        r,
-        &full_name,
-        SimpleUser::new(urls, author),
-        assets,
-    ))
+    let mut rendered =
+        render::Release::new(urls, r, &full_name, SimpleUser::new(urls, author), assets);
+    if r.draft {
+        rendered.html_url = format!("{}/{full_name}/releases/tag/{segment}", urls.web);
+        rendered.tarball_url = None;
+        rendered.zipball_url = None;
+    }
+    Ok(rendered)
+}
+
+/// The tag segment of a release's web links: the tag name, or for a draft `untagged-` and 20
+/// hex digits that stay the same for the release, as GitHub writes a draft's `html_url` and
+/// its assets' `browser_download_url`.
+pub(crate) fn url_tag(r: &Release) -> String {
+    if !r.draft {
+        return r.tag_name.clone();
+    }
+    let mut out = String::with_capacity(29);
+    out.push_str("untagged-");
+    for b in Sha256::digest(r.node_id.as_bytes()).iter().take(10) {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 struct References<'a> {
@@ -163,7 +208,7 @@ pub(crate) fn payload(tx: &Tx, git: &Git, r: &Release) -> Result<Map<String, Val
     Ok(Map::from_iter([("release".to_owned(), release)]))
 }
 
-fn visible(tx: &Tx, actor: &Actor, repo: &Arc<Repo>, r: &Release) -> bool {
+pub(crate) fn visible(tx: &Tx, actor: &Actor, repo: &Arc<Repo>, r: &Release) -> bool {
     !r.draft || hubdouble_auth::authorize(tx, actor, &CONTENTS_WRITE, Target::Repo(repo)).is_ok()
 }
 
@@ -207,7 +252,7 @@ fn by_tag(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         .by_tag(repo.id, ctx.param("tag")?)
         .filter(|r| !r.draft)
         .ok_or_else(ApiError::not_found)?;
-    Ok(Reply::json(&render(tx, ctx.urls(), r)?)?.modified(r.updated_at))
+    Ok(Reply::json(&render(tx, ctx.urls(), r)?)?.modified(modified_at(tx, r)))
 }
 
 fn wants_bytes(ctx: &Ctx<'_>) -> bool {
@@ -252,7 +297,7 @@ fn asset(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         ctx.urls(),
         a,
         &crate::full_name(tx, repo)?,
-        &release.tag_name,
+        &url_tag(release),
         uploader,
     ))
 }
@@ -308,8 +353,17 @@ const MAX_BODY_CHARS: usize = 125_000;
 pub(crate) fn check_body(body: Option<&str>) -> Result<(), ApiError> {
     match body {
         Some(body) if body.chars().nth(MAX_BODY_CHARS).is_some() => Err(ApiError::unprocessable(
-            format!("body is too long (maximum is {MAX_BODY_CHARS} characters)"),
-        )),
+            "Validation Failed",
+        )
+        .with_error(FieldError {
+            resource: "Release".to_owned(),
+            field: "body".to_owned(),
+            code: "custom".to_owned(),
+            message: Some(format!(
+                "body is too long (maximum is {MAX_BODY_CHARS} characters)"
+            )),
+            value: None,
+        })),
         _ => Ok(()),
     }
 }
@@ -338,6 +392,112 @@ pub(crate) fn ensure_tag(
     Ok(())
 }
 
+pub(crate) struct NewAsset {
+    pub(crate) id: i64,
+    pub(crate) repo_id: i64,
+    pub(crate) release_id: i64,
+    pub(crate) name: String,
+    pub(crate) label: Option<String>,
+    pub(crate) content_type: String,
+    pub(crate) uploader_id: i64,
+}
+
+pub(crate) fn store_asset(
+    tx: &mut TxMut<'_>,
+    a: NewAsset,
+    data: Bytes,
+    now: Timestamp,
+) -> Result<ReleaseAsset, ApiError> {
+    let blob_id = uuid::Uuid::new_v4().to_string();
+    let size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+    let digest = sha256(&data);
+    tx.table_mut::<Blobs>().insert(
+        blob_id.clone(),
+        Blob {
+            content_type: a.content_type.clone(),
+            data,
+            link_key: Some(uuid::Uuid::new_v4().to_string().into()),
+            cdn: true,
+        },
+    );
+    let asset = ReleaseAsset {
+        id: a.id,
+        node_id: node_id::entity(node_id::RELEASE_ASSET, a.id),
+        repo_id: a.repo_id,
+        release_id: a.release_id,
+        name: a.name,
+        label: a.label,
+        content_type: a.content_type,
+        size,
+        digest: Some(digest),
+        download_count: 0,
+        state: AssetState::Uploaded,
+        uploader_id: a.uploader_id,
+        blob_id,
+        created_at: now,
+        updated_at: now,
+    };
+    tx.table_mut::<ReleaseAssets>().insert(asset.clone())?;
+    Ok(asset)
+}
+
+/// Removes the asset and the blob that holds its bytes.
+pub(crate) fn remove_asset(tx: &mut TxMut<'_>, asset: &ReleaseAsset) {
+    tx.table_mut::<ReleaseAssets>().remove(asset.id);
+    tx.table_mut::<Blobs>().remove(&asset.blob_id);
+}
+
+/// The time of the last asset removal of each release that still exists, by release ID, with
+/// its repository: the change that no remaining row records.
+#[derive(Clone, Default)]
+pub(crate) struct AssetRemovals(HashMap<i64, (i64, Timestamp)>);
+
+impl Table for AssetRemovals {}
+
+impl AssetRemovals {
+    fn of(&self, release_id: i64) -> Option<Timestamp> {
+        self.0.get(&release_id).map(|(_, at)| *at)
+    }
+
+    pub(crate) fn rows(&self, repo_id: i64) -> usize {
+        self.0.values().filter(|(r, _)| *r == repo_id).count()
+    }
+}
+
+/// Records that an asset of `asset.release_id` went at `now`.
+pub(crate) fn record_removal(tx: &mut TxMut<'_>, asset: &ReleaseAsset, now: Timestamp) {
+    tx.table_mut::<AssetRemovals>()
+        .get_mut()
+        .0
+        .insert(asset.release_id, (asset.repo_id, now));
+}
+
+/// Forgets the removals of a deleted release.
+pub(crate) fn forget_removals(tx: &mut TxMut<'_>, release_id: i64) {
+    if tx.table::<AssetRemovals>().0.contains_key(&release_id) {
+        tx.table_mut::<AssetRemovals>()
+            .get_mut()
+            .0
+            .remove(&release_id);
+    }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a deletion subscriber returns a Result"
+)]
+fn forget_repo(tx: &mut TxMut<'_>, deleted: &Deleted) -> Result<(), ApiError> {
+    if let Deleted::Repo(repo) = deleted
+        && tx.table::<AssetRemovals>().rows(repo.id) > 0
+    {
+        tx.table_mut::<AssetRemovals>()
+            .get_mut()
+            .0
+            .retain(|_, (r, _)| *r != repo.id);
+    }
+    Ok(())
+}
+
 fn release_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     let s: ReleaseSeed = crate::admin::decode(v)?;
     let repo = crate::admin::repo_by_full_name(&ctx.tx, &s.repository)?;
@@ -363,6 +523,8 @@ fn release_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
     }
     let id = s.id.unwrap_or_else(|| ctx.tx.next_id());
     let now = ctx.clock.now();
+    let created_at =
+        crate::release_writes::commit_date(&ctx.tx, ctx.git, &repo, (&s.tag_name, &target), now);
     let release = Release {
         id,
         node_id: node_id::entity(node_id::RELEASE, id),
@@ -374,44 +536,27 @@ fn release_kind(ctx: &mut SeedCtx<'_>, v: Value) -> Result<(), ApiError> {
         draft: s.draft,
         prerelease: s.prerelease,
         author_id: author,
-        created_at: now,
+        created_at,
         published_at: (!s.draft).then_some(now),
         updated_at: now,
     };
     ctx.tx.table_mut::<Releases>().insert(release.clone())?;
     for a in s.assets {
-        let asset_id = a.id.unwrap_or_else(|| ctx.tx.next_id());
-        let data = Bytes::from(a.content.into_bytes());
-        let content_type = a.content_type.unwrap_or_else(|| OCTET_STREAM.to_owned());
-        let blob_id = uuid::Uuid::new_v4().to_string();
-        ctx.tx.table_mut::<Blobs>().insert(
-            blob_id.clone(),
-            Blob {
-                content_type: content_type.clone(),
-                data: data.clone(),
-                link_key: Some(uuid::Uuid::new_v4().to_string().into()),
-                cdn: true,
-            },
-        );
-        ctx.tx.table_mut::<ReleaseAssets>().insert(ReleaseAsset {
-            id: asset_id,
-            node_id: node_id::entity(node_id::RELEASE_ASSET, asset_id),
+        let asset = NewAsset {
+            id: a.id.unwrap_or_else(|| ctx.tx.next_id()),
             repo_id: repo.id,
             release_id: id,
             name: a.name,
             label: a.label,
-            content_type,
-            size: i64::try_from(data.len()).unwrap_or(i64::MAX),
-            digest: Some(sha256(&data)),
-            download_count: 0,
-            state: AssetState::Uploaded,
+            content_type: a.content_type.unwrap_or_else(|| OCTET_STREAM.to_owned()),
             uploader_id: author,
-            blob_id,
-            created_at: now,
-            updated_at: now,
-        })?;
+        };
+        store_asset(&mut ctx.tx, asset, Bytes::from(a.content.into_bytes()), now)?;
     }
     if !release.draft {
+        if !release.prerelease {
+            crate::release_writes::clear_mark(&mut ctx.tx, repo.id);
+        }
         let p = payload(&ctx.tx, ctx.git, &release)?;
         crate::emit(&mut ctx.tx, "release", "published", repo.id, author, p);
     }

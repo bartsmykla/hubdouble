@@ -10,6 +10,9 @@ mod invitations;
 mod languages;
 mod listings;
 mod markdown;
+mod release_assets;
+mod release_notes;
+mod release_writes;
 mod releases;
 mod repos;
 mod rules;
@@ -48,11 +51,13 @@ pub fn release_short_description(
 }
 
 /// The number of rows that this crate's tables and the webhook table hold for the repository
-/// `repo_id`: its settings, languages, branch activities and webhooks. A deleted repository
-/// has none.
+/// `repo_id`: its settings, languages, branch activities, latest release marks, release asset
+/// removals and webhooks. A deleted repository has none.
 #[must_use]
 pub fn kept_rows(tx: &Tx, repo_id: i64) -> usize {
     usize::from(tx.table::<settings::RepoSettings>().holds(repo_id))
+        + tx.table::<release_writes::LatestReleases>().rows(repo_id)
+        + tx.table::<releases::AssetRemovals>().rows(repo_id)
         + usize::from(tx.table::<languages::RepoLanguages>().holds(repo_id))
         + tx.table::<activity::Activities>().count_in_repo(repo_id)
         + tx.table::<hubdouble_hooks::Hooks>()
@@ -74,6 +79,9 @@ pub fn register(r: &mut Registrar<'_>) {
     codeowners::register(r);
     rules::register(r);
     releases::register(r);
+    release_writes::register(r);
+    release_assets::register(r);
+    release_notes::register(r);
     hooks::register(r);
     invitations::register(r);
     collaborators::register(r);
