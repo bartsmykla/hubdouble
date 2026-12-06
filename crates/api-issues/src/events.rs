@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use hubdouble_api_pulls::{Reviewer, StateEvent, StateEvents, StateKind};
@@ -195,7 +196,60 @@ pub(crate) fn record(
     Ok(())
 }
 
-fn synthesized(issue: &Issue, recorded: &[Arc<IssueEvent>]) -> Vec<IssueEvent> {
+#[derive(Clone)]
+enum Listed<'t> {
+    Recorded(&'t Arc<IssueEvent>),
+    Pulled(&'t Arc<StateEvent>),
+    Made(Arc<IssueEvent>),
+}
+
+impl Listed<'_> {
+    fn id(&self) -> i64 {
+        match self {
+            Listed::Recorded(e) => e.id,
+            Listed::Pulled(e) => e.id,
+            Listed::Made(e) => e.id,
+        }
+    }
+
+    fn created_at(&self) -> Timestamp {
+        match self {
+            Listed::Recorded(e) => e.created_at,
+            Listed::Pulled(e) => e.created_at,
+            Listed::Made(e) => e.created_at,
+        }
+    }
+
+    fn state(&self) -> Option<IssueState> {
+        match self {
+            Listed::Recorded(e) => e.what.state(),
+            Listed::Made(e) => e.what.state(),
+            Listed::Pulled(e) => match e.kind {
+                StateKind::Closed => Some(IssueState::Closed),
+                StateKind::Reopened => Some(IssueState::Open),
+                _ => None,
+            },
+        }
+    }
+
+    fn merged(&self) -> bool {
+        match self {
+            Listed::Recorded(e) => matches!(e.what, What::Merged(_)),
+            Listed::Made(e) => matches!(e.what, What::Merged(_)),
+            Listed::Pulled(_) => false,
+        }
+    }
+
+    fn event(&self) -> Cow<'_, IssueEvent> {
+        match self {
+            Listed::Recorded(e) => Cow::Borrowed(e),
+            Listed::Made(e) => Cow::Borrowed(e),
+            Listed::Pulled(e) => Cow::Owned(pull_event(e)),
+        }
+    }
+}
+
+fn synthesized(issue: &Issue, recorded: &[Listed<'_>]) -> Vec<IssueEvent> {
     let make = |id: i64, actor_id: i64, what: What, created_at: Timestamp| IssueEvent {
         id,
         node_id: node_id::entity(what.prefix(), id),
@@ -209,7 +263,7 @@ fn synthesized(issue: &Issue, recorded: &[Arc<IssueEvent>]) -> Vec<IssueEvent> {
     let mut out = Vec::new();
     if let Some(p) = &issue.pull
         && let Some(at) = p.merged_at
-        && !recorded.iter().any(|e| matches!(e.what, What::Merged(_)))
+        && !recorded.iter().any(Listed::merged)
     {
         out.push(make(
             p.id,
@@ -221,7 +275,7 @@ fn synthesized(issue: &Issue, recorded: &[Arc<IssueEvent>]) -> Vec<IssueEvent> {
     let last = recorded
         .iter()
         .rev()
-        .find_map(|e| e.what.state())
+        .find_map(Listed::state)
         .unwrap_or(IssueState::Open);
     if last != issue.state {
         let actor = issue.closed_by.unwrap_or(issue.user_id);
@@ -286,21 +340,21 @@ fn pull_event(e: &Arc<StateEvent>) -> IssueEvent {
     }
 }
 
-fn events_of(tx: &Tx, issue: &Issue) -> Vec<Arc<IssueEvent>> {
-    let mut events: Vec<Arc<IssueEvent>> = tx
+fn events_of<'t>(tx: &'t Tx, issue: &Issue) -> Vec<Listed<'t>> {
+    let mut events: Vec<Listed<'t>> = tx
         .table::<IssueEvents>()
         .children(issue.id)
-        .cloned()
+        .map(Listed::Recorded)
         .chain(
             tx.table::<StateEvents>()
                 .children(issue.id)
-                .map(|e| Arc::new(pull_event(e))),
+                .map(Listed::Pulled),
         )
         .collect();
-    events.sort_by_key(|e| (e.created_at, e.id));
+    events.sort_by_key(|e| (e.created_at(), e.id()));
     let extra = synthesized(issue, &events);
-    events.extend(extra.into_iter().map(Arc::new));
-    events.sort_by_key(|e| e.created_at);
+    events.extend(extra.into_iter().map(|e| Listed::Made(Arc::new(e))));
+    events.sort_by_key(Listed::created_at);
     events
 }
 
@@ -383,29 +437,32 @@ pub(crate) fn list(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let issue = issue_by_number(ctx, &repo)?;
     let events = events_of(ctx.tx(), &issue);
     let render = Render::new(ctx, &repo);
-    ctx.page(&events, |e| render.event(e, None))
+    ctx.page(&events, |e| render.event(&e.event(), None))
 }
 
 const REPOSITORY_EVENTS: PageLimit = REPOSITORY_COMMENTS;
 
-fn is_synthesized(e: &IssueEvent, issue: &Issue) -> bool {
-    e.id == issue.id || issue.pull.as_ref().is_some_and(|p| p.id == e.id)
+fn is_synthesized(e: &Listed<'_>, issue: &Issue) -> bool {
+    let id = e.id();
+    id == issue.id || issue.pull.as_ref().is_some_and(|p| p.id == id)
 }
 
 type Rank = (i64, usize);
 
-fn ranked<'t>(tx: &Tx, issue: &'t Arc<Issue>) -> Vec<(Arc<IssueEvent>, Rank, &'t Arc<Issue>)> {
+type RankedEvent<'t> = (Listed<'t>, Rank, &'t Arc<Issue>);
+
+fn ranked<'t>(tx: &'t Tx, issue: &'t Arc<Issue>) -> Vec<RankedEvent<'t>> {
     let mut anchor: Option<(Timestamp, i64)> = None;
     events_of(tx, issue)
         .into_iter()
         .enumerate()
         .map(|(at, e)| {
             let rank = if is_synthesized(&e, issue) {
-                let last = anchor.filter(|(second, _)| *second == e.created_at);
+                let last = anchor.filter(|(second, _)| *second == e.created_at());
                 (last.map_or(0, |(_, id)| id), at + 1)
             } else {
-                anchor = Some((e.created_at, e.id));
-                (e.id, 0)
+                anchor = Some((e.created_at(), e.id()));
+                (e.id(), 0)
             };
             (e, rank, issue)
         })
@@ -419,14 +476,13 @@ pub(crate) fn list_for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     let repo = ctx.repo()?.clone();
     let page = ctx.page_params_within(&REPOSITORY_EVENTS)?;
     let tx = ctx.tx();
-    let mut events: Vec<(Arc<IssueEvent>, Rank, &Arc<Issue>)> = tx
+    let mut events: Vec<RankedEvent<'_>> = tx
         .table::<Issues>()
         .in_repo(repo.id)
         .flat_map(|issue| ranked(tx, issue))
         .collect();
-    let newest_first = |(e, rank, issue): &(Arc<IssueEvent>, Rank, &Arc<Issue>)| {
-        std::cmp::Reverse((e.created_at, *rank, issue.id))
-    };
+    let newest_first =
+        |(e, rank, issue): &RankedEvent<'_>| std::cmp::Reverse((e.created_at(), *rank, issue.id));
     let shown = page.page.saturating_mul(page.per_page).min(events.len());
     if shown < events.len() {
         events.select_nth_unstable_by_key(shown, newest_first);
@@ -434,7 +490,7 @@ pub(crate) fn list_for_repo(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     events[..shown].sort_unstable_by_key(newest_first);
     let render = Render::new(ctx, &repo);
     ctx.page_within(&REPOSITORY_EVENTS, &events, |(e, _, issue)| {
-        render.event(e, Some(issue))
+        render.event(&e.event(), Some(issue))
     })
 }
 
@@ -465,8 +521,8 @@ pub(crate) fn get(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
             .flatten()
             .filter(in_repo)
             .find_map(|issue| {
-                let e = events_of(tx, issue).into_iter().find(|e| e.id == id)?;
-                Some((e, Arc::clone(issue)))
+                let e = events_of(tx, issue).into_iter().find(|e| e.id() == id)?;
+                Some((Arc::new(e.event().into_owned()), Arc::clone(issue)))
             })
             .ok_or_else(ApiError::not_found)?,
     };
