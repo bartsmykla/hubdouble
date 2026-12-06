@@ -177,21 +177,22 @@ pub(crate) fn rename_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
         )
         .with_docs(RENAME_DOCS));
     }
-    if !rulesets_allow_rename(tx, ctx.actor(), &repo, (&old, &new)) {
+    let new_default = default.then(|| Repo {
+        default_branch: new.clone(),
+        ..Repo::clone(&repo)
+    });
+    let after = new_default.as_ref().unwrap_or(&repo);
+    if !rulesets_allow_rename(tx, ctx.actor(), (&repo, after), (&old, &new)) {
         return Err(
             ApiError::forbidden("The rulesets of this branch do not allow renaming it")
                 .with_docs(RENAME_DOCS),
         );
     }
-    let mut after = Repo::clone(&repo);
-    if default {
-        after.default_branch.clone_from(&new);
-    }
     let guard = Guard {
         tx,
         git,
         actor: ctx.actor(),
-        repo: &after,
+        repo: after,
         before: Before::Now,
     };
     let violations = guard
@@ -202,10 +203,8 @@ pub(crate) fn rename_branch(ctx: &mut Ctx<'_>) -> Result<Reply, ApiError> {
     }
     let account = sender(ctx.actor())?.id;
     let (tx, git) = ctx.tx_mut_and_git()?;
-    if default {
-        let mut renamed = Repo::clone(&repo);
-        renamed.default_branch.clone_from(&new);
-        tx.table_mut::<Repos>().replace(renamed)?;
+    if let Some(new_default) = new_default {
+        tx.table_mut::<Repos>().replace(new_default)?;
     }
     let refused = |e| ApiError::from(e).with_docs(RENAME_DOCS);
     git.update_ref(tx, repo.id, account, &new_ref, None, Some(tip), false)
@@ -296,15 +295,16 @@ fn org_admin(tx: &Tx, actor: &Actor, org: i64) -> bool {
         .is_some_and(|m| m.role == OrgRole::Admin && m.state == MembershipState::Active))
 }
 
-fn rulesets_allow_rename(tx: &Tx, actor: &Actor, repo: &Repo, (old, new): (&str, &str)) -> bool {
+fn rulesets_allow_rename(
+    tx: &Tx,
+    actor: &Actor,
+    (repo, renamed): (&Repo, &Repo),
+    (old, new): (&str, &str),
+) -> bool {
     let default = old == repo.default_branch;
-    let mut renamed = repo.clone();
-    if default {
-        new.clone_into(&mut renamed.default_branch);
-    }
     let (before, after) = (
         ruleset_repository(tx, repo),
-        ruleset_repository(tx, &renamed),
+        ruleset_repository(tx, renamed),
     );
     tx.table::<Rulesets>()
         .iter()
