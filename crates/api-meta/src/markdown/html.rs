@@ -362,8 +362,9 @@ const C1: [char; 32] = [
 ];
 
 /// The length and the character of the numeric character reference that starts `text`, such as
-/// `&#38;`, `&#x26;` or `&#62` without its `;`, with U+FFFD for a number that is no character,
-/// and a number from 0x80 to 0x9F read as windows-1252, with U+FFFD where it has no character.
+/// `&#38;`, `&#x26;` or `&#62` without its `;`, with U+FFFD for a number that is no character
+/// or a C0 control other than tab, line feed, form feed and carriage return, and a number from
+/// 0x80 to 0x9F read as windows-1252, with U+FFFD where it has no character.
 fn numbered(text: &str) -> Option<(usize, char)> {
     let digits = text.strip_prefix("&#")?;
     let (radix, digits) = match digits.strip_prefix(['x', 'X']) {
@@ -382,7 +383,7 @@ fn numbered(text: &str) -> Option<(usize, char)> {
     let character = match code.checked_sub(0x80).and_then(|at| C1.get(at as usize)) {
         Some(c) => *c,
         None => char::from_u32(code)
-            .filter(|c| *c != '\0')
+            .filter(|c| !c.is_ascii_control() || matches!(c, '\t' | '\n' | '\x0C' | '\r' | '\x7F'))
             .unwrap_or(char::REPLACEMENT_CHARACTER),
     };
     let closed = usize::from(digits.as_bytes().get(end) == Some(&b';'));

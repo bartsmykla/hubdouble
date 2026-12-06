@@ -791,6 +791,22 @@ fn a_numeric_reference_of_a_raw_block_to_a_c1_control_is_read_as_windows_1252() 
 }
 
 #[test]
+fn a_numeric_reference_of_a_raw_block_to_a_c0_control_is_read_as_a_replacement_character() {
+    // Given a raw block with the references `&#1;` to `&#6;`, `&#21;` and `&#9;` that the live
+    // README of `ddopson/underscore-cli` holds in its raw `<pre><code>`, rendered on 2026-12-06
+    let text = "<pre><code>a&#1;b&#2;c&#3;d&#4;e&#6;f&#21;g&#9;h</code></pre>";
+
+    // When it is rendered in the default mode
+    let html = rendered(text, Mode::Markdown);
+
+    // Then each control reads as U+FFFD, as that README did, and the tab stays a tab
+    assert!(
+        html.contains("<code>a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f\u{FFFD}g\th</code>"),
+        "{html}"
+    );
+}
+
+#[test]
 fn a_source_set_keeps_what_live_github_keeps() {
     // Given sources with one address and a density, with a leading space, with two addresses
     // and with a script address, whose live answer of 2026-12-01 is below
