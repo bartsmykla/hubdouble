@@ -4,11 +4,11 @@ use hubdouble_model::{ApiError, Issue, IssueComment, Repo, RepoRole, Timestamp};
 use hubdouble_render::Urls;
 use hubdouble_rest::{Ctx, Reply};
 use hubdouble_store::{Deleted, Entity, IssueComments, Rows, Tx, TxMut};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::comments::comment_and_issue;
 use crate::shared::{
-    Who, author, comment_view, emit, full_name, issue_view, payload_urls, to_value, who,
+    Who, author, comment_view, emit, full_name, issue_view, json_of, payload_urls, to_value, who,
 };
 
 /// The pin of an issue comment, keyed by the comment ID. An issue has at most one.
@@ -40,10 +40,15 @@ pub type PinnedComments = Rows<PinnedComment>;
 pub(crate) fn pin_of(tx: &Tx, urls: &Urls, comment_id: i64) -> Value {
     tx.try_table::<PinnedComments>()
         .and_then(|t| t.get(comment_id))
-        .map_or(
-            Value::Null,
-            |p| json!({"pinned_at": p.pinned_at, "pinned_by": author(tx, urls, p.pinned_by)}),
-        )
+        .map_or(Value::Null, |p| {
+            let mut pin = Map::with_capacity(2);
+            pin.insert("pinned_at".to_owned(), json_of(&p.pinned_at));
+            pin.insert(
+                "pinned_by".to_owned(),
+                json_of(&author(tx, urls, p.pinned_by)),
+            );
+            Value::Object(pin)
+        })
 }
 
 /// The comment pinned on `issue`, if any.
