@@ -23,6 +23,7 @@ defaults:
 
 jobs:
   plan:
+    if: ${{ github.event_name == 'push' || !(startsWith(github.head_ref, 'renovate/') || startsWith(github.head_ref, 'dependabot/')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -298,7 +299,7 @@ jobs:
 
   bench:
     needs: [plan, build, image, shards, criterion, targets]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
